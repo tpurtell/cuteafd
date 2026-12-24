@@ -107,6 +107,21 @@ pub fn bank_ships_a8(prefill: Request, dirs: impl Iterator<Item = PathBuf>, capa
     Ok(true)
 }
 
+/// Whether the cards' layout holds the INT8 decode programs of these capacities ([`fitq_decode::ROUTED_CAPACITIES`]). As
+/// for prefill, a build with only some of them is refused.
+pub fn bank_ships_a8_decode(layout_root: &Path, capacities: &[u32]) -> Result<bool> {
+    let programs = capacities.iter().map(|capacity| {
+        let path = layout_root.join(format!("m{capacity}-a8-decode/v41_exl3.json"));
+        Ok((path.try_exists().with_context(|| path.display().to_string())?, path))
+    }).collect::<Result<Vec<_>>>()?;
+    if programs.iter().all(|(installed, _)| !installed) { return Ok(false); }
+    if let Some((_, missing)) = programs.iter().find(|(installed, _)| !installed) {
+        anyhow::bail!("this build has only some of the INT8 decode programs of the experts that it needs: {} is missing; \
+            {}=exact decodes in 16 bits", missing.display(), fitq_decode::KEY);
+    }
+    Ok(true)
+}
+
 /// The INT8 program of every prefill capacity in a rank layout, and whether it is installed.
 fn a8_programs(layout_root: &Path, capacities: &[u32]) -> Result<Vec<(PathBuf, bool)>> {
     capacities

@@ -1393,7 +1393,7 @@ def a8_decode_contract(manifest: dict, variant: dict, meta: dict) -> bool:
     """Whether a variant is an INT8 decode sibling the engine runs (`fitq_decode::manifest_a8_decode`): SM120
     coordinator, FP32 row scales, packed routes of 8 rows, the A16 decode's FC2 rows and separate sum, FP32 replies."""
     slot = fitq_slot_class('fitq', meta['bits'])
-    geometry_ok = (fitq_slot_a8_decode(manifest['geometry'], slot) if slot is not None
+    geometry_ok = (fitq_slot_a8_decode(manifest['geometry'], slot, role=manifest['role']) is not None if slot is not None
                    else manifest['geometry'] in FITQ_A8_DECODE_GEOMETRIES)
     return (meta.get('a8_decode') is True and variant.get('schedule') == A8_DECODE_SCHEDULE
             and meta.get('activations') == 'a8' and manifest['role'] == 'coordinator'
@@ -1460,8 +1460,10 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
         if not ungated:
             exports.append((capacity, 'a8', {**shared, **tiling, 'ws_dynamic_tiles': True, 'path': 'a8_prefill',
                                              **({'shared_fc1_rotation': True} if role == 'spark' else {})}))
-    if a8_decode and slot_class in FITQ_SLOT_A8_DECODE_CLASSES:
-        exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode'})
+    program = fitq_slot_a8_decode(geometry, slot_class, role=role) if a8_decode else None
+    if program is not None:
+        own = {} if program == slot_class else {'slot_class': program, 'package_class': slot_class}
+        exports += [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode', **own})
                     for capacity in FITQ_A8_DECODE_CAPACITIES]
     return exports
 
@@ -1481,9 +1483,10 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
         refuse('no such program')
     path, kernel = options['path'], options.get('slot_kernel')
     spark, prefill, int8_prefill = role == 'spark', path.endswith('_prefill'), path == 'a8_prefill'
-    menu, mask = _sparkinfer_capabilities_module().routed_fitq2_slot_menus()[path, kernel][slot_class]
+    program = options['slot_class']
+    menu, mask = _sparkinfer_capabilities_module().routed_fitq2_slot_menus()[path, kernel][program]
     if meta.get('fitq2_slots') != dict(
-            abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
+            abi_version=1, slot_count=4, slot_class=program, menu=menu, fitq_code_menu=mask,
             tile_order='input_major', path=path, **({'kernel': kernel} if kernel else {})):
         refuse('fitq2_slots record')
     experts, topk, dtype = next((entry[2:5] for entry in profiles_for_role(role, geometry)
@@ -2419,13 +2422,13 @@ def build(args: argparse.Namespace) -> None:
         _sparkinfer_capabilities_module().require_routed_fitq2_slots()
     a8_decode = getattr(args, 'fitq_a8_decode', False)
     if a8_decode:
-        geometry_ok = (fitq_slot_a8_decode(geometry, slot_class) if slot_class is not None
+        geometry_ok = (fitq_slot_a8_decode(geometry, slot_class, role=args.role) is not None if slot_class is not None
                        else geometry in FITQ_A8_DECODE_GEOMETRIES)
         if (args.role != 'coordinator' or not geometry_ok or codebook != 'fitq'
                 or slot_class is None and tuple(args.bits) not in FITQ_A8_DECODE_PAIRS):
             raise ValueError(f'--fitq-a8-decode requires a coordinator FITQ pair without fq5 of '
                              f'{FITQ_A8_DECODE_GEOMETRIES} or slot class {FITQ_SLOT_A8_DECODE_CLASSES} of '
-                             f'{FITQ_SLOT_A8_DECODE_GEOMETRIES}')
+                             f'{FITQ_SLOT_A8_DECODE_GEOMETRIES["coordinator"]}')
         _sparkinfer_capabilities_module().require_routed_fitq_a8_decode()
     # --loopback: Spark layouts compiled for SM120, for worker tests on raptor;
     # the manifest records compute 12.0, so no Spark takes it.

@@ -1279,8 +1279,8 @@ fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
     Ok(())
 }
 
-/// #1193: slot packages decode in INT8 with the programs they hold for it; fq5 and fq5p5, which those programs have no
-/// body for, are refused by name.
+/// #1193: slot packages decode in INT8 with the programs they hold for it. A class H package decodes fq5 with class
+/// X's program; with class H's own, it is refused by name.
 #[test]
 fn glmf_fitq2_slot_experts_decode_in_int8_with_the_installed_programs() -> Result<()> {
     use crate::shared::experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_a8_decode, write_rtx_slot_package};
@@ -1292,20 +1292,21 @@ fn glmf_fitq2_slot_experts_decode_in_int8_with_the_installed_programs() -> Resul
         serving_capacity::{Exl3Epilogue, Exl3WorkspaceLayout},
     };
     let (geometry, order) = (ExpertGeometry::GLM5_FLASH, ExpertTileOrder::InputMajor);
-    let cases: &[(&[(i64, &[&str])], SlotClass, bool)] = &[
-        (&[(42, &["fq1p25", "fq1p75", "fq2"]), (44, &["fq2"])], L, true),
-        (&[(42, &["fq2p5", "fq3", "fq3p5"]), (44, &["fq3"])], M, true),
-        (&[(42, &["fq3p5", "fq4", "fq4p5"]), (44, &["fq4", "fq6"])], H, true),
-        (&[(42, &["fq3p5", "fq4", "fq4p5"]), (44, &["fq4", "fq4p5", "fq5"])], H, false),
-        (&[(42, &["fq0p5", "fq5", "fq5p5", "fq6"]), (44, &["fq5p5"])], X, false),
+    let cases: &[(&[(i64, &[&str])], [SlotClass; 2], Option<&str>)] = &[
+        (&[(42, &["fq1p25", "fq1p75", "fq2"]), (44, &["fq2"])], [L, L], None),
+        (&[(42, &["fq2p5", "fq3", "fq3p5"]), (44, &["fq3"])], [M, M], None),
+        (&[(42, &["fq2", "fq3"]), (44, &["fq4", "fq6"])], [H, H], None),
+        (&[(42, &["fq2", "fq3"]), (44, &["fq4", "fq5"])], [H, X], None),
+        (&[(42, &["fq0p5", "fq5", "fq5p5", "fq6"]), (44, &["fq5p5"])], [X, X], None),
+        (&[(42, &["fq2", "fq3"]), (44, &["fq4", "fq5"])], [H, H], Some("slot class H, which has no int8 decode of fq5")),
     ];
-    for &(layers, package, int8) in cases {
+    for &(layers, [package, program], refused) in cases {
         let dir = tempfile::tempdir()?;
         checkpoint_with_routed_codes(dir.path(), layers)?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let cfg = GlmNextConfig::from_hf(&view.config()?)?;
         for tp in [1, 2] {
-            let label = format!("{package:?} package, {tp} RTX");
+            let label = format!("{package:?} package with {program:?} programs, {tp} RTX");
             let root = tempfile::tempdir()?;
             write_rtx_slot_package(root.path(), geometry, tp, package, order, [12, 0], "fp32",
                 &[1, 80, 128, 256, 1024], true, true)?;
@@ -1324,19 +1325,19 @@ fn glmf_fitq2_slot_experts_decode_in_int8_with_the_installed_programs() -> Resul
                     admit_local(&view, input, 188, &[3, 1][..tp], root.path(), programs,
                         ProcessOwners::new((512 << 30, 512 << 30), 8 << 30))
                 };
-                if !int8 {
-                    let error = admit(64).err().context("admitted a code without a body")?;
-                    assert!(error.chain().any(|cause| cause.is::<NoInt8>()) && format!("{error:#}").contains("no fq5 or fq5p5 form"),
-                        "{label}: {error:#}");
-                    continue;
-                }
                 // Never 16 bits instead of a missing program.
                 for cap in [1, 16, 64] {
                     let _ = std::fs::remove_dir_all(root.path().join(format!("m{cap}-a8-decode")));
                 }
                 let missing = format!("{:#}", admit(64).err().context("admitted without INT8 programs")?);
                 assert!(missing.contains("m1-a8-decode"), "{label}: {missing}");
-                write_rtx_slot_a8_decode(root.path(), geometry, tp, package, order)?;
+                write_rtx_slot_a8_decode(root.path(), geometry, tp, [package, program], order)?;
+                if let Some(says) = refused {
+                    let error = admit(64).err().context("admitted a code without a body")?;
+                    assert!(error.chain().any(|cause| cause.is::<NoInt8>()) && format!("{error:#}").contains(says),
+                        "{label}: {error:#}");
+                    continue;
+                }
                 let (admitted, _) = admit(64).with_context(|| label.clone())?;
                 let workspace = admitted.fitq2_workspace.clone().unwrap();
                 assert_eq!(RoutedPrograms { c6_decode: false, ..workspace.policy }, programs, "{label}");

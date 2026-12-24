@@ -422,7 +422,7 @@ pub const fn routed_layout_name(tile_order: ExpertTileOrder) -> &'static str {
 
 /// The exporter's record of a FITQ 2.0 slot-class binary (`v41_exl3.json` `fitq2_slots`, #1053),
 /// parsed and checked the same way by placement and the runtime.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fitq2SlotsRecord {
     pub abi_version: u32,
@@ -443,6 +443,10 @@ pub struct Fitq2SlotsRecord {
 /// A checked slot-class binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotExport {
+    /// The class of the package it lies in, which its `bits` name.
+    pub package: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+    /// The program's own class. In class H packages of GLM Flash and Hy4-flash the INT8 decode is class X's
+    /// (`SlotClass::holds`).
     pub class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
     pub kernel: cuteafd_loader_io::formats::fitq2::slots::SlotKernel,
     pub tile_order: ExpertTileOrder,
@@ -471,8 +475,8 @@ impl Fitq2SlotsRecord {
     }
 
     /// The record's class and kernel, checked against this engine's slot ABI and against the export's own
-    /// `bits`, `native_info_version`, `activations` and `fitq2_routed_layout`: the `bits` are the class's
-    /// package menu, the menu is the kernel's, the activations are the path's, and the Option-C layout is
+    /// `bits`, `native_info_version`, `activations` and `fitq2_routed_layout`: the `bits` are the menu of a
+    /// package that may hold the program, the menu is the kernel's, the activations are the path's, and the Option-C layout is
     /// the tile order's.
     pub fn export(&self, bits: &[usize], native_info_version: Option<u32>, activations: Option<&str>,
         routed_layout: Option<&str>) -> Result<SlotExport> {
@@ -485,16 +489,19 @@ impl Fitq2SlotsRecord {
              this engine's ABI {SLOT_ABI_VERSION} with {SLOT_COUNT} slots (version {})", self.abi_version,
             self.slot_count, cuteafd_ffi::SLOT_NATIVE_INFO_VERSION);
         ensure!(kernel.serves(class), "FITQ 2.0 slot class {} has no {kernel:?} program", class.name());
-        ensure!(self.menu == kernel.menu(class) && bits == class.menu()
-            && self.fitq_code_menu == kernel.menu_mask(class) && code_menu_mask(&self.menu)? == self.fitq_code_menu,
-            "FITQ 2.0 slot class {} {} export menu {:?} (bits {bits:?}, mask {:#x}) differs from this engine's class \
-             menu {:?} (bits {:?}, mask {:#x})", class.name(), self.path, self.menu, self.fitq_code_menu,
-            kernel.menu(class), class.menu(), kernel.menu_mask(class));
+        let package = SlotClass::ALL.into_iter().find(|package| package.menu() == bits && package.holds(kernel, class));
+        let Some(package) = package.filter(|_| self.menu == kernel.menu(class)
+            && self.fitq_code_menu == kernel.menu_mask(class) && code_menu_mask(&self.menu).is_ok_and(|mask| mask == self.fitq_code_menu))
+        else {
+            bail!("FITQ 2.0 slot class {} {} export menu {:?} (bits {bits:?}, mask {:#x}) differs from this engine's class \
+                menu {:?} (bits {:?}, mask {:#x})", class.name(), self.path, self.menu, self.fitq_code_menu,
+                kernel.menu(class), class.menu(), kernel.menu_mask(class));
+        };
         ensure!(if kernel.a8() { activations == Some("a8") } else { matches!(activations, None | Some("a16")) },
             "FITQ 2.0 slot export of path {:?} has activations {activations:?}", self.path);
         ensure!(routed_layout == Some(routed_layout_name(self.tile_order)),
             "FITQ 2.0 slot export tile order {:?} differs from its routed layout {routed_layout:?}", self.tile_order);
-        Ok(SlotExport { class, kernel, tile_order: self.tile_order })
+        Ok(SlotExport { package, class, kernel, tile_order: self.tile_order })
     }
 }
 
@@ -622,8 +629,8 @@ impl Fitq2RoutedPrograms {
         let found = Fitq2SlotsRecord::export_of(manifest)?.with_context(|| format!(
             "FITQ 2.0 slot class {} package export lacks its fitq2_slots record (a paired or flat program \
              cannot bind slot layers)", class.name()))?;
-        ensure!(found.class == class, "FITQ 2.0 slot export is class {}, but this checkpoint's codes need the class {} \
-            package", found.class.name(), class.name());
+        ensure!(found.package == class, "FITQ 2.0 slot export is class {}, but this checkpoint's codes need the class {} \
+            package", found.package.name(), class.name());
         Ok(Some(found))
     }
 }

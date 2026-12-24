@@ -220,8 +220,9 @@ pub fn exl3_workspace_with_decode(catalog: &crate::OfficialV41Catalog, manifest:
     if decode.routed == crate::plan::fitq_prefill::Policy::Int8 {
         ensure!(exl3.codebook() == cuteafd_loader_io::Exl3Codebook::FitqF32,
             "{}={decode} requires FITQ 2.0 (FP32 row-scale) routed experts", crate::plan::fitq_decode::KEY);
-        decode.check_tiers(&exl3.program_codes())?;
+        if exl3.fitq2_abi.is_paired() { decode.check_tiers(exl3.decoder_tiers())?; }
     }
+    let codes = if decode.int8() { exl3.routed_codes() } else { Default::default() };
     let fitq_prefill = exl3_routed_prefill(catalog, manifest, tp, request)?;
     let programs = crate::plan::fitq_decode::RoutedPrograms { prefill: fitq_prefill, decode: decode.routed, c6_decode: false };
     let shape = catalog.routed_experts();
@@ -240,6 +241,7 @@ pub fn exl3_workspace_with_decode(catalog: &crate::OfficialV41Catalog, manifest:
             ensure!(value["bits"] == serde_json::json!(exl3.decoder_tiers()),
                 "{}/{} FITQ decoder tiers differ from {:?}", root.display(),
                 programs.export(capacity), exl3.decoder_tiers());
+            programs.check_codes(capacity, &value, codes.iter().copied()).with_context(|| root.display().to_string())?;
         }
         if ernie {
             ensure!(value["capacity"].as_u64() == Some(u64::from(capacity))

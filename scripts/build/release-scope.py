@@ -267,7 +267,7 @@ def qwen4_fitq_packages(repo):
     packages = {}
     for bits, tag in tiers.items():
         decode = (bits in registry.FITQ_A8_DECODE_PAIRS and 'qwen4moe' in registry.FITQ_A8_DECODE_GEOMETRIES
-                  or bits in slots and registry.fitq_slot_a8_decode('qwen4moe', slots[bits]))
+                  or bits in slots and registry.fitq_slot_a8_decode('qwen4moe', slots[bits]) is not None)
         packages[f'qwen4moe:exl3-k{tag}-fitq'] = dict(
             bits=list(bits), a8=list(registry.FITQ_A8_DECODE_CAPACITIES) if decode else [])
     return packages
@@ -847,7 +847,8 @@ FITQ_DENSE_A8_DECODE_INVENTORY = {'qwen4_moe': 'qwen4moe', 'glm5_flash': 'glmf',
                                   'muse_glimmer': 'glimmer', 'hy4_flash': 'hy4f'}
 FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
 # The geometries whose slot packages have it too (python/tools/lib/_fitq_aot.py; this file also runs without a checkout).
-FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf')
+# Their INT8 decode takes fq5 and fq5p5 (slot class X), which the paired programs do not.
+FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'hy4f')
 FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
 
 
@@ -942,12 +943,12 @@ def check_fitq_slot_package(package, metadata, contract, layouts, role):
 def check_default_fitq_routed_a8_decode(package, metadata, layouts):
     """Verify published coordinator FITQ EXL3 packages carry m1/m16/m64-a8-decode for default families."""
     geometry = metadata.get('geometry')
-    if geometry not in FITQ_ROUTED_A8_DECODE_GEOMETRIES or metadata.get('codebook') != 'fitq':
+    if metadata.get('codebook') != 'fitq':
         return
     variants = metadata.get('variants') or []
     bits = tuple(variants[0].get('bits', ())) if variants else ()
-    slot = len(bits) != 2
-    if not bits or 1035 in bits or 10355 in bits or (slot and geometry not in FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES):
+    if not bits or (geometry not in FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES if len(bits) != 2 else
+                    geometry not in FITQ_ROUTED_A8_DECODE_GEOMETRIES or 1035 in bits or 10355 in bits):
         return
     shipped = {v['directory'] for v in variants if v.get('schedule') == 'a8-decode'
                and v.get('activations') == 'a8' and v.get('fitq_abi') == 1

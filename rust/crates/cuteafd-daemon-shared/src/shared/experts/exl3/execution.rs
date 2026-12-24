@@ -676,7 +676,9 @@ impl Manifest {
         ensure!(cuteafd_loader_placement::plan::fitq_decode::manifest_a8_decode(&serde_json::json!({
             "a8_decode": true, "activations": self.activations, "codebook": self.codebook, "capacity": self.capacity,
             "decode_capacity": self.decode_capacity, "direct": self.direct, "fitq_abi": self.fitq_abi,
-            "bits": self.bits, "warp_specialized": self.warp_specialized, "row_addresses": self.row_addresses}))?
+            "bits": self.bits, "warp_specialized": self.warp_specialized, "row_addresses": self.row_addresses,
+            "fitq2_slots": self.fitq2_slots, "native_info_version": self.native_info_version,
+            "fitq2_routed_layout": self.fitq2_routed_layout}))?
             && self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none()
             && self.route_block == 8 && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3),
             "an EXL3 int8 decode export carries another program's contract");

@@ -811,10 +811,8 @@ fn exl3_decode_setting(args: &PlanArgs, decision: &cuteafd_loader_placement::pla
     use cuteafd_loader_placement::plan::{fitq_decode::Request, fitq_prefill::Mode};
     let Request { core, routed } = args.fitq_decode;
     let explicit = ![core, routed].contains(&Mode::Auto);
-    let rule = decision.why_exact.as_ref().map_or("int8, which this launch and its programs can run".into(),
-        |why| format!("16 bits, because {why}"));
     let value = decision.decode.to_string();
-    cuteafd_core::launch_settings::selected(explicit.then(|| value.clone()), None, value, &rule)
+    cuteafd_core::launch_settings::selected(explicit.then(|| value.clone()), None, value, &decision.rule())
 }
 
 fn settings_only_output(
@@ -4609,6 +4607,7 @@ mod tests {
             ("auto", Decode { core: Int8, routed: Int8 }, None, "auto: int8, which this launch and its programs can run"),
             ("auto", Decode::EXACT, Some("this launch has experts on Sparks"), "auto: 16 bits, because this launch has experts on Sparks"),
             ("core:auto", Decode::EXACT, Some("no program"), "auto: 16 bits, because no program"),
+            ("auto", Decode { core: Int8, routed: Exact }, Some("no program"), "auto: 16 bits for the experts, because no program"),
             ("int8", Decode { core: Int8, routed: Int8 }, None, "explicit"),
             ("exact", Decode::EXACT, None, "explicit"),
             ("rtx:int8", Decode { core: Exact, routed: Int8 }, None, "explicit"),

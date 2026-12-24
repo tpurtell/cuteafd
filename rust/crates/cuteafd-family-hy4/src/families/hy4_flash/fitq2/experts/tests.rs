@@ -1,9 +1,10 @@
 use super::*;
 use crate::shared::{
-    experts::rtx::exl3::fitq2::fixture::{write_rtx_package, write_rtx_slot_package},
+    experts::rtx::exl3::fitq2::fixture::{write_rtx_package, write_rtx_slot_a8_decode, write_rtx_slot_package},
     placement::fitq2_fixture::{write_spark_fitq2_package, write_spark_fitq2_slot_package},
 };
 use cuteafd_core::{Exl3RowPolicy, SparkReplyFormat};
+use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::{package_name, RoutedRequest}};
 use cuteafd_loader_placement::{
     formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms},
@@ -41,7 +42,7 @@ impl Package {
 
     fn bank(&self, programs: &Path, cards: usize, sparks: usize, rows: usize, prefill: Request) -> RoutedBank {
         RoutedBank::open(&self.view, &self.catalog, &RoutedRequest { programs, cards, sparks, rows, decode_rows: 64,
-            prefill, prefill_reply: SparkReplyFormat::Bf16 }).unwrap()
+            prefill, decode: Policy::Exact, prefill_reply: SparkReplyFormat::Bf16 }).unwrap()
     }
 }
 
@@ -52,8 +53,12 @@ pub(in crate::families::hy4_flash::fitq2) fn write_expert_programs(root: &Path, 
     for cards in [1, 2] {
         let layout = package.join(format!("rtx-tp{cards}"));
         match routed {
-            Fitq2RoutedPrograms::Slots(slots) => write_rtx_slot_package(&layout, GEOMETRY, cards, slots.class, ORDER,
-                [12, 0], "fp32", &caps, true, true).unwrap(),
+            Fitq2RoutedPrograms::Slots(slots) => {
+                write_rtx_slot_package(&layout, GEOMETRY, cards, slots.class, ORDER, [12, 0], "fp32", &caps, true, true).unwrap();
+                // The INT8 decode of a class H package is class X's.
+                let program = if slots.class == SlotClass::H { SlotClass::X } else { slots.class };
+                write_rtx_slot_a8_decode(&layout, GEOMETRY, cards, [slots.class, program], ORDER).unwrap();
+            }
             Fitq2RoutedPrograms::Paired(pair) =>
                 write_rtx_package(&layout, GEOMETRY, cards, pair, ORDER, [12, 0], "fp32", true).unwrap(),
         }

@@ -44,7 +44,7 @@ fn paired() -> &'static Package {
 
 fn launch(programs: &Path) -> RoutedRequest<'_> {
     RoutedRequest { programs, cards: 1, sparks: 0, rows: 4096, decode_rows: 64, prefill: Request::Auto,
-        prefill_reply: SparkReplyFormat::Bf16 }
+        decode: Policy::Exact, prefill_reply: SparkReplyFormat::Bf16 }
 }
 
 fn refusal(package: &Package, launch: RoutedRequest<'_>) -> String {
@@ -188,6 +188,64 @@ fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
         assert_eq!(RoutedBank::open(&package.view, &package.catalog, &wide)?.programs.prefill, Policy::Exact);
         assert!(refusal(package, RoutedRequest { prefill: Request::Int8, ..wide }).contains("DECODE_ROWS"));
     }
+    Ok(())
+}
+
+/// The experts decode in INT8 with the programs the package holds for it. Which codes those decode is theirs to say:
+/// a class H package decodes fq5 with class X's program and refuses it by name with the class's own.
+#[test]
+fn experts_decode_in_int8_where_the_installed_programs_have_their_codes() -> Result<()> {
+    fn int8(programs: &Path) -> RoutedRequest<'_> { RoutedRequest { decode: Policy::Int8, ..launch(programs) } }
+    let (h, h5) = (package(pair(["fq2", "fq4"])), package(pair(["fq2", "fq5"])));
+    let low = package(pair(["fq2", "fq1p5"]));
+    for (package, class) in [(&low, SlotClass::L), (&h, SlotClass::H), (&h5, SlotClass::H), (mixed(), SlotClass::X)] {
+        let dir = tempfile::tempdir()?;
+        let routed = package.catalog.routed_programs()?;
+        assert!(matches!(routed, Fitq2RoutedPrograms::Slots(slots) if slots.class == class), "{routed:?}");
+        let programs = write_programs(dir.path(), routed, &[1, 2], &[2]);
+        for cards in [1, 2] {
+            let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { cards, ..int8(&programs) })?;
+            let exact = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { cards, ..launch(&programs) })?;
+            assert_eq!((bank.programs.decode, exact.programs.decode), (Policy::Int8, Policy::Exact));
+            assert_eq!([1, 16, 64, 256].map(|rows| bank.programs.slot_kernel(rows)),
+                [SlotKernel::A8Decode, SlotKernel::A8Decode, SlotKernel::A8Decode, SlotKernel::A8Prefill]);
+            // An INT8 launch binds neither m80 nor m128: steps above 64 rows run the prefill programs.
+            let [[int8, output], [exact, exact_output]] = [bank.card_workspace()?, exact.card_workspace()?];
+            assert!(int8 < exact && output == exact_output, "{int8} {exact}");
+        }
+        // The Sparks and wider steps have no INT8 decode, and nothing falls back to 16 bits.
+        for (request, says) in [(RoutedRequest { sparks: 2, ..int8(&programs) }, "experts on Sparks"),
+            (RoutedRequest { decode_rows: 128, ..int8(&programs) }, "DECODE_ROWS is 128")] {
+            let error = refusal(package, request);
+            assert!(error.contains(says) && error.contains("EXL3_DECODE=exact"), "{error}");
+        }
+        // A build whose class H packages hold class H's own program: as before #1193.
+        let card = dir.path().join("exl3").join(package_name(routed)).join("rtx-tp1");
+        if class == SlotClass::H {
+            for capacity in [1, 16, 64] {
+                let path = card.join(format!("m{capacity}-a8-decode/v41_exl3.json"));
+                let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                let (kernel, class) = (SlotKernel::A8Decode, SlotClass::H);
+                for (key, value) in [("slot_class", class.name().into()), ("menu", serde_json::json!(kernel.menu(class))),
+                    ("fitq_code_menu", kernel.menu_mask(class).into())] { manifest["fitq2_slots"][key] = value; }
+                std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+            }
+            let opened = RoutedBank::open(&package.view, &package.catalog, &int8(&programs));
+            if std::ptr::eq(package, &h) { opened?; } else {
+                let error = format!("{:#}", opened.unwrap_err());
+                assert!(error.contains("m1-a8-decode") && error.contains("slot class H") && error.contains("fq5")
+                    && error.contains("EXL3_DECODE=exact"), "{error}");
+            }
+        }
+        std::fs::remove_dir_all(card.join("m64-a8-decode"))?;
+        assert!(refusal(package, int8(&programs)).contains("m64-a8-decode"));
+        RoutedBank::open(&package.view, &package.catalog, &launch(&programs))?;
+    }
+    // The two-code packages have none.
+    let dir = tempfile::tempdir()?;
+    let programs = write_programs(dir.path(), paired().catalog.routed_programs()?, &[1], &[]);
+    let error = refusal(paired(), int8(&programs));
+    assert!(error.contains("two-code packages of Hy4-flash have no int8 decode programs") && error.contains("EXL3_DECODE=exact"), "{error}");
     Ok(())
 }
 

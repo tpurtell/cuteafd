@@ -133,6 +133,7 @@ impl<'a> DraftBank<'a> {
                 meta["output_dtype"] == "fp32",
                 "expected FP32 NextN token sums"
             );
+            programs.check_codes(capacity, &meta, self.tiers().iter().copied())?;
             Exl3Execution::validate_planned_residency(
                 &package.join(programs.export(capacity)),
                 layout,

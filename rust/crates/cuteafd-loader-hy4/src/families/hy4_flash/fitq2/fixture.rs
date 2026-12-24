@@ -4,8 +4,9 @@ use std::path::Path;
 use cuteafd_ffi::dense_trellis::{fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes};
 use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
 use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
-use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, FITQ2_CODE_LADDER};
+use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, FITQ2_CODE_LADDER};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
+use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
 use serde_json::{json, Value};
 
 use super::*;
@@ -357,8 +358,8 @@ pub fn write_programs(dir: &Path, routed: Fitq2RoutedPrograms, cards: &[usize], 
     let layouts = cards.iter().map(|&cards| (format!("rtx-tp{cards}"), cards, false))
         .chain(sparks.iter().flat_map(|&world| (0..world).map(move |rank| (format!("tp{world}-rank{rank}"), world, true))));
     for (layout, world, spark) in layouts {
-        for capacity in [1, 16, 80, 128, 256, 1024, 2048, 2752, 4096] {
-            for (suffix, kernel) in [("", if capacity <= 128 { SlotKernel::A16Decode } else { SlotKernel::A16Prefill }),
+        for capacity in [1, 16, 64, 80, 128, 256, 1024, 2048, 2752, 4096] {
+            for (suffix, kernel) in [("-a8-decode", SlotKernel::A8Decode), ("", if capacity <= 128 { SlotKernel::A16Decode } else { SlotKernel::A16Prefill }),
                 ("-c6", SlotKernel::C6Decode), ("-a8", SlotKernel::A8Prefill)] {
                 let Some(manifest) = export(routed, 1536 / world, spark, capacity, kernel) else { continue };
                 let dir = package.join(&layout).join(format!("m{capacity}{suffix}"));
@@ -381,12 +382,23 @@ fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32,
     if kernel.prefill() != (capacity > 128) || c6 && (spark || package != "slots" || capacity > 80) { return None; }
     static RECORDED: std::sync::OnceLock<RecordedExports> = std::sync::OnceLock::new();
     let recorded = RECORDED.get_or_init(recorded_exports);
-    let row = recorded.programs.iter().find(|row| (row.package.as_str(), row.spark, row.width, row.capacity, row.path.as_str())
-        == (package, spark, width, capacity, kernel.path()))?;
-    let buffers: serde_json::Map<_, _> = recorded.buffers.iter().zip(&row.bytes).map(|(name, bytes)| {
-        (name.clone(), json!({"bytes":bytes,"dtype":if name.contains("scratch") { "torch.float32" } else { "torch.float16" },
-            "allocation":if row.aliased.contains(name) { "rotation_gate" } else { name }, "zero_on_create":name == "workspace"}))
-    }).collect();
+    let a8_decode = kernel == SlotKernel::A8Decode;
+    if a8_decode && (spark || package != "slots" || capacity > 64) { return None; }
+    let dtype = |name: &str| if name.contains("scratch") { "torch.float32" } else { "torch.float16" };
+    let buffers = if a8_decode {
+        // The buffers of the 16-bit decode, which the recipe gives for every recorded capacity.
+        let mut buffers = offline_capacity_manifest(routed::GEOMETRY, OfflineRecipe::Slots { spark }, width, 512, capacity, false)
+            ["buffers"].take();
+        for (name, buffer) in buffers.as_object_mut().unwrap() { buffer["dtype"] = dtype(name).into(); }
+        buffers
+    } else {
+        let row = recorded.programs.iter().find(|row| (row.package.as_str(), row.spark, row.width, row.capacity, row.path.as_str())
+            == (package, spark, width, capacity, kernel.path()))?;
+        recorded.buffers.iter().zip(&row.bytes).map(|(name, bytes)| {
+            (name.clone(), json!({"bytes":bytes,"dtype":dtype(name),
+                "allocation":if row.aliased.contains(name) { "rotation_gate" } else { name }, "zero_on_create":name == "workspace"}))
+        }).collect::<serde_json::Map<_, _>>().into()
+    };
     let mut manifest = json!({
         "capacity":capacity, "hidden":1536, "intermediate":width, "experts":512, "top_k":16, "swiglu_limit":10.0,
         "compute":[12, u8::from(spark)], "sms":if spark { 48 } else { 188 }, "output_dtype":if spark { "bf16" } else { "fp32" },
@@ -395,9 +407,12 @@ fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32,
     });
     if kernel.a8() {
         manifest["activations"] = "a8".into();
-        manifest["fitq_ws_a8"] = json!({"shared_fc1_rotation":spark});
+        if a8_decode { manifest["a8_decode"] = true.into(); }
+        else { manifest["fitq_ws_a8"] = json!({"shared_fc1_rotation":spark}); }
     }
     if let Fitq2RoutedPrograms::Slots(SlotPrograms { class, .. }) = routed {
+        // The INT8 decode of a class H package is class X's.
+        let class = if a8_decode && class == SlotClass::H { SlotClass::X } else { class };
         manifest["native_info_version"] = cuteafd_ffi::SLOT_NATIVE_INFO_VERSION.into();
         manifest["fitq2_slots"] = json!({"abi_version":1, "slot_count":4, "slot_class":class.name(), "menu":kernel.menu(class),
             "fitq_code_menu":kernel.menu_mask(class), "tile_order":"input_major", "path":kernel.path()});

@@ -3692,7 +3692,7 @@ mod fitq2_service_tests {
             for prefill in [Policy::Exact, Policy::Int8] {
                 let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &programs, cards: 1, sparks: world,
                     rows: 4096, decode_rows: 64, prefill: if prefill == Policy::Int8 { Request::Int8 } else { Request::Auto },
-                    prefill_reply: SparkReplyFormat::Bf16 })?;
+                    decode: Policy::Exact, prefill_reply: SparkReplyFormat::Bf16 })?;
                 for rank in 0..world {
                     let library = dir.path().join("libcuteafd_native.so");
                     let mut config = test_service_config(dir.path().to_path_buf(), library, None, world, rank)?;

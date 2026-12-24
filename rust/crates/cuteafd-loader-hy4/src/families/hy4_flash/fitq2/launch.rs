@@ -48,22 +48,26 @@ pub struct Launch {
 }
 
 /// The dense part under `EXL3_DECODE`, and what that comes to: `auto` decodes the core in INT8 unless this launch has no
-/// programs for it. The experts have none yet: `auto` keeps them at 16 bits, and
-/// [`fitq_decode::Request::check_checkpoint`] refuses to be asked for them.
+/// programs for it. [`Launch::open`] decides on the experts, because the core also runs in INT8 where they can't: with
+/// Sparks, and with more than 64 decode rows.
 ///
 /// INT8 decode runs graphs of exactly the live rows, as Hy4-flash does by default: no build has its programs for the
 /// padded rows of a bucketed graph.
 pub fn dense_programs(checkpoint: &Checkpoint, request: fitq_decode::Request, buckets: BucketsMode, rows: DenseRows,
     resolve: impl Fn(Policy) -> Result<DensePrograms>) -> Result<(DensePrograms, fitq_decode::Decision)> {
     request.check_checkpoint(&checkpoint.snapshot, "hy4_flash", Some(Exl3Codebook::FitqF32))?;
-    let routed = if request.routed == Mode::Auto { Mode::Exact } else { request.routed };
-    let ((dense, decode), why_exact) = fitq_decode::Request { routed, ..request }.resolve(|decode| {
+    let ((dense, decode), why_exact) = fitq_decode::Request { routed: Mode::Exact, ..request }.resolve(|decode| {
         if let Err(error) = decode.check_dense_rows(rows.decode) { bail!(fitq_decode::NoInt8(format!("{error:#}"))); }
-        ensure!(!decode.int8() || buckets != BucketsMode::On, fitq_decode::NoInt8(
-            "DECODE_GRAPH_BUCKETS=on needs live-row decode programs, which Hy4-flash has at 16 bits only".into()));
+        check_buckets(decode, buckets)?;
         Ok((resolve(decode.core)?, decode))
     })?;
     Ok((dense, fitq_decode::Decision { decode, why_exact }))
+}
+
+fn check_buckets(decode: fitq_decode::Decode, buckets: BucketsMode) -> Result<()> {
+    ensure!(!decode.int8() || buckets != BucketsMode::On, fitq_decode::NoInt8(
+        "DECODE_GRAPH_BUCKETS=on needs live-row decode programs, which Hy4-flash has at 16 bits only".into()));
+    Ok(())
 }
 
 impl Launch {
@@ -76,11 +80,21 @@ impl Launch {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let programs = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
         let modes = layer_modes(&catalog.cfg, gpus, attention);
-        let (dense, decode) = dense_programs(checkpoint, decode, buckets, rows, |decode| DensePrograms::resolve(&catalog, manifest,
+        let (dense, core) = dense_programs(checkpoint, decode, buckets, rows, |decode| DensePrograms::resolve(&catalog, manifest,
             &programs, &modes, gpus, rows, DenseModes { prefill: prefill.fitq_core(), decode }))?;
-        let bank = RoutedBank::open(view, &catalog, &RoutedRequest { programs: path, cards: gpus, sparks,
-            rows: rows.most(), decode_rows: rows.decode, prefill, prefill_reply })?;
-        Ok(Self { view: view.clone(), catalog, dense, bank, decode })
+        let ((bank, decode), why_experts) = fitq_decode::Request { core: Mode::Exact, ..decode }.resolve(|experts| {
+            let decode = fitq_decode::Decode { routed: experts.routed, ..core.decode };
+            decode.check_routed_rows(rows.decode)?;
+            check_buckets(experts, buckets)?;
+            let bank = RoutedBank::open(view, &catalog, &RoutedRequest { programs: path, cards: gpus, sparks,
+                rows: rows.most(), decode_rows: rows.decode, prefill, decode: experts.routed, prefill_reply })?;
+            Ok((bank, decode))
+        })?;
+        let why_exact = match (core.why_exact, why_experts) {
+            (Some(core), Some(experts)) if core != experts => Some(format!("{core}; and for the experts, {experts}")),
+            (core, experts) => core.or(experts),
+        };
+        Ok(Self { view: view.clone(), catalog, dense, bank, decode: fitq_decode::Decision { decode, why_exact } })
     }
 
     /// What the cards allocate for the experts of the first 0, 1, 2, ... routed layers.
