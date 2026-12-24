@@ -48,6 +48,7 @@ use std::{
 pub struct DenseContract<'a> {
     pub expected: &'a BTreeMap<String, Vec<usize>>,
     pub widths: &'static [usize],
+    pub selection: Option<&'a dyn Fn(&CheckpointView, usize) -> Result<BTreeMap<String, Selection>>>,
     pub split: &'a dyn Fn(&str) -> Option<CoreSplit>,
 }
 
@@ -92,7 +93,12 @@ impl Matrix {
 mod packed;
 pub use packed::{ExactOperand, PackedPlan};
 
+#[path = "push_fitq2_dense/selection.rs"]
+mod selection;
+pub use selection::{Initializer, Selection, Slice};
+
 struct Recipe {
+    local: Vec<selection::Local>,
     fixes: Vec<packed::Fix>,
     matrices: Vec<Matrix>,
     decoder_bytes: usize,
@@ -147,6 +153,7 @@ impl Recipe {
         layout: &WeightArenaLayout,
         projections: Vec<Projection>,
         expected: Option<&BTreeMap<String, Vec<usize>>>,
+        selected: Option<BTreeMap<String, Selection>>,
     ) -> Result<Self> {
         ensure!(
             layout.bytes() == layout.view_bytes(),
@@ -325,18 +332,24 @@ impl Recipe {
                     .context("FITQ scale tail overflow")?;
             }
         }
-        let exact = exact_views(view, layout, |name| encoded.contains(name))?;
-        Ok(Self {
+        let mut recipe = Self {
+            local: Vec::new(),
             fixes: Vec::new(),
             matrices,
             decoder_bytes,
             snapshot: view.snapshot().to_owned(),
-            exact,
+            exact: Vec::new(),
             projections: transforms,
             signs,
             tail,
             pinned,
-        })
+        };
+        if let Some(selected) = selected {
+            recipe.select(view, layout, &encoded, selected)?;
+        } else {
+            recipe.exact = exact_views(view, layout, |name| encoded.contains(name))?;
+        }
+        Ok(recipe)
     }
 
     // One recipe shared by the wire plan and receiver. Count retained capacities,
@@ -346,6 +359,7 @@ impl Recipe {
             p.shard.capacity() + p.tensor_name.capacity()
         }
         size_of::<Self>()
+            + self.local_bytes()
             + self.fixes.capacity() * size_of::<packed::Fix>()
             + self.matrices.capacity() * size_of::<Matrix>()
             + self
@@ -556,6 +570,7 @@ impl Recipe {
                 r.name
             );
         }
+        for local in &self.local { local.check(&coverage)?; }
         for fix in &self.fixes {
             fix.check(&coverage)?;
         }
@@ -685,6 +700,7 @@ impl PushDestination for Receiver<'_, '_> {
                 device.run(|| device.library.copy_host_buffer_h2d(dst, window, len))
             };
             let scratch = scratch.bytes_mut();
+            for local in &recipe.local { local.run(arena, &stream, scratch, &upload)?; }
             for fix in &recipe.fixes {
                 if fix.raw > 0 {
                     let src = arena.buffer(fix.start..fix.start + fix.raw)?;
@@ -799,7 +815,8 @@ fn rank_recipe(
             projections.push(p);
         }
     }
-    Recipe::new(view, layout, projections, contract.map(|c| c.expected))
+    let selected = contract.and_then(|c| c.selection).map(|f| f(view, rank)).transpose()?;
+    Recipe::new(view, layout, projections, contract.map(|c| c.expected), selected)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -995,7 +1012,7 @@ fn real_spark_fitq2_dense() -> Result<()> {
     ] {
         let mut bad = sample.clone();
         mutate(&mut bad);
-        let err = Recipe::new(&view, &layout, vec![bad], None)
+        let err = Recipe::new(&view, &layout, vec![bad], None, None)
             .err()
             .context("accepted invalid dense geometry")?;
         ensure!(
@@ -1050,6 +1067,7 @@ fn real_spark_fitq2_dense() -> Result<()> {
             Some(DenseContract {
                 expected: &expected,
                 widths: &[6, 8],
+                selection: None,
                 split: &policy,
             })
         };
@@ -1318,10 +1336,10 @@ fn real_matrix(head: bool) -> Result<()> {
     let bytes = 2 * rows * cols;
     let expected = BTreeMap::from([(name.clone(), record.shape.clone())]);
     let layout = WeightArenaLayout::new("embedding", [(name.clone(), bytes)])?;
-    let recipe = || Recipe::new(&view, &layout, vec![], Some(&expected));
-    ensure!(Recipe::new(&view, &layout, vec![], None).is_err());
+    let recipe = || Recipe::new(&view, &layout, vec![], Some(&expected), None);
+    ensure!(Recipe::new(&view, &layout, vec![], None, None).is_err());
     let short = WeightArenaLayout::new("short", [(name.clone(), bytes - 1)])?;
-    ensure!(Recipe::new(&view, &short, vec![], Some(&expected)).is_err());
+    ensure!(Recipe::new(&view, &short, vec![], Some(&expected), None).is_err());
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
     let library = fixture.load()?;
     let device = Device {

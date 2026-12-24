@@ -177,6 +177,7 @@ impl<'v> DenseAdmission<'v> {
         DenseContract {
             expected,
             widths: core::COMPACT_CORE_WIDTHS,
+            selection: None,
             split: &|_| Some(CoreSplit::Whole),
         }
     }

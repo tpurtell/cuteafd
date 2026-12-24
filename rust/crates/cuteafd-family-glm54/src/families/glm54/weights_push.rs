@@ -1,0 +1,240 @@
+//! TP2 core delivery. The committed owners stay together until the engine
+//! can adopt both the resident embedding and all routed sets without I/O.
+use super::*;
+use crate::shared::{
+    memory::{
+        push_fitq2::RtxSet,
+        push_fitq2_dense::{self, DenseContract, Initializer, Selection, Slice},
+        push_fitq2_exact::CoordinatorWeights,
+    },
+    placement::SparkAdmission,
+};
+use cuteafd_loader_glm54::families::glm54::launch::Launch;
+use std::net::SocketAddr;
+
+fn select(
+    catalog: &Catalog,
+    view: &CheckpointView,
+    card: &DenseCard,
+    rank: usize,
+    context: usize,
+) -> Result<BTreeMap<String, Selection>> {
+    let cfg = &catalog.cfg;
+    let mut selections = BTreeMap::new();
+    for fill in fills(catalog, view, card, rank, 2)? {
+        match fill {
+            Fill::Slice {
+                region,
+                at,
+                part,
+                stride,
+                rows,
+            } => {
+                let selected = selections.entry(region).or_insert_with(|| Selection {
+                    sources: vec![],
+                    initialize: None,
+                });
+                ensure!(
+                    at == selected
+                        .sources
+                        .iter()
+                        .map(|s| s.rows.len() * s.columns.len())
+                        .sum::<usize>(),
+                    "non-contiguous GLM-5.4 operand"
+                );
+                selected.sources.push(Slice {
+                    part,
+                    stride,
+                    rows,
+                    columns: 0..stride,
+                });
+            }
+            Fill::KvB {
+                tensor,
+                part,
+                heads,
+            } => {
+                let (nope, latent) = (cfg.qk_nope_head_dim, cfg.kv_lora_rank);
+                let key = nope * latent * 2;
+                let stride = key + cfg.v_head_dim * latent * 2;
+                for (half, columns) in [0..key, key..stride].into_iter().enumerate() {
+                    let source = Slice {
+                        part: part.clone(),
+                        stride,
+                        rows: heads.clone(),
+                        columns,
+                    };
+                    let initialize = (half == 0).then(|| {
+                        Initializer::new(key, move |_, input, out| {
+                            split_head(input, nope, latent, out);
+                            Ok(())
+                        })
+                    });
+                    selections.insert(
+                        format!("{tensor}.{}", KV_B[half]),
+                        Selection {
+                            sources: vec![source],
+                            initialize,
+                        },
+                    );
+                }
+            }
+            Fill::Rows { .. } => {} // The shared receiver decodes these directly.
+            Fill::Angles => {
+                let dim = cfg.qk_rope_head_dim;
+                ensure!(
+                    context > 0
+                        && card
+                            .arena
+                            .view("cos_sin")
+                            .context("missing RoPE table")?
+                            .bytes()
+                            == context * dim * 4,
+                    "GLM-5.4 RoPE extent changed"
+                );
+                let theta = cfg.rope_theta as f32;
+                let block = context.min(1 << 16);
+                let initialize = Initializer::new(block * dim * 4, move |offset, _, out| {
+                    write_angles(dim, theta, offset / (dim * 4), out);
+                    Ok(())
+                });
+                selections.insert(
+                    "cos_sin".into(),
+                    Selection {
+                        sources: vec![],
+                        initialize: Some(initialize),
+                    },
+                );
+            }
+        }
+    }
+    Ok(selections)
+}
+
+fn split(stem: &str) -> Option<CoreSplit> {
+    core_split(stem, AttentionPlacement::Context)
+}
+
+pub struct Group<'a> {
+    launch: &'a Launch,
+    expected: BTreeMap<String, Vec<usize>>,
+}
+
+impl<'a> Group<'a> {
+    pub fn new(launch: &'a Launch) -> Result<Self> {
+        ensure!(
+            launch.dense.cards.len() == 2 && launch.shape.gpus == 2,
+            "GLM-5.4 group requires TP2"
+        );
+        let expected = launch
+            .catalog
+            .tensors
+            .iter()
+            .map(|(name, t)| (name.clone(), t.shape.clone()))
+            .collect();
+        Ok(Self { launch, expected })
+    }
+
+    fn selection(&self, view: &CheckpointView, rank: usize) -> Result<BTreeMap<String, Selection>> {
+        let launch = self.launch;
+        ensure!(
+            launch.view.snapshot() == view.snapshot()
+                && launch.view.fingerprint() == view.fingerprint(),
+            "GLM-5.4 group checkpoint differs from launch"
+        );
+        let card = &launch.dense.cards[rank];
+        let mut staging =
+            launch
+                .catalog
+                .dense_staging(view, rank, 2, AttentionPlacement::Context)?;
+        staging.retain(|p| rank == 0 || p.record_name != catalog::HEAD);
+        ensure!(
+            staging == card.staging,
+            "GLM-5.4 group staging differs from launch"
+        );
+        select(&launch.catalog, view, card, rank, launch.shape.context)
+    }
+
+    fn contract<'c>(
+        &'c self,
+        selection: &'c dyn Fn(&CheckpointView, usize) -> Result<BTreeMap<String, Selection>>,
+    ) -> DenseContract<'c> {
+        DenseContract {
+            expected: &self.expected,
+            widths: catalog::CORE_WIDTHS,
+            split: &split,
+            selection: Some(selection),
+        }
+    }
+
+    fn layouts(&self) -> [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; 2] {
+        std::array::from_fn(|rank| self.launch.dense.cards[rank].arena.clone())
+    }
+
+    pub fn host_bytes(&self) -> Result<[usize; 2]> {
+        let [a, b] = push_fitq2_dense::host_demand(
+            &self.launch.view,
+            &self.layouts(),
+            Some(&self.contract(&|view, rank| self.selection(view, rank))),
+        )?;
+        Ok([a.staging.bytes()?, b.staging.bytes()?])
+    }
+
+    pub fn deliver<'d>(
+        self,
+        admission: SparkAdmission,
+        peers: &[SocketAddr],
+        devices: [Device<'d>; 2],
+        admitted_host: [usize; 2],
+        sets: Vec<[RtxSet; 2]>,
+    ) -> Result<[CoordinatorWeights<'d>; 2]> {
+        let count = sets.len();
+        let delivered = admission.load_fitq2_core_routed(
+            peers,
+            devices,
+            self.layouts(),
+            Some(self.contract(&|view, rank| self.selection(view, rank))),
+            None,
+            admitted_host,
+            sets,
+            self.launch.bank.tile_order,
+        )?;
+        for (rank, owners) in delivered.iter().enumerate() {
+            ensure!(
+                owners.exact.is_none()
+                    && owners.routed.len() == count
+                    && owners.core.layout() == &self.launch.dense.cards[rank].arena,
+                "GLM-5.4 delivered owners differ from admission"
+            );
+        }
+        delivered
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("GLM-5.4 group did not deliver both cards"))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn group_prices_both_cards_from_the_selected_package() -> Result<()> {
+    use crate::families::glm54::fixture_tests::Deployment;
+    use cuteafd_loader_plan::plan::MediaMode;
+    use rustix::fs::{XattrFlags, setxattr};
+    let deployment = Deployment::new(2, MediaMode::Off)?;
+    let launch = &deployment.planned.launch;
+    setxattr(
+        launch.view.snapshot(),
+        "user.sparknest.cluster",
+        br#"{"me":"test"}"#,
+        XattrFlags::empty(),
+    )?;
+    let group = Group::new(launch)?;
+    ensure!(group.host_bytes().is_err());
+    setxattr(
+        launch.view.snapshot().join("model.safetensors"),
+        "user.sparknest.hosts",
+        br#"["test"]"#,
+        XattrFlags::empty(),
+    )?;
+    ensure!(group.host_bytes()?.iter().all(|&n| n > 0));
+    Ok(())
+}
