@@ -7,6 +7,8 @@ use cuteafd_loader_placement::plan::checkpoint::read_json;
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Byte-exact config of zai-org/GLM-5.4-BF16 at a546af7b, hashed by the media reference.
+pub const BF16_CONFIG: &[u8] = include_bytes!("a546af7b-config.json");
 pub const ARCHITECTURE: &str = "GlmLoopForConditionalGeneration";
 pub const MODEL_TYPE: &str = "glm_loop";
 

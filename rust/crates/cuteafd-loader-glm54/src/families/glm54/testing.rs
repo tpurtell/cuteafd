@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 /// `config.json` of zai-org/GLM-5.4-BF16.
 pub fn official_config() -> Value {
-    serde_json::from_str(include_str!("../../../tests/a546af7b-config.json")).unwrap()
+    serde_json::from_slice(super::config::BF16_CONFIG).unwrap()
 }
 
 pub fn config() -> Value {

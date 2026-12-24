@@ -4,7 +4,7 @@ use crate::shared::{
     qwen::{scheduler::Prompt, Encoder},
     vision::{glm54::Glm54Images, push::Contribution, still::{Options, Ready}},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cuteafd_api::openai::{media::MediaPreparer, NativeRequest};
 use cuteafd_engine::media::{EmbeddingCache, EncodeJob, MediaAdmission, RequestMedia};
 use cuteafd_ffi::NativeLibrary;
@@ -69,20 +69,28 @@ pub(super) fn snapshot_identity(snapshot: &Path) -> Result<serde_json::Value> {
     use cuteafd_loader_io::formats::fitq2::ADDENDUM;
     use cuteafd_loader_placement::plan::checkpoint::{mc::MC_MANIFEST, read_json, CoreView};
     use sha2::{Digest, Sha256};
-    let mut config = CheckpointView::select_config(snapshot, CoreView::Original)?;
-    for path in [ADDENDUM, MC_MANIFEST].map(|file| snapshot.join(file)) {
-        if path.try_exists()? {
-            let source = &read_json(&path)?["source"];
-            anyhow::ensure!(source["repo"] == "zai-org/GLM-5.4-BF16" && source["revision"] == ROOT_REVISION,
-                "GLM-5.4 reference source differs");
-        }
+    for file in [ADDENDUM, MC_MANIFEST] {
+        let path = snapshot.join(file);
+        if !path.try_exists()? { continue; }
+        let manifest = read_json(&path)?;
+        let source = manifest.get("source").with_context(|| format!("{file} missing source"))?
+            .as_object().with_context(|| format!("{file} source must be an object"))?;
+        let field = |name: &str| -> Result<&str> {
+            source.get(name).with_context(|| format!("{file} missing source.{name}"))?
+                .as_str().filter(|s| !s.trim().is_empty())
+                .with_context(|| format!("{file} source.{name} must be a nonempty string"))
+        };
+        let (repo, revision) = (field("repo")?, field("revision")?);
+        anyhow::ensure!(repo == "zai-org/GLM-5.4-BF16" && revision == ROOT_REVISION,
+            "{file} source differs from the GLM-5.4 BF16 reference");
     }
+    let mut config = CheckpointView::select_config(snapshot, CoreView::Original)?;
     for pointer in ["", "/text_config"] {
         if let Some(object) = config.pointer_mut(pointer).and_then(serde_json::Value::as_object_mut) {
             object.remove("quantization_config");
         }
     }
-    let source = include_bytes!("../../../../cuteafd-loader-glm54/tests/a546af7b-config.json");
+    let source = cuteafd_loader_glm54::families::glm54::config::BF16_CONFIG;
     anyhow::ensure!(config == serde_json::from_slice::<serde_json::Value>(source)?, "GLM-5.4 reference config differs");
     let digest = |name: &str| -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(std::fs::read(snapshot.join(name))?)))

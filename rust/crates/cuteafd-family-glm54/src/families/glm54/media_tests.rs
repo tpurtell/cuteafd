@@ -607,9 +607,20 @@ fn reference_scoring_skips_the_encoder_and_keeps_live_keys_cold() -> Result<()> 
     std::fs::write(root.join("processor_config.json"), include_bytes!("../../../../cuteafd-loader-glm54/tests/a546af7b-processor_config.json"))?;
     std::fs::write(root.join("tokenizer.json"), b"{}")?;
     let addendum = root.join(cuteafd_loader_io::formats::fitq2::ADDENDUM);
-    std::fs::write(&addendum, br#"{"source":{"repo":"zai-org/GLM-5.4-BF16","revision":"another"}}"#)?;
-    assert!(snapshot_identity(root).is_err());
+    for (document, reason) in [
+        (r#"{}"#, "missing source"),
+        (r#"{"source":null}"#, "source must be an object"),
+        (r#"{"source":{}}"#, "missing source.repo"),
+        (r#"{"source":{"repo":1}}"#, "source.repo must be a nonempty string"),
+        (r#"{"source":{"repo":"zai-org/GLM-5.4-BF16"}}"#, "missing source.revision"),
+        (r#"{"source":{"repo":"zai-org/GLM-5.4-BF16","revision":""}}"#, "source.revision must be a nonempty string"),
+        (r#"{"source":{"repo":"zai-org/GLM-5.4-BF16","revision":"another"}}"#, "source differs"),
+    ] {
+        std::fs::write(&addendum, document)?;
+        assert!(snapshot_identity(root).unwrap_err().to_string().contains(reason), "{document}");
+    }
     std::fs::remove_file(addendum)?;
+    assert_eq!(snapshot_identity(root)?["config_sha256"], "ba027299a802475dab5c850239736383e191098fe92ab003166aa18e67ea8ff0");
     let picture = picture(7, 4, 5);
     let key = "07".repeat(32);
     let fixture = format!("{:x}", Sha256::digest(&picture.rgb8));
