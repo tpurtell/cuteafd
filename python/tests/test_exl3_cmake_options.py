@@ -137,6 +137,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             f'qwen4moe:exl3-k{slot_h}-fitq',
             f'glmf:exl3-k{slot_h}-fitq',
             f'glmf:exl3-k{slot_x}-fitq',
+            'hy4f:exl3-kfq2fq3-fitq',
         ])
         def commands(arch, *options):
             with tempfile.TemporaryDirectory() as temporary:
@@ -156,6 +157,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(arch=arch):
                 off = commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=')
                 self.assertFalse(any('a8-decode' in line for line in off[0] + list(off[1].values())))
+                # Hy4-flash names its dense core only.
+                self.assertEqual(commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=hy4f'), off)
                 every = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
                 # Slot packages: classes with an INT8 decode program, and none of NemoChonk's.
                 slots = {'qwen4moe': [slot_h], 'glmf': [slot_h]}
@@ -715,7 +718,7 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
     def test_the_int8_decode_exports_are_on_by_default_for_every_fitq_family(self):
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer'
+        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f'
         for option, value in (([], default_all), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glmf'], 'qwen4moe;glmf'),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glm'], None)):
@@ -902,7 +905,7 @@ include("{dsv4_rules}")
         # CMakeLists.txt accepts nemochonk alongside nemochonk_nano/nemochonk_flash while keeping default qwen4moe.
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        for token in ('nemochonk', 'nemochonk_nano', 'nemochonk_flash', 'qwen4moe;nemochonk'):
+        for token in ('nemochonk', 'nemochonk_nano', 'nemochonk_flash', 'qwen4moe;nemochonk', 'hy4f'):
             with self.subTest(token=token), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 (root / 'CMakeLists.txt').write_text(
@@ -924,6 +927,7 @@ set(CUTEAFD_ENABLE_CUDA ON)
 set(CUTEAFD_CUDA_ARCHITECTURES 120 CACHE STRING "test architecture")
 set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON CACHE BOOL "")
 set(CUTEAFD_ENABLE_GLMF_AOT ON CACHE BOOL "")
+set(CUTEAFD_ENABLE_HY4F_AOT ON CACHE BOOL "")
 set(CUTEAFD_ENABLE_QWEN4_MOE_AOT ON CACHE BOOL "")
 set(CUTEAFD_CONTEXT_SPLIT_AOT OFF CACHE STRING "")
 set(CUTEAFD_FITQ_A8_DECODE "qwen4moe" CACHE STRING "")
@@ -938,6 +942,7 @@ include("{dsv4_rules}")
             ('', '', False, None),
             ('qwen4moe', '', True, 'qwen4moe'),
             ('glmf', '', True, 'glmf'),
+            ('hy4f', 'hy4f', True, 'hy4f'),
             ('qwen4moe;glmf;nemochonk', '', True, 'qwen4moe,glmf,nemochonk'),
             ('nemochonk', '', True, 'nemochonk'),
             ('nemochonk_nano', '', True, 'nemochonk'),

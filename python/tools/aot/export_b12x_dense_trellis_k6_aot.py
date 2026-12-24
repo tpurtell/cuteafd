@@ -766,15 +766,15 @@ def mul1_decode_programs(families=(), *, arch=None):
 FITQ_A8_MAX_ROWS = 4096
 
 
-def _a8_prefills(name):
-    """Whether `name` prefills in INT8: never the LM head, nor Hy4-flash's kv_b, which only runs at load (Hy4 owns
-    the geometry they share)."""
+def _runs_a8(name):
+    """Whether `name` runs in INT8, at prefill or decode: never the LM head, nor Hy4-flash's kv_b, which only runs at
+    load (Hy4 owns the geometry they share)."""
     return not (name.endswith(LM_HEADS) or name.startswith(("hy4f_kv_b_", "hy4_kv_b_")))
 
 
 def _a8_books(name, bits, shared=None):
     """FITQ codebooks of `name` at `bits` with A8 prefill programs."""
-    if not _a8_prefills(name):
+    if not _runs_a8(name):
         return ()
     books = tuple(book for book in _codebooks(name, bits, shared) if book.startswith("fitq"))
     if not books or not _fitq_a8():
@@ -1097,7 +1097,7 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
     for code in dict.fromkeys(codes):
         book, bits = FITQ_EXTRA_CODES[code]
         for name, k, n, side in shapes:
-            stem, a8 = f"trellis_{name}_{book}", _a8_prefills(name)
+            stem, a8 = f"trellis_{name}_{book}", _runs_a8(name)
             params = dict(input_features=k, output_features=n, bits=bits, codebook=book, sharded_side=side,
                           rotation_count=1, max_rows=4096, input_dtype="bf16")
             work.append(("dense_trellis_k6", stem, "trellis_linear", params,
@@ -1117,7 +1117,7 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
 # FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.
 FITQ_A8_DECODE_MAX_ROWS = 64
 # The dense families whose engine binds them; every family with dense INT8 decode programs ships by default (#1221).
-FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf")
+FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f")
 FITQ_A8_DECODE_DEFAULT_FAMILIES = FITQ_A8_DECODE_FAMILIES
 # Families whose engine consumes dense INT8 decode *_live twins in default coordinator exports;
 # add "qwen4moe" once #881 wires live-row graphs for Qwen4 MoE compact/FITQ2 views, and
@@ -1143,6 +1143,13 @@ A8_DECODE_STACKS = {
         ("shared_gate_up_stack", 4096, (2048, 2048), False),
         ("shared_gate_up_stack_tp2", 4096, (1024, 1024), False),
     ),
+    "hy4f": (
+        # The latent down projection reads the shared expert's rows too, but no program stacks three matrices.
+        ("dense_gate_up_stack", 3072, (13824, 13824), True),
+        ("dense_gate_up_stack_tp2", 3072, (6912, 6912), True),
+        ("shared_gate_up_stack", 3072, (1536, 1536), False),
+        ("shared_gate_up_stack_tp2", 3072, (768, 768), False),
+    ),
     "nemochonk": (
         ("flash_gdp_qkvg", 5632, (5120, 15360, 7680, 2560), True),
         ("flash_gdp_qkvg_tp2", 5632, (2560, 7680, 3840, 1280), True),
@@ -1162,9 +1169,9 @@ def _a8_decode_stack_core(family, stem, book, bits):
 
 
 def _a8_decode_keys(families, extra):
-    """The geometries and codebooks that INT8 decode of `families` runs: every FITQ matrix but the LM head, and each
-    fq6 one also in the `extra` (codebook, bits)."""
-    keys = {(_key(item), book) for item in shapes_for(families) if not item[0].endswith(LM_HEADS)
+    """The geometries and codebooks that INT8 decode of `families` runs: every FITQ matrix that runs in INT8, and
+    each fq6 one also in the `extra` (codebook, bits)."""
+    keys = {(_key(item), book) for item in shapes_for(families) if _runs_a8(item[0])
             for book in _codebooks(item[0], _bits(item)) if _is_fitq_codebook(book)}
     for item in shapes_for(tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)):
         if (_key(item), "fitq_q4k6") in keys:
@@ -1264,7 +1271,7 @@ def _add_fitq_a8_decode_stacks_live(work, cores, families, existing):
 def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, live_families=()):
     """Append the INT8 decode programs of the FITQ core projections of `a8_families`
     (default `FITQ_A8_DECODE_DEFAULT_FAMILIES`, subset of `FITQ_A8_DECODE_FAMILIES`),
-    except the LM head, and name them in their row policies.
+    that run in INT8 (`_runs_a8`), and name them in their row policies.
 
     One input step per input width and codebook rotates and quantizes the rows; every core of that width reads its
     scratch and writes the exact core's F32 rows, so the policy's output program serves it unchanged. The input step

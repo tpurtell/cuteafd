@@ -58,8 +58,9 @@ fn every_record_of_a_full_package_has_one_role() -> Result<()> {
     assert_eq!(counts["drafter"], 5 * 15 + 10);
     assert_eq!(counts["table"], 4);
     assert_eq!(counts["vision"], 441);
-    // Signs: one per dense matrix, vision's 162 count as unused; per routed layer one gate/up and 512 down.
-    assert_eq!(counts["signs"], (3 * 42 + 3 + 5 * 41) + 62 + 1 + 41 * 513);
+    // Signs: one per dense input (gate and up share theirs, with the latent down projection where there is one, and so do
+    // the five projections of an Engram layer), vision's 162 count as unused; per routed layer one gate/up and 512 down.
+    assert_eq!(counts["signs"], (3 * 42 + 2 + 3 * 41) + 42 + 4 + 1 + 41 * 513);
     assert_eq!(counts["unused"], 1 + 162);
     Ok(())
 }

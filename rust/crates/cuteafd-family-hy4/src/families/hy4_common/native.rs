@@ -6,6 +6,7 @@
 //! directly by views inside the rank's packed `DeviceWeightArena`.
 use super::StepPhase;
 use crate::shared::dense_trellis::{
+    a8_pairs::{self, Stacks},
     codebook,
     mul1_prefill::{matrix, Mul1Prefill, Mul1PrefillScratch},
     mul1::{Mul1DecodeScratch, Mul1FusedDecode},
@@ -20,7 +21,7 @@ use crate::shared::memory::Tag;
 use crate::shared::native_attention::{attention_records, AttentionRecord};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
-use cuteafd_ffi::dense_trellis::{DispatchStep, InputStep, TrellisDType, TrellisRoute};
+use cuteafd_ffi::dense_trellis::{DispatchStep, InputStep, TrellisDType, TrellisRoute, FITQ_A8_DECODE_MAX_ROWS};
 use cuteafd_ffi::draft_projection::ProjectionOutput;
 use cuteafd_ffi::mul1_dense::{programs_has_mul1_decode, Mul1Output};
 use cuteafd_ffi::native_attention::Fp8Projections;
@@ -183,6 +184,9 @@ impl<'a> Hy4NativeLinear<'a> {
             Self::Trellis { weights, projection } if phase == StepPhase::Prefill && projection.has_a8() => {
                 projection.local_a8(rows, input, weights, scratch, output, stream)
             }
+            Self::Trellis { weights, projection } if phase == StepPhase::Decode && projection.has_a8_decode() => {
+                projection.local_a8_decode(rows, input, weights, scratch, output, stream)
+            }
             Self::Trellis { weights, projection } => {
                 projection.local_from(rows, input, weights, scratch, InputStep::Rotate, dispatch, output, None, stream)
             }
@@ -228,6 +232,9 @@ impl<'a> Hy4NativeLinear<'a> {
         match self {
             Self::Trellis { weights, projection } if phase == StepPhase::Prefill && projection.has_a8() => {
                 projection.core_a8_into(rows, input, weights, scratch, output_f32, stream)
+            }
+            Self::Trellis { weights, projection } if phase == StepPhase::Decode && projection.has_a8_decode() => {
+                projection.core_a8_decode_into(rows, input, weights, scratch, output_f32, stream)
             }
             Self::Trellis { weights, projection } => {
                 projection.core_into(rows, input, weights, scratch, output_f32, stream)
@@ -310,6 +317,7 @@ impl<'a> Hy4NativeLinear<'a> {
             "K-split Hy4 native projection requires partial + TP2 reduction + egress"
         );
         match self {
+            Self::Trellis { projection, .. } if projection.has_a8_decode() => bail!("Hy4 {EXACT_ROWS}"),
             Self::Trellis { weights, projection } => {
                 projection.local_live(rows, input, weights, scratch, output, Some(header), stream)
             }
@@ -336,6 +344,7 @@ impl<'a> Hy4NativeLinear<'a> {
             "Hy4 K-split native partial geometry mismatch"
         );
         match self {
+            Self::Trellis { projection, .. } if projection.has_a8_decode() => bail!("Hy4 {EXACT_ROWS}"),
             Self::Trellis { weights, projection } => {
                 projection.core_into_live(rows, input, weights, scratch, output_f32, Some(header), stream)
             }
@@ -403,11 +412,61 @@ pub struct Hy4NativeCore<'a> {
     pub(crate) linears: BTreeMap<String, Hy4NativeLinear<'a>>,
     /// The scratch a FITQ 2.0 core was resolved with. Every other core derives its own from the row count.
     pub(crate) fitq2_scratch: Option<ProjectionScratchLayout>,
+    /// Set where the matrices decode in INT8.
+    pub(crate) int8_decode: Option<Int8Decode<'a>>,
+}
+
+/// Why no bucketed graph may contain an INT8 decode launch.
+pub(crate) const EXACT_ROWS: &str = "INT8 decode has no live-row programs; its graphs run exact rows";
+
+/// How the matrices of an INT8 decode core that read the same rows share their work.
+pub(crate) struct Int8Decode<'a> {
+    pub(crate) pairs: Stacks<'a>,
+    /// The matrices that can take the INT8 rows which the matrix launched right before them left in the scratch.
+    pub(crate) shares: std::collections::BTreeSet<String>,
 }
 
 impl<'a> Hy4NativeCore<'a> {
     pub fn get(&self, stem: &str) -> Option<&Hy4NativeLinear<'a>> {
         self.linears.get(stem)
+    }
+
+    /// INT8 decode of two matrices on one input: in one launch where they have a pair program, else back to back.
+    /// `held`: the launch before on `scratch` converted these rows for another matrix ([`Int8Decode::shares`]).
+    /// `Ok(false)`: at least one doesn't decode in INT8, and nothing was launched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_int8_pair(
+        &self,
+        matrices: [(&str, Buffer); 2],
+        rows: usize,
+        input: Buffer,
+        held: bool,
+        scratch: &ProjectionScratch<'_>,
+        stream: *mut c_void,
+    ) -> Result<bool> {
+        let Some(int8) = &self.int8_decode else { return Ok(false) };
+        let one = |stem: &str| match self.linears.get(stem) {
+            Some(Hy4NativeLinear::Trellis { weights, projection }) if projection.has_a8_decode() => Some((weights, projection)),
+            _ => None,
+        };
+        let [Some(first), Some(second)] = matrices.map(|(stem, _)| one(stem)) else { return Ok(false) };
+        // A launch above one stripe leaves the rows of its last stripe only.
+        let step = |stem: &str, before: bool, reuses: bool| {
+            if before && reuses && rows <= FITQ_A8_DECODE_MAX_ROWS && int8.shares.contains(stem) { InputStep::Reuse } else { InputStep::Rotate }
+        };
+        let [(gate, gate_out), (up, up_out)] = matrices;
+        if let Some(pair) = int8.pairs.get([first.0, second.0]) {
+            // The matrix before has the row capacity of `gate`'s own program ([`Int8Decode::shares`]); the pair may differ.
+            let reuses = pair.reuses_rows_of(first.1.program.a8_decode_max_rows());
+            a8_pairs::launch_from(pair, &[(first.0, gate_out), (second.0, up_out)], rows, input,
+                step(gate, held, reuses), scratch, stream)?;
+            return Ok(true);
+        }
+        for ((weights, projection), stem, output, before) in [(first, gate, gate_out, held), (second, up, up_out, true)] {
+            let step = step(stem, before, projection.program.reuses_input(DispatchStep::Decode));
+            projection.local_a8_decode_from_live(rows, input, weights, scratch, step, output, None, stream)?;
+        }
+        Ok(true)
     }
 
     pub fn ranges(&self, stem: &str) -> Option<Vec<crate::shared::l2_prefetch::Range>> {
@@ -604,7 +663,7 @@ impl<'a> Hy4NativeCore<'a> {
             );
         }
 
-        Ok(Self { linears, fitq2_scratch: None })
+        Ok(Self { linears, fitq2_scratch: None, int8_decode: None })
     }
 
     pub fn scratch_layout(&self, rows: usize) -> Result<Option<ProjectionScratchLayout>> {

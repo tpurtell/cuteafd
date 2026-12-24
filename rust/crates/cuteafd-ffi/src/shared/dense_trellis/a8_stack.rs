@@ -259,6 +259,8 @@ impl<'a> A8Stack<'a> {
                 .ok_or(DenseTrellisError::Invalid("runtime SM count"))? })
     }
     pub fn key(&self) -> &A8StackKey { &self.key }
+    /// The rows its programs were compiled for. The places of the INT8 rows and their scales in the scratch follow it.
+    pub fn max_rows(&self) -> usize { self.max_rows }
     /// The INT8 scratch every launch needs, whatever its rows.
     pub fn scratch_bytes(&self) -> usize { self.scratch }
     /// Whether all three `*_live` twins of this stack are bound (`#1147`).
@@ -364,6 +366,21 @@ impl<'a> A8Stack<'a> {
 
     /// `output[rows, sum(widths)]`: the BF16 rows of every matrix, side by side. `accumulator` holds as many F32.
     pub fn launch(&self, rows: usize, b: A8StackBuffers<'_>, stream: *mut c_void) -> Result<()> {
+        self.launch_from(rows, b, InputStep::Rotate, stream)
+    }
+
+    /// Whether a launch may read the INT8 rows of a launch before it: its core counts no arrivals, which only an input
+    /// step of its own resets.
+    pub fn reuses_input(&self) -> bool { self.core.spec().geometry["counter_owner"].as_bool() == Some(false) }
+
+    /// [`Self::launch`] with its input step chosen by the caller. For [`InputStep::Reuse`], the launch before it on
+    /// `b.scratch` converted the same `rows` of `b.input` with the same signs, and nothing has written the scratch since.
+    /// The converted rows depend on nothing else: a matrix in another code leaves the same ones. Their places depend on the
+    /// compiled row capacity, which must be [`Self::max_rows`] for that launch too.
+    pub fn launch_from(&self, rows: usize, b: A8StackBuffers<'_>, step: InputStep, stream: *mut c_void) -> Result<()> {
+        if matches!(step, InputStep::Reuse) && !self.reuses_input() {
+            return Err(DenseTrellisError::Invalid("this stacked INT8 decode core needs an input step of its own"));
+        }
         self.validate_launch_buffers(rows, b)?;
         let scalars = [Scalar::I32(rows as i32), Scalar::I32(self.ctas)];
         let core = b.payloads.iter().map(|p| p.ptr).chain([b.scratch.ptr, b.accumulator.ptr]).collect::<Vec<_>>();
@@ -371,7 +388,9 @@ impl<'a> A8Stack<'a> {
         // SAFETY: extents, devices and nonaliasing checked and rows within the compiled capacity; the caller keeps
         // every buffer and the stream live until the work has drained.
         unsafe {
-            self.input.launch(&[b.input.ptr, b.suh.ptr, b.scratch.ptr], &scalars, stream)?;
+            if matches!(step, InputStep::Rotate) {
+                self.input.launch(&[b.input.ptr, b.suh.ptr, b.scratch.ptr], &scalars, stream)?;
+            }
             self.core.launch(&core, &scalars, stream)?;
             self.output.launch(&output, &scalars, stream)?;
         }
@@ -523,6 +542,7 @@ mod tests {
         let stack = A8Stack::load(&programs, key.clone(), 64).unwrap();
         assert!(A8Stack::load(&programs, key.clone(), 65).is_err());
         assert_eq!(stack.scratch_bytes(), fitq_a8_decode_scratch_bytes(64, 2048, 8192).unwrap());
+        assert_eq!((stack.max_rows(), A8Stack::load(&programs, key.clone(), 16).unwrap().max_rows()), (64, 64), "the compiled rows, not the plan's");
         let mut base = 0x1000_0000usize;
         let mut buf = |bytes: usize| {
             let b = Buffer { ptr: std::ptr::without_provenance_mut(base), bytes, device_id: 0, flags: 0 };
@@ -547,6 +567,12 @@ mod tests {
                 assert_eq!(launch.scalars[0], rows as u64);
             }
         }
+        // Behind another launch on the same rows the input step falls away; a core with counters needs its own.
+        assert!(stack.reuses_input());
+        fixture.record_program_launches(&library).unwrap();
+        stack.launch_from(64, b, InputStep::Reuse, std::ptr::null_mut()).unwrap();
+        let reused = fixture.program_launches(&library).unwrap();
+        assert_eq!(reused.iter().map(|launch| launch.index).collect::<Vec<_>>(), run(64, b).unwrap()[1..].iter().map(|launch| launch.index).collect::<Vec<_>>());
         let short = Buffer { bytes: b.output.bytes - 2, ..b.output };
         let swapped = [payloads[0], svhs[1]];
         for (rows, bad) in [(0, b), (65, b), (64, A8StackBuffers { output: short, ..b }), (1, A8StackBuffers { output: b.input, ..b }),
@@ -555,6 +581,15 @@ mod tests {
             assert!(run(rows, bad).is_err(), "{rows}");
         }
         assert!(run(1, A8StackBuffers { svhs: &[svhs[0]; 2], ..b }).is_ok(), "matrices may share their signs");
+        let other = crate::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let library = other.load().unwrap();
+        let value = manifest(&key, 1024);
+        other.register_programs(&library, value["programs"].as_array().unwrap()).unwrap();
+        let programs = library.programs().unwrap().with_manifest_value(value).unwrap();
+        let counting = A8Stack::load(&programs, key, 64).unwrap();
+        assert!(!counting.reuses_input());
+        let error = counting.launch_from(1, b, InputStep::Reuse, std::ptr::null_mut()).unwrap_err();
+        assert!(error.to_string().contains("input step of its own"), "{error}");
     }
 
     #[test]

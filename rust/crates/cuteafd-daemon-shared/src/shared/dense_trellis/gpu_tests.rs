@@ -403,7 +403,8 @@ fn fitq2_dense_programs_match_the_host_decoder() -> Result<()> {
 }
 
 /// Every INT8 decode launch of several matrices in a build, in the codes CUTEAFD_DENSE_CODES: each matrix gets the bits
-/// of its own launch, which `fitq2_dense_programs_match_the_host_decoder` checks, at every number of rows. Same keys.
+/// of its own launch, which `fitq2_dense_programs_match_the_host_decoder` checks, at every number of rows. The same with
+/// the INT8 rows that a matrix in any of the codes left in the scratch, for the stack and for each matrix alone. Same keys.
 #[test]
 #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_PROGRAM_MANIFEST, CUTEAFD_DENSE_CODES and one CUDA GPU"]
 fn fitq2_stacked_int8_decode_has_the_bits_of_single_launches() -> Result<()> {
@@ -418,7 +419,7 @@ fn fitq2_stacked_int8_decode_has_the_bits_of_single_launches() -> Result<()> {
     let programs = library.programs()?.with_manifest(var("CUTEAFD_PROGRAM_MANIFEST")?.as_ref())?;
     let stacks = programs.family_metadata("dense_trellis_k6")?["a8_decode_stacks"].as_array().context("no stacks in this build")?;
     let device = Device { library: &library, id: 0 };
-    let mut checked = 0;
+    let (mut checked, mut reused) = (0, 0);
     for (code, marker) in asked_codes()? {
         let (book, width) = (Exl3Codebook::FitqF32.native_name(marker), core_width(marker));
         let stacks = stacks.iter().filter(|stack| stack["codebook"] == book).collect::<Vec<_>>();
@@ -432,14 +433,20 @@ fn fitq2_stacked_int8_decode_has_the_bits_of_single_launches() -> Result<()> {
             let package = tempfile::tempdir()?;
             let records = names.iter().zip(&widths).enumerate()
                 .map(|(i, (name, &n))| (name.as_str(), 0, linear_record(&code, [n, k], [128, 128], "test.in", 31 + i as u32)));
+            // One matrix in each code, to convert the rows for the others.
+            let codes = asked_codes()?;
+            let before = codes.iter().map(|(code, _)| format!("model.layers.0.before_{code}.weight")).collect::<Vec<_>>();
+            let records = records.chain(before.iter().zip(&codes).map(|(name, (code, _))|
+                (name.as_str(), 0, linear_record(code, [widths[0], k], [128, 128], "test.in", 41))));
             write_package(package.path(), serde_json::json!({}),
                 [("test.in", -1, signs_record(k, 128, 30))].into_iter().chain(records).collect(), |_| {});
             let manifest = open_package(package.path(), EVERY_FORM)?;
-            let plans = names.iter().map(|name| plan_dense_projection(&manifest, name, TrellisSide::Output, 0, 1, None))
+            let plans = names.iter().chain(&before).map(|name| plan_dense_projection(&manifest, name, TrellisSide::Output, 0, 1, None))
                 .collect::<Result<Vec<_>>>()?;
             let arena = DeviceWeightArena::new(device, dense_staging_arena_layout("test/stack", &plans)?, ArenaTag::weights("test/stack"))?;
             let (weights, _) = stage_dense_projections_to_device_arena(device, package.path(), &arena, &plans)?;
             let weights = plans.iter().map(|plan| &weights[&plan.stem]).collect::<Vec<_>>();
+            let (weights, before) = weights.split_at(names.len());
 
             let stacked = device.run(|| Ok(A8Stack::load(&programs, A8StackKey::new(k, widths.clone(), width, book)
                 .context("stack geometry")?, DECODE_ROWS)?))?;
@@ -484,10 +491,49 @@ fn fitq2_stacked_int8_decode_has_the_bits_of_single_launches() -> Result<()> {
                     }
                 }
             }
-            println!("{label}: equal bits");
+            if stacked.reuses_input() {
+                for (before, (from, other)) in before.iter().zip(&codes) {
+                    let load = |n: usize, marker: usize| -> Result<Projection<'_>> {
+                        let mut single = Projection::load_geometry_bits(&programs, k, n, 1, core_width(marker),
+                            Exl3Codebook::FitqF32.native_name(marker), DECODE_ROWS, TrellisDType::Bf16)?;
+                        single.bind_a8_decode(&programs)?;
+                        Ok(single)
+                    };
+                    let first = load(widths[0], *other)?;
+                    let singles = widths.iter().map(|&n| load(n, marker)).collect::<Result<Vec<_>>>()?;
+                    let bytes = singles.iter().chain([&first]).filter_map(|single| single.program.a8_decode_scratch_bytes())
+                        .chain([stacked.scratch_bytes()]).max().context("no INT8 decode scratch")?;
+                    let layout = ProjectionScratchLayout::for_exact_core(k, total, DECODE_ROWS, false, book, width)?.with_a8_decode(bytes)?;
+                    let own = ProjectionLayout { rows: layout.rows, extents: layout.extents }.allocate(device, TEST)?;
+                    let converted = Allocation::new(device, DECODE_ROWS * widths[0] * 2, TEST)?;
+                    for rows in [1, 16, DECODE_ROWS] {
+                        device.run(|| {
+                            library.copy_h2d(output.buffer, &vec![0xff; output.buffer.bytes])?;
+                            first.local_a8_decode(rows, input.buffer, before, &own, converted.buffer, stream.raw)?;
+                            stacked.launch_from(rows, A8StackBuffers { input: input.buffer, suh: weights[0].suh.buffer, payloads: &payloads,
+                                svhs: &svhs, scratch: own.buffers["a8_decode"], accumulator: accumulator.buffer, output: output.buffer },
+                                InputStep::Reuse, stream.raw)?;
+                            Ok(())
+                        })?;
+                        for (row, joined) in read(output.buffer, rows * total * 2)?.chunks_exact(total * 2).enumerate() {
+                            let mut start = 0;
+                            for (&n, alone) in widths.iter().zip(&alone) {
+                                ensure!(joined[start..][..n * 2] == alone[row * n * 2..][..n * 2], "{label}: other bits after {from}, row {row} of {rows}");
+                                start += n * 2;
+                            }
+                        }
+                        for (((single, weights), &n), alone) in singles.iter().zip(weights).zip(&widths).zip(&alone) {
+                            device.run(|| single.local_a8_decode_from_live(rows, input.buffer, weights, &own, InputStep::Reuse, output.buffer, None, stream.raw))?;
+                            ensure!(read(output.buffer, rows * n * 2)? == alone[..rows * n * 2], "{label}: N{n} alone has other bits after {from}, {rows} rows");
+                        }
+                    }
+                }
+                reused += 1;
+            }
+            println!("{label}: equal bits{}", if stacked.reuses_input() { ", also on converted rows" } else { "" });
             checked += 1;
         }
     }
-    println!("PASS {checked} stacks");
+    println!("PASS {checked} stacks, {reused} of them on converted rows");
     Ok(())
 }

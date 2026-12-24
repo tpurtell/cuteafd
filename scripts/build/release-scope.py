@@ -764,6 +764,7 @@ FITQ_DENSE_A8_DECODE_INVENTORY = {
     'glm5_flash': ('glmf', True, False),
     'nemochonk': ('nemochonk', True, False),
     'muse_glimmer': ('glimmer', False, True),
+    'hy4_flash': ('hy4f', True, False),
 }
 FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
 # The geometries whose slot packages have it too (python/tools/lib/_fitq_aot.py; this file also runs without a checkout).
@@ -788,6 +789,7 @@ def check_default_fitq_dense_a8_decode(family, dense, programs):
     policies = [row for row in dense.get('row_policies', [])
                 if row.get('shape', '').startswith(prefix + '_')
                 and not row.get('shape', '').endswith(('_lm_head', '_lm_head_tp2'))
+                and not row.get('shape', '').startswith('hy4f_kv_b_')  # decoded while loading
                 and str(row.get('codebook', '')).startswith('fitq_')]
     if not has_stacks:
         require(bool(policies), f'PROGRAMS.json missing {prefix} FITQ dense row_policies')

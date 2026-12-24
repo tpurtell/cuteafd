@@ -65,7 +65,8 @@ Two things have to be there before the first start:
 ```
 
 Prefill runs in INT8 on the RTX cards and in 16 bits on Sparks (`EXL3_PREFILL=auto`); `EXL3_PREFILL=exact`
-runs all of it in 16 bits. Decode always runs in 16 bits: `EXL3_DECODE` is not a key of this family.
+runs all of it in 16 bits. Decode runs in 16 bits (`EXL3_DECODE=auto`). `EXL3_DECODE=core:int8` decodes the
+dense core in INT8, with programs that regular coordinator builds export by default; the experts stay at 16 bits.
 
 ## Vision
 

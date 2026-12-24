@@ -403,6 +403,16 @@ impl ProjectionScratchLayout {
         self.bytes()?;
         Ok(())
     }
+    /// [`Self::cover_a8_decode_stack`] for decode steps of up to `rows` rows whose joined output of `n` columns is
+    /// copied on to the matrices' own buffers. It waits in the BF16 rotation plane, which is idle during INT8 decode.
+    pub fn cover_joined_a8_decode_stack(&mut self, rows: usize, n: usize, bytes: usize) -> Result<()> {
+        self.cover_a8_decode_stack(rows.min(cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS), n, bytes)?;
+        let joined = rows.checked_mul(n).and_then(|v| v.checked_mul(2)).context("stacked INT8 decode output overflow")?;
+        let rotated = self.extents.get_mut("rotated").context("stacked INT8 decode without a rotation plane")?;
+        *rotated = (*rotated).max(joined);
+        self.bytes()?;
+        Ok(())
+    }
     pub fn merge(&mut self, other: &Self) -> Result<()> {
         ensure!(self.rows == other.rows, "dense trellis scratch row capacities differ");
         ensure!(
