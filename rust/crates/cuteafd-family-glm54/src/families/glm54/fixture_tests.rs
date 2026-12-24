@@ -3,7 +3,7 @@
 use super::{
     backend::{Backend, Memory},
     draft::{Drafter, Target},
-    engine::{self, Engine},
+    engine::{self, Engine, ExpertCall, StepHost},
     golden,
     host::{Call, Host, Job, Rows},
     options::EngineArgs,
@@ -305,7 +305,7 @@ fn routes_are_counted_by_physical_layer_in_both_passes() -> Result<()> {
             for (rows, decode) in [(256, false), (65, false), (1, true), (5, true), (60, true)] {
                 window.borrow_mut().reserve(0, at, rows)?;
                 let spans = [Span { slot: 0, pages: &pages, start: at, rows, rope: &rope }];
-                let frame = if decode { engine.begin_decode(&window.borrow(), &spans)? } else { engine.begin_prefill(0, &window.borrow(), &spans)? };
+                let frame = if decode { engine.begin_decode(&window.borrow(), &spans)? } else { engine.begin_prefill(0, &window.borrow(), &spans, &[at + rows])? };
                 let mut job = Job { decode, tokens: vec![9; rows], heads: vec![Rows { first: rows - 1, rows: 1, to: 0 }], ..Job::default() };
                 if let Some(pair) = host.pair() { pair.begin_checks(&[rows], false)?; }
                 let mut routed = Routed { call: Call { engine: &engine, host: &mut host, job: &mut job }, taps: 0 };
