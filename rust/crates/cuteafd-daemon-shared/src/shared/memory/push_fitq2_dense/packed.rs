@@ -241,3 +241,27 @@ fn real_spark_fitq2_packed() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn expand_packed_exact_bytes() {
+    // BF16 1.5, -2.25, and a NaN with a nonzero payload.
+    let raw = [0xc0, 0x3f, 0x10, 0xc0, 0xd3, 0x7f];
+    let widened = [0, 0, 0xc0, 0x3f, 0, 0, 0x10, 0xc0, 0, 0, 0xd3, 0x7f];
+    for (widen, extent, expected) in [
+        (true, 12, widened.as_slice()),
+        (true, 16, widened.as_slice()),
+        (false, 16, raw.as_slice()),
+    ] {
+        let mut dst = vec![0xa5; extent];
+        dst[..raw.len()].copy_from_slice(&raw);
+        Fix {
+            start: 0,
+            raw: raw.len(),
+            extent,
+            widen,
+        }
+        .expand(&mut dst);
+        assert_eq!(&dst[..expected.len()], expected);
+        assert!(dst[expected.len()..].iter().all(|&byte| byte == 0));
+    }
+}
