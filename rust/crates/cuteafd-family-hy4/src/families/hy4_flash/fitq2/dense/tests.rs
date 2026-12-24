@@ -443,6 +443,34 @@ fn int8_decode_converts_a_shared_input_once() -> Result<()> {
     Ok(())
 }
 
+/// The pair of the dense layer needs more scratch than its matrices alone. The loaded core asks for it as the plan does.
+#[test]
+fn the_wide_pair_needs_the_planned_scratch() -> Result<()> {
+    let manifest = fixture::build(&[], true, |_| {});
+    let package = package_with(|_| None, |_| {});
+    for gpus in [1, 2] {
+        let (_native, library) = installed(&manifest);
+        let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+        let dense = package.only_modes(&manifest, gpus, "auto", "core:int8", &["model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj"]);
+        let card = &dense.cards[0];
+        assert_eq!((card.pairs.len(), card.staging.native.len()), (1, 2));
+        let mut alone = None::<cuteafd_loader_placement::formats::trellis_core::ProjectionScratchLayout>;
+        for source in &card.staging.native {
+            let key = ProgramKey::new(source);
+            let a8 = 4096 * key.input + 4096 * key.input / 128 * 4 + 4096 * 4 + 160 * 4 * 64 * 64 * 4;
+            let one = key.scratch(ROWS, key.width == 8, Some(a8), Some(fitq_a8_decode_scratch_bytes(64, 3072, 16384)?))?;
+            match &mut alone { Some(all) => all.merge(&one)?, None => alone = Some(one) }
+        }
+        assert_ne!(card.scratch, alone, "{gpus} cards");
+        let device = Device { library: &library, id: 0 };
+        let layout = WeightArenaLayout::new("test", card.staging.native.iter().flat_map(|plan| plan.arena_regions()).collect::<Vec<_>>())?;
+        let arena = DeviceWeightArena::new(device, layout, ArenaTag::weights("hy4_flash/target"))?;
+        let (core, _) = package.source(&dense).finish(device, 0, &arena, &programs)?;
+        assert_eq!(core.scratch_layout(2048)?, card.scratch);
+    }
+    Ok(())
+}
+
 /// The converted rows lie where the program's compiled row capacity puts them. A pair compiled for another capacity than
 /// the latent projection before it converts the rows again.
 #[test]
