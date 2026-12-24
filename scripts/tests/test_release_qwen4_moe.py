@@ -156,7 +156,7 @@ def test_fitq_inventory_checks_tiers_and_int8_siblings(release):
 @pytest.mark.parametrize("role", ("coordinator", "expert"))
 @pytest.mark.parametrize("item, complete", (("qwen4moe:exl3-kfq2fq3-fitq", True), ("qwen4moe:exl3-kfq2fq3-fitq", False),
                                             ("glmf:exl3-k4q4k6-fitq", False)))
-def test_every_program_of_a_fitq_package_needs_all_its_files(release, tmp_path, item, complete, role):
+def test_a_fitq_package_needs_every_16_bit_program_and_all_files_of_each_program(release, tmp_path, item, complete, role):
     """A complete release and a build for named configs check a package in different ways; the engine reads the same
     files (#1257)."""
     contract = release.qwen4_fitq_packages(ROOT)["qwen4moe:exl3-kfq2fq3-fitq"]
@@ -167,7 +167,7 @@ def test_every_program_of_a_fitq_package_needs_all_its_files(release, tmp_path, 
         entry["fitq_packages"] = {item: contract}
     path = tmp_path / "lib/exl3" / ("exl3-" + item.replace(":exl3-", "-"))
     variants, files = [], {}
-    for program, extra in (("m1", {}), ("m1024-a8", dict(schedule="a8")),
+    for program, extra in (*((f"m{rows}", {}) for rows in release.EXL3_CAPACITIES), ("m1024-a8", dict(schedule="a8")),
                            *((f"m{rows}-a8-decode", dict(schedule="a8-decode", activations="a8")) for rows in (1, 16, 64))):
         variants.append(dict(directory=f"{layout}/{program}", bits=contract["bits"], codebook="fitq", fitq_abi=1, **extra))
         for name in ("v41_exl3.json", "trellis_lut.bin", "libcuteafd_exl3.so", "routes/v41_exl3_routes.json",
@@ -179,15 +179,20 @@ def test_every_program_of_a_fitq_package_needs_all_its_files(release, tmp_path, 
     manifest = dict(schema="cuteafd.exl3-package.v1", role="spark" if role == "expert" else role, codebook="fitq", fitq_abi=1,
                     geometry=item.split(":")[0], variants=variants, files=files)
 
-    def check(present):
-        (path / "manifest.json").write_text(json.dumps({**manifest, "files": present}))
+    def check(present, listed=variants):
+        (path / "manifest.json").write_text(json.dumps({**manifest, "files": present, "variants": listed}))
         release.check_inventory(tmp_path, role, [entry], symbols=set())
 
     check(files)
-    assert len(files) == 25
+    assert len(files) == 5 * 13
     for gone in files:
         with pytest.raises(ValueError, match="entry files .*missing FITQ 2.0 program files .*" + re.escape(gone)):
             check({name: record for name, record in files.items() if name != gone})
+    for rows in release.EXL3_CAPACITIES:
+        gone = f"{layout}/m{rows}"
+        with pytest.raises(ValueError, match=rf"entry files .*missing (16-bit FITQ 2.0 programs|m1 variants) \['{gone}'\]"):
+            check({name: record for name, record in files.items() if not name.startswith(gone + "/")},
+                  [variant for variant in variants if variant["directory"] != gone])
 
 
 def test_release_scope_adds_only_the_qwen4_mul1_package(release, grown):
