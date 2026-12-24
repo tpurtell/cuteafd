@@ -7,8 +7,8 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::MlaKvLayout as Kv;
-use cuteafd_ffi::{draft_projection::validate_package_geometry, programs::Scalar, NativeLibrary};
-use cuteafd_loader_glm54::families::glm54::{programs::StepPrograms, testing, CacheLayout, Catalog, DenseCore, DensePrecision, GlmLoopConfig,
+use cuteafd_ffi::{LIVE_ROWS_POINTER, draft_projection::validate_package_geometry, programs::Scalar, NativeLibrary};
+use cuteafd_loader_glm54::families::glm54::{programs::{StepPrograms, LIVE}, testing, CacheLayout, Catalog, DenseCore, DensePrecision, GlmLoopConfig,
     LayerPlan, StepShape};
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
@@ -74,7 +74,8 @@ fn differences(cfg: &GlmLoopConfig, manifest: &Value, route: Route, rank: Rank, 
         if entry["capacity_rows"].as_u64().is_none_or(|capacity| capacity < rows as u64) {
             out.insert(format!("{name} takes {} rows, not {rows}", entry["capacity_rows"]));
         }
-        let wanted = pointers.iter().map(|&(operand, _)| operand).collect::<Vec<_>>();
+        // Behind its own operands, a program that counts its rows on the card takes that number.
+        let wanted = pointers.iter().map(|&(operand, _)| operand).chain(name.ends_with(LIVE).then_some(LIVE_ROWS_POINTER)).collect::<Vec<_>>();
         let operands = entry["pointers"].as_array().context("pointers")?;
         let found = operands.iter().map(|pointer| pointer["name"].as_str().unwrap_or_default()).collect::<Vec<_>>();
         if wanted != found { out.insert(format!("{name} takes {found:?}, the engine gives {wanted:?}")); continue }
@@ -106,7 +107,8 @@ fn differences(cfg: &GlmLoopConfig, manifest: &Value, route: Route, rank: Rank, 
 #[ignore = "needs CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB with GLM-5.4's programs, and CUTEAFD_GLM54_PROGRAMS, its PROGRAMS.json"]
 fn every_launch_fits_the_built_library() -> Result<()> {
     let of = |kv_cache| Ok::<_, anyhow::Error>(GlmLoopConfig { kv_cache, ..GlmLoopConfig::from_hf(&testing::config())? });
-    let (plain, bms) = ([Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8], [Kv::I4m, Kv::I4mRopeI8]);
+    // BMS records come with their own launches; until then the engine refuses them.
+    let plain = [Kv::Fp8, Kv::Bf16, Kv::I8, Kv::I8RopeI8, Kv::I4, Kv::I4RopeI8];
     let cfg = of(Kv::Fp8)?;
     let path = std::path::PathBuf::from(std::env::var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
@@ -115,7 +117,7 @@ fn every_launch_fits_the_built_library() -> Result<()> {
     let mut found = Vec::new();
     for sms in [170, 188] {
         let attached = library.programs()?.with_manifest_for_sms(&path, sms)?;
-        for (kv, decode_rows) in plain.iter().flat_map(|&kv| [(kv, 64), (kv, 128)]).chain(bms.map(|kv| (kv, 64))) {
+        for (kv, decode_rows) in plain.iter().flat_map(|&kv| [(kv, 64), (kv, 128)]) {
             for gpus in [1, 2] {
                 let resolved = StepPrograms::resolve(&of(kv)?, &manifest, &vec![sms as u32; gpus], decode_rows)?;
                 println!("{kv}, {gpus} x {sms} SMs, {decode_rows} decode rows: {} programs, {} bytes of scratch, splits {:?}",
@@ -154,11 +156,12 @@ fn every_launch_fits_the_built_library() -> Result<()> {
         |entry| entry["pointers"][0]["shape"] = "[rows,64,575]".into(),
         |entry| { entry["scalars"].as_array_mut().unwrap().pop(); },
         |entry| entry["name"] = "gone".into(),
+        |entry| { entry["pointers"].as_array_mut().unwrap().pop(); },
         |entry| entry["capacity_rows"] = 63.into(),
     ] {
         let mut broken = manifest.clone();
         let entry = broken["programs"].as_array_mut().unwrap().iter_mut()
-            .find(|entry| entry["name"] == "glm54_loop_sparse_mla_decode_m64").context("no loop attention")?;
+            .find(|entry| entry["name"] == "glm54_loop_sparse_mla_decode_m64_live").context("no loop attention")?;
         edit(entry);
         assert_eq!(differences(&cfg, &broken, Route::decode(64)?, Rank::ONE, 64)?.len(), 1);
     }
