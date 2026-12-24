@@ -74,10 +74,16 @@ pub fn experts(devices: &[i32], layers: usize, list: impl FnOnce(&mut Inventory<
 
 /// Compares `owners`, all that the engine, its host side and the prefix cache have allocated on `devices`, with `plan`:
 /// nothing is missing or too much, and every size and place is the planned one. What is not listed here counts as planned.
+///
+/// Buffers that take turns while loading, like the sources of the FP8 drafter, are freed by now. They count in the plan's
+/// peak, but no list of what is in use can show them, and the shared comparison would call them missing.
 pub fn check(owners: Vec<Owner>, plan: &ResolvedPlan, devices: &[i32]) -> Result<()> {
     // The names of the experts' weights have the device in them, and the plan counts the cards from 0.
     let devices = CoordinatorDevices::new(devices)?;
-    let plan = &devices.remap_plan_weight_arenas(plan)?;
+    let mut plan = devices.remap_plan_weight_arenas(plan)?;
+    let order = plan.facts.phase_order;
+    plan.facts.sequential.retain(|group| group.members.iter().any(|member| order.at_or_before(Phase::Ready, member.lifetime.last)));
+    let plan = &plan;
     let mut all = receipts(owners, plan, devices)?;
     all.extend(others(plan));
     planner::reconcile(plan, Phase::Ready, &all).context("GLM-5.4's memory differs from its plan")

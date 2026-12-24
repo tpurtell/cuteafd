@@ -359,10 +359,32 @@ pub fn install(dir: &Path, cfg: &GlmLoopConfig, routed: Fitq2RoutedPrograms, scr
 }
 
 /// The published drafter with its own config and tensor header, and no data behind it.
-pub fn write_drafter(dir: &Path) {
+pub fn write_drafter(dir: &Path) { write_drafter_as(dir, drafter_config(), drafter_header()); }
+
+fn drafter_header() -> Value {
+    serde_json::from_str(include_str!("../../../tests/428b7939-dflash2-header.json")).unwrap()
+}
+
+/// The published drafter, cut to the vocabulary and the depth of [`small`]. Its layers are the real ones.
+pub fn write_small_drafter(dir: &Path) {
+    let (small, mut config, mut header) = (small(), drafter_config(), drafter_header());
+    config["aux_hidden_state_layer_ids"] = json!([6, 8, 10, 12, 13]);
+    config["mask_token_id"] = json!(small.vocab_size - 1);
+    config["draft_vocab_size"] = json!(small.vocab_size);
+    config["transformer_layer_config"]["vocab_size"] = json!(small.vocab_size);
+    let mut end = 0;
+    for tensor in header.as_object_mut().unwrap().values_mut() {
+        for size in tensor["shape"].as_array_mut().unwrap() { if *size == json!(154_880) { *size = json!(small.vocab_size); } }
+        let bytes = 2 * tensor["shape"].as_array().unwrap().iter().map(|size| size.as_u64().unwrap()).product::<u64>();
+        tensor["data_offsets"] = json!([end, end + bytes]);
+        end += bytes;
+    }
+    write_drafter_as(dir, config, header);
+}
+
+fn write_drafter_as(dir: &Path, config: Value, header: Value) {
     use std::io::Write;
-    let header: Value = serde_json::from_str(include_str!("../../../tests/428b7939-dflash2-header.json")).unwrap();
-    std::fs::write(dir.join("config.json"), drafter_config().to_string()).unwrap();
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
     let end = header.as_object().unwrap().values().map(|t| t["data_offsets"][1].as_u64().unwrap()).max().unwrap();
     let header = header.to_string();
     let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();

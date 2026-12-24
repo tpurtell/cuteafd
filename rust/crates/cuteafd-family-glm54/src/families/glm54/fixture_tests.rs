@@ -31,6 +31,8 @@ use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ffi::c_void, rc::Rc}
 
 const GIB: u64 = 1 << 30;
 const SPLITS: usize = 12;
+/// The drafter of the small model, with its matrices in FP8. Its folder is in the one of the [`Deployment`].
+const DRAFT: [&str; 2] = ["--draft", "drafter"];
 
 #[derive(clap::Parser)]
 struct Line { #[command(flatten)] engine: EngineArgs }
@@ -56,7 +58,8 @@ pub(super) struct Deployment {
 impl Deployment {
     pub(super) fn new(gpus: usize, vision: MediaMode) -> Result<Self> { Self::with(gpus, vision, |_| false, &[]) }
 
-    /// The matrices that `exact` names are in BF16. `options` come after those that every deployment here has.
+    /// The matrices that `exact` names are in BF16. `options` come after those that every deployment here has; a drafter
+    /// among them is [`DRAFT`].
     fn with(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool, options: &[&str]) -> Result<Self> {
         Self::replying(gpus, vision, exact, options, SparkReplyFormats::default())
     }
@@ -70,7 +73,12 @@ impl Deployment {
         line.extend(["--snapshot".into(), model.display().to_string(), "--manifest".into(), installed.join("PROGRAMS.json").display().to_string()]);
         line.extend(["--vision".into(), if vision == MediaMode::Off { "off" } else { "rtx" }.into()]);
         if gpus == 2 { line.extend(["--split-device".into(), "1".into()]); }
-        let args = self::options(line.into_iter().chain(options.iter().map(|option| option.to_string())))?;
+        let mut args = self::options(line.into_iter().chain(options.iter().map(|option| option.to_string())))?;
+        if let Some(draft) = &mut args.draft {
+            *draft = dir.path().join(&*draft);
+            std::fs::create_dir(&*draft)?;
+            testing::write_small_drafter(draft);
+        }
         let cfg = testing::small().with_kv_cache(args.mla_kv_cache);
         testing::write_as(&cfg, &model, exact, |_| {});
         let view = CheckpointView::select(&model, CoreView::Original)?;
@@ -181,7 +189,8 @@ fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fi
     fixture.accept_program_launches(&library)?;
     let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
     let programs = devices[0].run(|| library.programs()?.with_manifest_value(deployment.manifest.clone()))?;
-    let engine = deployment.planned.engine(&programs, &devices)?;
+    // The drafter of a plan doesn't run here, so nothing reads its taps.
+    let engine = Engine::open(&programs, &devices, launch, deployment.planned.pages()?, &[])?;
     let onboard = inputs.routed.iter().copied().collect::<BTreeSet<_>>();
     let halves = if gpus == 2 { Some([Box::new(Stub::new(devices[0], 0, inputs)?) as Box<dyn RtxExpertLayer>, Box::new(Stub::new(devices[1], 1, inputs)?)]) } else { None };
     let host = Host::on_fixture(&programs, &engine, &launch.dense.cards[0], onboard, halves, calls)?;
@@ -222,9 +231,15 @@ fn step<'a>(engine: &Engine<'a>, host: &mut Host<'a>, window: &RefCell<super::wi
 fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
     let sparks = ["--peers", "127.0.0.1:19441,127.0.0.1:19442", "--rtx-expert-layers", "0"];
     let swapped = ["--device", "1", "--split-device", "0"];
-    for (gpus, vision, options) in [(1, MediaMode::Off, &[][..]), (1, MediaMode::Off, &sparks), (1, MediaMode::Rtx(None), &[]), (2, MediaMode::Rtx(None), &[]),
-        (2, MediaMode::Off, &swapped)] {
+    let [draft, sparks_draft, swapped_draft] = [&[][..], &sparks, &swapped].map(|options| [options, &DRAFT].concat());
+    // The tower on a Spark too.
+    let sparks_all = [&sparks_draft[..], &["--vision", "spark"]].concat();
+    for (gpus, vision, options) in [(1, MediaMode::Off, &[][..]), (1, MediaMode::Off, &sparks), (1, MediaMode::Rtx(None), &draft),
+        (1, MediaMode::Off, &sparks_draft), (1, MediaMode::Rtx(None), &sparks_all), (2, MediaMode::Rtx(None), &draft), (2, MediaMode::Off, &swapped_draft)] {
         let deployment = Deployment::with(gpus, vision, |_| false, options)?;
+        // Its sources in BF16 are in the plan, one after the other.
+        let loading = &deployment.planned.admitted.solved.facts.sequential;
+        ensure!(loading.iter().map(|group| group.members.len()).sum::<usize>() == if options.contains(&DRAFT[0]) { 32 } else { 0 }, "{loading:?}");
         let solved = &deployment.planned.admitted.solved;
         on_fixture(&deployment, true, |_, library, engine, mut host| {
             let window = Rc::new(RefCell::new(engine.window_pool(4)?));
