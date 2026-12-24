@@ -8,13 +8,15 @@ c(l, e) = ((167 * e + 31 * l + 13) mod 256) / 128 for physical layer l.
 Writes into --out: checkpoint/, reference.safetensors, reference_fp8_experts.safetensors (the
 routed experts' input rounded as on the wire), mistakes.json (the relative error each planted
 mistake causes, name -> NN of hidden.NN -> [all rows, worst row]; layers it cannot reach are
-left out), mistakes_single.json (the same with every layer fed from the reference) and
+left out), mistakes_single.json (the same with every layer fed from the reference; a damp blend
+is its own step from the reference's raw.NN, so keys are hidden.NN, and raw.NN for the layer
+before a blend) and
 bf16.json (the official layers in BF16, the size of a normal error).
 
 Small mistakes are no larger than that normal error, so a limit on the size cannot find them.
 Their direction can: with e = engine - reference and d = mistake - reference for one layer fed
 from the reference, share = <e, d> / <d, d> is near 1 if the engine makes the mistake and near 0
-if not. single/<mistake>.safetensors holds the mistake's hidden.NN; shares.json has the shares
+if not. single/<mistake>.safetensors holds the mistake's changed hidden.NN and raw.NN; shares.json has the shares
 of the BF16 run, which makes none of them.
 """
 from __future__ import annotations
@@ -121,12 +123,13 @@ def write_checkpoint(folder, text, seed=0):
 class Run:
     """One text through logical layers ``first`` to ``stop``.
 
-    ``source`` is the run it starts from; with ``single`` every layer starts from it.
+    ``source`` is the run it starts from; with ``single`` every layer and every damp blend does.
     """
 
     def __init__(self, family, tokens, *, first=0, stop=None, source=None, single=False, reads=None, bf16=False,
                  fp8=False, tiled=True):
         import torch
+        self.single = single
         self.family, self.steps, self.bf16, self.fp8 = family, family.steps, bf16, fp8
         self.logits = None
         self.step = None
@@ -150,6 +153,9 @@ class Run:
                 with geometry():
                     hidden, written = model.step_forward(family.reference, family.config, step, module, family.rotary,
                                                          hidden, reads(step, carry) if reads else carry)
+                    if single and step.last:
+                        hidden = model.damp_blend(gate, {**carry, **written}[f"anchor{step.cycle}"],
+                                                  self.cast(source.raw[index + 1])[None])
                 if "unblended" in written:
                     self.raw[index + 1] = written.pop("unblended")[0].float()
                 if step.selects:
@@ -187,8 +193,7 @@ class Run:
     def tensors(self, tokens):
         import torch
         result = {"tokens": torch.tensor(tokens), "logits": self.logits}
-        result |= {f"hidden.{i:02d}": v for i, v in self.hidden.items()}
-        result |= {f"raw.{i:02d}": v for i, v in self.raw.items()}
+        result |= self.states()
         result |= {f"beta.{i}": v for i, v in self.beta.items()}
         for i, (ids, weights) in self.routes.items():
             result |= {f"routes.{i:02d}": ids, f"route_weights.{i:02d}": weights}
@@ -199,9 +204,14 @@ class Run:
             result[f"topk.{i:02d}"] = ids.masked_fill(again, -1)
         return {k: v.contiguous().clone() for k, v in result.items()}
 
+    def states(self):
+        return ({f"hidden.{i:02d}": v for i, v in self.hidden.items()} | {f"raw.{i:02d}": v for i, v in self.raw.items()})
+
     def errors(self, wanted):
-        """norm(a - b) / norm(b) per hidden.NN: over all rows, and the worst row."""
-        pairs = {f"{i:02d}": (self.hidden[i], wanted.hidden[i]) for i in self.hidden}
+        """norm(a - b) / norm(b) per state: over all rows, and the worst row."""
+        states, reference = self.states(), wanted.states()
+        pairs = {k if self.single else k.removeprefix("hidden."): (v, reference[k]) for k, v in states.items()
+                 if self.single or k.startswith("hidden.")}
         if self.logits is not None:
             pairs["logits"] = self.logits, wanted.logits
         return {k: relative(a, b) for k, (a, b) in pairs.items()}
@@ -325,7 +335,7 @@ def compare(out, family, tokens, wanted):
     """Errors of every mistake and of the BF16 model, whole and layer by layer; each is written at once."""
     import torch
     from safetensors.torch import save_file
-    normal = {}
+    normal, reference = {}, wanted.states()
     results = {"mistakes": {}, "mistakes_single": {}, "bf16": {}, "shares": {}}
     (out / "single").mkdir()
     start, layers = family.config.loop_prelude_layers, family.config.loop_layers
@@ -339,12 +349,12 @@ def compare(out, family, tokens, wanted):
             if name == "bf16":
                 results["bf16"]["layer by layer" if layerwise else "whole"] = flips(result, wanted)
                 if layerwise:
-                    normal.update(result.hidden)
+                    normal.update(result.states())
             elif layerwise and "first" in (single or {}):
-                changed = {i: v for i, v in result.hidden.items() if not torch.equal(v, wanted.hidden[i])}
-                save_file({f"hidden.{i:02d}": v.contiguous().clone() for i, v in changed.items()},
+                changed = {k: v for k, v in result.states().items() if not torch.equal(v, reference[k])}
+                save_file({k: v.contiguous().clone() for k, v in changed.items()},
                           out / "single" / (re.sub("[^a-z0-9]+", "-", name) + ".safetensors"))
-                results["shares"][name] = {f"{i:02d}": share(normal[i], v, wanted.hidden[i]) for i, v in changed.items()}
+                results["shares"][name] = {k: share(normal[k], v, reference[k]) for k, v in changed.items()}
             for file, value in results.items():
                 (out / f"{file}.json").write_text(json.dumps(value, indent=1) + "\n")
             print(f"{target}: {name}", {k: "%.1e/%.1e" % tuple(v) for k, v in results[target][name].items()}, flush=True)
@@ -355,7 +365,7 @@ def compare(out, family, tokens, wanted):
     last = start + 2 * layers
     for target in ("mistakes", "mistakes_single"):
         results[target]["second blend's input taken for its output"] = {
-            f"{last:02d}": relative(wanted.raw[last], wanted.hidden[last])}
+            ("hidden." if target.endswith("single") else "") + f"{last:02d}": relative(wanted.raw[last], wanted.hidden[last])}
     both("bf16", bf16=True)
     both("untiled F32", tiled=False)
     # No mistake reaches further back than the first blend; layer by layer none reaches the coda.

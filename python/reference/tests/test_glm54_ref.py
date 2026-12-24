@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from types import SimpleNamespace
 
@@ -769,13 +770,20 @@ def test_mini_model(official, tmp_path, monkeypatch):
     accumulated, single = (json.loads((tmp_path / f"mini/{n}.json").read_bytes()) for n in ("mistakes", "mistakes_single"))
     assert max(v[0] for v in accumulated["untiled F32"].values()) < 2e-5
     for normal in ("bf16", "experts' input in FP8"):
-        assert 1e-4 < single[normal]["13"][0] < 0.1
+        assert 1e-4 < single[normal]["hidden.13"][0] < 0.1
     for name in mini.mistakes(family):
         first = 10 if "second gate" in name else 6 if "gates" in name else 8 if "anew" in name else 7
-        for errors in (accumulated[name], single[name]):
-            assert min(errors) == "06"
-            assert all(errors[f"{i:02d}"][0] < 2e-5 for i in range(6, first)), (name, errors)
-            assert errors[f"{first:02d}"][0] > 1e-4, (name, errors)
+        errors = accumulated[name]
+        assert min(errors) == "06" and all(errors[f"{i:02d}"][0] < 2e-5 for i in range(6, first)), (name, errors)
+        assert errors[f"{first:02d}"][0] > 1e-4, (name, errors)
+        # Layer by layer a mistake shows where it happens: inside layers, or in a blend, never both.
+        inside = {f"hidden.{i:02d}" for i in range(first, 10)} | {"raw.10"}
+        where = {"second gate left out": {"hidden.10"}, "gates swapped": {"hidden.06", "hidden.10"},
+                 "second pass selects anew": {"hidden.08", "raw.10"}}.get(name, inside)
+        assert {k for k, v in single[name].items() if v[0] > 1e-4} == where, (name, single[name])
+        assert all(v[0] == 0 for k, v in single[name].items() if k not in where), (name, single[name])
+        saved = load_file(tmp_path / "mini/single" / ("-".join(re.findall("[a-z0-9]+", name)) + ".safetensors"))
+        assert set(saved) == where
     # The BF16 run makes none of the mistakes, though its errors are as large as some of them.
     shares = json.loads((tmp_path / "mini/shares.json").read_bytes())
     print({k: {n: round(x, 3) for n, x in v.items()} for k, v in shares.items()})
