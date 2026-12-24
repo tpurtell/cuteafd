@@ -167,8 +167,35 @@ fn head_rows_match_the_reference_decoder() {
             let tile: Vec<u32> = (0..count as u32).map(|i| super::super::fixture::payload_word(22, i)).collect();
             assert_eq!(hex(&decode_tile(tile_code, &tile)), want["tile"].as_str().unwrap(), "{name}: tile");
         }
-        let (_dir, source) = head(name, [128, 256]);
+        let (dir, source) = head(name, [128, 256]);
         let out = all(&source);
+        let manifest = open_package(dir.path(), EVERY_FORM).unwrap();
+        let record = &manifest.records[HEAD];
+        let Kind::InputRotated { marker, sign_in } = &record.kind else { panic!() };
+        let decoder = RotatedRows::new(*marker, 256).unwrap();
+        let read_part = |r: &Record, field: &str| {
+            let part = &r.parts[field];
+            let mut bytes = vec![0; part.byte_length as usize];
+            File::open(dir.path().join(&r.shard)).unwrap().read_exact_at(&mut bytes, part.byte_offset).unwrap();
+            bytes
+        };
+        let mut scales = read_part(record, "s_row");
+        let signs = read_part(&manifest.records[sign_in], "bits");
+        let data = read_part(record, if name == "plain8" { "u8" } else { "streams" });
+        let mut delivered = vec![0; out.len()];
+        let mut decode = |s: &[u8], bits: &[u8], input: &[u8]| {
+            decoder.decode(HEAD, DECODE_ROWS..DECODE_ROWS + 128, s, bits, input, &mut delivered)
+        };
+        assert!(decode(&scales[..511], &signs, &data).is_err());
+        assert!(decode(&scales, &signs[..31], &data).is_err());
+        assert!(decode(&scales, &signs, &data[1..]).is_err());
+        decode(&scales, &signs, &data).unwrap();
+        for invalid in [0., f32::NAN, f32::INFINITY, f32::from_bits(1)] {
+            scales[4..8].copy_from_slice(&invalid.to_le_bytes());
+            let err = decode(&scales, &signs, &data).unwrap_err();
+            assert!(err.to_string().contains(&format!("scale of row {}", DECODE_ROWS + 1)));
+        }
+        assert!(delivered == out, "{name}: delivered rows");
         for (row, want) in want["rows"].as_object().unwrap() {
             let row: usize = row.parse().unwrap();
             assert_eq!(hex(&out[row * 512..][..512]), want.as_str().unwrap(), "{name}: row {row}");

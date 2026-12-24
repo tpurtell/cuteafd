@@ -17,8 +17,8 @@ use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     fitq2::{
-        Bf16Rows, DECODE_ROWS, Kind, fitq2_marker_tile_bytes, retile_plain8_tile_from_rows,
-        stage_tile_words_into, unpack_signs_f16_range_into,
+        Bf16Rows, DECODE_ROWS, Kind, RotatedRows, fitq2_marker_tile_bytes,
+        retile_plain8_tile_from_rows, stage_tile_words_into, unpack_signs_f16_range_into,
     },
 };
 use cuteafd_loader_placement::{
@@ -58,9 +58,9 @@ struct Signs {
     writes: Vec<(Range<usize>, usize)>,
 }
 
-// The manifest accepts Int8Row only for the package embedding. Every block
-// lands in the first half of its own contiguous BF16 output extent.
-struct Embedding {
+// Each block lands in the prefix of its own contiguous BF16 output extent.
+struct Matrix {
+    rotated: Option<(RotatedRows, Range<usize>)>,
     name: String,
     data: PhysicalPart,
     scales: PhysicalPart,
@@ -70,18 +70,27 @@ struct Embedding {
     tail: usize,
 }
 
-impl Embedding {
-    fn blocks(&self) -> impl Iterator<Item = (Range<usize>, usize, usize)> + '_ {
+impl Matrix {
+    fn tile_bytes(&self) -> Option<usize> {
+        self.rotated.as_ref()?.0.tile_bytes()
+    }
+
+    fn blocks(&self) -> impl Iterator<Item = (Range<usize>, usize, usize, usize)> + '_ {
         (0..self.rows).step_by(DECODE_ROWS).map(|first| {
             let rows = first..self.rows.min(first + DECODE_ROWS);
-            let len = rows.len() * self.cols;
-            (rows, self.start + 2 * first * self.cols, len)
+            let values = rows.len() * self.cols;
+            let len = match self.tile_bytes() {
+                Some(tile) => values / 256 * tile,
+                None => values,
+            };
+            (rows, self.start + 2 * first * self.cols, len, 2 * values)
         })
     }
 }
 
 struct Recipe {
-    embedding: Option<Embedding>,
+    matrices: Vec<Matrix>,
+    decoder_bytes: usize,
     snapshot: PathBuf,
     exact: Vec<(Rect, usize)>,
     projections: Vec<(Projection, usize)>,
@@ -211,37 +220,93 @@ impl Recipe {
             sign.writes
                 .sort_unstable_by_key(|(band, _)| (band.start, band.end));
         }
-        let mut embedding = None;
+        let mut matrices = Vec::new();
+        let mut decoder_bytes = 0;
         if let Some(expected) = expected {
-            for (name, record) in &view.fitq2().context("missing FITQ manifest")?.records {
-                if record.kind != Kind::Int8Row {
+            let records = &view.fitq2().context("missing FITQ manifest")?.records;
+            for (name, record) in records {
+                if !matches!(record.kind, Kind::Int8Row | Kind::InputRotated { .. }) {
                     continue;
                 }
                 let Some(target) = layout.view(name) else {
                     continue;
                 };
                 let &[rows, cols] = record.shape.as_slice() else {
-                    anyhow::bail!("invalid FITQ embedding")
+                    anyhow::bail!("invalid FITQ matrix")
                 };
-                let data = PhysicalPart::from_record(record, "u8")?;
-                let scales = PhysicalPart::from_record(record, "scale")?;
-                let packed = rows.checked_mul(cols).context("FITQ row overflow")?;
+                let values = rows.checked_mul(cols).context("FITQ row overflow")?;
                 ensure!(
-                    embedding.is_none()
-                        && encoded.insert(name.clone())
+                    encoded.insert(name.clone())
                         && expected.get(name) == Some(&record.shape)
-                        && packed > 0
-                        && packed.checked_mul(2) == Some(target.bytes())
-                        && data.byte_length == packed as u64
-                        && scales.byte_length == (2 * rows) as u64,
-                    "{name}: invalid FITQ embedding layout"
+                        && values > 0
+                        && values.checked_mul(2) == Some(target.bytes()),
+                    "{name}: invalid FITQ matrix layout"
+                );
+                let block = rows.min(DECODE_ROWS);
+                let (rotated, packed, input, field, scale, width) =
+                    if let Kind::InputRotated { marker, sign_in } = &record.kind {
+                        let decoder = RotatedRows::new(*marker, cols)?;
+                        let sign = records.get(sign_in).context("missing head signs")?;
+                        let part = PhysicalPart::from_record(sign, "bits")?;
+                        ensure!(
+                            sign.kind == Kind::Signs
+                                && sign.shape == [cols]
+                                && part.byte_length == (cols / 8) as u64,
+                            "{name}: invalid head signs"
+                        );
+                        let packed_signs = if let Some(sign) = signs.iter().find(|s| {
+                            s.part.shard == part.shard
+                                && s.part.byte_offset == part.byte_offset
+                                && s.part.byte_length == part.byte_length
+                        }) {
+                            ensure!(sign.total == cols, "inconsistent FITQ sign identity");
+                            sign.packed.clone()
+                        } else {
+                            let start = tail;
+                            tail = tail
+                                .checked_add(cols / 8)
+                                .context("FITQ sign tail overflow")?;
+                            signs.push(Signs {
+                                part,
+                                total: cols,
+                                packed: start..tail,
+                                writes: vec![],
+                            });
+                            start..tail
+                        };
+                        let packed = decoder.encoded_bytes(rows)?;
+                        let input = decoder.encoded_bytes(block)?;
+                        let field = if decoder.tile_bytes().is_some() {
+                            "streams"
+                        } else {
+                            "u8"
+                        };
+                        decoder_bytes = decoder_bytes.max(decoder.scratch_bytes(rows)?);
+                        (
+                            Some((decoder, packed_signs)),
+                            packed,
+                            input,
+                            field,
+                            "s_row",
+                            4,
+                        )
+                    } else {
+                        (None, values, block * cols, "u8", "scale", 2)
+                    };
+                let data = PhysicalPart::from_record(record, field)?;
+                let scales = PhysicalPart::from_record(record, scale)?;
+                ensure!(
+                    data.byte_length == packed as u64
+                        && scales.byte_length == (width * rows) as u64,
+                    "{name}: invalid FITQ row parts"
                 );
                 pinned = pinned.max(
-                    (rows.min(DECODE_ROWS) * cols)
-                        .checked_mul(3)
+                    (2 * block * cols)
+                        .checked_add(input)
                         .context("FITQ row scratch overflow")?,
                 );
-                embedding = Some(Embedding {
+                matrices.push(Matrix {
+                    rotated,
                     name: name.clone(),
                     data,
                     scales,
@@ -251,13 +316,14 @@ impl Recipe {
                     tail,
                 });
                 tail = tail
-                    .checked_add(2 * rows)
+                    .checked_add(width * rows)
                     .context("FITQ scale tail overflow")?;
             }
         }
         let exact = exact_views(view, layout, |name| encoded.contains(name))?;
         Ok(Self {
-            embedding,
+            matrices,
+            decoder_bytes,
             snapshot: view.snapshot().to_owned(),
             exact,
             projections: transforms,
@@ -274,10 +340,12 @@ impl Recipe {
             p.shard.capacity() + p.tensor_name.capacity()
         }
         size_of::<Self>()
+            + self.matrices.capacity() * size_of::<Matrix>()
             + self
-                .embedding
-                .as_ref()
-                .map_or(0, |e| e.name.capacity() + part(&e.data) + part(&e.scales))
+                .matrices
+                .iter()
+                .map(|e| e.name.capacity() + part(&e.data) + part(&e.scales))
+                .sum::<usize>()
             + self.snapshot.capacity()
             + self.exact.capacity() * size_of::<(Rect, usize)>()
             + self
@@ -313,19 +381,28 @@ impl Recipe {
             dense::append(rect, b, rank, *at as u64)?;
         }
         let mut source = b.fitq2_sources(&self.snapshot)?;
-        if let Some(e) = &self.embedding {
+        for e in &self.matrices {
             let data = source(&e.data)?;
-            for (rows, at, len) in e.blocks() {
-                b.contiguous(
-                    &data,
-                    (rows.start * e.cols) as u64,
-                    len as u64,
-                    Destination {
-                        rank,
-                        offset: at as u64,
-                        bytes: len as u64,
-                    },
-                )?;
+            for (rows, at, len, _) in e.blocks() {
+                let dst = Destination {
+                    rank,
+                    offset: at as u64,
+                    bytes: len as u64,
+                };
+                if let Some(tile) = e.tile_bytes() {
+                    let run = rows.len() / 16 * tile;
+                    b.rows(
+                        &data,
+                        (rows.start / 16 * tile) as u64,
+                        (e.cols / 16).try_into()?,
+                        run.try_into()?,
+                        (e.rows / 16 * tile) as u64,
+                        run as u64,
+                        dst,
+                    )?;
+                } else {
+                    b.contiguous(&data, (rows.start * e.cols) as u64, len as u64, dst)?;
+                }
             }
             b.contiguous(
                 &source(&e.scales)?,
@@ -441,20 +518,21 @@ impl Recipe {
         );
         self.append(&mut builder, 0, bytes as u64)?;
         let coverage = ExpectedCoverage::from_plan(&builder.finish()?, 0)?;
-        if let Some(e) = &self.embedding {
+        for e in &self.matrices {
             let mut next = e.start;
-            for (_, at, len) in e.blocks() {
+            for (_, at, len, output) in e.blocks() {
                 ensure!(
                     at == next
+                        && len < output
                         && coverage.contains(at as u64, len as u64)
-                        && !coverage.overlaps((at + len) as u64, (at + 2 * len) as u64),
+                        && !coverage.overlaps((at + len) as u64, (at + output) as u64),
                     "invalid packed FITQ row coverage"
                 );
-                next += 2 * len;
+                next += output;
             }
             ensure!(
                 next - e.start == weights.view(&e.name).unwrap().bytes(),
-                "incomplete BF16 embedding"
+                "incomplete BF16 matrix"
             );
         }
         for (name, target) in weights.views() {
@@ -474,7 +552,8 @@ impl Recipe {
             largest_step: self.pinned,
             table_bytes: self
                 .tail
-                .checked_add(coverage.heap_bytes())
+                .checked_add(self.decoder_bytes)
+                .and_then(|n| n.checked_add(coverage.heap_bytes()))
                 .and_then(|n| n.checked_add(self.heap_bytes()))
                 .context("FITQ host overflow")?,
         };
@@ -556,23 +635,34 @@ impl PushDestination for Receiver<'_, '_> {
                 device.run(|| device.library.copy_host_buffer_h2d(dst, window, len))
             };
             let scratch = scratch.bytes_mut();
-            if let Some(e) = &recipe.embedding {
+            for e in &recipe.matrices {
                 let scales = &arena.validation()[e.tail..];
-                for (rows, at, len) in e.blocks() {
-                    let (output, input) = scratch[..3 * len].split_at_mut(2 * len);
+                for (rows, at, len, size) in e.blocks() {
+                    let (output, input) = scratch[..size + len].split_at_mut(size);
                     let src = arena.buffer(at..at + len)?;
                     if let Err(err) = stream.copy_d2h(input, src) {
-                        stream.drain_or_abort("FITQ embedding readback");
+                        stream.drain_or_abort("FITQ matrix readback");
                         return Err(err);
                     }
-                    Bf16Rows::decode_int8_block(
-                        &e.name,
-                        rows.clone(),
-                        e.cols,
-                        &scales[2 * rows.start..2 * rows.end],
-                        input,
-                        output,
-                    )?;
+                    if let Some((decoder, signs)) = &e.rotated {
+                        decoder.decode(
+                            &e.name,
+                            rows.clone(),
+                            &scales[4 * rows.start..4 * rows.end],
+                            &arena.validation()[signs.clone()],
+                            input,
+                            output,
+                        )?;
+                    } else {
+                        Bf16Rows::decode_int8_block(
+                            &e.name,
+                            rows.clone(),
+                            e.cols,
+                            &scales[2 * rows.start..2 * rows.end],
+                            input,
+                            output,
+                        )?;
+                    }
                     upload(at, output.len())?;
                 }
             }
@@ -883,6 +973,17 @@ fn real_spark_fitq2_dense() -> Result<()> {
 #[test]
 #[ignore = "requires SparkNest Hy4 FITQ checkpoint"]
 fn real_spark_fitq2_embedding() -> Result<()> {
+    real_matrix(false)
+}
+
+#[test]
+#[ignore = "requires SparkNest Hy4 FITQ checkpoint"]
+fn real_spark_fitq2_head() -> Result<()> {
+    real_matrix(true)
+}
+
+#[cfg(test)]
+fn real_matrix(head: bool) -> Result<()> {
     use cuteafd_loader_placement::plan::checkpoint::CoreView;
     use std::{fs::File, os::unix::fs::FileExt, rc::Rc};
     let snapshot = PathBuf::from(std::env::var_os("FITQ_HY4_SNAPSHOT").context("snapshot")?);
@@ -891,8 +992,14 @@ fn real_spark_fitq2_embedding() -> Result<()> {
     let (name, record) = manifest
         .records
         .iter()
-        .find(|(_, r)| r.kind == Kind::Int8Row)
-        .context("missing embedding")?;
+        .find(|(_, r)| {
+            if head {
+                matches!(r.kind, Kind::InputRotated { .. })
+            } else {
+                r.kind == Kind::Int8Row
+            }
+        })
+        .context("missing matrix")?;
     let mounted = Bf16Rows::open(&snapshot, manifest, name)?;
     let [rows, cols] = mounted.shape();
     let bytes = 2 * rows * cols;
@@ -911,7 +1018,14 @@ fn real_spark_fitq2_embedding() -> Result<()> {
     let mut out = None;
     let (plan, mut receiver) = recipe()?.prepare(layout.clone(), device, &mut out, usize::MAX)?;
     let budget = plan.host_staging.bytes()?;
-    ensure!(plan.host_bytes == 2 * rows as u64 && receiver.recipe.pinned == 3 * DECODE_ROWS * cols);
+    if head {
+        ensure!(plan.host_bytes == (4 * rows + cols / 8) as u64);
+        ensure!(receiver.recipe.decoder_bytes > 0);
+    } else {
+        ensure!(
+            plan.host_bytes == 2 * rows as u64 && receiver.recipe.pinned == 3 * DECODE_ROWS * cols
+        );
+    }
     let err = recipe()?
         .prepare(layout, device, &mut None, budget - 1)
         .err()
@@ -933,7 +1047,7 @@ fn real_spark_fitq2_embedding() -> Result<()> {
                 receiver.copy_validation(at - plan.base + bytes as u64, &data)?;
             } else {
                 receiver.check_fragment(at, data.len() as u64)?;
-                ensure!(receiver.check_fragment(at + data.len() as u64, 1).is_err());
+
                 device.run(|| {
                     library.copy_h2d(receiver.destination(at as usize, data.len())?, &data)
                 })?;
@@ -942,24 +1056,28 @@ fn real_spark_fitq2_embedding() -> Result<()> {
             }
         }
     }
-    ensure!(packed == rows * cols);
+    let matrix = &receiver.recipe.matrices[0];
+    ensure!(packed == matrix.data.byte_length as usize);
+    for (_, at, len, _) in matrix.blocks() {
+        ensure!(receiver.check_fragment((at + len) as u64, 1).is_err());
+    }
     let recipe = receiver.recipe.clone();
     receiver.done()?;
     let arena = out
         .unwrap()
         .into_weights(ArenaTag::weights("fitq2/coordinator"))?;
     let owner = Rc::new(arena.view(name, bytes)?);
-    for (range, at, len) in recipe.embedding.as_ref().unwrap().blocks() {
-        let mut actual = vec![0; 2 * len];
-        let mut reference = vec![0; 2 * len];
+    for (range, at, _, len) in recipe.matrices[0].blocks() {
+        let mut actual = vec![0; len];
+        let mut reference = vec![0; len];
         mounted.read_into(range.clone(), &mut reference)?;
-        let block = super::device::Allocation::view(&owner, at, 2 * len)?;
+        let block = super::device::Allocation::view(&owner, at, len)?;
         library.copy_d2h_quiescent(&mut actual, block.buffer)?;
         ensure!(actual == reference, "{name} differs at {range:?}");
     }
     eprintln!(
-        "{name} packed={packed} decoded={bytes} host={budget} scales={} pinned={}",
-        recipe.tail, recipe.pinned
+        "{name} packed={packed} decoded={bytes} host={budget} tail={} pinned={} decoder={}",
+        recipe.tail, recipe.pinned, recipe.decoder_bytes
     );
     Ok(())
 }
