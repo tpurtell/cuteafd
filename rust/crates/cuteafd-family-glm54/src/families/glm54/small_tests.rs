@@ -657,7 +657,7 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt) -> Result<Vec<Str
     println!("  logits: {:.5} {:.5}", scores.all(), scores.worst);
     for &at in &prompt.snapshots {
         model.resumed(prompt, at).with_context(|| format!("from a snapshot at row {at}"))?;
-        println!("from a snapshot at row {at}: the same bits");
+        println!("from a snapshot at row {at}: {}", if prompt.gives_bits() { "the same bits" } else { "ran, nothing compared" });
     }
     Ok(faults)
 }
