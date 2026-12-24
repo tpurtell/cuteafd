@@ -2761,7 +2761,8 @@ case $family in
       *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;;
     esac
     host_cache_default=auto
-    [[ "$family" != nemochonk ]] || host_cache_default=0
+    # GLM-5.4: until a test has shown that a restored conversation goes on with the same tokens.
+    [[ "$family" != nemochonk && "$family" != glm54 ]] || host_cache_default=0
     family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES "$host_cache_default")")
     [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement") ;;
 esac

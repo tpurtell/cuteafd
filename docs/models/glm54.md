@@ -67,8 +67,12 @@ is refused.
   the last two messages (`PREFIX_POINT_BOUNDARIES=2`, the default of `run.sh`). The first of those two is the end of a
   shared system prompt, so another question behind it doesn't compute it again.
 - A snapshot takes 3.5 MB on one card with FP8 KV. `PREFIX_CACHE_MARK_MIB` limits those on the cards.
-- `HOST_CACHE_BYTES=auto` takes a quarter of the host's memory, or of the container's limit, and at most 32 GiB. In a
-  container of 40 GiB that is 10 GiB, which hold three conversations of 50,000 tokens.
+- The host cache is off (`HOST_CACHE_BYTES=0`), because no test has shown yet that a conversation restored from there goes
+  on with the same tokens; `HOST_CACHE_BYTES=32GiB` turns it on. Without it, snapshots stay on the cards only. `auto`
+  takes a quarter of the host's memory, or of the container's limit, and at most 32 GiB.
+- With one card, four Sparks, 4 bits and images, the coordinator needs 7.2 GiB of host memory by its plan, half of it only
+  while it loads, beside the 8 GiB that stay free. A container of 40 GiB is enough, and nothing else takes what the
+  cache leaves. With a host cache of 32 GiB it needs 36.8 GiB, and a container of 64 GiB. No server has started with 64 yet.
 
 ## Drafter
 
@@ -91,7 +95,7 @@ used, and `TP2_DFLASH=on` is refused.
 `cuteafd glm54-golden` takes the engine options of `serve-glm54` and compares the launch with itself, bit for bit:
 four requests together against each one alone, one row per decode step against 8 and 64, one prefill unit in flight
 against all of them, the end of the 128-row window, and a request against its continuation from a snapshot on the card
-and from the host. Beside the logits it compares the records and index keys of the first pass and the window of the
+and, with `--host-cache-bytes`, from the host. Beside the logits it compares the records and index keys of the first pass and the window of the
 second. It needs no reference; how good the answers are is the fidelity bench's question.
 
 A prompt that is cut into other prefill units can differ in the last bits, because INT8 prefill rounds differently in
@@ -110,5 +114,6 @@ As of 2026-12-24:
 | Core in 16 bits | 36 of its programs never |
 | Two RTX cards, compressed replies of the Sparks | not yet |
 | The server on one RTX PRO 6000 and two Sparks, 3-bit package of the full size, all weights zero, images off | loads, answers prompts of up to 12,013 tokens and four requests at once; every device within 0.7 GiB of its plan |
-| The server on other set-ups, with 4 bits or with images | not yet |
+| The server on one RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, 40 GiB container with 10 GiB of host cache | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from the host cache; the card within 0.1 GiB of its plan, the Sparks within 0.6 GiB by their free memory |
+| The server on two cards | not yet |
 | The server with the real weights | not yet |
