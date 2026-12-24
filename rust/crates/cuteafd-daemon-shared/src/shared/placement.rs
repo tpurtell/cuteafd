@@ -1030,7 +1030,7 @@ impl SparkAdmission {
 
     /// One provisional core arena and separately retired routed sets per GPU.
     /// Without a contract every view must be an exact record. Host budgets
-    /// cover each dense tail, coverage and transform scratch.
+    /// cover each rank’s recipe, packed tail, expected coverage and transform scratch.
     pub fn load_fitq2_core_routed<'d>(mut self, peers: &[SocketAddr],
         devices: [super::memory::device::Device<'d>; 2],
         layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; 2],

@@ -55,14 +55,13 @@ struct Signs {
     part: PhysicalPart,
     packed: Range<usize>,
     total: usize,
-    writes: HashMap<Range<usize>, Vec<usize>>,
+    writes: Vec<(Range<usize>, usize)>,
 }
 
 struct Recipe {
     snapshot: PathBuf,
-    layout: WeightArenaLayout,
     exact: Vec<(Rect, usize)>,
-    projections: Vec<Projection>,
+    projections: Vec<(Projection, usize)>,
     signs: Vec<Signs>,
     tail: usize,
     pinned: usize,
@@ -108,7 +107,7 @@ fn block(p: &Projection) -> Result<Option<usize>> {
 impl Recipe {
     fn new(
         view: &CheckpointView,
-        layout: WeightArenaLayout,
+        layout: &WeightArenaLayout,
         projections: Vec<Projection>,
     ) -> Result<Self> {
         ensure!(
@@ -155,7 +154,7 @@ impl Recipe {
                         part: part.clone(),
                         total,
                         packed: tail..end,
-                        writes: HashMap::new(),
+                        writes: Vec::new(),
                     });
                     tail = end;
                 }
@@ -164,7 +163,7 @@ impl Recipe {
                 let target = layout.view(&format!("{}.{suffix}", p.stem)).unwrap();
                 let mut at = target.offset();
                 for band in bands {
-                    sign.writes.entry(band.clone()).or_default().push(at);
+                    sign.writes.push((band.clone(), at));
                     at += band.len() * 2;
                     pinned = pinned.max(band.len() * 2);
                 }
@@ -174,16 +173,66 @@ impl Recipe {
                 );
             }
         }
-        let exact = exact_views(view, &layout, |name| encoded.contains(name))?;
+        let transforms = projections
+            .into_iter()
+            .map(|p| {
+                let start = layout
+                    .view(&format!("{}.trellis", p.stem))
+                    .unwrap()
+                    .offset();
+                (p, start)
+            })
+            .collect();
+        for sign in &mut signs {
+            sign.writes
+                .sort_unstable_by_key(|(band, _)| (band.start, band.end));
+        }
+        let exact = exact_views(view, layout, |name| encoded.contains(name))?;
         Ok(Self {
             snapshot: view.snapshot().to_owned(),
-            layout,
             exact,
-            projections,
+            projections: transforms,
             signs,
             tail,
             pinned,
         })
+    }
+
+    // One recipe shared by the wire plan and receiver. Count retained capacities,
+    // including nested buffers. The arena keeps the original weight layout.
+    fn heap_bytes(&self) -> usize {
+        fn part(p: &PhysicalPart) -> usize {
+            p.shard.capacity() + p.tensor_name.capacity()
+        }
+        size_of::<Self>()
+            + self.snapshot.capacity()
+            + self.exact.capacity() * size_of::<(Rect, usize)>()
+            + self
+                .exact
+                .iter()
+                .map(|(r, _)| r.name.capacity() + r.path.capacity())
+                .sum::<usize>()
+            + self.signs.capacity() * size_of::<Signs>()
+            + self
+                .signs
+                .iter()
+                .map(|s| part(&s.part) + s.writes.capacity() * size_of::<(Range<usize>, usize)>())
+                .sum::<usize>()
+            + self.projections.capacity() * size_of::<(Projection, usize)>()
+            + self
+                .projections
+                .iter()
+                .map(|(p, _)| {
+                    p.record_name.capacity()
+                        + p.stem.capacity()
+                        + p.sign_in_record.capacity()
+                        + p.output_bands.capacity() * size_of::<Range<usize>>()
+                        + part(&p.weights_part)
+                        + part(&p.s_row_part)
+                        + part(&p.in_signs_part)
+                        + part(&p.out_signs_part)
+                })
+                .sum::<usize>()
     }
 
     fn append(&self, b: &mut Builder, rank: u32, host: u64) -> Result<()> {
@@ -206,14 +255,13 @@ impl Recipe {
                 },
             )?;
         }
-        for p in &self.projections {
+        for (p, start) in &self.projections {
             let weights = source(&p.weights_part)?;
             let scales = source(&p.s_row_part)?;
             let [n, k] = p.global_shape;
             let k0 = p.input_range.start;
             let width = p.local_shape[1];
-            let target = self.layout.view(&format!("{}.trellis", p.stem)).unwrap();
-            let mut at = target.offset();
+            let mut at = *start;
             let mut scale = at + p.tiles_bytes;
             let dst = |at: usize, bytes: usize| Destination {
                 rank,
@@ -270,7 +318,8 @@ impl Recipe {
                 }
             }
             ensure!(
-                at == target.offset() + p.tiles_bytes && scale == target.offset() + target.bytes(),
+                at == *start + p.tiles_bytes
+                    && scale == *start + p.tiles_bytes + p.row_scales_bytes,
                 "incomplete FITQ dense projection"
             );
         }
@@ -279,21 +328,20 @@ impl Recipe {
 
     fn prepare<'a, 'd>(
         self,
+        weights: WeightArenaLayout,
         device: Device<'d>,
         out: &'a mut Option<ReadyArena<'d>>,
         budget: usize,
     ) -> Result<(DensePlan, Receiver<'a, 'd>)> {
-        let bytes = self.layout.bytes();
-        let layout = ArenaLayout::new([bytes], bytes)?
-            .with_weights(self.layout.clone())?
-            .with_validation(self.tail, budget)?;
+        let bytes = weights.bytes();
+        let layout = ArenaLayout::new([bytes], bytes)?.with_validation(self.tail, budget)?;
         let mut builder = Builder::new(
             &namespace(&self.snapshot)?.0,
             vec![layout.logical_bytes() as u64],
         );
         self.append(&mut builder, 0, bytes as u64)?;
         let coverage = ExpectedCoverage::from_plan(&builder.finish()?, 0)?;
-        for (name, target) in self.layout.views() {
+        for (name, target) in weights.views() {
             if self.exact.iter().any(|(r, _)| &r.name == name) || name.ends_with(".trellis") {
                 ensure!(
                     coverage.contains(target.offset() as u64, target.bytes() as u64),
@@ -311,6 +359,7 @@ impl Recipe {
             table_bytes: self
                 .tail
                 .checked_add(coverage.heap_bytes())
+                .and_then(|n| n.checked_add(self.heap_bytes()))
                 .context("FITQ host overflow")?,
         };
         ensure!(
@@ -319,7 +368,7 @@ impl Recipe {
         );
         let owner = LoadingArena::new(
             device,
-            layout,
+            layout.with_weights(weights)?,
             coverage,
             ArenaTag::weights("fitq2/coordinator"),
         )?;
@@ -392,7 +441,8 @@ impl PushDestination for Receiver<'_, '_> {
             };
             let scratch = scratch.bytes_mut();
             for sign in &recipe.signs {
-                for (range, dests) in &sign.writes {
+                for dests in sign.writes.chunk_by(|a, b| a.0 == b.0) {
+                    let range = &dests[0].0;
                     let len = range.len() * 2;
                     unpack_signs_f16_range_into(
                         &arena.validation()[sign.packed.clone()],
@@ -400,20 +450,15 @@ impl PushDestination for Receiver<'_, '_> {
                         range.clone(),
                         &mut scratch[..len],
                     )?;
-                    for at in dests {
+                    for (_, at) in dests {
                         upload(*at, len)?;
                     }
                 }
             }
-            for p in &recipe.projections {
+            for (p, start) in &recipe.projections {
                 let Some(width) = block(p)? else {
                     continue;
                 };
-                let start = recipe
-                    .layout
-                    .view(&format!("{}.trellis", p.stem))
-                    .unwrap()
-                    .offset();
                 let (output, input) = scratch.split_at_mut(width);
                 for pos in (0..p.tiles_bytes).step_by(width) {
                     let len = width.min(p.tiles_bytes - pos);
@@ -471,7 +516,8 @@ pub(crate) fn prepare<'a, 'd>(
                 projections.push(p);
             }
         }
-        ranks.push(Recipe::new(view, layout, projections)?.prepare(
+        ranks.push(Recipe::new(view, &layout, projections)?.prepare(
+            layout,
             devices[rank],
             out,
             budgets[rank],
@@ -530,7 +576,7 @@ fn real_spark_fitq2_dense() -> Result<()> {
     ] {
         let mut bad = sample.clone();
         mutate(&mut bad);
-        let err = Recipe::new(&view, layout.clone(), vec![bad])
+        let err = Recipe::new(&view, &layout, vec![bad])
             .err()
             .context("accepted invalid dense geometry")?;
         ensure!(
@@ -597,22 +643,49 @@ fn real_spark_fitq2_dense() -> Result<()> {
             [usize::MAX; 2],
             &mut outputs,
         )?;
-        let budget = plans[0].host_staging.bytes()?;
-        let err = prepare(
+        let budgets = [
+            plans[0].host_staging.bytes()?,
+            plans[1].host_staging.bytes()?,
+        ];
+        for (rank, receiver) in receivers.iter().enumerate() {
+            let recipe = &receiver.recipe;
+            ensure!(budgets[rank] > recipe.tail + recipe.pinned + recipe.heap_bytes());
+        }
+        drop((plans, receivers));
+        for rank in 0..2 {
+            let mut short = budgets;
+            short[rank] -= 1;
+            let err = prepare(
+                &view,
+                [layout.clone(), layout.clone()],
+                [device; 2],
+                contract(),
+                short,
+                &mut [None, None],
+            )
+            .err()
+            .context("accepted host underadmission")?;
+            ensure!(err.to_string() == "FITQ dense host admission exceeded");
+        }
+        let (plans, receivers) = prepare(
             &view,
             [layout.clone(), layout.clone()],
             [device; 2],
             contract(),
-            [budget - 1; 2],
-            &mut [None, None],
-        )
-        .err()
-        .context("accepted host underadmission")?;
-        ensure!(err.to_string() == "FITQ dense host admission exceeded");
+            budgets,
+            &mut outputs,
+        )?;
         for (plan, mut receiver) in plans.iter().zip(receivers) {
             let mut builder = Builder::new(&root, vec![plan.base + plan.host_bytes]);
             (plan.append)(&mut builder, 0, plan.base)?;
             let checked = builder.finish()?;
+            let recipe = &receiver.recipe;
+            assert_eq!(
+                plan.host_staging.table_bytes,
+                recipe.tail
+                    + recipe.heap_bytes()
+                    + ExpectedCoverage::from_plan(&checked, 0)?.heap_bytes()
+            );
             let image = land(&checked, &root).pop().unwrap();
             device.run(|| {
                 library.copy_h2d(
@@ -655,7 +728,8 @@ fn real_spark_fitq2_dense() -> Result<()> {
                 );
             }
             eprintln!(
-                "dense {split:?} {rank} host={budget} tail={} transforms={:?}",
+                "dense {split:?} {rank} host={} tail={} transforms={:?}",
+                budgets[rank],
                 plan.host_bytes,
                 selected
                     .iter()
