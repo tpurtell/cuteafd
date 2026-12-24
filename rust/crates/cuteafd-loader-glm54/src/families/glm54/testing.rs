@@ -272,6 +272,7 @@ pub fn dense_programs_of(cfg: &GlmLoopConfig) -> Value {
             let mut live = programs[name].clone();
             live["name"] = json!(format!("{name}{}", super::programs::LIVE));
             live["pointers"].as_array_mut().unwrap().push(json!({"name":"live_rows_ptr"}));
+            live["geometry"]["live_rows"] = json!(true);
             programs.insert(live["name"].as_str().unwrap().to_owned(), live);
         }
     };

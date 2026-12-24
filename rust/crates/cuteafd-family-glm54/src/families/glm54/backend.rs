@@ -2,6 +2,7 @@
 use super::{
     engine::{Engine, Frame},
     host::{Call, Host, Job, Rows},
+    owners::Owner,
     prefill::{self, Runner},
     prefix::{Placement, Prefix},
     tables::Span,
@@ -228,8 +229,23 @@ impl<'a, M> Backend<'a, M> {
         Ok(())
     }
 
+    /// Runs one row through all layers, before any request does, with the check that both GPUs route alike. Afterwards everything
+    /// that steps allocate is there, and [`Self::owners`] complete.
+    pub fn first_step(&self) -> Result<()> {
+        let mut pool = RefPagePool::new(self.engine.layout.history_pages * self.engine.gpus.len(), PAGE_ROWS);
+        let mut placement = Placement { pages: pool.alloc(1).context("no page for a first step")?, ..Default::default() };
+        self.step(&[(&mut placement, &[0])], &pool, true)?;
+        self.guarded(|_| self.engine.drain())?;
+        self.window.borrow_mut().release(placement.slot)
+    }
+
+    /// Everything allocated for the engine, the head and the experts on the cards `devices`.
+    pub fn owners(&self, devices: &[i32]) -> Result<Vec<Owner>> { Ok([self.engine.owners()?, self.host.borrow().owners(devices)?].concat()) }
+
     /// Runs a decode step over the next rows of every sequence. The sequences advance when their rows are accepted.
-    fn decode(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool) -> Result<DeviceLogits> {
+    fn decode(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool) -> Result<DeviceLogits> { self.step(sequences, pool, false) }
+
+    fn step(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool, check: bool) -> Result<DeviceLogits> {
         for (placement, tokens) in sequences { check_append(placement, tokens.len(), pool)?; }
         reserve(&mut self.window.borrow_mut(), &sequences.iter().map(|(p, tokens)| (p.slot, p.len, tokens.len())).collect::<Vec<_>>())?;
         self.guarded(|host| {
@@ -246,7 +262,7 @@ impl<'a, M> Backend<'a, M> {
                 start: placement.len, rows: tokens.len(), rope: &placement.rope }).collect::<Vec<_>>();
             let list = &self.engine.lists.decode;
             let mut job = set.job(&Unit::single(0..rows, list.layers.len()), true)?;
-            if let Some(pair) = host.pair() { pair.begin_checks(&[rows], false)?; }
+            if let Some(pair) = host.pair() { pair.begin_checks(&[rows], check)?; }
             let frame = self.engine.begin_decode(&self.window.borrow(), &spans)?;
             self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
             if let Some(pair) = host.pair() { pair.finish_checks()?; }

@@ -2,7 +2,7 @@
 use super::{schedule::{Shape, Table}, window::WindowPool};
 use crate::shared::peer_split::context::shard_rows;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout};
+use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout, WindowPages};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
 use std::ops::Range;
@@ -121,7 +121,7 @@ impl StepTables {
         out.window_slots.resize(bucket, layout.padding_slot());
         out.cache_lengths.resize(bucket, 0);
         out.topk_lengths.resize(bucket, 0);
-        let extents = Self::extents(layout, window.geometry(), bucket, stride);
+        let extents = Self::extents(layout, &window.geometry(), bucket, stride);
         Self { rows: extents.rows, live, sequences: extents.sequences, ..out }.checked()
     }
 
