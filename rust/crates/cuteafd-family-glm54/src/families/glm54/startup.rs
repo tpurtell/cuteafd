@@ -30,13 +30,14 @@ use crate::shared::{
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::media::MediaPreparer;
 use cuteafd_bench::context::{set_resolved_with_default, ResolvedSettings};
-use cuteafd_core::{memory_policy::MemoryPolicy, spark_reply, SparkEndpoint, SparkIngress};
+use cuteafd_core::{memory_policy::MemoryPolicy, spark_reply::{self, SparkReplyFormats}, SparkEndpoint, SparkIngress};
 use cuteafd_engine::media::MediaAdmission;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_glm54::{families::glm54::{
-    admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, draft::{DraftHome, DraftRequest}, launch::LaunchRequest, placement::{Admitted, Glm54Inputs},
+    admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, draft::{DraftHome, DraftRequest}, launch::LaunchRequest, placement::{Admitted, Draft, Glm54Inputs},
     routed, Catalog, Launch}, plan::ID};
 use cuteafd_loader_io::formats::mapped_preload;
+use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
 use cuteafd_loader_placement::{
     placement::{reserve, SparkWorkingSet},
     plan::{checkpoint::{Checkpoint, CheckpointView}, fitq_decode::Decode, fitq_prefill::{self, Policy}},
@@ -89,13 +90,12 @@ pub(super) fn open_catalog(args: &EngineArgs, view: &CheckpointView, catalog: Ca
 }
 
 impl Planned {
-    pub fn solve(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, sms: &[u32], machine: Machine) -> Result<Self> {
+    pub fn solve(args: &EngineArgs, launch: Launch, prefill: PrefillPlan, sms: &[u32], machine: Machine, replies: SparkReplyFormats) -> Result<Self> {
         let checkpoint = Checkpoint::open_view(&launch.view)?;
         // Card 0 already has the embedding, the head and the exchange with the Sparks.
         let home = if launch.shape.gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 };
         let draft = args.draft.as_deref().map(|snapshot| Ok::<_, anyhow::Error>(DraftRequest { snapshot, home, context_slots: args.context_slots(),
             sequences: args.draft_sequences, fp8: args.draft_fp8, kv_cache: args.draft_kv_cache, sms: *sms.last().context("a card")? as usize })).transpose()?;
-        let replies = spark_reply::requested();
         let inputs = admission::gather(&FactsRequest { checkpoint: &checkpoint, launch: &launch, cards: machine.cards, sparks: machine.sparks,
             explicit_context: args.max_context > 0, pool_tokens: args.pool_tokens, target_pool_tokens: None, draft, vision: args.media.vision,
             vision_replicas: args.media.vision_replicas, media_cache_bytes: args.media.media_cache_bytes, host: machine.host,
@@ -171,10 +171,14 @@ impl Planned {
             .value("speculator", if args.draft.is_some() { "dflash2" } else { "off" })
             .publish();
         ResolvedSettings::placement(placement).publish();
-        if let Some(draft) = &self.inputs.draft {
-            ResolvedSettings::default().value("draft-kv-cache", draft.drafter.kv_cache.label())
-                .value("draft-context-slots", draft.drafter.capacity.context_slots).publish();
-        }
+        cuteafd_bench::context::set_kv(placement.pool_tokens, placement.max_pool_tokens_no_onboard, placement.pool_tokens / self.inputs.page_rows(),
+            &self.launch.catalog.cfg.kv_cache.to_string(), self.inputs.host_prefix.quota_bytes);
+        let draft = match &self.inputs.draft {
+            Some(Draft { drafter, .. }) => ResolvedSettings::default().value("draft-kv-cache", drafter.kv_cache.label())
+                .value("draft-fp8", drafter.representation == GlmDraftRepresentation::Fp8Only),
+            None => ResolvedSettings::default().value("draft-fp8", "unused"),
+        };
+        draft.value("draft-context-slots", args.context_slots()).publish();
         for (name, (_, runs)) in ["exl3-prefill", "exl3-decode"].into_iter().zip(self.activations()) {
             set_resolved_with_default(name, &runs.to_string(), &Policy::Int8.to_string());
         }
@@ -252,7 +256,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let cards = inventory.gpus.iter().enumerate().map(|(rank, gpu)| Ok(MeasuredCard { physical: gpu.total_bytes, limit: policy.gpu_cap_bytes(gpu.total_bytes),
         free: gpu.free_bytes, pending_code: pending_code(&library, gpu.device, rank, ids.len() == 2, ID, "fitq2", &wanted)? })).collect::<Result<_>>()?;
     let sparks = match launch.bank.sparks { 0 => Vec::new(), _ => spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())? };
-    let planned = Planned::solve(args, launch, prefill, &sms, Machine { cards: Cards::Measured(cards), sparks, host })?;
+    let planned = Planned::solve(args, launch, prefill, &sms, Machine { cards: Cards::Measured(cards), sparks, host }, spark_reply::requested())?;
     let solved = &planned.admitted.solved;
     planned.publish(args);
     reserve::log_plan(solved, ID);

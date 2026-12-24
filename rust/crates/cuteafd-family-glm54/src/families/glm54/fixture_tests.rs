@@ -17,7 +17,7 @@ use crate::shared::{
     prefix::budget::HostBudget,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::MlaKvLayout;
+use cuteafd_core::{spark_reply::SparkReplyFormats, MlaKvLayout, SparkReplyFormat};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{admission::Cards, placement::Glm54Inputs, testing, GlmLoopConfig, LayerPlan};
 use cuteafd_loader_io::media::rope::RopePositions;
@@ -51,6 +51,10 @@ impl Deployment {
 
     /// The matrices that `exact` names are in BF16. `options` come after those that every deployment here has.
     fn with(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool, options: &[&str]) -> Result<Self> {
+        Self::replying(gpus, vision, exact, options, SparkReplyFormats::default())
+    }
+
+    fn replying(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool, options: &[&str], replies: SparkReplyFormats) -> Result<Self> {
         use clap::Parser as _;
         let dir = tempfile::tempdir()?;
         let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
@@ -79,8 +83,8 @@ impl Deployment {
         std::fs::write(&path, manifest.to_string())?;
         let sms = &[1, 1][..gpus];
         let (launch, prefill) = open_catalog(&args, &view, testing::open(testing::small(), &view)?, sms)?;
-        let planned = Planned::solve(&args, launch, prefill, sms, Machine { cards: Cards::Planned(vec![95 * GIB; gpus]), sparks: Vec::new(),
-            host: (256 * GIB, 240 * GIB) })?;
+        let planned = Planned::solve(&args, launch, prefill, sms, Machine { cards: Cards::Planned(vec![95 * GIB; gpus]),
+            sparks: vec![115 * GIB; args.peers.len()], host: (256 * GIB, 240 * GIB) }, replies)?;
         Ok(Self { _dir: dir, args, planned, manifest })
     }
 }
@@ -347,6 +351,60 @@ fn the_engine_runs_what_was_planned() -> Result<()> {
             }
             Ok(())
         })?;
+    }
+    Ok(())
+}
+
+/// The start with Sparks up to the first connection. Set-ups that GLM-5.4 can't run stop it, each with what to change.
+#[test]
+fn a_start_with_sparks_is_planned_or_refused_by_name() -> Result<()> {
+    let start = |peers: usize, options: &[&str], prefill, decode| {
+        let peers = (0..peers).map(|n| format!("127.0.0.1:{}", 19441 + n)).collect::<Vec<_>>().join(",");
+        let options = [&["--peers", &peers, "--rtx-expert-layers", "0"], options].concat();
+        Deployment::replying(1, MediaMode::Off, |_| false, &options, SparkReplyFormats { prefill, decode })
+    };
+    for peers in [2, 4] {
+        for decode in [None, Some(SparkReplyFormat::Fp8), Some(SparkReplyFormat::Nvfp4)] {
+            let planned = start(peers, &[], None, decode).with_context(|| format!("{peers} Sparks, {decode:?}"))?.planned;
+            ensure!(planned.on_cards().is_empty() && planned.on_sparks() == (1..9).collect::<Vec<_>>(), "{:?}", planned.on_sparks());
+            ensure!(planned.inputs.sparks == peers && planned.inputs.links.len() == 1);
+        }
+    }
+    let refused = |peers, options: &[&str], prefill, wanted: &[&str]| -> Result<()> {
+        let error = format!("{:#}", start(peers, options, prefill, None).err().with_context(|| format!("{peers} Sparks with {options:?} are planned"))?);
+        ensure!(wanted.iter().all(|wanted| error.contains(wanted)), "{error}");
+        Ok(())
+    };
+    refused(4, &[], Some(SparkReplyFormat::Fp8), &["SPARK_PREFILL_REPLY_FORMAT", "EXL3_PREFILL=int8"])?;
+    refused(3, &[], None, &["3 Sparks"])?;
+    refused(4, &["--exl3-prefill", "exact"], None, &["16-bit experts"])?;
+    refused(4, &["--exl3-decode", "exact"], None, &["16-bit experts"])?;
+    refused(4, &["--mla-kv-cache", "i4m"], None, &["i4m", "MLA_KV_CACHE=fp8"])?;
+    refused(4, &["--decode-graphs", "true"], None, &["DECODE_GRAPHS=off"])?;
+    refused(4, &["--prefix-partial", "on"], None, &["--prefix-partial"])?;
+    refused(4, &["--attention-placement", "context"], None, &["two coordinator GPUs"])?;
+    refused(4, &["--embedding-placement", "host"], None, &["--embedding-placement gpu"])?;
+    refused(4, &["--decode-rows", "128"], None, &["64"])
+}
+
+/// Every option that the start settles is in the server's report with the value of the plan, activations included.
+#[test]
+fn the_report_has_the_values_of_the_plan() -> Result<()> {
+    use crate::shared::bench_seam::assert_resolved_args_seam;
+    let deployment = Deployment::with(1, MediaMode::Off, |_| false, &["--exl3-prefill", "core:exact"])?;
+    let report = || -> Result<()> {
+        deployment.args.clone().check()?;
+        deployment.planned.publish(&deployment.args);
+        Ok(())
+    };
+    assert_resolved_args_seam::<super::serve::ServeArgs, _>("glm54", &[], report)?;
+    let ((), facts) = cuteafd_bench::context::capture_resolved(|| report().unwrap());
+    let mut context = cuteafd_bench::context::ServerContext::default();
+    facts.apply(&mut context);
+    for (name, value) in [("exl3-prefill", "core:exact,rtx:int8"), ("exl3-decode", "int8"), ("mla-kv-cache", "fp8"), ("pool-tokens", "16384"),
+        ("max-context-tokens", "4096"), ("decode-rows", "64"), ("prefill-rows", "256"), ("rtx-expert-layers", "8"), ("decode-graphs", "false")] {
+        let found = context.settings.iter().find(|setting| setting.name == name).and_then(|setting| setting.value.as_deref());
+        ensure!(found == Some(value), "{name}: {found:?}, not {value}");
     }
     Ok(())
 }

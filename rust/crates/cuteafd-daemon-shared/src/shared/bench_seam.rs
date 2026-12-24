@@ -208,6 +208,10 @@ pub const DERIVED_ARGUMENTS: &[DerivedArguments] = &[
         ],
     },
     DerivedArguments {
+        family: Some("glm54"),
+        names: &["draft-context-slots", "draft-fp8"],
+    },
+    DerivedArguments {
         family: Some("mimo_v2"),
         names: &[
             "max-sequences",
