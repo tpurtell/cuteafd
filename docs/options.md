@@ -95,8 +95,13 @@ reserves are **114 MiB** on BF16 (`W1=14 MiB`, soft 110 MiB, `other_bytes=0`)
 and **158 MiB** on FITQ2-K6 (`W1=46 MiB`, soft 142 MiB, `other_bytes=0`) at
 `DECODE_ROWS=64`, scaling to **128 MiB** / **204 MiB** at `DECODE_ROWS=128`.
 Fixed-width mode (`DECODE_GRAPH_BUCKETS=off`) uses 4 MiB on BF16 (measured) and
-16 MiB on FITQ2-K6 (provisional). TP2 uses a provisional per-rank estimate
-(16 MiB unbucketed; 104 MiB BF16 / 158 MiB FITQ2 floor at 7 buckets). The
+16 MiB on FITQ2-K6 (provisional). On TP2 with BF16 and
+`DECODE_ROWS=64`, explicit bucketing charges **192 MiB** per rank (88 MiB
+resident, 184 MiB soft cap, 8 MiB capture headroom). The override minimum
+remains 104 MiB per rank because both ranks reached 88 MiB before prewarm
+finished. Use `GPU_GRAPH_RESERVE` alone to override this working-set policy.
+TP2 fixed-width and seven-bucket FITQ2 estimates remain provisional at
+16 MiB and 158 MiB per rank respectively. The
 vocabulary head (`lm_head` + softcap) always executes outside capture at exact
 `live_rows`.
 `GPU_GRAPH_RESERVE` overrides the total on each selected device and is checked
