@@ -1781,10 +1781,10 @@ if [[ "$family" == hy4_flash ]]; then
     jq -r '.quantization_config.quant_method // ""' "$snapshot/$selected_config")" ||
     release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/$selected_config failed or did not answer in time"
   if [[ "$hy4f_quant" == fitq ]]; then
-    hy4f_tables=false
-    [[ ! -f "$snapshot/cuteafd.json" ]] ||
-      hy4f_tables="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" jq -r '.engram_fp8 != null' "$snapshot/cuteafd.json")" ||
-        release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/cuteafd.json failed or did not answer in time"
+    # One limit for finding and reading the file: both can hang on a stalled SparkNest mount.
+    hy4f_tables="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" sh -c \
+      '[ ! -f "$1" ] || exec jq ".engram_fp8 != null" "$1"' sh "$snapshot/cuteafd.json")" ||
+      release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/cuteafd.json failed or did not answer in time"
     if [[ "$hy4f_tables" == true ]]; then
       [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
         release_die "ENGRAM_PLACEMENT=spark is not supported yet for a Hy4-flash FITQ 2.0 checkpoint with its own FP8 Engram tables: it has not been tested; use ENGRAM_PLACEMENT=local"
