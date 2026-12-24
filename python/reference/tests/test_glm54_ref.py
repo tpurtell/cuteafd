@@ -1307,6 +1307,17 @@ def test_mini_model(official, tmp_path, monkeypatch):
     check_mini_image(mini, official, whole, tmp_path / "mini", text)
 
 
+def change_a_number(values):
+    """Changes the first number anywhere in ``values`` a little; False if there is none."""
+    for at, value in values.items() if isinstance(values, dict) else enumerate(values):
+        if isinstance(value, (int, float)):
+            values[at] = value + (1 if isinstance(value, int) else 1e-3)
+            return True
+        if change_a_number(value):
+            return True
+    return False
+
+
 def check_mini_restarts(mini, out, text, monkeypatch):
     """However a build was stopped or damaged, the next one ends with the same files and repeats only what is needed."""
     def contents():
@@ -1346,6 +1357,15 @@ def check_mini_restarts(mini, out, text, monkeypatch):
         (out / name).write_bytes(content)
         started = rebuild()
         assert len(started) == 1 and started[0]["bf16"] and started[0]["single"], name
+    # One number is another, in the same form: only the pass that it comes from runs again.
+    for kind, key, bf16, single in (("mistakes", "gates swapped", False, False), ("mistakes_single", "gates swapped", False, True),
+                                    ("mistakes", "bf16", True, False), ("mistakes_single", "bf16", True, True),
+                                    ("bf16", "whole", True, False), ("bf16", "layer by layer", True, True)):
+        values = json.loads(complete[f"{kind}.json"])
+        assert change_a_number(values[key])
+        (out / f"{kind}.json").write_text(json.dumps(values))
+        started = rebuild()
+        assert [(k.get("bf16", False), k.get("single", False)) for k in started] == [(bf16, single)], (kind, key)
     # A pass that stops leaves nothing in single/ that could pass for a mistake.
     name = "single/gates-swapped.safetensors"
     (out / name).unlink()
