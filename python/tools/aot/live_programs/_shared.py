@@ -42,7 +42,8 @@ DRAFT_BF16_SUFFIX = re.compile(r"^k(\d+)_n(\d+)(_f32)?$")
 # ``b12x.gemm.trellis_linear._native.LIVE_DECODE_MAX_ROWS``.
 TRELLIS_LIVE_MAX_ROWS = 64
 # The codebooks its ``live_rows_unsupported`` takes.
-TRELLIS_LIVE_CODEBOOKS = ("mcg", "mul1", "fitq_t4", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5", "fitq_q4k6", "fitq_plain8")
+TRELLIS_LIVE_CODEBOOKS = ("mcg", "mul1", "fitq_fq2", "fitq_q3k2p5", "fitq_fq3", "fitq_q2k3p5",
+                           "fitq_t4", "fitq_q3k4p5", "fitq_q3k5", "fitq_q3k5p5", "fitq_q4k6", "fitq_plain8")
 SHARED_LIVE_OPS = frozenset(
     {"attention_projection", "bf16_projection", "trellis_linear", "trellis_input", "trellis_output"})
 MLA_KV_FORMATS = {

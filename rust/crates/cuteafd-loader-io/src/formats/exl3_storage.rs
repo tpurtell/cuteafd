@@ -292,24 +292,27 @@ pub const fn trellis_bytes(k: usize, n: usize, bits: usize) -> usize {
     (k / 16) * (n / 16) * tile_bytes(bits)
 }
 
-/// Dense AOT program selector. Fractional Q3 streams (including q3k5)
+/// Dense AOT program selector. Planar FITQ streams (including fq2 and fq3)
 /// use their marker id. K4, q4k6, plain8 and integer EXL3 use their rate.
 /// Compute storage from tile_bytes, never from this selector.
 pub const fn core_width(bits: usize) -> usize {
     match bits {
-        FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5 => bits,
         FITQ_Q4K6 => 6,
-        EXL3_K2P5 | FITQ_FQ2 | FITQ_FQ3 | FITQ_Q3K2P5 | FITQ_Q2K3P5 => 0,
+        EXL3_K2P5 => 0,
         _ => bits,
     }
 }
 
 pub const fn fitq_dense_code(bits: usize) -> bool {
-    matches!(bits, 4 | FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5 | FITQ_Q4K6 | 8)
+    matches!(bits, 4 | FITQ_Q4K6 | 8) || fitq_dense_stream(bits)
 }
 
 pub const fn dense_program_width(bits: usize) -> bool {
-    matches!(bits, 3 | 4 | 5 | 6 | 8 | FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5)
+    matches!(bits, 3 | 4 | 5 | 6 | 8) || fitq_dense_stream(bits)
+}
+
+const fn fitq_dense_stream(bits: usize) -> bool {
+    matches!(bits, FITQ_FQ2 | FITQ_Q3K2P5 | FITQ_FQ3 | FITQ_Q2K3P5 | FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5)
 }
 
 /// A width key's bits per weight as written to JSON (`bits_per_weight`, base `bits`):

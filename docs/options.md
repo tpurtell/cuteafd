@@ -2019,7 +2019,9 @@ while `exact` stays the default (`98.265%` Top-1, lower KL `0.003223`, preservin
 A FITQ 2.0 package may store every dense core matrix in a code of its own. Every coordinator build has the dense
 programs of `fq6` and `plain8`. Those of `fq4`, `fq4p5`, `fq5` and `fq5p5` are a build option for Hy4-flash and GLM 5.3
 Flash: `CUTEAFD_FITQ_DENSE_CODES`, or `CUTEAFD_WIP_FITQ_DENSE_CODES` for a WIP slot, lists the codes to add, such as
-`"fq5;fq5p5"`. The default is empty. Other names are refused, and so is a build without either family. On GLM 5.3 Flash
+`"fq5;fq5p5"`. The default is empty. Builds with matching SparkInfer kernels can also export dense programs for
+`fq2`, `fq2p5`, `fq3` and `fq3p5`. These four codes remain unsupported by the host BF16 head decoder.
+Other names are refused, and so is a build without either family. On GLM 5.3 Flash
 the codes cover the core, the vocabulary head and the bundled MTP drafter, whose FITQ 2.0 serving is still pending
 (`#1133`).
 

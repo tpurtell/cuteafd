@@ -823,7 +823,8 @@ mod tests {
     #[test]
     fn fitq_dense_layout_charges_the_exact_tile_and_native_row_extent() -> Result<()> {
         use cuteafd_loader_io::Exl3Codebook::FitqF32;
-        for (bits, words, selector) in [(4, 64, 4), (10345, 72, 10345), (1035, 80, 1035),
+        for (bits, words, selector) in [(2020, 32, 2020), (10325, 40, 10325), (2030, 48, 2030),
+                                        (10235, 56, 10235), (4, 64, 4), (10345, 72, 10345), (1035, 80, 1035),
                                         (10355, 88, 10355), (1046, 96, 6), (8, 128, 8)] {
             {
                 let (codebook, row_bytes) = (FitqF32, 4);

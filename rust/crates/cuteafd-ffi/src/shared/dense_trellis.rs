@@ -1028,6 +1028,10 @@ fn thresholds_from_specs(
 fn tile_bytes(bits: usize) -> Option<usize> {
     match bits {
         3 | 4 | 5 | 6 | 8 => Some(32 * bits),
+        2020 => Some(64),
+        10325 => Some(80),
+        2030 => Some(96),
+        10235 => Some(112),
         10345 => Some(144),
         1035 => Some(160),
         10355 => Some(176),
@@ -1036,7 +1040,9 @@ fn tile_bytes(bits: usize) -> Option<usize> {
 }
 
 fn fitq_codebook(codebook: &str, bits: usize) -> bool {
-    matches!((codebook, bits), ("fitq_t4", 4) | ("fitq_q3k4p5", 10345) | ("fitq_q3k5", 1035)
+    matches!((codebook, bits), ("fitq_fq2", 2020) | ("fitq_q3k2p5", 10325)
+        | ("fitq_fq3", 2030) | ("fitq_q2k3p5", 10235)
+        | ("fitq_t4", 4) | ("fitq_q3k4p5", 10345) | ("fitq_q3k5", 1035)
         | ("fitq_q3k5p5", 10355) | ("fitq_q4k6", 6) | ("fitq_plain8", 8))
 }
 
@@ -2311,7 +2317,8 @@ mod tests {
     }
     #[test]
     fn fitq_programs_require_their_row_scales_after_the_tiles() {
-        for (codebook, bits) in [("fitq_t4", 4), ("fitq_q3k4p5", 10345), ("fitq_q3k5", 1035),
+        for (codebook, bits) in [("fitq_fq2", 2020), ("fitq_q3k2p5", 10325), ("fitq_fq3", 2030),
+            ("fitq_q2k3p5", 10235), ("fitq_t4", 4), ("fitq_q3k4p5", 10345), ("fitq_q3k5", 1035),
             ("fitq_q3k5p5", 10355), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
             let g = DenseTrellisGeometry { bits, ..geometry() };
             assert_eq!(fitq_row_scale_bytes(codebook, g), 4 * g.output);
@@ -2345,7 +2352,8 @@ mod tests {
 
     #[test]
     fn input_k_order_enforces_fitq2_for_fitq_and_natural_for_non_fitq() {
-        for (codebook, bits) in [("fitq_t4", 4), ("fitq_q3k4p5", 10345), ("fitq_q3k5", 1035),
+        for (codebook, bits) in [("fitq_fq2", 2020), ("fitq_q3k2p5", 10325), ("fitq_fq3", 2030),
+            ("fitq_q2k3p5", 10235), ("fitq_t4", 4), ("fitq_q3k4p5", 10345), ("fitq_q3k5", 1035),
             ("fitq_q3k5p5", 10355), ("fitq_q4k6", 6), ("fitq_plain8", 8)] {
             let g = DenseTrellisGeometry { bits, ..geometry() };
             let mut s = specs(g);
@@ -5721,7 +5729,9 @@ mod bits_tests {
             assert!(DenseTrellisPolicy::parse(&entry(Some(bits as u64), "mul1", "p")).is_err(), "policy K{bits}");
         }
         // Each stream has its own marker and exact physical width.
-        for (book, bits, bytes) in [("fitq_q3k4p5", 10345, 144), ("fitq_q3k5", 1035, 160), ("fitq_q3k5p5", 10355, 176)] {
+        for (book, bits, bytes) in [
+            ("fitq_fq2", 2020, 64), ("fitq_q3k2p5", 10325, 80), ("fitq_fq3", 2030, 96), ("fitq_q2k3p5", 10235, 112),
+            ("fitq_q3k4p5", 10345, 144), ("fitq_q3k5", 1035, 160), ("fitq_q3k5p5", 10355, 176)] {
             assert_eq!(tile_bytes(bits), Some(bytes));
             assert!(DenseTrellisPolicy::parse(&entry(Some(bits as u64), book, "p")).is_ok());
             assert!(DenseTrellisPolicy::parse(&entry(Some(bits as u64), "mul1", "p")).is_err());
