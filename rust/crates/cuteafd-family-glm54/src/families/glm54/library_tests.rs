@@ -26,6 +26,8 @@ fn extent(pointer: &Value) -> Result<(bool, Option<usize>)> {
     };
     let shape = text("shape")?;
     let Some(dims) = shape.strip_prefix('[').and_then(|rest| rest.split(']').next()) else { return Ok((false, None)) };
+    // Two GPUs write their heads into one row: only the distance of its rows, in values, says how long it is.
+    if let Some(apart) = shape.split_once("(rows ").and_then(|(_, rest)| rest.strip_suffix(" apart)")) { return Ok((true, Some(apart.parse::<usize>()? * width))); }
     let dims = dims.split(',').collect::<Vec<_>>();
     let counted = dims[0].parse::<usize>().is_err();
     let sizes = dims[usize::from(counted)..].iter().map(|dim| dim.trim().parse::<usize>().ok()).collect::<Option<Vec<_>>>();
@@ -83,6 +85,11 @@ fn differences(cfg: &GlmLoopConfig, manifest: &Value, route: Route, rank: Rank, 
         }
         for (pointer, &(operand, buf)) in operands.iter().zip(pointers) {
             let (counted, bytes) = extent(pointer)?;
+            // A second bank that the kernel takes no row of: its list is empty.
+            if operand.starts_with("extra_") {
+                if operand == "extra_indices" && bytes != Some(0) { out.insert(format!("{name}: {operand} has {}", pointer["shape"])); }
+                continue;
+            }
             let Some((has, shared)) = provided(cfg, &shapes, &layout, buf, rank.gpus) else { continue };
             let bytes = bytes.with_context(|| format!("{name}: no size for {operand}"))?;
             ensure!(counted != matches!(buf, Buf::Axes | Buf::Weight(_)), "{name}: {operand} has {}", pointer["shape"]);
