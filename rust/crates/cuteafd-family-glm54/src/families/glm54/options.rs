@@ -74,6 +74,12 @@ pub struct EngineArgs {
     /// Runs decode steps as CUDA graphs. Off until a run with real weights has shown what they gain.
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
+    /// Counts which experts the rows are routed to; `--expert-usage=false` turns that off.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+    pub expert_usage: bool,
+    /// What the console and `/v1/stats` read the counters from.
+    #[arg(skip)]
+    pub expert_usage_reader: cuteafd_core::expert_usage::Reader,
     /// Snapshot of the DFlash2 drafter.
     #[arg(long)]
     pub draft: Option<PathBuf>,

@@ -7291,7 +7291,8 @@ def test_glm54_dispatches_the_same_choices_to_the_plan_and_the_server(tmp_path, 
     assert _kv_flag(serve, "--rtx-expert-layers") == "auto"
     assert "--decode-rows" not in serve, "64 rows are the default of both"
     assert _kv_flag(serve, "--peers").count(",") == sparks - 1
-    assert "--decode-graphs true" not in serve and "--expert-usage" not in plan
+    assert "--decode-graphs true" not in serve
+    assert all("--expert-usage" in line.split() for line in (plan, serve)), "both count the routes by default"
     assert sum("cuteafd expertd-native" in line for line in result.stderr.splitlines()) == sparks
 
 
@@ -7299,11 +7300,12 @@ def test_glm54_settings_reach_the_plan_and_the_server_unchanged(tmp_path):
     result, serve, plan = _glm54_launch(tmp_path, (
         "RTX_GPUS=1\nSPARK_COUNT=4\nMLA_KV_CACHE=i4:i8\nDRAFT_KV_CACHE=i8\nPREFILL_ROWS=1024\nPREFILL_WAVES=2\n"
         "PREFIX_CACHE_MARK_MIB=256\nPREFIX_POINT_BOUNDARIES=1\nRTX_EXPERT_LAYERS=6\nDECODE_ROWS=32\nCONCURRENCY=8\n"
-        "EXL3_PREFILL=int8\nMAX_CONTEXT_TOKENS=131072\nVISION=off\nHOST_CACHE_BYTES=32GiB\n"))
+        "EXL3_PREFILL=int8\nMAX_CONTEXT_TOKENS=131072\nVISION=off\nHOST_CACHE_BYTES=32GiB\nEXPERT_USAGE=off\n"))
     assert result.returncode == 0, result.stderr
     for flag, value in {"--host-cache-bytes": "32GiB", "--mla-kv-cache": "i4:i8", "--draft-kv-cache": "i8", "--prefill-rows": "1024",
                         "--prefill-waves": "2", "--prefix-cache-mark-mib": "256"}.items():
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
+    assert all("--expert-usage=false" in line.split() for line in (plan, serve))
     assert _kv_flag(serve, "--prefix-point-boundaries") == "1" and _kv_flag(serve, "--rtx-expert-layers") == "6"
     assert _kv_flag(serve, "--decode-rows") == "32" and _kv_flag(serve, "--max-sequences") == "8"
     assert _kv_flag(plan, "--exl3-prefill") == "int8" and "CUTEAFD_EXL3_PREFILL=int8" in serve.replace("\\", "")
