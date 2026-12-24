@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WIP = (ROOT / "wip.sh").read_text()
 HELPERS = WIP[WIP.index("# The seed Spark's lock:"):WIP.index("\n\ndocker info")]
 READ = WIP[WIP.index("wip_read_seed_artifact() {"):WIP.index("# Fetch the verified SM121")]
+REMOVE = WIP[WIP.index("remove_wip_containers() {"):WIP.index("# Refuse root-owned trees before removing containers")]
 DISTRIBUTE = WIP[WIP.index("wip_distribute_locks() {"):WIP.index("# Read the sealed worker's PROGRAMS.json")]
 
 
@@ -143,6 +144,27 @@ wip_build_resource_release
     assert result.returncode == 0, result.stderr
     assert trace == ["request cassowary", "grant cassowary", "ssh cassowary docker image inspect",
                      "ssh cassowary docker run", "release cassowary"]
+
+
+@pytest.mark.parametrize("remote, removed", [("1", ["cassowary", "ostrich", "rhea"]), ("0", [])])
+def test_container_removal_does_not_wait_for_the_lease_holder(fixture, remote, removed):
+    # The holder of the seed's lease is a background child that ends with the script. The removals (one of them fails)
+    # must all be over when the function returns, the lease must not. A watchdog ends a run that waits for the holder.
+    result, trace = run(fixture, REMOVE + r'''
+trap wip_build_resource_release EXIT
+trap 'exit 143' TERM
+wip_prepare_seed_access
+(/bin/sleep 5; kill -TERM $$) >/dev/null 2>&1 & watchdog=$!
+docker() { :; }
+ssh() { /bin/sleep .3; printf 'removed %s\n' "$3" >>"$CALLS"; [[ "$3" != ostrich ]]; }
+coordinator_container=fixture recreate_local=1 recreate_remote="$REMOTE"
+remove_wip_containers
+printf 'returned, lease %s\n' "$(cat "$ACTIVE")" >>"$CALLS"
+kill "$watchdog"
+''', WINNER="cassowary", REMOTE=remote)
+    assert result.returncode == 0, (result.stderr, trace)
+    assert sorted(trace[2:-2]) == [f"removed {host}" for host in removed]
+    assert trace[-2:] == ["returned, lease cassowary", "release cassowary"]
 
 
 @pytest.mark.parametrize("overrides", [{"DENIED": "cassowary"}, {"BAD_GRANT": "1"}])
