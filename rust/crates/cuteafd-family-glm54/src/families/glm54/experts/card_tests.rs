@@ -34,6 +34,31 @@ impl Card<'_> {
     }
 }
 
+/// The records of the really built packages pass every check that comes before the first allocation, on one card and on
+/// two, and the scratch in them is that of the recipe which plans without a build. Needs no card.
+#[test]
+#[ignore = "requires CUTEAFD_PROGRAMS of a build with GLM-5.4's expert programs for one and two cards"]
+fn the_built_programs_pass_the_checks_before_a_mount() -> Result<()> {
+    let programs = std::path::PathBuf::from(std::env::var_os("CUTEAFD_PROGRAMS").context("set CUTEAFD_PROGRAMS")?);
+    let dir = tempfile::tempdir()?;
+    testing::write_live(dir.path(), &[]);
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let catalog = Catalog::open(&view)?;
+    let recipe = tempfile::tempdir()?;
+    let planned = testing::write_programs(recipe.path(), catalog.routed_programs(&view)?, &[1, 2], &[]);
+    for cards in [1usize, 2] {
+        let open = |programs| RoutedBank::open(&view, &catalog, &RoutedRequest { programs, cards, sparks: 0, rows: 4096,
+            decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO });
+        let bank = open(&programs)?;
+        assert_eq!(bank.card_workspace()?, open(&planned)?.card_workspace()?, "{cards} cards");
+        let devices: Vec<i32> = (0..cards as i32).collect();
+        let checked = check_cards(&view, &bank, &[26, 53, 54], &devices, &vec![usize::MAX; cards])?;
+        println!("{cards} cards: {:?} bytes of scratch and replies, {} with three layers", bank.card_workspace()?,
+            checked[0].check.required_budget_bytes);
+    }
+    Ok(())
+}
+
 /// Real programs, real codes, and a reference no card had a part in:
 /// - both calls of a looped layer, with another layer in between, give the same bits;
 /// - a decoded row has the same bits at every row count;
