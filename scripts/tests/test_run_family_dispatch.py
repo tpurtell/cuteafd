@@ -3767,6 +3767,19 @@ def test_inkling2_mini_refuses_decode_rows_above_128(tmp_path):
     assert "inkling2_mini_*_m256" in result.stderr
 
 
+@pytest.mark.parametrize("mode", ["exact", "unrestricted"])
+def test_ernie_forwards_prefill_packing(tmp_path, mode):
+    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
+    result = _family_launch_result(
+        tmp_path, config, "test/ernie",
+        f"CORE_VIEW=k8-compact\nRTX_GPUS=2\nSPARK_COUNT=0\nADDR=127.0.0.1:8000\nPREFILL_PACKING={mode}\n",
+        extra_args=("--wip", "ernie-packing"),
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-ernie55f --snapshot" in line)
+    assert _kv_flag(serve, "--prefill-packing") == mode
+
+
 # Graphs charge the topology's working set at every prefill shape: the automatic ones
 # (max 2048 x 1, min three 2752-row reserve units) and explicit pins, host tier off or on.
 @pytest.mark.parametrize("graphs,buckets,expect_err", [

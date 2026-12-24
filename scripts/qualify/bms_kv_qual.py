@@ -199,7 +199,6 @@ class FamilyKvSpec:
     golden_family: str | None = None
     rtx_only: bool = False
     supports_prefill_waves: bool = True
-    supports_exact_prefill_packing: bool = True
     # Extra accepted G8 `refuse_decode_rows_gt_64` messages (a family's own placement or engine
     # refusal of DECODE_ROWS=128 on a BMS slot).
     decode_rows_refusal_patterns: tuple[str, ...] = ()
@@ -370,7 +369,6 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="dspark",
         reuse_rule="exact",
         golden_family="inkling2_mini",
-        supports_exact_prefill_packing=False,
     ),
     "mimo_v2": FamilyKvSpec(
         family="mimo_v2",
@@ -563,7 +561,6 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="auto",
         reuse_rule="exact",
         golden_family="hy4",
-        supports_exact_prefill_packing=False,
         decode_rows_refusal_keeps_speculator=True,
     ),
     "hy4_flash": FamilyKvSpec(
@@ -583,7 +580,6 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="auto",
         reuse_rule="exact",
         golden_family="hy4f",
-        supports_exact_prefill_packing=False,
         decode_rows_refusal_keeps_speculator=True,
     ),
     "ernie55_flash": FamilyKvSpec(
@@ -602,7 +598,6 @@ FAMILY_REGISTRY: dict[str, FamilyKvSpec] = {
         default_g8_speculator="auto",
         reuse_rule="exact",
         golden_family=None,
-        supports_exact_prefill_packing=False,
     ),
 }
 
@@ -2209,7 +2204,8 @@ def build_bms_qual_plan(
                     ("SPECULATOR", "off"),
                     ("PREFIX_CACHE_ENTRIES", "0"),
                     ("HOST_CACHE_BYTES", "0"),
-                    ("PREFILL_PACKING", "exact" if spec.supports_exact_prefill_packing else "unrestricted"),
+                    # Mini's bounded G9 recipe pins both arms to unrestricted (read_mini_g9_role).
+                    ("PREFILL_PACKING", "unrestricted" if spec.canonical_family == "inkling2_mini" else "exact"),
                 ]
                 # Keep the cache arm's PREFILL_WAVES (do not force PREFILL_WAVES=1): on Spark
                 # families, forcing PREFILL_WAVES=1 changes prefill unit_rows (4096 vs 2752) and
@@ -2365,7 +2361,7 @@ def build_bms_qual_plan(
                         ("DECODE_ROWS", str(KV_BMS_SEAL_ROWS)),
                         ("CONCURRENCY", "1"),
                         ("PREFIX_CACHE_ENTRIES", "0"),
-                        ("PREFILL_PACKING", "exact" if spec.supports_exact_prefill_packing else "unrestricted"),
+                        ("PREFILL_PACKING", "exact"),
                     ]
                     if spec.supports_prefill_waves:
                         n1_pairs.append(("PREFILL_WAVES", "1"))
@@ -6866,9 +6862,7 @@ def run_g10_fidelity_memory_stage(
                                 "width": 1,
                                 "concurrency": 1,
                                 "prefix_cache_entries": 0,
-                                "prefill_packing": (
-                                    "exact" if plan.family_spec.supports_exact_prefill_packing else "unrestricted"
-                                ),
+                                "prefill_packing": "exact",
                             }
                         n1_checks = [
                             chk
@@ -7640,7 +7634,7 @@ def render_report_md(manifest: Mapping[str, Any], results: Mapping[str, Any]) ->
                 reference_description = {
                     "matched": "launch-matched; only the request count differs",
                     "exact": "packing-sensitivity probe, not like-for-like: separate cold launch, "
-                             "CONCURRENCY=1, no prefix cache, exact prefill packing when supported; "
+                             "CONCURRENCY=1, no prefix cache, exact prefill packing; "
                              "selected checks still gate this run",
                     "command": "external golden command replaces the HTTP reference",
                 }.get(reference, "unknown reference mode")
@@ -7973,7 +7967,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=GOLDEN_REFERENCE_MODES,
         help="G10 HTTP golden N=1 reference: 'matched' (default, batch arm's own launch settings; only the request "
         "count differs) or 'exact' (opt-in packing-sensitivity probe: separate cold launch with CONCURRENCY=1, "
-        "no prefix cache, exact prefill packing when supported)",
+        "no prefix cache, exact prefill packing)",
     )
     parser.add_argument(
         "--golden-control-format",

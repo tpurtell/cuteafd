@@ -3,7 +3,7 @@
 use super::{PairExecutor, RankExecutor, RankWeights};
 use crate::families::ernie55_flash::{attribution::{Site, StartupAttribution}, experts};
 use crate::shared::{inventory::{InventoryPhase, RuntimeInventory},
-    memory::device::Device};
+    memory::device::Device, prefill_packing::PackingMode};
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_ernie55_flash::{families::ernie55_flash::Ernie55FlashConfig, families::ernie55_flash::fit};
@@ -452,6 +452,7 @@ pub unsafe fn with_resident_backend<T>(
     input: &PlanInput, request: &fit::FitRequest, devices: [i32; 2], peers: &[std::net::SocketAddr],
     native_library: &Path, program_manifest: &Path, prefix: &crate::shared::prefix::PrefixArgs,
     bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets,
+    packing: PackingMode,
     session: impl FnOnce(&super::backend::TargetBackend<'_, '_, '_>) -> Result<T>,
 ) -> Result<T> {
     ensure!(request.device_sampling.is_some(), "ERNIE scheduler requires selection admission");
@@ -460,7 +461,7 @@ pub unsafe fn with_resident_backend<T>(
     unsafe { with_resident_pair(input, request, devices, peers, native_library, program_manifest, Some(prefix), bucket_mode, |pair, fit, preweight| {
         let device = pair.ranks[0].stream.device;
         let _current = device.enter()?;
-        session(&super::backend::TargetBackend::new(pair, fit, preweight))
+        session(&super::backend::TargetBackend::new(pair, fit, preweight, packing))
     }) }
 }
 
@@ -565,7 +566,8 @@ pub unsafe fn serve_resident(
     select: crate::shared::token_io::SelectPlacement, initialized: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     unsafe { serve_target(input, request, Topology::Pair(devices, &[]), native_library, program_manifest, receive, stats,
-        max_sequences, eos, crate::shared::draft::length::DraftLength::default(), false, crate::shared::decode_graph::DecodeGraphBuckets::Off, decode_share, prefix, loop_abort, select, |_| initialized()) }
+        max_sequences, eos, crate::shared::draft::length::DraftLength::default(), false, crate::shared::decode_graph::DecodeGraphBuckets::Off,
+        PackingMode::default(), decode_share, prefix, loop_abort, select, |_| initialized()) }
 }
 
 pub enum Topology<'p> { Pair([i32; 2], &'p [std::net::SocketAddr]), Spark { coordinator: i32, peers: &'p [std::net::SocketAddr] } }
@@ -601,6 +603,7 @@ pub unsafe fn serve_target(
     draft_length: crate::shared::draft::length::DraftLength,
     decode_graphs: bool,
     bucket_mode: crate::shared::decode_graph::DecodeGraphBuckets,
+    packing: PackingMode,
     decode_share: crate::shared::prefill_share::DecodeShareArgs,
     mut prefix: crate::shared::prefix::PrefixArgs, loop_abort: crate::shared::loop_abort::LoopAbortConfig,
     select: crate::shared::token_io::SelectPlacement, initialized: impl FnOnce(&fit::Fit) -> Result<()>,
@@ -638,12 +641,12 @@ pub unsafe fn serve_target(
             })
     };
     match topology {
-        Topology::Pair(devices, peers) => unsafe { with_resident_backend(input, &request, devices, peers, native_library, program_manifest, &prefix, bucket_mode, run) },
+        Topology::Pair(devices, peers) => unsafe { with_resident_backend(input, &request, devices, peers, native_library, program_manifest, &prefix, bucket_mode, packing, run) },
         Topology::Spark { coordinator, peers } => unsafe {
             with_spark_target(input, &request, coordinator, peers, native_library, program_manifest, &prefix, bucket_mode, |spark, fit, preweight| {
                 let device = spark.rank.stream.device;
                 let _current = device.enter()?;
-                run(&super::backend::TargetBackend::for_spark(spark, fit, preweight))
+                run(&super::backend::TargetBackend::for_spark(spark, fit, preweight, packing))
             })
         }
     }

@@ -470,7 +470,6 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
     ensure!(cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?.is_none(),
         "Hy4 MUL1 prefill qualification is restricted to the golden runners");
     cuteafd_core::concurrency::validate("hy4", args.max_sequences as u64)?;
-    args.prefill_packing.require_unrestricted("Hy4")?;
     ensure!(
         args.token_io.embed_placement == EmbedPlacement::Gpu
             && args.token_io.token_select == SelectPlacement::Device,
@@ -1275,6 +1274,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 engine,
                 served_context,
                 unit_rows,
+                worker_args.prefill_packing,
                 host,
                 &worker_args.snapshot,
                 media.preparer.is_some(),
@@ -1419,6 +1419,13 @@ mod tests {
             (args.max_context, args.max_sequences, args.split_device, args.peers.len()),
             (Some(0), 16, Some(1), 4)
         );
+        assert_eq!(args.prefill_packing, crate::shared::prefill_packing::PackingMode::Unrestricted);
+        let mut exact = argv.to_vec();
+        exact.extend(["--prefill-packing", "exact"]);
+        let crate::cli::Commands::ServeHy4(exact) = crate::cli::Cli::try_parse_from(exact)?.command
+            else { anyhow::bail!("Hy4 command not parsed") };
+        assert_eq!(exact.prefill_packing.unattested_route_cap(), Some(0));
+        assert_eq!(exact.prefill()?, args.prefill()?);
         crate::commands::bench::assert_resolved_family_seam("serve-hy4", &[], || {
             args.prefix.resolve_entries(args.max_sequences);
             let prefill = args.prefill()?;

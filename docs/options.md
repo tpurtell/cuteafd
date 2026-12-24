@@ -752,9 +752,9 @@ measurement remains pending (#2320); no speed figure is claimed here. Inkling ac
 plus `RTX_EXPERT_LAYERS=auto|all|N`, `PREFILL_ROWS` (a multiple of 64 up to
 4096), `PREFILL_WAVES` (1-3), `GPU_GRAPH_RESERVE`, its extra/cap keys and
 `GRAPH_TRACE`, `GQA_KV_CACHE=i8|bf16|fp8|i8:i4|i4` (global layers) and
-`SWA_KV_CACHE=i8|bf16` (local rings). `PREFILL_PACKING=unrestricted` is the
-packing Inkling always runs; `exact` refuses at startup (no attested
-coordinator packed-route cap). Global KV and local rings default to `i8`,
+`SWA_KV_CACHE=i8|bf16` (local rings). `PREFILL_PACKING=unrestricted` (default)
+lets queued prompts share a unit. With `PREFILL_PACKING=exact`, each request
+prefills alone with the planned wave count. Global KV and local rings default to `i8`,
 convolution/residual state stays F32, and prefix restores
 preserve captured state exactly. Report the admitted KV
 pool rather than assuming the default target fits these owners.
@@ -774,7 +774,9 @@ native MXFP8 W8A8 layers `20..24`), executed across 48 visits with 48 distinct K
 Both accept `DRAFT_KV_CACHE=fp8|bf16|i8` (default `fp8`). `VISION=auto|rtx|off`
 admits the bundled 23-layer PE-Lang tower in its own arena, `AUDIO=off`, `DECODE_ROWS=auto|N` (`auto` = 64,
 up to 128 on 1 GPU), `DECODE_GRAPHS=on|off`
-controls `#2697` soft-cap per-visit exact-row CUDA graphs, and `PREFILL_PACKING=unrestricted`.
+controls `#2697` soft-cap per-visit exact-row CUDA graphs.
+`PREFILL_PACKING=unrestricted` (default) lets queued prompts share a unit.
+`PREFILL_PACKING=exact` prefills each request alone and keeps the planned waves.
 
 Mini also accepts opt-in global `GQA_KV_CACHE=i4m|i8:i4m` through the ordinary
 planner and shared serving scheduler, on a matching native role (both BMS
@@ -943,9 +945,11 @@ which converts to the target's absorbed-BF16 layout at load. `SPECULATION_TRACE`
 uses the shared speculation trace.
 
 `RTX_EXPERT_LAYERS=auto|all|N`, `PREFILL_ROWS`, `PREFILL_WAVES` (1–3),
-`PREFILL_PACKING=unrestricted` (`exact` refuses at startup), `POOL_TOKENS`,
+`PREFILL_PACKING=unrestricted|exact`, `POOL_TOKENS`,
 `MAX_CONTEXT_TOKENS`, `CONCURRENCY`, `PREFIX_CACHE_ENTRIES`,
-`HOST_CACHE_BYTES` and `GRAPH_TRACE` follow the shared contracts. Exact prefix
+`HOST_CACHE_BYTES` and `GRAPH_TRACE` follow the shared contracts. The default
+`unrestricted` lets eligible prompts share a unit. `exact` prefills each request
+alone and keeps the planned waves. Requests using BMS pages always prefill alone. Exact prefix
 restores are pages-only (`MarkStore::None`, no `PREFIX_CACHE_MARK_MIB`) with
 host-tier paging.
 
@@ -1004,8 +1008,13 @@ the 256-token pages of all six layers to alternating GPUs. Each MLA projection
 stays on its layer owner. In both modes HCA splits heads and replicates its
 compressed pool, SWA-128 rings and pending compressor planes.
 
-Prefill shapes are described under ERNIE graph admission. `SPECULATOR=auto` selects
-the checkpoint's bundled dSpark; `off` disables it, no external drafter.
+Prefill shapes are described under ERNIE graph admission.
+`PREFILL_PACKING=unrestricted` (default) lets eligible prompts share a unit.
+`PREFILL_PACKING=exact` prefills each request alone and keeps the planned waves
+on both single-RTX and paired layouts. Requests using BMS pages always prefill alone.
+
+`SPECULATOR=auto` selects the checkpoint's bundled dSpark. Use `off` to disable
+it. ERNIE does not support external drafters.
 On a pair, `TP2_DFLASH=on` (default) shards the bundled drafter. Explicit
 `off` keeps one independent whole draft on rank 0, including full BF16
 embedding and vocabulary head owners; both target ranks retain their
