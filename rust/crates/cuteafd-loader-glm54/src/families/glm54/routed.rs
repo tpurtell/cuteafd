@@ -163,6 +163,12 @@ pub fn check_sparks(sparks: usize) -> Result<()> {
     }
 }
 
+/// Refuses a compressed prefill reply of the Sparks: the INT8 prefill adds the experts in its core, so nothing is left to
+/// compress. Decode replies can be `fp8` or `nvfp4`.
+pub fn check_replies(sparks: usize, replies: cuteafd_core::spark_reply::SparkReplyFormats) -> Result<()> {
+    fitq_prefill::check_spark_replies(Request::Int8, Some(Exl3Codebook::FitqF32), sparks > 0, replies.prefill(false))
+}
+
 /// Refuses 16-bit experts, and decode steps wider than the INT8 decode kernels.
 fn check_request(prefill: Request, decode: fitq_decode::Request, decode_rows: usize) -> Result<()> {
     ensure!(prefill.routed() != Request::Exact, "{}={prefill} asks for 16-bit experts. INT8 is the only choice for \

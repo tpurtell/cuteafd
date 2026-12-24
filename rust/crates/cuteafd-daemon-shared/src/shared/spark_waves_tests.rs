@@ -3075,3 +3075,83 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
     }
     Ok(())
 }
+
+/// The card's side of a compressed reply: the engine's own reduction of the replies that
+/// `glm54_spark_compressed_replies_lose_what_their_format_loses` kept, against the host, bit by bit. BF16 replies also go
+/// through the native reducer that runs when no format is set.
+#[test]
+#[ignore = "requires a GPU, CUTEAFD_PLANE_UPLOAD_LIBRARY with the kernel library beside it, and CUTEAFD_REPLY_DIR with the Sparks' replies"]
+fn gpu_adds_the_replies_of_glm54_sparks() -> Result<()> {
+    use crate::shared::{experts::reply::host, memory::{DeviceAllocation, TEST}};
+    use cuteafd_core::SparkReplyFormat::{self, Bf16, Fp8, Nvfp4};
+    use cuteafd_loader_glm54::families::glm54::live::{error, FP8_REPLY_LIMIT, LIMIT, NVFP4_REPLY_LIMIT};
+    const HIDDEN: usize = 6144;
+    const ROWS: usize = 64;
+    let folder = std::path::PathBuf::from(std::env::var_os("CUTEAFD_REPLY_DIR").context("set CUTEAFD_REPLY_DIR")?);
+    let path = library_path()?;
+    // SAFETY: the opt-in path names the matching built native library.
+    let library = unsafe { NativeLibrary::load(&path)? };
+    let fused = std::rc::Rc::new(library.programs()?.bound("expert_reply_reduce",
+        &["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "shared", "out", "mode"])?);
+    let stream = crate::shared::spark_intake::WarmStream::new(&library)?;
+    let bytes = ROWS * HIDDEN * 2;
+    let planes = (0..4).map(|_| DeviceAllocation::new(&library, bytes, TEST)).collect::<Result<Vec<_>>>()?;
+    let (shared, output) = (DeviceAllocation::new(&library, bytes, TEST)?, DeviceAllocation::new(&library, bytes, TEST)?);
+    let mut mode = HostAllocation::new(&library, 64, TEST)?;
+    // The dense part that the step adds to the experts' sum: other values in every row and column.
+    let dense: Vec<f32> = (0..ROWS * HIDDEN).map(|at| ((at * 37 % 255) as f32 - 127.0) / 64.0).collect();
+    library.copy_h2d(shared.buffer, &dense.iter().flat_map(|&v| host::bf16(v).to_le_bytes()).collect::<Vec<_>>())?;
+    let mut wrong = Vec::new();
+    for world in [2usize, 4] {
+        for layer in [26, 53] {
+            let read = |name: String| std::fs::read(folder.join(&name)).with_context(|| format!("reading {name}"));
+            let want: Vec<f32> = read(format!("{layer}-reference"))?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            let of = |format: SparkReplyFormat| (0..world).map(|rank| read(format!("{world}-{layer}-{format}-{rank}"))).collect::<Result<Vec<_>>>();
+            let plain = host::sum(Bf16, &of(Bf16)?, HIDDEN);
+            for (format, word, program) in [(Bf16, 0u32, None), (Bf16, 0, Some(&fused)), (Fp8, 1, Some(&fused)), (Nvfp4, 2, Some(&fused))] {
+                let replies = of(format)?;
+                for (plane, reply) in planes.iter().zip(&replies) { library.copy_h2d(plane.buffer, reply)?; }
+                let mut run = |word: u32, rows: usize, dense: bool| -> Result<Vec<u16>> {
+                    mode.bytes_mut()[..4].copy_from_slice(&word.to_le_bytes());
+                    library.copy_h2d(output.buffer, &vec![0xa5; bytes])?;
+                    let mut pointers = [std::ptr::null::<u16>(); MAX_INTAKE_RANKS];
+                    for (pointer, plane) in pointers.iter_mut().zip(&planes[..world]) { *pointer = plane.buffer.ptr.cast(); }
+                    let reduction = ReplyReduction { planes: pointers, ranks: world as u32, hidden: HIDDEN, capacity: ROWS,
+                        fused: program.cloned(), mode: mode.buffer.ptr.cast() };
+                    // SAFETY: planes, mode, output and stream live until the stream has drained; none of them overlap.
+                    unsafe {
+                        reduction.launch(&library, if dense { shared.buffer.ptr.cast() } else { std::ptr::null() },
+                            output.buffer.ptr.cast(), rows, stream.raw())?;
+                        library.cuda_stream_synchronize(stream.raw())?;
+                    }
+                    let mut out = vec![0; bytes];
+                    library.copy_d2h_quiescent(&mut out, output.buffer)?;
+                    ensure!(out[rows * HIDDEN * 2..].iter().all(|&b| b == 0xa5), "{rows} rows write past their output");
+                    Ok(out[..rows * HIDDEN * 2].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+                };
+                let name = format!("{world} Sparks, layer {layer}, {format}, {}", if program.is_some() { "expert_reply_reduce" } else { "native reducer" });
+                let sum = host::sum(format, &replies, HIDDEN);
+                let mut differ = 0;
+                for rows in [64usize, 1, 2, 7, 15, 16, 17, 31, 33, 48, 63] {
+                    for add in [false, true] {
+                        let expected = sum[..rows * HIDDEN].iter().zip(&dense).map(|(&v, &d)| host::bf16(if add { v + d } else { v }));
+                        differ += run(word, rows, add)?.into_iter().zip(expected).filter(|(got, want)| got != want).count();
+                    }
+                }
+                let widen = |bits: Vec<u16>| bits.into_iter().map(|b| f32::from_bits(u32::from(b) << 16)).collect::<Vec<_>>();
+                let got = widen(run(word, ROWS, false)?);
+                let (added, limit) = (error(&got, &plain), match format { Fp8 => FP8_REPLY_LIMIT, Nvfp4 => NVFP4_REPLY_LIMIT, _ => LIMIT });
+                println!("{name}: {differ} values differ from the host, error {:.5}, added to bf16 {added:.5}, limit {limit}", error(&got, &want));
+                if differ > 0 || added.is_nan() || added > limit { wrong.push(name.clone()); }
+                if format != Bf16 {
+                    // The mode word of the other format: every plane is large enough for it.
+                    let other = error(&widen(run(3 - word, ROWS, false)?), &plain);
+                    println!("{name} read as the other format: {other:.5}");
+                    if other <= limit { wrong.push(format!("{name} as the other format")); }
+                }
+            }
+        }
+    }
+    ensure!(wrong.is_empty(), "wrong: {}", wrong.join("; "));
+    Ok(())
+}

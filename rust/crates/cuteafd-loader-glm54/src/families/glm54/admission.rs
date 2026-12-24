@@ -98,6 +98,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     ensure!(capacities.len() == gpus && request.sparks.len() == launch.bank.sparks && launch.bank.cards == gpus,
         "the programs were opened for {gpus} cards and {} Sparks, and the plan has {} and {}", launch.bank.sparks,
         capacities.len(), request.sparks.len());
+    super::routed::check_replies(launch.bank.sparks, request.replies)?;
     ensure!(shape.context <= cfg.max_position_embeddings, "GLM-5.4 has {} positions, not {}", cfg.max_position_embeddings, shape.context);
 
     let context = shape.context as u64;
