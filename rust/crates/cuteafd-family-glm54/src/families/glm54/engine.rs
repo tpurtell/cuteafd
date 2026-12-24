@@ -320,16 +320,21 @@ impl<'a> Engine<'a> {
         })
     }
 
+    /// Tells every GPU that `live` rows of the next step's `bucket` count.
+    fn count_rows(&self, live: usize, bucket: usize) -> Result<()> {
+        // Of all rows, then of those from the 64th on, as a step of its own.
+        let whole = DecodeStepHeader::new(live, bucket, false)?;
+        let rest = DecodeStepHeader { live_rows: whole.stripe2_live_rows, bucket_rows: whole.bucket_rows, ..Default::default() };
+        let headers = [*whole.as_bytes(), *rest.as_bytes()].concat();
+        self.gpus.iter().try_for_each(|gpu| gpu.upload(gpu.live.all.buffer(), &headers))
+    }
+
     /// Uploads the tables of a decode step.
     pub fn begin_decode(&self, window: &WindowPool, spans: &[Span<'_>]) -> Result<Frame> {
         let live = spans.iter().map(|span| span.rows).sum::<usize>();
         ensure!((1..=self.layout.decode_rows).contains(&live), "GLM-5.4 decode step of {live} rows, planned for {}", self.layout.decode_rows);
         let bucket = self.bucket(live);
-        // Of all rows, then of those from the 64th on, as a step of its own.
-        let whole = DecodeStepHeader::new(live, bucket, false)?;
-        let rest = DecodeStepHeader { live_rows: whole.stripe2_live_rows, bucket_rows: whole.bucket_rows, ..Default::default() };
-        let headers = [*whole.as_bytes(), *rest.as_bytes()].concat();
-        for gpu in &self.gpus { gpu.upload(gpu.live.all.buffer(), &headers)?; }
+        self.count_rows(live, bucket)?;
         let tables = (0..self.gpus.len()).map(|gpu| StepTables::decode(&self.layout, window, spans, bucket, gpu)).collect::<Result<_>>()?;
         self.begin(Frame { wave: 0, route: self.decode_route, tables, gathered: None })
     }
@@ -607,10 +612,10 @@ impl<'a> Engine<'a> {
         let gpu = self.lead();
         self.drain()?;
         gpu.projections.poison(gpu.stream.device, value)?;
-        let route = if prefill { Route::Prefill } else { self.decode_route };
+        if !prefill { self.count_rows(rows, rows)?; }
         // SAFETY: the caller drains the stream before it frees or reads them.
-        gpu.stream.device.run(|| unsafe { gpu.projections.launch(&gpu.weights, matrix_shape(&self.cfg, layer, matrix, 1), layer, matrix, route, rows,
-            input, None, output, gpu.stream.raw) })
+        gpu.stream.device.run(|| unsafe { gpu.projections.launch(&gpu.weights, matrix_shape(&self.cfg, layer, matrix, 1), layer, matrix,
+            (!prefill).then_some(gpu.live), rows, input, None, output, gpu.stream.raw) })
     }
 
     /// The whole buffer behind an operand on GPU `n`.
