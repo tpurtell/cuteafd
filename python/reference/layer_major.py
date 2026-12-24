@@ -78,6 +78,8 @@ class LayerState:
             for entry in self.latest["windows"].values():
                 for blob in entry.values():
                     self.verify(blob)
+            # A crash between the last commit and its cleanup must not cost begin() its headroom.
+            self.prune()
 
     def contained(self, name):
         path = self.root / name
@@ -138,10 +140,13 @@ class LayerState:
         sync_directory(self.root / pending["folder"])
         atomic_json(self.root / "latest.json", pending)
         self.latest = pending
-        # Retire what nothing references any more; a folder kept alive by a carried
-        # tensor still gives up its other files (the residual stream of that layer).
-        live = {b["path"] for w in pending["windows"].values() for b in w.values()}
-        folders = {Path(path).parts[0] for path in live} | {pending["folder"]}
+        self.prune()
+
+    def prune(self):
+        """Delete what the committed state does not reference; a folder kept alive by a
+        carried tensor still gives up its other files (the residual stream of that layer)."""
+        live = {b["path"] for w in self.latest["windows"].values() for b in w.values()}
+        folders = {Path(path).parts[0] for path in live}
         for folder in self.root.glob("layer*"):
             if not folder.is_dir():
                 continue

@@ -366,11 +366,13 @@ class _WindowKeys:
         return self.keys
 
 
-def tiled_indexer(official, linear):
-    """The unchanged official indexer on 128 query rows at a time against the whole window's keys.
+def tiled_indexer(official):
+    """The unchanged official indexer on 128 query rows at a time; no shape depends on the text's length.
 
-    Its head-expanded scores are [T, 32, T]; the official cache hook is where a
-    query tile meets all keys, so no official line is rewritten.
+    Keys come from one pass over the window whose linears and norm run on fixed rows.
+    Each query tile is padded to 128 rows and meets the keys below the next multiple of
+    1024, like the attention tiles, through the official cache hook. Otherwise a longer
+    text could round its scores differently and select other tokens at the cutoff.
     """
     from families.mistral_large4.model import stable_index_selection
 
@@ -379,19 +381,31 @@ def tiled_indexer(official, linear):
         import torch.nn.functional as F
         if cache is not None:
             raise ValueError("tiled indexer expects uncached inference")
-        previous, F.linear = F.linear, linear
-        try:
-            with stable_index_selection():
-                try:
-                    official(self, hidden_states, q_resid, position_embeddings, attention_mask, cache=_CaptureKeys())
-                except _Keys as captured:
-                    keys = _WindowKeys(captured.args[0])
-                tiles = [slice(s, s + ROWS) for s in range(0, hidden_states.shape[1], ROWS)]
-                return torch.cat([official(self, hidden_states[:, t], q_resid[:, t],
-                                           tuple(p[:, t] for p in position_embeddings), attention_mask[:, t],
-                                           cache=keys) for t in tiles], dim=1)
-        finally:
-            F.linear = previous
+        length = hidden_states.shape[1]
+        width = min(self.index_topk, length)
+        floor = torch.finfo(attention_mask.dtype).min
+        selected = []
+        with stable_index_selection():
+            try:
+                official(self, hidden_states, q_resid, position_embeddings, attention_mask, cache=_CaptureKeys())
+            except _Keys as captured:
+                keys = captured.args[0]
+            for start in range(0, length, ROWS):
+                count = min(ROWS, length - start)
+                extent = (start // SPAN + 1) * SPAN
+
+                def rows(tensor):
+                    return F.pad(tensor[:, start:start + count], (0, 0, 0, ROWS - count))
+                mask = F.pad(attention_mask[:, start:start + count, :extent],
+                             (0, max(0, extent - length), 0, ROWS - count), value=floor)
+                ids = official(self, rows(hidden_states), rows(q_resid), tuple(rows(p) for p in position_embeddings),
+                               mask, cache=_WindowKeys(F.pad(keys[:, :extent], (0, 0, 0, max(0, extent - length)))))
+                # Ascending ids. Later positions fill a list only when every earlier one is in it,
+                # so the row's own position can stand in for them.
+                own = torch.arange(start, start + count, device=ids.device, dtype=ids.dtype)[None, :, None]
+                ids = torch.minimum(ids[:, :count, :width], own)
+                selected.append(torch.cat([ids, own.expand(1, -1, width - ids.shape[-1])], dim=-1))
+        return torch.cat(selected, dim=1)
     return forward
 
 
@@ -420,20 +434,23 @@ def geometry(reference):
     import torch.nn.functional as F
     import shape_invariant
     from families.mistral_large4.model import fixed_rows
-    previous = (F.linear, F.rms_norm, reference.eager_attention_forward, reference.GlmLoopIndexer.forward,
-                reference.GlmLoopRMSNorm.forward)
+    previous = (F.linear, F.rms_norm, F.layer_norm, reference.eager_attention_forward,
+                reference.GlmLoopIndexer.forward, reference.GlmLoopRMSNorm.forward)
 
     def rms_norm(x, shape):
         return fixed_rows(lambda _, rows: previous[1](rows, shape))(None, x)
-    F.linear, F.rms_norm = shape_invariant.linear, rms_norm
-    reference.eager_attention_forward = causal_tiles(previous[2])
-    reference.GlmLoopIndexer.forward = tiled_indexer(previous[3], previous[0])
-    reference.GlmLoopRMSNorm.forward = fixed_rows(previous[4])
+
+    def layer_norm(x, *args):
+        return fixed_rows(lambda _, rows: previous[2](rows, *args))(None, x)
+    F.linear, F.rms_norm, F.layer_norm = shape_invariant.linear, rms_norm, layer_norm
+    reference.eager_attention_forward = causal_tiles(previous[3])
+    reference.GlmLoopIndexer.forward = tiled_indexer(previous[4])
+    reference.GlmLoopRMSNorm.forward = fixed_rows(previous[5])
     try:
         yield
     finally:
-        (F.linear, F.rms_norm, reference.eager_attention_forward, reference.GlmLoopIndexer.forward,
-         reference.GlmLoopRMSNorm.forward) = previous
+        (F.linear, F.rms_norm, F.layer_norm, reference.eager_attention_forward,
+         reference.GlmLoopIndexer.forward, reference.GlmLoopRMSNorm.forward) = previous
 
 
 def check_gate_epsilon(device):

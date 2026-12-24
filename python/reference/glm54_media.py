@@ -11,7 +11,7 @@ from pathlib import Path
 
 from families.glm54 import model as text
 from fidelity_media import read_fixture
-from glm_flash_media import encode_windows, fill_tower, validate_image_markers
+from glm_flash_media import PREFIX, encode_windows, fill_tower, validate_image_markers
 
 SOURCE_PINS = {
     "models/glm5_next/image_processing_pil_glm5_next.py":
@@ -61,10 +61,8 @@ def provenance(args, manifest):
     return {"snapshot": snapshot_identity(args.snapshot), "tower_dtype": args.tower_dtype, "fixtures": fixtures}
 
 
-def load_tower(snapshot, dtype="bf16"):
+def build_tower(snapshot):
     import torch
-    if dtype not in ("bf16", "fp32"):
-        raise ValueError("unsupported official tower precision")
     reference, config = text.load_official(snapshot)
     vision = config.vision_config
     if vision.out_hidden_size != config.text_config.hidden_size:
@@ -73,10 +71,29 @@ def load_tower(snapshot, dtype="bf16"):
     default = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.float32)
-        tower = reference.GlmLoopVisionModel(vision)
+        return reference.GlmLoopVisionModel(vision)
     finally:
         torch.set_default_dtype(default)
-    return fill_tower(tower, Path(snapshot), dtype)
+
+
+def load_tower(snapshot, dtype="bf16"):
+    if dtype not in ("bf16", "fp32"):
+        raise ValueError("unsupported official tower precision")
+    return fill_tower(build_tower(snapshot), Path(snapshot), dtype)
+
+
+def check_headers(checkpoint):
+    """Every tower tensor's name, shape and dtype, without reading weights."""
+    import torch
+    snapshot_identity(checkpoint.snapshot)
+    image_processor_config(checkpoint.snapshot)
+    with torch.device("meta"):
+        expected = {PREFIX + n: (list(p.shape), "BF16") for n, p in build_tower(checkpoint.snapshot).named_parameters()}
+    present = {name for name in checkpoint.index if name.startswith(PREFIX)}
+    if present != set(expected):
+        raise ValueError(f"unexpected GLM-5.4 tower inventory: {sorted(present ^ set(expected))[:6]}")
+    checkpoint.check(expected)
+    return len(expected)
 
 
 def processor(snapshot):

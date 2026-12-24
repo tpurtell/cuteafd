@@ -4,7 +4,7 @@
 Layers 26-53 run twice. The first pass persists each layer's latent keys/values and
 each indexer's selection beside the residual stream; the second pass reads them.
 Every logical layer is a resume point. ``--check-only`` validates pins and every
-tensor header without reading weights.
+text tensor header (with --media also the tower's) without reading weights.
 """
 from __future__ import annotations
 
@@ -176,7 +176,7 @@ def main():
     parser.add_argument("--media-features-out", type=Path)
     parser.add_argument("--tower-dtype", choices=("bf16", "fp32"), default="bf16")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--check-only", action="store_true", help="pins and headers of all shards, no weights")
+    mode.add_argument("--check-only", action="store_true", help="pins and all text headers, with --media the tower's too; no weights")
     mode.add_argument("--prefix-only", action="store_true", help="qualify the prefix and official arm, then stop")
     mode.add_argument("--pilot-layers", type=int, help="time the first N logical layers; never a golden")
     args = parser.parse_args()
@@ -185,6 +185,9 @@ def main():
     if args.check_only:
         print(f"GLM-5.4 headers: {model.check_all(family.checkpoint, family.reference, family.config)} "
               f"text tensors, {family.layers} logical layers", flush=True)
+        if args.media:
+            import glm54_media
+            print(f"GLM-5.4 headers: {glm54_media.check_headers(family.checkpoint)} tower tensors", flush=True)
         return
     if args.windows is None or args.out is None:
         parser.error("--windows and --out are required")

@@ -84,9 +84,20 @@ def test_layer_state_drops_unreferenced_files_and_loads_only_what_is_read(tmp_pa
         state.save(pending, "w", values, reuse=reuse)
         state.commit(pending)
     assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.glob("*/*")) == ["layer001/w.kv.bin", "layer003/w.hidden.bin"]
+    # A crash after the commit and before its cleanup: the resume deletes what is left over.
+    (tmp_path / "layer002").mkdir()
+    for stale in ("layer002/w.hidden.bin", "layer001/w.hidden.bin"):
+        (tmp_path / stale).write_bytes(b"old")
     resumed = layer_major.LayerState(tmp_path, binding)
+    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.glob("*/*")) == ["layer001/w.kv.bin", "layer003/w.hidden.bin"]
     assert set(resumed.load("w", "cpu", names={"hidden"})) == {"hidden"}
     assert torch.equal(resumed.load("w", "cpu")["kv"], rows + 1)
+    # Damaged state is refused before anything is deleted.
+    (tmp_path / "layer002").mkdir()
+    (tmp_path / "layer003/w.hidden.bin").write_bytes(b"bad")
+    with pytest.raises(ValueError, match="differs"):
+        layer_major.LayerState(tmp_path, binding)
+    assert (tmp_path / "layer002").exists()
 
 
 # --- against the official model ---------------------------------------------------
@@ -239,31 +250,124 @@ def run_adapter(family, windows, *, tiled, change=None):
     return outputs, logits
 
 
-@pytest.mark.parametrize("change", [None, "linears without fixed rows"])
-def test_tiles_do_not_depend_on_what_follows(family, monkeypatch, change):
-    """A longer text leaves the earlier rows bit-identical, as the runner's prefix gate demands.
+DEVICES = ["cpu", "cuda"]
 
-    One thread and multiples of 32 tokens: torch's CPU sigmoid and silu round the last
-    partial vector differently. Everything is selected, so no cutoff is involved.
-    """
+
+@pytest.fixture
+def one_thread():
+    """torch's CPU kernels split work by thread, and sigmoid and silu round the last partial vector differently."""
     import torch
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(threads)
+
+
+def need(device):
+    import torch
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no GPU")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("change", [None, "linears without fixed rows"])
+def test_layers_do_not_depend_on_what_follows(official, snapshot, monkeypatch, one_thread, device, change):
+    """A longer text leaves the earlier rows bit-identical in all layers, with a top-k limit that cuts."""
+    import torch
+    import layer_major
+    from families.glm54.golden import Family
+    need(device)
+    monkeypatch.setattr(layer_major, "DEVICE", device)
     monkeypatch.setattr(glm, "SPAN", 256)
-    monkeypatch.setattr(family.config, "index_topk", 1024)
+    family = Family(snapshot, device)
     if change:
         import shape_invariant
         monkeypatch.setattr(shape_invariant, "linear", shape_invariant._linear)
-    threads = torch.get_num_threads()
-    torch.set_num_threads(1)
-    try:
-        same = []
-        for short, long in ((96, 128), (512, 704)):
-            tokens = random_tokens(long, 9)
-            outputs, _ = run_adapter(family, [{"id": "long", "tokens": tokens}, {"id": "short", "tokens": tokens[:short]}],
-                                     tiled=True)
-            same += [torch.equal(a[:, :short], b) for a, b in zip(outputs["long"], outputs["short"])]
-    finally:
-        torch.set_num_threads(threads)
+    same = []
+    for short, long in ((96, 128), (288, 320), (512, 704), (704, 1216)):  # multiples of 32 for the CPU
+        tokens = random_tokens(long, 9)
+        outputs, _ = run_adapter(family, [{"id": "long", "tokens": tokens}, {"id": "short", "tokens": tokens[:short]}],
+                                 tiled=True)
+        same += [torch.equal(a[:, :short], b) for a, b in zip(outputs["long"], outputs["short"])]
+    print(f"{device}, {change}: {sum(same)}/{len(same)} layer outputs bit-identical")
     assert all(same) is (change is None)
+
+
+def selections(official, device, lengths, tiled):
+    """One release-sized indexer over texts of several lengths: raw scores and selections.
+
+    Tokens repeat a few prototypes with a relative noise of 1e-6 and share one position, so
+    the cutoff falls among scores a few rounding steps apart.
+    """
+    import torch
+    import shape_invariant
+    config = SimpleNamespace(hidden_size=6144, index_n_heads=32, index_head_dim=128, qk_rope_head_dim=64,
+                             index_topk=2048, q_lora_rank=2048)
+    generator = torch.Generator().manual_seed(1)
+    with torch.device("meta"):
+        indexer = official.GlmLoopIndexer(config, 0)
+    for name, value in list(indexer.named_parameters()):
+        data = torch.randn(value.shape, generator=generator) * value.shape[-1] ** -0.5
+        glm.set_tensor(indexer, name, (data + 1 if name == "k_norm.weight" else data).to(device))
+    longest = max(lengths)
+    pick = torch.randint(0, 5, (longest,), generator=generator)
+
+    def draw(width):
+        rows = torch.randn(5, width, generator=generator)[pick]
+        return (rows * (1 + 1e-6 * torch.randn(rows.shape, generator=generator)))[None].to(device)
+    hidden, query = draw(6144), draw(2048)
+    angles = torch.randn(1, 1, 64, generator=generator).expand(1, longest, 64).to(device)
+    captured, original = [], shape_invariant.fixed_index_topk
+
+    def topk(scores, slots):
+        captured.append(scores)
+        return original(scores, slots)
+    results = {}
+    shape_invariant.fixed_index_topk = topk
+    try:
+        with torch.inference_mode():
+            for length in lengths:
+                captured.clear()
+                mask = torch.full((1, length, length), torch.finfo(torch.float32).min, device=device).triu(1)
+                with (glm.geometry if tiled else glm.official_geometry)(official):
+                    ids = indexer(hidden[:, :length], query[:, :length],
+                                  (angles[:, :length].cos(), angles[:, :length].sin()), mask)[0]
+                scores = torch.full((length, length), torch.finfo(torch.float32).min)
+                row = 0
+                for tile in captured:
+                    count, width = min(tile.shape[1], length - row), min(tile.shape[2], length)
+                    scores[row:row + count, :width] = tile[0, :count, :width].cpu()
+                    row += count
+                chosen = torch.zeros(length, length, dtype=torch.bool)
+                chosen.scatter_(1, ids.long().cpu(), True)
+                results[length] = scores.tril(), chosen.tril()
+    finally:
+        shape_invariant.fixed_index_topk = original
+    return results
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("change", [None, "linears without fixed rows", "whole text at once"])
+def test_selection_does_not_depend_on_what_follows(official, monkeypatch, one_thread, device, change):
+    """2,048 of up to 4,200 tokens: the shared rows' scores and selections are identical bit for bit."""
+    import torch
+    need(device)
+    if change == "linears without fixed rows":
+        if device == "cpu":
+            pytest.skip("the CPU product of these widths does not depend on the row count")
+        import shape_invariant
+        monkeypatch.setattr(shape_invariant, "linear", shape_invariant._linear)
+    lengths = (2250, 3000, 3333, 4200)
+    results = selections(official, device, lengths, tiled=change != "whole text at once")
+    scores, chosen = results[lengths[-1]]
+    assert (chosen.sum(-1) == torch.arange(1, 4201).clamp_max(2048)).all()
+    differing = {"scores": 0, "rows": 0}
+    for length in lengths[:-1]:
+        own_scores, own = results[length]
+        differing["scores"] += (own_scores != scores[:length, :length]).sum().item()
+        differing["rows"] += (own != chosen[:length, :length]).any(-1).sum().item()
+    print(f"{device}, {change}: {differing['scores']} scores and {differing['rows']} rows' selections differ")
+    assert (differing == {"scores": 0, "rows": 0}) is (change is None)
 
 
 def error(a, b):
@@ -546,6 +650,24 @@ def test_headers_and_checkpoint_inventory(family, official, snapshot, tmp_path):
         glm.verify_snapshot_pins(snapshot)
 
 
+def test_tower_headers(family, monkeypatch):
+    import glm54_media
+    monkeypatch.setattr(glm54_media, "snapshot_identity", lambda _: {})
+    monkeypatch.setattr(glm54_media, "image_processor_config", lambda _: {})
+    assert glm54_media.check_headers(family.checkpoint) > 0
+    name = next(n for n in family.checkpoint.index if n.startswith("model.visual."))
+    entry = dict(family.checkpoint.descriptor(name))
+    read = family.checkpoint.descriptor
+    family.checkpoint.descriptor = lambda n: {**entry, "dtype": "F16"} if n == name else read(n)
+    with pytest.raises(ValueError, match="dtype"):
+        glm54_media.check_headers(family.checkpoint)
+    family.checkpoint.descriptor = read
+    shard = family.checkpoint.index.pop(name)
+    with pytest.raises(ValueError, match="tower inventory"):
+        glm54_media.check_headers(family.checkpoint)
+    family.checkpoint.index[name] = shard
+
+
 def test_release_headers_match_the_adapter(official):
     """The real checkpoint's names, shapes and dtypes, from the header dump beside the plan."""
     plan = Path("/plan/hf-GLM-5.4-BF16")
@@ -557,7 +679,7 @@ def test_release_headers_match_the_adapter(official):
     headers = {name: entry for shard in json.loads((plan / "headers.json").read_bytes()).values()
                for name, entry in shard.items()}
     family.checkpoint.descriptor = headers.__getitem__
-    assert glm.check_all(family.checkpoint, official, family.config) == 3 + 4 + 3 * 12 + 75 * (11 + 3 * 256 + 3) + 21 * 5 + 0
+    assert glm.check_all(family.checkpoint, official, family.config) == 3 + 4 + 3 * 12 + 75 * (11 + 3 * 256 + 3) + 21 * 5
     assert family.layers == 106
 
 
