@@ -9,6 +9,7 @@ use super::{
     window::WindowPool,
 };
 use crate::shared::{
+    bms_seal::{BmsPageSealer, BmsSeal, SealSite},
     prefill_packing::{self, Limits, MemberOutcome, PackingMode},
     prefill_pipeline::{FfnRoute, Unit},
     prefix::{HostCopyEngine, PrefixArgs, Toggle},
@@ -80,9 +81,9 @@ impl Runner for Units<'_, '_> {
     fn route(&self, logical: usize) -> FfnRoute {
         if self.host.on_card(self.engine.lists.prefill.layers[logical].physical) { FfnRoute::Local } else { FfnRoute::Spark }
     }
-    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<Self::Frame> {
+    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>], ends: &[usize]) -> Result<Self::Frame> {
         if let Some(pair) = self.host.pair() { pair.begin_unit(unit.slot, unit.index, unit.rows.len())?; }
-        Ok((self.engine.begin_prefill(unit.slot, window, spans)?, self.rows.job(unit, false)?))
+        Ok((self.engine.begin_prefill(unit.slot, window, spans, ends)?, self.rows.job(unit, false)?))
     }
     fn run(&mut self, _: &Unit, (frame, job): &mut Self::Frame, ops: Range<usize>) -> Result<()> {
         self.engine.run(frame, ops, &mut Call { engine: self.engine, host: self.host, job })
@@ -404,6 +405,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         }
         Ok(Some(logits))
     }
+    fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { self.engine.lead().bms.is_some().then_some(self) }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { self.engine.bucket(rows) }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
         let contexts = contexts.to_vec();
@@ -474,6 +476,14 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     }
 }
 
+/// The scheduler seals what a round has accepted, before the rows of the next one.
+impl<M> BmsPageSealer for Backend<'_, M> {
+    fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
+        ensure!(site == SealSite::Commit, "GLM-5.4's prefill seals its own pages");
+        self.guarded(|_| self.engine.lead().bms.as_ref().context("GLM-5.4 has no BMS records")?.seal_committed(seals, &self.window.borrow()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,7 +496,7 @@ mod tests {
     fn jobs(set: &Rowset<'_>) -> Vec<(Range<usize>, Job)> {
         let rope = RopePositions::default();
         let spans = set.parts.iter().enumerate().map(|(slot, (rows, start, _))| Span { slot, pages: &[], start: *start, rows: rows.len(), rope: &rope }).collect::<Vec<_>>();
-        units(&spans, &LIMITS, set.logit_rows, 106).unwrap().into_iter().map(|unit| (unit.rows.clone(), set.job(&unit, false).unwrap())).collect()
+        units(&spans, &LIMITS, set.logit_rows, 106, false).unwrap().into_iter().map(|unit| (unit.rows.clone(), set.job(&unit, false).unwrap())).collect()
     }
 
     /// Whatever the units, every wanted row is copied once to its place.

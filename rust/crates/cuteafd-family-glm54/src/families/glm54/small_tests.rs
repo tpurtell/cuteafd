@@ -320,7 +320,7 @@ impl Model<'_> {
         self.window.reserve(slot, start, tokens.len())?;
         let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
         let engine = &self.engine;
-        let frame = if prefill { engine.begin_prefill(0, &self.window, &spans)? } else { engine.begin_decode(&self.window, &spans)? };
+        let frame = if prefill { engine.begin_prefill(0, &self.window, &spans, &[start + tokens.len()])? } else { engine.begin_decode(&self.window, &spans)? };
         let mut host = Host { engine, tokens: tokens.to_vec(), media: prompt.features(start..start + keep), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
         engine.run(&frame, 0..engine.list(&frame).ops.len(), &mut host)?;
         if engine.gpus.len() == 2 {
@@ -512,7 +512,7 @@ impl Model<'_> {
         self.window.reserve(slot, start, tokens.len())?;
         let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
         let engine = &self.engine;
-        let frame = engine.begin_prefill(0, &self.window, &spans)?;
+        let frame = engine.begin_prefill(0, &self.window, &spans, &[rows.end])?;
         if shifted {
             // Only the window reads them. A unit starts with a page, so the row before its first window is on a page that it has.
             ensure!(rows.start.is_multiple_of(PAGE), "a unit from row {} on", rows.start);
@@ -819,7 +819,7 @@ fn engine<'a>(devices: &[Device<'a>], programs: &'a Programs<'a>, manifest: &Val
             step: shape.layout(cfg)?, pair: (gpus == 2).then(|| ContextLayout::new(cfg, &shape)).transpose()? })
     }).collect::<Result<_>>()?;
     let plan = Plan { precision, cache: CacheLayout::new(cfg, gpus, 4 * shape.context / PAGE / gpus, 4, UNIT)?, programs: &resolved,
-        decode_rows: DECODE, prefill_rows: UNIT, context: shape.context };
+        decode_rows: DECODE, prefill_rows: UNIT, context: shape.context, sequences: shape.sequences };
     Engine::new(programs, cfg.clone(), parts, plan, &(0..=13).collect::<Vec<_>>())
 }
 

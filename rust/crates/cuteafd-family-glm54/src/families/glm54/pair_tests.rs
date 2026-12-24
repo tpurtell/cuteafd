@@ -365,7 +365,7 @@ struct Units<'m> { ops: &'m [Op], machine: &'m mut Machine, layout: Layout, toke
 impl Runner for Units<'_> {
     type Frame = (usize, [Rc<Uploads>; 2]);
     fn route(&self, _: usize) -> FfnRoute { if self.sparks { FfnRoute::Spark } else { FfnRoute::Local } }
-    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<Self::Frame> {
+    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>], _: &[usize]) -> Result<Self::Frame> {
         let gathered = Gathered::new(&self.layout, window, &spans[0], STAGING)?;
         let uploads = Rc::new(Uploads { tables: gathered.tables.clone(), gathered: Some(gathered), tokens: self.tokens[unit.rows.clone()].to_vec(), sparks: self.sparks });
         Ok((unit.index, [uploads.clone(), uploads]))

@@ -74,14 +74,16 @@ fn required(cfg: &GlmLoopConfig, gpus: usize, decode_rows: usize) -> Vec<Name> {
         let live = if mode == "decode" { LIVE } else { "" };
         // On two cards a decode step's queries go to both, so each card writes its heads into the combined rows.
         let combined = if gpus == 2 && mode == "decode" { "_context" } else { "" };
-        add(format!("{share}_stage_rank_pack{kv}_m{capacity}{live}"));
+        // The programs that write or read BMS records have no such twin.
+        let records = if cfg.kv_cache.is_bms() { "" } else { live };
+        add(format!("{share}_stage_rank_pack{kv}_m{capacity}{records}"));
         for stage in ["query_rope", "absorb_bf16"] { add(format!("{share}_stage_{stage}{combined}_m{capacity}{live}")); }
         add(format!("{share}_stage_values_bf16_m{capacity}{live}"));
         add(format!("glm54_stage_index_post_m{capacity}{live}"));
         if gpus == 1 || mode == "prefill" {
             // Two cards gather a unit's history on both, and then each runs its heads over all of it.
             add(format!("glm54_index_topk_{mode}_m{capacity}{live}"));
-            for bank in ["", "_loop"] { add(format!("{share}{bank}_sparse_mla_{mode}{kv}_m{capacity}{live}")); }
+            for bank in ["", "_loop"] { add(format!("{share}{bank}_sparse_mla_{mode}{kv}_m{capacity}{records}")); }
         } else {
             add(format!("glm54_scored_index_topk_decode_m{capacity}{live}"));
         }

@@ -480,7 +480,7 @@ struct Units<'h> {
 impl Runner for Units<'_> {
     type Frame = (StepTables, Planes);
     fn route(&self, _: usize) -> FfnRoute { if self.sparks { FfnRoute::Spark } else { FfnRoute::Local } }
-    fn begin(&mut self, _: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<Self::Frame> {
+    fn begin(&mut self, _: &Unit, window: &WindowPool, spans: &[Span<'_>], _: &[usize]) -> Result<Self::Frame> {
         self.flying += 1;
         self.most = self.most.max(self.flying);
         Ok((StepTables::prefill(&self.layout, window, spans)?, Planes::default()))

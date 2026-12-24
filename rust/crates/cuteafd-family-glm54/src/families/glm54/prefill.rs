@@ -2,6 +2,7 @@
 use super::{schedule::Schedule, tables::Span, window::WindowPool};
 use crate::shared::prefill_pipeline::{retained_logits_units, run_prefill_units, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use anyhow::{ensure, Context, Result};
+use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use std::ops::Range;
 
 /// Fewest rows of a unit, as for GLM-5.3.
@@ -13,8 +14,9 @@ pub trait Runner {
     type Frame;
     /// Whether the experts of a logical layer answer later, so that other units run meanwhile.
     fn route(&self, logical: usize) -> FfnRoute;
-    /// Uploads the tables of a unit over `spans` into its slot, which no unit in flight uses.
-    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<Self::Frame>;
+    /// Uploads the tables of a unit over `spans` into its slot, which no unit in flight uses. `ends`: where the call ends for
+    /// each of them.
+    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>], ends: &[usize]) -> Result<Self::Frame>;
     fn run(&mut self, unit: &Unit, frame: &mut Self::Frame, ops: Range<usize>) -> Result<()>;
     /// All launches of the unit are queued. Units end in order.
     fn finish(&mut self, unit: &Unit, frame: Self::Frame) -> Result<()>;
@@ -33,10 +35,14 @@ pub struct Limits {
 
 /// The units of a call: several of one sequence, or one that holds all of several sequences. Never several units of
 /// different sequences: a later unit may write window pages that an earlier one has given up, and only units of one
-/// sequence are certain to go through every layer in order.
-pub fn units(spans: &[Span<'_>], limits: &Limits, logit_rows: usize, layers: usize) -> Result<Vec<Unit>> {
+/// sequence are certain to go through every layer in order. `seals`: with BMS records, a unit that begins inside a page ends
+/// with it at the latest.
+pub fn units(spans: &[Span<'_>], limits: &Limits, logit_rows: usize, layers: usize, seals: bool) -> Result<Vec<Unit>> {
     if let [span] = spans {
-        return Ok(retained_logits_units(span.rows, limits.rows, limits.waves, MIN_ROWS, logit_rows, limits.logit_rows)?.into_iter()
+        let open = span.start % PAGE_ROWS;
+        let lead = if seals && open > 0 && open + span.rows > PAGE_ROWS { PAGE_ROWS - open } else { 0 };
+        let rest = retained_logits_units(span.rows - lead, limits.rows, limits.waves, MIN_ROWS, logit_rows, limits.logit_rows)?;
+        return Ok((lead > 0).then_some(0..lead).into_iter().chain(rest.into_iter().map(|rows| lead + rows.start..lead + rows.end))
             .enumerate().map(|(index, rows)| Unit { index, sequence: 0, segments: Vec::new(), rows, layers: 0..layers,
                 slot: index % limits.waves, barrier: false }).collect());
     }
@@ -83,8 +89,9 @@ impl<R: Runner> PrefillHooks for Hooks<'_, '_, R> {
             self.window.reserve(span.slot, span.start + rows.start, rows.len())?;
             spans.push(Span { start: span.start + rows.start, rows: rows.len(), ..*span });
         }
+        let ends = self.spans.iter().map(|span| span.start + span.rows).collect::<Vec<_>>();
         ensure!(self.frames[unit.slot].is_none(), "GLM-5.4 prefill slot {} is still in flight", unit.slot);
-        self.frames[unit.slot] = Some(self.runner.begin(unit, self.window, &spans)?);
+        self.frames[unit.slot] = Some(self.runner.begin(unit, self.window, &spans, &ends)?);
         self.run(unit, self.schedule.entry.clone())
     }
 
@@ -121,7 +128,7 @@ impl<R: Runner> PrefillHooks for Hooks<'_, '_, R> {
 /// After an error the sequences cannot go on: later units may have taken pages that their next row reads. Their
 /// slots are released once the stream has drained; no other sequence is touched.
 pub fn run<R: Runner>(runner: &mut R, schedule: &Schedule, window: &mut WindowPool, spans: &[Span<'_>], limits: &Limits, logit_rows: usize) -> Result<()> {
-    let units = units(spans, limits, logit_rows, schedule.layers.len())?;
+    let units = units(spans, limits, logit_rows, schedule.layers.len(), schedule.seals())?;
     for (n, span) in spans.iter().enumerate() {
         ensure!(spans[..n].iter().all(|other| other.slot != span.slot), "GLM-5.4 slot {} is twice in a prefill call", span.slot);
     }
@@ -140,7 +147,7 @@ mod tests {
 
     fn spans(rope: &RopePositions, rows: &[usize]) -> Vec<usize> {
         let spans = rows.iter().enumerate().map(|(slot, &rows)| Span { slot, pages: &[], start: 64, rows, rope }).collect::<Vec<_>>();
-        units(&spans, &LIMITS, 1, 106).map_or(Vec::new(), |units| units.iter().map(|unit| unit.rows.len()).collect())
+        units(&spans, &LIMITS, 1, 106, false).map_or(Vec::new(), |units| units.iter().map(|unit| unit.rows.len()).collect())
     }
 
     #[test]
@@ -156,7 +163,7 @@ mod tests {
     #[test]
     fn scored_rows_stay_in_one_unit() {
         let rope = RopePositions::default();
-        let of = |rows, logit_rows| units(&[Span { slot: 0, pages: &[], start: 0, rows, rope: &rope }], &LIMITS, logit_rows, 106);
+        let of = |rows, logit_rows| units(&[Span { slot: 0, pages: &[], start: 0, rows, rope: &rope }], &LIMITS, logit_rows, 106, false);
         assert_eq!(of(2752 + 100, 100).unwrap().len(), 2);
         assert!(of(2752 + 100, 101).is_err());
         assert_eq!(of(2752, 256).unwrap().last().unwrap().rows.end, 2752);

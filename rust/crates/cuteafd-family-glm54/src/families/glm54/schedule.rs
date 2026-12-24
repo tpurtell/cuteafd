@@ -6,8 +6,10 @@
 //! other page. Then decode and prefill have lists of their own ([`Phase`]). Residual, routes and selections of rows are
 //! the same on both, so only halves are exchanged. A wait comes after every push that the other GPU needs to get that
 //! far, and a receive buffer is written again only after an exchange that follows its last use.
+use crate::shared::bms_kernels::WRITER_POINTERS;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_glm54::families::glm54::{GlmLoopConfig, KvBank, LayerPlan, LogicalLayer, TopK};
+use cuteafd_core::KV_BMS_MLA_CHANNELS;
+use cuteafd_loader_glm54::families::glm54::{cache::bms_banks, window::PAGE_ROWS, GlmLoopConfig, KvBank, LayerPlan, LogicalLayer, TopK};
 use std::ops::Range;
 
 /// A weight matrix that a row plane is multiplied with, in whatever form the package stores it.
@@ -98,6 +100,11 @@ pub enum Buf {
     // Program scratch: contents never outlive a launch.
     Scratch,
     TopkScratch,
+    /// BMS records: the BF16 rows of every request's open page for one bank, the slot in there of each row of a step, and
+    /// the BF16 rows of a prefill unit. Windows are banks behind the history.
+    OpenRows(usize),
+    OpenSlots,
+    LaunchRows,
     /// A layer's records: history pages, and in looped layers the window pages behind them.
     Records(usize),
     /// Keys of the `n`-th indexer.
@@ -215,6 +222,9 @@ pub enum Value {
     Gpu,
     /// History pages of the longest sequence, which sizes the program's scratch.
     AdmittedPages,
+    /// Numbers between the open rows of two request slots, and between two launch rows, which only prefill writes.
+    OpenStride(i64),
+    LaunchStride,
     /// Blocks of the launch that quantizes the experts' input.
     QuantizeBlocks,
     Fixed(i32),
@@ -243,6 +253,9 @@ pub enum Op {
     Tap { boundary: usize },
     /// Vocabulary logits of the requested rows of `Input`.
     Head,
+    /// Only in prefill with BMS records: turns the unit's pages of a bank into their final form. Before the attention those
+    /// that are complete; `after` the last one that reads it, the page with which a call ends.
+    Seal { bank: usize, second: bool, after: bool },
     // Two GPUs.
     /// `Hidden` of GPU 0 on GPU 1. Afterwards each has seen all that the other had queued before.
     Share,
@@ -263,7 +276,7 @@ impl Op {
     /// The host, the Sparks or the other GPU take part, so no graph can hold it.
     pub fn joins(&self) -> bool {
         matches!(self, Self::SendExperts { .. } | Self::LandExperts { .. } | Self::Embed | Self::Tap { .. } | Self::Head | Self::Share
-            | Self::Push { .. } | Self::Wait { .. } | Self::Join { .. } | Self::Gather { .. } | Self::Store { .. })
+            | Self::Seal { .. } | Self::Push { .. } | Self::Wait { .. } | Self::Join { .. } | Self::Gather { .. } | Self::Store { .. })
     }
 
     /// The width of the page table is part of the launch.
@@ -361,9 +374,14 @@ struct Builder<'c> {
     cfg: &'c GlmLoopConfig,
     /// On two GPUs.
     phase: Option<Phase>,
+    /// The list seals the pages of BMS records.
+    seals: bool,
     ops: Vec<Op>,
     /// Logical layers whose selection a later cycle uses, in order.
     kept: Vec<usize>,
+    /// History banks, and those that the second pass reads again.
+    histories: usize,
+    reread: Vec<usize>,
 }
 
 impl Builder<'_> {
@@ -393,6 +411,9 @@ impl Builder<'_> {
             KvBank::History { bank } => (bank, Buf::HistorySlots, false),
             KvBank::Window { history, .. } => (history, Buf::WindowSlots, true),
         };
+        // The rows of a page that is still open lie next to the banks in BF16, by banks of their own: the windows follow the
+        // history.
+        let open = match layer.kv { KvBank::History { bank } => bank, KvBank::Window { bank, .. } => self.histories + bank };
         let indexer = match layer.topk { TopK::Indexer { bank } => Some(bank), TopK::From { .. } => None };
         let staged = self.phase == Some(Phase::Prefill);
         let records = if staged { Buf::StagedRecords } else { Buf::Records(bank) };
@@ -403,9 +424,14 @@ impl Builder<'_> {
         self.ops.push(Op::PackRows { columns: 0..q });
         self.project(p, Matrix::KvA, Buf::Input, Buf::Stage);
         self.ops.push(Op::PackRows { columns: q..q + self.cfg.kv_lora_rank + self.cfg.qk_rope_head_dim });
-        self.ops.push(program(Kernel::RankPack, &[("qkv", Buf::RankRows), ("q_norm", weight(Weight::QNorm)),
+        let mut writer = program(Kernel::RankPack, &[("qkv", Buf::RankRows), ("q_norm", weight(Weight::QNorm)),
             ("kv_norm", weight(Weight::KvNorm)), rope[0], ("slots", slots), rope[1], ("q_resid", Buf::QueryResidual),
-            ("cache", records)], &[Value::Rows]));
+            ("cache", records)], &[Value::Rows]);
+        if let (true, Op::Program { pointers, scalars, .. }) = (self.cfg.kv_cache.is_bms(), &mut writer) {
+            pointers.extend(WRITER_POINTERS.iter().copied().zip([Buf::OpenRows(open), Buf::OpenSlots, Buf::LaunchRows]));
+            scalars.extend([Value::OpenStride((bms_banks(self.cfg) * PAGE_ROWS * KV_BMS_MLA_CHANNELS) as i64), Value::LaunchStride]);
+        }
+        self.ops.push(writer);
         self.project(p, Matrix::QB, Buf::QueryResidual, Buf::Stage);
         self.ops.push(program(Kernel::Absorb,
             &[("a", Buf::Stage), ("w", weight(Weight::KeyUp)), ("out", query)], &[Value::Rows]));
@@ -464,8 +490,14 @@ impl Builder<'_> {
                     ("o1", Buf::PartOf { gpu: 1, slot }), ("l1", Buf::MassOf { gpu: 1, slot }), ("sink", Buf::Scratch),
                     ("out", Buf::Attention)], &[Value::Rows])]);
         } else {
+            if self.seals { self.ops.push(Op::Seal { bank, second, after: false }); }
             self.ops.push(program(kernel, &[("q", query), ("kv_cache", records), ("indices", indices),
                 ("lengths", lengths), ("out", Buf::Attention), ("scratch", Buf::Scratch)], &[Value::Rows, Value::PlanRows]));
+        }
+        if self.seals {
+            // The second pass still reads the page with which the first one has ended, and must find it as the first did.
+            if second || !self.reread.contains(&bank) { self.ops.push(Op::Seal { bank, second: false, after: true }); }
+            if second { self.ops.push(Op::Seal { bank, second, after: true }); }
         }
         // Before the join: whoever has waited for that finds the rows stored.
         if staged { self.ops.push(Op::Store { bank, keys: indexer, second }); }
@@ -487,18 +519,23 @@ impl Builder<'_> {
 impl Schedule {
     /// The one list of a single GPU. `taps`: the boundaries whose hidden states a drafter reads, as numbers of logical
     /// layers.
-    pub fn new(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize]) -> Self { Self::build(cfg, plan, taps, None) }
+    pub fn new(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize]) -> Self { Self::build(cfg, plan, taps, None, false) }
+
+    /// The same for prefill: with BMS records it also seals the pages that a unit completes. Decode steps seal theirs after the
+    /// rows are accepted, see [`super::bms::Bms::seal_committed`].
+    pub fn prefill(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize]) -> Self { Self::build(cfg, plan, taps, None, cfg.kv_cache.is_bms()) }
 
     /// The list that both of two GPUs run in `phase`.
-    pub fn pair(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Phase) -> Self { Self::build(cfg, plan, taps, Some(phase)) }
+    pub fn pair(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Phase) -> Self { Self::build(cfg, plan, taps, Some(phase), false) }
 
-    fn build(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Option<Phase>) -> Self {
+    fn build(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Option<Phase>, seals: bool) -> Self {
         let mut kept = plan.layers.iter().filter(|layer| matches!(layer.kv, KvBank::Window { .. }))
             .filter_map(|layer| match layer.topk { TopK::From { logical } => Some(logical), TopK::Indexer { .. } => None })
             .collect::<Vec<_>>();
         kept.sort_unstable();
         kept.dedup();
-        let mut b = Builder { cfg, phase, ops: Vec::new(), kept };
+        let reread = plan.layers.iter().filter_map(|layer| match layer.kv { KvBank::Window { history, .. } => Some(history), KvBank::History { .. } => None }).collect();
+        let mut b = Builder { cfg, phase, seals, ops: Vec::new(), kept, histories: plan.history_banks, reread };
         b.ops.push(Op::Embed);
         if phase.is_some() { b.ops.push(Op::Share); }
         b.ops.push(program(Kernel::RopeRows, &[("rope_positions", Buf::RopePositions), ("axes", Buf::Axes),
@@ -578,6 +615,9 @@ impl Schedule {
         }
         out
     }
+
+    /// Whether units seal the pages of BMS records.
+    pub fn seals(&self) -> bool { self.ops.iter().any(|op| matches!(op, Op::Seal { .. })) }
 
     /// The runs of launches between two joins, in order: what a graph can hold.
     pub fn sections(&self) -> Vec<Range<usize>> {

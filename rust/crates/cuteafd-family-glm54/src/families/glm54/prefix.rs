@@ -2,7 +2,7 @@
 //! belongs to one sequence and its old rows are overwritten, so a snapshot keeps a copy of it, and a hit ends only
 //! where a snapshot was taken.
 use super::{engine::Cache, owners::Owner, window::WindowPool};
-use crate::shared::{memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixCopies, Reader}};
+use crate::shared::{bms_kernels::copy_open_page, memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixCopies, Reader}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
 use cuteafd_engine::{media::RequestMedia, prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixFamily, ReuseRule, TailCopy}};
@@ -50,9 +50,10 @@ fn page_places(layout: &CacheLayout, page: usize) -> impl Iterator<Item = (Regio
 }
 
 /// The parts of a page that its first `rows` rows take, as offsets in the page and bytes: all records, or all keys and
-/// behind the page's keys the scales.
-fn row_parts(layout: &CacheLayout, region: Region, rows: usize) -> Vec<(usize, usize)> {
+/// behind the page's keys the scales. BMS records have headers behind them, for a quarter of the page each, so they go whole.
+fn row_parts(layout: &CacheLayout, region: Region, rows: usize, bms: bool) -> Vec<(usize, usize)> {
     match region {
+        Region::Records if bms => vec![(0, layout.page_bytes)],
         Region::Records => vec![(0, rows * layout.page_bytes / PAGE_ROWS)],
         Region::Keys => {
             let scales = PAGE_ROWS * 4;
@@ -71,10 +72,12 @@ pub struct Prefix<'a> {
     mark_pages: usize,
     /// On each GPU.
     mark_bytes: usize,
+    /// BMS records: where a snapshot has the open page's rows.
+    open_at: Option<usize>,
     slots: usize,
     identity: PrefixIdentity,
-    /// The copies wait for these.
-    _readers: Vec<Rc<Stream<'a>>>,
+    /// By GPU. The copies wait for these.
+    readers: Vec<Rc<Stream<'a>>>,
 }
 
 impl<'a> Prefix<'a> {
@@ -94,10 +97,13 @@ impl<'a> Prefix<'a> {
         let mark_pages = window.borrow().geometry().mark_pages();
         let layout = &caches[0].layout;
         ensure!(caches.iter().all(|cache| cache.layout == *layout), "GLM-5.4's caches differ between the GPUs");
-        ensure!(layout.looped.len() * mark_pages * layout.page_bytes == mark_bytes, "GLM-5.4's snapshots differ from the plan");
+        let windows = layout.looped.len() * mark_pages * layout.page_bytes;
+        // Behind the windows the rows of the open page, which only become records with the page's last row.
+        let open = caches[0].open.as_ref().map(|open| open.segment().extend(windows).context("GLM-5.4 snapshot overflow")).transpose()?;
+        ensure!(open.map_or(windows, |(_, bytes)| bytes) == mark_bytes, "GLM-5.4's snapshots differ from the plan");
         let split = if caches.len() == 1 { KvSplit::Whole } else { KvSplit::Tokens { ranks: caches.len() } };
-        Ok(Self { copies, caches, marks, window, mark_pages, mark_bytes, slots,
-            identity: PrefixIdentity::new("glm54_loop_window_v1", kv).with_split(split), _readers: readers })
+        Ok(Self { copies, caches, marks, window, mark_pages, mark_bytes, slots, open_at: open.map(|(at, _)| at),
+            identity: PrefixIdentity::new("glm54_loop_window_v1", kv).with_split(split), readers })
     }
 
     /// What the host tier copies from and to.
@@ -120,7 +126,8 @@ impl<'a> Prefix<'a> {
         view(self.marks.get(gpu).context("GLM-5.4 keeps no snapshots")?.buffer, slot.0 as usize * self.mark_bytes, self.mark_bytes)
     }
 
-    fn move_window(&self, mark: MarkSlot, slot: usize, capture: bool) -> Result<()> {
+    /// The window of a sequence that ends at `len`, and with BMS records the rows of its open page.
+    fn move_window(&self, mark: MarkSlot, slot: usize, len: usize, capture: bool) -> Result<()> {
         let mut copies = Vec::new();
         for (gpu, cache) in self.caches.iter().enumerate() {
             let mark = self.mark(gpu, mark)?;
@@ -132,7 +139,13 @@ impl<'a> Prefix<'a> {
             }
         }
         // SAFETY: this owner holds both allocations and the streams that the copies are ordered against.
-        unsafe { self.copies.copy_d2d(&copies) }
+        unsafe { self.copies.copy_d2d(&copies)? };
+        for (gpu, open) in self.caches.iter().enumerate().filter_map(|(gpu, cache)| Some((gpu, cache.open.as_ref()?))) {
+            let saved = view(self.mark(gpu, mark)?, self.open_at.context("GLM-5.4's snapshots have no open page")?, open.segment().bytes())?;
+            // SAFETY: as above. Rows of the page behind `len` are zero in the snapshot.
+            unsafe { copy_open_page(&self.copies, self.readers[gpu].device.library, gpu, open.segment(), open.slot(slot)?, saved, len, capture)?; }
+        }
+        Ok(())
     }
 
     fn range(&self, gpu: usize, (region, offset, bytes): (Region, usize, usize)) -> DeviceRange {
@@ -156,7 +169,7 @@ impl PrefixFamily for Prefix<'_> {
             rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena,
             page_owners: if gpus == 1 { PageOwners::Uniform } else { PageOwners::Parity },
-            open_page: cuteafd_core::prefix::OpenPageRows::of(false, false),
+            open_page: cuteafd_core::prefix::OpenPageRows::of(self.open_at.is_some(), true),
         }
     }
 
@@ -172,18 +185,21 @@ impl PrefixFamily for Prefix<'_> {
 
     fn commit_point(&self, placement: &Placement) -> usize { placement.len }
 
+    /// A page of BMS records is written once more when it is full, so nobody shares an open one.
+    fn write_frontier(&self, len: usize) -> usize { if self.open_at.is_some() { cuteafd_core::bms_write_frontier(len) } else { len } }
+
     fn capture(&self, mark: MarkSlot, placement: &Placement, len: usize) -> Result<(), BoxError> {
         // Behind the frontier, rows of the window may be gone.
         if placement.len != len || self.window.borrow().len(placement.slot)? != len {
             return Err(format!("a GLM-5.4 snapshot at {len} of a sequence that ends at {}", placement.len).into());
         }
-        Ok(self.move_window(mark, placement.slot, true)?)
+        Ok(self.move_window(mark, placement.slot, len, true)?)
     }
 
     fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placement, len: usize) -> Result<(), BoxError> {
         if len.div_ceil(PAGE_ROWS) > placement.pages.len() { return Err(format!("{len} GLM-5.4 rows in {} pages", placement.pages.len()).into()); }
         self.window.borrow_mut().restore(placement.slot, len)?;
-        if len > 0 { self.move_window(mark.ok_or("a GLM-5.4 hit without its window")?, placement.slot, false)?; }
+        if len > 0 { self.move_window(mark.ok_or("a GLM-5.4 hit without its window")?, placement.slot, len, false)?; }
         placement.len = len;
         Ok(())
     }
@@ -198,7 +214,7 @@ impl PrefixFamily for Prefix<'_> {
         }
         let copies = page_places(layout, from).zip(page_places(layout, to)).flat_map(|((region, from, _), (_, to, _))| {
             let base = match region { Region::Records => cache.records(), Region::Keys => cache.keys() };
-            row_parts(layout, region, copy.rows).into_iter().map(move |(at, bytes)| Ok((gpu, view(base, to + at, bytes)?, view(base, from + at, bytes)?)))
+            row_parts(layout, region, copy.rows, self.open_at.is_some()).into_iter().map(move |(at, bytes)| Ok((gpu, view(base, to + at, bytes)?, view(base, from + at, bytes)?)))
         }).collect::<Result<Vec<_>>>()?;
         // SAFETY: as in `move_window`; the cache holds a reference to both pages.
         Ok(unsafe { self.copies.copy_d2d(&copies) }?)
@@ -288,8 +304,8 @@ mod tests {
     fn a_tail_takes_the_scales_of_its_keys_along() {
         let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
         let layout = layout(&cfg);
-        assert_eq!(row_parts(&layout, Region::Records, 5), [(0, 5 * 656)]);
-        assert_eq!(row_parts(&layout, Region::Keys, 5), [(0, 5 * 128), (64 * 128, 20)]);
-        assert_eq!(row_parts(&layout, Region::Keys, 64), [(0, 64 * 128), (64 * 128, 256)]);
+        assert_eq!(row_parts(&layout, Region::Records, 5, false), [(0, 5 * 656)]);
+        assert_eq!(row_parts(&layout, Region::Keys, 5, false), [(0, 5 * 128), (64 * 128, 20)]);
+        assert_eq!(row_parts(&layout, Region::Keys, 64, true), [(0, 64 * 128), (64 * 128, 256)]);
     }
 }

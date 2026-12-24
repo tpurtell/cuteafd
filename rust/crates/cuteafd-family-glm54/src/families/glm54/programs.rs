@@ -2,6 +2,7 @@
 use super::schedule::{Buf, Heads, Kernel, Op, Schedule, Shape, Value};
 use crate::shared::launch_grid::Fp8QuantizeGrid;
 use anyhow::{ensure, Context, Result};
+use cuteafd_core::KV_BMS_MLA_CHANNELS;
 use cuteafd_ffi::{programs::{BoundProgram, Programs, Scalar}, LIVE_ROWS_POINTER};
 use cuteafd_loader_glm54::families::glm54::{programs::LIVE, window::PAGE_ROWS, GlmLoopConfig};
 use std::collections::BTreeMap;
@@ -23,8 +24,12 @@ impl Route {
     }
 
     fn capacity(self) -> usize { match self { Self::Decode { capacity } => capacity, Self::Prefill => 4096 } }
-    /// Decode runs the twins that read from the card how many rows of the bucket count.
-    fn twin(self) -> &'static str { match self { Self::Decode { .. } => LIVE, Self::Prefill => "" } }
+    /// Decode runs the twins that read from the card how many rows of the bucket count. The programs of BMS records have none,
+    /// and a step of such a deployment has no rows but its own.
+    fn twin(self, cfg: &GlmLoopConfig, kernel: Kernel) -> &'static str {
+        let records = matches!(kernel, Kernel::RankPack | Kernel::Attention | Kernel::LoopAttention | Kernel::Partial(_) | Kernel::LoopPartial(_));
+        if self == Self::Prefill || cfg.kv_cache.is_bms() && records { "" } else { LIVE }
+    }
     fn mode(self) -> &'static str { match self { Self::Decode { .. } => "decode", Self::Prefill => "prefill" } }
 }
 
@@ -79,7 +84,7 @@ pub fn name(cfg: &GlmLoopConfig, kernel: Kernel, route: Route, rank: Rank) -> St
         Kernel::RouterScores => "glm54_router_scores".into(),
         Kernel::ExpertInput => "glm54_expert_input_quant".into(),
     };
-    name + route.twin()
+    name + route.twin(cfg, kernel)
 }
 
 /// The scalars of one launch. `plan_rows` belongs to the decode attention alone; its prefill export has none.
@@ -95,6 +100,8 @@ pub fn scalars(values: &[Value], shape: &Shape, route: Route, rank: Rank, quanti
         Value::Gpu => int(rank.gpu),
         Value::AdmittedPages => int(rank.admitted_pages),
         Value::QuantizeBlocks => int(quantize_blocks),
+        Value::OpenStride(numbers) => Ok(Scalar::I64(numbers)),
+        Value::LaunchStride => Ok(Scalar::I64(if route == Route::Prefill { KV_BMS_MLA_CHANNELS as i64 } else { 0 })),
         Value::Fixed(value) => Ok(Scalar::I32(value)),
     }).collect()
 }
@@ -119,7 +126,7 @@ impl<'a> Bound<'a> {
             // The one launch of GPU 0 alone runs a program that both have.
             if bound.contains_key(kernel) { continue; }
             let name = name(cfg, *kernel, route, rank);
-            let live = (route != Route::Prefill).then_some(LIVE_ROWS_POINTER);
+            let live = name.ends_with(LIVE).then_some(LIVE_ROWS_POINTER);
             let operands = pointers.iter().map(|&(operand, _)| operand).chain(live).collect::<Vec<_>>();
             // Refuses a manifest whose operands have another order.
             bound.insert(*kernel, programs.bound(&name, &operands).with_context(|| format!("binding {name}"))?);
@@ -161,7 +168,7 @@ impl<'a> Bound<'a> {
         ensure!((1..=self.route.capacity()).contains(&shape.rows), "{} takes up to {} rows, not {}",
             program.spec().name, self.route.capacity(), shape.rows);
         ensure!(live.is_some() == (self.route != Route::Prefill), "{}: only decode counts its rows on the card", program.spec().name);
-        let live = live.map(|rows| Ok(rows.cast_mut().cast()));
+        let live = live.filter(|_| program.spec().name.ends_with(LIVE)).map(|rows| Ok(rows.cast_mut().cast()));
         let pointers = pointers.iter().map(|&(_, buf)| address(buf)).chain(live).collect::<Result<Vec<_>>>()?;
         let scalars = scalars(values, shape, self.route, self.rank, self.quantize.blocks(shape.rows, self.hidden))?;
         // SAFETY: the caller's contract.

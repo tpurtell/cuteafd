@@ -145,7 +145,7 @@ fn collect(tables: &StepTables, job: &super::host::Job, rows: &mut BTreeMap<usiz
 impl Runner for Recorder<'_> {
     type Frame = ();
     fn route(&self, _: usize) -> FfnRoute { FfnRoute::Local }
-    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>]) -> Result<()> {
+    fn begin(&mut self, unit: &Unit, window: &WindowPool, spans: &[Span<'_>], _: &[usize]) -> Result<()> {
         self.units.push(spans[0].start..spans[0].start + spans[0].rows);
         collect(&StepTables::prefill(self.layout, window, spans)?, &self.set.job(unit, false)?, self.rows)
     }
