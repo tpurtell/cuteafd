@@ -359,6 +359,12 @@ fn bms_records_run_on_the_real_buffers() -> Result<()> {
         ensure!(planned == own, "planned {planned:#?}, allocated {own:#?}");
         Ok(())
     })?;
+    // With Sparks others have three units in flight. The plan and the server ask the same function.
+    for (kv, waves, wanted) in [("i4m", None, Some(1)), ("fp8", None, Some(3)), ("i4m", Some("1"), Some(1)), ("i4m", Some("3"), None)] {
+        let line = ["--native-lib", "none", "--snapshot", "none", "--manifest", "none", "--mla-kv-cache", kv].into_iter().chain(waves.into_iter().flat_map(|waves| ["--prefill-waves", waves]));
+        let found = options(line.map(String::from))?.prefill(4);
+        ensure!(found.as_ref().ok().map(|plan| plan.waves) == wanted, "{kv}, {waves:?}: {found:?}");
+    }
     for (gpus, options, what) in [(2, &[][..], "#1239"), (1, &["--prefill-waves", "2"], "PREFILL_WAVES=1"), (1, &["--decode-graphs", "true"], "DECODE_GRAPHS=off")] {
         let error = with(gpus, options).and_then(|deployment| on_fixture(&deployment, true, |_, _, _, _| Ok(()))).err().with_context(|| format!("{options:?} on {gpus} GPUs is accepted"))?;
         ensure!(format!("{error:#}").contains(what), "{error:#}");

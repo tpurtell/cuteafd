@@ -115,3 +115,24 @@ fn a_record_format_needs_its_programs() {
     let error = refusal(&plan(1, 4, |options| options.layout.as_mut().unwrap().mla_kv = MlaKvLayout::I8));
     assert!(error.contains("_kvi8"), "{error}");
 }
+
+/// With BMS records a prefill has one unit in flight, also when nobody says so, and a plan refuses what the engine cannot do.
+#[test]
+fn i4m_records_prefill_one_unit_at_a_time() {
+    use cuteafd_loader_placement::serving_capacity::prefill_waves::{prefill_shape, PrefillOverrides};
+    let waves = |kv| prefill_shape(4, launch::prefill_limits(kv, None).unwrap(), PrefillOverrides::default()).unwrap().waves;
+    assert_eq!([MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8, MlaKvLayout::Fp8].map(waves), [1, 1, 3]);
+    let with = |waves, graphs| refusal(&plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        (layout.mla_kv, layout.prefill_lanes, layout.decode_graphs) = (MlaKvLayout::I4m, waves, graphs);
+    }));
+    let error = with(3, false);
+    assert!(error.contains("one unit at a time with i4m KV, not 3") && error.contains("PREFILL_WAVES=1"), "{error}");
+    let error = with(0, true);
+    assert!(error.contains("DECODE_GRAPHS=off"), "{error}");
+    // Nothing else is in the way than the programs, which this package does not have.
+    for waves in [0, 1] {
+        let error = with(waves, false);
+        assert!(error.contains("_kvi4m") && !error.contains("PREFILL_WAVES"), "{error}");
+    }
+}
