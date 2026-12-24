@@ -4,8 +4,10 @@ use super::*;
 use cuteafd_core::reply_ref::to_bf16;
 use std::{fs::File, ops::Range, os::unix::fs::FileExt};
 
-/// Rows read and decoded at once. Bounds the host memory of one [`Bf16Rows::read_into`] call.
-const CHUNK_ROWS: usize = 1024;
+/// Rows read and decoded at once: whole tiles of every code. Bounds the host memory of one [`Bf16Rows::read_into`] call.
+pub const DECODE_ROWS: usize = 1024;
+/// The most threads a loader decodes one matrix with, each [`DECODE_ROWS`] rows at once.
+pub const DECODE_THREADS: usize = 16;
 const TILE: usize = 16;
 const BLOCK: usize = 128;
 
@@ -220,6 +222,20 @@ impl Bf16Rows {
         Ok(Self { name: name.to_owned(), rows, cols, file, form })
     }
 
+    /// The most host memory that loading a `rows` x `cols` matrix of this kind takes: while opening it the stored and
+    /// the FP32 scales, then the FP32 scales with the bytes read and the BF16 rows of every thread. It needs the
+    /// header only.
+    pub fn host_bytes(kind: &Kind, [rows, cols]: [usize; 2]) -> Result<usize> {
+        let at_once = rows.min(DECODE_THREADS * DECODE_ROWS);
+        let (stored, buffers) = match kind {
+            Kind::Int8Row => (rows.checked_mul(2), at_once.checked_mul(cols).and_then(|n| n.checked_mul(3))),
+            kind => bail!("{kind:?} is not decoded to BF16 rows"),
+        };
+        stored.zip(buffers).zip(rows.checked_mul(4))
+            .and_then(|((stored, buffers), scales)| scales.checked_add(stored.max(buffers)))
+            .context("BF16 row buffers overflow")
+    }
+
     pub fn shape(&self) -> [usize; 2] {
         [self.rows, self.cols]
     }
@@ -238,7 +254,7 @@ impl Bf16Rows {
         );
         ensure!(out.len() == range.len() * self.cols * 2, "{name}: {} output bytes for rows {range:?}", out.len());
         let mut start = range.start;
-        for out in out.chunks_mut(CHUNK_ROWS * self.cols * 2) {
+        for out in out.chunks_mut(DECODE_ROWS * self.cols * 2) {
             let end = start + out.len() / (self.cols * 2);
             self.chunk(start..end, out).with_context(|| format!("{name}: rows {start}..{end}"))?;
             start = end;

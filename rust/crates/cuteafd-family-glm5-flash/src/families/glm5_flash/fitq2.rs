@@ -7,7 +7,7 @@ mod routed;
 use crate::shared::{
     dense_trellis::CoreWeights,
     fitq2_staging::{
-        DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2SourceReader, StagingStats,
+        DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2SourceReader, StagingStats, stage_bf16_rows,
         stage_dense_projections, stage_exact_tensors, stage_routed_layer, take_dense_weights,
     },
     memory::{
@@ -295,8 +295,8 @@ fn solve_split<'a>(
     )
 }
 
-/// Keys inside each layer match GlmfLayer::core. The exact map holds raw
-/// checkpoint views and any prepared attention views under their native arena keys.
+/// Keys inside each layer match GlmfLayer::core. The exact map holds raw checkpoint
+/// views, matrices decoded to BF16 and any prepared attention views under their native arena keys.
 pub struct DenseWeights<'a> {
     pub mtp_routed: Option<DraftBank<'a>>,
     pub head: Option<GlmfHead<'a>>,
@@ -449,7 +449,8 @@ fn load_dense<'a>(
     };
     let weights = take_dense_weights(plan.projections(), &mut exact)?;
     ensure!(
-        exact.len() == plan.exact().len() + plan.packed().len() + 2 * plan.absorptions().len()
+        exact.len() == plan.exact().len() + plan.decoded().len() + plan.packed().len()
+            + 2 * plan.absorptions().len()
             && plan
                 .absorptions()
                 .iter()
@@ -458,6 +459,10 @@ fn load_dense<'a>(
                 .exact()
                 .iter()
                 .all(|t| exact.contains_key(&t.record_name))
+            && plan
+                .decoded()
+                .iter()
+                .all(|d| exact.contains_key(&d.record_name))
             && plan.packed().iter().all(|v| exact.contains_key(&v.name)),
         "GLM Flash FITQ exact views differ from plan"
     );
@@ -482,6 +487,10 @@ fn combined_stats(first: StagingStats, second: StagingStats) -> StagingStats {
 
 fn stage(plan: &DenseRank<'_>, sink: &mut dyn Fitq2ArenaSink) -> Result<StagingStats> {
     let mut peak = stage_exact_tensors(plan.snapshot(), plan.exact(), sink)?;
+    for matrix in plan.decoded() {
+        stage_bf16_rows(&plan.open_rows(matrix)?, &matrix.record_name, sink)?;
+        peak = peak.max(matrix.host);
+    }
     let mut reader = Fitq2SourceReader::new(plan.snapshot());
     for view in plan.packed() {
         let mut dst = 0;
@@ -695,6 +704,88 @@ mod tests {
                 let mut got = vec![0; buf.bytes];
                 library.copy_d2h_quiescent(&mut got, buf)?;
                 assert_eq!(got, host.view_bytes(name)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Both cards' views of a package with an `int8row` embedding are those of the package with the same rows in BF16.
+    #[test]
+    fn glmf_fitq2_int8row_embedding_mounts_as_bf16() -> Result<()> {
+        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{
+            EMBEDDING, generate_fixture_with_codes, store_embedding,
+        };
+        use cuteafd_loader_io::formats::fitq2::{DECODE_ROWS, DECODE_THREADS};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for id in 0..2 {
+            fixture.configure_memory(&library, id, 1 << 30)?;
+        }
+        fixture.immediate_copies(&library)?;
+        // More rows than all threads decode at once, and a short last batch for any number of threads.
+        const VOCAB: usize = DECODE_THREADS * DECODE_ROWS + 1152;
+        let dirs = [tempfile::tempdir_in(fixture.directory())?, tempfile::tempdir_in(fixture.directory())?];
+        let mut rows = Vec::new();
+        for (dir, int8row) in dirs.iter().zip([false, true]) {
+            generate_fixture_with_codes(dir.path(), 256, VOCAB, 0, None, &[&["fq2", "fq3"], &["fq2", "fq3"]], &[])?;
+            rows = store_embedding(dir.path(), int8row);
+        }
+        assert_eq!(rows.len(), VOCAB * 512);
+        let views = [CheckpointView::select(dirs[0].path(), CoreView::Original)?,
+            CheckpointView::select(dirs[1].path(), CoreView::Original)?];
+        for ranks in 1..=2 {
+            for home in 0..ranks {
+                for rank in 0..ranks {
+                    let device = Device { library: &library, id: rank as i32 };
+                    let mount = |view| -> Result<BTreeMap<String, Vec<u8>>> {
+                        let plan = DenseRank::prepared(view, rank, ranks, None, home)?.unwrap();
+                        let arena = DeviceWeightArena::new(device, plan.layout().clone(), crate::shared::memory::TEST_ARENA)?;
+                        let mounted = load_dense(&plan, device, &arena)?;
+                        assert_eq!(mounted.stats.peak_transient_bytes as u64, plan.peak_transient_bytes());
+                        mounted.exact.iter().map(|(name, view)| {
+                            let mut bytes = vec![0; view.buffer.bytes];
+                            library.copy_d2h_quiescent(&mut bytes, view.buffer)?;
+                            Ok((name.clone(), bytes))
+                        }).collect()
+                    };
+                    let [bf16, int8] = [mount(&views[0])?, mount(&views[1])?];
+                    assert!(bf16 == int8, "{ranks} cards, card {rank}, embedding on {home}");
+                    assert!(int8.get(EMBEDDING) == (rank == home).then_some(&rows));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Each card gets the BF16 `fn` matrices as FP32, and the operands that are FP32 already unchanged.
+    #[test]
+    fn glmf_fitq2_bf16_operands_mount_as_fp32() -> Result<()> {
+        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::add_fp32_operands;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for id in 0..2 {
+            fixture.configure_memory(&library, id, 1 << 30)?;
+        }
+        fixture.immediate_copies(&library)?;
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        generate_dense_checkpoint(dir.path())?;
+        let added = add_fp32_operands(dir.path(), "BF16");
+        assert_eq!(added.len(), 14);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        for (ranks, rank) in [(1, 0), (2, 0), (2, 1)] {
+            let device = Device { library: &library, id: rank as i32 };
+            let plan = DenseRank::prepared(&view, rank, ranks, None, 0)?.unwrap();
+            let arena = DeviceWeightArena::new(device, plan.layout().clone(), crate::shared::memory::TEST_ARENA)?;
+            let mounted = load_dense(&plan, device, &arena)?;
+            for (name, stored) in &added {
+                let want: Vec<u8> = if name.ends_with("_fn") {
+                    stored.chunks_exact(2).flat_map(|b| [0, 0, b[0], b[1]]).collect()
+                } else {
+                    stored.clone()
+                };
+                let mut got = vec![0; mounted.exact[name].buffer.bytes];
+                library.copy_d2h_quiescent(&mut got, mounted.exact[name].buffer)?;
+                assert!(got == want, "{name}, card {rank} of {ranks}");
             }
         }
         Ok(())

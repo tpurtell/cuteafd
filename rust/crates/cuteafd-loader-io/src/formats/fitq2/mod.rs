@@ -2,7 +2,7 @@
 mod integrity;
 pub use integrity::parse as unique_json;
 mod rows;
-pub use rows::Bf16Rows;
+pub use rows::{Bf16Rows, DECODE_ROWS, DECODE_THREADS};
 pub mod slots;
 mod storage;
 pub mod transform;

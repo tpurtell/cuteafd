@@ -172,6 +172,7 @@ impl<'a> DenseRank<'a> {
             "glmf/fitq2/mtp".into(),
             projections,
             remaining.into_values().collect(),
+            Vec::new(),
             packed,
             vec![absorption],
             Some(routed),

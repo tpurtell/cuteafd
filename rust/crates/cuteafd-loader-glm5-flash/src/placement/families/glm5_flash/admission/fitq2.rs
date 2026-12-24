@@ -1078,6 +1078,64 @@ mod tests {
         Ok(())
     }
 
+    /// The solver sees an `int8row` embedding at its BF16 size, on either card.
+    #[test]
+    fn glmf_fitq2_int8row_embedding_is_admitted_as_bf16() -> Result<()> {
+        use crate::plan::families::glm5_flash::fitq2::store_embedding;
+        const VOCAB: usize = 8192;
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+        for (dir, int8row) in dirs.iter().zip([false, true]) {
+            generate_with_geometry(dir.path(), 512, VOCAB)?;
+            store_embedding(dir.path(), int8row);
+        }
+        let mut homes = std::collections::BTreeSet::new();
+        for (ranks, loaded) in [(1, 0), (2, 0), (2, 1)] {
+            let admit = |dir: &std::path::Path| -> Result<_> {
+                let source = PlanInput::open_with_families(dir, crate::FAMILIES)?;
+                let view = source.checkpoint().view.as_ref().unwrap();
+                let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+                let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
+                if ranks == 2 {
+                    let Baseline::Planned { loaded_bytes, .. } = &mut input.gpus[loaded].1 else { unreachable!() };
+                    *loaded_bytes += 8 << 30;
+                }
+                input.spark_ranks = 0;
+                input.prefill_lanes = 1;
+                input.drafter_bytes = 0;
+                input.drafter_weights = ResidentWeights(0);
+                input.experts.clear();
+                input.expert_workspace = 0;
+                input.tp2_workspace = [0; 2];
+                let rtx = Rtx {
+                    devices: &[0, 1][..ranks],
+                    policy: Policy::Exact.into(),
+                    requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+                };
+                let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+                let (admitted, plans) = admit_rtx(view, input, 188, rtx, process)?;
+                let decoded = plans.iter().map(|plan| plan.decoded().len()).collect::<Vec<_>>();
+                Ok((admitted, decoded))
+            };
+            let [(bf16, none), (int8, decoded)] = [admit(dirs[0].path())?, admit(dirs[1].path())?];
+            let home = usize::from(embedding_home(&int8.placement));
+            homes.insert((ranks, home));
+            assert!(none.iter().all(|&n| n == 0));
+            assert_eq!(decoded, (0..ranks).map(|rank| usize::from(rank == home)).collect::<Vec<_>>());
+            assert_eq!(bf16.solved.decisions, int8.solved.decisions);
+            let on_cards = |admitted: &AdmittedGlmf| {
+                admitted.solved.facts.allocations.iter()
+                    .filter(|a| matches!(a.location.device, p::Device::Coordinator(_)))
+                    .map(|a| (a.id.clone(), a.bytes, format!("{:?}", a.location))).collect::<Vec<_>>()
+            };
+            assert_eq!(on_cards(&bf16), on_cards(&int8));
+            let table = int8.solved.facts.allocations.iter().filter(|a| a.category == Category::Embedding)
+                .map(|a| a.bytes).collect::<Vec<_>>();
+            assert_eq!(table, [VOCAB as u64 * 512]);
+        }
+        assert_eq!(homes.into_iter().collect::<Vec<_>>(), [(1, 0), (2, 0), (2, 1)]);
+        Ok(())
+    }
+
     #[test]
     fn glmf_fitq2_admit_rtx_routed_int8_decode_policy_and_decode_rows_cap() -> Result<()> {
         let dir = tempfile::tempdir()?;
