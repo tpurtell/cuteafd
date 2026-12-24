@@ -405,3 +405,4 @@ mod tests {
 }
 
 mod group;
+pub use group::register_push_planner;
