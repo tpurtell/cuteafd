@@ -215,6 +215,14 @@ fn host_bytes_cover_opening_and_decoding() {
     assert_eq!(narrow(98_303), 98_303 * 4 + 16_384 * 4 * 3);
     assert_eq!(narrow(98_305), 98_305 * 6);
     assert!(Bf16Rows::host_bytes(&Kind::Int8Row, [usize::MAX, 2]).is_err());
+    // A head also keeps one flag per input. plain8: one FP64 row per thread. fq6: 1.5 bytes read and unpacked per
+    // value, and 16 FP64 rows per thread.
+    let head = |marker, rows| Bf16Rows::host_bytes(&Kind::InputRotated { marker, sign_in: "s".into() }, [rows, 4096]).unwrap();
+    assert_eq!(head(8, 154_880), 154_880 * 4 + 4096 + 16_384 * 4096 * 3 + 16 * 4096 * 8);
+    assert_eq!(head(1046, 154_880), 154_880 * 4 + 4096 + 16_384 * 4096 / 2 * 7 + 16 * 16 * 4096 * 8);
+    let tall = Bf16Rows::host_bytes(&Kind::InputRotated { marker: 8, sign_in: "s".into() }, [1 << 20, 16]).unwrap();
+    assert_eq!(tall, (1 << 20) * 12 + 16); // reading the scales takes more
+    assert!(Bf16Rows::host_bytes(&Kind::InputRotated { marker: 2030, sign_in: "s".into() }, [128, 128]).is_err());
     assert!(Bf16Rows::host_bytes(&Kind::Exact, [128, 128]).is_err());
 }
 
