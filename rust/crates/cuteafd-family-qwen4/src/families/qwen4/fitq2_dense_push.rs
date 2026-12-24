@@ -334,6 +334,29 @@ impl Binding<'_> {
 #[test]
 #[ignore = "requires SparkNest Qwen4 FITQ checkpoint"]
 fn real_spark_fitq2_qwen_dense() -> Result<()> {
+    // Geometry is process-wide. Keep QWEN4_MOE out of the parent test binary,
+    // including when --include-ignored runs the QWEN4 head-split cases.
+    const CHILD: &str = "CUTEAFD_TEST_QWEN4_DENSE_PUSH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "families::qwen4::fitq2_weights::dense_push::real_spark_fitq2_qwen_dense",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.success() && stdout.contains("1 passed"),
+            "Qwen4 dense push child failed ({})\n{stdout}\n{stderr}",
+            output.status,
+        );
+        eprint!("{stderr}");
+        return Ok(());
+    }
     let snapshot =
         std::path::PathBuf::from(std::env::var_os("FITQ_QWEN4_SNAPSHOT").context("snapshot")?);
     let view = CheckpointView::select(&snapshot, CoreView::Original)?;
@@ -616,18 +639,18 @@ fn check_routed_binding(
         rank_set(&opened, rank, plan, host)?;
         let mut wrong = plan.clone();
         wrong.workspace.rows += 1;
-        assert!(
+        assert_eq!(
             rank_set(&opened, rank, &wrong, host)
                 .unwrap_err()
-                .to_string()
-                .contains("preflight")
+                .to_string(),
+            format!(
+                "FITQ 2.0 RTX rank {rank} mount differs from preflight rank, rows, policy or layers"
+            )
         );
         opened.staging.rtx_routed[rank][0].0 = 1;
-        assert!(
-            rank_set(&opened, rank, plan, host)
-                .unwrap_err()
-                .to_string()
-                .contains("layer coverage")
+        assert_eq!(
+            rank_set(&opened, rank, plan, host).unwrap_err().to_string(),
+            "FITQ RTX layer coverage changed"
         );
         opened.staging.rtx_routed[rank][0].0 = 0;
     }
@@ -665,12 +688,12 @@ fn check_routed_binding(
         }
         let result = dense.binding.bind(devices, ranks, Some(targets));
         if extra {
-            assert!(
+            assert_eq!(
                 result
                     .err()
                     .context("accepted extra routed owner")?
-                    .to_string()
-                    .contains("extra committed")
+                    .to_string(),
+                "extra committed FITQ RTX owners"
             );
         } else {
             let pair = result?.routed.context("missing routed target pair")?;
