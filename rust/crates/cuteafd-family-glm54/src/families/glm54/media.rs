@@ -38,10 +38,17 @@ pub struct Vision {
 /// the plan's order.
 pub fn start(options: &Options, view: &CheckpointView, native_lib: &Path, library: &NativeLibrary, devices: &[i32],
     inputs: &Glm54Inputs, solved: &ResolvedPlan) -> Result<Vision> {
+    // First what needs no card.
+    let images = images(view, inputs.cfg.vocab_size)?;
     let tower = inputs.vision.as_ref();
     let ready = Ready::load(options, view.snapshot(), native_lib, library, devices, tower.and_then(|tower| tower.admitted(solved)),
         ImageFamily::Glm54, tower.map_or(0, |tower| tower.media_cache))?;
-    Ok(Vision::new(Glm54Images::from_config(&view.config()?, u32::try_from(inputs.cfg.vocab_size)?)?, ready))
+    Ok(Vision::new(images, ready))
+}
+
+/// The package's image tokens.
+pub(super) fn images(view: &CheckpointView, vocabulary: usize) -> Result<Glm54Images> {
+    Glm54Images::from_config(&view.config()?, u32::try_from(vocabulary)?)
 }
 
 impl Vision {

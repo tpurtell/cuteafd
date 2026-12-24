@@ -282,6 +282,12 @@ pub(crate) enum Commands {
     /// Serve GLM 5.3 Flash (glm5_next) through the OpenAI API on the glmf engine.
     #[command(hide = true)]
     ServeGlmf(crate::families::glm5_flash::serve::ServeArgs),
+    /// Serve GLM-5.4 (glm_loop) through the OpenAI API.
+    #[command(hide = true)]
+    ServeGlm54(crate::families::glm54::serve::ServeArgs),
+    /// Compare a GLM-5.4 launch with itself: one request and a batch, prefill units, decode steps, snapshots.
+    #[command(name = "glm54-golden", hide = true)]
+    Glm54Golden(crate::families::glm54::golden::GoldenArgs),
     /// Serve a GLM 5.x checkpoint (OpenAI-compatible API) over the glm_* programs and Spark experts.
     #[command(hide = true)]
     ServeGlm(crate::families::glm5::serve::ServeArgs),
@@ -1364,7 +1370,7 @@ mod tests {
     fn plan_and_every_serve_command_share_context_syntax() {
         use clap::Parser;
         let mut commands = vec![vec!["cuteafd", "plan", "/model"]];
-        for family in ["serve-native", "serve-dsv4", "serve-glm", "serve-glmf", "serve-mimo",
+        for family in ["serve-native", "serve-dsv4", "serve-glm", "serve-glmf", "serve-glm54", "serve-mimo",
             "serve-qwen4", "serve-qwen35", "serve-kimi", "serve-step5", "serve-muse", "serve-muse-glimmer"] {
             let mut command = vec!["cuteafd", family, "--snapshot", "/model", "--native-lib", "/native.so"];
             if !matches!(family, "serve-qwen35" | "serve-muse-glimmer") { command.extend(["--peers", "127.0.0.1:19441"]); }

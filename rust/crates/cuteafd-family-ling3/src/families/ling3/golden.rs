@@ -4,14 +4,13 @@
 //! ([`startup::with_runtime`]), so its checks hold for the served layout. `--identity`
 //! compares logits and cache bytes across prefill waves, call cuts, decode routes, step
 //! widths and batches; `--resume-at` compares restored prefixes with their source on each
-//! tier ([`identity`]); `--nll` scores published reference windows through both paths with
+//! tier ([`identity`](crate::shared::golden_identity)); `--nll` scores published reference windows through both paths with
 //! the generated-row verdict; `--baseline` compares this launch with an earlier one (the
 //! same rows with the prefix cache off, say). Nothing here runs a drafter: speculative
 //! commit has no owners until a launch mounts one.
-mod identity;
-
 use super::{execution::LingExecution, prefix::{LingPrefix, Placement}, scheduler, serve::{self, ServeArgs}, startup};
 use crate::shared::{
+    golden_identity::{self as identity, Cases, Part, Report, Route, Rows, Runner, Tier},
     golden_scores::{load_published_reference, score_window_direct_tail},
     l2_prefetch::{L2PrefetchArgs, OTHER_DEFAULT},
     prefix::{HostCopyEngine, PrefixArgs},
@@ -23,7 +22,6 @@ use cuteafd_bench::{fidelity::{verdict, Run}, fidelity_dataset, fidelity_precisi
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixFamily, SnapshotKind};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader_ling3::{families::ling3::cache, families::ling3::Ling3Config};
-use identity::{Cases, Part, Report, Route, Rows, Runner, Tier};
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, path::{Path, PathBuf}};
 
@@ -134,9 +132,13 @@ fn cases(args: &GoldenArgs, resolved: &super::options::Resolved, prefix: &Prefix
         .map(|w| w.tokens[..rows].to_vec()).collect::<Vec<_>>();
     ensure!(prompts.len() == count, "the Ling reference has {} windows of {rows} tokens, the checks read {count}",
         prompts.len());
-    let cases = Cases { prompts, prefill: args.prompt_rows, decode, waves: usize::try_from(resolved.prefill.waves)?,
+    let cases = Cases { title: String::new(), graphs: resolved.decode_graphs, page_rows: PAGE_ROWS,
+        // The last two pages of rows: several units, a partial one included.
+        scored: 2 * PAGE_ROWS, cuts_must_match: true, prompts, prefill: args.prompt_rows, decode, waves: usize::try_from(resolved.prefill.waves)?,
         decode_rows: decode, resume_at: args.resume_at.clone(),
         tiers: if prefix.host_cache_bytes.enabled() { vec![Tier::Device, Tier::Host] } else { vec![Tier::Device] } };
+    ensure!(!args.identity || cases.prefilled(count - 1) > 2 * PAGE_ROWS, "--prompt-rows {} is under three pages for every prompt",
+        args.prompt_rows);
     cases.validate(args.identity)?;
     Ok(cases)
 }
@@ -232,7 +234,7 @@ impl Runner for Mounted<'_, '_, '_> {
         let adapter = self.adapter;
         let pool = self.cache()?.0.pool();
         let logits = match route {
-            Route::Graph => adapter.verify_device(s, false, pool)?,
+            Route::Served => adapter.verify_device(s, false, pool)?,
             Route::Eager => adapter.score_device(s, pool)?,
         }.context("a Ling decode step returned no logits")?;
         // Golden steps bypass the shared scheduler's post-commit hook.
@@ -396,7 +398,7 @@ fn run(args: &GoldenArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let mut report = Report::default();
+    let mut report = Report::new("ling3-golden");
     let mut fidelity = Vec::new();
     let request = startup::Request { args: &args.serve, input: &input, cfg: &cfg, resolved, prefix };
     let finished = startup::with_runtime(request, prefetch.as_ref(), |runtime| {

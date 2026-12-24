@@ -4,16 +4,16 @@ use super::{
     catalog::VISION,
     draft::{DraftRequest, LoopDrafter},
     launch::Launch,
-    placement::{spark_links, spark_location, Draft, Glm54Inputs},
+    placement::{spark_links, spark_location, Admitted, Draft, Glm54Inputs, Shortfall},
     LayerPlan, MarkLayout,
 };
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::spark_reply::SparkReplyFormats;
 use cuteafd_loader_placement::placement::{
     graph_reserve::{self, WorkingSet},
-    inventory::{loaded_code_allowance, ProgramSet},
-    planner::{serving::HostPrefixOwners, Baseline, Budget, Context, Location, Phase},
-    reserve, ArchContext, PoolFacts, PoolMemory, ResidentWeights,
+    inventory::loaded_code_allowance,
+    planner::{serving::HostPrefixOwners, Baseline, Budget, Context, Location, Phase, Refusal},
+    reserve, ArchContext, Onboard, PoolFacts, PoolMemory, ResidentWeights,
 };
 use cuteafd_loader_placement::plan::Checkpoint;
 use cuteafd_loader_placement::shared::dense_read::MountLoad;
@@ -98,6 +98,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     ensure!(capacities.len() == gpus && request.sparks.len() == launch.bank.sparks && launch.bank.cards == gpus,
         "the programs were opened for {gpus} cards and {} Sparks, and the plan has {} and {}", launch.bank.sparks,
         capacities.len(), request.sparks.len());
+    super::routed::check_replies(launch.bank.sparks, request.replies)?;
     ensure!(shape.context <= cfg.max_position_embeddings, "GLM-5.4 has {} positions, not {}", cfg.max_position_embeddings, shape.context);
 
     let context = shape.context as u64;
@@ -127,8 +128,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
             .context("the host prefix cache of GLM-5.4 does not fit its quota")?
     };
 
-    let programs = ProgramSet { families: vec!["glm54".into()],
-        names: launch.steps.names.iter().chain(&launch.dense.programs).cloned().collect(), scratch: Vec::new() };
+    let programs = launch.program_set();
     let (mut budgets, mut code) = (Vec::new(), Vec::new());
     for gpu in 0..gpus {
         let location = vec![Location::coordinator(gpu as u8)];
@@ -192,5 +192,61 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         host_prefix: HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota.max(1)) },
         budgets,
         resident_weight_limit: request.resident_weight_limit,
+    })
+}
+
+/// The experts of the smaller package.
+const SMALL_PACKAGE_BITS: f64 = 3.0;
+
+/// A refusal for lack of memory, with what each device lacks and what helps.
+#[derive(Debug)]
+pub struct TooSmall {
+    pub shortfall: Shortfall,
+    pub refusal: Refusal,
+    pub remedy: String,
+}
+
+impl std::fmt::Display for TooSmall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} ({})", self.shortfall, self.refusal) }
+}
+
+impl std::error::Error for TooSmall {}
+
+/// Whether more memory could change the answer.
+fn lacks_memory(refusal: &Refusal) -> bool {
+    matches!(refusal, Refusal::Capacity { .. } | Refusal::PoolExceedsMemoryBound { .. } | Refusal::FullContextShortfall { .. }
+        | Refusal::ResidentWeightLimit { .. })
+}
+
+fn remedy(gpus: usize, sparks: usize, onboard: Onboard, expert_bits: f64) -> String {
+    let layout = match (gpus, sparks) {
+        (_, 0) => "The cards alone can't hold GLM-5.4's experts: add 4 Sparks, or 2 with a second RTX card or the package with 3-bit experts.",
+        (1, 2) if expert_bits > SMALL_PACKAGE_BITS => "Use the GLM-5.4 package with 3-bit experts, 4 Sparks or a second RTX card.",
+        (1, 2) => "Use 4 Sparks or a second RTX card, or lower MAX_CONTEXT, POOL_TOKENS or concurrency.",
+        _ => "Lower MAX_CONTEXT, POOL_TOKENS, PREFILL_ROWS or concurrency.",
+    };
+    match onboard {
+        Onboard::Auto => layout.into(),
+        // All of them on the cards means a launch without Sparks, whatever number the user gives.
+        Onboard::Layers(_) if sparks == 0 => format!("RTX_EXPERT_LAYERS keeps the experts on the cards and Sparks out of the launch: set it to auto. {layout}"),
+        Onboard::Layers(held) => format!("RTX_EXPERT_LAYERS keeps {held} expert layers on the cards: set it to auto. {layout}"),
+    }
+}
+
+/// Solves the launch, for the plan and for the server. A refusal for lack of memory is a [`TooSmall`].
+pub fn admit(launch: &Launch, inputs: &Glm54Inputs, onboard: Onboard, replies: SparkReplyFormats) -> Result<Admitted> {
+    let request = inputs.request(onboard, replies);
+    let refusal = match inputs.admit(request.clone()) {
+        Ok(admitted) => return Ok(admitted),
+        Err(refusal) => refusal,
+    };
+    if !lacks_memory(&refusal) { return Err(refusal.into()); }
+    Err(match inputs.shortfall(request) {
+        Ok(Some(shortfall)) => {
+            let remedy = remedy(inputs.shape.gpus, inputs.sparks, onboard, launch.expert_bits()?);
+            TooSmall { shortfall, refusal, remedy }.into()
+        }
+        // What each device lacks is only an explanation: without it the refusal stands as it is.
+        _ => refusal.into(),
     })
 }

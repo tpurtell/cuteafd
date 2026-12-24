@@ -1,5 +1,5 @@
 //! `cuteafd plan --layout` over a package that has headers only.
-use crate::families::glm54::placement::tests::package;
+use crate::families::glm54::{launch, placement::tests::package};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use cuteafd_loader_plan::plan::{layout::LayoutOptions, encoder::EncoderKind, testing::SimulatedHost, ExpertPlacement, MediaMode, PlanError, PlanInput, PlanOptions, PlanReport};
@@ -44,6 +44,16 @@ fn a_plan_reports_every_device_and_the_host() {
     }
 }
 
+/// The launcher hands the server this decision in place of `auto`.
+#[test]
+fn a_plan_names_the_activations_of_decode() {
+    for (request, runs) in [("auto", "int8"), ("int8", "int8"), ("core:exact,rtx:int8", "core:exact,rtx:int8")] {
+        let report = plan(1, 4, |options| options.layout.as_mut().unwrap().fitq_decode = request.parse().unwrap());
+        let decision = report.exl3_decode.expect(request);
+        assert_eq!((decision.decode.to_string().as_str(), decision.why_exact), (runs, None), "{request}");
+    }
+}
+
 #[test]
 fn what_cannot_run_is_refused_by_name() {
     for (gpus, sparks, reason) in [(1, 0, "rtx0 lacks"), (2, 0, "rtx1 lacks"), (1, 1, "do not fit on 1 Spark")] {
@@ -55,6 +65,11 @@ fn what_cannot_run_is_refused_by_name() {
         assert!(error.contains(part), "{part}: {error}");
     }
     println!("{error}");
+    // The server refuses the same, with the same function.
+    let error = refusal(&plan(1, 4, |options| options.layout.as_mut().unwrap().context_tokens = 1 << 21));
+    assert!(error.contains("has 1048576 positions, not 2097152"), "{error}");
+    assert!(launch::context(131072, 262144).is_err());
+    assert_eq!([0, 1000, 131072].map(|asked| launch::context(131072, asked).unwrap()), [131072, 1000, 131072]);
     // The shared inspection of the package comes before the family's own check, and says it too.
     let error = try_plan("fq4", 2, 3, |_| {}).unwrap_err().to_string();
     assert!(error.contains("for 3 Sparks"), "{error}");
