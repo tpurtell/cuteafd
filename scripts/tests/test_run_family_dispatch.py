@@ -1216,6 +1216,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           checkpoint_source: Path | None = None,
                           execute_workers: bool = False,
                           native_fixture: Path | None = None,
+                          addendum: dict | None = None,
                           stage_qwen4_dflash2: bool = True,
                           launch_timeout: int = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess[str]:
     """Run the real run-family.sh up to its docker calls (docker/ssh/nest/curl are stubs
@@ -1259,6 +1260,8 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         (repo / "scripts" / "build" / "verify-sparkinfer-source.py").write_text("print('test-pin')\n")
     hf = tmp_path / "hf"
     _snapshot(hf, model, family_config, "a" * 40 if native_v41 else "abc")
+    if addendum is not None:
+        (hf / "hub" / f"models--{model.replace('/', '--')}" / "snapshots" / "abc" / "cuteafd.json").write_text(json.dumps(addendum))
     if family_config.get("model_type") == "mimo_v2":
         (hf / "hub" / f"models--{model.replace('/', '--')}" / "snapshots/abc/dflash").mkdir(exist_ok=True)
 
@@ -4775,6 +4778,20 @@ def test_hy4_flash_fitq_plans_and_serves_one_engram_source(tmp_path: Path, keys:
     snapshot = tmp_path / "hf" / "hub" / f"models--{source[0].replace('/', '--')}" / "snapshots" / source[1]
     assert {_kv_flag(line, "--engram-snapshot") for line in (plan, serve)} == {str(snapshot.resolve())}
     assert f"Engram tables: {source[0]}@{source[1]}" in result.stdout
+
+
+def test_hy4_flash_fitq_with_its_own_fp8_tables_starts_without_a_second_checkpoint(tmp_path: Path) -> None:
+    """#1237: nothing else is downloaded, and naming another source is an error."""
+    own = {"engram_fp8": {"format": "fp8"}}
+    result = _family_launch_result(tmp_path / "own", HY4F_FITQ_CONFIG, "test/hy41f-fitq", HY4F_KEYS, addendum=own)
+    assert result.returncode == 0, result.stderr
+    assert "--engram-snapshot" not in result.stderr and "Engram tables:" not in result.stdout
+    result = _family_launch_result(tmp_path / "named", HY4F_FITQ_CONFIG, "test/hy41f-fitq",
+                                   HY4F_KEYS + "ENGRAM_MODEL_ID=test/engram\n", addendum=own)
+    assert result.returncode != 0 and "has its own Engram tables; unset ENGRAM_MODEL_ID" in result.stderr, result.stderr
+    # An addendum that lists no FP8 tables, like that of the published Hy4-flash package, changes nothing.
+    result = _family_launch_result(tmp_path / "without", HY4F_FITQ_CONFIG, "test/hy4f-fitq", HY4F_KEYS, addendum={"source": {}})
+    assert result.returncode != 0 and f"come from {HY4F_ENGRAM[0]}@{HY4F_ENGRAM[1]}, which is missing" in result.stderr, result.stderr
 
 
 @pytest.mark.parametrize("config, keys, error", [
