@@ -3,7 +3,6 @@ use super::{ReadTransform,axial_frequency, ConstantRegion, Result, TensorRead, T
 use cuteafd_core::DType;
 use cuteafd_ffi::vision::{VisionBlock, VisionSpec, NO_VISION_OFFSET};
 use std::{
-    collections::BTreeMap,
     path::Path,
 };
 
@@ -65,14 +64,14 @@ impl TowerSpec {
         let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view_for_role(view, "GLM Flash vision",
             |name| name.starts_with("model.visual."))
             .map_err(|error| VisionError::Unsupported(error.to_string()))?;
-        let tensors: BTreeMap<_, _> = checkpoint.tensors.into_iter().map(|tensor|
-            (tensor.meta.name.clone(), (view.snapshot().join(tensor.shard), tensor.meta))).collect();
+        let tensors = cuteafd_loader_glm5_flash::plan::families::glm5_flash::glm_flash_vision_headers(&checkpoint)
+            .map_err(VisionError::Unsupported)?;
         let mut reads = Vec::new();
         let mut cursor = 0usize;
         let mut put = |name: &str, shape: &[usize], vector: bool, align: bool| -> Result<u64> {
             let full = format!("model.visual.{name}");
-            let (path, metadata) = tensors
-                .get(&full)
+            let &(shard, metadata) = tensors
+                .get(full.as_str())
                 .ok_or_else(|| VisionError::Unsupported(format!("missing {full}")))?;
             if metadata.dtype != DType::Bf16
                 || metadata.shape != shape
@@ -89,7 +88,7 @@ impl TowerSpec {
             let destination = cursor;
             cursor += metadata.byte_length as usize * if vector { 2 } else { 1 };
             reads.push(TensorRead {
-                path: path.clone(),
+                path: view.snapshot().join(shard),
                 metadata: metadata.clone(),
                 destination,
                 transform: if vector {ReadTransform::Bf16ToF32}else{ReadTransform::Direct},
@@ -222,6 +221,40 @@ mod tests {
             spec.image_family(),
             cuteafd_loader_io::media::ImageFamily::GlmFlash
         );
+    }
+    #[test]
+    fn fitq2_vision_resident_bytes_match_the_physical_tower_reads() -> anyhow::Result<()> {
+        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::{
+            glm_flash_vision_resident_weights, glm_flash_vision_tensors,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        let dir = tempfile::tempdir()?;
+        let tower = glm_flash_vision_tensors().into_iter()
+            .map(|(name, shape)| (format!("model.visual.{name}"), shape)).collect::<Vec<_>>();
+        let exacts = tower.iter().map(|(name, shape)| (name.as_str(), "BF16", shape.clone(), -1, "native", 0))
+            .collect::<Vec<_>>();
+        cuteafd_loader_io::formats::fitq2::fixture::generate_sparse_checkpoint(
+            dir.path(), 1, 2, None, &[], &[], &exacts);
+        let path = dir.path().join("config.json");
+        let generated: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let mut cfg = config();
+        cfg["quantization_config"] = generated["quantization_config"].clone();
+        std::fs::write(path, serde_json::to_vec(&cfg)?)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let checkpoint = Checkpoint::open_metadata_view(&view)?;
+        let planned = glm_flash_vision_resident_weights(&checkpoint).map_err(anyhow::Error::msg)?;
+        let spec = TowerSpec::glm_flash_view(&view, 4096)?;
+        assert_eq!(spec.native.weight_bytes, planned);
+        assert_eq!(spec.reads.len(), tower.len());
+        let manifest = view.fitq2().unwrap();
+        for (name, _) in tower {
+            let record = &manifest.records[&name];
+            let data = &record.parts["data"];
+            let read = spec.reads.iter().find(|r| r.metadata.name == data.name).unwrap();
+            assert_eq!(read.path, dir.path().join(&record.shard));
+            assert_eq!(read.metadata.byte_offset, data.byte_offset);
+        }
+        Ok(())
     }
     #[test]
     fn header_plan_fuses_gate_up_and_does_not_open_text_shards() {

@@ -23,6 +23,7 @@ use cuteafd_loader_placement::{
 use std::{path::Path, rc::Rc};
 
 pub struct DraftBank<'a> {
+    block: cuteafd_loader_io::formats::fitq2::A8Block,
     device: Device<'a>,
     layer: usize,
     hidden: usize,
@@ -34,13 +35,16 @@ impl<'a> DraftBank<'a> {
     /// # Safety
     /// The caller must have staged this exact NextN plan into the immutable
     /// arena and verified complete initialization before publishing any views.
+    /// The activation block must come from the same draft manifest as the plan.
     pub unsafe fn mounted(
         plan: &RoutedLayerStaging,
+        block: cuteafd_loader_io::formats::fitq2::A8Block,
         arena: &DeviceWeightArena<'a>,
         stats: StagingStats,
     ) -> Result<Self> {
         let (layer, weights) = draft_views(plan, arena)?;
         Ok(Self {
+            block,
             device: arena.allocation().device,
             layer,
             hidden: plan.hidden,
@@ -66,7 +70,12 @@ impl<'a> DraftBank<'a> {
         self.bank[0].buffer(name)
     }
 
-    fn routed_programs(&self, decode: Policy) -> Result<RoutedPrograms> {
+    /// The dense input and routed experts share the draft package's activation contract.
+    pub fn decode(&self, request: fitq_decode::Request) -> Result<fitq_decode::Decode> {
+        Ok(request.for_a8_block(self.block)?.opt_in())
+    }
+
+    fn routed_programs(&self, package: &Path, decode: Policy) -> Result<RoutedPrograms> {
         match self.abi() {
             Fitq2RoutedAbi::Paired => {
                 let routed = fitq_decode::Decode { core: Policy::Exact, routed: decode };
@@ -79,8 +88,17 @@ impl<'a> DraftBank<'a> {
             }
             // Which codes a slot package decodes in INT8 is for its installed programs to say (`requests_for`).
             Fitq2RoutedAbi::Slots => {
-                let slots = SlotPrograms::for_codes(self.tiers().iter().copied(), true)
+                let mut slots = SlotPrograms::for_codes(self.tiers().iter().copied(), true)
                     .context("GLM Flash NextN slot draft codes")?;
+                // A narrow draft can share the target's wider slot package. Class X
+                // has no C6 exports even when every draft code has a C6 body.
+                if decode == Policy::Exact && slots.c6_decode {
+                    use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+                    use cuteafd_loader_placement::formats::fitq2::Fitq2SlotsRecord;
+                    let meta = routed_capacity_manifest(package, Exl3Codebook::FitqF32, 1, Policy::Exact)?;
+                    let installed = Fitq2SlotsRecord::export_of(&meta)?.context("missing NextN slot record")?;
+                    slots.c6_decode = SlotKernel::C6Decode.serves(installed.package);
+                }
                 Ok(Fitq2RoutedPrograms::Slots(slots).rtx(Policy::Exact, decode))
             }
         }
@@ -96,6 +114,9 @@ impl<'a> DraftBank<'a> {
     /// routed decode exports.
     pub fn requests_for(&self, package: &Path, rows: usize, decode: Policy) -> Result<[usize; 2]> {
         let geometry = ExpertGeometry::GLM5_FLASH;
+        if decode == Policy::Int8 {
+            self.block.require_a8()?;
+        }
         let layout = &self.bank[0].layout;
         let order = ExpertTileOrder::InputMajor;
         let max_rows = if decode == Policy::Int8 {
@@ -112,7 +133,7 @@ impl<'a> DraftBank<'a> {
                 && (1..=max_rows).contains(&rows),
             "expected native whole GLM Flash NextN decode geometry"
         );
-        let programs = self.routed_programs(decode)?;
+        let programs = self.routed_programs(package, decode)?;
         let selection = super::super::fitq2::selection(programs);
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
         for capacity in programs.capacities(row_policy, rows)? {
@@ -180,7 +201,7 @@ impl<'a> DraftBank<'a> {
             self.requests_for(package, rows, decode)? == admitted,
             "NextN expert workspace changed after admission"
         );
-        let programs = self.routed_programs(decode)?;
+        let programs = self.routed_programs(package, decode)?;
         let selection = super::super::fitq2::selection(programs);
         crate::shared::experts::rtx::native::register_stage_inventory(&["glmf"], 1)?;
         validate_layers(&[self.layer], 0)?;

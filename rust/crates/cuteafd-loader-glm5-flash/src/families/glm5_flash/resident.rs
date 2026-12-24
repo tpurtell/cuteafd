@@ -31,6 +31,36 @@ pub fn native_resident(selection: &cuteafd_loader_placement::plan::exlr8::dense:
     }).collect()
 }
 
+/// The table read by the engine is BF16 even when the FITQ manifest
+/// describes a byte matrix and a separate scale per row.
+pub fn embedding_bytes(checkpoint: &Checkpoint, cfg: &GlmNextConfig) -> anyhow::Result<u64> {
+    use crate::plan::families::glm5_flash::fitq2::EMBEDDING;
+    use anyhow::{Context, ensure};
+    use cuteafd_loader_io::formats::fitq2::Kind;
+    if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
+        let record = manifest.records.get(EMBEDDING).context("missing FITQ embedding")?;
+        ensure!(record.layer == -1 && record.shape == [cfg.vocab_size, cfg.hidden],
+            "{EMBEDDING}: invalid FITQ embedding dimensions");
+        let bytes = (cfg.vocab_size as u64).checked_mul(cfg.hidden as u64)
+            .and_then(|n| n.checked_mul(2)).context("FITQ embedding size overflow")?;
+        ensure!(record.kind == Kind::Int8Row || (record.kind == Kind::Exact
+            && record.parts.get("data").is_some_and(|part| part.dtype == DType::Bf16
+                && part.byte_length == bytes && part.shape == record.shape)),
+            "{EMBEDDING}: unsupported FITQ embedding storage");
+        return Ok(bytes);
+    }
+    checkpoint.tensors.iter().find(|t| t.meta.name == EMBEDDING)
+        .map(|t| t.meta.byte_length).with_context(|| format!("GLM Flash resident operand missing: {EMBEDDING}"))
+}
+
+/// FITQ currently stages the table into a selected device arena. It has no
+/// mapped host loading path, and its physical parts are not a BF16 table.
+pub fn require_host_embedding(checkpoint: &Checkpoint) -> anyhow::Result<()> {
+    anyhow::ensure!(checkpoint.view.as_ref().and_then(|v| v.fitq2()).is_none(),
+        "GLM Flash FITQ requires GPU embedding placement");
+    checkpoint.require_untied_embedding(crate::plan::families::glm5_flash::fitq2::EMBEDDING)
+}
+
 /// No tensor data is read. FP8 block scales and FP32 auxiliaries are counted as uploaded, not
 /// as the source checkpoint stores them. Routed experts, media and external drafts are separate.
 pub fn resident_weights(checkpoint: &Checkpoint, cfg: &GlmNextConfig, layers: usize, ranks: usize,
@@ -60,7 +90,7 @@ pub fn resident_weights_placed(checkpoint: &Checkpoint, cfg: &GlmNextConfig, lay
             .ok_or_else(|| format!("GLM Flash operand overflow: {name}")))
     };
     let mut out = vec![GlmfResidentRank::default(); ranks];
-    out[0].embedding = tensor("model.language_model.embed_tokens.weight")?.meta.byte_length.max(256);
+    out[0].embedding = embedding_bytes(checkpoint, cfg).map_err(|e| e.to_string())?.max(256);
     let fp8_ranks = |names: &[String], divisor: usize, row128: bool| -> Result<u64, String> {
         let mut values = 0;
         let mut scales = 0;

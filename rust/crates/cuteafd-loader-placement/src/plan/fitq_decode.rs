@@ -41,6 +41,18 @@ impl Request {
     /// Whether any part asks for int8. `auto` never does: it takes int8 where it runs.
     pub fn int8(self) -> bool { [self.core, self.routed].contains(&Mode::Int8) }
 
+    /// Check a FITQ 2.0 package before choosing dense or routed decode programs.
+    pub fn for_a8_block(self, block: cuteafd_loader_io::formats::fitq2::A8Block) -> Result<Self> {
+        if let Err(why) = block.require_a8() {
+            ensure!(!self.int8(), "{KEY}={self} refused: {why} (checkpoint declares {block:?})");
+            if self != Self::EXACT {
+                tracing::warn!("{KEY}={self} resolved to 16-bit decode: {why} (checkpoint declares {block:?})");
+            }
+            return Ok(Self::EXACT);
+        }
+        Ok(self)
+    }
+
     /// What the launch decodes with when every `auto` part runs `auto`.
     pub fn with_auto(self, auto: Policy) -> Decode {
         let policy = |mode| match mode { Mode::Auto => auto, Mode::Int8 => Policy::Int8, Mode::Exact => Policy::Exact };

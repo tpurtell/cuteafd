@@ -405,7 +405,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
             bank.device().id == device.id && std::ptr::eq(bank.device().library, device.library),
             "NextN bank and input device differ"
         );
-        let requests = bank.requests(package, rows)?;
+        let requests = bank.requests_for(package, rows, input.routed_decode)?;
         let writer = device.run(|| {
             programs.program(
                 &name,
@@ -578,7 +578,7 @@ impl<'w, 'a> MlaProjection<'w, 'a> {
         );
         let experts = self
             .bank
-            .execution(&self.package, self.input.rows, admitted.experts)?;
+            .execution_for(&self.package, self.input.rows, admitted.experts, self.input.routed_decode)?;
         let combine = FusedCombine::new(device.library, ExchangeDtype::Bf16)?;
         let input = self.input.bind(admitted.input)?;
         let buffers = self
