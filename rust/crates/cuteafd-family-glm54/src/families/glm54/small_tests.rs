@@ -8,12 +8,13 @@ use super::{
     weights::{Loaded, Weights},
     window::WindowPool,
 };
-use crate::shared::{memory::{device::Device, weight_arena::DeviceWeightArena}, prefix::view};
+use crate::shared::{memory::{device::Device, weight_arena::DeviceWeightArena}, prefix::view, vision::still};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
+use cuteafd_engine::media::MediaChunk;
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::Path};
@@ -57,9 +58,35 @@ fn stand_in(layer: usize, hidden: usize, topk: usize, wire: &[u8], ids: &[i32], 
     }).collect()
 }
 
+/// The rows of a request, with the positions and features of its images.
+pub(super) struct Prompt {
+    pub(super) tokens: Vec<u32>,
+    pub(super) rope: RopePositions,
+    /// The indices are rows of the request.
+    pub(super) media: MediaChunk,
+}
+
+impl Prompt {
+    fn text(tokens: Vec<u32>) -> Self { Self { tokens, rope: RopePositions::default(), media: MediaChunk::default() } }
+
+    /// The features for the rows `rows`, counted from the first of them.
+    fn features(&self, rows: Range<usize>) -> MediaChunk {
+        let mut out = MediaChunk::default();
+        if self.media.indices.is_empty() { return out; }
+        let each = self.media.features.len() / self.media.indices.len();
+        for (&row, features) in self.media.indices.iter().zip(self.media.features.chunks_exact(each)) {
+            if !rows.contains(&(row as usize)) { continue; }
+            out.indices.push(row - rows.start as u32);
+            out.features.extend_from_slice(features);
+        }
+        out
+    }
+}
+
 struct Host<'e, 'a> {
     engine: &'e Engine<'a>,
     tokens: Vec<u32>,
+    media: MediaChunk,
     /// By boundary.
     states: BTreeMap<usize, Vec<u8>>,
     /// By logical layer.
@@ -78,7 +105,9 @@ impl Host<'_, '_> {
 impl StepHost for Host<'_, '_> {
     fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()> {
         ensure!(self.tokens.len() == rows, "{} tokens for {rows} rows", self.tokens.len());
-        self.engine.lead().weights.embedding()?.embed(&self.tokens, self.engine.lead().wave_buffer(wave, "ids")?, 1, hidden, stream)
+        let lead = self.engine.lead();
+        lead.weights.embedding()?.embed(&self.tokens, lead.wave_buffer(wave, "ids")?, 1, hidden, stream)?;
+        still::inject(&lead.stream, &self.media, lead.wave_buffer(wave, "delta")?, lead.wave_buffer(wave, "select")?, hidden, rows, self.engine.cfg.hidden)
     }
     fn send(&mut self, _: ExpertCall, _: *mut c_void) -> Result<()> { Ok(()) }
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
@@ -92,8 +121,9 @@ impl StepHost for Host<'_, '_> {
             1.0 / self.engine.gpus.len() as f32);
         // Both GPUs choose the same experts.
         if let Some(other) = self.routes.insert(call.logical, ids) { ensure!(call.gpu > 0 && other == self.routes[&call.logical], "layer {}: other routes on GPU {}", call.logical, call.gpu); }
-        // SAFETY: a live buffer with `rows` rows; the call stages the bytes before it returns.
-        unsafe { self.engine.gpus[call.gpu].stream.device.library.copy_h2d_ordered(view(call.out, 0, rows * h * 2)?, &to_bf16(&out), stream) }
+        // The whole buffer, as a later step may have more rows than the first.
+        // SAFETY: a live buffer with room for `rows` rows; the call stages the bytes before it returns.
+        unsafe { self.engine.gpus[call.gpu].stream.device.library.copy_h2d_ordered(call.out, &to_bf16(&out), stream) }
     }
     fn tap(&mut self, boundary: usize, hidden: Buffer, rows: usize, _: *mut c_void) -> Result<()> {
         let state = self.read(0, hidden, rows * self.engine.cfg.hidden * 2)?;
@@ -114,7 +144,7 @@ impl StepHost for Host<'_, '_> {
 }
 
 /// `reference.safetensors`.
-struct Reference { file: File, tensors: Value, base: u64 }
+pub(super) struct Reference { file: File, tensors: Value, base: u64 }
 
 impl Reference {
     fn open(path: &Path) -> Result<Self> {
@@ -124,7 +154,7 @@ impl Reference {
     }
     fn has(&self, name: &str) -> bool { self.tensors.get(name).is_some() }
     /// Rows `rows` of a tensor.
-    fn rows(&self, name: &str, rows: Range<usize>) -> Result<Vec<u8>> {
+    pub(super) fn rows(&self, name: &str, rows: Range<usize>) -> Result<Vec<u8>> {
         let tensor = self.tensors.get(name).with_context(|| format!("the reference has no {name}"))?;
         let at = |n: usize| tensor["data_offsets"][n].as_u64().context("offset");
         let (start, end) = (at(0)?, at(1)?);
@@ -134,7 +164,7 @@ impl Reference {
         self.file.read_exact_at(&mut out, self.base + start + rows.start as u64 * row)?;
         Ok(out)
     }
-    fn tokens(&self) -> Result<Vec<u32>> {
+    pub(super) fn tokens(&self) -> Result<Vec<u32>> {
         let total = self.tensors["tokens"]["shape"][0].as_u64().context("tokens")? as usize;
         Ok(self.rows("tokens", 0..total)?.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap()) as u32).collect())
     }
@@ -241,14 +271,14 @@ impl Model<'_> {
         ((slot * each) as u32..((slot + 1) * each) as u32).collect()
     }
 
-    /// One step over `tokens` from row `start` on; the first `keep` rows are accepted.
-    fn step(&mut self, slot: usize, start: usize, tokens: &[u32], keep: usize, prefill: bool) -> Result<(BTreeMap<usize, Vec<u8>>, Vec<u8>)> {
-        let (pages, rope) = (self.pages(slot), RopePositions::default());
+    /// One step over `tokens` from row `start` of `prompt` on; the first `keep` rows are the prompt's and accepted.
+    fn step(&mut self, slot: usize, start: usize, tokens: &[u32], keep: usize, prefill: bool, prompt: &Prompt) -> Result<(BTreeMap<usize, Vec<u8>>, Vec<u8>)> {
+        let pages = self.pages(slot);
         self.window.reserve(slot, start, tokens.len())?;
-        let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &rope }];
+        let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
         let engine = &self.engine;
         let frame = if prefill { engine.begin_prefill(0, &self.window, &spans)? } else { engine.begin_decode(&self.window, &spans, tokens.len())? };
-        let mut host = Host { engine, tokens: tokens.to_vec(), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
+        let mut host = Host { engine, tokens: tokens.to_vec(), media: prompt.features(start..start + keep), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
         engine.run(&frame, 0..engine.list(&frame).ops.len(), &mut host)?;
         if engine.gpus.len() == 2 {
             // Each card has the whole residual stream, with the same bits.
@@ -263,7 +293,8 @@ impl Model<'_> {
 
     /// The prompt in units and its last 64 rows as decode steps of three kinds, which must all give the same bits: one row a
     /// step, all at once, and drafts of which a part is rejected.
-    fn whole(&mut self, tokens: &[u32]) -> Result<Run> {
+    fn whole(&mut self, prompt: &Prompt) -> Result<Run> {
+        let tokens = &prompt.tokens;
         let (hidden, vocab, total) = (self.engine.cfg.hidden * 2, self.engine.cfg.vocab_size * 4, tokens.len());
         let split = total - DECODE;
         let mut first: Option<Run> = None;
@@ -272,14 +303,14 @@ impl Model<'_> {
             let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
             for start in (0..split).step_by(UNIT) {
                 let rows = start..split.min(start + UNIT);
-                let (states, _) = self.step(slot, start, &tokens[rows.clone()], rows.len(), true)?;
+                let (states, _) = self.step(slot, start, &tokens[rows.clone()], rows.len(), true, prompt)?;
                 for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
             }
             let mut at = split;
             for (rows, keep) in steps {
                 // Rejected rows hold other tokens, as a wrong draft does.
                 let draft = (0..rows).map(|n| if n < keep { tokens[at + n] } else { 16 + (tokens[(at + n) % total] + 1) % 4000 }).collect::<Vec<_>>();
-                let (found, scores) = self.step(slot, at, &draft, keep, false)?;
+                let (found, scores) = self.step(slot, at, &draft, keep, false, prompt)?;
                 for (boundary, state) in found { run.states.entry(boundary).or_default().extend(&state[..keep * hidden]); }
                 run.logits.extend_from_slice(&scores[..keep * vocab]);
                 at += keep;
@@ -293,14 +324,14 @@ impl Model<'_> {
     }
 
     /// One card only: the same rows, with every logical layer started from the reference's state. Errors by boundary.
-    fn layers_alone(&mut self, slot: usize, start: usize, tokens: &[u32], check: &mut Check) -> Result<()> {
-        let (pages, rope, rows) = (self.pages(slot), RopePositions::default(), start..start + tokens.len());
+    fn layers_alone(&mut self, slot: usize, rows: Range<usize>, prompt: &Prompt, check: &mut Check) -> Result<()> {
+        let (pages, start, tokens) = (self.pages(slot), rows.start, &prompt.tokens[rows.clone()]);
         self.window.reserve(slot, start, tokens.len())?;
-        let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &rope }];
+        let spans = [Span { slot, pages: &pages, start, rows: tokens.len(), rope: &prompt.rope }];
         let engine = &self.engine;
         let frame = engine.begin_prefill(0, &self.window, &spans)?;
         let list = engine.list(&frame);
-        let mut host = Host { engine, tokens: tokens.to_vec(), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
+        let mut host = Host { engine, tokens: tokens.to_vec(), media: prompt.features(rows.clone()), states: BTreeMap::new(), routes: BTreeMap::new(), logits: Vec::new() };
         engine.run(&frame, list.entry.clone(), &mut host)?;
         let hidden = engine.cfg.hidden;
         // A blend comes at the start of the layer after it, so such a layer takes the state before the blend.
@@ -326,7 +357,10 @@ fn frame_wave() -> usize { 1 }
 
 #[test]
 #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB, CUTEAFD_GLM54_PROGRAMS (PROGRAMS.json), CUTEAFD_GLM54_SMALL (glm54-mini) and one CUDA GPU"]
-fn a_small_model_matches_the_reference() -> Result<()> {
+fn a_small_model_matches_the_reference() -> Result<()> { matches_reference("", |reference| Ok(Prompt::text(reference.tokens()?))) }
+
+/// The small model on one card against the reference in the subfolder `part`, for the request that `prompt` reads from it.
+pub(super) fn matches_reference(part: &str, prompt: impl Fn(&Reference) -> Result<Prompt>) -> Result<()> {
     let folder = std::path::PathBuf::from(var("CUTEAFD_GLM54_SMALL")?);
     let cfg = testing::small();
     // Not into /tmp: it is as large as the checkpoint.
@@ -340,8 +374,10 @@ fn a_small_model_matches_the_reference() -> Result<()> {
     let core = DenseCore::resolve(&catalog(Kv::Fp8)?, &checkpoint, &testing::dense_programs(), &shape, precision)?;
     let manifest_path = std::path::PathBuf::from(var("CUTEAFD_GLM54_PROGRAMS")?);
     let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
-    let check = Check::open(&folder)?;
+    let compared = folder.join(part);
+    let check = Check::open(&compared)?;
     check.complete()?;
+    let prompt = prompt(&check.reference)?;
     println!("package, plan and {} planted mistakes are ready", check.mistakes.len());
     let (_fixture, library) = cards(1, &manifest)?;
     let programs = library.programs()?.with_manifest(&manifest_path)?;
@@ -363,7 +399,7 @@ fn a_small_model_matches_the_reference() -> Result<()> {
         println!("== {kv} KV");
         let catalog = catalog(kv)?;
         let engine = engine(&devices, &programs, &manifest, &catalog, &checkpoint, &core, &shape, precision)?;
-        faults.extend(compare(engine, &folder)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
+        faults.extend(compare(engine, &compared, &prompt)?.into_iter().map(|fault| format!("{kv} KV: {fault}")));
     }
     conclude(faults)
 }
@@ -448,8 +484,8 @@ fn encoded_core(gpus: usize) -> Result<()> {
         let core = DenseCore::resolve(&testing::open(cfg.clone(), &view)?, &view, &manifest, &shape(gpus), precision)?;
         plans.push((view, core, gpus));
     }
-    let tokens = Reference::open(&folder.join("reference.safetensors"))?.tokens()?;
-    println!("package, plans and {} tokens are ready", tokens.len());
+    let prompt = Prompt::text(Reference::open(&folder.join("reference.safetensors"))?.tokens()?);
+    println!("package, plans and {} tokens are ready", prompt.tokens.len());
     let (_fixture, library) = cards(gpus, &manifest)?;
     let programs = library.programs()?.with_manifest(&manifest_path)?;
     let devices = (0..gpus as i32).map(|id| Device { library: &library, id }).collect::<Vec<_>>();
@@ -460,7 +496,7 @@ fn encoded_core(gpus: usize) -> Result<()> {
             let catalog = testing::open(GlmLoopConfig { kv_cache: kv, ..cfg.clone() }, view)?;
             let engine = engine(&devices[..*gpus], &programs, &manifest, &catalog, view, core, &shape(*gpus), precision)?;
             let window = engine.window_pool(4)?;
-            Model { layers: engine.lists.decode.layers.len(), engine, window }.whole(&tokens)
+            Model { layers: engine.lists.decode.layers.len(), engine, window }.whole(&prompt)
         }).collect::<Result<Vec<_>>>()?.into_iter();
         let (Some(one), Some(two)) = (runs.next(), runs.next()) else { unreachable!() };
         let mut errors = one.states.iter().map(|(boundary, state)| {
@@ -511,7 +547,7 @@ fn engine<'a>(devices: &[Device<'a>], programs: &'a Programs<'a>, manifest: &Val
 }
 
 /// Runs every layer alone and the whole model, and returns what the engine gets wrong.
-fn compare(engine: Engine<'_>, folder: &Path) -> Result<Vec<String>> {
+fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt) -> Result<Vec<String>> {
     let cfg = engine.cfg.clone();
     let window = engine.window_pool(4)?;
     let mut model = Model { layers: engine.lists.decode.layers.len(), engine, window };
@@ -519,20 +555,20 @@ fn compare(engine: Engine<'_>, folder: &Path) -> Result<Vec<String>> {
 
     let mut check = Check::open(folder)?;
     let reference = Reference::open(&folder.join("reference.safetensors"))?;
-    let tokens = reference.tokens()?;
-    let total = tokens.len();
+    let total = prompt.tokens.len();
 
     // Each layer from the reference's state.
     for start in (0..total).step_by(UNIT) {
-        model.layers_alone(0, start, &tokens[start..total.min(start + UNIT)], &mut check)?;
+        model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut check)?;
     }
     println!("each layer alone (all rows, worst row):");
     for (name, error) in &check.errors { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
     println!("share of each planted mistake:");
     for ((mistake, state), share) in &check.shares { println!("  {mistake} {state}: {:.4}", share.value()); }
 
-    let run = model.whole(&tokens)?;
+    let run = model.whole(prompt)?;
     println!("the whole model (all rows, worst row):");
+    let mut faults = check.faults();
     for (boundary, state) in &run.states {
         let (name, mut error) = (format!("hidden.{boundary:02}"), Error::default());
         // In parts, as the states of all rows are large.
@@ -541,11 +577,13 @@ fn compare(engine: Engine<'_>, folder: &Path) -> Result<Vec<String>> {
             error.add(&from_bf16(part), &reference.states(&name, rows)?, cfg.hidden);
         }
         println!("  {name}: {:.5} {:.5}", error.all(), error.worst);
+        // The input of the first layer is only copied.
+        if *boundary == 0 && !(error.worst == 0.0) { faults.push(format!("{name}: the embedded rows differ by {}", error.worst)); }
     }
     let mut scores = Error::default();
     scores.add(&f32s(&run.logits), &reference.states("logits", 0..DECODE)?, cfg.vocab_size);
     println!("  logits: {:.5} {:.5}", scores.all(), scores.worst);
-    Ok(check.faults())
+    Ok(faults)
 }
 
 #[test]

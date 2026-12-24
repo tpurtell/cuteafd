@@ -94,6 +94,10 @@ impl Cards {
                     staging[(unit.window_place(owner) + 2 * n) * PAGE_ROWS..][..PAGE_ROWS].clone_from_slice(&page(&self.own[owner], id as usize));
                 }
             }
+            for (owner, store) in unit.tail.iter().flat_map(|&(owner, stores)| stores.map(|store| (owner, store))) {
+                let block = store.block(PAGE_ROWS, 0, 1);
+                staging[block.to..][..block.bytes].clone_from_slice(&self.own[owner][block.from..][..block.bytes]);
+            }
             for row in 0..rows {
                 for slot in [unit.tables.history_slots[row], unit.tables.window_slots[row]] { staging[slot as usize] = Some((s, start + row)); }
             }
@@ -162,10 +166,13 @@ fn both_gpus_choose_the_same_places_for_a_unit() {
     cards.window.reserve(0, 1000, 700).unwrap();
     let rope = RopePositions::default();
     let unit = Gathered::new(&LAYOUT, &cards.window, &Span { slot: 0, pages: &cards.pages[0], start: 1000, rows: 700, rope: &rope }, STAGING).unwrap();
-    // 1000 rows are 15 pages and a part of one; 1700 are 26 and a part of one.
-    assert_eq!([0, 1].map(|gpu| (unit.pages(gpu, false), unit.pages(gpu, true))), [(8, 14), (8, 13)]);
-    // Rows 873 to 999 are still read: pages 13, 14 and 15.
-    assert_eq!((unit.window[0].len(), unit.window[1].len()), (1, 2));
+    // 1000 rows are 15 pages and a part of one, which is gathered on its own; 1700 are 26 and a part of one.
+    assert_eq!([0, 1].map(|gpu| (unit.pages(gpu, false), unit.pages(gpu, true))), [(8, 14), (7, 13)]);
+    // Rows 873 to 999 are still read: pages 13, 14 and a part of 15.
+    assert_eq!((unit.window[0].len(), unit.window[1].len()), (1, 1));
+    let (owner, [history, window]) = unit.tail.unwrap();
+    assert_eq!((owner, history), (1, Store { from: cards.pages[0][15] as usize / 2, to: 15, first: 0, rows: 40 }));
+    assert_eq!((window.to, window.rows), (STAGING + 2, 40));
     assert_eq!([0, 1].map(|gpu| unit.window_place(gpu)), [STAGING + 1, STAGING]);
     // The first page is half full already; the last is left open.
     assert_eq!(unit.store_history[1][0], Store { from: 15, to: cards.pages[0][15] as usize / 2, first: 40, rows: 24 });

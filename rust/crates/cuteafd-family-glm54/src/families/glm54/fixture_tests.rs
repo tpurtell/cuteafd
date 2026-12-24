@@ -32,15 +32,24 @@ const SPLITS: usize = 12;
 const ELSEWHERE: [&str; 4] = ["glm54.draft.", "glm54.spark", "glm54.mount", "glm54.graphs"];
 
 /// A package of the small model with an encoded core, its programs, and the memory plan of a launch with all experts on the cards.
-struct Deployment { _dir: tempfile::TempDir, launch: Launch, inputs: Glm54Inputs, admitted: Admitted, manifest: Value }
+pub(super) struct Deployment {
+    _dir: tempfile::TempDir,
+    pub(super) launch: Launch,
+    pub(super) inputs: Glm54Inputs,
+    pub(super) admitted: Admitted,
+    pub(super) manifest: Value,
+}
 
 impl Deployment {
-    fn new(gpus: usize) -> Result<Self> {
+    pub(super) fn new(gpus: usize, vision: MediaMode) -> Result<Self> { Self::with(gpus, vision, |_| false) }
+
+    /// The matrices that `exact` names are in BF16.
+    fn with(gpus: usize, vision: MediaMode, exact: fn(&str) -> bool) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let cfg = testing::small();
         let [model, installed] = ["model", "programs"].map(|name| dir.path().join(name));
         for folder in [&model, &installed] { std::fs::create_dir(folder)?; }
-        testing::write_as(&cfg, &model, |_| false, |_| {});
+        testing::write_as(&cfg, &model, exact, |_| {});
         let view = CheckpointView::select(&model, CoreView::Original)?;
         let catalog = testing::open(cfg.clone(), &view)?;
         let path = testing::install(&installed, &cfg, catalog.routed_programs(&view)?, |_| 1 << 20);
@@ -55,7 +64,7 @@ impl Deployment {
         let launch = Launch::open(&view, Arc::new(catalog), &request)?;
         let checkpoint = Checkpoint::open_view(&view)?;
         let inputs = admission::gather(&FactsRequest { checkpoint: &checkpoint, launch: &launch, cards: Cards::Planned(vec![95 * GIB; gpus]),
-            sparks: Vec::new(), explicit_context: false, pool_tokens: Some(16384), target_pool_tokens: None, draft: None, vision: MediaMode::Off,
+            sparks: Vec::new(), explicit_context: false, pool_tokens: Some(16384), target_pool_tokens: None, draft: None, vision,
             vision_replicas: 1, media_cache_bytes: None, host: (256 * GIB, 240 * GIB), host_cache_bytes: None, prefix_entries: 32,
             prefix_mark_budget: GIB, prefix_slots: Some(3), replies: Default::default(), decode_graphs: false, expert_usage: false,
             resident_weight_limit: None })?;
@@ -176,8 +185,8 @@ fn step<'a>(engine: &Engine<'a>, host: &mut Host<'a>, window: &RefCell<super::wi
 /// another size or a name that the plan doesn't know.
 #[test]
 fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
-    for gpus in [1, 2] {
-        let deployment = Deployment::new(gpus)?;
+    for (gpus, vision) in [(1, MediaMode::Off), (1, MediaMode::Rtx(None)), (2, MediaMode::Rtx(None))] {
+        let deployment = Deployment::new(gpus, vision)?;
         let solved = &deployment.admitted.solved;
         on_fixture(&deployment, true, |_, _, engine, mut host| {
             let window = Rc::new(RefCell::new(engine.window_pool(4)?));
@@ -190,9 +199,16 @@ fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
             let mut elsewhere = ELSEWHERE.to_vec();
             // The experts of one GPU have a loader and a check of their own.
             if gpus == 1 { elsewhere.push("glm54.experts."); }
-            let live = solved.facts.allocations.iter().filter(|owner| owner.view.is_none() && owner.lifetime.contains(PlanPhase::Ready, solved.facts.phase_order));
-            let others = live.filter(|owner| !owner.id.starts_with("glm54.") || elsewhere.iter().any(|name| owner.id.starts_with(name)))
+            let live = solved.facts.allocations.iter().filter(|owner| owner.lifetime.contains(PlanPhase::Ready, solved.facts.phase_order));
+            let mut others = live.clone().filter(|owner| owner.view.is_none()).filter(|owner| !owner.id.starts_with("glm54.") || elsewhere.iter().any(|name| owner.id.starts_with(name)))
                 .enumerate().map(|(n, owner)| Receipt { allocation: owner.clone(), address: (n as u64 + 1) << 48 }).collect::<Vec<_>>();
+            // The tower's tensors lie inside of its allocation.
+            for owner in live {
+                let Some(view) = &owner.view else { continue };
+                let Some(address) = others.iter().find(|other| other.allocation.id == view.backing).map(|other| other.address + view.offset) else { continue };
+                others.push(Receipt { allocation: owner.clone(), address });
+            }
+            ensure!(others.iter().any(|other| other.allocation.id.starts_with("glm54/vision.")) == (vision != MediaMode::Off), "{vision:?} and the tower");
             println!("{gpus} GPUs, reported elsewhere: {:?}", others.iter().map(|other| other.allocation.id.as_str()).collect::<Vec<_>>());
             let check = |own: Vec<Owner>| -> Result<()> {
                 let receipts = [owners::receipts(own, solved)?, others.clone()].concat();
@@ -220,7 +236,7 @@ fn every_allocation_has_its_name_and_size_in_the_plan() -> Result<()> {
 #[test]
 fn steps_and_units_run_on_the_real_buffers() -> Result<()> {
     for gpus in [1, 2] {
-        let deployment = Deployment::new(gpus)?;
+        let deployment = Deployment::new(gpus, MediaMode::Off)?;
         on_fixture(&deployment, true, |fixture, library, engine, mut host| {
             fixture.record_program_launches(library)?;
             let window = RefCell::new(engine.window_pool(4)?);
@@ -248,10 +264,25 @@ fn steps_and_units_run_on_the_real_buffers() -> Result<()> {
     Ok(())
 }
 
+/// One card runs an `o_proj` in BF16 beside encoded matrices. Two cards split its inputs, and no program does that in BF16: the
+/// launch is refused before anything is planned.
+#[test]
+fn an_output_projection_in_bf16_runs_on_one_card() -> Result<()> {
+    let exact: fn(&str) -> bool = |name| name.ends_with("self_attn.o_proj.weight");
+    on_fixture(&Deployment::with(1, MediaMode::Off, exact)?, true, |_, _, engine, mut host| {
+        let window = RefCell::new(engine.window_pool(4)?);
+        step(&engine, &mut host, &window, 0, 65, false)?;
+        step(&engine, &mut host, &window, 65, 3, true)
+    })?;
+    let error = format!("{:#}", Deployment::with(2, MediaMode::Off, exact).err().context("two cards take it")?);
+    ensure!(error.contains("o_proj.weight") && error.contains("two cards in BF16"), "{error}");
+    Ok(())
+}
+
 /// The check of the routes only knows that the looped layers run twice because the set-up tells it.
 #[test]
 fn the_route_check_needs_the_calls_of_the_looped_layers() -> Result<()> {
-    let deployment = Deployment::new(2)?;
+    let deployment = Deployment::new(2, MediaMode::Off)?;
     on_fixture(&deployment, false, |_, _, engine, mut host| {
         let window = RefCell::new(engine.window_pool(4)?);
         let error = step(&engine, &mut host, &window, 0, 5, true).err().context("a check of one call per layer accepts two")?;

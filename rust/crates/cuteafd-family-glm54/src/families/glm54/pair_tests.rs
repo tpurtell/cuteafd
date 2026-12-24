@@ -1,7 +1,9 @@
 //! Two GPUs. Each is a queue of its own, and the machine lets either one run ahead as far as the waits allow. So a wait
-//! that is missing, or a buffer that is written before the other GPU has read it, gives wrong rows.
+//! that is missing, or a buffer that is written before the other GPU has read it, gives wrong rows. For the pages, where
+//! wrong timing need not give wrong rows, each GPU also keeps track of what the other one has certainly done.
 use super::*;
 use crate::families::glm54::tables::Gathered;
+use cuteafd_loader_glm54::families::glm54::CacheLayout;
 use std::{collections::VecDeque, rc::Rc};
 
 const STAGING: usize = 16;
@@ -51,6 +53,12 @@ struct Gpu {
     /// Sent to this GPU, and waited for here.
     sent: HashMap<Flag, usize>,
     seen: HashMap<Flag, usize>,
+    /// How many of its own steps, and how many of the other GPU's, are certainly done; and what each flag on its way here says.
+    known: [u64; 2],
+    carried: HashMap<Flag, VecDeque<[u64; 2]>>,
+    /// By row of this GPU's pages (keys or records, bank, slot): this GPU's last step that wrote it, and the other's last that read it.
+    wrote: HashMap<(bool, usize, i64), u64>,
+    read: HashMap<(bool, usize, i64), u64>,
     turns: Turns,
     /// This GPU's best positions, and its parts for both halves of the heads.
     picks: Vec<Vec<(u64, usize)>>,
@@ -60,7 +68,7 @@ struct Gpu {
 
 /// A mistake in how the engine queues a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mistake { OneJoinBuffer, NoMeeting }
+enum Mistake { OneJoinBuffer, NoMeeting, WholeTail }
 
 /// What a unit leaves on GPU 0.
 fn result(planes: &Planes) -> Vec<Out> { (0..planes.logits.len()).map(|row| planes.row(row)).collect() }
@@ -109,10 +117,13 @@ impl Machine {
             let (sent, seen) = (gpu.sent.get(&flag).copied().unwrap_or(0), gpu.seen.entry(flag).or_default());
             if sent <= *seen { return Ok(false); }
             *seen += 1;
+            let known = gpu.carried.get_mut(&flag).and_then(VecDeque::pop_front).context("a flag that nobody sent")?;
+            for (own, other) in gpu.known.iter_mut().zip(known) { *own = (*own).max(other); }
             gpu.queue.pop_front();
             return Ok(true);
         }
         let (unit, uploads, step) = self.gpus[n].queue.pop_front().expect("a step");
+        self.gpus[n].known[n] += 1;
         let mut planes = self.gpus[n].planes.remove(&unit).unwrap_or(Planes { gpu: Some(n), ..Default::default() });
         self.execute(n, &mut planes, &uploads, &step).with_context(|| format!("GPU {n}, unit {unit}: {step:?}"))?;
         if let (Step::Finish(number), 0) = (&step, n) { self.done.insert(*number, result(&planes)); }
@@ -121,7 +132,29 @@ impl Machine {
         Ok(true)
     }
 
-    fn send(&mut self, to: usize, flag: Flag) { *self.gpus[to].sent.entry(flag).or_default() += 1; }
+    fn send(&mut self, to: usize, flag: Flag) {
+        let known = self.gpus[1 - to].known;
+        *self.gpus[to].sent.entry(flag).or_default() += 1;
+        self.gpus[to].carried.entry(flag).or_default().push_back(known);
+    }
+
+    /// GPU `n` reads a row of `owner`'s pages. However fast either is, the owner must have written it before.
+    fn reads(&mut self, n: usize, owner: usize, row: (bool, usize, i64)) -> Result<()> {
+        if n == owner { return Ok(()); }
+        let known = self.gpus[n].known;
+        let wrote = self.gpus[owner].wrote.get(&row).copied().unwrap_or(0);
+        ensure!(wrote <= known[owner], "GPU {owner} may still be writing {row:?}");
+        self.gpus[owner].read.insert(row, known[n]);
+        Ok(())
+    }
+
+    /// GPU `n` writes a row of its own pages. The other one must be done with reading it.
+    fn writes(&mut self, n: usize, row: (bool, usize, i64)) -> Result<()> {
+        let known = self.gpus[n].known;
+        ensure!(self.gpus[n].read.get(&row).copied().unwrap_or(0) <= known[1 - n], "GPU {} may still be reading {row:?}", 1 - n);
+        self.gpus[n].wrote.insert(row, known[n]);
+        Ok(())
+    }
 
     fn execute(&mut self, n: usize, planes: &mut Planes, uploads: &Uploads, step: &Step) -> Result<()> {
         let tables = &uploads.tables;
@@ -150,7 +183,13 @@ impl Machine {
                 return Ok(());
             }
             Step::End => { planes.overwritten(); return Ok(()); }
-            Step::Restore => { self.gpus[n].banks = self.gpus[n].restore.take().context("nothing to restore")?; return Ok(()); }
+            Step::Restore => {
+                let banks = self.gpus[n].restore.take().context("nothing to restore")?;
+                for &(bank, row) in banks.records.keys() { self.writes(n, (false, bank, row))?; }
+                for &(bank, row) in banks.keys.keys() { self.writes(n, (true, bank, row))?; }
+                self.gpus[n].banks = banks;
+                return Ok(());
+            }
             Step::Finish(_) => return Ok(()),
             Step::Wait(_) => unreachable!("handled by the caller"),
         };
@@ -179,16 +218,25 @@ impl Machine {
                 let gathered = uploads.gathered.as_ref().context("a gather outside of prefill")?;
                 for owner in 0..2 {
                     let mut pages = gathered.history[owner][..gathered.pages(owner, second)].iter().enumerate()
-                        .map(|(at, &id)| (id, 2 * at + owner)).collect::<Vec<_>>();
-                    if second { pages.extend(gathered.window[owner].iter().enumerate().map(|(at, &id)| (id, gathered.window_place(owner) + 2 * at))); }
-                    for (id, place) in pages {
-                        for row in 0..PAGE_ROWS as i64 {
+                        .map(|(at, &id)| (id, 2 * at + owner, PAGE_ROWS)).collect::<Vec<_>>();
+                    if second { pages.extend(gathered.window[owner].iter().enumerate().map(|(at, &id)| (id, gathered.window_place(owner) + 2 * at, PAGE_ROWS))); }
+                    // In rows, as the engine copies it in bytes.
+                    let rows = CacheLayout { history_pages: 0, window_pages: 0, page_bytes: PAGE_ROWS, index_page_bytes: 5 * PAGE_ROWS, banks: 0, index_banks: 0, looped: 0..0 };
+                    if let Some((_, block)) = gathered.tail(if second { 3 } else { 0 }, &rows).filter(|&(of, _)| of == owner) {
+                        ensure!(block.from % PAGE_ROWS == 0 && block.to % PAGE_ROWS == 0);
+                        let count = if self.mistake == Some(Mistake::WholeTail) { PAGE_ROWS } else { block.bytes };
+                        pages.push(((block.from / PAGE_ROWS) as i32, block.to / PAGE_ROWS, count));
+                    }
+                    for (id, place, rows) in pages {
+                        for row in 0..rows as i64 {
                             let (from, to) = (i64::from(id) * 64 + row, place as i64 * 64 + row);
                             // What nobody wrote is no longer what another layer left there.
+                            self.reads(n, owner, (false, bank, from))?;
                             let found = self.gpus[owner].banks.records.get(&(bank, from)).copied();
                             let staged = &mut self.gpus[n].banks;
                             match found { Some(x) => { staged.records.insert((STAGED, to), x); } None => { staged.records.remove(&(STAGED, to)); } }
                             let Some(keys) = keys else { continue };
+                            self.reads(n, owner, (true, keys, from))?;
                             let found = self.gpus[owner].banks.keys.get(&(keys, from)).copied();
                             let staged = &mut self.gpus[n].banks;
                             match found { Some(x) => { staged.keys.insert((STAGED, to), x); } None => { staged.keys.remove(&(STAGED, to)); } }
@@ -199,10 +247,12 @@ impl Machine {
             }
             Op::Store { bank, keys, second } => {
                 let gathered = uploads.gathered.as_ref().context("a store outside of prefill")?;
-                let banks = &mut self.gpus[n].banks;
                 for store in if second { &gathered.store_window[n] } else { &gathered.store_history[n] } {
                     for row in store.first..store.first + store.rows {
                         let (from, to) = ((store.from * 64 + row) as i64, (store.to * 64 + row) as i64);
+                        self.writes(n, (false, bank, to))?;
+                        if let Some(keys) = keys { self.writes(n, (true, keys, to))?; }
+                        let banks = &mut self.gpus[n].banks;
                         let record = *banks.records.get(&(STAGED, from)).context("a staged record nobody wrote")?;
                         banks.records.insert((bank, to), record);
                         if let Some(keys) = keys {
@@ -478,6 +528,7 @@ fn wrong_order_between_the_gpus_is_noticed() {
     });
     assert!(!noticed(None, &prefill));
     assert!(noticed(Some(Mistake::OneJoinBuffer), &prefill), "one buffer for all joins");
+    assert!(noticed(Some(Mistake::WholeTail), &prefill), "a page is read while its owner stores rows into it");
 }
 
 /// A restored request: GPU 1 is still writing the pages of the snapshot when GPU 0 starts to gather them.

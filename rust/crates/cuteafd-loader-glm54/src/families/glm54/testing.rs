@@ -145,7 +145,7 @@ fn core_seed(name: &str) -> u32 { name.bytes().fold(0x811c_9dc5, |hash: u32, byt
 fn core_scale(k: usize) -> f32 { 1.5 / (k as f32).sqrt() / CORE_RMS }
 
 /// About how large the values of a matrix of random codes are.
-const CORE_RMS: f32 = 0.67;
+const CORE_RMS: f32 = 0.8;
 
 /// Puts the values of the core matrices that [`write_core`] encodes with the same `keep` into `dir`, a package with all of
 /// them in BF16. Returns the smallest and largest root mean square of a matrix, each times the root of its inputs.

@@ -341,12 +341,12 @@ impl Catalog {
     pub fn vision(&self) -> impl Iterator<Item = (&str, &Tensor)> {
         self.tensors.iter().filter(|(_, t)| t.role == Role::Vision).map(|(name, t)| (name.as_str(), t))
     }
-    /// Refuse what `cards` cards can't run. Two cards split the input of `down_proj`, and only the FITQ programs do
-    /// that. [`Self::dense_slices`] and [`Self::dense_staging`] check it too.
+    /// Refuse what `cards` cards can't run. Two cards split the inputs of `o_proj` and `down_proj`, and only the FITQ
+    /// programs do that. [`Self::dense_slices`] and [`Self::dense_staging`] check it too.
     pub fn check_cards(&self, cards: usize) -> Result<()> {
         ensure!(matches!(cards, 1 | 2), "GLM-5.4 runs on 1 or 2 cards, not on {cards}");
-        for layer in 0..self.cfg.layers {
-            let name = layer_tensor(&self.cfg, layer, Operand::Down);
+        for (layer, operand) in (0..self.cfg.layers).flat_map(|layer| [(layer, Operand::O), (layer, Operand::Down)]) {
+            let name = layer_tensor(&self.cfg, layer, operand);
             ensure!(cards == 1 || self.get(&name)?.stored != Stored::Exact(DType::Bf16),
                 "{name}: no GLM-5.4 program splits this matrix between two cards in BF16; it must be in fq6 or plain8, or \
                  the model must run on one card");
