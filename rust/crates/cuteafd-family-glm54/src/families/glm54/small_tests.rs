@@ -13,7 +13,7 @@ use crate::shared::{memory::{device::{Allocation, Device}, weight_arena::DeviceW
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
+use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, routed, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
@@ -591,8 +591,8 @@ fn poisoned() -> u8 { if rehearsal() { 0 } else { 0x5a } }
 /// The library with its cards, or the stand-in for a rehearsal.
 fn cards(gpus: usize, manifest: &Value) -> Result<(Option<Fixture>, NativeLibrary)> {
     if !rehearsal() {
-        // SAFETY: a library of our own build.
-        let library = unsafe { NativeLibrary::load(var("CUTEAFD_NATIVE_LIB")?)? };
+        // SAFETY: a library of our own build. Without the geometry its helpers would take other rows than ours.
+        let library = unsafe { NativeLibrary::load_for_experts(var("CUTEAFD_NATIVE_LIB")?, routed::GEOMETRY)? };
         library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
         return Ok((None, library));
     }

@@ -27,7 +27,7 @@ use cuteafd_engine::{
 };
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader_glm54::families::glm54::{testing, window::PAGE_ROWS, GlmLoopConfig, LayerPlan, WindowPages};
+use cuteafd_loader_glm54::families::glm54::{routed, testing, window::PAGE_ROWS, GlmLoopConfig, LayerPlan, WindowPages};
 use cuteafd_loader_io::media::{rope::{ImageSpan, RopePositions}, EncoderId, ImageFamily, ImageGrid, PreparedImage, PreprocessId, ProcessorConfig};
 use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
 use cuteafd_loader_plan::plan::MediaMode;
@@ -496,7 +496,7 @@ fn the_tower_starts_as_planned() -> Result<()> {
     let pictures = [large, picture(2, 5, 9), picture(3, 9, 5), small];
     let path = PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
     // SAFETY: a library of our own build.
-    let library = unsafe { NativeLibrary::load(&path)? };
+    let library = unsafe { NativeLibrary::load_for_experts(&path, routed::GEOMETRY)? };
     library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
     let mut vision = start(&Options::default(), &view, &path, &library, &[0], &deployment.inputs, &deployment.admitted.solved)?;
     ensure!(vision.preparer.as_ref().is_some_and(|preparer| preparer.config().max_image_tokens == 8000));
