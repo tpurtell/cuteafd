@@ -202,6 +202,17 @@ int mha_attention(Owner* o,int n) {
   return cudaErrorNotSupported;
 #endif
 }
+// The same attention with the row count as launch data; no 16K patch limit.
+int mha_dynamic_attention(Owner* o,int n) {
+#ifdef CUTEAFD_HAVE_VISION_ATTENTION_AOT
+  vision_lengths<<<1,1,0,o->stream>>>(o->cu_seqlens,n);
+  int e=cudaGetLastError();if(e)return e;
+  return cuteafd_vision_dynamic_attention_launch(o->attention,o->q,o->k,o->v,o->attn,
+    o->lse,o->cu_seqlens,n,1.f/sqrtf(float(o->spec.head_dim)),o->stream);
+#else
+  return cudaErrorNotSupported;
+#endif
+}
 #include "vision_qwen.cuh"
 #if __has_include("vision_glm.cuh")
 #include "vision_glm.cuh"
@@ -332,7 +343,7 @@ static int32_t vision_create_impl(const cuteafd_vision_spec* s, int32_t device, 
     e=cuteafd_vision_attention_create_entry(s->head_dim,0,group,&o->attention);if(e)return fail(e);
   } else if(s->abi_version==2 || s->perception) {
     const char* group=s->perception ? (s->reserved==6 ? (s->output_width==2304 ? "pe_inkling2_mini" : "pe_inkling2") : "pe_step5") :
-      (s->reserved==5 ? "muse" : (s->reserved==4 ? "pixtral" : ""));
+      (s->reserved==5 ? "muse" : (s->reserved==4 ? "pixtral" : s->reserved==3 && s->merger_width==6144 ? "tower_glm54" : ""));
     e=cuteafd_vision_attention_create_entry(s->head_dim,0,group,&o->attention);if(e)return fail(e);
     if(s->reserved==5) {
       e=cuteafd_vision_attention_create_entry(s->head_dim,1,group,&o->window_attention);if(e)return fail(e);

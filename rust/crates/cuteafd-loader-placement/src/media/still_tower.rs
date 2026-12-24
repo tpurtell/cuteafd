@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 pub const fn vision_weight_arena_label() -> &'static str { "vision packed weight arena" }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StillTowerKind { Kimi, MiniMax, Inkling2, Step5, Hy4Flash, Hy4, Pixtral }
+pub enum StillTowerKind { Kimi, MiniMax, Inkling2, Step5, Hy4Flash, Hy4, Pixtral, Glm54 }
 
 #[derive(Clone, Debug)]
 pub struct StillTowerInventory {
@@ -45,6 +45,13 @@ impl StillTowerInventory {
             ensure!(arena.bytes() as u64 == physical, "PE packed arena differs from native inventory");
             let scratch = geometry.scratch_bytes(u64::try_from(max_output_rows)?).map_err(anyhow::Error::msg)?;
             return Ok(Self { kind, arena, scratch, max_output_rows });
+        }
+        if checkpoint.model_type() == Some("glm_loop") {
+            use cuteafd_loader_io::media::vision_contracts::glm::{glm54_scratch_bytes, GLM54};
+            GLM54.validate(&checkpoint.config)?;
+            let regions = GLM54.resident_regions(checkpoint.tensors.iter().map(|tensor| &tensor.meta))?;
+            return Ok(Self { kind: StillTowerKind::Glm54, arena: WeightArenaLayout::new("glm54/vision", regions)?,
+                scratch: glm54_scratch_bytes(max_output_rows)?, max_output_rows });
         }
         let tensors=checkpoint.tensors.iter().map(|tensor| &tensor.meta);
         let (kind,id,regions,constant_bytes,limit)=match checkpoint.model_type() {
@@ -105,8 +112,8 @@ impl StillTowerInventory {
 /// Mirror the production phase liveness in scratch_generic_tower, with every
 /// individually aligned request and the same peak union (not a payload sum).
 pub fn scratch_bytes(kind: StillTowerKind, rows: usize) -> Result<u64> {
-    ensure!(!matches!(kind, StillTowerKind::Inkling2 | StillTowerKind::Step5 | StillTowerKind::Pixtral),
-        "PE and Pixtral scratch require checkpoint-native geometry");
+    ensure!(!matches!(kind, StillTowerKind::Inkling2 | StillTowerKind::Step5 | StillTowerKind::Pixtral | StillTowerKind::Glm54),
+        "PE, Pixtral and GLM-5.4 scratch come from their own contracts");
     if matches!(kind, StillTowerKind::Hy4Flash | StillTowerKind::Hy4) {
         return hy4_scratch_bytes(kind, rows);
     }

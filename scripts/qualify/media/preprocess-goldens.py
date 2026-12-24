@@ -147,12 +147,13 @@ def main():
     cases = []
     for name in names:
         image = transforms["convert_to_rgb"](ImageOps.exif_transpose(Image.open(args.output / name)))
-        for family in ("mimo", "qwen", "glm_flash"):
+        for family in ("mimo", "qwen", "glm_flash", "glm54"):
             for low in (False, True):
-                cap = 256 if low else 4096
-                patch = 14 if family == "glm_flash" else 16
+                cap = 256 if low else 8000 if family == "glm54" else 4096
+                glm_image = family in ("glm_flash", "glm54")
+                patch = 14 if glm_image else 16
                 chw = np.asarray(image).transpose(2, 0, 1)
-                if family == "glm_flash":
+                if glm_image:
                     reference = glm["Reference"]()
                     resized = reference.resize(chw, Image.Resampling.BICUBIC,
                         glm_config["patch_size"] * glm_config["merge_size"],
@@ -165,7 +166,7 @@ def main():
                     height, width = qwen["smart_resize"](image.height, image.width, factor=32, min_pixels=minimum, max_pixels=min(maximum, cap * 1024))
                     resized = PilBase().resize(chw, SizeDict(height=height, width=width), Image.Resampling.BICUBIC)
                 mean, std = ([0.5] * 3, [0.5] * 3) if family == "qwen" else ([0.48145466, 0.4578275, 0.40821073], [0.26862954, 0.26130258, 0.27577711])
-                if family == "glm_flash":
+                if glm_image:
                     mean, std = glm_config["image_mean"], glm_config["image_std"]
                 normalized = transforms["normalize"](transforms["rescale"](resized, 1 / 255), mean, std, input_data_format=ChannelDimension.FIRST)
                 patches, gh, gw = reference.patchify(normalized, patch, 2, 2)

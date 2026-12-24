@@ -1,0 +1,239 @@
+//! GLM-5.4 images in the prompt: marker expansion, prefix identities, encoder jobs
+//! and rotary positions, bound together once per request.
+use anyhow::{ensure, Context, Result};
+use cuteafd_api::openai::NativeRequest;
+use cuteafd_engine::media::{EncodeJob, MediaKeys, RequestMedia};
+use cuteafd_loader_io::{media::rope::ImageSpan, media::rope::RopePositions, media::SpanExpander};
+
+/// The checkpoint's image and video tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct Glm54Images {
+    images: SpanExpander,
+    /// Begin, placeholder, end. The reference fills a video span with the image token.
+    video: [u32; 3],
+    merge: usize,
+    hidden: usize,
+}
+
+/// One request's prompt as every later stage sees it.
+#[derive(Debug)]
+pub struct BoundPrompt {
+    /// Native ids with one image token per LM row; the tower's rows replace their embeddings.
+    pub tokens: Vec<u32>,
+    pub keys: MediaKeys,
+    pub media: RequestMedia,
+    pub jobs: Vec<EncodeJob>,
+    /// T, H, W for prompt and generated rows. Rebuilt per request, never stored in a prefix mark.
+    pub rope: RopePositions,
+}
+
+impl Glm54Images {
+    pub fn from_config(config: &serde_json::Value, vocabulary: u32) -> Result<Self> {
+        let id = |name: &str| config[name].as_u64().and_then(|id| u32::try_from(id).ok())
+            .with_context(|| format!("GLM-5.4 config needs {name}"));
+        let number = |path: &str| config.pointer(path).and_then(|v| v.as_u64())
+            .with_context(|| format!("GLM-5.4 config needs {path}"));
+        Ok(Self {
+            images: SpanExpander::from_config(config, vocabulary)?,
+            video: [id("video_start_token_id")?, id("video_token_id")?, id("video_end_token_id")?],
+            merge: number("/vision_config/spatial_merge_size")? as usize,
+            hidden: number("/vision_config/out_hidden_size")? as usize,
+        })
+    }
+
+    /// `tokens` is the rendered prompt with one placeholder per image, or a probe's
+    /// already expanded ids.
+    pub fn bind(&self, job: &NativeRequest, tokens: Vec<u32>, max_context: usize) -> Result<BoundPrompt> {
+        ensure!(job.audio.is_empty(), "GLM-5.4 has no audio tower");
+        ensure!(!tokens.iter().any(|id| self.video.contains(id)), "video input is not supported");
+        let images = job.media.iter().map(|image| image.as_ref().clone()).collect::<Vec<_>>();
+        let probe = job.probe.as_ref().filter(|p| p.spec.prompt_ids.is_some() && !images.is_empty());
+        let (tokens, spans) = if let Some(probe) = probe {
+            let spans = crate::shared::probe::image_spans(&probe.spec, &tokens, &images,
+                crate::shared::probe::ImageMarkers::Bounded(self.images), max_context)?;
+            (tokens, spans)
+        } else {
+            let expanded = self.images.expand(&tokens, &images, max_context)?;
+            (expanded.tokens, expanded.media)
+        };
+        crate::shared::probe::image_echo(job, &spans)?;
+        let grid = |image: &cuteafd_loader_io::media::PreparedImage| [image.grid.t, image.grid.h, image.grid.w];
+        let rotary = spans.iter().zip(&images).map(|(span, image)| ImageSpan {
+            start: span.start, grid: grid(image).map(|extent| extent as usize) }).collect::<Vec<_>>();
+        Ok(BoundPrompt {
+            keys: MediaKeys::new(&tokens, self.images.vocabulary, &spans)?,
+            rope: RopePositions::new(&tokens, &rotary, self.images.placeholder, self.merge)?,
+            jobs: images.iter().map(|image| EncodeJob::image_with_pixels(image.key, grid(image),
+                image.rgb8.clone(), image.pixels, image.tokens, self.hidden)).collect(),
+            media: RequestMedia::new(spans, self.hidden, tokens.len())?,
+            tokens,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_engine::media::{round_frontier, verify_media, EmbeddingCache, MediaChunk};
+    use cuteafd_core::media::ImagePixels;
+    use cuteafd_loader_io::{media::EncoderId, media::ImageFamily, media::ImageGrid, media::PreparedImage, media::ProcessorConfig};
+    use std::sync::Arc;
+
+    const BEGIN: u32 = 154830;
+    const IMAGE: u32 = 154854;
+    const END: u32 = 154831;
+    const VOCABULARY: u32 = 154880;
+
+    fn binder(hidden: usize) -> Glm54Images {
+        Glm54Images::from_config(&serde_json::json!({
+            "image_token_id":IMAGE,"image_start_token_id":BEGIN,"image_end_token_id":END,
+            "video_token_id":154855,"video_start_token_id":154832,"video_end_token_id":154833,
+            "vision_config":{"spatial_merge_size":2,"out_hidden_size":hidden}}), VOCABULARY).unwrap()
+    }
+    fn request(media: Vec<Arc<PreparedImage>>) -> NativeRequest {
+        NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(),
+            prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(),
+            prompt: String::new(), constraint: None, images: Vec::new(), media, audio: Vec::new(), max_tokens: 8,
+            sampling: Default::default(), stop_token_ids: Vec::new(), events: tokio::sync::mpsc::unbounded_channel().0,
+            usage: None, probe: None }
+    }
+    /// A flat picture of `h * 28` by `w * 28` pixels, `h x w` tokens, under its real identity.
+    fn prepared(shade: u8, h: u32, w: u32, config: &ProcessorConfig, encoder: u8) -> PreparedImage {
+        let (width, height) = (w * 28, h * 28);
+        assert_eq!(config.resize_shape(width, height).unwrap(), (width, height));
+        let rgb8: Arc<[u8]> = vec![shade; (width * height * 3) as usize].into();
+        let (encoder, processor) = (EncoderId([encoder; 32]), config.id());
+        let (grid, pixels) = (ImageGrid { t: 1, h: 2 * h, w: 2 * w }, ImagePixels::full(width, height));
+        let key = PreparedImage::key_for_pixels(encoder, processor, grid, &rgb8, pixels).unwrap();
+        PreparedImage { key, encoder, processor, grid, rgb8, pixels, tokens: (h * w) as usize }
+    }
+    fn picture(shade: u8, h: u32, w: u32) -> Arc<PreparedImage> {
+        Arc::new(prepared(shade, h, w, &ProcessorConfig::for_family(ImageFamily::Glm54), 5))
+    }
+
+    #[test]
+    fn several_images_at_every_place_expand_and_position_like_the_reference() {
+        let binder = binder(6144);
+        // Image first, two next to each other, image last; no text around them.
+        let tokens = vec![BEGIN, IMAGE, END, BEGIN, IMAGE, END, 7, BEGIN, IMAGE, END];
+        let job = request(vec![picture(1, 4, 6), picture(2, 5, 4), picture(3, 4, 4)]);
+        let bound = binder.bind(&job, tokens.clone(), 4096).unwrap();
+        assert_eq!(bound.tokens.len(), 10 - 3 + 24 + 20 + 16);
+        assert_eq!(bound.media.spans().iter().map(|s| (s.start, s.len)).collect::<Vec<_>>(), [(1, 24), (27, 20), (50, 16)]);
+        for span in bound.media.spans() {
+            assert_eq!((bound.tokens[span.start - 1], bound.tokens[span.start + span.len]), (BEGIN, END));
+            assert!(bound.tokens[span.start..span.start + span.len].iter().all(|&id| id == IMAGE));
+        }
+        assert_eq!(bound.jobs.len(), 3);
+        // Begin 0; image at 1; end 1+6; begin 8; image at 9; end 9+5; text 15; begin 16; image 17; end 17+4.
+        for (row, at) in [(0, [0; 3]), (1, [1; 3]), (24, [1, 4, 6]), (25, [7; 3]), (26, [8; 3]), (27, [9; 3]),
+            (46, [9, 13, 12]), (47, [14; 3]), (48, [15; 3]), (49, [16; 3]), (65, [17, 20, 20]), (66, [21; 3]),
+            (67, [22; 3]), (99, [54; 3])] {
+            assert_eq!(bound.rope.at(row).unwrap(), at, "row {row}");
+        }
+        for (wrong, limit) in [
+            (tokens.clone(), 66),                                   // context
+            (tokens[..9].to_vec(), 4096),                           // last image has no end marker
+            (tokens[1..].to_vec(), 4096),                           // first image has no begin marker
+            ([&tokens[..], &[BEGIN, IMAGE, END]].concat(), 4096),   // four placeholders, three images
+            (vec![7], 4096),                                        // images without a placeholder
+        ] {
+            assert!(binder.bind(&job, wrong, limit).is_err());
+        }
+    }
+
+    #[test]
+    fn text_alone_keeps_one_dimensional_positions_and_native_keys() {
+        let tokens: Vec<u32> = (100..400).collect();
+        let bound = binder(6144).bind(&request(vec![]), tokens.clone(), 4096).unwrap();
+        assert_eq!((bound.keys.tokens(), &bound.tokens), (&tokens[..], &tokens));
+        assert!(bound.jobs.is_empty() && bound.media.spans().is_empty());
+        for row in [0, 1, 299, 300, 1_000_000] { assert_eq!(bound.rope.at(row).unwrap(), [row as i32; 3]); }
+    }
+
+    #[test]
+    fn prefix_keys_tell_images_apart_by_pixels_and_by_shape() {
+        let binder = binder(6144);
+        let tokens = vec![9, BEGIN, IMAGE, END, 8];
+        let bind = |image| binder.bind(&request(vec![image]), tokens.clone(), 4096).unwrap();
+        let base = bind(picture(1, 4, 6));
+        assert_eq!(bind(picture(1, 4, 6)).keys.tokens(), base.keys.tokens());
+        for other in [bind(picture(2, 4, 6)), bind(picture(1, 6, 4)), bind(picture(1, 3, 8))] {
+            // Same native ids, so only the keys can separate them, from the image's first row on.
+            assert_eq!(other.tokens, base.tokens);
+            assert_eq!(other.keys.tokens()[..2], base.keys.tokens()[..2]);
+            assert!(other.keys.tokens()[2..26].iter().zip(&base.keys.tokens()[2..26]).all(|(a, b)| a != b));
+            assert!(verify_media(2, base.media.spans(), other.media.spans()));
+            assert!(!verify_media(26, base.media.spans(), other.media.spans()));
+        }
+        assert!(base.keys.tokens()[2..26].iter().all(|&id| id >= 1 << 31), "image rows never look like text");
+        // Another tower or preprocessing is another key.
+        let mut processor = ProcessorConfig::for_family(ImageFamily::Glm54);
+        processor.max_image_tokens = 4096;
+        let key = |config: &ProcessorConfig, encoder| prepared(1, 4, 6, config, encoder).key;
+        let standard = ProcessorConfig::for_family(ImageFamily::Glm54);
+        assert_eq!(key(&standard, 5), picture(1, 4, 6).key);
+        assert_ne!(key(&standard, 6), key(&standard, 5));
+        assert_ne!(key(&processor, 5), key(&standard, 5));
+    }
+
+    /// The largest image is about two default prefill units. Every unit must take
+    /// exactly its own rows and positions, and no snapshot may end inside.
+    #[test]
+    fn an_image_larger_than_a_prefill_unit_crosses_unit_boundaries() {
+        use cuteafd_engine::prefix::{plan_media_points, PointPolicy};
+        const HIDDEN: usize = 2;
+        let mut tokens = vec![3; 700];
+        tokens.extend([BEGIN, IMAGE, END]);
+        tokens.extend([4; 900]);
+        let image = picture(9, 80, 100);
+        let mut bound = binder(HIDDEN).bind(&request(vec![image.clone()]), tokens, 1 << 20).unwrap();
+        let (len, rows) = (bound.tokens.len(), 8000);
+        assert_eq!(len, 700 + 2 + rows + 900);
+        let features: Vec<u8> = (0..rows * HIDDEN).flat_map(|v| (v as u16).to_le_bytes()).collect();
+        let mut cache = EmbeddingCache::new(features.len());
+        let pin = cache.reserve(image.key, features.len()).unwrap();
+        bound.media.attach(cache.complete(image.key, Arc::from(features.clone())).unwrap()).unwrap();
+        drop(pin);
+        for unit in [512, 4096, 5000] {
+            let plan = plan_media_points(0, len, unit, &[4500], unit, 1,
+                PointPolicy { gap: 2048, boundaries: 1, per_request: 8 }, bound.media.spans());
+            assert_eq!(plan.chunks.last(), Some(&len));
+            assert!(plan.chunks.iter().any(|&end| end > 701 && end < 8701), "some unit ends inside the image");
+            assert!(plan.points.iter().all(|&(_, p)| round_frontier(p, bound.media.spans()) == p));
+            let (mut start, mut chunk, mut seen, mut replaced) = (0, MediaChunk::default(), Vec::new(), 0);
+            for &end in &plan.chunks {
+                assert!(end - start <= unit);
+                bound.media.write_chunk(start, end, &mut chunk).unwrap();
+                seen.extend_from_slice(&chunk.features);
+                for &index in &chunk.indices {
+                    let row = start + index as usize;
+                    assert_eq!(bound.tokens[row], IMAGE);
+                    let k = (row - 701) as i32;
+                    assert_eq!(bound.rope.at(row).unwrap(), [701, 701 + k / 100, 701 + k % 100]);
+                }
+                replaced += chunk.indices.len();
+                start = end;
+            }
+            assert_eq!((replaced, &seen), (rows, &features), "unit {unit}");
+        }
+        // Text resumes 100 after the image began, not 8000.
+        assert_eq!(bound.rope.at(8701).unwrap(), [801; 3]);
+        assert_eq!(bound.rope.at(len).unwrap(), [(len - 7900) as i32; 3]);
+    }
+
+    #[test]
+    fn video_is_refused_by_name_in_every_spelling() {
+        let binder = binder(6144);
+        let job = || request(vec![picture(1, 4, 4)]);
+        for tokens in [
+            vec![154832, IMAGE, 154833],             // the reference's own expansion
+            vec![154832, 154855, 154833],
+            vec![154832, BEGIN, IMAGE, END, 154833],
+            vec![1, 154855, BEGIN, IMAGE, END],
+        ] {
+            let error = binder.bind(&job(), tokens, 4096).unwrap_err().to_string();
+            assert!(error.contains("video input is not supported"), "{error}");
+        }
+    }
+}
