@@ -41,9 +41,20 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let rows = u64::from(cuteafd_core::coordinator_programs::v41_live_rows(
         u32::try_from(shape.prefill_rows)?).context("invalid V4.1 prefill rows")?);
     let dspark = shape.native_layers > 0;
+    let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
     // The serving `MarkRule`: concurrency lanes, retained entries, `--prefix-cache-mark-mib`.
-    let host_cache_enabled = options.host_cache_bytes != Some(0);
     let prefix_entries = options.prefix_entries("deepseek_v41");
+    let v41_cache = crate::serving_capacity::deepseek_v41_cache_geometry(&checkpoint.config, ranks)?;
+    let v41_host_geom = cuteafd_core::prefix::HostCacheGeometry {
+        unit_rows: v41_cache.logical_unit_rows,
+        page_bytes: v41_cache.ranks.iter().map(|r| r.persistent_unit_bytes).sum(),
+        mark_bytes: v41_cache.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>()
+            + if dspark { 3 * 128 * 528 } else { 0 },
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+    };
+    let host_cache_enabled = prefix_entries > 0
+        && v41_host_geom.host_tier_active(options.host_cache_bytes, host.0, 256 << 20);
     let prefix_mark_bytes =
         crate::placement::families::deepseek_v41::resident::prefix_mark_bytes(dspark);
     let marks = options.prefix_slots.unwrap_or_else(|| {
@@ -252,7 +263,6 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             &encoder_hardware(true, &devices[..ranks], &sparks, options), 0, 0, 1));
     }
     if encoders.is_empty() { anyhow::bail!("requested bundled encoder has no executable device"); }
-    let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
     let header_refs = checkpoint.tensors.iter().map(|tensor| &tensor.meta).collect::<Vec<_>>();
     let prefill_shape = PrefillShape { rows, waves: slots as u64 };
     let prefix_enabled = options.host_cache_bytes != Some(0) && turns > 0;

@@ -326,6 +326,38 @@ mod graph_tests {
 }
 
 /// Gather every admitted owner fact into the shared recipe.
+/// Whether MiniMax's host prefix tier is active for `explicit` (`None` = `auto`, `Some(0)` = off)
+/// on a host with `host_total` bytes of RAM.
+pub fn host_tier_active(
+    cfg: &MiniMaxM3Config,
+    kv_layout: cuteafd_ffi::minimax_m3::KvLayout,
+    heads: bool,
+    gpus: usize,
+    explicit: Option<u64>,
+    prefix_entries: u64,
+    host_total: u64,
+) -> bool {
+    if prefix_entries == 0 || explicit == Some(0) {
+        return false;
+    }
+    let rank_heads = cfg.kv_heads / if heads { 2 } else { 1 };
+    let [key, value] = kv_layout.page_bytes(rank_heads).map(|bytes| bytes as u64);
+    let page = key + value + shared::PAGE_ROWS * (cfg.msa.index_dim as u64 + 4);
+    let page_bytes = page * cfg.layers as u64 * if heads { 2 } else { 1 };
+    let mut geometry = cuteafd_core::prefix::HostCacheGeometry {
+        unit_rows: shared::PAGE_ROWS,
+        page_bytes,
+        mark_bytes: 0,
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+    };
+    for segment in bms_mark_segments(cfg, kv_layout, heads, gpus) {
+        let Some(next) = geometry.with_bms_marks(segment) else { return false; };
+        geometry = next;
+    }
+    geometry.host_tier_active(explicit, host_total, geometry.chunk_bytes())
+}
+
 pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
     let cfg = request.cfg;
     let gpus = request.coordinator.gpus();
@@ -463,6 +495,26 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
         let segment = u64::try_from(segment.checked_bytes()?).ok()?;
         bytes.checked_add(segment)
     }).ok_or_else(|| refused("MiniMax BMS mark segment overflows", "Use another GQA_KV_CACHE value."))?;
+    let host_prefix = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
+        serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }
+    } else {
+        let mut geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: shared::PAGE_ROWS,
+            page_bytes, mark_bytes: request.drafter.as_ref().map_or(0,|draft| draft.mark_bytes as u64), draft_bytes: 0, draft_page_bytes: 0 };
+        // Positional marks (drafter windows and/or standalone BMS marks) carry each rank's BMS
+        // open-page segment, in rank order.
+        if !bms_segments.is_empty() {
+            for segment in &bms_segments {
+                geometry = geometry.with_bms_marks(*segment).ok_or_else(|| refused("MiniMax BMS mark segment overflows",
+                    "Use another GQA_KV_CACHE value."))?;
+            }
+        }
+        let quota = geometry.resolve(request.host_cache_bytes, context, request.sequences, host_total,
+            geometry.chunk_bytes()).map_err(|error| refused(
+                format!("MiniMax host prefix cache refused: {error}"),
+                "Set HOST_CACHE_BYTES to at least the required minimum, or to 0 to turn it off.",
+            ))?;
+        serving::HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota.max(1)) }
+    };
     let bms_marks = if bms_segments.is_empty() {
         0
     } else if let Some(draft) = &request.drafter {
@@ -473,25 +525,8 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
             request.prefix_entries,
             bms_segment_bytes,
             request.prefix_mark_budget,
-            request.host_cache_bytes != Some(0),
+            host_prefix.quota_bytes > 0,
         ) as usize
-    };
-    let host_prefix = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
-        serving::HostPrefixOwners { quota_bytes: 0, chunk_bytes: 0 }
-    } else {
-        let mut geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: shared::PAGE_ROWS,
-            page_bytes, mark_bytes: request.drafter.as_ref().map_or(0,|draft| draft.mark_bytes as u64), draft_bytes: 0, draft_page_bytes: 0 };
-        // Positional marks (drafter windows and/or standalone BMS marks) carry each rank's BMS
-        // open-page segment, in rank order.
-        if bms_marks > 0 {
-            for segment in &bms_segments {
-                geometry = geometry.with_bms_marks(*segment).ok_or_else(|| refused("MiniMax BMS mark segment overflows",
-                    "Use another GQA_KV_CACHE value."))?;
-            }
-        }
-        let quota = geometry.resolve(request.host_cache_bytes, context, request.sequences, host_total,
-            geometry.chunk_bytes()).unwrap_or(0);
-        serving::HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota.max(1)) }
     };
     let capacities = (0..gpus).map(|gpu| request.coordinator.budget(gpu).logical_bytes).collect::<Vec<_>>();
     let layer_owner = shared::layer_owners(cfg.layers, gpus);

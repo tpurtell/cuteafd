@@ -325,10 +325,6 @@ fn preflight_shape(
         .try_fold(0u64, |sum, r| sum.checked_add(r.retained_mark_bytes))
         .context("MiMo mark size overflow")?;
     let mark_bytes = aggregate_mark_bytes(target_mark_bytes, draft_mark_bytes, prefix_draft)?;
-    let mark_slots = match serving {
-        Some((prefix, _)) => mark_slots(prefix, concurrency, decode.rows(), usize::try_from(mark_bytes)?)? as u64,
-        None => 0,
-    };
     // Registered snapshot owners restore every physical rank. The host tier
     // receives one aggregate logical page/mark and adds no active GPU KV.
     let host_config = match serving {
@@ -356,6 +352,16 @@ fn preflight_shape(
                 .resolve_host_config(layout, args.max_context, concurrency)?
         }
         None => None,
+    };
+    let mark_slots = match serving {
+        Some((prefix, _)) => mark_slots_with_host(
+            prefix,
+            concurrency,
+            decode.rows(),
+            usize::try_from(mark_bytes)?,
+            host_config.is_some(),
+        )? as u64,
+        None => 0,
     };
     let host_bytes = host_config.as_ref().map_or(0, |config| config.bytes);
     let routed_layers = cfg
@@ -740,17 +746,28 @@ fn reservation_report(
     }))?)
 }
 
+#[cfg(test)]
 pub(super) fn mark_slots(
     prefix: &crate::shared::prefix::PrefixArgs,
     concurrency: usize,
     decode_rows: usize,
     mark_bytes: usize,
 ) -> Result<usize> {
+    mark_slots_with_host(prefix, concurrency, decode_rows, mark_bytes, prefix.host_cache_bytes.enabled())
+}
+
+pub(super) fn mark_slots_with_host(
+    prefix: &crate::shared::prefix::PrefixArgs,
+    concurrency: usize,
+    decode_rows: usize,
+    mark_bytes: usize,
+    host: bool,
+) -> Result<usize> {
     ensure!(concurrency <= decode_rows,
         "MiMo mark concurrency {concurrency} exceeds the {decode_rows}-row decode capacity");
     (prefix.prefix_cache_mark_mib as u64).checked_mul(1 << 20)
         .context("prefix mark byte budget overflow")?;
-    Ok(prefix.mark_rule(concurrency).slots(mark_bytes))
+    Ok(prefix.mark_rule_with_host(concurrency, host).slots(mark_bytes))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

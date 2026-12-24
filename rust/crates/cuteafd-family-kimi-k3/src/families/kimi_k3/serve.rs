@@ -275,7 +275,16 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             let physical_ranks = 1 + usize::from(worker_args.split_device.is_some());
             let mark_bytes = super::state::KdaLayout::for_ranks(&cfg, slots, 1, 1, physical_ranks)?.mark_bytes()
                 .checked_mul(physical_ranks).context("Kimi prefix mark extent overflow")?;
-            let marks = worker_args.prefix.mark_rule(concurrency).slots(mark_bytes);
+            let host_total = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()
+                .map_or(u64::MAX, |(total, _)| total);
+            let host_geom = cuteafd_core::prefix::HostCacheGeometry {
+                unit_rows: 64,
+                page_bytes: 1,
+                mark_bytes: mark_bytes as u64,
+                draft_bytes: 0,
+                draft_page_bytes: u64::from(worker_args.draft.is_some()),
+            };
+            let marks = worker_args.prefix.mark_rule_for_host(concurrency, host_geom, host_total).slots(mark_bytes);
             startup::preflight(&checkpoint, &worker_args.manifest, &worker_args.native_lib)?;
             // SAFETY: every native owner drops on this worker before the library.
             let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&worker_args.native_lib)? });

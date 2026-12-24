@@ -372,7 +372,7 @@ fn placement(input: &cuteafd_loader_plan::plan::PlanInput, report: &mut PlanRepo
     let geometry = crate::serving_capacity::qwen_cache_geometry_rows(&cfg, cfg.layers, mtp, options.qwen_kv, decode_rows)?;
     let mark = geometry.ranks[0].retained_mark_bytes;
     let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.concurrency,
-        options.prefix_entries("qwen4"), mark, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0))) * mark;
+        options.prefix_entries("qwen4"), mark, options.mimo_prefix_mark_bytes, host.prefix_quota > 0)) * mark;
     let prefill_shape = if options.prefill_waves > 1 {
         anyhow::ensure!(expert_world > 0,
             "Qwen prefill waves require single-owner Spark experts");
@@ -498,11 +498,19 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
         Err(error) => {
             report.fits = false;
             report.placement_supported = false;
-            report.hints.push(cuteafd_loader_plan::plan::Hint {
-                what: format!("qwen4 host prefix cache unsupported (requested {}): {error:#}",
-                    options.host_cache_bytes.map_or_else(|| "auto bytes".into(), |n| format!("{n} bytes"))),
-                how: "Add exact retained page and mark geometry and a host restore implementation for this family/shape, or disable the host tier with --host-cache-bytes 0.".into(),
-            });
+            let (what, how) = match error.chain().find_map(|cause| cause.downcast_ref::<cuteafd_core::prefix::HostCacheQuotaError>()) {
+                Some(cuteafd_core::prefix::HostCacheQuotaError::TooSmall { min_bytes, .. }) => (
+                    format!("qwen4 host prefix cache refused: {error:#}"),
+                    format!("Set HOST_CACHE_BYTES to at least {}, or to 0 to turn it off.",
+                        cuteafd_core::prefix::format_host_cache_bytes(*min_bytes)),
+                ),
+                _ => (
+                    format!("qwen4 host prefix cache unsupported (requested {}): {error:#}",
+                        options.host_cache_bytes.map_or_else(|| "auto bytes".into(), |n| format!("{n} bytes"))),
+                    "Add exact retained page and mark geometry and a host restore implementation for this family/shape, or disable the host tier with --host-cache-bytes 0.".into(),
+                ),
+            };
+            report.hints.push(cuteafd_loader_plan::plan::Hint { what, how });
             (options.host_cache_bytes.unwrap_or(0), options.host_cache_bytes.unwrap_or(0))
         }
     };
@@ -529,8 +537,15 @@ fn host_prefix(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
     let (geometry, context, concurrency) = cuteafd_loader_plan::plan::layout::selected_host_geometry(report, options, input.checkpoint(), model, input)?;
     let chunk = geometry.chunk_bytes();
     let bytes = geometry.resolve(options.host_cache_bytes, context, concurrency, total, chunk)
-        .with_context(|| format!("invalid host snapshot geometry {geometry:?}, context {context}, concurrency {concurrency}"))?;
-    anyhow::ensure!(bytes > 0, "host prefix quota resolves to zero; use a positive quota or explicitly disable host retention");
+        .map_err(|error| match error {
+            cuteafd_core::prefix::HostCacheQuotaError::InvalidGeometry => anyhow::anyhow!(
+                "invalid host snapshot geometry {geometry:?}, context {context}, concurrency {concurrency}: {error}"
+            ),
+            other => anyhow::Error::new(other),
+        })?;
+    if bytes == 0 {
+        return Ok((0, 0));
+    }
     Ok((bytes, chunk.min(bytes)))
 }
 
@@ -900,7 +915,7 @@ fn apply(input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, 
     let [_, mark_bytes] = crate::serving_capacity::qwen_prefix_strides(&cfg, cfg.layers, mtp, options.qwen_kv, decode_rows,
         attention == AttentionPlacement::Heads)?;
     let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(concurrency,
-        options.prefix_entries("qwen4"), mark_bytes, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
+        options.prefix_entries("qwen4"), mark_bytes, options.mimo_prefix_mark_bytes, host_owners.prefix_quota > 0));
     let ple = checkpoint.tensors.iter().find(|t| t.meta.name.contains("ngram_embedding.shard_"))
         .map(|t| (resident.ple_row_bytes, t.meta.dtype == cuteafd_core::DType::F8E4M3));
     let headroom = cuteafd_loader_placement::placement::reserve::gpu("qwen4");

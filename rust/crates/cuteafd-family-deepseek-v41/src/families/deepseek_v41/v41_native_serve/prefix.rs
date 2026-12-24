@@ -196,7 +196,12 @@ impl<'a> Arenas<'a> {
     /// Mark slots for the launch: the shared `MarkRule` (`--prefix-cache-mark-mib`, host tier)
     /// over one complete mark, as the planner reserves them.
     pub fn slots_for(args: &crate::cli::NativeServeArgs) -> usize {
-        args.prefix.mark_rule(args.concurrency as usize).slots(mark_bytes(args.dspark))
+        let host_total = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()
+            .map_or(u64::MAX, |(total, _)| total);
+        let geom = layout(1, args.dspark).host_geometry();
+        args.prefix
+            .mark_rule_for_host(args.concurrency as usize, geom, host_total)
+            .slots(mark_bytes(args.dspark))
     }
     /// Mark slots for the launch after resolving `HOST_CACHE_PLACEMENT`: reserves the host-off
     /// mark slot count (clamped to at least the 2 host-tier staging slots) whenever
@@ -208,7 +213,10 @@ impl<'a> Arenas<'a> {
         args: &crate::cli::NativeServeArgs,
         decision: &cuteafd_core::remote_arena::HostCachePlacementDecision,
     ) -> usize {
-        let rule = args.prefix.mark_rule(args.concurrency as usize);
+        let host_total = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()
+            .map_or(u64::MAX, |(total, _)| total);
+        let geom = layout(1, args.dspark).host_geometry();
+        let rule = args.prefix.mark_rule_for_host(args.concurrency as usize, geom, host_total);
         cuteafd_loader_deepseek::placement::families::deepseek_v41::admission::prefix_mark_slots_for_decision(
             rule.lanes as u64,
             rule.entries as u64,

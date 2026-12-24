@@ -56,7 +56,6 @@ pub fn solve(
     shared::validate_rows(s.slots, s.head_rows, s.rows)?;
     let layout = CacheLayout::new(&cfg, s.formats, world, s.rows, 1, s.slots)?;
     let mark_bytes = layout.mark_bytes * world;
-    let mark_slots = s.prefix.mark_rule(s.slots).slots(mark_bytes);
     let family = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(layout.bms.is_some(), true),
         page_rows: 64,
         pages: context.div_ceil(64),
@@ -71,6 +70,7 @@ pub fn solve(
     let host_prefix = s
         .prefix
         .resolve_host_config_with(family, context, s.slots, || Ok(host))?;
+    let mark_slots = s.prefix.mark_rule_with_host(s.slots, host_prefix.is_some()).slots(mark_bytes);
     let mut budgets = Vec::new();
     for (rank, &(free, total)) in samples.iter().enumerate() {
         let budget = p::Budget {

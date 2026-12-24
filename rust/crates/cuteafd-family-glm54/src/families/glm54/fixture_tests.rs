@@ -1056,7 +1056,16 @@ fn a_start_with_sparks_is_planned_or_refused_by_name() -> Result<()> {
     refused(4, &["--exl3-prefill", "exact"], None, &["16-bit experts"])?;
     refused(4, &["--exl3-decode", "exact"], None, &["16-bit experts"])?;
     refused(4, &["--prefix-partial", "on"], None, &["--prefix-partial"])?;
-    refused(4, &["--host-cache-bytes", "511MiB"], None, &["511 MiB", "HOST_CACHE_BYTES to at least 512 MiB"])?;
+    refused(4, &["--host-cache-bytes", "1"], None, &["1 B", "HOST_CACHE_BYTES to at least 512 MiB", "or to 0 to turn it off"])?;
+    refused(4, &["--host-cache-bytes", "511MiB"], None, &["511 MiB", "HOST_CACHE_BYTES to at least 512 MiB", "or to 0 to turn it off"])?;
+    let host_off = start(4, &["--host-cache-bytes", "0"], None, None)?;
+    ensure!(host_off.planned.inputs.host_prefix.quota_bytes == 0
+        && host_off.planned.prefix(&host_off.args.prefix).host_cache_bytes == HostBudget::Bytes(0)
+        && host_off.planned.sizes()?.marks > cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
+    let host_min = start(4, &["--host-cache-bytes", "512MiB"], None, None)?;
+    ensure!(host_min.planned.inputs.host_prefix.quota_bytes == 512 << 20
+        && host_min.planned.prefix(&host_min.args.prefix).host_cache_bytes == HostBudget::Bytes(512 << 20)
+        && host_min.planned.sizes()?.marks == cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
     refused(4, &["--attention-placement", "context"], None, &["two coordinator GPUs"])?;
     refused(4, &["--embedding-placement", "host"], None, &["--embedding-placement gpu"])?;
     refused(4, &["--decode-rows", "128"], None, &["64"])

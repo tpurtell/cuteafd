@@ -634,7 +634,7 @@ mod tests {
                 let explicit=(host=="1GiB").then_some(1u64<<30);
                 let runtime=args.prefix.resolve_host_config_with(layout,32768,8,|| Ok(memory))?.context("host config missing")?;
                 assert_eq!(runtime.chunk_bytes,geometry.chunk_bytes().min(runtime.bytes));
-                assert_eq!(Some(runtime.bytes),geometry.resolve(explicit,32768,8,memory.total,geometry.chunk_bytes()));
+                assert_eq!(Ok(runtime.bytes),geometry.resolve(explicit,32768,8,memory.total,geometry.chunk_bytes()));
                 assert!(runtime.bytes>0);
             }
         }

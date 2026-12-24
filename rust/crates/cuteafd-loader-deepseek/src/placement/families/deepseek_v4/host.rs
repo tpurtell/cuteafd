@@ -147,10 +147,12 @@ pub fn prefix_owners(inputs: &V4Inputs, host: &V4Host, partitioned: bool)
         draft_bytes: 0, draft_page_bytes: 0 };
     let chunk = geometry.chunk_bytes();
     let quota = geometry.resolve(host.cache_bytes, inputs.max_context, inputs.sequences, host.total, chunk)
-        .ok_or(Refusal::Overflow("V4 host prefix quota"))?;
+        .map_err(|error| match error {
+            cuteafd_core::prefix::HostCacheQuotaError::InvalidGeometry => Refusal::Overflow("V4 host prefix quota"),
+            other => Refusal::InvalidFact(other.to_string()),
+        })?;
     if quota == 0 {
-        return Err(Refusal::InvalidFact("host prefix quota resolves to zero; use a positive quota or \
-            explicitly disable host retention".into()));
+        return Ok(off);
     }
     Ok(HostPrefix { owners: HostPrefixOwners { quota_bytes: quota, chunk_bytes: chunk.min(quota) },
         geometry: Some(geometry) })

@@ -164,10 +164,7 @@ impl HostInput {
         let geometry = host_geometry(cfg, cache, slots)?;
         let prefix_bytes = if self.prefix_entries == 0 { 0 } else {
             geometry.resolve(self.prefix_bytes, context, slots, self.total, geometry.chunk_bytes())
-                .ok_or_else(|| invalid("host prefix quota geometry overflow"))? };
-        if self.prefix_entries > 0 && self.prefix_bytes != Some(0) && prefix_bytes == 0 {
-            return Err(invalid("host prefix quota resolves to zero; disable explicitly or provide a positive quota"));
-        }
+                .map_err(|error| invalid(&error.to_string()))? };
         Ok(HostAdmission { prefix_bytes, prefix_chunk: geometry.chunk_bytes().min(prefix_bytes),
             media_bytes: self.media_bytes.unwrap_or((8 << 30).min(self.total / 20)) })
     }
@@ -1763,13 +1760,66 @@ mod contract_tests {
         assert_eq!(quota.prefix_bytes, (32u64 << 30) / chunk * chunk);
         assert_eq!(quota.prefix_chunk, chunk);
         assert_eq!(quota.media_bytes, 123);
+        let min_bytes = host_geometry(
+            &cfg,
+            &crate::families::muse_spark::cache::MuseCacheLayout::with_formats(
+                &cfg,
+                1,
+                crate::families::muse_spark::cache::DEFAULT_KV,
+                crate::families::muse_spark::cache::DEFAULT_KV,
+            )
+            .unwrap(),
+            16,
+        )
+        .unwrap()
+        .min_bytes(chunk)
+        .unwrap();
         input.prefix_bytes = Some(1234);
-        assert_eq!(input.quotas(&cfg, 1 << 20, 16).unwrap().prefix_chunk, 1234);
+        let err = input.quotas(&cfg, 1 << 20, 16).unwrap_err().to_string();
+        assert!(err.contains("1234 B") && err.contains(&cuteafd_core::prefix::format_host_cache_bytes(min_bytes)), "{err}");
+        input.prefix_bytes = Some(min_bytes - 1);
+        assert!(input.quotas(&cfg, 1 << 20, 16).is_err());
+        input.prefix_bytes = Some(min_bytes);
+        let at_min = input.quotas(&cfg, 1 << 20, 16).unwrap();
+        assert_eq!((at_min.prefix_bytes, at_min.prefix_chunk), (min_bytes, chunk));
+        input.prefix_bytes = Some(0);
+        assert_eq!(input.quotas(&cfg, 1 << 20, 16).unwrap().prefix_bytes, 0);
+        input.prefix_bytes = Some(1234);
         input.prefix_entries = 0;
         assert_eq!(input.quotas(&cfg, 1 << 20, 16).unwrap().prefix_bytes, 0);
         input.prefix_entries = 20;
         input.prefix_bytes = None;
         input.total = 1;
+        let tiny = input.quotas(&cfg, 1 << 20, 16).unwrap();
+        assert_eq!((tiny.prefix_bytes, tiny.prefix_chunk), (0, 0));
+        // 1 GiB and 2 GiB hosts -> 25% caps (256/512 MiB) < 768 MiB min -> Auto disables cleanly
+        // and device mark sizing from admitted `prefix_bytes > 0` retains full device-budgeted
+        // marks (matching HOST_CACHE_BYTES=0), not the 2 host-staging slots.
+        let mark_bytes = crate::placement::families::muse_spark::total_mark_bytes(&cfg, 1, crate::families::muse_spark::cache::MuseKvFormats::default());
+        let expected_off_marks = cuteafd_core::prefix::mark_slots_with_host(16, 20, mark_bytes, 2 << 30, false);
+        assert!(expected_off_marks > cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS);
+        for small_total in [1u64 << 30, 2u64 << 30] {
+            input.prefix_bytes = None;
+            input.total = small_total;
+            let small = input.quotas(&cfg, 1 << 20, 16).unwrap();
+            assert_eq!((small.prefix_bytes, small.prefix_chunk), (0, 0));
+            let small_marks = cuteafd_core::prefix::mark_slots_with_host(
+                16, 20, mark_bytes, 2 << 30, small.prefix_bytes > 0,
+            );
+            assert_eq!(small_marks, expected_off_marks);
+        }
+        // 3 GiB host -> 25% cap is 768 MiB == min -> Auto enables host tier and uses 2 staging marks.
+        input.prefix_bytes = None;
+        input.total = 3 << 30;
+        let at_min_auto = input.quotas(&cfg, 1 << 20, 16).unwrap();
+        assert_eq!((at_min_auto.prefix_bytes, at_min_auto.prefix_chunk), (min_bytes, chunk));
+        assert_eq!(
+            cuteafd_core::prefix::mark_slots_with_host(16, 20, mark_bytes, 2 << 30, at_min_auto.prefix_bytes > 0),
+            cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS
+        );
+        // Explicit undersized quota still refuses on small hosts.
+        input.total = 1 << 30;
+        input.prefix_bytes = Some(256 << 20);
         assert!(input.quotas(&cfg, 1 << 20, 16).is_err());
     }
 

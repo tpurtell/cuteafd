@@ -243,9 +243,6 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &cuteafd_l
     let scratch = target_scratch.max(mtp_admission.as_ref().map_or(0, |draft| draft.shared_scratch));
     let slots = usize::try_from(options.resolved_state_slots("qwen3_5"))?;
     let mark = qwen3_5::NativeBuffers::new_for_kv(cfg, scratch as usize, slots, 0, options.dense_qwen_kv)?.mark_bytes;
-    let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(options.resolved_concurrency("qwen3_5"),
-        options.prefix_entries("qwen3_5"), mark as u64, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));
-    let buffers = qwen3_5::NativeBuffers::new_for_kv(cfg, scratch as usize, slots, usize::try_from(marks)?, options.dense_qwen_kv)?;
     let weights = qwen3_5::NativeWeights::native(input.checkpoint(), cfg, norm.clone())?;
     let target_arena = crate::families::qwen3_5::weight_layout::target_arena(input.checkpoint(), cfg, norm,
         crate::families::qwen3_5::weight_layout::DenseFormat::detect(input.checkpoint())?)?;
@@ -268,6 +265,16 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &cuteafd_l
         }).transpose()?
     };
     let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
+    let record_bytes = options.dense_qwen_kv.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
+    let geometry = qwen3_5::host_prefix_geometry_for_kv(cfg, options.dense_qwen_kv, mark as u64, drafter.as_ref());
+    let chunk = geometry.chunk_bytes();
+    let quota = if options.prefix_entries("qwen3_5") == 0 || options.host_cache_bytes == Some(0) { 0 }
+        else { geometry.resolve(options.host_cache_bytes, cfg.max_context as u64,
+            options.resolved_concurrency("qwen3_5"), host.0, chunk)
+            .context("dense host prefix quota")? };
+    let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(options.resolved_concurrency("qwen3_5"),
+        options.prefix_entries("qwen3_5"), mark as u64, options.mimo_prefix_mark_bytes, quota > 0));
+    let buffers = qwen3_5::NativeBuffers::new_for_kv(cfg, scratch as usize, slots, usize::try_from(marks)?, options.dense_qwen_kv)?;
     let mut budgets = qwen3_5::forecast_budgets(physical, capacity, set.module_bytes(), host)?;
     if ranks == 2 {
         let mut peer = qwen3_5::forecast_budgets(ArchContext::for_device("sm_120", options.rtx_bytes[1]),
@@ -291,13 +298,6 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &cuteafd_l
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
         spark_reply_formats: options.spark_reply_formats,
     };
-    let record_bytes = options.dense_qwen_kv.record_bytes(cfg.kv_heads, cfg.head_dim) as u64;
-    let geometry = qwen3_5::host_prefix_geometry_for_kv(cfg, options.dense_qwen_kv, mark as u64, drafter.as_ref());
-    let chunk = geometry.chunk_bytes();
-    let quota = if options.prefix_entries("qwen3_5") == 0 || options.host_cache_bytes == Some(0) { 0 }
-        else { geometry.resolve(options.host_cache_bytes, cfg.max_context as u64,
-            options.resolved_concurrency("qwen3_5"), host.0, chunk)
-            .context("dense host prefix quota")? };
     let facts = DenseFacts { target_pool: options.target_pool_tokens, graph_variant: crate::serving_capacity::qwen35_graphs::variant(cfg, fp8, options.dense_qwen_kv), graphs_enabled: options.decode_graphs, cfg, weights: &weights, target_arena: &target_arena, buffers: &buffers, slots, record_bytes, drafter,
         blas_head: options.bf16_target_head,
         // The shared scheduler's one selector holds `decode_rows` rows and

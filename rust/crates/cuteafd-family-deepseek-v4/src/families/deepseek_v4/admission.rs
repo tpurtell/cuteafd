@@ -290,8 +290,25 @@ pub fn inputs(args: &EngineArgs, inputs: &Inputs<'_>) -> Result<v4::V4Inputs> {
     let resolved = attention.unwrap_or(if gpus == 2 && context.is_some() {
         cuteafd_loader_placement::placement::AttentionPlacement::Context
     } else { cuteafd_loader_placement::placement::AttentionPlacement::Heads });
+    let host_cache_active = inputs.prefix.is_some_and(|p| {
+        if p.prefix_cache_entries == 0 || !p.host_cache_bytes.enabled() {
+            return false;
+        }
+        cuteafd_loader_deepseek::serving_capacity::deepseek_v4_cache_geometry(&cache_cfg, gpus, prefill, inputs.cache_stages)
+            .map(|cache| {
+                let geom = cuteafd_core::prefix::HostCacheGeometry {
+                    unit_rows: cache.logical_unit_rows,
+                    page_bytes: cache.ranks[0].persistent_unit_bytes,
+                    mark_bytes: cache.ranks[0].retained_mark_bytes,
+                    draft_bytes: 0,
+                    draft_page_bytes: 0,
+                };
+                p.host_tier_active(geom, inputs.host_memory.0)
+            })
+            .unwrap_or(true)
+    });
     let host_marks = v4::host_marks_enabled(gpus, resolved != cuteafd_loader_placement::placement::AttentionPlacement::Heads,
-        inputs.prefix.is_some_and(|p| p.host_cache_bytes.enabled()));
+        host_cache_active);
     let mark_slots = v4::mark_slots(&cache_cfg, gpus, prefill, inputs.cache_stages, args.max_sequences as u64,
         inputs.prefix.map_or(0, |p| p.prefix_cache_entries) as u64,
         (inputs.prefix.map_or(0, |p| p.prefix_cache_mark_mib) as u64) << 20, host_marks)?;

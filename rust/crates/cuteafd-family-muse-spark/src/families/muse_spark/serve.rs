@@ -256,19 +256,28 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
     // before any weight loads; `auto` that will fall back charges exact rows, #693).
     let graph_buckets = super::live_rows::admitted_buckets(args.decode_graph_buckets, args.decode_graphs,
         decode_rows as usize, formats.full, gpus, &live_probe)?;
-    let built = startup::admit(startup::Options { decode_graphs: args.decode_graphs, graph_buckets, full_format: formats.full, sliding_format: formats.sliding, host: cuteafd_loader_muse_spark::placement::families::muse_spark::HostInput {
+    let host = cuteafd_loader_muse_spark::placement::families::muse_spark::HostInput {
         total: host_total, available: host_available, reserve: args.prefix.host_cache_headroom_bytes,
         prefix_bytes: match args.prefix.host_cache_bytes {
             crate::shared::prefix::budget::HostBudget::Auto => None,
             crate::shared::prefix::budget::HostBudget::Bytes(bytes) => Some(bytes) },
         prefix_entries: args.prefix.prefix_cache_entries as u64, media_bytes: args.media_cache_bytes,
-        device_sampling: args.token_io.token_select == crate::shared::token_io::SelectPlacement::Device }, cfg: &cfg, core: &core, catalog: &catalog,
+        device_sampling: args.token_io.token_select == crate::shared::token_io::SelectPlacement::Device };
+    let cache = cuteafd_loader_muse_spark::families::muse_spark::cache::MuseCacheLayout::with_formats(
+        &cfg, gpus, formats.full, formats.sliding)?;
+    let host_active = host.quotas_for_layout(
+        &cfg,
+        args.max_context.filter(|&tokens| tokens > 0).unwrap_or(cfg.max_position as u64),
+        u64::from(args.max_sequences),
+        &cache,
+    ).map_err(anyhow::Error::msg)?.prefix_bytes > 0;
+    let built = startup::admit(startup::Options { decode_graphs: args.decode_graphs, graph_buckets, full_format: formats.full, sliding_format: formats.sliding, host, cfg: &cfg, core: &core, catalog: &catalog,
         manifest: &manifest, projections,
         measured: inventory.gpus.iter().map(|sample| startup::Measured { total_bytes: sample.total_bytes,
             free_bytes: sample.free_bytes, untracked_bytes: sample.context_bytes }).collect(),
         headroom_bytes: cuteafd_loader_placement::placement::reserve::gpu("muse_spark"), spark_ranks: args.peers.len(), prefill: args.prefill()?,
          slots: u64::from(args.max_sequences), decode_rows,
-        mark_slots: args.prefix.mark_rule(usize::from(args.max_sequences))
+        mark_slots: args.prefix.mark_rule_with_host(usize::from(args.max_sequences), host_active)
             .slots(cuteafd_loader_muse_spark::placement::families::muse_spark::total_mark_bytes(&cfg, gpus, formats) as usize) as u64,
         max_context: args.max_context.filter(|&tokens| tokens > 0),
         pool_tokens: args.pool_tokens.filter(|&tokens| tokens > 0), onboard: args.rtx_expert_layers,

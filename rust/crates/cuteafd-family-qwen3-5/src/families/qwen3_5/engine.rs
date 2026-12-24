@@ -348,12 +348,6 @@ impl<'a> DenseEngine<'a> {
             .map(|draft| usize::try_from(draft.shared_scratch).context("dense MTP shared scratch exceeds usize"))
             .transpose()?.unwrap_or(0));
         let mark_bytes = dense_buffers(&cfg, shared_scratch, slots, 0, kv_format, allow_rotated_i4mr)?.mark_bytes;
-        let prefix_marks = prefix.map_or(0, |rule| rule.slots(mark_bytes));
-        let prefix_bytes = prefix_marks.checked_mul(mark_bytes).context("dense prefix arena overflow")?;
-        let buffers = dense_buffers(&cfg, shared_scratch, slots, prefix_marks, kv_format, allow_rotated_i4mr)?;
-        ensure!(buffers.gdn_mark_bytes == gdn_mark_bytes && buffers.mark_bytes == mark_bytes && buffers.prefix == prefix_bytes,
-            "dense native prefix admission differs from state layout");
-        let logit_bytes = buffers.logits;
         // The live sample fixes the physical witness; the typed admission then
         // consumes it without re-solving for a smaller context or pool.
         let (free, total) = library.cuda_memory_info()?;
@@ -384,6 +378,15 @@ impl<'a> DenseEngine<'a> {
                 mark_store: cuteafd_engine::prefix::MarkStore::Arena, page_owners: Default::default(),
                 draft_page_bytes: usize::try_from(geometry.draft_page_bytes)? },
             cfg.max_context, serving.concurrency)).transpose()?.flatten();
+        let prefix_marks = prefix.map_or(0, |mut rule| {
+            if serving.is_some() { rule.host = host_config.is_some(); }
+            rule.slots(mark_bytes)
+        });
+        let prefix_bytes = prefix_marks.checked_mul(mark_bytes).context("dense prefix arena overflow")?;
+        let buffers = dense_buffers(&cfg, shared_scratch, slots, prefix_marks, kv_format, allow_rotated_i4mr)?;
+        ensure!(buffers.gdn_mark_bytes == gdn_mark_bytes && buffers.mark_bytes == mark_bytes && buffers.prefix == prefix_bytes,
+            "dense native prefix admission differs from state layout");
+        let logit_bytes = buffers.logits;
         let solve_started = std::time::Instant::now();
         let graph_variant = cuteafd_loader_qwen3_5::serving_capacity::qwen35_graphs::variant(&cfg, format.fp8(), kv_format);
         let draft_kind = drafter.as_ref().map(|draft| if draft.gemm_head {

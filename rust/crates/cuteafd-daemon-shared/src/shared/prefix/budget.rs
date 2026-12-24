@@ -65,8 +65,7 @@ pub fn retained_bytes(layout: FamilyLayout, concurrency: usize, max_context: usi
 
 pub fn resolve_bytes(layout: FamilyLayout, explicit: Option<u64>, concurrency: usize,
     max_context: usize, chunk: u64, memory: HostMemory) -> Result<u64> {
-    layout.host_geometry().resolve(explicit, max_context as u64, concurrency as u64, memory.total, chunk)
-        .context("invalid geometry or overflow for automatic host prefix budget")
+    Ok(layout.host_geometry().resolve(explicit, max_context as u64, concurrency as u64, memory.total, chunk)?)
 }
 
 /// Pressure headroom of each host slab class: the four generic classes, and no scores row
