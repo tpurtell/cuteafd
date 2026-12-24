@@ -16,6 +16,7 @@ import ast
 import copy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -893,28 +894,92 @@ def test_mini_model(official, tmp_path, monkeypatch):
                 made = mini.run(family, tokens, single=True, source=right, first=5, stop=10, reads=reads, bf16=True)
             for key, value in load_file(tmp_path / "mini/single" / (name.replace(" ", "-") + ".safetensors")).items():
                 assert 0.8 < mini.share(made.states()[key], value, right.states()[key]) < 1.2, (name, key)
-    # Stopped before the last pass: a second start computes that one only and ends with the same numbers.
-    complete = {name: (tmp_path / f"mini/{name}.json").read_bytes() for name in ("mistakes", "mistakes_single", "bf16", "shares")}
-    del single["bf16"]
-    (tmp_path / "mini/mistakes_single.json").write_text(json.dumps(single))
-    (tmp_path / "mini/shares.json").write_text("{}")
-    started = []
-    original = mini.run
-    monkeypatch.setattr(mini, "run", lambda *a, **k: (started.append(k), original(*a, **k))[1])
-    mini.build(tmp_path / "mini", text, random_tokens(300, 4))
-    assert len(started) == 2 and started[1]["bf16"] and started[1]["single"]
-    for name, value in complete.items():
-        assert json.loads((tmp_path / f"mini/{name}.json").read_bytes()) == json.loads(value), name
+    check_mini_restarts(mini, tmp_path / "mini", text, monkeypatch)
     # An existing reference is never replaced, not even by one that differs in the last bit.
     path = tmp_path / "mini/reference.safetensors"
-    other = load_file(path)
-    other["hidden.13"][0, 0] = torch.nextafter(other["hidden.13"][0, 0], torch.tensor(torch.inf))
-    save_file(other, path)
-    before = path.read_bytes()
-    with pytest.raises(ValueError, match="this type of machine"):
-        mini.build(tmp_path / "mini", text, random_tokens(300, 4))
-    assert path.read_bytes() == before
+    right = load_file(path)
+    one = torch.tensor([[1.0, -0.0]])
+    assert mini.same(one, one.clone())
+    for other in (one.double(), one[0], one.abs(), torch.nextafter(one, one + 1)):
+        assert not mini.same(one, other), other
+    last = right["hidden.13"].clone()
+    last[0, 0] = torch.nextafter(last[0, 0], torch.tensor(torch.inf))
+    for wrong in ({"hidden.13": last}, {"routes.01": right["routes.01"].long()}):
+        save_file({**right, **wrong}, path)
+        before = path.read_bytes()
+        with pytest.raises(ValueError, match="this type of machine"):
+            mini.build(tmp_path / "mini", text, random_tokens(300, 4))
+        assert path.read_bytes() == before
     check_mini_image(mini, official, whole, tmp_path / "mini", text)
+
+
+def check_mini_restarts(mini, out, text, monkeypatch):
+    """However a build was stopped or damaged, the next one ends with the same files and repeats only what is needed."""
+    def contents():
+        return {str(p.relative_to(out)): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    def rebuild():
+        started = []
+        with monkeypatch.context() as patch:
+            patch.setattr(mini, "run", lambda *a, **k: (started.append(k), original(*a, **k))[1])
+            mini.build(out, text, random_tokens(300, 4))
+        assert contents() == complete
+        return started[1:]  # without the reference itself, which is always computed and compared
+
+    def stopped(name, replacement):
+        with monkeypatch.context() as patch:
+            patch.setattr(mini, name, replacement)
+            with pytest.raises(InterruptedError):
+                mini.build(out, text, random_tokens(300, 4))
+
+    def stop(*_args, **_options):
+        raise InterruptedError
+    original, complete = mini.run, contents()
+    mark = json.loads(complete["done.json"])
+    assert set(mark["complete"]) == set(complete) - {"done.json"}
+    assert rebuild() == []
+    # Between the last pass and the shares.
+    (out / "shares.json").unlink()
+    stopped("share", stop)
+    assert not (out / "shares.json").exists() and "complete" not in json.loads((out / "done.json").read_bytes())
+    assert rebuild() == []
+    # Between a pass's values and its mark; or its file or its values are no longer what the mark says.
+    passes = {k: v for k, v in mark["passes"].items() if k != "mistakes_single: bf16"}
+    values = {k: v for k, v in json.loads(complete["mistakes_single.json"]).items() if k != "bf16"}
+    for name, content in (("done.json", json.dumps({**mark, "passes": passes}).encode()),
+                          ("bf16_single.safetensors", complete["bf16_single.safetensors"][:-1] + b"?"),
+                          ("mistakes_single.json", json.dumps(values).encode())):
+        (out / name).write_bytes(content)
+        started = rebuild()
+        assert len(started) == 1 and started[0]["bf16"] and started[0]["single"], name
+    # A pass that stops leaves nothing in single/ that could pass for a mistake.
+    name = "single/gates-swapped.safetensors"
+    (out / name).unlink()
+    stopped("write", lambda path, save: (save(path.parents[1] / "partial"), stop()))
+    assert not (out / name).exists() and len(list((out / "single").iterdir())) == len(json.loads(complete["shares.json"])) - 1
+    assert len(rebuild()) == 1
+    # Values of an older rule, and of a build from before there were marks: all anew.
+    for old in ({**mark, "version": mini.VERSION - 1}, None):
+        for kind in ("mistakes", "mistakes_single", "bf16", "shares"):
+            values = json.loads(complete[f"{kind}.json"])
+            (out / f"{kind}.json").write_text(json.dumps({k: {"hidden.07": 9.0} for k in values}))
+        (out / "single/no-longer-a-mistake.safetensors").write_bytes(b"")
+        (out / "done.json").write_text(json.dumps(old)) if old else (out / "done.json").unlink()
+        assert len(rebuild()) == len(mark["passes"])
+
+
+def test_mini_share():
+    torch = pytest.importorskip("torch")
+    from families.glm54 import mini
+    wanted = torch.zeros(5, 2)
+    mistake = torch.tensor([[1.0, 0], [1, 0], [2, 0], [0, 4], [0, 0]])  # the last row does not count
+
+    def share(*rows):
+        return mini.share(torch.tensor([*rows, 9.0])[:, None] * torch.tensor([[1.0, 0], [1, 0], [2, 0], [0, 4], [1, 1]]),
+                          mistake, wanted)
+    assert share(0, 0, 0, 1) == 0 and share(0, 1, 1, 1) == 1
+    assert share(0, 1, 0, 1) == share(1, 0, 1, 0) == 1  # exactly half the rows: made
+    assert math.isnan(mini.share(wanted, wanted, wanted))
 
 
 def check_mini_image(mini, official, whole, out, text):
