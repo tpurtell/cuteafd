@@ -562,6 +562,8 @@ class Plan:
         drafter_units = [u for u in adapter.units() if any(m.drafter for m in adapter.modules(u))]
         items, seen, sources = [], set(), set()
         for unit in adapter.units():
+            if getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(unit):
+                continue
             layer = unit_layer(adapter, unit, drafter_units)
             modules = adapter.modules(unit)
             native_stack = "mtp" if unit in drafter_units else "native"
@@ -632,6 +634,8 @@ class Plan:
         quantized_vision = resolved.quantized_vision
         items, seen, sources = [], set(), set()
         for unit in adapter.units():
+            if getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(unit):
+                continue
             layer = unit_layer(adapter, unit, drafter_units)
             modules = adapter.modules(unit)
             by_source = {m.source: m for m in modules if not m.expert}
@@ -1121,7 +1125,9 @@ class Writer:
         """Indexes, config, manifest, per-module errors, assets, the reply-reference sidecar, and ``cuteafd.json``
         last. Idempotent. ``reply_ref``: the pass's ``(manifest entry, sidecar path)``, or None."""
         journal, plan, adapter = self.journal, self.plan, self.adapter
-        if not adapter.complete or journal.sealed != plan.units:
+        sealed = [u for u in journal.sealed
+                  if not (getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(u))]
+        if not adapter.complete or sealed != plan.units:
             raise ValueError("only a complete pass over every unit becomes a package")
         committed = journal.committed()
         if {f: committed[f"{self.directory}/{f}"] for f in plan.files} != plan.sizes:

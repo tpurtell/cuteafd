@@ -511,6 +511,9 @@ def _pilot(adapter_class, source, recipe, layers):
     if type(layers) is not int or not 0 < layers < adapter.layers:
         raise ValueError(f"--layers must be between 1 and {adapter.layers - 1}: a pilot is shorter than "
                          f"the {adapter.layers}-layer decoder")
+    hook = getattr(adapter, "pilot_units", None)
+    if hook is not None:
+        return hook(layers)
     return adapter.units()[:1 + layers]
 
 
@@ -1010,6 +1013,8 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                               device)
 
     def seal(unit):
+        if getattr(adapter, "is_forward_only", None) and adapter.is_forward_only(unit):
+            return
         for sink in sinks.values():
             sink.seal(unit)
         if unit in carried.first:

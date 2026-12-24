@@ -562,49 +562,58 @@ class ExpertBank:
                        selection_xxh3_128=digest.hexdigest(), prior_contract=PRIOR_CONTRACT,
                        identity_contract=IDENTITY_CONTRACT)
 
-    def reducer(self, weighted_buffer=None):
-        return _Reducer(self, weighted_buffer)
+    def reducer(self, weighted_buffer=None, *, result_device=None):
+        return _Reducer(self, weighted_buffer, result_device=result_device)
 
     @torch.inference_mode()
-    def combine(self, expert_outputs, *, weighted_buffer=None):
+    def combine(self, expert_outputs, *, weighted_buffer=None, result_device=None):
         """Call expert_outputs(expert, natural_rows) for ordered unweighted chunks."""
-        reducer = self.reducer(weighted_buffer)
+        reducer = self.reducer(weighted_buffer, result_device=result_device)
         for expert in range(self.experts):
             reducer.add(expert, expert_outputs(expert, self.natural(expert)[0]))
         return reducer.finish()
 
 
 class _Reducer:
-    """The summed top-k output, reduced on the device in ascending expert order.
+    """The summed top-k output, reduced in ascending expert order.
 
     Unsummed expert outputs are never stored. Experts must arrive in order: the
-    FP32 sum's order is part of the numeric contract.
+    FP32 sum's order is part of the numeric contract. Setting ``result_device``
+    to ``"cpu"`` keeps the FP32 accumulator in host RAM while weighting still
+    runs on the bank's device; because each expert's routed row indices are
+    distinct and experts arrive strictly ascending, the IEEE-754 sum order is
+    bit-identical.
     """
 
-    def __init__(self, bank, weighted_buffer):
+    def __init__(self, bank, weighted_buffer, *, result_device=None):
         self.bank, self.weighted_buffer, self.next = bank, weighted_buffer, 0
-        self.result = torch.zeros_like(bank.inputs, dtype=torch.float32)
+        device = bank.inputs.device if result_device is None else torch.device(result_device)
+        self.result = torch.zeros(bank.inputs.shape, dtype=torch.float32, device=device)
 
     @torch.inference_mode()
     def add(self, expert, outputs):
         if expert != self.next:
             raise ValueError("routed expert outputs must be reduced in ascending expert order")
         result = self.result
+        compute_device = self.bank.inputs.device
         rows, gamma = self.bank.natural(expert)
         offset = 0
         for output in outputs:
             end = offset + len(output)
             if (not len(output) or end > len(rows) or output.ndim != 2
-                    or output.shape[1] != result.shape[1] or output.device != result.device
+                    or output.shape[1] != result.shape[1] or output.device != compute_device
                     or output.dtype not in (torch.bfloat16, torch.float32)):
                 raise ValueError("invalid routed expert output chunk")
             if self.weighted_buffer is None or len(self.weighted_buffer) < len(output):
-                self.weighted_buffer = torch.empty(output.shape, device=result.device, dtype=torch.float32)
+                self.weighted_buffer = torch.empty(output.shape, device=compute_device, dtype=torch.float32)
             weighted = self.weighted_buffer[:len(output)]
-            if weighted.shape != output.shape or weighted.dtype != result.dtype or weighted.device != result.device:
+            if weighted.shape != output.shape or weighted.dtype != result.dtype or weighted.device != compute_device:
                 raise ValueError("incorrect weighted reduction workspace")
             torch.mul(output, gamma[offset:end, None], out=weighted)
-            result.index_add_(0, rows[offset:end], weighted)
+            if result.device == compute_device:
+                result.index_add_(0, rows[offset:end], weighted)
+            else:
+                result.index_add_(0, rows[offset:end].to(result.device), weighted.to(result.device))
             offset = end
         if offset != len(rows):
             raise ValueError("incomplete routed expert output")
@@ -673,6 +682,7 @@ class ExpertSpec:
     bits: int = 4
     input_dtype: torch.dtype = torch.float32
     chunk_rows: int = 2048
+    reduce_on_cpu: bool = False
 
 
 class ExpertMath(Protocol):
@@ -708,6 +718,8 @@ class UnitContext:
     hessian: Callable[[int], Any] | None = None
     place: Callable[[], RoutedInputs] | None = None      # how an encoding pass makes a routed layer's ``routed_inputs``
     placed: RoutedInputs | None = None
+    # persistent(name) -> Path for cross-unit durable stores that survive unit seals (None in standalone probes).
+    persistent: Callable[[str], Path] | None = None
 
     def routed_inputs(self):
         """The store for a layer's ``normalized`` (the MoE input) and ``attention`` (the attention output), which
@@ -993,6 +1005,11 @@ def h2d_event(device):
     return event
 
 
+def _is_forward_only(adapter, unit) -> bool:
+    hook = getattr(adapter, "is_forward_only", None)
+    return bool(hook is not None and hook(unit))
+
+
 def mixed(mix, unit):
     """Whether ``mix`` (``allocate.Split``) gives the unit's routed experts their widths: any unit with routed experts, a
     drafter's too, by its unit name."""
@@ -1239,8 +1256,9 @@ class CausalPass:
     def unit(self, unit):
         journal, adapter = self.journal, self.adapter
         timing = journal.begin_unit_timing()
-        mix = self._mix(unit)
-        plan = read_plan(adapter, unit, mix=self.mix)
+        forward_only = _is_forward_only(adapter, unit)
+        mix = None if forward_only else self._mix(unit)
+        plan = read_plan(adapter, unit, mix=None if forward_only else self.mix)
         natives = [read for read in plan[1:] if read.native]
         predict_reads = [read for read in plan[1:] if read.predict]
         groups = [read for read in plan[1:] if not read.native and not read.predict]
@@ -1248,8 +1266,9 @@ class CausalPass:
         context = UnitContext(unit, self.device,
                               (lambda *keys, start=0: journal.edge().records(*keys, start=start, device=self.device)),
                               lambda name: journal.scratch(unit, name),
-                              hessian=self._accumulator if self.outputs else None)
-        if self.curve is not None:
+                              hessian=None if forward_only else (self._accumulator if self.outputs else None),
+                              persistent=lambda name: journal.root / "stores" / name)
+        if self.curve is not None and not forward_only:
             context.hessian = self.curve.factory(unit, self._accumulator)
         timing.mark("prepare_ns")
         journal.progress(phase="core", unit=unit, groups_done=0, groups=len(groups))
@@ -1257,16 +1276,18 @@ class CausalPass:
         module = None
         beside = None if self.carried is None else self.carried.begin(unit)
         vision_order = []
-        for output in self.outputs:
-            for vname in (output.vision_widths or ()):
-                if vname not in vision_order:
-                    vision_order.append(vname)
+        if not forward_only:
+            for output in self.outputs:
+                for vname in (output.vision_widths or ()):
+                    if vname not in vision_order:
+                        vision_order.append(vname)
         vision_wanted = set(vision_order)
         vision_weights = {}
         if plan:
             lease = self.prefetcher.take(plan[0].id)
-            for output in self.outputs:
-                output.sink.original(unit, lease)
+            if not forward_only:
+                for output in self.outputs:
+                    output.sink.original(unit, lease)
             if vision_wanted:
                 for extent in lease.unit.extents:
                     vmod = extent.name.removesuffix(".weight")
@@ -1274,11 +1295,13 @@ class CausalPass:
                         vision_weights[vmod] = lease.tensors[extent.name].detach().cpu().clone()
             if self.offline is None:
                 module = adapter.build(unit, lease.tensors, context)
-            else:
+            elif not forward_only:
                 captures = self.offline.core(adapter, unit, lease.tensors, self.device)
                 if self.witness:
                     for weights, raw, _ in captures:
                         evidence["hessians"]["+".join(weights)] = hessian_witness(raw)
+            else:
+                captures = []
             if beside is not None:
                 beside.build(lease.tensors)
             lease.release(after=h2d_event(self.device))
@@ -1286,8 +1309,9 @@ class CausalPass:
             # Native tensors too large for the core lease (an embedding table): written as they
             # are, and shown to the adapter once for whatever its arithmetic needs of them.
             lease = self.prefetcher.take(read.id)
-            for output in self.outputs:
-                output.sink.original(unit, lease)
+            if not forward_only:
+                for output in self.outputs:
+                    output.sink.original(unit, lease)
             if vision_wanted:
                 for extent in lease.unit.extents:
                     vmod = extent.name.removesuffix(".weight")
@@ -1306,11 +1330,16 @@ class CausalPass:
         routed = None
         if spec is not None and self.offline is None:
             routed = dict(tokens=adapter.tokens(unit), width=spec.width, top_k=spec.top_k, input_dtype=spec.input_dtype)
-        if routed and (self.outputs or self.curve is not None):
+        if routed and (self.outputs or self.curve is not None or forward_only):
             context.place = lambda: RoutedInputs(journal.scratch(unit, "attention", memory=self.attention_in_memory),
                                                  device=self.device, **routed)
         if self.offline is None:
-            captures = self.captures(module, context, evidence)
+            if forward_only:
+                for _ in self.adapter.stages(module, context):
+                    pass
+                captures = []
+            else:
+                captures = self.captures(module, context, evidence)
         if beside is not None:
             beside.dense()
             if spec is None:
@@ -1318,9 +1347,10 @@ class CausalPass:
                 beside = None
         timing.mark("capture_ns")
         placed = None if context.placed is None else context.placed.rows
-        prior_weight = (prior_rows(self.contract, spec.width)
+        prior_weight = (0 if forward_only else prior_rows(self.contract, spec.width)
                         if routed is not None and (self.outputs or self.curve is not None) else 0)
-        tranches = self.curve.lengths(unit) if routed is not None and self.curve is not None else None
+        tranches = (None if forward_only else self.curve.lengths(unit)
+                    if routed is not None and self.curve is not None else None)
         # Every core encode of the unit at once (longest first, two streams), running while the routes and
         # the expert bank are built, when the device holds both; their results reach the sinks in capture
         # order before any expert.
@@ -1364,7 +1394,7 @@ class CausalPass:
                 if core is None:
                     self._release_cached()
                 batches = adapter.routes(module, context)
-                if self.curve is not None:
+                if self.curve is not None and not forward_only:
                     batches = self.curve.routed(unit, batches)
                 bank = ExpertBank(batches, experts=spec.count, device=self.device,
                                   prior_weight=prior_weight, tranches=tranches,
@@ -1379,16 +1409,18 @@ class CausalPass:
                 "".join(row["selection_xxh3_128"] for row in receipts).encode())
         if spec is not None:
             math = adapter.expert_math(module, context)
-            if self.offline is not None:
+            if self.offline is not None and not forward_only:
                 self._release_cached()
                 receipts = list(self.offline.receipts(unit, math, spec))
-            evidence["route_rows"] = [[row["natural_rows"], row["prior_rows"], row["identity_rows"]]
-                                      for row in receipts]
+            if not forward_only or self.offline is None:
+                evidence["route_rows"] = [[row["natural_rows"], row["prior_rows"], row["identity_rows"]]
+                                          for row in receipts]
             timing.mark("core_finish_ns")
             journal.progress(phase="experts")
             timing.mark("experts_progress_ns")
-            reducer = bank.reducer() if bank is not None else None
-            means = (DownInputMean(spec.count, math.intermediate, self.device)
+            reducer = (bank.reducer(result_device="cpu" if spec.reduce_on_cpu else None)
+                       if bank is not None else None)
+            means = (None if forward_only else DownInputMean(spec.count, math.intermediate, self.device)
                      if self.reply_ref is not None and unit in self.reply_ref.units else None)
 
             def commit(group, results):
@@ -1425,15 +1457,22 @@ class CausalPass:
                     self.carried.finish(beside)
                 return combined
 
-            capture = None if self.curve is None else functools.partial(
+            capture = None if (forward_only or self.curve is None) else functools.partial(
                 self.curve.experts, unit, bank, spec, math, self.contract)
             fit = functools.partial(encoding.fit_groups, bank, spec, math, prefetcher=self.prefetcher,
                                     contract=self.contract, workers=self.workers, device=self.device,
-                                    observer=mix, capture_only=capture,
-                                    stored=None if self.offline is None else functools.partial(self.offline.raw, unit),
-                                    receipts=receipts)
-            targets = self.targets
-            if mix is not None:
+                                    observer=None if forward_only else mix, capture_only=capture,
+                                    stored=None if (forward_only or self.offline is None) else functools.partial(
+                                        self.offline.raw, unit),
+                                    receipts=receipts if (not forward_only or self.offline is None) else None)
+            targets = () if forward_only else self.targets
+            if forward_only:
+                if self.offline is None:
+                    fit(groups, codecs=(), commit=lambda group, results: None, reducer=reducer, witness=False,
+                        progress=progress, original=None, means=None, beside=beside)
+                    journal.progress(phase="replay")
+                    combined, reducer = routed_sum(), None
+            elif mix is not None:
                 # The source experts' replay needs no encode: it goes with the first read, the next boundary after it.
                 journal.progress(phase="predict", groups_done=0)
                 fit(predict_reads, codecs=(), commit=lambda group, results: None, reducer=reducer, means=means,
@@ -1475,9 +1514,12 @@ class CausalPass:
         evidence["prefetch"] = {key: stats[key] for key in ("wait_seconds", "worst_wait_seconds", "bytes_copied")}
         journal.progress(phase="seal")
         self._hook("seal", unit=unit)
-        if self.curve is not None:
+        if self.curve is not None and not forward_only:
             self.curve.seal(unit, evidence)
         journal.seal(unit, evidence)
+        on_sealed = getattr(adapter, "on_sealed", None)
+        if on_sealed is not None:
+            on_sealed(unit, context)
         if self.carried is not None:
             self.carried.sealed(unit)
         if self.cache:
