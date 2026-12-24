@@ -37,6 +37,7 @@ pub const PUBLICATIONS: &[Publication] = &[
     // Official FP8 block-128 release; inclusionAI publishes no BF16 master.
     Publication { root: dataset::LING3_ROOT, siblings: &[dataset::LING3_ROOT], revision: dataset::LING3_REVISION, config: dataset::LING3_CONFIG },
     Publication { root: dataset::NEMOCHONK_ROOT, siblings: &[dataset::NEMOCHONK_ROOT], revision: dataset::NEMOCHONK_REVISION, config: dataset::NEMOCHONK_CONFIG },
+    Publication { root: dataset::GLM54_ROOT, siblings: &[dataset::GLM54_ROOT, "zai-org/GLM-5.4"], revision: dataset::GLM54_REVISION, config: dataset::GLM54_CONFIG },
     // Official FP8 block-128 release; Mistral publishes no BF16 master.
     Publication { root: "mistralai/Mistral-Large-4-1T-A52B", siblings: &["mistralai/Mistral-Large-4-1T-A52B"], revision: dataset::MISTRAL_LARGE4_REVISION, config: dataset::MISTRAL_LARGE4_CONFIG },
     Publication { root: "stepfun-ai/Step-5-Preview-BF16", siblings: &["stepfun-ai/Step-5-Preview-BF16", "stepfun-ai/Step-5-Preview", "stepfun-ai/Step-5-Preview-NVFP4"], revision: dataset::STEP5_REVISION, config: dataset::STEP5_CONFIG },
@@ -506,6 +507,21 @@ mod tests {
         assert_eq!((r.reference_root.as_str(), r.revision.as_str(), r.config.as_str()),
             (root, dataset::MUSE_SPARK_REVISION, dataset::MUSE_SPARK_CONFIG));
         assert!(resolve_in("someone/Muse-Spark-Open-816B-A42B-EXL3", None, tmp.path()).is_err());
+    }
+
+    #[test]
+    fn glm54_checkpoints_and_quants_resolve_to_the_bf16_reference() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (quant, base) in [("someone/of-bf16", dataset::GLM54_ROOT), ("someone/of-the-release", "zai-org/GLM-5.4")] {
+            snapshot(tmp.path(), quant, Some(&format!("base_model: {base}\nbase_model_relation: quantized")),
+                json!({"quantization_config":{"quant_method":"fitq","version":"2.0"}}));
+            for id in [base, quant] {
+                let resolved = resolve_in(id, None, tmp.path()).unwrap();
+                assert_eq!((resolved.reference_root.as_str(), resolved.revision.as_str(), resolved.config.as_str()),
+                    (dataset::GLM54_ROOT, dataset::GLM54_REVISION, dataset::GLM54_CONFIG), "{id}");
+            }
+        }
+        assert!(resolve_in("someone/GLM-5.4-FITQ2", None, tmp.path()).is_err());
     }
 
     #[test]
