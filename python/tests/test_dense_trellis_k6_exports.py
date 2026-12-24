@@ -999,6 +999,40 @@ def test_a_build_of_all_families_has_the_int8_decode_programs_of_each(monkeypatc
         assert matrices == set().union(*(own for own, _ in alone.values()))
 
 
+def test_glm54_changes_no_int8_decode_program_of_another_family(monkeypatch):
+    """The widest matrix with an input owns its arrival counters, and GLM-5.4 has wider ones than other families."""
+    module = _fitq_exporter(monkeypatch, True, a8=True)
+    caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()
+    caps.require_fitq_a8_decode = lambda: None
+    api = sys.modules["b12x.integration.cuteafd.trellis_linear"]
+    same = lambda **params: params
+    api.compile_trellis_linear_a8_decode_prequant_aot = api.compile_trellis_input_a8_decode_aot = same
+    api.compile_trellis_linear_a8_decode_stacked_aot = same
+    split = SimpleNamespace(compile_qwen4moe_shared_act_joined_aot=same)
+    monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd.qwen4moe_split", split)
+    transform = sys.modules["b12x.integration.cuteafd.trellis_transform"]
+    monkeypatch.setattr(transform, "compile_trellis_output_stacked_aot", same, raising=False)
+
+    def decode(families):
+        module["add_fitq_a8_decode"](work := [], {"row_policies": module["row_policies"](families)}, families)
+        return {stem: params for _, stem, _, params, _ in work}
+
+    others = ("glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer")
+    for families in (others, *((family,) for family in others)):
+        without, both = decode(families), decode((*families, "glm54"))
+        assert without and without.items() <= both.items(), families
+        # One owner for every input step, of the size that the step was compiled for.
+        for stem, step in both.items():
+            if "input_features" in step and "output_features" in step and "counter_owner" not in step and "glm54" not in stem:
+                owners = {p["output_features"] for p in both.values() if p.get("counter_owner") and "output_features" in p
+                          and (p["input_features"], p["codebook"]) == (step["input_features"], step["codebook"])}
+                assert owners == {step["output_features"]}, stem
+    # Alone, GLM-5.4 has the counters of its own widest matrices.
+    alone = decode(("glm54",))
+    assert alone["trellis_input_k8192_fitq_q4k6_a8_decode"]["output_features"] == 6144
+    assert alone["trellis_glm54_o_tp2_fitq_q4k6_a8_decode"]["counter_owner"]
+
+
 def test_fitq_int8_decode_adds_input_steps_cores_and_stacks_for_selected_and_default_families(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     caps = module["row_policies"].__globals__["_sparkinfer_capabilities_module"]()

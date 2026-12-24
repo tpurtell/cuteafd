@@ -1336,9 +1336,16 @@ def add_fitq_a8_decode(work, family_manifest, families, *, a8_families=None, liv
     cores += [(item, book) for (name, book, bits), row in policies.items() if (book, bits) in extra
               for item in [(name, row["input_features"], row["output_features"], row["sharded_side"], bits)]
               if (_key(item), book) in needed]
+    # An input step resets the arrival counters of one matrix, the widest with its input, and only that matrix's program
+    # may use them. Where another family reads the same input width, GLM-5.4 leaves them to that family's widest: its
+    # own wider ones would change that family's program and the size of its input step's scratch.
     owners = {}
-    for (_, k, n, *_), book in cores:
-        owners[(k, book)] = max(n, owners.get((k, book), 0))
+    for reserved in (_a8_decode_keys(tuple(f for f in active if f != "glm54"), extra), needed):
+        widest = {}
+        for item, book in cores:
+            if (_key(item), book) in reserved:
+                widest[(item[1], book)] = max(item[2], widest.get((item[1], book), 0))
+        owners = {**widest, **owners}
     for (k, book), n in sorted(owners.items()):
         params = dict(input_features=k, output_features=n, codebook=book, max_rows=FITQ_A8_DECODE_MAX_ROWS)
         work.append(("dense_trellis_k6", _a8_decode_input(k, book), "trellis_input_fitq_a8_decode", params,
