@@ -73,6 +73,7 @@ impl RoutedBank {
         ensure!((1..=rows).contains(&decode_rows), "{decode_rows} decode rows do not fit expert batches of {rows} rows");
         if sparks > 0 { check_spark_programs(routed)?; }
         Decode { core: Policy::Exact, routed: launch.decode }.check_shape(decode_rows, sparks > 0)?;
+        if launch.decode == Policy::Int8 { check_decode_blocks(view)?; }
         fitq_prefill::check_spark_replies(launch.prefill, Some(Exl3Codebook::FitqF32), sparks > 0, launch.prefill_reply)?;
 
         let name = package_name(routed);
@@ -174,25 +175,33 @@ impl RoutedBank {
         offline_capacity_manifest(GEOMETRY, recipe, rank.width, rank.experts, capacity, self.spark_prefill.routed_a8(capacity))
     }
 
-    /// The experts of `layers` on one card.
+    /// The experts of `layers` on one card. Prefill and decode are resolved apart, and either in INT8 needs its blocks.
     pub fn card_layers(&self, view: &CheckpointView, catalog: &Catalog, rank: usize, layers: &[usize])
         -> Result<Vec<(usize, RoutedLayerStaging)>> {
-        self.staged(view, catalog, ExpertRank { rank, world: self.cards, spark: false }, self.programs.prefill, layers)
+        self.staged(view, catalog, ExpertRank { rank, world: self.cards, spark: false },
+            self.programs.prefill.routed() || self.programs.decode.routed(), layers)
     }
 
     /// The experts of `layers` on one Spark.
     pub fn spark_layers(&self, view: &CheckpointView, catalog: &Catalog, rank: usize, layers: &[usize])
         -> Result<Vec<(usize, RoutedLayerStaging)>> {
-        self.staged(view, catalog, ExpertRank { rank, world: self.sparks, spark: true }, self.spark_prefill, layers)
+        self.staged(view, catalog, ExpertRank { rank, world: self.sparks, spark: true }, self.spark_prefill.routed(), layers)
     }
 
-    fn staged(&self, view: &CheckpointView, catalog: &Catalog, at: ExpertRank, prefill: Policy, layers: &[usize])
+    fn staged(&self, view: &CheckpointView, catalog: &Catalog, at: ExpertRank, a8: bool, layers: &[usize])
         -> Result<Vec<(usize, RoutedLayerStaging)>> {
         ensure!(at.rank < at.world, "expert rank {} of {}", at.rank, at.world);
         layers.iter().map(|&layer| {
-            Ok((layer, catalog.routed_layer(view, layer, at, prefill.routed(), self.tile_order)?))
+            Ok((layer, catalog.routed_layer(view, layer, at, a8, self.tile_order)?))
         }).collect()
     }
+}
+
+/// INT8 decode quantizes activations per (row, 128 columns), in the dense core and in the experts, so a package made for
+/// other blocks decodes in 16 bits. One that declares no block size has 128.
+pub fn check_decode_blocks(view: &CheckpointView) -> Result<()> {
+    view.fitq2().context("not a FITQ 2.0 package")?.a8.require_a8()
+        .map_err(|error| NoInt8(format!("the checkpoint's activation blocks rule it out ({error:#})")).into())
 }
 
 /// Refuses the package that has no programs for Sparks. The coordinator and every Spark check it.

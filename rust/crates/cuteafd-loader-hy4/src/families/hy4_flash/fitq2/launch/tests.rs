@@ -1,4 +1,4 @@
-use super::super::fixture::{install, package_with_source, Installed};
+use super::super::fixture::{install, package_with_source, write_with, Installed};
 use super::*;
 use crate::families::hy4_flash::admission::{self, Coordinator, Experts, FactsRequest};
 use crate::families::hy4_flash::fitq2::routed::package_name;
@@ -298,6 +298,35 @@ fn missing_programs_are_named() -> Result<()> {
     std::fs::write(build.join("PROGRAMS.json"), manifest.to_string())?;
     let error = with(Some(build.join("PROGRAMS.json")));
     assert!(error.contains("FITQ 2.0 package refused") && error.contains("--manifest"), "{error}");
+    Ok(())
+}
+
+/// A package made for other activation blocks decodes in 16 bits throughout, and INT8 that is asked for is refused.
+#[test]
+fn activation_blocks_that_rule_out_int8_decode_are_respected() -> Result<()> {
+    use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode::{Decision, Decode, NoInt8}};
+    for (block, allowed) in [(128.into(), true), (64.into(), false), (serde_json::Value::Null, false)] {
+        let dir = tempfile::tempdir()?;
+        write_with(dir.path(), codes, |manifest| manifest["meta"]["a8_block_size"] = block.clone());
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let (checkpoint, catalog) = (Checkpoint::open_view(&view)?, Arc::new(Catalog::open(&view)?));
+        let open = |decode: &str| Launch::open(&checkpoint, catalog.clone(), &LaunchRequest { programs: &installed().programs,
+            gpus: 1, attention: AttentionPlacement::Heads, sparks: 0, rows: DenseRows { prefill: 4096, decode: 64 },
+            prefill: Request::Exact, decode: decode.parse().unwrap(), buckets: Default::default(),
+            prefill_reply: SparkReplyFormat::Bf16 });
+        let auto = open("auto")?;
+        let why = "the checkpoint's activation blocks rule it out (A8 requires a8_block_size=128)";
+        assert_eq!(auto.decode, if allowed { Decision { decode: Decode::INT8, why_exact: None } }
+            else { Decision { decode: Decode::EXACT, why_exact: Some(why.into()) } }, "{block}");
+        assert_eq!(auto.bank.programs.decode, auto.decode.decode.routed, "{block}");
+        for value in ["int8", "core:int8", "rtx:int8"] {
+            match open(value) {
+                Ok(launch) => assert!(allowed && launch.decode.decode.int8(), "{block} {value}"),
+                Err(error) => assert!(!allowed && error.is::<NoInt8>() && error.to_string().contains(why), "{block} {value}: {error:#}"),
+            }
+        }
+        assert_eq!(open("exact")?.decode.decode, Decode::EXACT, "{block}");
+    }
     Ok(())
 }
 

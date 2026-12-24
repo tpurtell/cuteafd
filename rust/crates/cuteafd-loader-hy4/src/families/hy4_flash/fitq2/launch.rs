@@ -14,7 +14,7 @@ use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{Mode, Policy, R
 use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
 
 use super::dense::{DenseModes, DensePrograms, DenseRows};
-use super::routed::{RoutedBank, RoutedRequest};
+use super::routed::{check_decode_blocks, RoutedBank, RoutedRequest};
 use super::{Catalog, Exl3Codebook};
 use crate::families::hy4_flash::weight_layout::CoordinatorWeights;
 use crate::placement::families::hy4_flash::{layer_modes, LocalBacking, LocalPackage};
@@ -59,6 +59,7 @@ pub fn dense_programs(checkpoint: &Checkpoint, request: fitq_decode::Request, bu
     let ((dense, decode), why_exact) = fitq_decode::Request { routed: Mode::Exact, ..request }.resolve(|decode| {
         if let Err(error) = decode.check_dense_rows(rows.decode) { bail!(fitq_decode::NoInt8(format!("{error:#}"))); }
         check_buckets(decode, buckets)?;
+        if decode.int8() { check_decode_blocks(checkpoint.view.as_ref().context("not a FITQ 2.0 package")?)?; }
         Ok((resolve(decode.core)?, decode))
     })?;
     Ok((dense, fitq_decode::Decision { decode, why_exact }))

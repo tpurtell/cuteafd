@@ -381,6 +381,57 @@ fn activations_that_rule_out_int8_are_respected() -> Result<()> {
             Ok(bank) => assert!(allowed && (bank.programs.prefill, bank.spark_prefill) == (Policy::Int8, Policy::Int8), "{block}"),
             Err(error) => assert!(!allowed && format!("{error:#}").contains("a8_block_size=128"), "{block}: {error:#}"),
         }
+        // INT8 decode on cards alone, with all its programs installed, whatever prefill runs in.
+        for prefill in [Request::Auto, Request::Exact] {
+            let request = RoutedRequest { prefill, decode: Policy::Int8, ..launch(&programs) };
+            match RoutedBank::open(&view, &catalog, &request) {
+                Ok(bank) => assert!(allowed && bank.programs.decode == Policy::Int8, "{block} {prefill:?}"),
+                Err(error) => assert!(!allowed && error.is::<NoInt8>() && error.to_string().contains("a8_block_size=128"),
+                    "{block} {prefill:?}: {error:#}"),
+            }
+            let mut exact = RoutedBank::open(&view, &catalog, &RoutedRequest { decode: Policy::Exact, ..request })?;
+            assert_eq!(exact.programs.decode, Policy::Exact, "{block} {prefill:?}");
+            // The layers' own check asks about decode too, not only about prefill.
+            exact.card_layers(&view, &catalog, 0, &[1])?;
+            exact.programs.decode = Policy::Int8;
+            assert_eq!(exact.card_layers(&view, &catalog, 0, &[1]).is_ok(), allowed, "{block} {prefill:?}");
+        }
+    }
+    Ok(())
+}
+
+/// INT8 decode needs all of its programs, checked, in whatever prefill runs.
+#[test]
+fn int8_decode_beside_16_bit_prefill_checks_its_programs() -> Result<()> {
+    let package = mixed();
+    let routed = package.catalog.routed_programs()?;
+    for (prefill, runs, kernel) in [(Request::Exact, Policy::Exact, SlotKernel::A16Prefill), (Request::Auto, Policy::Int8, SlotKernel::A8Prefill)] {
+        for cards in [1, 2] {
+            let dir = tempfile::tempdir()?;
+            let programs = write_programs(dir.path(), routed, &[cards], &[]);
+            let request = RoutedRequest { cards, prefill, decode: Policy::Int8, ..launch(&programs) };
+            let bank = RoutedBank::open(&package.view, &package.catalog, &request)?;
+            assert_eq!((bank.programs.prefill, bank.programs.decode), (runs, Policy::Int8));
+            assert_eq!([1, 16, 64, 256].map(|rows| bank.programs.slot_kernel(rows)),
+                [SlotKernel::A8Decode, SlotKernel::A8Decode, SlotKernel::A8Decode, kernel]);
+            for rank in 0..cards { bank.card_layers(&package.view, &package.catalog, rank, &[1, 41])?; }
+            for capacity in [1, 16, 64] {
+                let export = bank.card_dir().join(format!("m{capacity}-a8-decode"));
+                let path = export.join("v41_exl3.json");
+                let good = std::fs::read(&path)?;
+                // Another kernel's program under this name, and none.
+                let mut manifest: Value = serde_json::from_slice(&good)?;
+                manifest["fitq2_slots"]["path"] = "a16_decode".into();
+                std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+                let error = refusal(package, request);
+                assert!(error.contains(&format!("m{capacity}-a8-decode")), "{prefill:?}, {cards} cards: {error}");
+                std::fs::remove_file(&path)?;
+                let error = refusal(package, request);
+                assert!(error.contains(&format!("m{capacity}-a8-decode")) && error.contains("only some"), "{prefill:?}, {cards} cards: {error}");
+                std::fs::write(&path, &good)?;
+            }
+            RoutedBank::open(&package.view, &package.catalog, &request)?;
+        }
     }
     Ok(())
 }
