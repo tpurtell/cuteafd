@@ -226,6 +226,20 @@ int cuteafd_peer_push_signal(void *dst, const void *src, uint64_t bytes,
     return peer_model_enqueue((struct peer_model_op){ .stream = stream, .dst = dst,
         .src = src, .bytes = bytes, .flag = flag, .state = state, .kind = 1 });
 }
+struct peer_plane { void *dst; const void *src; uint64_t rows, row_bytes, dst_pitch, src_pitch; };
+/* Every row is a queued copy of its own, and the flag follows the last one. */
+int cuteafd_peer_push_planes(const struct peer_plane *planes, uint32_t count,
+    uint32_t *flag, uint32_t *state, uint32_t blocks, void *stream) {
+    if (!peer_model || peer_immediate) return 1;
+    for (uint32_t n = 0; n < count; ++n)
+        for (uint64_t row = 0; row < planes[n].rows; ++row) {
+            int status = peer_model_enqueue((struct peer_model_op){ .stream = stream,
+                .dst = (char *)planes[n].dst + row * planes[n].dst_pitch,
+                .src = (const char *)planes[n].src + row * planes[n].src_pitch, .bytes = planes[n].row_bytes, .kind = 0 });
+            if (status) return status;
+        }
+    return flag ? cuteafd_peer_push_signal(NULL, NULL, 0, flag, state, blocks, stream) : 0;
+}
 int cuteafd_peer_wait_abortable(const uint32_t *flag, uint32_t *state,
     const uint32_t *aborted, void *stream) {
     if (!peer_model) return 1;
@@ -1757,6 +1771,22 @@ int cuteafd_copy_d2d_2d_async(struct device_buffer dst, size_t dst_pitch,
     return pack_status;
 }
 
+int cuteafd_copy_device_rows_async(struct device_buffer dst, struct device_buffer src, size_t width, size_t rows,
+                                   size_t dst_pitch, size_t src_pitch, void *stream) {
+    if (!width || !rows || dst_pitch < width || src_pitch < width || dst.device_id != src.device_id
+        || (rows - 1) * dst_pitch + width > dst.bytes || (rows - 1) * src_pitch + width > src.bytes) return 1;
+    return cuteafd_copy_d2d_2d_async(dst, dst_pitch, src, src_pitch, width, rows, stream);
+}
+
+int cuteafd_cuda_kv_cache_write_blocks_async(const uint8_t *src, uint8_t *cache, const uint64_t *src_offsets,
+                                             const uint64_t *cache_offsets, const uint64_t *block_bytes, size_t count, void *stream) {
+    (void)stream;
+    if (!src || !cache || !src_offsets || !cache_offsets || !block_bytes || !count) return 1;
+    for (size_t n = 0; n < count; ++n) fixture_copy(cache + cache_offsets[n], src + src_offsets[n], block_bytes[n]);
+    event('C');
+    return 0;
+}
+
 int cuteafd_fp8_grid_kmajor(const void *grid, void *kmajor, int64_t rows, int64_t kb, void *stream) {
     (void)stream;
     for (int64_t b = 0; b < kb; ++b)
@@ -2008,6 +2038,11 @@ int cuteafd_router_select_softmax(const void *logits, void *ids, void *routing, 
         };
     }
     return 0;
+}
+int cuteafd_router_select(void *logits, const void *bias, const void *tid2eid, const void *tokens, void *ids, void *routing,
+    int32_t rows, int32_t experts, int32_t topk, float route_scale, int32_t sigmoid, void *stream) {
+    (void)tid2eid; (void)tokens; (void)sigmoid;
+    return bias ? cuteafd_router_select_softmax(logits, ids, routing, rows, experts, topk, route_scale, 0, stream) : 1;
 }
 int cuteafd_cuda_logits_argmax_checked_f32_async(const float *logits, uint32_t *indices, float *scores, size_t rows, size_t vocab, void *stream) {
     if (extent_only) return 0;

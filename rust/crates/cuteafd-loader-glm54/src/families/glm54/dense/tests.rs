@@ -75,12 +75,13 @@ fn stacked_int8_decode_and_its_scratch_are_part_of_the_plan() {
     let int8 = package.resolve(1, INT8, &programs).unwrap();
     // `gate` and `up` of the dense layers: 64 rows of 2 * 12288 BF16 values.
     assert_eq!(int8.cards[0].joined_bytes, 64 * 2 * 12_288 * 2);
+    assert_eq!(int8.cards[0].stacks.len(), 78);
     assert!(int8.programs.iter().any(|name| name.contains("gate_up")));
     let exact = package.resolve(1, EXACT, &programs).unwrap();
-    assert_eq!(exact.cards[0].joined_bytes, 0);
+    assert!(exact.cards[0].joined_bytes == 0 && exact.cards[0].stacks.is_empty());
     assert!(!exact.programs.iter().any(|name| name.contains("_a8")));
     for core in [&int8, &exact] {
-        assert!(core.cards[0].scratch.is_some() && core.cards[0].head_scratch.is_some() && !core.blas_head);
+        assert!(core.cards[0].scratch.is_some() && core.cards[0].head_scratch.is_some());
     }
     let two = package.resolve(2, INT8, &programs).unwrap();
     assert!(two.cards[1].head_scratch.is_none());
@@ -91,7 +92,7 @@ fn unencoded_matrices_need_their_bf16_programs() {
     let package = package(|name| name.contains("q_a_proj") || name == catalog::HEAD);
     let programs = testing::dense_programs();
     let core = package.resolve(1, INT8, &programs).unwrap();
-    assert!(core.blas_head && core.cards[0].head_scratch.is_none());
+    assert!(core.cards[0].head_scratch.is_none());
     for name in ["draft_bf16_k6144_n576", "draft_bf16_k6144_n160", "draft_bf16_k2048_n4096", "draft_bf16_k6144_n2048"] {
         assert!(core.programs.contains(name), "{name}");
         let mut lacking = programs.clone();

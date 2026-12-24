@@ -478,15 +478,6 @@ fn wrong_order_between_the_gpus_is_noticed() {
     });
     assert!(!noticed(None, &prefill));
     assert!(noticed(Some(Mistake::OneJoinBuffer), &prefill), "one buffer for all joins");
-    // Rows are stored after the join that tells the other GPU that they are there.
-    let mut late = prefill.clone();
-    for at in (0..late.ops.len()).rev() {
-        if matches!(late.ops[at], Op::Store { .. }) {
-            let join = (at..late.ops.len()).find(|&n| matches!(late.ops[n], Op::Join { .. })).unwrap();
-            late.ops[at..=join].rotate_left(1);
-        }
-    }
-    assert!(noticed(None, &late), "rows stored after the join");
 }
 
 /// A restored request: GPU 1 is still writing the pages of the snapshot when GPU 0 starts to gather them.

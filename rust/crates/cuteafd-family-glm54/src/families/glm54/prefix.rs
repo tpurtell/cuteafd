@@ -1,7 +1,7 @@
 //! GLM-5.4 in the prefix cache. History pages are shared by reference, as for GLM-5.3. The second cycle's window
 //! belongs to one sequence and its old rows are overwritten, so a snapshot keeps a copy of it, and a hit ends only
 //! where a snapshot was taken.
-use super::{engine::Cache, window::WindowPool};
+use super::{engine::Cache, owners::Owner, window::WindowPool};
 use crate::shared::{memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixCopies, Reader}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
@@ -103,6 +103,11 @@ impl<'a> Prefix<'a> {
     /// What the host tier copies from and to.
     pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.caches.iter().flat_map(|cache| cache.owners()).chain(self.marks.iter().cloned()).collect()
+    }
+
+    /// The snapshots. The caches are the engine's.
+    pub fn planned_owners(&self) -> Vec<Owner> {
+        self.marks.iter().enumerate().map(|(gpu, marks)| Owner::device(format!("glm54.cache.{gpu}.marks"), gpu, marks.raw_buffer())).collect()
     }
 
     fn cache_layout(&self) -> &CacheLayout { &self.caches[0].layout }

@@ -1,6 +1,7 @@
 //! Runs the launch list, on one GPU or on two. What needs the host, the experts or the drafter goes through [`StepHost`].
 use super::{
     memory::{field, inner, offset, Arena},
+    owners::Owner,
     programs::{Bound, Rank, Route},
     projections::Projections,
     schedule::{Buf, Heads, Join, Op, Phase, Schedule, Shape, Swap, Turns},
@@ -10,7 +11,7 @@ use super::{
 };
 use crate::shared::{
     launch_grid::Fp8QuantizeGrid,
-    memory::{device::{Allocation, Device, Stream}, weight_arena::DeviceArena, Tag},
+    memory::{device::{Allocation, Device, Stream}, weight_arena::{DeviceArena, DeviceWeightArena}, Tag},
     peer_split::{context::ContextExchange, terminal_sequence, PeerExchange, RankDevice, TerminalOwner, TerminalState, DIRECT},
     prefix::view,
 };
@@ -18,9 +19,10 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{coordinator_programs::scored_decode, memory_layout::{arena_class, ArenaTag}};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer};
 use cuteafd_loader_glm54::families::glm54::{
-    dense::{DenseCard, DensePrecision}, window::PAGE_ROWS, CacheLayout, ContextLayout, GlmLoopConfig, LayerPlan, StepLayout, StepPrograms, WindowPages,
+    dense::{DenseCard, DensePrecision}, step::pinned_tables, window::PAGE_ROWS, CacheLayout, ContextLayout, GlmLoopConfig, Launch, LayerPlan, StepLayout, StepPrograms, WindowPages,
 };
 use cuteafd_loader_io::media::rope::mrope_axes;
+use cuteafd_loader_placement::placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES;
 use std::{cell::RefCell, ffi::c_void, ops::Range, rc::Rc};
 
 /// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8. A looped layer's experts are
@@ -67,8 +69,10 @@ pub struct Cache<'a> {
 
 impl<'a> Cache<'a> {
     pub fn new(device: Device<'a>, layout: CacheLayout) -> Result<Self> {
-        Ok(Self { records: Rc::new(Allocation::new(device, layout.bytes()?, Tag::kv("glm54/records"))?),
-            keys: Rc::new(Allocation::new(device, layout.index_bytes()?, Tag::kv("glm54/index-keys"))?), layout })
+        // Whole units of the driver, which the plan counts.
+        let rounded = |bytes: usize| bytes.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES as usize);
+        Ok(Self { records: Rc::new(Allocation::new(device, rounded(layout.bytes()?), Tag::kv("glm54/records"))?),
+            keys: Rc::new(Allocation::new(device, rounded(layout.index_bytes()?), Tag::kv("glm54/index-keys"))?), layout })
     }
 
     pub fn records(&self) -> Buffer { self.records.buffer }
@@ -125,6 +129,8 @@ pub struct Gpu<'a> {
     waves: Vec<DeviceArena<'a, arena_class::ReadWrite>>,
     scratch: Allocation<'a>,
     half: Option<Half<'a>>,
+    /// The uploaded tables, by the names that the plan gives their pinned copies.
+    uploaded: Vec<(String, Buffer)>,
     /// Last: everything above is freed only after its work.
     pub stream: Rc<Stream<'a>>,
 }
@@ -180,6 +186,23 @@ pub struct Part<'a, 'p> {
 }
 
 impl<'a> Engine<'a> {
+    /// The engine of `launch`, with `pages` pages of every bank on each GPU. Loads the dense weights.
+    pub fn open(programs: &'a Programs<'a>, devices: &[Device<'a>], launch: &Launch, pages: usize, taps: &[usize]) -> Result<Self> {
+        let (cfg, shape, gpus) = (&launch.catalog.cfg, &launch.shape, launch.shape.gpus);
+        ensure!(devices.len() == gpus, "GLM-5.4 was planned for {gpus} GPUs, not {}", devices.len());
+        // `programs` has the variants for one kind of card.
+        let sms = devices.iter().map(|device| device.run(|| device.library.sm_count())).collect::<Result<Vec<_>>>()?;
+        ensure!(sms.iter().all(|&sm| sm == sms[0]), "GLM-5.4 runs on two GPUs of the same kind, not with {sms:?} SMs");
+        let parts = devices.iter().zip(&launch.dense.cards).enumerate().map(|(gpu, (&device, card))| {
+            let arena = DeviceWeightArena::new(device, card.arena.clone(), ArenaTag::weights("glm54/weights"))?;
+            Ok(Part { device, weights: Weights::load(device, &launch.catalog, &launch.view, card, &arena, gpu, gpus, shape.context)?, card,
+                step: launch.step_layout(gpu)?, pair: launch.context_layout(gpu)? })
+        }).collect::<Result<_>>()?;
+        let plan = Plan { precision: launch.precision, cache: CacheLayout::new(cfg, gpus, pages, shape.sequences, shape.most_rows())?,
+            programs: &launch.steps, decode_rows: shape.decode_rows, prefill_rows: shape.prefill_rows, context: shape.context };
+        Self::new(programs, cfg.clone(), parts, plan, taps)
+    }
+
     pub fn new(programs: &'a Programs<'a>, cfg: GlmLoopConfig, parts: Vec<Part<'a, '_>>, plan: Plan<'_>, taps: &[usize]) -> Result<Self> {
         ensure!(!cfg.kv_cache.is_bms(), "GLM-5.4 does not run {} KV yet", cfg.kv_cache);
         let gpus = parts.len();
@@ -206,6 +229,32 @@ impl<'a> Engine<'a> {
             Ok(Exchange { attention: ContextExchange::new(library, ranks, &buffers, Some(words))?, halves })
         }).transpose()?;
         Ok(Self { cfg, lists, layout, prefill_rows: plan.prefill_rows, decode_route, exchange, gpus })
+    }
+
+    /// Everything allocated for it.
+    pub fn owners(&self) -> Result<Vec<Owner>> {
+        let mut out = Vec::new();
+        for gpu in &self.gpus {
+            let n = gpu.rank.gpu;
+            let half = gpu.half.iter().flat_map(|half| [&half.context, &half.staging]);
+            out.extend(std::iter::once(&gpu.step).chain(&gpu.waves).chain(half)
+                .map(|arena| Owner::device(arena.layout().id(), n, arena.allocation().raw_buffer())));
+            out.extend([("kv", &*gpu.cache.records), ("index", &*gpu.cache.keys)]
+                .map(|(name, owner)| Owner::device(format!("glm54.cache.{n}.{name}"), n, owner.raw_buffer())));
+            out.push(Owner::device(format!("glm54.scratch.{n}"), n, gpu.scratch.raw_buffer()));
+            out.push(gpu.weights.owner(n)?);
+            out.extend(gpu.projections.owners(n));
+            for (id, table) in &gpu.uploaded {
+                let copy = gpu.stream.device.library.ordered_h2d_staging_buffer(*table, gpu.stream.raw)?.with_context(|| format!("no pinned copy {id}"))?;
+                out.push(Owner { id: id.clone(), gpu: None, address: copy.ptr as u64, bytes: copy.bytes as u64 });
+            }
+        }
+        if let Some(Exchange { attention, halves }) = &self.exchange {
+            out.extend(attention.allocation_buffers().into_iter().enumerate().map(|(n, buffer)| Owner::device(format!("glm54.context_exchange.{n}"), n, buffer)));
+            out.extend(halves.allocation_buffers().into_iter().map(|(n, name, buffer)|
+                Owner::device(format!("glm54.peer.{n}.{}", name.trim_start_matches("peer.")), n, buffer)));
+        }
+        Ok(out)
     }
 
     /// GPU 0, which has the embedding and the head.
@@ -312,12 +361,9 @@ impl<'a> Engine<'a> {
                     buffer(output)?, stream) }
             }
             Op::ProjectPair { layer, matrices, input, outputs } => {
-                for (matrix, output) in matrices.into_iter().zip(outputs) {
-                    // SAFETY: as above.
-                    unsafe { gpu.projections.launch(&gpu.weights, shape_of(layer, matrix), layer, matrix, frame.route, rows, buffer(input)?, None,
-                        buffer(output)?, stream)?; }
-                }
-                Ok(())
+                // SAFETY: as above.
+                unsafe { gpu.projections.launch_pair(&gpu.weights, shape_of(layer, matrices[0]), layer, matrices, frame.route, rows, buffer(input)?,
+                    [buffer(outputs[0])?, buffer(outputs[1])?], stream) }
             }
             Op::ProjectHalf { layer, matrix, input, output } => {
                 let sum = sum()?.context("a half on one GPU")?;
@@ -496,26 +542,22 @@ impl<'a> Gpu<'a> {
                 staging_pages: pair.staging_pages, turns: Turns::default(), gathered: RefCell::default() };
             Ok::<_, anyhow::Error>(half)
         }).transpose()?;
-        let out = Self {
+        let mut out = Self {
             step: arena(step.step)?,
             waves: step.waves.into_iter().map(|(_, layout)| arena(layout)).collect::<Result<_>>()?,
             scratch: Allocation::new(device, scratch.max(16), Tag::workspace("glm54/scratch"))?,
             cache: Cache::new(device, plan.cache.clone())?,
             stream: Rc::new(Stream::new(device)?),
-            rank, weights, projections, decode, prefill, half,
+            rank, weights, projections, decode, prefill, half, uploaded: Vec::new(),
         };
         // Pinned memory for every table, before one GPU can wait for the other.
         for (wave, (_, uploads)) in step.uploads.iter().enumerate() {
-            for (name, _) in uploads.views() { out.reserve(out.wave_buffer(wave, name)?)?; }
+            for (id, name, part) in pinned_tables(uploads) { out.uploaded.push((id, view(out.wave_buffer(wave, name)?, part.start, part.len())?)); }
         }
         if let (Some(uploads), Some(half)) = (uploads, &out.half) {
-            for (name, _) in uploads.views() {
-                let table = named(&half.context, name)?;
-                // Lists of pages come by owner.
-                let parts = if name.starts_with("gather") { 2 } else { 1 };
-                for part in 0..parts { out.reserve(view(table, part * table.bytes / parts, table.bytes / parts)?)?; }
-            }
+            for (id, name, part) in pinned_tables(&uploads) { out.uploaded.push((id, view(named(&half.context, name)?, part.start, part.len())?)); }
         }
+        for &(_, table) in &out.uploaded { out.reserve(table)?; }
         let axes = mrope_axes(cfg.mrope_section).into_iter().map(i32::from).collect::<Vec<_>>();
         let index = (0..rows as i64).collect::<Vec<_>>();
         for (buf, data) in [(Buf::Axes, bytes(&axes)), (Buf::RowIndex, bytes(&index))] {
@@ -650,8 +692,7 @@ mod tests {
                         let found = found.unwrap_or_else(|| panic!("the plan has no {name} on GPU {gpu} of {gpus}")).bytes();
                         let Some(row) = row_bytes(&cfg, buf, gpus) else { continue };
                         let needed = inner(&cfg, buf, 128) + rows * row;
-                        // Two GPUs could also exchange FP32.
-                        assert!(found == needed || gpus == 2 && found > needed, "{name} on GPU {gpu} of {gpus}: {found} bytes for {needed}");
+                        assert_eq!(found, needed, "{name} on GPU {gpu} of {gpus}");
                     }
                     // One table per row in decode; per sequence in prefill, at most 16 of them.
                     let columns = WindowPages::new(&cfg, gpus).table_width(128);

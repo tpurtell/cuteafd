@@ -3,6 +3,7 @@
 use super::{
     draft::Drafter,
     engine::{Engine, ExpertCall, StepHost},
+    owners::{experts as expert_owners, Owner},
     experts::calls_per_layer,
     schedule::Buf,
     weights::Loaded,
@@ -90,27 +91,66 @@ impl<'a> Host<'a> {
         let onboard = experts.iter().flat_map(|experts| experts.layers().iter().copied()).collect::<BTreeSet<_>>();
         let missing = engine.lists.decode.layers.iter().find(|layer| layer.routed && !onboard.contains(&layer.physical));
         if let Some(layer) = missing.filter(|_| spark.is_none()) { bail!("nobody has the experts of GLM-5.4's layer {}", layer.physical); }
-        let head = match lead.weights.head()? {
-            Loaded::Bf16(_) => None,
-            Loaded::Encoded(weights) => Some(CoreHead::new(programs, weights, logit_rows, stream.device, stream.raw,
-                card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?),
-        };
         let mut experts = experts.into_iter();
-        let experts = match (experts.next(), experts.next()) {
+        let mut cards = match (experts.next(), experts.next()) {
             (None, _) => None,
             (Some(whole), None) => Some(Cards::One { experts: Exl3Lane::new(whole, stream),
                 combine: stream.device.run(|| FusedCombine::new(stream.device.library, ExchangeDtype::Bf16))? }),
             (Some(first), Some(second)) => {
                 let rows = engine.prefill_rows.max(engine.layout.decode_rows);
-                let pair = stream.device.run(|| pair(stream.device.library, [lead.rank_device(), engine.gpus[1].rank_device()],
-                    [Box::new(first), Box::new(second)], &engine.cfg, rows, engine.layout.decode_rows, engine.waves()))?;
-                prime(engine, &pair, rows)?;
-                Some(Cards::Two(pair))
+                Some(Cards::Two(stream.device.run(|| pair(stream.device.library, [lead.rank_device(), engine.gpus[1].rank_device()],
+                    [Box::new(first), Box::new(second)], &engine.cfg, rows, engine.layout.decode_rows, engine.waves()))?))
             }
         };
-        Ok(Self {
-            experts, onboard, spark, head, drafter: None, requests: 0,
-        })
+        if let Some(Cards::Two(pair)) = &mut cards { prime(engine, pair)?; }
+        Self::with(programs, engine, card, logit_rows, cards, onboard, spark)
+    }
+
+    fn with(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize, experts: Option<Cards<'a>>,
+        onboard: BTreeSet<usize>, spark: Option<SparkLink<'a>>) -> Result<Self> {
+        let lead = engine.lead();
+        let stream = &lead.stream;
+        let head = match lead.weights.head()? {
+            Loaded::Bf16(_) => None,
+            Loaded::Encoded(weights) => Some(CoreHead::new(programs, weights, logit_rows, stream.device, stream.raw,
+                card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?),
+        };
+        Ok(Self { experts, onboard, spark, head, drafter: None, requests: 0 })
+    }
+
+    /// With stand-ins for the halves of two GPUs, which add up on the host, or with no experts at all. `calls` is off for a
+    /// pair that nobody told of the looped layers.
+    #[cfg(test)]
+    pub(super) fn on_fixture(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, onboard: BTreeSet<usize>,
+        halves: Option<[Box<dyn RtxExpertLayer + 'a>; 2]>, calls: bool) -> Result<Self> {
+        let cards = halves.map(|halves| {
+            let (cfg, rows) = (&engine.cfg, engine.prefill_rows.max(engine.layout.decode_rows));
+            let (library, gpus) = (engine.lead().stream.device.library, [0, 1].map(|n| engine.gpus[n].rank_device()));
+            let mut pair = engine.lead().stream.device.run(|| if calls {
+                pair(library, gpus, halves, cfg, rows, engine.layout.decode_rows, engine.waves())
+            } else {
+                Pair::new(library, gpus, halves, cfg.hidden, cfg.topk, rows, engine.layout.decode_rows, engine.waves(), ExchangeDtype::Bf16)
+            })?;
+            pair.sum_on_host();
+            pair.check_routes_every(1);
+            prime(engine, &pair)?;
+            Ok::<_, anyhow::Error>(Cards::Two(pair))
+        }).transpose()?;
+        Self::with(programs, engine, card, engine.layout.decode_rows, cards, onboard, None)
+    }
+
+    /// Everything allocated for the LM head and the experts on the cards. The Sparks' link and the drafter report their own.
+    pub fn owners(&self, devices: &[i32]) -> Result<Vec<Owner>> {
+        let head = self.head.as_ref().and_then(|head| head.allocation_scratch()).into_iter().flat_map(|scratch| &scratch._owners)
+            .map(|(name, owner)| Owner::device(format!("glm54.head.0.scratch.{}", name.replace(' ', "_")), 0, owner.raw_buffer()));
+        let mut out = head.collect::<Vec<_>>();
+        if let Some(cards) = &self.experts {
+            out.extend(expert_owners(devices, self.onboard.len(), |inventory| match cards {
+                Cards::One { experts, .. } => experts.allocation_receipts(inventory, "rank.0"),
+                Cards::Two(pair) => pair.allocation_receipts(inventory, "pair"),
+            })?);
+        }
+        Ok(out)
     }
 
     /// The experts of two GPUs, for their exchange and their route checks.
@@ -144,7 +184,8 @@ impl<'a> Host<'a> {
 }
 
 /// Runs both halves once on rows of zeros, so that no program is loaded while one GPU waits for the other.
-fn prime(engine: &Engine<'_>, pair: &Pair<'_>, rows: usize) -> Result<()> {
+fn prime(engine: &Engine<'_>, pair: &Pair<'_>) -> Result<()> {
+    let rows = engine.prefill_rows.max(engine.layout.decode_rows);
     // The arena with room for them.
     let wave = usize::from(engine.prefill_rows >= rows);
     for (n, gpu) in engine.gpus.iter().enumerate() {

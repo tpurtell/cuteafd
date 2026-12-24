@@ -6,6 +6,7 @@ pub mod engine;
 pub mod experts;
 pub mod host;
 pub mod memory;
+pub mod owners;
 pub mod prefill;
 pub mod prefix;
 pub mod programs;
@@ -15,6 +16,8 @@ pub mod tables;
 pub mod weights;
 pub mod window;
 
+#[cfg(test)]
+mod fixture_tests;
 #[cfg(test)]
 mod library_tests;
 #[cfg(test)]

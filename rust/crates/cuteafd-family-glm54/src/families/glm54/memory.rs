@@ -56,7 +56,7 @@ pub fn field(buf: Buf) -> Option<(Arena, String)> {
         Buf::RouteWeights => "route_weights",
         Buf::Wire | Buf::WireScales => "wire",
         Buf::Shared => "shared",
-        Buf::Half => "o_partial",
+        Buf::Half => "half",
         Buf::Scores | Buf::Picks => return Some((Arena::Context, "candidates".into())),
         Buf::HeadPart(Heads::Own) | Buf::HeadMass(Heads::Own) => return Some((Arena::Context, "own_partial".into())),
         Buf::HeadPart(Heads::Peer) | Buf::HeadMass(Heads::Peer) => return Some((Arena::Context, "peer_partial".into())),

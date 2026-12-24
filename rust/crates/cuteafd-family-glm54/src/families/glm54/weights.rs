@@ -1,6 +1,6 @@
 //! The dense weights of one GPU. [`DenseCard`] says what lies where; [`fills`] lists what goes there, and
 //! [`Weights`] holds the result by the names of the launch list.
-use super::schedule::{Matrix, Weight};
+use super::{owners::Owner, schedule::{Matrix, Weight}};
 use crate::shared::{
     dense_trellis::CoreWeights,
     fitq2_staging::{stage_bf16_rows, stage_dense_projections, take_dense_weights, DeviceWeightArenaSink, Fitq2ArenaSink,
@@ -15,7 +15,7 @@ use cuteafd_loader_glm54::families::glm54::{
     dense::{DenseCard, INDEX_KW, KV_B},
     Catalog, GlmLoopConfig, Stored,
 };
-use cuteafd_loader_io::formats::fitq2::Bf16Rows;
+use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, fitq2::Bf16Rows};
 use cuteafd_loader_placement::{formats::{fitq2::PhysicalPart, trellis_core::CoreSplit}, placement::AttentionPlacement,
     plan::checkpoint::CheckpointView};
 use std::{collections::BTreeMap, ops::Range};
@@ -237,12 +237,20 @@ impl<'a> Weights<'a> {
         stage_dense_projections(view.snapshot(), &card.staging, &mut sink)?;
         // Refuses a region that is not covered completely.
         let mut exact = sink.into_allocations()?;
-        let encoded = take_dense_weights(&card.staging, &mut exact)?;
+        let mut encoded = take_dense_weights(&card.staging, &mut exact)?;
+        // A matrix that one GPU holds whole runs the plain program, whichever side two GPUs would split.
+        if gpus == 1 { for weights in encoded.values_mut() { weights.side = TrellisSide::Output; } }
         let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
         let embedding = exact.remove(catalog::EMBEDDING).map(|table|
             TokenEmbedding::resident(Bf16Rows::open(view.snapshot(), manifest, catalog::EMBEDDING)?, table)).transpose()?;
         ensure!(embedding.is_some() == (gpu == 0), "GLM-5.4's embedding belongs on GPU 0");
         Ok(Self { cfg: catalog.cfg.clone(), exact, encoded, embedding })
+    }
+
+    /// The allocation behind all of them.
+    pub fn owner(&self, gpu: usize) -> Result<Owner> {
+        let backing = self.exact.values().find_map(Allocation::weight_backing).context("GLM-5.4's weights are in no arena")?;
+        Ok(Owner::device(backing.id, gpu, backing.buffer))
     }
 
     pub fn embedding(&self) -> Result<&TokenEmbedding<'a>> { self.embedding.as_ref().context("GLM-5.4 has its embedding on GPU 0") }
