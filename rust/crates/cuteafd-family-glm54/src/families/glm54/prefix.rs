@@ -177,7 +177,7 @@ impl<'a> Prefix<'a> {
                 let (gpu, page) = self.place(page);
                 let (_, at, _) = page_places(layout, page).nth(n).expect("every page has all places");
                 let base = match region { Region::Records => self.caches[gpu].records(), Region::Keys => self.caches[gpu].keys() };
-                for (from, bytes) in row_parts(layout, region, (placement.len - index * PAGE_ROWS).min(PAGE_ROWS)) {
+                for (from, bytes) in row_parts(layout, region, (placement.len - index * PAGE_ROWS).min(PAGE_ROWS), self.open_at.is_some()) {
                     buffers.push((gpu, view(base, at + from, bytes)?));
                 }
             }
