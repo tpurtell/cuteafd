@@ -136,6 +136,12 @@ fn price<const N: usize>(
             charge(rank, "routed_tail", Location::HOST, push.tail_bytes());
             charge(
                 rank,
+                "routed_coverage",
+                Location::HOST,
+                push.coverage_bytes(launch.view.snapshot())?,
+            );
+            charge(
+                rank,
                 "routed_transform",
                 Location::PINNED,
                 push.pinned_bytes(),
@@ -164,13 +170,10 @@ fn price<const N: usize>(
     for (rank, demand) in dense.iter().enumerate() {
         bytes[rank] = demand.staging.bytes()?;
     }
-    let prior = &prior.solved;
-    let admitted = inputs.admit(prior.request.clone())?;
-    ensure!(
-        admitted.solved.decisions == prior.decisions
-            && admitted.solved.pool_tokens == prior.pool_tokens,
-        "GLM-5.4 push staging changed placement"
-    );
+    let admitted = inputs.admit(prior.solved.request.clone()).context(
+        "GLM-5.4 push staging does not fit. Free host memory or reduce HOST_CACHE_BYTES",
+    )?;
+    check_placement(prior, &admitted)?;
 
     Ok(Priced {
         inputs,
@@ -178,6 +181,20 @@ fn price<const N: usize>(
         dense: bytes,
         sets,
     })
+}
+
+fn check_placement(prior: &Admitted, admitted: &Admitted) -> Result<()> {
+    ensure!(
+        admitted.solved.decisions == prior.solved.decisions
+            && admitted.solved.pool_tokens == prior.solved.pool_tokens,
+        "GLM-5.4 push staging changed placement (RTX expert layers {} -> {}, pool tokens {} -> {}). \
+         Free host memory or reduce HOST_CACHE_BYTES, then rerun the plan before loading",
+        prior.placement.onboard_layers,
+        admitted.placement.onboard_layers,
+        prior.solved.pool_tokens,
+        admitted.solved.pool_tokens
+    );
+    Ok(())
 }
 
 impl Planned {
@@ -370,6 +387,12 @@ fn single_receiver_with_drafter_and_sparks() -> Result<()> {
                 .count(),
             count
         );
+        assert_eq!(
+            load.iter()
+                .filter(|a| a.id.ends_with(".routed_coverage") && a.bytes > 0)
+                .count(),
+            count
+        );
         assert!(rx.dense[0] > 0);
     }
     Ok(())
@@ -419,8 +442,16 @@ fn group_charges_both_receivers_during_load() -> Result<()> {
         };
         assert_eq!(bytes("ring"), DEFAULT_SLOTS * DEFAULT_SLOT_BYTES);
         assert_eq!(bytes("tables") + bytes("transform"), transfer.dense[rank]);
+        assert!(bytes("routed_coverage") > 0);
         assert!(bytes("routed_tail") > 0 && bytes("routed_transform") > 0);
     }
+    let mut changed = forecast.clone();
+    changed.solved.pool_tokens -= changed.solved.pool_page_rows;
+    let message = check_placement(&prior, &changed).unwrap_err().to_string();
+    assert!(
+        message.contains("pool tokens") && message.contains("HOST_CACHE_BYTES"),
+        "{message}"
+    );
     let mut constrained = original;
     let budget = constrained
         .budgets
