@@ -9,7 +9,8 @@ struct Package { _dir: tempfile::TempDir, view: CheckpointView, catalog: Catalog
 /// A package with the real names and shapes. `keep` leaves a matrix in 16 bits.
 fn package(keep: impl Fn(&str) -> bool) -> Package {
     let dir = tempfile::tempdir().unwrap();
-    testing::write_with(dir.path(), keep, |_| {});
+    // The experts have no 16-bit form, and the router bias is FP32.
+    testing::write_with(dir.path(), |name| keep(name) && !name.contains(".experts.") && !name.ends_with("_bias"), |_| {});
     let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
     Package { catalog: Catalog::open(&view).unwrap(), view, _dir: dir }
 }
@@ -51,7 +52,7 @@ fn the_launch_list_reads_every_weight() {
                 Op::Program { pointers, .. } => others.extend(pointers.iter().filter_map(|&(_, buf)| match buf {
                     Buf::Weight(weight) => Some(region(cfg, weight)), _ => None })),
                 &Op::Project { layer, matrix, .. } => matrices(layer, matrix),
-                &Op::ProjectPair { layer, matrices: pair, .. } => pair.map(|which| matrices(layer, which)).into(),
+                &Op::ProjectPair { layer, matrices: pair, .. } => for which in pair { matrices(layer, which); },
                 &Op::SelectRoutes { layer } => others.push(router_bias(cfg, layer)),
                 Op::Head => others.push(catalog::HEAD.into()),
                 _ => {}
@@ -65,37 +66,35 @@ fn the_launch_list_reads_every_weight() {
 /// What is read from the package fills every region exactly, and each byte of a tensor that two GPUs split goes to one.
 #[test]
 fn the_fills_cover_every_region_once() {
-    for keep in [false, true] {
-        let package = package(|_| keep);
+    // On two GPUs, a matrix in 16 bits can be split by its outputs only.
+    for (gpus, keep) in [(1, ""), (2, "q_b_proj"), (1, "encode everything"), (2, "encode everything")] {
+        let package = package(|name| name.contains(keep));
         let cfg = &package.catalog.cfg;
-        for gpus in [1, 2] {
-            for (gpu, card) in cards(&package, gpus).iter().enumerate() {
-                let regions = card.arena.views().iter().map(|(name, view)| (name.clone(), view.bytes())).collect::<BTreeMap<_, _>>();
-                let mut filled = card.staging.iter().flat_map(|matrix| matrix.arena_regions()).collect::<BTreeMap<_, _>>();
-                for fill in fills(&package.catalog, &package.view, card, gpu, gpus).unwrap() {
-                    if let Fill::Slice { region, at, part, stride, rows, columns } = &fill {
-                        assert_eq!(*at, filled.get(region).copied().unwrap_or(0), "{region} has a gap");
-                        assert!((rows.end * stride) as u64 <= part.byte_length && columns.end <= *stride, "{region} reads past {}", part.tensor_name);
-                    }
-                    for (region, bytes) in fill.bytes(cfg, &regions) { *filled.entry(region).or_default() += bytes; }
+        for (gpu, card) in cards(&package, gpus).iter().enumerate() {
+            let regions = card.arena.views().iter().map(|(name, view)| (name.clone(), view.bytes())).collect::<BTreeMap<_, _>>();
+            let mut filled = card.staging.iter().flat_map(|matrix| matrix.arena_regions()).collect::<BTreeMap<_, _>>();
+            for fill in fills(&package.catalog, &package.view, card, gpu, gpus).unwrap() {
+                if let Fill::Slice { region, at, part, stride, rows } = &fill {
+                    assert_eq!(*at, filled.get(region).copied().unwrap_or(0), "{region} has a gap");
+                    assert!((rows.end * stride) as u64 <= part.byte_length, "{region} reads past {}", part.tensor_name);
                 }
-                assert_eq!(filled, regions, "GPU {gpu} of {gpus}");
+                for (region, bytes) in fill.bytes(cfg, &regions) { *filled.entry(region).or_default() += bytes; }
             }
+            assert_eq!(filled, regions, "GPU {gpu} of {gpus}");
         }
     }
 }
 
 #[test]
 fn two_gpus_take_different_halves() {
-    let package = package(|_| true);
+    let package = package(|name| name.contains("q_b_proj") || name.contains("q_a_proj"));
     let cfg = &package.catalog.cfg;
     let cards = cards(&package, 2);
     let slice = |gpu: usize, which: Matrix| fills(&package.catalog, &package.view, &cards[gpu], gpu, 2).unwrap().into_iter()
-        .find_map(|fill| match fill { Fill::Slice { region, rows, columns, .. } if region == matrix(cfg, 7, which) => Some((rows, columns)), _ => None }).unwrap();
-    // Outputs of q_b, inputs of o_proj, all of q_a.
-    assert_eq!((slice(0, Matrix::QB), slice(1, Matrix::QB)), ((0..8192, 0..4096), (8192..16384, 0..4096)));
-    assert_eq!((slice(0, Matrix::O), slice(1, Matrix::O)), ((0..6144, 0..16384), (0..6144, 16384..32768)));
-    assert_eq!(slice(0, Matrix::QA), slice(1, Matrix::QA));
+        .find_map(|fill| match fill { Fill::Slice { region, rows, .. } if region == matrix(cfg, 7, which) => Some(rows), _ => None }).unwrap();
+    // Each its outputs of q_b, both all of q_a.
+    assert_eq!((slice(0, Matrix::QB), slice(1, Matrix::QB)), (0..8192, 8192..16384));
+    assert_eq!((slice(0, Matrix::QA), slice(1, Matrix::QA)), (0..2048, 0..2048));
 }
 
 #[test]

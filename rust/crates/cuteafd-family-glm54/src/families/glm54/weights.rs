@@ -81,8 +81,8 @@ pub fn matrix_shape(cfg: &GlmLoopConfig, layer: usize, matrix: Matrix, gpus: usi
 /// What goes into one region, encoded matrices aside.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fill {
-    /// Bytes `columns` of each of the `rows` of a tensor with `stride` bytes a row, from byte `at` of the region on.
-    Slice { region: String, at: usize, part: PhysicalPart, stride: usize, rows: Range<usize>, columns: Range<usize> },
+    /// The `rows` of a tensor with `stride` bytes a row, from byte `at` of the region on.
+    Slice { region: String, at: usize, part: PhysicalPart, stride: usize, rows: Range<usize> },
     /// `kv_b` of these heads, taken apart into its two regions.
     KvB { tensor: String, part: PhysicalPart, heads: Range<usize> },
     /// An `int8row` matrix, which the host decodes.
@@ -95,7 +95,7 @@ impl Fill {
     /// The regions it writes, with the bytes in each.
     pub fn bytes(&self, cfg: &GlmLoopConfig, regions: &BTreeMap<String, usize>) -> Vec<(String, usize)> {
         match self {
-            Self::Slice { region, rows, columns, .. } => vec![(region.clone(), rows.len() * columns.len())],
+            Self::Slice { region, rows, stride, .. } => vec![(region.clone(), rows.len() * stride)],
             Self::KvB { tensor, heads, .. } => KV_B.iter().zip([cfg.qk_nope_head_dim, cfg.v_head_dim])
                 .map(|(half, dim)| (format!("{tensor}.{half}"), heads.len() * dim * cfg.kv_lora_rank * 2)).collect(),
             Self::Rows { tensor } => vec![(tensor.clone(), regions.get(tensor).copied().unwrap_or(0))],
@@ -135,17 +135,14 @@ pub fn fills(catalog: &Catalog, view: &CheckpointView, card: &DenseCard, gpu: us
                 Stored::Fitq { .. } => bail!("{tensor} is encoded and has no region of its own"),
             };
             let (height, stride) = match found.shape[..] { [n, k] => (n, k * element), _ => (1, found.shape.iter().product::<usize>() * element) };
-            let (mut rows, mut columns) = (0..height, 0..stride);
-            if gpus > 1 {
-                let share = |whole: usize| gpu * (whole / gpus)..(gpu + 1) * (whole / gpus);
-                match core_split(tensor.strip_suffix(".weight").unwrap_or(&tensor), AttentionPlacement::Context) {
-                    Some(CoreSplit::Output) => rows = share(height),
-                    Some(CoreSplit::Input) => columns = share(stride),
-                    Some(CoreSplit::Whole) | None => {}
-                }
-            }
-            let bytes = rows.len() * columns.len();
-            out.push(Fill::Slice { region: region.clone(), at, part: part(&tensor)?, stride, rows, columns });
+            let split = core_split(tensor.strip_suffix(".weight").unwrap_or(&tensor), AttentionPlacement::Context);
+            let rows = match split.filter(|_| gpus > 1) {
+                Some(CoreSplit::Output) => gpu * (height / gpus)..(gpu + 1) * (height / gpus),
+                Some(CoreSplit::Input) => bail!("{tensor}: only an encoded matrix can be split by its inputs"),
+                Some(CoreSplit::Whole) | None => 0..height,
+            };
+            let bytes = rows.len() * stride;
+            out.push(Fill::Slice { region: region.clone(), at, part: part(&tensor)?, stride, rows });
             at += bytes;
         }
         ensure!(at == extent.bytes(), "{region}: {at} bytes for a region of {}", extent.bytes());
@@ -179,20 +176,16 @@ fn angles(cfg: &GlmLoopConfig, positions: Range<usize>) -> Vec<u8> {
 
 /// Reads what [`fills`] lists and writes it to `sink`. `context` is the number of positions of the RoPE table.
 pub fn stage(view: &CheckpointView, cfg: &GlmLoopConfig, fills: &[Fill], context: usize, sink: &mut impl Fitq2ArenaSink) -> Result<()> {
-    let mut reader = Fitq2SourceReader::new(&view.snapshot);
+    let mut reader = Fitq2SourceReader::new(view.snapshot());
     let mut window = Vec::new();
     for fill in fills {
         match fill {
-            Fill::Slice { region, at, part, stride, rows, columns } => {
-                let width = columns.len();
+            Fill::Slice { region, at, part, stride, rows } => {
                 for start in rows.clone().step_by((WINDOW / stride).max(1)) {
                     let count = (WINDOW / stride).max(1).min(rows.end - start);
                     window.resize(count * stride, 0);
                     reader.read_exact_at(part, (start * stride) as u64, &mut window)?;
-                    if width != *stride {
-                        for row in 0..count { window.copy_within(row * stride + columns.start..row * stride + columns.end, row * width); }
-                    }
-                    sink.write_view(region, at + (start - rows.start) * width, &window[..count * width])?;
+                    sink.write_view(region, at + (start - rows.start) * stride, &window)?;
                 }
             }
             Fill::KvB { tensor, part, heads } => {
@@ -208,7 +201,7 @@ pub fn stage(view: &CheckpointView, cfg: &GlmLoopConfig, fills: &[Fill], context
             }
             Fill::Rows { tensor } => {
                 let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
-                stage_bf16_rows(&Bf16Rows::open(&view.snapshot, manifest, tensor)?, tensor, sink)?;
+                stage_bf16_rows(&Bf16Rows::open(view.snapshot(), manifest, tensor)?, tensor, sink)?;
             }
             Fill::Angles => for start in (0..context).step_by(1 << 16) {
                 let end = context.min(start + (1 << 16));
@@ -238,7 +231,7 @@ impl<'a> Weights<'a> {
         ensure!(arena.layout().views() == card.arena.views(), "GLM-5.4's weight arena differs from the plan");
         let mut sink = DeviceWeightArenaSink::new(device, arena)?;
         stage(view, &catalog.cfg, &fills(catalog, view, card, gpu, gpus)?, context, &mut sink)?;
-        stage_dense_projections(&view.snapshot, &card.staging, &mut sink)?;
+        stage_dense_projections(view.snapshot(), &card.staging, &mut sink)?;
         // Refuses a region that is not covered completely.
         let mut exact = sink.into_allocations()?;
         let encoded = take_dense_weights(&card.staging, &mut exact)?;
