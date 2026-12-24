@@ -63,7 +63,7 @@ pub fn field(buf: Buf) -> Option<(Arena, String)> {
         Buf::StagedRecords => return Some((Arena::Staging, "kv".into())),
         Buf::StagedKeys => return Some((Arena::Staging, "index".into())),
         Buf::CosSin | Buf::Scratch | Buf::TopkScratch | Buf::Records(_) | Buf::IndexKeys(_) | Buf::Weight(_)
-            | Buf::Queries { .. } | Buf::OwnQueries { .. } | Buf::AllScores { .. } | Buf::AllPicks { .. } | Buf::PartOf { .. }
+            | Buf::OpenRows(_) | Buf::OpenSlots | Buf::LaunchRows | Buf::Queries { .. } | Buf::OwnQueries { .. } | Buf::AllScores { .. } | Buf::AllPicks { .. } | Buf::PartOf { .. }
             | Buf::MassOf { .. } => return None,
     };
     let arena = match buf {
@@ -118,7 +118,7 @@ pub fn row_bytes(cfg: &GlmLoopConfig, buf: Buf, gpus: usize) -> Option<usize> {
         Buf::RouteIds | Buf::RouteWeights => cfg.topk * 4,
         Buf::Wire | Buf::WireScales => cfg.hidden + cfg.hidden / 32,
         Buf::CosSin | Buf::Axes | Buf::PageTable | Buf::WindowTable | Buf::Scratch | Buf::TopkScratch
-            | Buf::Records(_) | Buf::IndexKeys(_) | Buf::Weight(_) | Buf::StagedRecords | Buf::StagedKeys => return None,
+            | Buf::Records(_) | Buf::IndexKeys(_) | Buf::OpenRows(_) | Buf::OpenSlots | Buf::LaunchRows | Buf::Weight(_) | Buf::StagedRecords | Buf::StagedKeys => return None,
     })
 }
 
