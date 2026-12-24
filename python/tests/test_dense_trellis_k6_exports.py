@@ -540,8 +540,10 @@ def _live(monkeypatch, work, families):
 def test_extra_fitq_codes_only_append_the_programs_a_build_asks_for(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
     # The fake compilers take what the real ones do.
-    books = {4: "fitq_t4", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5", 10355: "fitq_q3k5p5"}
-    codes = {"fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq5p5": 10355}
+    books = {2020: "fitq_fq2", 10325: "fitq_q3k2p5", 2030: "fitq_fq3", 10235: "fitq_q2k3p5",
+             4: "fitq_t4", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5", 10355: "fitq_q3k5p5"}
+    codes = {"fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235,
+             "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq5p5": 10355}
     for families, asked, cores, a8 in ((("hy4f",), ("fq5p5",), 22, 19), (("glmf",), ("fq5p5", "fq4"), 19, 18),
                                        (("hy4", "glm", "glmf", "hy4f"), tuple(codes), 41, 37)):
         def build(extra=()):
@@ -587,7 +589,7 @@ def test_extra_fitq_codes_only_append_the_programs_a_build_asks_for(monkeypatch)
 
 def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
-    for families, codes, message in ((("hy4f",), ("fq5p5", "fq6"), "no extra dense FITQ code fq6; takes fq4, fq4p5, fq5, fq5p5"),
+    for families, codes, message in ((("hy4f",), ("fq5p5", "fq6"), "no extra dense FITQ code fq6; takes fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5"),
                                      (("qwen4moe",), ("fq5",), "need one of the dense families hy4f, glmf")):
         work, manifest = [], {"row_policies": []}
         with pytest.raises(ValueError, match=message):
@@ -604,7 +606,7 @@ def test_extra_fitq_codes_are_checked_whatever_the_geometry(monkeypatch, tmp_pat
     exporter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(exporter)
     props = SimpleNamespace(major=12, minor=0)
-    for geometry, families, codes, message in (("glmf", "glmf", "fq3", "no extra dense FITQ code fq3"),
+    for geometry, families, codes, message in (("glmf", "glmf", "fq1", "no extra dense FITQ code fq1"),
                                                ("glmf", "qwen4moe", "fq5", "need one of the dense families"),
                                                ("glmf", "glmf", "fq5", "needs the geometry dense_trellis_k6")):
         args = exporter.parse_args(["--output-dir", str(tmp_path), "--geometry", geometry,
@@ -2243,7 +2245,8 @@ def test_glmf_fitq_a8_decode_stacked_exact_and_union_builds(monkeypatch, familie
 def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, families):
     """The programs of each code a build adds mirror those of fq6, one by one. The others stay as they are."""
     module = _stack_exporter(monkeypatch)
-    books = {"fitq_t4": 4, "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
+    books = {"fitq_fq2": 2020, "fitq_q3k2p5": 10325, "fitq_fq3": 2030, "fitq_q2k3p5": 10235,
+             "fitq_t4": 4, "fitq_q3k4p5": 10345, "fitq_q3k5": 1035, "fitq_q3k5p5": 10355}
 
     def build(codes, a8_families=("glmf",), live=()):
         work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
@@ -2262,7 +2265,7 @@ def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, families):
 
     for live in ((), ("glmf",)):
         plain, before = build((), live=live)
-        programs, manifest = build(("fq5p5", "fq5", "fq4p5", "fq4"), live=live)
+        programs, manifest = build(("fq5p5", "fq5", "fq4p5", "fq4", "fq3p5", "fq3", "fq2p5", "fq2"), live=live)
         assert {name: programs[name] for name in plain} == plain
         added = {name: entry for name, entry in programs.items() if name not in plain}
         fq6 = {name: entry for name, entry in plain.items() if "fitq_q4k6" in name}
@@ -2271,7 +2274,7 @@ def test_extra_fitq_codes_decode_in_int8_as_fq6_does(monkeypatch, families):
             p["a8_decode_input"], p["a8_decode_program"]] for p in manifest["row_policies"]
             if p["codebook"] == book and "a8_decode_program" in p}
         stacks = lambda manifest, book: [s for s in manifest["a8_decode_stacks"] if s["codebook"] == book]
-        assert len(manifest["a8_decode_stacks"]) == 36 and len(named(before, "fitq_q4k6")) == 18
+        assert len(manifest["a8_decode_stacks"]) == 6 * (2 + len(books)) and len(named(before, "fitq_q4k6")) == 18
         for book in books:
             assert of({name: entry for name, entry in added.items() if re.search(rf"{book}(?!p)", name)}, book) == json.loads(json.dumps(fq6))
             strings = lambda rows: {str(key): value for key, value in rows.items()}

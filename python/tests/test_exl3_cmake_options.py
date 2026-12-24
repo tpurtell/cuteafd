@@ -752,11 +752,11 @@ include("{dsv4_rules}")
             self.assertEqual(code, 0, stderr)
             self.assertNotIn('--fitq-dense-codes', default)
             self.assertEqual(configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES='])[2], default)
-            code, stderr, stamp = configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES=fq5p5;fq4'])
+            code, stderr, stamp = configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES=fq5p5;fq4;fq2;fq2p5;fq3;fq3p5'])
             self.assertEqual(code, 0, stderr)
-            self.assertEqual(stamp.replace(';--fitq-dense-codes;fq5p5,fq4', ''), default)
+            self.assertEqual(stamp.replace(';--fitq-dense-codes;fq5p5,fq4,fq2,fq2p5,fq3,fq3p5', ''), default)
             self.assertNotEqual(stamp, default)
-        for family, option, message in (('HY4F', 'fq5p5;fq3', 'names fq3; it takes fq4;fq4p5;fq5;fq5p5'),
+        for family, option, message in (('HY4F', 'fq5p5;fq1', 'names fq1; it takes fq2;fq2p5;fq3;fq3p5'),
                                         ('HY4F', 'fq6', 'names fq6'),
                                         ('QWEN4_MOE', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT or CUTEAFD_ENABLE_GLMF_AOT'),
                                         # No dense family at all.

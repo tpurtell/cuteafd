@@ -572,7 +572,9 @@ FITQ_DENSE_FAMILIES = ("glmf", "qwen4moe", "nemochonk", "glimmer")
 FITQ_DENSE_PREFIXES = tuple(f"{family}_" for family in FITQ_DENSE_FAMILIES)
 # Codes a build adds by name (`--fitq-dense-codes`) for the families whose engine binds them, because a package may
 # store any core matrix in any of them: package name -> (SparkInfer codebook, width key).
-FITQ_EXTRA_CODES = {"fq4": ("fitq_t4", 4), "fq4p5": ("fitq_q3k4p5", 10345), "fq5": ("fitq_q3k5", 1035),
+FITQ_EXTRA_CODES = {"fq2": ("fitq_fq2", 2020), "fq2p5": ("fitq_q3k2p5", 10325),
+                    "fq3": ("fitq_fq3", 2030), "fq3p5": ("fitq_q2k3p5", 10235),
+                    "fq4": ("fitq_t4", 4), "fq4p5": ("fitq_q3k4p5", 10345), "fq5": ("fitq_q3k5", 1035),
                     "fq5p5": ("fitq_q3k5p5", 10355)}
 FITQ_EXTRA_FAMILIES = ("hy4f", "glmf")
 

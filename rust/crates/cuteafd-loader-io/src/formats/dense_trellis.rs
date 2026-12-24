@@ -269,7 +269,7 @@ mod tests {
         use std::collections::BTreeMap;
         let (n, k) = (256usize, 256usize);
         // The marker identifies the tiles. Program keys also retain fractional rates.
-        for key in [4usize, 10345, 1035, 10355, FITQ_Q4K6, 8] {
+        for key in [2020usize, 10325, 2030, 10235, 4, 10345, 1035, 10355, FITQ_Q4K6, 8] {
             let bits = core_width(key);
             let words = super::super::exl3_storage::trellis_width(key);
             let module = Exl3Module { codebook: Exl3Codebook::FitqF32, bits: key, input_features: k, output_features: n,
