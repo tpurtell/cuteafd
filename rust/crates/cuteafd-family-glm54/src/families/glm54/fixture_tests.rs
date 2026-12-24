@@ -33,7 +33,7 @@ const ELSEWHERE: [&str; 4] = ["glm54.draft.", "glm54.spark", "glm54.mount", "glm
 
 /// A package of the small model with an encoded core, its programs, and the memory plan of a launch with all experts on the cards.
 pub(super) struct Deployment {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     pub(super) launch: Launch,
     pub(super) inputs: Glm54Inputs,
     pub(super) admitted: Admitted,
@@ -69,8 +69,11 @@ impl Deployment {
             prefix_mark_budget: GIB, prefix_slots: Some(3), replies: Default::default(), decode_graphs: false, expert_usage: false,
             resident_weight_limit: None })?;
         let admitted = inputs.admit(inputs.request(Onboard::Auto, Default::default()))?;
-        Ok(Self { _dir: dir, launch, inputs, admitted, manifest })
+        Ok(Self { dir, launch, inputs, admitted, manifest })
     }
+
+    /// The folder of the package.
+    pub(super) fn model(&self) -> std::path::PathBuf { self.dir.path().join("model") }
 
     fn pages(&self) -> usize { (self.admitted.placement.pool_tokens / self.inputs.page_rows()) as usize }
 }

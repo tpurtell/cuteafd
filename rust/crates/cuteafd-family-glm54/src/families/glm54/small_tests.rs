@@ -3,6 +3,7 @@
 use super::{
     engine::{Engine, ExpertCall, Part, Plan, StepHost},
     memory::row_bytes,
+    prefix::{Placement, Prefix},
     schedule::Buf,
     tables::Span,
     weights::{Loaded, Weights},
@@ -14,10 +15,10 @@ use cuteafd_core::{memory_layout::ArenaTag, MlaKvLayout as Kv};
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{catalog, dense::{DenseCore, DensePrecision}, testing, CacheLayout, ContextLayout, Catalog, GlmLoopConfig, StepPrograms, StepShape};
 use cuteafd_loader_io::media::rope::RopePositions;
-use cuteafd_engine::media::MediaChunk;
+use cuteafd_engine::{media::MediaChunk, prefix::{MarkSlot, PrefixFamily, TailCopy}};
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy};
 use serde_json::Value;
-use std::{collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::Path};
+use std::{cell::RefCell, collections::BTreeMap, ffi::c_void, fs::File, ops::Range, os::unix::fs::FileExt, path::Path, rc::Rc};
 
 const UNIT: usize = 1024;
 const DECODE: usize = 64;
@@ -64,10 +65,14 @@ pub(super) struct Prompt {
     pub(super) rope: RopePositions,
     /// The indices are rows of the request.
     pub(super) media: MediaChunk,
+    /// Rows of a prefill unit.
+    pub(super) unit: usize,
+    /// Where another request goes on from a snapshot of this one.
+    pub(super) snapshots: Vec<usize>,
 }
 
 impl Prompt {
-    fn text(tokens: Vec<u32>) -> Self { Self { tokens, rope: RopePositions::default(), media: MediaChunk::default() } }
+    fn text(tokens: Vec<u32>) -> Self { Self { tokens, rope: RopePositions::default(), media: MediaChunk::default(), unit: UNIT, snapshots: Vec::new() } }
 
     /// The features for the rows `rows`, counted from the first of them.
     fn features(&self, rows: Range<usize>) -> MediaChunk {
@@ -301,8 +306,8 @@ impl Model<'_> {
         for (slot, steps) in [(1usize, vec![(1usize, 1usize); DECODE]), (2, vec![(DECODE, DECODE)]),
             (3, vec![(17, 5), (64, 30), (2, 1), (1, 1), (33, 20), (7, 7)])] {
             let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
-            for start in (0..split).step_by(UNIT) {
-                let rows = start..split.min(start + UNIT);
+            for start in (0..split).step_by(prompt.unit) {
+                let rows = start..split.min(start + prompt.unit);
                 let (states, _) = self.step(slot, start, &tokens[rows.clone()], rows.len(), true, prompt)?;
                 for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
             }
@@ -321,6 +326,65 @@ impl Model<'_> {
             ensure!(run.logits == plain.logits, "slot {slot} has other logits");
         }
         first.context("no run")
+    }
+
+    /// The rows from `at` on: the prompt in units, and its last 64 rows in one step.
+    fn rest(&mut self, slot: usize, at: usize, prompt: &Prompt) -> Result<Run> {
+        let split = prompt.tokens.len() - DECODE;
+        let mut run = Run { states: BTreeMap::new(), logits: Vec::new() };
+        for start in (at..split).step_by(prompt.unit) {
+            let rows = start..split.min(start + prompt.unit);
+            let (states, _) = self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
+            for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
+        }
+        let (states, logits) = self.step(slot, split, &prompt.tokens[split..], DECODE, false, prompt)?;
+        for (boundary, state) in states { run.states.entry(boundary).or_default().extend(state); }
+        run.logits = logits;
+        Ok(run)
+    }
+
+    /// A request that goes on from a snapshot at row `at` of another one gets the bits of a request that computed all rows.
+    /// Before it does, the other one runs on with other text, so that its window is overwritten.
+    fn resumed(&mut self, prompt: &Prompt, at: usize) -> Result<()> {
+        let failed = |error| anyhow::anyhow!("{error}");
+        let shared = Rc::new(RefCell::new(self.engine.window_pool(4)?));
+        let prefix = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(), shared.clone(), 1)?;
+        let (source, cold, warm) = (1, 2, 3);
+        for slot in [source, cold] {
+            self.window.release(slot)?;
+            for start in (0..at).step_by(prompt.unit) {
+                let rows = start..at.min(start + prompt.unit);
+                self.step(slot, start, &prompt.tokens[rows.clone()], rows.len(), true, prompt)?;
+            }
+        }
+        // The prefix cache works on the pool that it shares with the backend.
+        std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+        prefix.capture(MarkSlot(0), &Placement { slot: source, pages: self.pages(source), len: at, ..Default::default() }, at).map_err(failed)?;
+        std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+        let plain = self.rest(cold, at, prompt)?;
+        let other = Prompt::text(prompt.tokens.iter().map(|token| 16 + (token + 1) % 4000).collect());
+        self.rest(source, at, &Prompt { unit: prompt.unit, ..other })?;
+
+        let mut go_on = |prompt: &Prompt| -> Result<Run> {
+            self.window.release(warm)?;
+            let mut placement = Placement { slot: warm, pages: self.pages(warm), ..Default::default() };
+            std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+            // The cache would share the full pages. Copying them all is the same for the reader.
+            for (n, (from, to)) in self.pages(source).into_iter().zip(self.pages(warm)).take(at.div_ceil(PAGE)).enumerate() {
+                prefix.copy_rows(TailCopy { from, to, rows: PAGE.min(at - n * PAGE), owner: None }).map_err(failed)?;
+            }
+            prefix.restore(Some(MarkSlot(0)), &mut placement, at).map_err(failed)?;
+            std::mem::swap(&mut *shared.borrow_mut(), &mut self.window);
+            self.rest(warm, at, prompt)
+        };
+        let run = go_on(prompt)?;
+        for (boundary, state) in &run.states { ensure!(*state == plain.states[boundary], "other states before layer {boundary}"); }
+        ensure!(run.logits == plain.logits, "other logits");
+        // The same with the positions of text, to know that a mistake would show.
+        let mistaken = go_on(&Prompt { tokens: prompt.tokens.clone(), rope: RopePositions::default(), media: MediaChunk { indices: prompt.media.indices.clone(),
+            features: prompt.media.features.clone() }, unit: prompt.unit, snapshots: Vec::new() })?;
+        ensure!(rehearsal() || mistaken.logits != plain.logits, "the positions change nothing");
+        Ok(())
     }
 
     /// One card only: the same rows, with every logical layer started from the reference's state. Errors by boundary.
@@ -558,8 +622,8 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt) -> Result<Vec<Str
     let total = prompt.tokens.len();
 
     // Each layer from the reference's state.
-    for start in (0..total).step_by(UNIT) {
-        model.layers_alone(0, start..total.min(start + UNIT), prompt, &mut check)?;
+    for start in (0..total).step_by(prompt.unit) {
+        model.layers_alone(0, start..total.min(start + prompt.unit), prompt, &mut check)?;
     }
     println!("each layer alone (all rows, worst row):");
     for (name, error) in &check.errors { println!("  {name}: {:.5} {:.5}", error.all(), error.worst); }
@@ -583,6 +647,10 @@ fn compare(engine: Engine<'_>, folder: &Path, prompt: &Prompt) -> Result<Vec<Str
     let mut scores = Error::default();
     scores.add(&f32s(&run.logits), &reference.states("logits", 0..DECODE)?, cfg.vocab_size);
     println!("  logits: {:.5} {:.5}", scores.all(), scores.worst);
+    for &at in &prompt.snapshots {
+        model.resumed(prompt, at).with_context(|| format!("from a snapshot at row {at}"))?;
+        println!("from a snapshot at row {at}: the same bits");
+    }
     Ok(faults)
 }
 

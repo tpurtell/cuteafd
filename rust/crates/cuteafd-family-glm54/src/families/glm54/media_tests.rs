@@ -3,10 +3,12 @@
 //! tower's row, and the position on each axis.
 use super::{
     backend::{Media, Rowset},
-    media::Vision,
+    fixture_tests::Deployment,
+    media::{start, Vision},
     prefill::{self, Limits, Runner},
     prefix::Placement,
     schedule::Schedule,
+    small_tests,
     tables::{Layout, Span, StepTables},
     window::WindowPool,
 };
@@ -14,18 +16,21 @@ use crate::shared::{
     prefill_pipeline::{FfnRoute, Unit},
     prefix::HostCopyEngine,
     qwen::{scheduler::Prompt, Encoder},
-    vision::{glm54::Glm54Images, still::Ready},
+    vision::{glm54::Glm54Images, still::{Options, Ready}},
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_core::{media::ImagePixels, ImageKey, KvRecords, MediaSpan, PrefixIdentity};
 use cuteafd_engine::{
-    media::{EncodeJob, FakeEncoder, MediaPoll, MediaWaiter, RequestMedia},
+    media::{EmbeddingCache, EncodeJob, FakeEncoder, MediaChunk, MediaPoll, MediaWaiter, RequestMedia},
     prefix::{After, BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, SnapshotKind, TailCopy},
 };
+use cuteafd_ffi::NativeLibrary;
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_glm54::families::glm54::{testing, window::PAGE_ROWS, GlmLoopConfig, LayerPlan, WindowPages};
 use cuteafd_loader_io::media::{rope::{ImageSpan, RopePositions}, EncoderId, ImageGrid, PreparedImage, PreprocessId};
+use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+use cuteafd_loader_plan::plan::MediaMode;
 use std::{collections::{BTreeMap, HashMap}, ops::Range, sync::Arc};
 
 const BEGIN: u32 = 154830;
@@ -359,4 +364,103 @@ fn mistakes_in_positions_and_rows_are_noticed() {
         let error = format!("{:#}", error.unwrap_err());
         assert!(error.contains(row), "{error}");
     }
+}
+
+/// Random values of size 1/32 to 1/16 in the tower of the package in `dir`, which holds zeros.
+fn fill_tower(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::options().read(true).write(true).open(dir.join("model.safetensors"))?;
+    let (tensors, base) = testing::header(&file)?;
+    // A prime number of values, so that no two rows of a matrix are equal.
+    let values = (0..1_048_573u64).flat_map(|n| {
+        let x = (n + 1).wrapping_mul(0x9e3779b97f4a7c15);
+        let x = (x ^ x >> 30).wrapping_mul(0xbf58476d1ce4e5b9);
+        ((x >> 48) as u16 & 0x807f | 0x3d00).to_le_bytes()
+    }).collect::<Vec<_>>();
+    let mut filled = 0;
+    for (name, tensor) in tensors.as_object().context("no tensors")?.iter().filter(|(name, _)| name.starts_with("model.visual.")) {
+        ensure!(tensor["dtype"] == "BF16", "{name}: {tensor}");
+        let at = |n: usize| tensor["data_offsets"][n].as_u64().context("offset");
+        let (mut start, end) = (base + at(0)?, base + at(1)?);
+        while start < end {
+            let part = values.len().min((end - start) as usize);
+            file.write_all_at(&values[..part], start)?;
+            start += part as u64;
+        }
+        filled += 1;
+    }
+    ensure!(filled == 347, "the tower has {filled} tensors");
+    Ok(())
+}
+
+/// The tower starts from a package where the memory plan puts it, in exactly the memory planned for it, and encodes the
+/// largest image. What it calculates is checked by the comparison with the official code.
+#[test]
+#[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_KERNELS_LIB and one CUDA GPU"]
+fn the_tower_starts_as_planned() -> Result<()> {
+    let deployment = Deployment::new(1, MediaMode::Rtx(None))?;
+    fill_tower(&deployment.model())?;
+    let view = CheckpointView::select(&deployment.model(), CoreView::Original)?;
+    let path = std::path::PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
+    // SAFETY: a library of our own build.
+    let library = unsafe { NativeLibrary::load(&path)? };
+    library.cuda_set_device(0).context("this test needs a CUDA GPU")?;
+    let mut vision = start(&Options::default(), &view, &path, &library, &[0], &deployment.inputs, &deployment.admitted.solved)?;
+    ensure!(vision.preparer.as_ref().is_some_and(|preparer| preparer.config().max_image_tokens == 8000));
+    vision.push.commit()?;
+    ensure!(vision.admission.encoder().available());
+    // The last two differ only in their shape.
+    let pictures = [picture(1, 80, 100), picture(2, 5, 9), picture(3, 9, 5)];
+    let (prompt, media, jobs) = vision.images.prepare(request(&pictures), [BEGIN, IMAGE, END].repeat(3), 1 << 20)?;
+    let len = prompt.tokens.len();
+    vision.admission.enqueue(MediaWaiter::new(prompt, media, jobs, 0)?).map_err(|(_, error)| error)?;
+    let ready = loop {
+        match vision.admission.poll(|_| false) {
+            MediaPoll::Ready(ready) => break ready,
+            MediaPoll::Pending => std::thread::sleep(std::time::Duration::from_millis(5)),
+            MediaPoll::Failed(_, error) => return Err(error.into()),
+            MediaPoll::Empty => anyhow::bail!("the request is gone"),
+        }
+    };
+    let mut chunk = MediaChunk::default();
+    ready.media().write_chunk(0, len, &mut chunk)?;
+    ensure!(chunk.indices.len() == 8090 && chunk.features.len() == 8090 * 2 * 6144);
+    let finite = |bytes: &[u8]| bytes.chunks_exact(2).all(|value| u16::from_le_bytes([value[0], value[1]]) & 0x7f80 != 0x7f80);
+    ensure!(finite(&chunk.features) && chunk.features.iter().any(|&byte| byte != 0));
+    let rows = chunk.features.chunks_exact(2 * 6144).collect::<Vec<_>>();
+    ensure!(rows[8000..8045] != rows[8045..]);
+    println!("RESULT the tower started as planned and encoded 8000, 45 and 45 rows");
+    Ok(())
+}
+
+/// The small model with an image of 7 x 12 tokens in its text. The prompt and its positions come from the code that a server
+/// uses. The units end inside the image, and other requests go on in the text before the image, at it, and behind it.
+#[test]
+#[ignore = "requires what small_tests::a_small_model_matches_the_reference does"]
+fn a_small_model_with_an_image_matches_the_reference() -> Result<()> {
+    small_tests::matches_reference("image", |reference| {
+        let tokens = reference.tokens()?;
+        let i64s = |bytes: Vec<u8>| bytes.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+        let [first, end] = i64s(reference.rows("image_rows", 0..2)?)[..] else { anyhow::bail!("image_rows") };
+        let (first, end) = (first as usize, end as usize);
+        ensure!((first, end) == (100, 184));
+        let images = Glm54Images::from_config(&serde_json::json!({"image_token_id": 7, "image_start_token_id": 5, "image_end_token_id": 6, "video_token_id": 8,
+            "video_start_token_id": 3, "video_end_token_id": 4, "vision_config": {"spatial_merge_size": 2, "out_hidden_size": 6144}}), 4096)?;
+        let rendered = [&tokens[..first], &[7], &tokens[end..]].concat();
+        let (prompt, mut media, _) = images.prepare(request(&[picture(1, 7, 12)]), rendered, 4096)?;
+        ensure!(prompt.tokens == tokens, "another expansion");
+        let rope = images.rope(&prompt.tokens, &prompt.job, &media)?;
+        let positions = i64s(reference.rows("positions", 0..3)?);
+        for row in 0..tokens.len() {
+            let wanted = [0, 1, 2].map(|axis| positions[axis * tokens.len() + row] as i32);
+            ensure!(rope.at(row)? == wanted, "row {row} is at {:?} instead of {wanted:?}", rope.at(row)?);
+        }
+        let (key, features) = (ImageKey([1; 32]), reference.rows("image_embeddings", 0..end - first)?);
+        let mut cache = EmbeddingCache::new(features.len());
+        let _pin = cache.reserve(key, features.len())?;
+        media.attach(cache.complete(key, features.into())?)?;
+        let mut chunk = MediaChunk::default();
+        media.write_chunk(0, tokens.len(), &mut chunk)?;
+        Ok(small_tests::Prompt { tokens, rope, media: chunk, unit: 60, snapshots: vec![90, first, 230] })
+    })
 }
