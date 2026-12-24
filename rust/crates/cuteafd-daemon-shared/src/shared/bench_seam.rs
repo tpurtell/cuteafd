@@ -189,6 +189,8 @@ pub const DERIVED_ARGUMENTS: &[DerivedArguments] = &[
     DerivedArguments {
         family: Some("glm5_flash"),
         names: &[
+            "exl3-decode",
+            "exl3-prefill",
             "max-sequences",
             "slots",
             "draft-sequences",
