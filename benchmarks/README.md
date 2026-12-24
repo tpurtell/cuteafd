@@ -511,6 +511,7 @@ historical recipe; new release launches use the v7 matrix.
 
 ## Hy4-flash
 
+- 2026-12-24 · Release smoke · wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw · 1× RTX PRO 6000 @ gpu-powerd 425 W · build 77ebac014594 · [report](hy4_flash/2026-12-25-smoke-hy4-flash-fitq2-4bpw-1rtx-hy4-flash-fitq2-4bpw-min/report.svg)
 - 2026-12-17 · Release smoke · wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 480 W (425–600) · build v9.0.0-rc2 · [report](hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-hy4-flash-exl3-min/report.svg)
 - 2026-12-17 · Release smoke · wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 430 W (425–600) + 4× DGX Spark · build v9.0.0-rc2 · [report](hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark/report.svg)
 - 2026-12-16 · Release smoke · wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC · 1× RTX PRO 6000 @ gpu-powerd 410 W (250–425) + 1× DGX Spark · build v9.0.0-rc1 · [report](hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark/report.svg)

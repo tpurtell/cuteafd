@@ -42,8 +42,9 @@ configs, and archived reports stay in the
 ## FITQ 2.0 package
 
 [`wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw`](https://huggingface.co/wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw) has
-native FITQ 2.0 experts and core (#1155). It needs CuteAFD newer than v9.0.0. Its speed is not measured yet.
-Tested layouts: 1 RTX PRO 6000 alone and with 2 Sparks. The others have not passed our tests yet. Starting configs:
+native FITQ 2.0 experts and core (#1155). It needs CuteAFD newer than v9.0.0. Its [speed](#speed) is measured on 1 RTX only.
+Tested layouts: 1 RTX PRO 6000 alone, 2 RTX PRO 6000 without Sparks, and 1 RTX PRO 6000 with 2 Sparks. With 1 or
+4 Sparks, or with 2 RTX and Sparks, it is not tested yet. Starting configs:
 
 | Layout | Starting config |
 |---|---|
@@ -72,6 +73,29 @@ Prefill runs in INT8 on the RTX cards and on Sparks for both FITQ 2.0 slot packa
 
 Prompts that arrive together may be prefilled in one unit, which can change the wording of an answer.
 `PREFILL_PACKING=exact` prefills each prompt alone; it needs a build with #1240, older builds refuse to start with it.
+
+### Speed
+
+`Hy4-flash-FITQ2-4bpw` on one RTX PRO 6000, next to the v9 card of `Hy4-flash-EXL3-K4-MC`:
+
+| | [FITQ2-4bpw](../../benchmarks/hy4_flash/2026-12-25-smoke-hy4-flash-fitq2-4bpw-1rtx-hy4-flash-fitq2-4bpw-min/report.svg) | [EXL3-K4-MC](../../benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-hy4-flash-exl3-min/report.svg) |
+| --- | ---: | ---: |
+| 1 request, code | 172.5 tok/s, 19.1 ms per step | 212.5 tok/s, 17.3 ms per step |
+| 1 request, prose | 98.3 tok/s | 108.5 tok/s |
+| 1 request, JSON | 190.0 tok/s | 203.6 tok/s |
+| 4 requests together | 264.3 tok/s | 278.3 tok/s |
+| 8 requests together | 404.8 tok/s | 434.0 tok/s |
+| 16 requests together | 596.3 tok/s | 584.6 tok/s |
+| Prefill, 8,192 tokens | 7,874 tok/s | 5,671 tok/s |
+
+With one request the FITQ 2.0 package is slower, with 16 requests it is about as fast, and its prefill is clearly
+faster. This is not a matched comparison:
+
+- **Build:** `dev` at 77ebac0145 (24 December 2026) for FITQ2-4bpw, v9.0.0-rc2 (17 December 2026) for EXL3-K4-MC.
+- **Power limit:** 425 W throughout for FITQ2-4bpw; 425 to 600 W, 482 W on average, for EXL3-K4-MC.
+- **Drafts:** on code, 53% of the drafted tokens were accepted for FITQ2-4bpw and 63% for EXL3-K4-MC.
+
+FITQ2-4bpw ran with the defaults: core and experts in INT8 in prefill and decode, and the DFly2 drafter.
 
 ### Quality
 

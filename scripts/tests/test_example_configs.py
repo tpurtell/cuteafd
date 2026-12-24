@@ -1722,14 +1722,17 @@ def test_hy4_flash_fitq2_configs_pin_the_published_package() -> None:
         # Never a revision that exists only locally.
         text = (EXAMPLES / name).read_text()
         prose = " ".join(text.replace("#", " ").split())
-        assert "0" * 24 not in text and "speed is not measured yet" in prose, name
-        tested = {"min": "Tested with this layout", "max": "This layout is not tested yet",
+        assert "0" * 24 not in text, name
+        assert ("speed is not measured yet" in prose) == (size != "min"), name
+        tested = {"min": "Tested with this layout", "max": "Tested with this layout",
                   "1rtx-1spark": "Tested with 2 Sparks; with 1 Spark this layout is not tested yet"}
         assert tested[size] in prose, name
         assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
         for token in PRIVATE:
             assert token not in text, f"{name} contains private token {token}"
-    # Not a release card before its speed has been measured.
+    # Its card comes from a build without a release: in the index and the guide, not in the README's table.
+    card = "hy4_flash/2026-12-25-smoke-hy4-flash-fitq2-4bpw-1rtx-hy4-flash-fitq2-4bpw-min/report.svg"
+    assert f"({card})" in (ROOT / "benchmarks/README.md").read_text() and f"(../../benchmarks/{card})" in guide
     assert HY4F_FITQ2 not in (ROOT / "benchmarks/current-matrix.json").read_text()
 
 
