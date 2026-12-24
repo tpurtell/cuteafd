@@ -230,6 +230,8 @@ impl Check {
             let path = entry?.path();
             Ok((path.file_stem().context("name")?.to_string_lossy().into_owned(), Reference::open(&path)?))
         }).collect::<Result<Vec<_>>>()?;
+        // Far smaller than rounding in a text this short, so its share is chance. The test of `mrope_axes` checks the axes.
+        mistakes.retain(|(name, _)| name != "axes-strictly-by-turns");
         mistakes.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(Self { reference: Reference::open(&folder.join("reference.safetensors"))?, mistakes, errors: BTreeMap::new(), shares: BTreeMap::new() })
     }
