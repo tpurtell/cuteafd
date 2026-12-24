@@ -1472,3 +1472,154 @@ def test_all_routed_adapters_working_set_admits_on_rtx_and_gb10(tmp_path):
         recipe = cli.Recipe.load(write_recipe(tmp_path / fname, bad_line))
         with pytest.raises(ValueError):
             recipe.contract()
+
+
+def test_core_capture_beats_per_record_and_still_detects_genuine_stall(tmp_path, monkeypatch):
+    """Per-record ``journal.beat()`` during ``phase="core"`` keeps long healthy captures (both
+    ``forward_only`` stages, tapped ``Capture(hessian=...)`` stages, and ``Capture(rows=...)``)
+    from triggering false 600s alerts or 900s stops, while a genuine stall mid-record still alerts
+    at ``STALL_SECONDS["core"]`` and stops at ``STOP_SECONDS``."""
+    from mcq import journal as journaling
+
+    clock = [1000.0]
+    real_time = journaling.time
+    monkeypatch.setattr(
+        journaling,
+        "time",
+        SimpleNamespace(
+            time=real_time.time,
+            monotonic=lambda: clock[0],
+            monotonic_ns=real_time.monotonic_ns,
+        ),
+    )
+
+    records_n = 4
+    step_seconds = 250.0  # 4 * 250s = 1000s > STOP_SECONDS (900s) and > STALL_SECONDS["core"] (600s)
+    assert records_n * step_seconds > journaling.STOP_SECONDS
+
+    class _StubPrefetcher:
+        def stats(self):
+            return dict(wait_seconds=0.0, worst_wait_seconds=0.0, bytes_copied=0)
+
+    class _StubCodec:
+        name = "stub"
+
+        def supports(self, width):
+            return True
+
+        def encode(self, weight, raw, bits, device, *, name=None):
+            return (
+                dict(w=torch.zeros(1, dtype=torch.uint8)),
+                dict(module=name, bits=bits, hessian_weighted_relative_error=0.0),
+            )
+
+    class _StubSink:
+        def original(self, unit, lease):
+            pass
+
+        def core(self, unit, name, packed, metrics):
+            pass
+
+        def experts(self, unit, group, packed, metrics):
+            pass
+
+    observed = {}
+    stall_probes = {}
+
+    class _CoreBeatAdapter:
+        def units(self):
+            return ["embed", "cycle0-00", "layer-00", "head"]
+
+        def is_forward_only(self, unit):
+            return unit == "cycle0-00"
+
+        def read_plan(self, unit):
+            return []
+
+        def expert_groups(self, unit):
+            return None
+
+        def build(self, unit, tensors, context):
+            return None
+
+        def stages(self, module, context):
+            unit = context.unit
+            if unit == "embed":
+                return
+            beats = observed.setdefault(unit, [])
+            if unit == "cycle0-00":
+                for _, rec in context.edge("hidden"):
+                    assert journal._progress["phase"] == "core"
+                    beats.append(journal._beat)
+                    clock[0] += step_seconds
+                    assert journal.stall(clock[0]) is None
+                    del rec
+                return
+            if unit == "layer-00":
+                acc = context.hessian(8)
+                for idx, rec in context.edge("hidden"):
+                    assert journal._progress["phase"] == "core"
+                    beats.append(journal._beat)
+                    acc.add(rec["hidden"])
+                    if idx == 1:
+                        # Simulate a genuine mid-record hang without calling edge()/beat() again.
+                        stall_probes["mid_record_alert"] = journal.stall(
+                            journal._beat + journaling.STALL_SECONDS["core"] + 1
+                        )
+                        stall_probes["mid_record_stop"] = journal.stall(
+                            journal._beat + journaling.STOP_SECONDS + 1
+                        )
+                    clock[0] += step_seconds
+                    assert journal.stall(clock[0]) is None
+                yield calibrate.Capture(
+                    modules={"layer0.proj": torch.ones((4, 8), dtype=torch.float32)},
+                    widths=(4,),
+                    hessian=acc,
+                )
+                return
+            if unit == "head":
+                # Pure Capture(rows=...) NOT backed by context.edge(): CausalPass.captures() must beat per batch.
+                def row_gen():
+                    for _ in range(records_n):
+                        assert journal._progress["phase"] == "core"
+                        beats.append(journal._beat)
+                        clock[0] += step_seconds
+                        assert journal.stall(clock[0]) is None
+                        yield torch.ones((2, 8), dtype=torch.float32)
+
+                yield calibrate.Capture(
+                    modules={"lm_head": torch.ones((4, 8), dtype=torch.float32)},
+                    widths=(4,),
+                    rows=row_gen,
+                )
+
+        def finish(self, module, context, combined, bank):
+            if context.unit == "embed":
+                for _ in range(records_n):
+                    yield dict(hidden=torch.ones((2, 8), dtype=torch.float32))
+                return
+            for _, rec in context.edge("hidden"):
+                yield dict(hidden=rec["hidden"])
+
+    journal = journaling.Journal(tmp_path / "journal", tmp_path / "output", dict(test="core-beat"), [])
+    try:
+        output = calibrate.Output(_StubCodec(), _StubSink(), expert_bits=4, name="stub")
+        calibrate.CausalPass(
+            _CoreBeatAdapter(),
+            _StubPrefetcher(),
+            journal,
+            [output],
+            contract=CONTRACT,
+            profile=profiles.profile("gb10"),
+            device="cpu",
+            workers=1,
+        ).run()
+    finally:
+        journal.close()
+
+    for unit in ("cycle0-00", "layer-00", "head"):
+        assert len(observed[unit]) == records_n, (unit, observed[unit])
+        # Every record saw a strictly later _beat than the previous record, keeping total elapsed > 900s stall-free.
+        assert all(b > a for a, b in zip(observed[unit], observed[unit][1:])), (unit, observed[unit])
+        assert observed[unit][-1] - observed[unit][0] >= (records_n - 1) * step_seconds
+    assert stall_probes == dict(mid_record_alert="alert", mid_record_stop="stop")
