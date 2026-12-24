@@ -2,6 +2,7 @@
 //! binding, launch and exchange is the real one, only the kernels compute nothing.
 use super::{
     backend::{Backend, Memory},
+    draft::{Drafter, Target},
     engine::{Engine, ExpertCall, StepHost},
     host::{Call, Host, Job, Rows},
     options::EngineArgs,
@@ -13,18 +14,20 @@ use super::{
     tables::Span,
 };
 use crate::shared::{
-    experts::rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
+    experts::rtx::{dense, ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
+    fp8_linear::Fp8Scales,
     memory::{device::{Allocation, Device, WeightArenaBacking}, TEST},
     prefix::{budget::HostBudget, view},
     qwen::scheduler::Backend as _,
+    speculation::dflash::{ContextRow, DraftSeq},
     token_io::TokenSelector,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::MemoryKind, spark_reply::SparkReplyFormats, MlaKvLayout, SparkReplyFormat};
-use cuteafd_ffi::{native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_ffi::{native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_loader_glm54::families::glm54::{admission::Cards, placement::Glm54Inputs, testing, GlmLoopConfig, LayerPlan};
 use cuteafd_loader_io::media::rope::RopePositions;
-use cuteafd_loader_placement::{placement::graph_reserve, plan::checkpoint::{CheckpointView, CoreView}};
+use cuteafd_loader_placement::{placement::{graph_reserve, planner::{Allocation as Allocated, CoordinatorDevices, Location}}, plan::checkpoint::{CheckpointView, CoreView}};
 use cuteafd_loader_plan::plan::MediaMode;
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::{BTreeMap, BTreeSet}, ffi::c_void, rc::Rc};
@@ -177,6 +180,12 @@ impl RtxExpertLayer for Stub<'_> {
 
 /// Builds the engine and the host side of `deployment` on the fixture and hands them to `run`.
 fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
+    with_programs(deployment, calls, |fixture, library, _, engine, host| run(fixture, library, engine, host))
+}
+
+/// As [`on_fixture`], with the programs for what else is loaded.
+fn with_programs(deployment: &Deployment, calls: bool,
+    run: impl for<'a> FnOnce(&Fixture, &'a NativeLibrary, &'a Programs<'a>, Engine<'a>, Host<'a>) -> Result<()>) -> Result<()> {
     let (launch, inputs) = (&deployment.planned.launch, &deployment.planned.inputs);
     let gpus = launch.shape.gpus;
     let fixture = Fixture::build_with_live_rows()?;
@@ -194,7 +203,7 @@ fn on_fixture(deployment: &Deployment, calls: bool, run: impl for<'a> FnOnce(&Fi
     let onboard = inputs.routed.iter().copied().collect::<BTreeSet<_>>();
     let halves = if gpus == 2 { Some([Box::new(Stub::new(devices[0], 0, inputs)?) as Box<dyn RtxExpertLayer>, Box::new(Stub::new(devices[1], 1, inputs)?)]) } else { None };
     let host = Host::on_fixture(&programs, &engine, &launch.dense.cards[0], onboard, halves, calls)?;
-    run(&fixture, &library, engine, host)
+    run(&fixture, &library, &programs, engine, host)
 }
 
 /// The host side without the experts of one GPU, which need programs of a build.
@@ -519,6 +528,82 @@ fn the_report_has_the_values_of_the_plan() -> Result<()> {
         ("max-context-tokens", "8192"), ("decode-rows", "64"), ("prefill-rows", "256"), ("rtx-expert-layers", "8"), ("decode-graphs", "false")] {
         let found = context.settings.iter().find(|setting| setting.name == name).and_then(|setting| setting.value.as_deref());
         ensure!(found == Some(value), "{name}: {found:?}, not {value}");
+    }
+    Ok(())
+}
+
+/// How the weights of the drafter get on the card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Weights { Mounted, Pushed }
+
+impl Weights {
+    /// Runs `load` as `push::load_alone` does. What a push writes on the card doesn't matter here, so nothing sends it.
+    fn land<'a>(self, load: impl FnOnce() -> Result<Drafter<'a>>) -> Result<Drafter<'a>> {
+        if self == Self::Mounted { return load(); }
+        let (drafter, records) = dense::recording(load)?;
+        ensure!(!records.operands.is_empty(), "the drafter asks for no weights");
+        Ok(drafter)
+    }
+}
+
+/// Everything that the first draft needs is allocated and has run once when the start is over, however the weights came. The
+/// memory check at the end of the start then sees it, and nothing is allocated while one GPU waits for the other.
+#[test]
+fn the_first_draft_allocates_nothing() -> Result<()> {
+    for (gpus, weights) in [1, 2].into_iter().flat_map(|gpus| [Weights::Mounted, Weights::Pushed].map(|weights| (gpus, weights))) {
+        let what = format!("{gpus} GPUs, {weights:?}");
+        // Small batches, because the fixture computes most of the drafter.
+        let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &[&DRAFT[..], &["--draft-sequences", "2"]].concat())?;
+        let admitted = &deployment.planned.inputs.draft.as_ref().context("no drafter in the plan")?.drafter;
+        with_programs(&deployment, true, |fixture, library, programs, engine, host| {
+            fixture.accept_fp8_linear(library)?;
+            let (engine, host) = (&engine, &host);
+            // Device and pinned buffers that a batch of `sequences` drafts allocates.
+            let draft = |drafter: &Drafter<'_>, sequences: usize| -> Result<usize> {
+                let before = fixture.events()?.len();
+                drafter.common.update(&(0..sequences).map(|slot| ContextRow { tap_row: slot, slot, position: 0 }).collect::<Vec<_>>())?;
+                let wanted = (0..sequences).map(|slot| DraftSeq { slot, anchor: 9, position: 1, valid_from: 0 }).collect::<Vec<_>>();
+                let drafts = drafter.common.draft_device(&wanted, engine.lead().weights.embedding()?, host.target_head(engine))?;
+                ensure!(drafts.len() == sequences);
+                Ok(fixture.events()?[before..].matches(['D', 'A']).count())
+            };
+            let start = || Drafter::start(library, programs, admitted, engine, host, |load| weights.land(load));
+            let drafter = start()?;
+            ensure!(drafter.common.is_remote() == (gpus == 2));
+            for sequences in [1, drafter.common.max_batch_sequences()] {
+                let allocated = draft(&drafter, sequences)?;
+                ensure!(allocated == 0, "{what}: the first draft of {sequences} allocates {allocated} buffers");
+            }
+            // The plan has counted all of it, each allocation on its card.
+            let ids = deployment.args.devices();
+            let named = |allocation: &Allocated| (allocation.id.clone(), (allocation.location, allocation.bytes));
+            let of_drafter = |allocation: &&Allocated| allocation.view.is_none() && allocation.location != Location::HOST
+                && allocation.id.starts_with("glm54.draft.") && !allocation.id.contains(".bridge.");
+            let receipts = drafter.common.allocation_receipts(CoordinatorDevices::new(&ids)?, "glm54.draft")?;
+            let mut found = receipts.iter().map(|receipt| &receipt.allocation).filter(of_drafter).map(named).collect::<BTreeMap<_, _>>();
+            let mut planned = deployment.planned.admitted.solved.facts.allocations.iter().filter(of_drafter).map(named).collect::<BTreeMap<_, _>>();
+            // The plan has the scratch of the FP8 mode that needs the most.
+            let [scratch, most] = [&mut found, &mut planned].map(|all| all.remove("glm54.draft.fp8_workspace"));
+            ensure!(scratch.zip(most).is_some_and(|((card, bytes), (planned, most))| card == planned && bytes <= most), "{what}: {scratch:?}, {most:?}");
+            ensure!(found == planned && found.contains_key("glm54.draft.workspace.logits"), "{what}: {found:#?} instead of {planned:#?}");
+            drop(drafter);
+
+            // The same drafter without the steps after the load, and without the last one.
+            let load = || {
+                let lead = engine.lead();
+                let target = Target { embedding: lead.weights.embedding()?, bf16_head: false, gpu0: lead.rank_device(),
+                    gpu1: engine.gpus.get(1).map(|gpu| gpu.rank_device()) };
+                weights.land(|| Drafter::load(library, programs, admitted, &target, Fp8Scales::Amax))
+            };
+            let loaded = draft(&load()?, 1)?;
+            let prepared = load()?;
+            prepared.common.prepare_workspace()?;
+            let prepared = draft(&prepared, 1)?;
+            println!("{what}: the first draft allocates {loaded} buffers after the load alone, {prepared} if the drafter is prepared");
+            ensure!((loaded > prepared) == (weights == Weights::Pushed), "{what}: {loaded} buffers, {prepared} if prepared");
+            ensure!((prepared > 0) == (gpus == 2), "{what}: {prepared} buffers for an unbound drafter");
+            Ok(())
+        }).context(what)?;
     }
     Ok(())
 }

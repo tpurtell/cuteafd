@@ -4,19 +4,17 @@
 //! and everything that is built afterwards takes its sizes, formats and activations from it, never from the options.
 use super::{
     backend::{Backend, Memory, Sizes},
-    draft::{Drafter, Target},
+    draft::Drafter,
     engine::Engine,
     experts,
     host::Host,
     media::{self, Vision},
     options::EngineArgs,
     prefill::Limits,
-    weights::Loaded,
 };
 use crate::shared::{
     draft::report,
     experts::rtx::push,
-    fp8_linear::Fp8Scales,
     inventory::{pending_code, InventoryPhase, RuntimeInventory},
     memory::{budget, device::Device},
     memory_report,
@@ -274,9 +272,8 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let sizes = planned.sizes()?;
     let mut host = Host::new(&programs, &engine, &planned.launch.dense.cards[0], sizes.prefill.logit_rows, mounted, link)?;
     if let Some(draft) = &planned.inputs.draft {
-        let target = Target { embedding: engine.lead().weights.embedding()?, bf16_head: matches!(engine.lead().weights.head()?, Loaded::Bf16(_)),
-            gpu0: engine.lead().rank_device(), gpu1: engine.gpus.get(1).map(|gpu| gpu.rank_device()) };
-        host.drafter = Some(push::load_alone(&draft.drafter.snapshot, &devices, || Drafter::load(&library, &programs, &draft.drafter, &target, Fp8Scales::Amax))?);
+        let drafter = Drafter::start(&library, &programs, &draft.drafter, &engine, &host, |load| push::load_alone(&draft.drafter.snapshot, &devices, load))?;
+        host.drafter = Some(drafter);
         let lead = u8::from(draft.drafter.home == DraftHome::Gpu1);
         let placed = if lead == 1 { report::Placement::Remote } else { report::Placement::Whole };
         report::publish(report::admitted(report::Kind::Dflash2, placed, lead, &ids, solved)?);
