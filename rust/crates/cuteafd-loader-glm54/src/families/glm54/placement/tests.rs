@@ -281,6 +281,11 @@ fn unsupported_layouts_are_refused_by_name() {
 fn the_cache_by_hand_in_every_format() {
     for (kv, record) in [(MlaKvLayout::Fp8, Some(656)), (MlaKvLayout::Bf16, Some(1152)), (MlaKvLayout::I8, None), (MlaKvLayout::I4m, None)] {
         for (gpus, sparks) in [(1, 4), (2, 4)] {
+            if kv.is_bms() && gpus == 2 {
+                let error = format!("{:#}", Case { kv, gpus, sparks, ..CASE }.launch().unwrap_err());
+                assert!(error.contains("does not run i4m KV on two RTX cards"), "{error}");
+                continue;
+            }
             let (inputs, Admitted { placement, solved }) = admitted(Case { kv, gpus, sparks, ..CASE });
             let page = inputs.cfg.page_bytes();
             if let Some(record) = record { assert_eq!(page, 64 * record, "{kv:?}"); }
@@ -297,7 +302,12 @@ fn the_cache_by_hand_in_every_format() {
                 assert_eq!(owner("index"), rounded(21 * (pages + 1) * 64 * 132), "{kv:?} {gpus}");
                 assert_eq!(owner("marks"), 24 * snapshot as u64, "{kv:?} {gpus}");
                 let seals = owners.keys().filter(|id| id.starts_with(&format!("glm54.bms.{gpu}.seal.")) && !id.ends_with(".upload")).count();
-                assert_eq!(seals, if kv.is_bms() { 2 * gpus } else { 0 });
+                assert_eq!(seals, if kv.is_bms() { 2 } else { 0 });
+                // The slots of 64 decode rows, and of the rows of a unit in each wave, 4 bytes each.
+                let slots = ["decode", "prefill"].map(|table| owners.get(format!("glm54.bms.{gpu}.slots.{table}.upload").as_str()).copied());
+                let units = (inputs.shape.prefill_rows * inputs.shape.waves * 4) as u64;
+                assert_eq!(slots, if kv.is_bms() { [Some(256), Some(units)] } else { [None; 2] });
+                if kv.is_bms() { assert_eq!(owners[format!("glm54.bms.{gpu}.kv_bms_staging_slots").as_str()], 256 + units); }
             }
         }
     }

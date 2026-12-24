@@ -371,11 +371,17 @@ impl Glm54Inputs {
             Category::Prefix, "snapshots of the second cycle's window");
         if self.cfg.kv_cache.is_bms() {
             let units = (self.shape.prefill_rows * self.shape.waves) as u64;
-            for (group, bytes) in BmsCharges::owners_for(self.cfg.kv_cache, bms_banks(&self.cfg) as u64,
-                self.shape.sequences as u64, self.shape.decode_rows as u64, units).map_err(invalid)? {
+            let charges = BmsCharges::new(bms_banks(&self.cfg) as u64, self.shape.sequences as u64,
+                self.shape.decode_rows as u64, units).map_err(invalid)?;
+            // Both slot tables are one buffer of the card, with a pinned copy each.
+            for (table, rows) in ["decode", "prefill"].into_iter().zip(charges.slot_rows) {
+                add(format!("glm54.bms.{gpu}.slots.{table}.upload"), Location::PINNED, rows * 4, Category::Staging,
+                    cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER);
+            }
+            for (group, bytes) in charges.owners().map_err(invalid)? {
                 if group == cuteafd_core::KV_BMS_SEAL_LIST_OWNER {
-                    // History and window pages have ids of their own. Two cards also seal the gathered pages of a unit.
-                    for list in ["history", "window", "gathered_history", "gathered_window"].into_iter().take(2 * self.gpus()) {
+                    // History and window pages have ids of their own.
+                    for list in ["history", "window"] {
                         add(format!("glm54.bms.{gpu}.seal.{list}"), location, bytes as usize, Category::Kv, group);
                         add(format!("glm54.bms.{gpu}.seal.{list}.upload"), Location::PINNED, bytes as usize, Category::Staging, group);
                     }
