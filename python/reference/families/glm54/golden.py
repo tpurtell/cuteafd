@@ -9,6 +9,7 @@ text tensor header (with --media also the tower's) without reading weights.
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 from pathlib import Path
@@ -244,9 +245,25 @@ def main():
     mode.add_argument("--prefix-only", action="store_true", help="qualify the prefix and official arm, then stop")
     mode.add_argument("--pilot-layers", type=int, help="time the first N logical layers (pilot.json), then stop; a full run with the same "
                            "--out, code and image continues after them")
+    mode.add_argument("--loop-probe", action="store_true", help="measure the first looped layer in both passes into "
+                      "OUT-loop-probe; with a finished pilot in --out, estimate the full run")
     args = parser.parse_args()
     model.verify_snapshot_pins(args.snapshot)
-    family = Family(args.snapshot, "cpu" if args.check_only else args.device)
+    measuring = args.loop_probe or args.pilot_layers is not None
+    if measuring:
+        from families.glm54 import pilot
+        if args.windows is None or args.out is None:
+            parser.error("--windows and --out are required")
+        pilot_out = args.out
+        if args.loop_probe:
+            if args.taps:
+                parser.error("the loop probe keeps no taps")
+            args.out = args.out.with_name(args.out.name + "-loop-probe")
+        family = pilot.Measured(args.snapshot, args.device, args.out, loop_probe=args.loop_probe)
+        if args.loop_probe:
+            args.pilot_layers = family.layers
+    else:
+        family = Family(args.snapshot, "cpu" if args.check_only else args.device)
     if args.check_only:
         print(f"GLM-5.4 headers: {model.check_all(family.checkpoint, family.reference, family.config)} "
               f"text tensors, {family.layers} logical layers", flush=True)
@@ -270,8 +287,16 @@ def main():
     if args.media:
         import glm54_media as media
     result = layer_major.run(args, family, media_adapter=media)
-    if args.pilot_layers is not None:
-        layer_major.atomic_json(args.out / "pilot.json", {"layers": result})
+    if measuring:
+        rows = pilot.report(family, result)
+        layer_major.atomic_json(args.out / "pilot.json", {"layers": rows})
+        if not args.loop_probe or not (pilot_out / "pilot.json").exists():
+            pilot.show(rows)
+            return
+        first = json.loads((pilot_out / "pilot.json").read_bytes())["layers"]
+        lengths = [len(w["tokens"]) for w in manifest["windows"]]
+        layer_major.atomic_json(args.out / "estimate.json", pilot.summarize(
+            first, rows, Family(args.snapshot, "cpu"), lengths))
     elif family.taps and not args.prefix_only:
         family.finish_taps(args.out / "taps", manifest)
 

@@ -10,6 +10,7 @@
 #   verify    SHA256 of every shard against its blob name, CPU only
 #   check     pins and all tensor headers, CPU only
 #   pilot     times the first 8 logical layers (3 dense, 5 MoE); golden with the same OUT continues after them
+#   loop-probe the first looped layer in both passes, into OUT-loop-probe; after a pilot, the full run's estimate
 #   golden    prefix qualification, then the panel
 #
 # --source holds transformers-253bd4a7 (the pinned PR checkout) and hub2-<arch> (its huggingface-hub).
@@ -72,6 +73,7 @@ case "$MODE" in
     xargs -P 4 -d "\n" -I{} sh -c "printf \"%s\n\" \"\$1\" | sha256sum -c -" _ {} < /tmp/sums' _ "$SNAP") ;;
   check) ARGS+=("${CPU[@]}"); CMD=("${GOLDEN[@]}" --check-only --media) ;;
   pilot) panel --pilot-layers 8 ;;
+  loop-probe) TAPS=""; panel --loop-probe ;;
   golden) panel ;;
   *) echo "unknown mode: $MODE" >&2; exit 2 ;;
 esac

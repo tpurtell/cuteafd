@@ -637,6 +637,55 @@ def panel(lengths):
     return manifest
 
 
+def test_pilot_and_loop_probe(official, snapshot, tmp_path, monkeypatch, capsys):
+    """Command line to estimate; the pilot's state is then taken over by the full run's own family."""
+    import torch
+    import layer_major
+    from families.glm54 import golden, pilot
+    monkeypatch.setattr(layer_major, "verify_snapshot", lambda manifest, path: {"snapshot_revision": Path(path).name})
+    monkeypatch.setattr(layer_major, "HEADROOM", 0)
+    monkeypatch.setattr(layer_major, "DEVICE", "cpu")
+    monkeypatch.setattr(golden.model, "verify_snapshot_pins", lambda _: None)
+    monkeypatch.setattr(golden.model, "check_gate_epsilon", lambda _: None)
+    manifest = panel([300, 90])
+    (tmp_path / "windows.json").write_text(json.dumps(manifest))
+    out = tmp_path / "golden"
+    common = ["golden.py", "--snapshot", str(snapshot), "--windows", str(tmp_path / "windows.json"), "--out", str(out),
+              "--device", "cpu"]
+    monkeypatch.setattr(sys, "argv", [*common, "--taps", "w1", "--pilot-layers", "4"])
+    golden.main()
+    rows = json.loads((out / "pilot.json").read_bytes())["layers"]
+    assert [r["kind"] for r in rows] == ["dense", "experts, own selection", "experts", "experts, own selection"]
+    for row in rows:
+        assert min(row[k] for k in ("read", "convert", "compute", "state")) > 0
+        assert row["seconds"] == pytest.approx(sum(row[k] for k in ("read", "convert", "compute", "state")))
+    before = (tmp_path / "golden-layer-state/latest.json").read_bytes()
+    monkeypatch.setattr(sys, "argv", [*common, "--loop-probe"])
+    golden.main()
+    probe = json.loads((tmp_path / "golden-loop-probe/pilot.json").read_bytes())["layers"]
+    assert [(r["logical"], r["physical"], r["kind"]) for r in probe] == [
+        (1, 1, "experts, own selection"), (2, 2, "experts"), (6, 2, "second pass")]
+    result = json.loads((tmp_path / "golden-loop-probe/estimate.json").read_bytes())
+    mean = {}
+    for row in rows + probe:
+        mean.setdefault(row["kind"], []).append(row["seconds"])
+    mean = {k: sum(v) / len(v) for k, v in mean.items()}
+    # 13 layers: 1 dense, 4 with their own selection (1, 3, 5, 11), 4 in the second pass, 4 others.
+    assert result["panel_hours"] * 3600 == pytest.approx(
+        mean["dense"] + 4 * mean["experts, own selection"] + 4 * mean["second pass"] + 4 * mean["experts"])
+    # The probe leaves the pilot's state alone, and the full run accepts it.
+    assert (tmp_path / "golden-layer-state/latest.json").read_bytes() == before
+    family = golden.Family(snapshot, "cpu")
+    family.taps = ["w1"]
+    ran = []
+    forward = family.forward
+    family.forward = lambda module, index, *rest: (ran.append(index), forward(module, index, *rest))[1]
+    layer_major.run(SimpleNamespace(snapshot=snapshot, windows=tmp_path / "windows.json", out=out, pilot_layers=6), family)
+    assert sorted(set(ran)) == [4, 5]
+    # The calculated peak of the state is the most the runner ever has on disk.
+    assert pilot.state_peak(family, [300, 90]) >= sum(family.state_bytes(n) for n in (300, 90)) / 2
+
+
 def check_taps(family, whole, root, manifest):
     """Every kept value of two texts, one past the top-k limit, against the official whole-model forward."""
     import torch
