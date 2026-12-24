@@ -2,7 +2,7 @@
 use crate::families::glm54::placement::tests::package;
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
-use cuteafd_loader_plan::plan::{layout::LayoutOptions, testing::SimulatedHost, ExpertPlacement, MediaMode, PlanError, PlanInput, PlanOptions, PlanReport};
+use cuteafd_loader_plan::plan::{layout::LayoutOptions, encoder::EncoderKind, testing::SimulatedHost, ExpertPlacement, MediaMode, PlanError, PlanInput, PlanOptions, PlanReport};
 
 fn plan(gpus: usize, sparks: usize, edit: impl FnOnce(&mut PlanOptions)) -> PlanReport { try_plan("fq4", gpus, sparks, edit).unwrap() }
 
@@ -27,7 +27,11 @@ fn refusal(report: &PlanReport) -> String {
 fn a_plan_reports_every_device_and_the_host() {
     // One card and two Sparks take the package with 3-bit experts, at the default settings.
     for (code, gpus, sparks) in [("fq4", 1, 4), ("fq4", 2, 2), ("fq3", 1, 2)] {
-        let report = try_plan(code, gpus, sparks, |_| {}).unwrap();
+        let report = try_plan(code, gpus, sparks, |options| options.vision = MediaMode::Auto).unwrap();
+        // The report names where the tower is, and nothing if it were left out.
+        let home = report.encoder.as_ref().unwrap();
+        assert_eq!((home.weights, home.scratch), (1_312_600_128, 955_753_216));
+        assert_ne!(home.kind, EncoderKind::Off);
         assert!(report.config_error.is_none(), "{:?}", report.config_error);
         let hints = report.hints.iter().map(|hint| &hint.what).collect::<Vec<_>>();
         let memory = report.memory_layout.as_ref().unwrap_or_else(|| panic!("{hints:?}"));

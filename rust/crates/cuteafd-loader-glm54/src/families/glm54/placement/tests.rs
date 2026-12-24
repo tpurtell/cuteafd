@@ -52,10 +52,11 @@ struct Case {
     sequences: usize,
     /// The drafter in BF16, which converts nothing on the card.
     plain_draft: bool,
+    vision: MediaMode,
 }
 
 const CASE: Case = Case { code: "fq4", kv: MlaKvLayout::Fp8, gpus: 1, sparks: 4, context: 1 << 20, sequences: 16,
-    plain_draft: false };
+    plain_draft: false, vision: MediaMode::Off };
 
 impl Case {
     fn launch(self) -> anyhow::Result<Launch> {
@@ -100,7 +101,7 @@ impl Case {
             target_pool_tokens: None,
             draft: Some(DraftRequest { snapshot: &package.drafter, home: if self.gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 },
                 context_slots: 20, sequences: 8, fp8: self.plain_draft.then_some(false), kv_cache: cuteafd_core::WindowedPlaneKvLayout::Fp8, sms: 188 }),
-            vision: MediaMode::Off,
+            vision: self.vision,
             vision_replicas: 1,
             media_cache_bytes: None,
             host: (256 * GIB, 240 * GIB),
@@ -349,6 +350,34 @@ fn the_dense_core_holds_nothing_of_the_tower_the_drafter_or_the_experts() {
             assert!(!["visual.", ".mlp.experts.", "layers.78."].iter().any(|other| name.contains(other)), "{name}");
         }
     }
+}
+
+/// The tower's weights and its scratch lie on the one device that has it, whichever that is.
+#[test]
+fn the_tower_is_charged_once_where_it_runs() {
+    const WEIGHTS: u64 = 1_312_600_128;
+    /// For 8,000 image tokens.
+    const SCRATCH: u64 = 955_753_216;
+    let towers = |vision| {
+        let inputs = Case { code: "fq3", sparks: 2, vision, ..CASE }.inputs();
+        let Admitted { placement, solved } = admit(&inputs).unwrap();
+        let mut charged: Vec<_> = solved.facts.allocations.iter().filter(|owner| owner.view.is_none() && owner.id.starts_with("glm54/vision.")
+            && owner.location != Location::HOST).map(|owner| (owner.location, owner.bytes)).collect();
+        charged.sort_by_key(|&(_, bytes)| bytes);
+        (charged, placement.pool_tokens, inputs.vision.as_ref().map(|tower| tower.inventory.max_output_rows))
+    };
+    let (none, alone, _) = towers(MediaMode::Off);
+    assert_eq!(none, []);
+    let on = |location| vec![(location, SCRATCH), (location, WEIGHTS)];
+    let (card, on_card, most) = towers(MediaMode::Rtx(None));
+    assert_eq!((card, most), (on(Location::coordinator(0)), Some(8000)));
+    // On the card the tower takes its room from the pool: 53,940 bytes per token.
+    assert!((WEIGHTS + SCRATCH).abs_diff((alone - on_card) * (78 * 656 + 21 * 132)) < 16 << 20);
+    let (spark, on_spark, _) = towers(MediaMode::Spark(None));
+    assert_eq!(spark, on(spark_location(0)));
+    // The Sparks hold equal halves of the experts, so a layer has to go to the card for it, which takes more.
+    assert!(on_spark < on_card);
+    assert_eq!(towers(MediaMode::Auto).0, on(Location::coordinator(0)));
 }
 
 #[test]
