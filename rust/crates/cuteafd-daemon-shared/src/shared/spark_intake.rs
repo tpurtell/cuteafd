@@ -2270,6 +2270,13 @@ mod tests {
             let error = check_reply_width(unset.hidden, model, bytes).unwrap_err().to_string();
             assert!(error.contains("hidden size 5120") && error.contains(&format!("experts of {}", model.hidden)), "{error}");
         }
+        // A partial reply has one record per expert of a row, so its rows are wider than a sum's; nobody else's may be.
+        for model in all {
+            let (sum, partial) = (model.reply_row_bytes().unwrap(), model.topk as usize * model.hidden as usize * 2);
+            assert!(partial > sum);
+            let own = [G::ERGO, G::MUSE_SPARK].contains(&model);
+            assert_eq!(check_reply_width(model.hidden, model, partial).is_ok(), own, "{model:?}");
+        }
     }
 
     /// Through the constructor that every family's link uses, on the CPU stand-in for the native library.
