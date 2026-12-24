@@ -5,7 +5,7 @@ use super::{engine::Cache, window::WindowPool};
 use crate::shared::{memory::{device::{Allocation, Stream}, Tag}, prefix::{view, PrefixCopies, Reader}};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
-use cuteafd_engine::{media::RequestMedia, prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PrefixFamily, ReuseRule, TailCopy}};
+use cuteafd_engine::{media::RequestMedia, prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixFamily, ReuseRule, TailCopy}};
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout, GlmLoopConfig, MarkLayout};
 use cuteafd_loader_io::media::rope::RopePositions;
@@ -64,10 +64,12 @@ fn row_parts(layout: &CacheLayout, region: Region, rows: usize) -> Vec<(usize, u
 
 pub struct Prefix<'a> {
     copies: PrefixCopies<'a>,
-    cache: Cache<'a>,
-    marks: Option<Rc<Allocation<'a>>>,
+    /// By GPU, as are the snapshots, if any.
+    caches: Vec<Cache<'a>>,
+    marks: Vec<Rc<Allocation<'a>>>,
     window: Rc<RefCell<WindowPool>>,
     mark_pages: usize,
+    /// On each GPU.
     mark_bytes: usize,
     slots: usize,
     identity: PrefixIdentity,
@@ -76,47 +78,60 @@ pub struct Prefix<'a> {
 }
 
 impl<'a> Prefix<'a> {
-    /// `slots` snapshots. `readers` are all streams that read or write the cache.
-    pub fn new(cfg: &GlmLoopConfig, cache: Cache<'a>, window: Rc<RefCell<WindowPool>>, readers: Vec<Rc<Stream<'a>>>, slots: usize) -> Result<Self> {
-        let device = readers.first().context("GLM-5.4's prefix cache needs the engine's stream")?.device;
-        let mark_bytes = MarkLayout::new(cfg, 1).bytes()?;
+    /// `slots` snapshots over the cache of every GPU and its stream, the only one that reads or writes it. What the other
+    /// GPU reads, it has read before this one ends the same step.
+    pub fn new(cfg: &GlmLoopConfig, gpus: Vec<(Cache<'a>, Rc<Stream<'a>>)>, window: Rc<RefCell<WindowPool>>, slots: usize) -> Result<Self> {
+        let (caches, readers): (Vec<_>, Vec<_>) = gpus.into_iter().unzip();
+        let library = readers.first().context("GLM-5.4's prefix cache needs the engine's stream")?.device.library;
+        let mark_bytes = MarkLayout::new(cfg, caches.len()).bytes()?;
         let marks = match slots.checked_mul(mark_bytes).context("GLM-5.4 snapshots overflow")? {
-            0 => None,
-            bytes => Some(Rc::new(Allocation::new(device, bytes, Tag::prefix("glm54/marks"))?)),
+            0 => Vec::new(),
+            bytes => readers.iter().map(|stream| Ok(Rc::new(Allocation::new(stream.device, bytes, Tag::prefix("glm54/marks"))?)))
+                .collect::<Result<_>>()?,
         };
         let kv = KvRecords::Mla { layout: cfg.kv_cache, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_head_dim };
-        let copies = PrefixCopies::new(device.library,
-            vec![readers.iter().map(|stream| Reader { device: stream.device.id, stream: stream.raw }).collect()])?;
+        let copies = PrefixCopies::new(library, readers.iter().map(|stream| vec![Reader { device: stream.device.id, stream: stream.raw }]).collect())?;
         let mark_pages = window.borrow().geometry().mark_pages();
-        ensure!(cache.layout.looped.len() * mark_pages * cache.layout.page_bytes == mark_bytes, "GLM-5.4's snapshots differ from the plan");
-        Ok(Self { copies, cache, marks, window, mark_pages, mark_bytes, slots,
-            identity: PrefixIdentity::new("glm54_loop_window_v1", kv).with_split(KvSplit::Whole), _readers: readers })
+        let layout = &caches[0].layout;
+        ensure!(caches.iter().all(|cache| cache.layout == *layout), "GLM-5.4's caches differ between the GPUs");
+        ensure!(layout.looped.len() * mark_pages * layout.page_bytes == mark_bytes, "GLM-5.4's snapshots differ from the plan");
+        let split = if caches.len() == 1 { KvSplit::Whole } else { KvSplit::Tokens { ranks: caches.len() } };
+        Ok(Self { copies, caches, marks, window, mark_pages, mark_bytes, slots,
+            identity: PrefixIdentity::new("glm54_loop_window_v1", kv).with_split(split), _readers: readers })
     }
 
     /// What the host tier copies from and to.
     pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
-        self.cache.owners().into_iter().chain(self.marks.clone()).collect()
+        self.caches.iter().flat_map(|cache| cache.owners()).chain(self.marks.iter().cloned()).collect()
     }
 
-    fn mark(&self, slot: MarkSlot) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+    fn cache_layout(&self) -> &CacheLayout { &self.caches[0].layout }
+
+    /// The GPU of page `page` of the pool, and its number there.
+    fn place(&self, page: u32) -> (usize, usize) { (page as usize % self.caches.len(), page as usize / self.caches.len()) }
+
+    fn mark(&self, gpu: usize, slot: MarkSlot) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
         ensure!((slot.0 as usize) < self.slots, "GLM-5.4 has no snapshot {}", slot.0);
-        view(self.marks.as_ref().context("GLM-5.4 keeps no snapshots")?.buffer, slot.0 as usize * self.mark_bytes, self.mark_bytes)
+        view(self.marks.get(gpu).context("GLM-5.4 keeps no snapshots")?.buffer, slot.0 as usize * self.mark_bytes, self.mark_bytes)
     }
 
     fn move_window(&self, mark: MarkSlot, slot: usize, capture: bool) -> Result<()> {
-        let mark = self.mark(mark)?;
-        let ids = self.window.borrow().pages(slot)?.map(|page| page.id).collect::<Vec<_>>();
-        ensure!(ids.len() <= self.mark_pages, "GLM-5.4 window of slot {slot} has {} pages between steps", ids.len());
-        let copies = window_copies(&self.cache.layout, self.mark_pages, &ids).into_iter().map(|(records, saved, bytes)| {
-            let (live, saved) = (view(self.cache.records(), records, bytes)?, view(mark, saved, bytes)?);
-            Ok(if capture { (0, saved, live) } else { (0, live, saved) })
-        }).collect::<Result<Vec<_>>>()?;
+        let mut copies = Vec::new();
+        for (gpu, cache) in self.caches.iter().enumerate() {
+            let mark = self.mark(gpu, mark)?;
+            let ids = self.window.borrow().pages(slot)?.filter(|page| page.rank == gpu).map(|page| page.id).collect::<Vec<_>>();
+            ensure!(ids.len() <= self.mark_pages, "GLM-5.4 window of slot {slot} has {} pages on GPU {gpu} between steps", ids.len());
+            for (records, saved, bytes) in window_copies(&cache.layout, self.mark_pages, &ids) {
+                let (live, saved) = (view(cache.records(), records, bytes)?, view(mark, saved, bytes)?);
+                copies.push(if capture { (gpu, saved, live) } else { (gpu, live, saved) });
+            }
+        }
         // SAFETY: this owner holds both allocations and the streams that the copies are ordered against.
         unsafe { self.copies.copy_d2d(&copies) }
     }
 
-    fn range(&self, (region, offset, bytes): (Region, usize, usize)) -> DeviceRange {
-        let base = match region { Region::Records => self.cache.records(), Region::Keys => self.cache.keys() };
+    fn range(&self, gpu: usize, (region, offset, bytes): (Region, usize, usize)) -> DeviceRange {
+        let base = match region { Region::Records => self.caches[gpu].records(), Region::Keys => self.caches[gpu].keys() };
         DeviceRange { addr: base.ptr as u64 + offset as u64, bytes }
     }
 }
@@ -125,17 +140,17 @@ impl PrefixFamily for Prefix<'_> {
     type Placement = Placement;
 
     fn layout(&self) -> FamilyLayout {
-        let layout = &self.cache.layout;
+        let (layout, gpus) = (self.cache_layout(), self.caches.len());
         FamilyLayout {
             page_rows: PAGE_ROWS,
-            pages: layout.history_pages,
+            pages: layout.history_pages * gpus,
             page_bytes: layout.page_stride() + layout.index_page_stride(),
-            mark_bytes: self.mark_bytes,
+            mark_bytes: self.mark_bytes * gpus,
             draft_bytes: 0,
             draft_page_bytes: 0,
             rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena,
-            page_owners: Default::default(),
+            page_owners: if gpus == 1 { PageOwners::Uniform } else { PageOwners::Parity },
             open_page: cuteafd_core::prefix::OpenPageRows::of(false, false),
         }
     }
@@ -145,7 +160,7 @@ impl PrefixFamily for Prefix<'_> {
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
 
     fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
-        if pages.iter().any(|&page| page as usize >= self.cache.layout.history_pages) { return Err("GLM-5.4 page past the pool".into()); }
+        if pages.iter().any(|&page| self.place(page).1 >= self.cache_layout().history_pages) { return Err("GLM-5.4 page past the pool".into()); }
         placement.pages.extend_from_slice(pages);
         Ok(())
     }
@@ -169,13 +184,16 @@ impl PrefixFamily for Prefix<'_> {
     }
 
     fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
-        let layout = &self.cache.layout;
-        if copy.rows > PAGE_ROWS || [copy.from, copy.to].iter().any(|&page| page as usize >= layout.history_pages) {
+        let layout = self.cache_layout();
+        let ((gpu, from), (other, to)) = (self.place(copy.from), self.place(copy.to));
+        if gpu != other { return Err(format!("GLM-5.4 page tail from GPU {gpu} to GPU {other}").into()); }
+        let cache = &self.caches[gpu];
+        if copy.rows > PAGE_ROWS || from.max(to) >= layout.history_pages {
             return Err("GLM-5.4 page tail past the pool".into());
         }
-        let copies = page_places(layout, copy.from as usize).zip(page_places(layout, copy.to as usize)).flat_map(|((region, from, _), (_, to, _))| {
-            let base = match region { Region::Records => self.cache.records(), Region::Keys => self.cache.keys() };
-            row_parts(layout, region, copy.rows).into_iter().map(move |(at, bytes)| Ok((0, view(base, to + at, bytes)?, view(base, from + at, bytes)?)))
+        let copies = page_places(layout, from).zip(page_places(layout, to)).flat_map(|((region, from, _), (_, to, _))| {
+            let base = match region { Region::Records => cache.records(), Region::Keys => cache.keys() };
+            row_parts(layout, region, copy.rows).into_iter().map(move |(at, bytes)| Ok((gpu, view(base, to + at, bytes)?, view(base, from + at, bytes)?)))
         }).collect::<Result<Vec<_>>>()?;
         // SAFETY: as in `move_window`; the cache holds a reference to both pages.
         Ok(unsafe { self.copies.copy_d2d(&copies) }?)
@@ -184,9 +202,13 @@ impl PrefixFamily for Prefix<'_> {
     fn drain(&self) -> Result<(), BoxError> { Ok(self.copies.drain()?) }
 
     fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
-        page_places(&self.cache.layout, page as usize).map(|place| self.range(place)).collect()
+        let (gpu, page) = self.place(page);
+        page_places(self.cache_layout(), page).map(|place| self.range(gpu, place)).collect()
     }
 
+    fn page_device(&self, page: u32) -> Option<u8> { (self.caches.len() > 1).then_some((page & 1) as u8) }
+
+    /// Every GPU's own window pages.
     fn mark_segments(&self, slot: MarkSlot) -> Vec<DeviceRange> {
         self.marks.iter().map(|marks| DeviceRange { addr: marks.buffer.ptr as u64 + slot.0 as u64 * self.mark_bytes as u64, bytes: self.mark_bytes }).collect()
     }

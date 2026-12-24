@@ -2,7 +2,7 @@
 use super::{schedule::{Shape, Table}, window::WindowPool};
 use crate::shared::peer_split::context::shard_rows;
 use anyhow::{ensure, Context, Result};
-use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
+use cuteafd_loader_glm54::families::glm54::{window::PAGE_ROWS, CacheLayout};
 use cuteafd_loader_io::media::rope::RopePositions;
 use cuteafd_loader_placement::serving_capacity::decode_graph_key::decode_page_stride;
 use std::ops::Range;
@@ -167,10 +167,13 @@ pub struct Block {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gathered {
     pub tables: StepTables,
-    /// By owner: its history pages in front of the unit. Page `n` of GPU `g`'s list goes to place `2 * n + g`.
+    /// By owner: its history pages up to the end of the unit. Page `n` of GPU `g`'s list goes to place `2 * n + g`.
     pub history: [Vec<i32>; 2],
-    /// Window pages the unit still reads: owner, page there, place in the staging buffer.
-    pub window: Vec<(usize, i32, usize)>,
+    /// How many of them have rows in front of the unit.
+    before: [usize; 2],
+    /// By owner: the window pages in front of the unit that it still reads. They go to every other place, too.
+    pub window: [Vec<i32>; 2],
+    window_places: [usize; 2],
     /// By GPU: rows of the unit on its history pages.
     pub store_history: [Vec<Store>; 2],
     /// The same for its window pages, but only of those that a later row can read.
@@ -195,8 +198,34 @@ impl Store {
 }
 
 impl Gathered {
-    /// `staging_pages` is the staging buffer's room for history; the window's pages follow, by their column. The caller
-    /// has reserved the window rows.
+    /// The history pages of `owner` that a layer gathers. The second cycle (`second`) also reads what the first one has
+    /// written for the unit itself.
+    pub fn pages(&self, owner: usize, second: bool) -> usize { if second { self.history[owner].len() } else { self.before[owner] } }
+
+    /// The copies of [`Op::Store`](super::schedule::Op::Store) on GPU `gpu`, as the program takes them: for the records, the
+    /// index keys, their scales and the window's records each `limit` sources, targets and sizes. With it their numbers.
+    pub fn store_table(&self, gpu: usize, cache: &CacheLayout, limit: usize) -> Result<(Vec<u64>, [usize; 4])> {
+        let (record, scale) = (cache.page_bytes / PAGE_ROWS, 4);
+        let scales = cache.index_page_bytes - PAGE_ROWS * scale;
+        let planes = [(&self.store_history, cache.page_bytes, 0, record), (&self.store_history, cache.index_page_bytes, 0, scales / PAGE_ROWS),
+            (&self.store_history, cache.index_page_bytes, scales, scale), (&self.store_window, cache.page_bytes, 0, record)];
+        let (mut table, mut counts) = (vec![0; 3 * limit * planes.len()], [0; 4]);
+        for (n, (stores, page, base, row)) in planes.into_iter().enumerate() {
+            let stores = &stores[gpu];
+            ensure!(stores.len() <= limit, "GLM-5.4 stores {} pages of a unit, with room for {limit}", stores.len());
+            counts[n] = stores.len();
+            for (at, block) in stores.iter().map(|store| store.block(page, base, row)).enumerate() {
+                for (list, value) in [block.from, block.to, block.bytes].into_iter().enumerate() { table[(3 * n + list) * limit + at] = value as u64; }
+            }
+        }
+        Ok((table, counts))
+    }
+
+    /// The place of the first of `owner`'s window pages.
+    pub fn window_place(&self, owner: usize) -> usize { self.window_places[owner] }
+
+    /// `staging_pages` is the staging buffer's room for history; the window's pages follow in order. The caller has
+    /// reserved the window rows.
     pub fn new(layout: &Layout, window: &WindowPool, span: &Span<'_>, staging_pages: usize) -> Result<Self> {
         let geometry = window.geometry();
         let (start, end) = (span.start, span.start + span.rows);
@@ -204,7 +233,8 @@ impl Gathered {
         ensure!(geometry.ranks == 2 && span.rows > 0 && end <= layout.context && count <= staging_pages && count <= span.pages.len(),
             "GLM-5.4 cannot gather rows {start}..{end}: {} pages, room for {staging_pages}", span.pages.len());
         let columns = geometry.table_width(span.rows);
-        let place = |logical: usize| staging_pages + logical % columns;
+        let first_page = geometry.live_pages(start, span.rows).start;
+        let place = |logical: usize| staging_pages + logical - first_page;
         let mut tables = StepTables { rows: span.rows, live: span.rows, ..Default::default() };
         for position in start..end {
             let row = i32::try_from(position)?;
@@ -220,7 +250,9 @@ impl Gathered {
         tables.sequences = vec![Shape { first: 0, rows: span.rows, history: Table { offset: 0, width: count, stride: 0 },
             window: Table { offset: 0, width: columns, stride: 0 } }];
 
-        let mut out = Self { tables, history: Default::default(), window: Vec::new(), store_history: Default::default(), store_window: Default::default() };
+        let mut out = Self { tables, history: Default::default(), before: [0; 2], window: Default::default(),
+            window_places: [0, 1].map(|owner| staging_pages + (owner + first_page) % 2), store_history: Default::default(),
+            store_window: Default::default() };
         let rows_on = |logical: usize| {
             let first = start.max(logical * PAGE_ROWS) - logical * PAGE_ROWS;
             (first, end.min((logical + 1) * PAGE_ROWS) - logical * PAGE_ROWS - first)
@@ -229,8 +261,9 @@ impl Gathered {
             let owner = logical % 2;
             let page = page as usize;
             ensure!(page % 2 == owner && page < 2 * layout.history_pages, "GLM-5.4 page {logical} of a sequence cannot be {page}");
+            out.history[owner].push(i32::try_from(page / 2)?);
             // The unit may go on in the middle of a page.
-            if logical * PAGE_ROWS < start { out.history[owner].push(i32::try_from(page / 2)?); }
+            if logical * PAGE_ROWS < start { out.before[owner] += 1; }
             if (logical + 1) * PAGE_ROWS > start {
                 let (first, rows) = rows_on(logical);
                 out.store_history[owner].push(Store { from: logical, to: page / 2, first, rows });
@@ -239,7 +272,7 @@ impl Gathered {
         let later = geometry.live_pages(end, 0);
         for page in window.pages(span.slot)? {
             out.tables.window_table[page.logical % columns] = place(page.logical) as i32;
-            if page.logical * PAGE_ROWS < start { out.window.push((page.rank, i32::try_from(page.id)?, place(page.logical))); }
+            if page.logical * PAGE_ROWS < start { out.window[page.rank].push(i32::try_from(page.id)?); }
             if (page.logical + 1) * PAGE_ROWS > start && later.contains(&page.logical) {
                 let (first, rows) = rows_on(page.logical);
                 out.store_window[page.rank].push(Store { from: place(page.logical), to: page.id as usize, first, rows });

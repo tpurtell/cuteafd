@@ -128,7 +128,8 @@ impl StepShape {
         add("route_ids", cfg.topk * 4);
         add("route_weights", cfg.topk * 4);
         // The rows for the experts: FP8 values and one exponent per 32 of them.
-        if self.lead() { add("wire", cfg.hidden + cfg.hidden / 32); }
+        // Every card computes its part of the experts from its own rows.
+        add("wire", cfg.hidden + cfg.hidden / 32);
         out
     }
 

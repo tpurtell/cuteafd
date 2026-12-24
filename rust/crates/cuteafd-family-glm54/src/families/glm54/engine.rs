@@ -1,19 +1,24 @@
-//! Runs the launch list on one GPU. What needs the host, the experts or the drafter goes through [`StepHost`].
+//! Runs the launch list, on one GPU or on two. What needs the host, the experts or the drafter goes through [`StepHost`].
 use super::{
-    memory::{field, offset, Arena},
-    programs::{Bound, Route},
+    memory::{field, inner, offset, Arena},
+    programs::{Bound, Rank, Route},
     projections::Projections,
-    schedule::{Buf, Op, Schedule, Shape},
-    tables::{Layout, StepTables},
+    schedule::{Buf, Heads, Join, Op, Phase, Schedule, Shape, Swap, Turns},
+    tables::{Gathered, Layout, Span, StepTables},
     weights::{matrix_shape, router_bias, Weights},
     window::WindowPool,
 };
-use crate::shared::{launch_grid::Fp8QuantizeGrid, memory::{device::{Allocation, Device, Stream}, weight_arena::DeviceArena, Tag}, prefix::view};
-use anyhow::{ensure, Context, Result};
-use cuteafd_core::memory_layout::{arena_class, ArenaTag};
+use crate::shared::{
+    launch_grid::Fp8QuantizeGrid,
+    memory::{device::{Allocation, Device, Stream}, weight_arena::DeviceArena, Tag},
+    peer_split::{context::ContextExchange, terminal_sequence, PeerExchange, RankDevice, TerminalOwner, TerminalState, DIRECT},
+    prefix::view,
+};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::{coordinator_programs::scored_decode, memory_layout::{arena_class, ArenaTag}};
 use cuteafd_ffi::{programs::Programs, CuteafdDeviceBuffer as Buffer};
 use cuteafd_loader_glm54::families::glm54::{
-    dense::{DenseCard, DensePrecision}, CacheLayout, GlmLoopConfig, LayerPlan, StepLayout, StepPrograms, WindowPages,
+    dense::{DenseCard, DensePrecision}, window::PAGE_ROWS, CacheLayout, ContextLayout, GlmLoopConfig, LayerPlan, StepLayout, StepPrograms, WindowPages,
 };
 use cuteafd_loader_io::media::rope::mrope_axes;
 use std::{ffi::c_void, ops::Range, rc::Rc};
@@ -22,19 +27,25 @@ use std::{ffi::c_void, ops::Range, rc::Rc};
 /// called once per cycle: weights go by `physical`, everything that belongs to the call by `logical`.
 #[derive(Debug, Clone, Copy)]
 pub struct ExpertCall {
+    /// The GPU it is on. Two GPUs both make every call, with the same rows and routes.
+    pub gpu: usize,
+    /// The arena of the step or unit, 0 for decode.
+    pub wave: usize,
     pub logical: usize,
     pub physical: usize,
     pub rows: usize,
     pub input: Buffer,
     pub route_ids: Buffer,
     pub route_weights: Buffer,
-    /// The shared expert's output, there when the call lands.
+    /// The router's rows, which nobody needs any more.
+    pub scratch: Buffer,
+    /// The shared expert's output, there when the call lands. On two GPUs this GPU's part.
     pub shared: Buffer,
-    /// Takes routed experts + `shared` when the call lands.
-    pub delta: Buffer,
+    /// Takes routed experts + `shared` when the call lands. On two GPUs what both write is added up afterwards.
+    pub out: Buffer,
 }
 
-/// The parts of a step outside the launch list. All work is ordered on `stream`.
+/// The parts of a step outside the launch list. All work is ordered on `stream`, that of the GPU.
 pub trait StepHost {
     /// Fills `rows` BF16 rows of `hidden`: tokens, and image rows in their places. `wave` is the step's arena.
     fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()>;
@@ -80,34 +91,64 @@ impl<'a> Cache<'a> {
 pub struct Frame {
     wave: usize,
     route: Route,
-    tables: StepTables,
+    /// By GPU.
+    tables: Vec<StepTables>,
+    /// Two GPUs: the pages of a prefill unit, and by GPU how many blocks it stores of each plane.
+    gathered: Option<(Gathered, [[usize; 4]; 2])>,
 }
 
-impl Frame {
-    pub fn tables(&self) -> &StepTables { &self.tables }
+/// The launch lists of a deployment. On one GPU both are the same.
+pub struct Lists {
+    pub decode: Schedule,
+    pub prefill: Schedule,
 }
 
-pub struct Engine<'a> {
-    pub cfg: GlmLoopConfig,
-    pub schedule: Schedule,
-    pub layout: Layout,
+/// Two GPUs: the buffers of one of them that a single GPU does not have.
+struct Half<'a> {
+    context: DeviceArena<'a, arena_class::ReadWrite>,
+    staging: DeviceArena<'a, arena_class::ReadWrite>,
+    staging_pages: usize,
+    turns: Turns,
+}
+
+/// Everything on one GPU.
+pub struct Gpu<'a> {
+    rank: Rank,
     pub cache: Cache<'a>,
     pub weights: Weights<'a>,
-    decode_route: Route,
     projections: Projections<'a>,
     decode: Bound<'a>,
     prefill: Bound<'a>,
     step: DeviceArena<'a, arena_class::ReadWrite>,
     waves: Vec<DeviceArena<'a, arena_class::ReadWrite>>,
     scratch: Allocation<'a>,
+    half: Option<Half<'a>>,
     /// Last: everything above is freed only after its work.
     pub stream: Rc<Stream<'a>>,
+}
+
+/// What two GPUs send each other. The queries, candidates and parts of the attention look at the abort words of the
+/// halves, so they go first.
+pub struct Exchange<'a> {
+    attention: ContextExchange<'a>,
+    pub halves: PeerExchange<'a>,
+}
+
+pub struct Engine<'a> {
+    pub cfg: GlmLoopConfig,
+    pub lists: Lists,
+    pub layout: Layout,
+    /// Rows of the largest prefill unit.
+    pub prefill_rows: usize,
+    decode_route: Route,
+    pub exchange: Option<Exchange<'a>>,
+    pub gpus: Vec<Gpu<'a>>,
 }
 
 impl Drop for Engine<'_> {
     fn drop(&mut self) {
         // Queued launches still use the buffers.
-        if let Err(error) = self.drain() {
+        if let Err(error) = self.stop(&[], || Ok(())) {
             tracing::error!("GLM-5.4 stream did not drain: {error:#}");
             std::process::abort();
         }
@@ -116,10 +157,9 @@ impl Drop for Engine<'_> {
 
 /// What a deployment fixes before the engine starts, all of it from the memory plan.
 pub struct Plan<'p> {
-    pub card: &'p DenseCard,
     pub precision: DensePrecision,
+    /// The same on every GPU.
     pub cache: CacheLayout,
-    pub step: StepLayout,
     pub programs: &'p StepPrograms,
     pub decode_rows: usize,
     pub prefill_rows: usize,
@@ -127,40 +167,345 @@ pub struct Plan<'p> {
     pub context: usize,
 }
 
+/// One GPU of the plan, with its weights.
+pub struct Part<'a, 'p> {
+    pub device: Device<'a>,
+    pub weights: Weights<'a>,
+    pub card: &'p DenseCard,
+    pub step: StepLayout,
+    /// On two GPUs.
+    pub pair: Option<ContextLayout>,
+}
+
 impl<'a> Engine<'a> {
-    pub fn new(device: Device<'a>, programs: &'a Programs<'a>, cfg: GlmLoopConfig, weights: Weights<'a>, plan: Plan<'_>,
-        taps: &[usize]) -> Result<Self> {
+    pub fn new(programs: &'a Programs<'a>, cfg: GlmLoopConfig, parts: Vec<Part<'a, '_>>, plan: Plan<'_>, taps: &[usize]) -> Result<Self> {
         ensure!(!cfg.kv_cache.is_bms(), "GLM-5.4 does not run {} KV yet", cfg.kv_cache);
+        let gpus = parts.len();
+        ensure!(matches!(gpus, 1 | 2) && parts.iter().all(|part| part.pair.is_some() == (gpus == 2)), "GLM-5.4 on {gpus} GPUs");
         let decode_route = Route::decode(plan.decode_rows)?;
-        let schedule = Schedule::new(&cfg, &LayerPlan::new(&cfg), taps);
+        let layers = LayerPlan::new(&cfg);
+        let list = |phase| if gpus == 1 { Schedule::new(&cfg, &layers, taps) } else { Schedule::pair(&cfg, &layers, taps, phase) };
+        let lists = Lists { decode: list(Phase::Decode), prefill: list(Phase::Prefill) };
         let rows = plan.decode_rows.max(plan.prefill_rows);
         let layout = Layout { history_pages: plan.cache.history_pages, context: plan.context, topk: cfg.index_topk, decode_rows: plan.decode_rows };
         ensure!(layout.first_window_page() == plan.cache.window_ids().start, "GLM-5.4's window pages do not follow the padding page");
-        let projections = Projections::load(device, programs, &cfg, &schedule, &weights, plan.card, plan.precision, rows)?;
-        let quantize = Fp8QuantizeGrid::new(device.run(|| device.library.sm_count())?, None)?;
-        let bind = |route| device.run(|| Bound::new(programs, &cfg, &schedule, route, quantize));
-        let (decode, prefill) = (bind(decode_route)?, bind(Route::Prefill)?);
-        let scratch = decode.scratch_bytes().max(prefill.scratch_bytes()) as usize;
-        ensure!(scratch <= plan.programs.scratch, "GLM-5.4's programs take {scratch} bytes of scratch, the plan has {}", plan.programs.scratch);
-        let arena = |layout| DeviceArena::new(device, layout, ArenaTag::workspace("glm54/step"));
-        let engine = Self {
-            step: arena(plan.step.step)?,
-            waves: plan.step.waves.into_iter().map(|(_, layout)| arena(layout)).collect::<Result<_>>()?,
-            scratch: Allocation::new(device, scratch.max(16), Tag::workspace("glm54/scratch"))?,
-            cache: Cache::new(device, plan.cache)?,
-            stream: Rc::new(Stream::new(device)?),
-            cfg, schedule, layout, weights, decode_route, projections, decode, prefill,
-        };
-        let axes = mrope_axes(engine.cfg.mrope_section).into_iter().map(i32::from).collect::<Vec<_>>();
-        let index = (0..rows as i64).collect::<Vec<_>>();
-        engine.write(0, Buf::Axes, bytes(&axes))?;
-        engine.write(0, Buf::RowIndex, bytes(&index))?;
-        Ok(engine)
+        let exchange = parts.first().and_then(|part| part.pair.as_ref()).map(|pair| pair.exchange);
+        let gpus = parts.into_iter().enumerate().map(|(gpu, part)| {
+            let rank = Rank { gpus, gpu, splits: if gpus == 2 { plan.programs.splits.context("GLM-5.4's partial attention has no split plan")? } else { 0 },
+                admitted_pages: usize::try_from(scored_decode::admitted_pages(plan.context as u64, PAGE_ROWS as u64))? };
+            Gpu::new(programs, &cfg, &lists, rank, decode_route, part, &plan, rows)
+        }).collect::<Result<Vec<_>>>()?;
+        let exchange = exchange.map(|buffers| {
+            let library = gpus[0].stream.device.library;
+            let ranks = [gpus[0].rank_device(), gpus[1].rank_device()];
+            // The halves go over in BF16.
+            let halves = PeerExchange::new_abortable(library, ranks, 2, rows * cfg.hidden * 2, plan.decode_rows * cfg.hidden * 2)?;
+            let words = match (halves.abort_word(0)?, halves.abort_word(1)?) { (Some(a), Some(b)) => [a, b], _ => bail!("no abort words") };
+            Ok(Exchange { attention: ContextExchange::new(library, ranks, &buffers, Some(words))?, halves })
+        }).transpose()?;
+        Ok(Self { cfg, lists, layout, prefill_rows: plan.prefill_rows, decode_route, exchange, gpus })
     }
+
+    /// GPU 0, which has the embedding and the head.
+    pub fn lead(&self) -> &Gpu<'a> { &self.gpus[0] }
 
     /// The pool of window pages that fits this engine's cache.
     pub fn window_pool(&self, slots: usize) -> Result<WindowPool> {
-        WindowPool::new(WindowPages::new(&self.cfg, 1), slots, self.layout.first_window_page(), self.cache.layout.window_pages)
+        WindowPool::new(WindowPages::new(&self.cfg, self.gpus.len()), slots, self.layout.first_window_page(), self.lead().cache.layout.window_pages)
+    }
+
+    /// Prefill units that may be in flight.
+    pub fn waves(&self) -> usize { self.lead().waves.len() - 1 }
+
+    pub fn drain(&self) -> Result<()> { self.gpus.iter().try_for_each(Gpu::drain) }
+
+    /// Waits for all work, for good. On two GPUs one may wait for what the other never got to send, here or in one of
+    /// `others`; this releases it, and nothing can be exchanged afterwards. `quiesce` does the same for the Sparks.
+    pub fn stop(&self, others: &[&PeerExchange<'_>], quiesce: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.lead().stream.device.run(|| {
+            let mut owners: Vec<&dyn TerminalOwner> = Vec::new();
+            for exchange in self.exchange.iter().map(|exchange| &exchange.halves).chain(others.iter().copied()) {
+                if exchange.terminal_state() == TerminalState::Active { owners.push(exchange); }
+            }
+            terminal_sequence(&owners, quiesce, || self.drain())
+        })
+    }
+
+    /// FP32 rows over the vocabulary.
+    pub fn logits(&self) -> Result<Buffer> { named(&self.lead().step, "logits") }
+
+    /// Uploads the tables of a decode step, filled up to `bucket` rows.
+    pub fn begin_decode(&self, window: &WindowPool, spans: &[Span<'_>], bucket: usize) -> Result<Frame> {
+        let tables = (0..self.gpus.len()).map(|gpu| StepTables::decode(&self.layout, window, spans, bucket, gpu)).collect::<Result<_>>()?;
+        self.begin(Frame { wave: 0, route: self.decode_route, tables, gathered: None })
+    }
+
+    /// Uploads the tables of the prefill unit in flight slot `slot`.
+    pub fn begin_prefill(&self, slot: usize, window: &WindowPool, spans: &[Span<'_>]) -> Result<Frame> {
+        let (wave, route) = (1 + slot, Route::Prefill);
+        if self.gpus.len() == 1 {
+            return self.begin(Frame { wave, route, tables: vec![StepTables::prefill(&self.layout, window, spans)?], gathered: None });
+        }
+        let [span] = spans else { bail!("GLM-5.4 on two GPUs prefills one sequence per unit, not {}", spans.len()) };
+        let half = self.lead().half.as_ref().context("the staging buffer")?;
+        let unit = Gathered::new(&self.layout, window, span, half.staging_pages)?;
+        let mut counts = [[0; 4]; 2];
+        for (gpu, counts) in self.gpus.iter().zip(&mut counts) { *counts = gpu.upload_gathered(slot, &unit)?; }
+        self.begin(Frame { wave, route, tables: vec![unit.tables.clone(); 2], gathered: Some((unit, counts)) })
+    }
+
+    fn begin(&self, frame: Frame) -> Result<Frame> {
+        for (gpu, tables) in self.gpus.iter().zip(&frame.tables) {
+            for (buf, data) in [
+                (Buf::Positions, bytes(&tables.positions)), (Buf::RopePositions, bytes(&tables.rope_positions)),
+                (Buf::HistorySlots, bytes(&tables.history_slots)), (Buf::WindowSlots, bytes(&tables.window_slots)),
+                (Buf::CacheLengths, bytes(&tables.cache_lengths)), (Buf::TopkLengths, bytes(&tables.topk_lengths)),
+                (Buf::PageTable, bytes(&tables.page_table)), (Buf::WindowTable, bytes(&tables.window_table)),
+            ] { gpu.write(frame.wave, buf, data)?; }
+        }
+        Ok(frame)
+    }
+
+    /// The list of a frame.
+    pub fn list(&self, frame: &Frame) -> &Schedule { if frame.route == Route::Prefill { &self.lists.prefill } else { &self.lists.decode } }
+
+    /// Queues the launches `ops` of a step or unit, on both GPUs.
+    pub fn run(&self, frame: &Frame, ops: Range<usize>, host: &mut dyn StepHost) -> Result<()> {
+        for at in ops {
+            let op = &self.list(frame).ops[at];
+            for gpu in &self.gpus {
+                if gpu.rank.gpu > 0 && op.lead_only() { continue; }
+                gpu.stream.device.run(|| self.launch(gpu, frame, op, host))
+                    .with_context(|| format!("GLM-5.4 launch {at} on GPU {}: {op:?}", gpu.rank.gpu))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn launch(&self, gpu: &Gpu<'a>, frame: &Frame, op: &Op, host: &mut dyn StepHost) -> Result<()> {
+        let (n, gpus) = (gpu.rank.gpu, self.gpus.len());
+        let tables = &frame.tables[n];
+        let (rows, stream) = (tables.rows, gpu.stream.raw);
+        let library = gpu.stream.device.library;
+        let bound = if frame.route == Route::Prefill { &gpu.prefill } else { &gpu.decode };
+        let buffer = |buf| self.buffer(n, frame.wave, buf);
+        let exchange = || self.exchange.as_ref().context("GLM-5.4 exchanges nothing on one GPU");
+        let shape_of = |layer, matrix| matrix_shape(&self.cfg, layer, matrix, gpus);
+        let sum = || if gpus == 2 { named(&gpu.step, "reduction").map(Some) } else { Ok(None) };
+        match *op {
+            Op::Program { .. } => {
+                let launch = |shape: &Shape| {
+                    let address = |buf| {
+                        let buffer = buffer(buf)?;
+                        Ok(view(buffer, offset(&self.cfg, buf, shape, gpus), 1)?.ptr)
+                    };
+                    // SAFETY: the buffers hold the rows of the largest step on this device, and `Drop` drains first.
+                    unsafe { bound.launch(op, shape, address, stream) }
+                };
+                if op.per_sequence() { tables.sequences.iter().try_for_each(launch) } else { launch(&tables.whole()) }
+            }
+            Op::Project { layer, matrix, input, output } => {
+                // SAFETY: as above; the list never gives a matrix the same buffer for both.
+                unsafe { gpu.projections.launch(&gpu.weights, shape_of(layer, matrix), layer, matrix, frame.route, rows, buffer(input)?, sum()?,
+                    buffer(output)?, stream) }
+            }
+            Op::ProjectPair { layer, matrices, input, outputs } => {
+                for (matrix, output) in matrices.into_iter().zip(outputs) {
+                    // SAFETY: as above.
+                    unsafe { gpu.projections.launch(&gpu.weights, shape_of(layer, matrix), layer, matrix, frame.route, rows, buffer(input)?, None,
+                        buffer(output)?, stream)?; }
+                }
+                Ok(())
+            }
+            Op::ProjectHalf { layer, matrix, input, output } => {
+                let sum = sum()?.context("a half on one GPU")?;
+                // SAFETY: as above.
+                unsafe { gpu.projections.half(&gpu.weights, shape_of(layer, matrix), layer, matrix, frame.route, rows, buffer(input)?, sum,
+                    buffer(output)?, stream) }
+            }
+            Op::PackRows { ref columns } => {
+                let pitch = super::memory::row_bytes(&self.cfg, Buf::RankRows, gpus).expect("a row plane");
+                let width = columns.len() * 2;
+                let target = view(buffer(Buf::RankRows)?, columns.start * 2, (rows - 1) * pitch + width)?;
+                let source = view(buffer(Buf::Stage)?, 0, rows * width)?;
+                // SAFETY: two buffers of one arena, ordered on the stream that wrote the source.
+                unsafe { library.copy_device_rows_async(target, source, width, rows, pitch, width, stream) }
+            }
+            Op::SelectRoutes { layer } => {
+                let bias = gpu.weights.buffer(&router_bias(&self.cfg, layer))?;
+                // SAFETY: logits and routes hold `rows` rows of this step.
+                unsafe {
+                    library.router_select(buffer(Buf::RouterLogits)?.ptr, bias.ptr, std::ptr::null(), std::ptr::null(),
+                        buffer(Buf::RouteIds)?.ptr, buffer(Buf::RouteWeights)?.ptr, rows, self.cfg.experts, self.cfg.topk,
+                        self.cfg.routed_scale as f32, true, stream)
+                }
+            }
+            Op::SendExperts { logical, physical } => host.send(self.call(gpu, frame, logical, physical)?, stream),
+            Op::LandExperts { logical, physical } => host.land(self.call(gpu, frame, logical, physical)?, stream),
+            Op::Embed => host.embed(buffer(Buf::Hidden)?, rows, frame.wave, stream),
+            Op::Tap { boundary } => host.tap(boundary, buffer(Buf::Hidden)?, rows, stream),
+            Op::Head => host.head(buffer(Buf::Input)?, rows, stream),
+            Op::Share => {
+                let halves = &exchange()?.halves;
+                if n == 0 {
+                    let to = self.buffer(1, frame.wave, Buf::Hidden)?;
+                    halves.push_to(0, DIRECT, buffer(Buf::Hidden)?.ptr, view(to, 0, rows * self.cfg.hidden * 2)?.ptr, rows * self.cfg.hidden * 2)?;
+                } else {
+                    halves.signal(1, DIRECT)?;
+                }
+                halves.wait(n, DIRECT)
+            }
+            Op::Push { swap, slot } => {
+                let attention = &exchange()?.attention;
+                match swap {
+                    // The rows of all heads; this GPU's half of them is in its own buffer already.
+                    Swap::Queries => {
+                        let row = super::memory::row_bytes(&self.cfg, Buf::Queries { slot }, gpus).expect("a row plane");
+                        attention.push_query(n, slot, buffer(Buf::OwnQueries { slot })?.ptr, row, rows)
+                    }
+                    Swap::Candidates => attention.push_candidates(n, slot, buffer(Buf::Scores)?.ptr, buffer(Buf::Picks)?.ptr, rows),
+                    Swap::Heads => attention.push_partial(n, slot, buffer(Buf::HeadPart(Heads::Peer))?.ptr, buffer(Buf::HeadMass(Heads::Peer))?.ptr, rows),
+                }
+            }
+            Op::Wait { swap, slot } => {
+                let attention = &exchange()?.attention;
+                match swap {
+                    Swap::Queries => attention.wait_query(n, slot).map(drop),
+                    Swap::Candidates => attention.wait_candidates(n, slot).map(drop),
+                    Swap::Heads => attention.wait_partial(n, slot).map(drop),
+                }
+            }
+            Op::Join { join, output } => {
+                let halves = &exchange()?.halves;
+                let turn = gpu.half()?.turns.next();
+                let (own, count) = (buffer(Buf::Half)?, rows * self.cfg.hidden);
+                halves.push(n, turn, own.ptr, count * 2)?;
+                halves.wait(n, turn)?;
+                let received = halves.recv_buffer(n, turn)?;
+                let parts = if n == 0 { [own, received] } else { [received, own] };
+                match join {
+                    Join::Sum => halves.add(n, parts[0].ptr, parts[1].ptr, view(buffer(output)?, 0, count * 2)?.ptr, count),
+                    Join::Matrix { layer, matrix } => {
+                        let sum = sum()?.context("a half on one GPU")?;
+                        // SAFETY: as above; the wait has ordered the other GPU's rows.
+                        unsafe { gpu.projections.join(&gpu.weights, shape_of(layer, matrix), layer, matrix, rows, parts, sum, buffer(output)?, stream) }
+                    }
+                }
+            }
+            Op::Gather { bank, keys, second } => {
+                let (unit, _) = frame.gathered.as_ref().context("a gather outside of prefill")?;
+                let half = gpu.half()?;
+                let table = named(&half.context, "gather")?;
+                let windows = named(&half.context, &format!("gather_windows.{}", frame.wave - 1))?;
+                for (owner, other) in self.gpus.iter().enumerate() {
+                    let of = |table: Buffer| view(table, owner * table.bytes / 2, table.bytes / 2);
+                    let copy = |keys: bool, pool: Buffer, table: Buffer, pages: usize, first: usize, base: usize| {
+                        if pages == 0 { return Ok(()); }
+                        ensure!(pages * 4 <= table.bytes, "GLM-5.4 gathers {pages} pages with a list of {} bytes", table.bytes);
+                        let staging = named(&half.staging, if keys { "index" } else { "kv" })?;
+                        let staging = view(staging, base, staging.bytes - base)?;
+                        // SAFETY: both pools and the staging buffer have these pages. What wrote the other GPU's was queued there
+                        // before a push that this stream has waited for.
+                        unsafe { bound.gather(keys, pool.ptr, table.ptr, staging.ptr, pages, first, stream) }
+                    };
+                    copy(false, other.cache.bank(bank)?, of(table)?, unit.pages(owner, second), owner, 0)?;
+                    if let Some(keys) = keys { copy(true, other.cache.index_bank(keys)?, of(table)?, unit.pages(owner, second), owner, 0)?; }
+                    if second {
+                        copy(false, other.cache.bank(bank)?, of(windows)?, unit.window[owner].len(), unit.window_place(owner) - half.staging_pages,
+                            half.staging_pages * gpu.cache.layout.page_bytes)?;
+                    }
+                }
+                Ok(())
+            }
+            Op::Store { bank, keys, second } => {
+                let (_, counts) = frame.gathered.as_ref().context("a store outside of prefill")?;
+                let half = gpu.half()?;
+                let table = named(&half.context, &format!("commit.{}", frame.wave - 1))?;
+                let list = table.bytes / 12;
+                let copy = |plane: usize, staging: &str, pool: Buffer| {
+                    if counts[n][plane] == 0 { return Ok(()); }
+                    let part = |part| view(table, (3 * plane + part) * list, counts[n][plane] * 8).map(|buffer| buffer.ptr.cast_const());
+                    // SAFETY: the lists name blocks inside both buffers, and stay until this unit has ended.
+                    unsafe { library.cuda_kv_cache_write_blocks_async(named(&half.staging, staging)?.ptr, pool.ptr, part(0)?, part(1)?, part(2)?,
+                        counts[n][plane], stream) }
+                };
+                if second { return copy(3, "kv", gpu.cache.bank(bank)?); }
+                copy(0, "kv", gpu.cache.bank(bank)?)?;
+                if let Some(keys) = keys { for plane in [1, 2] { copy(plane, "index", gpu.cache.index_bank(keys)?)?; } }
+                Ok(())
+            }
+        }
+    }
+
+    /// The whole buffer behind an operand on GPU `n`.
+    pub fn buffer(&self, n: usize, wave: usize, buf: Buf) -> Result<Buffer> {
+        let gpu = &self.gpus[n];
+        let received = |slot| self.exchange.as_ref().context("GLM-5.4 exchanges nothing on one GPU")?.attention.buffers(n, slot);
+        let rows = |buf, ptr| {
+            let row = super::memory::row_bytes(&self.cfg, buf, self.gpus.len()).expect("a row plane");
+            Buffer { ptr, bytes: self.layout.decode_rows * row, device_id: gpu.stream.device.id, flags: 0 }
+        };
+        Ok(match buf {
+            Buf::Queries { slot } => rows(buf, received(slot)?.query),
+            Buf::OwnQueries { slot } => {
+                let all = rows(buf, received(slot)?.query);
+                let own = n * all.bytes / self.layout.decode_rows / 2;
+                view(all, own, all.bytes - own)?
+            }
+            Buf::AllScores { slot } => rows(buf, received(slot)?.scores),
+            Buf::AllPicks { slot } => rows(buf, received(slot)?.indices),
+            Buf::PartOf { gpu, .. } if gpu == n => return self.buffer(n, wave, Buf::HeadPart(Heads::Own)),
+            Buf::MassOf { gpu, .. } if gpu == n => return self.buffer(n, wave, Buf::HeadMass(Heads::Own)),
+            Buf::PartOf { slot, .. } => rows(buf, received(slot)?.partial),
+            Buf::MassOf { slot, .. } => rows(buf, received(slot)?.lse),
+            _ => {
+                let whole = gpu.buffer(wave, buf)?;
+                let start = inner(&self.cfg, buf, self.layout.decode_rows);
+                view(whole, start, whole.bytes - start)?
+            }
+        })
+    }
+
+    fn call(&self, gpu: &Gpu<'a>, frame: &Frame, logical: usize, physical: usize) -> Result<ExpertCall> {
+        let n = gpu.rank.gpu;
+        let buffer = |buf| self.buffer(n, frame.wave, buf);
+        Ok(ExpertCall { gpu: n, wave: frame.wave, logical, physical, rows: frame.tables[n].rows, input: buffer(Buf::Wire)?,
+            route_ids: buffer(Buf::RouteIds)?, route_weights: buffer(Buf::RouteWeights)?, scratch: buffer(Buf::RouterLogits)?,
+            shared: buffer(Buf::Shared)?, out: buffer(if self.gpus.len() == 2 { Buf::Half } else { Buf::Delta })? })
+    }
+}
+
+impl<'a> Gpu<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(programs: &'a Programs<'a>, cfg: &GlmLoopConfig, lists: &Lists, rank: Rank, decode_route: Route, part: Part<'a, '_>, plan: &Plan<'_>,
+        rows: usize) -> Result<Self> {
+        let Part { device, weights, card, step, pair } = part;
+        // Both lists have the same matrices.
+        let projections = Projections::load(device, programs, cfg, &lists.decode, &weights, rank.gpus, card, plan.precision, rows)?;
+        let quantize = Fp8QuantizeGrid::new(device.run(|| device.library.sm_count())?, None)?;
+        let bind = |list, route| device.run(|| Bound::new(programs, cfg, list, route, rank, quantize));
+        let (decode, prefill) = (bind(&lists.decode, decode_route)?, bind(&lists.prefill, Route::Prefill)?);
+        let scratch = decode.scratch_bytes().max(prefill.scratch_bytes()) as usize;
+        ensure!(scratch <= plan.programs.scratch, "GLM-5.4's programs take {scratch} bytes of scratch, the plan has {}", plan.programs.scratch);
+        let arena = |layout| DeviceArena::new(device, layout, ArenaTag::workspace("glm54/step"));
+        let half = pair.map(|pair| {
+            let half = Half { context: arena(pair.workspace)?, staging: DeviceArena::new(device, pair.staging, ArenaTag::workspace("glm54/staging"))?,
+                staging_pages: pair.staging_pages, turns: Turns::default() };
+            Ok::<_, anyhow::Error>(half)
+        }).transpose()?;
+        let out = Self {
+            step: arena(step.step)?,
+            waves: step.waves.into_iter().map(|(_, layout)| arena(layout)).collect::<Result<_>>()?,
+            scratch: Allocation::new(device, scratch.max(16), Tag::workspace("glm54/scratch"))?,
+            cache: Cache::new(device, plan.cache.clone())?,
+            stream: Rc::new(Stream::new(device)?),
+            rank, weights, projections, decode, prefill, half,
+        };
+        let axes = mrope_axes(cfg.mrope_section).into_iter().map(i32::from).collect::<Vec<_>>();
+        let index = (0..rows as i64).collect::<Vec<_>>();
+        out.write(0, Buf::Axes, bytes(&axes))?;
+        out.write(0, Buf::RowIndex, bytes(&index))?;
+        Ok(out)
     }
 
     pub fn drain(&self) -> Result<()> {
@@ -168,19 +513,21 @@ impl<'a> Engine<'a> {
         self.stream.device.run(|| unsafe { self.stream.device.library.cuda_stream_synchronize(self.stream.raw) })
     }
 
+    pub fn rank_device(&self) -> RankDevice { RankDevice { device: self.stream.device.id, stream: self.stream.raw } }
+
+    fn half(&self) -> Result<&Half<'a>> { self.half.as_ref().context("GLM-5.4 on one GPU has no such buffers") }
+
     /// A buffer of a step's own arena.
     pub fn wave_buffer(&self, wave: usize, name: &str) -> Result<Buffer> {
         named(self.waves.get(wave).with_context(|| format!("GLM-5.4 has no wave {wave}"))?, name)
     }
 
-    /// FP32 rows over the vocabulary.
-    pub fn logits(&self) -> Result<Buffer> { named(&self.step, "logits") }
-
-    /// The whole buffer behind an operand.
-    pub fn buffer(&self, wave: usize, buf: Buf) -> Result<Buffer> {
+    fn buffer(&self, wave: usize, buf: Buf) -> Result<Buffer> {
         match field(buf) {
             Some((Arena::Wave, name)) => return self.wave_buffer(wave, &name),
             Some((Arena::Step, name)) => return named(&self.step, &name),
+            Some((Arena::Context, name)) => return named(&self.half()?.context, &name),
+            Some((Arena::Staging, name)) => return named(&self.half()?.staging, &name),
             None => {}
         }
         match buf {
@@ -189,103 +536,34 @@ impl<'a> Engine<'a> {
             Buf::Weight(weight) => self.weights.weight(weight),
             Buf::CosSin => self.weights.buffer("cos_sin"),
             Buf::Scratch | Buf::TopkScratch => Ok(self.scratch.buffer),
-            other => anyhow::bail!("{other:?} has no place"),
+            other => bail!("{other:?} has no place"),
         }
     }
 
     /// Writes a table behind the work already queued, which may still read the last one.
-    pub(super) fn write(&self, wave: usize, buf: Buf, data: &[u8]) -> Result<()> {
+    pub(super) fn write(&self, wave: usize, buf: Buf, data: &[u8]) -> Result<()> { self.upload(self.buffer(wave, buf)?, data) }
+
+    fn upload(&self, buffer: Buffer, data: &[u8]) -> Result<()> {
         if data.is_empty() { return Ok(()); }
-        let buffer = view(self.buffer(wave, buf)?, 0, data.len())?;
+        let buffer = view(buffer, 0, data.len())?;
         // SAFETY: a live buffer of this device; the call stages `data` before it returns.
         self.stream.device.run(|| unsafe { self.stream.device.library.copy_h2d_ordered(buffer, data, self.stream.raw) })
     }
 
-    /// Uploads the tables of a decode step.
-    pub fn begin_decode(&self, tables: StepTables) -> Result<Frame> { self.begin(0, self.decode_route, tables) }
-
-    /// Uploads the tables of the prefill unit in flight slot `slot`.
-    pub fn begin_prefill(&self, slot: usize, tables: StepTables) -> Result<Frame> { self.begin(1 + slot, Route::Prefill, tables) }
-
-    fn begin(&self, wave: usize, route: Route, tables: StepTables) -> Result<Frame> {
-        for (buf, data) in [
-            (Buf::Positions, bytes(&tables.positions)), (Buf::RopePositions, bytes(&tables.rope_positions)),
-            (Buf::HistorySlots, bytes(&tables.history_slots)), (Buf::WindowSlots, bytes(&tables.window_slots)),
-            (Buf::CacheLengths, bytes(&tables.cache_lengths)), (Buf::TopkLengths, bytes(&tables.topk_lengths)),
-            (Buf::PageTable, bytes(&tables.page_table)), (Buf::WindowTable, bytes(&tables.window_table)),
-        ] { self.write(wave, buf, data)?; }
-        Ok(Frame { wave, route, tables })
-    }
-
-    /// Queues the launches `ops` of a step or unit.
-    pub fn run(&self, frame: &Frame, ops: Range<usize>, host: &mut dyn StepHost) -> Result<()> {
-        self.stream.device.run(|| {
-            for at in ops {
-                let op = &self.schedule.ops[at];
-                self.launch(frame, op, host).with_context(|| format!("GLM-5.4 launch {at}: {op:?}"))?;
+    /// Uploads what the gathers and stores of a prefill unit copy, and gives the numbers of blocks to store.
+    fn upload_gathered(&self, slot: usize, unit: &Gathered) -> Result<[usize; 4]> {
+        let context = &self.half()?.context;
+        for owner in 0..2 {
+            // Every unit has the pages of the one before it and more, so the units in flight share this list.
+            for (name, pages) in [("gather".to_owned(), &unit.history[owner]), (format!("gather_windows.{slot}"), &unit.window[owner])] {
+                let table = named(context, &name)?;
+                self.upload(view(table, owner * table.bytes / 2, table.bytes / 2)?, bytes(pages))?;
             }
-            Ok(())
-        })
-    }
-
-    fn launch(&self, frame: &Frame, op: &Op, host: &mut dyn StepHost) -> Result<()> {
-        let (rows, stream) = (frame.tables.rows, self.stream.raw);
-        let buffer = |buf| self.buffer(frame.wave, buf);
-        match *op {
-            Op::Program { .. } => {
-                let bound = if frame.route == Route::Prefill { &self.prefill } else { &self.decode };
-                let launch = |shape: &Shape| {
-                    let address = |buf| {
-                        let buffer = buffer(buf)?;
-                        Ok(view(buffer, offset(&self.cfg, buf, shape), 1)?.ptr)
-                    };
-                    // SAFETY: the buffers hold the rows of the largest step on this device, and `Drop` drains first.
-                    unsafe { bound.launch(op, shape, address, stream) }
-                };
-                if op.per_sequence() { frame.tables.sequences.iter().try_for_each(launch) } else { launch(&frame.tables.whole()) }
-            }
-            Op::Project { layer, matrix, input, output } => {
-                let shape = matrix_shape(&self.cfg, layer, matrix, 1);
-                // SAFETY: as above; the list never gives a matrix the same buffer for both.
-                unsafe { self.projections.launch(&self.weights, shape, layer, matrix, frame.route, rows, buffer(input)?, buffer(output)?, stream) }
-            }
-            Op::ProjectPair { layer, matrices, input, outputs } => {
-                for (matrix, output) in matrices.into_iter().zip(outputs) {
-                    let shape = matrix_shape(&self.cfg, layer, matrix, 1);
-                    // SAFETY: as above.
-                    unsafe { self.projections.launch(&self.weights, shape, layer, matrix, frame.route, rows, buffer(input)?, buffer(output)?, stream)?; }
-                }
-                Ok(())
-            }
-            Op::PackRows { ref columns } => {
-                let pitch = super::memory::row_bytes(&self.cfg, Buf::RankRows).expect("a row plane");
-                let width = columns.len() * 2;
-                let target = view(buffer(Buf::RankRows)?, columns.start * 2, (rows - 1) * pitch + width)?;
-                let source = view(buffer(Buf::Stage)?, 0, rows * width)?;
-                // SAFETY: two buffers of one arena, ordered on the stream that wrote the source.
-                unsafe { self.stream.device.library.copy_device_rows_async(target, source, width, rows, pitch, width, stream) }
-            }
-            Op::SelectRoutes { layer } => {
-                let bias = self.weights.buffer(&router_bias(&self.cfg, layer))?;
-                // SAFETY: logits and routes hold `rows` rows of this step.
-                unsafe {
-                    self.stream.device.library.router_select(buffer(Buf::RouterLogits)?.ptr, bias.ptr, std::ptr::null(), std::ptr::null(),
-                        buffer(Buf::RouteIds)?.ptr, buffer(Buf::RouteWeights)?.ptr, rows, self.cfg.experts, self.cfg.topk,
-                        self.cfg.routed_scale as f32, true, stream)
-                }
-            }
-            Op::SendExperts { logical, physical } => host.send(self.call(frame, logical, physical)?, stream),
-            Op::LandExperts { logical, physical } => host.land(self.call(frame, logical, physical)?, stream),
-            Op::Embed => host.embed(buffer(Buf::Hidden)?, rows, frame.wave, stream),
-            Op::Tap { boundary } => host.tap(boundary, buffer(Buf::Hidden)?, rows, stream),
-            Op::Head => host.head(buffer(Buf::Input)?, rows, stream),
         }
-    }
-
-    fn call(&self, frame: &Frame, logical: usize, physical: usize) -> Result<ExpertCall> {
-        let buffer = |buf| self.buffer(frame.wave, buf);
-        Ok(ExpertCall { logical, physical, rows: frame.tables.rows, input: buffer(Buf::Wire)?, route_ids: buffer(Buf::RouteIds)?,
-            route_weights: buffer(Buf::RouteWeights)?, shared: buffer(Buf::Shared)?, delta: buffer(Buf::Delta)? })
+        let table = named(context, &format!("commit.{slot}"))?;
+        let (lists, counts) = unit.store_table(self.rank.gpu, &self.cache.layout, table.bytes / 12 / 8)?;
+        self.upload(table, bytes(&lists))?;
+        Ok(counts)
     }
 }
 
@@ -295,7 +573,7 @@ fn named(arena: &DeviceArena<'_, arena_class::ReadWrite>, name: &str) -> Result<
 }
 
 fn bytes<T: Copy>(values: &[T]) -> &[u8] {
-    // SAFETY: only called with i32 and i64, which have no padding.
+    // SAFETY: only called with integers, which have no padding.
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
 
@@ -309,34 +587,93 @@ mod tests {
     #[test]
     fn the_planned_buffers_hold_what_the_launches_use() {
         let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
-        let shape = StepShape { gpus: 1, gpu: 0, decode_rows: 128, prefill_rows: 2752, waves: 3, context: 1 << 20, sequences: 16 };
-        let layout = shape.layout(&cfg).unwrap();
-        let schedule = Schedule::new(&cfg, &LayerPlan::new(&cfg), &[]);
-        let mut bufs = std::collections::BTreeSet::new();
-        for op in &schedule.ops {
-            match op {
-                Op::Program { pointers, .. } => bufs.extend(pointers.iter().map(|&(_, buf)| buf)),
-                &Op::Project { input, output, .. } => bufs.extend([input, output]),
-                &Op::ProjectPair { input, outputs, .. } => bufs.extend([input, outputs[0], outputs[1]]),
-                Op::PackRows { .. } => bufs.extend([Buf::RankRows, Buf::Stage]),
-                Op::SelectRoutes { .. } => bufs.extend([Buf::RouterLogits, Buf::RouteIds, Buf::RouteWeights]),
-                Op::Embed | Op::Head | Op::Tap { .. } | Op::SendExperts { .. } | Op::LandExperts { .. } =>
-                    bufs.extend([Buf::Hidden, Buf::Input, Buf::Shared, Buf::Delta]),
+        for (gpus, gpu) in [(1, 0), (2, 0), (2, 1)] {
+            let shape = StepShape { gpus, gpu, decode_rows: 128, prefill_rows: 2752, waves: 3, context: 1 << 20, sequences: 16 };
+            let layout = shape.layout(&cfg).unwrap();
+            let pair = (gpus == 2).then(|| ContextLayout::new(&cfg, &shape).unwrap());
+            let plan = LayerPlan::new(&cfg);
+            for phase in [Phase::Decode, Phase::Prefill] {
+                let schedule = if gpus == 1 { Schedule::new(&cfg, &plan, &[]) } else { Schedule::pair(&cfg, &plan, &[], phase) };
+                let mut bufs = std::collections::BTreeSet::new();
+                for op in schedule.ops.iter().filter(|op| gpu == 0 || !op.lead_only()) {
+                    match op {
+                        Op::Program { pointers, .. } => bufs.extend(pointers.iter().map(|&(_, buf)| buf)),
+                        &(Op::Project { input, output, .. } | Op::ProjectHalf { input, output, .. }) => bufs.extend([input, output]),
+                        &Op::ProjectPair { input, outputs, .. } => bufs.extend([input, outputs[0], outputs[1]]),
+                        &Op::Join { output, .. } => bufs.extend([Buf::Half, output]),
+                        Op::PackRows { .. } => bufs.extend([Buf::RankRows, Buf::Stage]),
+                        Op::SelectRoutes { .. } => bufs.extend([Buf::RouterLogits, Buf::RouteIds, Buf::RouteWeights]),
+                        Op::Embed | Op::Head | Op::Tap { .. } | Op::Share => bufs.extend([Buf::Hidden, Buf::Input]),
+                        Op::SendExperts { .. } | Op::LandExperts { .. } => bufs.extend([Buf::Wire, Buf::Shared, Buf::Delta]),
+                        Op::Push { .. } | Op::Wait { .. } | Op::Gather { .. } | Op::Store { .. } => {}
+                    }
+                }
+                let decode = phase == Phase::Decode;
+                for (n, (_, wave)) in layout.waves.iter().enumerate().filter(|&(n, _)| gpus == 1 || decode == (n == 0)) {
+                    let rows = if n == 0 { 128 } else { 2752 };
+                    for &buf in &bufs {
+                        let Some((arena, name)) = field(buf) else { continue };
+                        let (found, rows) = match arena {
+                            Arena::Wave => (wave.view(&name), rows),
+                            Arena::Step => (layout.step.view(&name), 2752),
+                            Arena::Context => (pair.as_ref().unwrap().workspace.view(&name), 128),
+                            Arena::Staging => (pair.as_ref().unwrap().staging.view(&name), 0),
+                        };
+                        let found = found.unwrap_or_else(|| panic!("the plan has no {name} on GPU {gpu} of {gpus}")).bytes();
+                        let Some(row) = row_bytes(&cfg, buf, gpus) else { continue };
+                        let needed = inner(&cfg, buf, 128) + rows * row;
+                        // Two GPUs could also exchange FP32.
+                        assert!(found == needed || gpus == 2 && found > needed, "{name} on GPU {gpu} of {gpus}: {found} bytes for {needed}");
+                    }
+                    // One table per row in decode; per sequence in prefill, at most 16 of them.
+                    let columns = WindowPages::new(&cfg, gpus).table_width(128);
+                    let pages = 16384 / if decode { gpus } else { 1 };
+                    let tables = if n == 0 { (128 * pages * 4, 128 * columns * 4) } else { (16 * pages * 4, 0) };
+                    assert!(wave.view("page_table").unwrap().bytes() >= tables.0, "{gpus} GPUs");
+                    assert!(wave.view("window_table").unwrap().bytes() >= tables.1);
+                }
             }
+            let Some(pair) = pair else { continue };
+            // Engines address the received rows with these widths.
+            let row = |buf| row_bytes(&cfg, buf, 2).unwrap() as u64;
+            assert_eq!(row(Buf::Queries { slot: 0 }), 2 * pair.exchange.query_row_bytes);
+            assert_eq!(row(Buf::AllScores { slot: 0 }) + row(Buf::AllPicks { slot: 0 }), 2 * pair.exchange.candidate_row_bytes);
+            assert_eq!(row(Buf::PartOf { gpu: 0, slot: 0 }) + row(Buf::MassOf { gpu: 0, slot: 0 }), pair.exchange.partial_row_bytes);
+            assert!(layout.step.view("reduction").unwrap().bytes() >= 2752 * cfg.hidden * 4);
         }
-        for (n, (_, wave)) in layout.waves.iter().enumerate() {
-            let rows = if n == 0 { 128 } else { 2752 };
-            for &buf in &bufs {
-                let Some((arena, name)) = field(buf) else { continue };
-                let (found, rows) = match arena { Arena::Wave => (wave.view(&name), rows), Arena::Step => (layout.step.view(&name), 2752) };
-                let found = found.unwrap_or_else(|| panic!("the plan has no {name}")).bytes();
-                if let Some(row) = row_bytes(&cfg, buf) { assert_eq!(found, rows * row, "{name}"); }
+    }
+
+    /// Wherever a unit begins and ends, its copy lists fit into the planned tables.
+    #[test]
+    fn the_copies_of_a_unit_fit_into_their_tables() {
+        let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
+        let shape = StepShape { gpus: 2, gpu: 0, decode_rows: 64, prefill_rows: 2752, waves: 2, context: 1 << 13, sequences: 2 };
+        let pair = ContextLayout::new(&cfg, &shape).unwrap();
+        let cache = CacheLayout::new(&cfg, 2, 128, 2, 2752).unwrap();
+        let layout = Layout { history_pages: 128, context: 1 << 13, topk: cfg.index_topk, decode_rows: 64 };
+        let bytes = |name: &str| pair.workspace.view(name).unwrap().bytes();
+        for start in [0, 1, 63, 64, 65, 127, 128, 1000, (1 << 13) - 2752] {
+            for rows in [1, 63, 64, 65, 2751, 2752] {
+                let mut pool = WindowPool::new(WindowPages::new(&cfg, 2), 2, layout.first_window_page(), cache.window_pages).unwrap();
+                for at in (0..start).step_by(2752) { pool.reserve(0, at, 2752.min(start - at)).unwrap(); }
+                pool.reserve(0, start, rows).unwrap();
+                let pages = (0..128).collect::<Vec<_>>();
+                let rope = Default::default();
+                let unit = Gathered::new(&layout, &pool, &Span { slot: 0, pages: &pages, start, rows, rope: &rope }, pair.staging_pages).unwrap();
+                for gpu in 0..2 {
+                    assert!(unit.history[gpu].len() * 4 <= bytes("gather") / 2 && unit.window[gpu].len() * 4 <= bytes("gather_windows.1") / 2);
+                    let (table, counts) = unit.store_table(gpu, &cache, bytes("commit.1") / 96).unwrap();
+                    assert_eq!(table.len() * 8, bytes("commit.1"));
+                    // Every block stays in its page, and all together are the rows of this GPU.
+                    let limit = table.len() / 12;
+                    let sum = |plane: usize| table[(3 * plane + 2) * limit..][..counts[plane]].iter().sum::<u64>() as usize;
+                    let own = (start..start + rows).filter(|row| row / 64 % 2 == gpu).count();
+                    assert_eq!([0, 1, 2, 3].map(sum), [656, 128, 4, 656].map(|row| own * row));
+                    let staged = pair.staging.view("kv").unwrap().bytes() as u64;
+                    assert!((0..counts[3]).all(|n| table[9 * limit + n] + table[11 * limit + n] <= staged
+                        && table[10 * limit + n] >= (layout.first_window_page() * cache.page_bytes) as u64));
+                }
             }
-            // One table per row in decode; per sequence in prefill, at most 16 of them.
-            let columns = WindowPages::new(&cfg, 1).table_width(128);
-            let tables = if n == 0 { (128 * 16384 * 4, 128 * columns * 4) } else { (16 * 16384 * 4, 0) };
-            assert_eq!(wave.view("page_table").unwrap().bytes(), tables.0);
-            assert!(wave.view("window_table").unwrap().bytes() >= tables.1);
         }
     }
 

@@ -1,6 +1,11 @@
 //! The launches of one step, as data. [`Schedule::new`] turns the layer plan into the list that a decode step and a
 //! prefill unit both run; the engine launches it eagerly or records it into graphs, and the tests run it on a
 //! machine of hashes. What differs from step to step is in the uploaded tables and in [`Shape`], never in here.
+//!
+//! On two GPUs both run the same list, each on its own stream, with half of the heads and of every MLP and with every
+//! other page. Then decode and prefill have lists of their own ([`Phase`]). Residual, routes and selections of rows are
+//! the same on both, so only halves are exchanged. A wait comes after every push that the other GPU needs to get that
+//! far, and a receive buffer is written again only after an exchange that follows its last use.
 use cuteafd_loader_glm54::families::glm54::{GlmLoopConfig, KvBank, LayerPlan, LogicalLayer, TopK};
 use std::ops::Range;
 
@@ -97,6 +102,60 @@ pub enum Buf {
     /// Keys of the `n`-th indexer.
     IndexKeys(usize),
     Weight(Weight),
+    // Two GPUs. `slot` is one of two places that layers take in turn.
+    /// This GPU's half of an output, before both are added.
+    Half,
+    /// The queries of all heads, and in them the place of this GPU's heads.
+    Queries { slot: usize },
+    OwnQueries { slot: usize },
+    /// This GPU's best positions with their scores, and those of both GPUs side by side.
+    Scores,
+    Picks,
+    AllScores { slot: usize },
+    AllPicks { slot: usize },
+    /// What this GPU's rows give for one half of the heads, and the logarithm of their weight.
+    HeadPart(Heads),
+    HeadMass(Heads),
+    /// The same for this GPU's heads, from the rows of GPU `gpu`.
+    PartOf { gpu: usize, slot: usize },
+    MassOf { gpu: usize, slot: usize },
+    /// All pages of a prefill unit's sequence, for one layer.
+    StagedRecords,
+    StagedKeys,
+}
+
+/// Half of the attention heads, as a GPU sees them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Heads { Own, Peer }
+
+/// The two lists of a deployment on two GPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Every GPU attends to its own pages for all heads.
+    Decode,
+    /// Every GPU gathers all pages of the sequence and attends for its own heads.
+    Prefill,
+}
+
+/// What the GPUs send each other in the middle of a layer's attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Swap { Queries, Candidates, Heads }
+
+/// The receive buffer of a join. Units overlap, so it is not the layer that decides: between two uses of a buffer lies
+/// the join in the other one, which the peer sends only after it has read this one.
+#[derive(Debug, Default)]
+pub struct Turns(std::cell::Cell<usize>);
+
+impl Turns {
+    pub fn next(&self) -> usize { self.0.replace(1 - self.0.get()) }
+}
+
+/// How two halves become an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Join {
+    /// Those of an encoded matrix, which are transformed after they are added.
+    Matrix { layer: usize, matrix: Matrix },
+    Sum,
 }
 
 impl Buf {
@@ -125,6 +184,13 @@ pub enum Kernel {
     Attention,
     /// Attention over both banks, 2048 + 128 candidates.
     LoopAttention,
+    /// Two GPUs: a GPU's own best positions, the choice among those of both, attention of half of the heads over a
+    /// GPU's own rows in either width, and the sum of two such parts.
+    ScoredTopk,
+    Merge,
+    Partial(Heads),
+    LoopPartial(Heads),
+    Combine,
     Values,
     /// SwiGLU product at the width of a dense MLP or of a shared expert.
     SwigluDense,
@@ -144,6 +210,10 @@ pub enum Value {
     TableStride,
     WindowWidth,
     WindowStride,
+    /// Which of the two GPUs this is.
+    Gpu,
+    /// History pages of the longest sequence, which sizes the program's scratch.
+    AdmittedPages,
     /// Blocks of the launch that quantizes the experts' input.
     QuantizeBlocks,
     Fixed(i32),
@@ -163,7 +233,7 @@ pub enum Op {
     /// Starts the routed experts on `Wire`: a request to the Sparks, or nothing on an RTX. The experts are those of
     /// `physical`, which a looped layer calls once per cycle; `logical` tells the calls apart.
     SendExperts { logical: usize, physical: usize },
-    /// `Delta` = routed experts + `Shared`.
+    /// `Delta` = routed experts + `Shared`. On two GPUs `Half`, of which each has a part.
     LandExperts { logical: usize, physical: usize },
     /// Token rows into `Hidden`, image rows included.
     Embed,
@@ -172,12 +242,35 @@ pub enum Op {
     Tap { boundary: usize },
     /// Vocabulary logits of the requested rows of `Input`.
     Head,
+    // Two GPUs.
+    /// `Hidden` of GPU 0 on GPU 1. Afterwards each has seen all that the other had queued before.
+    Share,
+    /// This GPU's half of the product with an encoded matrix that is split by its inputs, for [`Join::Matrix`].
+    ProjectHalf { layer: usize, matrix: Matrix, input: Buf, output: Buf },
+    Push { swap: Swap, slot: usize },
+    Wait { swap: Swap, slot: usize },
+    /// `output` = `Half` of GPU 0 + `Half` of GPU 1.
+    Join { join: Join, output: Buf },
+    /// The pages of the unit's sequence into the staging buffer. The second cycle reads the records that the first has
+    /// written, so with those of the unit itself, and its own window.
+    Gather { bank: usize, keys: Option<usize>, second: bool },
+    /// The unit's rows from the staging buffer into the pages that this GPU owns.
+    Store { bank: usize, keys: Option<usize>, second: bool },
 }
 
 impl Op {
     /// The host or the Sparks take part, so no graph can hold it.
     pub fn joins_host(&self) -> bool {
         matches!(self, Self::SendExperts { .. } | Self::LandExperts { .. } | Self::Embed | Self::Tap { .. } | Self::Head)
+    }
+
+    /// Only GPU 0 has the embedding, the last norm, the head and the drafter's states.
+    pub fn lead_only(&self) -> bool {
+        match self {
+            Self::Embed | Self::Tap { .. } | Self::Head => true,
+            Self::Program { pointers, .. } => pointers.iter().any(|&(_, buf)| buf == Buf::Weight(Weight::FinalNorm)),
+            _ => false,
+        }
     }
 
     /// Reads a page table, of which a prefill unit has one per sequence.
@@ -225,6 +318,8 @@ pub struct Layer {
     pub front: Range<usize>,
     /// Shared expert, after the experts were sent.
     pub shared: Range<usize>,
+    /// The experts' answer.
+    pub land: Range<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +338,8 @@ fn program(kernel: Kernel, pointers: &[(&'static str, Buf)], scalars: &[Value]) 
 
 struct Builder<'c> {
     cfg: &'c GlmLoopConfig,
+    /// On two GPUs.
+    phase: Option<Phase>,
     ops: Vec<Op>,
     /// Logical layers whose selection a later cycle uses, in order.
     kept: Vec<usize>,
@@ -258,15 +355,28 @@ impl Builder<'_> {
         self.ops.push(Op::Project { layer, matrix, input, output });
     }
 
+    /// A matrix split by its inputs: both GPUs' halves make the output.
+    fn project_whole(&mut self, layer: usize, matrix: Matrix, input: Buf, output: Buf) {
+        if self.phase.is_none() { return self.project(layer, matrix, input, output); }
+        self.ops.push(Op::ProjectHalf { layer, matrix, input, output: Buf::Half });
+        self.ops.push(Op::Join { join: Join::Matrix { layer, matrix }, output });
+    }
+
     fn attention(&mut self, layer: &LogicalLayer) {
         let p = layer.physical;
+        let slot = layer.logical % 2;
         let weight = |w: fn(usize) -> Weight| Buf::Weight(w(p));
         let rope = [("positions", Buf::RowIndex), ("cos_sin", Buf::CosSinRows)];
         // A window layer writes its records into its own pages of the buffer of the layer it is paired with.
-        let (records, slots) = match layer.kv {
-            KvBank::History { bank } => (Buf::Records(bank), Buf::HistorySlots),
-            KvBank::Window { history, .. } => (Buf::Records(history), Buf::WindowSlots),
+        let (bank, slots, second) = match layer.kv {
+            KvBank::History { bank } => (bank, Buf::HistorySlots, false),
+            KvBank::Window { history, .. } => (history, Buf::WindowSlots, true),
         };
+        let indexer = match layer.topk { TopK::Indexer { bank } => Some(bank), TopK::From { .. } => None };
+        let staged = self.phase == Some(Phase::Prefill);
+        let records = if staged { Buf::StagedRecords } else { Buf::Records(bank) };
+        let query = if self.phase == Some(Phase::Decode) { Buf::OwnQueries { slot } } else { Buf::Query };
+        if staged { self.ops.push(Op::Gather { bank, keys: indexer, second }); }
         let q = self.cfg.q_lora_rank;
         self.project(p, Matrix::QA, Buf::Input, Buf::Stage);
         self.ops.push(Op::PackRows { columns: 0..q });
@@ -277,20 +387,35 @@ impl Builder<'_> {
             ("cache", records)], &[Value::Rows]));
         self.project(p, Matrix::QB, Buf::QueryResidual, Buf::Stage);
         self.ops.push(program(Kernel::Absorb,
-            &[("a", Buf::Stage), ("w", weight(Weight::KeyUp)), ("out", Buf::Query)], &[Value::Rows]));
+            &[("a", Buf::Stage), ("w", weight(Weight::KeyUp)), ("out", query)], &[Value::Rows]));
         self.ops.push(program(Kernel::QueryRope,
-            &[("q", Buf::Stage), rope[0], rope[1], ("query", Buf::Query)], &[Value::Rows]));
-        if let TopK::Indexer { bank } = layer.topk {
+            &[("q", Buf::Stage), rope[0], rope[1], ("query", query)], &[Value::Rows]));
+        if self.phase == Some(Phase::Decode) { self.ops.push(Op::Push { swap: Swap::Queries, slot }); }
+        if let Some(bank) = indexer {
+            let keys = if staged { Buf::StagedKeys } else { Buf::IndexKeys(bank) };
             self.project(p, Matrix::IndexQ, Buf::QueryResidual, Buf::IndexQuery);
             self.project(p, Matrix::IndexKw, Buf::Input, Buf::IndexKw);
             self.ops.push(program(Kernel::IndexPost, &[("iq", Buf::IndexQuery), ("kw", Buf::IndexKw), rope[0],
                 ("slots", Buf::HistorySlots), rope[1], ("k_weight", weight(Weight::IndexNorm)),
                 ("k_bias", weight(Weight::IndexNormBias)), ("q_fp8", Buf::IndexFp8), ("head_weights", Buf::IndexWeights),
-                ("cache", Buf::IndexKeys(bank))], &[Value::Rows]));
-            self.ops.push(program(Kernel::IndexTopk, &[("q_fp8", Buf::IndexFp8), ("weights", Buf::IndexWeights),
-                ("index_k_cache", Buf::IndexKeys(bank)), ("page_table", Buf::PageTable), ("cache_lengths", Buf::CacheLengths),
-                ("output_indices", Buf::Topk), ("scratch", Buf::TopkScratch)],
-                &[Value::Rows, Value::TableWidth, Value::TableStride]));
+                ("cache", keys)], &[Value::Rows]));
+            if self.phase == Some(Phase::Decode) {
+                self.ops.push(program(Kernel::ScoredTopk, &[("q", Buf::IndexFp8), ("weights", Buf::IndexWeights), ("cache", keys),
+                    ("table", Buf::PageTable), ("lengths", Buf::CacheLengths), ("indices", Buf::Picks), ("scores", Buf::Scores),
+                    ("scratch", Buf::TopkScratch)], &[Value::Rows, Value::TableWidth, Value::TableStride, Value::Fixed(2), Value::Gpu,
+                    Value::AdmittedPages]));
+                self.ops.push(Op::Push { swap: Swap::Candidates, slot });
+                self.ops.push(Op::Wait { swap: Swap::Candidates, slot });
+                // Both choose the same positions, and each keeps those on its own pages.
+                self.ops.push(program(Kernel::Merge, &[("scores", Buf::AllScores { slot }), ("indices", Buf::AllPicks { slot }),
+                    ("out_scores", Buf::Scores), ("out_indices", Buf::Picks), ("table", Buf::PageTable), ("local_slots", Buf::Topk),
+                    ("local_lengths", Buf::TopkLengths)], &[Value::Rows, Value::TableStride, Value::Gpu]));
+            } else {
+                self.ops.push(program(Kernel::IndexTopk, &[("q_fp8", Buf::IndexFp8), ("weights", Buf::IndexWeights),
+                    ("index_k_cache", keys), ("page_table", Buf::PageTable), ("cache_lengths", Buf::CacheLengths),
+                    ("output_indices", Buf::Topk), ("scratch", Buf::TopkScratch)],
+                    &[Value::Rows, Value::TableWidth, Value::TableStride]));
+            }
             if let Some(n) = self.kept.iter().position(|&logical| logical == layer.logical) {
                 self.ops.push(program(Kernel::LoopIndices, &[("topk", Buf::Topk), ("topk_lengths", Buf::TopkLengths),
                     ("positions", Buf::Positions), ("window_pages", Buf::WindowTable), ("indices", Buf::LoopRows(n)),
@@ -305,32 +430,56 @@ impl Builder<'_> {
             // The selection of the latest indexer, this layer's own included, is still in place.
             _ => (Kernel::Attention, Buf::Topk, Buf::TopkLengths),
         };
-        self.ops.push(program(kernel, &[("q", Buf::Query), ("kv_cache", records), ("indices", indices),
-            ("lengths", lengths), ("out", Buf::Attention), ("scratch", Buf::Scratch)], &[Value::Rows, Value::PlanRows]));
+        if self.phase == Some(Phase::Decode) {
+            let part = |heads| program(if kernel == Kernel::Attention { Kernel::Partial(heads) } else { Kernel::LoopPartial(heads) },
+                // One bank holds the records of both cycles, so the programs' second one has no rows.
+                &[("q", Buf::Queries { slot }), ("cache", records), ("indices", indices), ("lengths", lengths), ("extra_cache", records),
+                    ("extra_indices", indices), ("extra_lengths", lengths), ("out", Buf::HeadPart(heads)), ("lse", Buf::HeadMass(heads)),
+                    ("scratch", Buf::Scratch)], &[Value::Rows]);
+            self.ops.extend([Op::Wait { swap: Swap::Queries, slot }, part(Heads::Peer), Op::Push { swap: Swap::Heads, slot },
+                part(Heads::Own), Op::Wait { swap: Swap::Heads, slot },
+                // The operands stand in the same order on both GPUs. The model has no sink, so nothing reads that one.
+                program(Kernel::Combine, &[("o0", Buf::PartOf { gpu: 0, slot }), ("l0", Buf::MassOf { gpu: 0, slot }),
+                    ("o1", Buf::PartOf { gpu: 1, slot }), ("l1", Buf::MassOf { gpu: 1, slot }), ("sink", Buf::Scratch),
+                    ("out", Buf::Attention)], &[Value::Rows])]);
+        } else {
+            self.ops.push(program(kernel, &[("q", query), ("kv_cache", records), ("indices", indices),
+                ("lengths", lengths), ("out", Buf::Attention), ("scratch", Buf::Scratch)], &[Value::Rows, Value::PlanRows]));
+        }
+        // Before the join: whoever has waited for that finds the rows stored.
+        if staged { self.ops.push(Op::Store { bank, keys: indexer, second }); }
         self.ops.push(program(Kernel::Values,
             &[("a", Buf::Attention), ("w", weight(Weight::ValueUp)), ("out", Buf::Values)], &[Value::Rows]));
-        self.project(p, Matrix::O, Buf::Values, Buf::Delta);
+        self.project_whole(p, Matrix::O, Buf::Values, Buf::Delta);
     }
 
-    /// A dense MLP or the shared expert.
+    /// A dense MLP, or the shared expert, whose halves are added together with those of the routed experts.
     fn mlp(&mut self, layer: usize, kernel: Kernel, output: Buf) {
         self.ops.push(Op::ProjectPair { layer, matrices: [Matrix::Gate, Matrix::Up], input: Buf::Input,
             outputs: [Buf::Gate, Buf::Up] });
         self.ops.push(program(kernel, &[("gate", Buf::Gate), ("up", Buf::Up), ("hidden", Buf::Activated)], &[Value::Rows]));
-        self.project(layer, Matrix::Down, Buf::Activated, output);
+        if output == Buf::Shared { self.project(layer, Matrix::Down, Buf::Activated, output) }
+        else { self.project_whole(layer, Matrix::Down, Buf::Activated, output) }
     }
 }
 
 impl Schedule {
-    /// `taps`: the boundaries whose hidden states a drafter reads, as numbers of logical layers.
-    pub fn new(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize]) -> Self {
+    /// The one list of a single GPU. `taps`: the boundaries whose hidden states a drafter reads, as numbers of logical
+    /// layers.
+    pub fn new(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize]) -> Self { Self::build(cfg, plan, taps, None) }
+
+    /// The list that both of two GPUs run in `phase`.
+    pub fn pair(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Phase) -> Self { Self::build(cfg, plan, taps, Some(phase)) }
+
+    fn build(cfg: &GlmLoopConfig, plan: &LayerPlan, taps: &[usize], phase: Option<Phase>) -> Self {
         let mut kept = plan.layers.iter().filter(|layer| matches!(layer.kv, KvBank::Window { .. }))
             .filter_map(|layer| match layer.topk { TopK::From { logical } => Some(logical), TopK::Indexer { .. } => None })
             .collect::<Vec<_>>();
         kept.sort_unstable();
         kept.dedup();
-        let mut b = Builder { cfg, ops: Vec::new(), kept };
+        let mut b = Builder { cfg, phase, ops: Vec::new(), kept };
         b.ops.push(Op::Embed);
+        if phase.is_some() { b.ops.push(Op::Share); }
         b.ops.push(program(Kernel::RopeRows, &[("rope_positions", Buf::RopePositions), ("axes", Buf::Axes),
             ("cos_sin", Buf::CosSin), ("cos_sin_rows", Buf::CosSinRows)], &[Value::Rows]));
         let entry = 0..b.ops.len();
@@ -368,15 +517,17 @@ impl Schedule {
                 b.mlp(physical, Kernel::SwigluDense, Buf::Delta);
             }
             let front = front..b.ops.len();
-            let mut shared = front.end..front.end;
+            let (mut shared, mut land) = (front.end..front.end, front.end..front.end);
             if routed {
                 b.ops.push(Op::SendExperts { logical, physical });
                 shared.start = b.ops.len();
                 b.mlp(physical, Kernel::SwigluShared, Buf::Shared);
                 shared.end = b.ops.len();
                 b.ops.push(Op::LandExperts { logical, physical });
+                if phase.is_some() { b.ops.push(Op::Join { join: Join::Sum, output: Buf::Delta }); }
+                land = shared.end..b.ops.len();
             }
-            layers.push(Layer { logical, physical, routed, front, shared });
+            layers.push(Layer { logical, physical, routed, front, shared, land });
         }
         let exit = b.ops.len();
         b.add_norm(1, Weight::FinalNorm);
@@ -398,7 +549,7 @@ impl Schedule {
                     Buf::Weight(weight) => Some(Read::Weight(weight)),
                     _ => None,
                 })),
-                &Op::Project { layer, matrix, .. } => out.push(Read::Matrix(layer, matrix)),
+                &Op::Project { layer, matrix, .. } | &Op::ProjectHalf { layer, matrix, .. } => out.push(Read::Matrix(layer, matrix)),
                 &Op::ProjectPair { layer, matrices, .. } => out.extend(matrices.map(|matrix| Read::Matrix(layer, matrix))),
                 Op::Head => out.push(Read::Head),
                 _ => {}

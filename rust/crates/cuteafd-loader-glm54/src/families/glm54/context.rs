@@ -11,7 +11,7 @@ const COMMIT_PLANES: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextLayout {
     /// All pages of the sequence a unit belongs to, of one layer: `kv` with the unit's window pages behind the
-    /// history, and `index`. A window page's id is `staging_pages` + its column in the window table.
+    /// history in order, and `index`.
     pub staging: WeightArenaLayout,
     pub staging_pages: usize,
     /// Partials, candidates and copy tables.
@@ -19,6 +19,8 @@ pub struct ContextLayout {
     /// The pinned host copies of the tables in `workspace`.
     pub uploads: WeightArenaLayout,
     pub exchange_bytes: usize,
+    /// What the exchange of queries, candidates and partials is built from.
+    pub exchange: ContextBuffers,
 }
 
 impl ContextLayout {
@@ -36,8 +38,9 @@ impl ContextLayout {
         let commit = (prefill_rows.div_ceil(PAGE_ROWS) + 1).div_ceil(2);
         let mut tables = vec![
             ("gather".to_owned(), 2 * pages.div_ceil(2) * 4),
-            ("gather_windows".to_owned(), 2 * windows.div_ceil(2) * 4),
         ];
+        // Units in flight share the history, of which a later unit has more pages. Their windows differ.
+        tables.extend((0..waves).map(|slot| (format!("gather_windows.{slot}"), 2 * windows.div_ceil(2) * 4)));
         // Source, destination and size of every copy.
         tables.extend((0..waves).map(|slot| (format!("commit.{slot}"), 3 * COMMIT_PLANES * commit * 8)));
         let mut workspace = vec![
@@ -46,21 +49,22 @@ impl ContextLayout {
             ("peer_partial".to_owned(), decode_rows * partial),
         ];
         workspace.extend(tables.iter().cloned());
-        let exchange = ContextExchangeLayout::new(&ContextBuffers {
+        let exchange = ContextBuffers {
             query_row_bytes: (half_heads * (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * 2) as u64,
             partial_row_bytes: partial as u64,
             candidate_row_bytes: candidates as u64,
             decode_rows: decode_rows as u64,
             lanes: 1,
             ..ContextBuffers::default()
-        });
+        };
         Ok(Self {
             staging: WeightArenaLayout::new(format!("glm54.context_staging.{gpu}"),
                 [("kv".to_owned(), (pages + windows) * page), ("index".to_owned(), pages * index_page)])?,
             staging_pages: pages,
             workspace: WeightArenaLayout::new(format!("glm54.context.{gpu}"), workspace)?,
             uploads: WeightArenaLayout::new(format!("glm54.upload.{gpu}.context"), tables)?,
-            exchange_bytes: exchange.bytes().context("GLM-5.4 context exchange overflow")?.try_into()?,
+            exchange_bytes: ContextExchangeLayout::new(&exchange).bytes().context("GLM-5.4 context exchange overflow")?.try_into()?,
+            exchange,
         })
     }
 }

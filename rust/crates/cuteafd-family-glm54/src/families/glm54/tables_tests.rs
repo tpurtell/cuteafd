@@ -85,11 +85,15 @@ impl Cards {
             // The other sequences' rows from before are still in it.
             let mut staging: Memory = vec![Some((99, 0)); (STAGING + shape.window.width) * PAGE_ROWS];
             for owner in 0..2 {
-                for (n, &id) in unit.history[owner].iter().enumerate() {
+                for (n, &id) in unit.history[owner][..unit.pages(owner, false)].iter().enumerate() {
                     staging[(2 * n + owner) * PAGE_ROWS..][..PAGE_ROWS].clone_from_slice(&page(&self.own[owner], id as usize));
                 }
             }
-            for &(owner, id, place) in &unit.window { staging[place * PAGE_ROWS..][..PAGE_ROWS].clone_from_slice(&page(&self.own[owner], id as usize)); }
+            for owner in 0..2 {
+                for (n, &id) in unit.window[owner].iter().enumerate() {
+                    staging[(unit.window_place(owner) + 2 * n) * PAGE_ROWS..][..PAGE_ROWS].clone_from_slice(&page(&self.own[owner], id as usize));
+                }
+            }
             for row in 0..rows {
                 for slot in [unit.tables.history_slots[row], unit.tables.window_slots[row]] { staging[slot as usize] = Some((s, start + row)); }
             }
@@ -112,6 +116,15 @@ impl Cards {
             }
         }
         self.own = stored;
+        // The second cycle finds the rows of the unit itself in the pages, too.
+        for owner in 0..2 {
+            ensure!(unit.history[owner].len() == unit.pages(owner, true));
+            for (n, &id) in unit.history[owner].iter().enumerate() {
+                let first = (2 * n + owner) * PAGE_ROWS;
+                let rows = (start + rows).min(first + PAGE_ROWS) - first;
+                ensure!((0..rows).all(|row| self.own[owner][id as usize * PAGE_ROWS + row] == Some((s, first + row))), "page {n} of GPU {owner}");
+            }
+        }
         self.lens[s] += rows;
         self.window.commit(s, self.lens[s])
     }
@@ -150,10 +163,11 @@ fn both_gpus_choose_the_same_places_for_a_unit() {
     cards.window.reserve(0, 1000, 700).unwrap();
     let rope = RopePositions::default();
     let unit = Gathered::new(&LAYOUT, &cards.window, &Span { slot: 0, pages: &cards.pages[0], start: 1000, rows: 700, rope: &rope }, STAGING).unwrap();
-    // 1000 rows are 15 pages and a part of one.
-    assert_eq!((unit.history[0].len(), unit.history[1].len()), (8, 8));
+    // 1000 rows are 15 pages and a part of one; 1700 are 26 and a part of one.
+    assert_eq!([0, 1].map(|gpu| (unit.pages(gpu, false), unit.pages(gpu, true))), [(8, 14), (8, 13)]);
     // Rows 873 to 999 are still read: pages 13, 14 and 15.
-    assert_eq!(unit.window.iter().map(|&(owner, ..)| owner).collect::<Vec<_>>(), [1, 0, 1]);
+    assert_eq!((unit.window[0].len(), unit.window[1].len()), (1, 2));
+    assert_eq!([0, 1].map(|gpu| unit.window_place(gpu)), [STAGING + 1, STAGING]);
     // The first page is half full already; the last is left open.
     assert_eq!(unit.store_history[1][0], Store { from: 15, to: cards.pages[0][15] as usize / 2, first: 40, rows: 24 });
     assert_eq!(unit.store_history[0].last().unwrap().rows, 1700 % 64);

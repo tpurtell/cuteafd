@@ -218,7 +218,8 @@ pub struct Weights<'a> {
     cfg: GlmLoopConfig,
     exact: BTreeMap<String, Allocation<'a>>,
     encoded: BTreeMap<String, CoreWeights<'a>>,
-    embedding: TokenEmbedding<'a>,
+    /// On GPU 0.
+    embedding: Option<TokenEmbedding<'a>>,
 }
 
 /// A matrix as the package stores it.
@@ -237,13 +238,14 @@ impl<'a> Weights<'a> {
         // Refuses a region that is not covered completely.
         let mut exact = sink.into_allocations()?;
         let encoded = take_dense_weights(&card.staging, &mut exact)?;
-        let table = exact.remove(catalog::EMBEDDING).context("GLM-5.4 has no embedding")?;
         let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
-        let embedding = TokenEmbedding::resident(Bf16Rows::open(view.snapshot(), manifest, catalog::EMBEDDING)?, table)?;
+        let embedding = exact.remove(catalog::EMBEDDING).map(|table|
+            TokenEmbedding::resident(Bf16Rows::open(view.snapshot(), manifest, catalog::EMBEDDING)?, table)).transpose()?;
+        ensure!(embedding.is_some() == (gpu == 0), "GLM-5.4's embedding belongs on GPU 0");
         Ok(Self { cfg: catalog.cfg.clone(), exact, encoded, embedding })
     }
 
-    pub fn embedding(&self) -> &TokenEmbedding<'a> { &self.embedding }
+    pub fn embedding(&self) -> Result<&TokenEmbedding<'a>> { self.embedding.as_ref().context("GLM-5.4 has its embedding on GPU 0") }
 
     /// An unencoded region.
     pub fn buffer(&self, name: &str) -> Result<Buffer> {

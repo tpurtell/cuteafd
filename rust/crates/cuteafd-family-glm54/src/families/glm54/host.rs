@@ -3,12 +3,16 @@
 use super::{
     draft::Drafter,
     engine::{Engine, ExpertCall, StepHost},
+    experts::calls_per_layer,
+    schedule::Buf,
     weights::Loaded,
 };
 use crate::shared::{
     dense_trellis::CoreHead,
-    experts::{rtx::{combine::{ExchangeDtype, FusedCombine}, exl3::{Exl3Lane, Exl3Tp2}, ExpertInput, Routes, RtxExpertLayer}, staging::RouteStaging},
-    memory::{device::Stream, Tag},
+    experts::{rtx::{combine::{ExchangeDtype, FusedCombine}, exl3::{Exl3Lane, Exl3Tp2}, pair::Pair, ExpertInput, Routes, RtxExpertLayer, SharedHalf},
+        staging::RouteStaging},
+    memory::{device::{copy_device_ordered, Stream}, Tag},
+    peer_split::RankDevice,
     prefill_pipeline::ReplyOrigins,
     prefix::view,
     spark_intake::SparkLink,
@@ -18,8 +22,8 @@ use crate::shared::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_engine::media::MediaChunk;
-use cuteafd_ffi::{expert_usage::UsagePhase, programs::Programs, CuteafdDeviceBuffer as Buffer};
-use cuteafd_loader_glm54::families::glm54::{DenseCard, GlmLoopConfig};
+use cuteafd_ffi::{expert_usage::UsagePhase, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_loader_glm54::families::glm54::{DenseCard, GlmLoopConfig, LayerPlan};
 use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor,
     ExpertV2Dtype, ExpertV2SourceKind};
 use std::{collections::BTreeSet, ffi::c_void, rc::Rc, sync::Arc};
@@ -49,11 +53,26 @@ pub struct Job {
     pub sent: Option<WaveTicket>,
 }
 
+/// The experts on the cards.
+enum Cards<'a> {
+    One { experts: Exl3Lane<'a>, combine: FusedCombine<'a> },
+    /// A half of every expert on each GPU.
+    Two(Pair<'a>),
+}
+
+/// The experts of two GPUs. `lanes` prefill units may be in flight.
+pub fn pair<'a>(library: &'a NativeLibrary, gpus: [RankDevice; 2], halves: [Box<dyn RtxExpertLayer + 'a>; 2], cfg: &GlmLoopConfig,
+    rows: usize, decode_rows: usize, lanes: usize) -> Result<Pair<'a>> {
+    let mut pair = Pair::new(library, gpus, halves, cfg.hidden, cfg.topk, rows, decode_rows, lanes, ExchangeDtype::Bf16)?;
+    // The route check counts the calls of a step; both cycles call the looped layers.
+    pair.set_calls(calls_per_layer(&LayerPlan::new(cfg)))?;
+    Ok(pair)
+}
+
 pub struct Host<'a> {
-    experts: Option<Exl3Lane<'a>>,
-    /// Physical layers whose experts are on the card.
+    experts: Option<Cards<'a>>,
+    /// Physical layers whose experts are on the cards.
     pub onboard: BTreeSet<usize>,
-    combine: FusedCombine<'a>,
     pub spark: Option<SparkLink<'a>>,
     /// The programs of an encoded LM head. One in BF16 needs none.
     head: Option<CoreHead<'a>>,
@@ -62,34 +81,51 @@ pub struct Host<'a> {
 }
 
 impl<'a> Host<'a> {
-    pub fn new(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize, experts: Option<Exl3Tp2<'a>>,
+    pub fn new(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize, experts: Vec<Option<Exl3Tp2<'a>>>,
         spark: Option<SparkLink<'a>>) -> Result<Self> {
-        let stream: &Rc<Stream<'a>> = &engine.stream;
+        let lead = engine.lead();
+        let stream: &Rc<Stream<'a>> = &lead.stream;
+        let experts = experts.into_iter().flatten().collect::<Vec<_>>();
+        ensure!(experts.is_empty() || experts.len() == engine.gpus.len(), "GLM-5.4's experts are on {} of {} GPUs", experts.len(), engine.gpus.len());
         let onboard = experts.iter().flat_map(|experts| experts.layers().iter().copied()).collect::<BTreeSet<_>>();
-        let missing = engine.schedule.layers.iter().find(|layer| layer.routed && !onboard.contains(&layer.physical));
+        let missing = engine.lists.decode.layers.iter().find(|layer| layer.routed && !onboard.contains(&layer.physical));
         if let Some(layer) = missing.filter(|_| spark.is_none()) { bail!("nobody has the experts of GLM-5.4's layer {}", layer.physical); }
-        let head = match engine.weights.head()? {
+        let head = match lead.weights.head()? {
             Loaded::Bf16(_) => None,
             Loaded::Encoded(weights) => Some(CoreHead::new(programs, weights, logit_rows, stream.device, stream.raw,
                 card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?),
         };
+        let mut experts = experts.into_iter();
+        let experts = match (experts.next(), experts.next()) {
+            (None, _) => None,
+            (Some(whole), None) => Some(Cards::One { experts: Exl3Lane::new(whole, stream),
+                combine: stream.device.run(|| FusedCombine::new(stream.device.library, ExchangeDtype::Bf16))? }),
+            (Some(first), Some(second)) => {
+                let rows = engine.prefill_rows.max(engine.layout.decode_rows);
+                let pair = stream.device.run(|| pair(stream.device.library, [lead.rank_device(), engine.gpus[1].rank_device()],
+                    [Box::new(first), Box::new(second)], &engine.cfg, rows, engine.layout.decode_rows, engine.waves()))?;
+                prime(engine, &pair, rows)?;
+                Some(Cards::Two(pair))
+            }
+        };
         Ok(Self {
-            experts: experts.map(|experts| Exl3Lane::new(experts, stream)),
-            combine: stream.device.run(|| FusedCombine::new(stream.device.library, ExchangeDtype::Bf16))?,
-            onboard, spark, head, drafter: None, requests: 0,
+            experts, onboard, spark, head, drafter: None, requests: 0,
         })
     }
+
+    /// The experts of two GPUs, for their exchange and their route checks.
+    pub fn pair(&self) -> Option<&Pair<'a>> { if let Some(Cards::Two(pair)) = &self.experts { Some(pair) } else { None } }
 
     pub fn on_card(&self, physical: usize) -> bool { self.onboard.contains(&physical) }
 
     /// Logits of `rows` rows after the final norm, on the engine's stream.
     fn project(&self, engine: &Engine<'a>, input: Buffer, logits: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
-        match (engine.weights.head()?, &self.head) {
+        match (engine.lead().weights.head()?, &self.head) {
             (Loaded::Encoded(weights), Some(head)) => head.launch(weights, input, logits, rows, stream),
             // In FP32 and row by row, so a row's logits do not depend on how many others there are.
             // SAFETY: live buffers of this device with `rows` rows, checked by the callers' views.
             (Loaded::Bf16(weight), None) => unsafe {
-                engine.stream.device.library.vocab_head_rows(input.ptr, weight.ptr, logits.ptr.cast(), rows, engine.cfg.hidden,
+                engine.lead().stream.device.library.vocab_head_rows(input.ptr, weight.ptr, logits.ptr.cast(), rows, engine.cfg.hidden,
                     engine.cfg.vocab_size, stream)
             },
             _ => bail!("GLM-5.4's LM head and its programs differ"),
@@ -98,13 +134,36 @@ impl<'a> Host<'a> {
 
     /// The head for the drafter's rows.
     pub fn target_head<'h>(&'h self, engine: &'h Engine<'a>) -> TargetHead<'h> {
-        let device_id = engine.stream.device.id;
+        let device_id = engine.lead().stream.device.id;
         TargetHead::Launch(Box::new(move |input, logits, rows, stream| {
             let buffer = |ptr, bytes| Buffer { ptr, bytes, device_id, flags: 0 };
             self.project(engine, buffer(input.cast_mut(), rows * engine.cfg.hidden * 2),
                 buffer(logits.cast(), rows * engine.cfg.vocab_size * 4), rows, stream)
         }))
     }
+}
+
+/// Runs both halves once on rows of zeros, so that no program is loaded while one GPU waits for the other.
+fn prime(engine: &Engine<'_>, pair: &Pair<'_>, rows: usize) -> Result<()> {
+    // The arena with room for them.
+    let wave = usize::from(engine.prefill_rows >= rows);
+    for (n, gpu) in engine.gpus.iter().enumerate() {
+        let buffer = |buf| engine.buffer(n, wave, buf);
+        let (library, stream) = (gpu.stream.device.library, gpu.stream.raw);
+        gpu.stream.device.run(|| {
+            for buf in [Buf::Wire, Buf::RouteIds, Buf::RouteWeights, Buf::Shared] {
+                let buffer = buffer(buf)?;
+                // SAFETY: a live buffer, ordered on the stream that uses it.
+                unsafe { library.cuda_zero_bytes_async(buffer, buffer.bytes, stream)?; }
+            }
+            // SAFETY: the rows are there, and no GPU waits for another one yet.
+            unsafe {
+                pair.prime(n, ExpertInput::Fp8K32(buffer(Buf::Wire)?.ptr), Routes { ids: buffer(Buf::RouteIds)?.ptr, weights: buffer(Buf::RouteWeights)?.ptr },
+                    rows, SharedHalf::Bf16(buffer(Buf::Shared)?.ptr.cast()), buffer(Buf::Half)?.ptr)
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// The request to the Sparks for `rows` rows, whose routes and FP8 rows the transport has copied.
@@ -130,15 +189,17 @@ pub struct Call<'c, 'a> {
 impl StepHost for Call<'_, '_> {
     fn embed(&mut self, hidden: Buffer, rows: usize, wave: usize, stream: *mut c_void) -> Result<()> {
         let (engine, job) = (self.engine, &*self.job);
+        let lead = engine.lead();
         ensure!(job.tokens.len() == rows, "{} tokens for {rows} rows", job.tokens.len());
-        engine.weights.embedding().embed(&job.tokens, engine.wave_buffer(wave, "ids")?, 1, hidden, stream)?;
+        lead.weights.embedding()?.embed(&job.tokens, lead.wave_buffer(wave, "ids")?, 1, hidden, stream)?;
         // Nothing of the first layer has run yet, so the place of its FFN output is free.
-        still::inject(&engine.stream, &job.media, engine.wave_buffer(wave, "delta")?, engine.wave_buffer(wave, "select")?, hidden,
+        still::inject(&lead.stream, &job.media, lead.wave_buffer(wave, "delta")?, lead.wave_buffer(wave, "select")?, hidden,
             rows, engine.cfg.hidden)
     }
 
     fn send(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
-        if self.host.on_card(call.physical) { return Ok(()); }
+        // The Sparks work for GPU 0; GPU 1 has the same rows.
+        if self.host.on_card(call.physical) || call.gpu > 0 { return Ok(()); }
         let (cfg, job) = (self.engine.cfg.clone(), &mut *self.job);
         ensure!(job.sent.is_none(), "GLM-5.4's step already waits for experts");
         let kind = if job.decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
@@ -164,15 +225,31 @@ impl StepHost for Call<'_, '_> {
     fn land(&mut self, call: ExpertCall, stream: *mut c_void) -> Result<()> {
         let (rows, hidden) = (call.rows, self.engine.cfg.hidden);
         if self.host.on_card(call.physical) {
-            let experts = self.host.experts.as_mut().context("GLM-5.4 has no experts on the card")?;
-            let phase = if self.job.decode { UsagePhase::Decode } else { UsagePhase::Prefill };
+            let (input, routes) = (ExpertInput::Fp8K32(call.input.ptr), Routes { ids: call.route_ids.ptr, weights: call.route_weights.ptr });
             // SAFETY: the rows and routes were written on this stream, and nothing else uses the experts' output. The
-            // sum is rounded to BF16 once, as the Sparks' replies are.
+            // sum is rounded to BF16 once, as the Sparks' replies are. On an error the backend stops both GPUs.
             return unsafe {
-                experts.enqueue_phase(phase, call.physical, rows, ExpertInput::Fp8K32(call.input.ptr),
-                    Routes { ids: call.route_ids.ptr, weights: call.route_weights.ptr }, stream, &mut || ())?;
-                self.host.combine.partial(experts.output().cast(), call.shared.ptr.cast(), call.delta.ptr, rows, hidden, stream)
+                match self.host.experts.as_mut().context("GLM-5.4 has no experts on the cards")? {
+                    Cards::One { experts, combine } => {
+                        let phase = if self.job.decode { UsagePhase::Decode } else { UsagePhase::Prefill };
+                        experts.enqueue_phase(phase, call.physical, rows, input, routes, stream, &mut || ())?;
+                        combine.partial(experts.output().cast(), call.shared.ptr.cast(), call.out.ptr, rows, hidden, stream)
+                    }
+                    Cards::Two(pair) => {
+                        let shared = SharedHalf::Bf16(call.shared.ptr.cast());
+                        if self.job.decode {
+                            pair.enqueue(call.gpu, call.physical, 0, rows, input, routes, call.scratch, shared, call.out.ptr, &mut || ())
+                        } else {
+                            pair.enqueue_prefill(call.gpu, call.physical, call.wave - 1, rows, input, routes, call.scratch, shared, call.out.ptr, &mut || ())
+                        }
+                    }
+                }
             };
+        }
+        if call.gpu > 0 {
+            // GPU 0 adds the Sparks' reply to its part of the shared expert.
+            // SAFETY: two buffers of this GPU with `rows` rows, ordered on its stream.
+            return unsafe { copy_device_ordered(self.engine.gpus[call.gpu].stream.device.library, call.out, call.shared, rows * hidden * 2, stream) };
         }
         let ticket = self.job.sent.take().context("no GLM-5.4 experts were sent")?;
         ensure!(ticket.rows() == rows, "experts of {} rows land in a step of {rows}", ticket.rows());
@@ -180,7 +257,7 @@ impl StepHost for Call<'_, '_> {
         let waves = self.host.spark.as_mut().context("GLM-5.4 has no Sparks")?.exchange()?;
         waves.land(ticket, stream)?;
         // SAFETY: the reply has landed on this stream, and both buffers hold `rows` rows.
-        unsafe { waves.reduce(slot, call.shared.ptr.cast(), call.delta.ptr.cast(), rows, stream) }
+        unsafe { waves.reduce(slot, call.shared.ptr.cast(), call.out.ptr.cast(), rows, stream) }
     }
 
     fn tap(&mut self, boundary: usize, hidden: Buffer, _: usize, _: *mut c_void) -> Result<()> {
