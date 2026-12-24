@@ -1,5 +1,6 @@
 """V4.1 Spark NVFP4 adapter for decode_capacity_real.py. Run from a source checkout."""
 import ctypes as C
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -44,6 +45,8 @@ def pack(weights, g):
 
 def geometry(package, role, Geometry):
     geo = package["geometry"]
+    # Only decode_capacities drive the reference width. The variants list also
+    # contains prefill programs (m1024 and m4096 on the Spark exports).
     caps = tuple(package["decode_capacities"])
     compiled = [v["capacity_rows"] for v in package["variants"]]
     if (package["role"] != role or package["quant_mode"] != "nvfp4" or package["share_input"]
@@ -57,20 +60,33 @@ def geometry(package, role, Geometry):
                     geo["topk"], False, caps, 10.0, role)
 
 
+def verify_library(library, expected):
+    """Enforce the same native-library binding as the installed Spark launcher."""
+    digest = hashlib.sha256()
+    with library.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected:
+        raise ValueError(f"{library} does not match manifest native_library_sha256")
+
+
 class NativePackage:
     def __init__(self, args, Geometry):
-        root, role = Path(args.package), args.v41_role
+        root, role = Path(args.package).resolve(), args.v41_role
         manifest = root / "V41_EXPERT_TP_AOT.json"
         if not manifest.is_file():
             manifest = root.parent / "share" / manifest.name
-        package = json.loads(manifest.read_text())["nvfp4_packages"]["v41:" + role]
+        document = json.loads(manifest.read_text())
+        package = document["nvfp4_packages"]["v41:" + role]
         self.g = g = geometry(package, role, Geometry)
         role_id, world = {"spark": (1, 4), "spark_tp3": (6, 3), "spark_tp6": (7, 6)}[role]
         width = package["geometry"]["intermediate"]
         if args.width not in (0, width) or args.first % width or args.first >= width * world:
             raise ValueError(f"{role} requires an aligned rank slice of {width} rows")
         args.width = width
-        self.lib = C.CDLL(str(root / "libcuteafd_native.so"))
+        library = root / "libcuteafd_native.so"
+        verify_library(library, document.get("native_library_sha256"))
+        self.lib = C.CDLL(str(library))
         prefix = "cuteafd_v41_nvfp4_" + ("" if role == "spark" else role + "_") + "expert_"
         ptr, i32 = C.c_void_p, C.c_int32
 

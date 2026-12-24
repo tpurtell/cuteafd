@@ -5,6 +5,7 @@ its arguments, plans the batches the engine admits, compares bits, and slices a 
 way the engine loads a TP rank, for every storage it reads. The checkpoints are tiny safetensors
 files written here with counting payloads, so every byte's origin can be checked.
 """
+import hashlib
 import importlib.util
 import json
 import sys
@@ -358,14 +359,59 @@ def test_a_nan_score_fails_the_oracle_and_its_control_with_status_4(tmp_path, na
     assert events[-1]["event"] == "FAIL" and "summary" not in [e["event"] for e in events]
 
 
-def test_v41_native_nvfp4_slice_and_launch_planes(tmp_path):
+@pytest.fixture(scope="module")
+def native():
     spec = importlib.util.spec_from_file_location("v41", ROOT / "scripts/qualify/decode_capacity_v41.py")
     native = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(native)
+    return native
+
+
+def test_v41_library_binding(native):
+    library = Path(native.__file__)
+    digest = hashlib.sha256(library.read_bytes()).hexdigest()
+    native.verify_library(library, digest)
+    for bad in (None, "", digest[::-1]):
+        with pytest.raises(ValueError, match="native_library_sha256"):
+            native.verify_library(library, bad)
+
+
+@pytest.mark.parametrize("role,decode", [("spark", [1, 16, 64, 256]), ("spark_tp3", [1, 16, 64])])
+def test_v41_reference_width_excludes_prefill(native, role, decode):
+    package = dict(role=role, quant_mode="nvfp4", share_input=False, decode_capacities=decode,
+                   variants=[{"capacity_rows": n} for n in (1, 16, 64, 256, 1024, 4096)],
+                   geometry=dict(hidden=5120, topk=6, intermediate=768, kernel_intermediate=768, experts=384))
+    g = native.geometry(package, role, dcr.Geometry)
+    assert g.rows() == decode[-1]
+    assert max(n for _, n, *_ in dcr.runs(g)) == decode[-1]
+
+
+def v41_tensors():
     source = {}
     for name, tensor in per_expert("", 1, "nvfp4").items():
         name = name.replace(".mlp.", ".ffn.").replace("gate_proj", "w1").replace("up_proj", "w3").replace("down_proj", "w2")
         source[name] = tensor
+    return source
+
+
+@pytest.mark.parametrize("leaf", ["weight_scale_2", "input_scale"])
+@pytest.mark.parametrize("wrong_dtype", [False, True])
+def test_v41_global_scale_header_rejected_before_payload(tmp_path, leaf, wrong_dtype, monkeypatch):
+    source = v41_tensors()
+    key = f"layers.1.ffn.experts.{E - 1}.w2.{leaf}"
+    source[key] = source[key].half() if wrong_dtype else source[key].repeat(2)
+    ckpt = write(tmp_path, source)
+    monkeypatch.setattr(ckpt, "tensor", lambda name: pytest.fail(f"read payload {name}"))
+    g = dcr.Geometry("nvfp4", H, 256, E, 2, False, (1, 16, 64, 256), 10, "spark")
+    with pytest.raises(ValueError, match=f"expected one FP32 value for {key}"):
+        dcr.load_layer(ckpt, 1, g, first=128, width=128)
+
+
+def test_v41_native_nvfp4_slice_and_launch_planes(tmp_path, native):
+    source = v41_tensors()
+    for leaf in ("weight_scale_2", "input_scale"):
+        key = "layers.1.ffn.experts.0.w2." + leaf
+        source[key] = source[key].reshape(1)
     g = dcr.Geometry("nvfp4", H, 256, E, 2, False, (1, 16, 64, 256), 10, "spark")
     assert g.rows() == 256 and {65, 255, 256} <= {n for _, n, *_ in dcr.runs(g)}
     weights = dcr.load_layer(write(tmp_path, source), 1, g, first=128, width=128)

@@ -128,7 +128,7 @@ class Geometry:
         return {"fp8": 128, "mxfp4": 32, "mxfp8": 32}.get(self.kind, 16)
 
     def decode_capacities(self):
-        """Every capacity a wave of 1..128 rows can run in: all below 128 and the first from there."""
+        """Native V4.1 uses its manifest decode set. Generic packages cover 1..128 rows."""
         if self.v41_role:
             return self.capacities
         caps = sorted(self.capacities)
@@ -231,6 +231,11 @@ def load_layer(ckpt, layer, g, first=0, width=0):
                     key = name(e, p, leaf)
                     if tuple(ckpt.slice(key).get_shape()) != (rows, cols // divisor):
                         raise ValueError(f"unexpected V4.1 tensor extent for {key}")
+                for leaf in ("weight_scale_2", "input_scale"):
+                    key = name(e, p, leaf)
+                    scalar = ckpt.slice(key)
+                    if scalar.get_dtype() != "F32" or math.prod(scalar.get_shape()) != 1:
+                        raise ValueError(f"expected one FP32 value for {key}")
         fused = None
     else:
         name, fused = expert_names(ckpt, layer)
