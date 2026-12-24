@@ -46,6 +46,7 @@ use cuteafd_loader_qwen4::families::qwen4::{
     fitq2::{
         fitq2_exact_view_key, plan_fitq2_exact_coordinator_arenas, verify_program_bank,
         Fitq2ExactIndex, ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2StagingPlan,
+        Qwen4Fitq2ExactCoordinatorSpec,
         Qwen4Fitq2Topology,
     },
     resident, Qwen4Attention, Qwen4Config,
@@ -897,7 +898,7 @@ pub struct MountedFitq2Core<'a> {
 }
 
 struct ExactStreamUploader<'a> {
-    committed: bool,
+    committed: Option<&'a Qwen4Fitq2ExactCoordinatorSpec>,
     snapshot: &'a Path,
     files: HashMap<String, File>,
     raw_buf: Vec<u8>,
@@ -906,7 +907,7 @@ struct ExactStreamUploader<'a> {
 }
 
 impl<'a> ExactStreamUploader<'a> {
-    fn new(snapshot: &'a Path, committed: bool) -> Self {
+    fn new(snapshot: &'a Path, committed: Option<&'a Qwen4Fitq2ExactCoordinatorSpec>) -> Self {
         Self {
             committed,
             snapshot,
@@ -974,7 +975,7 @@ impl<'a> ExactStreamUploader<'a> {
         let (part, raw_len) = exact.bf16_exact(name, expected_shape)?;
         let extent = resident::native_operand_bytes(raw_len);
         let alloc = arena.view(name, extent)?;
-        if self.committed { return Ok(alloc); }
+        if self.committed.is_some() { return Ok(alloc); }
         if extent > raw_len {
             device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
         }
@@ -993,7 +994,7 @@ impl<'a> ExactStreamUploader<'a> {
         let extent = resident::native_operand_bytes(raw_len);
         let view_name = fitq2_exact_view_key(specs);
         let alloc = arena.view(&view_name, extent)?;
-        if self.committed { return Ok(alloc); }
+        if self.committed.is_some() { return Ok(alloc); }
         if extent > raw_len {
             device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
         }
@@ -1017,7 +1018,7 @@ impl<'a> ExactStreamUploader<'a> {
         let (dtype, part, raw_len, f32_len) = exact.f32_exact(name, expected_shape)?;
         let extent = resident::native_operand_bytes(f32_len);
         let alloc = arena.view(name, extent)?;
-        if self.committed { return Ok(alloc); }
+        if self.committed.is_some() { return Ok(alloc); }
         if extent > f32_len {
             device.library.cuda_zero_bytes(alloc.buffer, alloc.buffer.bytes)?;
         }
@@ -1066,10 +1067,11 @@ impl<'a> ExactStreamUploader<'a> {
         p: &str,
     ) -> Result<Allocation<'b>> {
         let alloc = arena.view(&format!("{p}.ple.scale"), 256)?;
-        if self.committed {
-            // Packed initialization widened the physical scalar or wrote
-            // the unit default before publication. Validate metadata only.
-            exact.ple_scale_exact(p)?;
+        if let Some(spec) = self.committed {
+            // Match the packed recipe's physical/unit choice against the
+            // validated scalar and table dtype without rereading the payload.
+            ensure!(exact.ple_scale_exact(p)?.is_some() == spec.ple_scale_record(p).is_some(),
+                "FITQ PLE scale provenance mismatch for {p}");
             return Ok(alloc);
         }
         let mut initial = [0u8; 256];
@@ -1117,12 +1119,12 @@ pub fn mount_fitq2_core_and_exact<'a>(
         CoreSource::Mount(embed_source))
 }
 
-enum CoreSource {
+enum CoreSource<'v> {
     Mount(EmbedSource),
-    Committed(EmbedSource),
+    Committed(EmbedSource, &'v Qwen4Fitq2ExactCoordinatorSpec),
 }
 
-impl CoreSource {
+impl CoreSource<'_> {
     fn with_embedding<'a, T>(
         self,
         library: &'a NativeLibrary,
@@ -1134,7 +1136,7 @@ impl CoreSource {
                 library, source, EmbedPlacement::Gpu, assemble,
                 |name, bytes| arenas.exact[0].view(name, bytes),
             ),
-            Self::Committed(source) => {
+            Self::Committed(source, _) => {
                 let owner = arenas.exact[0].view("embedding.table", arenas.embedding_bytes)?;
                 Ok((TokenEmbedding::committed_bf16(source, owner)?, assemble()?))
             }
@@ -1152,9 +1154,12 @@ fn assemble_core<'a>(
     cfg: &Qwen4Config,
     dense: &[Vec<DenseProjectionStaging>],
     owners: &[usize],
-    source: CoreSource,
+    source: CoreSource<'_>,
 ) -> Result<MountedFitq2Core<'a>> {
-    let committed = matches!(source, CoreSource::Committed(_));
+    let committed = match &source {
+        CoreSource::Mount(_) => None,
+        CoreSource::Committed(_, spec) => Some(*spec),
+    };
     ensure!(
         !devices.is_empty() && dense.len() == devices.len()
             && arenas.dense.len() == devices.len()
@@ -1179,7 +1184,7 @@ fn assemble_core<'a>(
                     Vec::with_capacity(devices.len());
                 let mut dense_peak = 0usize;
                 for (rank, &device) in devices.iter().enumerate() {
-                    if committed {
+                    if committed.is_some() {
                         let arena = &arenas.dense[rank];
                         let mut allocations = arena.layout().views().iter()
                             .map(|(name, region)| Ok((name.clone(), arena.view(name, region.bytes())?)))

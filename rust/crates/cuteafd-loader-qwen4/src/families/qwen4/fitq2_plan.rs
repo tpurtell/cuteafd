@@ -532,6 +532,52 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
         })
     }
 
+    fn layout_id(rank: usize) -> String {
+        format!("qwen4moe:fitq2.exact.rtx{rank}.coordinator")
+    }
+
+    /// Verify the committed GPU layout against the same borrowed catalog
+    /// regions used at admission, without allocating a second layout map.
+    pub fn verify_gpu_layout(&self, owners: &[usize], rank: usize, layout: &WeightArenaLayout) -> Result<()> {
+        ensure!(owners.len() == self.layer_regions.len() && layout.id() == Self::layout_id(rank)
+            && layout.base_align() == WeightArenaLayout::ALIGNMENT, "wrong FITQ exact layout for rank {rank}");
+        let mut end = 0usize;
+        let mut count = 0;
+        let mut check = |name: &str, bytes: usize| -> Result<()> {
+            let region = layout.view(name).with_context(|| format!("missing FITQ exact view {name}"))?;
+            let offset = end.checked_next_multiple_of(WeightArenaLayout::ALIGNMENT)
+                .context("FITQ exact alignment overflow")?;
+            ensure!(region.offset() == offset && region.bytes() == bytes,
+                "wrong FITQ exact extent for {name}");
+            end = offset.checked_add(bytes).context("FITQ exact extent overflow")?;
+            count += 1;
+            Ok(())
+        };
+        if rank == 0 {
+            check("embedding.table", self.embedding_bytes)?;
+            for (name, bytes) in &self.rank0_regions {
+                check(name, *bytes)?;
+            }
+        }
+        for (&owner, regions) in owners.iter().zip(&self.layer_regions) {
+            if owner == rank {
+                for (name, bytes) in regions {
+                    check(name, *bytes)?;
+                }
+            }
+        }
+        ensure!(layout.views().len() == count && layout.bytes() == end && layout.view_bytes() == end,
+            "unexpected FITQ exact views for rank {rank}");
+        Ok(())
+    }
+
+    /// Physical PLE records map to the wire. Only an absent optional
+    /// scale uses local unit initialization.
+    pub fn ple_scale_record(&self, layer: &str) -> Option<String> {
+        let key = format!("{layer}.ple.ple_embedding.ngram_embedding.weight_scale");
+        self.is_mounted_record(&key).then_some(key)
+    }
+
     pub fn arenas(
         &self,
         owners: &[usize],
@@ -564,7 +610,7 @@ impl Qwen4Fitq2ExactCoordinatorSpec {
             .enumerate()
             .map(|(rank, rank_regions)| {
                 WeightArenaLayout::new(
-                    format!("qwen4moe:fitq2.exact.rtx{rank}.coordinator"),
+                    Self::layout_id(rank),
                     rank_regions,
                 )
                 .map_err(anyhow::Error::from)

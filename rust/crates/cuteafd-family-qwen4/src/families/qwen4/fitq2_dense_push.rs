@@ -22,6 +22,7 @@ struct Binding<'v> {
     dense: Vec<Vec<DenseProjectionStaging>>,
     embedding: EmbedSource,
     embedding_bytes: usize,
+    spec: &'v Qwen4Fitq2ExactCoordinatorSpec,
     exact_bytes: [usize; 2],
 }
 
@@ -95,12 +96,9 @@ impl<'v> DenseAdmission<'v> {
                 let records = if name == "embedding.table" {
                     vec![format!("{PREFIX}embed_tokens.weight")]
                 } else if let Some(layer) = name.strip_suffix(".ple.scale") {
-                    let key = format!("{layer}.ple.ple_embedding.ngram_embedding.weight_scale");
-                    // The validated catalog already rejects E4M3 without a
-                    // scale. BF16 tables may use the mounted unit default.
-                    if !spec.is_mounted_record(&key) {
+                    let Some(key) = spec.ple_scale_record(layer) else {
                         return ExactOperand::UnitF32;
-                    }
+                    };
                     vec![key]
                 } else {
                     name.split('+').map(str::to_owned).collect()
@@ -135,6 +133,7 @@ impl<'v> DenseAdmission<'v> {
                 dense,
                 embedding,
                 embedding_bytes,
+                spec,
                 exact_bytes: [left.bytes(), right.bytes()],
             },
             exact: [packed(left)?, packed(right)?],
@@ -205,11 +204,12 @@ impl Binding<'_> {
                 &self.dense[rank],
             )?;
             verify_device_arena_matches_layout("dense", device, &weights.core, &layout)?;
+            self.spec
+                .verify_gpu_layout(&self.owners, rank, exact.layout())?;
             let owner = exact.allocation();
             ensure!(
                 owner.device.id == device.id
                     && std::ptr::eq(owner.device.library, device.library)
-                    && exact.layout().id() == format!("qwen4moe:fitq2.exact.rtx{rank}.coordinator")
                     && owner.raw_buffer().bytes == self.exact_bytes[rank]
                     && owner.buffer.bytes == self.exact_bytes[rank],
                 "wrong committed FITQ exact owner for rank {rank}"
@@ -232,7 +232,7 @@ impl Binding<'_> {
             self.cfg,
             &self.dense,
             &self.owners,
-            CoreSource::Committed(self.embedding),
+            CoreSource::Committed(self.embedding, self.spec),
         )?;
         Ok(DeliveredCore { core, routed })
     }
@@ -245,6 +245,53 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
         std::path::PathBuf::from(std::env::var_os("FITQ_QWEN4_SNAPSHOT").context("snapshot")?);
     let view = CheckpointView::select(&snapshot, CoreView::Original)?;
     let catalog = Qwen4Fitq2Catalog::open(&view)?;
+    // Mutate descriptors from the real package only. The unit fallback
+    // must never mask malformed physical scales or a missing E4M3 scale.
+    {
+        use cuteafd_loader_placement::formats::fitq2::plan_exact_staging;
+        let mut staged = [plan_exact_staging(&view)?];
+        let layer = catalog.geometry.ple_layers.first().context("PLE layer")?;
+        let prefix = format!("{PREFIX}layers.{layer}");
+        let key = catalog
+            .exact_coordinator_spec()
+            .ple_scale_record(&prefix)
+            .context("PLE scale")?;
+        let at = staged[0]
+            .iter()
+            .position(|r| r.record_name == key)
+            .context("scale descriptor")?;
+        staged[0][at].part.byte_length += 1;
+        assert!(
+            Fitq2ExactIndex::from_staging(&staged)?
+                .ple_scale_exact(&prefix)
+                .is_err()
+        );
+        staged[0][at].part.byte_length -= 1;
+        staged[0][at].dtype = DType::F8E4M3;
+        assert!(
+            Fitq2ExactIndex::from_staging(&staged)?
+                .ple_scale_exact(&prefix)
+                .is_err()
+        );
+        staged[0].swap_remove(at);
+        let shard = format!("{prefix}.ple.ple_embedding.ngram_embedding.shard_0.weight");
+        let shard = staged[0]
+            .iter()
+            .position(|r| r.record_name == shard)
+            .context("PLE shard")?;
+        staged[0][shard].dtype = DType::F8E4M3;
+        assert!(
+            Fitq2ExactIndex::from_staging(&staged)?
+                .ple_scale_exact(&prefix)
+                .is_err()
+        );
+        staged[0][shard].dtype = DType::Bf16;
+        assert!(
+            Fitq2ExactIndex::from_staging(&staged)?
+                .ple_scale_exact(&prefix)?
+                .is_none()
+        );
+    }
     let topology = Qwen4Fitq2Topology::new(
         2,
         2,
@@ -311,6 +358,22 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
         for (rank, host) in plan.host.iter().enumerate() {
             let exact = plan.exact[rank].staging();
             let layout = plan.exact[rank].layout();
+            let mut views = layout.views().iter().collect::<Vec<_>>();
+            views.sort_unstable_by_key(|(_, region)| region.offset());
+            let mut regions = views
+                .into_iter()
+                .map(|(name, region)| (name.clone(), region.bytes()))
+                .collect::<Vec<_>>();
+            let (first, rest) = regions.split_first_mut().context("exact views")?;
+            std::mem::swap(&mut first.0, &mut rest[0].0);
+            let swapped = WeightArenaLayout::new(layout.id(), regions)?;
+            assert_eq!(swapped.bytes(), layout.bytes());
+            assert!(
+                plan.binding
+                    .spec
+                    .verify_gpu_layout(&owners, rank, &swapped)
+                    .is_err()
+            );
             assert_eq!(layout, &mounted[rank]);
             assert_eq!(layout.view("embedding.table").is_some(), rank == 0);
             assert!(
