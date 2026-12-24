@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const TAPS: [usize; 5] = [82, 88, 94, 100, 106];
-/// Small, so that the indexers have something to choose.
-const TOPK: usize = 8;
+/// Small, so that the indexers have something to choose even in short texts.
+const TOPK: usize = 3;
 
 fn cfg() -> GlmLoopConfig { GlmLoopConfig::from_hf(&testing::config()).unwrap() }
 
@@ -438,7 +438,7 @@ fn prefill_units_are_the_model() {
         rows: index * 128..(index + 1) * 128, slot: index % 2, barrier: false }).collect::<Vec<_>>();
     let mut open = BTreeMap::new();
     for step in prefill_schedule(&routes, &units, 2).unwrap() {
-        let mut run = |unit: usize, ops: &[Op], open: &mut BTreeMap<usize, (StepTables, Planes)>, banks: &mut Banks| {
+        let run = |unit: usize, ops: &[Op], open: &mut BTreeMap<usize, (StepTables, Planes)>, banks: &mut Banks| {
             let (tables, planes) = open.get_mut(&unit).unwrap();
             for op in ops { planes.launch(banks, op, tables, &text[unit * 128..][..128]).unwrap(); }
             planes.overwritten();
@@ -509,12 +509,12 @@ fn a_step_may_stop_after_any_launch() {
     }
 }
 
-/// Three rows in the plain order, then two: enough to tell every launch of the list from nothing.
+/// Five rows, then three. More rows than an indexer selects: below that a wrong selection is no different.
 fn is_the_model(ops: &[Op]) -> bool {
-    let mut host = Host::new(1, 3);
-    for tokens in [vec![1, 2, 3], vec![4, 5]] {
+    let mut host = Host::new(1, 5);
+    for tokens in [vec![1, 2, 3, 4, 5], vec![6, 7, 8]] {
         let start = host.texts[0].len();
-        let Ok(planes) = host.step(ops, &[(0, tokens.clone())], 3) else { return false };
+        let Ok(planes) = host.step(ops, &[(0, tokens.clone())], 5) else { return false };
         host.commit(0, &tokens).unwrap();
         if planes.logits.is_empty() || (0..tokens.len()).any(|n| planes.row(n) != host.models[0].out[start + n]) { return false; }
     }
@@ -525,10 +525,12 @@ fn is_the_model(ops: &[Op]) -> bool {
 fn a_missing_launch_is_noticed() {
     let ops = schedule().ops;
     assert!(is_the_model(&ops));
+    let mut unnoticed = Vec::new();
     for skip in 0..ops.len() {
         let without = [&ops[..skip], &ops[skip + 1..]].concat();
-        assert!(!is_the_model(&without), "nobody misses launch {skip}: {:?}", ops[skip]);
+        if is_the_model(&without) { unnoticed.push((skip, &ops[skip])); }
     }
+    assert!(unnoticed.is_empty(), "nobody misses {unnoticed:?}");
 }
 
 #[test]
@@ -568,18 +570,8 @@ fn planted_mistakes_are_noticed() {
         ("window rows over history", operand(find(54, Kernel::RankPack), "slots", Buf::HistorySlots)),
         ("the first cycle's rows only", operand(find(54, Kernel::LoopAttention), "lengths", Buf::TopkLengths)),
     ] {
-        assert!(!is_the_model(&ops) || what == "the wrong selection" && !tells_selections_apart(&ops), "not noticed: {what}");
+        assert!(!is_the_model(&ops), "not noticed: {what}");
     }
-    assert!(tells_selections_apart(&schedule.ops));
-}
-
-/// Below `TOPK` rows every selection is the same, so this takes a longer text.
-fn tells_selections_apart(ops: &[Op]) -> bool {
-    let mut host = Host::new(1, 30);
-    let tokens = (0..30u64).collect::<Vec<_>>();
-    let planes = host.step(ops, &[(0, tokens.clone())], 30).unwrap();
-    host.commit(0, &tokens).unwrap();
-    (0..30).all(|n| planes.row(n) == host.models[0].out[n])
 }
 
 /// Pages that are given back 64 positions too early: a later request writes on them while they are still read.
