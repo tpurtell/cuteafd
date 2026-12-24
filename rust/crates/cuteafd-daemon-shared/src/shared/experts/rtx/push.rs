@@ -453,8 +453,8 @@ pub enum CoordinatorExperts {
     Exlr8 { manifest: String, layers: Vec<usize>, budgets: Vec<usize> },
     Whole { owners: Vec<WholeOwner> },
     Native { owners: Vec<WholeOwner> },
-    /// One independently retired routed FITQ TP2 set across both RTX ranks.
-    Fitq2(Box<[crate::shared::memory::push_fitq2::RtxSet; 2]>),
+    /// One independently retired routed FITQ set across all RTX ranks.
+    Fitq2(Box<[crate::shared::memory::push_fitq2::RtxSet]>),
     /// Independently retired expert sets, in publication order on every GPU.
     Sets(Vec<CoordinatorExperts>),
     /// Qwen4 MoE rank sets of every active coordinator push GPU: admitted per-rank
@@ -464,8 +464,8 @@ pub enum CoordinatorExperts {
 }
 
 impl CoordinatorExperts {
-    /// All-Spark routing still joins both dense ranks, without expert owners.
-    pub(crate) fn fitq2_sets(sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; 2]>) -> Option<Self> {
+    /// All-Spark routing still joins all dense ranks, without expert owners.
+    pub(crate) fn fitq2_sets<const N: usize>(sets: Vec<[crate::shared::memory::push_fitq2::RtxSet; N]>) -> Option<Self> {
         (!sets.is_empty()).then(|| Self::Sets(sets.into_iter()
             .map(|pair| Self::Fitq2(Box::new(pair))).collect()))
     }
@@ -477,8 +477,12 @@ impl CoordinatorExperts {
                 for set in sets { set.validate_ranks(gpus)?; }
             }
             Self::Fitq2(ranks) => {
-                ensure!(gpus == 2, "FITQ TP2 requires two RTX ranks");
-                ranks[0].check_pair(&ranks[1])?;
+                ensure!(ranks.len() == gpus, "FITQ expert and dense rank counts differ");
+                match ranks.as_ref() {
+                    [whole] => whole.check_whole()?,
+                    [left, right] => left.check_pair(right)?,
+                    _ => anyhow::bail!("FITQ requires one or two RTX ranks"),
+                }
             }
             Self::Tp2 { budgets, .. } => ensure!(gpus == 2 && budgets.len() == gpus,
                 "coordinator TP2 budgets require two ranks"),
@@ -519,7 +523,7 @@ impl CoordinatorExperts {
                 Ok(plans)
             }),
             Self::Fitq2(ranks) => {
-                let set = ranks.get(gpu).context("FITQ TP2 rank out of range")?;
+                let set = ranks.get(gpu).context("FITQ rank out of range")?;
                 Ok(vec![CoordinatorExpertPlan::fitq2(set.clone(), gpu)?])
             }
             Self::Qwen4Moe { sources, ranks } => {

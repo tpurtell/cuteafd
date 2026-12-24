@@ -1,4 +1,4 @@
-//! TP2 core delivery. Bind committed arena views without reopening the checkpoint.
+//! Coordinator core delivery. Bind committed arena views without reopening the checkpoint.
 use super::*;
 use crate::shared::{
     memory::{
@@ -16,11 +16,12 @@ fn select(
     view: &CheckpointView,
     card: &DenseCard,
     rank: usize,
+    gpus: usize,
     context: usize,
 ) -> Result<BTreeMap<String, Selection>> {
     let cfg = &catalog.cfg;
     let mut selections = BTreeMap::new();
-    for fill in fills(catalog, view, card, rank, 2)? {
+    for fill in fills(catalog, view, card, rank, gpus)? {
         match fill {
             Fill::Slice {
                 region,
@@ -119,16 +120,16 @@ pub struct Delivered<'d> {
     pub routed: Vec<ReadyArena<'d>>,
 }
 
-pub struct Group<'a> {
+pub struct Group<'a, const N: usize> {
     launch: &'a Launch,
     expected: BTreeMap<String, Vec<usize>>,
 }
 
-impl<'a> Group<'a> {
+impl<'a, const N: usize> Group<'a, N> {
     pub fn new(launch: &'a Launch) -> Result<Self> {
         ensure!(
-            launch.dense.cards.len() == 2 && launch.shape.gpus == 2,
-            "GLM-5.4 group requires TP2"
+            matches!(N, 1 | 2) && launch.dense.cards.len() == N && launch.shape.gpus == N,
+            "GLM-5.4 group size differs from launch"
         );
         let expected = launch
             .catalog
@@ -150,13 +151,13 @@ impl<'a> Group<'a> {
         let mut staging =
             launch
                 .catalog
-                .dense_staging(view, rank, 2, AttentionPlacement::Context)?;
+                .dense_staging(view, rank, N, AttentionPlacement::Context)?;
         staging.retain(|p| rank == 0 || p.record_name != catalog::HEAD);
         ensure!(
             staging == card.staging,
             "GLM-5.4 group staging differs from launch"
         );
-        select(&launch.catalog, view, card, rank, launch.shape.context)
+        select(&launch.catalog, view, card, rank, N, launch.shape.context)
     }
 
     fn contract<'c>(
@@ -171,11 +172,11 @@ impl<'a> Group<'a> {
         }
     }
 
-    fn layouts(&self) -> [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; 2] {
+    fn layouts(&self) -> [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N] {
         std::array::from_fn(|rank| self.launch.dense.cards[rank].arena.clone())
     }
 
-    pub fn demand(&self) -> Result<[push_fitq2_dense::DenseHostDemand; 2]> {
+    pub fn demand(&self) -> Result<[push_fitq2_dense::DenseHostDemand; N]> {
         push_fitq2_dense::host_demand(
             &self.launch.view,
             &self.layouts(),
@@ -187,10 +188,10 @@ impl<'a> Group<'a> {
         self,
         admission: SparkAdmission,
         peers: &[SocketAddr],
-        devices: [Device<'d>; 2],
-        admitted_host: [usize; 2],
-        sets: Vec<[RtxSet; 2]>,
-    ) -> Result<[Delivered<'d>; 2]> {
+        devices: [Device<'d>; N],
+        admitted_host: [usize; N],
+        sets: Vec<[RtxSet; N]>,
+    ) -> Result<Vec<Delivered<'d>>> {
         let count = sets.len();
         let delivered = admission.load_fitq2_core_routed(
             peers,
@@ -202,9 +203,7 @@ impl<'a> Group<'a> {
             sets,
             self.launch.bank.tile_order,
         )?;
-        let [first, second] = delivered
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("GLM-5.4 group did not deliver both cards"))?;
+        ensure!(delivered.len() == N, "GLM-5.4 group rank count changed");
         let adopt = |rank: usize,
                      owners: crate::shared::memory::push_fitq2_exact::CoordinatorWeights<'d>|
          -> Result<_> {
@@ -232,7 +231,11 @@ impl<'a> Group<'a> {
                 routed: owners.routed,
             })
         };
-        Ok([adopt(0, first)?, adopt(1, second)?])
+        delivered
+            .into_iter()
+            .enumerate()
+            .map(|(rank, owners)| adopt(rank, owners))
+            .collect()
     }
 }
 
@@ -250,7 +253,7 @@ fn group_prices_both_cards_from_the_selected_package() -> Result<()> {
         br#"{"me":"test"}"#,
         XattrFlags::empty(),
     )?;
-    let group = Group::new(launch)?;
+    let group = Group::<2>::new(launch)?;
     ensure!(group.demand().is_err());
     setxattr(
         launch.view.snapshot().join("model.safetensors"),

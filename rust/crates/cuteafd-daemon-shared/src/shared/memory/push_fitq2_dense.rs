@@ -800,11 +800,12 @@ fn rank_recipe(
     view: &CheckpointView,
     layout: &WeightArenaLayout,
     rank: usize,
+    ranks: usize,
     contract: Option<&DenseContract<'_>>,
 ) -> Result<Recipe> {
     let mut projections = Vec::new();
     if let Some(c) = contract {
-        for p in plan_dense_staging(view, c.expected, c.widths, rank, 2, c.split)? {
+        for p in plan_dense_staging(view, c.expected, c.widths, rank, ranks, c.split)? {
             if p.ranks == 1
                 && p.arena_regions()
                     .iter()
@@ -826,16 +827,17 @@ pub struct DenseHostDemand {
     pub staging: HostStaging,
 }
 
-/// Retained dense host demand for concurrent TP2 ranks, excluding the transport ring.
+/// Retained dense host demand for concurrent coordinator ranks, excluding the transport ring.
 /// Preparation independently checks these bounds before constructing each receiver.
-pub fn host_demand(
+pub fn host_demand<const N: usize>(
     view: &CheckpointView,
-    layouts: &[WeightArenaLayout; 2],
+    layouts: &[WeightArenaLayout; N],
     contract: Option<&DenseContract<'_>>,
-) -> Result<[DenseHostDemand; 2]> {
-    let mut demand = [DenseHostDemand::default(); 2];
+) -> Result<[DenseHostDemand; N]> {
+    ensure!(matches!(N, 1 | 2), "FITQ requires one or two RTX ranks");
+    let mut demand = [DenseHostDemand::default(); N];
     for (rank, layout) in layouts.iter().enumerate() {
-        let recipe = rank_recipe(view, layout, rank, contract)?;
+        let recipe = rank_recipe(view, layout, rank, N, contract)?;
         let (_, _, staging) = recipe.price(layout)?;
         staging.bytes()?;
         demand[rank] = DenseHostDemand {
@@ -867,15 +869,15 @@ impl DenseHostDemand {
 
 type Pair<'a, 'd> = Combined<Receiver<'a, 'd>, Receiver<'a, 'd>>;
 
-pub(crate) fn prepare_packed<'a, 'd>(
+pub(crate) fn prepare_packed<'a, 'd, const N: usize>(
     view: &CheckpointView,
-    layouts: [WeightArenaLayout; 2],
-    packed: [PackedPlan; 2],
-    devices: [Device<'d>; 2],
+    layouts: [WeightArenaLayout; N],
+    packed: [PackedPlan; N],
+    devices: [Device<'d>; N],
     contract: Option<DenseContract<'_>>,
-    budgets: [usize; 2],
-    outputs: &'a mut [Option<ReadyArena<'d>>; 2],
-    exact: &'a mut [Option<ReadyArena<'d>>; 2],
+    budgets: [usize; N],
+    outputs: &'a mut [Option<ReadyArena<'d>>; N],
+    exact: &'a mut [Option<ReadyArena<'d>>; N],
 ) -> Result<(Vec<DensePlan>, Vec<Pair<'a, 'd>>)> {
     let mut admitted = Vec::new();
     for (rank, (layout, pack)) in layouts.into_iter().zip(packed).enumerate() {
@@ -883,7 +885,7 @@ pub(crate) fn prepare_packed<'a, 'd>(
             pack.matches_snapshot(view) && pack.layout().id() != layout.id(),
             "invalid FITQ packed arena identity"
         );
-        let recipe = rank_recipe(view, &layout, rank, contract.as_ref())?;
+        let recipe = rank_recipe(view, &layout, rank, N, contract.as_ref())?;
         let (arena, coverage, staging) = recipe.price(&layout)?;
         let demand = DenseHostDemand {
             tail: recipe.tail,
@@ -940,18 +942,18 @@ pub(crate) fn prepare_packed<'a, 'd>(
     Ok(ranks.into_iter().unzip())
 }
 
-pub(crate) fn prepare<'a, 'd>(
+pub(crate) fn prepare<'a, 'd, const N: usize>(
     view: &CheckpointView,
-    layouts: [WeightArenaLayout; 2],
-    devices: [Device<'d>; 2],
+    layouts: [WeightArenaLayout; N],
+    devices: [Device<'d>; N],
     contract: Option<DenseContract<'_>>,
-    budgets: [usize; 2],
-    outputs: &'a mut [Option<ReadyArena<'d>>; 2],
+    budgets: [usize; N],
+    outputs: &'a mut [Option<ReadyArena<'d>>; N],
 ) -> Result<(Vec<DensePlan>, Vec<Receiver<'a, 'd>>)> {
     let mut ranks = Vec::new();
     for (rank, (layout, out)) in layouts.into_iter().zip(outputs).enumerate() {
         ranks.push(
-            rank_recipe(view, &layout, rank, contract.as_ref())?.prepare(
+            rank_recipe(view, &layout, rank, N, contract.as_ref())?.prepare(
                 layout,
                 devices[rank],
                 out,

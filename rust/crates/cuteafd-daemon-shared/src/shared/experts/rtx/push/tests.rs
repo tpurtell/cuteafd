@@ -1538,6 +1538,6 @@ fn fixture_credentials(rank: usize) -> Result<Credentials> {
 
 #[test]
 fn fitq2_all_spark_routing_omits_coordinator_expert_sets() {
-    assert!(CoordinatorExperts::fitq2_sets(Vec::new()).is_none());
+    assert!(CoordinatorExperts::fitq2_sets::<2>(Vec::new()).is_none());
     assert!(CoordinatorExperts::Sets(Vec::new()).validate_ranks(2).is_err());
 }

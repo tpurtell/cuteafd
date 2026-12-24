@@ -122,7 +122,11 @@ impl Planned {
     fn prepare_transfer(&mut self, policy: push::PushPolicy, ids: &[i32]) -> Result<Option<group::Transfer>> {
         Ok(policy.plan(|| {
             ensure!(!self.on_sparks().is_empty(), "GLM-5.4 SparkNest push requires routed layers on Sparks");
-            self.admit_transfer(ids.try_into()?)
+            match ids {
+                &[id] => self.admit_transfer([id]).map(group::Transfer::Single),
+                &[a, b] => self.admit_transfer([a, b]).map(group::Transfer::Pair),
+                _ => anyhow::bail!("GLM-5.4 requires one or two RTX devices"),
+            }
         })?)
     }
 
@@ -230,12 +234,12 @@ pub struct Runtime<'r, 'a> {
     pub check_usage: &'r dyn Fn() -> Result<()>,
 }
 
-// The shared FITQ group commits two coordinator ranks and the active Spark ranks together.
+// The shared FITQ group commits all coordinator ranks and the active Spark ranks together.
 fn main_snapshot(snapshot: &std::path::Path, devices: &[i32], peers: usize) -> Result<push::PushPolicy> {
     let policy = push::PushPolicy::for_snapshot(snapshot)?;
     if policy == push::PushPolicy::Required {
-        ensure!(devices.len() == 2 && peers > 0,
-            "GLM-5.4 main snapshot {} requires SparkNest push with two RTX devices and active Sparks", snapshot.display());
+        ensure!(matches!(devices.len(), 1 | 2) && peers > 0,
+            "GLM-5.4 main snapshot {} requires SparkNest push with one or two RTX devices and active Sparks", snapshot.display());
     }
     Ok(policy)
 }
@@ -298,7 +302,10 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
             // The group starts the Sparks itself, with coordinator streams attached.
             let admission = admission.context("GLM-5.4 push requires Spark admission")?;
             let media = start_media()?;
-            let owners = planned.push_engine(transfer, admission, &programs, devices.as_slice().try_into()?, &args.peers)?;
+            let owners = match transfer {
+                group::Transfer::Single(rx) => planned.push_engine(rx, admission, &programs, devices.as_slice().try_into()?, &args.peers)?,
+                group::Transfer::Pair(rx) => planned.push_engine(rx, admission, &programs, devices.as_slice().try_into()?, &args.peers)?,
+            };
             (media, owners)
         }
         None => {
@@ -374,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn main_snapshot_requires_tp2_and_sparks_only_in_namespace() -> Result<()> {
+    fn main_snapshot_requires_cards_and_sparks_only_in_namespace() -> Result<()> {
         let root = tempfile::tempdir()?;
         let snapshot = root.path().join("model");
         std::fs::create_dir(&snapshot)?;
@@ -384,7 +391,10 @@ mod tests {
         setxattr(root.path(), identity, br#"{"me":"test"}"#, XattrFlags::empty())?;
         assert_eq!(main_snapshot(&snapshot, &[0, 1], 2)?, push::PushPolicy::Required);
         assert!(main_snapshot(&snapshot, &[0, 1], 0).is_err());
-        let error = main_snapshot(&snapshot, &[0], 2).unwrap_err();
+        assert_eq!(main_snapshot(&snapshot, &[1], 2)?, push::PushPolicy::Required);
+        assert_eq!(main_snapshot(&snapshot, &[0], 4)?, push::PushPolicy::Required);
+        assert!(main_snapshot(&snapshot, &[0], 0).is_err());
+        let error = main_snapshot(&snapshot, &[0, 1, 2], 2).unwrap_err();
         assert!(error.to_string().contains("requires SparkNest push"), "{error:#}");
 
         setxattr(root.path(), identity, b"broken", XattrFlags::empty())?;
