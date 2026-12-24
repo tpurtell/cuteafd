@@ -2,6 +2,7 @@
 runs seven, and neither it nor the logit correction's programs touch anything behind their operands."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -119,16 +120,28 @@ def copy(target, source, size):
     assert result[0] == d.CUresult.CUDA_SUCCESS, result
 
 
-def run_guarded(torch, program, operands, scalars, want, short):
-    """The same launch with an unmapped page behind each operand; operand `short` lacks its last row."""
+def run_guarded(torch, launch, operands, scalars, want, short):
+    """The same launch with an unmapped page behind each operand. If operand `short` lacks its last row, the launch itself
+    must fault: that is decided before anything is read back."""
+    import cuda.bindings.driver as d
     tensors = [t.contiguous() for group in operands for t in group]
     inputs, outputs = len(operands[0]), len(operands[1])
     held = [guarded(torch, t.nbytes - (t.nbytes // scalars[0] if index == short else 0)) for index, t in enumerate(tensors)]
     for target, tensor in list(zip(held, tensors))[:inputs]:
         copy(target, tensor, target.size)
-    print("guarded launch", flush=True)
-    program.launch(*held, scalars=scalars)
-    torch.cuda.synchronize()
+    before = d.cuCtxSynchronize()[0]
+    assert before == d.CUresult.CUDA_SUCCESS, f"before the launch: {before!r}"
+    failed = None
+    try:
+        launch(*held, scalars=scalars)
+    except Exception as error:  # a later kernel of the program can meet the fault of an earlier one
+        failed = error
+    after = d.cuCtxSynchronize()[0]
+    if short >= 0:
+        assert after == d.CUresult.CUDA_ERROR_ILLEGAL_ADDRESS, f"no access fault in the launch: {after!r}, {failed!r}"
+        print("launch faulted", flush=True)
+        os._exit(0)  # the CUDA context is gone
+    assert failed is None and after == d.CUresult.CUDA_SUCCESS, f"{after!r}, {failed!r}"
     for target, expected in zip(held[inputs:inputs + outputs], want):
         got = torch.empty_like(expected)
         copy(got, target, expected.nbytes)
@@ -139,7 +152,7 @@ def run_guarded(torch, program, operands, scalars, want, short):
 def check(kind, tag, tp, splits, short):
     """One case in a process of its own: a fault ends the CUDA context."""
     torch, exporter, hy4 = modules()
-    if kind == "attention":
+    if kind in ("attention", "no-op"):
         case = attention_case(torch, exporter, hy4, tag, tp)
 
         def launch(first, rows):
@@ -152,7 +165,8 @@ def check(kind, tag, tp, splits, short):
         for index, whole in enumerate(want):
             joined = torch.cat([part[index] for part in parts])
             assert torch.equal(whole.view(torch.uint8), joined.view(torch.uint8)), ("attn", "lse")[index]
-        run_guarded(torch, case.program, attention_operands(torch, case, 0, ROWS), (ROWS, ROWS, WIDTH, splits), want, short)
+        guarded_launch = case.program.launch if kind == "attention" else lambda *operands, scalars: None
+        run_guarded(torch, guarded_launch, attention_operands(torch, case, 0, ROWS), (ROWS, ROWS, WIDTH, splits), want, short)
     else:
         from b12x.integration.cuteafd.pointwise import compile_gated_residual_bf16_aot
         generator = torch.Generator(device="cuda").manual_seed(1237)
@@ -175,7 +189,7 @@ def check(kind, tag, tp, splits, short):
                 assert torch.equal(want[0], exact), rows
             else:
                 assert (want[0] - exact).abs().max() < 1e-3, rows
-            run_guarded(torch, program, (inputs, [out], []), (rows,), want, short)
+            run_guarded(torch, program.launch, (inputs, [out], []), (rows,), want, short)
     print("guarded ok", flush=True)
 
 
@@ -198,11 +212,20 @@ def test_the_logit_correction_stays_within_its_rows(kind):
 
 
 # The output one row short, and with 16 splits the scratch.
-@pytest.mark.parametrize("tag, splits, short", [("bf16", 1, 5), ("i8", 1, 5), ("bf16", 16, 7), ("i8", 16, 7)])
+SHORT = [("bf16", 1, 5), ("i8", 1, 5), ("bf16", 16, 7), ("i8", 16, 7)]
+
+
+@pytest.mark.parametrize("tag, splits, short", SHORT)
 def test_one_missing_row_faults(tag, splits, short):
     done = in_process("attention", tag, 1, splits, short)
-    assert done.returncode != 0 and "guarded launch" in done.stdout and "guarded ok" not in done.stdout, done.stdout
-    assert "CUDA" in done.stderr, done.stderr[-2500:]
+    assert done.returncode == 0 and "launch faulted" in done.stdout, done.stdout[-500:] + done.stderr[-2500:]
+
+
+@pytest.mark.parametrize("tag, splits, short", SHORT)
+def test_a_launch_that_writes_nothing_is_no_fault(tag, splits, short):
+    done = in_process("no-op", tag, 1, splits, short)
+    assert done.returncode != 0 and "launch faulted" not in done.stdout, done.stdout
+    assert "no access fault in the launch" in done.stderr and "CUDA_SUCCESS" in done.stderr, done.stderr[-2500:]
 
 
 if __name__ == "__main__":
