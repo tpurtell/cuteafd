@@ -6,6 +6,7 @@ pub mod memory;
 pub mod programs;
 pub mod schedule;
 pub mod tables;
+pub mod weights;
 pub mod window;
 
 #[cfg(test)]
