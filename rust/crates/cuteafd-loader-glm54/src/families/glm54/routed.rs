@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
+use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions};
 use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::{code_kind, SlotKernel}};
 use cuteafd_loader_placement::formats::fitq2::{
     fitq2_layer_codes, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging,
@@ -20,7 +20,13 @@ use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy, Request};
 use cuteafd_loader_placement::serving_capacity::{
     exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout,
 };
-use cuteafd_loader_plan::plan::fitq_bank::{load_installed_manifests, package_root_beside, RoutedLayout, TileOrder};
+use cuteafd_loader_plan::plan::{
+    fitq_bank::{
+        load_installed_manifests, offline_capacity_manifest, package_root_beside, pkg_root_has_spark_layouts,
+        spark_program_workspace_bound, OfflineRecipe, RoutedLayout, TileOrder,
+    },
+    spark_executions::admit_family,
+};
 
 use super::{catalog, Catalog, LayerPlan};
 
@@ -58,6 +64,9 @@ pub struct RoutedBank {
     pub sparks: usize,
     pub rows: usize,
     pub tile_order: ExpertTileOrder,
+    /// This build holds the Sparks' layouts. Without them each Spark checks its own, and
+    /// [`Self::spark_workspace`] bounds what they allocate.
+    pub sparks_installed: bool,
 }
 
 impl RoutedBank {
@@ -78,13 +87,33 @@ impl RoutedBank {
         let capacities = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
         let mut order = TileOrder::default();
         layout(routed, cards, false).check_programs(&package.join(card_layout(cards)), &capacities, PROGRAMS, &mut order)?;
+        let sparks_installed = pkg_root_has_spark_layouts(&package, sparks)?;
+        for rank in (0..sparks).filter(|_| sparks_installed) {
+            layout(routed, sparks, true).check_programs(&package.join(spark_layout(sparks, rank)), &capacities, PROGRAMS, &mut order)?;
+        }
         let tile_order = order.get().context("no expert program was checked")?;
-        Ok(Self { package, routed, cards, sparks, rows, tile_order })
+        Ok(Self { package, routed, cards, sparks, rows, tile_order, sparks_installed })
     }
 
     /// The programs of every card.
     pub fn card_dir(&self) -> PathBuf {
         self.package.join(card_layout(self.cards))
+    }
+
+    /// The programs of one Spark, if this build holds them.
+    pub fn spark_dir(&self, rank: usize) -> PathBuf {
+        self.package.join(spark_layout(self.sparks, rank))
+    }
+
+    /// What the executions of one Spark allocate: exact from its layout, else from the exporter's recipe.
+    pub fn spark_workspace(&self, rank: usize, executions: &SparkExecutions) -> Result<SparkWorkspaceBytes> {
+        ensure!(rank < self.sparks, "Spark {rank} of {}", self.sparks);
+        spark_program_workspace_bound(GEOMETRY, executions, PROGRAMS, |capacities| {
+            if self.sparks_installed { return load_installed_manifests(&self.spark_dir(rank), capacities, PROGRAMS); }
+            let rank = layout(self.routed, self.sparks, true);
+            Ok(capacities.iter().map(|&capacity| offline_capacity_manifest(GEOMETRY, OfflineRecipe::Slots { spark: true },
+                rank.width, rank.experts, capacity, PROGRAMS.slot_kernel(capacity) == SlotKernel::A8Prefill)).collect())
+        })
     }
 
     /// What the programs of one card allocate: scratch, and the replies.
@@ -113,15 +142,22 @@ impl RoutedBank {
     }
 }
 
+/// The executions a Spark binds for decode steps of up to `decode_rows` rows and `waves` prefill units of `rows` rows. A
+/// looped layer sends two waves per step, one after the other, so it needs no more of them.
+pub fn spark_executions(rows: usize, decode_rows: usize, waves: usize) -> Result<SparkExecutions> {
+    let exports = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), 4096)?;
+    let executions = admit_family(crate::plan::ID, &exports, Some(decode_rows.try_into()?), rows as u64, waves as u64)?;
+    PROGRAMS.check_spark_executions(&executions)?;
+    Ok(executions)
+}
+
 /// Refuses a number of Sparks that can't hold the experts or has no programs. The coordinator and every Spark check it.
 pub fn check_sparks(sparks: usize) -> Result<()> {
     match sparks {
-        0 => Ok(()),
+        0 | 2 | 4 => Ok(()),
         1 => bail!("GLM-5.4's experts do not fit on 1 Spark; they run on {SPARK_WORLDS:?} Sparks"),
         3 => bail!("GLM-5.4's experts do not run on 3 Sparks: 2048 columns make 16 blocks of 128, which 3 Sparks can't \
             share evenly, and FITQ 2.0 packages are only split evenly; they run on {SPARK_WORLDS:?} Sparks"),
-        2 | 4 => bail!("GLM-5.4's experts run in INT8 only, and Sparks have no INT8 decode programs for them yet (#1105); \
-            keep every expert layer on the cards"),
         _ => bail!("GLM-5.4's experts run on {SPARK_WORLDS:?} Sparks, not on {sparks}"),
     }
 }
@@ -184,6 +220,8 @@ pub fn package_name(routed: Fitq2RoutedPrograms) -> String {
 }
 
 fn card_layout(cards: usize) -> String { format!("rtx-tp{cards}") }
+
+fn spark_layout(sparks: usize, rank: usize) -> String { format!("tp{sparks}-rank{rank}") }
 
 fn layout(routed: Fitq2RoutedPrograms, world: usize, spark: bool) -> RoutedLayout {
     RoutedLayout {

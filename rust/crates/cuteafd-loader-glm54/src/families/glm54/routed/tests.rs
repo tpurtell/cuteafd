@@ -31,7 +31,7 @@ fn open(launch: &RoutedRequest<'_>) -> Result<RoutedBank> {
 #[test]
 fn every_step_runs_int8_programs() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let programs = testing::write_programs(dir.path(), package().catalog.routed_programs(&package().view)?, &[1, 2]);
+    let programs = testing::write_programs(dir.path(), package().catalog.routed_programs(&package().view)?, &[1, 2], &[]);
     let mut workspaces = Vec::new();
     for cards in [1, 2] {
         let bank = open(&RoutedRequest { cards, ..launch(&programs) })?;
@@ -51,7 +51,7 @@ fn every_step_runs_int8_programs() -> Result<()> {
 #[test]
 fn what_has_no_int8_program_is_refused_by_name() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let programs = testing::write_programs(dir.path(), package().catalog.routed_programs(&package().view)?, &[1]);
+    let programs = testing::write_programs(dir.path(), package().catalog.routed_programs(&package().view)?, &[1], &[]);
     let refused = |change: &dyn Fn(&mut RoutedRequest<'_>)| {
         let mut launch = launch(&programs);
         change(&mut launch);
@@ -65,9 +65,7 @@ fn what_has_no_int8_program_is_refused_by_name() -> Result<()> {
         (&|l| l.cards = 3, "1 or 2 cards"),
         (&|l| l.cards = 2, "rtx-tp2"),
         (&|l| l.sparks = 1, "do not fit on 1 Spark"),
-        (&|l| l.sparks = 2, "no INT8 decode programs for them yet (#1105)"),
         (&|l| l.sparks = 3, "3 Sparks can't share evenly"),
-        (&|l| l.sparks = 4, "no INT8 decode programs for them yet (#1105)"),
         (&|l| l.sparks = 5, "[2, 4] Sparks, not on 5"),
     ] {
         let error = refused(change);
@@ -111,7 +109,7 @@ fn codes_without_an_int8_decode_are_refused_by_name() {
 #[test]
 fn a_layer_takes_the_same_room_whether_it_runs_once_or_twice() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let programs = testing::write_programs(dir.path(), package().catalog.routed_programs(&package().view)?, &[1, 2]);
+    let programs = testing::write_programs(dir.path(), package().catalog.routed_programs(&package().view)?, &[1, 2], &[]);
     // Half the experts at 4 bits, half at 3.5: three matrices of 6144 x 2048 each.
     let tiles = 256 * 3 * 6144 * 2048 / 8 * 15 / 4;
     for cards in [1, 2] {
@@ -157,4 +155,35 @@ fn calls_in_a_row_take_different_buffers() {
     odd.loops.layers = 27;
     let error = check_buffer_turns(catalog, &LayerPlan::new(&odd)).unwrap_err().to_string();
     assert!(error.contains("logical layers 52 and 53 call the experts of layers 52 and 26 in a row"), "{error}");
+}
+
+/// The same launch with the Sparks' layouts in this build and without them, where the bound must cover the layouts.
+#[test]
+fn sparks_run_the_same_int8_programs_for_both_calls_of_a_layer() -> Result<()> {
+    let [with, without] = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let routed = package().catalog.routed_programs(&package().view)?;
+    let installed = testing::write_programs(with.path(), routed, &[1], &SPARK_WORLDS);
+    let bare = testing::write_programs(without.path(), routed, &[1], &[]);
+    let executions = spark_executions(4096, 64, 2)?;
+    assert!(executions.decode.iter().all(|lane| lane.compiled_capacity == 64), "{executions:?}");
+    for sparks in SPARK_WORLDS {
+        let here = open(&RoutedRequest { sparks, ..launch(&installed) })?;
+        let there = open(&RoutedRequest { sparks, ..launch(&bare) })?;
+        assert!(here.sparks_installed && !there.sparks_installed);
+        for rank in 0..sparks {
+            assert_eq!(here.spark_dir(rank), here.package.join(format!("tp{sparks}-rank{rank}")));
+            assert_eq!(here.spark_workspace(rank, &executions)?, there.spark_workspace(rank, &executions)?);
+        }
+        assert!(here.spark_workspace(sparks, &executions).is_err());
+    }
+    // No execution of a decode step may be wider than the INT8 decode.
+    assert!(spark_executions(4096, 80, 1).is_err());
+    let refused = |sparks| format!("{:#}", open(&RoutedRequest { sparks, ..launch(&installed) }).unwrap_err());
+    let package = with.path().join("exl3").join(package_name(routed));
+    std::fs::remove_dir_all(package.join("tp4-rank3/m64-a8-decode"))?;
+    assert!(refused(4).contains("missing Spark A8 program") && refused(4).contains("tp4-rank3/m64-a8-decode"), "{}", refused(4));
+    open(&RoutedRequest { sparks: 2, ..launch(&installed) })?;
+    std::fs::remove_dir_all(package.join("tp2-rank1"))?;
+    assert!(refused(2).contains("tp2-rank1"));
+    Ok(())
 }

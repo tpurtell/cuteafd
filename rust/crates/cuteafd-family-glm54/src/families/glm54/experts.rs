@@ -1,8 +1,11 @@
-//! The routed experts on the cards. [`RoutedBank`] decides which programs run; everything here is checked against it
+//! The routed experts on the cards, and the admission of the Sparks that hold the rest. [`RoutedBank`] decides which programs run; everything here is checked against it
 //! before a byte is allocated. Experts are held once per physical layer, whichever cycle calls them.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_loader_glm54::families::glm54::{routed::{calls, RoutedBank, GEOMETRY, PROGRAMS}, LayerPlan};
-use cuteafd_loader_placement::{formats::fitq2::RoutedLayerStaging, plan::checkpoint::CheckpointView, V41Exl3Layer};
+use cuteafd_loader_placement::{
+    formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::CheckpointView, V41Exl3Layer,
+};
+use cuteafd_transport::worker_selection::ModelAdmission;
 
 use crate::shared::{
     experts::rtx::{
@@ -10,6 +13,7 @@ use crate::shared::{
         RtxShard,
     },
     memory::device::Device,
+    placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission},
     prefill_pipeline::FfnRoute,
 };
 
@@ -52,6 +56,35 @@ pub fn mount_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Rou
             check.required_budget_bytes)?;
         Ok(Some(weights.execution()?))
     }).collect()
+}
+
+/// The admission of the Sparks that hold physical `working.spark_layers`, each inside its budget. Every Spark derives
+/// the same package, sizes and layers from its own copy of the checkpoint.
+pub fn admit_sparks(view: &CheckpointView, bank: &RoutedBank, working: &SparkWorkingSet, model: ModelAdmission,
+    budgets: &[usize]) -> Result<SparkAdmission> {
+    let world = bank.sparks;
+    ensure!(world > 0 && working.spark_ranks == world && budgets.len() == world,
+        "{} Sparks and {} budgets for expert programs of {world}", working.spark_ranks, budgets.len());
+    ensure!(model.executions.capacity() as usize == bank.rows,
+        "the Sparks run batches of {} rows, and the programs were checked for {}", model.executions.capacity(), bank.rows);
+    let plans = (0..world).map(|rank| {
+        Ok(bank.spark_layers(view, rank, &working.spark_layers)?.into_iter().map(|(_, plan)| plan).collect())
+    }).collect::<Result<Vec<Vec<RoutedLayerStaging>>>>()?;
+    let packages: Vec<_> = (0..world).map(|rank| bank.spark_dir(rank)).collect();
+    if bank.sparks_installed {
+        let ranks: Vec<_> = (0..world).map(|rank| Fitq2SparkRankInput {
+            plans: &plans[rank], package: &packages[rank], device_budget: budgets[rank],
+        }).collect();
+        return SparkAdmission::plan_fitq2(view, GEOMETRY, working, world, model, PROGRAMS, &ranks)
+            .context("GLM-5.4 experts on Sparks");
+    }
+    let ranks = (0..world).map(|rank| Ok(Fitq2RemoteSparkRankInput {
+        plans: &plans[rank],
+        workspace_bound: bank.spark_workspace(rank, &model.executions)?,
+        device_budget: budgets[rank],
+    })).collect::<Result<Vec<_>>>()?;
+    SparkAdmission::plan_fitq2_remote_workers(view, GEOMETRY, working, world, model, PROGRAMS, &ranks)
+        .context("GLM-5.4 experts on Sparks")
 }
 
 /// Where each logical layer runs its FFN: on the cards if it is dense or if its physical layer is one of `cards`.

@@ -23,7 +23,7 @@ fn package() -> &'static Package {
 #[test]
 fn cards_hold_a_looped_layer_once_and_bind_the_planned_bytes() -> Result<()> {
     let Package { dir, view, catalog, plan } = package();
-    let programs = testing::write_programs(dir.path(), catalog.routed_programs(view)?, &[1, 2]);
+    let programs = testing::write_programs(dir.path(), catalog.routed_programs(view)?, &[1, 2], &[2, 4]);
     for cards in [1usize, 2] {
         let bank = RoutedBank::open(view, catalog, &RoutedRequest { programs: &programs, cards, sparks: 0, rows: 4096,
             decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
@@ -128,4 +128,32 @@ fn a_step_sends_each_expert_call_once() {
         .map(|layer| (layer.logical, layer.physical)).collect::<Vec<_>>();
     assert_eq!(calls, expected);
     assert_eq!(calls.len(), 103);
+}
+
+#[test]
+fn sparks_are_admitted_with_int8_decode_within_their_budget() -> Result<()> {
+    use cuteafd_core::{SparkEndpoint, SparkIngress};
+    use cuteafd_loader_glm54::families::glm54::routed::spark_executions;
+    let Package { view, catalog, .. } = package();
+    let build = tempfile::tempdir()?;
+    let programs = testing::write_programs(build.path(), catalog.routed_programs(view)?, &[1], &[]);
+    let model = |rows: usize, decode_rows: usize| ModelAdmission::for_clients(GEOMETRY, SparkEndpoint { ring_depth: None,
+        capacity: rows as u32, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
+        cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, spark_executions(rows, decode_rows, 1)?);
+    for sparks in [2usize, 4] {
+        let bank = RoutedBank::open(view, catalog, &RoutedRequest { programs: &programs, cards: 1, sparks, rows: 4096,
+            decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
+        // The looped layers are on the card, so the Sparks hold two separate ranges.
+        let working = SparkWorkingSet { rtx_layers: vec![26, 53], spark_layers: vec![3, 25, 54, 77], spark_ranks: sparks,
+            ..Default::default() };
+        let admit = |working: &SparkWorkingSet, model: ModelAdmission, budget: usize|
+            admit_sparks(view, &bank, working, model, &vec![budget; sparks]);
+        admit(&working, model(4096, 64)?, 110 << 30)?;
+        assert!(admit(&working, model(4096, 64)?, 1 << 30).is_err(), "a budget the experts do not fit in");
+        assert!(admit(&working, model(1024, 64)?, 110 << 30).is_err(), "programs checked for other batches");
+        let unsorted = SparkWorkingSet { spark_layers: vec![54, 3], ..working.clone() };
+        assert!(admit(&unsorted, model(4096, 64)?, 110 << 30).is_err(), "layers out of order");
+        assert!(admit_sparks(view, &bank, &working, model(4096, 64)?, &[110 << 30]).is_err(), "one budget");
+    }
+    Ok(())
 }
