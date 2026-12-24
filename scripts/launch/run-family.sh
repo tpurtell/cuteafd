@@ -2297,6 +2297,10 @@ if [[ "$family" == muse_glimmer && ( -z "$speculator" || "$speculator" == auto )
   speculator=dflash2
   echo "note: Muse-Glimmer drafts with DFlash-2 (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant); SPECULATOR=off disables it" >&2
 fi
+if [[ "$family" == glm54 && ( -z "$speculator" || "$speculator" == auto ) ]]; then
+  speculator=dflash2
+  echo "note: GLM-5.4 drafts with DFlash2 (Inferact/GLM-5.4-DFlash2); SPECULATOR=off disables it" >&2
+fi
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 # Ling-3.2-flash resolves SPECULATOR=auto after coordinator GPUs are known:
 # 1 RTX defaults to native MTP when layer-N eh_proj weights exist (#516);
@@ -2359,10 +2363,6 @@ if [[ -z "$speculator" ]]; then
   if [[ $speculator == off && $family == muse_spark ]]; then
     speculator=dflash2
     echo "note: Muse Spark drafts with DFlash2 ($default_drafter); SPECULATOR=off disables it" >&2
-  fi
-  if [[ $speculator == off && $family == glm54 ]]; then
-    speculator=dflash2
-    echo "note: GLM-5.4 drafts with DFlash2 ($default_drafter); SPECULATOR=off disables it" >&2
   fi
   if [[ $speculator == off && $family == step5 ]]; then
     speculator=mtp
