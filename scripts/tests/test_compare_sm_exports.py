@@ -2533,12 +2533,19 @@ def _recorded_exl3(monkeypatch, package, extra, output, compute):
     """`(target below output, construction)` of every export the placement worker runs for `extra`."""
     recorded = []
     monkeypatch.setitem(sys.modules, "package_exl3_aot", package)
-    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=lambda *args, **kwargs: None))
-    monkeypatch.setattr(compare_sm, "recorded_construction",
-                        lambda fn, target, width, experts, rows, bits, mode, topk, dtype, **options: recorded.append(
-                            (str(target.relative_to(output)), json.dumps(
-                                [width, experts, rows, topk, dtype, list(bits),
-                                 {k: v for k, v in options.items() if k != "compile_only"}], sort_keys=True))))
+    def record(target, width, experts, rows, bits, topk, dtype, options):
+        recorded.append((str(target.relative_to(output)), json.dumps(
+            [width, experts, rows, topk, dtype, list(bits),
+             {k: v for k, v in options.items() if k != "compile_only"}], sort_keys=True)))
+
+    def export(target, width, experts, rows, bits, mode, topk, dtype, **options):
+        record(target, width, experts, rows, bits, topk, dtype, options)
+
+    def export_slots(target, width, experts, rows, *, topk, output_dtype, **options):
+        record(target, width, experts, rows, package.FITQ_SLOT_CLASSES[options["slot_class"]], topk, output_dtype, options)
+
+    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=export, export_slots=export_slots))
+    monkeypatch.setattr(compare_sm, "recorded_construction", lambda fn, *args, **kwargs: fn(*args, **kwargs))
     compare_sm._export_exl3(extra, output, compute)
     return recorded
 
@@ -2608,6 +2615,25 @@ def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, t
         assert name == f"m{rows}" + ("-a8" if options.get("activations") == "a8" else "")
         if rows == 16:
             assert "tile" not in options, (target, options)
+    shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
+    assert sorted(construction for _, construction in recorded) == sorted(shipped)
+
+
+@pytest.mark.parametrize("slot_class", ["M", "H"])
+def test_glm54_slot_placement_exports_match_the_package_build(monkeypatch, tmp_path, slot_class):
+    """GLM-5.4's 3-bit (class M) and 4-bit (class H) experts: every INT8 program the package ships, and no other."""
+    package = _fitq_package()
+    tag = package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES[slot_class]]
+    extra = _placement_extra(f"exl3/exl3-glm-k{tag}-fitq")
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+    targets = [f"{profile}/{name}" for profile in ("rtx-tp1", "rtx-tp2")
+               for name in (*(f"m{rows}-a8" for rows in (256, 1024, 2048, 2752, 4096)),
+                            *(f"m{rows}-a8-decode" for rows in package.FITQ_A8_DECODE_CAPACITIES))]
+    assert sorted(target for target, _ in recorded) == sorted(targets)
+    for target, construction in recorded:
+        width, *_, bits, options = json.loads(construction)
+        assert width == {"rtx-tp1": 2048, "rtx-tp2": 1024}[target.split("/")[0]]
+        assert bits == list(package.FITQ_SLOT_CLASSES[slot_class]) and options["slot_class"] == slot_class
     shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
 

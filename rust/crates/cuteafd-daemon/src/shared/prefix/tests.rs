@@ -74,6 +74,13 @@ struct Cli {
                     options.drafter_bytes = 256 << 20;
                     options.context_tokens = 32768;
                 }
+                "glm54" => {
+                    let inputs = testing::write_glm54_planner_inputs(dir.path(), |_| "fq4");
+                    options.workspace_manifest = Some(inputs.programs);
+                    options.glm5_drafter_snapshot = Some(inputs.drafter);
+                    options.context_tokens = 32768;
+                    placement = ExpertPlacement::from_spark_ranks(4);
+                }
                 "muse_spark" => {
                     // This fixture pins a 32K diagnostic pool; the shared
                     // contract correctly refuses a larger compiled context.
@@ -89,20 +96,6 @@ struct Cli {
                     options.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2];
                     options.head_split = true;
                     placement = ExpertPlacement::from_spark_ranks(6);
-                }
-                "glm54" => {
-                    use cuteafd_loader_glm54::families::glm54::{testing as package, Catalog};
-                    package::write_experts(dir.path(), |_| "fq3");
-                    let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(dir.path(),
-                        cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
-                    let catalog = Catalog::open(&view)?;
-                    let programs = dir.path().join("programs");
-                    std::fs::create_dir(&programs)?;
-                    options.workspace_manifest = Some(package::install(&programs, &catalog.cfg, catalog.routed_programs(&view)?, |_| 1 << 20));
-                    options.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES];
-                    options.context_tokens = 32768;
-                    options.glm5_drafter_disabled = true;
-                    placement = ExpertPlacement::from_spark_ranks(2);
                 }
                 "muse_glimmer" => {
                     testing::write_muse_glimmer_fixture(dir.path())?;
@@ -134,7 +127,7 @@ struct Cli {
                     assert_eq!(cuteafd_engine::media::EmbeddingCache::new(bytes).capacity(), bytes);
                     bytes as u64
                 };
-                let planned = if matches!(adapter.id(), "glm5_flash" | "muse_glimmer" | "qwen4_moe") {
+                let planned = if matches!(adapter.id(), "glm5_flash" | "glm54" | "muse_glimmer" | "qwen4_moe") {
                     use cuteafd_loader_placement::{placement::planner::Location, placement::planner::Phase};
                     let ledger = report.phase_ledger.as_ref().context("joint physical ledger")?;
                     let host = ledger.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
@@ -159,7 +152,7 @@ struct Cli {
                             assert_eq!(host_items, runtime, "muse_glimmer host_ledger and phase_ledger must agree");
                         }
                     } else {
-                        // `QwenEncoders::extend` prices `qwen.encoder.*.media` at `Lifetime::TARGET`
+                        // `QwenEncoders::extend` and `StillEncoder` (GLM-5.4) price the cache at `Lifetime::TARGET`
                         // (`PostTargetKv..Growth`), absent at `Phase::Load` and identical in `host_ledger`.
                         assert_eq!(owned(Phase::Load), zero_owned(Phase::Load),
                             "media cache must not exist during Load");
@@ -168,7 +161,7 @@ struct Cli {
                         }
                         let host_items = report.host_ledger.as_ref().context("host media ledger")?.items.iter()
                             .filter(|item| item.group == "media/embedding-cache").map(|item| item.bytes).sum::<u64>();
-                        assert_eq!(host_items, runtime, "qwen4_moe host_ledger and phase_ledger must agree");
+                        assert_eq!(host_items, runtime, "{} host_ledger and phase_ledger must agree", adapter.id());
                     }
                     owned(Phase::Ready) - zero_owned(Phase::Ready)
                 } else {
@@ -179,7 +172,7 @@ struct Cli {
             }
             covered.insert(adapter.id());
         }
-        assert_eq!(covered, std::collections::BTreeSet::from(["glm54", "glm5_flash", "mimo_v2", "muse_glimmer", "muse_spark", "qwen4", "qwen4_moe"]));
+        assert_eq!(covered, std::collections::BTreeSet::from(["glm5_flash", "glm54", "mimo_v2", "muse_glimmer", "muse_spark", "qwen4", "qwen4_moe"]));
         assert!(!cuteafd_loader_deepseek::plan::families::deepseek::DEEPSEEK_V41.media_cache_headroom());
         Ok(())
     }
