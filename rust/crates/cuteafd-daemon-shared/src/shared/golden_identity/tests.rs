@@ -244,7 +244,7 @@ fn cases_the_prompts_cannot_cover_are_refused() {
     // The shape checks' own needs do not stop a restore. A launch narrower than eight rows
     // still decodes eight rows per step, so its tokens must fill that step.
     for bad in [Cases { decode: 32, ..cases() }, Cases { prefill: 51, ..cases() }, Cases { prefill: 1390, ..cases() },
-        Cases { decode: 4, decode_rows: 4, ..cases() }, Cases { decode: 128, decode_rows: 0, ..cases() }] {
+        Cases { decode: 4, decode_rows: 8, ..cases() }, Cases { decode: 64, decode_rows: 3, ..cases() }, Cases { decode: 128, decode_rows: 0, ..cases() }] {
         assert!(bad.validate(true).is_err() && bad.validate(false).is_ok(), "{bad:?}");
     }
 }
@@ -263,6 +263,20 @@ fn a_wide_launch_checks_its_128_row_steps() -> Result<()> {
         "eager decode at 128 rows per step equals graph decode"] {
         assert!(names.contains(&name), "{name} missing from {names:?}");
     }
+    Ok(())
+}
+
+/// No step is wider than the launch allows, which the host model refuses.
+#[test]
+fn a_narrow_launch_runs_no_wider_step() -> Result<()> {
+    let narrow = Cases { decode_rows: 4, ..cases() };
+    narrow.validate(true)?;
+    let (mut host, mut report) = (Host::new(Fault::None), Report::default());
+    host.limit = 4;
+    shapes(&mut host, &narrow, &mut report)?;
+    assert!(report.failed().is_empty(), "{:?}", report.failed());
+    let names = report.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>();
+    assert!(names.contains(&"decode at 4 rows per step equals one row per step") && !names.iter().any(|name| name.contains("at 8 rows")), "{names:?}");
     Ok(())
 }
 

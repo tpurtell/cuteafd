@@ -1,5 +1,5 @@
 //! `cuteafd plan --layout` over a package that has headers only.
-use crate::families::glm54::placement::tests::package;
+use crate::families::glm54::{launch, placement::tests::package};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
 use cuteafd_loader_plan::plan::{layout::LayoutOptions, encoder::EncoderKind, testing::SimulatedHost, ExpertPlacement, MediaMode, PlanError, PlanInput, PlanOptions, PlanReport};
@@ -65,6 +65,11 @@ fn what_cannot_run_is_refused_by_name() {
         assert!(error.contains(part), "{part}: {error}");
     }
     println!("{error}");
+    // The server refuses the same, with the same function.
+    let error = refusal(&plan(1, 4, |options| options.layout.as_mut().unwrap().context_tokens = 1 << 21));
+    assert!(error.contains("has 1048576 positions, not 2097152"), "{error}");
+    assert!(launch::context(131072, 262144).is_err());
+    assert_eq!([0, 1000, 131072].map(|asked| launch::context(131072, asked).unwrap()), [131072, 1000, 131072]);
     // The shared inspection of the package comes before the family's own check, and says it too.
     let error = try_plan("fq4", 2, 3, |_| {}).unwrap_err().to_string();
     assert!(error.contains("for 3 Sparks"), "{error}");

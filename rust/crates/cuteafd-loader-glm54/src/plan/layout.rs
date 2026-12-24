@@ -3,7 +3,7 @@ use super::ID;
 use crate::families::glm54::{
     admission::{admit, gather, Cards, FactsRequest, TooSmall},
     draft::{self, DraftHome, DraftRequest},
-    launch::{Launch, LaunchRequest},
+    launch::{self, Launch, LaunchRequest},
     placement::{spark_location, Glm54Inputs},
     routed, Catalog,
 };
@@ -69,8 +69,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
     let checkpoint = input.checkpoint();
     let view = checkpoint.view.as_ref().context("GLM-5.4 needs a checkpoint view")?;
     let explicit_context = options.context_tokens > 0;
-    let longest = catalog.cfg.max_position_embeddings;
-    let context = if explicit_context { usize::try_from(options.context_tokens)?.min(longest) } else { longest };
+    let context = launch::context(catalog.cfg.max_position_embeddings, options.context_tokens.try_into()?)?;
     let sequences = usize::try_from(options.resolved_concurrency(ID))?;
     let sms = (0..gpus).map(|rank| options.coordinator_sms(rank)).collect::<Vec<_>>();
     let catalog = Arc::new(Catalog { cfg: catalog.cfg.clone().with_kv_cache(options.mla_kv), tensors: catalog.tensors.clone() });

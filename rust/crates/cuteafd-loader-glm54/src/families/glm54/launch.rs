@@ -22,6 +22,12 @@ pub fn check_decode_graphs(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// The context that a launch is built for: all positions of the model, or as many as `requested`; 0 asks for none in particular.
+pub fn context(longest: usize, requested: usize) -> Result<usize> {
+    ensure!(requested <= longest, "GLM-5.4 has {longest} positions, not {requested}; set MAX_CONTEXT_TOKENS to auto or to no more than that");
+    Ok(if requested == 0 { longest } else { requested })
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LaunchRequest<'a> {
     /// The installed `PROGRAMS.json`; the experts' programs lie beside it.

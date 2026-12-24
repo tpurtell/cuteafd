@@ -180,9 +180,9 @@ impl Cases {
     fn validate_shapes(&self) -> Result<()> {
         ensure!(!self.prompts.is_empty() && self.waves > 0 && self.decode_rows > 0,
             "the identity checks need prompts, waves and decode rows");
-        // Each width's first step is full, so every advertised width runs.
-        let widest = self.decode_rows.max(NARROW_ROWS);
-        ensure!(self.decode >= widest, "{} decode rows do not fill one {widest}-row step", self.decode);
+        // The first step is full, so the advertised width runs.
+        ensure!(self.decode >= self.decode_rows, "{} decode rows do not fill one {}-row step", self.decode, self.decode_rows);
+        ensure!(self.prompts.len() <= self.decode_rows, "a batch of {} prompts does not fit a step of {} rows", self.prompts.len(), self.decode_rows);
         ensure!(self.prefilled(self.prompts.len() - 1) > 0, "{} prefilled rows leave none for every prompt", self.prefill);
         for (i, prompt) in self.prompts.iter().enumerate() {
             ensure!(prompt.len() >= self.prefilled(i) + self.decode, "prompt {i} has {} tokens, the checks read {}",
@@ -268,6 +268,8 @@ pub fn shapes<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Report) -> 
         (NARROW_ROWS, Route::Served, format!("decode at {NARROW_ROWS} rows per step equals one row per step")),
         (cases.decode_rows, Route::Served, format!("decode at {} rows per step equals one row per step", cases.decode_rows)),
         (cases.decode_rows, Route::Eager, format!("eager decode at {} rows per step equals {served} decode", cases.decode_rows))] {
+        // Fewer DECODE_ROWS than that have no such step.
+        if width > cases.decode_rows { continue; }
         // A wide step runs once per decode, so its graphs replay only in a later decode.
         let mut found = Vec::new();
         for attempt in 1..=GRAPH_RUNS {

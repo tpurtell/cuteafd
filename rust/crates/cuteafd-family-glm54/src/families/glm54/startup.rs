@@ -34,7 +34,7 @@ use cuteafd_core::{memory_policy::MemoryPolicy, spark_reply::{self, SparkReplyFo
 use cuteafd_engine::media::MediaAdmission;
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_glm54::{families::glm54::{
-    admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, draft::{DraftHome, DraftRequest}, launch::LaunchRequest, placement::{Admitted, Draft, Glm54Inputs},
+    admission::{self, Cards, FactsRequest, MeasuredCard, TooSmall}, draft::{DraftHome, DraftRequest}, launch::{self, LaunchRequest}, placement::{Admitted, Draft, Glm54Inputs},
     routed, Catalog, Launch}, plan::ID};
 use cuteafd_loader_io::formats::mapped_preload;
 use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
@@ -79,11 +79,10 @@ pub(super) fn open_catalog(args: &EngineArgs, view: &CheckpointView, catalog: Ca
     let cfg = &catalog.cfg;
     let (_, sparks) = args.onboard((0..cfg.layers).filter(|&layer| cfg.is_moe(layer)).count());
     let prefill = args.prefill(sparks)?;
-    let longest = cfg.max_position_embeddings;
-    ensure!(args.max_context <= longest, "GLM-5.4 has {longest} positions, not {}", args.max_context);
+    let context = launch::context(cfg.max_position_embeddings, args.max_context)?;
     let request = LaunchRequest { programs: &args.manifest, sms, sparks, decode_rows: args.resolved_decode_rows()?,
         prefill_rows: prefill.unit_rows.try_into()?, waves: prefill.waves.try_into()?,
-        context: if args.max_context == 0 { longest } else { args.max_context }, sequences: args.max_sequences,
+        context, sequences: args.max_sequences,
         prefill: args.exl3_prefill, decode: args.exl3_decode };
     Ok((Launch::open(view, Arc::new(catalog), &request)?, prefill))
 }
