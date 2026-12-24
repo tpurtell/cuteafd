@@ -404,6 +404,7 @@ def fitq_dense_int8_decode(repo):
 def requirements(repo, matrix, scope):
     packages = spark_packages_module()
     result = []
+    decode = fitq_dense_int8_decode(repo)
     for entry in entries_for(repo, matrix, scope):
         family, values, scopes = entry_scopes(repo, entry)
         experts = tokens(scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'])
@@ -430,9 +431,7 @@ def requirements(repo, matrix, scope):
         elif family == 'qwen4':
             programs = {'qwen4'}
         elif family == 'qwen4_moe':
-            programs = {'qwen4moe'}
-            if 'fitq_packages' in entry:
-                programs.add('dense_trellis_k6')
+            programs = {'qwen4moe', 'dense_trellis_k6'}
         elif family == 'qwen3_5':
             programs = {'qwen35' if '9b' in values['MODEL_ID'].lower() else 'qwen38'}
         elif family == 'step5':
@@ -461,7 +460,7 @@ def requirements(repo, matrix, scope):
             # Both HCA head geometries share the ERNIE target/drafter table.
             programs = {'ernie55f', 'dense_trellis_k6'}
         elif family == 'nemochonk':
-            programs = {'nemochonk'}
+            programs = {'nemochonk', 'dense_trellis_k6'}
         elif family == 'lfm3':
             programs = {'lfm3'}
         elif family == 'ling3':
@@ -508,9 +507,11 @@ def requirements(repo, matrix, scope):
             entry_record['qwen4_moe_kit'] = scopes_module(repo).qwen4_moe_kit_contract()
         if 'fitq_packages' in entry:
             entry_record['fitq_packages'] = entry['fitq_packages']
+        if decode is not None and 'dense_trellis_k6' in programs and family in FITQ_DENSE_A8_DECODE_INVENTORY:
+            name = FITQ_DENSE_A8_DECODE_INVENTORY[family]
+            entry_record['fitq_dense_int8_decode'] = {name: decode[name]}
         result.append(entry_record)
     if scope == 'all':
-        decode = fitq_dense_int8_decode(repo)
         if decode is not None:
             result.append(dict(name='fitq-dense-int8-decode', family='fitq_dense_int8_decode', programs=[], experts=[],
                                spark_experts=[], spark_count=0, context_split=False, audio=False,
@@ -792,66 +793,56 @@ def check_ling_bank_symbols(root, kit, role):
             require(not missing, f'missing Ling {role} symbols in {directory / library}: {sorted(missing)}')
 
 
-FITQ_DENSE_A8_DECODE_INVENTORY = {
-    'qwen4_moe': ('qwen4moe', True, False),
-    'glm5_flash': ('glmf', True, False),
-    'nemochonk': ('nemochonk', True, False),
-    'muse_glimmer': ('glimmer', False, True),
-    'hy4_flash': ('hy4f', True, False),
-}
+# Release family -> its name in the dense exporter.
+FITQ_DENSE_A8_DECODE_INVENTORY = {'qwen4_moe': 'qwen4moe', 'glm5_flash': 'glmf', 'nemochonk': 'nemochonk',
+                                  'muse_glimmer': 'glimmer', 'hy4_flash': 'hy4f'}
 FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
 # The geometries whose slot packages have it too (python/tools/lib/_fitq_aot.py; this file also runs without a checkout).
 FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf')
 FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
 
 
-def check_default_fitq_dense_a8_decode(family, dense, programs):
-    """Verify published coordinator PROGRAMS.json carries dense INT8 decode programs for every default FITQ 2.0 family."""
-    spec = FITQ_DENSE_A8_DECODE_INVENTORY.get(family)
-    if spec is None:
-        return
-    prefix, has_stacks, live_consumer = spec
+def check_default_fitq_dense_a8_decode(family, needs, dense, programs):
+    """A build of this family alone: all that INT8 decode needs, and complete programs for all that the build lists."""
+    prefix = FITQ_DENSE_A8_DECODE_INVENTORY[family]
     require(dense.get('fitq_abi') == 1, 'PROGRAMS.json FITQ ABI mismatch')
     names = {p.get('name') for p in programs if p.get('family') == 'dense_trellis_k6' and isinstance(p.get('name'), str)}
-    if has_stacks:
-        stacks = [stack for stack in dense.get('a8_decode_stacks', [])
-                  if stack['core_program'].startswith(f'trellis_{prefix}_')]
-        require(stacks and all('dense_trellis_k6_' + stack[key] in names for stack in stacks
-                               for key in ('input_program', 'core_program', 'output_program')),
-                f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
-        # Every matrix of a stack also runs alone. A shape that several families have is listed once, under any of them.
-        # fq6 policies have no `bits`. The engine stacks matrices of side 1 only.
-        single = {(row.get('input_features'), row.get('output_features'), row.get('bits', 6), row.get('codebook'))
-                  for row in dense.get('row_policies', [])
-                  if row.get('sharded_side') == 1 and all(row.get(key) and 'dense_trellis_k6_' + row[key] in names
-                         for key in ('a8_decode_input', 'a8_decode_program'))}
-        require(all((stack['input_features'], width, stack['bits'], stack['codebook']) in single
-                    for stack in stacks for width in stack['output_widths']),
-                f'PROGRAMS.json missing {prefix} FITQ dense row_policies with INT8 decode for its stacks')
+    stacks = [stack for stack in dense.get('a8_decode_stacks', []) if stack['core_program'].startswith(f'trellis_{prefix}_')]
     policies = [row for row in dense.get('row_policies', [])
                 if row.get('shape', '').startswith(prefix + '_')
                 and not row.get('shape', '').endswith(('_lm_head', '_lm_head_tp2'))
                 and not row.get('shape', '').startswith('hy4f_kv_b_')  # decoded while loading
                 and str(row.get('codebook', '')).startswith('fitq_')]
-    if not has_stacks:
-        require(bool(policies), f'PROGRAMS.json missing {prefix} FITQ dense row_policies')
-    for row in policies:
-        in_prog, core_prog = row.get('a8_decode_input'), row.get('a8_decode_program')
-        require(bool(in_prog) and bool(core_prog)
-                and 'dense_trellis_k6_' + in_prog in names
-                and 'dense_trellis_k6_' + core_prog in names,
+    # `needs` leaves out the codes that a build has on request (fq4, fq4p5, fq5, fq5p5). The exporter makes such a code
+    # for every fq6 matrix and stack of the family, or for none.
+    need, fq6 = needs[prefix], [6, 'fitq_q4k6']
+    codes = {(stack['bits'], stack['codebook']) for stack in stacks} | {(row.get('bits', 6), row['codebook']) for row in policies}
+    extra = sorted(codes - {tuple(matrix[3:]) for matrix in need['matrices']})
+    matrices = need['matrices'] + [[*matrix[:3], *code] for code in extra for matrix in need['matrices'] if matrix[3:] == fq6]
+    # Every matrix of a listed stack also runs alone; the engine stacks matrices of side 1 only.
+    alone = [[stack['input_features'], width, 1, stack['bits'], stack['codebook']] for stack in stacks for width in stack['output_widths']]
+    matrices += [matrix for matrix in alone if matrix not in matrices]
+    check_fitq_dense_int8_decode({prefix: dict(
+        need, matrices=matrices, stacks=need['stacks'] + [[*stack[:2], *code] for code in extra for stack in need['stacks'] if stack[2:] == fq6],
+    )}, dense, programs, (prefix,))
+    for stack in stacks:
+        require(all('dense_trellis_k6_' + stack[key] in names for key in ('input_program', 'core_program', 'output_program')),
                 f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
-    if live_consumer and any(name.startswith(f'dense_trellis_k6_trellis_{prefix}_') and name.endswith('_live')
-                             for name in names):
+    for row in policies:
+        require(all(row.get(key) and 'dense_trellis_k6_' + row[key] in names for key in ('a8_decode_input', 'a8_decode_program')),
+                f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode programs')
+    # Only Muse-Glimmer's bucketed decode graphs run live twins of them.
+    if prefix == 'glimmer' and any(name.startswith('dense_trellis_k6_trellis_glimmer_') and name.endswith('_live') for name in names):
         for row in policies:
             for key in ('a8_decode_input', 'a8_decode_program'):
                 require('dense_trellis_k6_' + row[key] + '_live' in names,
-                        f'PROGRAMS.json missing {prefix} FITQ dense INT8 decode live twin')
+                        'PROGRAMS.json missing glimmer FITQ dense INT8 decode live twin')
 
 
-def check_fitq_dense_int8_decode(needs, dense, programs):
-    """Every family of the build has all dense INT8 decode programs it needs. Its cards don't matter, and an entry
-    counts by its size and code, as in the engine: families with an equal matrix share one, under any of their names."""
+def check_fitq_dense_int8_decode(needs, dense, programs, families=None):
+    """Every family of the build, or each one of `families`, has all dense INT8 decode programs it needs. Its cards don't
+    matter, and an entry counts by its size and code, as in the engine: families with an equal matrix share one, under
+    any of their names."""
     names = {p.get('name') for p in programs if p.get('family') == 'dense_trellis_k6'}
 
     def complete(row, *keys):
@@ -863,8 +854,8 @@ def check_fitq_dense_int8_decode(needs, dense, programs):
     stacks = {(row['input_features'], tuple(row['output_widths']), row['bits'], row['codebook'])
               for row in dense.get('a8_decode_stacks', []) if complete(row, 'input_program', 'core_program', 'output_program')}
     problems = []
-    for family in dense.get('architectures', []):
-        need = needs.get(family, dict(matrices=[], stacks=[], companions=[]))
+    for family in [name for name in dense.get('architectures', []) if name in needs] if families is None else families:
+        need = needs[family]
         absent = [f'{k} x {n} side {side} {bits} bits {book}' for k, n, side, bits, book in need['matrices']
                   if (k, n, side, bits, book) not in matrices]
         absent += [f'stack {k} x {"+".join(map(str, widths))} {bits} bits {book}' for k, widths, bits, book in need['stacks']
@@ -917,7 +908,7 @@ def check_inventory(root, role, wanted, symbols=None):
         try:
             for package, layouts in entry.get('packages', {}).get(role, {}).items():
                 check_package(root, package, layouts, role, verified)
-            if role == 'coordinator' and 'fitq_dense_int8_decode' in entry and (share / 'PROGRAMS.json').is_file():
+            if role == 'coordinator' and entry['family'] == 'fitq_dense_int8_decode' and (share / 'PROGRAMS.json').is_file():
                 manifest = read_json(share / 'PROGRAMS.json')
                 check_fitq_dense_int8_decode(entry['fitq_dense_int8_decode'],
                                              manifest.get('families', {}).get('dense_trellis_k6', {}), manifest.get('programs', []))
@@ -929,10 +920,8 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(dense.get('fitq_abi') == 1,
                             'PROGRAMS.json FITQ ABI mismatch')
                 programs = manifest.get('programs', [])
-                if 'dense_trellis_k6' in entry['programs'] and (
-                        entry['family'] in FITQ_DENSE_A8_DECODE_INVENTORY
-                        and (entry['family'] != 'qwen4_moe' or 'fitq_packages' in entry)):
-                    check_default_fitq_dense_a8_decode(entry['family'], dense, programs)
+                if 'dense_trellis_k6' in entry['programs'] and entry['family'] in FITQ_DENSE_A8_DECODE_INVENTORY:
+                    check_default_fitq_dense_a8_decode(entry['family'], entry['fitq_dense_int8_decode'], dense, programs)
                 present = {p.get('family') for p in programs}
                 missing = set(entry['programs']) - present
                 require(not missing, f'PROGRAMS.json missing program families {sorted(missing)}')
