@@ -109,9 +109,10 @@ class Case:
         self.index_q = torch.randint(-2, 3, (rows, INDEX_HEADS, 128), generator=gen).float()
         scores = torch.einsum("rhd,nd->rhn", self.index_q, self.keys).relu().sum(1) / 32
         scores.masked_fill_(torch.arange(self.count)[None] > self.positions[:, None], -math.inf)
-        # Equal scores: the lower position first.
-        self.score, self.order = (t[:, :K] for t in scores.sort(dim=-1, descending=True, stable=True))
-        self.order = torch.where(self.score > -math.inf, self.order, -1).int()
+        self.score, self.order = best(scores)
+        # The merge sorts again and drops most of a card's candidates, so each card's own list has its own reference.
+        page = torch.arange(self.count) // 64
+        self.own = [best(scores.masked_fill(page % 2 != gpu, -math.inf)) for gpu in (0, 1)]
         self.picks = [row[row >= 0].long().sort().values for row in self.order]
         # Queries that prefer the odd pages: a swapped or missing half has to show.
         lean = torch.randn(576, generator=gen)
@@ -199,6 +200,8 @@ class Case:
                        scratch=self.full(gpu, (self.lib.scratch(gpu, name),), 255, torch.uint8))
             offset = 0 if self.plant == "scored" else gpu
             self.twin(gpu, name, ops, (bucket, width, width, 2, offset, width), rows, ("indices", "scores"))
+            for what, want in zip(("scores", "indices"), self.own[gpu]):
+                same(ops[what][:rows], want[:rows], f"card {gpu}'s own {what}")
             found.append((ops["scores"], ops["indices"], table))
             del cache, ops
         out = []
@@ -385,6 +388,12 @@ class Case:
         same(got[""], got["_live"], "gate values")
         near = ref.beta_candidates(ref.gate_logit(want[:live], host["gate_w"], host["gate_b"]))
         assert (near == got[""]).any(0).all(), "gate values are more than one step off"
+
+
+def best(scores):
+    """The best 2048 as (score, position), equal scores by the lower position, padded with (-inf, -1)."""
+    score, order = (t[:, :K] for t in scores.sort(dim=-1, descending=True, stable=True))
+    return score, torch.where(score > -math.inf, order, -1).int()
 
 
 def operands_rows(scalars, rows):
