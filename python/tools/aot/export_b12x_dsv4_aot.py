@@ -126,6 +126,8 @@ CHECKPOINT_CONTEXTS = {
     "pro": ("deepseek-ai/DeepSeek-V4-Pro-0813", 1048576),
     "glm": ("zai-org/GLM-5.3", 1048576),
     "glmf": ("zai-org/GLM-5.3-Flash", 1048576),
+    "glm54": ("zai-org/GLM-5.4", 1048576),
+    "glm54_tp2": ("zai-org/GLM-5.4", 1048576),
     "qwen4": ("Qwen/Qwen3.8-Flash-Next", 262144),
     "qwen35": ("Qwen/Qwen3.5-9B", 262144),
     "qwen38": ("Qwen/Qwen3.8-27B", 262144),
@@ -801,7 +803,7 @@ MLA_BMS_KV_CACHES = ("i4m", "i4m:i8")
 # placement inputs. A launch takes one record's programs, so FP8 and BF16 launches of a family load
 # none of the others. A geometry that isn't listed here exports none.
 MLA_KV_FAMILY_CACHES = {
-    **dict.fromkeys(("glm", "glm2", "glm_stage", "glm2_stage", "ml4"), ("bf16", "i8", "i8:i8", "i4", "i4:i8", *MLA_BMS_KV_CACHES)),
+    **dict.fromkeys(("glm", "glm2", "glm_stage", "glm2_stage", "glm54", "glm54_tp2", "ml4"), ("bf16", "i8", "i8:i8", "i4", "i4:i8", *MLA_BMS_KV_CACHES)),
     **dict.fromkeys(("glmf", "glmf2", "glmf_stage", "glmf2_stage"), ("bf16", "i8", "i4", "i4m")),
     # BF16 and FP8 already ship for Kimi. Its drafter rings take only i8 (WINDOWED_DRAFT_KV_CACHES).
     **dict.fromkeys(("kimik3", "kimik31", "kimi_split"), ("i8", "i8:i8", "i4", "i4:i8")),
@@ -811,7 +813,7 @@ MLA_KV_FAMILY_CACHES = {
     **dict.fromkeys(("ling3", "ling32"), ("bf16", "i8", "i8:i8", "i4", "i4:i8", *MLA_BMS_KV_CACHES)),
 }
 # The GLM-family geometries whose BMS records (#419 stage 1) decode graphless: no `*_live` exports.
-GLM_BMS_GRAPHLESS = frozenset(("glm", "glm2", "glm_stage", "glm2_stage", "ml4", "ml42",
+GLM_BMS_GRAPHLESS = frozenset(("glm", "glm2", "glm_stage", "glm2_stage", "glm54", "glm54_tp2", "ml4", "ml42",
                                "glmf", "glmf2", "glmf_stage", "glmf2_stage"))
 # Windowed drafter rings (ML4 mtp_dspark) take only these (Rust DraftIntKvLayout: no windowed i4).
 WINDOWED_DRAFT_KV_CACHES = ("bf16", "i8")
@@ -3504,7 +3506,7 @@ VALID_GEOMETRIES = frozenset((
     "step5", "step52", "muse", "muse2", *GLIMMER_GEOMETRIES, "ml4", "expert_partial", "expert_reply", *ERGO_AOT_FAMILIES,
     "native_experts", "exlr8", "exlr8_dense", "minimax", "inkling2", "inkling2_mini",
     "qwen4moe", "qwen4moe_fp8",
-    "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glmf_stage",
+    "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glm54", "glm54_tp2", "glmf_stage",
     "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "nvfp4_w4a16", "ernie55f", "lfm3",
     "ling3", "ling32", *NEMOCHONK_GEOMETRIES,
 ))
@@ -3904,6 +3906,20 @@ def build_worklist(args, props):
                 max(args.decode_rows, args.glmf_wide_decode_rows), args.prefill_rows,
                 "glmf_stage" in geometries, kv_caches[name])
             continue
+        if name in ("glm54", "glm54_tp2"):
+            import glm54_programs
+            if args.context_split_only:
+                raise SystemExit("GLM 5.4 programs cannot be exported with context-split ONLY")
+            extent = geometry_context(name, args.max_context)
+            manifest["families"][name] = dataclasses.asdict(glm54_programs.geometries(name)[""])
+            manifest["family_capacities"][name] = {"max_context": extent}
+            records = [("", "fp8")] + [(f"_kv{MLA_KV_FORMATS[kv][0][0]}", MLA_KV_FORMATS[kv][0][1])
+                                       for kv in kv_caches[name] if kv != "fp8"]
+            work += [(name, *item) for item in glm54_programs.programs(
+                name, args.decode_rows, args.prefill_rows, extent, records, context_split=args.context_split == "on")]
+            if name == "glm54":
+                work += [(name, *item) for item in mla_bms_seal_programs(name, kv_caches[name], rope=True)]
+            continue
         if name in ("glm_stage", "glm2_stage"):
             g = glm_stage_geometry(GLM53, name == "glm2_stage")
             manifest["families"][name] = dataclasses.asdict(g)
@@ -4248,11 +4264,21 @@ def build_worklist(args, props):
             work += [(family, *item) for item in segments]
             manifest["families"][family]["programs"] += [f"{family}_{item[0]}" for item in segments]
     # Append shared drafter exports after all existing objects: table indices stay stable.
-    if any(name in geometries for name in ("glm", "glm2", "glmf", "glmf2", "mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2", "qwen4", "qwen42", "qwen35", "qwen38", "kimik3", "kimik31", "ml4", "muse", "muse2", "step5", "step52")):
+    if any(name in geometries for name in ("glm", "glm2", "glm54", "glm54_tp2", "glmf", "glmf2", "mimo", "mimo2", "mimop", "mimop2", "mimof", "mimof2", "qwen4", "qwen42", "qwen35", "qwen38", "kimik3", "kimik31", "ml4", "muse", "muse2", "step5", "step52")):
         work += shared_draft_bf16_work()
         work += [("draft_bf16", f"k{k}_n{n}_f32", "bf16_projection", {"max_rows": 4096},
                   lambda k=k, n=n: compile_draft_bf16_projection(k, n, "f32"))
                  for n, k in sorted(native_attention_bf16_f32_shapes())]
+        if "glm54" in geometries or "glm54_tp2" in geometries:
+            # Of GLM 5.4's own BF16 matrices, those the shared list has no program for.
+            import glm54_programs
+            existing = {suffix for family, suffix, *_ in work if family == "draft_bf16"}
+            wanted = {(f"k{k}_n{n}" + ("_f32" if output == "f32" else ""), k, n, output)
+                      for name in glm54_programs.FAMILIES if name in geometries
+                      for k, n, output in glm54_programs.bf16_shapes(name)}
+            work += [("draft_bf16", suffix, "bf16_projection", {"max_rows": args.prefill_rows},
+                      lambda k=k, n=n, output=output: compile_draft_bf16_projection(k, n, output))
+                     for suffix, k, n, output in sorted(wanted) if suffix not in existing]
     elif "minimax" in geometries:
         # Native decoder projections use MXFP8; only context fusion is BF16.
         work.append(("draft_bf16", "k30720_n6144", "bf16_projection", {"max_rows": 2048},
@@ -4836,6 +4862,7 @@ def parse_args(argv=None):
                              "inkling2 (Inkling 2 Small biased-sink GQA attention), "
                              "glm_stage/glm2_stage (full/TP2 GLM primitive boundaries), "
                              "glmf_stage/glmf2_stage (full/TP2 GLM Flash primitive boundaries), "
+                             "glm54 (GLM 5.4), glm54_tp2 (GLM 5.4, one GPU of a two-GPU split), "
                              "dense_trellis_k6 (native K6 core projections), "
                              "native_attention (block-128 FP8 projection stages), "
                              "nvfp4_w4a16 (ModelOpt W4A16_NVFP4 dense linear), "
@@ -4920,7 +4947,7 @@ def main() -> None:
         raise SystemExit("EXLR8 requires explicit --exlr8-family glm and/or glmf")
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, glimmer, glimmer2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
+                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, glimmer, glimmer2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, exlr8, exlr8_dense, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glm54, glm54_tp2, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     if args.allow_nondeterministic_dsa_topk:
