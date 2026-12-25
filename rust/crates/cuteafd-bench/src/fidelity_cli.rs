@@ -539,12 +539,14 @@ fn local_quant_matches_reference(
             "unsupported {ADDENDUM} schema: {}",
             addendum["schema"]
         );
+        let mut named_by_model_type = false;
         if let (Some(ref_family), Some(addendum_family)) = (
             reference.family.as_deref(),
             addendum.get("family").and_then(Value::as_str),
         ) {
             // The converter may write the checkpoint's model_type (hy_v4_flash) for the engine's family (hy4_flash).
-            let named_by_model_type = detected_family == Some(ref_family)
+            named_by_model_type = addendum_family != ref_family
+                && detected_family == Some(ref_family)
                 && config.get("model_type").and_then(Value::as_str) == Some(addendum_family);
             ensure!(
                 addendum_family == ref_family || named_by_model_type,
@@ -581,18 +583,26 @@ fn local_quant_matches_reference(
             );
         }
         let arm = |key: &str| reference.generation_arm.as_ref().and_then(|g| g.get(key)).and_then(Value::as_str);
-        if let (Some(manifest_cfg_sha), Some(ref_cfg_sha)) =
-            (manifest_meta.config_sha256.as_deref(), arm("config_sha256"))
-        {
-            // Some packages record their own config.json, which differs from the original's by
-            // quantization_config. The source revision then has to be the reference's.
-            let own_config = manifest_cfg_sha == format!("{:x}", Sha256::digest(&config_bytes));
-            ensure!(
-                manifest_cfg_sha == ref_cfg_sha
-                    || own_config && arm("snapshot_revision") == Some(source_rev),
-                "fitq_manifest.json source config_sha256 ({manifest_cfg_sha}, source revision {source_rev}) differs from reference ({ref_cfg_sha}, revision {:?})",
-                arm("snapshot_revision")
-            );
+        let (manifest_cfg_sha, ref_cfg_sha) = (manifest_meta.config_sha256.as_deref(), arm("config_sha256"));
+        if manifest_cfg_sha.is_none() || manifest_cfg_sha != ref_cfg_sha {
+            // No checksum proves the original's config. Some packages record their own config.json,
+            // which differs from it by quantization_config; for these, and for a family known only by
+            // its model_type, the source revision decides.
+            let own_config = manifest_cfg_sha == Some(format!("{:x}", Sha256::digest(&config_bytes)).as_str());
+            let ref_rev = arm("snapshot_revision");
+            let same_revision = ref_rev == Some(source_rev);
+            if let (Some(manifest_cfg_sha), Some(ref_cfg_sha)) = (manifest_cfg_sha, ref_cfg_sha) {
+                ensure!(
+                    own_config && same_revision,
+                    "fitq_manifest.json source config_sha256 ({manifest_cfg_sha}, source revision {source_rev}) differs from reference ({ref_cfg_sha}, revision {ref_rev:?})"
+                );
+            } else if own_config || named_by_model_type {
+                // A reference with neither checksum nor revision contradicts nothing: source.repo decides below.
+                ensure!(
+                    same_revision || ref_rev.is_none(),
+                    "{ADDENDUM} source.revision ({source_rev}) differs from reference revision {ref_rev:?}, and no config_sha256 proves the same original"
+                );
+            }
         }
         ensure!(
             base_model_matches_reference(source_repo, &reference.checkpoint),
@@ -3268,11 +3278,38 @@ mod tests {
             let foreign = package(&format!("foreign-{i}"), repo, revision, Some(&"f".repeat(64)));
             assert!(check(&right, &foreign).unwrap_err().contains("config_sha256"));
 
+            // A reference without the config checksum: its revision decides, whatever the package recorded.
+            let without_checksum = |mut r: Reference| {
+                r.generation_arm.as_mut().unwrap().as_object_mut().unwrap().remove("config_sha256");
+                r
+            };
+            let original = tmp.path().join(format!("original-{i}"));
+            for dir in [&dir, &original, &foreign] {
+                check(&without_checksum(reference(repo, Some(revision), config)), dir).unwrap();
+                let err = check(&without_checksum(reference(repo, Some(other_revision), config)), dir).unwrap_err();
+                assert!(err.contains("source.revision"), "{err}");
+                // With no revision either, the repository still tells the releases apart.
+                check(&without_checksum(reference(repo, None, config)), dir).unwrap();
+                let err = check(&without_checksum(reference(other, None, other_config)), dir).unwrap_err();
+                assert!(err.contains("source.repo"), "{err}");
+            }
+
             // The model_type stands for the family only where the engine detects that family.
             let mut other_family = reference(repo, Some(revision), config);
             other_family.family = Some("muse_glimmer".into());
             assert!(check(&other_family, &dir).unwrap_err().contains("family"));
         }
+
+        // Other families, named by the engine's own name with the original's checksum, are judged as before:
+        // the revision doesn't matter, because a new revision may leave the config as it was.
+        let base = "meta-models/Muse-Glimmer-1.5-30B";
+        let dir = tmp.path().join("muse");
+        seed_local_fitq2_quant(&dir, base, "muse_glimmer", "muse_glimmer", 202048, tok_bytes, &"1".repeat(64), &"3".repeat(64));
+        let mut muse = schema2_local_reference(base, vec!["*"], Some("muse_glimmer"), 202048, Some(&tok_sha), Some(&"3".repeat(64)));
+        muse.generation_arm.as_mut().unwrap()["snapshot_revision"] = json!("c".repeat(40));
+        check(&muse, &dir).unwrap();
+        muse.generation_arm.as_mut().unwrap().as_object_mut().unwrap().remove("config_sha256");
+        check(&muse, &dir).unwrap();
     }
 
     #[test]
