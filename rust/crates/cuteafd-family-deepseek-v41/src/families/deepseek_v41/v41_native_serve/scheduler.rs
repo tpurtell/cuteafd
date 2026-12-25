@@ -3133,8 +3133,15 @@ fn record_verification_rows(probe: &cuteafd_api::openai::probe::Probe,
     decision: &cuteafd_core::GreedyVerification, generated: usize, position: usize,
     next: &ScoreRows, offset: usize,
 ) -> Result<()> {
+    record_verification_rows_len(probe, decision.emitted.len(), generated, position, next, offset)
+}
+
+fn record_verification_rows_len(probe: &cuteafd_api::openai::probe::Probe,
+    emitted_len: usize, generated: usize, position: usize,
+    next: &ScoreRows, offset: usize,
+) -> Result<()> {
     let remaining = probe.spec.record_rows.saturating_sub(generated);
-    for j in 0..decision.emitted.len().min(remaining) {
+    for j in 0..emitted_len.min(remaining) {
         if !next.has_row_logits(offset + j) {
             break;
         }
@@ -3223,7 +3230,7 @@ fn verify_commit_member_traced<'r>(
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
-    requests: &Requests<'a>, active: &[Option<Active<'a>>], members: &[usize], inputs: &[Vec<u32>],
+    requests: Option<&Requests<'a>>, active: &[Option<Active<'a>>], members: &[usize], inputs: &[Vec<u32>],
     next: &ScoreRows, draft: Option<&DraftRuntime<'_, 'a, C>>, verify_us: u64,
     round: Option<&SamplingRound>, retain_enabled: bool, want_forced_trace: bool,
 ) -> Result<CommitDecision> {
@@ -3235,6 +3242,7 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
     let mut next_after_commit = Vec::new();
     let mut frontier_downloads = Vec::new();
     let mut frontier_packed = Vec::new();
+    let mut pending_probes = Vec::new();
     let mut raw_all_masks_none = Vec::with_capacity(members.len());
     let mut raw_forced_tokens = if want_forced_trace {
         Vec::with_capacity(members.len())
@@ -3267,9 +3275,13 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
         if tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG) {
             let top_two = (offset..offset + input.len())
                 .map(|row| next.top_two(row)).collect::<Result<Vec<_>>>()?;
+            let context_tokens = requests
+                .map(|r| r.cache().committed_end(request.lease))
+                .transpose()?
+                .unwrap_or(0);
             tracing::debug!(target: "cuteafd::logit_trace",
                 request_id=request.id(), lane, generated=request.generated,
-                context_tokens=requests.cache().committed_end(request.lease)?,
+                context_tokens,
                 input=?input, selected=?selected, top_two=?top_two,
                 accepted_inputs=decision.accepted_inputs,
                 emitted=?decision.emitted,
@@ -3282,9 +3294,13 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
             // rejected history and must not be treated as acceptance.
             let matched = input.iter().skip(1).zip(selected.iter())
                 .take_while(|(proposal, target)| proposal == target).count();
+            let context_tokens = requests
+                .map(|r| r.cache().committed_end(request.lease))
+                .transpose()?
+                .unwrap_or(0);
             tracing::debug!(target: "cuteafd::draft_policy",
                 request_id=request.id(), lane, generated=request.generated,
-                context_tokens=requests.cache().committed_end(request.lease)?,
+                context_tokens,
                 verifier_rows=input.len(), lane_rows=inputs.iter().map(Vec::len).sum::<usize>(),
                 constrained=request.constraint.is_some(), raw_confidence=?confidence,
                 matched_prefix=matched, accepted_inputs=decision.accepted_inputs,
@@ -3292,8 +3308,8 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
                 verify_us,
                 "native draft policy observation");
         }
-        if let Some(probe) = &request.job.probe {
-            record_verification_rows(probe, &decision, request.generated, request.tokens.len(), next, offset)?;
+        if request.job.probe.is_some() {
+            pending_probes.push((slot, decision.emitted.len(), offset));
         }
         accepted_drafts += decision.accepted_inputs - 1;
         emitted += decision.emitted.len();
@@ -3355,6 +3371,15 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
             }
         }
         offset += input.len(); accepted.push(decision.accepted_inputs); emissions.push(decision.emitted);
+    }
+    // Record probe rows only after every member has passed verification and
+    // frontier-mask preparation, so a later member's `RequestFailure` retry
+    // never records earlier members' probe rows twice.
+    for (slot, emitted_len, row_offset) in pending_probes {
+        let request = active[slot].as_ref().unwrap();
+        if let Some(probe) = &request.job.probe {
+            record_verification_rows_len(probe, emitted_len, request.generated, request.tokens.len(), next, row_offset)?;
+        }
     }
     Ok(CommitDecision { accepted_drafts, emitted, accepted, emissions, next_after_commit,
         frontier_downloads, frontier_packed, raw_all_masks_none, raw_forced_tokens })
@@ -3490,7 +3515,7 @@ fn commit_lane<'w, 'a>(lib: &'a NativeLibrary, lane: usize,
     let Some(batch) = owned_batch else {
         return Ok((0, 0, Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     };
-    let mut decision = prepare_commit_lane(lane, requests, active, members, inputs,
+    let mut decision = prepare_commit_lane(lane, Some(requests), active, members, inputs,
         next, draft.as_deref(), verify_us, round, retain_enabled, want_forced_trace)?;
     // A frontier row whose bytes are already packed (a fallback row the CPU
     // re-sampled) is retained in place: no second transfer.
@@ -5637,6 +5662,118 @@ mod loop_abort_tests {
             }
         }
         assert_eq!(req2_reason, Some(InferenceFinishReason::Stop));
+    }
+
+    #[test]
+    fn v41_prepare_commit_lane_records_probe_rows_once_after_member_failure_retry() {
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        let dir = byte_tokenizer();
+        let make_scores = |rows: &[Vec<f32>]| -> ScoreRows {
+            let mut bytes = Vec::with_capacity(rows.len() * VOCAB * 4);
+            for row in rows {
+                for &v in row {
+                    bytes.extend_from_slice(&v.to_ne_bytes());
+                }
+            }
+            ScoreRows::new(VOCAB, bytes).unwrap()
+        };
+        let make_row = |top: usize| -> Vec<f32> {
+            let mut logits = vec![-10.0f32; VOCAB];
+            logits[top] = 6.0;
+            logits[(top + 1) % VOCAB] = 5.0;
+            logits
+        };
+
+        let probe0 = Probe::new(ProbeSpec { record_rows: 4, ..Default::default() });
+        let (mut req0, _rx0) = active_with_stop(&dir, 8, false, 0, shipped());
+        req0.ticket = console::Ticket::new(301, 0, None);
+        req0.job.probe = Some(probe0.clone());
+        req0.constraint = Some(crate::shared::constraints::State::scripted_for_test(VOCAB, vec![1], vec![65, 66]));
+        req0.emit(&[65]).unwrap();
+
+        let (mut req1, mut rx1) = active_with_stop(&dir, 8, false, 0, shipped());
+        req1.ticket = console::Ticket::new(302, 0, None);
+        req1.constraint = Some(crate::shared::constraints::State::scripted_for_test(VOCAB, vec![1], vec![65, 66]));
+        req1.emit(&[65]).unwrap();
+        req1.constraint.as_ref().unwrap().inject_persistent_mask_fault_for_test();
+
+        let req1_id = req1.id();
+        let expected_pos = req0.tokens.len();
+        let mut active: Vec<Option<Active<'static>>> = vec![Some(req0), Some(req1)];
+
+        // Round attempt 1: member 0 passes, member 1 fails with `RequestFailure`.
+        // Probe rows for member 0 MUST NOT be recorded before member 1 succeeds.
+        let scores_both = make_scores(&[make_row(66), make_row(66)]);
+        let err = prepare_commit_lane(
+            0,
+            None,
+            &active,
+            &[0, 1],
+            &[vec![65], vec![65]],
+            &scores_both,
+            None::<&DraftRuntime<'_, 'static>>,
+            0,
+            None,
+            false,
+            false,
+        )
+        .err()
+        .expect("later member failure must abort prepare_commit_lane");
+        let failure = err
+            .downcast_ref::<crate::shared::serve::RequestFailure>()
+            .expect("must return RequestFailure for member 1");
+        assert_eq!(failure.id, req1_id);
+        assert_eq!(
+            probe0.record().rows.len(),
+            0,
+            "failed round must NOT record earlier member's probe rows"
+        );
+
+        // Isolate member 1 and retry the round with surviving member 0 alone.
+        use round_failure::handle as handle_round_failure;
+        let mut resets = 0usize;
+        handle_round_failure(&mut active, &err, || {
+            resets += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(resets, 0);
+        let mut rx1_saw_err = false;
+        while let Ok(ev) = rx1.try_recv() {
+            if ev.is_err() {
+                rx1_saw_err = true;
+            }
+        }
+        assert!(rx1_saw_err, "isolated member 1 must receive Err");
+
+        let row0 = make_row(66);
+        let scores_retry = make_scores(&[row0.clone()]);
+        let decision = prepare_commit_lane(
+            0,
+            None,
+            &active,
+            &[0],
+            &[vec![65]],
+            &scores_retry,
+            None::<&DraftRuntime<'_, 'static>>,
+            0,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(decision.emissions, vec![vec![66]]);
+        let recorded = probe0.record();
+        assert_eq!(
+            recorded.rows.len(),
+            1,
+            "retried round must record surviving member's probe row exactly once"
+        );
+        assert_eq!(recorded.rows[0].position, expected_pos);
+        assert_eq!(
+            recorded.rows[0].hash,
+            cuteafd_api::openai::probe::summarize(expected_pos, &row0, 1, &[]).hash
+        );
     }
 }
 
