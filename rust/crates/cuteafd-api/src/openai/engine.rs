@@ -442,7 +442,7 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     // Muse turns thinking off by opening the final answer, which rules out tool calls.
     let can_turn_off = profile.encoding.supports_thinking_off()
         && !(matches!(profile.encoding, ModelEncoding::Muse(_)) && body.get("tools").is_some());
-    let (enabled, effort) = if turn.reasoning.off_by_default && !can_turn_off { (Some(true), Some("low")) }
+    let (enabled, effort) = if turn.reasoning.off_if_possible && !can_turn_off { (Some(true), Some("low")) }
         else { (enabled, effort) };
     match enabled {
         Some(enabled) => {

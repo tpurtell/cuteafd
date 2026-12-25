@@ -1795,12 +1795,73 @@ async fn requests_without_a_thinking_field_run_on_every_family() {
             assert_eq!(status, StatusCode::OK, "{id} {name}: {text}");
             let prompts = std::mem::take(&mut *worker.prompts.lock().unwrap());
             assert_eq!(prompts[0], prompts[1], "{id} {name}");
+            let mut between_tools = request.clone();
+            between_tools["thinking"] = json!({"type":"between_tools"});
+            let (status, text) = post(&app, "/v1/messages", between_tools).await;
+            assert_eq!(status, StatusCode::OK, "{id} {name}: {text}");
+            assert_eq!(worker.prompts.lock().unwrap().pop().as_ref(), prompts.first(), "{id} {name}");
             if on {
                 let (status, text) = post(&app, "/v1/messages", disabled).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{id} {name}: {text}");
             }
         }
     }
+}
+
+/// A request without `thinking` to each family that thinks anyway: the reply has a thinking
+/// block, then the text, and sent back they extend the prompt by exactly what the model wrote,
+/// in its template's own form (Step-5, Mistral and Muse lose whitespace around the answer).
+async fn unrequested_thinking_comes_back_with_the_next_request(stream: bool) {
+    let replies = [("test-step5", "\nPlan.\n</think>Answer."),
+        ("test-minimax", "<mm:think>\nPlan.\n</mm:think>Answer."),
+        ("test-mistral", "[THINK]\nPlan.\n[/THINK]Answer."),
+        ("test-muse", " to=self<|message|>\nPlan.\n<|eom|><|start|>assistant to=user<|message|>Answer.")];
+    for (id, reply) in replies {
+        let profile = structured_profiles().into_iter().find(|profile| profile.id == id).unwrap();
+        let (app, worker) = serve(profile, None, vec![reply], false);
+        let mut request = claude_code_request("medium");
+        request.as_object_mut().unwrap().remove("thinking");
+        request["stream"] = json!(stream);
+        let (status, text) = post(&app, "/v1/messages", request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {text}");
+        let content = if stream {
+            let mut blocks: Vec<Value> = Vec::new();
+            for event in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                let event: Value = serde_json::from_str(event).unwrap();
+                match event["type"].as_str().unwrap() {
+                    "content_block_start" => blocks.push(event["content_block"].clone()),
+                    "content_block_delta" => for key in ["thinking", "signature", "text"] {
+                        if let Some(delta) = event["delta"][key].as_str() {
+                            let block = &mut blocks[event["index"].as_u64().unwrap() as usize][key];
+                            *block = json!(format!("{}{delta}", block.as_str().unwrap()));
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            json!(blocks)
+        } else { serde_json::from_str::<Value>(&text).unwrap()["content"].clone() };
+        let kinds: Vec<_> = content.as_array().unwrap().iter().map(|block| block["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["thinking", "text"], "{id}: {text}");
+        assert!(content[0]["thinking"].as_str().unwrap().contains("Plan."), "{id}: {text}");
+        assert!(content[1]["text"].as_str().unwrap().contains("Answer."), "{id}: {text}");
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":content}), json!({"role":"user","content":"next"})]);
+        let (status, text) = post(&app, "/v1/messages", request).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {text}");
+        let prompts = worker.prompts.lock().unwrap().clone();
+        assert!(prompts[1].starts_with(&format!("{}{reply}", prompts[0])), "{id}: {:?}\n{:?}", prompts[0], prompts[1]);
+    }
+}
+
+#[tokio::test]
+async fn unrequested_thinking_comes_back_with_the_next_request_as_json() {
+    unrequested_thinking_comes_back_with_the_next_request(false).await;
+}
+
+#[tokio::test]
+async fn unrequested_thinking_comes_back_with_the_next_request_streamed() {
+    unrequested_thinking_comes_back_with_the_next_request(true).await;
 }
 
 #[tokio::test]

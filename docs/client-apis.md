@@ -111,9 +111,10 @@ reports only that server's status, without the numbers.
   `high`; Muse, Qwen3.8 and Qwen4 MoE stop at `xhigh`. Ergo, Ling, LFM3 and MiMo
   only turn thinking on or off. Responses maps the same way; Chat Completions
   leaves `medium` to GLM's template, which renders it as Max.
-- A request without `thinking` runs with thinking off. Step-5, Mistral and MiniMax
-  cannot turn it off, nor can Muse when the request has tools: they run at `low`
-  instead, and only an explicit `"thinking": {"type": "disabled"}` gets a 400.
+- A request without `thinking`, or with `between_tools`, runs with thinking off.
+  Step-5, Mistral and MiniMax cannot turn it off, nor can Muse when the request
+  has tools: they run at `low` instead and return their thinking as blocks, and
+  only an explicit `"thinking": {"type": "disabled"}` gets a 400.
 - A PDF or another document the server cannot read becomes a short note to the
   model that says so; the rest of the conversation runs.
 - `tool_addition` and `tool_removal` blocks take effect for the next response.
