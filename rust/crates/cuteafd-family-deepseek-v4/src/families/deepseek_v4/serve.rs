@@ -554,11 +554,11 @@ fn speculative_step(
             drafts[i] = proposal[..rooms[i]].to_vec();
         }
     }
-    let round_meta: Vec<(crate::shared::constraints::GrammarKind, bool, crate::shared::constraints::GenerationPhase)> =
-        active.iter().map(|a| match a.constraint.as_ref() {
-            Some(c) => (c.grammar_kind(), c.in_reasoning(), c.phase()),
-            None => (crate::shared::constraints::GrammarKind::None, false, crate::shared::constraints::GenerationPhase::Answer),
-        }).collect();
+    let round_meta: Vec<_> = active.iter().map(|a| {
+        let remaining = a.job.max_tokens.saturating_sub(a.generated)
+            .min(a.capacity.saturating_sub(a.placement.len));
+        crate::shared::constraints::RoundMemberMeta::capture(a.constraint.as_ref(), remaining)
+    }).collect();
     // Cut each draft to its plan, extend agreeing ones with a history copy,
     // truncate against request grammars before settlement, then fit the row budget.
     let shaped_round = {
@@ -634,7 +634,7 @@ fn speculative_step(
             0
         };
         crate::shared::constraints::record_round_stats(
-            round_meta[i].0 != crate::shared::constraints::GrammarKind::None,
+            round_meta[i].grammar_kind != crate::shared::constraints::GrammarKind::None,
             shaped_round.truncations[i].reason,
             raw_all_masks_none[i],
             forced_unaccepted,
@@ -642,12 +642,13 @@ fn speculative_step(
         if let Some(members) = trace_members.as_mut() {
             members.push(crate::shared::constraints::ConstrainedMemberTrace {
                 id: request.ticket.id(),
-                grammar_kind: round_meta[i].0,
+                grammar_kind: round_meta[i].grammar_kind,
                 stop_ids: effective_stops(eos, &request.job.stop_token_ids),
                 min_tokens: request.job.min_tokens,
                 ignore_eos: request.job.ignore_eos,
-                in_reasoning: round_meta[i].1,
-                phase: round_meta[i].2,
+                remaining_capacity: round_meta[i].remaining_capacity,
+                in_reasoning: round_meta[i].in_reasoning,
+                phase: round_meta[i].phase,
                 raw_draft_len: shaped_round.raw_draft_len[i],
                 verified_draft_len,
                 accepted_drafts: emitted.len().saturating_sub(1).min(verified_draft_len),
@@ -1253,11 +1254,11 @@ async fn decode_round(lease: LaneLease<'_>, engine: &super::engine::Engine<'_>, 
         speculative_step(engine, active, shared, &mut lane.rounds, eos,
             transports, runtime, selector, caching, &mut shape)
     } else {
-        let round_meta: Vec<(crate::shared::constraints::GrammarKind, bool, crate::shared::constraints::GenerationPhase)> =
-            active.iter().map(|a| match a.constraint.as_ref() {
-                Some(c) => (c.grammar_kind(), c.in_reasoning(), c.phase()),
-                None => (crate::shared::constraints::GrammarKind::None, false, crate::shared::constraints::GenerationPhase::Answer),
-            }).collect();
+        let round_meta: Vec<_> = active.iter().map(|a| {
+            let remaining = a.job.max_tokens.saturating_sub(a.generated)
+                .min(a.capacity.saturating_sub(a.placement.len));
+            crate::shared::constraints::RoundMemberMeta::capture(a.constraint.as_ref(), remaining)
+        }).collect();
         let trace = history::replay_trace();
         let want_forced_trace = trace.is_some();
         let sequences: Vec<Vec<u32>> = active.iter().map(|a| vec![a.next]).collect();
@@ -1289,7 +1290,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &super::engine::Engine<'_>, 
                     0
                 };
                 crate::shared::constraints::record_round_stats(
-                    round_meta[i].0 != crate::shared::constraints::GrammarKind::None,
+                    round_meta[i].grammar_kind != crate::shared::constraints::GrammarKind::None,
                     crate::shared::constraints::TruncationReason::None,
                     raw_all_masks_none[i],
                     forced_unaccepted,
@@ -1297,12 +1298,13 @@ async fn decode_round(lease: LaneLease<'_>, engine: &super::engine::Engine<'_>, 
                 if let Some(members) = trace_members.as_mut() {
                     members.push(crate::shared::constraints::ConstrainedMemberTrace {
                         id: request.ticket.id(),
-                        grammar_kind: round_meta[i].0,
+                        grammar_kind: round_meta[i].grammar_kind,
                         stop_ids: effective_stops(eos, &request.job.stop_token_ids),
                         min_tokens: request.job.min_tokens,
                         ignore_eos: request.job.ignore_eos,
-                        in_reasoning: round_meta[i].1,
-                        phase: round_meta[i].2,
+                        remaining_capacity: round_meta[i].remaining_capacity,
+                        in_reasoning: round_meta[i].in_reasoning,
+                        phase: round_meta[i].phase,
                         raw_draft_len: 0,
                         verified_draft_len: 0,
                         accepted_drafts: 0,

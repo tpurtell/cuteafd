@@ -1564,11 +1564,11 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
     };
     lane.draft_s += timer.elapsed().as_secs_f64();
     let plan_timer = Instant::now();
-    let round_meta: Vec<(crate::shared::constraints::GrammarKind, bool, crate::shared::constraints::GenerationPhase)> =
-        active.iter().map(|a| match a.constraint.as_ref() {
-            Some(c) => (c.grammar_kind(), c.in_reasoning(), c.phase()),
-            None => (crate::shared::constraints::GrammarKind::None, false, crate::shared::constraints::GenerationPhase::Answer),
-        }).collect();
+    let round_meta: Vec<_> = active.iter().map(|a| {
+        let remaining = a.job.max_tokens.saturating_sub(a.generated)
+            .min(a.capacity.saturating_sub(a.placement.len));
+        crate::shared::constraints::RoundMemberMeta::capture(a.constraint.as_ref(), remaining)
+    }).collect();
     // Cut each draft to its plan, extend agreeing ones with a history copy,
     // truncate against request grammars before settlement, then fit the row budget.
     let mut proposals: Vec<Vec<u32>> = drafted.iter().zip(&depths).map(|(draft, &depth)|
@@ -1751,7 +1751,7 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
             0
         };
         crate::shared::constraints::record_round_stats(
-            round_meta[i].0 != crate::shared::constraints::GrammarKind::None,
+            round_meta[i].grammar_kind != crate::shared::constraints::GrammarKind::None,
             shaped_round.truncations[i].reason,
             raw_all_masks_none[i],
             forced_unaccepted,
@@ -1759,12 +1759,13 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
         if let Some(members) = trace_members.as_mut() {
             members.push(crate::shared::constraints::ConstrainedMemberTrace {
                 id: request.ticket.id(),
-                grammar_kind: round_meta[i].0,
+                grammar_kind: round_meta[i].grammar_kind,
                 stop_ids: request.job.stop_token_ids.clone(),
                 min_tokens: request.job.min_tokens,
                 ignore_eos: request.job.ignore_eos,
-                in_reasoning: round_meta[i].1,
-                phase: round_meta[i].2,
+                remaining_capacity: round_meta[i].remaining_capacity,
+                in_reasoning: round_meta[i].in_reasoning,
+                phase: round_meta[i].phase,
                 raw_draft_len: shaped_round.raw_draft_len[i],
                 verified_draft_len,
                 accepted_drafts: verified[i].1.saturating_sub(1),

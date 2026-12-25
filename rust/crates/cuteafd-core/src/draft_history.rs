@@ -143,6 +143,7 @@ pub enum TruncationReason {
     StopToken,
     GrammarViolation,
     Terminated,
+    ShadowError,
 }
 
 /// Which draft source held the first grammar-rejected position before settlement.

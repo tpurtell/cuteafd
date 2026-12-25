@@ -2568,20 +2568,19 @@ fn validate_proposals(active: &[Option<Active<'_>>], members: &[usize], inputs: 
     Ok(())
 }
 
-/// Capture each member's grammar kind and reasoning phase BEFORE target emissions advance state.
+/// Capture each member's grammar kind, reasoning phase, and remaining capacity BEFORE target emissions advance state.
 pub(super) fn capture_round_meta(
     active: &[Option<Active<'_>>],
     members: &[usize],
-) -> Vec<(crate::shared::constraints::GrammarKind, bool, crate::shared::constraints::GenerationPhase)> {
+) -> Vec<crate::shared::constraints::RoundMemberMeta> {
     members
         .iter()
-        .map(|&slot| match active[slot].as_ref().and_then(|r| r.constraint.as_ref()) {
-            Some(c) => (c.grammar_kind(), c.in_reasoning(), c.phase()),
-            None => (
-                crate::shared::constraints::GrammarKind::None,
-                false,
-                crate::shared::constraints::GenerationPhase::Answer,
+        .map(|&slot| match active[slot].as_ref() {
+            Some(r) => crate::shared::constraints::RoundMemberMeta::capture(
+                r.constraint.as_ref(),
+                r.job.max_tokens.saturating_sub(r.generated),
             ),
+            None => crate::shared::constraints::RoundMemberMeta::default(),
         })
         .collect()
 }
@@ -2649,7 +2648,7 @@ pub(super) fn record_v41_constrained_round(
     inputs: &[Vec<u32>],
     emissions: &[Vec<u32>],
     shaped: &crate::shared::draft::history::ShapedRound,
-    round_meta: &[(crate::shared::constraints::GrammarKind, bool, crate::shared::constraints::GenerationPhase)],
+    round_meta: &[crate::shared::constraints::RoundMemberMeta],
     raw_all_masks_none: &[bool],
     raw_forced: &[Vec<Option<u32>>],
 ) {
@@ -2674,7 +2673,7 @@ pub(super) fn record_v41_constrained_round(
             .unwrap_or_else(|| crate::shared::constraints::TruncationReport::unchanged(verified_draft_len));
         let source = shaped.truncated_sources.get(i).copied().unwrap_or_default();
         crate::shared::constraints::record_round_stats(
-            round_meta[i].0 != crate::shared::constraints::GrammarKind::None,
+            round_meta[i].grammar_kind != crate::shared::constraints::GrammarKind::None,
             truncation.reason,
             all_masks_none,
             forced_unaccepted,
@@ -2682,12 +2681,13 @@ pub(super) fn record_v41_constrained_round(
         if let Some(members_out) = trace_members.as_mut() {
             members_out.push(crate::shared::constraints::ConstrainedMemberTrace {
                 id: request.id(),
-                grammar_kind: round_meta[i].0,
+                grammar_kind: round_meta[i].grammar_kind,
                 stop_ids: vec![1],
                 min_tokens: request.job.min_tokens,
                 ignore_eos: request.job.ignore_eos,
-                in_reasoning: round_meta[i].1,
-                phase: round_meta[i].2,
+                remaining_capacity: round_meta[i].remaining_capacity,
+                in_reasoning: round_meta[i].in_reasoning,
+                phase: round_meta[i].phase,
                 raw_draft_len: shaped.raw_draft_len.get(i).copied().unwrap_or(0),
                 verified_draft_len,
                 accepted_drafts,
@@ -3171,7 +3171,9 @@ fn verify_commit_member_traced<'r>(
     let selected = select_routed(next, round, offset, offset, input.len(), || {
         let state = request.constraint.as_ref();
         let mut row_masks = match state {
-            Some(state) => state.prepare_verification_masks(input)?,
+            Some(state) => state
+                .prepare_verification_masks(input)
+                .map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?,
             None => vec![None; input.len()],
         };
         all_masks_none = row_masks.iter().all(Option::is_none);
@@ -3327,7 +3329,9 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
                     None => {
                         let row_in_round = frontier - offset;
                         let raw = match request.constraint.as_ref() {
-                            Some(state) => state.prepare_verification_mask_row(input, row_in_round)?,
+                            Some(state) => state
+                                .prepare_verification_mask_row(input, row_in_round)
+                                .map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?,
                             None => None,
                         };
                         policy.apply_logit_mask(raw, VOCAB, &[1], request.generated + row_in_round)
@@ -5514,6 +5518,123 @@ mod loop_abort_tests {
         let indep_prop = indep_src.find("console::Proposal::capture_pre_truncation(&shaped.pre_truncation").unwrap();
         let indep_prefetch = indep_src[indep_shape..].find("super::prefetch_drafts(lane,").unwrap() + indep_shape;
         assert!(indep_shape < indep_prop && indep_prop < indep_prefetch, "independent::lane must truncate before Engram prefetch");
+    }
+
+    #[test]
+    fn v41_cpu_fallback_mask_failure_isolates_single_request_without_link_reset() {
+        let dir = byte_tokenizer();
+        let make_scores = |rows: &[Vec<f32>]| -> ScoreRows {
+            let mut bytes = Vec::with_capacity(rows.len() * VOCAB * 4);
+            for row in rows {
+                for &v in row {
+                    bytes.extend_from_slice(&v.to_ne_bytes());
+                }
+            }
+            ScoreRows::new(VOCAB, bytes).unwrap()
+        };
+
+        let broken_constraint = crate::shared::constraints::State::scripted_for_test(VOCAB, vec![1], vec![65, 66]);
+        let healthy_constraint = crate::shared::constraints::State::scripted_for_test(VOCAB, vec![1], vec![65, 66]);
+
+        let (mut req1, mut rx1) = active_with_stop(&dir, 8, false, 0, shipped());
+        req1.ticket = console::Ticket::new(101, 0, None);
+        req1.constraint = Some(broken_constraint);
+        req1.emit(&[65]).unwrap();
+        req1.constraint.as_ref().unwrap().inject_persistent_mask_fault_for_test();
+
+        let (mut req2, mut rx2) = active_with_stop(&dir, 8, false, 0, shipped());
+        req2.ticket = console::Ticket::new(202, 0, None);
+        req2.constraint = Some(healthy_constraint);
+        req2.emit(&[65]).unwrap();
+
+        let req1_id = req1.id();
+        let mut active: Vec<Option<Active<'static>>> = vec![Some(req1), Some(req2)];
+
+        // Build scores for a 2-request CPU-fallback round (round = None).
+        let make_row = |top: usize| -> Vec<f32> {
+            let mut logits = vec![-10.0f32; VOCAB];
+            logits[top] = 6.0;
+            logits[(top + 1) % VOCAB] = 5.0;
+            logits
+        };
+        let scores = make_scores(&[make_row(66), make_row(66)]);
+
+        // Request 1 fails on the CPU-fallback mask path (`round = None`) and MUST surface
+        // as `RequestFailure(req1_id)` so `round_failure::handle` isolates only request 1
+        // and never triggers an expert link reset.
+        let err = verify_commit_member_traced(
+            active[0].as_ref().unwrap(),
+            &[65],
+            &scores,
+            0,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let failure = err
+            .downcast_ref::<crate::shared::serve::RequestFailure>()
+            .expect("V4.1 CPU fallback mask failure must wrap in RequestFailure");
+        assert_eq!(failure.id, req1_id);
+
+        use round_failure::handle as handle_round_failure;
+        let mut resets = 0usize;
+        handle_round_failure(&mut active, &err, || {
+            resets += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(resets, 0, "per-request CPU fallback mask failure must NOT reset expert links");
+        assert!(active[0].as_ref().unwrap().failed, "broken request 1 must be marked failed");
+        assert!(active[0].as_ref().unwrap().finished, "broken request 1 must be marked finished");
+        let mut rx1_saw_err = false;
+        while let Ok(ev) = rx1.try_recv() {
+            if ev.is_err() {
+                rx1_saw_err = true;
+            }
+        }
+        assert!(rx1_saw_err, "broken request 1 client must receive Err");
+        assert!(!active[1].as_ref().unwrap().failed, "healthy sibling request 2 must NOT be failed");
+        assert!(!active[1].as_ref().unwrap().finished, "healthy sibling request 2 must remain active");
+
+        // Also confirm the frontier-row CPU-fallback mask path wraps errors in `RequestFailure`.
+        let sched_src = include_str!("scheduler.rs");
+        let commit_fn = sched_src.split_once("\nfn prepare_commit_lane<").unwrap().1
+            .split_once("\nfn publish_commit_lane<").unwrap().0;
+        let frontier_mask_section = commit_fn.split_once("prepare_verification_mask_row(input, row_in_round)").unwrap().1;
+        assert!(
+            frontier_mask_section.trim_start().starts_with(".map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?"),
+            "V4.1 CPU fallback frontier mask must wrap errors in RequestFailure"
+        );
+
+        // Request 2 continues on subsequent CPU-fallback rounds and finishes cleanly!
+        for step in 0..4 {
+            if active[1].as_ref().unwrap().finished {
+                break;
+            }
+            let row = make_row(66 + step);
+            let scores = make_scores(&[row]);
+            let anchor = active[1].as_ref().unwrap().anchor;
+            let (_selected, decision, _, _) = verify_commit_member_traced(
+                active[1].as_ref().unwrap(),
+                &[anchor],
+                &scores,
+                0,
+                None,
+                false,
+            )
+            .unwrap();
+            active[1].as_mut().unwrap().emit(&decision.emitted).unwrap();
+        }
+        let req2_final = active[1].as_ref().unwrap();
+        assert!(req2_final.finished && !req2_final.failed, "sibling request 2 must finish cleanly");
+        assert_eq!(req2_final.tokens, vec![65, 66, 1]);
+        let mut req2_reason = None;
+        while let Ok(ev) = rx2.try_recv() {
+            if let InferenceChunk::Finish { finish_reason } = ev.expect("sibling must see zero errors") {
+                req2_reason = Some(finish_reason);
+            }
+        }
+        assert_eq!(req2_reason, Some(InferenceFinishReason::Stop));
     }
 }
 

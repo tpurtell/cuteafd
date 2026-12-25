@@ -336,6 +336,8 @@ static SNAPSHOT: Mutex<Option<Arc<serde_json::Value>>> = Mutex::new(None);
 pub fn snapshot() -> serde_json::Value {
     let mut value = trace_snapshot().0.as_deref().cloned().unwrap_or(serde_json::Value::Null);
     if let Some(object) = value.as_object_mut() {
+        // Lifetime aggregate across all grammar violations (all draft positions,
+        // neural+copy, reasoning+answer); cannot be used alone for the Phase 2b gate.
         object.insert("constrained".into(), crate::shared::constraints::stats_snapshot());
     }
     value
@@ -671,5 +673,40 @@ mod tests {
         assert_eq!(shaped.truncations[1].reason, cuteafd_core::TruncationReason::None);
         assert_eq!(shaped.truncated_sources[1], cuteafd_core::TruncatedSource::None);
         assert!(snapshot().get("constrained").is_some(), "/v1/stats draft_policy snapshot must expose constrained counters");
+    }
+
+    #[test]
+    fn every_family_decode_loop_passes_constraint_for_pre_settlement_trimming() {
+        fn decode_body<'a>(src: &'a str, fn_marker: &str) -> &'a str {
+            let after = src.split_once(fn_marker).expect("missing decode function").1;
+            after.split_once("\n#[cfg(test)]").map_or(after, |(body, _)| body)
+        }
+
+        let qwen = decode_body(include_str!("../qwen/scheduler.rs"), "\nasync fn decode_round");
+        assert!(qwen.contains("constraint: a.constraint.as_ref()"), "shared qwen decode_round must pass constraint");
+
+        let dsv4_src = crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs");
+        let dsv4_step = decode_body(&dsv4_src, "\nfn speculative_step(");
+        assert!(dsv4_step.contains("constraint: a.constraint.as_ref()"), "deepseek_v4 speculative_step must pass constraint");
+        let dsv4_prod = dsv4_src.split("\n#[cfg(test)]").next().unwrap();
+        assert!(dsv4_prod.contains("Compiler::with_vocab(") && !dsv4_prod.contains("Compiler::new("), "deepseek_v4 must use Compiler::with_vocab");
+
+        let v41_src = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs");
+        let v41_shape = v41_src.split_once("\npub(super) fn shape_inputs<").unwrap().1
+            .split_once("\npub(super) fn record_v41_constrained_round").unwrap().0;
+        assert!(v41_shape.contains("request.constraint.as_ref()"), "deepseek_v41 shape_inputs must pass constraint");
+        assert!(v41_shape.contains("r.constraint.as_ref()"), "deepseek_v41 shape_inputs_without_draft must pass constraint");
+
+        let glm5_src = crate::shared::source_paths::read_family_source("glm5", "serve.rs");
+        let glm5 = decode_body(&glm5_src, "\nasync fn decode_round");
+        assert!(glm5.contains("constraint: a.constraint.as_ref()"), "glm5 decode_round must pass constraint");
+
+        let glm5_flash_src = crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs");
+        let glm5_flash = decode_body(&glm5_flash_src, "\nasync fn decode_round");
+        assert!(glm5_flash.contains("constraint: a.constraint.as_ref()"), "glm5_flash decode_round must pass constraint");
+
+        let mimo_src = crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs");
+        let mimo = decode_body(&mimo_src, "\nasync fn decode_round");
+        assert!(mimo.contains("constraint: a.constraint.as_ref()"), "mimo_v2 decode_round must pass constraint");
     }
 }
