@@ -2326,7 +2326,7 @@ for ((sc_at = 1; sc_at <= $#; sc_at++)); do
     sc_listen="${sc_vals[0]}" sc_auth="${sc_vals[1]}" sc_hash="${sc_vals[2]}"
     sc_snap="${sc_vals[3]}" sc_snap_rel="${sc_vals[4]}" sc_model="${sc_vals[5]}"
     sc_pool="${sc_vals[6]}" sc_max_new="${sc_vals[7]}" sc_only="${sc_vals[8]}"
-    sidecar_worker_mounts+=(-e CUDA_MODULE_LOADING=EAGER -v "$sc_auth:/run/cuteafd/sidecar/auth.key:ro")
+    sidecar_worker_mounts+=(-v "$sc_auth:/run/cuteafd/sidecar/auth.key:ro")
     if [[ "$sc_snap_rel" != __local__ ]]; then
       release_hub_mounts "$namespace_root" "$CUTEAFD_SITE_HUB" "${HF_HOME:?missing HF_HOME}" "$sc_snap_rel"
       sc_worker_snap="$RELEASE_HUB_SNAPSHOT"
@@ -5373,7 +5373,7 @@ for rank in "${spark_worker_ranks[@]}"; do
   if [[ "$rank" == "$sidecar_spark_asr_rank" ]]; then
     local_sc_only=""
     release_spark_role_has_transport_worker "$deployment_json" "$rank" || local_sc_only="--sidecar-only"
-    sidecar_worker_mounts=" -e CUDA_MODULE_LOADING=EAGER -v $(printf '%q' "$sidecar_spark_asr_remote_auth_file:/run/cuteafd/sidecar/auth.key:ro")"
+    sidecar_worker_mounts=" -v $(printf '%q' "$sidecar_spark_asr_remote_auth_file:/run/cuteafd/sidecar/auth.key:ro")"
     if [[ -n "$sidecar_spark_asr_snapshot_rel" ]]; then
       sidecar_worker_prep="release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$sidecar_spark_asr_snapshot_rel"); SIDECAR_ASR_SNAP=\"\$RELEASE_HUB_SNAPSHOT\"; SIDECAR_ASR_MOUNTS=(\"\${RELEASE_HUB_MOUNTS[@]}\"); "
       sidecar_worker_mounts+=" \"\${SIDECAR_ASR_MOUNTS[@]}\""

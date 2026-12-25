@@ -551,7 +551,8 @@ def test_sidecar_asr_spark_v41_forwards_remote_peer_and_auth_args(tmp_path: Path
     assert "--sidecar-args" in res.stderr
     assert "10.0.0.3:9203" in res.stderr
     assert "/run/cuteafd/sidecar/auth.key" in res.stderr
-    # Verify run-family.sh exports CUDA_MODULE_LOADING=EAGER into Spark sidecar worker containers.
+    # Spark `expertd-native` workers have zero CUDA graph capture sites and stay on CUDA's
+    # default LAZY loading (forcing EAGER on GB10 SM121 adds ~1.60 GiB of eager fatbin bloat).
     run_family_src = (ROOT / "scripts/launch/run-family.sh").read_text()
-    assert "sidecar_worker_mounts+=(-e CUDA_MODULE_LOADING=EAGER" in run_family_src
-    assert 'sidecar_worker_mounts=" -e CUDA_MODULE_LOADING=EAGER' in run_family_src
+    assert "sidecar_worker_mounts+=(-v \"$sc_auth:/run/cuteafd/sidecar/auth.key:ro\")" in run_family_src
+    assert 'sidecar_worker_mounts=" -v $(printf \'%q\' "$sidecar_spark_asr_remote_auth_file:/run/cuteafd/sidecar/auth.key:ro")"' in run_family_src
