@@ -20,6 +20,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -1197,13 +1198,16 @@ enum AsrRunError {
     Fatal(anyhow::Error),
 }
 
-fn acquire_gpu_turn(
-    gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
-) -> std::result::Result<Option<crate::shared::gpu_turn::MediaTurn<'_>>, AsrRunError> {
+fn acquire_gpu_turn<'a>(
+    gpu_turn: Option<&'a crate::shared::gpu_turn::GpuTurn>,
+    wait: &mut Duration,
+) -> std::result::Result<Option<crate::shared::gpu_turn::MediaTurn<'a>>, AsrRunError> {
     let Some(turn) = gpu_turn else {
         return Ok(None);
     };
+    let start = Instant::now();
     let guard = turn.media();
+    *wait += start.elapsed();
     if guard.closed {
         return Err(AsrRunError::Fatal(anyhow::anyhow!(
             "primary TP2 GpuTurn closed or stalled"
@@ -1244,6 +1248,7 @@ fn run_single_transcription(
         }
     }
 
+    let prep_start = Instant::now();
     let pcm_16k = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         decode_asr_16k(&req.audio_bytes, req.format, AudioDecodeLimits::default())
     })) {
@@ -1279,6 +1284,7 @@ fn run_single_transcription(
         return Err(AsrRunError::Cancelled);
     }
 
+    let prep = prep_start.elapsed();
     let duration_seconds = pcm_16k.len() as f64 / f64::from(ASR_SAMPLE_RATE);
     let mel_frames = mel_frames_for_samples(pcm_16k.len());
     let expected_audio_tokens = output_tokens_for_mel_frames(mel_frames);
@@ -1297,15 +1303,19 @@ fn run_single_transcription(
         return Err(AsrRunError::Cancelled);
     }
 
+    let mut turn_wait = Duration::ZERO;
+    let encoder_start;
     let encoded_audio = {
-        let _turn = acquire_gpu_turn(gpu_turn)?;
+        let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
         if is_cancelled() {
             return Err(AsrRunError::Cancelled);
         }
+        encoder_start = Instant::now();
         audio_rt
             .encode_to_device(&pcm_16k)
             .map_err(|e| AsrRunError::Fatal(anyhow::anyhow!("AuT encode failed: {e}")))?
     };
+    let encoder = encoder_start.elapsed();
     if encoded_audio.token_count() != plan.audio_tokens {
         return Err(AsrRunError::Fatal(anyhow::anyhow!(
             "AuT token count mismatch: expected {}, got {}",
@@ -1319,11 +1329,13 @@ fn run_single_transcription(
     }
 
     let sample_temp = req.temperature > 0.0;
+    let prefill_start;
     let first_tok = {
-        let _turn = acquire_gpu_turn(gpu_turn)?;
+        let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
         if is_cancelled() {
             return Err(AsrRunError::Cancelled);
         }
+        prefill_start = Instant::now();
         dec_rt
             .prefill(
                 &plan.token_ids,
@@ -1334,7 +1346,11 @@ fn run_single_transcription(
             )
             .map_err(|e| AsrRunError::Fatal(anyhow::anyhow!("decoder prefill failed: {e}")))?
     };
+    let prefill = prefill_start.elapsed();
     drop(encoded_audio);
+
+    let decode_start = Instant::now();
+    let prior_wait = turn_wait;
 
     let mut next_tok = if sample_temp {
         sample_logits_temperature(logits_buf, req.temperature, rng_state)
@@ -1361,7 +1377,7 @@ fn run_single_transcription(
         if generated.len() >= plan.effective_max_new_tokens {
             break;
         }
-        let _turn = acquire_gpu_turn(gpu_turn)?;
+        let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
         let mut burst_steps = 0usize;
         loop {
             if is_cancelled() {
@@ -1399,12 +1415,30 @@ fn run_single_transcription(
         }
     }
 
+    let decode = decode_start.elapsed().saturating_sub(turn_wait - prior_wait);
     let truncated = !hit_eos && generated.len() >= plan.effective_max_new_tokens;
     let raw_text = tokenizer
         .decode_ids(&generated, false)
         .map_err(|e| AsrRunError::Fatal(anyhow::anyhow!("token decode failed: {e}")))?
         .text;
     let (language, text) = parse_asr_output(&raw_text, forced_lang.as_deref());
+
+    // Worker wall times, including existing native drains and host sampling.
+    // Exclude GpuTurn contention from each stage. No per-token timers or extra sync.
+    tracing::info!(
+        audio_ms = duration_seconds * 1000.0,
+        audio_tokens = plan.audio_tokens,
+        prompt_tokens = plan.token_ids.len(),
+        output_tokens = generated.len(),
+        decode_steps = pos as usize - plan.token_ids.len(),
+        truncated,
+        audio_prep_us = prep.as_micros() as u64,
+        encoder_us = encoder.as_micros() as u64,
+        decoder_prefill_us = prefill.as_micros() as u64,
+        decoder_loop_us = decode.as_micros() as u64,
+        gpu_turn_wait_us = turn_wait.as_micros() as u64,
+        "Qwen3-ASR transcription stage wall times"
+    );
 
     Ok(TranscriptionOutput {
         text,
