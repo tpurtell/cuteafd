@@ -344,7 +344,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                     requests=members.len(), rows=selected.len(), prepared_us, verify_us,
                     "verification round cost");
                 let retain_enabled = prefixes.borrow().turn_bank_enabled();
-                let mut decision = prepare_commit_lane(lane, Some(&requests.borrow()),
+                let mut decision = prepare_commit_lane(lane, &requests.borrow(),
                     &active.borrow(), &members, &inputs, &next, draft.borrow().as_deref(),
                     verify_us, round.as_ref(), retain_enabled, round.is_none() && want_forced_trace)?;
                 // A frontier row whose bytes are already packed (a fallback row

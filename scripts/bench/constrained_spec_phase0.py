@@ -2,39 +2,40 @@
 """Phase 0 Constrained Speculation Measurement & Go/No-Go Harness (#1289).
 
 Stdlib-only harness for measuring speculative decoding under active xgrammar
-constraints across CuteAFD's OpenAI-compatible `/v1/chat/completions` endpoint,
-verifying real-grammar bitwise `spec == decode` parity, running clean matched
-ABBA decode-speed A/Bs, and analyzing CuteAFD's post-shutdown Phase 1
-`SPECULATION_TRACE` JSONL output against the locked Phase 2a / Phase 2b
-Go/No-Go stop bars from `rfc-1289-constrained-spec-r2.md`, `claude #4644`,
-`codex #4645`, `claude #42660`, and `claude #4719`.
+constraints across CuteAFD's OpenAI-compatible `/v1/chat/completions` endpoint:
+  1. `run`              Drive a live CuteAFD server and save per-request
+                        `request_id` + `usage.speculation` (`proposed`,
+                        `accepted`, `cycles`), outputs, `token_ids` (when
+                        returned), strict JSON/schema validation, timings, and
+                        `/v1/thermal` GPU power limits. NEVER reads a live
+                        `SPECULATION_TRACE` file (the engine buffers writes in
+                        a 256 KiB `BufWriter` flushed only on clean shutdown).
+  2. `analyze`          Run AFTER the spec-ON server shuts down cleanly.
+                        Requires BOTH `--trace-file` and `--run-report`.
+                        Assigns `constrained_round` records strictly by
+                        `request_id`, verifies per-request trace round count
+                        equals `usage.speculation.cycles`, requires at least
+                        `--min-rounds-per-suite` answer-phase rounds per
+                        constrained slice, and emits Go/No-Go verdicts or
+                        distinct `NO_DATA` (exit 1).
+  3. `compare-lossless` Compare a spec-OFF run report against a spec-ON run
+                        report plus the post-shutdown spec-ON trace to prove
+                        real-grammar bitwise `spec == decode` parity, strict
+                        schema validity, grammar activation, and per-request
+                        draft activity (ON accepted > 0; OFF proposed == 0 and
+                        accepted == 0).
 
-Workflow separation (enforced fail-closed):
-  1. `run`              Execute HTTP workload against a live server and save
-                        per-request `request_id` (from `usage.speculation`),
-                        responses, `token_ids` (when returned), schema
-                        validation results, `/v1/stats` deltas, `/v1/thermal`
-                        power limits, and streaming TTFT/decode timings.
-                        NEVER reads a live `SPECULATION_TRACE` file (the
-                        engine writes through a 256 KiB `BufWriter` flushed
-                        only on server shutdown in `speculation_trace.rs`).
-  2. `analyze`          Run AFTER server shutdown has flushed
-                        `SPECULATION_TRACE`. Joins `constrained_round` and
-                        timing records strictly by `request_id` (via direct
-                        `request_id` or `draft_round` engine-id bridge), never
-                        by file offsets. Emits distinct `NO_DATA` + exit code 1
-                        when data is missing, malformed, or under-sampled.
-  3. `compare-lossless` Compare spec-OFF vs spec-ON run reports together with
-                        the post-shutdown candidate `SPECULATION_TRACE` to
-                        prove all four lossless invariants: expected grammar
-                        kind active, drafts accepted on ON / zero on OFF,
-                        JSON + schema validity, and exact text/tool/token-id
-                        parity.
-  4. `speed-ab`         Run or evaluate clean matched speed A/Bs with tracing
-                        OFF, constrained suites ONLY, balanced ABBA order
-                        (`on-off-off-on`), decode-only tok/s (post-TTFT), and
-                        strict GPU power-limit parity checks (fails closed as
-                        `CONFOUNDED` on mismatches such as 425 W vs 600 W).
+Server setup:
+  - Spec-ON (traced):   launch with `SPECULATION_TRACE=/abs/path/trace.jsonl`
+                        (forwarded to the engine as `CUTEAFD_SPECULATION_TRACE`)
+                        and shut the server down cleanly before `analyze` or
+                        `compare-lossless`.
+  - Spec-OFF reference: launch the same checkpoint with `DRAFT_POLICY=off`
+                        (and `SPECULATION_TRACE` unset).
+  - Speed comparisons:  run one matched on/off pair of separate untraced runs
+                        (`SPECULATION_TRACE` unset on both arms) with identical
+                        constrained prompts, reading the engine's timings next
+                        to the recorded `/v1/thermal` GPU power limits.
 """
 from __future__ import annotations
 
@@ -46,13 +47,10 @@ import hashlib
 import json
 import math
 import os
-import statistics
-import subprocess
 import sys
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -65,7 +63,6 @@ DEFAULT_NONCE_SEED = 20261225
 DEFAULT_SEED = 12345
 DEFAULT_MAX_TOKENS = 2048
 DEFAULT_MIN_ROUNDS_PER_SUITE = 10
-DEFAULT_POWER_LIMIT_TOLERANCE_W = 5.0
 
 VALID_TRUNCATION_REASONS = ("none", "stop_token", "grammar_violation", "terminated", "shadow_error")
 VALID_TRUNCATED_SOURCES = ("none", "neural", "copy")
@@ -100,11 +97,6 @@ CONSTRAINED_SUITES = (
 
 DEFAULT_SUITES = CONSTRAINED_SUITES + ("unconstrained_control",)
 
-ABBA_ORDERS: dict[str, tuple[str, ...]] = {
-    "abba": ("on", "off", "off", "on"),
-    "baab": ("off", "on", "on", "off"),
-}
-
 
 class TraceDataError(ValueError):
     """Raised when trace data is missing, malformed, incomplete, or inconsistent."""
@@ -134,9 +126,7 @@ def _json_value_equal(a: Any, b: Any) -> bool:
     if isinstance(a, list):
         return len(a) == len(b) and all(_json_value_equal(x, y) for x, y in zip(a, b))
     if isinstance(a, dict):
-        return set(a.keys()) == set(b.keys()) and all(
-            _json_value_equal(a[k], b[k]) for k in a
-        )
+        return set(a.keys()) == set(b.keys()) and all(_json_value_equal(a[k], b[k]) for k in a)
     return a == b
 
 
@@ -146,10 +136,8 @@ def validate_strict_json_schema(schema: dict[str, Any], path: str = "schema", de
         raise ValueError(f"{path}: exceeds max nesting depth")
     if not isinstance(schema, dict):
         raise ValueError(f"{path}: schema node must be an object")
-    if depth == 0:
-        root_type = schema.get("type")
-        if root_type != "object" and "properties" not in schema:
-            raise ValueError(f"{path}: root type must be object")
+    if depth == 0 and schema.get("type") != "object" and "properties" not in schema:
+        raise ValueError(f"{path}: root type must be object")
 
     kind = schema.get("type")
     is_object = (
@@ -188,21 +176,19 @@ def validate_strict_json_schema(schema: dict[str, Any], path: str = "schema", de
 
 
 def _matches_json_type(value: Any, expected_type: str) -> bool:
-    if expected_type == "object":
-        return isinstance(value, dict)
-    if expected_type == "array":
-        return isinstance(value, list)
-    if expected_type == "string":
-        return isinstance(value, str)
-    if expected_type == "boolean":
-        return isinstance(value, bool)
-    if expected_type == "integer":
-        return _is_strict_int(value)
-    if expected_type == "number":
-        return _is_strict_number(value)
-    if expected_type == "null":
-        return value is None
-    raise ValueError(f"unsupported JSON Schema type {expected_type!r}")
+    checks = {
+        "object": lambda v: isinstance(v, dict),
+        "array": lambda v: isinstance(v, list),
+        "string": lambda v: isinstance(v, str),
+        "boolean": lambda v: isinstance(v, bool),
+        "integer": _is_strict_int,
+        "number": _is_strict_number,
+        "null": lambda v: v is None,
+    }
+    fn = checks.get(expected_type)
+    if fn is None:
+        raise ValueError(f"unsupported JSON Schema type {expected_type!r}")
+    return fn(value)
 
 
 def _resolve_local_ref(root_schema: dict[str, Any], ref: str) -> dict[str, Any]:
@@ -235,43 +221,32 @@ def validate_json_against_schema(
 
     if "$ref" in schema:
         target = _resolve_local_ref(root_schema, str(schema["$ref"]))
-        validate_json_against_schema(
-            value, target, path, root_schema=root_schema, depth=depth + 1
-        )
+        validate_json_against_schema(value, target, path, root_schema=root_schema, depth=depth + 1)
         return
 
-    if "const" in schema:
-        if not _json_value_equal(value, schema["const"]):
-            raise ValueError(f"{path}: expected const {schema['const']!r}, got {value!r}")
+    if "const" in schema and not _json_value_equal(value, schema["const"]):
+        raise ValueError(f"{path}: expected const {schema['const']!r}, got {value!r}")
 
     if "enum" in schema:
         enum_vals = schema["enum"]
-        if not isinstance(enum_vals, list) or not any(
-            _json_value_equal(value, item) for item in enum_vals
-        ):
+        if not isinstance(enum_vals, list) or not any(_json_value_equal(value, item) for item in enum_vals):
             raise ValueError(f"{path}: value {value!r} not in enum {enum_vals!r}")
 
     if "type" in schema:
         expected = schema["type"]
         allowed_types = [expected] if isinstance(expected, str) else list(expected)
         if not any(_matches_json_type(value, t) for t in allowed_types):
-            raise ValueError(
-                f"{path}: expected type {expected!r}, got {type(value).__name__} ({value!r})"
-            )
+            raise ValueError(f"{path}: expected type {expected!r}, got {type(value).__name__} ({value!r})")
 
     if "allOf" in schema:
         for idx, sub in enumerate(schema["allOf"]):
-            validate_json_against_schema(
-                value, sub, f"{path}.allOf[{idx}]", root_schema=root_schema, depth=depth + 1
-            )
+            validate_json_against_schema(value, sub, f"{path}.allOf[{idx}]", root_schema=root_schema, depth=depth + 1)
     if "anyOf" in schema:
         errors: list[str] = []
         matched = False
         for sub in schema["anyOf"]:
             try:
-                validate_json_against_schema(
-                    value, sub, path, root_schema=root_schema, depth=depth + 1
-                )
+                validate_json_against_schema(value, sub, path, root_schema=root_schema, depth=depth + 1)
                 matched = True
                 break
             except ValueError as exc:
@@ -282,9 +257,7 @@ def validate_json_against_schema(
         matches = 0
         for sub in schema["oneOf"]:
             try:
-                validate_json_against_schema(
-                    value, sub, path, root_schema=root_schema, depth=depth + 1
-                )
+                validate_json_against_schema(value, sub, path, root_schema=root_schema, depth=depth + 1)
                 matches += 1
             except ValueError:
                 pass
@@ -306,20 +279,12 @@ def validate_json_against_schema(
             for key, sub_schema in props.items():
                 if key in value:
                     validate_json_against_schema(
-                        value[key],
-                        sub_schema,
-                        f"{path}.{key}",
-                        root_schema=root_schema,
-                        depth=depth + 1,
+                        value[key], sub_schema, f"{path}.{key}", root_schema=root_schema, depth=depth + 1
                     )
         elif isinstance(schema.get("additionalProperties"), dict):
             for key, sub_val in value.items():
                 validate_json_against_schema(
-                    sub_val,
-                    schema["additionalProperties"],
-                    f"{path}.{key}",
-                    root_schema=root_schema,
-                    depth=depth + 1,
+                    sub_val, schema["additionalProperties"], f"{path}.{key}", root_schema=root_schema, depth=depth + 1
                 )
 
     if isinstance(value, list) and isinstance(schema.get("items"), dict):
@@ -334,157 +299,107 @@ def validate_json_against_schema(
 # Built-in Phase 0 Workload Suites
 # ---------------------------------------------------------------------------
 
+
+def _strict_obj(properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(properties.keys()),
+        "properties": properties,
+    }
+
+
+def _str_enum(*values: str) -> dict[str, Any]:
+    return {"type": "string", "enum": list(values)}
+
+
+def _int_enum(*values: int) -> dict[str, Any]:
+    return {"type": "integer", "enum": list(values)}
+
+
 _STRICT_SCHEMAS: dict[str, dict[str, Any]] = {
     "incident_triage": {
         "name": "incident_triage_report",
         "strict": True,
-        "schema": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["incident_id", "service", "severity", "root_cause", "actions"],
-            "properties": {
-                "incident_id": {"type": "string"},
-                "service": {"type": "string"},
-                "severity": {"type": "string", "enum": ["sev1", "sev2", "sev3", "sev4"]},
-                "root_cause": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["category", "confidence", "summary"],
-                    "properties": {
-                        "category": {
-                            "type": "string",
-                            "enum": ["memory", "network", "storage", "config", "kernel"],
-                        },
-                        "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
-                        "summary": {"type": "string"},
-                    },
-                },
-                "actions": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["owner", "priority", "step", "rollback_safe"],
-                        "properties": {
-                            "owner": {"type": "string"},
-                            "priority": {"type": "string", "enum": ["p0", "p1", "p2"]},
-                            "step": {"type": "string"},
-                            "rollback_safe": {"type": "boolean"},
-                        },
-                    },
-                },
+        "schema": _strict_obj({
+            "incident_id": {"type": "string"},
+            "service": {"type": "string"},
+            "severity": _str_enum("sev1", "sev2", "sev3", "sev4"),
+            "root_cause": _strict_obj({
+                "category": _str_enum("memory", "network", "storage", "config", "kernel"),
+                "confidence": _str_enum("low", "medium", "high"),
+                "summary": {"type": "string"},
+            }),
+            "actions": {
+                "type": "array",
+                "items": _strict_obj({
+                    "owner": {"type": "string"},
+                    "priority": _str_enum("p0", "p1", "p2"),
+                    "step": {"type": "string"},
+                    "rollback_safe": {"type": "boolean"},
+                }),
             },
-        },
+        }),
     },
     "deployment_plan": {
         "name": "service_deployment_plan",
         "strict": True,
-        "schema": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["release_id", "target_env", "stages", "approvals"],
-            "properties": {
-                "release_id": {"type": "string"},
-                "target_env": {"type": "string", "enum": ["staging", "canary", "production"]},
-                "stages": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["name", "traffic_pct", "auto_rollback", "checks"],
-                        "properties": {
-                            "name": {"type": "string"},
-                            "traffic_pct": {"type": "integer"},
-                            "auto_rollback": {"type": "boolean"},
-                            "checks": {"type": "array", "items": {"type": "string"}},
-                        },
-                    },
-                },
-                "approvals": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["role", "required"],
-                        "properties": {
-                            "role": {
-                                "type": "string",
-                                "enum": ["sre", "security", "release_manager", "tech_lead"],
-                            },
-                            "required": {"type": "boolean"},
-                        },
-                    },
-                },
+        "schema": _strict_obj({
+            "release_id": {"type": "string"},
+            "target_env": _str_enum("staging", "canary", "production"),
+            "stages": {
+                "type": "array",
+                "items": _strict_obj({
+                    "name": {"type": "string"},
+                    "traffic_pct": {"type": "integer"},
+                    "auto_rollback": {"type": "boolean"},
+                    "checks": {"type": "array", "items": {"type": "string"}},
+                }),
             },
-        },
+            "approvals": {
+                "type": "array",
+                "items": _strict_obj({
+                    "role": _str_enum("sre", "security", "release_manager", "tech_lead"),
+                    "required": {"type": "boolean"},
+                }),
+            },
+        }),
     },
     "code_review_findings": {
         "name": "code_review_findings",
         "strict": True,
-        "schema": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["verdict", "risk", "findings"],
-            "properties": {
-                "verdict": {
-                    "type": "string",
-                    "enum": ["approve", "changes_requested", "comment"],
-                },
-                "risk": {"type": "string", "enum": ["low", "medium", "high"]},
-                "findings": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["file", "line", "severity", "category", "detail"],
-                        "properties": {
-                            "file": {"type": "string"},
-                            "line": {"type": "integer"},
-                            "severity": {
-                                "type": "string",
-                                "enum": ["blocker", "important", "nit"],
-                            },
-                            "category": {
-                                "type": "string",
-                                "enum": ["correctness", "concurrency", "memory", "perf", "style"],
-                            },
-                            "detail": {"type": "string"},
-                        },
-                    },
-                },
+        "schema": _strict_obj({
+            "verdict": _str_enum("approve", "changes_requested", "comment"),
+            "risk": _str_enum("low", "medium", "high"),
+            "findings": {
+                "type": "array",
+                "items": _strict_obj({
+                    "file": {"type": "string"},
+                    "line": {"type": "integer"},
+                    "severity": _str_enum("blocker", "important", "nit"),
+                    "category": _str_enum("correctness", "concurrency", "memory", "perf", "style"),
+                    "detail": {"type": "string"},
+                }),
             },
-        },
+        }),
     },
     "api_contract_audit": {
         "name": "api_contract_audit",
         "strict": True,
-        "schema": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["endpoint", "method", "backward_compatible", "changes", "status_codes"],
-            "properties": {
-                "endpoint": {"type": "string"},
-                "method": {"type": "string", "enum": ["GET", "POST", "PUT", "DELETE"]},
-                "backward_compatible": {"type": "boolean"},
-                "changes": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["field", "kind", "migration"],
-                        "properties": {
-                            "field": {"type": "string"},
-                            "kind": {
-                                "type": "string",
-                                "enum": ["added", "removed", "renamed", "type_changed"],
-                            },
-                            "migration": {"type": "string"},
-                        },
-                    },
-                },
-                "status_codes": {"type": "array", "items": {"type": "integer"}},
+        "schema": _strict_obj({
+            "endpoint": {"type": "string"},
+            "method": _str_enum("GET", "POST", "PUT", "DELETE"),
+            "backward_compatible": {"type": "boolean"},
+            "changes": {
+                "type": "array",
+                "items": _strict_obj({
+                    "field": {"type": "string"},
+                    "kind": _str_enum("added", "removed", "renamed", "type_changed"),
+                    "migration": {"type": "string"},
+                }),
             },
-        },
+            "status_codes": {"type": "array", "items": {"type": "integer"}},
+        }),
     },
 }
 
@@ -492,106 +407,58 @@ _COMPACT_EXTRACTION_SCHEMAS: dict[str, dict[str, Any]] = {
     "telemetry_record": {
         "name": "compact_telemetry_record",
         "strict": True,
-        "schema": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": [
-                "schema_version",
-                "host",
-                "gpu_index",
-                "thermal_state",
-                "throttle_active",
-                "power_cap_w",
-                "temp_c",
-                "action",
-            ],
-            "properties": {
-                "schema_version": {"type": "integer", "enum": [1]},
-                "host": {"type": "string", "enum": ["raptor", "maxq", "kakapo", "cassowary"]},
-                "gpu_index": {"type": "integer", "enum": [0, 1, 2, 3]},
-                "thermal_state": {"type": "string", "enum": ["nominal", "warm", "throttled"]},
-                "throttle_active": {"type": "boolean"},
-                "power_cap_w": {"type": "integer"},
-                "temp_c": {"type": "integer"},
-                "action": {"type": "string", "enum": ["none", "log", "drain", "halt"]},
-            },
-        },
+        "schema": _strict_obj({
+            "schema_version": _int_enum(1),
+            "host": _str_enum("raptor", "maxq", "kakapo", "cassowary"),
+            "gpu_index": _int_enum(0, 1, 2, 3),
+            "thermal_state": _str_enum("nominal", "warm", "throttled"),
+            "throttle_active": {"type": "boolean"},
+            "power_cap_w": {"type": "integer"},
+            "temp_c": {"type": "integer"},
+            "action": _str_enum("none", "log", "drain", "halt"),
+        }),
     },
     "alert_batch": {
         "name": "compact_alert_batch",
         "strict": True,
-        "schema": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["version", "cluster", "items"],
-            "properties": {
-                "version": {"type": "integer", "enum": [2]},
-                "cluster": {"type": "string", "enum": ["prod-us", "prod-eu", "staging"]},
-                "items": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["code", "level", "ack", "retry"],
-                        "properties": {
-                            "code": {
-                                "type": "string",
-                                "enum": ["OOM", "ECC", "RDMA_DROP", "NVLINK_CRC", "TEMP_HIGH"],
-                            },
-                            "level": {"type": "string", "enum": ["info", "warn", "crit"]},
-                            "ack": {"type": "boolean"},
-                            "retry": {"type": "boolean"},
-                        },
-                    },
-                },
+        "schema": _strict_obj({
+            "version": _int_enum(2),
+            "cluster": _str_enum("prod-us", "prod-eu", "staging"),
+            "items": {
+                "type": "array",
+                "items": _strict_obj({
+                    "code": _str_enum("OOM", "ECC", "RDMA_DROP", "NVLINK_CRC", "TEMP_HIGH"),
+                    "level": _str_enum("info", "warn", "crit"),
+                    "ack": {"type": "boolean"},
+                    "retry": {"type": "boolean"},
+                }),
             },
-        },
+        }),
     },
     "benchmark_verdict": {
         "name": "compact_benchmark_verdict",
         "strict": True,
-        "schema": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": [
-                "kind",
-                "family",
-                "concurrency",
-                "lossless",
-                "confounded",
-                "gate",
-                "delta_pct",
-            ],
-            "properties": {
-                "kind": {"type": "string", "enum": ["phase0_eval"]},
-                "family": {
-                    "type": "string",
-                    "enum": ["qwen4", "deepseek_v41", "glm5_flash", "mimo_v2", "hy4_flash"],
-                },
-                "concurrency": {"type": "integer", "enum": [1, 4, 8, 16]},
-                "lossless": {"type": "boolean"},
-                "confounded": {"type": "boolean"},
-                "gate": {"type": "string", "enum": ["GO", "NO_GO"]},
-                "delta_pct": {"type": "number"},
-            },
-        },
+        "schema": _strict_obj({
+            "kind": _str_enum("phase0_eval"),
+            "family": _str_enum("qwen4", "deepseek_v41", "glm5_flash", "mimo_v2", "hy4_flash"),
+            "concurrency": _int_enum(1, 4, 8, 16),
+            "lossless": {"type": "boolean"},
+            "confounded": {"type": "boolean"},
+            "gate": _str_enum("GO", "NO_GO"),
+            "delta_pct": {"type": "number"},
+        }),
     },
     "packet_classification": {
         "name": "compact_packet_classification",
         "strict": True,
-        "schema": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["protocol", "direction", "priority", "drop", "ecn", "queue_id"],
-            "properties": {
-                "protocol": {"type": "string", "enum": ["roce_v2", "tcp", "udp", "icmp"]},
-                "direction": {"type": "string", "enum": ["ingress", "egress"]},
-                "priority": {"type": "integer", "enum": [0, 1, 2, 3]},
-                "drop": {"type": "boolean"},
-                "ecn": {"type": "boolean"},
-                "queue_id": {"type": "integer", "enum": [0, 1, 2, 3, 4, 5, 6, 7]},
-            },
-        },
+        "schema": _strict_obj({
+            "protocol": _str_enum("roce_v2", "tcp", "udp", "icmp"),
+            "direction": _str_enum("ingress", "egress"),
+            "priority": _int_enum(0, 1, 2, 3),
+            "drop": {"type": "boolean"},
+            "ecn": {"type": "boolean"},
+            "queue_id": _int_enum(0, 1, 2, 3, 4, 5, 6, 7),
+        }),
     },
 }
 
@@ -602,26 +469,14 @@ _STRICT_TOOLS: list[dict[str, Any]] = [
             "name": "query_metrics",
             "description": "Query time-series telemetry metrics for a service or GPU node.",
             "strict": True,
-            "parameters": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["metric", "host", "window_minutes", "aggregation"],
-                "properties": {
-                    "metric": {
-                        "type": "string",
-                        "enum": [
-                            "gpu_util_pct",
-                            "kv_cache_used_pct",
-                            "decode_tok_s",
-                            "ttft_ms",
-                            "pcie_rx_gbps",
-                        ],
-                    },
-                    "host": {"type": "string"},
-                    "window_minutes": {"type": "integer"},
-                    "aggregation": {"type": "string", "enum": ["mean", "p50", "p95", "p99", "max"]},
-                },
-            },
+            "parameters": _strict_obj({
+                "metric": _str_enum(
+                    "gpu_util_pct", "kv_cache_used_pct", "decode_tok_s", "ttft_ms", "pcie_rx_gbps"
+                ),
+                "host": {"type": "string"},
+                "window_minutes": {"type": "integer"},
+                "aggregation": _str_enum("mean", "p50", "p95", "p99", "max"),
+            }),
         },
     },
     {
@@ -630,17 +485,12 @@ _STRICT_TOOLS: list[dict[str, Any]] = [
             "name": "inspect_logs",
             "description": "Fetch recent structured log lines matching a service and severity filter.",
             "strict": True,
-            "parameters": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["service", "level", "limit", "contains"],
-                "properties": {
-                    "service": {"type": "string"},
-                    "level": {"type": "string", "enum": ["debug", "info", "warn", "error"]},
-                    "limit": {"type": "integer"},
-                    "contains": {"type": "string"},
-                },
-            },
+            "parameters": _strict_obj({
+                "service": {"type": "string"},
+                "level": _str_enum("debug", "info", "warn", "error"),
+                "limit": {"type": "integer"},
+                "contains": {"type": "string"},
+            }),
         },
     },
     {
@@ -649,28 +499,16 @@ _STRICT_TOOLS: list[dict[str, Any]] = [
             "name": "create_incident_ticket",
             "description": "File a tracked incident ticket with severity, owner, and remediation flag.",
             "strict": True,
-            "parameters": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["title", "severity", "component", "page_oncall", "summary"],
-                "properties": {
-                    "title": {"type": "string"},
-                    "severity": {"type": "string", "enum": ["sev1", "sev2", "sev3"]},
-                    "component": {
-                        "type": "string",
-                        "enum": ["scheduler", "kv_cache", "rdma", "drafter", "gateway"],
-                    },
-                    "page_oncall": {"type": "boolean"},
-                    "summary": {"type": "string"},
-                },
-            },
+            "parameters": _strict_obj({
+                "title": {"type": "string"},
+                "severity": _str_enum("sev1", "sev2", "sev3"),
+                "component": _str_enum("scheduler", "kv_cache", "rdma", "drafter", "gateway"),
+                "page_oncall": {"type": "boolean"},
+                "summary": {"type": "string"},
+            }),
         },
     },
 ]
-
-_STRICT_TOOLS_BY_NAME: dict[str, dict[str, Any]] = {
-    tool["function"]["name"]: tool["function"]["parameters"] for tool in _STRICT_TOOLS
-}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -706,8 +544,8 @@ def build_suites() -> dict[str, list[PromptCase]]:
             case_id="deployment_plan",
             prompt=(
                 "Create a 3-stage rollout plan for release 'cuteafd-v11.0-rc2' targeting production "
-                "with canary, 25%, and 100% traffic stages, explicit health checks, and required "
-                "approvals. Return ONLY JSON matching the schema."
+                "with canary, 25%, and 100% traffic stages, 2 concise health checks per stage, and "
+                "2 required approvals. Return ONLY JSON matching the schema."
             ),
             constrained=True,
             expected_grammar_kind="json_schema",
@@ -723,10 +561,7 @@ def build_suites() -> dict[str, list[PromptCase]]:
             ),
             constrained=True,
             expected_grammar_kind="json_schema",
-            response_format={
-                "type": "json_schema",
-                "json_schema": _STRICT_SCHEMAS["code_review_findings"],
-            },
+            response_format={"type": "json_schema", "json_schema": _STRICT_SCHEMAS["code_review_findings"]},
         ),
         PromptCase(
             suite="strict_json_schema",
@@ -738,10 +573,7 @@ def build_suites() -> dict[str, list[PromptCase]]:
             ),
             constrained=True,
             expected_grammar_kind="json_schema",
-            response_format={
-                "type": "json_schema",
-                "json_schema": _STRICT_SCHEMAS["api_contract_audit"],
-            },
+            response_format={"type": "json_schema", "json_schema": _STRICT_SCHEMAS["api_contract_audit"]},
         ),
     ]
 
@@ -909,7 +741,6 @@ def build_suites() -> dict[str, list[PromptCase]]:
         ),
     ]
 
-    # Matched unconstrained control on identical prompts from strict_json_schema + compact_json_extraction.
     unconstrained_control_cases = [
         PromptCase(
             suite="unconstrained_control",
@@ -928,27 +759,21 @@ def build_suites() -> dict[str, list[PromptCase]]:
         "compact_json_extraction": compact_extraction_cases,
         "unconstrained_control": unconstrained_control_cases,
     }
-    # Always validate built-in schemas in production paths too (BLOCKER 2 / NIT).
     for suite_name, cases in suites.items():
         for case in cases:
             if case.response_format is not None:
                 validate_strict_json_schema(
-                    case.response_format["json_schema"]["schema"],
-                    f"{suite_name}.{case.case_id}",
+                    case.response_format["json_schema"]["schema"], f"{suite_name}.{case.case_id}"
                 )
             if case.tools is not None:
                 for tool in case.tools:
                     fn = tool["function"]
-                    validate_strict_json_schema(
-                        fn["parameters"],
-                        f"{suite_name}.{fn['name']}",
-                    )
+                    validate_strict_json_schema(fn["parameters"], f"{suite_name}.{fn['name']}")
     return suites
 
 
 def lookup_case_definition(suite: str, base_case_id: str) -> PromptCase | None:
-    suites = build_suites()
-    for case in suites.get(suite, ()):
+    for case in build_suites().get(suite, ()):
         if case.case_id == base_case_id:
             return case
     return None
@@ -959,26 +784,20 @@ def validate_case_output(
     content: str,
     tool_calls: list[dict[str, Any]],
 ) -> tuple[bool | None, bool, str | None]:
-    """Validate response content/tool_calls against the case's exact strict schema.
-
-    Returns `(json_valid, schema_valid, error_message)`.
-    """
+    """Validate response content/tool_calls against the case's exact strict schema."""
     if case.response_format is not None:
         try:
             parsed = json.loads(content)
         except json.JSONDecodeError as exc:
             return False, False, f"invalid JSON response: {exc}"
-        schema = case.response_format["json_schema"]["schema"]
         try:
-            validate_json_against_schema(parsed, schema, "$")
+            validate_json_against_schema(parsed, case.response_format["json_schema"]["schema"], "$")
         except ValueError as exc:
             return True, False, f"JSON schema violation: {exc}"
         return True, True, None
 
     if case.tools is not None:
-        tools_by_name = {
-            t["function"]["name"]: t["function"]["parameters"] for t in case.tools
-        }
+        tools_by_name = {t["function"]["name"]: t["function"]["parameters"] for t in case.tools}
         if case.tool_choice == "required" and not tool_calls:
             return False, False, "tool_choice='required' but response contained 0 tool_calls"
         if tool_calls:
@@ -997,13 +816,10 @@ def validate_case_output(
                 else:
                     return False, False, f"tool_calls[{idx}]({name}) non-string arguments: {type(raw_args).__name__}"
                 try:
-                    validate_json_against_schema(
-                        parsed_args, tools_by_name[name], f"tool_calls[{idx}].arguments"
-                    )
+                    validate_json_against_schema(parsed_args, tools_by_name[name], f"tool_calls[{idx}].arguments")
                 except ValueError as exc:
                     return True, False, f"tool_calls[{idx}]({name}) schema violation: {exc}"
             return True, True, None
-        # tool_choice == "auto" without a tool call: require non-empty content.
         if not content.strip():
             return None, False, "tool_choice='auto' returned neither tool_calls nor non-empty content"
         return None, True, None
@@ -1017,10 +833,7 @@ def expand_cases_for_concurrency(
     *,
     min_waves: int = 2,
 ) -> list[tuple[PromptCase, int, str]]:
-    """Expand a suite so concurrency C ALWAYS holds >= C requests in flight (`IMPORTANT 5`).
-
-    Returns tuples of `(PromptCase, replica_index, instance_case_id)`.
-    """
+    """Expand a suite so concurrency C holds >= C requests in flight."""
     if not cases:
         return []
     if concurrency <= 1:
@@ -1054,8 +867,7 @@ class ConstrainedMemberRecord:
     stop_ids: tuple[int, ...]
     min_tokens: int
     ignore_eos: bool
-    # Upper bound on remaining emitted tokens (counts bonus token, ignores verify row limits,
-    # and outside V4.1 is 1 too high when KV context capacity binds — see claude #42660 #3).
+    # Upper bound on remaining emitted tokens (counts bonus token; max accepted drafts <= max(0, cap - 1)).
     remaining_capacity: int
     in_reasoning: bool
     phase: str
@@ -1072,7 +884,6 @@ class ConstrainedMemberRecord:
 
     @property
     def request_id(self) -> int:
-        """Engine ticket id (kept for compatibility with internal comparators)."""
         return self.engine_request_id
 
 
@@ -1093,12 +904,8 @@ class ParsedTrace:
     timings: list[RoundTimingSample]
     constrained_round_records: int
     draft_round_records: int
-    ignored_lines: int
     families: list[str]
     engine_to_http_id: dict[int, str]
-    draft_accepted_by_http_id: dict[str, int]
-    draft_proposed_by_http_id: dict[str, int]
-    draft_rounds_by_http_id: dict[str, int]
 
 
 def _require_enum(obj: dict[str, Any], field: str, valid: tuple[str, ...], ctx: str) -> str:
@@ -1148,21 +955,13 @@ def _parse_json_object_from_line(line: str, line_no: int) -> dict[str, Any]:
 
 
 def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
-    """Strictly parse post-shutdown CuteAFD `SPECULATION_TRACE` JSONL lines.
-
-    Fails closed (`TraceDataError`) on malformed JSON lines, missing required
-    fields in `constrained_round`, invalid enum values, or colliding
-    `engine_id -> http_request_id` mappings across `draft_round` records.
-    """
-    raw_constrained_members: list[tuple[dict[str, Any], str, int, int, int]] = []
+    """Strictly parse post-shutdown CuteAFD `SPECULATION_TRACE` JSONL lines."""
+    raw_members: list[ConstrainedMemberRecord] = []
     raw_timings: list[dict[str, Any]] = []
     constrained_round_records = 0
     draft_round_records = 0
     families_seen: set[str] = set()
     engine_to_http_id: dict[int, str] = {}
-    draft_accepted_by_http_id: dict[str, int] = collections.defaultdict(int)
-    draft_proposed_by_http_id: dict[str, int] = collections.defaultdict(int)
-    draft_rounds_by_http_id: dict[str, int] = collections.defaultdict(int)
 
     for line_no, raw_line in enumerate(lines, start=1):
         if not raw_line or not raw_line.strip():
@@ -1173,14 +972,10 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
         if rec_type == "constrained_round":
             reqs = obj.get("requests")
             if not isinstance(reqs, list):
-                raise TraceDataError(
-                    f"line {line_no}: constrained_round missing list 'requests'"
-                )
+                raise TraceDataError(f"line {line_no}: constrained_round missing list 'requests'")
             family_raw = obj.get("family")
             if not isinstance(family_raw, str) or not family_raw.strip():
-                raise TraceDataError(
-                    f"line {line_no}: constrained_round missing non-empty string 'family'"
-                )
+                raise TraceDataError(f"line {line_no}: constrained_round missing non-empty string 'family'")
             lane = _require_nonneg_int(obj, "lane", f"line {line_no} constrained_round")
             constrained_round_records += 1
             family = family_raw.strip()
@@ -1192,8 +987,7 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                 ctx = f"line {line_no} constrained_round.requests[{idx}]"
                 if not isinstance(req, dict):
                     raise TraceDataError(f"{ctx}: entry must be a JSON object")
-                gkind = _require_enum(req, "grammar_kind", VALID_GRAMMAR_KINDS, ctx)
-                parsed_batch_kinds.append(gkind)
+                parsed_batch_kinds.append(_require_enum(req, "grammar_kind", VALID_GRAMMAR_KINDS, ctx))
             batch_constrained_seqs = sum(1 for k in parsed_batch_kinds if k != "none")
 
             for idx, req in enumerate(reqs):
@@ -1204,21 +998,8 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                 engine_id = _require_nonneg_int(req, "id", ctx)
                 gkind = _require_enum(req, "grammar_kind", VALID_GRAMMAR_KINDS, ctx)
                 stop_ids_raw = req["stop_ids"]
-                if not isinstance(stop_ids_raw, list) or not all(
-                    _is_strict_int(t) and t >= 0 for t in stop_ids_raw
-                ):
+                if not isinstance(stop_ids_raw, list) or not all(_is_strict_int(t) and t >= 0 for t in stop_ids_raw):
                     raise TraceDataError(f"{ctx}: 'stop_ids' must be a list of non-negative ints")
-                min_tokens = _require_nonneg_int(req, "min_tokens", ctx)
-                ignore_eos = _require_bool(req, "ignore_eos", ctx)
-                remaining_capacity = _require_nonneg_int(req, "remaining_capacity", ctx)
-                in_reasoning = _require_bool(req, "in_reasoning", ctx)
-                phase = _require_enum(req, "phase", VALID_PHASES, ctx)
-                raw_draft_len = _require_nonneg_int(req, "raw_draft_len", ctx)
-                verified_draft_len = _require_nonneg_int(req, "verified_draft_len", ctx)
-                accepted_drafts = _require_nonneg_int(req, "accepted_drafts", ctx)
-                truncation_reason = _require_enum(
-                    req, "truncation_reason", VALID_TRUNCATION_REASONS, ctx
-                )
                 trunc_at_raw = req["grammar_truncated_at"]
                 if trunc_at_raw is None:
                     trunc_at = None
@@ -1228,55 +1009,45 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                     raise TraceDataError(
                         f"{ctx}: 'grammar_truncated_at' must be null or non-negative int, got {trunc_at_raw!r}"
                     )
-                trunc_source = _require_enum(
-                    req, "grammar_truncated_source", VALID_TRUNCATED_SOURCES, ctx
-                )
-                all_masks_none = _require_bool(req, "all_masks_none", ctx)
-                forced_unaccepted_tokens = _require_nonneg_int(
-                    req, "forced_unaccepted_tokens", ctx
-                )
 
                 direct_rid_raw = req.get("request_id")
                 direct_rid: str | None = None
                 if direct_rid_raw is not None:
                     if not isinstance(direct_rid_raw, str) or not direct_rid_raw.strip():
-                        raise TraceDataError(
-                            f"{ctx}: optional 'request_id' must be non-empty string when present"
-                        )
+                        raise TraceDataError(f"{ctx}: optional 'request_id' must be non-empty string")
                     direct_rid = direct_rid_raw.strip()
                     prev = engine_to_http_id.get(engine_id)
                     if prev is not None and prev != direct_rid:
                         raise TraceDataError(
-                            f"{ctx}: engine id {engine_id} mapped to conflicting request_ids "
-                            f"{prev!r} vs {direct_rid!r}"
+                            f"{ctx}: engine id {engine_id} mapped to conflicting request_ids {prev!r} vs {direct_rid!r}"
                         )
                     engine_to_http_id[engine_id] = direct_rid
 
-                raw_constrained_members.append(
-                    (
-                        {
-                            "engine_request_id": engine_id,
-                            "direct_http_request_id": direct_rid,
-                            "grammar_kind": gkind,
-                            "stop_ids": tuple(int(t) for t in stop_ids_raw),
-                            "min_tokens": min_tokens,
-                            "ignore_eos": ignore_eos,
-                            "remaining_capacity": remaining_capacity,
-                            "in_reasoning": in_reasoning,
-                            "phase": phase,
-                            "raw_draft_len": raw_draft_len,
-                            "verified_draft_len": verified_draft_len,
-                            "accepted_drafts": accepted_drafts,
-                            "truncation_reason": truncation_reason,
-                            "grammar_truncated_at": trunc_at,
-                            "grammar_truncated_source": trunc_source,
-                            "all_masks_none": all_masks_none,
-                            "forced_unaccepted_tokens": forced_unaccepted_tokens,
-                        },
-                        family,
-                        lane,
-                        batch_constrained_seqs,
-                        batch_total_seqs,
+                raw_members.append(
+                    ConstrainedMemberRecord(
+                        family=family,
+                        lane=lane,
+                        engine_request_id=engine_id,
+                        http_request_id=direct_rid,
+                        grammar_kind=gkind,
+                        stop_ids=tuple(int(t) for t in stop_ids_raw),
+                        min_tokens=_require_nonneg_int(req, "min_tokens", ctx),
+                        ignore_eos=_require_bool(req, "ignore_eos", ctx),
+                        remaining_capacity=_require_nonneg_int(req, "remaining_capacity", ctx),
+                        in_reasoning=_require_bool(req, "in_reasoning", ctx),
+                        phase=_require_enum(req, "phase", VALID_PHASES, ctx),
+                        raw_draft_len=_require_nonneg_int(req, "raw_draft_len", ctx),
+                        verified_draft_len=_require_nonneg_int(req, "verified_draft_len", ctx),
+                        accepted_drafts=_require_nonneg_int(req, "accepted_drafts", ctx),
+                        truncation_reason=_require_enum(req, "truncation_reason", VALID_TRUNCATION_REASONS, ctx),
+                        grammar_truncated_at=trunc_at,
+                        grammar_truncated_source=_require_enum(
+                            req, "grammar_truncated_source", VALID_TRUNCATED_SOURCES, ctx
+                        ),
+                        all_masks_none=_require_bool(req, "all_masks_none", ctx),
+                        forced_unaccepted_tokens=_require_nonneg_int(req, "forced_unaccepted_tokens", ctx),
+                        batch_constrained_seqs=batch_constrained_seqs,
+                        batch_total_seqs=batch_total_seqs,
                     )
                 )
 
@@ -1304,13 +1075,6 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                                     f"{eid} mapped to conflicting request_ids {prev!r} vs {rid_s!r}"
                                 )
                             engine_to_http_id[int(eid)] = rid_s
-                        draft_rounds_by_http_id[rid_s] += 1
-                        acc = r.get("accepted_drafts")
-                        if _is_strict_int(acc) and acc >= 0:
-                            draft_accepted_by_http_id[rid_s] += int(acc)
-                        prop = r.get("proposed")
-                        if _is_strict_int(prop) and prop >= 0:
-                            draft_proposed_by_http_id[rid_s] += int(prop)
             round_us = obj.get("round_us")
             if _is_strict_number(round_us) and round_us > 0:
                 draft_us = obj.get("draft_us")
@@ -1328,55 +1092,25 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                 )
 
         elif _is_strict_number(obj.get("cycle_ms")) and float(obj["cycle_ms"]) > 0:
-            verify_ms = obj.get("verify_ms")
-            draft_ms = obj.get("draft_ms")
-            seqs = obj.get("seqs")
-            rows = obj.get("rows")
             ids_raw = obj.get("ids") or obj.get("request_ids") or []
             eids = [int(i) for i in ids_raw if _is_strict_int(i) and i >= 0]
             hids = [str(i).strip() for i in ids_raw if isinstance(i, str) and i.strip()]
             raw_timings.append(
                 {
                     "round_ms": float(obj["cycle_ms"]),
-                    "draft_ms": float(draft_ms) if _is_strict_number(draft_ms) else None,
-                    "verify_ms": float(verify_ms) if _is_strict_number(verify_ms) else None,
-                    "seqs": int(seqs) if _is_strict_int(seqs) else None,
-                    "rows": int(rows) if _is_strict_int(rows) else None,
+                    "draft_ms": float(obj["draft_ms"]) if _is_strict_number(obj.get("draft_ms")) else None,
+                    "verify_ms": float(obj["verify_ms"]) if _is_strict_number(obj.get("verify_ms")) else None,
+                    "seqs": int(obj["seqs"]) if _is_strict_int(obj.get("seqs")) else None,
+                    "rows": int(obj["rows"]) if _is_strict_int(obj.get("rows")) else None,
                     "engine_request_ids": tuple(eids),
                     "http_request_ids": tuple(hids),
                 }
             )
 
-    # Resolve all engine_request_id -> http_request_id links across the complete post-shutdown trace.
-    members: list[ConstrainedMemberRecord] = []
-    for item, family, lane, batch_constrained_seqs, batch_total_seqs in raw_constrained_members:
-        eid = item["engine_request_id"]
-        resolved_hid = item["direct_http_request_id"] or engine_to_http_id.get(eid)
-        members.append(
-            ConstrainedMemberRecord(
-                family=family,
-                lane=lane,
-                engine_request_id=eid,
-                http_request_id=resolved_hid,
-                grammar_kind=item["grammar_kind"],
-                stop_ids=item["stop_ids"],
-                min_tokens=item["min_tokens"],
-                ignore_eos=item["ignore_eos"],
-                remaining_capacity=item["remaining_capacity"],
-                in_reasoning=item["in_reasoning"],
-                phase=item["phase"],
-                raw_draft_len=item["raw_draft_len"],
-                verified_draft_len=item["verified_draft_len"],
-                accepted_drafts=item["accepted_drafts"],
-                truncation_reason=item["truncation_reason"],
-                grammar_truncated_at=item["grammar_truncated_at"],
-                grammar_truncated_source=item["grammar_truncated_source"],
-                all_masks_none=item["all_masks_none"],
-                forced_unaccepted_tokens=item["forced_unaccepted_tokens"],
-                batch_constrained_seqs=batch_constrained_seqs,
-                batch_total_seqs=batch_total_seqs,
-            )
-        )
+    members = [
+        m if m.http_request_id is not None else dataclasses.replace(m, http_request_id=engine_to_http_id.get(m.engine_request_id))
+        for m in raw_members
+    ]
 
     timings: list[RoundTimingSample] = []
     for t in raw_timings:
@@ -1402,12 +1136,8 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
         timings=timings,
         constrained_round_records=constrained_round_records,
         draft_round_records=draft_round_records,
-        ignored_lines=0,
         families=sorted(families_seen),
         engine_to_http_id=engine_to_http_id,
-        draft_accepted_by_http_id=dict(draft_accepted_by_http_id),
-        draft_proposed_by_http_id=dict(draft_proposed_by_http_id),
-        draft_rounds_by_http_id=dict(draft_rounds_by_http_id),
     )
 
 
@@ -1423,17 +1153,22 @@ def parse_trace_file(path: Path) -> ParsedTrace:
             f"trace file is empty ({path}); ensure the CuteAFD server has shut down cleanly "
             "to flush its 256 KiB SPECULATION_TRACE BufWriter"
         )
-    text = raw.decode("utf-8", errors="strict")
-    return parse_trace_lines(text.splitlines())
+    return parse_trace_lines(raw.decode("utf-8", errors="strict").splitlines())
 
 
 def slice_trace_by_run_report(
     parsed: ParsedTrace,
     run_meta: dict[str, Any],
 ) -> tuple[dict[str, ParsedTrace], dict[str, bool], list[str]]:
-    """Assign post-shutdown trace rounds strictly by `request_id` (NEVER file offsets).
+    """Assign post-shutdown trace rounds strictly by `request_id` and verify cycle completeness.
 
-    Returns `(slices_by_name, slice_is_constrained, no_data_reasons)`.
+    Fails closed (`NO_DATA`) if:
+      - Any constrained request hit `finish_reason == "length"`.
+      - Any timed request lacks `request_id` or `usage.speculation.cycles`.
+      - Any timed request's `constrained_round` trace count disagrees with
+        `usage.speculation.cycles` (catches line-boundary trace truncation).
+      - Any `constrained_round` record lacks a resolvable `http_request_id`.
+      - Observed `grammar_kind` mismatches `expected_grammar_kind`.
     """
     reasons: list[str] = []
     cases = run_meta.get("cases") or []
@@ -1446,7 +1181,6 @@ def slice_trace_by_run_report(
         reasons.append("run_report contains zero timed cases")
         return {}, {}, reasons
 
-    # Fail closed if any constrained request in the run hit finish_reason == "length" (IMPORTANT 6).
     for c in cases:
         if c.get("constrained") and c.get("finish_reason") == "length":
             reasons.append(
@@ -1485,7 +1219,7 @@ def slice_trace_by_run_report(
 
     members_by_slice: dict[str, list[ConstrainedMemberRecord]] = {s: [] for s in ordered_slices}
     timings_by_slice: dict[str, list[RoundTimingSample]] = {s: [] for s in ordered_slices}
-    matched_rids: set[str] = set()
+    rounds_by_rid: dict[str, int] = collections.defaultdict(int)
     grammar_kinds_by_rid: dict[str, set[str]] = collections.defaultdict(set)
     unresolved_members = 0
 
@@ -1500,7 +1234,7 @@ def slice_trace_by_run_report(
         if target_slice is None:
             continue
         members_by_slice[target_slice].append(m)
-        matched_rids.add(hid)
+        rounds_by_rid[hid] += 1
         grammar_kinds_by_rid[hid].add(m.grammar_kind)
 
     if unresolved_members > 0:
@@ -1509,35 +1243,41 @@ def slice_trace_by_run_report(
             "request_id (missing draft_round id->request_id mapping)"
         )
 
-    unmatched_rids = sorted(set(rid_to_slice.keys()) - matched_rids)
-    if unmatched_rids:
-        sample = ", ".join(unmatched_rids[:5])
-        reasons.append(
-            f"{len(unmatched_rids)}/{len(rid_to_slice)} timed request_ids from run_report had "
-            f"zero matching constrained_round records in trace (e.g. {sample})"
-        )
-
-    # Verify expected_grammar_kind matches observed constrained_round records per request.
+    # IMPORTANT 2: Compare per-request trace rounds against usage.speculation.cycles.
     for rid, case in rid_to_case.items():
-        if rid not in matched_rids:
+        sname = rid_to_slice[rid]
+        cid = case.get("case_id")
+        observed = rounds_by_rid.get(rid, 0)
+        su = case.get("speculation_usage")
+        if not isinstance(su, dict) or not _is_strict_int(su.get("cycles")) or int(su["cycles"]) < 0:
+            reasons.append(
+                f"request_id {rid} ({sname}/{cid}) is missing integer usage.speculation.cycles "
+                "(cannot verify trace completeness)"
+            )
             continue
-        expected_kind = str(case.get("expected_grammar_kind") or "none")
-        seen_kinds = grammar_kinds_by_rid.get(rid, set())
-        if expected_kind != "none" and expected_kind not in seen_kinds:
+        expected_cycles = int(su["cycles"])
+        if observed != expected_cycles:
             reasons.append(
-                f"request_id {rid} ({case['suite']}/{case['case_id']}) expected grammar_kind="
-                f"{expected_kind!r}, but trace recorded {sorted(seen_kinds)!r}"
+                f"request_id {rid} ({sname}/{cid}): trace recorded {observed} constrained_round "
+                f"entries != usage.speculation.cycles={expected_cycles} (trace truncated or incomplete)"
             )
-        if expected_kind == "none" and any(k != "none" for k in seen_kinds):
-            reasons.append(
-                f"request_id {rid} ({case['suite']}/{case['case_id']}) expected unconstrained "
-                f"grammar_kind='none', but trace recorded {sorted(seen_kinds)!r}"
-            )
+            continue
+        if observed > 0:
+            expected_kind = str(case.get("expected_grammar_kind") or "none")
+            seen_kinds = grammar_kinds_by_rid.get(rid, set())
+            if expected_kind != "none" and expected_kind not in seen_kinds:
+                reasons.append(
+                    f"request_id {rid} ({sname}/{cid}) expected grammar_kind={expected_kind!r}, "
+                    f"but trace recorded {sorted(seen_kinds)!r}"
+                )
+            if expected_kind == "none" and any(k != "none" for k in seen_kinds):
+                reasons.append(
+                    f"request_id {rid} ({sname}/{cid}) expected unconstrained grammar_kind='none', "
+                    f"but trace recorded {sorted(seen_kinds)!r}"
+                )
 
     for sample in parsed.timings:
-        touched_slices = {
-            rid_to_slice[hid] for hid in sample.http_request_ids if hid in rid_to_slice
-        }
+        touched_slices = {rid_to_slice[hid] for hid in sample.http_request_ids if hid in rid_to_slice}
         for sname in touched_slices:
             timings_by_slice[sname].append(sample)
 
@@ -1549,12 +1289,8 @@ def slice_trace_by_run_report(
             timings=timings_by_slice[sname],
             constrained_round_records=len(mems),
             draft_round_records=parsed.draft_round_records,
-            ignored_lines=0,
             families=sorted({m.family for m in mems}),
             engine_to_http_id=parsed.engine_to_http_id,
-            draft_accepted_by_http_id=parsed.draft_accepted_by_http_id,
-            draft_proposed_by_http_id=parsed.draft_proposed_by_http_id,
-            draft_rounds_by_http_id=parsed.draft_rounds_by_http_id,
         )
 
     return slices, slice_is_constrained, reasons
@@ -1579,13 +1315,9 @@ def _summarize_records(recs: list[ConstrainedMemberRecord]) -> dict[str, Any]:
     truncated_any = sum(1 for r in recs if r.grammar_truncated_at is not None)
     violations = [r for r in recs if r.truncation_reason == "grammar_violation"]
     violation_at0 = [r for r in violations if r.grammar_truncated_at == 0]
-    violation_at0_neural = [
-        r for r in violation_at0 if r.grammar_truncated_source == "neural"
-    ]
+    violation_at0_neural = [r for r in violation_at0 if r.grammar_truncated_source == "neural"]
     violation_at0_copy = [r for r in violation_at0 if r.grammar_truncated_source == "copy"]
-    violation_later = [
-        r for r in violations if r.grammar_truncated_at is None or r.grammar_truncated_at > 0
-    ]
+    violation_later = [r for r in violations if r.grammar_truncated_at is None or r.grammar_truncated_at > 0]
 
     hist: dict[str, dict[str, int]] = {}
     for r in violations:
@@ -1619,10 +1351,7 @@ def _summarize_records(recs: list[ConstrainedMemberRecord]) -> dict[str, Any]:
         "grammar_violation_at0_copy_rounds": len(violation_at0_copy),
         "grammar_violation_later_rounds": len(violation_later),
         "truncation_index_histogram": dict(
-            sorted(
-                hist.items(),
-                key=lambda kv: (kv[0] == "null", int(kv[0]) if kv[0].isdigit() else 999999),
-            )
+            sorted(hist.items(), key=lambda kv: (kv[0] == "null", int(kv[0]) if kv[0].isdigit() else 999999))
         ),
         "all_masks_none_rounds": all_masks_none_count,
         "all_masks_none_rate": (all_masks_none_count / rounds) if rounds else 0.0,
@@ -1634,146 +1363,96 @@ def _summarize_records(recs: list[ConstrainedMemberRecord]) -> dict[str, Any]:
 
 
 def _request_key(r: ConstrainedMemberRecord) -> str:
-    if r.http_request_id:
-        return f"http:{r.http_request_id}"
-    return f"eng:{r.family}:{r.engine_request_id}"
+    return f"http:{r.http_request_id}" if r.http_request_id else f"eng:{r.family}:{r.engine_request_id}"
 
 
-def _compute_phase_credit(
-    phase_name: str,
-    phase_recs: list[ConstrainedMemberRecord],
-) -> dict[str, Any]:
-    """Compute Phase 2b uncut-mean estimate AND true `raw_draft_len` upper bound.
+def _compute_phase_credit(phase_name: str, phase_recs: list[ConstrainedMemberRecord]) -> dict[str, Any]:
+    """Compute Phase 2b uncut-mean model estimate AND true `raw_draft_len` upper bound.
 
-    Rules enforced (`claude #4644` #4, `codex #4645`, `claude #42660` #3, `claude #4719` #7):
-      - Credit ONLY rounds with `truncation_reason == "grammar_violation"`,
-        `grammar_truncated_at == 0`, AND `grammar_truncated_source == "neural"`.
-      - NEVER credit `copy` source or `grammar_truncated_at > 0`.
-      - Build comparator ONLY from uncut rounds in this same phase (`truncation_reason == "none"`,
-        `grammar_truncated_at is None`, `verified_draft_len > 0`).
-      - Bound EVERY credited round by `feasible_draft_upper_bound = max(0, remaining_capacity - 1)`
-        AND by `raw_draft_len` (cannot recover more drafts than proposed).
-      - Report BOTH:
-          1. `capacity_bounded_estimated_credit_tokens` (uncut-mean model estimate), and
-          2. `raw_draft_len_upper_bound_credit_tokens` (true `min(raw_draft_len, remaining_capacity - 1)` upper bound).
+    Credits ONLY rounds with `truncation_reason == "grammar_violation"`,
+    `grammar_truncated_at == 0`, AND `grammar_truncated_source == "neural"`.
+    Bounds every credited round by `max(0, remaining_capacity - 1)` and `raw_draft_len`.
     """
     uncut = [
-        r
-        for r in phase_recs
-        if r.truncation_reason == "none"
-        and r.grammar_truncated_at is None
-        and r.verified_draft_len > 0
+        r for r in phase_recs
+        if r.truncation_reason == "none" and r.grammar_truncated_at is None and r.verified_draft_len > 0
     ]
     uncut_zero_draft = [
-        r
-        for r in phase_recs
-        if r.truncation_reason == "none"
-        and r.grammar_truncated_at is None
-        and r.verified_draft_len == 0
+        r for r in phase_recs
+        if r.truncation_reason == "none" and r.grammar_truncated_at is None and r.verified_draft_len == 0
     ]
     per_req_uncut: dict[str, list[int]] = collections.defaultdict(list)
     for r in uncut:
         per_req_uncut[_request_key(r)].append(r.accepted_drafts)
-    req_comparator = {
-        rk: (sum(vals) / len(vals)) for rk, vals in per_req_uncut.items()
-    }
-    workload_comparator = (
-        (sum(r.accepted_drafts for r in uncut) / len(uncut)) if uncut else None
-    )
+    req_comparator = {rk: (sum(vals) / len(vals)) for rk, vals in per_req_uncut.items()}
+    workload_comparator = (sum(r.accepted_drafts for r in uncut) / len(uncut)) if uncut else None
 
     violations = [r for r in phase_recs if r.truncation_reason == "grammar_violation"]
     eligible = [
-        r
-        for r in violations
+        r for r in violations
         if r.grammar_truncated_at == 0 and r.grammar_truncated_source == "neural"
     ]
-    excluded_at0_copy = sum(
-        1 for r in violations if r.grammar_truncated_at == 0 and r.grammar_truncated_source == "copy"
-    )
+    excluded_at0_copy = sum(1 for r in violations if r.grammar_truncated_at == 0 and r.grammar_truncated_source == "copy")
     excluded_at0_other = sum(
-        1
-        for r in violations
-        if r.grammar_truncated_at == 0
-        and r.grammar_truncated_source not in ("neural", "copy")
+        1 for r in violations
+        if r.grammar_truncated_at == 0 and r.grammar_truncated_source not in ("neural", "copy")
     )
     excluded_later_neural = sum(
-        1
-        for r in violations
-        if (r.grammar_truncated_at is None or r.grammar_truncated_at > 0)
-        and r.grammar_truncated_source == "neural"
+        1 for r in violations
+        if (r.grammar_truncated_at is None or r.grammar_truncated_at > 0) and r.grammar_truncated_source == "neural"
     )
     excluded_later_copy = sum(
-        1
-        for r in violations
-        if (r.grammar_truncated_at is None or r.grammar_truncated_at > 0)
-        and r.grammar_truncated_source == "copy"
+        1 for r in violations
+        if (r.grammar_truncated_at is None or r.grammar_truncated_at > 0) and r.grammar_truncated_source == "copy"
     )
     excluded_later_other = (
-        len(violations)
-        - len(eligible)
-        - excluded_at0_copy
-        - excluded_at0_other
-        - excluded_later_neural
-        - excluded_later_copy
+        len(violations) - len(eligible) - excluded_at0_copy - excluded_at0_other
+        - excluded_later_neural - excluded_later_copy
     )
 
-    used_request_comparator = 0
-    used_workload_comparator = 0
-    used_missing_comparator_fallback = 0
-    capacity_clamped_rounds = 0
-    raw_draft_len_ub_capacity_clamped_rounds = 0
-    unbounded_estimated_credit_tokens = 0.0
-    capacity_bounded_estimated_credit_tokens = 0.0
-    raw_draft_len_upper_bound_credit_tokens = 0.0
+    used_req = used_wk = used_fallback = 0
+    cap_clamped = ub_cap_clamped = 0
+    unbounded_est = bounded_est = raw_ub = 0.0
 
     for r in eligible:
         rk = _request_key(r)
         if rk in req_comparator:
             comp_mean = req_comparator[rk]
-            used_request_comparator += 1
+            used_req += 1
         elif workload_comparator is not None:
             comp_mean = workload_comparator
-            used_workload_comparator += 1
+            used_wk += 1
         else:
             comp_mean = float(r.raw_draft_len)
-            used_missing_comparator_fallback += 1
+            used_fallback += 1
 
-        # `remaining_capacity` is an upper bound on remaining emitted tokens (includes bonus
-        # token -> max feasible accepted drafts <= max(0, remaining_capacity - 1)).
-        feasible_draft_upper_bound = float(max(0, r.remaining_capacity - 1))
-        raw_draft_cap = float(r.raw_draft_len)
+        feasible_cap = float(max(0, r.remaining_capacity - 1))
+        raw_cap = float(r.raw_draft_len)
+        acc = float(r.accepted_drafts)
 
-        # 1. Uncut-mean model estimate (bounded by both proposed raw_draft_len and remaining capacity).
-        raw_est_credit = max(0.0, min(comp_mean, raw_draft_cap) - float(r.accepted_drafts))
-        bounded_est_opt = max(
-            float(r.accepted_drafts), min(comp_mean, raw_draft_cap, feasible_draft_upper_bound)
-        )
-        bounded_est_credit = max(0.0, bounded_est_opt - float(r.accepted_drafts))
-        if bounded_est_credit + 1e-12 < raw_est_credit:
-            capacity_clamped_rounds += 1
-        unbounded_estimated_credit_tokens += raw_est_credit
-        capacity_bounded_estimated_credit_tokens += bounded_est_credit
+        raw_est = max(0.0, min(comp_mean, raw_cap) - acc)
+        b_est = max(0.0, max(acc, min(comp_mean, raw_cap, feasible_cap)) - acc)
+        if b_est + 1e-12 < raw_est:
+            cap_clamped += 1
+        unbounded_est += raw_est
+        bounded_est += b_est
 
-        # 2. True `raw_draft_len` upper bound (bounded by max(0, remaining_capacity - 1)).
-        raw_ub_credit = max(0.0, raw_draft_cap - float(r.accepted_drafts))
-        bounded_ub_opt = max(
-            float(r.accepted_drafts), min(raw_draft_cap, feasible_draft_upper_bound)
-        )
-        bounded_ub_credit = max(0.0, bounded_ub_opt - float(r.accepted_drafts))
-        if bounded_ub_credit + 1e-12 < raw_ub_credit:
-            raw_draft_len_ub_capacity_clamped_rounds += 1
-        raw_draft_len_upper_bound_credit_tokens += bounded_ub_credit
+        raw_ub_r = max(0.0, raw_cap - acc)
+        b_ub = max(0.0, max(acc, min(raw_cap, feasible_cap)) - acc)
+        if b_ub + 1e-12 < raw_ub_r:
+            ub_cap_clamped += 1
+        raw_ub += b_ub
 
     if not eligible:
-        comparator_status = "no_eligible_misses"
-    elif used_missing_comparator_fallback > 0:
-        comparator_status = "missing_comparator_raw_draft_len_fallback"
-    elif used_workload_comparator > 0 and used_request_comparator == 0:
-        comparator_status = "workload_uncut_mean_estimate"
-    elif used_workload_comparator > 0:
-        comparator_status = "mixed_request_and_workload_uncut_mean_estimate"
+        comp_status = "no_eligible_misses"
+    elif used_fallback > 0:
+        comp_status = "missing_comparator_raw_draft_len_fallback"
+    elif used_wk > 0 and used_req == 0:
+        comp_status = "workload_uncut_mean_estimate"
+    elif used_wk > 0:
+        comp_status = "mixed_request_and_workload_uncut_mean_estimate"
     else:
-        comparator_status = "request_uncut_mean_estimate"
+        comp_status = "request_uncut_mean_estimate"
 
     phase_emitted = sum(1 + r.accepted_drafts for r in phase_recs)
     return {
@@ -1790,30 +1469,26 @@ def _compute_phase_credit(
             "later_index_other": excluded_later_other,
         },
         "comparator": {
-            "status": comparator_status,
+            "status": comp_status,
             "uncut_active_rounds": len(uncut),
             "uncut_zero_draft_rounds": len(uncut_zero_draft),
             "workload_uncut_mean_accepted": workload_comparator,
-            "eligible_using_request_comparator": used_request_comparator,
-            "eligible_using_workload_comparator": used_workload_comparator,
-            "eligible_using_missing_fallback": used_missing_comparator_fallback,
+            "eligible_using_request_comparator": used_req,
+            "eligible_using_workload_comparator": used_wk,
+            "eligible_using_missing_fallback": used_fallback,
             "note": (
                 "Uncut mean acceptance is an uncut-mean model estimate, NOT a mathematical "
                 "upper bound; the true upper bound is reported alongside it from "
                 "min(raw_draft_len, max(0, remaining_capacity - 1))."
             ),
         },
-        "capacity_clamped_rounds": capacity_clamped_rounds,
-        "raw_draft_len_ub_capacity_clamped_rounds": raw_draft_len_ub_capacity_clamped_rounds,
-        "unbounded_estimated_credit_tokens": unbounded_estimated_credit_tokens,
-        "capacity_bounded_estimated_credit_tokens": capacity_bounded_estimated_credit_tokens,
-        "raw_draft_len_upper_bound_credit_tokens": raw_draft_len_upper_bound_credit_tokens,
-        "phase_only_estimated_token_gain": (
-            (capacity_bounded_estimated_credit_tokens / phase_emitted) if phase_emitted else 0.0
-        ),
-        "phase_only_raw_draft_len_upper_bound_gain": (
-            (raw_draft_len_upper_bound_credit_tokens / phase_emitted) if phase_emitted else 0.0
-        ),
+        "capacity_clamped_rounds": cap_clamped,
+        "raw_draft_len_ub_capacity_clamped_rounds": ub_cap_clamped,
+        "unbounded_estimated_credit_tokens": unbounded_est,
+        "capacity_bounded_estimated_credit_tokens": bounded_est,
+        "raw_draft_len_upper_bound_credit_tokens": raw_ub,
+        "phase_only_estimated_token_gain": (bounded_est / phase_emitted) if phase_emitted else 0.0,
+        "phase_only_raw_draft_len_upper_bound_gain": (raw_ub / phase_emitted) if phase_emitted else 0.0,
     }
 
 
@@ -1830,10 +1505,12 @@ def analyze_trace_slice(
     expect_constrained: bool | None = None,
 ) -> dict[str, Any]:
     """Compute Phase 0 metrics and Phase 2a / Phase 2b verdicts (including `NO_DATA`) for one slice."""
+    if min_rounds_per_suite < 1:
+        raise ValueError(f"min_rounds_per_suite must be >= 1, got {min_rounds_per_suite}")
+
     all_recs = parsed.members
     constrained_recs = [r for r in all_recs if r.grammar_kind != "none"]
     unconstrained_recs = [r for r in all_recs if r.grammar_kind == "none"]
-
     reasoning_recs = [r for r in constrained_recs if r.phase == "reasoning"]
     answer_recs = [r for r in constrained_recs if r.phase == "answer"]
 
@@ -1845,45 +1522,37 @@ def analyze_trace_slice(
 
     answer_credit = _compute_phase_credit("answer", answer_recs)
     reasoning_credit = _compute_phase_credit("reasoning", reasoning_recs)
-
     whole_req_emitted = constrained_summary["emitted_tokens"]
 
-    # Primary Phase 2b gate credits ONLY post-reasoning (`answer` phase) index-0 neural misses
-    # over the whole-request emitted-token denominator.
-    gross_estimated_gain = (
+    gross_est = (
         (answer_credit["capacity_bounded_estimated_credit_tokens"] / whole_req_emitted)
         if whole_req_emitted > 0
         else 0.0
     )
-    unbounded_estimated_gain = (
+    unbounded_est = (
         (answer_credit["unbounded_estimated_credit_tokens"] / whole_req_emitted)
         if whole_req_emitted > 0
         else 0.0
     )
-    gross_raw_draft_len_ub = (
+    gross_ub = (
         (answer_credit["raw_draft_len_upper_bound_credit_tokens"] / whole_req_emitted)
         if whole_req_emitted > 0
         else 0.0
     )
-    reasoning_only_estimated_gain = (
+    reasoning_only_est = (
         (reasoning_credit["capacity_bounded_estimated_credit_tokens"] / whole_req_emitted)
         if whole_req_emitted > 0
         else 0.0
     )
 
-    # Estimate mask-fill + H2D latency overhead Delta T_m / T_round.
     measured_round_ms = (
-        (sum(t.round_ms for t in parsed.timings) / len(parsed.timings))
-        if parsed.timings
-        else None
+        (sum(t.round_ms for t in parsed.timings) / len(parsed.timings)) if parsed.timings else None
     )
     effective_round_ms = round_ms_override if round_ms_override is not None else measured_round_ms
     if concurrency_override is not None:
         effective_concurrency = float(concurrency_override)
     elif constrained_recs:
-        effective_concurrency = sum(r.batch_constrained_seqs for r in constrained_recs) / len(
-            constrained_recs
-        )
+        effective_concurrency = sum(r.batch_constrained_seqs for r in constrained_recs) / len(constrained_recs)
     else:
         effective_concurrency = 1.0
 
@@ -1891,16 +1560,14 @@ def analyze_trace_slice(
     if effective_round_ms is not None and effective_round_ms > 0.0:
         overhead_applied = True
         overhead_ratio = estimated_mask_overhead_ms / effective_round_ms
-        net_estimated_gain = (1.0 + gross_estimated_gain) / (1.0 + overhead_ratio) - 1.0
-        net_raw_draft_len_ub = (1.0 + gross_raw_draft_len_ub) / (1.0 + overhead_ratio) - 1.0
+        net_est = (1.0 + gross_est) / (1.0 + overhead_ratio) - 1.0
+        net_ub = (1.0 + gross_ub) / (1.0 + overhead_ratio) - 1.0
     else:
         overhead_applied = False
         overhead_ratio = None
-        net_estimated_gain = gross_estimated_gain
-        net_raw_draft_len_ub = gross_raw_draft_len_ub
+        net_est = gross_est
+        net_ub = gross_ub
 
-    if min_rounds_per_suite < 1:
-        raise ValueError(f"min_rounds_per_suite must be >= 1, got {min_rounds_per_suite}")
     slice_no_data_reasons: list[str] = []
     is_constrained_slice = (
         expect_constrained
@@ -1911,13 +1578,20 @@ def analyze_trace_slice(
         slice_no_data_reasons.append(
             f"slice {name!r} has only {all_summary['rounds']} rounds (< min_rounds_per_suite={min_rounds_per_suite})"
         )
-    if is_constrained_slice and constrained_summary["rounds"] < min_rounds_per_suite:
-        slice_no_data_reasons.append(
-            f"constrained slice {name!r} has only {constrained_summary['rounds']} constrained rounds "
-            f"(< min_rounds_per_suite={min_rounds_per_suite})"
-        )
-    if is_constrained_slice and whole_req_emitted <= 0:
-        slice_no_data_reasons.append(f"constrained slice {name!r} has 0 emitted tokens")
+    if is_constrained_slice:
+        if constrained_summary["rounds"] < min_rounds_per_suite:
+            slice_no_data_reasons.append(
+                f"constrained slice {name!r} has only {constrained_summary['rounds']} constrained rounds "
+                f"(< min_rounds_per_suite={min_rounds_per_suite})"
+            )
+        # IMPORTANT 3: Require minimum answer-phase constrained rounds (reasoning-only cannot decide Phase 2b).
+        if answer_summary["rounds"] < min_rounds_per_suite:
+            slice_no_data_reasons.append(
+                f"constrained slice {name!r} has only {answer_summary['rounds']} answer-phase rounds "
+                f"(< min_rounds_per_suite={min_rounds_per_suite}; reasoning rounds alone cannot give a verdict)"
+            )
+        if whole_req_emitted <= 0 or answer_summary["emitted_tokens"] <= 0:
+            slice_no_data_reasons.append(f"constrained slice {name!r} has 0 answer emitted tokens")
 
     phase2a_rate = constrained_summary["forced_unaccepted_rate"]
     if slice_no_data_reasons:
@@ -1928,9 +1602,7 @@ def analyze_trace_slice(
         phase2b_verdict = "N/A_CONTROL"
     else:
         phase2a_verdict = "GO" if phase2a_rate >= phase2a_threshold else "NO-GO"
-        phase2b_verdict = "GO" if net_estimated_gain >= phase2b_threshold else "NO-GO"
-
-    grammar_kinds = dict(collections.Counter(r.grammar_kind for r in all_recs))
+        phase2b_verdict = "GO" if net_est >= phase2b_threshold else "NO-GO"
 
     return {
         "slice": name,
@@ -1939,15 +1611,11 @@ def analyze_trace_slice(
         "no_data_reasons": slice_no_data_reasons,
         "families": parsed.families,
         "constrained_round_records": parsed.constrained_round_records,
-        "ignored_lines": parsed.ignored_lines,
-        "grammar_kind_counts": grammar_kinds,
+        "grammar_kind_counts": dict(collections.Counter(r.grammar_kind for r in all_recs)),
         "all_rounds": all_summary,
         "constrained": constrained_summary,
         "unconstrained": unconstrained_summary,
-        "phases": {
-            "reasoning": reasoning_summary,
-            "answer": answer_summary,
-        },
+        "phases": {"reasoning": reasoning_summary, "answer": answer_summary},
         "timing": {
             "samples": len(parsed.timings),
             "measured_mean_round_ms": measured_round_ms,
@@ -1981,22 +1649,20 @@ def analyze_trace_slice(
                 "(`raw_draft_len_upper_bound_pct`), each bounded by max(0, remaining_capacity - 1)."
             ),
             "whole_request_emitted_tokens": whole_req_emitted,
-            "gross_estimated_gain": gross_estimated_gain,
-            "gross_estimated_gain_pct": 100.0 * gross_estimated_gain,
-            "unbounded_estimated_gain": unbounded_estimated_gain,
-            "net_estimated_gain": net_estimated_gain,
-            "estimated_gain_pct": 100.0 * net_estimated_gain,
-            "gross_raw_draft_len_upper_bound": gross_raw_draft_len_ub,
-            "gross_raw_draft_len_upper_bound_pct": 100.0 * gross_raw_draft_len_ub,
-            "net_raw_draft_len_upper_bound": net_raw_draft_len_ub,
-            "raw_draft_len_upper_bound_pct": 100.0 * net_raw_draft_len_ub,
+            "gross_estimated_gain": gross_est,
+            "gross_estimated_gain_pct": 100.0 * gross_est,
+            "unbounded_estimated_gain": unbounded_est,
+            "net_estimated_gain": net_est,
+            "estimated_gain_pct": 100.0 * net_est,
+            "gross_raw_draft_len_upper_bound": gross_ub,
+            "gross_raw_draft_len_upper_bound_pct": 100.0 * gross_ub,
+            "net_raw_draft_len_upper_bound": net_ub,
+            "raw_draft_len_upper_bound_pct": 100.0 * net_ub,
             "overhead_applied": overhead_applied,
-            "missing_answer_comparator": (
-                answer_credit["comparator"]["eligible_using_missing_fallback"] > 0
-            ),
+            "missing_answer_comparator": answer_credit["comparator"]["eligible_using_missing_fallback"] > 0,
             "answer_phase": answer_credit,
             "reasoning_phase": reasoning_credit,
-            "reasoning_phase_estimated_gain_whole_request_fraction": reasoning_only_estimated_gain,
+            "reasoning_phase_estimated_gain_whole_request_fraction": reasoning_only_est,
         },
     }
 
@@ -2012,32 +1678,19 @@ def build_no_data_report(
     run_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Emit a structured `NO_DATA` report (NEVER misrepresenting missing data as `NO-GO`)."""
-    empty_parsed = ParsedTrace(
-        members=[],
-        timings=[],
-        constrained_round_records=0,
-        draft_round_records=0,
-        ignored_lines=0,
-        families=[],
-        engine_to_http_id={},
-        draft_accepted_by_http_id={},
-        draft_proposed_by_http_id={},
-        draft_rounds_by_http_id={},
-    )
+    empty = ParsedTrace([], [], 0, 0, [], {})
     aggregate = analyze_trace_slice(
         "aggregate",
-        empty_parsed,
+        empty,
         phase2a_threshold=phase2a_threshold,
         phase2b_threshold=phase2b_threshold,
         mask_overhead_us_per_req=mask_overhead_us_per_req,
         min_rounds_per_suite=min_rounds_per_suite,
         expect_constrained=True,
     )
-    lossless_status = "NOT_RUN"
-    if lossless_report is not None:
-        lossless_status = "PASS" if lossless_report.get("passed") else "FAIL"
+    lossless_status = "NOT_RUN" if lossless_report is None else ("PASS" if lossless_report.get("passed") else "FAIL")
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "rfc": "rfc-1289-constrained-spec-r2.md",
         "thresholds": {
             "phase2a_forced_unaccepted_rate": phase2a_threshold,
@@ -2100,18 +1753,12 @@ def evaluate_phase0_report(
     per_slice: dict[str, dict[str, Any]] = {}
     all_members: list[ConstrainedMemberRecord] = []
     all_timings: list[RoundTimingSample] = []
-    total_records = 0
-    total_draft_records = 0
+    total_records = total_draft_records = 0
     families_seen: set[str] = set()
     merged_id_map: dict[int, str] = {}
-    merged_acc: dict[str, int] = {}
-    merged_prop: dict[str, int] = {}
-    merged_dr: dict[str, int] = {}
 
     for name, parsed in slices.items():
-        expect_constrained = (
-            slice_is_constrained.get(name) if slice_is_constrained is not None else None
-        )
+        expect_constrained = slice_is_constrained.get(name) if slice_is_constrained is not None else None
         evaluated = analyze_trace_slice(
             name,
             parsed,
@@ -2132,21 +1779,14 @@ def evaluate_phase0_report(
         total_draft_records += parsed.draft_round_records
         families_seen.update(parsed.families)
         merged_id_map.update(parsed.engine_to_http_id)
-        merged_acc.update(parsed.draft_accepted_by_http_id)
-        merged_prop.update(parsed.draft_proposed_by_http_id)
-        merged_dr.update(parsed.draft_rounds_by_http_id)
 
     aggregate_parsed = ParsedTrace(
         members=all_members,
         timings=all_timings,
         constrained_round_records=total_records,
         draft_round_records=total_draft_records,
-        ignored_lines=0,
         families=sorted(families_seen),
         engine_to_http_id=merged_id_map,
-        draft_accepted_by_http_id=merged_acc,
-        draft_proposed_by_http_id=merged_prop,
-        draft_rounds_by_http_id=merged_dr,
     )
     aggregate = analyze_trace_slice(
         "aggregate",
@@ -2160,57 +1800,44 @@ def evaluate_phase0_report(
         expect_constrained=True,
     )
 
-    constrained_slices = [
-        s for s in per_slice.values() if s["is_constrained_slice"]
-    ]
+    constrained_slices = [s for s in per_slice.values() if s["is_constrained_slice"]]
     if not constrained_slices:
         no_data_reasons.append("no constrained trace slices found (cannot decide Phase 2a/2b)")
 
-    valid_constrained_slices = [
+    valid_constrained = [
         s for s in constrained_slices if not s["no_data_reasons"] and s["constrained"]["emitted_tokens"] > 0
     ]
 
-    best_2b_slice = None
-    best_2b_est = None
-    best_2b_ub = None
-    for s in valid_constrained_slices:
+    best_2b_slice = best_2b_est = best_2b_ub = None
+    for s in valid_constrained:
         val = s["phase2b"]["net_estimated_gain"]
         if best_2b_est is None or val > best_2b_est:
             best_2b_est = val
             best_2b_ub = s["phase2b"]["net_raw_draft_len_upper_bound"]
             best_2b_slice = s["slice"]
 
-    best_2a_slice = None
-    best_2a_rate = None
-    for s in valid_constrained_slices:
+    best_2a_slice = best_2a_rate = None
+    for s in valid_constrained:
         val = s["phase2a"]["whole_request_forced_unaccepted_rate"]
         if best_2a_rate is None or val > best_2a_rate:
             best_2a_rate = val
             best_2a_slice = s["slice"]
 
-    lossless_status = "NOT_RUN"
-    if lossless_report is not None:
-        lossless_status = "PASS" if lossless_report.get("passed") else "FAIL"
+    lossless_status = "NOT_RUN" if lossless_report is None else ("PASS" if lossless_report.get("passed") else "FAIL")
 
     if no_data_reasons:
-        overall_status = "NO_DATA"
-        overall_2a = "NO_DATA"
-        overall_2b = "NO_DATA"
+        overall_status = overall_2a = overall_2b = "NO_DATA"
         phase2a_go_slices: list[str] = []
         phase2b_go_slices: list[str] = []
     else:
         overall_status = "OK"
-        phase2a_go_slices = [
-            s["slice"] for s in valid_constrained_slices if s["phase2a"]["verdict"] == "GO"
-        ]
-        phase2b_go_slices = [
-            s["slice"] for s in valid_constrained_slices if s["phase2b"]["verdict"] == "GO"
-        ]
+        phase2a_go_slices = [s["slice"] for s in valid_constrained if s["phase2a"]["verdict"] == "GO"]
+        phase2b_go_slices = [s["slice"] for s in valid_constrained if s["phase2b"]["verdict"] == "GO"]
         overall_2a = "GO" if phase2a_go_slices else "NO-GO"
         overall_2b = "GO" if phase2b_go_slices else "NO-GO"
 
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "rfc": "rfc-1289-constrained-spec-r2.md",
         "thresholds": {
             "phase2a_forced_unaccepted_rate": phase2a_threshold,
@@ -2231,9 +1858,7 @@ def evaluate_phase0_report(
             "phase2b_best_estimated_gain": best_2b_est,
             "phase2b_best_estimated_gain_pct": (100.0 * best_2b_est) if best_2b_est is not None else None,
             "phase2b_best_raw_draft_len_upper_bound": best_2b_ub,
-            "phase2b_best_raw_draft_len_upper_bound_pct": (
-                (100.0 * best_2b_ub) if best_2b_ub is not None else None
-            ),
+            "phase2b_best_raw_draft_len_upper_bound_pct": (100.0 * best_2b_ub) if best_2b_ub is not None else None,
             "real_grammar_lossless_gate": lossless_status,
             "claude_42660_hardware_check_required": lossless_status != "PASS",
         },
@@ -2245,83 +1870,81 @@ def evaluate_phase0_report(
 
 
 # ---------------------------------------------------------------------------
-# Markdown Report Renderers
+# Markdown Report Renderer
 # ---------------------------------------------------------------------------
 
 
 def _pct(value: float | None) -> str:
-    if value is None:
-        return "n/a"
-    return f"{100.0 * value:.2f}%"
+    return "n/a" if value is None else f"{100.0 * value:.2f}%"
 
 
 def _fmt(value: float | None, digits: int = 2) -> str:
-    if value is None:
-        return "n/a"
-    return f"{value:.{digits}f}"
+    return "n/a" if value is None else f"{value:.{digits}f}"
 
 
 def render_markdown_report(report: dict[str, Any]) -> str:
     """Render a concise, auditable Markdown Phase 0 Go/No-Go/NO_DATA report."""
     dec = report["decision"]
     thr = report["thresholds"]
-    lines: list[str] = []
-    lines.append("# Spec `#1289` Phase 0 Constrained Speculation Go/No-Go Report")
-    lines.append("")
-    lines.append("## Overall Verdict")
-    lines.append("")
-    lines.append(f"- **Data Status:** **{dec['status']}**")
-    if dec.get("no_data_reasons"):
-        for reason in dec["no_data_reasons"]:
-            lines.append(f"  - `NO_DATA`: {reason}")
-    lines.append(
+    lines: list[str] = [
+        "# Spec `#1289` Phase 0 Constrained Speculation Go/No-Go Report",
+        "",
+        "## Overall Verdict",
+        "",
+        f"- **Data Status:** **{dec['status']}**",
+    ]
+    for reason in dec.get("no_data_reasons") or ():
+        lines.append(f"  - `NO_DATA`: {reason}")
+    lines.extend([
         f"- **Phase 2a (`popcount == 1` forced-token splicing, bar >= {_pct(thr['phase2a_forced_unaccepted_rate'])} whole-request):** "
-        f"**{dec['phase2a']}** (best: `{dec['phase2a_best_slice']}` @ {_pct(dec['phase2a_best_rate'])})"
-    )
-    lines.append(
+        f"**{dec['phase2a']}** (best: `{dec['phase2a_best_slice']}` @ {_pct(dec['phase2a_best_rate'])})",
         f"- **Phase 2b (step-0 GPU mask, bar >= +{_pct(thr['phase2b_net_estimated_gain'])} net whole-request):** "
         f"**{dec['phase2b']}** "
         f"(best: `{dec['phase2b_best_slice']}` | "
         f"Estimated Phase 2b Gain (uncut-mean model) = {_pct(dec['phase2b_best_estimated_gain'])}, "
-        f"True `raw_draft_len` Upper Bound = {_pct(dec['phase2b_best_raw_draft_len_upper_bound'])})"
-    )
-    lines.append(
-        f"- **Real-grammar `spec == decode` lossless check (`claude #42660` #4 / `#4719`):** **{dec['real_grammar_lossless_gate']}**"
-    )
+        f"True `raw_draft_len` Upper Bound = {_pct(dec['phase2b_best_raw_draft_len_upper_bound'])})",
+        f"- **Real-grammar `spec == decode` lossless check (`claude #42660` #4):** **{dec['real_grammar_lossless_gate']}**",
+    ])
     if dec["claude_42660_hardware_check_required"]:
         lines.append(
-            "  - *Reminder (`claude #42660` #4): Run post-shutdown `compare-lossless` with candidate `SPECULATION_TRACE` plus clean untraced `speed-ab` before locking Phase 0 conclusions.*"
+            "  - *Reminder (`claude #42660` #4): Run `compare-lossless` against a `DRAFT_POLICY=off` reference run with the post-shutdown `SPECULATION_TRACE` before locking Phase 0 conclusions.*"
         )
+    run_meta = report.get("run_metadata") or {}
+    plims = run_meta.get("gpu_power_limits_w") or {}
+    if plims:
+        plim_str = ", ".join(
+            f"`{g}`={v['min_w']:.0f}-{v['max_w']:.0f}W (mean {v['mean_w']:.1f}W)"
+            for g, v in sorted(plims.items())
+        )
+        lines.append(f"- **Recorded GPU Power Limits (`/v1/thermal`):** {plim_str}")
     lines.append("")
 
     ordered_slices = list(report["slices"].values())
     if ordered_slices:
         ordered_slices.append(report["aggregate"])
-
-        lines.append("## Per-Slice Speculation & Truncation Summary (Constrained Rounds)")
-        lines.append("")
-        lines.append(
-            "| Slice | Families | Rounds | Emitted | Mean Acc/Rnd | Pre-Trim | Kept | Trunc Rate | Violation Rate | k=0 Neural Rate | All-Masks-None |"
-        )
-        lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        lines.extend([
+            "## Per-Slice Speculation & Truncation Summary (Constrained Rounds)",
+            "",
+            "| Slice | Families | Rounds | Emitted | Mean Acc/Rnd | Pre-Trim | Kept | Trunc Rate | Violation Rate | k=0 Neural Rate | All-Masks-None |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ])
         for s in ordered_slices:
             c = s["constrained"]
-            fams = ",".join(s["families"]) or "-"
             lines.append(
-                f"| `{s['slice']}` | {fams} | {c['rounds']} | {c['emitted_tokens']} | "
+                f"| `{s['slice']}` | {','.join(s['families']) or '-'} | {c['rounds']} | {c['emitted_tokens']} | "
                 f"{_fmt(c['mean_accepted_per_round'])} | {_fmt(c['mean_pre_trim_drafts'])} | "
                 f"{_fmt(c['mean_kept_drafts'])} | {_pct(c['grammar_truncation_rate'])} | "
                 f"{_pct(c['grammar_violation_miss_rate'])} | {_pct(c['grammar_violation_at0_neural_rate'])} | "
                 f"{_pct(c['all_masks_none_rate'])} |"
             )
-        lines.append("")
 
-        lines.append("## Reasoning vs. Answer Phase Split")
-        lines.append("")
-        lines.append(
-            "| Slice | Phase | Rounds | Emitted | Mean Acc/Rnd | Violation Rate | k=0 Neural | Forced Unacc Rate |"
-        )
-        lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+        lines.extend([
+            "",
+            "## Reasoning vs. Answer Phase Split",
+            "",
+            "| Slice | Phase | Rounds | Emitted | Mean Acc/Rnd | Violation Rate | k=0 Neural | Forced Unacc Rate |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ])
         for s in ordered_slices:
             for phase_name in ("reasoning", "answer"):
                 p = s["phases"][phase_name]
@@ -2330,49 +1953,41 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                     f"{_fmt(p['mean_accepted_per_round'])} | {_pct(p['grammar_violation_miss_rate'])} | "
                     f"{p['grammar_violation_at0_neural_rounds']} | {_pct(p['forced_unaccepted_rate'])} |"
                 )
-        lines.append("")
 
-        lines.append(
-            "## Phase 2b Audit: Estimated Phase 2b Gain (uncut-mean model) vs. True `raw_draft_len` Upper Bound"
-        )
-        lines.append("")
-        lines.append(
-            "| Slice | Ans Viol | Eligible k=0 Neural | Excl k=0 Copy | Excl k>0 | Comparator (Status / Mean) | Cap-Clamped | Est. Credit Tok | Gross Est. Gain | Net Est. Gain | Raw-Draft UB (Gross / Net) | Mask Ovh | Verdict |"
-        )
-        lines.append("|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|")
+        lines.extend([
+            "",
+            "## Phase 2b Audit: Estimated Phase 2b Gain (uncut-mean model) vs. True `raw_draft_len` Upper Bound",
+            "",
+            "| Slice | Ans Viol | Eligible k=0 Neural | Excl k=0 Copy | Excl k>0 | Comparator (Status / Mean) | Cap-Clamped | Est. Credit Tok | Gross Est. Gain | Net Est. Gain | Raw-Draft UB (Gross / Net) | Mask Ovh | Verdict |",
+            "|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|",
+        ])
         for s in ordered_slices:
             p2b = s["phase2b"]
             ans = p2b["answer_phase"]
             excl = ans["excluded_violations"]
-            excl_later = (
-                excl["later_index_neural"] + excl["later_index_copy"] + excl["later_index_other"]
-            )
+            excl_later = excl["later_index_neural"] + excl["later_index_copy"] + excl["later_index_other"]
             comp = ans["comparator"]
-            comp_desc = f"{comp['status']} ({_fmt(comp['workload_uncut_mean_accepted'])})"
             t = s["timing"]
             ovh_desc = (
                 f"{_fmt(t['estimated_mask_overhead_ms'], 3)}ms / {_fmt(t['effective_round_ms'], 2)}ms"
                 if t["overhead_applied"]
                 else "unapplied (no round_ms)"
             )
-            ub_desc = (
-                f"{_pct(p2b['gross_raw_draft_len_upper_bound'])} / "
-                f"{_pct(p2b['net_raw_draft_len_upper_bound'])}"
-            )
+            ub_desc = f"{_pct(p2b['gross_raw_draft_len_upper_bound'])} / {_pct(p2b['net_raw_draft_len_upper_bound'])}"
             lines.append(
                 f"| `{s['slice']}` | {ans['total_grammar_violations']} | {ans['eligible_at0_neural_rounds']} | "
-                f"{excl['at0_copy']} | {excl_later} | {comp_desc} | {ans['capacity_clamped_rounds']} | "
-                f"{_fmt(ans['capacity_bounded_estimated_credit_tokens'])} | {_pct(p2b['gross_estimated_gain'])} | "
-                f"{_pct(p2b['net_estimated_gain'])} | {ub_desc} | {ovh_desc} | **{p2b['verdict']}** |"
+                f"{excl['at0_copy']} | {excl_later} | {comp['status']} ({_fmt(comp['workload_uncut_mean_accepted'])}) | "
+                f"{ans['capacity_clamped_rounds']} | {_fmt(ans['capacity_bounded_estimated_credit_tokens'])} | "
+                f"{_pct(p2b['gross_estimated_gain'])} | {_pct(p2b['net_estimated_gain'])} | {ub_desc} | {ovh_desc} | **{p2b['verdict']}** |"
             )
-        lines.append("")
 
-        lines.append("## Phase 2a Forced-Token Density Audit (`popcount == 1` Unaccepted)")
-        lines.append("")
-        lines.append(
-            "| Slice | Forced Unacc Tok | Whole-Req Emitted | Whole-Req Rate | Answer Rate | Viol-Forced Overlap | Verdict |"
-        )
-        lines.append("|---|---:|---:|---:|---:|---:|---|")
+        lines.extend([
+            "",
+            "## Phase 2a Forced-Token Density Audit (`popcount == 1` Unaccepted)",
+            "",
+            "| Slice | Forced Unacc Tok | Whole-Req Emitted | Whole-Req Rate | Answer Rate | Viol-Forced Overlap | Verdict |",
+            "|---|---:|---:|---:|---:|---:|---|",
+        ])
         for s in ordered_slices:
             p2a = s["phase2a"]
             lines.append(
@@ -2385,89 +2000,29 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 
     if report.get("lossless") is not None:
         ll = report["lossless"]
-        lines.append("## Real-Grammar Bitwise `spec == decode` Check")
-        lines.append("")
-        lines.append(
+        act = ll.get("activity_checks") or {}
+        lines.extend([
+            "## Real-Grammar Bitwise `spec == decode` Check",
+            "",
             f"- **Verdict:** **{'PASS' if ll['passed'] else 'FAIL'}** "
             f"({ll['exact_matches']}/{ll['total_cases']} exact matches, "
             f"{ll['mismatches']} mismatches, {ll['missing']} missing, "
-            f"token_ids checked on {ll['token_ids_checked_cases']}/{ll['total_cases']} cases)"
-        )
-        act = ll.get("activity_checks") or {}
-        lines.append(
-            f"- **Draft & Grammar Activity:** ON accepted_drafts={act.get('on_accepted_drafts')}, "
-            f"OFF accepted_drafts={act.get('off_accepted_drafts')} (OFF proposed={act.get('off_proposed_drafts')}), "
-            f"schema_valid={act.get('schema_valid_all')}, grammar_kind_verified={act.get('grammar_kind_verified')}"
-        )
-        if ll.get("failures"):
-            lines.append("")
-            lines.append("| Suite | C | Case | Kind | Detail |")
-            lines.append("|---|---:|---|---|---|")
-            for f in ll["failures"][:25]:
-                lines.append(
-                    f"| `{f['suite']}` | {f['concurrency']} | `{f['case_id']}` | `{f['kind']}` | {f['detail']} |"
-                )
+            f"token_ids checked on {ll['token_ids_checked_cases']}/{ll['total_cases']} cases)",
+            f"- **Per-Request Draft & Grammar Activity:** "
+            f"ON usage_accepted={act.get('on_accepted_drafts')} (constrained usage={act.get('on_constrained_usage_accepted')}, "
+            f"constrained trace={act.get('on_constrained_trace_accepted')}), "
+            f"OFF proposed={act.get('off_proposed_drafts')} accepted={act.get('off_accepted_drafts')}, "
+            f"schema_valid={act.get('schema_valid_all')}, grammar_kind_verified={act.get('grammar_kind_verified')}",
+        ])
+        for fail in (ll.get("failures") or [])[:15]:
+            lines.append(f"  - `{fail['suite']}` C={fail['concurrency']} `{fail['case_id']}` ({fail['kind']}): {fail['detail']}")
         lines.append("")
 
-    lines.append("## Methodology Caveats (`claude #4644`, `codex #4645`, `claude #42660`, `claude #4719`)")
-    lines.append("")
-    lines.append(
-        "- **Uncut-mean model estimate vs. true upper bound:** `estimated_gain_pct` (`Estimated Phase 2b Gain (uncut-mean model)`) uses the mean acceptance of uncut post-reasoning rounds as an estimate, NOT a strict upper bound. The true upper bound on recoverable tokens for eligible rounds is reported right beside it as `raw_draft_len_upper_bound_pct` (`min(raw_draft_len, max(0, remaining_capacity - 1))`)."
-    )
-    lines.append(
-        "- `remaining_capacity` is treated strictly as an upper bound (`feasible_draft_upper_bound = max(0, remaining_capacity - 1)`): it includes the bonus token, ignores per-round `DECODE_ROWS` limits, and outside V4.1 is 1 too high when KV context capacity binds."
-    )
-    lines.append(
-        "- Only `grammar_truncated_at == 0` misses from `grammar_truncated_source == 'neural'` in the post-reasoning `answer` phase receive Phase 2b credit; `copy` misses and `index > 0` misses receive zero credit."
-    )
-    lines.append(
-        "- Speed comparisons belong exclusively in `speed-ab` (untraced, constrained-only, ABBA `on-off-off-on`, decode-only tok/s, matched GPU power caps)."
-    )
-    lines.append("")
-    return "\n".join(lines)
-
-
-def render_speed_ab_markdown(result: dict[str, Any]) -> str:
-    """Render a concise Markdown report for `speed-ab`."""
-    lines = [
-        "# Spec `#1289` Phase 0 Matched Constrained Decode Speed A/B (ABBA)",
-        "",
-        f"- **Verdict:** **{result['verdict']}** (confounded=`{result['confounded']}`)",
-        f"- **Order:** `{' -> '.join(result['order'])}` (traced=`False` on all arms, constrained suites only)",
-        f"- **Decode-only tok/s (post-TTFT):** OFF mean={_fmt(result['off_decode_tok_s'])} tok/s, "
-        f"ON mean={_fmt(result['on_decode_tok_s'])} tok/s, "
-        f"ratio (ON/OFF)={_fmt(result['decode_speedup_ratio'], 3)}x "
-        f"(paired geom mean={_fmt(result['paired_decode_speedup_geom_mean'], 3)}x)",
-        f"- **Prefill / TTFT median:** OFF={_fmt(result['off_median_ttft_ms'], 1)} ms, "
-        f"ON={_fmt(result['on_median_ttft_ms'], 1)} ms",
-        "",
-    ]
-    if result.get("confound_reasons"):
-        lines.append("## Confound / Failure Reasons")
-        lines.append("")
-        for reason in result["confound_reasons"]:
-            lines.append(f"- {reason}")
-        lines.append("")
-    lines.append("## Per-Arm Breakdown")
-    lines.append("")
-    lines.append("| Pass | Role | Traced | Decode tok/s | Median TTFT (ms) | Accepted Drafts | Power Limit (W) |")
-    lines.append("|---:|---|---|---:|---:|---:|---|")
-    for arm in result.get("arms", []):
-        plims = arm.get("power_limits_w") or {}
-        plim_str = ", ".join(
-            f"{k}:{_fmt(v['min_w'], 1)}-{_fmt(v['max_w'], 1)}W" for k, v in sorted(plims.items())
-        ) or "missing"
-        lines.append(
-            f"| {arm['pass_index']} | `{arm['role']}` | `{arm['traced']}` | "
-            f"{_fmt(arm['decode_tok_s'])} | {_fmt(arm['median_ttft_ms'], 1)} | "
-            f"{arm['accepted_drafts']} | {plim_str} |"
-        )
-    lines.append("")
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip() + "\n"
 
 
 # ---------------------------------------------------------------------------
-# Live HTTP Client, Thermal Power-Limit Extraction & SSE Streaming
+# Live Endpoint Runner (`run` — NEVER reads live SPECULATION_TRACE)
 # ---------------------------------------------------------------------------
 
 
@@ -2515,42 +2070,7 @@ def fetch_optional_json(url: str, api_key: str = "", timeout: float = 15.0) -> d
         return None
 
 
-def fetch_nvidia_smi_power_limits() -> dict[str, dict[str, float]] | None:
-    """Optional host fallback to read per-GPU power limits via nvidia-smi."""
-    try:
-        proc = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,uuid,power.limit",
-                "--format=csv,noheader,nounits",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    out: dict[str, dict[str, float]] = {}
-    for line in proc.stdout.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 3:
-            continue
-        idx, uuid, plim_str = parts[0], parts[1], parts[2]
-        try:
-            watts = float(plim_str)
-        except ValueError:
-            continue
-        if not math.isfinite(watts) or watts <= 0:
-            continue
-        key = uuid or f"gpu{idx}"
-        out[key] = {"min_w": watts, "max_w": watts, "mean_w": watts}
-    return out or None
-
-
-def extract_gpu_power_limits(
-    *thermal_payloads: dict[str, Any] | None,
-) -> dict[str, dict[str, float]]:
+def extract_gpu_power_limits(*thermal_payloads: dict[str, Any] | None) -> dict[str, dict[str, float]]:
     """Extract per-GPU power limit ranges (W) from CuteAFD `/v1/thermal` snapshots/windows."""
     buckets: dict[str, list[float]] = collections.defaultdict(list)
 
@@ -2572,9 +2092,8 @@ def extract_gpu_power_limits(
             else:
                 _add(gpu_key, plim)
             _add(gpu_key, gpu.get("power_cap_w"))
-            interval = gpu.get("interval")
-            if isinstance(interval, dict):
-                _add(gpu_key, interval.get("power_limit_mean_w"))
+            if isinstance(gpu.get("interval"), dict):
+                _add(gpu_key, gpu["interval"].get("power_limit_mean_w"))
 
     for payload in thermal_payloads:
         if not isinstance(payload, dict):
@@ -2584,46 +2103,12 @@ def extract_gpu_power_limits(
         if isinstance(payload.get("current"), dict):
             _scan_gpus(payload["current"].get("gpus"))
         _scan_gpus(payload.get("gpus"))
-        # Support flat single-GPU thermal snapshots (e.g. {"power_limit_w": 425} or {"power_cap_w": 425}).
-        if "gpus" not in payload and "current" not in payload and "window" not in payload:
-            plim = payload.get("power_limit_w")
-            if isinstance(plim, dict):
-                for k in ("min", "max", "mean"):
-                    _add("gpu0", plim.get(k))
-            else:
-                _add("gpu0", plim)
-            _add("gpu0", payload.get("power_cap_w"))
 
     return {
-        gpu_key: {
-            "min_w": min(vals),
-            "max_w": max(vals),
-            "mean_w": sum(vals) / len(vals),
-        }
+        gpu_key: {"min_w": min(vals), "max_w": max(vals), "mean_w": sum(vals) / len(vals)}
         for gpu_key, vals in sorted(buckets.items())
         if vals
     }
-
-
-def extract_thermal_throttling_reasons(thermal_window: dict[str, Any] | None) -> list[str]:
-    """Detect thermal/power-brake throttling from `/v1/thermal?from=...&to=...`."""
-    if not isinstance(thermal_window, dict):
-        return []
-    win = thermal_window.get("window") if isinstance(thermal_window.get("window"), dict) else thermal_window
-    gpus = win.get("gpus") if isinstance(win, dict) else None
-    reasons: list[str] = []
-    if isinstance(gpus, list):
-        for idx, gpu in enumerate(gpus):
-            if not isinstance(gpu, dict):
-                continue
-            gkey = str(gpu.get("uuid") or f"gpu{gpu.get('index', idx)}")
-            th = gpu.get("throttle_s")
-            if isinstance(th, dict):
-                for cause in ("sw_thermal", "hw_thermal", "hw_power_brake"):
-                    sec = th.get(cause)
-                    if _is_strict_number(sec) and float(sec) > 0.0:
-                        reasons.append(f"{gkey}:{cause}={float(sec):.3f}s")
-    return reasons
 
 
 def discover_model(base_url: str, api_key: str) -> str:
@@ -2642,29 +2127,16 @@ def canonicalize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
         if not isinstance(call, dict):
             continue
         fn = call.get("function")
-        if isinstance(fn, dict):
-            name = fn.get("name", "")
-            arguments = fn.get("arguments", "")
-        else:
-            name = call.get("name", "")
-            arguments = call.get("arguments", "")
-        # Normalize valid JSON argument strings so canonicalization is whitespace-independent.
+        name = fn.get("name", "") if isinstance(fn, dict) else call.get("name", "")
+        arguments = fn.get("arguments", "") if isinstance(fn, dict) else call.get("arguments", "")
         if isinstance(arguments, str) and arguments.strip():
             try:
-                arguments = json.dumps(
-                    json.loads(arguments), sort_keys=True, separators=(",", ":")
-                )
+                arguments = json.dumps(json.loads(arguments), sort_keys=True, separators=(",", ":"))
             except json.JSONDecodeError:
                 pass
         elif isinstance(arguments, dict):
             arguments = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
-        out.append(
-            {
-                "type": call.get("type", "function"),
-                "name": name,
-                "arguments": arguments,
-            }
-        )
+        out.append({"type": call.get("type", "function"), "name": name, "arguments": arguments})
     return out
 
 
@@ -2694,11 +2166,8 @@ def build_chat_payload(
     seed: int,
     replica: int = 0,
     thinking_mode: str = "default",
-    stream: bool = False,
 ) -> tuple[dict[str, Any], str]:
-    prompt_text = format_prompt(
-        case, concurrency=concurrency, nonce_seed=nonce_seed, replica=replica
-    )
+    prompt_text = format_prompt(case, concurrency=concurrency, nonce_seed=nonce_seed, replica=replica)
     payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt_text}],
@@ -2706,10 +2175,8 @@ def build_chat_payload(
         "top_p": 1.0,
         "seed": seed,
         "max_tokens": max_tokens,
-        "stream": stream,
+        "stream": False,
     }
-    if stream:
-        payload["stream_options"] = {"include_usage": True}
     if thinking_mode == "off" or (thinking_mode == "constrained-off" and case.constrained):
         payload["enable_thinking"] = False
     elif thinking_mode == "on":
@@ -2720,18 +2187,15 @@ def build_chat_payload(
         payload["tools"] = case.tools
     if case.tool_choice is not None:
         payload["tool_choice"] = case.tool_choice
-    prompt_sha256 = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
-    return payload, prompt_sha256
+    return payload, hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
 
 
 def _extract_token_ids_from_choice(choice: dict[str, Any], root: dict[str, Any] | None = None) -> list[int] | None:
     for container in (choice, root or {}):
-        raw = container.get("token_ids")
-        if isinstance(raw, list) and all(_is_strict_int(x) for x in raw):
-            return [int(x) for x in raw]
-        raw_comp = container.get("completion_token_ids")
-        if isinstance(raw_comp, list) and all(_is_strict_int(x) for x in raw_comp):
-            return [int(x) for x in raw_comp]
+        for key in ("token_ids", "completion_token_ids"):
+            raw = container.get(key)
+            if isinstance(raw, list) and all(_is_strict_int(x) for x in raw):
+                return [int(x) for x in raw]
     logprobs = choice.get("logprobs")
     if isinstance(logprobs, dict) and isinstance(logprobs.get("content"), list):
         lp_ids: list[int] = []
@@ -2739,165 +2203,10 @@ def _extract_token_ids_from_choice(choice: dict[str, Any], root: dict[str, Any] 
             if isinstance(entry, dict) and _is_strict_int(entry.get("token_id")):
                 lp_ids.append(int(entry["token_id"]))
             else:
-                lp_ids = []
-                break
+                return None
         if lp_ids:
             return lp_ids
     return None
-
-
-def _execute_chat_request(
-    base_url: str,
-    api_key: str,
-    payload: dict[str, Any],
-    timeout: float,
-) -> dict[str, Any]:
-    """Execute `/v1/chat/completions` (streaming SSE or JSON) and collect exact timings."""
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream" if payload.get("stream") else "application/json",
-    }
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(
-        f"{base_url}/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-
-    t_start = time.perf_counter()
-    t_first_token: float | None = None
-    response_id: str | None = None
-    header_request_id: str | None = None
-    content = ""
-    reasoning_content = ""
-    tool_calls_raw: list[dict[str, Any]] = []
-    finish_reason: str | None = None
-    usage: dict[str, Any] = {}
-    token_ids: list[int] | None = None
-    streaming_observed = False
-
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-        header_request_id = resp_headers.get("x-request-id") or resp_headers.get("request-id")
-        ctype = (resp_headers.get("content-type") or "").lower()
-
-        if "text/event-stream" in ctype:
-            streaming_observed = True
-            content_parts: list[str] = []
-            reasoning_parts: list[str] = []
-            tool_calls_by_index: dict[int, dict[str, Any]] = {}
-            stream_token_ids: list[int] = []
-            saw_token_ids = False
-
-            for raw_line in resp:
-                if not raw_line.startswith(b"data:"):
-                    continue
-                chunk = raw_line[5:].strip()
-                if not chunk or chunk == b"[DONE]":
-                    if chunk == b"[DONE]":
-                        break
-                    continue
-                event = json.loads(chunk.decode("utf-8"))
-                if event.get("error"):
-                    raise RuntimeError(f"SSE error from server: {event['error']}")
-                if response_id is None and event.get("id"):
-                    response_id = str(event["id"])
-                if isinstance(event.get("usage"), dict):
-                    usage = dict(event["usage"])
-                for choice in event.get("choices") or ():
-                    if not isinstance(choice, dict):
-                        continue
-                    delta = choice.get("delta") or {}
-                    ct = delta.get("content")
-                    rc = delta.get("reasoning_content")
-                    tcs = delta.get("tool_calls")
-                    if (ct or rc or tcs) and t_first_token is None:
-                        t_first_token = time.perf_counter()
-                    if ct:
-                        content_parts.append(str(ct))
-                    if rc:
-                        reasoning_parts.append(str(rc))
-                    if isinstance(tcs, list):
-                        for tc in tcs:
-                            if not isinstance(tc, dict):
-                                continue
-                            idx = int(tc.get("index", 0))
-                            slot = tool_calls_by_index.setdefault(
-                                idx,
-                                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                            )
-                            if tc.get("id"):
-                                slot["id"] = str(tc["id"])
-                            if tc.get("type"):
-                                slot["type"] = str(tc["type"])
-                            fn = tc.get("function") or {}
-                            if fn.get("name"):
-                                slot["function"]["name"] += str(fn["name"])
-                            if fn.get("arguments"):
-                                slot["function"]["arguments"] += str(fn["arguments"])
-                    if choice.get("finish_reason") is not None:
-                        finish_reason = str(choice["finish_reason"])
-                    chunk_ids = _extract_token_ids_from_choice(choice, event)
-                    if chunk_ids is not None:
-                        saw_token_ids = True
-                        stream_token_ids.extend(chunk_ids)
-            t_end = time.perf_counter()
-            content = "".join(content_parts)
-            reasoning_content = "".join(reasoning_parts)
-            tool_calls_raw = [tool_calls_by_index[i] for i in sorted(tool_calls_by_index)]
-            if saw_token_ids:
-                token_ids = stream_token_ids
-        else:
-            body = json.loads(resp.read().decode("utf-8"))
-            t_end = time.perf_counter()
-            response_id = str(body["id"]) if body.get("id") else None
-            choice = (body.get("choices") or [{}])[0]
-            msg = choice.get("message") or {}
-            content = str(msg.get("content") or "")
-            reasoning_content = str(msg.get("reasoning_content") or "")
-            tool_calls_raw = msg.get("tool_calls") or []
-            finish_reason = choice.get("finish_reason")
-            usage = dict(body.get("usage") or {})
-            token_ids = _extract_token_ids_from_choice(choice, body)
-
-    wall_s = max(t_end - t_start, 1e-9)
-    ttft_s: float | None = None
-    decode_s: float | None = None
-    if streaming_observed and t_first_token is not None:
-        ttft_s = max(t_first_token - t_start, 1e-9)
-        decode_s = max(t_end - t_first_token, 1e-9)
-
-    spec_usage = usage.get("speculation") if isinstance(usage.get("speculation"), dict) else None
-    spec_rid = (
-        str(spec_usage["request_id"]).strip()
-        if isinstance(spec_usage, dict)
-        and isinstance(spec_usage.get("request_id"), str)
-        and spec_usage["request_id"].strip()
-        else None
-    )
-
-    return {
-        "response_id": response_id,
-        "header_request_id": header_request_id,
-        "request_id": spec_rid or header_request_id,
-        "speculation_usage": spec_usage,
-        "t_start": t_start,
-        "t_first_token": t_first_token,
-        "t_end": t_end,
-        "wall_s": wall_s,
-        "ttft_s": ttft_s,
-        "decode_s": decode_s,
-        "streaming_observed": streaming_observed,
-        "prompt_tokens": int(usage.get("prompt_tokens", 0)),
-        "completion_tokens": int(usage.get("completion_tokens", 0)),
-        "finish_reason": finish_reason,
-        "content": content,
-        "reasoning_content": reasoning_content,
-        "tool_calls": canonicalize_tool_calls(tool_calls_raw),
-        "token_ids": token_ids,
-    }
 
 
 def complete_case(
@@ -2914,7 +2223,6 @@ def complete_case(
     replica: int = 0,
     instance_case_id: str | None = None,
     thinking_mode: str = "default",
-    stream: bool = False,
     timeout: float = 300.0,
 ) -> dict[str, Any]:
     payload, prompt_sha256 = build_chat_payload(
@@ -2927,18 +2235,29 @@ def complete_case(
         seed=seed,
         replica=replica,
         thinking_mode=thinking_mode,
-        stream=stream,
     )
-    res = _execute_chat_request(base_url, api_key, payload, timeout=timeout)
-    json_valid, schema_valid, schema_error = validate_case_output(
-        case, res["content"], res["tool_calls"]
-    )
-    decode_tokens = max(0, res["completion_tokens"] - 1) if res["completion_tokens"] > 0 else 0
-    decode_tok_s = (
-        (decode_tokens / res["decode_s"])
-        if (res["decode_s"] is not None and res["decode_s"] > 0 and decode_tokens > 0)
+    t0 = time.perf_counter()
+    body, resp_headers = http_json(f"{base_url}/v1/chat/completions", api_key=api_key, payload=payload, timeout=timeout)
+    wall_s = max(time.perf_counter() - t0, 1e-9)
+
+    choice = (body.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    content = str(msg.get("content") or "")
+    reasoning_content = str(msg.get("reasoning_content") or "")
+    tool_calls = canonicalize_tool_calls(msg.get("tool_calls") or [])
+    finish_reason = choice.get("finish_reason")
+    usage = dict(body.get("usage") or {})
+    spec_usage = usage.get("speculation") if isinstance(usage.get("speculation"), dict) else None
+    spec_rid = (
+        str(spec_usage["request_id"]).strip()
+        if isinstance(spec_usage, dict)
+        and isinstance(spec_usage.get("request_id"), str)
+        and spec_usage["request_id"].strip()
         else None
     )
+    header_rid = resp_headers.get("x-request-id") or resp_headers.get("request-id")
+    token_ids = _extract_token_ids_from_choice(choice, body)
+    json_valid, schema_valid, schema_error = validate_case_output(case, content, tool_calls)
 
     return {
         "suite": case.suite,
@@ -2949,75 +2268,26 @@ def complete_case(
         "constrained": case.constrained,
         "expected_grammar_kind": case.expected_grammar_kind,
         "prompt_sha256": prompt_sha256,
-        "request_id": res["request_id"],
-        "response_id": res["response_id"],
-        "speculation_usage": res["speculation_usage"],
-        "wall_s": res["wall_s"],
-        "ttft_s": res["ttft_s"],
-        "decode_s": res["decode_s"],
-        "t_start": res["t_start"],
-        "t_first_token": res["t_first_token"],
-        "t_end": res["t_end"],
-        "streaming_observed": res["streaming_observed"],
-        "prompt_tokens": res["prompt_tokens"],
-        "completion_tokens": res["completion_tokens"],
-        "decode_tokens": decode_tokens,
-        "decode_tok_s": decode_tok_s,
-        "finish_reason": res["finish_reason"],
-        "content": res["content"],
-        "reasoning_content": res["reasoning_content"],
-        "tool_calls": res["tool_calls"],
-        "tool_call_count": len(res["tool_calls"]),
-        "token_ids": res["token_ids"],
+        "request_id": spec_rid or header_rid,
+        "response_id": str(body["id"]) if body.get("id") else None,
+        "speculation_usage": spec_usage,
+        "wall_s": wall_s,
+        "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+        "completion_tokens": int(usage.get("completion_tokens", 0)),
+        "finish_reason": finish_reason,
+        "content": content,
+        "reasoning_content": reasoning_content,
+        "tool_calls": tool_calls,
+        "tool_call_count": len(tool_calls),
+        "token_ids": token_ids,
         "json_valid": json_valid,
         "schema_valid": schema_valid,
         "schema_error": schema_error,
     }
 
 
-def _extract_stats_counters(stats: dict[str, Any] | None) -> dict[str, dict[str, int] | None]:
-    """Extract BOTH `constrained` and `draft_policy` counters from `/v1/stats`."""
-    if not isinstance(stats, dict):
-        return {"constrained": None, "draft_policy": None}
-
-    constrained: dict[str, int] | None = None
-    for container in (stats, stats.get("draft_policy"), stats.get("speculation")):
-        if isinstance(container, dict) and isinstance(container.get("constrained"), dict):
-            constrained = {
-                str(k): int(v)
-                for k, v in container["constrained"].items()
-                if _is_strict_int(v)
-            }
-            break
-
-    draft_policy: dict[str, int] | None = None
-    dp = stats.get("draft_policy")
-    if isinstance(dp, dict):
-        extracted = {
-            k: int(dp[k])
-            for k in ("rounds", "verified_drafts", "accepted_drafts")
-            if _is_strict_int(dp.get(k))
-        }
-        if extracted:
-            draft_policy = extracted
-
-    return {"constrained": constrained, "draft_policy": draft_policy}
-
-
-def _diff_counter_dict(
-    before: dict[str, int] | None, after: dict[str, int] | None
-) -> dict[str, int] | None:
-    if after is None:
-        return None
-    base = before or {}
-    return {k: after.get(k, 0) - base.get(k, 0) for k in after}
-
-
 def _sum_speculation_usage(cases: list[dict[str, Any]]) -> dict[str, int]:
-    proposed = 0
-    accepted = 0
-    cycles = 0
-    present = 0
+    proposed = accepted = cycles = present = 0
     for c in cases:
         su = c.get("speculation_usage")
         if isinstance(su, dict):
@@ -3036,59 +2306,6 @@ def _sum_speculation_usage(cases: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-def _interval_union_s(intervals: list[tuple[float, float]]) -> float:
-    """Total wall-clock duration covered by the union of `[start, end]` decode intervals.
-
-    At C=1 (sequential requests), intervals are disjoint so this equals `sum(decode_s)`,
-    excluding every subsequent request's prefill time. At C>1 (concurrent requests),
-    overlapping decode intervals are merged cleanly without double-counting.
-    """
-    if not intervals:
-        return 0.0
-    ordered = sorted(intervals)
-    total = 0.0
-    cur_start, cur_end = ordered[0]
-    for start, end in ordered[1:]:
-        if start <= cur_end:
-            if end > cur_end:
-                cur_end = end
-        else:
-            total += max(0.0, cur_end - cur_start)
-            cur_start, cur_end = start, end
-    total += max(0.0, cur_end - cur_start)
-    return total
-
-
-def _compute_batch_decode_metrics(batch_results: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute post-TTFT decode-only tok/s separate from prefill."""
-    ttfts = [r["ttft_s"] for r in batch_results if r.get("ttft_s") is not None]
-    decode_spans = [
-        (float(r["t_first_token"]), float(r["t_end"]))
-        for r in batch_results
-        if r.get("t_first_token") is not None and r.get("t_end") is not None
-    ]
-    all_streamed = bool(batch_results) and all(
-        r.get("streaming_observed") and r.get("decode_s") is not None for r in batch_results
-    )
-    total_decode_tokens = sum(int(r.get("decode_tokens", 0)) for r in batch_results)
-    batch_decode_s: float | None = None
-    batch_decode_tok_s: float | None = None
-    if all_streamed and decode_spans:
-        batch_decode_s = max(_interval_union_s(decode_spans), 1e-9)
-        batch_decode_tok_s = total_decode_tokens / batch_decode_s
-    per_req_decode = [r["decode_tok_s"] for r in batch_results if r.get("decode_tok_s") is not None]
-    return {
-        "all_streamed": all_streamed,
-        "decode_tokens": total_decode_tokens,
-        "batch_decode_s": batch_decode_s,
-        "batch_decode_tok_s": batch_decode_tok_s,
-        "mean_per_req_decode_tok_s": (
-            statistics.fmean(per_req_decode) if per_req_decode else None
-        ),
-        "median_ttft_ms": (1000.0 * statistics.median(ttfts)) if ttfts else None,
-    }
-
-
 def run_benchmark_against_endpoint(
     base_url: str,
     *,
@@ -3103,11 +2320,8 @@ def run_benchmark_against_endpoint(
     warmup: int,
     timeout: float,
     thinking_mode: str = "default",
-    stream: bool = False,
-    traced: bool = False,
     min_concurrency_waves: int = 2,
-    nvidia_smi_fallback: bool = False,
-    arm_role: str | None = None,
+    max_cases: int | None = None,
 ) -> dict[str, Any]:
     """Execute selected Phase 0 suites against a live endpoint (NEVER slices live trace files)."""
     base_url = base_url.rstrip("/")
@@ -3116,6 +2330,8 @@ def run_benchmark_against_endpoint(
     for name in suite_names:
         if name not in all_suites:
             raise ValueError(f"Unknown suite {name!r}; available: {sorted(all_suites)}")
+    if max_cases is not None and max_cases < 1:
+        raise ValueError(f"max_cases must be >= 1, got {max_cases}")
 
     thermal_before = fetch_optional_json(f"{base_url}/v1/thermal", api_key)
     thermal_from_s = (
@@ -3144,23 +2360,19 @@ def run_benchmark_against_endpoint(
                     temperature=temperature,
                     seed=seed,
                     thinking_mode=thinking_mode,
-                    stream=stream,
                     timeout=timeout,
                 )
                 if warm_res.get("request_id"):
                     warmup_request_ids.append(str(warm_res["request_id"]))
 
         for suite_name in suite_names:
-            expanded = expand_cases_for_concurrency(
-                all_suites[suite_name], level, min_waves=min_concurrency_waves
-            )
-            stats_before = _extract_stats_counters(
-                fetch_optional_json(f"{base_url}/v1/stats", api_key)
-            )
+            base_cases = all_suites[suite_name]
+            if max_cases is not None:
+                base_cases = base_cases[:max_cases]
+            expanded = expand_cases_for_concurrency(base_cases, level, min_waves=min_concurrency_waves)
 
             inflight_lock = threading.Lock()
-            current_inflight = 0
-            peak_inflight = 0
+            current_inflight = peak_inflight = 0
 
             def _run_one(item: tuple[PromptCase, int, str]) -> dict[str, Any]:
                 nonlocal current_inflight, peak_inflight
@@ -3183,7 +2395,6 @@ def run_benchmark_against_endpoint(
                         replica=rep,
                         instance_case_id=inst_id,
                         thinking_mode=thinking_mode,
-                        stream=stream,
                         timeout=timeout,
                     )
                 finally:
@@ -3195,23 +2406,11 @@ def run_benchmark_against_endpoint(
                 batch_results = [_run_one(item) for item in expanded]
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=level) as pool:
-                    futs = [pool.submit(_run_one, item) for item in expanded]
-                    batch_results = [f.result() for f in futs]
+                    batch_results = [f.result() for f in [pool.submit(_run_one, item) for item in expanded]]
             batch_wall_s = time.perf_counter() - batch_t0
 
-            stats_after = _extract_stats_counters(
-                fetch_optional_json(f"{base_url}/v1/stats", api_key)
-            )
-            decode_metrics = _compute_batch_decode_metrics(batch_results)
             spec_totals = _sum_speculation_usage(batch_results)
             total_completion_tokens = sum(r["completion_tokens"] for r in batch_results)
-            length_truncated = sum(
-                1 for r in batch_results if r["constrained"] and r["finish_reason"] == "length"
-            )
-            schema_invalid = sum(
-                1 for r in batch_results if r["constrained"] and not r["schema_valid"]
-            )
-
             suite_runs.append(
                 {
                     "slice": f"{suite_name}_c{level}",
@@ -3223,23 +2422,18 @@ def run_benchmark_against_endpoint(
                     "request_ids": [r["request_id"] for r in batch_results if r.get("request_id")],
                     "batch_wall_s": batch_wall_s,
                     "completion_tokens": total_completion_tokens,
-                    "delivered_tok_s": (
-                        (total_completion_tokens / batch_wall_s) if batch_wall_s > 0 else 0.0
-                    ),
-                    "decode_metrics": decode_metrics,
+                    "delivered_tok_s": (total_completion_tokens / batch_wall_s) if batch_wall_s > 0 else 0.0,
                     "speculation_usage_totals": spec_totals,
                     "json_valid_count": sum(1 for r in batch_results if r["json_valid"] is True),
                     "json_checked_count": sum(1 for r in batch_results if r["json_valid"] is not None),
                     "schema_valid_count": sum(1 for r in batch_results if r["schema_valid"] is True),
-                    "schema_invalid_count": schema_invalid,
-                    "length_truncated_count": length_truncated,
+                    "schema_invalid_count": sum(
+                        1 for r in batch_results if r["constrained"] and not r["schema_valid"]
+                    ),
+                    "length_truncated_count": sum(
+                        1 for r in batch_results if r["constrained"] and r["finish_reason"] == "length"
+                    ),
                     "tool_call_responses": sum(1 for r in batch_results if r["tool_call_count"] > 0),
-                    "stats_delta": _diff_counter_dict(
-                        stats_before["constrained"], stats_after["constrained"]
-                    ),
-                    "draft_policy_delta": _diff_counter_dict(
-                        stats_before["draft_policy"], stats_after["draft_policy"]
-                    ),
                 }
             )
             results.extend(batch_results)
@@ -3252,92 +2446,55 @@ def run_benchmark_against_endpoint(
             if isinstance(thermal_after, dict) and _is_strict_number(thermal_after.get("now_s"))
             else ""
         )
-        thermal_window = fetch_optional_json(
-            f"{base_url}/v1/thermal?from={thermal_from_s:.3f}{to_param}",
-            api_key,
-        )
+        thermal_window = fetch_optional_json(f"{base_url}/v1/thermal?from={thermal_from_s:.3f}{to_param}", api_key)
 
     gpu_power_limits = extract_gpu_power_limits(thermal_before, thermal_after, thermal_window)
-    if not gpu_power_limits and nvidia_smi_fallback:
-        gpu_power_limits = fetch_nvidia_smi_power_limits() or {}
-
     total_wall_s = sum(sr["batch_wall_s"] for sr in suite_runs)
     total_tokens = sum(sr["completion_tokens"] for sr in suite_runs)
-    total_decode_tokens = sum(
-        int(sr["decode_metrics"]["decode_tokens"]) for sr in suite_runs
-    )
-    all_streamed = bool(suite_runs) and all(
-        sr["decode_metrics"]["all_streamed"] for sr in suite_runs
-    )
-    total_decode_s = (
-        sum(float(sr["decode_metrics"]["batch_decode_s"]) for sr in suite_runs)
-        if all_streamed
-        else None
-    )
-    overall_decode_tok_s = (
-        (total_decode_tokens / total_decode_s)
-        if (total_decode_s is not None and total_decode_s > 0)
-        else None
-    )
-
-    # Drop monotonic perf_counter timestamps before persisting JSON (durations remain exact).
-    persisted_cases = [
-        {k: v for k, v in r.items() if k not in ("t_start", "t_first_token", "t_end")}
-        for r in results
-    ]
-
-    length_truncation_failures = [
-        f"{c['suite']}_c{c['concurrency']}/{c['case_id']}"
-        for c in persisted_cases
-        if c["constrained"] and c["finish_reason"] == "length"
-    ]
-    schema_validation_failures = [
-        {
-            "suite": c["suite"],
-            "concurrency": c["concurrency"],
-            "case_id": c["case_id"],
-            "error": c["schema_error"],
-        }
-        for c in persisted_cases
-        if c["constrained"] and not c["schema_valid"]
-    ]
 
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "base_url": base_url,
         "model": resolved_model,
-        "arm_role": arm_role,
-        "traced": traced,
-        "stream": stream,
-        "thinking_mode": thinking_mode,
         "suites": suite_names,
         "concurrencies": concurrencies,
         "max_tokens": max_tokens,
+        "max_cases": max_cases,
         "temperature": temperature,
         "seed": seed,
         "nonce_seed": nonce_seed,
+        "thinking_mode": thinking_mode,
+        "warmup": warmup,
         "warmup_request_ids": warmup_request_ids,
+        "overall_wall_s": total_wall_s,
         "total_completion_tokens": total_tokens,
-        "total_batch_wall_s": total_wall_s,
         "overall_delivered_tok_s": (total_tokens / total_wall_s) if total_wall_s > 0 else 0.0,
-        "all_streamed": all_streamed,
-        "total_decode_tokens": total_decode_tokens,
-        "total_decode_s": total_decode_s,
-        "overall_decode_tok_s": overall_decode_tok_s,
-        "speculation_usage_totals": _sum_speculation_usage(persisted_cases),
-        "length_truncation_failures": length_truncation_failures,
-        "schema_validation_failures": schema_validation_failures,
-        "suite_runs": suite_runs,
-        "cases": persisted_cases,
+        "speculation_usage_totals": _sum_speculation_usage(results),
+        "gpu_power_limits_w": gpu_power_limits,
         "thermal_before": thermal_before,
         "thermal_after": thermal_after,
         "thermal_window": thermal_window,
-        "gpu_power_limits_w": gpu_power_limits,
+        "length_truncation_failures": [
+            f"{r['suite']}_c{r['concurrency']}/{r['case_id']}"
+            for r in results
+            if r["constrained"] and r["finish_reason"] == "length"
+        ],
+        "schema_validation_failures": [
+            {
+                "slice": f"{r['suite']}_c{r['concurrency']}",
+                "case_id": r["case_id"],
+                "error": r["schema_error"],
+            }
+            for r in results
+            if r["constrained"] and not r["schema_valid"]
+        ],
+        "suite_runs": suite_runs,
+        "cases": results,
     }
 
 
 # ---------------------------------------------------------------------------
-# Strict 4-Invariant Real-Grammar Lossless Comparison (BLOCKER 2 + NIT)
+# Strict Real-Grammar Bitwise `spec == decode` Parity Verification
 # ---------------------------------------------------------------------------
 
 
@@ -3358,56 +2515,35 @@ def _first_list_divergence(a: list[int], b: list[int]) -> int:
 
 
 def _arm_draft_activity(
-    rep: dict[str, Any],
     cases: list[dict[str, Any]],
     trace: ParsedTrace | None = None,
     *,
     constrained_only: bool = False,
 ) -> dict[str, int]:
-    """Aggregate draft activity from per-request `usage.speculation`, `/v1/stats`, and trace."""
-    spec_usage = _sum_speculation_usage(cases)
-    stats_accepted = 0
-    stats_proposed = 0
-    stats_rounds = 0
-    for sr in rep.get("suite_runs", []):
-        if constrained_only and not sr.get("constrained", sr.get("suite") != "unconstrained_control"):
-            continue
-        dp = sr.get("draft_policy_delta")
-        if isinstance(dp, dict):
-            stats_accepted += max(0, int(dp.get("accepted_drafts", 0)))
-            stats_proposed += max(0, int(dp.get("verified_drafts", 0)))
-            stats_rounds += max(0, int(dp.get("rounds", 0)))
+    """Aggregate per-request draft activity strictly from `usage.speculation` and request-joined trace.
 
-    trace_accepted = 0
-    trace_proposed = 0
-    trace_rounds = 0
+    IMPORTANT 4: NEVER reads global `/v1/stats` (which lags across suites and mixes warmups/suites).
+    """
+    spec_usage = _sum_speculation_usage(cases)
+    trace_accepted = trace_proposed = trace_rounds = 0
     if trace is not None:
-        rids = {str(c["request_id"]) for c in cases if c.get("request_id")}
+        rids = {str(c["request_id"]) for c in cases if isinstance(c.get("request_id"), str) and c["request_id"]}
         for m in trace.members:
-            if m.http_request_id in rids:
-                trace_accepted += m.accepted_drafts
-                trace_proposed += m.raw_draft_len
-                trace_rounds += 1
-        dr_accepted = sum(trace.draft_accepted_by_http_id.get(rid, 0) for rid in rids)
-        dr_proposed = sum(trace.draft_proposed_by_http_id.get(rid, 0) for rid in rids)
-        dr_rounds = sum(trace.draft_rounds_by_http_id.get(rid, 0) for rid in rids)
-        trace_accepted = max(trace_accepted, dr_accepted)
-        trace_proposed = max(trace_proposed, dr_proposed)
-        trace_rounds = max(trace_rounds, dr_rounds)
+            if m.http_request_id not in rids:
+                continue
+            if constrained_only and m.grammar_kind == "none":
+                continue
+            trace_accepted += m.accepted_drafts
+            trace_proposed += m.raw_draft_len
+            trace_rounds += 1
 
     return {
         "usage_accepted_drafts": spec_usage["accepted"],
         "usage_proposed_drafts": spec_usage["proposed"],
         "usage_cycles": spec_usage["cycles"],
-        "stats_accepted_drafts": stats_accepted,
-        "stats_proposed_drafts": stats_proposed,
-        "stats_rounds": stats_rounds,
         "trace_accepted_drafts": trace_accepted,
         "trace_proposed_drafts": trace_proposed,
         "trace_rounds": trace_rounds,
-        "effective_accepted_drafts": max(spec_usage["accepted"], stats_accepted, trace_accepted),
-        "effective_proposed_drafts": max(spec_usage["proposed"], stats_proposed, trace_proposed),
-        "effective_draft_rounds": max(spec_usage["cycles"], stats_rounds, trace_rounds),
     }
 
 
@@ -3419,17 +2555,19 @@ def compare_lossless_reports(
     context: int = 40,
     constrained_only: bool = False,
 ) -> dict[str, Any]:
-    """Compare spec-OFF reference vs spec-ON candidate enforcing ALL FOUR invariants (`BLOCKER 2`):
+    """Compare spec-OFF reference vs spec-ON candidate enforcing all 4 lossless invariants:
 
-    1. Constrained suites recorded `constrained_round` entries in post-shutdown
-       `candidate_trace` matching `expected_grammar_kind` (`json_schema` / `tool_call`).
-    2. ON arm (candidate) has `accepted_drafts > 0`; OFF arm (reference) has
-       `accepted_drafts == 0`, `proposed_drafts == 0`, and `draft_rounds == 0`.
+    1. Constrained suites recorded complete `constrained_round` entries in post-shutdown
+       `candidate_trace` matching `expected_grammar_kind` and `usage.speculation.cycles`.
+    2. Per-request draft activity ONLY (never `/v1/stats`):
+       - ON arm has `accepted_drafts > 0` (on both per-request `usage.speculation` and
+         request-joined constrained trace rounds).
+       - OFF arm has `proposed == 0` and `accepted == 0` (allows `rounds/cycles > 0`,
+         since `DRAFT_POLICY=off` with a loaded drafter still counts rounds).
     3. Every constrained response on BOTH arms parses as valid JSON (where applicable),
-       passes the actual strict JSON Schema validator, and did NOT truncate on
-       `finish_reason == "length"`.
+       passes strict JSON Schema validation, and did not truncate on `finish_reason == "length"`.
     4. Exact parity on `prompt_sha256`, `finish_reason`, `content`, `reasoning_content`,
-       canonicalized `tool_calls`, AND `token_ids` (whenever returned by either arm).
+       canonicalized `tool_calls`, and `token_ids` (whenever returned on either arm).
     """
 
     def index_cases(rep: dict[str, Any]) -> dict[tuple[str, int, str], dict[str, Any]]:
@@ -3437,24 +2575,18 @@ def compare_lossless_reports(
         for c in rep.get("cases", []):
             if constrained_only and not c.get("constrained", False):
                 continue
-            key = (str(c["suite"]), int(c["concurrency"]), str(c["case_id"]))
-            out[key] = c
+            out[(str(c["suite"]), int(c["concurrency"]), str(c["case_id"]))] = c
         return out
 
     ref_map = index_cases(reference)
     cand_map = index_cases(candidate)
     all_keys = sorted(set(ref_map) | set(cand_map))
 
-    exact_matches = 0
-    mismatches = 0
-    missing = 0
-    token_ids_checked_cases = 0
+    exact_matches = mismatches = missing = token_ids_checked_cases = 0
     failures: list[dict[str, Any]] = []
-
     ref_cases_compared: list[dict[str, Any]] = []
     cand_cases_compared: list[dict[str, Any]] = []
 
-    # Build trace index by http_request_id when candidate_trace is provided.
     trace_by_rid: dict[str, list[ConstrainedMemberRecord]] = collections.defaultdict(list)
     if candidate_trace is not None:
         for m in candidate_trace.members:
@@ -3471,18 +2603,11 @@ def compare_lossless_reports(
             missing += 1
             side = "reference" if key not in ref_map else "candidate"
             failures.append(
-                {
-                    "suite": suite,
-                    "concurrency": conc,
-                    "case_id": cid,
-                    "kind": "missing",
-                    "detail": f"missing in {side}",
-                }
+                {"suite": suite, "concurrency": conc, "case_id": cid, "kind": "missing", "detail": f"missing in {side}"}
             )
             continue
 
-        r = ref_map[key]
-        c = cand_map[key]
+        r, c = ref_map[key], cand_map[key]
         ref_cases_compared.append(r)
         cand_cases_compared.append(c)
 
@@ -3495,12 +2620,9 @@ def compare_lossless_reports(
         if r.get("prompt_sha256") != c.get("prompt_sha256"):
             diffs.append("prompt_sha256 differs (prompts were not identical)")
         if r.get("finish_reason") != c.get("finish_reason"):
-            diffs.append(
-                f"finish_reason ref={r.get('finish_reason')!r} != cand={c.get('finish_reason')!r}"
-            )
+            diffs.append(f"finish_reason ref={r.get('finish_reason')!r} != cand={c.get('finish_reason')!r}")
         for field in ("content", "reasoning_content"):
-            rs = str(r.get(field) or "")
-            cs = str(c.get(field) or "")
+            rs, cs = str(r.get(field) or ""), str(c.get(field) or "")
             if rs != cs:
                 idx = _first_divergence(rs, cs)
                 lo = max(0, idx - context)
@@ -3508,20 +2630,15 @@ def compare_lossless_reports(
                     f"{field} differs at offset {idx} (len ref={len(rs)} cand={len(cs)}): "
                     f"ref={rs[lo:idx + context]!r} vs cand={cs[lo:idx + context]!r}"
                 )
-        rt = canonicalize_tool_calls(r.get("tool_calls"))
-        ct = canonicalize_tool_calls(c.get("tool_calls"))
+        rt, ct = canonicalize_tool_calls(r.get("tool_calls")), canonicalize_tool_calls(c.get("tool_calls"))
         if rt != ct:
             diffs.append(f"tool_calls differ: ref={rt!r} vs cand={ct!r}")
 
-        # NIT: Compare token_ids whenever returned on either arm.
-        r_tids = r.get("token_ids")
-        c_tids = c.get("token_ids")
+        r_tids, c_tids = r.get("token_ids"), c.get("token_ids")
         if r_tids is not None or c_tids is not None:
             token_ids_checked_cases += 1
             if not isinstance(r_tids, list) or not isinstance(c_tids, list):
-                diffs.append(
-                    f"token_ids presence differs: ref={type(r_tids).__name__} vs cand={type(c_tids).__name__}"
-                )
+                diffs.append(f"token_ids presence differs: ref={type(r_tids).__name__} vs cand={type(c_tids).__name__}")
             elif r_tids != c_tids:
                 idx = _first_list_divergence(r_tids, c_tids)
                 diffs.append(
@@ -3532,18 +2649,11 @@ def compare_lossless_reports(
         if diffs:
             mismatches += 1
             failures.append(
-                {
-                    "suite": suite,
-                    "concurrency": conc,
-                    "case_id": cid,
-                    "kind": "mismatch",
-                    "detail": "; ".join(diffs),
-                }
+                {"suite": suite, "concurrency": conc, "case_id": cid, "kind": "mismatch", "detail": "; ".join(diffs)}
             )
         else:
             exact_matches += 1
 
-        # Invariant 3 & IMPORTANT 6: length truncation + real JSON/schema validation on BOTH arms.
         if is_constrained:
             for side_name, rec in (("reference", r), ("candidate", c)):
                 if rec.get("finish_reason") == "length":
@@ -3554,18 +2664,14 @@ def compare_lossless_reports(
                             "concurrency": conc,
                             "case_id": cid,
                             "kind": "length_truncation",
-                            "detail": (
-                                f"{side_name} constrained request ended with finish_reason='length'"
-                            ),
+                            "detail": f"{side_name} constrained request ended with finish_reason='length'",
                         }
                     )
                 base_cid = str(rec.get("base_case_id") or cid.split("__r", 1)[0])
                 case_def = lookup_case_definition(suite, base_cid)
                 if case_def is not None:
                     jv, sv, err = validate_case_output(
-                        case_def,
-                        str(rec.get("content") or ""),
-                        canonicalize_tool_calls(rec.get("tool_calls")),
+                        case_def, str(rec.get("content") or ""), canonicalize_tool_calls(rec.get("tool_calls"))
                     )
                     if (case_def.response_format is not None and jv is not True) or not sv:
                         schema_valid_all = False
@@ -3578,20 +2684,18 @@ def compare_lossless_reports(
                                 "detail": f"{side_name}: {err or 'schema validation failed'}",
                             }
                         )
-                else:
-                    if rec.get("json_valid") is False or rec.get("schema_valid") is False:
-                        schema_valid_all = False
-                        failures.append(
-                            {
-                                "suite": suite,
-                                "concurrency": conc,
-                                "case_id": cid,
-                                "kind": "schema_invalid",
-                                "detail": f"{side_name}: {rec.get('schema_error') or 'invalid JSON/schema'}",
-                            }
-                        )
+                elif rec.get("json_valid") is False or rec.get("schema_valid") is False:
+                    schema_valid_all = False
+                    failures.append(
+                        {
+                            "suite": suite,
+                            "concurrency": conc,
+                            "case_id": cid,
+                            "kind": "schema_invalid",
+                            "detail": f"{side_name}: {rec.get('schema_error') or 'invalid JSON/schema'}",
+                        }
+                    )
 
-            # Invariant 1: Expected grammar kind actually ran in post-shutdown candidate trace.
             if candidate_trace is not None:
                 cand_rid = c.get("request_id")
                 matched_recs = trace_by_rid.get(str(cand_rid), []) if cand_rid else []
@@ -3610,6 +2714,21 @@ def compare_lossless_reports(
                             ),
                         }
                     )
+                su = c.get("speculation_usage")
+                if isinstance(su, dict) and _is_strict_int(su.get("cycles")) and len(matched_recs) != int(su["cycles"]):
+                    grammar_kind_verified = False
+                    failures.append(
+                        {
+                            "suite": suite,
+                            "concurrency": conc,
+                            "case_id": cid,
+                            "kind": "trace_truncated",
+                            "detail": (
+                                f"candidate request_id={cand_rid!r} recorded {len(matched_recs)} "
+                                f"trace rounds != usage.speculation.cycles={int(su['cycles'])}"
+                            ),
+                        }
+                    )
 
     if has_constrained_cases and candidate_trace is None:
         grammar_kind_verified = False
@@ -3621,52 +2740,27 @@ def compare_lossless_reports(
                 "kind": "missing_candidate_trace",
                 "detail": (
                     "post-shutdown --candidate-trace is required to verify constrained_round "
-                    "entries matched expected_grammar_kind (BLOCKER 2)"
+                    "entries matched expected_grammar_kind"
                 ),
             }
         )
 
-    # Also verify `/v1/stats` constrained_rounds delta > 0 on constrained candidate suites when present.
-    for sr in candidate.get("suite_runs", []):
-        if constrained_only and not sr.get("constrained", sr.get("suite") != "unconstrained_control"):
-            continue
-        if not sr.get("constrained", sr.get("suite") != "unconstrained_control"):
-            continue
-        sd = sr.get("stats_delta")
-        if isinstance(sd, dict) and "constrained_rounds" in sd and int(sd["constrained_rounds"]) <= 0:
-            grammar_kind_verified = False
-            failures.append(
-                {
-                    "suite": str(sr["suite"]),
-                    "concurrency": int(sr["concurrency"]),
-                    "case_id": "*",
-                    "kind": "grammar_inactive",
-                    "detail": (
-                        f"candidate /v1/stats delta reported constrained_rounds={sd['constrained_rounds']} <= 0"
-                    ),
-                }
-            )
-
-    # Invariant 2: ON arm has accepted_drafts > 0 (including on constrained cases when present);
-    # OFF arm has accepted_drafts == 0, proposed == 0, and draft_rounds == 0.
-    off_activity = _arm_draft_activity(
-        reference, ref_cases_compared, trace=None, constrained_only=constrained_only
-    )
-    on_activity = _arm_draft_activity(
-        candidate, cand_cases_compared, trace=candidate_trace, constrained_only=constrained_only
-    )
+    # IMPORTANT 4: Strictly per-request numbers (usage.speculation + request-joined trace). Never /v1/stats.
+    off_activity = _arm_draft_activity(ref_cases_compared, trace=None, constrained_only=constrained_only)
+    on_activity = _arm_draft_activity(cand_cases_compared, trace=candidate_trace, constrained_only=constrained_only)
     cand_constrained_cases = [c for c in cand_cases_compared if c.get("constrained", False)]
     on_constrained_activity = (
-        _arm_draft_activity(
-            candidate, cand_constrained_cases, trace=candidate_trace, constrained_only=True
-        )
+        _arm_draft_activity(cand_constrained_cases, trace=candidate_trace, constrained_only=True)
         if cand_constrained_cases
         else on_activity
     )
 
-    on_drafts_active = (
-        on_activity["effective_accepted_drafts"] > 0
-        and (not has_constrained_cases or on_constrained_activity["effective_accepted_drafts"] > 0)
+    on_drafts_active = on_activity["usage_accepted_drafts"] > 0 and (
+        not has_constrained_cases
+        or (
+            on_constrained_activity["usage_accepted_drafts"] > 0
+            and (candidate_trace is None or on_constrained_activity["trace_accepted_drafts"] > 0)
+        )
     )
     if not on_drafts_active:
         failures.append(
@@ -3676,17 +2770,18 @@ def compare_lossless_reports(
                 "case_id": "*",
                 "kind": "drafts_inactive_on_arm",
                 "detail": (
-                    "ON arm (candidate) had accepted_drafts == 0 on constrained suites "
-                    f"(all_accepted={on_activity['effective_accepted_drafts']}, "
-                    f"constrained_accepted={on_constrained_activity['effective_accepted_drafts']})"
+                    "ON arm (candidate) had 0 per-request accepted drafts under constraints "
+                    f"(all_usage_accepted={on_activity['usage_accepted_drafts']}, "
+                    f"constrained_usage_accepted={on_constrained_activity['usage_accepted_drafts']}, "
+                    f"constrained_trace_accepted={on_constrained_activity['trace_accepted_drafts']})"
                 ),
             }
         )
 
+    # BLOCKER 1: OFF arm requires ONLY proposed == 0 and accepted == 0 (DRAFT_POLICY=off with a
+    # loaded drafter still counts rounds/cycles > 0 in the engine).
     off_drafts_disabled = (
-        off_activity["effective_accepted_drafts"] == 0
-        and off_activity["effective_proposed_drafts"] == 0
-        and off_activity["effective_draft_rounds"] == 0
+        off_activity["usage_accepted_drafts"] == 0 and off_activity["usage_proposed_drafts"] == 0
     )
     if not off_drafts_disabled:
         failures.append(
@@ -3696,10 +2791,10 @@ def compare_lossless_reports(
                 "case_id": "*",
                 "kind": "drafts_active_off_arm",
                 "detail": (
-                    "OFF arm (reference) must have 0 accepted/proposed drafts and 0 draft rounds, "
-                    f"got accepted={off_activity['effective_accepted_drafts']}, "
-                    f"proposed={off_activity['effective_proposed_drafts']}, "
-                    f"rounds={off_activity['effective_draft_rounds']}"
+                    "OFF arm (reference) must have 0 proposed and 0 accepted drafts "
+                    "(launch OFF server with DRAFT_POLICY=off), got "
+                    f"proposed={off_activity['usage_proposed_drafts']}, "
+                    f"accepted={off_activity['usage_accepted_drafts']}"
                 ),
             }
         )
@@ -3727,293 +2822,15 @@ def compare_lossless_reports(
             "schema_valid_all": schema_valid_all,
             "on_drafts_active": on_drafts_active,
             "off_drafts_disabled": off_drafts_disabled,
-            "on_accepted_drafts": on_activity["effective_accepted_drafts"],
-            "on_proposed_drafts": on_activity["effective_proposed_drafts"],
-            "on_draft_rounds": on_activity["effective_draft_rounds"],
-            "off_accepted_drafts": off_activity["effective_accepted_drafts"],
-            "off_proposed_drafts": off_activity["effective_proposed_drafts"],
-            "off_draft_rounds": off_activity["effective_draft_rounds"],
+            "on_accepted_drafts": on_activity["usage_accepted_drafts"],
+            "on_proposed_drafts": on_activity["usage_proposed_drafts"],
+            "on_constrained_usage_accepted": on_constrained_activity["usage_accepted_drafts"],
+            "on_constrained_trace_accepted": on_constrained_activity["trace_accepted_drafts"],
+            "off_accepted_drafts": off_activity["usage_accepted_drafts"],
+            "off_proposed_drafts": off_activity["usage_proposed_drafts"],
+            "off_usage_cycles": off_activity["usage_cycles"],
         },
-        "speed_note": (
-            "compare-lossless validates exact parity, schema validity, grammar activation, and "
-            "draft activity only. Run `speed-ab` (untraced, constrained-only, ABBA on-off-off-on, "
-            "decode-only tok/s, matched GPU power caps) for on/off speed numbers."
-        ),
         "failures": failures,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Clean Matched Speed A/B (`speed-ab`: IMPORTANT 4)
-# ---------------------------------------------------------------------------
-
-
-def check_power_limit_parity(
-    arms: list[dict[str, Any]],
-    *,
-    tolerance_w: float = DEFAULT_POWER_LIMIT_TOLERANCE_W,
-) -> list[str]:
-    """Fail closed if any arm lacks GPU power limit data or arms differ in power cap."""
-    reasons: list[str] = []
-    if not arms:
-        return ["no arms provided for power-limit check"]
-
-    per_arm_limits: list[tuple[str, dict[str, dict[str, float]]]] = []
-    for arm in arms:
-        label = f"{arm['role']}_{arm['pass_index']}"
-        plims = arm.get("power_limits_w") or {}
-        if not plims:
-            reasons.append(f"arm {label}: missing GPU power_limit_w reading (/v1/thermal)")
-            continue
-        for gkey, bounds in sorted(plims.items()):
-            lo, hi = float(bounds["min_w"]), float(bounds["max_w"])
-            if hi - lo > tolerance_w:
-                reasons.append(
-                    f"arm {label} {gkey}: intra-arm power_limit_w shifted {lo:.1f}W..{hi:.1f}W "
-                    f"(delta={hi - lo:.1f}W > {tolerance_w:.1f}W)"
-                )
-        per_arm_limits.append((label, plims))
-
-    if len(per_arm_limits) < 2:
-        return reasons
-
-    ref_label, ref_plims = per_arm_limits[0]
-    ref_keys = sorted(ref_plims.keys())
-    for label, plims in per_arm_limits[1:]:
-        keys = sorted(plims.keys())
-        common = sorted(set(ref_keys) & set(keys))
-        pairs = (
-            [(k, k) for k in common]
-            if common
-            else list(zip(ref_keys, keys))
-        )
-        if not pairs:
-            reasons.append(f"power_limit_mismatch: unable to pair GPUs between {ref_label} and {label}")
-            continue
-        for rk, ck in pairs:
-            r_b = ref_plims[rk]
-            c_b = plims[ck]
-            delta = abs(float(r_b["mean_w"]) - float(c_b["mean_w"]))
-            disjoint = (
-                float(r_b["max_w"]) + tolerance_w < float(c_b["min_w"])
-                or float(c_b["max_w"]) + tolerance_w < float(r_b["min_w"])
-            )
-            if delta > tolerance_w or disjoint:
-                reasons.append(
-                    f"power_limit_mismatch: {ref_label}({rk})={r_b['mean_w']:.1f}W "
-                    f"[{r_b['min_w']:.1f}..{r_b['max_w']:.1f}W] vs "
-                    f"{label}({ck})={c_b['mean_w']:.1f}W "
-                    f"[{c_b['min_w']:.1f}..{c_b['max_w']:.1f}W] "
-                    f"(delta={delta:.1f}W > {tolerance_w:.1f}W)"
-                )
-    return reasons
-
-
-def evaluate_speed_ab_arms(
-    arm_reports: list[tuple[str, dict[str, Any]]],
-    *,
-    order: tuple[str, ...] = ABBA_ORDERS["abba"],
-    power_limit_tolerance_w: float = DEFAULT_POWER_LIMIT_TOLERANCE_W,
-) -> dict[str, Any]:
-    """Evaluate 4 ABBA untraced constrained-only runs for decode-only tok/s + confounding."""
-    confound_reasons: list[str] = []
-
-    if len(arm_reports) != len(order):
-        confound_reasons.append(
-            f"expected {len(order)} ABBA arm passes ({'->'.join(order)}), got {len(arm_reports)}"
-        )
-
-    actual_roles = tuple(role for role, _ in arm_reports)
-    if actual_roles != order:
-        confound_reasons.append(
-            f"arm order mismatch: expected {'->'.join(order)}, got {'->'.join(actual_roles)}"
-        )
-
-    arm_summaries: list[dict[str, Any]] = []
-    for idx, (role, rep) in enumerate(arm_reports, start=1):
-        label = f"{role}_{idx}"
-        if rep.get("traced"):
-            confound_reasons.append(
-                f"arm {label}: SPECULATION_TRACE was active (traced=True); speed-ab forbids tracing"
-            )
-        suites = rep.get("suites") or []
-        unconstrained_present = any(s == "unconstrained_control" for s in suites) or any(
-            not c.get("constrained", True) for c in (rep.get("cases") or [])
-        )
-        if unconstrained_present:
-            confound_reasons.append(
-                f"arm {label}: speed-ab requires constrained suites ONLY (unconstrained cases detected)"
-            )
-        if not rep.get("all_streamed") or rep.get("overall_decode_tok_s") is None:
-            confound_reasons.append(
-                f"arm {label}: missing streaming decode-only tok/s (prefill must be excluded via SSE TTFT)"
-            )
-        if rep.get("length_truncation_failures"):
-            confound_reasons.append(
-                f"arm {label}: constrained requests truncated on finish_reason='length': "
-                f"{rep['length_truncation_failures'][:5]}"
-            )
-        if rep.get("schema_validation_failures"):
-            confound_reasons.append(
-                f"arm {label}: constrained requests failed schema validation "
-                f"({len(rep['schema_validation_failures'])} failures)"
-            )
-
-        activity = _arm_draft_activity(rep, rep.get("cases") or [], trace=None)
-        if role == "on" and activity["effective_accepted_drafts"] <= 0:
-            confound_reasons.append(
-                f"arm {label}: ON arm recorded accepted_drafts == 0 (speculation was not active)"
-            )
-        if role == "off" and (
-            activity["effective_accepted_drafts"] > 0
-            or activity["effective_proposed_drafts"] > 0
-            or activity["effective_draft_rounds"] > 0
-        ):
-            confound_reasons.append(
-                f"arm {label}: OFF arm recorded draft activity "
-                f"(accepted={activity['effective_accepted_drafts']}, "
-                f"proposed={activity['effective_proposed_drafts']}, "
-                f"rounds={activity['effective_draft_rounds']})"
-            )
-
-        plims = rep.get("gpu_power_limits_w") or extract_gpu_power_limits(
-            rep.get("thermal_before"), rep.get("thermal_after"), rep.get("thermal_window")
-        )
-        throttle_reasons = extract_thermal_throttling_reasons(rep.get("thermal_window"))
-        for tr in throttle_reasons:
-            confound_reasons.append(f"arm {label}: thermal throttling ({tr})")
-
-        ttfts = [
-            float(c["ttft_s"]) * 1000.0
-            for c in (rep.get("cases") or [])
-            if c.get("ttft_s") is not None
-        ]
-        arm_summaries.append(
-            {
-                "pass_index": idx,
-                "role": role,
-                "traced": bool(rep.get("traced")),
-                "nonce_seed": rep.get("nonce_seed"),
-                "decode_tok_s": rep.get("overall_decode_tok_s"),
-                "delivered_wall_tok_s": rep.get("overall_delivered_tok_s"),
-                "decode_tokens": rep.get("total_decode_tokens"),
-                "decode_s": rep.get("total_decode_s"),
-                "median_ttft_ms": statistics.median(ttfts) if ttfts else None,
-                "accepted_drafts": activity["effective_accepted_drafts"],
-                "proposed_drafts": activity["effective_proposed_drafts"],
-                "power_limits_w": plims,
-            }
-        )
-
-    confound_reasons.extend(
-        check_power_limit_parity(arm_summaries, tolerance_w=power_limit_tolerance_w)
-    )
-
-    # Check matched pair output parity (pair 1: passes 1&2; pair 2: passes 3&4).
-    pair_ratios: list[float] = []
-    for pair_idx in range(0, len(arm_reports) - 1, 2):
-        (r0, rep0), (r1, rep1) = arm_reports[pair_idx], arm_reports[pair_idx + 1]
-        if {r0, r1} != {"on", "off"}:
-            continue
-        on_rep = rep0 if r0 == "on" else rep1
-        off_rep = rep0 if r0 == "off" else rep1
-
-        # Verify identical prompts & identical outputs within each matched pair.
-        ref_idx = {
-            (str(c["suite"]), int(c["concurrency"]), str(c["case_id"])): c
-            for c in (off_rep.get("cases") or [])
-        }
-        cand_idx = {
-            (str(c["suite"]), int(c["concurrency"]), str(c["case_id"])): c
-            for c in (on_rep.get("cases") or [])
-        }
-        if set(ref_idx.keys()) != set(cand_idx.keys()):
-            confound_reasons.append(
-                f"pair {pair_idx // 2 + 1}: mismatched case sets between ON and OFF arms"
-            )
-        else:
-            for k in sorted(ref_idx.keys()):
-                rc, cc = ref_idx[k], cand_idx[k]
-                if rc.get("prompt_sha256") != cc.get("prompt_sha256"):
-                    confound_reasons.append(
-                        f"pair {pair_idx // 2 + 1} {k}: prompt_sha256 differs between ON and OFF"
-                    )
-                    break
-                if (
-                    rc.get("content") != cc.get("content")
-                    or rc.get("reasoning_content") != cc.get("reasoning_content")
-                    or canonicalize_tool_calls(rc.get("tool_calls"))
-                    != canonicalize_tool_calls(cc.get("tool_calls"))
-                    or rc.get("finish_reason") != cc.get("finish_reason")
-                    or (
-                        (rc.get("token_ids") is not None or cc.get("token_ids") is not None)
-                        and rc.get("token_ids") != cc.get("token_ids")
-                    )
-                ):
-                    confound_reasons.append(
-                        f"pair {pair_idx // 2 + 1} {k}: TEXT-DIFF between ON and OFF arms "
-                        "(decode speed is not like-for-like)"
-                    )
-                    break
-
-        on_tps = on_rep.get("overall_decode_tok_s")
-        off_tps = off_rep.get("overall_decode_tok_s")
-        if _is_strict_number(on_tps) and _is_strict_number(off_tps) and float(off_tps) > 0:
-            pair_ratios.append(float(on_tps) / float(off_tps))
-
-    on_decode = [a["decode_tok_s"] for a in arm_summaries if a["role"] == "on" and a["decode_tok_s"]]
-    off_decode = [a["decode_tok_s"] for a in arm_summaries if a["role"] == "off" and a["decode_tok_s"]]
-    on_ttft = [a["median_ttft_ms"] for a in arm_summaries if a["role"] == "on" and a["median_ttft_ms"] is not None]
-    off_ttft = [a["median_ttft_ms"] for a in arm_summaries if a["role"] == "off" and a["median_ttft_ms"] is not None]
-
-    on_mean = statistics.fmean(on_decode) if on_decode else None
-    off_mean = statistics.fmean(off_decode) if off_decode else None
-    ratio = (on_mean / off_mean) if (on_mean is not None and off_mean is not None and off_mean > 0) else None
-    geom_mean = (
-        math.exp(sum(math.log(r) for r in pair_ratios) / len(pair_ratios))
-        if pair_ratios and all(r > 0 for r in pair_ratios)
-        else None
-    )
-
-    per_slice_on: dict[str, list[float]] = collections.defaultdict(list)
-    per_slice_off: dict[str, list[float]] = collections.defaultdict(list)
-    for role, rep in arm_reports:
-        for sr in rep.get("suite_runs", []):
-            sname = str(sr["slice"])
-            tps = (sr.get("decode_metrics") or {}).get("batch_decode_tok_s")
-            if _is_strict_number(tps) and float(tps) > 0:
-                if role == "on":
-                    per_slice_on[sname].append(float(tps))
-                elif role == "off":
-                    per_slice_off[sname].append(float(tps))
-
-    per_slice_decode: dict[str, dict[str, float | None]] = {}
-    for sname in sorted(set(per_slice_on) | set(per_slice_off)):
-        s_on = statistics.fmean(per_slice_on[sname]) if per_slice_on[sname] else None
-        s_off = statistics.fmean(per_slice_off[sname]) if per_slice_off[sname] else None
-        per_slice_decode[sname] = {
-            "on_decode_tok_s": s_on,
-            "off_decode_tok_s": s_off,
-            "decode_speedup_ratio": (s_on / s_off) if (s_on and s_off and s_off > 0) else None,
-        }
-
-    confounded = len(confound_reasons) > 0 or ratio is None
-    return {
-        "schema_version": 2,
-        "verdict": "CONFOUNDED" if confounded else "CLEAN",
-        "confounded": confounded,
-        "confound_reasons": confound_reasons,
-        "order": list(order),
-        "power_limit_tolerance_w": power_limit_tolerance_w,
-        "on_decode_tok_s": on_mean,
-        "off_decode_tok_s": off_mean,
-        "decode_speedup_ratio": ratio,
-        "paired_decode_speedup_ratios": pair_ratios,
-        "paired_decode_speedup_geom_mean": geom_mean,
-        "on_median_ttft_ms": statistics.median(on_ttft) if on_ttft else None,
-        "off_median_ttft_ms": statistics.median(off_ttft) if off_ttft else None,
-        "per_slice_decode": per_slice_decode,
-        "arms": arm_summaries,
     }
 
 
@@ -4049,9 +2866,7 @@ def _resolve_nonce_seed(args: argparse.Namespace) -> int | None:
 
 
 def _resolve_thinking_mode(args: argparse.Namespace) -> str:
-    if getattr(args, "disable_thinking", False):
-        return "constrained-off"
-    return str(getattr(args, "thinking", "default"))
+    return "constrained-off" if getattr(args, "disable_thinking", False) else str(getattr(args, "thinking", "default"))
 
 
 def _write_outputs(report: dict[str, Any], json_out: Path | None, md_out: Path | None) -> None:
@@ -4067,29 +2882,21 @@ def _write_outputs(report: dict[str, Any], json_out: Path | None, md_out: Path |
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    api_key = read_api_key(args.api_key_file)
-    nonce_seed = _resolve_nonce_seed(args)
-    thinking_mode = _resolve_thinking_mode(args)
-    concurrencies = _parse_concurrency_args(args.concurrency)
-
     run_data = run_benchmark_against_endpoint(
         args.base_url,
-        api_key=api_key,
+        api_key=read_api_key(args.api_key_file),
         model=args.model,
         suite_names=args.suites,
-        concurrencies=concurrencies,
+        concurrencies=_parse_concurrency_args(args.concurrency),
         max_tokens=args.max_tokens,
         temperature=args.temperature,
         seed=args.seed,
-        nonce_seed=nonce_seed,
+        nonce_seed=_resolve_nonce_seed(args),
         warmup=args.warmup,
         timeout=args.timeout,
-        thinking_mode=thinking_mode,
-        stream=args.stream,
-        traced=args.traced,
+        thinking_mode=_resolve_thinking_mode(args),
         min_concurrency_waves=args.min_concurrency_waves,
-        nvidia_smi_fallback=args.nvidia_smi_fallback,
-        arm_role=args.arm_role,
+        max_cases=args.max_cases,
     )
 
     if args.json_out:
@@ -4101,12 +2908,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "model": run_data["model"],
-                    "traced": run_data["traced"],
                     "suites": run_data["suites"],
                     "concurrencies": run_data["concurrencies"],
                     "cases": len(run_data["cases"]),
                     "overall_delivered_tok_s": run_data["overall_delivered_tok_s"],
-                    "overall_decode_tok_s": run_data["overall_decode_tok_s"],
                     "speculation_usage_totals": run_data["speculation_usage_totals"],
                     "gpu_power_limits_w": run_data["gpu_power_limits_w"],
                     "length_truncation_failures": run_data["length_truncation_failures"],
@@ -4137,53 +2942,27 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_analyze(args: argparse.Namespace) -> int:
     json_out = Path(args.json_out) if args.json_out else None
     md_out = Path(args.markdown_out) if args.markdown_out else None
-
-    slices: dict[str, ParsedTrace] = {}
-    slice_is_constrained: dict[str, bool] | None = None
-    extra_no_data_reasons: list[str] = []
     run_meta: dict[str, Any] | None = None
     lossless_report: dict[str, Any] | None = None
-    parsed_main_trace: ParsedTrace | None = None
 
     try:
-        if args.suite_trace:
-            for spec in args.suite_trace:
-                if "=" not in spec:
-                    raise TraceDataError(f"--suite-trace must be NAME=PATH, got {spec!r}")
-                name, raw_path = spec.split("=", 1)
-                slices[name.strip()] = parse_trace_file(Path(raw_path.strip()))
-        elif args.trace_file:
-            trace_path = Path(args.trace_file)
-            parsed_main_trace = parse_trace_file(trace_path)
-            if args.run_report:
-                raw_rep = json.loads(Path(args.run_report).read_text(encoding="utf-8"))
-                run_meta = raw_rep.get("run_metadata") or raw_rep
-                slices, slice_is_constrained, extra_no_data_reasons = slice_trace_by_run_report(
-                    parsed_main_trace, run_meta
-                )
-            elif args.group_by_grammar_kind:
-                by_kind: dict[str, list[ConstrainedMemberRecord]] = collections.defaultdict(list)
-                for m in parsed_main_trace.members:
-                    by_kind[m.grammar_kind].append(m)
-                slice_is_constrained = {}
-                for kind, recs in sorted(by_kind.items()):
-                    slice_is_constrained[kind] = kind != "none"
-                    slices[kind] = ParsedTrace(
-                        members=recs,
-                        timings=parsed_main_trace.timings,
-                        constrained_round_records=len(recs),
-                        draft_round_records=parsed_main_trace.draft_round_records,
-                        ignored_lines=0,
-                        families=sorted({r.family for r in recs}),
-                        engine_to_http_id=parsed_main_trace.engine_to_http_id,
-                        draft_accepted_by_http_id=parsed_main_trace.draft_accepted_by_http_id,
-                        draft_proposed_by_http_id=parsed_main_trace.draft_proposed_by_http_id,
-                        draft_rounds_by_http_id=parsed_main_trace.draft_rounds_by_http_id,
-                    )
-            else:
-                slices[trace_path.stem] = parsed_main_trace
-        else:
-            raise TraceDataError("analyze requires --trace-file or --suite-trace NAME=PATH")
+        if not args.trace_file:
+            raise TraceDataError(
+                "analyze requires --trace-file (enable SPECULATION_TRACE=/abs/path/trace.jsonl "
+                "on the spec-ON server and shut it down cleanly before analyzing)"
+            )
+        # IMPORTANT 3: Require --run-report so every trace round is verified against usage.speculation.cycles.
+        if not args.run_report:
+            raise TraceDataError(
+                "analyze requires --run-report (from `run --json-out`) so rounds are assigned by "
+                "request_id and checked against usage.speculation.cycles"
+            )
+        parsed_main_trace = parse_trace_file(Path(args.trace_file))
+        raw_rep = json.loads(Path(args.run_report).read_text(encoding="utf-8"))
+        run_meta = raw_rep.get("run_metadata") or raw_rep
+        slices, slice_is_constrained, extra_no_data_reasons = slice_trace_by_run_report(
+            parsed_main_trace, run_meta
+        )
     except (TraceDataError, OSError, json.JSONDecodeError) as exc:
         report = build_no_data_report(
             [str(exc)],
@@ -4198,18 +2977,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         return 1
 
     if args.reference_report:
-        if run_meta is None:
-            extra_no_data_reasons.append(
-                "--reference-report requires --run-report so candidate responses can be compared"
-            )
-        else:
-            ref_raw = json.loads(Path(args.reference_report).read_text(encoding="utf-8"))
-            ref_meta = ref_raw.get("run_metadata") or ref_raw
-            lossless_report = compare_lossless_reports(
-                ref_meta,
-                run_meta,
-                candidate_trace=parsed_main_trace,
-            )
+        ref_raw = json.loads(Path(args.reference_report).read_text(encoding="utf-8"))
+        ref_meta = ref_raw.get("run_metadata") or ref_raw
+        lossless_report = compare_lossless_reports(ref_meta, run_meta, candidate_trace=parsed_main_trace)
 
     report = evaluate_phase0_report(
         slices,
@@ -4264,88 +3034,14 @@ def cmd_compare_lossless(args: argparse.Namespace) -> int:
         f"({result['exact_matches']}/{result['total_cases']} exact, "
         f"mismatches={result['mismatches']}, missing={result['missing']}, "
         f"token_ids_checked={result['token_ids_checked_cases']}) | "
-        f"ON_acc={act['on_accepted_drafts']} OFF_acc={act['off_accepted_drafts']} "
+        f"ON_acc={act['on_accepted_drafts']} (constrained usage={act['on_constrained_usage_accepted']}, "
+        f"trace={act['on_constrained_trace_accepted']}) "
+        f"OFF_prop={act['off_proposed_drafts']} OFF_acc={act['off_accepted_drafts']} "
         f"schema_ok={act['schema_valid_all']} grammar_ok={act['grammar_kind_verified']}"
     )
     for fail in result["failures"]:
-        print(
-            f"  [{fail['kind'].upper()}] {fail['suite']} c{fail['concurrency']} {fail['case_id']}: "
-            f"{fail['detail']}"
-        )
+        print(f"  [{fail['kind'].upper()}] {fail['suite']} c{fail['concurrency']} {fail['case_id']}: {fail['detail']}")
     return 0 if result["passed"] else 1
-
-
-def cmd_speed_ab(args: argparse.Namespace) -> int:
-    order = ABBA_ORDERS[args.order]
-    arm_reports: list[tuple[str, dict[str, Any]]] = []
-
-    if args.arm_reports:
-        if len(args.arm_reports) != len(order):
-            raise SystemExit(
-                f"--arm-reports requires exactly {len(order)} reports matching order {args.order!r}"
-            )
-        for role, raw_path in zip(order, args.arm_reports):
-            raw = json.loads(Path(raw_path).read_text(encoding="utf-8"))
-            rep = raw.get("run_metadata") or raw
-            arm_reports.append((role, rep))
-    else:
-        if not args.on_url or not args.off_url:
-            raise SystemExit("speed-ab requires either --arm-reports (4 files) OR --on-url and --off-url")
-        for s in args.suites:
-            if s == "unconstrained_control":
-                raise SystemExit(
-                    "speed-ab measures constrained suites ONLY; remove 'unconstrained_control'"
-                )
-        on_key = read_api_key(args.on_api_key_file or args.api_key_file)
-        off_key = read_api_key(args.off_api_key_file or args.api_key_file)
-        concurrencies = _parse_concurrency_args(args.concurrency)
-        thinking_mode = _resolve_thinking_mode(args)
-        base_nonce = _resolve_nonce_seed(args)
-
-        for idx, role in enumerate(order):
-            pair_num = idx // 2
-            pair_nonce = None if base_nonce is None else (base_nonce + pair_num * 10000)
-            url = args.on_url if role == "on" else args.off_url
-            key = on_key if role == "on" else off_key
-            model = (args.on_model or args.model) if role == "on" else (args.off_model or args.model)
-            rep = run_benchmark_against_endpoint(
-                url,
-                api_key=key,
-                model=model,
-                suite_names=args.suites,
-                concurrencies=concurrencies,
-                max_tokens=args.max_tokens,
-                temperature=args.temperature,
-                seed=args.seed,
-                nonce_seed=pair_nonce,
-                warmup=args.warmup,
-                timeout=args.timeout,
-                thinking_mode=thinking_mode,
-                stream=True,
-                traced=False,
-                min_concurrency_waves=args.min_concurrency_waves,
-                nvidia_smi_fallback=args.nvidia_smi_fallback,
-                arm_role=role,
-            )
-            arm_reports.append((role, rep))
-
-    result = evaluate_speed_ab_arms(
-        arm_reports,
-        order=order,
-        power_limit_tolerance_w=args.power_limit_tolerance_w,
-    )
-    md_text = render_speed_ab_markdown(result)
-    if args.json_out:
-        out = Path(args.json_out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    if args.markdown_out:
-        out = Path(args.markdown_out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(md_text, encoding="utf-8")
-    if not args.json_out and not args.markdown_out:
-        print(md_text)
-    return 0 if not result["confounded"] else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4356,10 +3052,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    # 1. `run`: Live HTTP workload runner (NEVER slices live SPECULATION_TRACE).
     r = sub.add_parser(
         "run",
-        help="drive a live CuteAFD endpoint and save per-request request_ids, outputs, stats, and thermal limits",
+        help="drive a live CuteAFD endpoint (spec-ON with SPECULATION_TRACE=/abs/path or spec-OFF with DRAFT_POLICY=off)",
+        description=(
+            "Drive a live CuteAFD endpoint and save per-request request_ids, usage.speculation, "
+            "outputs, schema validation results, timings, and /v1/thermal GPU power limits.\n\n"
+            "Server configuration:\n"
+            "  - Spec-ON traced run:  launch server with SPECULATION_TRACE=/abs/path/trace.jsonl "
+            "(forwarded to engine as CUTEAFD_SPECULATION_TRACE), then shut down cleanly to flush.\n"
+            "  - Spec-OFF reference:  launch server with DRAFT_POLICY=off (SPECULATION_TRACE unset)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
     r.add_argument("--base-url", default="http://127.0.0.1:8000")
@@ -4369,12 +3073,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="path to file containing API key (or set CUTEAFD_API_KEY / CUTEAFD_API_KEY_FILE; never pass key in argv)",
     )
     r.add_argument("--model", default=None, help="override auto-discovered /v1/models id")
-    r.add_argument(
-        "--suites",
-        nargs="+",
-        default=list(DEFAULT_SUITES),
-        choices=list(DEFAULT_SUITES),
-    )
+    r.add_argument("--suites", nargs="+", default=list(DEFAULT_SUITES), choices=list(DEFAULT_SUITES))
     r.add_argument(
         "--concurrency",
         nargs="+",
@@ -4386,6 +3085,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=2,
         help="minimum waves per concurrency level C>1 (launches max(len(suite), waves*C) requests)",
+    )
+    r.add_argument(
+        "--max-cases",
+        type=int,
+        default=None,
+        help="optional cap on base cases per suite (default: run all cases in each suite)",
     )
     r.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     r.add_argument("--temperature", type=float, default=0.0)
@@ -4403,155 +3108,79 @@ def build_parser() -> argparse.ArgumentParser:
         default="default",
         help="explicit thinking control (default: server default; overridden by --disable-thinking)",
     )
-    r.add_argument(
-        "--stream",
-        action="store_true",
-        help="use SSE streaming to measure per-request TTFT and decode-only tok/s",
-    )
-    r.add_argument(
-        "--traced",
-        action="store_true",
-        help="mark this run as collected with CUTEAFD_SPECULATION_TRACE enabled (excluded from speed-ab)",
-    )
-    r.add_argument(
-        "--arm-role",
-        choices=("on", "off"),
-        default=None,
-        help="optional role label for offline speed-ab / compare-lossless reports",
-    )
     r.add_argument("--warmup", type=int, default=1)
     r.add_argument("--timeout", type=float, default=300.0)
-    r.add_argument(
-        "--nvidia-smi-fallback",
-        action="store_true",
-        help="fallback to local nvidia-smi if /v1/thermal omits GPU power limits",
-    )
     r.add_argument("--json-out", default=None, help="output path for run JSON report")
     r.set_defaults(fn=cmd_run)
 
-    # 2. `analyze`: Post-shutdown offline SPECULATION_TRACE evaluator (joins strictly by request_id).
     a = sub.add_parser(
         "analyze",
-        help="analyze post-shutdown SPECULATION_TRACE jsonl offline (assigns rounds strictly by request_id)",
+        help="analyze post-shutdown SPECULATION_TRACE jsonl (requires --run-report and >= min answer rounds)",
+        description=(
+            "Analyze a post-shutdown SPECULATION_TRACE file (enabled on the spec-ON server via "
+            "SPECULATION_TRACE=/abs/path/trace.jsonl, flushed on clean shutdown). Requires "
+            "--run-report so every request is matched by request_id and verified against "
+            "usage.speculation.cycles. Optionally pass --reference-report from a DRAFT_POLICY=off "
+            "server to include the real-grammar lossless gate."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
-    a.add_argument("--trace-file", default=None, help="post-shutdown flushed SPECULATION_TRACE jsonl")
+    a.add_argument(
+        "--trace-file",
+        default=None,
+        help="post-shutdown flushed SPECULATION_TRACE jsonl (from SPECULATION_TRACE=/abs/path on spec-ON server)",
+    )
     a.add_argument(
         "--run-report",
         "--report",
         dest="run_report",
         default=None,
-        help="saved `run` JSON report for strict request_id-based suite slicing",
+        help="required `run --json-out` report for request_id joining and usage.speculation.cycles verification",
     )
     a.add_argument(
         "--reference-report",
         default=None,
-        help="optional spec-OFF `run` JSON report to run full 4-invariant lossless check alongside Go/No-Go",
-    )
-    a.add_argument(
-        "--suite-trace",
-        action="append",
-        default=[],
-        help="NAME=PATH post-shutdown trace file for one suite (repeatable)",
-    )
-    a.add_argument(
-        "--group-by-grammar-kind",
-        action="store_true",
-        help="split a single trace file into slices by grammar_kind (when --run-report is omitted)",
+        help="optional spec-OFF (`DRAFT_POLICY=off`) `run` JSON report to run the 4-invariant lossless check",
     )
     a.add_argument(
         "--min-rounds-per-suite",
         type=int,
         default=DEFAULT_MIN_ROUNDS_PER_SUITE,
-        help="minimum rounds required per slice before emitting GO/NO-GO (otherwise NO_DATA + exit 1)",
+        help="minimum rounds per slice and minimum answer-phase rounds per constrained slice (otherwise NO_DATA + exit 1)",
     )
     a.add_argument("--phase2a-threshold", type=float, default=PHASE2A_FORCED_UNACCEPTED_THRESHOLD)
     a.add_argument("--phase2b-threshold", type=float, default=PHASE2B_NET_ESTIMATED_GAIN_THRESHOLD)
-    a.add_argument(
-        "--mask-overhead-us-per-req", type=float, default=DEFAULT_MASK_OVERHEAD_US_PER_REQ
-    )
+    a.add_argument("--mask-overhead-us-per-req", type=float, default=DEFAULT_MASK_OVERHEAD_US_PER_REQ)
     a.add_argument("--round-ms", type=float, default=None)
     a.add_argument("--concurrency-override", type=float, default=None)
     a.add_argument("--json-out", default=None)
     a.add_argument("--markdown-out", default=None)
     a.set_defaults(fn=cmd_analyze)
 
-    # 3. `compare-lossless`: Strict 4-invariant real-grammar parity check.
     c = sub.add_parser(
         "compare-lossless",
-        help="compare spec-OFF vs spec-ON run reports with post-shutdown candidate trace (all 4 invariants)",
+        help="compare spec-OFF (DRAFT_POLICY=off) vs spec-ON run reports with post-shutdown SPECULATION_TRACE",
+        description=(
+            "Compare a spec-OFF reference report (server launched with DRAFT_POLICY=off) against "
+            "a spec-ON candidate report plus its post-shutdown SPECULATION_TRACE file "
+            "(SPECULATION_TRACE=/abs/path/trace.jsonl). Enforces exact output/token-id parity, "
+            "schema validity, grammar activation, trace completeness, and per-request draft activity."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
-    c.add_argument("reference", help="spec-OFF run JSON report")
+    c.add_argument("reference", help="spec-OFF (`DRAFT_POLICY=off`) run JSON report")
     c.add_argument("candidate", help="spec-ON run JSON report")
     c.add_argument(
         "--candidate-trace",
         default=None,
-        help="post-shutdown candidate SPECULATION_TRACE jsonl (required to verify constrained_round grammar_kind)",
+        help="post-shutdown spec-ON SPECULATION_TRACE jsonl (required to verify constrained_round grammar_kind)",
     )
     c.add_argument("--context", type=int, default=40)
     c.add_argument("--constrained-only", action="store_true")
     c.add_argument("--json-out", default=None)
     c.set_defaults(fn=cmd_compare_lossless)
-
-    # 4. `speed-ab`: Clean matched ABBA decode-speed comparison (untraced, constrained-only, power-cap checked).
-    s = sub.add_parser(
-        "speed-ab",
-        help="run or evaluate clean matched ABBA decode-speed A/B (untraced, constrained-only, power-cap checked)",
-        allow_abbrev=False,
-    )
-    s.add_argument("--on-url", default=None, help="spec-ON untraced endpoint URL")
-    s.add_argument("--off-url", default=None, help="spec-OFF untraced endpoint URL")
-    s.add_argument("--api-key-file", default=None, help="shared API key file path")
-    s.add_argument("--on-api-key-file", default=None, help="spec-ON API key file path")
-    s.add_argument("--off-api-key-file", default=None, help="spec-OFF API key file path")
-    s.add_argument("--model", default=None)
-    s.add_argument("--on-model", default=None)
-    s.add_argument("--off-model", default=None)
-    s.add_argument(
-        "--arm-reports",
-        nargs=4,
-        default=None,
-        help="4 pre-recorded untraced streaming run JSON reports in ABBA order (for sequential single-GPU runs)",
-    )
-    s.add_argument(
-        "--order",
-        choices=tuple(ABBA_ORDERS.keys()),
-        default="abba",
-        help="balanced arm ordering (abba=on-off-off-on, baab=off-on-on-off)",
-    )
-    s.add_argument(
-        "--suites",
-        nargs="+",
-        default=list(CONSTRAINED_SUITES),
-        choices=list(CONSTRAINED_SUITES),
-        help="constrained suites ONLY (unconstrained_control is forbidden in speed-ab)",
-    )
-    s.add_argument("--concurrency", nargs="+", default=["1"])
-    s.add_argument("--min-concurrency-waves", type=int, default=2)
-    s.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
-    s.add_argument("--temperature", type=float, default=0.0)
-    s.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    s.add_argument("--nonce-seed", type=int, default=None)
-    s.add_argument("--no-nonce", action="store_true")
-    s.add_argument("--disable-thinking", action="store_true")
-    s.add_argument(
-        "--thinking",
-        choices=("default", "constrained-off", "off", "on"),
-        default="default",
-    )
-    s.add_argument("--warmup", type=int, default=1)
-    s.add_argument("--timeout", type=float, default=300.0)
-    s.add_argument(
-        "--power-limit-tolerance-w",
-        type=float,
-        default=DEFAULT_POWER_LIMIT_TOLERANCE_W,
-        help="max allowed GPU power_limit_w delta (W) before marking CONFOUNDED",
-    )
-    s.add_argument("--nvidia-smi-fallback", action="store_true")
-    s.add_argument("--json-out", default=None)
-    s.add_argument("--markdown-out", default=None)
-    s.set_defaults(fn=cmd_speed_ab)
 
     return p
 

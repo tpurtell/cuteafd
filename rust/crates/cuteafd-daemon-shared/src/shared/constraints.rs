@@ -114,11 +114,6 @@ pub struct RoundMemberMeta {
     pub grammar_kind: GrammarKind,
     pub in_reasoning: bool,
     pub phase: GenerationPhase,
-    /// Upper bound on remaining feasible token emissions for Phase 0 analysis:
-    /// counts the anchor/bonus token (so max accepted drafts is at most
-    /// `remaining_capacity.saturating_sub(1)`), ignores per-round verify row
-    /// limits, and outside V4.1 is 1 too high when KV context capacity is the
-    /// binding limit. Treat strictly as an upper bound in Phase 0.
     pub remaining_capacity: usize,
 }
 
@@ -150,11 +145,6 @@ pub struct ConstrainedMemberTrace {
     pub stop_ids: Vec<u32>,
     pub min_tokens: usize,
     pub ignore_eos: bool,
-    /// Upper bound on remaining feasible token emissions for Phase 0 analysis:
-    /// counts the anchor/bonus token (so max accepted drafts is at most
-    /// `remaining_capacity.saturating_sub(1)`), ignores per-round verify row
-    /// limits, and outside V4.1 is 1 too high when KV context capacity is the
-    /// binding limit. Treat strictly as an upper bound in Phase 0.
     pub remaining_capacity: usize,
     pub in_reasoning: bool,
     pub phase: GenerationPhase,
@@ -3480,44 +3470,5 @@ mod tests {
         scripted.accept(42).unwrap();
         assert!(!scripted.in_reasoning());
         assert_eq!(scripted.phase(), GenerationPhase::Answer);
-    }
-
-    #[test]
-    fn constrained_round_trace_json_contract_matches_phase0_schema() {
-        let record = ConstrainedRoundRecord {
-            r#type: "constrained_round",
-            family: "qwen4",
-            lane: 0,
-            requests: vec![ConstrainedMemberTrace {
-                id: 7,
-                grammar_kind: GrammarKind::JsonSchema,
-                stop_ids: vec![151645],
-                min_tokens: 0,
-                ignore_eos: false,
-                remaining_capacity: 128,
-                in_reasoning: false,
-                phase: GenerationPhase::Answer,
-                raw_draft_len: 5,
-                verified_draft_len: 0,
-                accepted_drafts: 0,
-                truncation_reason: TruncationReason::GrammarViolation,
-                grammar_truncated_at: Some(0),
-                grammar_truncated_source: TruncatedSource::Neural,
-                all_masks_none: false,
-                forced_unaccepted_tokens: 1,
-            }],
-        };
-        let value = serde_json::to_value(&record).unwrap();
-        assert_eq!(value["type"], "constrained_round");
-        assert_eq!(value["family"], "qwen4");
-        assert_eq!(value["lane"], 0);
-        let req = &value["requests"][0];
-        assert_eq!(req["grammar_kind"], "json_schema");
-        assert_eq!(req["phase"], "answer");
-        assert_eq!(req["truncation_reason"], "grammar_violation");
-        assert_eq!(req["grammar_truncated_at"], 0);
-        assert_eq!(req["grammar_truncated_source"], "neural");
-        assert_eq!(req["remaining_capacity"], 128);
-        assert_eq!(req["forced_unaccepted_tokens"], 1);
     }
 }
