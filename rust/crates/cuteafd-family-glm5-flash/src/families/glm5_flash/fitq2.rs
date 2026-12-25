@@ -48,21 +48,20 @@ pub fn admit_local<'a>(
     policy: impl Into<RoutedPrograms>,
     process: ProcessOwners,
 ) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>)> {
-    let policy = policy.into();
-    validate_geometry(&input)?;
-    let (requests, int8_codes) = rtx_requests(view, &input, package, policy)?;
-    admit_rtx(
-        view,
-        input,
-        sms,
-        Rtx {
-            devices,
-            policy,
-            requests,
-            int8_codes,
-        },
-        process,
-    )
+    let rtx = local_rtx(view, &input, devices, package, policy.into())?;
+    admit_rtx(view, input, sms, rtx, process)
+}
+
+fn local_rtx<'a>(
+    view: &CheckpointView,
+    input: &GlmfInputs<'_>,
+    devices: &'a [i32],
+    package: &std::path::Path,
+    policy: RoutedPrograms,
+) -> Result<Rtx<'a>> {
+    validate_geometry(input)?;
+    let (requests, int8_codes) = rtx_requests(view, input, package, policy)?;
+    Ok(Rtx { devices, policy, requests, int8_codes })
 }
 
 fn validate_geometry(input: &GlmfInputs<'_>) -> Result<()> {
@@ -477,22 +476,9 @@ pub fn load_local_with_mtp<'a>(
     process: ProcessOwners,
 ) -> Result<LocalMtpMount<'a>> {
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
-    let policy = policy.into();
-    validate_geometry(&input)?;
-    let (requests, int8_codes) = rtx_requests(view, &input, package, policy)?;
     let ordinals = devices.iter().map(|d| d.id).collect::<Vec<_>>();
-    let (admitted, plans, draft) = admit_rtx_with_mtp(
-        view,
-        input,
-        sms,
-        Rtx {
-            devices: &ordinals,
-            policy,
-            requests,
-            int8_codes,
-        },
-        process,
-    )?;
+    let rtx = local_rtx(view, &input, &ordinals, package, policy.into())?;
+    let (admitted, plans, draft) = admit_rtx_with_mtp(view, input, sms, rtx, process)?;
     ensure!(
         admitted.solved.decisions.draft_home == Some(0),
         "expected local MTP on rank zero"
@@ -507,21 +493,32 @@ pub fn load_local_with_mtp<'a>(
     })
 }
 
+#[cfg(test)]
+pub(super) fn mount_nextn<'a>(device: Device<'a>, view: &CheckpointView) -> Result<DenseWeights<'a>> {
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    let draft = DenseRank::mtp(view, ExpertTileOrder::InputMajor)?;
+    mount_draft(device, &draft)
+}
+
 fn mount_dense_with_mtp<'a>(
     devices: &[Device<'a>],
     plans: &[DenseRank<'_>],
     draft: &DenseRank<'_>,
 ) -> Result<(Vec<DenseWeights<'a>>, DenseWeights<'a>)> {
-    use cuteafd_core::memory_layout::ArenaTag;
     let target = mount_target(devices, plans)?;
     // Only Rc-backed views escape load_dense. The last reader and its pinned
     // MLA window have gone away before the DraftLoad allocation.
+    Ok((target, mount_draft(devices[0], draft)?))
+}
+
+fn mount_draft<'a>(device: Device<'a>, draft: &DenseRank<'_>) -> Result<DenseWeights<'a>> {
+    use cuteafd_core::memory_layout::ArenaTag;
     let arena = DeviceWeightArena::new(
-        devices[0],
+        device,
         draft.layout().clone(),
         ArenaTag::drafter_weights("glmf/draft"),
     )?;
-    Ok((target, load_dense(draft, devices[0], &arena)?))
+    load_dense(draft, device, &arena)
 }
 
 fn load_dense<'a>(

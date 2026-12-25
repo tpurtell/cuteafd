@@ -2,6 +2,8 @@
 //! next-token embeddings and target hidden rows, both BF16.
 mod index;
 pub mod kv;
+#[cfg(test)]
+pub(super) mod qualification;
 mod router;
 mod selection;
 #[cfg(test)]
@@ -34,6 +36,12 @@ enum Eh<'w, 'a, T, N = DraftProjections<'a>> {
     Encoded(&'w CoreWeights<'a>, T),
 }
 
+enum Embedding<'w, 'a> {
+    Local(&'w Allocation<'a>),
+    #[cfg(test)]
+    Target(&'w crate::shared::token_io::TokenEmbedding<'a>),
+}
+
 struct InputWeights<'w, 'a> {
     hidden: usize,
     norms: [&'w Allocation<'a>; 2],
@@ -48,7 +56,7 @@ struct InputWeights<'w, 'a> {
     uv: &'w Allocation<'a>,
     o: &'w CoreWeights<'a>,
     post_norm: &'w Allocation<'a>,
-    embedding: &'w Allocation<'a>,
+    embedding: Embedding<'w, 'a>,
     head_norm: &'w Allocation<'a>,
     head: &'w CoreWeights<'a>,
     gate: &'w Allocation<'a>,
@@ -60,6 +68,25 @@ impl<'w, 'a> InputWeights<'w, 'a> {
     fn new(
         weights: &'w DenseWeights<'a>,
         target: &'w DenseWeights<'a>,
+        cfg: &GlmNextConfig,
+    ) -> Result<(Self, Eh<'w, 'a, (), ()>)> {
+        Self::from_target(
+            weights,
+            target.head.as_ref(),
+            Embedding::Local(
+                target
+                    .exact
+                    .get(EMBEDDING)
+                    .context("missing local MTP target embedding")?,
+            ),
+            cfg,
+        )
+    }
+
+    fn from_target(
+        weights: &'w DenseWeights<'a>,
+        head: Option<&'w GlmfHead<'a>>,
+        embedding: Embedding<'w, 'a>,
         cfg: &GlmNextConfig,
     ) -> Result<(Self, Eh<'w, 'a, (), ()>)> {
         let root = format!("model.language_model.layers.{}", cfg.layers);
@@ -166,7 +193,7 @@ impl<'w, 'a> InputWeights<'w, 'a> {
         ];
         // NextN owns only the final norm. The vocabulary projection
         // lives in the lead target arena, even for a BF16 eh_proj.
-        let Some(GlmfHead::K6(head)) = &target.head else {
+        let Some(GlmfHead::K6(head)) = head else {
             anyhow::bail!("missing GLM Flash FITQ target lm_head");
         };
         ensure!(
@@ -180,20 +207,26 @@ impl<'w, 'a> InputWeights<'w, 'a> {
                         && std::ptr::eq(a.device.library, device.library)),
             "expected whole FITQ GLM Flash target lm_head"
         );
-        // DenseRank validates the exact BF16 shape before discarding metadata.
-        // The single-rank lane cannot gather a table placed on another rank.
-        let embedding = target
-            .exact
-            .get(EMBEDDING)
-            .context("missing local MTP target embedding")?;
-        ensure!(
-            embedding.device.id == device.id
-                && std::ptr::eq(embedding.device.library, device.library)
-                && embedding.buffer.device_id == device.id
-                && !embedding.buffer.ptr.is_null()
-                && cfg.vocab_size.checked_mul(row_bytes) == Some(embedding.buffer.bytes),
-            "invalid MTP target embedding"
-        );
+        match &embedding {
+            Embedding::Local(table) => ensure!(
+                table.device.id == device.id
+                    && std::ptr::eq(table.device.library, device.library)
+                    && table.buffer.device_id == device.id
+                    && !table.buffer.ptr.is_null()
+                    && cfg.vocab_size.checked_mul(row_bytes) == Some(table.buffer.bytes),
+                "invalid MTP target embedding"
+            ),
+            #[cfg(test)]
+            Embedding::Target(table) => ensure!(
+                table.placement() == crate::shared::token_io::EmbedPlacement::Gpu
+                    && table.supports_live_gather()
+                    && std::ptr::eq(table.owner().library, device.library)
+                    && table.vocab() == cfg.vocab_size
+                    && table.hidden() == cfg.hidden
+                    && cfg.vocab_size.checked_mul(row_bytes) == Some(table.device_bytes()),
+                "invalid resident MTP target embedding"
+            ),
+        }
         let width = cfg
             .heads
             .checked_mul(cfg.qk_nope_dim)
@@ -270,7 +303,7 @@ impl<'w, 'a> InputWeights<'w, 'a> {
     }
 
     fn embedding_view(&self, rows: usize, ids: Buffer, query: Buffer) -> Result<Buffer> {
-        let device = self.embedding.device.id;
+        let device = self.input_norm.device.id;
         ensure!(
             rows > 0
                 && ids.bytes / size_of::<u32>() >= rows
@@ -373,7 +406,20 @@ impl InputWorkspace {
         rows: usize,
         projection: &ProjectionLayout,
     ) -> Result<Self> {
-        let [residual, q, k] = weights.mla_sizes(rows)?;
+        Self::from_sizes(
+            weights.mla_sizes(rows)?,
+            weights.logits_bytes(rows)?,
+            rows,
+            projection,
+        )
+    }
+
+    fn from_sizes(
+        [residual, q, k]: [usize; 3],
+        logits: usize,
+        rows: usize,
+        projection: &ProjectionLayout,
+    ) -> Result<Self> {
         // After eh_proj reads the join, reuse it for contiguous normalized
         // rows and both rank projections. Keep the residual for the skip.
         let joined = q
@@ -389,7 +435,7 @@ impl InputWorkspace {
             extents: projection.extents.clone(),
         }
         .packed_bytes()?;
-        let logits = weights.logits_bytes(rows)?;
+
         let views = [
             ("joined".into(), joined),
             ("residual".into(), residual),
@@ -458,10 +504,30 @@ impl<'w, 'a> InputProjection<'w, 'a> {
         rows: usize,
         request: Request,
     ) -> Result<Self> {
-        let decode = weights.mtp_routed.as_ref().context("missing NextN bank")?.decode(request)?;
+        Self::project(
+            weights,
+            InputWeights::new(weights, target, cfg)?,
+            programs,
+            rows,
+            request,
+        )
+    }
+
+    fn project(
+        weights: &'w DenseWeights<'a>,
+        operands: (InputWeights<'w, 'a>, Eh<'w, 'a, (), ()>),
+        programs: &'a Programs<'a>,
+        rows: usize,
+        request: Request,
+    ) -> Result<Self> {
+        let decode = weights
+            .mtp_routed
+            .as_ref()
+            .context("missing NextN bank")?
+            .decode(request)?;
         decode.check_dense_rows(rows)?;
         let int8 = decode.core.dense();
-        let (weights, eh) = InputWeights::new(weights, target, cfg)?;
+        let (weights, eh) = operands;
         let device = weights.norms[0].device;
         ensure!(rows > 0, "empty MTP projection capacity");
         ensure!(
@@ -1007,7 +1073,9 @@ pub(super) fn check_mounted_input(
     assert_eq!(head_weights.ptr as usize, iq.ptr as usize + iq.bytes);
     assert!(index::outputs(iq, 3, input.index_heads).is_err());
     kv::check_storage(device, cfg, residual)?;
-    assert!(std::ptr::eq(input.embedding, &target.exact[EMBEDDING]));
+    assert!(
+        matches!(input.embedding, Embedding::Local(table) if std::ptr::eq(table, &target.exact[EMBEDDING]))
+    );
     assert!(!weights.exact.contains_key(EMBEDDING));
     // Borrow mounted buffers for extent checks only. No kernel reads them.
     let ids = view(payload, 0, 3 * size_of::<u32>())?;

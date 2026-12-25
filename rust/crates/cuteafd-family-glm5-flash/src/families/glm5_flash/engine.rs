@@ -1639,6 +1639,8 @@ fn output_rows(rows: usize, rank: usize) -> (usize, usize) {
 }
 
 pub struct GlmfEngine<'a> {
+    #[cfg(test)]
+    pub(super) nextn: Option<super::fitq2::DenseWeights<'a>>,
     core: Vec<Option<core::Rank<'a>>>,
     native: Vec<native::Rank<'a>>,
     core_admission: Option<cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::CoreCharges>,
@@ -2004,7 +2006,7 @@ impl<'a> GlmfEngine<'a> {
         let device = library.cuda_get_device()?;
         let (table_pages, table_pool_pages) = glmf_table_pages(max_context as u64);
         let (table_pages, table_pool_pages) = (usize::try_from(table_pages)?, usize::try_from(table_pool_pages)?);
-        Ok(Self { max_pool_tokens_no_onboard: None, core: Vec::new(), native: Vec::new(), core_admission: None, core_head: None, draft_core_head: None, step_experts, quantize_grid, library, programs, cfg, weights, stream, stream_owner, max_context, prefill_rows, prefill_waves,
+        Ok(Self { #[cfg(test)] nextn: None, max_pool_tokens_no_onboard: None, core: Vec::new(), native: Vec::new(), core_admission: None, core_head: None, draft_core_head: None, step_experts, quantize_grid, library, programs, cfg, weights, stream, stream_owner, max_context, prefill_rows, prefill_waves,
             prefill_span_rows, pages, slots, decode_rows, verify_rows,
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)?,
             replay_rows: std::cell::Cell::new(DECODE_ROWS),
@@ -4121,6 +4123,13 @@ impl<'a> GlmfEngine<'a> {
     pub fn verify_spec(&self, sequences: &mut [(&mut GlmfPlacement, usize)], tokens: &[u32])
         -> Result<Option<Vec<f32>>> {
         self.decode_step(sequences, tokens, None, true, None, None, true)?.map(|l| l.to_host(self.library)).transpose()
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_spec_tapped(&self, placement: &mut GlmfPlacement, tokens: &[u32],
+        tap: &mut dyn FnMut(usize, &[u8]) -> Result<()>) -> Result<Vec<f32>> {
+        self.decode_step(&mut [(placement, tokens.len())], tokens, Some(tap), true, None, None, true)?
+            .context("missing speculative logits")?.to_host(self.library)
     }
 
     /// Eager speculative verification for timing: complete device work without downloading logits.
