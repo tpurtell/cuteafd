@@ -71,6 +71,10 @@ const HTTP_STREAM_CHUNK_CAP: usize = 16;
 const REALTIME_SENTENCE_QUEUE_CAP: usize = 4;
 const REALTIME_PIECE_CHUNK_CAP: usize = 8;
 const REALTIME_AUDIO_OUT_CAP: usize = 8;
+/// Bounded lookahead window before flushing a trailing ASCII-alphanumeric
+/// period (`"First sentence."`) during a realtime generation pause while
+/// preserving back-to-back hostname/decimal deltas (`"api."` + `"example.com"`).
+const REALTIME_TRAILING_PERIOD_IDLE_FLUSH: Duration = Duration::from_millis(150);
 
 #[derive(Clone)]
 pub struct InProcessTtsSidecarSpec {
@@ -567,28 +571,46 @@ impl Synthesizer for TtsEngineClient {
                 mpsc::channel::<String>(REALTIME_SENTENCE_QUEUE_CAP);
 
             // Stage 1: incrementally drain LLM text deltas into complete
-            // sentences/clauses with bounded backpressure.
+            // sentences/clauses with bounded backpressure and bounded lookahead
+            // idle flush for period-terminated sentences during pauses.
             let mut split_cancel = cancel.clone();
             let split_cancelled = cancelled.clone();
             tokio::spawn(async move {
                 let mut splitter = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+                let mut pending_period_deadline: Option<tokio::time::Instant> = None;
+                enum SplitEvent {
+                    Cancel,
+                    Closed,
+                    Delta(Option<String>),
+                    IdleFlush,
+                }
                 loop {
                     if split_cancelled.load(Ordering::Acquire) || *split_cancel.borrow() {
                         split_cancelled.store(true, Ordering::Release);
                         return;
                     }
-                    let next_delta = tokio::select! {
+                    let event = tokio::select! {
                         biased;
-                        _ = wait_watch_true(&mut split_cancel) => {
+                        _ = wait_watch_true(&mut split_cancel) => SplitEvent::Cancel,
+                        _ = sentence_tx.closed() => SplitEvent::Closed,
+                        delta = text_rx.recv() => SplitEvent::Delta(delta),
+                        _ = async {
+                            if let Some(deadline) = pending_period_deadline {
+                                tokio::time::sleep_until(deadline).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => SplitEvent::IdleFlush,
+                    };
+                    match event {
+                        SplitEvent::Cancel => {
                             split_cancelled.store(true, Ordering::Release);
                             return;
                         }
-                        _ = sentence_tx.closed() => return,
-                        delta = text_rx.recv() => delta,
-                    };
-                    match next_delta {
-                        Some(delta) => {
-                            for piece in splitter.push(&delta) {
+                        SplitEvent::Closed => return,
+                        SplitEvent::IdleFlush => {
+                            pending_period_deadline = None;
+                            for piece in splitter.flush_pending_period() {
                                 let sent = tokio::select! {
                                     biased;
                                     _ = wait_watch_true(&mut split_cancel) => {
@@ -602,7 +624,28 @@ impl Synthesizer for TtsEngineClient {
                                 }
                             }
                         }
-                        None => {
+                        SplitEvent::Delta(Some(delta)) => {
+                            if !delta.is_empty() {
+                                for piece in splitter.push(&delta) {
+                                    let sent = tokio::select! {
+                                        biased;
+                                        _ = wait_watch_true(&mut split_cancel) => {
+                                            split_cancelled.store(true, Ordering::Release);
+                                            return;
+                                        }
+                                        res = sentence_tx.send(piece) => res.is_ok(),
+                                    };
+                                    if !sent {
+                                        return;
+                                    }
+                                }
+                                pending_period_deadline = splitter.has_pending_period().then(|| {
+                                    tokio::time::Instant::now()
+                                        + REALTIME_TRAILING_PERIOD_IDLE_FLUSH
+                                });
+                            }
+                        }
+                        SplitEvent::Delta(None) => {
                             for piece in splitter.finish() {
                                 let sent = tokio::select! {
                                     biased;
@@ -861,8 +904,9 @@ impl Drop for RunningTtsSidecar {
 }
 
 /// Ensures cancelling/dropping the startup future after spawning the worker
-/// thread (including after `ready_tx.send(Ok(...))` succeeds) still closes the
-/// queue, joins the worker thread, and drops GPU storage cleanly.
+/// thread (including during `boot_engine()` OR after `ready_tx.send(Ok(...))`)
+/// closes the queue immediately and hands off `GpuTurn::joining()` + worker
+/// `join()` to a blocking cleanup task without ever blocking the async executor.
 struct StartupWorkerGuard {
     queue: Arc<TtsWorkQueue>,
     gpu_turn: Option<Arc<GpuTurn>>,
@@ -873,14 +917,37 @@ impl StartupWorkerGuard {
     fn disarm(mut self) -> Option<std::thread::JoinHandle<()>> {
         self.handle.take()
     }
+
+    async fn finish_cleanup(mut self) {
+        self.queue.close_and_drain();
+        let handle = self.handle.take();
+        let gpu_turn = self.gpu_turn.take();
+        if let Some(handle) = handle {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _join_turn = gpu_turn.as_deref().map(GpuTurn::joining);
+                let _ = handle.join();
+            })
+            .await;
+        }
+    }
 }
 
 impl Drop for StartupWorkerGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             self.queue.close_and_drain();
-            let _join_turn = self.gpu_turn.as_deref().map(GpuTurn::joining);
-            let _ = handle.join();
+            let gpu_turn = self.gpu_turn.take();
+            let cleanup = move || {
+                let _join_turn = gpu_turn.as_deref().map(GpuTurn::joining);
+                let _ = handle.join();
+            };
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let _ = rt.spawn_blocking(cleanup);
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("qwen3-tts-cleanup".into())
+                    .spawn(cleanup);
+            }
         }
     }
 }
@@ -1007,6 +1074,22 @@ where
     E: TtsPieceEngine,
     F: FnOnce() -> Result<WorkerBootOutput<E>> + Send + 'static,
 {
+    spawn_tts_sidecar_with_engine_hook(spec, config, tokenizer, owner_name, boot_engine, || {}).await
+}
+
+async fn spawn_tts_sidecar_with_engine_hook<E, F, H>(
+    spec: InProcessTtsSidecarSpec,
+    config: Arc<Qwen3TtsConfig>,
+    tokenizer: Arc<Qwen3TtsTokenizer>,
+    owner_name: String,
+    boot_engine: F,
+    on_ready_sent: H,
+) -> Result<RunningTtsSidecar>
+where
+    E: TtsPieceEngine,
+    F: FnOnce() -> Result<WorkerBootOutput<E>> + Send + 'static,
+    H: FnOnce() + Send + 'static,
+{
     let health = EngineHealth::new();
     let totals = Arc::new(EngineTotals::new());
     let utterances_total = Arc::new(AtomicU64::new(0));
@@ -1079,6 +1162,7 @@ where
                 exit_guard.clean_exit = true;
                 return;
             }
+            on_ready_sent();
 
             while let Some(task) = worker_queue.pop_blocking() {
                 let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1130,11 +1214,11 @@ where
     let ready = match ready_rx.await {
         Ok(Ok(info)) => info,
         Ok(Err(err)) => {
-            let _ = tokio::task::spawn_blocking(move || drop(startup_guard)).await;
+            startup_guard.finish_cleanup().await;
             return Err(err).context("initializing in-process Qwen3-TTS sidecar");
         }
         Err(_) => {
-            let _ = tokio::task::spawn_blocking(move || drop(startup_guard)).await;
+            startup_guard.finish_cleanup().await;
             anyhow::bail!("in-process Qwen3-TTS sidecar worker exited during startup");
         }
     };
@@ -1145,7 +1229,7 @@ where
     let memory_guard = match record_sidecar_owners(ready.accounting) {
         Ok(guard) => guard,
         Err(err) => {
-            let _ = tokio::task::spawn_blocking(move || drop(startup_guard)).await;
+            startup_guard.finish_cleanup().await;
             return Err(err);
         }
     };
@@ -2300,11 +2384,15 @@ mod tests {
             .await
             .unwrap();
 
-        text_tx.send("First sentence. ".into()).await.unwrap();
-        // Chunk 0 MUST arrive while `text_tx` is still open (before LLM EOS!).
+        // 1. Multi-sentence incremental streaming BEFORE LLM EOS (`text_tx` stays open!),
+        // including a period-terminated delta with NO trailing space (flushed via bounded
+        // lookahead idle timer) AND a split hostname ("api." + "example.com") sent
+        // back-to-back without splitting!
+        text_tx.send("First sentence.".into()).await.unwrap();
+        // Chunk 0 MUST arrive promptly via bounded idle-flush while `text_tx` stays open!
         let c0 = tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream))
             .await
-            .expect("first audio chunk must arrive before LLM EOS")
+            .expect("period-terminated delta must flush audio before LLM EOS")
             .unwrap()
             .unwrap();
         assert_eq!(c0.generation_id, 7);
@@ -2312,7 +2400,9 @@ mod tests {
         assert_eq!(c0.duration_ms, 20);
         assert_eq!(c0.bytes, encode_raw_pcm16_le(&vec![10i16; 480]));
 
-        text_tx.send("Second sentence!".into()).await.unwrap();
+        // Hostname split across immediate deltas stays intact as a single piece!
+        text_tx.send("Visit api.".into()).await.unwrap();
+        text_tx.send("example.com now!".into()).await.unwrap();
         let c1 = tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream))
             .await
             .unwrap()
@@ -2935,28 +3025,21 @@ mod tests {
             let dropped = Arc::new(AtomicBool::new(false));
             let piece_counter = Arc::new(AtomicUsize::new(0));
             let piece_counter_c = piece_counter.clone();
-            let (terminal_done_tx, terminal_done_rx) = std::sync::mpsc::channel::<()>();
-            let terminal_done = Arc::new(Mutex::new(Some(terminal_done_tx)));
-
             let running = spawn_mock_sidecar(owner_name, None, dropped.clone(), move |_, _| {
                 let idx = piece_counter_c.fetch_add(1, Ordering::SeqCst);
                 if idx < 2 {
                     Ok((vec![(idx as i16 + 1) * 11; 32], 1, false))
+                } else if panic_case {
+                    panic!("simulated panic with full PCM channel");
                 } else {
-                    if let Some(tx) = terminal_done.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
-                    if panic_case {
-                        panic!("simulated panic with full PCM channel");
-                    } else {
-                        Err(TtsError::Native(-7))
-                    }
+                    Err(TtsError::Native(-7))
                 }
             })
             .await;
 
             // Enqueue a 3-piece task with data channel capacity = 2 (mpsc cap = 3,
-            // 1 reserved terminal slot) and DO NOT read `rx` until piece 2 fails/panics!
+            // 1 reserved terminal slot) and DO NOT read `rx` until the worker has
+            // finished terminal delivery AND dropped `chunk_tx` (`rx.is_closed()`).
             let req = ValidatedSpeechRequest {
                 model: "qwen3-tts".into(),
                 input: "One. Two. Three.".into(),
@@ -2980,12 +3063,24 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Wait until piece 2 has definitely executed while consumer has NOT drained rx.
-            terminal_done_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("worker must reach failing/panicking piece 2 with full data buffer");
+            // Wait until the worker has completely finished piece 2, delivered the
+            // terminal error into the reserved slot, and dropped `chunk_tx`, WITHOUT
+            // draining a single PCM chunk from `rx`!
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !rx.is_closed() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker did not finish failing/panicking task while PCM channel stayed full"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert_eq!(
+                rx.len(),
+                3,
+                "receiver must hold 2 PCM chunks + 1 terminal Err before first read"
+            );
 
-            // Drain pieces 0 & 1, then MUST observe terminal Err(Unavailable), never None!
+            // Now drain pieces 0 & 1, then MUST observe terminal Err(Unavailable), never None!
             let c0 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
                 .unwrap()
@@ -3050,15 +3145,115 @@ mod tests {
         assert!(!dropped_wav.load(Ordering::Acquire));
     }
 
-    /// Review #4783 #9: dropping the startup future AFTER the worker has already
-    /// sent readiness (`ready_tx.send(Ok(...))` succeeded and worker entered
-    /// `pop_blocking()`) must close the queue, join the worker thread, and drop
-    /// GPU storage cleanly instead of leaking a detached idle worker.
+    /// Review #4783 #9 + Review #4787 #2: deterministically gate boot completion
+    /// until the first poll parks on `ready_rx`, wait for a post-send signal
+    /// emitted AFTER `ready_tx.send(Ok(...))` succeeds, then drop the startup
+    /// future without re-polling and prove the worker wakes, joins, and drops
+    /// GPU storage cleanly.
     #[tokio::test]
     async fn dropping_startup_future_after_worker_ready_closes_queue_joins_and_drops_engine() {
         let owner_name = "qwen3-tts-test-startup-drop";
         let dropped = Arc::new(AtomicBool::new(false));
-        let (booted_tx, booted_rx) = std::sync::mpsc::channel::<()>();
+        let (boot_gate_tx, boot_gate_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_sent_tx, ready_sent_rx) = std::sync::mpsc::channel::<()>();
+
+        let dir = tempfile::tempdir().unwrap();
+        write_byte_fallback_test_tokenizer(dir.path());
+        let tok = Arc::new(Qwen3TtsTokenizer::from_snapshot(dir.path()).unwrap());
+        let cfg = Arc::new(Qwen3TtsConfig::custom_voice_0b6_default());
+        let spec = InProcessTtsSidecarSpec {
+            snapshot: dir.path().to_path_buf(),
+            model_id: crate::config::DEFAULT_TTS_MODEL_ID.into(),
+            aliases: vec!["qwen3-tts".into()],
+            device: 0,
+            default_voice: crate::config::DEFAULT_TTS_VOICE.into(),
+            native_lib: PathBuf::from("/nonexistent"),
+            gpu_turn: None,
+        };
+        let dropped_c = dropped.clone();
+        let owner_for_acct = owner_name.to_owned();
+        let mut fut = Box::pin(spawn_tts_sidecar_with_engine_hook(
+            spec,
+            cfg,
+            tok,
+            owner_name.to_owned(),
+            move || {
+                boot_gate_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("boot gate must release");
+                Ok(WorkerBootOutput {
+                    engine: MockPieceEngine {
+                        max_prefill: 512,
+                        max_pos: 4096,
+                        dropped: dropped_c,
+                        handler: |_: &NonStreamingPrompt, _: &TtsSamplingParams| {
+                            Ok((vec![1i16; 16], 1, false))
+                        },
+                    },
+                    accounting: SidecarOwnerAccounting {
+                        sidecar: owner_for_acct,
+                        device: 0,
+                        weights_bytes: 1024,
+                        kv_bytes: 512,
+                        workspace_bytes: 256,
+                        graphs_bytes: 0,
+                        graphs_resident_bytes: Some((0, 0)),
+                        graph_namespace: None,
+                        other_bytes: 0,
+                        pool_tokens: 4096,
+                        served_context: 4096,
+                        ..Default::default()
+                    },
+                    omitted_encoder_tensors: 0,
+                    omitted_encoder_mib: 0,
+                })
+            },
+            move || {
+                let _ = ready_sent_tx.send(());
+            },
+        ));
+
+        // 1. Poll startup future ONCE while `boot_engine` is gated -> guaranteed Pending!
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "first poll must park on ready_rx while boot_engine is gated"
+        );
+
+        // 2. Release boot gate and wait until AFTER `ready_tx.send(Ok(...))` has succeeded!
+        boot_gate_tx.send(()).unwrap();
+        ready_sent_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must signal after ready_tx.send(Ok(...)) succeeds");
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "engine must still be alive while worker waits in pop_blocking"
+        );
+
+        // 3. Drop startup future WITHOUT polling again -> StartupWorkerGuard closes
+        // queue immediately and offloads join to blocking cleanup task.
+        drop(fut);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dropped.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dropping startup future after ready_tx.send must wake worker, join, and drop engine"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(sidecar_owners_snapshot(owner_name), json!([]));
+    }
+
+    /// Review #4787 #4: dropping a timed-out startup future while `boot_engine()`
+    /// is still blocked MUST NOT block the async executor thread, and MUST still
+    /// drop GPU storage cleanly once `boot_engine()` finishes.
+    #[tokio::test]
+    async fn dropping_startup_future_while_boot_blocked_does_not_block_async_executor_and_cleans_up() {
+        let owner_name = "qwen3-tts-test-startup-timeout";
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (boot_entered_tx, boot_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (boot_release_tx, boot_release_rx) = std::sync::mpsc::channel::<()>();
 
         let dir = tempfile::tempdir().unwrap();
         write_byte_fallback_test_tokenizer(dir.path());
@@ -3081,7 +3276,10 @@ mod tests {
             tok,
             owner_name.to_owned(),
             move || {
-                let _ = booted_tx.send(());
+                let _ = boot_entered_tx.send(());
+                boot_release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("boot release must fire");
                 Ok(WorkerBootOutput {
                     engine: MockPieceEngine {
                         max_prefill: 512,
@@ -3110,32 +3308,39 @@ mod tests {
                 })
             },
         ));
-
-        // Poll startup future ONCE so it spawns the worker thread and parks on `ready_rx.await`.
+        // Poll once and confirm worker has entered and blocked inside `boot_engine()`.
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(&waker);
         assert!(
             fut.as_mut().poll(&mut cx).is_pending(),
-            "first poll should park awaiting worker readiness"
+            "startup future must be Pending while boot_engine is blocked"
         );
+        boot_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must enter boot_engine before timeout fires");
 
-        // Wait until worker has returned from `boot_engine`, sent readiness on
-        // `ready_tx` (succeeding because `ready_rx` is still held inside `fut`),
-        // and entered `pop_blocking()`.
-        booted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Now time out & drop the startup future while `boot_engine()` is definitely blocked!
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(Duration::from_millis(20), fut).await;
+        assert!(res.is_err(), "startup timeout must fire while boot_engine is blocked");
         assert!(
-            !dropped.load(Ordering::Acquire),
-            "engine must still be alive while worker waits in pop_blocking"
+            started.elapsed() < Duration::from_secs(2),
+            "dropping timed-out startup future must return immediately without blocking async executor"
         );
+        // Verify async runtime remains responsive while boot_engine is STILL blocked.
+        tokio::task::yield_now().await;
+        assert!(!dropped.load(Ordering::Acquire));
 
-        // Drop startup future WITHOUT polling it again -> StartupWorkerGuard must
-        // close the queue, wake & join the worker thread, and drop the engine!
-        drop(fut);
-        assert!(
-            dropped.load(Ordering::Acquire),
-            "dropping startup future after ready_tx.send must wake worker, join, and drop engine"
-        );
+        // Release boot_engine -> worker observes closed ready_tx/queue and drops engine cleanly!
+        boot_release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dropped.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background cleanup must join worker and drop engine once boot_engine finishes"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         assert_eq!(sidecar_owners_snapshot(owner_name), json!([]));
     }
 

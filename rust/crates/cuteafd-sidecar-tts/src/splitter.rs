@@ -184,6 +184,28 @@ impl StreamingSentenceSplitter {
         out
     }
 
+    /// True when the pending buffer ends with an ASCII-alphanumeric period
+    /// (`"First sentence."`, `"api."`) deferred strictly for cross-delta
+    /// decimal/hostname disambiguation.
+    pub fn has_pending_period(&self) -> bool {
+        let trimmed = self.buf.trim_end();
+        let mut iter = trimmed.chars().rev();
+        matches!(
+            (iter.next(), iter.next()),
+            (Some('.'), Some(prev)) if prev.is_ascii_alphanumeric()
+        )
+    }
+
+    /// Flush a deferred trailing-period sentence after an idle lookahead
+    /// timeout (e.g. a generation pause in `/v1/realtime` after `"First sentence."`)
+    /// so first audio is not stalled waiting for the next token or EOF.
+    pub fn flush_pending_period(&mut self) -> Vec<String> {
+        if !self.has_pending_period() {
+            return Vec::new();
+        }
+        self.finish()
+    }
+
     fn emit_chunk(&mut self, raw: &str, out: &mut Vec<String>) {
         let trimmed = raw.trim();
         if trimmed.is_empty() || (self.emitted_any && is_orphan_closing_only(trimmed)) {
@@ -581,19 +603,35 @@ mod tests {
         assert!(s.finish().is_empty());
 
         // 1b. Hostname split across deltas at a period ("api." + "example.com") stays intact,
-        // while a period followed by whitespace flushes immediately.
+        // while a period followed by whitespace flushes immediately, and an idle timeout
+        // flushes a pending trailing period cleanly without flushing non-period partials.
         let mut host = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
         assert!(
             host.push("Visit api.").is_empty(),
             "must defer trailing period after ASCII letter"
         );
+        assert!(host.has_pending_period());
         assert_eq!(
             host.push("example.com now?"),
             vec!["Visit api.example.com now?"]
         );
+        assert!(!host.has_pending_period());
         assert!(host.push("Done.").is_empty());
+        assert!(host.has_pending_period());
         assert_eq!(host.push(" Next"), vec!["Done."]);
+        assert!(!host.has_pending_period());
+        assert!(
+            host.flush_pending_period().is_empty(),
+            "non-period partial must not flush on idle period timeout"
+        );
         assert_eq!(host.finish(), vec!["Next"]);
+
+        let mut idle = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+        assert!(idle.push("First sentence.").is_empty());
+        assert!(idle.has_pending_period());
+        assert_eq!(idle.flush_pending_period(), vec!["First sentence."]);
+        assert!(!idle.has_pending_period());
+        assert!(idle.finish().is_empty());
 
         // 1c. Orphan closing quote after an already-emitted exclamation is skipped.
         let mut orphan = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
