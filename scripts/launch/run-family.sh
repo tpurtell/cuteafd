@@ -1150,7 +1150,19 @@ if ((restart)) && [[ "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fit
     release_die "${exl3_request[*]}: refused by the plan above; nothing was stopped"
 fi
 if ((restart && !dry_run)); then
-  release_stop_services "$coordinator" "$spark_prefix"
+  if ((restart_all && !RELEASE_MANAGED_LEASE)); then
+    RELEASE_UNMANAGED_ALL=1
+  fi
+  if ((RELEASE_MANAGED_LEASE)); then
+    local -a v41_early_hosts=()
+    for ((rank = 0; rank < SPARK_COUNT; rank++)); do
+      host_key="SPARK_${rank}_HOST"
+      [[ -z "${!host_key:-}" ]] || v41_early_hosts+=("${!host_key}")
+    done
+    RELEASE_STOP_HOSTS=("${v41_early_hosts[@]}")
+    RELEASE_STOP_HOSTS_SELECTED=1
+  fi
+  release_stop_services "$coordinator" "$spark_prefix" "$gpu_index_csv" "${INSTANCE:-default}" "$EXPERT_PORT"
   ((restart_all == 0)) || release_stop_all_worker_containers
   restart_stopped=1
 fi
@@ -1434,7 +1446,7 @@ if ((restart)); then
       RELEASE_STOP_HOSTS=("${v41_restart_hosts[@]}")
       RELEASE_STOP_HOSTS_SELECTED=1
     fi
-    release_stop_services "$coordinator" "$spark_prefix" "$gpu_index_csv"
+    release_stop_services "$coordinator" "$spark_prefix" "$gpu_index_csv" "${INSTANCE:-default}" "$EXPERT_PORT"
     ((restart_all == 0)) || release_stop_all_worker_containers
   fi
 else
@@ -1443,7 +1455,7 @@ else
     remote="${spark_prefix}-${hosts[$i]}-${EXPERT_PORT}"
     release_ssh "${hosts[$i]}" "! docker inspect '$remote' >/dev/null 2>&1" || release_die "$remote already exists; use --restart"
     if ((RELEASE_MANAGED_LEASE)) && ! release_is_lan_seed "${hosts[$i]}"; then
-      existing_workers="$(release_ssh "${hosts[$i]}" "docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-(spark-expert|phase0-tcp-expertd)-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true")"
+      existing_workers="$(release_remote_foreign_serving_workers "${hosts[$i]}" "${INSTANCE:-default}" "$EXPERT_PORT")"
       [[ -z "$existing_workers" ]] ||
         release_die "${hosts[$i]} already has serving worker container(s): $(tr '\n' ' ' <<<"$existing_workers"); use --restart"
     fi
@@ -3967,11 +3979,11 @@ audio_encoder_hash=""
     if ((RELEASE_MANAGED_LEASE)); then
       release_stop_local_container "$coordinator_name" ||
         release_die "$coordinator_name belongs to another managed PeerSwarm lease; use a distinct INSTANCE"
-      release_stop_leased_coordinator_leftovers "$coordinator_name" "$generic_gpu_csv" || true
+      release_stop_leased_coordinator_leftovers "$coordinator_name" "$generic_gpu_csv" "${instance:-default}" || true
     else
       _c_lease="$(release_container_peerswarm_lease_desc "$coordinator_name")"
       if [[ -n "$_c_lease" ]]; then
-        release_die "$coordinator_name is owned by a PeerSwarm lease ($_c_lease); use a distinct INSTANCE or stop it under its lease"
+        release_die "$coordinator_name is owned by a PeerSwarm lease ($_c_lease); use a distinct INSTANCE or stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)"
       fi
       docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
     fi
@@ -3982,7 +3994,7 @@ audio_encoder_hash=""
           if release_is_lan_seed "$host"; then
             release_stop_remote_containers "$host" "cuteafd-spark-expert-$host-$port" "cuteafd-phase0-tcp-expertd-$host-$port"
           else
-            release_stop_remote_leased_workers "$host"
+            release_stop_remote_leased_workers "$host" "${instance:-default}" "$port"
           fi
         fi
       else
@@ -4430,12 +4442,12 @@ if [[ "$restart" == 1 ]]; then
   if ((RELEASE_MANAGED_LEASE)); then
     release_stop_local_container "$coordinator_name" ||
       release_die "$coordinator_name belongs to another managed PeerSwarm lease; use a distinct INSTANCE"
-    release_stop_leased_coordinator_leftovers "$coordinator_name" "$generic_gpu_csv" || true
+    release_stop_leased_coordinator_leftovers "$coordinator_name" "$generic_gpu_csv" "${instance:-default}" || true
   else
     _c_lease="$(release_container_peerswarm_lease_desc "$coordinator_name")"
     if [[ -n "$_c_lease" ]]; then
       echo "  coordinator: skipping PeerSwarm-leased container $coordinator_name ($_c_lease)"
-      release_die "$coordinator_name is owned by a PeerSwarm lease ($_c_lease); use a distinct INSTANCE or stop it under its lease"
+      release_die "$coordinator_name is owned by a PeerSwarm lease ($_c_lease); use a distinct INSTANCE or stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)"
     fi
     docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
   fi
@@ -4481,7 +4493,7 @@ REMOTE
           if release_is_lan_seed "$host"; then
             ssh "$host" "docker rm -f cuteafd-spark-expert-$host-$port >/dev/null 2>&1 || true"
           else
-            release_stop_remote_leased_workers "$host"
+            release_stop_remote_leased_workers "$host" "${instance:-default}" "$port"
           fi
         fi
       done
@@ -4514,7 +4526,12 @@ for c in $ids; do
 done
 REMOTE
       else
-        ssh "$host" "docker rm -f cuteafd-spark-expert-$host-$port >/dev/null 2>&1 || true"
+        ssh "$host" "c='cuteafd-spark-expert-$host-$port'; \
+          m=\$(docker inspect -f '{{index .Config.Labels \"io.peerswarm.ticket_seq\"}}|{{index .Config.Labels \"io.peerswarm.gpu_devices\"}}|{{index .Config.Labels \"io.peerswarm.spark_host\"}}' \"\$c\" 2>/dev/null || true); \
+          case \"\$m\" in *'|'*'|'*) IFS='|' read -r t g s <<<\"\$m\"; [ \"\$t\" != '<no value>' ] || t=''; [ \"\$g\" != '<no value>' ] || g=''; [ \"\$s\" != '<no value>' ] || s=''; \
+          if [ -n \"\$t\$g\$s\" ]; then echo \"  $host: refusing to stop PeerSwarm-leased container \$c (ticket=\${t:-none},gpus=\${g:-none},spark=\${s:-none}) from an unmanaged shell; stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)\" >&2; exit 1; fi ;; esac; \
+          docker rm -f cuteafd-spark-expert-$host-$port >/dev/null 2>&1 || true" ||
+          release_die "$host: refused to remove PeerSwarm-leased container cuteafd-spark-expert-$host-$port from an unmanaged shell"
       fi
     done
   fi
@@ -4526,7 +4543,7 @@ else
     [[ -z "$(ssh "$host" "docker ps -aq --filter 'name=^cuteafd-spark-expert-$host-$port$'" 2>/dev/null || true)" ]] ||
       release_die "cuteafd-spark-expert-$host-$port already exists; use --restart"
     if ((RELEASE_MANAGED_LEASE)) && ! release_is_lan_seed "$host"; then
-      existing_workers="$(ssh "$host" "docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-(spark-expert|phase0-tcp-expertd)-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true")"
+      existing_workers="$(release_remote_foreign_serving_workers "$host" "${instance:-default}" "$port")"
       [[ -z "$existing_workers" ]] ||
         release_die "$host already has serving worker container(s): $(tr '\n' ' ' <<<"$existing_workers"); use --restart"
     fi

@@ -2046,3 +2046,231 @@ def test_bonus3_stop_sh_names_foreign_api_port_owner(tmp_path):
     assert "cuteafd-coordinator-other" in res.stdout
     assert "left other running container(s)/process(es) untouched" in res.stdout
     assert "CUTEAFD release and WIP services are stopped." not in res.stdout
+
+
+# ---------------------------------------------------------------------------
+# 7. R4 Delta Tests (Claude #4653 / #42607: Fixes 1, 2, 3 + Hint Polish)
+# ---------------------------------------------------------------------------
+
+def test_fix1_v41_early_restart_scopes_cards_and_cleans_prior_ticket_workers_with_explicit_instance(tmp_path):
+    """Fix 1: V4.1 early release_stop_services on --restart (L1153) scopes to THIS launch's
+    resolved GPUs & Sparks: (a) without explicit INSTANCE it spares sibling coordinator/workers on
+    another card/Spark inside the same lease, and (b) with explicit INSTANCE it STILL cleans
+    prior-ticket worker leftovers on its target Spark."""
+    repo, _cfg, base_env, list_containers, _dlog, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    hf = tmp_path / "hf"
+    rev = "e" * 40
+    snap = hf / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash" / "snapshots" / rev
+    snap.mkdir(parents=True)
+    (hf / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash" / "refs").mkdir(parents=True)
+    (hf / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash" / "refs" / "main").write_text(rev)
+    (snap / "config.json").write_text(json.dumps({
+        "model_type": "deepseek_v41",
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "num_hidden_layers": 4,
+    }))
+    (tmp_path / "bin" / "curl").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$*" == */v1/models* ]]; then\n'
+        '  printf \'{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash"}]}\\n\'\n'
+        'else\n'
+        '  printf \'{"status":"ok"}\\n\'\n'
+        'fi\n'
+    )
+    (tmp_path / "bin" / "curl").chmod(0o755)
+    v41_cfg = tmp_path / "v41-fix1.config"
+    v41_cfg.write_text(
+        "\n".join([
+            "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash",
+            f"MODEL_REVISION={rev}",
+            "SPECULATOR=off", "VISION=off", "AUDIO=off",
+            "RTX_GPUS=1", "COORDINATOR_GPUS=0",
+            "SPARK_HOSTS=ostrich,dodo",
+            "SPARK_0_HOST=ostrich", "SPARK_1_HOST=dodo",
+            "SPARK_2_HOST=emu", "SPARK_3_HOST=kiwi",
+            "SPARK_0_LANE_A=10.55.0.1", "SPARK_1_LANE_A=10.55.0.2",
+            "SPARK_2_LANE_A=10.55.0.3", "SPARK_3_LANE_A=10.55.0.4",
+            "ADDR=0.0.0.0:8000", "EXPERT_PORT=19441",
+            "COORDINATOR_DOCKER_INFERENCE=cuteafd-coordinator:test",
+            "SPARK_EXPERT_DOCKER_INFERENCE=cuteafd-spark-expert:test",
+        ]) + "\n"
+    )
+    env_shared = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "530",
+        "PEERSWARM_LOCKS_HELD": "gpu0,gpu1,ostrich,dodo,emu,kiwi",
+        "PEERSWARM_GPU_DEVICES": "0,1",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo,emu,kiwi",
+        "FAKE_FAMILY": "deepseek_v41",
+    })
+    # Seed a sibling server on gpu1 + emu,kiwi inside the SAME parent lease (ticket 530),
+    # plus a crashed prior-ticket (529) leftover on gpu0 + ostrich.
+    for host, name, labels in (
+        ("raptor", "cuteafd-coordinator-sib-gpu1", {
+            "io.peerswarm.ticket_seq": "530", "io.peerswarm.gpu_devices": "1",
+            "io.cuteafd.serving.instance": "sib-gpu1",
+        }),
+        ("emu", "cuteafd-spark-expert-emu-24000", {
+            "io.peerswarm.ticket_seq": "530", "io.peerswarm.spark_host": "emu",
+            "io.cuteafd.serving.instance": "sib-gpu1", "io.cuteafd.serving.expert_port": "24000",
+        }),
+        ("raptor", "cuteafd-coordinator-ps-t529", {
+            "io.peerswarm.ticket_seq": "529", "io.peerswarm.gpu_devices": "0",
+            "io.cuteafd.serving.instance": "ps-t529",
+        }),
+        ("ostrich", "cuteafd-spark-expert-ostrich-39999", {
+            "io.peerswarm.ticket_seq": "529", "io.peerswarm.spark_host": "ostrich",
+            "io.cuteafd.serving.instance": "ps-t529", "io.cuteafd.serving.expert_port": "39999",
+        }),
+    ):
+        d = tmp_path / "cluster-state" / "containers" / host
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(json.dumps({"name": name, "id": f"cid-{name}", "running": True, "labels": labels}))
+
+    # (a) V4.1 --restart WITHOUT explicit INSTANCE: spares sib-gpu1 on gpu1 & emu, cleans t529 on gpu0 & ostrich!
+    r_no_inst = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(v41_cfg), "--restart"],
+        cwd=repo, env=env_shared, capture_output=True, text=True, timeout=60,
+    )
+    assert r_no_inst.returncode == 0, r_no_inst.stderr
+    live_a = list_containers()
+    assert "cuteafd-coordinator-sib-gpu1" in live_a.get("raptor", set())
+    assert "cuteafd-spark-expert-emu-24000" in live_a.get("emu", set())
+    assert "cuteafd-coordinator-ps-t529" not in live_a.get("raptor", set())
+    assert "cuteafd-spark-expert-ostrich-39999" not in live_a.get("ostrich", set())
+    assert "cuteafd-coordinator-ps-t530" in live_a.get("raptor", set())
+
+    # (b) V4.1 --restart WITH explicit INSTANCE=v41-exp: STILL cleans a prior-ticket leftover on ostrich
+    # while sparing sib-gpu1 on gpu1 & emu!
+    od = tmp_path / "cluster-state" / "containers" / "ostrich"
+    (od / "cuteafd-spark-expert-ostrich-38888").write_text(json.dumps({
+        "name": "cuteafd-spark-expert-ostrich-38888", "id": "cid-old-528", "running": True,
+        "labels": {"io.peerswarm.ticket_seq": "528", "io.peerswarm.spark_host": "ostrich",
+                   "io.cuteafd.serving.instance": "old", "io.cuteafd.serving.expert_port": "38888"},
+    }))
+    r_exp_inst = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(v41_cfg), "--restart",
+         "--set", "INSTANCE=v41-exp", "--set", "ADDR=0.0.0.0:19330", "--set", "EXPERT_PORT=26200"],
+        cwd=repo, env=env_shared, capture_output=True, text=True, timeout=60,
+    )
+    assert r_exp_inst.returncode == 0, r_exp_inst.stderr
+    live_b = list_containers()
+    assert "cuteafd-spark-expert-ostrich-38888" not in live_b.get("ostrich", set())
+    assert "cuteafd-spark-expert-ostrich-26200" in live_b.get("ostrich", set())
+    assert "cuteafd-coordinator-v41-exp" in live_b.get("raptor", set())
+    assert "cuteafd-coordinator-sib-gpu1" in live_b.get("raptor", set())
+    assert "cuteafd-spark-expert-emu-24000" in live_b.get("emu", set())
+
+
+def test_fix2_unmanaged_stop_and_restart_refuse_peerswarm_leased_remote_workers(tmp_path):
+    """Fix 2 + Hint Polish: Unmanaged stop.sh with a leased job's config & non-default EXPERT_PORT
+    refuses BOTH coordinator AND remote Spark workers, leaving all running; unmanaged run.sh --restart
+    targeting the same non-default EXPERT_PORT also refuses the leased remote workers."""
+    repo, cfg, base_env, list_containers, _dlog, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    leased_cfg = tmp_path / "leased-port.config"
+    leased_cfg.write_text(
+        cfg.read_text()
+        + "INSTANCE=leased-w\nADDR=0.0.0.0:19401\nEXPERT_PORT=27777\nSPARK_HOSTS=ostrich,dodo\n"
+    )
+    env_leased = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "540",
+        "PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo",
+        "PEERSWARM_GPU_DEVICES": "0",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo",
+    })
+    assert subprocess.run(["bash", str(repo / "run.sh"), "--config", str(leased_cfg)],
+                          cwd=repo, env=env_leased, capture_output=True, text=True, timeout=60).returncode == 0
+
+    # 1. Unmanaged stop.sh with exact leased config & non-default EXPERT_PORT:
+    # refuses BOTH coordinator AND ostrich/dodo Spark workers!
+    env_unmanaged = base_env()
+    s_unm = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(leased_cfg)],
+                           cwd=repo, env=env_unmanaged, capture_output=True, text=True, timeout=60)
+    assert s_unm.returncode != 0
+    assert "refusing to stop PeerSwarm-leased container cuteafd-coordinator-leased-w" in s_unm.stderr
+    assert "refusing to stop PeerSwarm-leased container cuteafd-spark-expert-ostrich-27777" in s_unm.stderr
+    assert "refusing to stop PeerSwarm-leased container cuteafd-spark-expert-dodo-27777" in s_unm.stderr
+    assert "acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE" in s_unm.stderr
+    live = list_containers()
+    assert "cuteafd-coordinator-leased-w" in live.get("raptor", set())
+    assert "cuteafd-spark-expert-ostrich-27777" in live.get("ostrich", set())
+    assert "cuteafd-spark-expert-dodo-27777" in live.get("dodo", set())
+
+    # 2. Unmanaged run.sh --restart with a DIFFERENT INSTANCE but SAME EXPERT_PORT=27777:
+    # refuses removing the leased workers on ostrich/dodo!
+    r_unm = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(leased_cfg), "--restart",
+         "--set", "INSTANCE=unm-other", "--set", "ADDR=0.0.0.0:19402"],
+        cwd=repo, env=env_unmanaged, capture_output=True, text=True, timeout=60,
+    )
+    assert r_unm.returncode != 0
+    assert "refusing to stop PeerSwarm-leased container cuteafd-spark-expert-ostrich-27777" in r_unm.stderr
+    live2 = list_containers()
+    assert "cuteafd-spark-expert-ostrich-27777" in live2.get("ostrich", set())
+    assert "cuteafd-spark-expert-dodo-27777" in live2.get("dodo", set())
+
+
+def test_fix3_two_servers_sharing_same_spark_and_card_inside_one_lease(tmp_path):
+    """Fix 3: Two servers sharing the SAME Spark (and card) inside ONE ticket/lease with distinct
+    INSTANCE and EXPERT_PORT/ADDR:
+    - Second server starts cleanly WITHOUT --restart alongside the first!
+    - Restarting second server WITH --restart spares the first server's coordinator & workers
+      while STILL cleaning a prior ticket's stale coordinator & worker leftovers!"""
+    repo, cfg, base_env, list_containers, _dlog, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    env_t550 = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "550",
+        "PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo",
+        "PEERSWARM_GPU_DEVICES": "0",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo",
+    })
+    cfg_1 = tmp_path / "share-a.config"
+    cfg_1.write_text(
+        cfg.read_text()
+        + "INSTANCE=share-a\nCOORDINATOR_GPUS=0\nRTX_GPUS=1\nSPARK_HOSTS=ostrich,dodo\n"
+        + "ADDR=0.0.0.0:19201\nEXPERT_PORT=20600\n"
+    )
+    cfg_2 = tmp_path / "share-b.config"
+    cfg_2.write_text(
+        cfg.read_text()
+        + "INSTANCE=share-b\nCOORDINATOR_GPUS=0\nRTX_GPUS=1\nSPARK_HOSTS=ostrich,dodo\n"
+        + "ADDR=0.0.0.0:19202\nEXPERT_PORT=20800\n"
+    )
+
+    # 1. Start Server 1, then start Server 2 WITHOUT --restart on the SAME card & Sparks!
+    r1 = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_1)],
+                        cwd=repo, env=env_t550, capture_output=True, text=True, timeout=60)
+    assert r1.returncode == 0, r1.stderr
+    r2 = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_2)],
+                        cwd=repo, env=env_t550, capture_output=True, text=True, timeout=60)
+    assert r2.returncode == 0, r2.stderr
+    live = list_containers()
+    assert {"cuteafd-coordinator-share-a", "cuteafd-coordinator-share-b"} <= live.get("raptor", set())
+    assert {"cuteafd-spark-expert-ostrich-20600", "cuteafd-spark-expert-ostrich-20800"} <= live.get("ostrich", set())
+    assert {"cuteafd-spark-expert-dodo-20600", "cuteafd-spark-expert-dodo-20800"} <= live.get("dodo", set())
+
+    # 2. Seed prior-ticket (549) leftovers on the same card & ostrich, then --restart Server 2:
+    # prior-ticket 549 IS cleaned, Server 2 restarts, and same-ticket Server 1 SURVIVES!
+    for host, name, labels in (
+        ("raptor", "cuteafd-coordinator-ps-t549", {
+            "io.peerswarm.ticket_seq": "549", "io.peerswarm.gpu_devices": "0",
+            "io.cuteafd.serving.instance": "ps-t549",
+        }),
+        ("ostrich", "cuteafd-spark-expert-ostrich-19999", {
+            "io.peerswarm.ticket_seq": "549", "io.peerswarm.spark_host": "ostrich",
+            "io.cuteafd.serving.instance": "ps-t549", "io.cuteafd.serving.expert_port": "19999",
+        }),
+    ):
+        d = tmp_path / "cluster-state" / "containers" / host
+        (d / name).write_text(json.dumps({"name": name, "id": f"cid-{name}", "running": True, "labels": labels}))
+
+    r2_restart = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_2), "--restart"],
+                                cwd=repo, env=env_t550, capture_output=True, text=True, timeout=60)
+    assert r2_restart.returncode == 0, r2_restart.stderr
+    live2 = list_containers()
+    assert "cuteafd-coordinator-share-a" in live2.get("raptor", set())
+    assert "cuteafd-coordinator-share-b" in live2.get("raptor", set())
+    assert "cuteafd-coordinator-ps-t549" not in live2.get("raptor", set())
+    assert "cuteafd-spark-expert-ostrich-20600" in live2.get("ostrich", set())
+    assert "cuteafd-spark-expert-ostrich-20800" in live2.get("ostrich", set())
+    assert "cuteafd-spark-expert-ostrich-19999" not in live2.get("ostrich", set())
+    assert "cuteafd-spark-expert-dodo-20600" in live2.get("dodo", set())
+    assert "cuteafd-spark-expert-dodo-20800" in live2.get("dodo", set())
