@@ -324,12 +324,12 @@ exl3_plan_args=()
 [[ "$fitq_prefill" == auto ]] || exl3_plan_args=(--exl3-prefill "$fitq_prefill")
 # EXL3_DECODE: auto (default) runs decode and verify steps on INT8 activations where the launch can, which is Qwen4
 # MoE's FITQ 2.0 checkpoints with every expert on RTX cards, Muse-Glimmer's FITQ 2.0 checkpoints, and the dense core
-# of Hy4-flash's, each with a build that has the INT8 decode programs (refusing partial builds on Muse-Glimmer and
+# and the experts of Hy4-flash's, on RTX cards and Sparks, each with a build that has the INT8 decode programs (refusing partial builds on Muse-Glimmer and
 # Hy4-flash), and at 16 bits elsewhere. int8 asks for it, and the plan refuses it where it can't run; NemoChonk's FITQ 2.0 checkpoints
 # support opt-in core:int8 (dense core, 1–2 RTX with or without Sparks), rtx:int8 (paired routed experts on RTX and Sparks),
 # and int8 (both, paired). Routed INT8 requires DECODE_ROWS <= 64. Spark serving awaits live qualification.
 # Muse-Glimmer also accepts int8/core:int8 explicitly. GLM 5.3 Flash prepares
-# core:int8, rtx:int8 and int8 pending FITQ 2.0 serving. Hy4-flash takes core:int8. exact decodes at 16 bits.
+# core:int8, rtx:int8 and int8 pending FITQ 2.0 serving. Hy4-flash takes all three. exact decodes at 16 bits.
 # The plan resolves auto, and the server gets its answer.
 fitq_decode="$(get EXL3_DECODE auto)"
 exl3_decode_part='(core|rtx|sparks):(auto|int8|exact)'
