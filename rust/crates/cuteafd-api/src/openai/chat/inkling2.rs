@@ -3,7 +3,7 @@ pub mod parser;
 pub mod prompt;
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::Path;
 use super::glm5::template::ChatTemplate;
 pub use parser::{InklingOutputParser, InklingParseError, InklingParserOptions};
@@ -30,13 +30,22 @@ pub struct InklingTokenIds {
 pub struct InklingEncoding {
     template: ChatTemplate,
     tokens: InklingTokenIds,
+    sorts_nested: bool,
 }
 
 impl InklingEncoding {
     pub fn new(source: impl Into<String>, tokens: InklingTokenIds) -> Result<Self> {
         anyhow::ensure!(!tokens.eos.is_empty(), "Inkling EOS token list must not be empty");
-        Ok(Self { template: ChatTemplate::new(source).context("compile Inkling chat template")?, tokens })
+        let template = ChatTemplate::new(source).context("compile Inkling chat template")?;
+        let call = json!({"type": "function", "function": {"name": "f", "arguments": {"k": {"b": 0, "a": 0}}}});
+        let sorts_nested = template.render(&json!({"add_generation_prompt": false, "messages": [
+            {"role": "user", "content": "u"}, {"role": "assistant", "content": "", "tool_calls": [call]}]}))
+            .is_ok_and(|text| text.contains(r#"{"a":0,"b":0}"#));
+        Ok(Self { template, tokens, sorts_nested })
     }
+
+    /// Whether the template sorts the keys inside a call's arguments too, not only the arguments.
+    pub fn sorts_nested(&self) -> bool { self.sorts_nested }
 
     pub fn from_snapshot(snapshot: &Path) -> Result<Self> {
         let config: Value = serde_json::from_str(&std::fs::read_to_string(snapshot.join("tokenizer_config.json"))?)?;

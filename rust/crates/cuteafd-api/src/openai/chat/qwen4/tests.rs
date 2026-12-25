@@ -214,6 +214,13 @@ fn calls_parse_with_schema_types_and_wrapping_newlines() {
 }
 
 #[test]
+fn a_python_none_is_null_unless_the_parameter_is_text() {
+    let text = "<tool_call>\n<function=search>\n<parameter=limit>\nNone\n</parameter>\n<parameter=note>\nNone\n</parameter>\n</function>\n</tool_call>";
+    let projection = parse_everywhere(&options(false, Some(tools())), text);
+    assert_eq!(projection.calls, vec![("search".into(), json!({"limit": null, "note": "None"}))]);
+}
+
+#[test]
 fn template_rendered_calls_round_trip() {
     // The assistant turn the checkpoint template renders from tool_calls (golden tool_calls_and_results).
     let case = goldens().into_iter().find(|case| case["name"] == "tool_calls_and_results").unwrap();
@@ -357,6 +364,24 @@ mod streamed_args {
         (chunks, parser.tool_calls())
     }
 
+    /// MiMo's template writes no breaks around a value, and its official parsers keep the ones they find.
+    #[test]
+    fn mimo_values_are_verbatim() {
+        let form = CallForm::of(&ChatTemplate::new(include_str!("../../fixtures/mimo_v26.jinja")).unwrap()).unwrap();
+        let text = concat!("<tool_call><function=search><parameter=query>\n  two\nlines\n</parameter><parameter=limit>4</parameter>",
+            "</function></tool_call>");
+        for streaming in [false, true] {
+            for (split, _) in text.char_indices() {
+                let mut parser = QwenOutputParser::with_stream_args(options(false, Some(tools())), streaming).with_call_form(form);
+                let mut chunks = parser.push(&text[..split]);
+                chunks.extend(parser.push(&text[split..]));
+                chunks.extend(parser.finish());
+                let arguments: Value = serde_json::from_str(&assembled(&chunks)).unwrap();
+                assert_eq!(arguments, json!({"query": "\n  two\nlines\n", "limit": 4}), "streaming {streaming}, split at {split}");
+            }
+        }
+    }
+
     /// Every two-way split, including one inside a close tag, must stream the
     /// same bytes the hold path assembles.
     fn assert_streamed_matches_hold(shape: &str, text: &str) {
@@ -461,13 +486,13 @@ fn stop_sequences_match_visible_content_only() {
 fn tool_constraints_use_the_qwen_xml_style() {
     use crate::openai::tools::{ToolConstraints, ToolSyntax};
     use deepseek_recipe_core::tools::ToolChoice;
-    let constraints = ToolConstraints::new(&tools(), ToolChoice::Auto, true, true, false, ToolSyntax::QwenXml)
+    let constraints = ToolConstraints::new(&tools(), ToolChoice::Auto, true, true, false, ToolSyntax::QwenXml(Default::default()))
         .unwrap().unwrap();
     let format = constraints.format.unwrap();
     assert_eq!(format["separator"], "\n");
     assert_eq!(format["tags"][0]["begin"], "<tool_call>\n<function=get_weather>\n");
-    assert_eq!(format["tags"][0]["end"], "\n</function>\n</tool_call>");
-    assert_eq!(format["tags"][0]["content"]["style"], "qwen_xml");
+    assert_eq!(format["tags"][0]["end"], "</function>\n</tool_call>");
+    assert_eq!(format["tags"][0]["content"]["style"], "qwen_lines");
     assert_eq!(constraints.triggered.unwrap()["triggers"], json!(["<tool_call>\n<function="]));
 }
 

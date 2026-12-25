@@ -1,9 +1,116 @@
-//! Canonical tool grammar for the ID-delimited Qwen4 parser. JSON-encode
-//! parameter values, including strings like "123" that would otherwise be
-//! interpreted as numbers by the checkpoint's json.loads.
-use super::output::{TOOL_CLOSE, TOOL_OPEN};
+//! Tool grammar for the ID-delimited Qwen4 parser. The template writes strings
+//! raw and other values as JSON, so the grammar offers raw text wherever
+//! [`parameter_value`] reads it back as that string. Text it would read as
+//! something else (a quoted string, or a number beside a string) has to be a
+//! JSON string, which the parser accepts for every string parameter.
+use super::output::{PARAMETER_END, TOOL_CLOSE, TOOL_OPEN, parameter_value};
+use crate::openai::{constraints::compile_schema, tools::schema_kinds};
 use anyhow::{Result, ensure};
+use regex::Regex;
 use serde_json::{Map, Value, json};
+use std::sync::LazyLock;
+
+/// Patterns whose matches contain neither a quote nor a line break: literals,
+/// `\d`, `\w` and classes of letters, digits and plain punctuation.
+static PLAIN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A(?:\\[dw./+*?()\[\]{}|$^-]|\[-?(?:[A-Za-z0-9]-[A-Za-z0-9]|\\[dw./+-]|[\w .:/@,;%#+])+-?\]|[\w :/@,;%#+*?{}()|^$-])*\z").unwrap()
+});
+
+/// The values `schema` lists (as TypeScript's unions do), if it lists all it
+/// admits. Other keywords may still exclude some of them.
+fn listed(schema: &Value) -> Option<Vec<Value>> {
+    if let Some(value) = schema.get("const") { return Some(vec![value.clone()]); }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) { return Some(values.clone()); }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("null") => return Some(vec![Value::Null]),
+        Some("boolean") => return Some(vec![json!(true), json!(false)]),
+        _ => {}
+    }
+    let branches = schema.get("anyOf").or_else(|| schema.get("oneOf"))?.as_array()?;
+    Some(branches.iter().map(listed).collect::<Option<Vec<_>>>()?.concat())
+}
+
+/// Whether `schema` has only a type and keywords that say nothing about text.
+fn plain(schema: &Value) -> bool {
+    schema.as_object().is_none_or(|object| object.keys().all(|key| matches!(key.as_str(),
+        "type" | "items" | "properties" | "required" | "additionalProperties" | "minItems" | "maxItems"
+            | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
+            | "title" | "description" | "default" | "examples" | "$comment")))
+}
+
+/// The content between a parameter's tags.
+fn value(schema: &Value) -> Value {
+    let as_json = json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":schema});
+    let kinds = schema_kinds(schema, schema, 0);
+    let admits = |kind| kinds.as_ref().is_none_or(|kinds| kinds.contains(kind));
+    if !admits("string") {
+        return as_json;
+    }
+    if let Some(mut members) = listed(schema) {
+        if let Ok(validator) = compile_schema(schema) { members.retain(|member| validator.is_valid(member)); }
+        let raw = |member: &Value| {
+            let text = match member {
+                Value::String(text) if text.contains(PARAMETER_END) || text.ends_with('\r') => return None,
+                Value::String(text) => text.clone(),
+                Value::Array(_) | Value::Object(_) => return None,
+                scalar => scalar.to_string(),
+            };
+            let read = parameter_value(&text, Some(schema)).ok()?;
+            (serde_json::from_str::<Value>(read.get()).ok()? == *member).then(|| json!({"type":"const_string", "value":text}))
+        };
+        if members.is_empty() {
+            return as_json;
+        }
+        return json!({"type":"or", "elements":members.iter().map(|member| raw(member).unwrap_or_else(||
+            json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":{"const":member}}))).collect::<Vec<_>>()});
+    }
+    let text = json!({"type":"any_text", "excludes":[PARAMETER_END]});
+    let only_text = kinds.as_ref().is_some_and(|kinds| kinds.len() == 1);
+    let (shortest, longest) = (schema.get("minLength").and_then(Value::as_u64).unwrap_or(0), schema.get("maxLength").and_then(Value::as_u64));
+    if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
+        return if only_text && shortest == 0 && longest.is_none() && PLAIN_PATTERN.is_match(pattern) {
+            json!({"type":"regex", "pattern":pattern})
+        } else {
+            as_json
+        };
+    }
+    if shortest > 0 || longest.is_some() {
+        if !only_text || longest.is_some_and(|longest| longest < shortest.max(1)) {
+            return as_json;
+        }
+        // The counted characters stay on one line, away from the closing tag.
+        let raw = match longest {
+            Some(longest) => json!({"type":"regex", "pattern":format!("[^\"\\n\\r][^\\n\\r]{{{},{}}}", shortest.max(1) - 1, longest - 1)}),
+            None => json!({"type":"sequence", "elements":[
+                {"type":"regex", "pattern":format!("[^\"\\n][^\\n]{{{0},{0}}}", shortest - 1)}, text]}),
+        };
+        let mut elements = vec![raw, as_json];
+        if shortest == 0 { elements.push(json!({"type":"const_string", "value":""})); }
+        return json!({"type":"or", "elements":elements});
+    }
+    // Raw text needs a branch that admits any string, and no branch in doubt.
+    let branches = schema.get("anyOf").and_then(Value::as_array).map_or(std::slice::from_ref(schema), Vec::as_slice);
+    let any_string = |branch: &Value| plain(branch) && schema_kinds(branch, branch, 0).is_none_or(|kinds| kinds.contains("string"));
+    if !branches.iter().any(any_string) || !branches.iter().all(|branch| plain(branch) || listed(branch).is_some()) {
+        return as_json;
+    }
+    if only_text {
+        return text;
+    }
+    // Raw `false` would be read as a boolean although only `true` is listed.
+    let words = branches.iter().filter_map(listed).flatten().collect::<Vec<_>>();
+    if words.contains(&json!(true)) != words.contains(&json!(false)) {
+        return as_json;
+    }
+    // Raw text must not start like a value of another admitted kind.
+    let starts: String = [("number", "\\-0-9"), ("array", "\\["), ("object", "{")].into_iter()
+        .filter(|(kind, _)| admits(kind)).map(|(_, starts)| starts).collect();
+    if starts.is_empty() {
+        return text;
+    }
+    json!({"type":"or", "elements":[as_json, {"type":"const_string", "value":""},
+        {"type":"sequence", "elements":[{"type":"regex", "pattern":format!("[^\\n{starts}]")}, text]}]})
+}
 
 /// XGrammar can widen unsupported JSON Schema assertions. Only hand it
 /// property schemas whose semantics this tool grammar can enforce.
@@ -39,6 +146,7 @@ fn check_property(schema: &Value) -> Result<()> {
                 | "minItems"
                 | "maxItems"
                 | "anyOf"
+                | "oneOf"
         )),
         "unsupported Qwen4 property schema"
     );
@@ -48,11 +156,19 @@ fn check_property(schema: &Value) -> Result<()> {
             "pattern outside regular-expression subset"
         );
     }
-    if let Some(branches) = obj.get("anyOf").and_then(Value::as_array) {
+    if obj.contains_key("oneOf") {
+        // The grammar takes any branch, which is the same if no two share a value.
+        let values = listed(schema).ok_or_else(|| anyhow::anyhow!("oneOf without listed values"))?;
         ensure!(
-            obj.keys().all(|k| matches!(
+            values.iter().enumerate().all(|(at, value)| !values[..at].contains(value)),
+            "oneOf with overlapping branches"
+        );
+    }
+    if let Some(branches) = obj.get("anyOf").or_else(|| obj.get("oneOf")).and_then(Value::as_array) {
+        ensure!(
+            obj.contains_key("anyOf") != obj.contains_key("oneOf") && obj.keys().all(|k| matches!(
                 k.as_str(),
-                "anyOf" | "title" | "description" | "default" | "examples" | "$comment"
+                "anyOf" | "oneOf" | "title" | "description" | "default" | "examples" | "$comment"
             )),
             "combined anyOf assertions"
         );
@@ -176,7 +292,7 @@ fn declared_parameters(name: &str, schema: &Map<String, Value>) -> Result<Value>
         );
         check_property(spec)?;
         let param = json!({"type":"tag", "begin":format!("<parameter={key}>\n"),
-            "content":{"type":"json_schema","json_schema":spec}, "end":"\n</parameter>\n"});
+            "content":value(spec), "end":"\n</parameter>\n"});
         elements.push(
             if required.is_some_and(|keys| keys.iter().any(|k| k == key)) {
                 param

@@ -25,12 +25,12 @@
 use super::Qwen4MoeEncoding;
 use crate::openai::chat::glm5::{GlmStop, processor::TextParser};
 use crate::openai::chat::stream_args::{ArgStream, name_is_readable};
-use crate::openai::tools::ToolGrammarOutcome;
+use crate::openai::tools::{ToolGrammarOutcome, schema_kinds};
 use anyhow::{Context, Result, bail};
 use deepseek_recipe::stream::OutputChunk;
 use indexmap::IndexMap;
 use regex::Regex;
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -41,7 +41,7 @@ pub(crate) const TOOL_CLOSE: u32 = 248059;
 const FUNCTION_PREFIX: &str = "<function=";
 const FUNCTION_END: &str = "</function>";
 const PARAMETER_PREFIX: &str = "<parameter=";
-const PARAMETER_END: &str = "\n</parameter>";
+pub(super) const PARAMETER_END: &str = "\n</parameter>";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -154,7 +154,24 @@ fn json_argument(raw: &RawValue, depth: usize) -> Result<Box<RawValue>> {
     Ok(RawValue::from_string(normalized)?)
 }
 
-fn parameter_value(text: &str) -> Result<Box<RawValue>> {
+/// The value a parameter's text stands for. Without a `schema` this is the
+/// official parser: JSON, else the text. Under a schema that admits strings,
+/// JSON counts only as a string or as another kind the schema admits, so a
+/// city named `12345` stays text.
+pub(super) fn parameter_value(text: &str, schema: Option<&Value>) -> Result<Box<RawValue>> {
+    if let Some(schema) = schema {
+        let kinds = schema_kinds(schema, schema, 0);
+        let admits = |kind| kinds.as_ref().is_none_or(|kinds| kinds.contains(kind));
+        if admits("string") {
+            let value = if text.trim() == text { serde_json::from_str::<&RawValue>(text).ok() } else { None };
+            return match value {
+                Some(raw) if admits(match raw.get().as_bytes()[0] {
+                    b'"' => "string", b'{' => "object", b'[' => "array", b't' | b'f' => "boolean", b'n' => "null", _ => "number",
+                }) => json_argument(raw, 0),
+                _ => Ok(RawValue::from_string(serde_json::to_string(text)?)?),
+            };
+        }
+    }
     if let Ok(raw) = serde_json::from_str::<&RawValue>(text) {
         return json_argument(raw, 0);
     }
@@ -177,18 +194,25 @@ fn parameter_value(text: &str) -> Result<Box<RawValue>> {
     Ok(RawValue::from_string(serde_json::to_string(text)?)?)
 }
 
-fn parse_call(body: &str) -> Result<OutputChunk> {
+/// `schemas` are the parameters of the tools whose call a grammar shaped.
+fn parse_call(body: &str, schemas: &BTreeMap<String, Value>) -> Result<OutputChunk> {
     let captures = CALL
         .captures(body)
         .context("invalid tool-call function/parameter markup")?;
     let mut args = IndexMap::new();
     for parameter in PARAM.captures_iter(&captures[2]) {
-        args.insert(parameter[1].to_owned(), parameter_value(&parameter[2])?);
+        args.insert(parameter[1].to_owned(), parameter_value(&parameter[2], parameter_schema(schemas, &captures[1], &parameter[1]))?);
     }
     Ok(OutputChunk::ToolCall {
         tool_name: captures[1].to_owned(),
         arguments: serde_json::to_string(&args)?,
     })
+}
+
+fn parameter_schema<'a>(schemas: &'a BTreeMap<String, Value>, tool: &str, key: &str) -> Option<&'a Value> {
+    let parameters = schemas.get(tool)?;
+    parameters.get("properties").and_then(|properties| properties.get(key))
+        .or_else(|| parameters.get("additionalProperties"))
 }
 
 pub struct OutputParser {
@@ -201,6 +225,7 @@ pub struct OutputParser {
     parallel: bool,
     stream_args: ArgStream,
     outcomes: BTreeMap<String, ToolGrammarOutcome>,
+    schemas: BTreeMap<String, Value>,
     stops: Vec<String>,
     visible: String,
     stopped: Option<GlmStop>,
@@ -226,6 +251,7 @@ impl OutputParser {
             parallel: true,
             stream_args: ArgStream::new(false),
             outcomes: BTreeMap::new(),
+            schemas: BTreeMap::new(),
             stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
             visible: String::new(),
             stopped: None,
@@ -260,6 +286,14 @@ impl OutputParser {
     ) -> Self {
         self.stream_args = ArgStream::new(stream_args);
         self.outcomes = outcomes;
+        self
+    }
+
+    /// The declared parameters by tool; they tell text from other values in the
+    /// calls of tools classified [`ToolGrammarOutcome::Constrained`] so far.
+    pub(in crate::openai) fn with_schemas(mut self, schemas: impl IntoIterator<Item = (String, Value)>) -> Self {
+        self.schemas = schemas.into_iter()
+            .filter(|(name, _)| self.outcomes.get(name) == Some(&ToolGrammarOutcome::Constrained)).collect();
         self
     }
 
@@ -458,7 +492,7 @@ impl OutputParser {
                 let end_pos = *scan_from + found;
                 let raw_slice = &self.call[*value_start..end_pos];
                 let raw_value = raw_slice.strip_suffix('\r').unwrap_or(raw_slice);
-                let canonical = parameter_value(raw_value)?;
+                let canonical = parameter_value(raw_value, parameter_schema(&self.schemas, &streaming.name, key))?;
                 if streaming.args.contains_key(key) {
                     bail!(
                         "duplicate parameter `{key}` in constrained Qwen4 tool call `{}`",
@@ -596,7 +630,7 @@ impl OutputParser {
                         }
                         debug_assert_eq!(
                             serde_json::to_string(&streaming.args).ok(),
-                            parse_call(&self.call).ok().and_then(|chunk| match chunk {
+                            parse_call(&self.call, &self.schemas).ok().and_then(|chunk| match chunk {
                                 OutputChunk::ToolCall {
                                     tool_name,
                                     arguments,
@@ -607,7 +641,7 @@ impl OutputParser {
                         self.stream_args.delta("}", &mut out);
                     }
                     CallState::Prefix { .. } | CallState::Hold => {
-                        match parse_call(&self.call) {
+                        match parse_call(&self.call, &self.schemas) {
                             Ok(call) => {
                                 let rejected = if let OutputChunk::ToolCall { tool_name, .. } = &call {
                                     if self
@@ -734,21 +768,36 @@ mod tests {
     #[test]
     fn python_json_arguments() {
         assert_eq!(
-            parameter_value("NaN in prose").unwrap().get(),
+            parameter_value("NaN in prose", None).unwrap().get(),
             r#""NaN in prose""#
         );
-        assert_eq!(parameter_value(r#"["NaN"]"#).unwrap().get(), r#"["NaN"]"#);
-        assert!(parameter_value(r#"{"n":-Infinity}"#).is_err());
-        assert!(parameter_value("1e999").is_err());
+        assert_eq!(parameter_value(r#"["NaN"]"#, None).unwrap().get(), r#"["NaN"]"#);
+        assert!(parameter_value(r#"{"n":-Infinity}"#, None).is_err());
+        assert!(parameter_value("1e999", None).is_err());
         let ordered = r#"{"b":1,"a":2,"b":3}"#;
-        assert_eq!(parameter_value(ordered).unwrap().get(), r#"{"b":3,"a":2}"#);
+        assert_eq!(parameter_value(ordered, None).unwrap().get(), r#"{"b":3,"a":2}"#);
         let nested = format!("{}1{}", "[".repeat(130), "]".repeat(130));
-        assert!(parameter_value(&nested).unwrap_err().to_string().contains("nesting"));
+        assert!(parameter_value(&nested, None).unwrap_err().to_string().contains("nesting"));
         let input = r#"{"n":0,"n":[18446744073709551615123]}"#;
         assert_eq!(
-            parameter_value(input).unwrap().get(),
+            parameter_value(input, None).unwrap().get(),
             r#"{"n":[18446744073709551615123]}"#
         );
+    }
+
+    #[test]
+    fn declared_strings_keep_text_that_looks_like_json() {
+        let read = |schema: Value, text: &str| parameter_value(text, Some(&schema)).unwrap().get().to_owned();
+        let string = serde_json::json!({"type": "string"});
+        for (text, value) in [("12345", r#""12345""#), ("true", r#""true""#), ("Paris", r#""Paris""#),
+            ("\"Paris\"", r#""Paris""#), ("{\"a\": 1}", r#""{\"a\": 1}""#), ("NaN", r#""NaN""#)] {
+            assert_eq!(read(string.clone(), text), value, "{text}");
+        }
+        let optional = serde_json::json!({"type": ["string", "null"]});
+        assert_eq!((read(optional.clone(), "null"), read(optional.clone(), "\"null\""), read(optional, "7")),
+            ("null".into(), r#""null""#.into(), r#""7""#.into()));
+        assert_eq!(read(serde_json::json!({}), "7"), "7");
+        assert_eq!(read(serde_json::json!({"type": "integer"}), "7"), "7");
     }
 
     fn bytes(s: &str) -> Vec<u32> {
@@ -1325,7 +1374,7 @@ mod tests {
         let close_fn = "\n</function>\n";
         let full_body = format!("{header}{p1}{p2}{close_fn}");
 
-        let expected = parse_call(&full_body).expect("buffered parse_call succeeds");
+        let expected = parse_call(&full_body, &BTreeMap::new()).expect("buffered parse_call succeeds");
         let OutputChunk::ToolCall {
             tool_name: expected_name,
             arguments: expected_args,
@@ -1459,7 +1508,7 @@ mod tests {
                 let OutputChunk::ToolCall {
                     tool_name: exp_name,
                     arguments: exp_args,
-                } = parse_call(&full_body).expect("buffered parse_call succeeds")
+                } = parse_call(&full_body, &BTreeMap::new()).expect("buffered parse_call succeeds")
                 else {
                     panic!("expected ToolCall chunk");
                 };
@@ -1541,7 +1590,7 @@ mod tests {
             let OutputChunk::ToolCall {
                 tool_name: exp_name,
                 arguments: exp_args,
-            } = parse_call(&full_body).expect("buffered parse_call succeeds")
+            } = parse_call(&full_body, &BTreeMap::new()).expect("buffered parse_call succeeds")
             else {
                 panic!("expected ToolCall chunk");
             };

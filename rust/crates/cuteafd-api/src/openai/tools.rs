@@ -32,16 +32,19 @@ impl Selection {
 /// Tool-call markup a model family emits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolSyntax {
-    /// DeepSeek V4/V4.1 `<｜DSML｜ calls>` blocks (engine-side schema grammar).
+    /// DeepSeek V4.1 `<｜DSML｜ calls>` blocks (engine-side schema grammar).
     Dsml,
+    /// DeepSeek V4 `<｜DSML｜tool_calls>` blocks: V4.1's form with other tag names.
+    DsmlV4,
     /// GLM `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`
-    /// (XGrammar's native `glm_xml` JSON-schema style, as glmrt served it).
     GlmXml,
+    /// Ling: GLM's tags, each on its own line.
+    LingXml,
     /// Qwen3-Coder `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`
-    /// (XGrammar's `qwen_xml` style, as its `qwen_3_5` structural tag).
-    QwenXml,
+    /// with the line breaks of the checkpoint's own template.
+    QwenXml(super::chat::qwen4::CallForm),
     Qwen4Moe,
-    /// Kimi XTML; assisted decoding uses its native JSON-object call form.
+    /// Kimi XTML, one typed `<|open|>argument` per argument.
     KimiXtml,
     /// Muse `<atem:function_calls>` in a tool-addressed message
     /// (`muse_tool_schema`, the project's native atem parameter grammar).
@@ -51,14 +54,14 @@ pub(super) enum ToolSyntax {
     /// MiniMax namespaced recursive XML; never another family's grammar.
     MiniMaxXml,
     /// Inkling native channel containing {name, args}.
-    InklingJson,
+    InklingJson { sort_nested: bool },
     /// Ergo <ctrl3>{"name":...,"arguments":{...}}<ctrl4>, repeated calls.
     ErgoJson,
     /// Hy4 / Hy4-flash `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`
     /// delimited by resolved added-token IDs so XGrammar never allows BPE-spelled XML tags.
     Hy4Xml(super::chat::hy4_flash::Hy4ToolTokens),
     /// ERNIE `<ernie:tool_call>\n<invoke name="NAME"><parameter name="k">v</parameter></invoke>\n</ernie:tool_call>`:
-    /// raw string values, JSON otherwise (XGrammar's `minimax_xml` parameter style).
+    /// raw string values, JSON otherwise.
     ErnieXml,
 }
 
@@ -95,6 +98,8 @@ pub(super) struct ToolConstraints {
     pub format: Option<Value>,
     /// Free text until a call trigger, then tool calls only.
     pub triggered: Option<Value>,
+    /// What the template writes between the reasoning and a call without text.
+    pub after_reasoning: &'static str,
     parallel: bool,
     outcomes: BTreeMap<String, ToolGrammarOutcome>,
     validators: BTreeMap<String, Option<jsonschema::JSONSchema>>,
@@ -164,8 +169,8 @@ fn minimax_schema_supported(schema: &Value) -> bool {
     true
 }
 
-/// JSON kinds a schema admits (`None`: any), for ERNIE's raw/JSON parameters.
-fn ernie_kinds(schema: &Value, root: &Value, depth: usize) -> Option<std::collections::BTreeSet<&'static str>> {
+/// JSON kinds a schema admits (`None`: any), for parameters written raw or as JSON.
+pub(crate) fn schema_kinds(schema: &Value, root: &Value, depth: usize) -> Option<std::collections::BTreeSet<&'static str>> {
     let kind = |value: &Value| match value {
         Value::Null => "null", Value::Bool(_) => "boolean", Value::Number(_) => "number",
         Value::String(_) => "string", Value::Array(_) => "array", Value::Object(_) => "object",
@@ -176,7 +181,7 @@ fn ernie_kinds(schema: &Value, root: &Value, depth: usize) -> Option<std::collec
         _ => return None,
     };
     if let Some(target) = object.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix('#')).and_then(|r| root.pointer(r)) {
-        return ernie_kinds(target, root, depth + 1);
+        return schema_kinds(target, root, depth + 1);
     }
     if let Some(value) = object.get("const") { return Some([kind(value)].into()); }
     if let Some(values) = object.get("enum").and_then(Value::as_array) { return Some(values.iter().map(kind).collect()); }
@@ -188,12 +193,12 @@ fn ernie_kinds(schema: &Value, root: &Value, depth: usize) -> Option<std::collec
     for key in ["anyOf", "oneOf"] {
         if let Some(branches) = object.get(key).and_then(Value::as_array) {
             let mut kinds = std::collections::BTreeSet::new();
-            for branch in branches { kinds.extend(ernie_kinds(branch, root, depth + 1)?); }
+            for branch in branches { kinds.extend(schema_kinds(branch, root, depth + 1)?); }
             return Some(kinds);
         }
     }
     if let Some(branches) = object.get("allOf").and_then(Value::as_array) {
-        return branches.iter().filter_map(|branch| ernie_kinds(branch, root, depth + 1))
+        return branches.iter().filter_map(|branch| schema_kinds(branch, root, depth + 1))
             .reduce(|kinds, other| kinds.intersection(&other).copied().collect());
     }
     None
@@ -210,7 +215,7 @@ fn name_kind(name: &str) -> &'static str {
 /// declared parameter that admits a string beside another kind (or anything).
 fn ernie_unresolvable(parameters: &Value) -> Option<String> {
     let properties = parameters.get("properties").and_then(Value::as_object)?;
-    properties.iter().find(|(_, property)| ernie_kinds(property, parameters, 0)
+    properties.iter().find(|(_, property)| schema_kinds(property, parameters, 0)
         .is_none_or(|kinds| kinds.contains("string") && kinds.len() > 1)).map(|(name, _)| name.clone())
 }
 
@@ -235,6 +240,64 @@ fn ernie_grammar_schema(parameters: &Value) -> Value {
     object.insert("additionalProperties".into(), json!(false));
     object.remove("patternProperties");
     schema
+}
+
+/// `value` with the keys of all its objects sorted.
+fn sorted_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut sorted: Vec<_> = object.iter().map(|(key, value)| (key.clone(), sorted_keys(value))).collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(sorted.into_iter().collect())
+        }
+        Value::Array(values) => values.iter().map(sorted_keys).collect(),
+        other => other.clone(),
+    }
+}
+
+/// `schema` with its properties in the order of a template that sorts a call's
+/// arguments; with `nested`, also the objects inside them.
+pub(super) fn sorted_properties(schema: &Value, nested: bool) -> Value {
+    match schema {
+        Value::Object(object) => Value::Object(object.iter().map(|(key, value)| (key.clone(), match (key.as_str(), value) {
+            ("enum" | "const", value) if nested => sorted_keys(value),
+            ("enum" | "const" | "default" | "examples", value) => value.clone(),
+            ("properties", Value::Object(properties)) => {
+                let mut sorted: Vec<_> = properties.iter().collect();
+                sorted.sort_by_key(|(name, _)| *name);
+                Value::Object(sorted.into_iter().map(|(name, value)| (name.clone(), if nested { sorted_properties(value, nested) } else { value.clone() })).collect())
+            }
+            (_, value) if nested => sorted_properties(value, nested),
+            (_, value) => value.clone(),
+        })).collect()),
+        Value::Array(values) => values.iter().map(|value| sorted_properties(value, nested)).collect(),
+        other => other.clone(),
+    }
+}
+
+/// Hy4's arguments: declared names with values of their type for a strict tool, any others where the schema has room.
+fn hy4_arguments(tokens: &super::chat::hy4_flash::Hy4ToolTokens, strict: bool, parameters: &Value) -> Value {
+    use super::chat::hy4_flash::{ARG_KEY_CLOSE, ARG_KEY_OPEN, ARG_VALUE_CLOSE, ARG_VALUE_OPEN, TOOL_CALLS_CLOSE, TOOL_CALL_CLOSE};
+    let part = |[begin, end]: [u32; 2], content: Value| json!({"type":"tag", "begin":{"type":"token", "token":begin},
+        "content":content, "end":{"type":"token", "token":end}});
+    // The markers are single tokens; a value must not spell one in pieces.
+    let text = json!({"type":"any_text", "excludes":[ARG_KEY_OPEN, ARG_KEY_CLOSE, ARG_VALUE_OPEN, ARG_VALUE_CLOSE,
+        TOOL_CALL_CLOSE, TOOL_CALLS_CLOSE]});
+    let pair = |key: Value, value: Value| json!({"type":"sequence", "elements":[part(tokens.arg_key, key), part(tokens.arg_value, value)]});
+    let declared = parameters.get("properties").and_then(Value::as_object).filter(|_| strict);
+    let mut pairs: Vec<Value> = declared.into_iter().flatten().map(|(name, schema)| {
+        let text_value = schema_kinds(schema, parameters, 0).is_none_or(|kinds| kinds.contains("string"))
+            || schema.to_string().contains("\"$ref\"");
+        pair(json!({"type":"const_string", "value":name}), if text_value { text.clone() }
+            else { json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":schema}) })
+    }).collect();
+    if declared.is_none() || parameters.get("additionalProperties") != Some(&json!(false)) {
+        pairs.push(pair(json!({"type":"regex", "pattern":"[^<\\s]+"}), text.clone()));
+    }
+    match pairs.len() {
+        0 => json!({"type":"const_string", "value":""}),
+        _ => json!({"type":"star", "content":{"type":"or", "elements":pairs}}),
+    }
 }
 
 impl ToolConstraints {
@@ -263,10 +326,16 @@ impl ToolConstraints {
                         decoder cannot tell apart under constrained decoding; give it one type", tool.name);
                 }
             }
-            let schema = if syntax == ToolSyntax::ErnieXml { ernie_grammar_schema(&tool.parameters) }
-                else if strict || syntax == ToolSyntax::MiniMaxXml { tool.parameters.clone() }
+            // The validator compares constant objects in key order, so it needs the template's order too.
+            let parameters = match syntax {
+                ToolSyntax::ErnieXml => sorted_properties(&tool.parameters, true),
+                ToolSyntax::InklingJson { sort_nested } => sorted_properties(&tool.parameters, sort_nested),
+                _ => tool.parameters.clone(),
+            };
+            let schema = if syntax == ToolSyntax::ErnieXml { ernie_grammar_schema(&parameters) }
+                else if strict || syntax == ToolSyntax::MiniMaxXml { parameters.clone() }
                 else { json!({"type":"object", "additionalProperties":true}) };
-            let validator = if strict { Some(super::constraints::compile_schema(&tool.parameters)
+            let validator = if strict { Some(super::constraints::compile_schema(&parameters)
                 .with_context(|| format!("invalid parameters for tool {}", tool.name))?) } else { None };
             validators.insert(tool.name.clone(), validator);
             let mut outcome = if optional_minimax_fallback {
@@ -282,19 +351,19 @@ impl ToolConstraints {
                         json!({"type":"object"})
                     } else { schema };
                     json!({"type":"tag", "begin":"<ctrl3>",
-                        "content":{"type":"ds41_json_schema", "strict":true, "json_schema":{
+                        "content":{"type":"ds41_json_schema", "strict":true, "separators":[",", ":"], "json_schema":{
                             "type":"object", "properties":{"name":{"const":tool.name}, "arguments":args},
                             "required":["name","arguments"], "additionalProperties":false}},
                         "end":"<ctrl4>"})
                 }
-                ToolSyntax::InklingJson => {
+                ToolSyntax::InklingJson { .. } => {
                     // xgrammar v0.2.3 widens multi-branch allOf to any JSON.
                     // Explicit parameter schemas are already validated as objects;
                     // only the absent-parameters {} default needs its native type.
                     let args = if schema.get("type").is_none() { json!({"type":"object"}) } else { schema };
                     json!({"type":"tag",
                         "begin":format!("<|message_model|>{}<|content_invoke_tool_json|>", tool.name),
-                        "content":{"type":"ds41_json_schema", "strict":true, "json_schema":{
+                        "content":{"type":"ds41_json_schema", "strict":true, "separators":[",", ":"], "json_schema":{
                             "type":"object", "properties":{"name":{"const":tool.name}, "args":args},
                             "required":["name", "args"], "additionalProperties":false}},
                         "end":"<|end_message|>"})
@@ -307,36 +376,45 @@ impl ToolConstraints {
                     "begin":format!("<|open|>call tool=\"{}\" index=\"", tool.name.replace('&', "&amp;").replace('"', "&quot;")),
                     "content":{"type":"sequence", "elements":[
                         {"type":"regex", "pattern":"[1-9][0-9]*"},
-                        {"type":"const_string", "value":"\"<|sep|><|open|>json type=\"object\"<|sep|>"},
-                        {"type":"ds41_json_schema", "strict":strict, "json_schema":schema},
-                        {"type":"const_string", "value":"<|close|>json<|sep|>"}]},
+                        {"type":"const_string", "value":"\"<|sep|>"},
+                        {"type":"template_tool_schema", "style":"kimi", "strict":strict, "json_schema":schema}]},
                     "end":"<|close|>call<|sep|>"}),
-                ToolSyntax::Dsml => json!({"type":"tag", "begin":format!("<｜DSML｜ invoke name=\"{}\">", tool.name),
+                ToolSyntax::Dsml => json!({"type":"tag", "begin":format!("<｜DSML｜ invoke name=\"{}\">\n", tool.name),
                     "content":{"type":"ds41_tool_schema", "strict":strict, "json_schema":schema},
                     "end":"</｜DSML｜ invoke>"}),
-                ToolSyntax::GlmXml => {
+                ToolSyntax::DsmlV4 => json!({"type":"tag", "begin":format!("<｜DSML｜invoke name=\"{}\">\n", tool.name),
+                    "content":{"type":"ds4_tool_schema", "strict":strict, "json_schema":schema},
+                    "end":"</｜DSML｜invoke>"}),
+                ToolSyntax::GlmXml | ToolSyntax::LingXml => {
                     // An absent parameter schema converts to `{}`; glmrt
                     // constrained such tools to zero arguments.
                     let schema = if strict && schema.as_object().is_some_and(|object| object.is_empty()) {
                         json!({"type":"object", "properties":{}, "required":[], "additionalProperties":false})
                     } else { schema };
-                    json!({"type":"tag", "begin":format!("<tool_call>{}", tool.name),
-                        "content":{"type":"json_schema", "json_schema":schema, "style":"glm_xml", "any_order":false},
+                    let (style, line) = if syntax == ToolSyntax::LingXml { ("ling", "\n") } else { ("glm", "") };
+                    json!({"type":"tag", "begin":format!("<tool_call>{}{line}", tool.name),
+                        "content":{"type":"template_tool_schema", "style":style, "strict":strict, "json_schema":schema},
                         "end":"</tool_call>"})
                 }
                 ToolSyntax::ErnieXml => json!({"type":"tag", "begin":format!("<invoke name=\"{}\">", tool.name),
-                    "content":{"type":"json_schema", "json_schema":schema, "style":"minimax_xml", "any_order":false},
+                    "content":{"type":"template_tool_schema", "style":"ernie", "strict":true, "json_schema":schema},
                     "end":"</invoke>"}),
-                ToolSyntax::Hy4Xml(_) => {
-                    // Hy4 uses a token-delimited tag regex rather than a JSON-schema argument grammar.
+                ToolSyntax::Hy4Xml(tokens) => {
+                    // The parser trims names.
+                    let names = tool.parameters.get("properties").and_then(Value::as_object).filter(|_| strict);
+                    if let Some((name, _)) = names.into_iter().flatten().find(|(name, _)| name.is_empty() || name.trim() != name.as_str()) {
+                        anyhow::bail!("tool {}: a parameter name is empty or has blanks around it: {name:?}", tool.name);
+                    }
+                    // The grammar knows each argument's form, not which ones a call needs.
                     if constrained {
                         outcome = ToolGrammarOutcome::Fallback;
                     }
-                    json!({"type":"const_string", "value":tool.name})
+                    json!({"type":"sequence", "elements":[{"type":"const_string", "value":tool.name},
+                        hy4_arguments(&tokens, strict, &tool.parameters)]})
                 }
                 // The JSON object closes the call: the next call, or the end of the turn, follows it.
                 ToolSyntax::MistralCalls => json!({"type":"tag", "begin":format!("[TOOL_CALLS]{}[ARGS]", tool.name),
-                    "content":{"type":"ds41_json_schema", "strict":strict, "json_schema":schema}, "end":""}),
+                    "content":{"type":"ds41_json_schema", "strict":strict, "separators":[", ", ": "], "json_schema":schema}, "end":""}),
                 ToolSyntax::Qwen4Moe if constrained => {
                     let built = super::chat::qwen4_moe::grammar::function(&tool.name, &tool.parameters)?;
                     if !built.constrained {
@@ -345,9 +423,10 @@ impl ToolConstraints {
                     built.format
                 }
                 ToolSyntax::Qwen4Moe => Value::Null,
-                ToolSyntax::QwenXml => json!({"type":"tag", "begin":format!("<tool_call>\n<function={}>\n", tool.name),
-                    "content":{"type":"json_schema", "json_schema":schema, "style":"qwen_xml", "any_order":false},
-                    "end":"\n</function>\n</tool_call>"}),
+                ToolSyntax::QwenXml(form) => json!({"type":"tag",
+                    "begin":format!("<tool_call>{0}<function={1}>{0}", form.line, tool.name),
+                    "content":{"type":"template_tool_schema", "style":form.style, "strict":strict, "json_schema":schema},
+                    "end":format!("</function>{}</tool_call>", form.line)}),
                 // One tool message (the template's render_atem), opened after `<|start|>assistant`.
                 ToolSyntax::MuseAtem => json!({"type":"tag",
                     "begin":format!(" to={}<|message|><atem:function_calls>\n<atem:invoke name=\"{}\">\n",
@@ -357,8 +436,9 @@ impl ToolConstraints {
             });
             outcomes.insert(tool.name.clone(), outcome);
         }
+        let after_reasoning = if let ToolSyntax::QwenXml(form) = syntax { form.after_reasoning } else { "" };
         if optional_minimax_fallback || !(assistance || strict_requested || required) {
-            return Ok(Some(Self { required, format: None, triggered: None, parallel, outcomes, validators }));
+            return Ok(Some(Self { required, format: None, triggered: None, after_reasoning, parallel, outcomes, validators }));
         }
         let (format, triggered) = match syntax {
             ToolSyntax::ErgoJson => (
@@ -367,7 +447,7 @@ impl ToolConstraints {
                 json!({"type":"triggered_tags", "triggers":["<ctrl3>"], "tags":tags, "at_least_one":false,
                     "stop_after_first":!parallel}),
             ),
-            ToolSyntax::InklingJson => {
+            ToolSyntax::InklingJson { .. } => {
                 let calls = json!({"type":"tags_with_separator", "tags":tags, "separator":"",
                     "at_least_one":true, "stop_after_first":!parallel});
                 (calls.clone(), calls)
@@ -396,47 +476,27 @@ impl ToolConstraints {
                 // XTML response composition owns the optional/required branch.
                 (calls.clone(), calls)
             }
-            ToolSyntax::Dsml => {
-                let calls = json!({"type":"tag",
-                    "begin":"<｜DSML｜ calls>",
-                    "content":{"type":"sequence", "elements":[
-                        {"type":"regex", "pattern":"[ \\n\\t]{0,16}"},
-                        {"type":"tags_with_separator", "tags":tags, "separator":"\n", "at_least_one":true, "stop_after_first":!parallel},
-                        {"type":"regex", "pattern":"[ \\n\\t]{0,16}"}]},
-                    "end":"</｜DSML｜ calls>"});
-                let triggered = json!({"type":"triggered_tags", "triggers":["<｜DSML｜ calls>"],
-                    "tags":[calls.clone()], "at_least_one":false, "stop_after_first":true});
-                (calls, triggered)
+            ToolSyntax::Dsml | ToolSyntax::DsmlV4 => {
+                let block = if syntax == ToolSyntax::Dsml { "｜DSML｜ calls" } else { "｜DSML｜tool_calls" };
+                // An empty line comes before the block, with or without text; free text brings its own.
+                let calls = |gap: &str| json!({"type":"tag", "begin":format!("{gap}<{block}>\n"),
+                    "content":{"type":"tags_with_separator", "tags":tags, "separator":"\n", "at_least_one":true, "stop_after_first":!parallel},
+                    "end":format!("\n</{block}>")});
+                let triggered = json!({"type":"triggered_tags", "triggers":[format!("<{block}>")],
+                    "tags":[calls("")], "at_least_one":false, "stop_after_first":true});
+                (calls("\n\n"), triggered)
             }
-            ToolSyntax::GlmXml => (
-                json!({"type":"tags_with_separator", "tags":tags, "separator":"", "at_least_one":true,
+            ToolSyntax::GlmXml | ToolSyntax::LingXml => (
+                json!({"type":"tags_with_separator", "tags":tags, "separator":if syntax == ToolSyntax::LingXml { "\n" } else { "" }, "at_least_one":true,
                     "stop_after_first":!parallel}),
                 json!({"type":"triggered_tags", "triggers":["<tool_call>"], "tags":tags, "at_least_one":false,
                     "stop_after_first":!parallel}),
             ),
             ToolSyntax::Hy4Xml(tokens) => {
                 use super::chat::hy4_flash::{TOOL_CALLS_OPEN, TOOL_CALL_OPEN};
-                let names = if tags.len() == 1 {
-                    tags.into_iter().next().expect("non-empty tools")
-                } else {
-                    json!({"type":"or", "elements":tags})
-                };
-                let arg_pair = json!({"type":"sequence", "elements":[
-                    {"type":"tag",
-                        "begin":{"type":"token", "token":tokens.arg_key[0]},
-                        "content":{"type":"regex", "pattern":"[^<]+"},
-                        "end":{"type":"token", "token":tokens.arg_key[1]}},
-                    {"type":"tag",
-                        "begin":{"type":"token", "token":tokens.arg_value[0]},
-                        "content":{"type":"regex", "pattern":"[^<]*"},
-                        "end":{"type":"token", "token":tokens.arg_value[1]}},
-                ]});
                 let call = json!({"type":"tag",
                     "begin":{"type":"token", "token":tokens.tool_call[0]},
-                    "content":{"type":"sequence", "elements":[
-                        names,
-                        {"type":"star", "content":arg_pair},
-                    ]},
+                    "content":{"type":"or", "elements":tags},
                     "end":{"type":"token", "token":tokens.tool_call[1]}});
                 let calls_content = if parallel {
                     json!({"type":"plus", "content":call})
@@ -474,14 +534,14 @@ impl ToolConstraints {
                     "stop_after_first":!parallel}),
             ),
             ToolSyntax::Qwen4Moe => super::chat::qwen4_moe::grammar::calls(tags, parallel),
-            ToolSyntax::QwenXml => (
-                json!({"type":"tags_with_separator", "tags":tags, "separator":"\n", "at_least_one":true,
+            ToolSyntax::QwenXml(form) => (
+                json!({"type":"tags_with_separator", "tags":tags, "separator":form.separator, "at_least_one":true,
                     "stop_after_first":!parallel}),
-                json!({"type":"triggered_tags", "triggers":["<tool_call>\n<function="], "tags":tags,
+                json!({"type":"triggered_tags", "triggers":[format!("<tool_call>{}<function=", form.line)], "tags":tags,
                     "at_least_one":false, "stop_after_first":!parallel}),
             ),
         };
-        Ok(Some(Self { required, format: Some(format), triggered: Some(triggered), parallel, outcomes, validators }))
+        Ok(Some(Self { required, format: Some(format), triggered: Some(triggered), after_reasoning, parallel, outcomes, validators }))
     }
 
     /// Grammar outcome for a declared tool, or `None` if undeclared.
@@ -822,9 +882,11 @@ mod tests {
     #[test]
     fn zero_argument_tags_keep_other_family_delimiters() {
         for (syntax, begin, end) in [
-            (ToolSyntax::Dsml, "<｜DSML｜ invoke name=\"refresh\">", "</｜DSML｜ invoke>"),
+            (ToolSyntax::Dsml, "<｜DSML｜ invoke name=\"refresh\">\n", "</｜DSML｜ invoke>"),
+            (ToolSyntax::DsmlV4, "<｜DSML｜invoke name=\"refresh\">\n", "</｜DSML｜invoke>"),
             (ToolSyntax::GlmXml, "<tool_call>refresh", "</tool_call>"),
-            (ToolSyntax::QwenXml, "<tool_call>\n<function=refresh>\n", "\n</function>\n</tool_call>"),
+            (ToolSyntax::LingXml, "<tool_call>refresh\n", "</tool_call>"),
+            (ToolSyntax::QwenXml(Default::default()), "<tool_call>\n<function=refresh>\n", "</function>\n</tool_call>"),
             (ToolSyntax::KimiXtml, "<|open|>call tool=\"refresh\" index=\"", "<|close|>call<|sep|>"),
             (ToolSyntax::MistralCalls, "[TOOL_CALLS]refresh[ARGS]", ""),
         ] {
@@ -833,8 +895,7 @@ mod tests {
             let constraints = ToolConstraints::new(&[tool], ToolChoice::Auto, true, false, true, syntax).unwrap().unwrap();
             let format = constraints.format.as_ref().unwrap();
             let tags = match syntax {
-                ToolSyntax::Dsml => &format["content"]["elements"][1]["tags"],
-                ToolSyntax::KimiXtml => &format["content"]["tags"],
+                ToolSyntax::Dsml | ToolSyntax::DsmlV4 | ToolSyntax::KimiXtml => &format["content"]["tags"],
                 _ => &format["tags"],
             };
             assert_eq!(tags[0]["begin"].as_str().unwrap().as_bytes(), begin.as_bytes(), "{syntax:?}");
@@ -1010,7 +1071,8 @@ mod tests {
 
     #[test]
     fn hy4_xml_constraints_emit_resolved_token_ids_never_raw_xml_strings() {
-        use super::super::chat::hy4_flash::Hy4ToolTokens;
+        use super::super::chat::hy4_flash::{Hy4ToolTokens, ARG_KEY_CLOSE, ARG_KEY_OPEN, ARG_VALUE_CLOSE, ARG_VALUE_OPEN,
+            TOOL_CALLS_CLOSE, TOOL_CALL_CLOSE};
 
         let custom = Hy4ToolTokens {
             tool_calls: [300_035, 300_036],
@@ -1048,8 +1110,10 @@ mod tests {
             let format = tc.format.as_ref().expect("required format");
             let triggered = tc.triggered.as_ref().expect("triggered format");
 
-            // No raw Hy4 XML tag strings anywhere in the serialized calls grammar.
-            let serialized = format.to_string();
+            // Raw Hy4 XML tag strings only where a text value must not spell them.
+            let excluded = format!("\"excludes\":{}", json!([ARG_KEY_OPEN, ARG_KEY_CLOSE, ARG_VALUE_OPEN, ARG_VALUE_CLOSE,
+                TOOL_CALL_CLOSE, TOOL_CALLS_CLOSE]));
+            let serialized = format.to_string().replace(&excluded, "");
             for raw in [
                 "<tool_calls:opensource>",
                 "</tool_calls:opensource>",
@@ -1082,29 +1146,23 @@ mod tests {
             assert_eq!(call["begin"], json!({"type":"token","token":custom.tool_call[0]}));
             assert_eq!(call["end"], json!({"type":"token","token":custom.tool_call[1]}));
 
+            // One branch per tool: its name, then its <arg_key>/<arg_value> pairs, also by token IDs.
             let elements = call["content"]["elements"].as_array().unwrap();
-            assert_eq!(elements.len(), 2);
-            if tools.len() == 1 {
-                assert_eq!(elements[0], json!({"type":"const_string","value":"get_weather"}));
-            } else {
-                assert_eq!(
-                    elements[0],
-                    json!({"type":"or","elements":[
-                        {"type":"const_string","value":"get_weather"},
-                        {"type":"const_string","value":"get_time"},
-                    ]})
-                );
+            assert_eq!(elements.len(), tools.len());
+            for (branch, tool) in elements.iter().zip(&tools) {
+                assert_eq!(branch["elements"][0], json!({"type":"const_string","value":tool.name}));
+                assert_eq!(branch["elements"][1]["type"], "star");
             }
-
-            // Inner <arg_key>/<arg_value> pairs also use token IDs.
-            let arg_pair = &elements[1]["content"]["elements"];
-            assert_eq!(elements[1]["type"], "star");
-            assert_eq!(arg_pair[0]["begin"], json!({"type":"token","token":custom.arg_key[0]}));
-            assert_eq!(arg_pair[0]["content"], json!({"type":"regex","pattern":"[^<]+"}));
-            assert_eq!(arg_pair[0]["end"], json!({"type":"token","token":custom.arg_key[1]}));
-            assert_eq!(arg_pair[1]["begin"], json!({"type":"token","token":custom.arg_value[0]}));
-            assert_eq!(arg_pair[1]["content"], json!({"type":"regex","pattern":"[^<]*"}));
-            assert_eq!(arg_pair[1]["end"], json!({"type":"token","token":custom.arg_value[1]}));
+            let pairs = &elements[0]["elements"][1]["content"]["elements"];
+            for (pair, key) in [(&pairs[0], json!({"type":"const_string","value":"city"})), (&pairs[1], json!({"type":"regex","pattern":"[^<\\s]+"}))] {
+                let [name, value] = pair["elements"].as_array().unwrap().as_slice() else { panic!("{pair}") };
+                assert_eq!(name["begin"], json!({"type":"token","token":custom.arg_key[0]}));
+                assert_eq!(name["content"], key);
+                assert_eq!(name["end"], json!({"type":"token","token":custom.arg_key[1]}));
+                assert_eq!(value["begin"], json!({"type":"token","token":custom.arg_value[0]}));
+                assert_eq!(value["content"]["type"], "any_text");
+                assert_eq!(value["end"], json!({"type":"token","token":custom.arg_value[1]}));
+            }
 
             // Optional auto branch pairs `any_text` excluding both XML openers with
             // `optional(calls)` so spelled openers are refused while canonical
@@ -1508,7 +1566,7 @@ mod tests {
             },
             TextFamilyCase {
                 name: "qwen4_lfm3",
-                syntax: ToolSyntax::QwenXml,
+                syntax: ToolSyntax::QwenXml(Default::default()),
                 valid_call: "<tool_call>\n<function=weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>",
                 post_stop_calls: "<tool_call>\n<function=weather>\n<parameter=city>\nLA\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=bogus>\n</function>\n</tool_call>",
                 inline_stop_marker: Some("<|im_end|>"),
@@ -1524,7 +1582,7 @@ mod tests {
             },
             TextFamilyCase {
                 name: "step5",
-                syntax: ToolSyntax::QwenXml,
+                syntax: ToolSyntax::QwenXml(Default::default()),
                 valid_call: "</think><tool_call>\n<function=weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>",
                 post_stop_calls: "<tool_call>\n<function=weather>\n<parameter=city>\nLA\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=bogus>\n</function>\n</tool_call>",
                 inline_stop_marker: Some("<|im_end|>"),
@@ -1589,7 +1647,7 @@ mod tests {
             },
             TextFamilyCase {
                 name: "inkling2",
-                syntax: ToolSyntax::InklingJson,
+                syntax: ToolSyntax::InklingJson { sort_nested: true },
                 valid_call: "<|message_model|><|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"city\":\"NYC\"}}<|end_message|>",
                 post_stop_calls: "<|message_model|><|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"city\":\"LA\"}}<|end_message|><|message_model|><|content_invoke_tool_json|>{\"name\":\"bogus\",\"args\":{}}<|end_message|><|message_model|><|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"city\":123}}<|end_message|>",
                 inline_stop_marker: Some(super::super::chat::inkling2::EOS),

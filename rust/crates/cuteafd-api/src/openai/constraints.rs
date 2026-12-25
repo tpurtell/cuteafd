@@ -41,9 +41,15 @@ pub(super) fn response_constraint(format: Option<Value>, tools: Option<&super::t
         }
         _ => anyhow::bail!("unsupported response_format type"),
     };
+    let calls = |tools: &super::tools::ToolConstraints| {
+        let calls = tools.format.clone().expect("filtered");
+        // Without reasoning the prompt already ends with the gap.
+        if close.is_none() || tools.after_reasoning.is_empty() { return calls; }
+        json!({"type":"sequence", "elements":[{"type":"const_string", "value":tools.after_reasoning}, calls]})
+    };
     let content = match (content, tools.filter(|t| t.format.is_some())) {
-        (Some(answer), Some(tools)) if !tools.required => json!({"type":"or", "elements":[answer, tools.format.clone()]}),
-        (_, Some(tools)) if tools.required => tools.format.clone().expect("filtered"),
+        (Some(answer), Some(tools)) if !tools.required => json!({"type":"or", "elements":[answer, calls(tools)]}),
+        (_, Some(tools)) if tools.required => calls(tools),
         (None, Some(tools)) => tools.triggered.clone().expect("tool formats come in pairs"),
         (Some(answer), _) => answer,
         (None, None) => return Ok(None),

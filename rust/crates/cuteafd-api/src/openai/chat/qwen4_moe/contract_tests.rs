@@ -1073,7 +1073,7 @@ mod http_streaming_tests {
 
         // 2. Complete INVALID Call 0 + truncated Call 1 at `length` MUST still be rejected.
         let mut invalid_then_cut = call_tokens(
-            "\n<function=weather>\n<parameter=city>\n42\n</parameter>\n</function>\n",
+            "\n<function=weather>\n<parameter=big>\n7\n</parameter>\n</function>\n",
             true,
         );
         invalid_then_cut.extend(call_tokens(
@@ -1349,7 +1349,7 @@ mod http_streaming_tests {
         let invalid_cases: Vec<(&str, Vec<u32>, bool, bool)> = vec![
             (
                 "complete-constrained-schema-invalid",
-                call_tokens("\n<function=weather>\n<parameter=city>\n123\n</parameter>\n</function>\n", true),
+                call_tokens("\n<function=weather>\n<parameter=big>\n7\n</parameter>\n</function>\n", true),
                 true,
                 false,
             ),

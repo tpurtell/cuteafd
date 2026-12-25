@@ -2,6 +2,7 @@
 #include "xgrammar_v41_tools.h"
 #include "xgrammar_muse_tools.h"
 #include "xgrammar_minimax_tools.h"
+#include "xgrammar_template_tools.h"
 
 #include <dlpack/dlpack.h>
 #include <picojson.h>
@@ -58,8 +59,8 @@ picojson::value ParseJSON(const std::string& text, const char* label) {
   return value;
 }
 
-// Project-owned structural node: preserve strictness and bounded whitespace
-// when composing a response schema with reasoning or tool alternatives.
+// Project-owned structural nodes: preserve strictness and blanks when
+// composing a response or tool schema with reasoning or tool alternatives.
 void ExpandResponseSchemas(picojson::value& node) {
   if (node.is<picojson::array>()) {
     for (auto& child : node.get<picojson::array>()) ExpandResponseSchemas(child);
@@ -68,25 +69,34 @@ void ExpandResponseSchemas(picojson::value& node) {
   if (!node.is<picojson::object>()) return;
   auto& object = node.get<picojson::object>();
   auto type = object.find("type");
-  if (type != object.end() && type->second.is<std::string>() &&
-      (type->second.get<std::string>() == "ds41_json_schema" ||
-       type->second.get<std::string>() == "ds41_tool_schema" ||
-       type->second.get<std::string>() == "muse_tool_schema" ||
-       type->second.get<std::string>() == "minimax_tool_schema")) {
+  const std::string kind = type != object.end() && type->second.is<std::string>() ? type->second.get<std::string>() : "";
+  if (kind == "ds41_json_schema" || kind == "ds41_tool_schema" || kind == "ds4_tool_schema" || kind == "muse_tool_schema" ||
+      kind == "minimax_tool_schema" || kind == "template_tool_schema") {
     auto schema = object.find("json_schema");
-    auto strict = object.find("strict");
-    if (schema == object.end() || strict == object.end() || !strict->second.is<bool>())
-      throw std::invalid_argument(type->second.get<std::string>() +
-          " requires json_schema and boolean strict");
-    const auto& kind = type->second.get<std::string>();
-    auto grammar = kind == "ds41_tool_schema"
-        ? xgrammar::V41ToolSchemaToEBNF(schema->second, strict->second.get<bool>())
-        : kind == "minimax_tool_schema"
-        ? xgrammar::MiniMaxToolSchemaToEBNF(schema->second, strict->second.get<bool>())
-        : kind == "muse_tool_schema"
-        ? xgrammar::MuseToolSchemaToEBNF(schema->second, strict->second.get<bool>())
-        : xgrammar::Grammar::FromJSONSchema(schema->second.serialize(false),
-            true, std::nullopt, std::nullopt, strict->second.get<bool>(), kJsonMaxWhitespaceCount).ToString();
+    auto strict_field = object.find("strict");
+    if (schema == object.end() || strict_field == object.end() || !strict_field->second.is<bool>())
+      throw std::invalid_argument(kind + " requires json_schema and boolean strict");
+    const bool strict = strict_field->second.get<bool>();
+    std::string grammar;
+    if (kind == "ds41_tool_schema") grammar = xgrammar::V41ToolSchemaToEBNF(schema->second, strict);
+    else if (kind == "ds4_tool_schema") grammar = xgrammar::V4ToolSchemaToEBNF(schema->second, strict);
+    else if (kind == "minimax_tool_schema") grammar = xgrammar::MiniMaxToolSchemaToEBNF(schema->second, strict);
+    else if (kind == "muse_tool_schema") grammar = xgrammar::MuseToolSchemaToEBNF(schema->second, strict);
+    else if (kind == "template_tool_schema") {
+      const auto style = object.find("style");
+      const auto* form = style != object.end() && style->second.is<std::string>()
+          ? xgrammar::FindTemplateToolForm(style->second.get<std::string>()) : nullptr;
+      if (form == nullptr) throw std::invalid_argument("template_tool_schema requires a known style");
+      grammar = xgrammar::TemplateToolSchemaToEBNF(*form, schema->second, strict);
+    } else if (auto separators = object.find("separators"); separators != object.end()) {
+      const auto& pair = separators->second.get<picojson::array>();
+      grammar = xgrammar::JSONSchemaToEBNF(schema->second, false, std::nullopt,
+          std::make_pair(pair.at(0).get<std::string>(), pair.at(1).get<std::string>()), strict, std::nullopt,
+          xgrammar::kTemplateJSON, false);
+    } else {
+      grammar = xgrammar::Grammar::FromJSONSchema(schema->second.serialize(false),
+          true, std::nullopt, std::nullopt, strict, kJsonMaxWhitespaceCount).ToString();
+    }
     picojson::object replacement;
     replacement["type"] = picojson::value(std::string("grammar"));
     replacement["grammar"] = picojson::value(grammar);

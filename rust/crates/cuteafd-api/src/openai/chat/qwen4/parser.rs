@@ -14,7 +14,7 @@
 //! ```
 //!
 //! Values follow vLLM's `qwen3_coder` parser: one leading and one trailing
-//! newline are stripped; a parameter whose declared schema admits a string
+//! newline are stripped (MiMo's values are verbatim); a parameter whose declared schema admits a string
 //! (or has no type, or is not declared) is the raw text; other values parse as
 //! JSON, then `true`/`false` in any case, else stay text. Several calls may
 //! follow each other; text after the first parsed call is dropped and turn
@@ -130,6 +130,9 @@ pub struct QwenOutputParser {
     streamed: bool,
     stop_suppressed: bool,
     saw_suppressed_stop: bool,
+    /// The break the template writes around a value; without one, MiMo's
+    /// values are verbatim.
+    value_line: &'static str,
 }
 
 impl QwenOutputParser {
@@ -155,7 +158,13 @@ impl QwenOutputParser {
         Self { options, turn_markers, verbatim: false, mode, pending: String::new(), call: None, calls: 0,
             content_started: false, held_whitespace: String::new(), stop: None,
             stream_args: ArgStream::new(stream_args), streamed: false,
-            stop_suppressed: false, saw_suppressed_stop: false }
+            stop_suppressed: false, saw_suppressed_stop: false, value_line: "\n" }
+    }
+
+    /// Read values as the checkpoint's template writes them.
+    pub fn with_call_form(mut self, form: super::CallForm) -> Self {
+        self.value_line = form.line;
+        self
     }
 
     pub(crate) fn verbatim(mut self) -> Self {
@@ -420,7 +429,7 @@ impl QwenOutputParser {
         true
     }
 
-    /// Read a value up to `</parameter>`; one leading and one trailing newline
+    /// Read a value up to `</parameter>`; the template's line breaks around it
     /// are stripped, then the value is typed by the tool schema.
     ///
     /// When streaming, a string value is emitted as it arrives (minus the
@@ -448,14 +457,14 @@ impl QwenOutputParser {
                     let label = format!("{}:\"", serde_json::to_string(&key).expect("string key"));
                     self.stream_args.delta(&label, out);
                 }
-                if self.pending.starts_with('\n') { self.take(1); }
+                if self.pending.starts_with(self.value_line) { self.take(self.value_line.len()); }
                 self.call.as_mut().expect("a call is open").value_leading = true;
             }
             let skip = self.call.as_ref().expect("a call is open").skip_value;
             if let Some(end) = self.pending.find(PARAMETER_END) {
                 let raw: String = self.pending[..end].to_owned();
                 self.take(end + PARAMETER_END.len());
-                let raw = raw.strip_suffix('\n').unwrap_or(&raw);
+                let raw = raw.strip_suffix(self.value_line).unwrap_or(&raw);
                 if !skip {
                     let escaped = json_string_contents(raw);
                     self.stream_args.delta(&escaped, out);
@@ -479,7 +488,7 @@ impl QwenOutputParser {
             // trailing newline must wait for the close that decides whether it
             // is stripped.
             let hold = held_prefix(&self.pending, PARAMETER_END)
-                .max(held_prefix(&self.pending, "\n</parameter>"));
+                .max(if self.value_line.is_empty() { 0 } else { held_prefix(&self.pending, "\n</parameter>") });
             let emit = self.pending.len() - hold;
             if emit == 0 { return false; }
             let fragment = self.take(emit);
@@ -492,8 +501,8 @@ impl QwenOutputParser {
         let Some(end) = self.pending.find(PARAMETER_END) else { return false; };
         let raw: String = self.pending[..end].to_owned();
         self.take(end + PARAMETER_END.len());
-        let raw = raw.strip_prefix('\n').unwrap_or(&raw);
-        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        let raw = raw.strip_prefix(self.value_line).unwrap_or(&raw);
+        let raw = raw.strip_suffix(self.value_line).unwrap_or(raw);
         let value = if string { Value::String(raw.to_owned()) } else { typed_value(raw) };
         let text = format!("{}:{}", serde_json::to_string(&key).expect("string key"),
             serde_json::to_string(&value).expect("JSON value"));
@@ -637,13 +646,15 @@ fn excerpt(text: &str) -> String {
     }
 }
 
-/// A non-string parameter: JSON, else `true`/`false` in any case, else the text.
+/// A non-string parameter: JSON, else `true`/`false` in any case or the `None`
+/// that some templates write, else the text.
 fn typed_value(raw: &str) -> Value {
     let trimmed = raw.trim();
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) { return value; }
     match trimmed.to_ascii_lowercase().as_str() {
         "true" => Value::Bool(true),
         "false" => Value::Bool(false),
+        _ if trimmed == "None" => Value::Null,
         _ => Value::String(raw.to_owned()),
     }
 }

@@ -1477,17 +1477,21 @@ fn build_shielded(
     let response_validator = constraints::response_validator(output_format).map_err(Rejection::bad)?;
     let tool_constraints = {
         let syntax = match &glm_request {
-            Some((Templated::Glm(_) | Templated::Ling3(_), _, _)) => tools::ToolSyntax::GlmXml,
+            Some((Templated::Glm(_), _, _)) => tools::ToolSyntax::GlmXml,
+            Some((Templated::Ling3(_), _, _)) => tools::ToolSyntax::LingXml,
             Some((Templated::Qwen4Moe(_), _, _)) => tools::ToolSyntax::Qwen4Moe,
-            Some((Templated::Qwen(_), _, _)) | Some((Templated::Lfm3(_), _, _)) | Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml,
+            Some((Templated::Qwen(encoding), _, _)) => tools::ToolSyntax::QwenXml(encoding.call_form()),
+            Some((Templated::Lfm3(_), _, _)) => tools::ToolSyntax::QwenXml(lfm3::CALL_FORM),
+            Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml(step5::CALL_FORM),
             Some((Templated::Kimi(_), _, _)) => tools::ToolSyntax::KimiXtml,
             Some((Templated::Muse(_), _, _)) => tools::ToolSyntax::MuseAtem,
             Some((Templated::Mistral(_), _, _)) => tools::ToolSyntax::MistralCalls,
             Some((Templated::MiniMax(_), _, _)) => tools::ToolSyntax::MiniMaxXml,
-            Some((Templated::Inkling(_), _, _)) => tools::ToolSyntax::InklingJson,
+            Some((Templated::Inkling(encoding), _, _)) => tools::ToolSyntax::InklingJson { sort_nested: encoding.sorts_nested() },
             Some((Templated::Hy4Flash(encoding), _, _)) => tools::ToolSyntax::Hy4Xml(encoding.tokens().tools),
             Some((Templated::Ernie55Flash(_), _, _)) => tools::ToolSyntax::ErnieXml,
             Some((Templated::Ergo(_), _, _)) => tools::ToolSyntax::ErgoJson,
+            None if matches!(profile.encoding, ModelEncoding::DeepseekV4) => tools::ToolSyntax::DsmlV4,
             None => tools::ToolSyntax::Dsml,
         };
         tools::ToolConstraints::new(&converted.conversation.tools,
@@ -1645,6 +1649,7 @@ fn build_shielded(
             let parser = qwen4_moe::output::OutputParser::new(&encoding, thinking.enabled, parser_stops.clone())
                 .with_tools(permitted, parallel)
                 .with_stream_args(stream_args, outcomes)
+                .with_schemas(converted.conversation.tools.iter().map(|tool| (tool.name.clone(), tool.parameters.clone())))
                 .with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::Qwen4Moe(glm5::GlmStreamProcessor::new(generator, parser)
                 .with_stop_policy(stop_policy, processor_stops.clone())
@@ -1828,7 +1833,7 @@ fn build_shielded(
             };
             let parser = qwen4::QwenOutputParser::with_stream_args(qwen4::QwenParserOptions { thinking: thinking.enabled,
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
-                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
+                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy).with_call_form(encoding.call_form());
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
                 thinking.enabled.then_some(qwen4::parser::THINK_CLOSE), &parser_stops);
             (prompt, Vec::new(), OutputProcessor::Qwen(glm5::GlmStreamProcessor::new(generator, parser)

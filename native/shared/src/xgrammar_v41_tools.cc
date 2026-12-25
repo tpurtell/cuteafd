@@ -1,5 +1,6 @@
 #include "xgrammar_v41_tools.h"
 #include "xgrammar_regular.h"
+#include "xgrammar_template_tools.h"
 #include "regex_converter.h"
 #include "grammar_functor.h"
 #include "grammar_printer.h"
@@ -11,10 +12,12 @@ class EmptyIntersection : public std::invalid_argument {
  public:
   EmptyIntersection() : std::invalid_argument("schema intersection has no valid value") {}
 };
-const std::string kEnd = "</｜DSML｜ parameter>";
 const std::string kEndPrefix = "</｜DSML｜";
 const std::string kRaw = "v41_raw_string";
 const std::string kKey = "v41_parameter_key";
+// The template ends the opening tag and every parameter with a line break; a
+// call without parameters still has the empty line between the two.
+const std::string kEmpty = "\"\\n\"";
 std::string Literal(const std::string& text) { return EBNFScriptCreator::Str(text); }
 std::string Replace(std::string text, const std::string& from, const std::string& to) {
   size_t at = 0;
@@ -31,6 +34,10 @@ std::string Key(const std::string& name) {
 std::string SafeJSON(const picojson::value& value) {
   // A DSML terminator inside a JSON string must not become a protocol tag.
   return Replace(value.serialize(false), "<", "\\u003c");
+}
+// A constant as the template writes it; only a DSML terminator needs the escape.
+std::string ConstantJSON(const picojson::value& value) {
+  return Replace(TemplateJSON(value, ", ", ": "), kEndPrefix, "\\u003c" + kEndPrefix.substr(1));
 }
 picojson::value Parse(const std::string& text) {
   picojson::value value;
@@ -122,9 +129,10 @@ class EncodedRegex : public GrammarFunctor<std::string, std::string> {
   std::vector<std::string> names_;
 };
 }  // namespace
-V41ToolCallingConverter::V41ToolCallingConverter(RefResolver resolver)
-    : JSONSchemaConverter(std::nullopt, std::nullopt, true, 16, resolver, false),
-      resolver_(std::move(resolver)) {}
+V41ToolCallingConverter::V41ToolCallingConverter(RefResolver resolver, std::string space)
+    : JSONSchemaConverter(std::nullopt, std::nullopt, false, std::nullopt, resolver, false),
+      resolver_(std::move(resolver)), space_(std::move(space)),
+      end_("</｜DSML｜" + space_ + "parameter>\n") {}
 std::string V41ToolCallingConverter::ContextKey(const std::string& key) const {
   return (key_context_ ? "key:" : "") + std::to_string(std::min(level_, 2)) + ":" + key;
 }
@@ -157,9 +165,7 @@ void V41ToolCallingConverter::AddBasicRules() {
 }
 std::string V41ToolCallingConverter::Flag(const std::string& value, bool string) const {
   if (level_ != 1 || key_context_) return value;
-  auto body = "(" + value + ")";
-  return Literal(string ? "true\">" : "false\">") + " " +
-      (string ? body : GetWhitespacePattern() + " " + body + " " + GetWhitespacePattern());
+  return Literal(string ? "true\">" : "false\">") + " (" + value + ")";
 }
 #define V41_SCALAR(Name, Spec) \
 std::string V41ToolCallingConverter::Generate##Name(const Spec& spec, const std::string& name) { \
@@ -174,15 +180,9 @@ V41_SCALAR(Null, NullSpec)
 std::string V41ToolCallingConverter::GenerateString(const StringSpec& spec, const std::string& name) {
   if (key_context_) return EncodedString(spec);
   if (level_ != 1) return JSONSchemaConverter::GenerateString(spec, name);
-  std::string body = kRaw;
-  if (spec.format) {
-    if (auto pattern = JSONFormatToRegexPattern(*spec.format)) body = RegexToEBNF(*pattern, false);
-  }
-  if (spec.pattern) body = RegexToEBNF(*spec.pattern, false);
-  else if (!spec.format && (spec.min_length != 0 || spec.max_length != -1)) {
-    body = "[^]{" + std::to_string(spec.min_length) + "," +
-        (spec.max_length == -1 ? "" : std::to_string(spec.max_length)) + "}";
-  }
+  auto body = RawText(
+      spec.pattern ? spec.pattern : spec.format ? JSONFormatToRegexPattern(*spec.format) : std::nullopt,
+      spec.min_length, spec.max_length, kRaw, kEndPrefix, ebnf_script_creator_);
   if (regular_context_)
     return Flag(body, true) + " | " + Flag(EncodedString(spec));
   return Flag(body, true);
@@ -229,6 +229,7 @@ std::string V41ToolCallingConverter::GenerateObject(const ObjectSpec& spec, cons
   ++level_;
   auto value = JSONSchemaConverter::GenerateObject(spec, name, !root);
   --level_;
+  if (root) return value == "\"\"" ? kEmpty : CloseEmptyAlternative(value, kEmpty);
   return Flag(value);
 }
 std::string V41ToolCallingConverter::GenerateAny(const AnySpec& spec, const std::string& name) {
@@ -253,11 +254,11 @@ std::string V41ToolCallingConverter::GenerateConst(const ConstSpec& spec, const 
   }
   if (level_ == 0) {
     if (!value.is<picojson::object>()) throw std::invalid_argument("tool arguments must be an object");
-    std::string result = GetWhitespacePattern();
-    ++level_;
     const auto& object = value.get<picojson::object>();
+    std::string result = object.empty() ? kEmpty : "";
+    ++level_;
     for (const auto& key : object.ordered_keys()) {
-      result += " " + FormatProperty(key, GenerateConst({object.at(key).serialize(false)}, ""), "", 0) + " " + GetWhitespacePattern();
+      result += " " + FormatProperty(key, GenerateConst({object.at(key).serialize(false)}, ""), "", 0);
     }
     --level_;
     return result;
@@ -266,14 +267,14 @@ std::string V41ToolCallingConverter::GenerateConst(const ConstSpec& spec, const 
     const auto& text = value.get<std::string>();
     if (text.find(kEndPrefix) == std::string::npos) return Flag(Literal(text), true);
     // A JSON-encoded string preserves its type while escaping a reserved tag.
-    return Flag(Literal(SafeJSON(value)));
+    return Flag(Literal(ConstantJSON(value)));
   }
-  return Flag(Literal(SafeJSON(value)));
+  return Flag(Literal(ConstantJSON(value)));
 }
 std::string V41ToolCallingConverter::GenerateNamedObject(const ObjectSpec& spec, const std::string& name) {
   // Compile a vocabulary-free name matcher once to remove forbidden optional
   // fixed keys and diagnose required names that cannot satisfy propertyNames.
-  V41ToolCallingConverter names(resolver_);
+  V41ToolCallingConverter names(resolver_, space_);
   names.key_context_ = true;
   names.level_ = 1;
   auto name_grammar = names.Convert(spec.property_names);
@@ -323,14 +324,14 @@ std::string V41ToolCallingConverter::GenerateNamedObject(const ObjectSpec& spec,
     result = GetPartialRuleForProperties(properties, spec.required, additional, name, "name",
         spec.min_properties, spec.max_properties, other);
     if (spec.required.empty() && spec.min_properties == 0)
-      result = "(" + result + ") | " + GetWhitespacePattern();
+      result = "(" + result + ") | " + kEmpty;
   } else if (additional && spec.max_properties != 0) {
-    result = GetWhitespacePattern() + " " + EBNFScriptCreator::Repeat(
-        "(" + other + " " + GetWhitespacePattern() + ")", spec.min_properties, spec.max_properties);
+    result = EBNFScriptCreator::Repeat("(" + other + ")", std::max(spec.min_properties, 1), spec.max_properties);
+    if (spec.min_properties == 0) result = "(" + result + ") | " + kEmpty;
   } else {
     if (spec.min_properties > 0 || !spec.required.empty())
       throw std::invalid_argument("propertyNames leaves too few parameters to satisfy the object schema");
-    result = GetWhitespacePattern();
+    result = kEmpty;
   }
   indent_manager_.EndIndent();
   --level_;
@@ -353,7 +354,7 @@ std::string V41ToolCallingConverter::GenerateAllOf(const AllOfSpec& spec, const 
   if (schemas.size() == 1) return GenerateFromSpec(schemas.front(), name);
   std::optional<FSMWithStartEnd> intersection;
   for (const auto& schema : schemas) {
-    V41ToolCallingConverter child(resolver_);
+    V41ToolCallingConverter child(resolver_, space_);
     child.level_ = level_;
     child.key_context_ = key_context_;
     child.regular_context_ = true;
@@ -367,7 +368,7 @@ std::string V41ToolCallingConverter::GeneratePatternObject(const ObjectSpec& spe
     const std::string& name) {
   auto name_spec = spec.property_names ? spec.property_names : SchemaSpec::Make(StringSpec{});
   auto key_fsm = [&](const SchemaSpecPtr& schema) {
-    V41ToolCallingConverter child(resolver_);
+    V41ToolCallingConverter child(resolver_, space_);
     child.level_ = 1;
     child.key_context_ = true;
     return V41RegularFSM(Grammar::FromEBNF(child.Convert(schema)));
@@ -487,11 +488,11 @@ std::string V41ToolCallingConverter::GeneratePatternObject(const ObjectSpec& spe
     result = GetPartialRuleForProperties(properties, spec.required, dynamic_schema, name,
         "pattern", spec.min_properties, spec.max_properties, other);
     if (spec.required.empty() && spec.min_properties == 0)
-      result = "(" + result + ") | " + GetWhitespacePattern();
+      result = "(" + result + ") | " + kEmpty;
   } else if (dynamic_schema && spec.max_properties != 0) {
-    result = GetWhitespacePattern() + " " + EBNFScriptCreator::Repeat(
-        "(" + other + " " + GetWhitespacePattern() + ")", spec.min_properties, spec.max_properties);
-  } else result = GetWhitespacePattern();
+    result = EBNFScriptCreator::Repeat("(" + other + ")", std::max(spec.min_properties, 1), spec.max_properties);
+    if (spec.min_properties == 0) result = "(" + result + ") | " + kEmpty;
+  } else result = kEmpty;
   indent_manager_.EndIndent();
   --level_;
   return result;
@@ -509,14 +510,15 @@ std::string V41ToolCallingConverter::GenerateRef(const RefSpec& spec, const std:
 std::string V41ToolCallingConverter::FormatProperty(const std::string& key, const std::string& value,
     const std::string& name, int64_t index) {
   if (level_ != 1) return JSONSchemaConverter::FormatProperty(key, value, name, index);
-  return Literal("<｜DSML｜ parameter name=" + Key(key) + " string=\"") + " " +
-      value + " " + Literal(kEnd);
+  if (key.empty()) throw std::invalid_argument("a parameter name is empty");
+  return Literal("<｜DSML｜" + space_ + "parameter name=" + Key(key) + " string=\"") + " " +
+      value + " " + Literal(end_);
 }
 std::string V41ToolCallingConverter::FormatOtherProperty(const std::string& key, const std::string& value,
     const std::string& name, const std::string& suffix) {
   if (level_ != 1) return JSONSchemaConverter::FormatOtherProperty(key, value, name, suffix);
-  return Literal("<｜DSML｜ parameter name=") + " " + key + " " + Literal(" string=\"") +
-      " " + value + " " + Literal(kEnd);
+  return Literal("<｜DSML｜" + space_ + "parameter name=") + " " + key + " " + Literal(" string=\"") +
+      " " + value + " " + Literal(end_);
 }
 std::string V41ToolCallingConverter::GetKeyPattern() const {
   return level_ == 1 ? kKey : JSONSchemaConverter::GetKeyPattern();
@@ -528,7 +530,7 @@ std::string V41ToolCallingConverter::GetKeyPatternExcluding(
 }
 std::string V41ToolCallingConverter::NamePatternExcluding(const SchemaSpecPtr& spec,
     const std::vector<ObjectSpec::Property>& properties) {
-  V41ToolCallingConverter names(resolver_);
+  V41ToolCallingConverter names(resolver_, space_);
   names.key_context_ = true;
   names.level_ = 1;
   auto allowed = V41RegularFSM(Grammar::FromEBNF(names.Convert(spec)));
@@ -536,7 +538,7 @@ std::string V41ToolCallingConverter::NamePatternExcluding(const SchemaSpecPtr& s
     EnumSpec excluded;
     for (const auto& property : properties)
       excluded.json_values.push_back(picojson::value(property.name).serialize(false));
-    V41ToolCallingConverter fixed(resolver_);
+    V41ToolCallingConverter fixed(resolver_, space_);
     fixed.key_context_ = true;
     fixed.level_ = 1;
     allowed = V41Subtract(allowed,
@@ -545,10 +547,14 @@ std::string V41ToolCallingConverter::NamePatternExcluding(const SchemaSpecPtr& s
   return V41EmitFSM(allowed, ebnf_script_creator_);
 }
 std::string V41ToolCallingConverter::NextSeparator(bool end) {
-  return level_ == 1 ? GetWhitespacePattern() : JSONSchemaConverter::NextSeparator(end);
+  return level_ == 1 ? "\"\"" : JSONSchemaConverter::NextSeparator(end);
 }
 std::string V41ToolSchemaToEBNF(const picojson::value& schema, bool strict) {
-  return JSONSchemaToEBNF(schema, true, std::nullopt, std::nullopt, strict, 16,
-      static_cast<JSONFormat>(5), false);
+  return ExcludeFromStrings(JSONSchemaToEBNF(schema, false, std::nullopt, std::nullopt, strict, std::nullopt,
+      static_cast<JSONFormat>(5), false), {kEndPrefix});
+}
+std::string V4ToolSchemaToEBNF(const picojson::value& schema, bool strict) {
+  return ExcludeFromStrings(JSONSchemaToEBNF(schema, false, std::nullopt, std::nullopt, strict, std::nullopt,
+      static_cast<JSONFormat>(8), false), {kEndPrefix});
 }
 }  // namespace xgrammar

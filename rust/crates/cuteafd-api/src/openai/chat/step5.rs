@@ -10,6 +10,10 @@ use super::glm5::template::ChatTemplate;
 pub use parser::{Step5OutputParser, Step5ParserOptions};
 pub use prompt::{Step5PromptOptions, Step5ToolChoice};
 
+/// Step-5's template writes Qwen's tags and Python's `True`, with nothing before or between calls.
+pub const CALL_FORM: super::qwen4::CallForm =
+    super::qwen4::CallForm { style: "qwen_lines_python", line: "\n", after_reasoning: "", separator: "" };
+
 pub const BOS: &str = "<｜begin▁of▁sentence｜>";
 pub const STOP_MARKERS: [&str; 6] = ["<|im_end|>", "<|im_start|>", "<tool_response>",
     "</tool_response>", "<tool_calls>", "</tool_calls>"];

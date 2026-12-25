@@ -1,6 +1,7 @@
 #include "xgrammar_muse_tools.h"
 #include "regex_converter.h"
 #include "xgrammar_regular.h"
+#include "xgrammar_template_tools.h"
 #include <stdexcept>
 
 namespace xgrammar {
@@ -49,9 +50,13 @@ std::string RegexEscape(const std::string& text) {
   }
   return out;
 }
-// A JSON string literal with every '<' escaped (\u003c): the same value, never
-// the closing tag or a special token in the value's text.
-std::string SafeJSON(const picojson::value& value) { return Replace(value.serialize(false), "<", "\\u003c"); }
+// JSON as the template writes it, with the '<' of a closing tag or a special
+// token escaped (\u003c): the same value, never markup in the value's text.
+std::string SafeJSON(const picojson::value& value) {
+  auto text = TemplateJSON(value, ", ", ": ");
+  for (const auto& marker : {kEnd, kSpecial}) text = Replace(text, marker, "\\u003c" + marker.substr(1));
+  return text;
+}
 picojson::value Parse(const std::string& text) {
   picojson::value value;
   auto error = picojson::parse(value, text);
@@ -61,7 +66,7 @@ picojson::value Parse(const std::string& text) {
 }  // namespace
 
 MuseToolCallingConverter::MuseToolCallingConverter(RefResolver resolver)
-    : JSONSchemaConverter(std::nullopt, std::nullopt, true, 16, std::move(resolver), false) {}
+    : JSONSchemaConverter(std::nullopt, std::nullopt, false, std::nullopt, std::move(resolver), false) {}
 
 // Level 0 is the arguments object, level 1 a parameter's value, deeper levels
 // are JSON inside a value. Rules differ by level, so the cache keys carry it.
@@ -88,8 +93,7 @@ void MuseToolCallingConverter::AddBasicRules() {
 }
 // The content language of a constrained string (format, pattern or length),
 // minus every text that contains a forbidden substring: at level 1 (raw) the
-// closing tag and special tokens, inside JSON a raw '<' (the encoded form
-// \u003c stays available through the basic string rule's escapes).
+// closing tag and special tokens, inside JSON a raw '<'.
 std::string MuseToolCallingConverter::Constrained(const StringSpec& spec, bool raw) {
   std::string body;
   if (spec.format) {
@@ -129,7 +133,7 @@ std::string MuseToolCallingConverter::GenerateObject(const ObjectSpec& spec, con
   ++level_;
   auto value = JSONSchemaConverter::GenerateObject(spec, name, !root);
   --level_;
-  return value;
+  return root ? CloseEmptyAlternative(value, "\"\"") : value;
 }
 std::string MuseToolCallingConverter::GenerateAny(const AnySpec& spec, const std::string& name) {
   if (level_ == 0) {
@@ -145,8 +149,9 @@ std::string MuseToolCallingConverter::GenerateAny(const AnySpec& spec, const std
   return JSONSchemaConverter::GenerateAny(spec, name);
 }
 std::string MuseToolCallingConverter::GenerateConst(const ConstSpec& spec, const std::string& name) {
+  if (level_ == 0) throw std::invalid_argument("the arguments of a tool cannot be a constant");
   auto value = Parse(spec.json_value);
-  // Inside JSON (and for non-strings at level 1): the JSON text with '<' encoded.
+  // Inside JSON (and for non-strings at level 1): the JSON text.
   if (level_ != 1 || !value.is<std::string>()) return Literal(SafeJSON(value));
   // A string constant renders raw; one the tool syntax cannot carry raw is refused.
   const auto& text = value.get<std::string>();
@@ -162,12 +167,13 @@ std::string MuseToolCallingConverter::GenerateEnum(const EnumSpec& spec, const s
 std::string MuseToolCallingConverter::FormatProperty(const std::string& key, const std::string& value,
     const std::string& name, int64_t index) {
   if (level_ != 1) return JSONSchemaConverter::FormatProperty(key, value, name, index);
-  return Literal(kOpen + Attribute(key) + kNameEnd) + " (" + value + ") " + Literal(kEnd);
+  if (key.empty()) throw std::invalid_argument("a parameter name is empty");
+  return Literal(kOpen + Attribute(key) + kNameEnd) + " (" + value + ") " + Literal(kEnd + "\n");
 }
 std::string MuseToolCallingConverter::FormatOtherProperty(const std::string& key, const std::string& value,
     const std::string& name, const std::string& suffix) {
   if (level_ != 1) return JSONSchemaConverter::FormatOtherProperty(key, value, name, suffix);
-  return Literal(kOpen) + " " + key + " " + Literal(kNameEnd) + " (" + value + ") " + Literal(kEnd);
+  return Literal(kOpen) + " " + key + " " + Literal(kNameEnd) + " (" + value + ") " + Literal(kEnd + "\n");
 }
 std::string MuseToolCallingConverter::GetKeyPattern() const {
   return level_ == 1 ? kKey : JSONSchemaConverter::GetKeyPattern();
@@ -184,20 +190,16 @@ std::string MuseToolCallingConverter::GetKeyPatternExcluding(
   return V41EmitFSM(V41Subtract(allowed, declared), ebnf_script_creator_);
 }
 std::string MuseToolCallingConverter::NextSeparator(bool end) {
-  // Parameters are newline-separated in the template; bounded whitespace as for V4.1.
-  return level_ == 1 ? GetWhitespacePattern() : JSONSchemaConverter::NextSeparator(end);
+  // The template's line break belongs to each parameter.
+  return level_ == 1 ? "\"\"" : JSONSchemaConverter::NextSeparator(end);
 }
 std::string MuseToolSchemaToEBNF(const picojson::value& schema, bool strict) {
-  auto ebnf = JSONSchemaToEBNF(schema, true, std::nullopt, std::nullopt, strict, 16,
-      static_cast<JSONFormat>(6), false);
-  // Every unconstrained JSON string (values, keys, any, and the excluded-key
-  // tries) ends its negated character class with the same JSON specials: add a
-  // raw '<' there too (the \u003c escape remains).
+  auto ebnf = ExcludeFromStrings(JSONSchemaToEBNF(schema, false, std::nullopt, std::nullopt, strict, std::nullopt,
+      static_cast<JSONFormat>(6), false), {kEnd, kSpecial});
+  // The excluded-key tries start their strings with the same JSON specials: add
+  // a raw '<' there (the \u003c escape remains).
   const std::string tail = "\\0-\\x1f\\\"\\\\\\r\\n]";
   const std::string safe = "\\0-\\x1f\\\"\\\\\\r\\n<]";
-  size_t at = 0, replaced = 0;
-  while ((at = ebnf.find(tail, at)) != std::string::npos) { ebnf.replace(at, tail.size(), safe); at += safe.size(); ++replaced; }
-  if (replaced == 0) throw std::logic_error("pinned XGrammar JSON string class no longer matches the Muse rewrite");
-  return ebnf;
+  return Replace(std::move(ebnf), tail, safe);
 }
 }  // namespace xgrammar

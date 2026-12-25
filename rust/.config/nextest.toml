@@ -16,6 +16,11 @@ filter = '''test(/::dry_run(?:_dev)?_tests::/)
   | test(=families::deepseek_v4::placement_tests::planner_equals_runtime_deepseek_v4_sm170)'''
 test-group = 'memory-heavy'
 
+# It names the checkpoints it had to skip.
+[[profile.default.overrides]]
+filter = 'test(=shared::constraints::forced_calls::forced_calls_come_back_as_written)'
+success-output = "final"
+
 [profile.cpu-gate]
 retries = 0
 fail-fast = false

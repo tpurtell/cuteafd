@@ -281,11 +281,19 @@ if(CUTEAFD_ENABLE_XGRAMMAR)
   if(CUTEAFD_SCHEMA_FACTORY_AT EQUAL -1)
     message(FATAL_ERROR "Pinned XGrammar schema factory no longer matches the V4.1 extension")
   endif()
+  # Upstream writes untyped JSON values with ", " whatever separator was asked for.
+  set(CUTEAFD_SCHEMA_ITEM "IndentManager(std::nullopt, \", \", false, std::nullopt)")
+  string(FIND "${CUTEAFD_SCHEMA_SOURCE}" "${CUTEAFD_SCHEMA_ITEM}" CUTEAFD_SCHEMA_ITEM_AT)
+  if(CUTEAFD_SCHEMA_ITEM_AT EQUAL -1)
+    message(FATAL_ERROR "Pinned XGrammar rules for untyped JSON values have changed")
+  endif()
+  string(REPLACE "${CUTEAFD_SCHEMA_ITEM}" "IndentManager(std::nullopt, indent_manager_.separator_, false, std::nullopt)"
+    CUTEAFD_SCHEMA_SOURCE "${CUTEAFD_SCHEMA_SOURCE}")
   string(REPLACE "#include \"json_schema_converter.h\""
-    "#include \"json_schema_converter.h\"\n#include \"xgrammar_v41_tools.h\"\n#include \"xgrammar_muse_tools.h\"\n#include \"xgrammar_minimax_tools.h\""
+    "#include \"json_schema_converter.h\"\n#include \"xgrammar_v41_tools.h\"\n#include \"xgrammar_muse_tools.h\"\n#include \"xgrammar_minimax_tools.h\"\n#include \"xgrammar_template_tools.h\""
     CUTEAFD_SCHEMA_SOURCE "${CUTEAFD_SCHEMA_SOURCE}")
   string(REPLACE "${CUTEAFD_SCHEMA_FACTORY}"
-    "switch (json_format) {\n    case static_cast<JSONFormat>(5): {\n      V41ToolCallingConverter converter(ref_resolver);\n      return converter.Convert(spec);\n    }\n    case static_cast<JSONFormat>(6): {\n      MuseToolCallingConverter converter(ref_resolver);\n      return converter.Convert(spec);\n    }\n    case static_cast<JSONFormat>(7): {\n      MiniMaxToolCallingConverter converter(ref_resolver);\n      return converter.Convert(spec);\n    }\n    case JSONFormat::kJSON:"
+    "switch (json_format) {\n    case static_cast<JSONFormat>(5): {\n      V41ToolCallingConverter converter(ref_resolver, \" \");\n      return converter.Convert(spec);\n    }\n    case static_cast<JSONFormat>(6): {\n      MuseToolCallingConverter converter(ref_resolver);\n      return converter.Convert(spec);\n    }\n    case static_cast<JSONFormat>(7): {\n      MiniMaxToolCallingConverter converter(ref_resolver);\n      return converter.Convert(spec);\n    }\n    case static_cast<JSONFormat>(8): {\n      V41ToolCallingConverter converter(ref_resolver, \"\");\n      return converter.Convert(spec);\n    }\n    case static_cast<JSONFormat>(9): case static_cast<JSONFormat>(10): case static_cast<JSONFormat>(11):\n    case static_cast<JSONFormat>(12): case static_cast<JSONFormat>(13): case static_cast<JSONFormat>(14):\n    case static_cast<JSONFormat>(15): {\n      TemplateToolCallingConverter converter(ref_resolver, json_format);\n      return converter.Convert(spec);\n    }\n    case kTemplateJSON: {\n      TemplateJSONConverter converter(ref_resolver, separators.value());\n      return converter.Convert(spec);\n    }\n    case JSONFormat::kJSON:"
     CUTEAFD_SCHEMA_SOURCE "${CUTEAFD_SCHEMA_SOURCE}")
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/v41_xgrammar_schema.cc" "${CUTEAFD_SCHEMA_SOURCE}")
   list(FILTER CUTEAFD_XGRAMMAR_SOURCES EXCLUDE REGEX "/cpp/json_schema_converter\\.cc$")
@@ -306,7 +314,8 @@ if(CUTEAFD_ENABLE_XGRAMMAR)
     "${CMAKE_CURRENT_SOURCE_DIR}/shared/src/xgrammar_regular.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/shared/src/xgrammar_v41_tools.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/shared/src/xgrammar_muse_tools.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/shared/src/xgrammar_minimax_tools.cc")
+    "${CMAKE_CURRENT_SOURCE_DIR}/shared/src/xgrammar_minimax_tools.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shared/src/xgrammar_template_tools.cc")
   add_library(cuteafd_xgrammar STATIC ${CUTEAFD_XGRAMMAR_SOURCES})
   target_include_directories(cuteafd_xgrammar PRIVATE
     "${CUTEAFD_XGRAMMAR_SOURCE_DIR}/cpp" "${CMAKE_CURRENT_SOURCE_DIR}/shared/src")

@@ -873,6 +873,7 @@ dependencies = [
  "cuteafd-loader-plan",
  "cuteafd-loader-qwen4",
  "cuteafd-loader-step5",
+ "cuteafd-test-grammar",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -2168,6 +2169,13 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cuteafd-test-grammar"
+version = "0.1.0"
+dependencies = [
+ "cmake",
 ]
 
 [[package]]

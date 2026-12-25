@@ -86,7 +86,10 @@ fn compile(schema: &Value, dialect: Option<&Value>) -> Result<jsonschema::JSONSc
     if dialect.is_none() { options.with_draft(jsonschema::Draft::Draft202012); }
     // Python jsonschema asserts no formats without a FormatChecker.
     options.should_validate_formats(false);
-    options.compile(schema).map_err(|error| error.to_string())
+    // Python compares objects in any key order, this validator in the written one: the template's.
+    let sorted = crate::openai::tools::sorted_properties(schema, true);
+    let compiled = options.compile(&sorted).map_err(|error| error.to_string());
+    compiled
 }
 
 /// A reference layout the detached property validators cannot resolve as
