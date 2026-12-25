@@ -2034,7 +2034,7 @@ the routed experts, as on Hy4-flash. GLM Flash FITQ 2.0 serving is still pending
       with `RTX_EXPERT_LAYERS=auto` the plan then keeps every expert layer on the RTX cards if they fit and notes why. A
       launch that needs layers on the Sparks is refused with the missing program's name. A server build without the Sparks'
       programs can't check them; each Spark then checks its own at the start and refuses. Rebuild the Sparks' programs, or
-      set `EXL3_DECODE=core:int8,rtx:exact`. INT8 experts on Sparks have not run on hardware as a whole model yet.
+      set `EXL3_DECODE=core:int8,rtx:exact`. Measured on 1 RTX and 2 Sparks: [quality and speed](models/hy4_flash.md#int8-experts-on-sparks).
     - Decode graphs run exact rows; with `DECODE_GRAPH_BUCKETS=on`, `auto` keeps 16 bits and INT8 by name is refused.
   - **GLM-5.4:** FITQ 2.0 packages with 2 or 4 Sparks, `DECODE_ROWS` up to 64, without `fq5`/`fq5p5` codes. The routed
     experts, on the cards and on the Sparks, run INT8 only; `core:exact,rtx:int8` runs the core in 16 bits.

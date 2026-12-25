@@ -69,7 +69,7 @@ Two things have to be there before the first start:
 ./run.sh --config examples/configs/hy4-flash-fitq2-4bpw-min.config --wip SLOT
 ```
 
-Prefill runs in INT8 on the RTX cards and on Sparks (`EXL3_PREFILL=auto`; falling back to 16 bits on Sparks only when an installed Spark layout lacks A8 programs), and `EXL3_PREFILL=exact` runs all of it in 16 bits. Decode runs in INT8 too (`EXL3_DECODE=auto`), the dense core and the experts, on the RTX cards and on Sparks. INT8 experts on Sparks need a build with #1246; an older one is refused if the launch puts expert layers there, and starts with all of them on the RTX cards. With `DECODE_ROWS` above 64 the experts stay in 16 bits, and the server log says so. INT8 decode on Sparks has not been measured as a whole model yet. `EXL3_DECODE=exact` runs all of it in 16 bits. See [FITQ INT8 decode](../options.md#fitq-int8-decode).
+Prefill runs in INT8 on the RTX cards and on Sparks (`EXL3_PREFILL=auto`; falling back to 16 bits on Sparks only when an installed Spark layout lacks A8 programs), and `EXL3_PREFILL=exact` runs all of it in 16 bits. Decode runs in INT8 too (`EXL3_DECODE=auto`), the dense core and the experts, on the RTX cards and on Sparks. INT8 experts on Sparks need a build with #1246; an older one is refused if the launch puts expert layers there, and starts with all of them on the RTX cards. With `DECODE_ROWS` above 64 the experts stay in 16 bits, and the server log says so. Measured on 1 RTX PRO 6000 and 2 Sparks with Hy4-flash-FITQ2-4bpw: see [INT8 experts on Sparks](#int8-experts-on-sparks). `EXL3_DECODE=exact` runs all of it in 16 bits. See [FITQ INT8 decode](../options.md#fitq-int8-decode).
 Packages with one or two expert widths, such as `fq4` for all experts, run the same programs as packages with mixed widths.
 
 Prompts that arrive together may be prefilled in one unit, which can change the wording of an answer.
@@ -130,6 +130,32 @@ INT8 decode of the experts costs a little accuracy. One run each on the same pos
 With INT8 experts, mean KL is 0.0004 higher than with 16-bit experts (95% interval 0.0002 to 0.0009), and higher in 22
 of the 30 windows. The share of equal first choices shows no measurable difference. Both runs used the same build.
 `EXL3_DECODE=core:int8,rtx:exact` brings back the 16-bit experts.
+
+### INT8 experts on Sparks
+
+`Hy4-flash-FITQ2-4bpw` on 1 RTX PRO 6000 and 2 Sparks, measured on 25 December 2026 (#1246). The experts decoded in
+INT8 on the card and on the Sparks, as `EXL3_DECODE=auto` does.
+
+Quality on generated text against the BF16 reference, with layers 21 to 41 on the Sparks:
+
+| | 16-bit experts in decode | INT8, today's default | Difference in mean KL (95% interval) |
+| --- | ---: | ---: | ---: |
+| Decode, 12,645 positions | 0.0073 | 0.0073 | -0.0001 (-0.0003 to +0.0002) |
+| Prefill, 11,731 positions | 0.0070 | 0.0072 | +0.0003 (+0.0000 to +0.0005) |
+
+The 16-bit run is from the day before. Since then the Sparks' prefill has moved to INT8 as well (#1194), so the table
+compares the whole default of both days, not INT8 decode alone. With INT8, 16 requests together, each prefilled on
+its own, gave the same texts as one at a time, with and without the drafter.
+
+Speed, with all 41 expert layers on the Sparks so that only their decode programs differ:
+
+| Rows per decode step | 16 bits | INT8 | Difference |
+| --- | ---: | ---: | --- |
+| 17 to 64 (16 requests with drafts) | 99.9 ms | 93.9 ms | 6% shorter |
+| 2 to 16 (one request with drafts) | 25.3 ms | 24.7 ms | within the spread: 2% longer in one pass, 7% shorter in the other |
+
+Both numbers come from one pair of starts. By default only 4 expert layers are on the Sparks, so there the difference
+should hardly show. 1 and 4 Sparks, and 2 RTX with Sparks, have not been run with INT8 experts.
 
 ## Hy4.1-flash
 
