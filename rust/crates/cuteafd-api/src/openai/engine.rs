@@ -148,7 +148,7 @@ fn content(content: &[Part], role: &str, names: &ToolNames, late: bool) -> Resul
                 if let Some(detail) = detail { image["detail"] = json!(detail); }
                 json!({"type":"image_url","image_url":image})
             }
-            Part::Audio { format, data } => {
+            Part::Audio { format, data, .. } => {
                 let (format, data) = if format == "pcm16" { ("wav".to_owned(), pcm16_wav(data)?) } else { (format.clone(), data.clone()) };
                 json!({"type":"input_audio","input_audio":{"format":format,"data":data}})
             }

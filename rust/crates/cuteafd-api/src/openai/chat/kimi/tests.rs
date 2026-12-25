@@ -675,7 +675,7 @@ async fn malformed_object_envelopes_fail_chat_and_gateway_streams() {
                     ModelEncoding::Kimi(Arc::new(KimiEncoding { eos: vec![163586], efforts: K3_EFFORTS })));
                 profile.gateway = Some(Arc::new(GatewayMount {
                     models: crate::gateway::ModelMap::single("kimi-fixture"), snapshot: None,
-                    search: None, gate: None, origins: Default::default(),
+                    search: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default(),
                 }));
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
                 // Hold generation behind a gate after Ready so `/v1/messages`
@@ -770,7 +770,7 @@ async fn malformed_object_envelopes_immediately_available_fail_messages_with_500
             ModelEncoding::Kimi(Arc::new(KimiEncoding { eos: vec![163586], efforts: K3_EFFORTS })));
         profile.gateway = Some(Arc::new(GatewayMount {
             models: crate::gateway::ModelMap::single("kimi-fixture"), snapshot: None,
-            search: None, gate: None, origins: Default::default(),
+            search: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default(),
         }));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
         let worker = tokio::spawn(async move {

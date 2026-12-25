@@ -59,7 +59,7 @@ fn serve_with_gateway(mut profile: ModelProfile, snapshot: Option<std::path::Pat
     let tokenizer = snapshot.as_ref().map(|snapshot| cuteafd_loader_io::cached_tokenizer(snapshot).unwrap());
     if gateway {
         profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(profile.id.clone()),
-            snapshot, search: None, gate: None, origins: Default::default() }));
+            snapshot, search: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default() }));
     }
     let token_ids = profile.encoding.requires_generated_token_ids();
     let (tx, mut rx) = mpsc::channel::<NativeRequest>(4);
@@ -1039,7 +1039,7 @@ async fn chat_accepts_listed_aliases_only_with_the_gateway_mounted() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     let mut strict = profile.clone();
     strict.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::single("test-qwen"), snapshot: None,
-        search: None, gate: None, origins: Default::default() }));
+        search: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default() }));
     let (tx, _rx) = mpsc::channel::<NativeRequest>(1);
     let strict = router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
         std::time::Duration::from_secs(1), ConsoleHub::disabled(), strict);
@@ -1170,7 +1170,7 @@ async fn truncated_parallel_calls_obey_policy_in_gateway_streams() {
             let mut profile = ModelProfile::new("ds-fixture", ModelEncoding::DeepseekV41);
             profile.gateway = Some(Arc::new(GatewayMount {
                 models: crate::gateway::ModelMap::single("ds-fixture"), snapshot: None,
-                search: None, gate: None, origins: Default::default(),
+                search: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default(),
             }));
             let (tx, mut rx) = mpsc::channel::<NativeRequest>(1);
             let reply = reply.clone();
@@ -1779,7 +1779,7 @@ async fn requests_without_a_thinking_field_run_on_every_family() {
         let id = profile.id.clone();
         let always_thinks = ["test-step5", "test-mistral", "test-minimax"].contains(&id.as_str());
         profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(id.clone()),
-            snapshot: None, gate: None, origins: Default::default(),
+            snapshot: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default(),
             search: Some(Arc::new(crate::gateway::search::Searxng::new("http://127.0.0.1:9").unwrap())) }));
         let (app, worker) = serve_with_gateway(profile, None, vec![], false, false);
         for (name, request) in [("search", &search), ("tools", &tools), ("plain", &plain)] {
@@ -2305,6 +2305,8 @@ async fn messages_and_responses_forward_ignore_eos_and_min_tokens_to_native_engi
         models: crate::gateway::ModelMap::official_names(profile.id.clone()),
         snapshot: None,
         search: None,
+        transcriber: None,
+        synthesizer: None,
         gate: None,
         origins: Default::default(),
     }));
@@ -2508,7 +2510,7 @@ async fn messages_and_responses_forward_ignore_eos_and_min_tokens_to_native_engi
 fn refusing(failure: NativeFailure) -> axum::Router {
     let mut profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
     profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(profile.id.clone()),
-        snapshot: None, search: None, gate: None, origins: Default::default() }));
+        snapshot: None, search: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default() }));
     let (tx, mut rx) = mpsc::channel::<NativeRequest>(4);
     tokio::spawn(async move {
         while let Some(job) = rx.recv().await { let _ = job.events.send(Err(failure.clone())); }

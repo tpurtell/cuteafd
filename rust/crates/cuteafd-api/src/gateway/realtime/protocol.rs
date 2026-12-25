@@ -53,9 +53,23 @@ pub fn parse_item(value: &Value, format: &str) -> Result<Item, GatewayError> {
                     "input_audio" if role == Role::User => {
                         let data = string(part, "audio")?;
                         super::audio::decode(data, format)?;
+                        let transcript = match part.get("transcript") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => Some(
+                                v.as_str()
+                                    .ok_or_else(|| {
+                                        invalid(
+                                            "item.content.transcript",
+                                            "transcript must be a string",
+                                        )
+                                    })?
+                                    .to_owned(),
+                            ),
+                        };
                         Part::Audio {
                             format: format.into(),
                             data: data.into(),
+                            transcript,
                         }
                     }
                     "input_image" if role == Role::User => Part::Image {
@@ -97,7 +111,13 @@ pub fn wire_item(id: &str, item: &Item, status: &str, beta: bool) -> Value {
         Item::Message { role, content } => {
             let content: Vec<Value> = content.iter().map(|part| match part {
                 Part::Text { text } => json!({"type": if *role == Role::Assistant {if beta {"text"} else {"output_text"}} else {"input_text"}, "text":text}),
-                Part::Audio { data, .. } => json!({"type":"input_audio", "audio":data, "transcript":null}),
+                Part::Audio { data, transcript, .. } => {
+                    if *role == Role::Assistant {
+                        json!({"type": if beta {"audio"} else {"output_audio"}, "audio":data, "transcript":transcript})
+                    } else {
+                        json!({"type":"input_audio", "audio":data, "transcript":transcript})
+                    }
+                }
                 Part::Image { source: ImageSource::Url { url }, detail } => json!({"type":"input_image", "image_url":url, "detail":detail}),
                 _ => json!({"type":"input_text", "text":""}),
             }).collect();
@@ -139,11 +159,24 @@ fn merge(base: &mut Value, patch: &Value) {
         }
     }
 }
+pub fn audio_out_enabled(config: &Value, beta: bool) -> bool {
+    let key = if beta {
+        "modalities"
+    } else {
+        "output_modalities"
+    };
+    config
+        .get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v == "audio"))
+}
+
 pub fn updated(
     config: &Value,
     patch: &Value,
     beta: bool,
     response: bool,
+    has_synthesizer: bool,
 ) -> Result<Value, GatewayError> {
     let fields = if response {
         vec![
@@ -312,7 +345,48 @@ pub fn updated(
         "output_modalities"
     };
     if let Some(mods) = result.get(modality_key) {
-        if mods != &json!(["text"]) {
+        let Some(arr) = mods.as_array() else {
+            return Err(invalid(modality_key, "modalities must be a non-empty array"));
+        };
+        if arr.is_empty() {
+            return Err(invalid(modality_key, "modalities cannot be empty"));
+        }
+        let mut seen_text = false;
+        let mut seen_audio = false;
+        for m in arr {
+            match m.as_str() {
+                Some("text") if !seen_text => seen_text = true,
+                Some("audio") if !seen_audio => seen_audio = true,
+                Some("text" | "audio") => {
+                    return Err(invalid(modality_key, "duplicate modality"));
+                }
+                _ => {
+                    return Err(invalid(
+                        modality_key,
+                        "modalities must contain only \"text\" and/or \"audio\"",
+                    ));
+                }
+            }
+        }
+        // OpenAI Realtime wire protocol contracts:
+        // - GA (`output_modalities`) is mutually exclusive: `["text"]` or `["audio"]`
+        //   (`["audio"]` streams both `output_audio` and `output_audio_transcript`).
+        // - Beta (`realtime=v1`, `modalities`) permits `["text"]` or `["text", "audio"]`
+        //   (order-independent), where `["text", "audio"]` denotes audio + `audio_transcript`
+        //   and `["audio"]` alone is invalid.
+        if !beta && seen_text && seen_audio {
+            return Err(invalid(
+                modality_key,
+                "GA output_modalities must be [\"text\"] or [\"audio\"]; audio output already includes transcripts",
+            ));
+        }
+        if beta && seen_audio && !seen_text {
+            return Err(invalid(
+                modality_key,
+                "beta modalities must be [\"text\"] or [\"text\", \"audio\"]",
+            ));
+        }
+        if seen_audio && !has_synthesizer {
             return Err(GatewayError::unsupported(
                 "audio output is unavailable: no Synthesizer configured; request [\"text\"]",
             )

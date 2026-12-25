@@ -484,6 +484,8 @@ mod http_streaming_tests {
             models: crate::gateway::ModelMap::single("fixture"),
             snapshot: None,
             search: None,
+            transcriber: None,
+            synthesizer: None,
             gate: None,
             origins: Default::default(),
         }));

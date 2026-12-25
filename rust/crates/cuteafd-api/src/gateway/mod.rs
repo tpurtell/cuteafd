@@ -33,6 +33,10 @@ pub(crate) mod testing;
 pub use backend::{Backend, BackendCapabilities, ModelInfo, TurnStream};
 pub use error::{ErrorKind, GatewayError};
 pub use models::ModelMap;
+pub use realtime::audio::{
+    AudioChunk, AudioChunkStream, SynthesisRequest, Synthesizer, Transcriber, TranscriptEvent,
+    TranscriptStream, TranscriptionRequest,
+};
 pub use search::SearchProvider;
 pub use session::SessionStore;
 pub use turn::{TurnEvent, TurnRequest};
@@ -49,6 +53,10 @@ pub struct Gateway {
     pub sessions: SessionStore,
     /// Hosted web search; `None` makes hosted search tools a clear 400.
     pub search: Option<Arc<dyn SearchProvider>>,
+    /// Streaming speech-to-text transcriber for `/v1/realtime` input audio.
+    pub transcriber: Option<Arc<dyn Transcriber>>,
+    /// Streaming text-to-speech synthesizer for `/v1/realtime` audio output.
+    pub synthesizer: Option<Arc<dyn Synthesizer>>,
     /// Bounded reference/page cache and accounting for Codex standalone web.run.
     pub standalone_search: responses::SearchCache,
     /// Refuses turns while something else owns the engine (a benchmark run).
@@ -98,11 +106,31 @@ async fn websocket_origin(axum::extract::State(gateway): axum::extract::State<Ar
 
 impl Gateway {
     pub fn new(backend: Arc<dyn Backend>, models: ModelMap) -> Self {
-        Self { backend, models, sessions: SessionStore::default(), search: None, standalone_search: responses::SearchCache::default(), gate: None, origins: OriginPolicy::default() }
+        Self {
+            backend,
+            models,
+            sessions: SessionStore::default(),
+            search: None,
+            transcriber: None,
+            synthesizer: None,
+            standalone_search: responses::SearchCache::default(),
+            gate: None,
+            origins: OriginPolicy::default(),
+        }
     }
 
     pub fn with_search(mut self, provider: Arc<dyn SearchProvider>) -> Self {
         self.search = Some(provider);
+        self
+    }
+
+    pub fn with_transcriber(mut self, transcriber: Arc<dyn Transcriber>) -> Self {
+        self.transcriber = Some(transcriber);
+        self
+    }
+
+    pub fn with_synthesizer(mut self, synthesizer: Arc<dyn Synthesizer>) -> Self {
+        self.synthesizer = Some(synthesizer);
         self
     }
 
