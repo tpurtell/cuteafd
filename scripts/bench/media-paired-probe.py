@@ -143,6 +143,18 @@ def check_record(window, response, checkpoint, mode, features_root=None, family=
                         or identity.get("image_processing_sha256") != GLM_IMAGE_PROCESSING_SHA256):
                     raise ValueError("reference feature modeling source differs from pinned GLM export")
             expected_provenance["modeling_source_revision"] = GLM_TRANSFORMERS_REVISION
+        elif family == "glm54":
+            # Use the official BF16 exporter pins without loading Torch or the tower.
+            import glm54_media
+            from families.glm54 import model
+            pins = {"snapshot_revision": model.REVISION, "transformers_revision": model.TRANSFORMERS_REVISION,
+                    **{Path(name).stem + "_sha256": digest
+                       for name, digest in (model.SOURCE_PINS | glm54_media.SOURCE_PINS).items()}}
+            for feature in metadata:
+                identity = feature.get("snapshot_identity")
+                if not isinstance(identity, dict) or any(identity.get(k) != v for k, v in pins.items()):
+                    raise ValueError("reference feature modeling source differs from pinned GLM-5.4 export")
+            expected_provenance["modeling_source_revision"] = model.TRANSFORMERS_REVISION
         elif family == "qwen4_moe":
             # Same lock as the official native-tokenizer exporter, not Exp's tokenizer.json.
             from qwen_media import locked_moe_feature_identity

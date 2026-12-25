@@ -18,6 +18,13 @@ def feature_metadata(key, family):
         metadata["snapshot_identity"] = {
             "modeling_sha256": module.GLM_MODELING_SHA256,
             "image_processing_sha256": module.GLM_IMAGE_PROCESSING_SHA256}
+    if family == "glm54":
+        import glm54_media
+        from families.glm54 import model
+        metadata["snapshot_identity"] = {
+            "snapshot_revision": model.REVISION, "transformers_revision": model.TRANSFORMERS_REVISION,
+            **{Path(name).stem + "_sha256": digest for name, digest in model.SOURCE_PINS.items()},
+            **{Path(name).stem + "_sha256": digest for name, digest in glm54_media.SOURCE_PINS.items()}}
     if family == "qwen4_moe":
         from qwen_media import locked_moe_feature_identity
         metadata.update(snapshot_identity=locked_moe_feature_identity(), shape=[1,2048], fixture_sha256="b"*64)
@@ -31,6 +38,9 @@ def reference_provenance(metadata, family):
                   "encoder_bypassed": True, "features": [metadata]}
     if family == "glm5_flash":
         provenance["modeling_source_revision"] = module.GLM_TRANSFORMERS_REVISION
+    if family == "glm54":
+        from families.glm54 import model
+        provenance["modeling_source_revision"] = model.TRANSFORMERS_REVISION
     if family == "hy4_flash":
         provenance["modeling_source_revision"] = "ccb8d9cc"
     return provenance
@@ -263,7 +273,7 @@ def test_reference_provenance_keeps_family_contract_exact(tmp_path, family):
     mismatched = copy.deepcopy(provenance)
     mismatched["features"][0]["sha256"] = "d" * 64
     changes.append(mismatched)
-    if family == "glm5_flash":
+    if family in ("glm5_flash", "glm54"):
         missing = copy.deepcopy(provenance)
         missing.pop("modeling_source_revision")
         changes.extend([missing, {**provenance, "modeling_source_revision": "0" * 40}])
@@ -278,24 +288,28 @@ def test_reference_provenance_keeps_family_contract_exact(tmp_path, family):
         module.check_record(window, response, "model", "native", tmp_path, family)
 
 
-@pytest.mark.parametrize("field", ["modeling_sha256", "image_processing_sha256"])
+@pytest.mark.parametrize("family,field", [
+    ("glm5_flash", "modeling_sha256"), ("glm5_flash", "image_processing_sha256"),
+    ("glm54", "snapshot_revision"), ("glm54", "transformers_revision"),
+    ("glm54", "modeling_glm_loop_sha256"), ("glm54", "image_processing_pil_glm5_next_sha256"),
+])
 @pytest.mark.parametrize("bad_value", [None, "0" * 64])
-def test_glm_provenance_requires_sealed_pinned_sources(tmp_path, field, bad_value):
+def test_glm_provenance_requires_sealed_pinned_sources(tmp_path, family, field, bad_value):
     span = {"start": 0, "len": 1, "kind": "image", "key": "a" * 64, "grid": [1, 2, 2]}
     window = {"tokens": [9, 2], "score_from": 1, "media": [span]}
-    metadata = feature_metadata(span["key"], "glm5_flash")
+    metadata = feature_metadata(span["key"], family)
     if bad_value is None:
         metadata["snapshot_identity"].pop(field)
     else:
         metadata["snapshot_identity"][field] = bad_value
     (tmp_path / (span["key"] + ".json")).write_text(json.dumps(metadata))
-    response = {"server": {"model": "model", "family": "glm5_flash"}, "probe": {
-        "engine": "glm5_flash", "cold": True, "no_speculation": True, "cached_tokens": 0,
+    response = {"server": {"model": "model", "family": family}, "probe": {
+        "engine": family, "cold": True, "no_speculation": True, "cached_tokens": 0,
         "score_path": "decode", "prompt_ids": window["tokens"], "media": [span],
         "rows": [{"position": 1, "finite": True}], "scored": 1,
-        "provenance": reference_provenance(metadata, "glm5_flash")}}
+        "provenance": reference_provenance(metadata, family)}}
     with pytest.raises(ValueError, match="modeling source"):
-        module.check_record(window, response, "model", "reference", tmp_path, "glm5_flash")
+        module.check_record(window, response, "model", "reference", tmp_path, family)
 
 
 def test_log_probs_validate_shape_and_normalize(tmp_path):
