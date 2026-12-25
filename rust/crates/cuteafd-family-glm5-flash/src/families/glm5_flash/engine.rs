@@ -5474,6 +5474,11 @@ impl<'a> GlmfEngine<'a> {
             self.ffn(w, layer, self.cfg.moe_intermediate, cap, w.shared.buffer.ptr, rows)?;
             self.exchange_window(index, decode, !matches!(experts, Experts::Spark { .. }))
         };
+        let phase = if decode {
+            cuteafd_ffi::expert_usage::UsagePhase::Decode
+        } else {
+            cuteafd_ffi::expert_usage::UsagePhase::Prefill
+        };
         match experts {
             Experts::Skip => {
                 self.ffn(w, layer, self.cfg.moe_intermediate, cap, w.delta.buffer.ptr, rows)?;
@@ -5500,11 +5505,6 @@ impl<'a> GlmfEngine<'a> {
                 shared()?;
                 let mut experts = local.borrow_mut();
                 let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
-                let phase = if decode {
-                    cuteafd_ffi::expert_usage::UsagePhase::Decode
-                } else {
-                    cuteafd_ffi::expert_usage::UsagePhase::Prefill
-                };
                 // SAFETY: operands and owner outlive this serialized stream. Whole
                 // execution has no peer wait to abort; its completion owner drains on drop.
                 unsafe { experts.enqueue_phase(phase, index, t, ExpertInput::Fp8K32(w.wire.buffer.ptr), routes,
@@ -5520,7 +5520,7 @@ impl<'a> GlmfEngine<'a> {
                 // SAFETY: wire rows, routes and the shared-expert rows are complete in
                 // stream order; delta retains the reduction through its consumers.
                 unsafe {
-                    experts.run_into(crate::shared::experts::exl3::local::LocalLayer::Backbone(index), t,
+                    experts.run_into(phase, crate::shared::experts::exl3::local::LocalLayer::Backbone(index), t,
                         ExpertInput::Fp8K32(w.wire.buffer.ptr), w.route_ids.buffer.ptr, w.route_weights.buffer.ptr,
                         w.shared.buffer.ptr, w.delta.buffer.ptr, self.stream)?;
                 }
