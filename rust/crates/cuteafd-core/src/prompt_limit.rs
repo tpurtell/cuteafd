@@ -5,18 +5,19 @@ use std::fmt;
 /// their own wording (Anthropic Messages) build it from the numbers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptTooLong {
-    /// Prompt tokens after media expansion. A check that stops early reports
-    /// the tokens it had counted by then, which already exceed `maximum`.
+    /// Prompt tokens after media expansion.
     pub tokens: usize,
-    /// The longest prompt the check would have let through; below `tokens`.
+    /// The longest prompt the server accepts, as far as the check knows.
     pub maximum: usize,
     detail: String,
 }
 
 impl PromptTooLong {
     pub fn new(tokens: usize, maximum: usize, detail: impl Into<String>) -> Self {
-        Self { tokens, maximum: maximum.min(tokens.saturating_sub(1)), detail: detail.into() }
+        Self { tokens, maximum, detail: detail.into() }
     }
+    /// A sequence may hold only `rows` rows, and a prompt leaves room for one output token.
+    pub fn within(self, rows: usize) -> Self { Self { maximum: self.maximum.min(rows.saturating_sub(1)), ..self } }
     /// The same limit, reported with the text of an enclosing error.
     pub fn with_detail(self, detail: impl Into<String>) -> Self { Self { detail: detail.into(), ..self } }
 }

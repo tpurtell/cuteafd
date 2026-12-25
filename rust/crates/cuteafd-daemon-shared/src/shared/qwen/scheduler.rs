@@ -1355,10 +1355,11 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         let events = job.events.clone();
                         let (prompt, mut request_media, jobs) = match engine.prepare(job, tokens) {
                             Ok(prepared) => prepared,
-                            Err(error) => { let _ = events.send(Err(NativeFailure::bad_request(error))); continue; }
+                            Err(error) => { let _ = events.send(Err(NativeFailure::bad_request(error).within(Reserve::limit(&cache, &family, geometry.max_context)))); continue; }
                         };
                         if prompt.tokens.is_empty() || prompt.tokens.len() >= geometry.max_context {
-                            let _ = events.send(Err(NativeFailure::prompt_outside(prompt.tokens.len(), geometry.max_context)));
+                            let _ = events.send(Err(NativeFailure::prompt_outside(prompt.tokens.len(), geometry.max_context)
+                                .within(Reserve::limit(&cache, &family, geometry.max_context))));
                             continue;
                         }
                         if let Err(error) = engine.probe_features(&prompt, &mut request_media, &mut media.cache, snapshot) {

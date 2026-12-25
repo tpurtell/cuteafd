@@ -35,8 +35,8 @@ pub struct GatewayError {
     pub param: Option<String>,
     /// HTTP status an upstream returned, preserved for pass-through.
     pub upstream_status: Option<u16>,
-    /// Seconds after which a refused request may be sent again, when known.
-    pub retry_after: Option<u32>,
+    /// `Retry-After`: when a refused request may be sent again, if known.
+    pub retry_after: Option<axum::http::HeaderValue>,
     /// An oversized prompt's tokens and the longest prompt accepted.
     pub too_long: Option<(usize, usize)>,
 }
@@ -147,8 +147,8 @@ impl GatewayError {
         self.retry_header((status_code(self.status()), axum::Json(self.openai_body())).into_response())
     }
     fn retry_header(&self, mut response: axum::response::Response) -> axum::response::Response {
-        if let Some(seconds) = self.retry_after {
-            response.headers_mut().insert(axum::http::header::RETRY_AFTER, seconds.into());
+        if let Some(retry_after) = &self.retry_after {
+            response.headers_mut().insert(axum::http::header::RETRY_AFTER, retry_after.clone());
         }
         response
     }

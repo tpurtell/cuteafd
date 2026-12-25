@@ -1257,7 +1257,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 if job.events.is_closed() { continue; }
                 let events = job.events.clone();
                 let Some(prepared) = crate::shared::api::admission_result(&events,
-                    admission::Prepared::new(job, &args.snapshot, limits)) else { continue; };
+                    admission::Prepared::new(job, &args.snapshot, limits).map_err(|error|
+                        cuteafd_api::openai::NativeFailure::from_admission_error(error).within(limit).into())) else { continue; };
                 prepared
                 }
             };
@@ -1375,10 +1376,10 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                             }
                             break;
                         }
-                        // The reservation admitted it, so the longest prompt that fits is unknown:
-                        // any shorter one may.
-                        let _ = events.send(Err(cuteafd_api::openai::NativeFailure::prompt_too_long(new_lease.prompt(), limit.saturating_sub(1),
-                            "prompt leaves no room for output in the GPU KV pool; shorten the prompt or increase the pool")));
+                        // The reservation just admitted this prompt on its own, so its length is
+                        // not at fault: units it counted on are not back yet.
+                        let _ = events.send(Err(cuteafd_api::openai::NativeFailure::Unavailable(
+                            "the GPU KV pool could not supply this request's pages; retry".into())));
                     } else {
                         let failure = error.downcast_ref::<cuteafd_api::openai::NativeFailure>()
                             .cloned().unwrap_or_else(|| format!("{error:#}").into());

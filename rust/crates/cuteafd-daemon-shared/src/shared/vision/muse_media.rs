@@ -58,18 +58,32 @@ impl Binding<'_> {
         context: usize,
     ) -> Result<(Vec<u32>, Vec<MediaSpan>)> {
         ensure!(
-            tokens.len() <= context
-                && vocabulary > 0
+            vocabulary > 0
                 && vocabulary < 1 << 31
                 && tokens.iter().all(|&id| (id as usize) < vocabulary),
-            "Muse token outside context or vocabulary"
+            "Muse token outside vocabulary"
         );
         self.check_video(tokens)?;
+        // The whole expanded length first, so a refusal reports it.
+        let mut extent = tokens.len();
+        for &(kind, len, _) in inputs {
+            ensure!(len > 0, "Muse media has no rows");
+            let markers = if self.markers.iter().any(|m| m.kind == kind) { 2 } else { 0 };
+            extent = extent
+                .checked_add(len - 1)
+                .and_then(|n| n.checked_add(markers))
+                .context("Muse media extent overflow")?;
+        }
+        ensure!(
+            extent <= context,
+            cuteafd_core::PromptTooLong::new(extent, context.saturating_sub(1),
+                "expanded Muse media prompt exceeds context limit")
+        );
         // Images and pairs are a single ordered queue. Audio is supplied in a
         // separate array even when it appears first in the rendered template.
         let mut images = inputs.iter().filter(|i| i.0 != Kind::Audio);
         let mut audio = inputs.iter().filter(|i| i.0 == Kind::Audio);
-        let mut output = Vec::with_capacity(tokens.len());
+        let mut output = Vec::with_capacity(extent);
         let mut spans = Vec::with_capacity(inputs.len());
         for &token in tokens {
             let marker = self.markers.iter().find(|m| m.placeholder == token);
@@ -87,7 +101,6 @@ impl Binding<'_> {
                     "unexpected Muse media boundary in unexpanded prompt"
                 );
                 output.push(token);
-                ensure!(output.len() <= context, too_long(output.len(), context));
                 continue;
             };
             let &(actual, len, key) = if kind == Kind::Audio {
@@ -100,13 +113,6 @@ impl Binding<'_> {
                 actual == kind && key.is_audio() == (kind == Kind::Audio),
                 "Muse media order or kind differs"
             );
-            let extent = output
-                .len()
-                .checked_add(len)
-                .and_then(|n| n.checked_add(if marker.is_some() { 2 } else { 0 }))
-                .context("Muse media extent overflow")?;
-            ensure!(len > 0, "Muse media has no rows");
-            ensure!(extent <= context, too_long(extent, context));
             if let Some(m) = marker {
                 output.push(m.start);
             }
@@ -373,10 +379,6 @@ pub fn pcm_hash(pcm: &[f32]) -> String {
         hash.update(value.to_le_bytes());
     }
     format!("{:x}", hash.finalize())
-}
-
-fn too_long(tokens: usize, context: usize) -> cuteafd_core::PromptTooLong {
-    cuteafd_core::PromptTooLong::new(tokens, context, "expanded Muse media prompt exceeds context limit")
 }
 
 fn feature_end(

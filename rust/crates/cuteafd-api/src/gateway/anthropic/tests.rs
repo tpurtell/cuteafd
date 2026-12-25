@@ -371,7 +371,7 @@ async fn aborted_turns_are_errors_in_both_modes() {
 #[tokio::test]
 async fn refusals_carry_retry_after_and_the_overflow_wording() {
     let mut busy = GatewayError::new(gateway::ErrorKind::RateLimited, "queue full");
-    busy.retry_after = Some(1);
+    busy.retry_after = Some("1".parse().unwrap());
     let mut long = GatewayError::invalid("prompt of 9000 tokens is outside 1..8192");
     long.too_long = Some((9000, 8191));
     for (error, status, retry, kind, message) in [
@@ -466,11 +466,16 @@ fn mid_conversation_tool_changes_apply_in_order() {
         (json!([define(tool("a", "two"))]), "a:two b:one web_search"),
         (json!([define(tool("c", "new")), define(tool("c", "new")), by_name("tool_removal", "b")]), "a:one c:new web_search"),
         (json!([define(json!({"type":"web_search_20250305","name":"web_search"}))]), "a:one b:one web_search"),
+        (json!([by_name("tool_removal", "web_search"), define(json!({"type":"web_search_20260209","name":"search_b"}))]), "a:one b:one search_b"),
+        (json!([by_name("tool_removal", "web_search"), by_name("tool_removal", "web_search"), by_name("tool_addition", "web_search")]), "a:one b:one web_search"),
+        (json!([by_name("tool_removal", "web_search"), define(json!({"type":"web_search_20260209","name":"search_b"})),
+            by_name("tool_removal", "search_b"), by_name("tool_addition", "web_search")]), "a:one b:one web_search"),
     ] {
         assert_eq!(offered(blocks.clone()).unwrap(), expected, "{blocks}");
     }
     for blocks in [
         json!([by_name("tool_addition", "missing")]),
+        json!([define(json!({"type":"web_search_20260209","name":"search_b"}))]),
         json!([{"type":"tool_addition","tool":{"type":"mcp_toolset_reference","server_name":"s"}}]),
     ] {
         assert_eq!(offered(blocks).unwrap_err().status(), 400);

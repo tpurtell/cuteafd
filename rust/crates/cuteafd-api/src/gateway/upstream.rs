@@ -153,8 +153,7 @@ impl Backend for Upstream {
             let mut recording = Exchange::new(turn.tape, this.config.flavor, request, status);
             if !response.status().is_success() {
                 let mut error = http_error(status);
-                error.retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse().ok());
+                error.retry_after = response.headers().get(reqwest::header::RETRY_AFTER).filter(|value| retry_after(value)).cloned();
                 let body = bounded_body(response, 64 * 1024).await.unwrap_or_default();
                 recording.push(&body);
                 return Err(error);
@@ -196,6 +195,10 @@ pub(crate) fn http_error(status: u16) -> GatewayError {
     let mut error = GatewayError::new(kind, format!("upstream returned HTTP {status}"));
     error.upstream_status = Some(status);
     error
+}
+/// Whether a `Retry-After` value is one of its two forms: seconds or an HTTP date.
+fn retry_after(value: &reqwest::header::HeaderValue) -> bool {
+    value.to_str().is_ok_and(|value| value.parse::<u32>().is_ok() || httpdate::parse_http_date(value).is_ok())
 }
 pub(crate) fn number(value: &Value, key: &str) -> Option<u32> {
     value[key].as_u64().and_then(|n| u32::try_from(n).ok())

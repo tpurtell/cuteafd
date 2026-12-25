@@ -408,6 +408,13 @@ impl NativeFailure {
     pub fn prompt_too_long(tokens: usize, maximum: usize, detail: impl Into<String>) -> Self {
         Self::PromptTooLong(cuteafd_core::PromptTooLong::new(tokens, maximum, detail))
     }
+    /// An oversized prompt's maximum also respects the `rows` one sequence may hold.
+    pub fn within(self, rows: usize) -> Self {
+        match self {
+            Self::PromptTooLong(error) => Self::PromptTooLong(error.within(rows)),
+            other => other,
+        }
+    }
     /// A refusal the client caused, keeping an oversized prompt's numbers.
     pub fn bad_request(error: anyhow::Error) -> Self {
         let detail = format!("{error:#}");

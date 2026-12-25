@@ -671,10 +671,11 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                         let (prompt, mut request_media, jobs) = match super::media::prepare(job, tokens, config,
                             engine.cfg.vocab_size, engine.cfg.hidden, engine.max_context) {
                             Ok(prepared) => prepared,
-                            Err(error) => { let _ = events.send(Err(NativeFailure::bad_request(error))); continue; }
+                            Err(error) => { let _ = events.send(Err(NativeFailure::bad_request(error).within(Reserve::limit(cache, family, engine.max_context)))); continue; }
                         };
                         if prompt.tokens.is_empty() || prompt.tokens.len() >= engine.max_context {
-                            let _ = events.send(Err(NativeFailure::prompt_outside(prompt.tokens.len(), engine.max_context)));
+                            let _ = events.send(Err(NativeFailure::prompt_outside(prompt.tokens.len(), engine.max_context)
+                                .within(Reserve::limit(cache, family, engine.max_context))));
                             continue;
                         }
                         if let Err(error) = super::media::probe_features(&prompt, &mut request_media, &mut media.cache, snapshot) {

@@ -370,6 +370,43 @@ mod tests {
         Ok(())
     }
 
+    /// The maximum in an overflow answer is accepted when the client shortens its prompt to it, and
+    /// one token more is not: for text and media, with a pool above and below the context.
+    #[test]
+    fn a_refused_prompt_names_the_longest_one_the_server_accepts() {
+        use crate::shared::vision::muse_media::{Binding, Kind, Layout, Markers};
+        use cuteafd_api::openai::NativeFailure;
+        let markers = [Markers { kind: Kind::Image, placeholder: 7, start: 8, end: 9 }];
+        let binding = Binding { markers: &markers, layout: Layout::Spark { video: None } };
+        let key = cuteafd_core::ImageKey([1; 32]).into();
+        let context = 1024;
+        for (pages, accepted) in [(64, context - 1), (8, 8 * ROWS - 1)] {
+            let (family, cache, mut reserve) = setup(pages, 256, 0, -1);
+            let limit = Reserve::limit(&cache, &family, context);
+            // What a scheduler does with a rendered prompt, up to its KV reservation.
+            let mut serve = |tokens: &[u32], images: &[(Kind, usize, cuteafd_core::MediaKey)]| {
+                let prompt = binding.expand(tokens, images, 32, context)
+                    .map_err(|error| NativeFailure::bad_request(error).within(limit))?.0.len();
+                if prompt == 0 || prompt >= context {
+                    return Err(NativeFailure::prompt_outside(prompt, context).within(limit));
+                }
+                let lease = reserve.lease(prompt, 100, 4, limit).map_err(|error|
+                    NativeFailure::prompt_too_long(error.prompt, error.limit - 1, error.to_string()))?;
+                assert!(reserve.admit(&cache, &family, &[] as &[Request], &[], &[], &lease).is_some());
+                Ok(())
+            };
+            for tokens in [accepted + 1, context, context + 1, context + 50] {
+                let image = [(Kind::Image, tokens - 4, key)];
+                for refused in [serve(&vec![1; tokens], &[]), serve(&[1, 7, 2], &image)] {
+                    let Err(NativeFailure::PromptTooLong(long)) = refused else { panic!("{tokens} tokens: {refused:?}") };
+                    assert_eq!((long.tokens, long.maximum), (tokens, accepted));
+                }
+            }
+            serve(&vec![1; accepted], &[]).unwrap();
+            serve(&[1, 7, 2], &[(Kind::Image, accepted - 4, key)]).unwrap();
+        }
+    }
+
     #[test]
     fn every_serve_loop_reserves_by_chunks_and_stalls_instead_of_truncating() {
         for (family, source) in [

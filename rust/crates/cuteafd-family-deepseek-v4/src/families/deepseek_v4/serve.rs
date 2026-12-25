@@ -847,7 +847,8 @@ fn schedule(
                 probe::prompt_ids(&job.probe, || Ok(job.encode_prompt(&tokenizer)?))) else { continue; };
             let cold = probe::cold(&job.probe);
             if tokens.is_empty() || tokens.len() >= engine.max_context {
-                let _ = job.events.send(Err(NativeFailure::prompt_outside(tokens.len(), engine.max_context)));
+                let _ = job.events.send(Err(NativeFailure::prompt_outside(tokens.len(), engine.max_context)
+                    .within(Reserve::limit(&cache, &family, engine.max_context))));
                 continue;
             }
             let lease = match reserve.lease(tokens.len(), job.max_tokens, engine.verify_rows,

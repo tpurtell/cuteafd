@@ -267,7 +267,7 @@ impl V41VisionPrompt {
             .checked_add(extra)
             .context("expanded image prompt length overflow")?;
         let limit = context_limit.min(1_048_576);
-        ensure!(count <= limit, cuteafd_core::PromptTooLong::new(count, limit,
+        ensure!(count <= limit, cuteafd_core::PromptTooLong::new(count, limit.min(context_limit.saturating_sub(1)),
             "expanded image prompt exceeds context limit"));
         let mut result = Self {
             tokens: Vec::with_capacity(count),

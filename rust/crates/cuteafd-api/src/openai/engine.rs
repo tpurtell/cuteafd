@@ -118,7 +118,7 @@ fn rejection(rejection: Rejection) -> GatewayError {
         status if status.is_client_error() => ErrorKind::InvalidRequest,
         _ => ErrorKind::Internal,
     };
-    GatewayError { retry_after: rejection.retry.then_some(1), too_long: rejection.too_long,
+    GatewayError { retry_after: rejection.retry.then(|| axum::http::HeaderValue::from_static("1")), too_long: rejection.too_long,
         ..GatewayError::new(kind, rejection.message) }
 }
 

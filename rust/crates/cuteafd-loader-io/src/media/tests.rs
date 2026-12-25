@@ -256,7 +256,8 @@ fn span_expansion_rejects_literal_markers_and_preserves_native_ids() {
     );
     assert!(expander.expand(&[1, 12, 2], &[image.clone()], 128).is_err());
     assert!(expander.expand(&[11, 12, 13], &[], 128).is_err());
-    assert!(expander.expand(&[11, 12, 13], &[image.clone()], 5).is_err());
+    let full = expander.expand(&[11, 12, 13], &[image.clone()], 128).unwrap().tokens.len();
+    refuses_past(full, |context| expander.expand(&[11, 12, 13], &[image.clone()], context));
     assert!(expander.expand(&[101, 11, 12, 13], &[image], 128).is_err());
     assert!(SpanExpander {
         placeholder: 101,
@@ -286,7 +287,8 @@ fn mixed_audio_image_spans_use_final_offsets_and_checkpoint_markers() {
     assert_eq!(expanded.media, [MediaSpan { start: 2, len: 2, key: clip.key.into() },
         MediaSpan { start: 6, len: 4, key: image.key.into() }, MediaSpan { start: 12, len: 2, key: clip.key.into() }]);
     assert!(SpanExpander::expand_media(&config, 100, &native, &[image.clone()], &[clip.clone()], 32).is_err());
-    assert!(SpanExpander::expand_media(&config, 100, &native, &[image.clone()], &[clip.clone(), clip.clone()], 15).is_err());
+    refuses_past(expanded.tokens.len(), |context|
+        SpanExpander::expand_media(&config, 100, &native, &[image.clone()], &[clip.clone(), clip.clone()], context));
     assert!(SpanExpander::expand_media(&config, 100, &[22], &[], &[clip.clone()], 32).is_err());
     let mut bad = clip.clone(); bad.geometry.tokens += 1;
     assert!(SpanExpander::expand_media(&config, 100, &[21,22,23], &[], &[bad], 32).is_err());
@@ -501,7 +503,8 @@ fn mistral_expansion_refuses_bare_markers_and_mismatched_spans() {
         assert!(expander.expand(bad, std::slice::from_ref(&image), 64).is_err());
     }
     assert!(expander.expand(&[10], &[], 64).is_err());
-    assert!(expander.expand(&[10], std::slice::from_ref(&image), 8).is_err());
+    let full = expander.expand(&[10], std::slice::from_ref(&image), 64).unwrap().tokens.len();
+    refuses_past(full, |context| expander.expand(&[10], std::slice::from_ref(&image), context));
     let mut wrong = image.clone();
     wrong.tokens += 1;
     assert!(expander.expand(&[10], &[wrong], 64).is_err());
@@ -571,4 +574,14 @@ fn every_family_has_one_span_geometry_for_serving_and_probes() {
     }
     // Hy4's 32x32 patch grid is 16 merged rows of 16 tokens plus a newline each.
     assert_eq!(Hy4Flash.token_geometry().extent([1, 32, 32]).map(|(_, _, rows)| rows), Some(272));
+}
+
+/// A prompt expanding to `full` tokens may fill the context. One token less is refused with the
+/// whole length and the longest prompt that still leaves room for output.
+pub(super) fn refuses_past(full: usize, expand: impl Fn(usize) -> Result<ExpandedMediaPrompt>) {
+    assert_eq!(expand(full).unwrap().tokens.len(), full);
+    for context in [full - 1, full - 2] {
+        let Err(MediaError::TooLong(long)) = expand(context) else { panic!("context {context} accepts {full} tokens") };
+        assert_eq!((long.tokens, long.maximum), (full, context - 1));
+    }
 }

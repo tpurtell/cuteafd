@@ -260,7 +260,9 @@ mod tests {
     #[test]
     fn group_order_repetition_and_context_are_checked_before_encoding() {
         let group = group();
-        assert!(PreparedImageGroup::expand_prompt(&[7], 7, &[group.clone()], 32, 337).is_err());
+        let full = PreparedImageGroup::expand_prompt(&[7], 7, &[group.clone()], 32, 1024).unwrap().tokens.len();
+        super::super::tests::refuses_past(full, |context|
+            PreparedImageGroup::expand_prompt(&[7], 7, &[group.clone()], 32, context));
         let mut wrong = group.clone();
         wrong.fragments.push(ImageFragment::Features {
             image: 0,

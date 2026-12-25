@@ -771,3 +771,42 @@ fn the_largest_prompt_of_an_idle_pool_fits_and_the_next_one_does_not() {
     }
     assert_eq!(p.largest_prompt(Room::uniform(0), &lease, 2000, limit, None), 0);
 }
+
+#[test]
+fn the_largest_prompt_matches_every_admission_when_admission_is_not_monotonic() {
+    let admits = |p: &KvReserve, room, prompt, output, limit| p.lease(prompt, output, 1, limit)
+        .is_ok_and(|lease| p.admissible(room, &[], &lease, None).is_some());
+    // Prompt 8 reserves its whole lifetime of 31 rows; prompt 9 keeps the 24-row chunk target.
+    let p = KvReserve::new(ReserveConfig::new(16, 1, -1, 22).unwrap(), 8);
+    let room = Room::uniform(3);
+    assert!(!admits(&p, room, 8, 22, 1000) && admits(&p, room, 9, 22, 1000));
+    // Prompts 8 and 16 fail and 9 to 15 fit, near a limit of 40 rows too.
+    let fits: Vec<usize> = (1..=16).filter(|&prompt| admits(&p, room, prompt, 22, 40)).collect();
+    assert_eq!(fits, [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15]);
+    assert_eq!(p.largest_prompt(room, &p.lease(16, 22, 1, 40).unwrap(), 22, 40, None), 15);
+
+    let mut skips = 0;
+    for (page, chunk, buffer, output) in every([8, 16], [1, 8, 16, 40], [0, 1, 5], [6, 22, 64]) {
+        if buffer >= output { continue; }
+        let p = KvReserve::new(ReserveConfig::new(chunk, buffer, -1, output).unwrap(), page);
+        for limit in [40, 97, 200] {
+            for free in 0..=limit / page {
+                for room in [Room::uniform(free), Room::parity([free / 2, free.div_ceil(2)])] {
+                    let fits: Vec<bool> = (0..limit).map(|prompt| prompt > 0 && admits(&p, room, prompt, output, limit)).collect();
+                    for refused in (1..limit).filter(|&prompt| !fits[prompt]) {
+                        let expected = (1..refused).rev().find(|&prompt| fits[prompt]).unwrap_or(0);
+                        skips += usize::from((1..expected).any(|prompt| !fits[prompt]));
+                        let lease = p.lease(refused, output, 1, limit).unwrap();
+                        assert_eq!(p.largest_prompt(room, &lease, output, limit, None), expected,
+                            "page {page} chunk {chunk} buffer {buffer} output {output} limit {limit} room {room:?} refused {refused}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(skips > 0, "the sweep covers refused prompts below admitted ones");
+}
+
+fn every(a: [usize; 2], b: [usize; 4], c: [usize; 3], d: [usize; 3]) -> impl Iterator<Item = (usize, usize, usize, usize)> {
+    a.into_iter().flat_map(move |a| b.into_iter().flat_map(move |b| c.into_iter().flat_map(move |c| d.into_iter().map(move |d| (a, b, c, d)))))
+}

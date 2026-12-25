@@ -184,15 +184,15 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
     Ok((turn, boolean(value, "stream")?.unwrap_or(false)))
 }
 
+const ONE_SEARCH: &str = "only one hosted web search tool is supported";
+
 /// Add one entry of `tools` to what the model is offered.
 fn add_tool(turn: &mut TurnRequest, tool: &Value) -> Result<(), GatewayError> {
     let kind = optional_string(tool, "type")?.unwrap_or_else(|| "custom".into());
     let kind = kind.as_str();
     if kind.starts_with("web_search_") {
         if turn.hosted.web_search.is_some() {
-            return Err(GatewayError::invalid(
-                "only one hosted web search tool is supported",
-            ));
+            return Err(GatewayError::invalid(ONE_SEARCH));
         }
         let allowed_domains = strings(tool, "allowed_domains")?;
         let blocked_domains = strings(tool, "blocked_domains")?;
@@ -251,6 +251,8 @@ fn add_tool(turn: &mut TurnRequest, tool: &Value) -> Result<(), GatewayError> {
 /// the model is offered the tools as they stand at its end.
 fn change_tools(turn: &mut TurnRequest, changes: &[&Value]) -> Result<(), GatewayError> {
     let mut withdrawn = std::collections::HashSet::new();
+    // Hosted searches taken out of the one active slot, kept for a later reference.
+    let mut searches: Vec<WebSearchSpec> = Vec::new();
     for change in changes {
         let tool = object(change, "tool")?;
         let add = change["type"] == "tool_addition";
@@ -259,6 +261,7 @@ fn change_tools(turn: &mut TurnRequest, changes: &[&Value]) -> Result<(), Gatewa
                 let definition = object(&tool, "definition")?;
                 let name = string(&definition, "name")?;
                 turn.hosted.web_search.take_if(|search| search.name == name);
+                searches.retain(|search| search.name != name);
                 let known = turn.tools.iter().position(|tool| tool.name == name);
                 let count = turn.tools.len();
                 add_tool(turn, &definition)?;
@@ -273,10 +276,19 @@ fn change_tools(turn: &mut TurnRequest, changes: &[&Value]) -> Result<(), Gatewa
             }
             "tool_reference" => {
                 let name = string(&tool, "name")?;
-                let hosted = turn.hosted.web_search.as_ref();
-                if !turn.tools.iter().any(|tool| tool.name == name)
-                    && hosted.is_none_or(|search| search.name != name)
-                {
+                let active = &mut turn.hosted.web_search;
+                if let Some(at) = searches.iter().position(|search| search.name == name) {
+                    if add {
+                        if active.is_some() {
+                            return Err(GatewayError::invalid(ONE_SEARCH));
+                        }
+                        *active = Some(searches.remove(at));
+                    }
+                } else if active.as_ref().is_some_and(|search| search.name == name) {
+                    if !add {
+                        searches.extend(active.take());
+                    }
+                } else if !turn.tools.iter().any(|tool| tool.name == name) {
                     return Err(GatewayError::invalid(format!(
                         "tool reference '{name}' is not declared in tools"
                     )));
@@ -297,9 +309,6 @@ fn change_tools(turn: &mut TurnRequest, changes: &[&Value]) -> Result<(), Gatewa
         }
     }
     turn.tools.retain(|tool| !withdrawn.contains(&tool.name));
-    turn.hosted
-        .web_search
-        .take_if(|search| withdrawn.contains(&search.name));
     Ok(())
 }
 

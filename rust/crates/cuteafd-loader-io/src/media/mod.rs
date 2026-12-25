@@ -61,8 +61,9 @@ type Result<T> = std::result::Result<T, MediaError>;
 fn invalid(message: impl Into<String>) -> MediaError {
     MediaError::Invalid(message.into())
 }
+/// Expansion lets a prompt fill the context, but serving needs room for output in it.
 fn too_long(tokens: usize, context_limit: usize, message: &str) -> MediaError {
-    MediaError::TooLong(cuteafd_core::PromptTooLong::new(tokens, context_limit, message))
+    MediaError::TooLong(cuteafd_core::PromptTooLong::new(tokens, context_limit.saturating_sub(1), message))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
