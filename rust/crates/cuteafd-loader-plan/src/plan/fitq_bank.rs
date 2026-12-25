@@ -112,7 +112,7 @@ pub fn bank_ships_a8(prefill: Request, dirs: impl Iterator<Item = PathBuf>, capa
     programs.prefill()
 }
 
-/// The INT8 decode programs of these capacities ([`fitq_decode::ROUTED_CAPACITIES`]) in the cards' layout.
+/// The INT8 decode programs of these capacities ([`fitq_decode::ROUTED_CAPACITIES`]) in one layout.
 pub fn bank_a8_decode(layout_root: &Path, capacities: &[u32]) -> Result<Int8Programs> {
     let mut programs = Int8Programs::default();
     let mut missing = Vec::new();

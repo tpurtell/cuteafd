@@ -3,7 +3,7 @@ use super::*;
 use cuteafd_core::ExecutionOwner;
 use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
-use cuteafd_loader_plan::plan::spark_executions::{admit_family, SparkBackend};
+use cuteafd_loader_plan::plan::spark_executions::admit_family;
 use std::sync::OnceLock;
 
 struct Package {
@@ -84,7 +84,7 @@ fn recipes_give_the_buffers_of_every_recorded_export() {
         *seen.entry((row.package.as_str(), row.spark)).or_insert(0) += 1;
     }
     assert_eq!(seen.into_iter().collect::<Vec<_>>(),
-        [(("k4", false), 28), (("pair", false), 28), (("pair", true), 42), (("slots", false), 28), (("slots", true), 42)]);
+        [(("k4", false), 28), (("pair", false), 28), (("pair", true), 42), (("slots", false), 28), (("slots", true), 51)]);
 }
 
 /// The totals are sums over the exported files, made outside this code.
@@ -109,18 +109,21 @@ fn cards_allocate_what_the_exports_record() -> Result<()> {
     Ok(())
 }
 
-fn executions(rows: u64, waves: u64) -> SparkExecutions {
-    let exports = SparkBackend::Exl3(Exl3RowPolicy::for_geometry(GEOMETRY)).exports();
-    admit_family("hy4_flash", &exports, Some(64), rows, waves).unwrap()
+fn executions(bank: &RoutedBank, rows: u64, waves: u64) -> SparkExecutions {
+    admit_family("hy4_flash", &bank.spark_exports().unwrap(), Some(64), rows, waves).unwrap()
 }
 
-/// Scratch of a Spark's executions of up to `rows` rows, summed outside this code from the exported files.
-fn spark_scratch(sparks: usize, rows: u32, int8: bool) -> u64 {
-    match (sparks, rows, int8) {
-        (1, 80, _) => 26_488_044, (2, 80, _) => 20_589_804, (4, 80, _) => 17_640_684,
-        (1, 128, _) => 38_584_372, (2, 128, _) => 29_147_188, (4, 128, _) => 24_428_596,
-        (1, 4096, false) => 862_375_292, (2, 4096, false) => 560_385_404, (4, 4096, false) => 409_390_460,
-        (1, 4096, true) => 184_908_644, (2, 4096, true) => 125_139_812, (4, 4096, true) => 95_779_684,
+/// Scratch of a Spark's executions, by [decode, prefill of up to 4096 rows], summed outside this code from the exported
+/// files. With INT8 decode the first binds m64 instead of m80, and the second neither m80 nor m128, whose 16-bit programs
+/// need more of some buffers than the INT8 prefill.
+fn spark_scratch(sparks: usize, prefill: Policy, decode: Policy) -> [u64; 2] {
+    match (sparks, prefill, decode) {
+        (1, Policy::Exact, Policy::Exact) => [26_488_044, 862_375_292], (1, Policy::Int8, Policy::Exact) => [26_488_044, 184_908_644],
+        (2, Policy::Exact, Policy::Exact) => [20_589_804, 560_385_404], (2, Policy::Int8, Policy::Exact) => [20_589_804, 125_139_812],
+        (4, Policy::Exact, Policy::Exact) => [17_640_684, 409_390_460], (4, Policy::Int8, Policy::Exact) => [17_640_684, 95_779_684],
+        (1, Policy::Exact, Policy::Int8) => [22_452_972, 859_224_628], (1, Policy::Int8, Policy::Int8) => [22_452_972, 175_466_524],
+        (2, Policy::Exact, Policy::Int8) => [17_734_380, 557_234_740], (2, Policy::Int8, Policy::Int8) => [17_734_380, 118_843_420],
+        (4, Policy::Exact, Policy::Int8) => [15_375_084, 406_239_796], (4, Policy::Int8, Policy::Int8) => [15_375_084, 91_056_156],
         other => panic!("no recorded total for {other:?}"),
     }
 }
@@ -129,8 +132,7 @@ fn spark_scratch(sparks: usize, rows: u32, int8: bool) -> u64 {
 #[test]
 fn sparks_allocate_what_the_exports_record_with_and_without_their_layouts() -> Result<()> {
     let [with, without] = [tempfile::tempdir()?, tempfile::tempdir()?];
-    let executions = executions(4096, 1);
-    for package in [mixed(), two_codes()] {
+    for (package, decode) in [mixed(), two_codes()].into_iter().flat_map(|package| [(package, Policy::Exact), (package, Policy::Int8)]) {
         let routed = package.catalog.routed_programs()?;
         write_programs(with.path(), routed, &[1], &SPARK_WORLDS);
         write_programs(without.path(), routed, &[1], &[]);
@@ -144,17 +146,24 @@ fn sparks_allocate_what_the_exports_record_with_and_without_their_layouts() -> R
                 "core:int8,sparks:exact".parse().unwrap(),
             ] {
                 let int8 = prefill.routed() != Request::Exact;
-                let mut expected = SparkWorkspaceBytes::default();
-                for owner in executions.owners() {
-                    let compiled = if owner.owner == ExecutionOwner::Prefill { 4096 } else { owner.capacity.max(80) };
-                    // A row is 1536 values and 48 scales in FP8 and 16 routes of 8 bytes.
-                    expected.device_bytes += spark_scratch(sparks, compiled, int8) + u64::from(owner.capacity) * (1584 + 128);
-                    expected.pinned_bytes += u64::from(owner.staging_rows) * 128 * u64::from(owner.buffered_units);
-                }
                 for dir in [&with, &without] {
                     let programs = dir.path().join("PROGRAMS.json");
                     let bank = RoutedBank::open(&package.view, &package.catalog,
-                        &RoutedRequest { sparks, prefill, ..launch(&programs) })?;
+                        &RoutedRequest { sparks, prefill, decode, ..launch(&programs) })?;
+                    let executions = executions(&bank, 4096, 1);
+                    // One owner per phase, and each one's scratch once.
+                    assert_eq!(executions.owners().map(|owner| owner.owner).collect::<Vec<_>>(),
+                        [ExecutionOwner::Decode(0), ExecutionOwner::Prefill]);
+                    let mut expected = SparkWorkspaceBytes::default();
+                    let scratch = spark_scratch(sparks, bank.spark_prefill, decode);
+                    for (owner, scratch) in executions.owners().zip(scratch) {
+                        let compiled = if owner.owner == ExecutionOwner::Prefill { 4096 }
+                            else if decode == Policy::Int8 { 64 } else { 80 };
+                        assert_eq!((owner.compiled, owner.capacity), (compiled, if compiled == 4096 { 4096 } else { 64 }));
+                        // A row is 1536 values and 48 scales in FP8 and 16 routes of 8 bytes.
+                        expected.device_bytes += scratch + u64::from(owner.capacity) * (1584 + 128);
+                        expected.pinned_bytes += u64::from(owner.staging_rows) * 128 * u64::from(owner.buffered_units);
+                    }
                     assert_eq!(bank.sparks_installed, std::ptr::eq(dir, &with));
                     assert_eq!(bank.spark_prefill, if int8 { Policy::Int8 } else { Policy::Exact });
                     for rank in 0..sparks {
@@ -169,7 +178,7 @@ fn sparks_allocate_what_the_exports_record_with_and_without_their_layouts() -> R
 }
 
 /// Cards and Sparks prefill in INT8 unless told otherwise, for packages of one, two
-/// and more codes; decode stays at 16 bits, with the C6 kernel where
+/// and more codes; the decode asked for here is 16 bits, with the C6 kernel where
 /// it knows every code.
 #[test]
 fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
@@ -236,23 +245,26 @@ fn experts_decode_in_int8_where_the_installed_programs_have_their_codes() -> Res
             let [[int8, output], [exact, exact_output]] = [bank.card_workspace()?, exact.card_workspace()?];
             assert!(int8 < exact && output == exact_output, "{int8} {exact}");
         }
-        // The Sparks and wider steps have no INT8 decode, and nothing falls back to 16 bits.
-        for (request, says) in [(RoutedRequest { sparks: 2, ..int8(&programs) }, "experts on Sparks"),
-            (RoutedRequest { decode_rows: 128, ..int8(&programs) }, "DECODE_ROWS is 128")] {
-            let error = refusal(package, request);
-            assert!(error.contains(says) && error.contains("EXL3_DECODE=exact"), "{error}");
+        // Steps wider than 64 rows have no INT8 decode, on Sparks neither, and nothing falls back to 16 bits.
+        for (sparks, decode_rows) in [(0, 65), (0, 128), (2, 65), (2, 128)] {
+            let error = refusal(package, RoutedRequest { sparks, decode_rows, ..int8(&programs) });
+            assert!(error.contains(&format!("DECODE_ROWS is {decode_rows}")) && error.contains("stop at 64 rows")
+                && error.contains("EXL3_DECODE=exact"), "{error}");
         }
         // A build whose class H packages hold class H's own program: as before #1193.
-        let card = dir.path().join("exl3").join(package_name(routed)).join("rtx-tp1");
+        let layouts = dir.path().join("exl3").join(package_name(routed));
+        let card = layouts.join("rtx-tp1");
         if class == SlotClass::H {
-            for capacity in [1, 16, 64] {
-                let path = card.join(format!("m{capacity}-a8-decode/v41_exl3.json"));
-                let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-                let (kernel, class) = (SlotKernel::A8Decode, SlotClass::H);
-                for (key, value) in [("slot_class", class.name().into()), ("menu", serde_json::json!(kernel.menu(class))),
-                    ("fitq_code_menu", kernel.menu_mask(class).into())] { manifest["fitq2_slots"][key] = value; }
-                std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+            // Only the Sparks' first: the cards alone start, and experts on the Sparks are refused if they need fq5.
+            for rank in 0..2 { hold_class_h_decode(&layouts.join(format!("tp2-rank{rank}")))?; }
+            let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { sparks: 2, ..int8(&programs) })?;
+            bank.check_spark_layers(0)?;
+            let checked = bank.check_spark_layers(3);
+            if !std::ptr::eq(package, &h5) { checked?; } else {
+                let error = format!("{:#}", checked.unwrap_err());
+                assert!(error.contains("m1-a8-decode") && error.contains("slot class H") && error.contains("fq5"), "{error}");
             }
+            hold_class_h_decode(&card)?;
             let opened = RoutedBank::open(&package.view, &package.catalog, &int8(&programs));
             if !std::ptr::eq(package, &h5) { opened?; } else {
                 let error = format!("{:#}", opened.unwrap_err());
@@ -263,6 +275,63 @@ fn experts_decode_in_int8_where_the_installed_programs_have_their_codes() -> Res
         std::fs::remove_dir_all(card.join("m64-a8-decode"))?;
         assert!(refusal(package, int8(&programs)).contains("m64-a8-decode"));
         RoutedBank::open(&package.view, &package.catalog, &launch(&programs))?;
+    }
+    Ok(())
+}
+
+/// Put class H's own INT8 decode into the layout of a class H package.
+fn hold_class_h_decode(layout: &Path) -> Result<()> {
+    for capacity in [1, 16, 64] {
+        let path = layout.join(format!("m{capacity}-a8-decode/v41_exl3.json"));
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let (kernel, class) = (SlotKernel::A8Decode, SlotClass::H);
+        for (key, value) in [("slot_class", class.name().into()), ("menu", serde_json::json!(kernel.menu(class))),
+            ("fitq_code_menu", kernel.menu_mask(class).into())] { manifest["fitq2_slots"][key] = value; }
+        std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+    }
+    Ok(())
+}
+
+/// The Sparks decode in INT8 as the cards do (#1246). Builds from before have the programs for the cards alone: they
+/// start with every expert there, and refuse layers on the Sparks by name, as they do with a part of the programs.
+#[test]
+fn a_build_without_the_sparks_int8_decode_runs_on_the_cards_alone() -> Result<()> {
+    let k4 = package(uniform("fq4"));
+    for package in [mixed(), &k4] {
+        for sparks in SPARK_WORLDS {
+            let dir = tempfile::tempdir()?;
+            let routed = package.catalog.routed_programs()?;
+            let programs = write_programs(dir.path(), routed, &[1], &[sparks]);
+            let request = RoutedRequest { sparks, decode: Policy::Int8, ..launch(&programs) };
+            let open = |request: &RoutedRequest<'_>| RoutedBank::open(&package.view, &package.catalog, request);
+            let whole = open(&request)?;
+            assert_eq!(whole.spark_programs(), RoutedPrograms { prefill: Policy::Int8, decode: Policy::Int8, c6_decode: false });
+            assert_eq!(whole.spark_exports()?, [1, 16, 64, 256, 1024, 2048, 2752, 4096]);
+            whole.check_spark_layers(41)?;
+            for capacity in [64, 16, 1] {
+                for rank in 0..sparks {
+                    std::fs::remove_dir_all(whole.spark_dir(rank).join(format!("m{capacity}-a8-decode")))?;
+                    let bank = open(&request)?;
+                    assert_eq!(bank.programs, whole.programs, "the cards run what they did");
+                    bank.check_spark_layers(0)?;
+                    let error = format!("{:#}", bank.check_spark_layers(7).unwrap_err());
+                    for part in ["7 expert layers are on Sparks", "only some of the INT8 decode programs", "-a8-decode",
+                        "Rebuild the Sparks' package exl3-hy4f-k", "CUTEAFD_FITQ_A8_DECODE", "RTX_EXPERT_LAYERS=all",
+                        "EXL3_DECODE=core:int8,rtx:exact"] { assert!(error.contains(part), "{error:?} lacks {part:?}"); }
+                    // The plan still sizes a Spark before it knows whether one is used.
+                    let executions = executions(&whole, 4096, 1);
+                    bank.spark_workspace(rank, &executions)?;
+                }
+            }
+            // In 16 bits nothing asks for them.
+            let exact = open(&RoutedRequest { decode: Policy::Exact, ..request })?;
+            exact.check_spark_layers(41)?;
+            // Without any layout here, the launcher and each Spark check the Sparks' own build.
+            for rank in 0..sparks { std::fs::remove_dir_all(whole.spark_dir(rank))?; }
+            let remote = open(&request)?;
+            assert!(!remote.sparks_installed);
+            remote.check_spark_layers(41)?;
+        }
     }
     Ok(())
 }
@@ -570,8 +639,11 @@ fn one_code_runs_the_programs_of_a_mixed_package() -> Result<()> {
                 (class(SlotClass::X, false), Policy::Int8, Policy::Int8), "{code}");
             assert_eq!(bank.card_layers(&package.view, &package.catalog, 0, &[1])?.len(), 1);
             for sparks in SPARK_WORLDS {
-                let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { cards, sparks, ..launch(&programs) })?;
+                let bank = RoutedBank::open(&package.view, &package.catalog,
+                    &RoutedRequest { cards, sparks, decode: Policy::Int8, ..launch(&programs) })?;
                 assert_eq!((bank.routed, bank.spark_prefill), (class(SlotClass::X, false), Policy::Int8), "{code}");
+                assert_eq!(bank.spark_programs().decode, Policy::Int8, "{code}");
+                bank.check_spark_layers(41)?;
                 assert_eq!(bank.spark_layers(&package.view, &package.catalog, sparks - 1, &[1])?.len(), 1);
             }
         }

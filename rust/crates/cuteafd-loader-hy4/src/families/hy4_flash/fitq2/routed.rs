@@ -4,20 +4,20 @@
 //! go through it, so they refuse the same launches and take the same programs, sizes and tile order.
 use std::path::{Path, PathBuf};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions, SparkReplyFormat};
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
 use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging};
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
-use cuteafd_loader_placement::plan::fitq_decode::{Decode, NoInt8, RoutedPrograms};
+use cuteafd_loader_placement::plan::fitq_decode::{self, Decode, NoInt8, RoutedPrograms};
 use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy, Request};
 use cuteafd_loader_placement::serving_capacity::{
     exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout,
 };
 use cuteafd_loader_plan::plan::fitq_bank::{
     bank_a8_decode, bank_ships_a8, load_installed_manifests, offline_capacity_manifest, package_root_beside,
-    pkg_root_has_spark_layouts, spark_workspace_bound, OfflineRecipe, RoutedLayout, TileOrder,
+    pkg_root_has_spark_layouts, spark_program_workspace_bound, OfflineRecipe, RoutedLayout, TileOrder,
 };
 use serde_json::Value;
 
@@ -64,6 +64,9 @@ pub struct RoutedBank {
     /// This build holds the Sparks' layouts. Without them each Spark checks its own, and
     /// [`Self::spark_workspace`] bounds what they allocate.
     pub sparks_installed: bool,
+    /// Why the Sparks' layouts of this build can't decode in INT8 where the cards do. Only the placement decides whether
+    /// the Sparks hold experts at all, so [`Self::check_spark_layers`] refuses after it.
+    pub spark_decode_refusal: Option<String>,
 }
 
 impl RoutedBank {
@@ -75,7 +78,7 @@ impl RoutedBank {
         ensure!(sparks == 0 || SPARK_WORLDS.contains(&sparks),
             "Hy4-flash FITQ 2.0 experts run on {SPARK_WORLDS:?} Sparks, not on {sparks}");
         ensure!((1..=rows).contains(&decode_rows), "{decode_rows} decode rows do not fit expert batches of {rows} rows");
-        Decode { core: Policy::Exact, routed: launch.decode }.check_shape(decode_rows, sparks > 0)?;
+        Decode { core: Policy::Exact, routed: launch.decode }.check_routed_rows(decode_rows)?;
         if launch.decode == Policy::Int8 { check_decode_blocks(view)?; }
         fitq_prefill::check_spark_replies(launch.prefill, Some(Exl3Codebook::FitqF32), sparks > 0, launch.prefill_reply)?;
 
@@ -128,7 +131,47 @@ impl RoutedBank {
             }
         }
         let tile_order = order.get().context("no expert program was checked")?;
-        Ok(Self { package, routed, cards, sparks, rows, programs, missing_card_a8, spark_prefill, tile_order, sparks_installed })
+        let mut bank = Self { package, routed, cards, sparks, rows, programs, missing_card_a8, spark_prefill, tile_order,
+            sparks_installed, spark_decode_refusal: None };
+        if sparks_installed && launch.decode == Policy::Int8 {
+            bank.spark_decode_refusal = bank.check_spark_decode(&mut order, codes).err().map(|error| format!("{error:#}"));
+        }
+        Ok(bank)
+    }
+
+    /// The INT8 decode programs of every Spark, against the `codes` of the checkpoint.
+    fn check_spark_decode<I: Iterator<Item = usize>>(&self, order: &mut TileOrder, codes: impl Fn() -> I) -> Result<()> {
+        let (programs, rank_layout) = (self.spark_programs(), layout(self.routed, self.sparks, true));
+        for dir in (0..self.sparks).map(|rank| self.spark_dir(rank)) {
+            for capacity in int8_decode_capacities(programs, self.rows)? {
+                let export = rank_layout.check_installed(&dir, &programs.export(capacity), capacity,
+                    programs.slot_kernel(capacity), order)?;
+                programs.check_codes(capacity, &export, codes())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a placement with expert `layers` on Sparks whose programs can't decode them in INT8. The cards alone run
+    /// with such a build.
+    pub fn check_spark_layers(&self, layers: usize) -> Result<()> {
+        match &self.spark_decode_refusal {
+            Some(why) if layers > 0 => bail!("{layers} expert layers are on Sparks, and this build has only some of the \
+                INT8 decode programs for them: {why}. Rebuild the Sparks' package {} with hy4f in CUTEAFD_FITQ_A8_DECODE \
+                (builds from before #1246 lack these programs), keep all experts on the cards with RTX_EXPERT_LAYERS=all, \
+                or decode them at 16 bits with {}=core:int8,rtx:exact", package_name(self.routed), fitq_decode::KEY),
+            _ => Ok(()),
+        }
+    }
+
+    /// What the Sparks run, by row count. C6 has programs for the cards only.
+    pub fn spark_programs(&self) -> RoutedPrograms {
+        RoutedPrograms { prefill: self.spark_prefill, decode: self.programs.decode, c6_decode: false }
+    }
+
+    /// The capacities a Spark's executions are chosen from.
+    pub fn spark_exports(&self) -> Result<Vec<u32>> {
+        self.spark_programs().capacities(Exl3RowPolicy::for_geometry(GEOMETRY), 4096)
     }
 
     /// The setting default for a launch that explicitly requested A16. Only the report asks for this.
@@ -141,9 +184,9 @@ impl RoutedBank {
 
     /// What `EXL3_DECODE=auto` gives the experts of this launch. A build with only some of the programs, which `auto`
     /// refuses, counts as INT8, as it does for prefill. Only the report asks for this.
-    pub fn auto_card_decode(&self, view: &CheckpointView, decode_rows: usize) -> Result<Policy> {
+    pub fn auto_decode(&self, view: &CheckpointView, decode_rows: usize) -> Result<Policy> {
         let int8 = Decode { core: Policy::Exact, routed: Policy::Int8 };
-        if int8.check_shape(decode_rows, self.sparks > 0).is_err() || check_decode_blocks(view).is_err() {
+        if int8.check_routed_rows(decode_rows).is_err() || check_decode_blocks(view).is_err() {
             return Ok(Policy::Exact);
         }
         let programs = RoutedPrograms { decode: Policy::Int8, ..self.programs };
@@ -182,9 +225,9 @@ impl RoutedBank {
     /// What the executions of one Spark allocate: exact from its layout, else from the exporter's recipe.
     pub fn spark_workspace(&self, rank: usize, executions: &SparkExecutions) -> Result<SparkWorkspaceBytes> {
         ensure!(rank < self.sparks, "Spark {rank} of {}", self.sparks);
-        spark_workspace_bound(GEOMETRY, executions, |capacities| {
-            if self.sparks_installed {
-                return load_installed_manifests(&self.spark_dir(rank), capacities, self.spark_prefill);
+        spark_program_workspace_bound(GEOMETRY, executions, self.spark_programs(), |capacities| {
+            if self.sparks_installed && self.spark_decode_refusal.is_none() {
+                return load_installed_manifests(&self.spark_dir(rank), capacities, self.spark_programs());
             }
             Ok(capacities.iter().map(|&capacity| self.spark_manifest(capacity)).collect())
         })
@@ -203,10 +246,11 @@ impl RoutedBank {
             self.programs.prefill.routed() || self.programs.decode.routed(), layers)
     }
 
-    /// The experts of `layers` on one Spark.
+    /// The experts of `layers` on one Spark, whose blocks INT8 needs in either phase as on a card.
     pub fn spark_layers(&self, view: &CheckpointView, catalog: &Catalog, rank: usize, layers: &[usize])
         -> Result<Vec<(usize, RoutedLayerStaging)>> {
-        self.staged(view, catalog, ExpertRank { rank, world: self.sparks, spark: true }, self.spark_prefill.routed(), layers)
+        self.staged(view, catalog, ExpertRank { rank, world: self.sparks, spark: true },
+            self.spark_programs().staging_policy().routed(), layers)
     }
 
     fn staged(&self, view: &CheckpointView, catalog: &Catalog, at: ExpertRank, a8: bool, layers: &[usize])

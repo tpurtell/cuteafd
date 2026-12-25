@@ -1828,7 +1828,7 @@ pub fn spark_census_workspace_bound(
     if programs.decode.routed() {
         match routed {
             Fitq2RoutedPrograms::Paired(pair) => programs.check_decode_tiers(&pair)?,
-            // Class X has INT8 decode on the cards only (#1246).
+            // Qwen4 has no packages of class X.
             Fitq2RoutedPrograms::Slots(slots) => ensure!(slots.class != cuteafd_loader_io::formats::fitq2::slots::SlotClass::X
                 && SlotKernel::A8Decode.serves(slots.class),
                 fitq_decode::NoInt8(format!("Spark slot class {} has no INT8 decode program", slots.class.name()))),

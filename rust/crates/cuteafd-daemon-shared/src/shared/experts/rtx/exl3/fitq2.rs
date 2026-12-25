@@ -927,18 +927,21 @@ pub mod fixture {
         Ok(())
     }
 
-    /// Add the INT8 decode programs (`m<c>-a8-decode`) of class `program` to the RTX slot package of class `package`.
-    pub fn write_rtx_slot_a8_decode(
+    /// Add the INT8 decode programs (`m<c>-a8-decode`) of class `program` to a rank's layout of the slot package of class
+    /// `package`.
+    pub fn write_slot_a8_decode(
         root: &Path,
         geometry: ExpertGeometry,
         tp: usize,
         [package, program]: [cuteafd_loader_io::formats::fitq2::slots::SlotClass; 2],
         tile_order: ExpertTileOrder,
+        spark: bool,
     ) -> Result<()> {
         use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+        let (compute, output) = if spark { ([12, 1], "bf16") } else { ([12, 0], "fp32") };
         for cap in cuteafd_loader_placement::plan::fitq_decode::ROUTED_CAPACITIES {
             let mut doc = slot_export_manifest(
-                geometry, tp, 1, program, SlotKernel::A8Decode, tile_order, [12, 0], "fp32", cap,
+                geometry, tp, 1, program, SlotKernel::A8Decode, tile_order, compute, output, cap,
             );
             doc["bits"] = serde_json::json!(package.menu());
             let dir = root.join(format!("m{cap}-a8-decode"));

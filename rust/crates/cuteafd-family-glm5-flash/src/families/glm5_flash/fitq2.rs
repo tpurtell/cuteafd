@@ -1468,12 +1468,12 @@ mod tests {
         // 3. INT8 decode asks the installed programs for the codes: class X's program has fq5 and fq5p5, class H's
         //    refuses them by name, and 16 bits runs either way (#1193). fq6 and fq4 are the drafters of the published
         //    4bpw-auto and 4bpw-cal-v5 packages, whose class H menu comes from the target's experts.
-        use crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_slot_a8_decode;
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode;
         use cuteafd_loader_placement::plan::fitq_decode::NoInt8;
         let package = |class, program| -> Result<tempfile::TempDir> {
             let dir = tempfile::tempdir()?;
             write_rtx_slot_package(dir.path(), geometry, 1, class, order, [12, 0], "fp32", &[1, 80, 128], true, false)?;
-            write_rtx_slot_a8_decode(dir.path(), geometry, 1, [class, program], order)?;
+            write_slot_a8_decode(dir.path(), geometry, 1, [class, program], order, false)?;
             Ok(dir)
         };
         let (h, h_with_x, x) = (package(SlotClass::H, SlotClass::H)?, package(SlotClass::H, SlotClass::X)?,
