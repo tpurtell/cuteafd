@@ -23,7 +23,7 @@ use cuteafd_api::openai::NativeRequest;
 use cuteafd_core::{media::ImagePixels, ImageKey, KvRecords, MediaSpan, PrefixIdentity};
 use cuteafd_engine::{
     media::{EmbeddingCache, EncodeJob, FakeEncoder, MediaChunk, MediaPoll, MediaWaiter, RequestMedia},
-    prefix::{After, BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, SnapshotKind, TailCopy},
+    prefix::{first_header, plan_shared_points, After, BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, SnapshotKind, TailCopy},
 };
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_hostcache::copy::DeviceRange;
@@ -287,6 +287,37 @@ fn conversation_runs(images: impl Media) -> Result<()> {
 
 #[test]
 fn a_conversation_with_two_images_reads_the_rows_of_the_reference() { conversation_runs(images()).unwrap(); }
+
+/// Two conversations behind the same system prompt, each with an image of its own (#1304). The second one goes on in front of
+/// its first user message, inside a page, and from there it runs the units and reads the rows of a server without a cache.
+#[test]
+fn another_conversation_goes_on_at_the_first_user_message() -> Result<()> {
+    const USER: u32 = 154827;
+    const START: usize = 1101;
+    let conversation = |first: u32, picture: &Arc<PreparedImage>| {
+        let tokens = [&(5000..5000 + START as u32).collect::<Vec<_>>()[..], &[USER], &(first..first + 90).collect::<Vec<_>>(),
+            &[BEGIN, IMAGE, END], &(first + 90..first + 390).collect::<Vec<_>>()].concat();
+        let len = tokens.len() - 1 + picture.tokens;
+        let ends = |resume| plan_shared_points(resume, len, LIMITS.rows * LIMITS.waves, &[], first_header(&tokens, &[USER]), 0, 64, PointPolicy::default(), &[]);
+        let plan = ends(0);
+        assert_eq!(plan.points.iter().map(|&(unit, point)| (plan.chunks[unit], point)).collect::<Vec<_>>(), [(START, START)]);
+        assert!(plan.chunks.iter().copied().filter(|&end| end > START).eq(ends(START).chunks));
+        // `serve` adds the last one, the prompt's end.
+        (tokens, plan.chunks[..plan.chunks.len() - 1].to_vec())
+    };
+    let (one, other) = (picture(1, 5, 9), picture(2, 12, 7));
+    let (first, second) = (conversation(1000, &one), conversation(2000, &other));
+    let mut server = Server::new(images());
+    let served = server.serve(&[one.clone()], first.0.clone(), &first.1)?;
+    check(&served, &[one], &first.0).context("the first conversation")?;
+    let warm = server.serve(&[other.clone()], second.0.clone(), &second.1)?;
+    let cold = Server::new(images()).serve(&[other.clone()], second.0.clone(), &second.1)?;
+    ensure!((warm.resume, warm.encoded, cold.resume) == (START, 1, 0), "went on at {} with {} images", warm.resume, warm.encoded);
+    for (served, name) in [(&warm, "after the hit"), (&cold, "without a cache")] { check(served, &[other.clone()], &second.0).context(name)?; }
+    ensure!(warm.rows.iter().eq(cold.rows.range(START..)), "other rows after the hit");
+    ensure!(warm.units.iter().eq(cold.units.iter().filter(|unit| unit.start >= START)), "other units after the hit: {:?}", warm.units);
+    Ok(())
+}
 
 /// The next request of a conversation has one image more than the text that is cached. It goes on behind the first request, only
 /// the new image goes through the tower, and the positions count both images.
