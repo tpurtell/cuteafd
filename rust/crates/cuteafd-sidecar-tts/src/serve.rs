@@ -681,11 +681,16 @@ impl Synthesizer for TtsEngineClient {
                 let mut seq = 0u64;
                 let mut encoder = SpeechEncoder::new(law);
                 let mut elapsed_bytes = 0u64;
-                let bytes_per_ms = if law.is_some() { 8 } else { 48 };
+                let bytes_per_second = if law.is_some() {
+                    u64::from(SPEECH_SAMPLE_RATE / 3) // 3:1 decimation, one byte per sample
+                } else {
+                    u64::from(SPEECH_SAMPLE_RATE) * std::mem::size_of::<i16>() as u64
+                };
+                let millis = |bytes: u64| bytes * 1000 / bytes_per_second;
                 let mut packet = |bytes: Vec<u8>| {
-                    let start = elapsed_bytes / bytes_per_ms;
+                    let start = millis(elapsed_bytes);
                     elapsed_bytes += bytes.len() as u64;
-                    let duration_ms = (elapsed_bytes / bytes_per_ms - start) as u32;
+                    let duration_ms = (millis(elapsed_bytes) - start) as u32;
                     let chunk = AudioChunk {
                         generation_id,
                         seq,
@@ -794,7 +799,7 @@ impl Synthesizer for TtsEngineClient {
                             }
                             item = chunk_rx.recv() => item,
                         };
-                        match next_chunk {
+                        match next_chunk.map(|result| result.and_then(SpeechChunk::check_native_rate)) {
                             Some(Ok(chunk)) => {
                                 if prod_cancelled.load(Ordering::Acquire) || *prod_cancel.borrow() {
                                     prod_cancelled.store(true, Ordering::Release);
