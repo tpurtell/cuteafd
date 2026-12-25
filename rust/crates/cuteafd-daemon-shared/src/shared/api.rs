@@ -752,6 +752,15 @@ impl ApiPolicy {
     /// Install the gateway mount on a family's profile (`--gateway on`).
     /// `snapshot` holds the tokenizer `count_tokens` uses.
     pub fn serve(&self, profile: ModelProfile, snapshot: &std::path::Path) -> anyhow::Result<ModelProfile> {
+        self.serve_with_sidecars(profile, snapshot, registered_process_sidecars())
+    }
+
+    fn serve_with_sidecars(
+        &self,
+        profile: ModelProfile,
+        snapshot: &std::path::Path,
+        sidecars: Vec<cuteafd_api::sidecar::SidecarEntry>,
+    ) -> anyhow::Result<ModelProfile> {
         cuteafd_bench::context::set_thinking_off(profile.encoding.supports_thinking_off());
         let profile = profile.with_tokenizer(snapshot)?;
         let mut profile = profile_with_health(profile);
@@ -766,7 +775,6 @@ impl ApiPolicy {
         tracing::info!(layout = %drafter.label(), gpu_uuids = ?drafter.gpu_uuids, "resolved serving drafter");
         cuteafd_bench::context::set_drafter(drafter);
         profile.stats_diagnostics = Some(collect_stats);
-        let sidecars = registered_process_sidecars();
         let sidecar_router = if !sidecars.is_empty() {
             anyhow::ensure!(
                 self.gateway.is_some(),
@@ -783,12 +791,16 @@ impl ApiPolicy {
             let mut models = if policy.official { ModelMap::official_names(profile.id.clone()) } else { ModelMap::single(profile.id.clone()) };
             if let Some(text) = &policy.names_file { models.apply_names_file(text).map_err(anyhow::Error::msg)?; }
             let snapshot = Some(snapshot.to_path_buf());
+            let gate = self.bench.then(|| cuteafd_bench::http::gate(cuteafd_bench::Bench::global()));
+            let transcriber = sidecar_router
+                .as_ref()
+                .and_then(|router| router.realtime_transcriber(gate.clone(), models.accept_any));
             let synthesizer = sidecar_router.as_ref().and_then(|r| r.tts_synthesizer());
             profile.gateway = Some(Arc::new(cuteafd_api::openai::GatewayMount { models, snapshot,
                 search: policy.search.clone(),
-                transcriber: None,
+                transcriber,
                 synthesizer,
-                gate: self.bench.then(|| cuteafd_bench::http::gate(cuteafd_bench::Bench::global())),
+                gate,
                 origins: cuteafd_api::gateway::OriginPolicy { key: self.key.clone(), allowed: policy.allowed_origins.clone() } }));
         }
         if let Some(router) = sidecar_router {
@@ -1740,5 +1752,135 @@ mod tests {
         assert!(with_tts.gateway.as_ref().unwrap().synthesizer.is_some());
         assert!(with_tts.gateway.as_ref().unwrap().transcriber.is_none());
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn api_policy_wires_gateway_transcriber_iff_asr_sidecar_is_enabled() {
+        use cuteafd_api::{
+            audio_transcriptions::{TranscriptionBackend, TranscriptionOutput, TranscriptionRequest},
+            gateway::{
+                realtime::audio::next_transcript_event, GatewayError, TranscriptEvent,
+                TranscriptionRequest as RealtimeReq,
+            },
+            openai::{ModelEncoding, ModelProfile},
+            sidecar::SidecarEntry,
+        };
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct StubAsr;
+        impl TranscriptionBackend for StubAsr {
+            fn transcribe(
+                &self,
+                req: TranscriptionRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<TranscriptionOutput, GatewayError>> + Send + 'static>> {
+                Box::pin(async move {
+                    let pcm = cuteafd_loader_io::media::audio::decode_asr_16k(
+                        &req.audio_bytes,
+                        req.format,
+                        cuteafd_loader_io::media::audio::AudioDecodeLimits::default(),
+                    )
+                    .map_err(|e| GatewayError::invalid(e.to_string()))?;
+                    Ok(TranscriptionOutput {
+                        text: format!("ok:{}", pcm.len()),
+                        language: req.language,
+                        duration_seconds: pcm.len() as f64 / 16_000.0,
+                        prompt_tokens: 10,
+                        output_tokens: 2,
+                        truncated: false,
+                        finish_reason: "stop".into(),
+                    })
+                })
+            }
+        }
+
+        let snapshot = tempfile::tempdir().unwrap();
+        cuteafd_loader_placement::plan::testing::write_kimi_tokenizer(snapshot.path());
+        let policy = ApiArgs::default().load().unwrap();
+
+        // 1. No sidecars -> GatewayMount.transcriber is strictly None.
+        let plain = policy
+            .serve_with_sidecars(
+                ModelProfile::new("primary-model", ModelEncoding::DeepseekV41),
+                snapshot.path(),
+                vec![],
+            )
+            .unwrap();
+        assert!(
+            plain.gateway.as_ref().unwrap().transcriber.is_none(),
+            "GatewayMount.transcriber must be None when ASR sidecar is off"
+        );
+
+        // 2. Non-ASR sidecar only -> GatewayMount.transcriber stays None.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let lfm3_entry = SidecarEntry::from_native_engine(
+            tx,
+            cuteafd_api::openai::NativeLimits::new(65_536, 16_384).unwrap(),
+            Arc::new(std::sync::Mutex::new(serde_json::json!({}))),
+            std::time::Duration::from_secs(5),
+            ModelProfile::new("LiquidAI/LFM3-1.7B-NVFP4", ModelEncoding::DeepseekV41),
+            vec!["lfm3".into()],
+            None,
+            None,
+        );
+        let llm_only = policy
+            .serve_with_sidecars(
+                ModelProfile::new("primary-model", ModelEncoding::DeepseekV41),
+                snapshot.path(),
+                vec![lfm3_entry],
+            )
+            .unwrap();
+        assert!(
+            llm_only.gateway.as_ref().unwrap().transcriber.is_none(),
+            "GatewayMount.transcriber must remain None when only LLM sidecar is registered"
+        );
+
+        // 3. ASR sidecar enabled -> GatewayMount.transcriber is automatically wired in-process!
+        let asr_entry = SidecarEntry::from_asr_backend(
+            "Qwen/Qwen3-ASR-0.6B".into(),
+            vec!["qwen3-asr".into()],
+            8192,
+            4096,
+            HealthWitness(Arc::new(|| None)),
+            None,
+            Arc::new(StubAsr),
+        );
+        let with_asr = policy
+            .serve_with_sidecars(
+                ModelProfile::new("primary-model", ModelEncoding::DeepseekV41),
+                snapshot.path(),
+                vec![asr_entry],
+            )
+            .unwrap();
+        let transcriber = with_asr
+            .gateway
+            .as_ref()
+            .unwrap()
+            .transcriber
+            .clone()
+            .expect("GatewayMount.transcriber must be wired when ASR sidecar is active");
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut stream = transcriber
+            .transcribe_stream(RealtimeReq {
+                item_id: "item_1".into(),
+                format: "pcm16".into(),
+                audio: vec![0x00u8, 0x08].repeat(2_400), // 100 ms @ 24 kHz -> 1,600 @ 16 kHz
+                model: Some("qwen3-asr".into()),
+                language: Some("en".into()),
+                prompt: None,
+                cancel: cancel_rx,
+            })
+            .await
+            .unwrap();
+        let ev = next_transcript_event(&mut stream).await.unwrap().unwrap();
+        assert_eq!(
+            ev,
+            TranscriptEvent::Completed {
+                text: "ok:1600".into(),
+                language: Some("en".into()),
+                truncated: false,
+            }
+        );
     }
 }

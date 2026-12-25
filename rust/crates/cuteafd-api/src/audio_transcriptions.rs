@@ -496,6 +496,117 @@ pub fn parse_transcription_request(
     })
 }
 
+/// Wrap raw mono signed 16-bit little-endian PCM bytes at `sample_rate` Hz into a
+/// canonical 44-byte RIFF/WAVE payload so in-process `/v1/realtime` transcription
+/// feeds straight into the shared `decode_asr_16k` resampler with zero duplicated DSP.
+pub fn pcm16_to_wav_bytes(pcm16_le: &[u8], sample_rate: u32) -> Result<Vec<u8>, GatewayError> {
+    if pcm16_le.is_empty() {
+        return Err(GatewayError::invalid("input audio is empty"));
+    }
+    if pcm16_le.len() % 2 != 0 {
+        return Err(GatewayError::invalid(
+            "PCM16 audio requires complete 16-bit samples",
+        ));
+    }
+    if !(8_000..=192_000).contains(&sample_rate) {
+        return Err(GatewayError::invalid(format!(
+            "unsupported PCM16 sample rate {sample_rate} Hz (expected 8000..=192000)"
+        )));
+    }
+    let samples = pcm16_le.len() / 2;
+    let max_samples = (sample_rate as usize).saturating_mul(300);
+    if samples > max_samples {
+        return Err(GatewayError::invalid(
+            "audio clip exceeds 300 second unsplit ASR limit",
+        ));
+    }
+    const WAV_HEADER_BYTES: usize = 44;
+    let total_len = WAV_HEADER_BYTES
+        .checked_add(pcm16_le.len())
+        .ok_or_else(|| GatewayError::invalid("PCM16 audio length overflow"))?;
+    if total_len > MAX_AUDIO_FILE_BYTES {
+        return Err(GatewayError::new(
+            ErrorKind::RequestTooLarge,
+            format!(
+                "audio payload exceeds {} byte limit (32 MiB)",
+                MAX_AUDIO_FILE_BYTES
+            ),
+        ));
+    }
+    let data_len = u32::try_from(pcm16_le.len())
+        .map_err(|_| GatewayError::invalid("PCM16 audio length exceeds WAV container limit"))?;
+    let riff_size = data_len
+        .checked_add(36)
+        .ok_or_else(|| GatewayError::invalid("WAV size overflow"))?;
+    let byte_rate = sample_rate
+        .checked_mul(2)
+        .ok_or_else(|| GatewayError::invalid("WAV byte rate overflow"))?;
+
+    let mut wav = Vec::with_capacity(total_len);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&byte_rate.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align (1 ch * 2 B)
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(pcm16_le);
+    Ok(wav)
+}
+
+/// Convert raw `/v1/realtime` input audio bytes (`pcm16` 24 kHz, `pcm16_16k` 16 kHz,
+/// `g711_ulaw` 8 kHz, or `g711_alaw` 8 kHz) into canonical mono PCM16 WAV bytes for
+/// in-process ASR decoding and resampling (`cuteafd_loader_io::media::audio::decode_asr_16k`).
+pub fn realtime_audio_to_wav(audio: &[u8], format: &str) -> Result<Vec<u8>, GatewayError> {
+    match format {
+        "pcm16" | "pcm16_24k" | "audio/pcm" | "audio/pcm;rate=24000" => {
+            pcm16_to_wav_bytes(audio, 24_000)
+        }
+        "pcm16_16k" | "audio/pcm;rate=16000" => pcm16_to_wav_bytes(audio, 16_000),
+        "g711_ulaw" | "audio/pcmu" => {
+            if audio.is_empty() {
+                return Err(GatewayError::invalid("input audio is empty"));
+            }
+            if audio.len() > 8_000 * 300 {
+                return Err(GatewayError::invalid(
+                    "audio clip exceeds 300 second unsplit ASR limit",
+                ));
+            }
+            let mut pcm16 = Vec::with_capacity(audio.len() * 2);
+            for &b in audio {
+                let sample = crate::gateway::realtime::audio::decode_g711_ulaw_sample(b);
+                pcm16.extend_from_slice(&sample.to_le_bytes());
+            }
+            pcm16_to_wav_bytes(&pcm16, 8_000)
+        }
+        "g711_alaw" | "audio/pcma" => {
+            if audio.is_empty() {
+                return Err(GatewayError::invalid("input audio is empty"));
+            }
+            if audio.len() > 8_000 * 300 {
+                return Err(GatewayError::invalid(
+                    "audio clip exceeds 300 second unsplit ASR limit",
+                ));
+            }
+            let mut pcm16 = Vec::with_capacity(audio.len() * 2);
+            for &b in audio {
+                let sample = crate::gateway::realtime::audio::decode_g711_alaw_sample(b);
+                pcm16.extend_from_slice(&sample.to_le_bytes());
+            }
+            pcm16_to_wav_bytes(&pcm16, 8_000)
+        }
+        other => Err(GatewayError::invalid(format!(
+            "unsupported realtime input audio format {other:?}"
+        ))),
+    }
+}
+
 /// Execute an ASR request against `backend`, record usage metadata, and format the HTTP response.
 pub async fn execute_transcription(
     canonical_model_id: &str,
@@ -848,5 +959,68 @@ mod tests {
             let err = detect_audio_format(bad, None, None).unwrap_err();
             assert_eq!(err.kind, ErrorKind::InvalidRequest, "bytes={bad:02x?}");
         }
+    }
+
+    #[test]
+    fn realtime_audio_to_wav_roundtrips_through_shared_asr_16k_resampler() {
+        use cuteafd_loader_io::media::audio::{decode_asr_16k, AudioDecodeLimits};
+
+        // 1. 24 kHz mono PCM16 (0.5 s = 12,000 samples) -> resampled cleanly to 8,000 @ 16 kHz.
+        let mut pcm_24k = Vec::with_capacity(12_000 * 2);
+        for i in 0..12_000 {
+            let s = ((i as f32) * 440.0 * 2.0 * std::f32::consts::PI / 24_000.0).sin() * 0.4;
+            let q = (s * 32767.0).round() as i16;
+            pcm_24k.extend_from_slice(&q.to_le_bytes());
+        }
+        let wav_24k = realtime_audio_to_wav(&pcm_24k, "pcm16").unwrap();
+        assert_eq!(&wav_24k[0..4], b"RIFF");
+        assert_eq!(&wav_24k[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(wav_24k[24..28].try_into().unwrap()), 24_000);
+        let decoded_24k =
+            decode_asr_16k(&wav_24k, AudioFormat::Wav, AudioDecodeLimits::default()).unwrap();
+        assert_eq!(decoded_24k.len(), 8_000);
+        assert!(decoded_24k.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+
+        // 2. 16 kHz mono PCM16 (0.25 s = 4,000 samples) -> identity rate pass through decode_asr_16k.
+        let mut pcm_16k = Vec::with_capacity(4_000 * 2);
+        for i in 0..4_000 {
+            let q = if i % 2 == 0 { 8_192i16 } else { -8_192i16 };
+            pcm_16k.extend_from_slice(&q.to_le_bytes());
+        }
+        let wav_16k = realtime_audio_to_wav(&pcm_16k, "pcm16_16k").unwrap();
+        let decoded_16k =
+            decode_asr_16k(&wav_16k, AudioFormat::Wav, AudioDecodeLimits::default()).unwrap();
+        assert_eq!(decoded_16k.len(), 4_000);
+        assert!((decoded_16k[0] - 0.25).abs() < 1e-6);
+        assert!((decoded_16k[1] + 0.25).abs() < 1e-6);
+
+        // 3. 8 kHz G.711 u-law and A-law (0.5 s = 4,000 bytes) -> upsampled cleanly to 8,000 @ 16 kHz.
+        for (fmt, byte) in [("g711_ulaw", 0x80u8), ("g711_alaw", 0xAAu8)] {
+            let g711 = vec![byte; 4_000];
+            let wav = realtime_audio_to_wav(&g711, fmt).unwrap();
+            assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 8_000);
+            let decoded =
+                decode_asr_16k(&wav, AudioFormat::Wav, AudioDecodeLimits::default()).unwrap();
+            assert_eq!(decoded.len(), 8_000);
+            assert!(decoded.iter().all(|v| v.is_finite()));
+        }
+
+        // 4. Reject empty, odd-byte PCM16, >300s, and unsupported formats.
+        assert_eq!(
+            realtime_audio_to_wav(&[], "pcm16").unwrap_err().kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(
+            realtime_audio_to_wav(&[1, 2, 3], "pcm16").unwrap_err().kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(
+            realtime_audio_to_wav(&[0, 0], "opus").unwrap_err().kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(
+            pcm16_to_wav_bytes(&[0u8; 4], 4_000).unwrap_err().kind,
+            ErrorKind::InvalidRequest
+        );
     }
 }

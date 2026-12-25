@@ -41,6 +41,15 @@ pub enum TranscriptEvent {
 
 pub type TranscriptStream = BoxStream<'static, Result<TranscriptEvent, GatewayError>>;
 
+/// Pull the next event from a [`TranscriptStream`] without requiring callers to
+/// depend directly on `futures::StreamExt`.
+pub async fn next_transcript_event(
+    stream: &mut TranscriptStream,
+) -> Option<Result<TranscriptEvent, GatewayError>> {
+    use futures::StreamExt;
+    stream.next().await
+}
+
 pub trait Transcriber: Send + Sync {
     fn transcribe_stream(
         &self,
@@ -581,33 +590,38 @@ impl Buffer {
     }
 }
 
+/// Decode one ITU-T G.711 μ-law byte to a signed 16-bit linear PCM sample.
+#[inline]
+pub(crate) fn decode_g711_ulaw_sample(b: u8) -> i16 {
+    let u = !b;
+    let magnitude = (((u & 15) as i32) << 3) + 132;
+    let magnitude = (magnitude << ((u >> 4) & 7)) - 132;
+    (if u & 128 != 0 { -magnitude } else { magnitude }) as i16
+}
+
+/// Decode one ITU-T G.711 A-law byte to a signed 16-bit linear PCM sample.
+#[inline]
+pub(crate) fn decode_g711_alaw_sample(b: u8) -> i16 {
+    let a = b ^ 0x55;
+    let exponent = (a >> 4) & 7;
+    let mut magnitude = ((a & 15) as i32) << 4;
+    magnitude += if exponent == 0 { 8 } else { 264 };
+    if exponent > 1 {
+        magnitude <<= exponent - 1;
+    }
+    (if a & 128 == 0 { -magnitude } else { magnitude }) as i16
+}
+
 fn energy(frame: &[u8], format: &str) -> f64 {
     let samples: Vec<i16> = if format == "pcm16" {
         frame
             .chunks_exact(2)
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect()
+    } else if format == "g711_ulaw" {
+        frame.iter().copied().map(decode_g711_ulaw_sample).collect()
     } else {
-        frame
-            .iter()
-            .map(|b| {
-                if format == "g711_ulaw" {
-                    let u = !*b;
-                    let magnitude = (((u & 15) as i32) << 3) + 132;
-                    let magnitude = (magnitude << ((u >> 4) & 7)) - 132;
-                    (if u & 128 != 0 { -magnitude } else { magnitude }) as i16
-                } else {
-                    let a = *b ^ 0x55;
-                    let exponent = (a >> 4) & 7;
-                    let mut magnitude = ((a & 15) as i32) << 4;
-                    magnitude += if exponent == 0 { 8 } else { 264 };
-                    if exponent > 1 {
-                        magnitude <<= exponent - 1;
-                    }
-                    (if a & 128 == 0 { -magnitude } else { magnitude }) as i16
-                }
-            })
-            .collect()
+        frame.iter().copied().map(decode_g711_alaw_sample).collect()
     };
     if samples.is_empty() {
         return 0.0;

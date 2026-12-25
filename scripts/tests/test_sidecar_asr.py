@@ -353,26 +353,30 @@ def test_opt_in_sidecar_asr_forwards_flags_and_coexists_with_lfm3(tmp_path: Path
         assert "cumulative primary KV headroom left on logical GPU 0" in summary_line
 
 
-def test_sidecar_asr_refuses_2gpu_tp2_primary_and_allows_single_gpu_split_off(tmp_path: Path) -> None:
-    """PR 1 restricts in-process Qwen3-ASR to single-GPU (1xRTX) primary launches:
-    2-card TP2 launches (GLM Flash and V4.1) fail closed cleanly before starting containers,
-    while forcing COORDINATOR_SPLIT=off on a 2-GPU host selects 1 card and admits ASR."""
+def test_sidecar_asr_supports_2gpu_tp2_and_refuses_gt2_rtx(tmp_path: Path) -> None:
+    """PR 2 enables 2-card TP2 Qwen3-ASR on shared GpuTurn across all multi-RTX families
+    (including GLM Flash TP2, DeepSeek V4.1 TP2, and coexisting LFM3+ASR splitting across
+    logical GPU 0 and GPU 1), while continuing to enforce CUDA_MODULE_LOADING=EAGER and
+    failing closed on >2 coordinator RTX GPUs."""
     asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
     lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
 
-    # 1. 2-card GLM Flash TP2 + SIDECAR_ASR -> refused fail-closed.
+    # 1. 2-card GLM Flash TP2 + SIDECAR_ASR -> admitted cleanly with CUDA_MODULE_LOADING=EAGER.
     glmf_tp2 = _family_launch_result(
         tmp_path / "glmf-tp2",
         SPLIT_CONFIGS["glm5_flash"],
         "test/glmf",
-        f"SPECULATOR=off\nVISION=off\nAUDIO=off\nSIDECAR_ASR={asr_snap}\n",
+        f"SPECULATOR=off\nVISION=off\nAUDIO=off\nSIDECAR_ASR={asr_snap}\nSIDECAR_ASR_GPU=rtx:1\n",
         physical_gpus=(0, 1),
     )
-    assert glmf_tp2.returncode == 2, glmf_tp2.stderr
-    assert "restricted to single-GPU (1xRTX) primary launches" in glmf_tp2.stderr
-    assert "#1572" in glmf_tp2.stderr
+    assert glmf_tp2.returncode == 0, glmf_tp2.stderr
+    glmf_argv = _extract_serve_argv(glmf_tp2, "serve-glmf")
+    assert glmf_argv[glmf_argv.index("--sidecar-asr-snapshot") + 1] == str(asr_snap)
+    assert glmf_argv[glmf_argv.index("--sidecar-asr-device") + 1] == "1"
+    assert glmf_argv[glmf_argv.index("--split-device") + 1] == "1"
+    assert "CUDA_MODULE_LOADING=EAGER" in glmf_argv
 
-    # 2. 2-card DeepSeek V4.1 TP2 + SIDECAR_ASR -> refused fail-closed.
+    # 2. 2-card DeepSeek V4.1 TP2 + coexisting pinned ASR (rtx:0) + auto LFM3 -> splits across GPU 0 & GPU 1!
     sparks = "SPARK_COUNT=4\n" + "".join(
         f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
     )
@@ -380,15 +384,37 @@ def test_sidecar_asr_refuses_2gpu_tp2_primary_and_allows_single_gpu_split_off(tm
         tmp_path / "v41-tp2",
         {"model_type": "deepseek_v41"},
         "deepseek-ai/DeepSeek-V4.1-Flash",
-        "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + sparks + f"SIDECAR_ASR={asr_snap}\n",
+        (
+            "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+            + sparks
+            + f"SIDECAR_LFM3={lfm3_snap}\nSIDECAR_LFM3_GPU=auto\n"
+            + f"SIDECAR_ASR={asr_snap}\nSIDECAR_ASR_GPU=rtx:0\nSIDECAR_ASR_ALIAS=whisper-1\n"
+        ),
         physical_gpus=(0, 1),
+        gpu_free_mib=96 << 10,
+        plan_rtx_bytes=90 * GIB,
         extra_args=("--wip", "sidecar"),
     )
-    assert v41_tp2.returncode == 2, v41_tp2.stderr
-    assert "restricted to single-GPU (1xRTX) primary launches" in v41_tp2.stderr
-    assert "#1572" in v41_tp2.stderr
+    assert v41_tp2.returncode == 0, v41_tp2.stderr
+    v41_argv = _extract_serve_argv(v41_tp2, "serve-native")
+    assert v41_argv[v41_argv.index("--rtx-gpus") + 1] == "2"
+    assert v41_argv[v41_argv.index("--sidecar-asr-device") + 1] == "0"
+    assert v41_argv[v41_argv.index("--sidecar-lfm3-device") + 1] == "1"
+    assert v41_argv[v41_argv.index("--sidecar-asr-alias") + 1] == "whisper-1"
+    assert "CUDA_MODULE_LOADING=EAGER" in v41_argv
 
-    # 3. 2-GPU host with COORDINATOR_SPLIT=off selects 1 coordinator card -> ASR admitted cleanly.
+    # 3. 2-card TP2 ASR still fails closed if explicit CUDA_MODULE_LOADING=LAZY is set.
+    tp2_lazy = _family_launch_result(
+        tmp_path / "glmf-tp2-lazy",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        f"SPECULATOR=off\nVISION=off\nAUDIO=off\nCUDA_MODULE_LOADING=LAZY\nSIDECAR_ASR={asr_snap}\n",
+        physical_gpus=(0, 1),
+    )
+    assert tp2_lazy.returncode == 2, tp2_lazy.stderr
+    assert "CUDA_MODULE_LOADING=LAZY cannot be combined with in-process sidecars" in tp2_lazy.stderr
+
+    # 4. 2-GPU host with COORDINATOR_SPLIT=off selects 1 coordinator card -> ASR admitted cleanly.
     glmf_1gpu = _family_launch_result(
         tmp_path / "glmf-split-off",
         SPLIT_CONFIGS["glm5_flash"],
@@ -405,23 +431,27 @@ def test_sidecar_asr_refuses_2gpu_tp2_primary_and_allows_single_gpu_split_off(tm
     assert argv[argv.index("--sidecar-asr-max-new-tokens") + 1] == "4096"
     assert "CUDA_MODULE_LOADING=EAGER" in argv
 
-    # 4. Pinned LFM3-only on 2-GPU host continues to work cleanly without ASR.
-    lfm3_2gpu = _family_launch_result(
-        tmp_path / "lfm3-2gpu-pinned",
-        SPLIT_CONFIGS["glm5_flash"],
-        "test/glmf",
-        (
-            "SPECULATOR=off\nVISION=off\nAUDIO=off\n"
-            f"SIDECAR_LFM3={lfm3_snap}\n"
-            "SIDECAR_LFM3_GPU=rtx:0\n"
-        ),
-        physical_gpus=(0, 1),
-        plan_rtx_bytes=91 * GIB,
+    # 5. >2 coordinator RTX GPUs fail closed in coordinator-gpus.py sidecar-admit --kind asr.
+    dep_3gpu = _write_deployment(tmp_path / "plan3.json", [
+        {"kind": "rtx", "index": i, "items": [
+            {"category": "weights", "bytes": 30 * GIB},
+            {"category": "kv", "bytes": 60 * GIB},
+        ]}
+        for i in range(3)
+    ])
+    uuids_3 = ",".join(FAKE_GPU_UUIDS[:3])
+    over_two = _selector(
+        tmp_path / "asr-3gpu",
+        "sidecar-admit",
+        "--kind", "asr",
+        "--uuids", uuids_3,
+        "--deployment", str(dep_3gpu),
+        "--gpu", "auto",
+        "--pool-tokens", "8192",
+        gpus=fake_gpus(3, free_mib=96 << 10),
     )
-    assert lfm3_2gpu.returncode == 0, lfm3_2gpu.stderr
-    lfm3_argv = _extract_serve_argv(lfm3_2gpu, "serve-glmf")
-    assert lfm3_argv[lfm3_argv.index("--sidecar-lfm3-device") + 1] == "0"
-    assert "CUDA_MODULE_LOADING=EAGER" in lfm3_argv
+    assert over_two.returncode == 2, over_two.stderr
+    assert "single-GPU (1xRTX) and 2-card TP2 (2xRTX)" in over_two.stderr
 
 
 def test_sidecar_asr_is_allowed_on_primary_lfm3(tmp_path: Path) -> None:

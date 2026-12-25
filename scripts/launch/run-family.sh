@@ -1223,15 +1223,15 @@ shared_sidecar_args() {
   done
 
   # --- Phase 3: Enforce in-process RTX constraints & emit deterministic sidecar flags ---
-  # PR 1 restricts IN-PROCESS coordinator RTX Qwen3-ASR to single-GPU (1xRTX) primary launches
-  # until 2-card TP2 GpuTurn fairness lands (#1572); Spark-hosted remote ASR runs over TCP CAFDSC03
-  # without touching coordinator RTX CUDA contexts and works cleanly on 2-card TP2 launches.
+  # In-process coordinator RTX Qwen3-ASR supports single-GPU (1xRTX) and 2-card TP2 (2xRTX)
+  # primary launches via shared GpuTurn fairness (>2 coordinator RTX GPUs fail closed);
+  # Spark-hosted remote ASR runs over TCP CAFDSC03 without touching coordinator RTX contexts.
   local -a primary_gpu_uuids=()
   if [[ -n "$gpu_uuids_csv" ]]; then
     IFS=',' read -r -a primary_gpu_uuids <<<"$gpu_uuids_csv"
   fi
-  if ((asr_enabled)) && [[ "$asr_placement" != spark ]] && ((${#primary_gpu_uuids[@]} > 1)); then
-    release_die "SIDECAR_ASR is currently restricted to single-GPU (1xRTX) primary launches (selected ${#primary_gpu_uuids[@]} coordinator RTX GPUs); set RTX_GPUS=1 / COORDINATOR_SPLIT=off, host ASR on a Spark (SIDECAR_DEVICE=spark / SIDECAR_ASR_GPU=spark), or wait for 2-card TP2 GpuTurn fairness and full-family scheduler coverage (#1572)"
+  if ((asr_enabled)) && [[ "$asr_placement" != spark ]] && ((${#primary_gpu_uuids[@]} > 2)); then
+    release_die "SIDECAR_ASR supports single-GPU (1xRTX) and 2-card TP2 (2xRTX) primary launches only (selected ${#primary_gpu_uuids[@]} coordinator RTX GPUs)"
   fi
   if ((lfm3_enabled)); then
     sidecar_api_args+=(
