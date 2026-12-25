@@ -37,7 +37,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
     let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else { return Ok(()) };
     for (repo, header) in [("tencent--Hy4-flash", HY4_USER), ("tencent--Hy4.1-flash", HY4_USER),
         ("Qwen--Qwen3.5-9B", CHATML_USER), ("Qwen--Qwen3.6-27B-FP8", CHATML_USER), ("Qwen--Qwen3.8-27B-FP8", CHATML_USER),
-        ("zai-org--GLM-5.3-Flash", GLM_USER),
+        ("zai-org--GLM-5.3-Flash", GLM_USER), ("zai-org--GLM-5.3", GLM_USER),
         ("XiaomiMiMo--MiMo-V2.6-Flash-MOPD", CHATML_USER),
         ("XiaomiMiMo--MiMo-V2.6-Pro-MOPD", CHATML_USER)] {
         let snapshots = std::path::Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));

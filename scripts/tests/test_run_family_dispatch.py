@@ -4798,7 +4798,8 @@ def test_hy4_flash_can_turn_the_shared_start_snapshot_off(tmp_path: Path) -> Non
 @pytest.mark.parametrize("config, keys", [
     (GLMF_FITQ_CONFIG, EXL3_PREFILL_KEYS),
     ({"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}, EXL3_PREFILL_KEYS),
-], ids=["glm5_flash", "mimo_v2"])
+    ({"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}, EXL3_PREFILL_KEYS),
+], ids=["glm5_flash", "mimo_v2", "glm5"])
 def test_the_shared_start_snapshot_can_be_turned_off(tmp_path: Path, config: dict, keys: str) -> None:
     """#1304: as on Hy4-flash."""
     for name, key, passed in (("unset", "", None), ("off", "PREFIX_POINT_BOUNDARIES=0\n", "0")):

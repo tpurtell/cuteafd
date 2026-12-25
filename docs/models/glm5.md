@@ -201,7 +201,10 @@ including byte-identical cold recomputes, for every view.
   keeps the replicated latent). Prefill gathers the history into a staging
   view and runs the head-split programs on it, byte-identical to `heads`.
 - Prefix cache: page-only state; under `context` each page is stored once
-  from its owner, and the pinned host tier is on.
+  from its owner, and the pinned host tier is on. Snapshots are taken in front
+  of the first user message (tools and system prompt of 1,024 tokens or more),
+  at prompt end and at turn end. The first prompt with a new such part took about
+  0.36 s longer in the test (#1304), each later one started about 3.6 s sooner.
 - Sparse-MLA prefill uses native BF16 QK and PV with FP32 accumulation under
   both `ATTENTION_PRECISION` settings. It widens the stored E4M3 codes exactly,
   applies the record scales in FP32 after QK, and rounds scale-weighted P to

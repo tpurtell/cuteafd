@@ -699,8 +699,10 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
     media: &mut MediaAdmission<ml4_media::Prompt, ml4_media::Encoder>,
     expander: Option<&cuteafd_loader_io::media::MistralSpanExpander>, ready: impl FnOnce()) -> Result<()> {
     let (family, mut cache) = prefix_cache(engine, prefix, max_sequences)?;
+    // Mistral Large 4 runs here too, with a chat template of its own.
+    let user = (!MistralEncoding::recognizes(&opened.snapshot)?).then_some(crate::shared::prefix::GLM_USER);
     let starts = crate::shared::prefix::MessageStarts::load(&opened.snapshot,
-        &crate::shared::serve::GLM_MESSAGE_STARTS, None)?;
+        &crate::shared::serve::GLM_MESSAGE_STARTS, user)?;
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, opened.snapshot.join("tokenizer.json"), engine.cfg.vocab_size, engine.cfg.eos_tokens.clone());
     let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&opened.snapshot)?;
@@ -1042,7 +1044,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                         p.done += chunk.len();
                         p.busy += timer.elapsed().as_secs_f64();
                         p.ticket.prefill(chunk.len(), p.chunks, p.plan.chunks.len(), timer);
-                        // Intermediate snapshot points this chunk ends at (off unless configured).
+                        // Intermediate snapshot points this chunk ends at.
                         for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
                             cache.capture_session(p.ticket.session());
                             if let Err(error) = cache.capture_media(&family, SnapshotKind::Prompt, &p.keys.tokens()[..point],
