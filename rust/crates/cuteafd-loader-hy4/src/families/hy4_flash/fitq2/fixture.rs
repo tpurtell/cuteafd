@@ -2,7 +2,6 @@
 use std::path::Path;
 
 use cuteafd_ffi::dense_trellis::{fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes};
-use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
 use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
 use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, FITQ2_CODE_LADDER};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
@@ -373,17 +372,13 @@ pub fn write_programs(dir: &Path, routed: Fitq2RoutedPrograms, cards: &[usize], 
 
 /// The record of one export, or `None` where the exporter makes none.
 fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32, kernel: SlotKernel) -> Option<Value> {
-    let package = match routed {
-        Fitq2RoutedPrograms::Slots(_) => "slots",
-        Fitq2RoutedPrograms::Paired([4, FITQ_Q4K6]) => "k4",
-        Fitq2RoutedPrograms::Paired(_) => "pair",
-    };
+    assert!(matches!(routed, Fitq2RoutedPrograms::Slots(_)), "Hy4-flash has slot programs only");
     let c6 = kernel == SlotKernel::C6Decode;
-    if kernel.prefill() != (capacity > 128) || c6 && (spark || package != "slots" || capacity > 80) { return None; }
+    if kernel.prefill() != (capacity > 128) || c6 && (spark || capacity > 80) { return None; }
     static RECORDED: std::sync::OnceLock<RecordedExports> = std::sync::OnceLock::new();
     let recorded = RECORDED.get_or_init(recorded_exports);
     let a8_decode = kernel == SlotKernel::A8Decode;
-    if a8_decode && (spark || package != "slots" || capacity > 64) { return None; }
+    if a8_decode && (spark || capacity > 64) { return None; }
     let dtype = |name: &str| if name.contains("scratch") { "torch.float32" } else { "torch.float16" };
     let buffers = if a8_decode {
         // The buffers of the 16-bit decode, which the recipe gives for every recorded capacity.
@@ -393,7 +388,7 @@ fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32,
         buffers
     } else {
         let row = recorded.programs.iter().find(|row| (row.package.as_str(), row.spark, row.width, row.capacity, row.path.as_str())
-            == (package, spark, width, capacity, kernel.path()))?;
+            == ("slots", spark, width, capacity, kernel.path()))?;
         recorded.buffers.iter().zip(&row.bytes).map(|(name, bytes)| {
             (name.clone(), json!({"bytes":bytes,"dtype":dtype(name),
                 "allocation":if row.aliased.contains(name) { "rotation_gate" } else { name }, "zero_on_create":name == "workspace"}))

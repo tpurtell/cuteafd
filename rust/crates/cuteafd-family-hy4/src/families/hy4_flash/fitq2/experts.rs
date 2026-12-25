@@ -2,7 +2,7 @@
 //!
 //! [`RoutedBank`] decides which programs run. Everything here is checked against it before a byte is allocated, and
 //! the mounted experts are the same [`Exl3Tp2`] lanes the engine takes for every other Hy4-flash checkpoint.
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_loader_hy4::families::hy4_flash::fitq2::{
     routed::{RoutedBank, GEOMETRY},
     Catalog,
@@ -82,10 +82,8 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
     }).collect::<Result<Vec<Vec<RoutedLayerStaging>>>>()?;
     let own = CheckpointView::select(view.snapshot(), CoreView::Original)?;
     let packages: Vec<_> = (0..world).map(|rank| bank.spark_dir(rank)).collect();
-    let seal = |admission: SparkAdmission| match bank.routed {
-        Fitq2RoutedPrograms::Slots(slots) => admission.with_fitq_slot_class(slots.class),
-        Fitq2RoutedPrograms::Paired(_) => admission,
-    };
+    let Fitq2RoutedPrograms::Slots(slots) = bank.routed else { bail!("Hy4-flash has slot programs only") };
+    let seal = |admission: SparkAdmission| admission.with_fitq_slot_class(slots.class);
     if bank.sparks_installed {
         let ranks: Vec<_> = (0..world).map(|rank| Fitq2SparkRankInput {
             plans: &plans[rank], package: &packages[rank], device_budget: budgets[rank],

@@ -519,7 +519,8 @@ fn inventory(
         }
     }
     // First, so that a package no routed program decodes is refused by the name the family gives it.
-    let routed_abi = fitq2_routed_abi(view).context(UnsupportedRoutedCodes)?;
+    let mut routed_abi = fitq2_routed_abi(view).context(UnsupportedRoutedCodes)?;
+    if family.is_some_and(|family| family.fitq2_slots_only()) { routed_abi = Fitq2RoutedAbi::Slots; }
     let (routed_layers, all_routed_slices) =
         routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?;
     let routed_per_rank = if routed_ep == 1 {

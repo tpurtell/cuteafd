@@ -1,3 +1,4 @@
+use cuteafd_loader_io::formats::fitq2::slots::SlotPrograms;
 use std::sync::OnceLock;
 
 use cuteafd_loader_placement::formats::fitq2::verify_fitq2_ep_expert_block;
@@ -374,7 +375,7 @@ fn what_has_no_program_is_refused_by_tensor() -> Result<()> {
 
 #[test]
 fn other_forms_the_engine_can_run_are_taken() -> Result<()> {
-    // One code pair for all experts, stored as separate gate and up matrices.
+    // Two codes for all experts, stored as separate gate and up matrices.
     let catalog = changed(|records| {
         for record in records.values_mut().filter(|record| record.role == "proj" && record.shape[1] == 1536) {
             if let Kind::Linear { marker, .. } = &mut record.kind {
@@ -386,7 +387,7 @@ fn other_forms_the_engine_can_run_are_taken() -> Result<()> {
         records.insert("model.layers.3.mlp.experts.7.up_proj.weight".into(), gate.clone());
         records.insert("model.layers.3.mlp.experts.7.gate_proj.weight".into(), gate);
     })?;
-    assert_eq!(catalog.routed_programs()?, Fitq2RoutedPrograms::Paired([2020, 2030]));
+    assert_eq!(catalog.routed_programs()?, Fitq2RoutedPrograms::Slots(SlotPrograms::for_codes([2020, 2030], true)?));
     assert_eq!((catalog.experts[&3].gate_up[7], catalog.experts[&3].down[7]), (2020, 2030));
 
     // Unencoded core, head and embedding.

@@ -576,9 +576,10 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monk
     classes = {name: fitq_aot.FITQ_SLOT_TAGS[menu] for name, menu in fitq_aot.FITQ_SLOT_CLASSES.items()}
 
     for idx, (codes, tag) in enumerate((
-        # One exported pair or a single code keeps the pair program; every other mix takes the smallest class.
-        (("fq3", "fq3p5"), "fq3q2k3p5"),
-        (("fq6",), "4q4k6"),
+        # The smallest class, also where a pair program would decode the codes (#1280).
+        (("fq3", "fq3p5"), classes["M"]),
+        (("fq4",), classes["H"]),
+        (("fq6",), classes["H"]),
         (("fq0p5", "fq1", "fq1p5"), classes["L"]),
         (("fq1p5", "fq2p5", "fq3"), classes["M"]),
         (("fq1p25", "fq3", "fq4p5", "fq6"), classes["H"]),

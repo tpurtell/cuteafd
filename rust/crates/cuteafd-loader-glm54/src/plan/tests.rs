@@ -41,6 +41,8 @@ fn a_plan_reports_every_device_and_the_host() {
         assert!(report.phase_ledger.is_some() && report.host_ledger.is_some());
         assert_eq!(report.decode_rows, 64);
         assert_eq!(report.fitq2.as_ref().unwrap().expert_tile_order.is_some(), true);
+        // One code would fit a pair program, but GLM-5.4 has none.
+        assert_eq!(serde_json::to_value(&report).unwrap()["fitq2"]["routed_abi"], "slots");
     }
 }
 
