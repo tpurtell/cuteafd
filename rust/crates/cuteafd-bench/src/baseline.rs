@@ -23,6 +23,8 @@ const DECODE_TOKENS: u64 = 320;
 const SWEEP_TOKENS: u64 = 160;
 /// Output limit of the template check's replies.
 const REPLY_TOKENS: u64 = 2048;
+/// Most tokens a template puts around an answer's reasoning.
+const REASONING_MARKERS: usize = 8;
 /// The prefill case's prompt length.
 const PREFILL_TOKENS: u64 = crate::prefill::CARD_TOKENS;
 
@@ -980,7 +982,10 @@ enum Returned {
     Same,
     /// Token for token, behind another opening than the template gives a new answer: the cache ends there.
     Reopened,
-    /// Token for token, but not from the cache.
+    /// Token for token but without its reasoning, which the template leaves out of an earlier answer: the
+    /// cache ends there.
+    Unreasoned,
+    /// Not from the cache, as far as the tokens are the same.
     Uncached,
     /// Differently, after the token limit cut it: the template closes or drops what was open.
     Cut,
@@ -1005,16 +1010,24 @@ struct RoundTrip {
 
 impl RoundTrip {
     /// The last token of a reply is never run, so no cache holds it, and a template may end the turn
-    /// with another one.
-    fn judge(first: &ProbeRecord, next: &ProbeRecord, cut: bool, caching: bool) -> Self {
+    /// with another one. `reasoning` counts the reasoning tokens a template may leave out.
+    fn judge(first: &ProbeRecord, next: &ProbeRecord, cut: bool, caching: bool, reasoning: usize) -> Self {
         let common = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
         let (prompt, reply) = (&first.prompt_ids[..], &first.generated[..]);
         let prompt_same = common(prompt, &next.prompt_ids);
         let reply_same = common(reply, &next.prompt_ids[prompt_same..]);
+        // Without the reasoning the next prompt goes on with the rest of the reply, markers around it aside.
+        let turn = [prompt, reply].concat();
+        let from = common(&turn, &next.prompt_ids);
+        let unreasoned = reasoning > 0 && (from + 1..=from + reasoning + REASONING_MARKERS).take_while(|at| at + 1 < turn.len())
+            .any(|at| next.prompt_ids[from..].starts_with(&turn[at..turn.len() - 1]));
         let returned = if reply_same > 0 && reply_same + 1 >= reply.len() {
             if prompt_same < prompt.len() { Returned::Reopened }
             else if caching && next.cached_tokens + 1 < prompt.len() + reply.len() { Returned::Uncached }
             else { Returned::Same }
+        } else if unreasoned {
+            if caching && from >= prompt.len() && next.cached_tokens + 1 < prompt.len() { Returned::Uncached }
+            else { Returned::Unreasoned }
         } else if cut && (prompt_same == prompt.len() || reply_same > 0) { Returned::Cut } else { Returned::Changed };
         let ids = |ids: &[u32], from: usize| ids[from..].iter().take(4).copied().collect();
         Self { returned, prompt_tokens: prompt.len(), reply_tokens: reply.len(), prompt_same, reply_same,
@@ -1035,6 +1048,7 @@ impl RoundTrip {
         match self.returned {
             Returned::Same => format!("identical ({cached})"),
             Returned::Reopened => format!("identical, but the template opens an earlier answer differently ({cached})"),
+            Returned::Unreasoned => format!("identical, but the template leaves out earlier reasoning ({cached})"),
             Returned::Uncached => format!("identical, but NOT FROM THE CACHE ({cached})"),
             Returned::Cut => format!("cut at the token limit, {differs}: not judged ({cached})"),
             Returned::Changed => format!("OTHER TOKENS: {differs}, wrote {:?}, rendered {:?} ({cached})",
@@ -1056,7 +1070,9 @@ fn round_trip(run: &Run<'_>, mut body: Value, first: &Chat, after: Vec<Value>) -
     if !honoured(written) || !honoured(next) { return Ok(None); }
     let caching = run.setting("prefix-cache-entries") != Some("0");
     let cut = first.timing.finish_reason.as_deref() == Some("length");
-    Ok(Some(RoundTrip::judge(written, next, cut, caching)))
+    // Every template keeps the reasoning of a turn that is still calling tools.
+    let reasoning = if first.tool_calls.is_empty() { first.timing.reasoning_tokens as usize } else { 0 };
+    Ok(Some(RoundTrip::judge(written, next, cut, caching, reasoning)))
 }
 
 /// A tool call after reasoning, and an answer in paragraphs, must come back in the next prompt with
@@ -1961,6 +1977,29 @@ mod tests {
         let from = trip["prompt_tokens"].as_u64().unwrap() + 14;
         assert!(check.summary.contains(&format!("paragraphs: OTHER TOKENS: differs from token {from} of")), "{}", check.summary);
         assert_eq!(check.metrics["tool_call"]["returned"], "same");
+    }
+
+    #[test]
+    fn template_expects_no_reasoning_a_template_leaves_out() {
+        let record = |prompt_ids: &[u32], generated: &[u32], cached_tokens: usize| ProbeRecord { prompt_ids: prompt_ids.into(),
+            generated: generated.into(), cached_tokens, ..ProbeRecord::default() };
+        let (think, close) = (302, 303);
+        // Reasoning 7 8 9, then the answer 20 to 23.
+        let first = record(&[1, 2, think], &[7, 8, 9, close, 20, 21, 22, 23, END], 0);
+        for (next, cached, reasoning, returned) in [
+            // The template closes the block at once, writes the close alone (V4.1), or writes neither marker (Qwen3.5).
+            (&[1, 2, think, close, 20, 21, 22, 23, END, 5][..], 3, 3, Returned::Unreasoned),
+            (&[1, 2, close, 20, 21, 22, 23, END, 5], 0, 3, Returned::Unreasoned),
+            (&[1, 2, 20, 21, 22, 23, END, 5], 0, 3, Returned::Unreasoned),
+            // The prompt before the reasoning is still expected from the cache.
+            (&[1, 2, think, close, 20, 21, 22, 23, END, 5], 0, 3, Returned::Uncached),
+            // Another split of the answer, and reasoning lost where the template keeps it.
+            (&[1, 2, think, close, 20, 30, 23, END, 5], 3, 3, Returned::Changed),
+            (&[1, 2, think, close, 20, 21, 22, 23, END, 5], 3, 0, Returned::Changed),
+        ] {
+            let trip = RoundTrip::judge(&first, &record(next, &[120], cached), false, true, reasoning);
+            assert_eq!(trip.returned, returned, "{next:?}: {}", trip.describe());
+        }
     }
 
     #[test]
