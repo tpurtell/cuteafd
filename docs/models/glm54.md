@@ -228,15 +228,25 @@ is said of these three pairs, not of every token next to a cut: in FP64 the stor
 The first limits for this were a gap of about 1e-6, once absolute and once relative to the row's largest score. Both were too
 tight: the two tokens of layer 22 have scores of -143, where one FP32 step is already 1.5e-5.
 
-**Status, 2026-12-25:** tested on the CPU with the real engine on stand-in kernels: one card with `fp8` and `i4m` KV, two cards with
-`fp8`. One server, two cards and four Sparks with the package of known tokens, has written the lists of a prompt of 3,177 tokens. In the
-three first-pass and prelude layers with weights they miss at most 0.085 over all rows and 0.193 in one row, and in the prompt every list of the second
-pass is the first pass's. The run then stopped in its first decode step, because the dump took the rows of the other card's window pages, which are
-empty on purpose, for a mistake. That is fixed. The second pass in decode on two cards and a request from the prefix cache have not been seen on a server yet.
+**Status, 2026-12-25:** a server on two RTX PRO 6000 and four Sparks, with the package of known tokens, has written its lists for a prompt of
+3,177 tokens and for a request that goes on from the prefix cache. In the 11 lists with a reference (three indexers with weights, and the eight layers
+of the second pass that share two of them), in prefill and in 40 decode rows of each answer:
+
+| Request | Misses, all rows, best to worst layer | Worst row | Allowed |
+| --- | --- | --- | --- |
+| Prompt and answer, 1,169 rows | 0.034 to 0.082 | 0.193 | 0.147 and 0.390 |
+| Continuation from the cache, 52 rows | 0.032 to 0.080 | 0.111 | 0.147 and 0.390 |
+
+All 28 layers of the second pass have exactly the first pass's list and the last 128 rows. The answers are the same tokens as without the dump. In each
+answer 5 of 48 tokens are not the reference's best one, by at most 0.418 in log probability; the limit of 0.45 was set before the run, but after
+these gaps were known from an earlier start. Decode rows are compared with the reference for the server's own answer.
+
+Not shown by this: the indexers of the other 18 layers, which have no weights in that package, one card, `i4m` KV on a server, and the real
+weights. One card with `fp8` and `i4m` and two cards with `fp8` are tested on the CPU, with the real engine on stand-in kernels.
 
 ## What has run on hardware
 
-As of 2026-12-24:
+As of 2026-12-25:
 
 | Part | Card tests |
 | --- | --- |
@@ -251,4 +261,5 @@ As of 2026-12-24:
 | The server on one RTX PRO 6000 and two Sparks, 3-bit package of the full size, all weights zero, images off | loads, answers prompts of up to 12,013 tokens and four requests at once; every device within 0.7 GiB of its plan |
 | The server on one RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, 40 GiB container with 10 GiB of host cache | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from the host cache; the card within 0.1 GiB of its plan, the Sparks within 0.6 GiB by their free memory |
 | The server on two RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, host cache off | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from a snapshot on the cards; both cards within 0.1 GiB of their plan. Several requests at once: not yet |
+| The server on two RTX PRO 6000 and four Sparks, 4-bit package with known tokens (weights in three layers), prompts past 2,048 tokens | selects the reference's tokens up to rounding, in both passes, in prefill and decode and from the prefix cache ([numbers](#which-tokens-the-index-selects)) |
 | The server with the real weights | not yet |
