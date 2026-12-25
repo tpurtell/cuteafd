@@ -544,6 +544,7 @@ release_spark_memory_samples() {
   local host sample rows='[]'
   local -A measured=()
   for host in "$@"; do
+    [[ -n "$host" ]] || release_die "missing Spark host entry while probing live Spark memory samples"
     if [[ -n "${measured[$host]-}" ]]; then
       sample="${measured[$host]}"
     else
@@ -2960,6 +2961,17 @@ release_stop_hosts() {
   fi
 }
 
+release_sidecar_auth_dir_for_local_container() {
+  local container="$1" src="" dir=""
+  src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$container" 2>/dev/null || true)"
+  if [[ -n "$src" && "$(basename "$src")" == auth.key ]]; then
+    dir="$(dirname "$src")"
+    if [[ "$(basename "$dir")" =~ ^cuteafd-sidecar-auth\. ]]; then
+      printf '%s\n' "$dir"
+    fi
+  fi
+}
+
 release_stop_local_container() {
   local container="$1"
   if ! docker container inspect "$container" >/dev/null 2>&1; then
@@ -2985,6 +2997,8 @@ release_stop_local_container() {
     echo "  coordinator: refusing to stop $container (owned by ticket=${c_ticket:-none}, gpus=${c_gpus:-unknown}, outside current managed lease)" >&2
     return 1
   fi
+  local sidecar_auth_dir=""
+  sidecar_auth_dir="$(release_sidecar_auth_dir_for_local_container "$container")"
   if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
     echo "  coordinator: stopping $container"
     # A profiled coordinator (release_profile_wrapper) keeps its own stop timeout.
@@ -2997,6 +3011,9 @@ release_stop_local_container() {
     echo "  coordinator: removing stopped $container"
   fi
   docker rm -f "$container" >/dev/null
+  if [[ -n "$sidecar_auth_dir" ]]; then
+    rm -rf -- "$sidecar_auth_dir" 2>/dev/null || true
+  fi
 }
 
 # Identify the running Docker container owning host PID, if any. Prints the
@@ -3179,6 +3196,7 @@ for container in "$release_c" "$legacy_c"; do
       continue
     fi
   fi
+  sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$container" 2>/dev/null || true)"
   if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
     echo "  $host: stopping $container"
     # A profiled worker (PROFILE_SPARK) keeps its own stop signal and timeout.
@@ -3191,6 +3209,9 @@ for container in "$release_c" "$legacy_c"; do
     echo "  $host: removing stopped $container"
   fi
   docker rm -f "$container" >/dev/null
+  if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
+    rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
+  fi
 done
 ((refused == 0))
 REMOTE
@@ -3219,6 +3240,7 @@ for container in $ids; do
       continue
     fi
   fi
+  sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$container" 2>/dev/null || true)"
   if [[ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null || true)" == true ]]; then
     echo "  $host: stopping $container"
     if [[ "$(docker inspect -f '{{index .Config.Labels "cuteafd.graceful-stop"}}' "$container" 2>/dev/null || true)" == 1 ]]; then
@@ -3230,6 +3252,9 @@ for container in $ids; do
     echo "  $host: removing stopped $container"
   fi
   docker rm -f "$container" >/dev/null
+  if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
+    rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
+  fi
 done
 REMOTE
 }
@@ -3291,7 +3316,11 @@ for c in $ids; do
   tseq="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}' "$c" 2>/dev/null || true)"
   [[ "$tseq" != "<no value>" ]] || tseq=""
   if [[ -n "$my_ticket" && "$tseq" == "$my_ticket" ]]; then
+    sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$c" 2>/dev/null || true)"
     docker rm -f "$c" >/dev/null
+    if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
+      rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
+    fi
   else
     echo "  $host: skipping shared-seed container $c (ticket=${tseq:-none})"
   fi
@@ -3299,7 +3328,19 @@ done
 REMOTE
         } &
       else
-        release_ssh "$host" 'ids=$(docker ps -a --format "{{.Names}}" --filter "name=^cuteafd-spark-expert-.+-[0-9]+$" | grep -vE "^cuteafd-spark-expert-wip($|-)"); [ -z "$ids" ] || docker rm -f $ids >/dev/null' &
+        {
+          release_ssh "$host" bash -s <<'REMOTE'
+set -euo pipefail
+ids="$(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-spark-expert-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true)"
+for c in $ids; do
+  sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$c" 2>/dev/null || true)"
+  docker rm -f "$c" >/dev/null
+  if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
+    rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
+  fi
+done
+REMOTE
+        } &
       fi
     else
       {
@@ -3320,7 +3361,11 @@ for c in $ids; do
     desc="$(printf '%s' "${tseq:+ticket=$tseq}" "${cgpus:+ gpus=$cgpus}" "${cspark:+ spark=$cspark}" | sed 's/^ //; s/ /,/g')"
     echo "  $host: skipping PeerSwarm-leased container $c ($desc)"
   else
+    sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$c" 2>/dev/null || true)"
     docker rm -f "$c" >/dev/null
+    if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
+      rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
+    fi
   fi
 done
 REMOTE

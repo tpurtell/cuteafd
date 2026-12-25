@@ -98,13 +98,13 @@ pub struct SidecarArgs {
     /// are always registered).
     #[arg(long = "sidecar-tts-alias", value_delimiter = ',')]
     pub tts_aliases: Vec<String>,
-    /// Remote Spark `CAFDSC02` endpoint (`<SPARK_r_LANE_A>:<sidecar_port>`) hosting Qwen3-ASR.
+    /// Remote Spark `CAFDSC03` endpoint (`<SPARK_r_LANE_A>:<sidecar_port>`) hosting Qwen3-ASR.
     #[arg(long = "sidecar-asr-peer")]
     pub asr_peer: Option<String>,
-    /// Path to `0600` 32-byte HMAC secret file authenticating `CAFDSC02` RPC to the Spark worker.
+    /// Path to `0600` 32-byte HMAC secret file authenticating `CAFDSC03` RPC to the Spark worker.
     #[arg(long = "sidecar-asr-auth-file")]
     pub asr_auth_file: Option<PathBuf>,
-    /// Deterministic 64-lowercase-hex SHA-256 sidecar placement plan hash verified on `CAFDSC02`.
+    /// Deterministic 64-lowercase-hex SHA-256 sidecar placement plan hash verified on `CAFDSC03`.
     #[arg(long = "sidecar-asr-plan-hash")]
     pub asr_plan_hash: Option<String>,
     /// Physical Spark rank (`0..=7`) hosting remote Qwen3-ASR.

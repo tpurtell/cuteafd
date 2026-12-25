@@ -535,7 +535,7 @@ def test_sidecar_asr_spark_v41_forwards_remote_peer_and_auth_args(tmp_path: Path
     )
     assert res.returncode == 0, res.stderr
     argv = _extract_serve_argv(res, "serve-native")
-    # Coordinator gets remote CAFDSC02 peer/auth/plan-hash/deduction flags, NOT local --sidecar-asr-snapshot!
+    # Coordinator gets remote CAFDSC03 peer/auth/plan-hash/deduction flags, NOT local --sidecar-asr-snapshot!
     assert "--sidecar-asr-snapshot" not in argv
     assert "--sidecar-asr-device" not in argv
     assert argv[argv.index("--sidecar-asr-peer") + 1] == "10.0.0.3:9203"
@@ -732,9 +732,13 @@ def test_sidecar_asr_hub_backed_spark_mounts_have_zero_duplicate_destinations(tm
     assert gen_workers[0][gen_workers[0].index("--sidecar-asr-snapshot") + 1].endswith(asr_rev)
 
 
-def test_sidecar_asr_remote_auth_uses_private_per_launch_dir_and_cleans_up(tmp_path: Path) -> None:
-    """Finding #18: remote HMAC auth staging must use a private per-launch 0700 directory
-    (never port-keyed), run AFTER port preflight, and clean up remote credentials on teardown."""
+def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_failure_and_teardown(
+    tmp_path: Path,
+) -> None:
+    """Finding #18 + R2 #8: remote HMAC auth staging must use a private per-launch 0700 dir
+    (never port-keyed), run AFTER port preflight, KEEP bind-mount files alive after readiness
+    for container restarts, clean them up immediately on failed startup traps, and clean them
+    up in `release_stop_local_container` / `release_stop_remote_containers` on teardown."""
     import re
 
     asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
@@ -746,11 +750,26 @@ def test_sidecar_asr_remote_auth_uses_private_per_launch_dir_and_cleans_up(tmp_p
         "SIDECAR_ASR_GPU=spark:0\n"
         + sparks_1
     )
+    auth_tmp1 = tmp_path / "auth-tmp-1"
+    auth_tmp2 = tmp_path / "auth-tmp-2"
+    auth_tmp_fail = tmp_path / "auth-tmp-fail"
+    for d in (auth_tmp1, auth_tmp2, auth_tmp_fail):
+        d.mkdir()
     res1 = _family_launch_result(
-        tmp_path / "auth-run-1", SPLIT_CONFIGS["glm5_flash"], "test/glmf", cfg, physical_gpus=(0,),
+        tmp_path / "auth-run-1",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        cfg,
+        physical_gpus=(0,),
+        extra_env={"TMPDIR": str(auth_tmp1)},
     )
     res2 = _family_launch_result(
-        tmp_path / "auth-run-2", SPLIT_CONFIGS["glm5_flash"], "test/glmf", cfg, physical_gpus=(0,),
+        tmp_path / "auth-run-2",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        cfg,
+        physical_gpus=(0,),
+        extra_env={"TMPDIR": str(auth_tmp2)},
     )
     assert res1.returncode == 0, res1.stderr
     assert res2.returncode == 0, res2.stderr
@@ -767,15 +786,216 @@ def test_sidecar_asr_remote_auth_uses_private_per_launch_dir_and_cleans_up(tmp_p
     lines1 = res1.stderr.splitlines()
     stage_idx = next(i for i, l in enumerate(lines1) if f"mkdir -m 0700 '{remote_dir_1}'" in l)
     preflight_indices = [i for i, l in enumerate(lines1) if "ss -ltn" in l]
-    cleanup_indices = [i for i, l in enumerate(lines1) if f"rm -rf -- '{remote_dir_1}'" in l]
     assert preflight_indices and stage_idx > max(preflight_indices), "auth staged before port preflight"
-    assert cleanup_indices and max(cleanup_indices) > stage_idx, "remote auth dir was never cleaned up"
+    # Successful readiness MUST NOT delete the host-side bind-mount directory immediately!
+    cleanup_after_ok = [l for l in lines1 if f"rm -rf -- '{remote_dir_1}'" in l]
+    assert not cleanup_after_ok, f"successful launch prematurely deleted auth dir: {cleanup_after_ok}"
+
+    # Verify the local host-side auth key bind mount still exists on disk right after launch
+    # (so container restarts keep `/run/cuteafd/sidecar/auth.key` readable), then clean up tmp.
+    argv1 = _extract_serve_argv(res1, "serve-glmf")
+    auth_bind = next(
+        argv1[i + 1] for i, a in enumerate(argv1[:-1])
+        if a == "-v" and argv1[i + 1].endswith(":/run/cuteafd/sidecar/auth.key:ro")
+    )
+    local_auth_file = Path(auth_bind.split(":", 1)[0])
+    assert local_auth_file.is_file(), f"local auth bind mount disappeared after readiness: {local_auth_file}"
+
+    # 2. Teardown (`release_stop_local_container` + `release_stop_remote_containers`) inspects
+    #    `/run/cuteafd/sidecar/auth.key` and removes the per-launch auth directory when removing
+    #    the container!
+    fake_bin = tmp_path / "teardown-bin"
+    fake_bin.mkdir()
+    rm_log = tmp_path / "teardown.log"
+    fake_remote_dir = f"/tmp/cuteafd-sidecar-auth-{'a' * 32}"
+    (fake_bin / "docker").write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo \"docker $*\" >> {shlex.quote(str(rm_log))}\n"
+        "if [[ \"$1\" == container && \"$2\" == inspect ]]; then exit 0; fi\n"
+        "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then\n"
+        "  case \"$3\" in\n"
+        "    *'/run/cuteafd/sidecar/auth.key'*) printf '%s\\n' \"$FAKE_AUTH_SRC\" ;;\n"
+        "    *'State.Running'*) printf 'false\\n' ;;\n"
+        "    *) printf '' ;;\n"
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    (fake_bin / "ssh").write_text(
+        "#!/usr/bin/env bash\n"
+        "# Execute remote teardown script locally against the stub docker (recording rm_rf).\n"
+        "shift\n"
+        "while [[ $# -gt 0 && \"$1\" != bash ]]; do shift; done\n"
+        "exec \"$@\"\n"
+    )
+    (fake_bin / "ssh").chmod(0o755)
+    teardown_env = {
+        **minimal_env(),
+        "PATH": f"{fake_bin}:{minimal_env()['PATH']}",
+        "FAKE_AUTH_SRC": str(local_auth_file),
+    }
+    stop_local = subprocess.run(
+        [
+            "bash", "-lc",
+            f"source {shlex.quote(str(COMMON))} && release_stop_local_container test-coord",
+        ],
+        capture_output=True,
+        text=True,
+        env=teardown_env,
+        timeout=30,
+    )
+    assert stop_local.returncode == 0, stop_local.stderr
+    assert not local_auth_file.parent.exists(), "release_stop_local_container did not delete local auth dir"
+
+    # Remote teardown cleans up `/tmp/cuteafd-sidecar-auth-<32hex>` when present!
+    remote_dir_path = Path(fake_remote_dir)
+    remote_dir_path.mkdir(mode=0o700, exist_ok=True)
+    (remote_dir_path / "auth.key").write_text("0" * 64)
+    try:
+        teardown_remote_env = {
+            **teardown_env,
+            "FAKE_AUTH_SRC": str(remote_dir_path / "auth.key"),
+        }
+        stop_remote = subprocess.run(
+            [
+                "bash", "-lc",
+                f"source {shlex.quote(str(COMMON))} && release_stop_remote_containers h0 test-worker legacy-worker",
+            ],
+            capture_output=True,
+            text=True,
+            env=teardown_remote_env,
+            timeout=30,
+        )
+        assert stop_remote.returncode == 0, stop_remote.stderr
+        assert not remote_dir_path.exists(), "release_stop_remote_containers did not delete remote auth dir"
+    finally:
+        if remote_dir_path.exists():
+            import shutil
+            shutil.rmtree(remote_dir_path, ignore_errors=True)
+
+    # 3. Failed startup (worker launch fails AFTER auth staging) STILL runs
+    #    `generic_startup_cleanup` and deletes BOTH local and staged remote auth dirs immediately!
+    fail_dir = tmp_path / "auth-run-fail"
+    asr_rev = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+    fail_hub_snap = fail_dir / "hf" / "hub" / "models--Qwen--Qwen3-ASR-0.6B" / "snapshots" / asr_rev
+    fail_hub_snap.mkdir(parents=True, exist_ok=True)
+    (fail_hub_snap / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}))
+    fail_cfg = (
+        "EXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+        "SIDECAR_DEVICE=spark\n"
+        "SIDECAR_ASR=on\n"
+        "SIDECAR_ASR_GPU=spark:0\n"
+        + sparks_1
+    )
+    fail_res = _family_launch_result(
+        fail_dir,
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        fail_cfg,
+        physical_gpus=(0,),
+        execute_workers=True,
+        extra_env={
+            "TMPDIR": str(auth_tmp_fail),
+            "STUB_REMOTE_HF_HOME": str(tmp_path / "nonexistent-remote-hf"),
+        },
+    )
+    assert fail_res.returncode != 0, fail_res.stderr
+    m_fail = pat.search(fail_res.stderr)
+    assert m_fail is not None, fail_res.stderr
+    assert f"rm -rf -- '{m_fail.group(0)}'" in fail_res.stderr, (
+        f"failed startup trap did not clean up remote auth dir {m_fail.group(0)}: {fail_res.stderr}"
+    )
+    assert not list(auth_tmp_fail.glob("cuteafd-sidecar-auth.*")), (
+        f"failed startup trap left local auth dir behind: {list(auth_tmp_fail.iterdir())}"
+    )
+
+
+def test_sidecar_asr_live_sampling_fails_closed_on_missing_spark_host(tmp_path: Path) -> None:
+    """R2 Finding #6: live launch with configured Spark ranks missing `SPARK_<rank>_HOST` must
+    fail closed instead of silently skipping live sampling and assuming 120 GiB nominal headroom."""
+    asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
+
+    # 1. Full launcher path with incomplete `SPARK_1_HOST=` fails closed cleanly (never crashes
+    #    with a bash array subscript error or silently assumes 120 GiB).
+    cfg = (
+        "EXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+        "SPARK_COUNT=2\n"
+        "SPARK_0_HOST=h0\nSPARK_0_LANE_A=10.0.0.1\n"
+        "SPARK_1_HOST=\nSPARK_1_LANE_A=10.0.0.2\n"
+        f"SIDECAR_ASR={asr_snap}\n"
+    )
+    res = _family_launch_result(
+        tmp_path / "missing-spark1-host",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        cfg,
+        physical_gpus=(0,),
+        preferred_ranks=1,
+    )
+    assert res.returncode != 0, res.stderr
+    assert "bad array subscript" not in res.stderr, res.stderr
+    assert "missing Spark host" in res.stderr, res.stderr
+
+    # 2. Direct `shared_sidecar_args` guard when `spark_samples` is empty and `configured_sparks=2`
+    #    with missing `SPARK_1_HOST` MUST fail closed citing `missing SPARK_1_HOST` (and never
+    #    invoke `coordinator-gpus.py` without `--spark-memory-samples`).
+    run_family = ROOT / "scripts/launch/run-family.sh"
+    src_text = run_family.read_text()
+    start = src_text.index("shared_sidecar_args() {")
+    # Extract through the closing brace of `shared_sidecar_args` before the next top-level comment/fn.
+    end = src_text.index("\nshared_module_loading_args() {", start)
+    fn_file = tmp_path / "shared_sidecar_args.sh"
+    fn_file.write_text(src_text[start:end] + "\n")
+    deploy_json = json.dumps({
+        "spark_ranks": 0,
+        "spark_expert_world": 0,
+        "memory_layout": {"devices": [
+            {"kind": "rtx", "index": 0, "items": [{"category": "weights", "bytes": 30 * GIB}]},
+        ]},
+    })
+    direct = subprocess.run(
+        [
+            "bash", "-c",
+            f"""
+            set -euo pipefail
+            source {shlex.quote(str(COMMON))}
+            source {shlex.quote(str(fn_file))}
+            repo_root={shlex.quote(str(ROOT))}
+            hf_home={shlex.quote(str(tmp_path))}
+            dry_run=0
+            dry_run_total_capacity=0
+            RELEASE_RECLAIM_ARGS=()
+            get() {{
+              case "$1" in
+                SIDECAR_DEVICE) echo auto ;;
+                SIDECAR_ASR) echo {shlex.quote(str(asr_snap))} ;;
+                SIDECAR_ASR_POOL_TOKENS) echo 8192 ;;
+                SIDECAR_ASR_MAX_NEW_TOKENS) echo 4096 ;;
+                SIDECAR_ASR_GPU) echo auto ;;
+                SPARK_0_HOST) echo h0 ;;
+                SPARK_1_HOST) echo "" ;;
+                *) echo "${{2:-}}" ;;
+              esac
+            }}
+            shared_sidecar_args glm5_flash {shlex.quote(deploy_json)} {shlex.quote(FAKE_GPU_UUIDS[0])} 2 9100 ""
+            """,
+        ],
+        capture_output=True,
+        text=True,
+        env=minimal_env(),
+        timeout=30,
+    )
+    assert direct.returncode != 0, direct.stdout + direct.stderr
+    assert "missing SPARK_1_HOST" in direct.stderr, direct.stderr
 
 
 def test_asr_sidecar_admit_uses_live_spark_memory_samples_for_idle_ranks(tmp_path: Path) -> None:
-    """Finding #19: ranks absent from primary layout must use live `--spark-memory-samples`
-    headroom (falling back to RTX under `auto` when an idle Spark is low on memory) while
-    reserving the nominal 120 GiB estimate for offline `--total-capacity` planning."""
+    """Finding #19 + R2 #7: ranks absent from primary layout must use live `--spark-memory-samples`
+    headroom (falling back to RTX under `auto` when an idle Spark is low on memory), reject an
+    explicit empty `[]` sample list fail-closed instead of inventing 120 GiB, and reserve the
+    nominal 120 GiB estimate only when `--spark-memory-samples` is omitted or `--total-capacity`."""
     deployment = _write_deployment(tmp_path / "plan.json", [
         {"kind": "rtx", "index": 0, "items": [
             {"category": "weights", "bytes": 30 * GIB},
@@ -810,7 +1030,29 @@ def test_asr_sidecar_admit_uses_live_spark_memory_samples_for_idle_ranks(tmp_pat
     assert strict_fail.returncode == 2
     assert "free 1024 MiB" in strict_fail.stderr
 
-    # 3. Offline `--total-capacity` ignores live samples and uses nominal 120 GiB estimate -> selects Spark!
+    # 3. Explicit empty `--spark-memory-samples '[]'` MUST fail closed (NOT invent 120 GiB)!
+    empty_samples_fail = _selector(
+        tmp_path / "empty-samples-fail",
+        "sidecar-admit", "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+        "--sidecar-device", "auto", "--configured-sparks", "1", "--gpu", "auto",
+        "--spark-memory-samples", "[]",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert empty_samples_fail.returncode == 2, empty_samples_fail.stdout + empty_samples_fail.stderr
+    assert "missing live headroom sample for Spark rank 0" in empty_samples_fail.stderr
+
+    # 4. Omitted `--spark-memory-samples` (or `--total-capacity`) uses nominal 120 GiB -> selects Spark!
+    omitted_offline = _selector(
+        tmp_path / "omitted-nominal",
+        "sidecar-admit", "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+        "--sidecar-device", "auto", "--configured-sparks", "1", "--gpu", "auto",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert omitted_offline.returncode == 0, omitted_offline.stderr
+    assert json.loads(omitted_offline.stdout)["placement"] == "spark"
+
     offline = _selector(
         tmp_path / "offline-nominal",
         "sidecar-admit", "--kind", "asr",

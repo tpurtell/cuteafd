@@ -12,15 +12,17 @@ Modes:
    reporting, pre-launch allocation failure isolation (`503` ASR, `0` primary errors),
    combined `--mode qualify` CLI exit codes, and fail-closed rejection on every invariant violation.
 2. `--mode standalone` (e.g. `kakapo --exclusive`):
-   Connects to a running Spark `CAFDSC02` worker via HMAC-SHA256 `PROBE` + `HEALTH`,
+   Connects to a running Spark `CAFDSC03` worker via HMAC-SHA256 `PROBE` + `HEALTH`,
    checks `other_bytes == 0`, checks `VmRSS` / `MemAvailable` delta against the exact
-   `2.739 GiB` solo bound (proving ~1.5 GiB `PackedQwen3AsrWeights` was dropped!).
+   `3.181 GiB` solo bound (proving ~1.5 GiB `PackedQwen3AsrWeights` was dropped!).
 3. `--mode contention` (connected `raptor` RTX + serving Sparks):
-   Measures streaming SSE primary decode tok/s + per-step p99 inter-token latency (filtered
-   to the confirmed live ASR `[start, end]` overlap window for `live_300s`) + RTX KV pool
-   bytes for one arm (`baseline`, `loaded_idle`, or `live_300s`). Fails closed (nonzero exit)
-   if primary errors occur OR if a live ASR request fails (e.g. HTTP 503) or achieves zero
-   confirmed overlap steps.
+   Measures streaming SSE primary decode tok/s + per-step p99 inter-token latency (requiring
+   terminal `data: [DONE]`, rejecting in-stream SSE error payloads, and filtering to intervals
+   whose BOTH endpoints `[step_start, step_end]` lie strictly inside the server-reported
+   `X-Cuteafd-Asr-Compute-{Start,End}-Ms` Spark ASR compute window for `live_300s`) + RTX KV
+   pool bytes for one arm (`baseline`, `loaded_idle`, or `live_300s`). Fails closed (nonzero exit)
+   if primary errors occur, if a live ASR request fails (e.g. HTTP 503), if server compute
+   timestamps are missing/invalid, or if zero confirmed overlap steps occur.
 4. `--mode qualify`:
    Combines the three measured arm JSONs (`--baseline-json`, `--loaded-idle-json`,
    `--live-300s-json`) with measured cancellation (`--cancel-json` or explicit flags) and
@@ -61,12 +63,13 @@ ASR_SOLO_SM121_BOUND_BYTES = 3_415_958_912
 SPARK_WORKER_PROCESS_RESIDENT_BYTES = 1_596_606_464
 DEFAULT_RSS_SLACK_BYTES = 64 * MIB  # narrow qualification slack (never masks 1.5 GiB host leak!)
 
-CAFDSC02_MAGIC = b"CAFDSC02"
+CAFDSC03_MAGIC = b"CAFDSC03"
 OP_PROBE = 1
 OP_HEALTH = 2
 OP_ASR_REQ = 3
 STATUS_OK = 0
 STATUS_ADMITTED = 100
+EXPECTED_CONTENTION_ARMS = ("baseline", "loaded_idle", "live_300s")
 
 
 @dataclass(frozen=True)
@@ -82,10 +85,19 @@ class ArmMetrics:
     asr_rtf: float | None = None
     decode_step_count: int = 0
     overlap_step_count: int = 0
+    asr_compute_window_ms: tuple[float, float] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ArmMetrics":
         raw = data.get("metrics") if isinstance(data.get("metrics"), dict) else data
+        raw_win = raw.get("asr_compute_window_ms")
+        win: tuple[float, float] | None = None
+        if (
+            isinstance(raw_win, (list, tuple))
+            and len(raw_win) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw_win)
+        ):
+            win = (float(raw_win[0]), float(raw_win[1]))
         return cls(
             arm=str(raw["arm"]),
             primary_decode_tok_s=float(raw["primary_decode_tok_s"]),
@@ -98,6 +110,7 @@ class ArmMetrics:
             asr_rtf=None if raw.get("asr_rtf") is None else float(raw["asr_rtf"]),
             decode_step_count=int(raw.get("decode_step_count", 0)),
             overlap_step_count=int(raw.get("overlap_step_count", 0)),
+            asr_compute_window_ms=win,
         )
 
 
@@ -147,7 +160,7 @@ def load_auth_secret(path: Path) -> bytes:
     return bytes.fromhex(text)
 
 
-def cafdsc02_rpc(
+def cafdsc03_rpc(
     host: str,
     port: int,
     secret: bytes,
@@ -157,7 +170,7 @@ def cafdsc02_rpc(
     pcm_bytes: bytes = b"",
     timeout_s: float = 15.0,
 ) -> tuple[int, bytes]:
-    """Perform one authenticated CAFDSC02 request WITHOUT client half-close.
+    """Perform one authenticated CAFDSC03 request WITHOUT client half-close.
 
     For `OP_ASR_REQ`, `payload` carries the request metadata header (including pcm_len)
     and `pcm_bytes` carries the raw float32 PCM payload transmitted ONLY after the
@@ -170,10 +183,10 @@ def cafdsc02_rpc(
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.settimeout(timeout_s)
         greeting = _recv_exact(sock, 40)
-        if greeting[:8] != CAFDSC02_MAGIC:
-            raise RuntimeError(f"unexpected CAFDSC02 magic: {greeting[:8]!r}")
+        if greeting[:8] != CAFDSC03_MAGIC:
+            raise RuntimeError(f"unexpected CAFDSC03 magic: {greeting[:8]!r}")
         nonce = greeting[8:40]
-        mac = hmac.new(secret, CAFDSC02_MAGIC + plan_hash + nonce, hashlib.sha256).digest()
+        mac = hmac.new(secret, CAFDSC03_MAGIC + plan_hash + nonce, hashlib.sha256).digest()
         hdr = mac + struct.pack("<HI", op, len(payload))
         sock.sendall(hdr)
         if payload:
@@ -186,7 +199,7 @@ def cafdsc02_rpc(
                 return adm_status, adm_body
             if pcm_bytes:
                 sock.sendall(pcm_bytes)
-        # Strictly DO NOT half-close (`sock.shutdown(SHUT_WR)` is forbidden by CAFDSC02!).
+        # Strictly DO NOT half-close (`sock.shutdown(SHUT_WR)` is forbidden by CAFDSC03!).
         resp_hdr = _recv_exact(sock, 6)
         status, resp_len = struct.unpack("<HI", resp_hdr)
         body = _recv_exact(sock, resp_len) if resp_len else b""
@@ -198,7 +211,7 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     while len(buf) < n:
         chunk = sock.recv(n - len(buf))
         if not chunk:
-            raise EOFError(f"CAFDSC02 peer closed after {len(buf)}/{n} bytes")
+            raise EOFError(f"CAFDSC03 peer closed after {len(buf)}/{n} bytes")
         buf.extend(chunk)
     return bytes(buf)
 
@@ -279,7 +292,9 @@ def evaluate_contention_arms(
     overlap telemetry, live ASR success, separate wire vs drain cancel reporting, and
     fault-isolation verdict."""
     failures: list[str] = []
-    for arm in (baseline, loaded_idle, live_300s):
+    for expected_arm, arm in zip(EXPECTED_CONTENTION_ARMS, (baseline, loaded_idle, live_300s)):
+        if arm.arm != expected_arm:
+            failures.append(f"slot {expected_arm!r} received mismatched arm {arm.arm!r}")
         if arm.primary_decode_tok_s <= 0.0:
             failures.append(f"arm {arm.arm}: non-positive primary_decode_tok_s")
         if arm.primary_p99_step_ms <= 0.0:
@@ -298,15 +313,23 @@ def evaluate_contention_arms(
             f"RTX KV loss detected (idle delta={kv_delta_idle} B, live delta={kv_delta_live} B; expected 0 B)"
         )
     if live_300s.asr_requests_ok < 1:
-        failures.append("live_300s_asr arm recorded zero completed ASR requests")
+        failures.append("live_300s arm recorded zero completed ASR requests")
     if live_300s.asr_requests_503 > 0 or live_300s.asr_requests_failed > 0:
         failures.append(
-            f"live_300s_asr arm had failed ASR request(s) "
+            f"live_300s arm had failed ASR request(s) "
             f"(503={live_300s.asr_requests_503}, failed={live_300s.asr_requests_failed})"
+        )
+    if (
+        live_300s.asr_compute_window_ms is None
+        or len(live_300s.asr_compute_window_ms) != 2
+        or live_300s.asr_compute_window_ms[1] <= live_300s.asr_compute_window_ms[0]
+    ):
+        failures.append(
+            "live_300s arm missing valid server-side Spark ASR compute window timestamps"
         )
     if live_300s.overlap_step_count < 1:
         failures.append(
-            "live_300s_asr arm recorded zero confirmed-overlap primary decode steps during Spark ASR compute"
+            "live_300s arm recorded zero confirmed-overlap primary decode steps during Spark ASR compute"
         )
     if cancel_report.wire_cancel_detect_us < 0 or cancel_report.compute_drain_us < 0:
         failures.append("invalid negative cancel latency measurement")
@@ -396,31 +419,47 @@ def synthesize_wav_bytes(duration_s: float = 300.0, sample_rate: int = 16_000) -
 
 
 def parse_sse_decode_steps(
-    timestamped_lines: Iterable[tuple[float, bytes | str]],
-) -> tuple[list[tuple[float, float]], int]:
-    """Extract per-decode-step `(step_end_t, inter_token_ms)` samples from streaming SSE lines.
+    timestamped_lines: Iterable[tuple[float, float, bytes | str]],
+) -> tuple[list[tuple[float, float, float]], int, bool, str | None]:
+    """Extract per-decode-step `(step_start_epoch_ms, step_end_epoch_ms, inter_token_ms)`
+    samples from streaming SSE lines.
 
+    Requires a clean terminal `data: [DONE]` sentinel and rejects any in-stream JSON `"error"`
+    payload or malformed SSE JSON frame fail-closed (returning zero steps and `completed_ok=False`).
     The first non-empty token delta anchors the decode phase (excluding prefill / TTFT / HTTP
     setup); every subsequent token delta produces one inter-token decode-step latency sample.
     """
-    steps: list[tuple[float, float]] = []
-    prev_token_t: float | None = None
+    steps: list[tuple[float, float, float]] = []
+    prev_epoch_ms: float | None = None
+    prev_mono_s: float | None = None
     emitted_chunks = 0
-    for ts, raw_line in timestamped_lines:
+    saw_done = False
+    for epoch_ms, mono_s, raw_line in timestamped_lines:
         line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else raw_line
         line = line.strip()
         if not line.startswith("data:"):
             continue
         payload_text = line[5:].strip()
-        if not payload_text or payload_text == "[DONE]":
+        if not payload_text:
             continue
+        if payload_text == "[DONE]":
+            saw_done = True
+            break
         try:
             chunk = json.loads(payload_text)
         except ValueError:
-            continue
+            return [], 0, False, f"malformed SSE JSON payload: {payload_text[:120]!r}"
+        if not isinstance(chunk, dict):
+            return [], 0, False, f"unexpected non-object SSE payload: {type(chunk).__name__}"
+        if chunk.get("error") is not None:
+            return [], 0, False, f"in-stream SSE error payload: {chunk['error']}"
         choices = chunk.get("choices") or []
         has_token_delta = False
         for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            if choice.get("error") is not None or choice.get("finish_reason") == "error":
+                return [], 0, False, f"in-stream SSE choice error: {choice}"
             delta = choice.get("delta") or {}
             if delta.get("content") or delta.get("reasoning_content"):
                 has_token_delta = True
@@ -428,21 +467,35 @@ def parse_sse_decode_steps(
         if not has_token_delta:
             continue
         emitted_chunks += 1
-        if prev_token_t is not None:
-            steps.append((ts, max(0.0, (ts - prev_token_t) * 1000.0)))
-        prev_token_t = ts
-    return steps, emitted_chunks
+        if prev_epoch_ms is not None and prev_mono_s is not None:
+            steps.append((prev_epoch_ms, epoch_ms, max(0.0, (mono_s - prev_mono_s) * 1000.0)))
+        prev_epoch_ms = epoch_ms
+        prev_mono_s = mono_s
+    if not saw_done:
+        return [], 0, False, "truncated SSE stream missing terminal data: [DONE]"
+    return steps, emitted_chunks, True, None
 
 
 def select_overlap_step_latencies(
-    step_samples: list[tuple[float, float]],
+    step_samples: list[tuple[float, float, float]],
     overlap_window: tuple[float, float] | None,
+    *,
+    require_window: bool = False,
 ) -> list[float]:
-    """Return decode-step latencies (ms), restricted to `overlap_window = [start_t, end_t]` when set."""
+    """Return decode-step latencies (ms) whose BOTH endpoints `[step_start_ms, step_end_ms]`
+    lie strictly inside `overlap_window = (compute_start_ms, compute_end_ms)` when a window is
+    present. When `require_window=True` and `overlap_window` is missing/invalid, fails closed
+    by returning `[]`."""
     if overlap_window is None:
-        return [ms for _, ms in step_samples]
+        return [] if require_window else [ms for _, _, ms in step_samples]
     win_start, win_end = overlap_window
-    return [ms for ts, ms in step_samples if win_start <= ts <= win_end]
+    if win_end <= win_start:
+        return []
+    return [
+        ms
+        for start_ms, end_ms, ms in step_samples
+        if win_start <= start_ms and end_ms <= win_end
+    ]
 
 
 def compute_p99(samples_ms: list[float]) -> float:
@@ -480,7 +533,7 @@ def _stream_primary_decode_steps(
     *,
     api_key: str = "",
     timeout_s: float = 120.0,
-) -> tuple[int, list[tuple[float, float]], int]:
+) -> tuple[int, list[tuple[float, float, float]], int, bool, str | None]:
     stream_payload = dict(payload)
     stream_payload["stream"] = True
     headers = {
@@ -498,14 +551,31 @@ def _stream_primary_decode_steps(
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             status = resp.status
-            timestamped: list[tuple[float, bytes]] = []
+            timestamped: list[tuple[float, float, bytes]] = []
             for raw_line in resp:
-                timestamped.append((time.monotonic(), raw_line))
-            steps, chunks = parse_sse_decode_steps(timestamped)
-            return status, steps, chunks
+                timestamped.append((time.time() * 1000.0, time.monotonic(), raw_line))
+            steps, chunks, completed_ok, stream_error = parse_sse_decode_steps(timestamped)
+            return status, steps, chunks, completed_ok, stream_error
     except urllib.error.HTTPError as err:
         _ = err.read()
-        return err.code, [], 0
+        return err.code, [], 0, False, f"HTTP {err.code}"
+
+
+def _parse_server_compute_window_headers(headers: Any) -> tuple[float, float] | None:
+    """Parse required server-side Spark ASR compute start/end epoch-ms response headers.
+    Returns `None` (fail closed) if either header is missing, non-numeric, or non-increasing."""
+    raw_start = headers.get("X-Cuteafd-Asr-Compute-Start-Ms")
+    raw_end = headers.get("X-Cuteafd-Asr-Compute-End-Ms")
+    if raw_start is None or raw_end is None:
+        return None
+    try:
+        start_ms = float(str(raw_start).strip())
+        end_ms = float(str(raw_end).strip())
+    except ValueError:
+        return None
+    if not (math.isfinite(start_ms) and math.isfinite(end_ms)) or end_ms <= start_ms:
+        return None
+    return (start_ms, end_ms)
 
 
 def _post_asr_multipart(
@@ -514,7 +584,7 @@ def _post_asr_multipart(
     model: str = "qwen3-asr",
     api_key: str = "",
     timeout_s: float = 180.0,
-) -> tuple[int, float, float]:
+) -> tuple[int, tuple[float, float] | None, float]:
     boundary = "----CuteAfdQualifyBoundary"
     parts = [
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n".encode(),
@@ -531,10 +601,13 @@ def _post_asr_multipart(
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             _ = resp.read()
-            return resp.status, t0, time.monotonic()
+            elapsed = max(0.0, time.monotonic() - t0)
+            # Strictly require server-side Spark compute timestamps (fail closed if absent!).
+            compute_window = _parse_server_compute_window_headers(resp.headers)
+            return resp.status, compute_window, elapsed
     except urllib.error.HTTPError as err:
         _ = err.read()
-        return err.code, t0, time.monotonic()
+        return err.code, None, max(0.0, time.monotonic() - t0)
 
 
 def _measure_primary_arm(
@@ -562,7 +635,7 @@ def _measure_primary_arm(
     asr_failed = 0
     asr_window: tuple[float, float] | None = None
     asr_elapsed: float | None = None
-    all_step_samples: list[tuple[float, float]] = []
+    all_step_samples: list[tuple[float, float, float]] = []
     primary_errors = 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -578,7 +651,7 @@ def _measure_primary_arm(
         max_rounds = max(rounds, 16) if asr_future is not None else rounds
         idx = 0
         while idx < rounds or (asr_future is not None and not asr_future.done() and idx < max_rounds):
-            status, steps, _chunks = _stream_primary_decode_steps(
+            status, steps, _chunks, completed_ok, _stream_err = _stream_primary_decode_steps(
                 f"{api_url}/v1/chat/completions",
                 payload={
                     "model": primary_model,
@@ -589,17 +662,17 @@ def _measure_primary_arm(
                 api_key=api_key,
             )
             idx += 1
-            if status != 200 or not steps:
+            if status != 200 or not completed_ok or not steps:
                 primary_errors += 1
                 continue
             all_step_samples.extend(steps)
         if asr_future is not None:
             try:
-                code, asr_start, asr_end = asr_future.result()
-                asr_window = (asr_start, asr_end)
-                asr_elapsed = max(0.0, asr_end - asr_start)
+                code, server_compute_window, elapsed = asr_future.result()
+                asr_elapsed = elapsed
                 if code == 200:
                     asr_ok += 1
+                    asr_window = server_compute_window
                 elif code == 503:
                     asr_503 += 1
                     asr_failed += 1
@@ -608,7 +681,11 @@ def _measure_primary_arm(
             except Exception:
                 asr_failed += 1
 
-    active_steps_ms = select_overlap_step_latencies(all_step_samples, asr_window)
+    active_steps_ms = select_overlap_step_latencies(
+        all_step_samples,
+        asr_window,
+        require_window=(concurrent_asr_wav is not None),
+    )
     total_step_s = sum(active_steps_ms) / 1000.0
     tok_s = (len(active_steps_ms) / total_step_s) if total_step_s > 0.0 else 0.0
     p99_step_ms = compute_p99(active_steps_ms)
@@ -625,10 +702,13 @@ def _measure_primary_arm(
         asr_rtf=round(rtf, 4) if rtf is not None else None,
         decode_step_count=len(all_step_samples),
         overlap_step_count=len(active_steps_ms),
+        asr_compute_window_ms=asr_window,
     )
 
 
 def arm_succeeded(arm_name: str, metrics: ArmMetrics) -> bool:
+    if metrics.arm != arm_name:
+        return False
     if metrics.primary_errors != 0 or metrics.decode_step_count < 1:
         return False
     if arm_name == "live_300s":
@@ -636,6 +716,8 @@ def arm_succeeded(arm_name: str, metrics: ArmMetrics) -> bool:
             metrics.asr_requests_ok >= 1
             and metrics.asr_requests_503 == 0
             and metrics.asr_requests_failed == 0
+            and metrics.asr_compute_window_ms is not None
+            and metrics.asr_compute_window_ms[1] > metrics.asr_compute_window_ms[0]
             and metrics.overlap_step_count >= 1
         )
     return True
@@ -643,9 +725,11 @@ def arm_succeeded(arm_name: str, metrics: ArmMetrics) -> bool:
 
 def run_self_test() -> int:
     """Pure-CPU verification of standalone RSS/other_bytes checks, streaming SSE decode-step
-    extraction + overlap-window filtering, 3-arm contention evaluator, wire-ACK vs compute-drain
-    reporting, `--mode qualify` CLI exit codes, WAV synthesis, and fail-closed violations."""
-    # 1. Valid standalone SM121 PROBE passes (`other_bytes == 0`, delta <= 2.739 GiB, RSS <= 2.739 + 1.487 GiB).
+    extraction + `[DONE]`/error validation + server-side compute-window both-endpoints filtering,
+    3-arm contention evaluator + slot arm validation, wire-ACK vs compute-drain reporting,
+    `--mode qualify` CLI exit codes (incl. duplicate-report rejection), WAV synthesis, and
+    fail-closed violations."""
+    # 1. Valid standalone SM121 PROBE passes (`other_bytes == 0`, delta <= 3.181 GiB, RSS <= 3.181 + 1.487 GiB).
     good_probe = {
         "plan_hash": "ab" * 32,
         "rank": 0,
@@ -679,42 +763,77 @@ def run_self_test() -> int:
     res_leaked = evaluate_standalone_sm121(leaked_rss, sidecar_only=True)
     assert not res_leaked.passed and any("VmRSS" in f for f in res_leaked.failures)
 
-    # 3. Streaming SSE decode-step extraction + overlap-window filtering catches a single 45 ms stall!
-    t = 100.0
-    sse_lines: list[tuple[float, str]] = [
-        (t, 'data: {"choices":[{"delta":{"role":"assistant"}}]}'),
-        (t + 0.250, 'data: {"choices":[{"delta":{"content":"Tok0"}}]}'),  # 250 ms TTFT excluded!
+    # 3. Streaming SSE decode-step extraction + server-side compute-window BOTH-endpoints
+    #    filtering catches a single 45 ms stall and excludes straddling boundary steps!
+    epoch0 = 1_700_000_000_000.0
+    mono0 = 100.0
+    sse_lines: list[tuple[float, float, str]] = [
+        (epoch0, mono0, 'data: {"choices":[{"delta":{"role":"assistant"}}]}'),
+        (epoch0 + 250.0, mono0 + 0.250, 'data: {"choices":[{"delta":{"content":"Tok0"}}]}'),  # 250 ms TTFT excluded!
     ]
-    t += 0.250
+    cur_epoch = epoch0 + 250.0
+    cur_mono = mono0 + 0.250
     # 10 pre-overlap steps at 10 ms each (including one pre-overlap 80 ms jitter that must be excluded)
     for i in range(10):
-        dt = 0.080 if i == 2 else 0.010
-        t += dt
-        sse_lines.append((t, f'data: {{"choices":[{{"delta":{{"content":"pre{i}"}}}}]}}'))
-    asr_start = t + 0.001
-    # 20 confirmed-overlap steps: 19 at 12 ms + 1 single 45 ms stall during Spark ASR compute!
+        dt_ms = 80.0 if i == 2 else 10.0
+        cur_epoch += dt_ms
+        cur_mono += dt_ms / 1000.0
+        sse_lines.append((cur_epoch, cur_mono, f'data: {{"choices":[{{"delta":{{"content":"pre{i}"}}}}]}}'))
+    # Straddling step across compute_start (`start < compute_start < end`, 90 ms) MUST BE EXCLUDED!
+    asr_compute_start = cur_epoch + 5.0
+    cur_epoch += 90.0
+    cur_mono += 0.090
+    sse_lines.append((cur_epoch, cur_mono, 'data: {"choices":[{"delta":{"content":"straddle_start"}}]}'))
+    # 20 fully-contained overlap steps: 19 at 12 ms + 1 single 45 ms stall during Spark ASR compute!
     for i in range(20):
-        dt = 0.045 if i == 11 else 0.012
-        t += dt
-        sse_lines.append((t, f'data: {{"choices":[{{"delta":{{"content":"ov{i}"}}}}]}}'))
-    asr_end = t + 0.001
-    sse_lines.append((t + 0.010, "data: [DONE]"))
+        dt_ms = 45.0 if i == 11 else 12.0
+        cur_epoch += dt_ms
+        cur_mono += dt_ms / 1000.0
+        sse_lines.append((cur_epoch, cur_mono, f'data: {{"choices":[{{"delta":{{"content":"ov{i}"}}}}]}}'))
+    # Straddling step across compute_end (`start < compute_end < end`, 95 ms) MUST BE EXCLUDED!
+    asr_compute_end = cur_epoch + 5.0
+    cur_epoch += 95.0
+    cur_mono += 0.095
+    sse_lines.append((cur_epoch, cur_mono, 'data: {"choices":[{"delta":{"content":"straddle_end"}}]}'))
+    sse_lines.append((cur_epoch + 10.0, cur_mono + 0.010, "data: [DONE]"))
 
-    parsed_steps, chunks = parse_sse_decode_steps(sse_lines)
-    assert chunks == 31 and len(parsed_steps) == 30
-    overlap_ms = select_overlap_step_latencies(parsed_steps, (asr_start, asr_end))
-    assert len(overlap_ms) == 20
-    # p99 over the confirmed overlap window catches the exact 45 ms stall and ignores both
-    # the 250 ms TTFT and the out-of-window 80 ms spike!
+    parsed_steps, chunks, completed_ok, stream_err = parse_sse_decode_steps(sse_lines)
+    assert completed_ok and stream_err is None
+    assert chunks == 33 and len(parsed_steps) == 32
+    overlap_ms = select_overlap_step_latencies(
+        parsed_steps, (asr_compute_start, asr_compute_end), require_window=True
+    )
+    assert len(overlap_ms) == 20, f"expected 20 strictly-contained overlap steps, got {len(overlap_ms)}"
+    # p99 over the confirmed overlap window catches the exact 45 ms stall and ignores the
+    # 250 ms TTFT, the pre-overlap 80 ms spike, AND both straddling 90 ms / 95 ms boundary steps!
     assert abs(compute_p99(overlap_ms) - 45.0) < 1e-6, compute_p99(overlap_ms)
+    # Missing server compute window with require_window=True MUST fail closed with []!
+    assert select_overlap_step_latencies(parsed_steps, None, require_window=True) == []
+    assert _parse_server_compute_window_headers({}) is None
+    assert _parse_server_compute_window_headers({
+        "X-Cuteafd-Asr-Compute-Start-Ms": "1700000001000",
+        "X-Cuteafd-Asr-Compute-End-Ms": "1700000002500",
+    }) == (1700000001000.0, 1700000002500.0)
 
-    # 4. 3-arm unthrottled contention evaluation + 0 B RTX KV delta + separate wire/drain + fault isolation.
+    # 3b. Truncated SSE stream (missing `data: [DONE]`) and in-stream `"error"` MUST FAIL CLOSED!
+    truncated_steps, _, trunc_ok, trunc_err = parse_sse_decode_steps(sse_lines[:-1])
+    assert not trunc_ok and truncated_steps == [] and trunc_err and "[DONE]" in trunc_err
+    errored_lines = sse_lines[:-1] + [
+        (cur_epoch + 5.0, cur_mono + 0.005, 'data: {"error":{"message":"kv_exhausted"}}'),
+        (cur_epoch + 10.0, cur_mono + 0.010, "data: [DONE]"),
+    ]
+    err_steps, _, err_ok, err_msg = parse_sse_decode_steps(errored_lines)
+    assert not err_ok and err_steps == [] and err_msg and "kv_exhausted" in err_msg
+
+    # 4. 3-arm unthrottled contention evaluation using exact emitted CLI arm names (`baseline`,
+    #    `loaded_idle`, `live_300s`), 0 B RTX KV delta, separate wire/drain, and fault isolation.
     kv_pool = 48 * GIB
-    baseline = ArmMetrics("baseline_asr_off", 85.4, 12.1, 0, kv_pool, decode_step_count=380, overlap_step_count=380)
-    loaded_idle = ArmMetrics("asr_loaded_idle", 85.2, 12.2, 0, kv_pool, decode_step_count=380, overlap_step_count=380)
+    baseline = ArmMetrics("baseline", 85.4, 12.1, 0, kv_pool, decode_step_count=380, overlap_step_count=380)
+    loaded_idle = ArmMetrics("loaded_idle", 85.2, 12.2, 0, kv_pool, decode_step_count=380, overlap_step_count=380)
     live_300s = ArmMetrics(
-        "asr_live_300s_unthrottled", 83.9, 12.6, 0, kv_pool,
+        "live_300s", 83.9, 12.6, 0, kv_pool,
         asr_requests_ok=1, asr_rtf=0.042, decode_step_count=380, overlap_step_count=240,
+        asr_compute_window_ms=(asr_compute_start, asr_compute_end),
     )
     cancel = CancelLatencyReport(wire_cancel_detect_us=340, compute_drain_us=3_210, phase="mid_decode")
     fault_ok = evaluate_fault_isolation(503, 0, 200)
@@ -726,20 +845,33 @@ def run_self_test() -> int:
     assert report["cancel_latency"]["compute_drain_us"] == 3_210
     assert arm_succeeded("live_300s", live_300s) is True
 
-    # 5. Live ASR 503 failure, zero confirmed overlap, RTX KV loss, and poisoned worker ALL FAIL CLOSED!
+    # 5. Live ASR 503 failure, missing server compute window, zero confirmed overlap, RTX KV loss,
+    #    and poisoned worker ALL FAIL CLOSED!
     live_503 = ArmMetrics(
-        "asr_live_300s_unthrottled", 85.0, 12.2, 0, kv_pool,
+        "live_300s", 85.0, 12.2, 0, kv_pool,
         asr_requests_ok=0, asr_requests_503=1, asr_requests_failed=1,
         decode_step_count=380, overlap_step_count=120,
+        asr_compute_window_ms=(asr_compute_start, asr_compute_end),
     )
     assert arm_succeeded("live_300s", live_503) is False
     rep_503 = evaluate_contention_arms(baseline, loaded_idle, live_503, cancel, fault_ok)
     assert rep_503["verdict"] == "FAIL"
     assert any("failed ASR request" in f for f in rep_503["failures"])
 
+    live_no_window = ArmMetrics(
+        "live_300s", 85.0, 12.2, 0, kv_pool,
+        asr_requests_ok=1, decode_step_count=380, overlap_step_count=120,
+        asr_compute_window_ms=None,
+    )
+    assert arm_succeeded("live_300s", live_no_window) is False
+    rep_no_win = evaluate_contention_arms(baseline, loaded_idle, live_no_window, cancel, fault_ok)
+    assert rep_no_win["verdict"] == "FAIL"
+    assert any("compute window" in f for f in rep_no_win["failures"])
+
     live_no_overlap = ArmMetrics(
-        "asr_live_300s_unthrottled", 85.0, 12.2, 0, kv_pool,
+        "live_300s", 85.0, 12.2, 0, kv_pool,
         asr_requests_ok=1, decode_step_count=380, overlap_step_count=0,
+        asr_compute_window_ms=(asr_compute_start, asr_compute_end),
     )
     assert arm_succeeded("live_300s", live_no_overlap) is False
     rep_no_ov = evaluate_contention_arms(baseline, loaded_idle, live_no_overlap, cancel, fault_ok)
@@ -747,8 +879,9 @@ def run_self_test() -> int:
     assert any("zero confirmed-overlap" in f for f in rep_no_ov["failures"])
 
     bad_kv_live = ArmMetrics(
-        "asr_live_300s_unthrottled", 83.9, 12.6, 0, kv_pool - 2 * GIB,
+        "live_300s", 83.9, 12.6, 0, kv_pool - 2 * GIB,
         asr_requests_ok=1, decode_step_count=380, overlap_step_count=200,
+        asr_compute_window_ms=(asr_compute_start, asr_compute_end),
     )
     bad_kv_report = evaluate_contention_arms(baseline, loaded_idle, bad_kv_live, cancel, fault_ok)
     assert bad_kv_report["verdict"] == "FAIL"
@@ -757,7 +890,8 @@ def run_self_test() -> int:
     bad_fault = evaluate_fault_isolation(503, 0, 503)  # worker poisoned!
     assert not bad_fault.passed
 
-    # 6. Combined `--mode qualify` CLI returns 0 on PASS and 1 on FAIL (503 or unpromoted when required).
+    # 6. Combined `--mode qualify` CLI returns 0 on PASS, 1 on 503 failure, AND 1 when duplicate
+    #    or swapped arm reports are passed to mismatched slots!
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         p_base = td_path / "base.json"
@@ -767,6 +901,7 @@ def run_self_test() -> int:
         p_cancel = td_path / "cancel.json"
         p_fault = td_path / "fault.json"
         p_out = td_path / "qualify_out.json"
+        p_dup_out = td_path / "qualify_dup_out.json"
         p_base.write_text(json.dumps({"mode": "contention_arm", "metrics": asdict(baseline)}))
         p_idle.write_text(json.dumps({"mode": "contention_arm", "metrics": asdict(loaded_idle)}))
         p_live.write_text(json.dumps({"mode": "contention_arm", "metrics": asdict(live_300s)}))
@@ -800,6 +935,22 @@ def run_self_test() -> int:
         ], quiet=True)
         assert rc_fail == 1
 
+        # Passing the same live_300s report for all three slots MUST FAIL CLOSED!
+        rc_dup = main([
+            "--mode", "qualify",
+            "--baseline-json", str(p_live),
+            "--loaded-idle-json", str(p_live),
+            "--live-300s-json", str(p_live),
+            "--cancel-json", str(p_cancel),
+            "--fault-json", str(p_fault),
+            "--output-json", str(p_dup_out),
+        ], quiet=True)
+        assert rc_dup == 1
+        dup_report = json.loads(p_dup_out.read_text())
+        assert dup_report["verdict"] == "FAIL"
+        assert any("slot 'baseline' received mismatched arm 'live_300s'" in f for f in dup_report["failures"])
+        assert any("slot 'loaded_idle' received mismatched arm 'live_300s'" in f for f in dup_report["failures"])
+
     # 7. Short WAV synthesis sanity check (1.0 s -> 16,000 samples * 2 B + 44 B header).
     wav_1s = synthesize_wav_bytes(duration_s=1.0, sample_rate=16_000)
     assert wav_1s[:4] == b"RIFF" and wav_1s[8:12] == b"WAVE"
@@ -817,8 +968,8 @@ def main(argv: list[str] | None = None, *, quiet: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="run pure-CPU harness self-test")
     parser.add_argument("--mode", choices=("standalone", "contention", "qualify"), default="standalone")
-    parser.add_argument("--spark-peer", help="Spark CAFDSC02 HOST:PORT (for standalone PROBE / fault check)")
-    parser.add_argument("--auth-file", type=Path, help="0600 CAFDSC02 auth secret file")
+    parser.add_argument("--spark-peer", help="Spark CAFDSC03 HOST:PORT (for standalone PROBE / fault check)")
+    parser.add_argument("--auth-file", type=Path, help="0600 CAFDSC03 auth secret file")
     parser.add_argument("--plan-hash", help="64-hex sidecar_plan_hash")
     parser.add_argument("--sidecar-only", action="store_true", help="worker is --sidecar-only")
     parser.add_argument("--api-url", default="http://127.0.0.1:8000", help="coordinator OpenAI API base URL")
@@ -855,9 +1006,9 @@ def main(argv: list[str] | None = None, *, quiet: bool = False) -> int:
             parser.error("--mode standalone requires --spark-peer, --auth-file, and --plan-hash")
         host, port_str = args.spark_peer.rsplit(":", 1)
         secret = load_auth_secret(args.auth_file)
-        status, body = cafdsc02_rpc(host, int(port_str), secret, args.plan_hash, OP_PROBE)
+        status, body = cafdsc03_rpc(host, int(port_str), secret, args.plan_hash, OP_PROBE)
         if status != STATUS_OK:
-            print(f"CAFDSC02 PROBE failed with status {status}: {body.decode('utf-8', 'replace')}", file=sys.stderr)
+            print(f"CAFDSC03 PROBE failed with status {status}: {body.decode('utf-8', 'replace')}", file=sys.stderr)
             return 2
         probe = json.loads(body.decode("utf-8"))
         result = evaluate_standalone_sm121(probe, sidecar_only=args.sidecar_only)
@@ -935,7 +1086,7 @@ def main(argv: list[str] | None = None, *, quiet: bool = False) -> int:
     if args.spark_peer and args.auth_file and args.plan_hash:
         host, port_str = args.spark_peer.rsplit(":", 1)
         secret = load_auth_secret(args.auth_file)
-        st, body = cafdsc02_rpc(host, int(port_str), secret, args.plan_hash, OP_HEALTH)
+        st, body = cafdsc03_rpc(host, int(port_str), secret, args.plan_hash, OP_HEALTH)
         if st == STATUS_OK:
             output["spark_health"] = json.loads(body.decode("utf-8"))
     text = json.dumps(output, indent=2)

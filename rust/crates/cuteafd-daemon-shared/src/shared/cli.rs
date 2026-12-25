@@ -359,7 +359,7 @@ pub struct NativeExpertDaemonArgs {
     /// bootstrap or `WorkerSelection` (`experts == false && engram == false`).
     #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_only: bool,
-    /// Dedicated `<SPARK_r_LANE_A>:<sidecar_port>` bind address for `CAFDSC02` sidecar RPC.
+    /// Dedicated `<SPARK_r_LANE_A>:<sidecar_port>` bind address for `CAFDSC03` sidecar RPC.
     #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_listen: Option<String>,
     /// Path to `0600` 32-byte HMAC secret file shared between coordinator and Spark worker.
@@ -374,12 +374,12 @@ pub struct NativeExpertDaemonArgs {
     /// Public model ID advertised for Spark-hosted Qwen3-ASR (defaults to `Qwen/Qwen3-ASR-0.6B`).
     #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_asr_model_id: Option<String>,
-    /// Pinned BF16 KV pool token capacity for Spark-hosted Qwen3-ASR (default 8192).
-    #[arg(long, default_value_t = 8_192)]
-    pub sidecar_asr_pool_tokens: u32,
-    /// Default output token cap per transcription request on Spark-hosted Qwen3-ASR (default 4096).
-    #[arg(long, default_value_t = 4_096)]
-    pub sidecar_asr_max_new_tokens: usize,
+    /// Pinned BF16 KV pool token capacity for Spark-hosted Qwen3-ASR (default 8192 when ASR enabled).
+    #[arg(long, requires = "sidecar_asr_snapshot")]
+    pub sidecar_asr_pool_tokens: Option<u32>,
+    /// Default output token cap per transcription request on Spark-hosted Qwen3-ASR (default 4096 when ASR enabled).
+    #[arg(long, requires = "sidecar_asr_snapshot")]
+    pub sidecar_asr_max_new_tokens: Option<usize>,
     /// Published native EXLR8 manifest; binds the worker bootstrap identity.
     #[arg(long, env = "EXLR8_MANIFEST")]
     pub exlr8_manifest: Option<String>,

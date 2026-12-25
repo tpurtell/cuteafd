@@ -835,7 +835,7 @@ pub fn validate_asr_cuda_device(
 /// (`<= 4,800,000` samples = `<= 19,200,000 B`).
 ///
 /// For Spark-hosted ASR, this runs strictly on the coordinator (`raptor`) BEFORE opening
-/// `CAFDSC02` so zero `256 MiB` multi-channel source PCM ever touches Spark UMA (RFC §2.2/§4.2).
+/// `CAFDSC03` so zero `256 MiB` multi-channel source PCM ever touches Spark UMA (RFC §2.2/§4.2).
 pub fn decode_audio_to_16k_mono(
     audio_bytes: &[u8],
     format: AudioFormat,
@@ -1595,6 +1595,15 @@ fn acquire_gpu_turn(
     Ok(Some(guard))
 }
 
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+const DEFAULT_PROBE_SETTLING_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Execute one Qwen3-ASR transcription on canonical `16 kHz mono f32` PCM with explicit
 /// 4-phase cancellation checks (`Queued` before encode, `PostEncode` immediately after AuT
 /// encode, `PostPrefill` immediately after decoder prefill, and `MidDecode` before every
@@ -1670,6 +1679,7 @@ pub fn run_single_transcription_pcm<A: AsrAudioOps, D: AsrDecoderOps<A>>(
     }
 
     let run_result = catch_unwind(AssertUnwindSafe(|| {
+        let compute_start_ms = current_epoch_ms();
         let t_enc = Instant::now();
         let encoded = {
             let _turn = acquire_gpu_turn(gpu_turn)?;
@@ -1779,6 +1789,7 @@ pub fn run_single_transcription_pcm<A: AsrAudioOps, D: AsrDecoderOps<A>>(
             }
         }
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let compute_end_ms = current_epoch_ms().max(compute_start_ms);
 
         let truncated = !hit_eos && generated.len() >= plan.effective_max_new_tokens;
         let raw_text = tokenizer
@@ -1796,6 +1807,8 @@ pub fn run_single_transcription_pcm<A: AsrAudioOps, D: AsrDecoderOps<A>>(
                 output_tokens: generated.len() as u64,
                 truncated,
                 finish_reason: if truncated { "length" } else { "stop" }.into(),
+                compute_start_ms: Some(compute_start_ms),
+                compute_end_ms: Some(compute_end_ms),
             },
             TranscriptionTimings {
                 encode_ms,
@@ -1874,7 +1887,7 @@ fn run_single_transcription(
 }
 
 // ============================================================================
-// Spark Worker Hosting (`expertd-native` single primary CUDA context + CAFDSC02)
+// Spark Worker Hosting (`expertd-native` single primary CUDA context + CAFDSC03)
 // ============================================================================
 
 /// Configuration for hosting `Qwen3-ASR-0.6B` inside `expertd-native` on a GB10 Spark.
@@ -1913,7 +1926,7 @@ struct SparkSidecarRpcService {
     sidecar_only: bool,
     asr_tx: std::sync::mpsc::SyncSender<SparkAsrWorkItem>,
     probe_state: Arc<Mutex<SidecarProbeResponse>>,
-    /// Gate `CAFDSC02` `PROBE` until `RunningSparkSidecars::update_preweight_sample` installs
+    /// Gate `CAFDSC03` `PROBE` until `RunningSparkSidecars::update_preweight_sample` installs
     /// the settled post-`release_sync_h2d_staging()` UMA sample (prevents serving a stale
     /// pre-load sample with zero consumption during startup).
     probe_settled: Arc<AtomicBool>,
@@ -1998,7 +2011,7 @@ impl SidecarRpcHandler for SparkSidecarRpcService {
     }
 }
 
-/// Live handle keeping Spark-hosted sidecar GPU allocations and the `CAFDSC02` RPC server alive
+/// Live handle keeping Spark-hosted sidecar GPU allocations and the `CAFDSC03` RPC server alive
 /// inside `expertd-native`.
 pub struct RunningSparkSidecars {
     server: SidecarRpcServer,
@@ -2018,7 +2031,7 @@ impl RunningSparkSidecars {
     }
 
     /// Install the settled `PreweightMemorySample` (after `release_sync_h2d_staging()` settles
-    /// post-media/post-sidecar UMA headroom) and open `CAFDSC02` `PROBE` readiness.
+    /// post-media/post-sidecar UMA headroom) and open `CAFDSC03` `PROBE` readiness.
     pub fn update_preweight_sample(&self, sample: PreweightMemorySample) {
         let mut guard = self.probe_state.lock().unwrap_or_else(|e| e.into_inner());
         guard.preweight = sample;
@@ -2247,6 +2260,8 @@ pub fn start_spark_sidecars(
                             encode_ms: timings.encode_ms,
                             prefill_ms: timings.prefill_ms,
                             decode_ms: timings.decode_ms,
+                            compute_start_epoch_ms: out.compute_start_ms,
+                            compute_end_epoch_ms: out.compute_end_ms,
                         }));
                     }
                     Err(AsrRunError::Client(err)) => {
@@ -2333,7 +2348,7 @@ pub fn start_spark_sidecars(
         model = %asr_spec.model_id,
         admitted_bytes = reserved_bytes,
         other_bytes = 0u64,
-        "Spark Qwen3-ASR CAFDSC02 sidecar loaded on primary CUDA context"
+        "Spark Qwen3-ASR CAFDSC03 sidecar loaded on primary CUDA context"
     );
 
     Ok(RunningSparkSidecars {
@@ -2369,6 +2384,8 @@ pub struct RemoteSparkAsrSpec {
     pub placement_reason: String,
     /// Background `HEALTH` recovery poll interval for truly dedicated ranks (default 5 s).
     pub health_poll_interval: Duration,
+    /// Total wall-clock timeout while waiting for `PROBE` to report a settled `PreweightMemorySample`.
+    pub probe_settling_timeout: Duration,
     /// Whether to install process-wide `spark_memory::install_sidecar_deductions` +
     /// `preweight::install_sidecar_preweight_owners` (true in production; tests can disable
     /// to avoid process-global `OnceLock` collisions across parallel tests).
@@ -2425,6 +2442,7 @@ impl RemoteSparkAsrSpec {
             dedicated: args.asr_dedicated,
             placement_reason,
             health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
             install_process_deductions: true,
         })
     }
@@ -2479,7 +2497,7 @@ impl RemoteHealthState {
 }
 
 /// Coordinator-side `TranscriptionBackend` talking to a GB10 Spark `Qwen3-ASR-0.6B` worker
-/// over `CAFDSC02`. Runs CPU-only `decode_audio_to_16k_mono()` on the coordinator first so
+/// over `CAFDSC03`. Runs CPU-only `decode_audio_to_16k_mono()` on the coordinator first so
 /// only canonical `16 kHz mono f32le` (`<= 19,200,000 B`) ever traverses the wire.
 pub struct RemoteSparkAsrBackend {
     client: SidecarRpcClient,
@@ -2540,7 +2558,7 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                 }
             }
 
-            // Coordinator-side CPU audio decode/resample BEFORE opening CAFDSC02 (RFC §2.2/§4.2):
+            // Coordinator-side CPU audio decode/resample BEFORE opening CAFDSC03 (RFC §2.2/§4.2):
             // Zero 256 MiB multi-channel source PCM ever touches Spark UMA!
             let audio_bytes = req.audio_bytes;
             let format = req.format;
@@ -2586,6 +2604,8 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                         output_tokens: resp.output_tokens,
                         truncated: resp.truncated,
                         finish_reason: resp.finish_reason,
+                        compute_start_ms: resp.compute_start_epoch_ms,
+                        compute_end_ms: resp.compute_end_epoch_ms,
                     })
                 }
                 Err(SidecarRpcClientError::BadRequest(msg)) => Err(GatewayError::invalid(msg)),
@@ -2611,7 +2631,7 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                     Err(GatewayError::new(ErrorKind::Overloaded, reason))
                 }
                 Err(SidecarRpcClientError::Transport(msg)) => {
-                    let reason = format!("spark{spark_rank} CAFDSC02 transport error: {msg}");
+                    let reason = format!("spark{spark_rank} CAFDSC03 transport error: {msg}");
                     if dedicated {
                         // RFC §5.1: on truly dedicated --sidecar-only rank disconnect, flip
                         // health = false (503) so the 5 s HEALTH probe manages recovery.
@@ -2659,7 +2679,7 @@ impl Drop for RunningRemoteSparkAsrSidecar {
     }
 }
 
-/// Connect coordinator to a Spark-hosted `Qwen3-ASR-0.6B` sidecar via authenticated `CAFDSC02`
+/// Connect coordinator to a Spark-hosted `Qwen3-ASR-0.6B` sidecar via authenticated `CAFDSC03`
 /// `PROBE`, reconcile Interval 1 (for `--sidecar-only` ranks), install centralized
 /// `spark_memory::install_sidecar_deductions` + `preweight::install_sidecar_preweight_owners`
 /// (zero double-deduction), log structured placement, and start dedicated 5 s `HEALTH` recovery.
@@ -2669,28 +2689,44 @@ pub async fn connect_remote_spark_asr_sidecar(
     let expected_hash_hex = encode_hex_32(&spec.plan_hash);
     let client = SidecarRpcClient::new(spec.peer, spec.secret.clone(), spec.plan_hash);
 
-    // Retry briefly if the Spark worker is still settling its post-H2D PreweightMemorySample
-    // (returns retryable Recoverable until `update_preweight_sample` publishes the final sample).
+    // Retry under a single wall-clock deadline if the Spark worker is still settling its
+    // post-H2D PreweightMemorySample (returns retryable Recoverable until
+    // `update_preweight_sample` publishes the final sample).
+    let settling_timeout = spec.probe_settling_timeout.max(Duration::from_millis(1));
+    let settling_deadline = Instant::now() + settling_timeout;
     let mut probe = None;
-    for attempt in 0..30u32 {
-        match client.probe().await {
+    let mut last_settling_reason: Option<String> = None;
+    let mut attempt: u32 = 0;
+    loop {
+        let remaining = settling_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        attempt = attempt.saturating_add(1);
+        match client.probe_with_timeout(remaining).await {
             Ok(p) => {
                 probe = Some(p);
                 break;
             }
-            Err(SidecarRpcClientError::Recoverable(msg)) if attempt + 1 < 30 => {
+            Err(SidecarRpcClientError::Recoverable(msg)) => {
+                last_settling_reason = Some(msg.clone());
+                let left = settling_deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
                 tracing::debug!(
                     rank = spec.spark_rank,
-                    attempt = attempt + 1,
+                    attempt,
+                    remaining_ms = left.as_millis() as u64,
                     reason = %msg,
-                    "CAFDSC02 PROBE settling; retrying"
+                    "CAFDSC03 PROBE settling; retrying"
                 );
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(100).min(left)).await;
             }
             Err(err) => {
                 return Err(err).with_context(|| {
                     format!(
-                        "CAFDSC02 PROBE failed for spark{} at {}",
+                        "CAFDSC03 PROBE failed for spark{} at {}",
                         spec.spark_rank, spec.peer
                     )
                 });
@@ -2699,26 +2735,29 @@ pub async fn connect_remote_spark_asr_sidecar(
     }
     let probe = probe.with_context(|| {
         format!(
-            "CAFDSC02 PROBE timed out waiting for settled preweight sample on spark{} at {}",
-            spec.spark_rank, spec.peer
+            "CAFDSC03 PROBE timed out after {:?} waiting for settled preweight sample on spark{} at {} (last status: {})",
+            settling_timeout,
+            spec.spark_rank,
+            spec.peer,
+            last_settling_reason.as_deref().unwrap_or("deadline elapsed")
         )
     })?;
     ensure!(
         probe.plan_hash == expected_hash_hex,
-        "spark{} CAFDSC02 PROBE plan_hash mismatch: expected {expected_hash_hex}, got {}",
+        "spark{} CAFDSC03 PROBE plan_hash mismatch: expected {expected_hash_hex}, got {}",
         spec.spark_rank,
         probe.plan_hash
     );
     ensure!(
         probe.rank == spec.spark_rank,
-        "spark{} CAFDSC02 PROBE rank mismatch: expected {}, got {}",
+        "spark{} CAFDSC03 PROBE rank mismatch: expected {}, got {}",
         spec.spark_rank,
         spec.spark_rank,
         probe.rank
     );
     ensure!(
         probe.sidecar_only == spec.dedicated,
-        "spark{} CAFDSC02 PROBE hosting mode mismatch: coordinator expected dedicated={} but worker reported sidecar_only={}",
+        "spark{} CAFDSC03 PROBE hosting mode mismatch: coordinator expected dedicated={} but worker reported sidecar_only={}",
         spec.spark_rank,
         spec.dedicated,
         probe.sidecar_only
@@ -2737,7 +2776,7 @@ pub async fn connect_remote_spark_asr_sidecar(
         .sidecar_ledgers
         .iter()
         .find(|l| l.sidecar == "qwen3-asr")
-        .context("CAFDSC02 PROBE missing qwen3-asr ledger")?
+        .context("CAFDSC03 PROBE missing qwen3-asr ledger")?
         .clone();
     let native_ledger_bytes = spec
         .native_ledger_bytes
@@ -2816,7 +2855,7 @@ pub async fn connect_remote_spark_asr_sidecar(
     let counters = Arc::new(AsrStatsCounters::default());
 
     // Dedicated --sidecar-only background HEALTH recovery loop (RFC §5.1):
-    // When unhealthy, polls authenticated CAFDSC02 HEALTH every 5 s (configurable in tests)
+    // When unhealthy, polls authenticated CAFDSC03 HEALTH every 5 s (configurable in tests)
     // and flips health = true ONLY when `ok == true` AND `plan_hash == expected_hash_hex`!
     let health_task = if spec.dedicated {
         let bg_client = client.clone();
@@ -3359,6 +3398,7 @@ mod tests {
             dedicated: true,
             placement_reason: "kakapo SM121 --sidecar-only loopback qualification".into(),
             health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
             install_process_deductions: false,
         })
         .await?;
@@ -3378,7 +3418,7 @@ mod tests {
         let entry = remote.entry();
         let backend = entry.asr_backend.clone().expect("ASR backend missing");
 
-        // 1. Live CAFDSC02 HMAC RPC English WAV transcription
+        // 1. Live CAFDSC03 HMAC RPC English WAV transcription
         let en_bytes = std::fs::read(&en_wav)?;
         let t_en = Instant::now();
         let en_resp = cuteafd_api::audio_transcriptions::execute_transcription(
@@ -3404,7 +3444,7 @@ mod tests {
         let en_body = axum::body::to_bytes(en_resp.into_body(), 1 << 20).await?;
         let en_json: Value = serde_json::from_slice(&en_body)?;
         let en_text = en_json["text"].as_str().unwrap().to_owned();
-        eprintln!("[CAFDSC02 LOOPBACK EN] ({en_wall_ms:.1} ms) {en_text:?}");
+        eprintln!("[CAFDSC03 LOOPBACK EN] ({en_wall_ms:.1} ms) {en_text:?}");
         assert!(
             en_text.to_ascii_lowercase().contains("mister quilter")
                 || en_text.to_ascii_lowercase().contains("quilter")
@@ -3412,7 +3452,7 @@ mod tests {
             "unexpected English loopback transcript: {en_text:?}"
         );
 
-        // 2. Live CAFDSC02 HMAC RPC Chinese WAV transcription
+        // 2. Live CAFDSC03 HMAC RPC Chinese WAV transcription
         let zh_bytes = std::fs::read(&zh_wav)?;
         let t_zh = Instant::now();
         let zh_resp = cuteafd_api::audio_transcriptions::execute_transcription(
@@ -3437,7 +3477,7 @@ mod tests {
         let zh_body = axum::body::to_bytes(zh_resp.into_body(), 1 << 20).await?;
         let zh_json: Value = serde_json::from_slice(&zh_body)?;
         let zh_text = zh_json["text"].as_str().unwrap().to_owned();
-        eprintln!("[CAFDSC02 LOOPBACK ZH] ({zh_wall_ms:.1} ms) {zh_text:?}");
+        eprintln!("[CAFDSC03 LOOPBACK ZH] ({zh_wall_ms:.1} ms) {zh_text:?}");
         assert!(
             zh_text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
             "expected CJK characters in Chinese loopback transcript: {zh_text:?}"
@@ -3517,7 +3557,7 @@ mod tests {
             },
             "stats": stats,
         });
-        eprintln!("[CAFDSC02 LOOPBACK SUMMARY] {}", serde_json::to_string_pretty(&summary)?);
+        eprintln!("[CAFDSC03 LOOPBACK SUMMARY] {}", serde_json::to_string_pretty(&summary)?);
         if let Some(path) = report_path {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -3905,6 +3945,8 @@ mod tests {
                 encode_ms: 1.0,
                 prefill_ms: 1.0,
                 decode_ms: 1.0,
+                compute_start_epoch_ms: Some(1_700_000_000_000),
+                compute_end_epoch_ms: Some(1_700_000_000_005),
             })
         }
 
@@ -3944,6 +3986,7 @@ mod tests {
             dedicated: true,
             placement_reason: "idle Spark test".into(),
             health_poll_interval: Duration::from_millis(50),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
             install_process_deductions: false,
         })
         .await?;
@@ -3951,7 +3994,7 @@ mod tests {
         assert_eq!(remote.reconcile_report().unwrap().other_bytes, 0);
 
         // 1. Send a high-rate 48 kHz STEREO WAV (0.5 s = 24,000 stereo frames = 96 KB WAV).
-        //    Coordinator MUST decode & resample to canonical 16 kHz MONO (~8,000 samples) BEFORE CAFDSC02!
+        //    Coordinator MUST decode & resample to canonical 16 kHz MONO (~8,000 samples) BEFORE CAFDSC03!
         let stereo_wav = make_pcm16_wav(48_000, 2, 24_000);
         let backend = remote.entry().asr_backend.clone().unwrap();
         let out = backend
@@ -4058,6 +4101,7 @@ mod tests {
             dedicated: true,
             placement_reason: "dedicated --sidecar-only test".into(),
             health_poll_interval: Duration::from_millis(40),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
             install_process_deductions: false,
         })
         .await?;
@@ -4231,6 +4275,8 @@ mod tests {
                 encode_ms: 1.0,
                 prefill_ms: 1.0,
                 decode_ms: 1.0,
+                compute_start_epoch_ms: Some(1_700_000_000_000),
+                compute_end_epoch_ms: Some(1_700_000_000_003),
             })
         }
 
@@ -4282,11 +4328,58 @@ mod tests {
             dedicated: true,
             placement_reason: "settled probe test".into(),
             health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
             install_process_deductions: false,
         })
         .await?;
         assert!(connected.reconcile_report().is_some());
         drop(connected);
+
+        // 1b. Permanently unsettled worker hits the bounded wall-clock settling deadline
+        //     and reaches the exact `"timed out ... waiting for settled preweight sample"` diagnostic!
+        let never_settled = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            Arc::new(ConfigurableProbeHandler {
+                plan_hash_hex: plan_hex.clone(),
+                rank: 0,
+                sidecar_only: true,
+                probe_settled: Arc::new(AtomicBool::new(false)),
+            }),
+        )?;
+        let started = Instant::now();
+        let err_timeout = connect_remote_spark_asr_sidecar(RemoteSparkAsrSpec {
+            peer: never_settled.address(),
+            secret: secret.clone(),
+            plan_hash,
+            spark_rank: 0,
+            model_id: DEFAULT_MODEL_ID.into(),
+            aliases: vec!["qwen3-asr".into()],
+            pool_tokens: 8_192,
+            max_new_tokens: 4_096,
+            deduction_bytes: None,
+            native_ledger_bytes: None,
+            blas_bytes: None,
+            dedicated: true,
+            placement_reason: "settling timeout test".into(),
+            health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: Duration::from_millis(250),
+            install_process_deductions: false,
+        })
+        .await
+        .err()
+        .expect("expected settling timeout error")
+        .to_string();
+        assert!(
+            err_timeout.contains("timed out")
+                && err_timeout.contains("waiting for settled preweight sample"),
+            "unexpected settling timeout error: {err_timeout}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "settling timeout exceeded wall-clock bound: {:?}",
+            started.elapsed()
+        );
+        drop(never_settled);
 
         // 2. Hosting mode mismatch MUST fail closed in BOTH directions:
         //    (a) coordinator expects shared (dedicated=false) but worker reports sidecar_only=true
@@ -4305,6 +4398,7 @@ mod tests {
             dedicated: false,
             placement_reason: "mismatch shared vs sidecar_only".into(),
             health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
             install_process_deductions: false,
         })
         .await
@@ -4339,6 +4433,7 @@ mod tests {
             dedicated: true,
             placement_reason: "mismatch dedicated vs shared".into(),
             health_poll_interval: Duration::from_secs(5),
+            probe_settling_timeout: DEFAULT_PROBE_SETTLING_TIMEOUT,
             install_process_deductions: false,
         })
         .await

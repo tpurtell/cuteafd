@@ -534,7 +534,7 @@ pub struct SidecarPlan {
     /// Per-physical-rank Spark deduction bytes (indexed `0..=max_rank`, `0` for non-sidecar ranks)
     /// for centralized `spark_memory::install_sidecar_deductions`.
     pub per_rank_deduction_bytes: Vec<u64>,
-    /// Deterministic 64-lowercase-hex SHA-256 binding `CAFDSC02` auth + `HEALTH`/`PROBE`.
+    /// Deterministic 64-lowercase-hex SHA-256 binding `CAFDSC03` auth + `HEALTH`/`PROBE`.
     pub sidecar_plan_hash: String,
 }
 

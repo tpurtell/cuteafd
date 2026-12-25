@@ -268,7 +268,7 @@ def parse_args() -> argparse.Namespace:
                          help="SIDECAR_*_GPU: auto, rtx, rtx:0, rtx:1, spark, or spark:0..7")
     sidecar.add_argument("--configured-sparks", type=int, default=0,
                          help="number of configured serving Sparks (0..8) available to the launch")
-    sidecar.add_argument("--spark-memory-samples", default="",
+    sidecar.add_argument("--spark-memory-samples", default=None,
                          help="JSON array of live per-rank Spark memory samples ([{\"bytes\": N, ...}, ...])")
     sidecar.add_argument("--pool-tokens", type=int, default=None)
     sidecar.add_argument("--max-concurrent", type=int, default=8)
@@ -641,10 +641,14 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
             if d.get("kind") == "spark" and "index" in d
         }
         live_spark_free_by_rank: dict[int, int] = {}
-        raw_spark_samples = (getattr(args, "spark_memory_samples", "") or "").strip()
-        if raw_spark_samples and not args.total_capacity:
+        raw_spark_samples = getattr(args, "spark_memory_samples", None)
+        has_live_spark_samples = (raw_spark_samples is not None) and (not args.total_capacity)
+        if has_live_spark_samples:
+            stripped_samples = raw_spark_samples.strip()
+            if not stripped_samples:
+                raise SelectionError("--spark-memory-samples must be a JSON array, not empty")
             try:
-                parsed_samples = json.loads(raw_spark_samples)
+                parsed_samples = json.loads(stripped_samples)
             except ValueError as error:
                 raise SelectionError(f"invalid --spark-memory-samples JSON: {error}") from error
             if not isinstance(parsed_samples, list):
@@ -687,7 +691,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
                 free_bytes = max(0, budget - used)
             elif rank in live_spark_free_by_rank:
                 free_bytes = live_spark_free_by_rank[rank]
-            elif live_spark_free_by_rank:
+            elif has_live_spark_samples:
                 raise SelectionError(
                     f"--spark-memory-samples provided {len(live_spark_free_by_rank)} rank(s), "
                     f"missing live headroom sample for Spark rank {rank}"

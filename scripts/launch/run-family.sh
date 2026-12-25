@@ -920,10 +920,10 @@ shared_sidecar_prepare_auth_file() {
   local stage_cmd="umask 077 && mkdir -m 0700 '$remote_dir' && install -m 0600 /dev/stdin '$sidecar_spark_asr_remote_auth_file'"
   if declare -F release_ssh >/dev/null 2>&1; then
     release_ssh "$host" "$stage_cmd" <"$sidecar_spark_asr_auth_file" ||
-      release_die "$host: failed staging 0600 CAFDSC02 sidecar auth secret"
+      release_die "$host: failed staging 0600 CAFDSC03 sidecar auth secret"
   else
     ssh "$host" "$stage_cmd" <"$sidecar_spark_asr_auth_file" ||
-      release_die "$host: failed staging 0600 CAFDSC02 sidecar auth secret"
+      release_die "$host: failed staging 0600 CAFDSC03 sidecar auth secret"
   fi
 }
 
@@ -1162,12 +1162,10 @@ shared_sidecar_args() {
           local _sr _sh
           for ((_sr = 0; _sr < configured_sparks; _sr++)); do
             _sh="$(get "SPARK_${_sr}_HOST" "")"
-            [[ -n "$_sh" ]] || break
+            [[ -n "$_sh" ]] || release_die "missing SPARK_${_sr}_HOST for configured Spark rank ${_sr} (configured_sparks=${configured_sparks}); cannot probe live Spark headroom for SIDECAR_ASR"
             _sc_sample_hosts+=("$_sh")
           done
-          if ((${#_sc_sample_hosts[@]} == configured_sparks)); then
-            spark_samples="$(release_spark_memory_samples "${_sc_sample_hosts[@]}")" || exit 1
-          fi
+          spark_samples="$(release_spark_memory_samples "${_sc_sample_hosts[@]}")" || exit 1
         fi
         [[ -z "$spark_samples" ]] || spark_sample_args=(--spark-memory-samples "$spark_samples")
       fi
@@ -1207,7 +1205,7 @@ shared_sidecar_args() {
 
   # --- Phase 3: Enforce in-process RTX constraints & emit deterministic sidecar flags ---
   # PR 1 restricts IN-PROCESS coordinator RTX Qwen3-ASR to single-GPU (1xRTX) primary launches
-  # until 2-card TP2 GpuTurn fairness lands (#1572); Spark-hosted remote ASR runs over TCP CAFDSC02
+  # until 2-card TP2 GpuTurn fairness lands (#1572); Spark-hosted remote ASR runs over TCP CAFDSC03
   # without touching coordinator RTX CUDA contexts and works cleanly on 2-card TP2 launches.
   local -a primary_gpu_uuids=()
   if [[ -n "$gpu_uuids_csv" ]]; then
@@ -2498,7 +2496,8 @@ until curl -fsS "$api_url/health" >/dev/null 2>&1 &&
   ((SECONDS < deadline)) || { docker logs --tail 200 "$coordinator" >&2 || true; release_die "native API did not become ready"; }
   sleep 1
 done
-shared_sidecar_cleanup_auth_files
+# Keep host-side sidecar auth bind-mount files for the container lifetime (so restarts
+# preserve `/run/cuteafd/sidecar/auth.key`); teardown/stop paths remove them alongside the containers.
 trap cleanup_wip_ephemeral_dirs EXIT
 trap 'cleanup_wip_ephemeral_dirs; trap - INT; kill -INT $$' INT
 trap 'cleanup_wip_ephemeral_dirs; trap - TERM; kill -TERM $$' TERM
@@ -5605,7 +5604,8 @@ until curl --max-time 5 -sf "$url/health" >/dev/null; do
     { echo "coordinator exited:" >&2; docker logs --tail 30 "$coordinator_name" >&2; exit 1; }
   sleep 2
 done
-shared_sidecar_cleanup_auth_files
+# Keep host-side sidecar auth bind-mount files for the container lifetime (so restarts
+# preserve `/run/cuteafd/sidecar/auth.key`); teardown/stop paths remove them alongside the containers.
 trap cleanup_wip_ephemeral_dirs EXIT
 trap 'cleanup_wip_ephemeral_dirs; trap - INT; kill -INT $$' INT
 trap 'cleanup_wip_ephemeral_dirs; trap - TERM; kill -TERM $$' TERM

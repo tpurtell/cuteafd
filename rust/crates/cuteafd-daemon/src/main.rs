@@ -1238,7 +1238,7 @@ mod media_defaults_tests {
                 "cuteafd", "serve-glmf", "--snapshot", "/model", "--native-lib", "/native.so",
                 "--split-device", "1", "--sidecar-lfm3-snapshot", "/lfm3",
             ],
-            // Spark-hosted remote ASR (`--sidecar-asr-peer`) runs on the Spark over TCP CAFDSC02
+            // Spark-hosted remote ASR (`--sidecar-asr-peer`) runs on the Spark over TCP CAFDSC03
             // without touching coordinator RTX CUDA contexts, so 2-card TP2 launches succeed!
             vec![
                 "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so",

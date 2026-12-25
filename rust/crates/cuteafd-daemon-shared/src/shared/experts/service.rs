@@ -38,12 +38,14 @@ pub(crate) fn build_spark_sidecar_config(
         || args.sidecar_auth_file.is_some()
         || args.sidecar_plan_hash.is_some()
         || args.sidecar_asr_snapshot.is_some()
-        || args.sidecar_asr_model_id.is_some();
+        || args.sidecar_asr_model_id.is_some()
+        || args.sidecar_asr_pool_tokens.is_some()
+        || args.sidecar_asr_max_new_tokens.is_some();
     if !any_sidecar_flag {
         return Ok(None);
     }
     let asr_snapshot = args.sidecar_asr_snapshot.clone().context(
-        "--sidecar-asr-snapshot is required whenever --sidecar-only or --sidecar-{listen,auth-file,plan-hash,asr-model-id} is set",
+        "--sidecar-asr-snapshot is required whenever --sidecar-only or --sidecar-{listen,auth-file,plan-hash,asr-model-id,asr-pool-tokens,asr-max-new-tokens} is set",
     )?;
     let listen = args
         .sidecar_listen
@@ -67,8 +69,10 @@ pub(crate) fn build_spark_sidecar_config(
     let asr = Some(crate::shared::qwen3_asr::SparkAsrWorkerSpec {
         snapshot: asr_snapshot,
         model_id,
-        pool_tokens: args.sidecar_asr_pool_tokens,
-        max_new_tokens: args.sidecar_asr_max_new_tokens,
+        pool_tokens: args.sidecar_asr_pool_tokens.unwrap_or(8_192),
+        max_new_tokens: args
+            .sidecar_asr_max_new_tokens
+            .unwrap_or(crate::shared::qwen3_asr::DEFAULT_MAX_NEW_TOKENS),
     });
     Ok(Some(crate::shared::qwen3_asr::SparkSidecarWorkerConfig {
         listen,
@@ -4577,7 +4581,39 @@ mod fitq2_service_tests {
             "CLI must reject --sidecar-listen without --sidecar-asr-snapshot"
         );
 
-        // 2. Direct struct validation (`build_spark_sidecar_config`) also fails closed!
+        // 1b. Clap also rejects explicit --sidecar-asr-pool-tokens or --sidecar-asr-max-new-tokens
+        //     without --sidecar-asr-snapshot!
+        for extra_flag in [
+            ["--sidecar-asr-pool-tokens", "4096"],
+            ["--sidecar-asr-max-new-tokens", "1024"],
+        ] {
+            let err_cli = parse_subcommand::<NativeExpertDaemonArgs>(
+                "expertd-native",
+                [
+                    "cuteafd",
+                    "expertd-native",
+                    "--snapshot",
+                    "/model",
+                    "--native-lib",
+                    "/lib.so",
+                    "--rank",
+                    "0",
+                    "--device-budget-bytes",
+                    "128849018880",
+                    extra_flag[0],
+                    extra_flag[1],
+                ],
+            );
+            assert!(
+                err_cli.is_err(),
+                "CLI must reject {} without --sidecar-asr-snapshot",
+                extra_flag[0]
+            );
+        }
+
+        // 2. Baseline normal expert worker WITHOUT any --sidecar-* flags parses cleanly
+        //    (pool_tokens/max_new_tokens defaults do not trip validation), and direct
+        //    struct validation (`build_spark_sidecar_config`) fails closed on any stray flag!
         let (_, mut args) = parse_subcommand::<NativeExpertDaemonArgs>(
             "expertd-native",
             [
@@ -4594,7 +4630,29 @@ mod fitq2_service_tests {
             ],
         )
         .expect("baseline expert worker parses");
+        assert!(args.sidecar_asr_pool_tokens.is_none());
+        assert!(args.sidecar_asr_max_new_tokens.is_none());
         assert!(super::build_spark_sidecar_config(&args).unwrap().is_none());
+
+        args.sidecar_asr_pool_tokens = Some(4_096);
+        let err_pool = super::build_spark_sidecar_config(&args)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_pool.contains("--sidecar-asr-snapshot"),
+            "unexpected pool error: {err_pool}"
+        );
+        args.sidecar_asr_pool_tokens = None;
+
+        args.sidecar_asr_max_new_tokens = Some(1_024);
+        let err_max = super::build_spark_sidecar_config(&args)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_max.contains("--sidecar-asr-snapshot"),
+            "unexpected max_new error: {err_max}"
+        );
+        args.sidecar_asr_max_new_tokens = None;
 
         args.sidecar_listen = Some("10.0.0.1:9103".into());
         let err = super::build_spark_sidecar_config(&args)
@@ -4602,13 +4660,16 @@ mod fitq2_service_tests {
             .to_string();
         assert!(err.contains("--sidecar-asr-snapshot"), "unexpected error: {err}");
 
-        // 3. Complete sidecar config on a normal expert worker succeeds.
+        // 3. Complete sidecar config on a normal expert worker succeeds and applies defaults
+        //    (8192 pool tokens, 4096 max new tokens) when pool/max flags are omitted.
         args.sidecar_asr_snapshot = Some(PathBuf::from("/asr"));
         args.sidecar_auth_file = Some(PathBuf::from("/run/cuteafd/sidecar/auth.key"));
         args.sidecar_plan_hash = Some("a".repeat(64));
         let cfg = super::build_spark_sidecar_config(&args).unwrap().unwrap();
         assert!(!cfg.sidecar_only);
         assert_eq!(cfg.listen, "10.0.0.1:9103");
-        assert!(cfg.asr.is_some());
+        let asr = cfg.asr.expect("asr spec present");
+        assert_eq!(asr.pool_tokens, 8_192);
+        assert_eq!(asr.max_new_tokens, 4_096);
     }
 }

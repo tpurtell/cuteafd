@@ -61,6 +61,10 @@ pub struct TranscriptionOutput {
     pub output_tokens: u64,
     pub truncated: bool,
     pub finish_reason: String,
+    /// Server-side GPU compute start timestamp in UNIX epoch milliseconds (if measured).
+    pub compute_start_ms: Option<u64>,
+    /// Server-side GPU compute end timestamp in UNIX epoch milliseconds (if measured).
+    pub compute_end_ms: Option<u64>,
 }
 
 /// Async backend contract for an in-process ASR sidecar engine.
@@ -586,6 +590,20 @@ pub async fn execute_transcription(
                 "x-cuteafd-truncated",
                 HeaderValue::from_static(if out.truncated { "true" } else { "false" }),
             );
+            if let Some(start_ms) = out.compute_start_ms {
+                if let Ok(val) = HeaderValue::from_str(&start_ms.to_string()) {
+                    response
+                        .headers_mut()
+                        .insert("x-cuteafd-asr-compute-start-ms", val);
+                }
+            }
+            if let Some(end_ms) = out.compute_end_ms {
+                if let Ok(val) = HeaderValue::from_str(&end_ms.to_string()) {
+                    response
+                        .headers_mut()
+                        .insert("x-cuteafd-asr-compute-end-ms", val);
+                }
+            }
             response
         }
         Err(err) => {

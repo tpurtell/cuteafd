@@ -1,10 +1,10 @@
-//! `CAFDSC02` authenticated one-connection-per-request TCP RPC for Spark-hosted sidecars.
+//! `CAFDSC03` authenticated one-connection-per-request TCP RPC for Spark-hosted sidecars.
 //!
 //! Contracts (locked Tier 2 Design RFC `rfc-1290-track2-spark-sidecar-r2-final.md` §4):
 //! - Dedicated `TCP_NODELAY` connection per RPC request bound strictly to `<SPARK_r_LANE_A>:<port>`.
 //! - Pre-disclosure HMAC-SHA256 authentication (~35 LOC using workspace `sha2`):
-//!   - Server sends ONLY 40 bytes: `[magic: "CAFDSC02" (8 B)][server_nonce: [u8; 32]]`.
-//!   - Client replies: `[auth_mac: HMAC-SHA256(secret, "CAFDSC02" || plan_hash || server_nonce) (32 B)][op: u16 LE][payload_len: u32 LE][payload]`.
+//!   - Server sends ONLY 40 bytes: `[magic: "CAFDSC03" (8 B)][server_nonce: [u8; 32]]`.
+//!   - Client replies: `[auth_mac: HMAC-SHA256(secret, "CAFDSC03" || plan_hash || server_nonce) (32 B)][op: u16 LE][payload_len: u32 LE][payload]`.
 //!   - Constant-time MAC verification FIRST; wrong secret or 2 s auth timeout closes the
 //!     socket with ZERO response bytes.
 //! - **NO client half-close** (`claude #4702` I1): request framing is length-prefixed; the client
@@ -34,8 +34,8 @@ use tokio::sync::{oneshot, Semaphore};
 
 use crate::worker_selection::PreweightMemorySample;
 
-/// 8-byte wire magic for `CAFDSC02`.
-pub const SIDECAR_RPC_MAGIC: &[u8; 8] = b"CAFDSC02";
+/// 8-byte wire magic for `CAFDSC03`.
+pub const SIDECAR_RPC_MAGIC: &[u8; 8] = b"CAFDSC03";
 
 /// Default server auth header timeout (RFC §4.2: 2 seconds).
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -186,7 +186,7 @@ pub fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
-/// Compute `HMAC-SHA256(secret, "CAFDSC02" || plan_hash || server_nonce)`.
+/// Compute `HMAC-SHA256(secret, "CAFDSC03" || plan_hash || server_nonce)`.
 pub fn compute_auth_mac(
     secret: &SidecarAuthSecret,
     plan_hash: &[u8; 32],
@@ -214,10 +214,10 @@ pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 fn generate_server_nonce() -> Result<[u8; 32]> {
     let mut nonce = [0u8; 32];
     let mut urandom =
-        File::open("/dev/urandom").context("opening /dev/urandom for CAFDSC02 nonce")?;
+        File::open("/dev/urandom").context("opening /dev/urandom for CAFDSC03 nonce")?;
     urandom
         .read_exact(&mut nonce)
-        .context("reading 32-byte CAFDSC02 server nonce")?;
+        .context("reading 32-byte CAFDSC03 server nonce")?;
     Ok(nonce)
 }
 
@@ -395,6 +395,10 @@ pub struct SidecarAsrResponse {
     pub prefill_ms: f64,
     #[serde(default)]
     pub decode_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_start_epoch_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_end_epoch_ms: Option<u64>,
 }
 
 /// Structured JSON error payload for non-OK RPC status responses.
@@ -497,7 +501,7 @@ impl AsrByteSemaphore {
     }
 }
 
-/// Handler trait implemented by the Spark worker to answer `CAFDSC02` requests.
+/// Handler trait implemented by the Spark worker to answer `CAFDSC03` requests.
 pub trait SidecarRpcHandler: Send + Sync + 'static {
     fn probe(&self) -> Result<SidecarProbeResponse>;
     fn health(&self) -> SidecarHealthResponse;
@@ -554,7 +558,7 @@ struct ServerShared<H: SidecarRpcHandler> {
     handler: Arc<H>,
 }
 
-/// Running `CAFDSC02` TCP RPC server backed by a dedicated lightweight Tokio runtime.
+/// Running `CAFDSC03` TCP RPC server backed by a dedicated lightweight Tokio runtime.
 pub struct SidecarRpcServer {
     address: SocketAddr,
     cancel_metrics: Arc<SidecarCancelMetrics>,
@@ -570,7 +574,7 @@ impl SidecarRpcServer {
     ) -> Result<Self> {
         let std_listener = std::net::TcpListener::bind(config.listen).with_context(|| {
             format!(
-                "binding CAFDSC02 sidecar RPC listener on {}",
+                "binding CAFDSC03 sidecar RPC listener on {}",
                 config.listen
             )
         })?;
@@ -607,7 +611,7 @@ impl SidecarRpcServer {
                     Ok(rt) => rt,
                     Err(err) => {
                         let _ = ready_tx.send(Err(anyhow::anyhow!(
-                            "building CAFDSC02 Tokio runtime: {err}"
+                            "building CAFDSC03 Tokio runtime: {err}"
                         )));
                         return;
                     }
@@ -617,7 +621,7 @@ impl SidecarRpcServer {
                         Ok(l) => l,
                         Err(err) => {
                             let _ = ready_tx.send(Err(anyhow::anyhow!(
-                                "converting CAFDSC02 listener: {err}"
+                                "converting CAFDSC03 listener: {err}"
                             )));
                             return;
                         }
@@ -639,7 +643,7 @@ impl SidecarRpcServer {
                                         });
                                     }
                                     Err(err) => {
-                                        tracing::warn!(%err, "CAFDSC02 accept error");
+                                        tracing::warn!(%err, "CAFDSC03 accept error");
                                         tokio::time::sleep(Duration::from_millis(5)).await;
                                     }
                                 }
@@ -648,11 +652,11 @@ impl SidecarRpcServer {
                     }
                 });
             })
-            .context("spawning CAFDSC02 sidecar RPC thread")?;
+            .context("spawning CAFDSC03 sidecar RPC thread")?;
 
         ready_rx
             .recv()
-            .context("CAFDSC02 RPC server thread exited before readiness")??;
+            .context("CAFDSC03 RPC server thread exited before readiness")??;
 
         Ok(Self {
             address,
@@ -828,7 +832,7 @@ async fn handle_connection<H: SidecarRpcHandler>(
                 &mut writer,
                 STATUS_BAD_REQUEST,
                 "unknown_op",
-                format!("unknown CAFDSC02 op {other}"),
+                format!("unknown CAFDSC03 op {other}"),
                 None,
             )
             .await;
@@ -984,11 +988,15 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
     // Read canonical 16 kHz mono f32le PCM incrementally directly into the final `Vec<f32>`
     // using a fixed 64 KiB staging buffer (zero second full-size wire allocation, keeping
     // peak heap within the single-buffer permit & 57.6 MB planner allowance).
+    // If a nonfinite sample is observed mid-stream, keep draining the remaining body under
+    // `upload_deadline` before sending `STATUS_BAD_REQUEST` so large-clip clients receive a
+    // clean typed `BadRequest` instead of an RST/EPIPE transport error.
     let mut pcm_f32 = Vec::with_capacity(pcm_len / 4);
     let mut chunk_buf = [0u8; 65_536];
     let mut carry = [0u8; 4];
     let mut carry_len = 0usize;
     let mut remaining = pcm_len;
+    let mut nonfinite_detected = false;
     while remaining > 0 {
         let to_read = remaining.min(chunk_buf.len());
         let n = match tokio::time::timeout_at(
@@ -1008,6 +1016,9 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
             Ok(Ok(n)) => n,
         };
         remaining -= n;
+        if nonfinite_detected {
+            continue;
+        }
         let mut slice = &chunk_buf[..n];
         if carry_len > 0 {
             let need = 4 - carry_len;
@@ -1019,15 +1030,10 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
             carry[carry_len..4].copy_from_slice(&slice[..need]);
             let sample = f32::from_le_bytes(carry);
             if !sample.is_finite() {
-                write_error_frame(
-                    writer,
-                    STATUS_BAD_REQUEST,
-                    "nonfinite_pcm",
-                    "ASR_REQ PCM contains NaN or Inf sample",
-                    None,
-                )
-                .await;
-                return;
+                nonfinite_detected = true;
+                pcm_f32 = Vec::new();
+                carry_len = 0;
+                continue;
             }
             pcm_f32.push(sample);
             carry_len = 0;
@@ -1037,23 +1043,32 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
         for c in &mut chunks {
             let sample = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             if !sample.is_finite() {
-                write_error_frame(
-                    writer,
-                    STATUS_BAD_REQUEST,
-                    "nonfinite_pcm",
-                    "ASR_REQ PCM contains NaN or Inf sample",
-                    None,
-                )
-                .await;
-                return;
+                nonfinite_detected = true;
+                pcm_f32 = Vec::new();
+                carry_len = 0;
+                break;
             }
             pcm_f32.push(sample);
+        }
+        if nonfinite_detected {
+            continue;
         }
         let rem = chunks.remainder();
         if !rem.is_empty() {
             carry[..rem.len()].copy_from_slice(rem);
             carry_len = rem.len();
         }
+    }
+    if nonfinite_detected {
+        write_error_frame(
+            writer,
+            STATUS_BAD_REQUEST,
+            "nonfinite_pcm",
+            "ASR_REQ PCM contains NaN or Inf sample",
+            None,
+        )
+        .await;
+        return;
     }
     debug_assert_eq!(carry_len, 0);
     debug_assert_eq!(pcm_f32.len(), pcm_len / 4);
@@ -1216,7 +1231,7 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
     }
 }
 
-/// One-connection-per-request async client for `CAFDSC02`.
+/// One-connection-per-request async client for `CAFDSC03`.
 ///
 /// Strictly keeps its TCP write half OPEN until the full response is read (never half-closes).
 /// Dropping any in-flight future drops the `TcpStream`, delivering FIN/RST to trigger immediate
@@ -1257,37 +1272,48 @@ impl SidecarRpcClient {
         op: u16,
         payload_len: usize,
     ) -> std::result::Result<TcpStream, SidecarRpcClientError> {
-        let mut stream = tokio::time::timeout(self.connect_timeout, TcpStream::connect(self.addr))
+        self.connect_and_auth_with_timeout(op, payload_len, self.connect_timeout)
+            .await
+    }
+
+    async fn connect_and_auth_with_timeout(
+        &self,
+        op: u16,
+        payload_len: usize,
+        timeout: Duration,
+    ) -> std::result::Result<TcpStream, SidecarRpcClientError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(self.addr))
             .await
             .map_err(|_| {
                 SidecarRpcClientError::Transport(format!(
-                    "connect timeout to CAFDSC02 sidecar {}",
+                    "connect timeout to CAFDSC03 sidecar {}",
                     self.addr
                 ))
             })?
             .map_err(|e| {
                 SidecarRpcClientError::Transport(format!(
-                    "connect failed to CAFDSC02 sidecar {}: {e}",
+                    "connect failed to CAFDSC03 sidecar {}: {e}",
                     self.addr
                 ))
             })?;
         let _ = stream.set_nodelay(true);
 
         let mut greeting = [0u8; SERVER_GREETING_LEN];
-        tokio::time::timeout(self.connect_timeout, stream.read_exact(&mut greeting))
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut greeting))
             .await
             .map_err(|_| {
-                SidecarRpcClientError::Transport("timeout reading CAFDSC02 server greeting".into())
+                SidecarRpcClientError::Transport("timeout reading CAFDSC03 server greeting".into())
             })?
             .map_err(|e| {
                 SidecarRpcClientError::Transport(format!(
-                    "failed reading CAFDSC02 server greeting: {e}"
+                    "failed reading CAFDSC03 server greeting: {e}"
                 ))
             })?;
 
         if &greeting[0..8] != SIDECAR_RPC_MAGIC {
             return Err(SidecarRpcClientError::Transport(format!(
-                "unexpected CAFDSC02 magic {:?}",
+                "unexpected CAFDSC03 magic {:?}",
                 &greeting[0..8]
             )));
         }
@@ -1299,9 +1325,16 @@ impl SidecarRpcClient {
         hdr[0..32].copy_from_slice(&mac);
         hdr[32..34].copy_from_slice(&op.to_le_bytes());
         hdr[34..38].copy_from_slice(&(payload_len as u32).to_le_bytes());
-        stream.write_all(&hdr).await.map_err(|e| {
-            SidecarRpcClientError::Transport(format!("failed writing CAFDSC02 auth header: {e}"))
-        })?;
+        tokio::time::timeout_at(deadline, stream.write_all(&hdr))
+            .await
+            .map_err(|_| {
+                SidecarRpcClientError::Transport("timeout writing CAFDSC03 auth header".into())
+            })?
+            .map_err(|e| {
+                SidecarRpcClientError::Transport(format!(
+                    "failed writing CAFDSC03 auth header: {e}"
+                ))
+            })?;
         Ok(stream)
     }
 
@@ -1314,19 +1347,19 @@ impl SidecarRpcClient {
             Some(t) => tokio::time::timeout(t, stream.read_exact(&mut hdr))
                 .await
                 .map_err(|_| {
-                    SidecarRpcClientError::Transport("CAFDSC02 response header timeout".into())
+                    SidecarRpcClientError::Transport("CAFDSC03 response header timeout".into())
                 })?,
             None => stream.read_exact(&mut hdr).await,
         };
         hdr_res.map_err(|e| {
-            SidecarRpcClientError::Transport(format!("CAFDSC02 response closed/failed: {e}"))
+            SidecarRpcClientError::Transport(format!("CAFDSC03 response closed/failed: {e}"))
         })?;
 
         let status = u16::from_le_bytes([hdr[0], hdr[1]]);
         let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
         if len > MAX_RESPONSE_PAYLOAD_BYTES {
             return Err(SidecarRpcClientError::Transport(format!(
-                "CAFDSC02 response payload {len} exceeds {MAX_RESPONSE_PAYLOAD_BYTES} B limit"
+                "CAFDSC03 response payload {len} exceeds {MAX_RESPONSE_PAYLOAD_BYTES} B limit"
             )));
         }
         let mut payload = vec![0u8; len];
@@ -1335,12 +1368,12 @@ impl SidecarRpcClient {
                 Some(t) => tokio::time::timeout(t, stream.read_exact(&mut payload))
                     .await
                     .map_err(|_| {
-                        SidecarRpcClientError::Transport("CAFDSC02 response body timeout".into())
+                        SidecarRpcClientError::Transport("CAFDSC03 response body timeout".into())
                     })?,
                 None => stream.read_exact(&mut payload).await,
             };
             body_res.map_err(|e| {
-                SidecarRpcClientError::Transport(format!("CAFDSC02 response body truncated: {e}"))
+                SidecarRpcClientError::Transport(format!("CAFDSC03 response body truncated: {e}"))
             })?;
         }
         Ok((status, payload))
@@ -1368,12 +1401,39 @@ impl SidecarRpcClient {
 
     /// Authenticated `PROBE` returning worker pre-weight sample, ledgers, RSS, and metadata.
     pub async fn probe(&self) -> std::result::Result<SidecarProbeResponse, SidecarRpcClientError> {
-        let mut stream = self.connect_and_auth(OP_PROBE, 0).await?;
-        stream.flush().await.map_err(|e| {
-            SidecarRpcClientError::Transport(format!("flushing PROBE request: {e}"))
-        })?;
-        let (status, payload) =
-            Self::read_response(&mut stream, Some(Duration::from_secs(10))).await?;
+        self.probe_with_timeout(Duration::from_secs(10)).await
+    }
+
+    /// Authenticated `PROBE` bounded by a single wall-clock `timeout` across connect, auth, and reply.
+    pub async fn probe_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<SidecarProbeResponse, SidecarRpcClientError> {
+        let deadline = Instant::now() + timeout;
+        let mut stream = self
+            .connect_and_auth_with_timeout(OP_PROBE, 0, timeout)
+            .await?;
+        let remaining_flush = deadline.saturating_duration_since(Instant::now());
+        if remaining_flush.is_zero() {
+            return Err(SidecarRpcClientError::Transport(
+                "CAFDSC03 PROBE deadline elapsed before flush".into(),
+            ));
+        }
+        tokio::time::timeout(remaining_flush, stream.flush())
+            .await
+            .map_err(|_| {
+                SidecarRpcClientError::Transport("CAFDSC03 PROBE flush timeout".into())
+            })?
+            .map_err(|e| {
+                SidecarRpcClientError::Transport(format!("flushing PROBE request: {e}"))
+            })?;
+        let remaining_read = deadline.saturating_duration_since(Instant::now());
+        if remaining_read.is_zero() {
+            return Err(SidecarRpcClientError::Transport(
+                "CAFDSC03 PROBE response header timeout".into(),
+            ));
+        }
+        let (status, payload) = Self::read_response(&mut stream, Some(remaining_read)).await?;
         if status != STATUS_OK {
             return Err(Self::decode_error(status, &payload));
         }
@@ -1479,16 +1539,16 @@ impl SidecarRpcClient {
 mod tests {
     use super::*;
     use crate::worker_selection::PreweightSamplePhase;
-    use std::sync::Barrier;
+    use tokio::sync::Notify;
 
     struct PhaseMockHandler {
         plan_hash: String,
-        hold_entered: Option<Arc<Barrier>>,
-        encode_entered: Option<Arc<Barrier>>,
+        hold_entered: Option<Arc<Notify>>,
+        encode_entered: Option<Arc<Notify>>,
         encode_release: Option<Arc<AtomicBool>>,
-        prefill_entered: Option<Arc<Barrier>>,
+        prefill_entered: Option<Arc<Notify>>,
         prefill_release: Option<Arc<AtomicBool>>,
-        decode_step_entered: Option<Arc<Barrier>>,
+        decode_step_entered: Option<Arc<Notify>>,
         decode_release: Option<Arc<AtomicBool>>,
         hold_gate: Option<Arc<AtomicBool>>,
         encode_calls: Arc<AtomicUsize>,
@@ -1603,8 +1663,8 @@ mod tests {
                 Some(pcm_16k.iter().map(|&v| f64::from(v)).sum());
             if let Some(hold) = &self.hold_gate {
                 if hold.load(Ordering::Acquire) {
-                    if let Some(bar) = &self.hold_entered {
-                        bar.wait();
+                    if let Some(notify) = &self.hold_entered {
+                        notify.notify_one();
                     }
                 }
                 while hold.load(Ordering::Acquire) {
@@ -1617,8 +1677,8 @@ mod tests {
 
             // Phase 1: AuT encode
             self.encode_calls.fetch_add(1, Ordering::Relaxed);
-            if let Some(bar) = &self.encode_entered {
-                bar.wait();
+            if let Some(notify) = &self.encode_entered {
+                notify.notify_one();
             }
             if let Some(rel) = &self.encode_release {
                 while !rel.load(Ordering::Acquire) {
@@ -1632,8 +1692,8 @@ mod tests {
 
             // Phase 2: Decoder prefill
             self.prefill_calls.fetch_add(1, Ordering::Relaxed);
-            if let Some(bar) = &self.prefill_entered {
-                bar.wait();
+            if let Some(notify) = &self.prefill_entered {
+                notify.notify_one();
             }
             if let Some(rel) = &self.prefill_release {
                 while !rel.load(Ordering::Acquire) {
@@ -1652,8 +1712,8 @@ mod tests {
                 }
                 self.decode_steps.fetch_add(1, Ordering::Relaxed);
                 if step == 1 {
-                    if let Some(bar) = &self.decode_step_entered {
-                        bar.wait();
+                    if let Some(notify) = &self.decode_step_entered {
+                        notify.notify_one();
                     }
                     if let Some(rel) = &self.decode_release {
                         while !rel.load(Ordering::Acquire) {
@@ -1674,6 +1734,8 @@ mod tests {
                 encode_ms: 1.0,
                 prefill_ms: 1.0,
                 decode_ms: 2.0,
+                compute_start_epoch_ms: Some(1_700_000_000_000),
+                compute_end_epoch_ms: Some(1_700_000_000_004),
             })
         }
 
@@ -1765,7 +1827,7 @@ mod tests {
         let (secret, plan_hash, plan_hex) = test_secret_and_hash();
         let mut mock = PhaseMockHandler::basic(&plan_hex);
         let hold = Arc::new(AtomicBool::new(false));
-        let hold_entered = Arc::new(Barrier::new(2));
+        let hold_entered = Arc::new(Notify::new());
         mock.hold_gate = Some(Arc::clone(&hold));
         mock.hold_entered = Some(Arc::clone(&hold_entered));
         let handler = Arc::new(mock);
@@ -1823,8 +1885,11 @@ mod tests {
         assert_eq!(admit_status, STATUS_ADMITTED);
         raw.write_all(&vec![0u8; 1600 * 4]).await?;
         raw.flush().await?;
-        // Wait for server compute entry before half-closing so the EOF cancel is deterministic!
-        tokio::task::spawn_blocking(move || hold_entered.wait()).await?;
+        // Wait for server compute entry (with bounded timeout so regressions never hang)
+        // before half-closing so the EOF cancel is deterministic!
+        tokio::time::timeout(Duration::from_secs(5), hold_entered.notified())
+            .await
+            .expect("timed out waiting for mock compute entry");
         raw.shutdown().await?;
         let (status, _) = SidecarRpcClient::read_response(&mut raw, Some(Duration::from_secs(5))).await?;
         assert_eq!(status, STATUS_CANCELLED);
@@ -1965,7 +2030,7 @@ mod tests {
         // Phase 2: mid-encode -> caught immediately post-encode (prefill == 0)
         {
             let mut mock = PhaseMockHandler::basic(&plan_hex);
-            let entered = Arc::new(Barrier::new(2));
+            let entered = Arc::new(Notify::new());
             let release = Arc::new(AtomicBool::new(false));
             mock.encode_entered = Some(Arc::clone(&entered));
             mock.encode_release = Some(Arc::clone(&release));
@@ -1990,7 +2055,9 @@ mod tests {
                     )
                     .await
             });
-            tokio::task::spawn_blocking(move || entered.wait()).await?;
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("timed out waiting for encode entry");
             // Drop client while inside AuT encode!
             req.abort();
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2006,7 +2073,7 @@ mod tests {
         // Phase 3: mid-prefill -> caught immediately post-prefill (decode_steps == 0)
         {
             let mut mock = PhaseMockHandler::basic(&plan_hex);
-            let entered = Arc::new(Barrier::new(2));
+            let entered = Arc::new(Notify::new());
             let release = Arc::new(AtomicBool::new(false));
             mock.prefill_entered = Some(Arc::clone(&entered));
             mock.prefill_release = Some(Arc::clone(&release));
@@ -2031,7 +2098,9 @@ mod tests {
                     )
                     .await
             });
-            tokio::task::spawn_blocking(move || entered.wait()).await?;
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("timed out waiting for prefill entry");
             req.abort();
             tokio::time::sleep(Duration::from_millis(20)).await;
             release.store(true, Ordering::Release);
@@ -2046,7 +2115,7 @@ mod tests {
         // Phase 4: mid-decode -> stops before step 2 (decode_steps == 2) & reports wire vs drain metrics!
         {
             let mut mock = PhaseMockHandler::basic(&plan_hex);
-            let entered = Arc::new(Barrier::new(2));
+            let entered = Arc::new(Notify::new());
             let release = Arc::new(AtomicBool::new(false));
             mock.decode_step_entered = Some(Arc::clone(&entered));
             mock.decode_release = Some(Arc::clone(&release));
@@ -2071,7 +2140,9 @@ mod tests {
                     )
                     .await
             });
-            tokio::task::spawn_blocking(move || entered.wait()).await?;
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("timed out waiting for decode step entry");
             req.abort();
             tokio::time::sleep(Duration::from_millis(20)).await;
             release.store(true, Ordering::Release);
@@ -2253,6 +2324,94 @@ mod tests {
         assert_eq!(parsed.text, "ok:1024samples");
         let got_sum = last_sum.lock().unwrap().expect("handler ran");
         assert!((got_sum - expected_sum).abs() < 1e-6, "got={got_sum} expected={expected_sum}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nonfinite_pcm_in_large_multichunk_clip_returns_typed_bad_request() -> Result<()> {
+        let (secret, plan_hash, plan_hex) = test_secret_and_hash();
+        let handler = Arc::new(PhaseMockHandler::basic(&plan_hex));
+        let encode_calls = Arc::clone(&handler.encode_calls);
+        let server = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            handler,
+        )?;
+        let client = SidecarRpcClient::new(server.address(), secret, plan_hash);
+
+        // 2 MiB clip (524,288 f32 samples = 32 x 64 KiB chunks) with NaN at sample 0
+        // and Inf mid-stream: server MUST drain remaining upload before replying STATUS_BAD_REQUEST
+        // so the client receives typed BadRequest instead of a broken-pipe Transport error!
+        for (bad_idx, bad_val) in [(0usize, f32::NAN), (278_531usize, f32::INFINITY)] {
+            let mut pcm = vec![0.125f32; 524_288];
+            pcm[bad_idx] = bad_val;
+            let err = client
+                .transcribe_asr(
+                    SidecarAsrRequestMeta {
+                        language: Some("en".into()),
+                        prompt: None,
+                        temperature: 0.0,
+                        max_new_tokens: None,
+                        sample_count: pcm.len() as u32,
+                        inject_prelaunch_alloc_failure: false,
+                    },
+                    &pcm,
+                )
+                .await
+                .unwrap_err();
+            match err {
+                SidecarRpcClientError::BadRequest(msg) => {
+                    assert!(msg.contains("NaN or Inf"), "unexpected BadRequest: {msg}");
+                }
+                other => panic!("expected typed BadRequest for large nonfinite clip, got {other:?}"),
+            }
+        }
+        assert_eq!(encode_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(server.byte_semaphore().snapshot(), (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_protocol_version_magic_is_rejected_at_handshake() -> Result<()> {
+        let (secret, plan_hash, plan_hex) = test_secret_and_hash();
+
+        // 1. Stale peer sending pre-bump magic ("CAFDSC02") -> client fails immediately at PROBE!
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let stale_addr = listener.local_addr()?;
+        let stale_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut greeting = [0u8; SERVER_GREETING_LEN];
+                greeting[0..8].copy_from_slice(b"CAFDSC02");
+                let _ = sock.write_all(&greeting).await;
+            }
+        });
+        let client = SidecarRpcClient::new(stale_addr, secret.clone(), plan_hash);
+        let err = client.probe().await.unwrap_err();
+        assert!(
+            matches!(err, SidecarRpcClientError::Transport(ref m) if m.contains("unexpected CAFDSC03 magic")),
+            "expected immediate magic mismatch error, got {err:?}"
+        );
+        let _ = stale_server.await;
+
+        // 2. Client signing auth MAC with stale "CAFDSC02" against CAFDSC03 server -> 0 bytes closed!
+        let server = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            Arc::new(PhaseMockHandler::basic(&plan_hex)),
+        )?;
+        let mut raw = TcpStream::connect(server.address()).await?;
+        let mut greeting = [0u8; SERVER_GREETING_LEN];
+        raw.read_exact(&mut greeting).await?;
+        assert_eq!(&greeting[0..8], b"CAFDSC03");
+        let stale_mac = hmac_sha256(
+            secret.as_bytes(),
+            &[b"CAFDSC02", &plan_hash, &greeting[8..40]],
+        );
+        let mut hdr = [0u8; CLIENT_HEADER_LEN];
+        hdr[0..32].copy_from_slice(&stale_mac);
+        hdr[32..34].copy_from_slice(&OP_PROBE.to_le_bytes());
+        hdr[34..38].copy_from_slice(&0u32.to_le_bytes());
+        raw.write_all(&hdr).await?;
+        let mut trailing = Vec::new();
+        assert_eq!(raw.read_to_end(&mut trailing).await?, 0);
         Ok(())
     }
 }
