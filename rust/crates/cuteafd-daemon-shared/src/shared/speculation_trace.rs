@@ -77,6 +77,11 @@ impl Trace {
             .transpose()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_path_for_test(path: &Path) -> io::Result<Self> {
+        Self::open_path(path)
+    }
+
     fn open_path(path: &Path) -> io::Result<Self> {
         let mut writers = WRITERS.get_or_init(Mutex::default).lock()
             .map_err(|_| io::Error::other("speculation trace registry poisoned"))?;

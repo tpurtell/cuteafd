@@ -45,7 +45,7 @@ pub use expert_geometry::{ergo_expert_input, ergo_spark_exl3_mode, expert_geomet
     nvfp4_wire_row_bytes};
 mod draft_history;
 pub use draft_history::{clamped, CutRule, RoundCost, DraftControl, DraftHistory, DraftHistoryStats, DraftOutcome, DrafterSpec, HeadScore, PositionTrace,
-    RequestTrace, RoundTrace, Track, COPY_COLD_RATE, KEEP_CUT, NEURAL_COLD_RATE, PRIOR_STRENGTH, REQUEST_WINDOW,
+    RequestTrace, RoundTrace, Track, TruncatedSource, TruncationReason, COPY_COLD_RATE, KEEP_CUT, NEURAL_COLD_RATE, PRIOR_STRENGTH, REQUEST_WINDOW,
     SERVER_WINDOW};
 mod dspark_rng;
 pub use dspark_rng::{DsparkRng, DsparkRngReservation};

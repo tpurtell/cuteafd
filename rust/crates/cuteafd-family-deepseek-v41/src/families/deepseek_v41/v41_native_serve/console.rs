@@ -37,6 +37,22 @@ impl Proposal {
         } else { Vec::new() };
         Self { drafted, tokens }
     }
+
+    /// Capture pre-truncation draft proposals (excluding the anchor) saved before
+    /// grammar truncation and budget settlement so telemetry never inflates acceptance.
+    #[inline]
+    pub fn capture_pre_truncation(proposals: &[Vec<u32>], live: Option<Live>) -> Self {
+        let mut drafted = vec![0u8; proposals.len()];
+        for (slot, prop) in drafted.iter_mut().zip(proposals) {
+            *slot = prop.len().min(u8::MAX as usize) as u8;
+        }
+        let tokens = if live.is_some_and(Live::text) {
+            proposals.to_vec()
+        } else {
+            Vec::new()
+        };
+        Self { drafted, tokens }
+    }
 }
 
 impl Tally {

@@ -259,22 +259,58 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
         depths
     }
     /// Fit the lane's proposals to their plan after the draft pass: keep the
-    /// calibrated prefix and its explore, extend an agreeing copy, and let the
-    /// verifier row budget caps the round. `members` are (identity, the
-    /// request's tokens with its anchor last, copies allowed) in lane order;
-    /// `inputs` are each member's anchor followed by its drafts.
-    pub fn shape(&mut self, members: &[(u64, &[u32], bool)], inputs: &mut [Vec<u32>]) {
-        let Some(policy) = self.policy.as_mut() else { return };
+    /// calibrated prefix and its explore, extend an agreeing copy, truncate
+    /// against request grammars before settlement, and fit the verifier row
+    /// budget. `members` are `(identity, tokens with anchor last, copies
+    /// allowed, optional grammar state)` in lane order; `inputs` are each
+    /// member's anchor followed by its drafts.
+    pub fn shape(
+        &mut self,
+        members: &[(u64, &[u32], bool, Option<&crate::shared::constraints::State<'_>>)],
+        inputs: &mut [Vec<u32>],
+    ) -> history::ShapedRound {
+        let Some(policy) = self.policy.as_mut() else {
+            let mut shaped = history::ShapedRound::empty(inputs.len());
+            for (i, (input, &(_, _, _, constraint))) in inputs.iter_mut().zip(members).enumerate() {
+                let raw = input.get(1..).unwrap_or_default().to_vec();
+                shaped.raw_draft_len[i] = raw.len();
+                shaped.pre_truncation[i] = raw;
+                if let Some(state) = constraint {
+                    let report = state.truncate_proposal_report(input);
+                    if report.truncated_at.is_some() {
+                        shaped.truncated_sources[i] = cuteafd_core::TruncatedSource::Neural;
+                    }
+                    shaped.truncations[i] = report;
+                }
+                shaped.neural[i] = input.len().saturating_sub(1);
+            }
+            return shaped;
+        };
         let mut drafts: Vec<Vec<u32>> = inputs.iter().map(|input| input[1..].to_vec()).collect();
-        let mut proposals: Vec<_> = members.iter().zip(drafts.iter_mut()).map(|(&(id, history, greedy), tokens)|
-            Proposal { id, tokens, head: self.confidence_trace.get(&id).map(Vec::as_slice), history, greedy }).collect();
-        let neural = policy.shape(&mut proposals, self.verify_rows);
+        let mut proposals: Vec<_> = members.iter().zip(drafts.iter_mut())
+            .map(|(&(id, history, greedy, constraint), tokens)| Proposal {
+                id,
+                tokens,
+                head: self.confidence_trace.get(&id).map(Vec::as_slice),
+                history,
+                greedy,
+                constraint,
+            })
+            .collect();
+        let shaped = policy.shape(&mut proposals, self.verify_rows);
         drop(proposals);
-        for (((input, draft), neural), &(id, _, _)) in inputs.iter_mut().zip(drafts).zip(neural).zip(members) {
-            if draft.len() > neural { self.neural_lengths.insert(id, neural); }
+        for (((input, draft), &neural), &(id, _, _, _)) in
+            inputs.iter_mut().zip(drafts).zip(&shaped.neural).zip(members)
+        {
+            if draft.len() > neural {
+                self.neural_lengths.insert(id, neural);
+            } else {
+                self.neural_lengths.remove(&id);
+            }
             input.truncate(1);
             input.extend(draft);
         }
+        shaped
     }
     /// Feed one completed lane round to the policy; `requests` are in lane order.
     pub fn observe_round(&mut self, requests: &[LaneRequest], timing: Option<history::RoundTiming>) {
@@ -1090,7 +1126,7 @@ mod anchor_fallback_tests {
             let mut inputs = runtime.anchor_fallback(0, &round, &error)?;
             assert_eq!(inputs, vec![vec![11], vec![12]]);
             // The anchor-only round shapes and observes as undrafted.
-            runtime.shape(&[(1, &[11], true), (2, &[12], true)], &mut inputs);
+            runtime.shape(&[(1, &[11], true, None), (2, &[12], true, None)], &mut inputs);
             assert_eq!(inputs, vec![vec![11], vec![12]]);
             runtime.observe_round(&[LaneRequest { id: 1, rows: 1, accepted: 1, censored: false },
                 LaneRequest { id: 2, rows: 1, accepted: 1, censored: false }], None);

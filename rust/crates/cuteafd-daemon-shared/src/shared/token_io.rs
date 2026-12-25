@@ -908,6 +908,79 @@ pub struct SelectBatch {
     pub rows: Vec<RowSelect>,
 }
 
+/// [`SelectBatch`] paired with Phase 0 raw-grammar-mask summaries captured
+/// before [`cuteafd_core::StopPolicy::apply_logit_mask`] modifies row masks.
+#[derive(Debug, Default)]
+pub struct TracedSelectBatch {
+    pub batch: SelectBatch,
+    trace_forced: bool,
+    raw_all_masks_none: Vec<bool>,
+    raw_forced: Vec<Vec<Option<u32>>>,
+}
+
+impl TracedSelectBatch {
+    pub fn new(trace_forced: bool) -> Self {
+        Self {
+            batch: SelectBatch::default(),
+            trace_forced,
+            raw_all_masks_none: Vec::new(),
+            raw_forced: Vec::new(),
+        }
+    }
+
+    /// Whether every row of pushed sequence `sequence_index` needed no raw grammar mask.
+    pub fn raw_all_masks_none(&self, sequence_index: usize) -> bool {
+        self.raw_all_masks_none.get(sequence_index).copied().unwrap_or(true)
+    }
+
+    /// Per-row `single_allowed_token` results for pushed sequence `sequence_index`
+    /// (empty when `trace_forced` is false).
+    pub fn raw_forced_tokens(&self, sequence_index: usize) -> &[Option<u32>] {
+        self.raw_forced.get(sequence_index).map_or(&[], Vec::as_slice)
+    }
+
+    /// Delegate to [`SelectBatch::push_sequence_isolated`] + [`cuteafd_core::StopPolicy::apply_logit_mask`],
+    /// recording raw grammar mask summaries before stop masking alters `row.mask`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_sequence_isolated_with_stop(
+        &mut self,
+        sampling: TargetSamplingParams,
+        constraint: Option<&crate::shared::constraints::State<'_>>,
+        input: &[u32],
+        first_position: u64,
+        vocab: usize,
+        stop_token_ids: &[u32],
+        generated: usize,
+        policy: cuteafd_core::StopPolicy,
+    ) -> Option<String> {
+        let base = self.batch.rows.len();
+        let poisoned = self.batch.push_sequence_isolated(sampling, constraint, input, first_position);
+        let all_none = poisoned.is_none() && self.batch.rows[base..].iter().all(|row| row.mask.is_none());
+        self.raw_all_masks_none.push(all_none);
+        if self.trace_forced {
+            let forced = if poisoned.is_none() {
+                self.batch.rows[base..]
+                    .iter()
+                    .map(|row| {
+                        row.mask
+                            .as_deref()
+                            .and_then(|m| crate::shared::constraints::single_allowed_token(m, vocab))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.raw_forced.push(forced);
+        }
+        if poisoned.is_none() && policy.any_row_logit_masked(generated, input.len()) {
+            for (j, row) in self.batch.rows[base..].iter_mut().enumerate() {
+                row.mask = policy.apply_logit_mask(row.mask.take(), vocab, stop_token_ids, generated + j);
+            }
+        }
+        poisoned
+    }
+}
+
 impl SelectBatch {
     /// One sequence's verify rows `input` (the next token, then drafts): row
     /// `j` draws at `first_position + j`, masked by the grammar along the

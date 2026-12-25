@@ -1835,6 +1835,12 @@ type XGrammarMatcherAcceptTokenFn = unsafe extern "C" fn(
     error: *mut c_char,
     error_bytes: usize,
 ) -> CuteafdStatus;
+type XGrammarMatcherRollbackFn = unsafe extern "C" fn(
+    matcher: *mut c_void,
+    num_tokens: usize,
+    error: *mut c_char,
+    error_bytes: usize,
+) -> CuteafdStatus;
 type XGrammarMatcherIsCompletedFn = unsafe extern "C" fn(
     matcher: *const c_void,
     out_completed: *mut c_int,
@@ -1875,6 +1881,7 @@ native_symbols! {
     cuteafd_xgrammar_matcher_fork: XGrammarMatcherForkFn,
     cuteafd_xgrammar_matcher_fill_bitmask: XGrammarMatcherFillBitmaskFn,
     cuteafd_xgrammar_matcher_accept_token: XGrammarMatcherAcceptTokenFn,
+    cuteafd_xgrammar_matcher_rollback: XGrammarMatcherRollbackFn,
     cuteafd_xgrammar_matcher_is_completed: XGrammarMatcherIsCompletedFn,
     cuteafd_native_version: VersionFn,
     cuteafd_alloc_host_buffer: AllocHostBufferFn,
@@ -2388,6 +2395,16 @@ impl<'a> CuteafdXGrammarMatcher<'a> {
         };
         xgrammar_status("cuteafd_xgrammar_matcher_accept_token", status, &error)?;
         Ok(accepted != 0)
+    }
+
+    pub fn rollback(&mut self, num_tokens: usize) -> Result<()> {
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        let rollback: XGrammarMatcherRollbackFn = self.library.cuteafd_xgrammar_matcher_rollback()?;
+        let mut error = [0 as c_char; XGRAMMAR_ERROR_BYTES];
+        let status = unsafe { rollback(self.handle, num_tokens, error.as_mut_ptr(), error.len()) };
+        xgrammar_status("cuteafd_xgrammar_matcher_rollback", status, &error)
     }
 
     pub fn is_completed(&self) -> Result<bool> {

@@ -392,6 +392,21 @@ extern "C" cuteafd_status_t cuteafd_xgrammar_matcher_accept_token(
   });
 }
 
+extern "C" cuteafd_status_t cuteafd_xgrammar_matcher_rollback(
+    void* matcher, size_t num_tokens, char* error, size_t error_bytes) {
+  if (matcher == nullptr ||
+      num_tokens > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return CUTEAFD_STATUS_INVALID_ARGUMENT;
+  }
+  return Guard(error, error_bytes, CUTEAFD_STATUS_INTERNAL_ERROR, [&] {
+    auto* handle = static_cast<MatcherHandle*>(matcher);
+    if (num_tokens == 0) {
+      return;
+    }
+    handle->matcher.Rollback(static_cast<int>(num_tokens));
+  });
+}
+
 extern "C" cuteafd_status_t cuteafd_xgrammar_matcher_is_completed(
     const void* matcher, int* out_completed, char* error, size_t error_bytes) {
   if (matcher == nullptr || out_completed == nullptr) {

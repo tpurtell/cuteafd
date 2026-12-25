@@ -16,9 +16,9 @@ use cuteafd_core::{DraftControl, DraftHistory, DraftOutcome, DrafterSpec, HeadSc
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// One active request after the draft pass, in verifier order.
-pub struct Proposal<'a> {
+pub struct Proposal<'a, 'c> {
     pub id: u64,
-    /// The drafter's tokens (empty: not drafted). Cut and extended in place.
+    /// The drafter's tokens (empty: not drafted). Cut, grammar-trimmed, and extended in place.
     pub tokens: &'a mut Vec<u32>,
     /// Per-token score, in the drafter's declared score format.
     pub head: Option<&'a [f32]>,
@@ -26,6 +26,67 @@ pub struct Proposal<'a> {
     pub history: &'a [u32],
     /// Copies continue greedy requests only.
     pub greedy: bool,
+    /// Optional request grammar state. When present, grammar truncation runs
+    /// AFTER `refine + copy` and BEFORE global `settle` so freed `DECODE_ROWS`
+    /// redistribute immediately to sibling requests.
+    pub constraint: Option<&'a crate::shared::constraints::State<'c>>,
+}
+
+/// Output of shaping a round's proposals through `Policy::shape` / `Policy::shape_with_padding`.
+#[derive(Clone, Debug, Default)]
+pub struct ShapedRound {
+    /// How many leading tokens of each post-settle proposal came from the neural drafter.
+    pub neural: Vec<usize>,
+    /// Per-request draft count after `refine + copy` and BEFORE grammar truncation.
+    pub raw_draft_len: Vec<usize>,
+    /// Per-request pre-truncation draft tokens for telemetry (`console::Step::member`,
+    /// V4.1 `Proposal`, and `forced_unaccepted_tokens`). For untruncated requests,
+    /// equals the post-settle proposal.
+    pub pre_truncation: Vec<Vec<u32>>,
+    /// Per-request grammar truncation reports.
+    pub truncations: Vec<crate::shared::constraints::TruncationReport>,
+    /// Per-request draft source (`neural | copy | none`) truncated BEFORE budget settlement.
+    pub truncated_sources: Vec<cuteafd_core::TruncatedSource>,
+}
+
+impl ShapedRound {
+    /// Empty shaping output for rounds with no active draft policy.
+    pub fn empty(count: usize) -> Self {
+        Self {
+            neural: vec![0; count],
+            raw_draft_len: vec![0; count],
+            pre_truncation: vec![Vec::new(); count],
+            truncations: vec![crate::shared::constraints::TruncationReport::unchanged(0); count],
+            truncated_sources: vec![cuteafd_core::TruncatedSource::None; count],
+        }
+    }
+
+    /// Fallback shaping when no shared [`Policy`] is active: still truncates
+    /// any non-empty draft proposals against request constraints and records
+    /// pre-truncation slices so telemetry and safety stay uniform.
+    pub fn truncate_without_policy<'b, 'c: 'b>(
+        proposals: &mut [Vec<u32>],
+        constraints: impl IntoIterator<Item = Option<&'b crate::shared::constraints::State<'c>>>,
+    ) -> Self {
+        let count = proposals.len();
+        let mut shaped = Self::empty(count);
+        for (i, (tokens, constraint)) in proposals.iter_mut().zip(constraints).enumerate() {
+            let raw_len = tokens.len();
+            shaped.raw_draft_len[i] = raw_len;
+            shaped.pre_truncation[i] = tokens.clone();
+            if let Some(state) = constraint {
+                if raw_len > 0 {
+                    let report = state.truncate_drafts(tokens);
+                    if report.truncated_at.is_some() {
+                        shaped.truncated_sources[i] = cuteafd_core::TruncatedSource::Neural;
+                    }
+                    shaped.truncations[i] = report;
+                }
+            }
+            shaped.neural[i] = tokens.len();
+        }
+        shaped
+    }
 }
 
 pub struct Policy {
@@ -69,22 +130,39 @@ impl Policy {
         self.history.plan(requests, rows)
     }
 
+    /// Atomically trim `id`'s pending plan (`keep`, `granted`, `planned`, `head`,
+    /// and saved copy suffixes) to `kept_len` drafts after grammar truncation and
+    /// before budget settlement.
+    pub fn trim_grammar_truncated(
+        &mut self,
+        id: u64,
+        kept_len: usize,
+        reason: cuteafd_core::TruncationReason,
+    ) -> cuteafd_core::TruncatedSource {
+        self.history.trim_grammar_truncated(id, kept_len, reason)
+    }
+
     /// Fit every proposal to its plan under `rows` verify rows. `proposals`
-    /// cover every active request in verifier order. Returns how many of each
-    /// request's tokens are the drafter's own; the rest are a history copy.
-    pub fn shape(&mut self, proposals: &mut [Proposal<'_>], rows: usize) -> Vec<usize> {
+    /// cover every active request in verifier order. Grammar truncation runs
+    /// after `refine + copy` and before `settle` so freed verify rows immediately
+    /// redistribute to sibling requests.
+    pub fn shape(&mut self, proposals: &mut [Proposal<'_, '_>], rows: usize) -> ShapedRound {
         self.shape_with_padding(proposals, rows, None, |_| None)
     }
 
     /// [`Self::shape`] with a per-sequence row cap and the verifier's padded
     /// shapes. `per_sequence` counts the anchor, so a request keeps at most
     /// `per_sequence - 1` drafted plus copied tokens; the cap applies to the
-    /// drafter's tokens and the copy extension before the `rows` budget fit.
-    /// `None` leaves only the batched `rows` budget.
-    pub fn shape_with_padding(&mut self, proposals: &mut [Proposal<'_>], rows: usize,
-        per_sequence: Option<usize>, bucket: impl Fn(usize) -> Option<usize>) -> Vec<usize> {
+    /// drafter's tokens and the copy extension before grammar truncation and
+    /// the `rows` budget fit. `None` leaves only the batched `rows` budget.
+    pub fn shape_with_padding(&mut self, proposals: &mut [Proposal<'_, '_>], rows: usize,
+        per_sequence: Option<usize>, bucket: impl Fn(usize) -> Option<usize>) -> ShapedRound {
         let most = drafts_per_sequence(per_sequence);
         let mut neural = Vec::with_capacity(proposals.len());
+        let mut raw_draft_len = Vec::with_capacity(proposals.len());
+        let mut pre_truncation: Vec<Option<Vec<u32>>> = Vec::with_capacity(proposals.len());
+        let mut truncations = Vec::with_capacity(proposals.len());
+        let mut truncated_sources = Vec::with_capacity(proposals.len());
         for proposal in proposals.iter_mut() {
             let kept = self.history.refine(proposal.id, proposal.tokens.len().min(most), proposal.head);
             proposal.tokens.truncate(kept);
@@ -95,15 +173,45 @@ impl Policy {
                     proposal.tokens.extend_from_slice(&tail[..extension]);
                 }
             }
-            neural.push(kept);
+            let raw_len = proposal.tokens.len();
+            raw_draft_len.push(raw_len);
+            let mut report = crate::shared::constraints::TruncationReport::unchanged(raw_len);
+            let mut source = cuteafd_core::TruncatedSource::None;
+            let mut saved_pre_trim = None;
+            if let Some(state) = proposal.constraint {
+                if raw_len > 0 {
+                    let snapshot = proposal.tokens.clone();
+                    report = state.truncate_drafts(proposal.tokens);
+                    if report.truncated_at.is_some() {
+                        saved_pre_trim = Some(snapshot);
+                        source = self.history.trim_grammar_truncated(
+                            proposal.id,
+                            proposal.tokens.len(),
+                            report.reason,
+                        );
+                    }
+                }
+            }
+            neural.push(kept.min(proposal.tokens.len()));
+            pre_truncation.push(saved_pre_trim);
+            truncations.push(report);
+            truncated_sources.push(source);
         }
         let ids: Vec<u64> = proposals.iter().map(|proposal| proposal.id).collect();
-        for ((proposal, length), neural) in proposals.iter_mut().zip(self.history.settle_with_padding(&ids, rows, bucket)).zip(&mut neural) {
+        for (((proposal, length), neural_len), pre) in proposals.iter_mut()
+            .zip(self.history.settle_with_padding(&ids, rows, bucket))
+            .zip(&mut neural)
+            .zip(&mut pre_truncation)
+        {
             proposal.tokens.truncate(length);
-            *neural = (*neural).min(length);
+            *neural_len = (*neural_len).min(length);
             debug_assert!(proposal.tokens.len() <= most, "verify rows exceed the per-sequence cap");
+            if pre.is_none() {
+                *pre = Some(proposal.tokens.clone());
+            }
         }
-        neural
+        let pre_truncation = pre_truncation.into_iter().map(Option::unwrap).collect();
+        ShapedRound { neural, raw_draft_len, pre_truncation, truncations, truncated_sources }
     }
 
     /// Learn from one verified round and record it.
@@ -226,7 +334,11 @@ static SNAPSHOT: Mutex<Option<Arc<serde_json::Value>>> = Mutex::new(None);
 
 /// The latest published policy state for the serving `stats` payload.
 pub fn snapshot() -> serde_json::Value {
-    trace_snapshot().0.as_deref().cloned().unwrap_or(serde_json::Value::Null)
+    let mut value = trace_snapshot().0.as_deref().cloned().unwrap_or(serde_json::Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("constrained".into(), crate::shared::constraints::stats_snapshot());
+    }
+    value
 }
 
 /// Cheap owned view for asynchronous trace serialization.
@@ -291,8 +403,8 @@ mod tests {
         assert_eq!(policy.plan(&[(1, 40), (2, 40)], 64), [4, 4]);
         let (mut agreeing, mut differing) = (vec![100, 101, 102, 103], vec![100, 101, 7, 103]);
         let neural = policy.shape(&mut [
-            Proposal { id: 1, tokens: &mut agreeing, head: None, history: &history, greedy: true },
-            Proposal { id: 2, tokens: &mut differing, head: None, history: &history, greedy: true }], 64);
+            Proposal { id: 1, tokens: &mut agreeing, head: None, history: &history, greedy: true, constraint: None },
+            Proposal { id: 2, tokens: &mut differing, head: None, history: &history, greedy: true, constraint: None }], 64).neural;
         // A cold copy track verifies one explored position.
         assert_eq!((neural, agreeing.as_slice(), differing.len()), (vec![4, 4], &[100, 101, 102, 103, 104][..], 4));
         policy.observe(&[outcome(1, 6, 6, false), outcome(2, 5, 3, false)]);
@@ -301,8 +413,8 @@ mod tests {
         assert_eq!(policy.plan(&[(1, 40), (2, 40)], 64), [4, 4]);
         let (mut first, mut second) = (vec![100, 101, 102, 103], vec![100, 101, 7]);
         let neural = policy.shape(&mut [
-            Proposal { id: 1, tokens: &mut first, head: None, history: &history, greedy: false },
-            Proposal { id: 2, tokens: &mut second, head: None, history: &history, greedy: true }], 7);
+            Proposal { id: 1, tokens: &mut first, head: None, history: &history, greedy: false, constraint: None },
+            Proposal { id: 2, tokens: &mut second, head: None, history: &history, greedy: true, constraint: None }], 7).neural;
         assert_eq!((neural, first.len(), second.len()), (vec![3, 2], 3, 2));
     }
 
@@ -328,14 +440,14 @@ mod tests {
             let mut warm = tokens.clone();
             let head = score(&warm);
             let shaped = policy.shape_with_padding(&mut [Proposal { id: 1, tokens: &mut warm, head,
-                history: &history, greedy: true }], rows, per_sequence, |_| None);
+                history: &history, greedy: true, constraint: None }], rows, per_sequence, |_| None).neural;
             policy.observe(&[outcome(1, warm.len() + 1, warm.len() + 1, false)]);
             if head.is_none() { assert_eq!(shaped, [7]); }
             policy.plan(&[(1, room)], rows);
         }
         let head = score(&tokens);
         let neural = policy.shape_with_padding(&mut [Proposal { id: 1, tokens: &mut tokens, head,
-            history: &history, greedy: true }], rows, per_sequence, |_| None);
+            history: &history, greedy: true, constraint: None }], rows, per_sequence, |_| None).neural;
         (neural, tokens)
     }
 
@@ -523,5 +635,41 @@ mod tests {
         assert!(scheduler.contains("Policy::new(length, width, engine.draft_head_kind())"));
         let policy = Policy::new(length(None), 7, HeadScore::CandidateProbability);
         assert_eq!(policy.history.spec().copy, copy::COPY_EXTENSION);
+    }
+
+    #[test]
+    fn policy_shape_trims_grammar_before_settlement_and_preserves_pre_truncation_proposals() {
+        // Scored drafter with agreeing copy: request 1 is constrained and rejects pos 2 (explore),
+        // request 2 is unconstrained. Tight budget = 8 rows (2 anchors + 6 draft rows).
+        let mut policy = Policy::new(length(None), 4, HeadScore::Logit);
+        let history = repeating(8);
+        assert_eq!(policy.plan(&[(1, 16), (2, 16)], 64), [4, 4]);
+        // Request 1 grammar accepts [100, 101] then only stop=6 -> rejects draft[2] = 102!
+        let c1 = crate::shared::constraints::State::scripted_for_test(200, vec![6], vec![100, 101]);
+        let mut t1 = vec![100, 101, 102, 103];
+        let mut t2 = vec![100, 101, 102, 103];
+        let scores = [8.0f32, 8.0, -4.0, -8.0];
+        let shaped = policy.shape_with_padding(
+            &mut [
+                Proposal { id: 1, tokens: &mut t1, head: Some(&scores), history: &history, greedy: true, constraint: Some(&c1) },
+                Proposal { id: 2, tokens: &mut t2, head: Some(&scores), history: &history, greedy: true, constraint: None },
+            ],
+            8,
+            None,
+            |_| None,
+        );
+        // Request 1 kept 2 legal drafts (dropped explore pos 2 + copy suffix), freeing budget for sibling 2 (2 kept + explore + 1 cold copy = 4)!
+        assert_eq!(t1, vec![100, 101]);
+        assert_eq!(t2, vec![100, 101, 102, 103]);
+        assert_eq!(shaped.neural, vec![2, 3]);
+        assert_eq!(shaped.raw_draft_len, vec![4, 4], "raw_draft_len reflects post-refine+copy, pre-truncation");
+        assert_eq!(shaped.pre_truncation[0], vec![100, 101, 102, 103], "pre-truncation snapshot saved for tally.member");
+        assert_eq!(shaped.pre_truncation[1], vec![100, 101, 102, 103]);
+        assert_eq!(shaped.truncations[0].reason, cuteafd_core::TruncationReason::GrammarViolation);
+        assert_eq!(shaped.truncations[0].truncated_at, Some(2));
+        assert_eq!(shaped.truncated_sources[0], cuteafd_core::TruncatedSource::Neural);
+        assert_eq!(shaped.truncations[1].reason, cuteafd_core::TruncationReason::None);
+        assert_eq!(shaped.truncated_sources[1], cuteafd_core::TruncatedSource::None);
+        assert!(snapshot().get("constrained").is_some(), "/v1/stats draft_policy snapshot must expose constrained counters");
     }
 }
