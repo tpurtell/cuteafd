@@ -265,7 +265,7 @@ std::string MiniMaxToolCallingConverter::GenerateConst(const ConstSpec& spec, co
   }
   if (value.is<picojson::array>() || value.is<picojson::object>())
     throw std::invalid_argument("MiniMax constrained XML container const/enum is not supported");
-  return Literal(spec.json_value);
+  return Literal(TemplateJSON(value, ", ", ": "));
 }
 std::string MiniMaxToolCallingConverter::GenerateEnum(const EnumSpec& spec, const std::string& name) {
   const bool strings = String(SchemaSpec::Make(spec));

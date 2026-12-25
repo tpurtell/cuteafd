@@ -27,7 +27,7 @@ fn value(schema: &Value) -> Value {
     let members = schema.get("const").map(std::slice::from_ref)
         .or_else(|| schema.get("enum").and_then(Value::as_array).map(Vec::as_slice));
     if let Some(members) = members {
-        let raw = members.iter().map(|member| {
+        let raw = |member: &Value| {
             let text = match member {
                 Value::String(text) if text.contains(PARAMETER_END) || text.ends_with('\r') => return None,
                 Value::String(text) => text.clone(),
@@ -36,11 +36,12 @@ fn value(schema: &Value) -> Value {
             };
             let read = parameter_value(&text, Some(schema)).ok()?;
             (serde_json::from_str::<Value>(read.get()).ok()? == *member).then(|| json!({"type":"const_string", "value":text}))
-        }).collect::<Option<Vec<_>>>();
-        return match raw {
-            Some(raw) if !raw.is_empty() => json!({"type":"or", "elements":raw}),
-            _ => as_json,
         };
+        if members.is_empty() {
+            return as_json;
+        }
+        return json!({"type":"or", "elements":members.iter().map(|member| raw(member).unwrap_or_else(||
+            json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":{"const":member}}))).collect::<Vec<_>>()});
     }
     let text = json!({"type":"any_text", "excludes":[PARAMETER_END]});
     let only_text = kinds.as_ref().is_some_and(|kinds| kinds.len() == 1);

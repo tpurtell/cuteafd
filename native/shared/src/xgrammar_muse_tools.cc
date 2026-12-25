@@ -53,7 +53,7 @@ std::string RegexEscape(const std::string& text) {
 // JSON as the template writes it, with the '<' of a closing tag or a special
 // token escaped (\u003c): the same value, never markup in the value's text.
 std::string SafeJSON(const picojson::value& value) {
-  auto text = value.serialize(false);
+  auto text = TemplateJSON(value, ", ", ": ");
   for (const auto& marker : {kEnd, kSpecial}) text = Replace(text, marker, "\\u003c" + marker.substr(1));
   return text;
 }

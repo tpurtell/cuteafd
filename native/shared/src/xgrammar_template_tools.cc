@@ -1,5 +1,7 @@
 #include "xgrammar_template_tools.h"
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -21,6 +23,12 @@ const TemplateToolForm& Form(JSONFormat format) {
   throw std::invalid_argument("unknown template tool form");
 }
 std::string Literal(const std::string& text) { return EBNFScriptCreator::Str(text); }
+picojson::value Parse(const std::string& text) {
+  picojson::value value;
+  auto error = picojson::parse(value, text);
+  if (!error.empty()) throw std::invalid_argument(error);
+  return value;
+}
 // The characters of UTF-8 text.
 std::vector<std::string> Characters(const std::string& text) {
   std::vector<std::string> characters;
@@ -40,10 +48,35 @@ std::string CloseEmptyAlternative(std::string body, const std::string& empty) {
   if (body.size() >= 2 && body.compare(body.size() - 2, 2, "| ") == 0) body += empty;
   return body;
 }
-std::string SeparateItems(std::string grammar, const std::string& item) {
-  const std::string wide = "\", \"", own = "\"" + item + "\"";
-  for (size_t at = 0; (at = grammar.find(wide, at)) != std::string::npos; at += own.size()) grammar.replace(at, wide.size(), own);
-  return grammar;
+std::string TemplateJSON(const picojson::value& value, const std::string& item, const std::string& pair) {
+  std::string text;
+  if (value.is<picojson::array>()) {
+    for (const auto& child : value.get<picojson::array>()) text += (text.empty() ? "" : item) + TemplateJSON(child, item, pair);
+    return "[" + text + "]";
+  }
+  if (value.is<picojson::object>()) {
+    const auto& object = value.get<picojson::object>();
+    for (const auto& key : object.ordered_keys())
+      text += (text.empty() ? "" : item) + picojson::value(key).serialize(false) + pair + TemplateJSON(object.at(key), item, pair);
+    return "{" + text + "}";
+  }
+  text = value.serialize(false);
+  if (!value.is<double>() || text.find_first_of(".e") == std::string::npos) return text;
+  // The fewest digits that read back as the same number.
+  char digits[32];
+  for (int precision = 1; precision <= 17; ++precision) {
+    std::snprintf(digits, sizeof digits, "%.*g", precision, value.get<double>());
+    if (std::strtod(digits, nullptr) == value.get<double>()) break;
+  }
+  return digits;
+}
+std::string TemplateJSONConverter::GenerateConst(const ConstSpec& spec, const std::string&) {
+  return Literal(TemplateJSON(Parse(spec.json_value), separators_.first, separators_.second));
+}
+std::string TemplateJSONConverter::GenerateEnum(const EnumSpec& spec, const std::string& name) {
+  std::vector<std::string> alternatives;
+  for (const auto& value : spec.json_values) alternatives.push_back(GenerateConst({value}, name));
+  return EBNFScriptCreator::Or(alternatives);
 }
 
 std::string ExcludeFromStrings(std::string grammar, const std::vector<std::string>& markers) {
@@ -141,20 +174,28 @@ std::string TemplateToolCallingConverter::GenerateAny(const AnySpec& spec, const
       Typed("null", kBasicNull), Typed("array", kBasicArray), Typed("object", kBasicObject)});
 }
 std::string TemplateToolCallingConverter::GenerateConst(const ConstSpec& spec, const std::string& name) {
-  if (!Outer()) return XMLToolCallingConverter::GenerateConst(spec, name);
-  picojson::value value;
-  if (!picojson::parse(value, spec.json_value).empty()) throw std::invalid_argument("invalid tool constant");
-  if (value.is<std::string>()) return Typed("string", Literal(value.get<std::string>()));
+  const auto value = Parse(spec.json_value);
+  auto json = TemplateJSON(value, form_.item, form_.pair);
+  if (const std::string marker = form_.end_marker; !Outer()) {
+    // Inside JSON an escape keeps the closing tag out, as in ExcludeFromStrings.
+    for (size_t at = 0; (at = json.find(marker, at)) != std::string::npos;) json.replace(at, 1, "\\u003c");
+    return Literal(json);
+  }
+  if (value.is<std::string>()) {
+    const auto& text = value.get<std::string>();
+    if (text.find(form_.end_marker) != std::string::npos)
+      throw std::invalid_argument("a string constant contains " + std::string(form_.end_marker) + ", which ends the parameter");
+    return Typed("string", Literal(text));
+  }
   if (value.is<bool>()) {
     const bool truth = value.get<bool>();
     return Typed("boolean", form_.python ? (truth ? "\"True\"" : "\"False\"") : (truth ? "\"true\"" : "\"false\""));
   }
   if (value.is<picojson::null>()) return GenerateNull({}, name);
   const char* type = value.is<picojson::array>() ? "array" : value.is<picojson::object>() ? "object" : "number";
-  return Typed(type, Literal(spec.json_value));
+  return Typed(type, Literal(json));
 }
 std::string TemplateToolCallingConverter::GenerateEnum(const EnumSpec& spec, const std::string& name) {
-  if (!Outer()) return XMLToolCallingConverter::GenerateEnum(spec, name);
   std::vector<std::string> alternatives;
   for (const auto& value : spec.json_values) alternatives.push_back("(" + GenerateConst({value}, name) + ")");
   return EBNFScriptCreator::Or(alternatives);
@@ -183,7 +224,7 @@ std::string TemplateToolCallingConverter::NextSeparator(bool end) {
   return Outer() ? "\"\"" : XMLToolCallingConverter::NextSeparator(end);
 }
 std::string TemplateToolSchemaToEBNF(const TemplateToolForm& form, const picojson::value& schema, bool strict) {
-  auto grammar = JSONSchemaToEBNF(schema, false, std::nullopt, std::nullopt, strict, std::nullopt, form.format, false);
-  return ExcludeFromStrings(SeparateItems(std::move(grammar), form.item), {form.end_marker});
+  return ExcludeFromStrings(JSONSchemaToEBNF(schema, false, std::nullopt, std::nullopt, strict, std::nullopt, form.format, false),
+      {form.end_marker});
 }
 }  // namespace xgrammar

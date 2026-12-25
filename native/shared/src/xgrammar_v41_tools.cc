@@ -37,7 +37,7 @@ std::string SafeJSON(const picojson::value& value) {
 }
 // A constant as the template writes it; only a DSML terminator needs the escape.
 std::string ConstantJSON(const picojson::value& value) {
-  return Replace(value.serialize(false), kEndPrefix, "\\u003c" + kEndPrefix.substr(1));
+  return Replace(TemplateJSON(value, ", ", ": "), kEndPrefix, "\\u003c" + kEndPrefix.substr(1));
 }
 picojson::value Parse(const std::string& text) {
   picojson::value value;

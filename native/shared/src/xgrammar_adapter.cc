@@ -59,14 +59,6 @@ picojson::value ParseJSON(const std::string& text, const char* label) {
   return value;
 }
 
-// JSON with the separators a chat template writes and no other blanks.
-std::string ExactJSONSchemaToEBNF(const picojson::value& schema, bool strict, const picojson::value& separators) {
-  const auto& pair = separators.get<picojson::array>();
-  const auto item = pair.at(0).get<std::string>();
-  return xgrammar::SeparateItems(xgrammar::Grammar::FromJSONSchema(schema.serialize(false), false, std::nullopt,
-      std::make_pair(item, pair.at(1).get<std::string>()), strict).ToString(), item);
-}
-
 // Project-owned structural nodes: preserve strictness and blanks when
 // composing a response or tool schema with reasoning or tool alternatives.
 void ExpandResponseSchemas(picojson::value& node) {
@@ -97,7 +89,10 @@ void ExpandResponseSchemas(picojson::value& node) {
       if (form == nullptr) throw std::invalid_argument("template_tool_schema requires a known style");
       grammar = xgrammar::TemplateToolSchemaToEBNF(*form, schema->second, strict);
     } else if (auto separators = object.find("separators"); separators != object.end()) {
-      grammar = ExactJSONSchemaToEBNF(schema->second, strict, separators->second);
+      const auto& pair = separators->second.get<picojson::array>();
+      grammar = xgrammar::JSONSchemaToEBNF(schema->second, false, std::nullopt,
+          std::make_pair(pair.at(0).get<std::string>(), pair.at(1).get<std::string>()), strict, std::nullopt,
+          xgrammar::kTemplateJSON, false);
     } else {
       grammar = xgrammar::Grammar::FromJSONSchema(schema->second.serialize(false),
           true, std::nullopt, std::nullopt, strict, kJsonMaxWhitespaceCount).ToString();

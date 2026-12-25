@@ -54,8 +54,23 @@ std::string TemplateToolSchemaToEBNF(const TemplateToolForm& form, const picojso
 // blank, which is no valid grammar: write `empty` there.
 std::string CloseEmptyAlternative(std::string body, const std::string& empty);
 
-// Upstream writes ", " in the rules for untyped JSON values: put `item` there.
-std::string SeparateItems(std::string grammar, const std::string& item);
+// `value` as a template's JSON filter writes it; upstream's constants have no
+// blanks and 17 digits.
+std::string TemplateJSON(const picojson::value& value, const std::string& item, const std::string& pair);
+
+// JSON with the separators a chat template writes and no other blanks.
+constexpr auto kTemplateJSON = static_cast<JSONFormat>(16);
+class TemplateJSONConverter : public JSONSchemaConverter {
+ public:
+  TemplateJSONConverter(RefResolver resolver, std::pair<std::string, std::string> separators)
+      : JSONSchemaConverter(std::nullopt, separators, false, std::nullopt, std::move(resolver)),
+        separators_(std::move(separators)) {}
+ protected:
+  std::string GenerateConst(const ConstSpec&, const std::string&) override;
+  std::string GenerateEnum(const EnumSpec&, const std::string&) override;
+ private:
+  std::pair<std::string, std::string> separators_;
+};
 
 // Keep `markers` out of the strings inside JSON values: a parser that looks for
 // the closing tag would cut the value there. A model can still write such text

@@ -242,11 +242,25 @@ fn ernie_grammar_schema(parameters: &Value) -> Value {
     schema
 }
 
+/// `value` with the keys of all its objects sorted.
+fn sorted_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut sorted: Vec<_> = object.iter().map(|(key, value)| (key.clone(), sorted_keys(value))).collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(sorted.into_iter().collect())
+        }
+        Value::Array(values) => values.iter().map(sorted_keys).collect(),
+        other => other.clone(),
+    }
+}
+
 /// `schema` with its properties in the order of a template that sorts a call's
 /// arguments; with `nested`, also the objects inside them.
-fn sorted_properties(schema: &Value, nested: bool) -> Value {
+pub(super) fn sorted_properties(schema: &Value, nested: bool) -> Value {
     match schema {
         Value::Object(object) => Value::Object(object.iter().map(|(key, value)| (key.clone(), match (key.as_str(), value) {
+            ("enum" | "const", value) if nested => sorted_keys(value),
             ("enum" | "const" | "default" | "examples", value) => value.clone(),
             ("properties", Value::Object(properties)) => {
                 let mut sorted: Vec<_> = properties.iter().collect();
@@ -312,10 +326,16 @@ impl ToolConstraints {
                         decoder cannot tell apart under constrained decoding; give it one type", tool.name);
                 }
             }
-            let schema = if syntax == ToolSyntax::ErnieXml { sorted_properties(&ernie_grammar_schema(&tool.parameters), true) }
-                else if strict || syntax == ToolSyntax::MiniMaxXml { tool.parameters.clone() }
+            // The validator compares constant objects in key order, so it needs the template's order too.
+            let parameters = match syntax {
+                ToolSyntax::ErnieXml => sorted_properties(&tool.parameters, true),
+                ToolSyntax::InklingJson { sort_nested } => sorted_properties(&tool.parameters, sort_nested),
+                _ => tool.parameters.clone(),
+            };
+            let schema = if syntax == ToolSyntax::ErnieXml { ernie_grammar_schema(&parameters) }
+                else if strict || syntax == ToolSyntax::MiniMaxXml { parameters.clone() }
                 else { json!({"type":"object", "additionalProperties":true}) };
-            let validator = if strict { Some(super::constraints::compile_schema(&tool.parameters)
+            let validator = if strict { Some(super::constraints::compile_schema(&parameters)
                 .with_context(|| format!("invalid parameters for tool {}", tool.name))?) } else { None };
             validators.insert(tool.name.clone(), validator);
             let mut outcome = if optional_minimax_fallback {
@@ -336,11 +356,11 @@ impl ToolConstraints {
                             "required":["name","arguments"], "additionalProperties":false}},
                         "end":"<ctrl4>"})
                 }
-                ToolSyntax::InklingJson { sort_nested } => {
+                ToolSyntax::InklingJson { .. } => {
                     // xgrammar v0.2.3 widens multi-branch allOf to any JSON.
                     // Explicit parameter schemas are already validated as objects;
                     // only the absent-parameters {} default needs its native type.
-                    let args = if schema.get("type").is_none() { json!({"type":"object"}) } else { sorted_properties(&schema, sort_nested) };
+                    let args = if schema.get("type").is_none() { json!({"type":"object"}) } else { schema };
                     json!({"type":"tag",
                         "begin":format!("<|message_model|>{}<|content_invoke_tool_json|>", tool.name),
                         "content":{"type":"ds41_json_schema", "strict":true, "separators":[",", ":"], "json_schema":{
