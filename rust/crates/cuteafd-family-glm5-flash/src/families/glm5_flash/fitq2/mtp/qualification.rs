@@ -1,16 +1,16 @@
 //! Private TP2 replay with a live target and package-derived NextN execution sizes.
 use super::super::{DenseRank, ProcessOwners};
 use super::*;
-use crate::families::glm5_flash::{
-    EngineArgs, draft_cli_tests, engine::Allocator, open_selected, select_launch, speculate,
-    unit_check,
-};
+use crate::families::glm5_flash::{EngineArgs, select_launch};
+#[cfg(test)]
+use crate::families::glm5_flash::{draft_cli_tests, engine::Allocator, open_selected, unit_check};
+#[cfg(test)]
 use crate::shared::memory::TEST;
 use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
-use cuteafd_loader_placement::{
-    formats::fitq2::ExpertTileOrder,
-    plan::checkpoint::{CheckpointView, CoreView},
-};
+#[cfg(test)]
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
+use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, plan::checkpoint::CheckpointView};
+#[cfg(test)]
 use std::{env, path::PathBuf};
 
 fn plans(view: &CheckpointView) -> Result<([DenseRank<'_>; 2], DenseRank<'_>)> {
@@ -71,7 +71,7 @@ fn kit_args(extra: &[&str]) -> Result<EngineArgs> {
     Ok(args)
 }
 
-fn owners(
+pub(crate) fn owners(
     view: &CheckpointView,
     cfg: &GlmNextConfig,
     args: &EngineArgs,
@@ -215,11 +215,22 @@ pub(in crate::families::glm5_flash::fitq2) fn charge(
     for (name, n) in owners {
         add(&format!("expert.{name}"), device, n, Category::Drafter)?;
     }
-    for (name, n) in [
+    // The verify tap remains resident during both serving and replay.
+    add(
+        "verify_hidden",
+        device,
+        3 * cfg.hidden * 2,
+        Category::Workspace,
+    )?;
+    #[cfg(test)]
+    let inputs = [
         ("hidden", 32 * cfg.hidden * 2),
         ("tokens", 32 * 4),
         ("feedback", 4),
-    ] {
+    ];
+    #[cfg(not(test))]
+    let inputs = [("tokens", 64 * 4)];
+    for (name, n) in inputs {
         add(name, device, n, Category::Workspace)?;
         add(
             &format!("upload_{name}"),
@@ -283,6 +294,7 @@ fn run_device(prefill: &str, decode: &str) -> Result<()> {
     opened.with_engine(&args, |engine| replay(engine, kit, bytes, request, prompt))
 }
 
+#[cfg(test)]
 fn replay(
     engine: &crate::families::glm5_flash::engine::GlmfEngine<'_>,
     kit: &std::path::Path,
@@ -309,8 +321,15 @@ fn replay(
     let input = InputProjection::project(weights, operands, engine.programs, 64, request)?;
     ensure!(input.routed_decode == request.opt_in().routed);
     let package = kit.join("exl3/exl3-glmf-k4q4k6-fitq/rtx-tp1");
-    let projection =
-        kv::MlaProjection::from_input(weights, input, cfg, engine.programs, &package, 64, 64)?;
+    let projection = kv::MlaProjection::from_input(
+        weights,
+        input,
+        cfg,
+        engine.programs,
+        &package,
+        64,
+        kv::REPLAY_CAPACITY,
+    )?;
     let stream = engine.rank_stream(0);
     ensure!(
         projection.bytes() == bytes,
@@ -321,19 +340,7 @@ fn replay(
 
     let mut allocator = Allocator::for_engine(engine);
     let mut placement = allocator.admit(64)?;
-    let mut states = Vec::new();
-    let logits = engine
-        .prefill(
-            &mut placement,
-            prompt,
-            Some(&mut |layer, streams| {
-                if layer + 1 == cfg.layers {
-                    states = speculate::stream_mean(streams, 0, prompt.len(), cfg.hidden);
-                }
-                Ok(())
-            }),
-        )?
-        .context("missing target logits")?;
+    let (logits, mut states) = engine.nextn_replay_prompt(&mut placement, prompt)?;
     let mut anchor = pick(&logits)?;
     let mut serial = allocator.admit(64)?;
     let baseline = engine
@@ -418,13 +425,8 @@ fn replay(
             ensure!(proposals == propose()?, "NextN replay changed logits");
         }
         let input = [anchor, proposals.0.1, proposals.1.1];
-        states.clear();
-        let actual = engine.verify_spec_tapped(&mut placement, &input, &mut |layer, streams| {
-            if layer + 1 == cfg.layers {
-                states = speculate::stream_mean(streams, 0, input.len(), cfg.hidden);
-            }
-            Ok(())
-        })?;
+        let (actual, verified) = engine.nextn_replay_verify(&mut placement, &input)?;
+        states = verified;
         ensure!(
             actual.len() == input.len() * cfg.vocab_size && actual.iter().all(|v| v.is_finite())
         );
@@ -484,4 +486,236 @@ fn replay(
         "NextN TP2 {bytes:?} accepted={accepted}/20 exact generated IDs, logits and committed state {emitted:?}"
     );
     Ok(())
+}
+
+use crate::families::glm5_flash::engine::GlmfEngine;
+
+// One prediction comes directly from refreshing the verified suffix.
+// Only the second prediction needs an additional dense record.
+fn proposal_depth(keep: usize, shifted: usize, limit: usize) -> usize {
+    match kv::REPLAY_CAPACITY.checked_sub(keep + shifted) {
+        None => 0,
+        Some(0) => limit.min(1),
+        Some(_) => limit.min(2),
+    }
+}
+
+#[test]
+fn nextn_does_not_wrap_dense_history() {
+    let end = kv::REPLAY_CAPACITY;
+    assert_eq!(proposal_depth(end - 4, 3, 2), 2);
+    assert_eq!(proposal_depth(end - 3, 3, 2), 1);
+    assert_eq!(proposal_depth(end - 2, 3, 2), 0);
+    assert_eq!(proposal_depth(end, 1, 2), 0);
+    assert_eq!(proposal_depth(0, 1, 0), 0);
+}
+
+/// Single live request, exact-row verification. A fresh text prompt seeds
+/// the draft context. Only the accepted target suffix survives each round.
+pub(crate) struct Serving<'w, 'a> {
+    lane: kv::MlaLane<'w, 'w, 'a>,
+    stream: &'w Stream<'a>,
+    cfg: &'w GlmNextConfig,
+    hidden: Buffer,
+    ids: Allocation<'a>,
+    keep: usize,
+    owner: Option<u64>,
+    shifted: Vec<u32>,
+}
+
+impl<'w, 'a> Serving<'w, 'a> {
+    pub(crate) fn bind(
+        engine: &'w GlmfEngine<'a>,
+        args: &EngineArgs,
+        bytes: kv::MlaBytes,
+    ) -> Result<Self> {
+        let weights = engine.nextn.as_ref().context("NextN missing")?;
+        let stream = engine.rank_stream(0);
+        let cfg = &engine.cfg;
+        let operands = InputWeights::from_target(
+            weights,
+            Some(&engine.weights.head),
+            Embedding::Target(&engine.embedding),
+            cfg,
+        )?;
+        let input =
+            InputProjection::project(weights, operands, engine.programs, 64, args.fitq_decode)?;
+        let package = args
+            .native_lib
+            .parent()
+            .context("kit")?
+            .join("exl3/exl3-glmf-k4q4k6-fitq/rtx-tp1");
+        let projection = kv::MlaProjection::from_input(
+            weights,
+            input,
+            cfg,
+            engine.programs,
+            &package,
+            64,
+            kv::REPLAY_CAPACITY,
+        )?;
+        let lane = projection.bind(bytes, stream)?;
+        let ids = Allocation::new(
+            stream.device,
+            64 * 4,
+            crate::shared::memory::Tag::drafter_workspace("glmf/nextn/ids"),
+        )?;
+        // Reserve a full prompt tile even if the first upload is shorter.
+        // SAFETY: fresh rank-zero allocation used only on this stream.
+        stream.device.run(|| unsafe {
+            stream
+                .device
+                .library
+                .reserve_h2d_ordered(ids.buffer, stream.raw)
+        })?;
+        let hidden = engine
+            .nextn_hidden
+            .as_ref()
+            .context("NextN tap missing")?
+            .buffer;
+        tracing::info!(?bytes, "NextN TP2 qualification lane ready");
+        Ok(Self {
+            lane,
+            stream,
+            cfg,
+            hidden,
+            ids,
+            keep: 0,
+            owner: None,
+            shifted: Vec::new(),
+        })
+    }
+
+    fn upload(&self, ids: &[u32]) -> Result<Buffer> {
+        let stream = self.stream;
+        let raw = ids
+            .iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let dst = view(self.ids.buffer, 0, raw.len())?;
+        // SAFETY: live rank-zero scratch sized for one prompt tile.
+        let result = unsafe {
+            stream
+                .device
+                .library
+                .copy_h2d_reserved(dst, &raw, stream.raw)
+        };
+        stream.drain_or_abort("NextN ids");
+        result?;
+        Ok(dst)
+    }
+
+    pub(crate) fn fits_prompt(&self, len: usize) -> bool {
+        (1..kv::REPLAY_CAPACITY).contains(&len)
+    }
+
+    /// SAFETY: normalized contains this unit's live rows on the rank-zero stream.
+    /// The C1 scheduler keeps this lane exclusive across all chunks of a prompt.
+    pub(crate) unsafe fn seed_unit(
+        &mut self,
+        prompt: &[u32],
+        rows: std::ops::Range<usize>,
+        normalized: Buffer,
+    ) -> Result<()> {
+        ensure!(self.fits_prompt(prompt.len()) && !rows.is_empty() && rows.end <= prompt.len());
+        if rows.start == 0 {
+            self.keep = 0;
+            self.owner = None;
+        }
+        ensure!(self.keep == rows.start, "out-of-order NextN prompt rows");
+        let stream = self.stream;
+        stream.device.library.cuda_set_device(stream.device.id)?;
+        let stride = self.cfg.hidden * 2;
+        // A non-final unit consumes the next unit's first token. Only the
+        // final prompt row waits for sampling before it can be paired.
+        let stop = rows.end.min(prompt.len() - 1);
+        for tokens in prompt[rows.start + 1..stop + 1].chunks(64) {
+            let end = self.keep + tokens.len();
+            let slots = (self.keep as i64..end as i64).collect::<Vec<_>>();
+            let ids = self.upload(tokens)?;
+            let offset = (self.keep - rows.start) * stride;
+            let hidden = view(normalized, offset, tokens.len() * stride)?;
+            // SAFETY: each shifted ID is paired with the preceding normalized row.
+            let output = unsafe { self.lane.launch(self.keep, &slots, ids, hidden) };
+            stream.drain_or_abort("NextN prompt KV");
+            output?;
+            self.keep = end;
+        }
+        if rows.end == prompt.len() {
+            let last = view(normalized, (rows.len() - 1) * stride, stride)?;
+            // SAFETY: both buffers are live on rank zero. Slot reuse and the
+            // first proposal are ordered after this copy on the same stream.
+            unsafe {
+                stream
+                    .device
+                    .library
+                    .copy_d2d_async(self.hidden, last, stride, stream.raw)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_prompt(&mut self, id: u64, len: usize, first: u32) -> Result<()> {
+        ensure!(self.keep + 1 == len, "incomplete NextN prompt");
+        self.commit(id, &[first]);
+        tracing::info!(id, rows = self.keep, "NextN prompt KV seeded");
+        Ok(())
+    }
+
+    pub(crate) fn commit(&mut self, id: u64, tokens: &[u32]) {
+        self.owner = Some(id);
+        self.shifted.clear();
+        self.shifted.extend_from_slice(tokens);
+    }
+
+    pub(crate) fn propose(&mut self, id: u64, limit: usize) -> Result<Vec<u32>> {
+        if self.owner.take() != Some(id) {
+            self.keep = 0;
+            return Ok(Vec::new());
+        }
+        let n = self.shifted.len();
+        ensure!((1..=3).contains(&n));
+        let depth = proposal_depth(self.keep, n, limit);
+        if depth == 0 {
+            return Ok(Vec::new());
+        }
+        let slots = (self.keep as i64..(self.keep + n) as i64).collect::<Vec<_>>();
+        let stream = self.stream;
+        stream.device.library.cuda_set_device(stream.device.id)?;
+        let read = |output: Result<kv::NextNOutput>| -> Result<u32> {
+            stream.drain_or_abort("NextN logits");
+            let logits = output?.logits;
+            let size = self.cfg.vocab_size * 4;
+            let mut raw = vec![0; size];
+            stream.copy_d2h(
+                &mut raw,
+                view(
+                    logits,
+                    logits.bytes.checked_sub(size).context("short logits")?,
+                    size,
+                )?,
+            )?;
+            greedy_token(
+                self.cfg,
+                &raw.chunks_exact(4)
+                    .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let ids = self.upload(&self.shifted)?;
+        let hidden = view(self.hidden, 0, n * self.cfg.hidden * 2)?;
+        // SAFETY: only the previous verified prefix and its shifted IDs are live.
+        let first = read(unsafe { self.lane.launch(self.keep, &slots, ids, hidden) })?;
+        self.keep += n;
+        let mut tokens = vec![first];
+        if depth == 2 {
+            let ids = self.upload(&tokens)?;
+            // SAFETY: the previous refresh supplies the residual for this provisional row.
+            tokens.push(read(unsafe {
+                self.lane.launch_feedback(self.keep, self.keep as i64, ids)
+            })?);
+        }
+        Ok(tokens)
+    }
 }

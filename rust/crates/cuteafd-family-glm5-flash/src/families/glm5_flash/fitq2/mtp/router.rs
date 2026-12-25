@@ -199,7 +199,6 @@ pub(super) fn check_views(scratch: Buffer, cfg: &GlmNextConfig) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
 pub(super) fn replay_bytes(cfg: &GlmNextConfig, rows: usize) -> Result<usize> {
     Ok(Layout::new(rows, cfg.hidden, cfg.experts, cfg.topk)?.bytes)
 }

@@ -228,13 +228,10 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     let inventory = CoreInventory::for_decode(cfg, &headers, decode.core)?;
     inventory.check_decode_body(decode.core)?;
     let devices = [args.device, peer];
-    #[cfg(test)]
     let draft_home = args.nextn_replay.map(|_| 0);
-    #[cfg(not(test))]
-    let draft_home = None;
+
     let (admitted, plans, workers) = if world == 0 {
         let local = |process: ProcessOwners| -> Result<_> {
-            #[cfg(test)]
             if let Some(bytes) = args.nextn_replay {
                 let decode = args.fitq_decode;
                 use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;

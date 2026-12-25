@@ -2,8 +2,7 @@
 //! next-token embeddings and target hidden rows, both BF16.
 mod index;
 pub mod kv;
-#[cfg(test)]
-pub(super) mod qualification;
+pub(crate) mod qualification;
 mod router;
 mod selection;
 #[cfg(test)]
@@ -38,7 +37,6 @@ enum Eh<'w, 'a, T, N = DraftProjections<'a>> {
 
 enum Embedding<'w, 'a> {
     Local(&'w Allocation<'a>),
-    #[cfg(test)]
     Target(&'w crate::shared::token_io::TokenEmbedding<'a>),
 }
 
@@ -216,7 +214,6 @@ impl<'w, 'a> InputWeights<'w, 'a> {
                     && cfg.vocab_size.checked_mul(row_bytes) == Some(table.buffer.bytes),
                 "invalid MTP target embedding"
             ),
-            #[cfg(test)]
             Embedding::Target(table) => ensure!(
                 table.placement() == crate::shared::token_io::EmbedPlacement::Gpu
                     && table.supports_live_gather()

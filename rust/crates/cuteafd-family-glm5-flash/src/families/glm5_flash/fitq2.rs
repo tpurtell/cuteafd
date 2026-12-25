@@ -493,7 +493,6 @@ pub fn load_local_with_mtp<'a>(
     })
 }
 
-#[cfg(test)]
 pub(super) fn mount_nextn<'a>(device: Device<'a>, view: &CheckpointView) -> Result<DenseWeights<'a>> {
     use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
     let draft = DenseRank::mtp(view, ExpertTileOrder::InputMajor)?;

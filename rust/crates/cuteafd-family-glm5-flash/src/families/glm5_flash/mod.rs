@@ -97,7 +97,6 @@ use std::time::Instant;
 /// What every GLM 5.3 Flash command needs to stand up the engine.
 #[derive(Debug, Clone, clap::Args)]
 pub struct EngineArgs {
-    #[cfg(test)]
     #[arg(skip)]
     nextn_replay: Option<fitq2::mtp::kv::MlaBytes>,
     #[command(flatten)]
@@ -4339,8 +4338,9 @@ impl Opened {
         }
         engine.bind_expert_homes(placement, &spark_layers, args.skip_experts)?;
         engine.log_input_rotations()?;
-        #[cfg(test)]
         if args.nextn_replay.is_some() {
+            engine.nextn_hidden = Some(crate::shared::memory::device::Allocation::new(devices[0],
+                self.cfg.hidden * 3 * 2, crate::shared::memory::Tag::drafter_workspace("glmf/nextn/hidden"))?);
             engine.nextn = Some(fitq2::mount_nextn(devices[0], &self.view)?);
         }
         finish_loading(&self.library, &mut engine, |engine| {
