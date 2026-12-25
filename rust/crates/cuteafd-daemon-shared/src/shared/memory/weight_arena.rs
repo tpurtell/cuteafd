@@ -597,6 +597,7 @@ impl ExpectedCoverage {
 }
 
 pub struct LoadingArena<'a> {
+    tag: ArenaTag<arena_class::Immutable>,
     allocation: Allocation<'a>,
     layout: ArenaLayout,
     expected: ExpectedCoverage,
@@ -607,6 +608,7 @@ pub struct LoadingArena<'a> {
 /// Post-Done owner: semantic checks and descriptor uploads may now run, but
 /// execution still cannot borrow a published view until initialization succeeds.
 pub struct DeliveredArena<'a> {
+    tag: ArenaTag<arena_class::Immutable>,
     allocation: Allocation<'a>,
     layout: ArenaLayout,
     validation: Vec<u8>,
@@ -614,6 +616,7 @@ pub struct DeliveredArena<'a> {
 }
 
 pub struct ReadyArena<'a> {
+    tag: ArenaTag<arena_class::Immutable>,
     allocation: Allocation<'a>,
     layout: ArenaLayout,
 }
@@ -671,6 +674,7 @@ impl<'a> LoadingArena<'a> {
         if initialized.is_err() { device.library.quarantine_module_after_failed_drain(); }
         initialized?;
         Ok(Self {
+            tag,
             allocation,
             layout,
             expected,
@@ -744,6 +748,7 @@ impl<'a> LoadingArena<'a> {
             "rank Done before all planned bytes completed"
         );
         Ok(DeliveredArena {
+            tag: self.tag,
             allocation: self.allocation,
             layout: self.layout,
             validation: self.validation,
@@ -827,6 +832,7 @@ impl<'a> DeliveredArena<'a> {
     ) -> Result<ReadyArena<'a>> {
         initialize(&self)?;
         Ok(ReadyArena {
+            tag: self.tag,
             allocation: self.allocation,
             layout: self.layout,
         })
@@ -837,7 +843,9 @@ impl<'a> ReadyArena<'a> {
     /// Reuse the verified named backing for the same execution views as a mount.
     pub(crate) fn into_weights(self, tag: ArenaTag<arena_class::Immutable>) -> Result<DeviceWeightArena<'a>> {
         let layout = self.layout.weights.context("push arena has no named weights")?;
-        ensure!(self.allocation.tag() == Some(tag.tag()), "push weight arena tag mismatch");
+        // A GB10 arena can span a display carveout and a device tail. The
+        // base address identifies the physical carveout in the ledger.
+        ensure!(self.tag.tag() == tag.tag(), "push weight arena tag mismatch");
         Ok(DeviceArena { layout, allocation: std::rc::Rc::new(self.allocation), tag })
     }
 
@@ -1007,14 +1015,23 @@ mod tests {
         // 3. Spark push LoadingArena (e.g., Qwen4 MoE push / EXL3 push / FP8 push) consumes carveout,
         //    refuses destinations into the pad, and frees the full rounded range on drop.
         attic::install(make_lease(slice as u64)?);
-        let push_layout = ArenaLayout::new([logical], logical)?;
-        let loading = LoadingArena::new(device, push_layout, expected(logical as u64)?,
-            ArenaTag::experts("experts/spark-qwen4moe-push"))?;
+        let push_layout = ArenaLayout::new([logical], logical)?.with_weights(
+            WeightArenaLayout::new("experts/spark-push-test", [("layer.0".into(), logical)])?,
+        )?;
+        let push_tag = ArenaTag::experts("experts/spark-qwen4moe-push");
+        let mut loading = LoadingArena::new(device, push_layout.clone(), expected(logical as u64)?, push_tag)?;
         assert_eq!(attic::pending_bytes(), 0);
         assert_eq!(fixture.carveout_stats(&library)?, (rounded, slice, rounded - slice, rounded, 1));
         assert!(loading.destination(0, logical).is_ok());
         assert!(loading.destination(logical, 256).is_err(), "push destination must not write into pad");
-        drop(loading);
+        loading.copied(0, logical as u64)?;
+        let weights = loading.done()?.initialize(|_| Ok(()))?.into_weights(push_tag)?;
+        assert_eq!(weights.tag(), push_tag.tag());
+        assert!(weights.view("layer.0", logical).is_ok());
+        drop(weights);
+        let empty = LoadingArena::new(device, push_layout, expected(0)?, push_tag)?;
+        let ready = empty.done()?.initialize(|_| Ok(()))?;
+        assert!(ready.into_weights(ArenaTag::experts("experts/spark-other")).is_err());
         assert_eq!(fixture.carveout_stats(&library)?, (rounded, slice, rounded - slice, rounded, 0));
 
         // 4. Native carveout allocation failure falls back cleanly to ordinary device memory and releases lease.
