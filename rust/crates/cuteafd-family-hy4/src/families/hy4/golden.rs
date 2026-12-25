@@ -6,12 +6,12 @@
 use super::cache::Hy4Placement;
 use super::execution::Hy4Engine;
 use crate::families::hy4_common::golden::{
-    check_target_logits, digest_f32, exact_rows, load_published_reference, read_u32_bin, score_window_direct_tail, target_diff,
+    Panel, PublishedRun, report_verdict, check_target_logits, digest_f32, exact_rows, load_published_reference, read_u32_bin, score_window_direct_tail, target_diff,
 };
 use crate::shared::golden_scores::{scored_nll, ReferenceRows};
 use crate::shared::memory::device::Device;
 use anyhow::{ensure, Context, Result};
-use cuteafd_bench::{fidelity, fidelity_dataset, fidelity_precision, reference::{Fidelity, Reference}};
+use cuteafd_bench::{fidelity, fidelity_dataset, reference::{Fidelity, Reference}};
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_hy4::families::hy4::Hy4Config;
@@ -173,48 +173,13 @@ fn check_qualification(args: &GoldenArgs) -> Result<()> {
 
 fn fidelity_run(args: &GoldenArgs, reference: &Reference, score: Fidelity, unit: usize,
     decode_rows: usize, seconds: f64) -> Result<fidelity::Run> {
-    let model = cuteafd_api::openai::snapshot_model_id(&args.snapshot)
-        .unwrap_or_else(|| args.snapshot.display().to_string());
-    let view = args.attention.core_view.name();
-    let precision = fidelity_precision::resolve(&model, Some(&args.snapshot),
-        &serde_json::json!([{"name": "core-view", "value": view}]), &reference.checkpoint, None)?;
-    // Only the complete panel is eligible for paired full-tier prefill comparisons.
-    let scored: std::collections::HashSet<_> = score.records.iter()
-        .map(|row| (row.window.as_str(), row.position)).collect();
-    ensure!(scored.len() == score.records.len(), "duplicate Hy4 fidelity rows");
-    let full = reference.windows.iter().all(|w|
-        w.positions.iter().all(|p| scored.contains(&(w.id.as_str(), p.pos))));
-    Ok(fidelity::Run {
-        schema: "cuteafd.fidelity.run/2".into(), arm: view.into(), checkpoint: model,
-        family: Some("hy4".into()), set_sha256: reference.set_sha256.clone(),
-        reference_sha256: fidelity_dataset::HY4_FULL_MANIFEST_SHA256.into(), tier: if full { "full" } else { "quick" }.into(),
-        path_shape: if args.decode { "decode-shaped" } else { "prefill-shaped" }.into(),
-        kl_kind: "reference-top1024-plus-tail".into(), verify_rows: args.decode.then_some(decode_rows),
-        dataset: Some(serde_json::json!({"repository": fidelity_dataset::REPOSITORY,
-            "revision": fidelity_dataset::HY4_FULL_REVISION, "config": fidelity_dataset::HY4_FULL_CONFIG,
-            "qualification": "reference"})),
-        reference_selection: None, standard_balance: None, engine: "hy4-native".into(),
-        settings: serde_json::json!({"core_view": view, "mla_kv_cache": args.kv_cache.label(),
+    PublishedRun {
+        panel: Panel::Hy4, snapshot: &args.snapshot, view: args.attention.core_view,
+        verify_rows: args.decode.then_some(decode_rows),
+        settings: serde_json::json!({"core_view": args.attention.core_view.name(), "mla_kv_cache": args.kv_cache.label(),
             "decode_rows": decode_rows, "prefill_units": unit, "prefill_waves": args.prefill_waves,
             "decode": args.decode, "decode_graphs": args.decode_graphs}),
-        seconds, score, floor_top1: reference.expect.top1_min, floor_kl: reference.expect.kl_max,
-        precision: Some(precision), tripwire_expect: reference.expect.tripwires.clone(),
-    })
-}
-
-fn report_verdict(args: &GoldenArgs, run: fidelity::Run) -> Result<()> {
-    let decision = fidelity::verdict(&run);
-    println!("hy4-golden generated-row verdict positions={} pass={} reasons={:?}",
-        decision.generated.positions, decision.pass, decision.reasons);
-    if let Some(dir) = &args.save_logits {
-        std::fs::create_dir_all(dir)?;
-        std::fs::write(dir.join("fidelity.json"),
-            serde_json::to_vec(&serde_json::json!({"run": run, "verdict": decision}))?)?;
-    }
-    if args.nll {
-        ensure!(decision.pass, "hy4-golden generated-row fidelity verdict failed: {:?}", decision.reasons);
-    }
-    Ok(())
+    }.score(reference, score, seconds)
 }
 
 pub async fn run_golden(args: GoldenArgs) -> Result<()> {
@@ -299,12 +264,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         .max(max_resume);
     let unit = args.prefill_units.unwrap_or(max_seq).min(4096);
     if let Some(precision) = qualification {
-        let minimum = match precision {
-            mul1_prefill::Precision::A8 => 1,
-            mul1_prefill::Precision::A16 => mul1_prefill::ROUTE_MIN_ROWS,
-        };
-        ensure!(max_seq.min(unit) >= minimum,
-            "Hy4 qualification prompts are too short to run {precision:?} MUL1 prefill");
+        crate::families::hy4_common::golden::check_mul1_prompt(precision, max_seq, unit)?;
         if args.check_headers {
             return check_headers_only(&args, &checkpoint, &cfg);
         }
@@ -1062,7 +1022,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             }
             if args.nll || args.save_logits.is_some() {
                 let reference = published.as_ref().context("missing Hy4 published reference")?;
-                report_verdict(&args, fidelity_run(&args, reference, agg, unit, decode_rows,
+                report_verdict("hy4-golden", args.save_logits.as_deref(), args.nll, fidelity_run(&args, reference, agg, unit, decode_rows,
                     started.elapsed().as_secs_f64())?)?;
             }
         }
@@ -1166,7 +1126,7 @@ mod tests {
             let run = super::fidelity_run(&args, &reference, super::Fidelity::default(), 2048, 64, 0.)?;
             assert_eq!(run.settings["core_view"], view);
             assert_eq!(run.precision.as_ref().unwrap().expert_bpw, 4.);
-            assert!(super::report_verdict(&args, run).unwrap_err().to_string().contains("no generated rows"));
+            assert!(super::report_verdict("hy4-golden", args.save_logits.as_deref(), args.nll, run).unwrap_err().to_string().contains("no generated rows"));
             let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("fidelity.json"))?)?;
             assert_eq!(report["verdict"]["pass"], false);
         }

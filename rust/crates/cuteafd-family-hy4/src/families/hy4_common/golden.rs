@@ -1,6 +1,8 @@
 //! Shared golden scoring and binary-reading helpers for `hy4-golden` and `hy4f-golden`.
 use anyhow::{ensure, Context, Result};
 use super::spark_census;
+use cuteafd_bench::{fidelity, fidelity_dataset, fidelity_precision, reference::{Fidelity, Reference}};
+use cuteafd_loader_placement::plan::checkpoint::CoreView;
 
 use crate::shared::{
     dense_trellis::mul1_prefill::PREFIX,
@@ -11,6 +13,77 @@ use cuteafd_ffi::{programs::Programs, NativeLibrary};
 use cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill;
 use cuteafd_loader_placement::formats::{mul1_prefill::Precision, trellis_core::CoreWeightLayout};
 use std::{collections::BTreeMap, path::Path};
+
+pub(crate) fn check_mul1_prompt(precision: Precision, longest: usize, unit: usize) -> Result<()> {
+    let minimum = match precision {
+        Precision::A8 => 1,
+        Precision::A16 => cuteafd_loader_placement::formats::mul1_prefill::ROUTE_MIN_ROWS,
+    };
+    ensure!(longest.min(unit) >= minimum,
+        "Hy4 qualification prompts are too short to run {precision:?} MUL1 prefill");
+    Ok(())
+}
+
+pub(crate) enum Panel { Hy4, Flash }
+
+pub(crate) struct PublishedRun<'a> {
+    pub panel: Panel,
+    pub snapshot: &'a Path,
+    pub view: CoreView,
+    pub settings: serde_json::Value,
+    pub verify_rows: Option<usize>,
+}
+
+impl PublishedRun<'_> {
+    pub(crate) fn score(self, reference: &Reference, score: Fidelity, seconds: f64) -> Result<fidelity::Run> {
+        use fidelity_dataset::{HY4_REVISION, HY4_CONFIG, HY4_MANIFEST_SHA256,
+            HY4_FULL_REVISION, HY4_FULL_CONFIG, HY4_FULL_MANIFEST_SHA256};
+        let (family, revision, config, manifest) = match self.panel {
+            Panel::Hy4 => ("hy4", HY4_FULL_REVISION, HY4_FULL_CONFIG, HY4_FULL_MANIFEST_SHA256),
+            Panel::Flash => ("hy4_flash", HY4_REVISION, HY4_CONFIG, HY4_MANIFEST_SHA256),
+        };
+        let model = cuteafd_api::openai::snapshot_model_id(self.snapshot)
+            .unwrap_or_else(|| self.snapshot.display().to_string());
+        let view = self.view.name();
+        let precision = fidelity_precision::resolve(&model, Some(self.snapshot),
+            &serde_json::json!([{"name": "core-view", "value": view}]), &reference.checkpoint, None)?;
+        // Only the complete panel is eligible for paired full-tier prefill comparisons.
+        let scored: std::collections::HashSet<_> = score.records.iter()
+            .map(|row| (row.window.as_str(), row.position)).collect();
+        ensure!(scored.len() == score.records.len(), "duplicate Hy4 fidelity rows");
+        let full = reference.windows.iter().all(|w|
+            w.positions.iter().all(|p| scored.contains(&(w.id.as_str(), p.pos))));
+        Ok(fidelity::Run {
+            schema: "cuteafd.fidelity.run/2".into(), arm: view.into(), checkpoint: model,
+            family: Some(family.into()), set_sha256: reference.set_sha256.clone(),
+            reference_sha256: manifest.into(), tier: if full { "full" } else { "quick" }.into(),
+            path_shape: if self.verify_rows.is_some() { "decode-shaped" } else { "prefill-shaped" }.into(),
+            kl_kind: "reference-top1024-plus-tail".into(), verify_rows: self.verify_rows,
+            dataset: Some(serde_json::json!({"repository": fidelity_dataset::REPOSITORY,
+                "revision": revision, "config": config,
+                "qualification": "reference"})),
+            reference_selection: None, standard_balance: None, engine: format!("{family}-native"),
+            settings: self.settings,
+            seconds, score, floor_top1: reference.expect.top1_min, floor_kl: reference.expect.kl_max,
+            precision: Some(precision), tripwire_expect: reference.expect.tripwires.clone(),
+        })
+    }
+}
+
+pub(crate) fn report_verdict(command: &str, save: Option<&Path>, enforce: bool, run: fidelity::Run) -> Result<()> {
+    let decision = fidelity::verdict(&run);
+    println!("{command} generated-row verdict positions={} pass={} reasons={:?}",
+        decision.generated.positions, decision.pass, decision.reasons);
+    if let Some(dir) = save {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("fidelity.json"),
+            serde_json::to_vec(&serde_json::json!({"run": run, "verdict": decision}))?)?;
+    }
+    if enforce {
+        ensure!(decision.pass, "{command} generated-row fidelity verdict failed: {:?}", decision.reasons);
+    }
+    Ok(())
+}
 
 /// Golden runners have no serving pool solver. Use placement's exact per-rank
 /// admission and measure the route modules before any expert or target weights.
