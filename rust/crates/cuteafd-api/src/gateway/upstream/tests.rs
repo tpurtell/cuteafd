@@ -357,7 +357,7 @@ fn structured_capabilities_are_opt_in_and_pcm16_is_wrapped_as_wav() {
     turn.tools.push(ToolSpec { name:"f".into(),description:None,parameters:json!({"type":"object"}),strict:true });
     assert_eq!(upstream.map_request(&turn).unwrap_err().param.as_deref(),Some("tools"));
     turn.tools.clear();
-    turn.items.push(Item::Message { role:Role::User,content:vec![Part::Audio { format:"pcm16".into(),data:STANDARD.encode([1,0,2,0]) }] });
+    turn.items.push(Item::Message { role:Role::User,content:vec![Part::Audio { format:"pcm16".into(),data:STANDARD.encode([1,0,2,0]),transcript:None }] });
     let request = upstream.map_request(&turn).unwrap();
     let audio = &request["messages"][1]["content"][0]["input_audio"];
     assert_eq!(audio["format"],"wav");
@@ -366,7 +366,7 @@ fn structured_capabilities_are_opt_in_and_pcm16_is_wrapped_as_wav() {
     assert_eq!(&wav[8..16],b"WAVEfmt ");
     assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()),24000);
     assert_eq!(&wav[44..],&[1,0,2,0]);
-    turn.items.push(Item::Message { role:Role::User,content:vec![Part::Audio { format:"pcm16".into(),data:STANDARD.encode([1]) }] });
+    turn.items.push(Item::Message { role:Role::User,content:vec![Part::Audio { format:"pcm16".into(),data:STANDARD.encode([1]),transcript:None }] });
     assert_eq!(upstream.map_request(&turn).unwrap_err().param.as_deref(),Some("audio"));
 }
 #[tokio::test]

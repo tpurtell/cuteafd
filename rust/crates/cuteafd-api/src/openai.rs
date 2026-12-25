@@ -203,6 +203,10 @@ pub struct GatewayMount {
     /// Tokenizer snapshot for exact `count_tokens`.
     pub snapshot: Option<std::path::PathBuf>,
     pub search: Option<Arc<dyn crate::gateway::SearchProvider>>,
+    /// Streaming speech-to-text transcriber for `/v1/realtime` input audio.
+    pub transcriber: Option<Arc<dyn crate::gateway::Transcriber>>,
+    /// Streaming text-to-speech synthesizer for `/v1/realtime` audio output.
+    pub synthesizer: Option<Arc<dyn crate::gateway::Synthesizer>>,
     /// Refuses gateway turns while the in-server benchmark owns the engine.
     pub gate: Option<crate::gateway::TurnGate>,
     /// Which browser origins may open Responses/Realtime sockets.
@@ -213,6 +217,8 @@ impl std::fmt::Debug for GatewayMount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GatewayMount").field("models", &self.models).field("snapshot", &self.snapshot)
             .field("search", &self.search.as_ref().map(|s| s.name().to_owned()))
+            .field("transcriber", &self.transcriber.is_some())
+            .field("synthesizer", &self.synthesizer.is_some())
             .field("gate", &self.gate.is_some()).finish()
     }
 }
@@ -679,6 +685,8 @@ pub(crate) fn router_for_model_with_sessions(
             gateway.sessions = sessions;
         }
         if let Some(search) = &mount.search { gateway = gateway.with_search(search.clone()); }
+        if let Some(transcriber) = &mount.transcriber { gateway = gateway.with_transcriber(transcriber.clone()); }
+        if let Some(synthesizer) = &mount.synthesizer { gateway = gateway.with_synthesizer(synthesizer.clone()); }
         let gate = mount.gate.clone();
         gateway.gate = gate.clone();
         gateway.origins = mount.origins.clone();

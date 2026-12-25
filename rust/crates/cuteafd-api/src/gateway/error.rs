@@ -33,6 +33,8 @@ pub struct GatewayError {
     pub message: String,
     /// The request field at fault, when known (OpenAI `param`).
     pub param: Option<String>,
+    /// Structured error code, when known (OpenAI `error.code`).
+    pub code: Option<String>,
     /// HTTP status an upstream returned, preserved for pass-through.
     pub upstream_status: Option<u16>,
     /// `Retry-After`: when a refused request may be sent again, if known.
@@ -43,7 +45,7 @@ pub struct GatewayError {
 
 impl GatewayError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: bounded(message.into()), param: None, upstream_status: None, retry_after: None, too_long: None }
+        Self { kind, message: bounded(message.into()), param: None, code: None, upstream_status: None, retry_after: None, too_long: None }
     }
     pub fn invalid(message: impl Into<String>) -> Self { Self::new(ErrorKind::InvalidRequest, message) }
     pub fn unsupported(message: impl Into<String>) -> Self { Self::new(ErrorKind::Unsupported, message) }
@@ -51,6 +53,7 @@ impl GatewayError {
     pub fn upstream(message: impl Into<String>) -> Self { Self::new(ErrorKind::Upstream, message) }
     pub fn internal(message: impl Into<String>) -> Self { Self::new(ErrorKind::Internal, message) }
     pub fn with_param(mut self, param: impl Into<String>) -> Self { self.param = Some(param.into()); self }
+    pub fn with_code(mut self, code: impl Into<String>) -> Self { self.code = Some(code.into()); self }
 
     pub fn status(&self) -> u16 {
         if let (ErrorKind::Upstream, Some(status)) = (self.kind, self.upstream_status) {
@@ -124,12 +127,12 @@ impl GatewayError {
     }
     /// OpenAI error body: `{"error":{"message","type","param","code"}}`.
     pub fn openai_body(&self) -> serde_json::Value {
-        let code = match self.kind {
+        let code = self.code.as_deref().or(match self.kind {
             ErrorKind::NotFound if self.param.as_deref() == Some("model") => Some("model_not_found"),
             ErrorKind::Authentication => Some("invalid_api_key"),
             ErrorKind::Unsupported => Some("unsupported_value"),
             _ => None,
-        };
+        });
         serde_json::json!({"error": {"message": self.message, "type": self.openai_type(), "param": self.param, "code": code}})
     }
     pub fn anthropic_response(&self) -> axum::response::Response {

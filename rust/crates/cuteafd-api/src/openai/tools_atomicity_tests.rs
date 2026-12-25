@@ -200,6 +200,8 @@ fn profile_with_gateway(name: &str, encoding: ModelEncoding) -> ModelProfile {
         models: crate::gateway::ModelMap::single(name),
         snapshot: None,
         search: None,
+        transcriber: None,
+        synthesizer: None,
         gate: None,
         origins: Default::default(),
     }));

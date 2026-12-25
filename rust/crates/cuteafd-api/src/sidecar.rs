@@ -148,6 +148,8 @@ impl SidecarEntry {
                 models: model_map,
                 snapshot,
                 search: None,
+                transcriber: None,
+                synthesizer: None,
                 gate: None,
                 origins: Default::default(),
             }));
@@ -1077,6 +1079,8 @@ mod tests {
             models: ModelMap::official_names(PRIMARY_ID),
             snapshot: None,
             search: None,
+            transcriber: None,
+            synthesizer: None,
             gate: None,
             origins: Default::default(),
         }));
@@ -1507,6 +1511,8 @@ mod tests {
             models: ModelMap::single(PRIMARY_ID),
             snapshot: None,
             search: None,
+            transcriber: None,
+            synthesizer: None,
             gate: None,
             origins: Default::default(),
         }));
@@ -1654,6 +1660,8 @@ mod tests {
             models,
             snapshot: None,
             search: None,
+            transcriber: None,
+            synthesizer: None,
             gate: None,
             origins: Default::default(),
         }));
@@ -1736,6 +1744,8 @@ mod tests {
             models: ModelMap::official_names(PRIMARY_ID),
             snapshot: None,
             search: None,
+            transcriber: None,
+            synthesizer: None,
             gate: Some(gate),
             origins: Default::default(),
         }));

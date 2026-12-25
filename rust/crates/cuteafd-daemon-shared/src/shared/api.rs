@@ -442,6 +442,8 @@ impl ApiPolicy {
             let snapshot = Some(snapshot.to_path_buf());
             profile.gateway = Some(Arc::new(cuteafd_api::openai::GatewayMount { models, snapshot,
                 search: policy.search.clone(),
+                transcriber: None,
+                synthesizer: None,
                 gate: self.bench.then(|| cuteafd_bench::http::gate(cuteafd_bench::Bench::global())),
                 origins: cuteafd_api::gateway::OriginPolicy { key: self.key.clone(), allowed: policy.allowed_origins.clone() } }));
         }

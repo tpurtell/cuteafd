@@ -33,7 +33,12 @@ pub enum Part {
     Text { text: String },
     Image { source: ImageSource, #[serde(default, skip_serializing_if = "Option::is_none")] detail: Option<String> },
     /// Base64 audio (`format`: `wav`, `mp3`, `pcm16` at 24 kHz mono, ...).
-    Audio { format: String, data: String },
+    Audio {
+        format: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<String>,
+    },
     /// A document/file the backend cannot read natively; front ends may
     /// flatten it to text first.
     File { name: Option<String>, media_type: Option<String>, data: String },

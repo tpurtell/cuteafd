@@ -89,6 +89,8 @@ async fn main() -> anyhow::Result<()> {
         models: ModelMap::single("course"),
         snapshot: None,
         search: None,
+        transcriber: None,
+        synthesizer: None,
         gate: None,
         origins: Default::default(),
     }));
