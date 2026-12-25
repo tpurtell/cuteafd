@@ -214,6 +214,13 @@ fn calls_parse_with_schema_types_and_wrapping_newlines() {
 }
 
 #[test]
+fn a_python_none_is_null_unless_the_parameter_is_text() {
+    let text = "<tool_call>\n<function=search>\n<parameter=limit>\nNone\n</parameter>\n<parameter=note>\nNone\n</parameter>\n</function>\n</tool_call>";
+    let projection = parse_everywhere(&options(false, Some(tools())), text);
+    assert_eq!(projection.calls, vec![("search".into(), json!({"limit": null, "note": "None"}))]);
+}
+
+#[test]
 fn template_rendered_calls_round_trip() {
     // The assistant turn the checkpoint template renders from tool_calls (golden tool_calls_and_results).
     let case = goldens().into_iter().find(|case| case["name"] == "tool_calls_and_results").unwrap();

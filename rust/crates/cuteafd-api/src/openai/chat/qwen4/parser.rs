@@ -646,13 +646,15 @@ fn excerpt(text: &str) -> String {
     }
 }
 
-/// A non-string parameter: JSON, else `true`/`false` in any case, else the text.
+/// A non-string parameter: JSON, else `true`/`false` in any case or the `None`
+/// that some templates write, else the text.
 fn typed_value(raw: &str) -> Value {
     let trimmed = raw.trim();
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) { return value; }
     match trimmed.to_ascii_lowercase().as_str() {
         "true" => Value::Bool(true),
         "false" => Value::Bool(false),
+        _ if trimmed == "None" => Value::Null,
         _ => Value::String(raw.to_owned()),
     }
 }
