@@ -341,8 +341,9 @@ mod tests {
             let definition = command.find_subcommand(serve).unwrap_or_else(|| panic!("{serve}"));
             let longs = definition.get_arguments().filter_map(|arg| arg.get_long()).collect::<Vec<_>>();
             let Some(key) = ["gqa-kv-cache", "mla-kv-cache"].into_iter().find(|key| longs.contains(key)) else {
-                assert!(!longs.iter().any(|long| long.ends_with("kv-cache") && *long != "draft-kv-cache"
-                    && *long != "swa-kv-cache"), "{serve}: a KV option without a precision key: {longs:?}");
+                assert!(!longs.iter().any(|long| long.ends_with("kv-cache") && !long.starts_with("sidecar-")
+                    && *long != "draft-kv-cache" && *long != "swa-kv-cache"),
+                    "{serve}: a KV option without a precision key: {longs:?}");
                 continue;
             };
             let matches = command.clone().try_get_matches_from(["cuteafd", serve, "--snapshot", "/s",

@@ -753,7 +753,10 @@ fn publish<E: Encoder, M: Clone + Default>(stats: &Mutex<serde_json::Value>, req
     // Sampled once, outside the stats lock, after the first request retires so a
     // settled device is measured rather than a partial decode step. Silent when
     // the family publishes no reconciliation provenance or inside a sidecar scope.
-    if requests > 0 && !console::is_sidecar_scope() {
+    if console::is_sidecar_scope() {
+        return;
+    }
+    if requests > 0 {
         static FIRST: std::sync::Once = std::sync::Once::new();
         crate::shared::probe::first_request(&FIRST, requests, || crate::shared::memory_report::reconcile::capture("first_request"));
     }
