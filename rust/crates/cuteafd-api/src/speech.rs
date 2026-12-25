@@ -118,6 +118,16 @@ pub struct SpeechChunk {
     pub hit_max_frames: bool,
 }
 
+impl SpeechChunk {
+    /// All raw and compressed speech encoders consume native mono PCM16.
+    pub fn check_native_rate(self) -> Result<Self, SpeechError> {
+        if self.sample_rate != SPEECH_SAMPLE_RATE {
+            return Err(SpeechError::Internal("unexpected speech sample rate".into()));
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SpeechError {
     BadRequest { param: &'static str, message: String },
@@ -679,6 +689,16 @@ mod tests {
         };
         f(&mut r);
         r
+    }
+
+    #[test]
+    fn only_native_pcm_can_enter_speech_encoders() {
+        let chunk = SpeechChunk {
+            pcm_i16: vec![1], sample_rate: 8000, text_tokens: 0,
+            codec_frames: 1, hit_max_frames: false,
+        };
+        assert!(matches!(chunk.clone().check_native_rate(), Err(SpeechError::Internal(_))));
+        assert!(SpeechChunk { sample_rate: SPEECH_SAMPLE_RATE, ..chunk }.check_native_rate().is_ok());
     }
 
     #[test]

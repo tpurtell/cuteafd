@@ -8,6 +8,9 @@ use tokio::{
     sync::Semaphore,
 };
 
+// Bound PCM buffers as well as child processes. Start the deadline before
+// requesting synthesis so a stalled queue cannot monopolize these slots.
+const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(600);
 static SLOTS: Semaphore = Semaphore::const_new(4);
 const MAX_SAMPLES: usize = 600 * SPEECH_SAMPLE_RATE as usize;
 const MAX_BYTES: usize = 32 << 20;
@@ -40,16 +43,29 @@ pub(super) async fn synthesize(
     let _permit = SLOTS
         .try_acquire()
         .map_err(|_| SpeechError::Unavailable("speech encoders busy".into()))?;
+    let pcm = tokio::time::timeout(SYNTHESIS_TIMEOUT, collect_pcm(backend, request, usage))
+        .await
+        .map_err(|_| SpeechError::Unavailable("speech synthesis timed out".into()))??;
+    tokio::time::timeout(Duration::from_secs(30), encode(codec, &pcm))
+        .await
+        .map_err(|_| SpeechError::Unavailable("speech encoding timed out".into()))?
+        .map_err(|error| {
+            tracing::warn!(?codec, %error, "speech encoder failed");
+            SpeechError::Unavailable("speech encoding failed; check FFmpeg codec support".into())
+        })
+}
+
+async fn collect_pcm(
+    backend: &dyn SpeechBackend,
+    request: ValidatedSpeechRequest,
+    usage: &mut StreamUsageGuard,
+) -> Result<Vec<i16>, SpeechError> {
     let mut rx = backend.synthesize_stream(request).await?;
     let mut pcm = Vec::new();
     while let Some(chunk) = rx.recv().await {
         let chunk = chunk?;
         usage.record_chunk(&chunk);
-        if chunk.sample_rate != SPEECH_SAMPLE_RATE {
-            return Err(SpeechError::Internal(
-                "unexpected speech sample rate".into(),
-            ));
-        }
+        let chunk = chunk.check_native_rate()?;
         if chunk.pcm_i16.len() > MAX_SAMPLES - pcm.len() {
             return Err(SpeechError::BadRequest {
                 param: "input",
@@ -61,18 +77,15 @@ pub(super) async fn synthesize(
     if pcm.is_empty() {
         return Err(SpeechError::Internal("empty speech output".into()));
     }
-    tokio::time::timeout(Duration::from_secs(30), encode(codec, &pcm))
-        .await
-        .map_err(|_| SpeechError::Unavailable("speech encoding timed out".into()))?
-        .map_err(|_| {
-            SpeechError::Unavailable("speech encoding failed; check FFmpeg codec support".into())
-        })
+    Ok(pcm)
 }
 
 async fn encode(codec: Compression, samples: &[i16]) -> std::io::Result<Vec<u8>> {
     let (encoder, muxer) = match codec {
         Compression::Flac => ("flac", "flac"),
         Compression::Mp3 => ("libmp3lame", "mp3"),
+        // Opus accepts native 24 kHz input. Ogg Opus uses a 48 kHz clock,
+        // and ffprobe reports the decoded rate as 48000 (see roundtrip test).
         Compression::Opus => ("libopus", "opus"),
         Compression::Aac => ("aac", "adts"),
     };
@@ -101,7 +114,7 @@ async fn encode(codec: Compression, samples: &[i16]) -> std::io::Result<Vec<u8>>
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
     let mut stdin = child.stdin.take().unwrap();
@@ -114,7 +127,20 @@ async fn encode(codec: Compression, samples: &[i16]) -> std::io::Result<Vec<u8>>
         }
         Ok::<_, std::io::Error>(())
     };
-    tokio::try_join!(write, stdout.read_to_end(&mut bytes))?;
+    // FFmpeg sees only fixed flags and raw PCM on stdin. Bound diagnostics
+    // independently, never exposing subprocess details in the HTTP body.
+    let mut stderr = child.stderr.take().unwrap().take(4096);
+    let mut diagnostic = Vec::new();
+    let (written, read, _) = tokio::join!(
+        write,
+        stdout.read_to_end(&mut bytes),
+        stderr.read_to_end(&mut diagnostic)
+    );
+    if !diagnostic.is_empty() {
+        tracing::debug!(?codec, stderr = ?String::from_utf8_lossy(&diagnostic), "speech encoder diagnostic");
+    }
+    written?;
+    read?;
     if bytes.len() > MAX_BYTES || !child.wait().await?.success() || bytes.is_empty() {
         return Err(std::io::Error::other("invalid encoder output"));
     }
@@ -141,7 +167,7 @@ mod tests {
         .await
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn disconnect_releases_encoder_slot_and_closes_producer() {
         struct Pending(std::sync::Mutex<Option<SpeechChunkReceiver>>);
         impl SpeechBackend for Pending {
@@ -165,6 +191,26 @@ mod tests {
         drop(pending);
         assert!(tx.is_closed());
         assert!(SLOTS.try_acquire().is_ok());
+
+        // Both queue admission and draining a stalled producer share the deadline.
+        struct Queued;
+        impl SpeechBackend for Queued {
+            fn synthesize(&self, _: ValidatedSpeechRequest) -> SpeechFuture {
+                Box::pin(std::future::pending())
+            }
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let stalled = Arc::new(Pending(std::sync::Mutex::new(Some(rx))));
+        for backend in [stalled as Arc<dyn SpeechBackend>, Arc::new(Queued)] {
+            let start = tokio::time::Instant::now();
+            assert_eq!(
+                request(backend, "flac").await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(start.elapsed() >= SYNTHESIS_TIMEOUT);
+            assert!(SLOTS.try_acquire().is_ok());
+        }
+        assert!(tx.is_closed());
     }
 
     #[tokio::test]
