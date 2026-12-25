@@ -57,8 +57,9 @@ pub fn image_spans(spec: &cuteafd_api::openai::probe::ProbeSpec, tokens: &[u32],
             ImageTokenGeometry { merge: m.merge, row_markers: 1 }),
     };
     spec.validate_media_geometry(geometry)?;
-    anyhow::ensure!(spec.prompt_ids.as_deref() == Some(tokens) && spec.media.len() == images.len()
-        && tokens.len() <= max_context, "expanded probe media count/context differs");
+    cuteafd_core::PromptTooLong::check(tokens.len(), max_context, "expanded probe media prompt exceeds context limit")?;
+    anyhow::ensure!(spec.prompt_ids.as_deref() == Some(tokens) && spec.media.len() == images.len(),
+        "expanded probe media count differs");
     anyhow::ensure!(vocabulary > 0 && vocabulary < 1 << 31 && tokens.iter().all(|&id| id < vocabulary)
         && reserved.iter().all(|&id| id < vocabulary)
         && reserved[0] != reserved[1] && reserved[0] != reserved[2] && reserved[1] != reserved[2],
@@ -281,6 +282,9 @@ mod image_span_tests {
             let images = [image];
             let spans = image_spans(&spec, &tokens, &images, markers, 16).unwrap();
             assert_eq!((spans[0].start, spans[0].len), (start, len));
+            let long = image_spans(&spec, &tokens, &images, markers, 7).unwrap_err();
+            let long = long.downcast_ref::<cuteafd_core::PromptTooLong>().unwrap();
+            assert_eq!((long.tokens, long.maximum), (8, 6));
             for i in start..start + len {
                 let mut wrong = tokens.clone(); wrong[i] = 3; spec.prompt_ids = Some(wrong.clone());
                 assert!(image_spans(&spec, &wrong, &images, markers, 16).is_err());

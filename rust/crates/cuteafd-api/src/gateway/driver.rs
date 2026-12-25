@@ -84,6 +84,14 @@ pub(super) async fn run(gateway: Arc<Gateway>, mut turn: TurnRequest) -> Result<
         }
         turn.offer(search::tool_spec(spec));
     }
+    // A forced choice needs a tool to force, as on /v1/chat/completions; a removal may have taken it.
+    let missing = match &turn.tool_choice {
+        ToolChoice::Required if turn.tools.is_empty() => Some("required tool_choice needs at least one tool".to_owned()),
+        ToolChoice::Named { name } if !turn.tools.iter().any(|tool| &tool.name == name) =>
+            Some(format!("tool_choice: no tool named '{name}' was specified")),
+        _ => None,
+    };
+    if let Some(missing) = missing { return Err(GatewayError::invalid(missing).with_param("tool_choice")); }
     let backend = gateway.backend.clone();
     let first = backend.start(turn.clone()).await?;
     let Some(provider) = provider else { return Ok(seal_tool_calls(first)) };
@@ -328,6 +336,19 @@ mod hosted_tests {
         assert!(seen[3].tools.iter().all(|t| t.name != search::TOOL_NAME), "tool withdrawn after max_uses");
         let usage = events.iter().rev().find_map(|e| if let TurnEvent::Usage { usage } = e { Some(*usage) } else { None }).unwrap();
         assert_eq!(usage.web_search_requests, 2, "third search answered max_uses_exceeded, not executed");
+    }
+
+    /// A removal can take the tool the request forces. An upstream server gets no such request.
+    #[tokio::test]
+    async fn a_forced_tool_that_is_not_there_is_refused_before_any_backend() {
+        let backend = Scripted::new(Vec::new());
+        let gateway = Arc::new(Gateway::new(Arc::new(backend.clone()), ModelMap::single("served-model")));
+        for tool_choice in [ToolChoice::Required, ToolChoice::Named { name: "gone".into() }] {
+            let turn = TurnRequest { requested_model: "served-model".into(), tool_choice, ..Default::default() };
+            let Err(error) = gateway.run(turn).await else { panic!("accepted") };
+            assert_eq!((error.status(), error.param.as_deref()), (400, Some("tool_choice")));
+        }
+        assert!(backend.turns().is_empty());
     }
 
     #[tokio::test]

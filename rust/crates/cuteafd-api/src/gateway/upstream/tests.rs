@@ -188,7 +188,7 @@ async fn server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 #[tokio::test]
 async fn http_status_is_reported_before_start_returns() {
-    for (header,kept) in [("7",true),("Fri, 25 Dec 2026 08:00:00 GMT",true),("soon",false),("-1",false)] {
+    for (header,kept) in [("7",true),("Fri, 25 Dec 2026 08:00:00 GMT",true),("99999999999",true),("soon",false),("-1",false),("+30",false)] {
         let (url, task) = server(Router::new().route("/chat/completions",post(move || async move { (axum::http::StatusCode::TOO_MANY_REQUESTS,[("retry-after",header)],"never expose this upstream body") }))).await;
         let upstream = Upstream::new(UpstreamConfig::new(url,Flavor::OpenaiChat,"test")).unwrap();
         let error = match upstream.start(turn()).await { Err(e) => e, Ok(_) => panic!("expected error") };
