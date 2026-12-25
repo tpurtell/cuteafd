@@ -231,7 +231,7 @@ pub trait Backend<'a> {
 use cuteafd_engine::media::{MediaAdmission, MediaPoll, MediaReady, MediaWaiter};
 use crate::shared::probe;
 use crate::shared::token_io::{RowResult, SelectBatch, SelectPlacement, TokenSelector};
-use cuteafd_engine::prefix::{After, PointPlan, PointPolicy, PrefixCache, PrefixFamily, SnapshotKind};
+use cuteafd_engine::prefix::{AdmissionPoll, After, PointPlan, PointPolicy, PrefixCache, PrefixFamily, SnapshotKind};
 use crate::shared::draft::history::{self, Policy, Proposal};
 use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs, PrefillQueue};
 use anyhow::Context;
@@ -505,11 +505,23 @@ fn prefill_queue<'a, P, D>(share: DecodeShareArgs) -> Result<PrefillQueue<Prefil
     Ok(share.queue()?.shortest_first(Prefill::remaining))
 }
 
+fn peek_prompt<'a, B: Backend<'a>>(engine: &B, cache: &PrefixCache<HostCopyEngine<'a>, B::Meta>,
+    neural: bool, prompt: &Prompt) -> usize {
+    if probe::cold(&prompt.job.probe) { return 0; }
+    let neural = effective_neural(neural, &prompt.job.probe);
+    if engine.needs_snapshot_filter(neural) {
+        cache.peek_media_compatible(prompt.keys.tokens(), prompt.keys.spans(), true,
+            &|saved, frontier| engine.snapshot_compatible(saved, frontier, neural))
+    } else {
+        cache.peek_media(prompt.keys.tokens(), prompt.keys.spans(), true)
+    }
+}
+
 /// Wait only for an actual planned capture in a live text prefill. This is a
 /// scheduling hint. Admission still selects and validates the deepest snapshot.
 fn shared_producer<P, D>(queue: &PrefillQueue<Prefill<'_, P, D>>, tokens: &[u32], point: usize,
     resume: usize) -> Option<u64> {
-    if resume >= point || point < cuteafd_engine::prefix::SHARED_START_MIN_TOKENS { return None; }
+    if tokens.len() <= point || resume >= point || point < cuteafd_engine::prefix::SHARED_START_MIN_TOKENS { return None; }
     let start = tokens.get(..point)?;
     queue.iter().find(|p| p.done < point && p.job.probe.is_none() && p.keys.spans().is_empty()
         && !p.job.events.is_closed() && p.plan.points.iter().any(|&(_, at)| at == point)
@@ -529,6 +541,21 @@ fn wake_follower<P, D, T>(followers: &mut Vec<Follower<T>>, queue: &PrefillQueue
     let index = followers.iter().position(|f| !queue.iter().any(|p| p.id == f.producer
         && p.done < f.point && !p.job.events.is_closed()))?;
     Some(followers.remove(index).ready)
+}
+
+/// Count followers against the concurrency limit before polling more input.
+/// Only Empty can defer. Every wake (including a skipped capture or cancellation)
+/// goes straight to normal admission, even if another matching producer exists.
+fn poll_admission<P, D, T>(kv: AdmissionPoll<T>, followers: &mut Vec<Follower<T>>,
+    queue: &PrefillQueue<Prefill<'_, P, D>>, remaining: usize) -> AdmissionPoll<T> {
+    if !matches!(kv, AdmissionPoll::Empty) { return kv; }
+    if let Some(ready) = wake_follower(followers, queue) {
+        AdmissionPoll::Ready(ready)
+    } else if followers.len() >= remaining {
+        AdmissionPoll::Blocked
+    } else {
+        AdmissionPoll::Empty
+    }
 }
 
 impl<P: Placement, D> Prefill<'_, P, D> {
@@ -1352,13 +1379,29 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         followers.retain(|f| !f.ready.job().job.events.is_closed());
         while active.len() + stalled.len() + prefills.len() < max_sequences {
             let busy = !active.is_empty() || !stalled.is_empty() || !prefills.is_empty();
-            let ready = match kv_waiter.poll(cache.pool().admission_free(), cache.pool().release_epoch(), busy,
-                |ready| ready.job().job.events.is_closed()) {
-                cuteafd_engine::prefix::AdmissionPoll::Blocked => break,
-                cuteafd_engine::prefix::AdmissionPoll::Ready(ready) => ready,
-                cuteafd_engine::prefix::AdmissionPoll::Empty => match wake_follower(&mut followers, &prefills)
-                    .map(MediaPoll::Ready).unwrap_or_else(|| media.poll(|prompt| prompt.job.events.is_closed())) {
-                    MediaPoll::Ready(ready) => ready,
+            let kv = kv_waiter.poll(cache.pool().admission_free(), cache.pool().release_epoch(), busy,
+                |ready| ready.job().job.events.is_closed());
+            let remaining = max_sequences - active.len() - stalled.len() - prefills.len();
+            let ready = match poll_admission(kv, &mut followers, &prefills, remaining) {
+                AdmissionPoll::Blocked => break,
+                AdmissionPoll::Ready(ready) => ready,
+                AdmissionPoll::Empty => match media.poll(|prompt| prompt.job.events.is_closed()) {
+                    MediaPoll::Ready(ready) => {
+                        let prompt = ready.job();
+                        if cache.enabled() && !prefills.is_empty() && !ready.cold()
+                            && prompt.job.probe.is_none() && prompt.keys.spans().is_empty() {
+                            if let Some(point) = prefix.shared_start(&prompt.tokens, &user_header) {
+                                // The media waiter's earlier peek can be stale after queueing.
+                                cache.tick();
+                                let resume = peek_prompt(engine, &cache, neural, prompt);
+                                if let Some(producer) = shared_producer(&prefills, &prompt.tokens, point, resume) {
+                                    followers.push(Follower { producer, point, ready });
+                                    continue;
+                                }
+                            }
+                        }
+                        ready
+                    }
                     MediaPoll::Failed(prompt, error) => {
                         let _ = prompt.job.events.send(Err(media_failure(error)));
                         continue;
@@ -1415,11 +1458,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             drop(request_media); media.cache.prune_reservations();
                             continue;
                         }
-                        let resume = if probe::cold(&prompt.job.probe) { 0 }
-                            else if engine.needs_snapshot_filter(effective_neural(neural, &prompt.job.probe)) {
-                                cache.peek_media_compatible(prompt.keys.tokens(), prompt.keys.spans(), true,
-                                    &|saved, frontier| engine.snapshot_compatible(saved, frontier, true))
-                            } else { cache.peek_media(prompt.keys.tokens(), prompt.keys.spans(), true) };
+                        let resume = peek_prompt(engine, &cache, neural, &prompt);
                         let waiter = MediaWaiter::new(prompt, request_media, jobs, resume)?;
                         if let Err((_, error)) = media.enqueue(waiter) {
                             let _ = events.send(Err(media_failure(error)));
@@ -1432,18 +1471,6 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 && !ready.job().job.probe.as_ref().is_some_and(|p| p.spec.feature_scoring()) {
                 let _ = ready.job().job.events.send(Err(NativeFailure::Unavailable("vision encoder unavailable".into())));
                 continue;
-            }
-            // Bound the extra host queue and keep admitting unrelated work.
-            // On wake, check again in case a sibling replaced a cancelled producer.
-            let prompt = ready.job();
-            if cache.enabled() && !prefills.is_empty() && followers.len() < max_sequences
-                && !ready.cold() && prompt.job.probe.is_none() && prompt.keys.spans().is_empty() {
-                if let Some((producer, point)) = prefix.shared_start(&prompt.tokens, &user_header)
-                    .and_then(|point| shared_producer(&prefills, &prompt.tokens, point, ready.resume())
-                        .map(|producer| (producer, point))) {
-                    followers.push(Follower { producer, point, ready });
-                    continue;
-                }
             }
             let reject = |ready: &MediaReady<Prompt>, message: String| {
                 let _ = ready.job().job.events.send(Err(NativeFailure::BadRequest(message)));
@@ -3221,6 +3248,39 @@ mod probed_decode_tests {
         sibling[point - 1] += 1;
         assert_eq!(shared_producer(&queue, &sibling, point, 0), None);
         sibling[point - 1] -= 1;
+        assert_eq!(shared_producer(&queue, &sibling[..point], point, 0), None);
+
+        // One producer and a burst of five siblings at concurrency three.
+        // Leave overflow in receive, and give a draining KV waiter priority.
+        let mut receive = 1usize..6;
+        let mut followers = Vec::new();
+        loop {
+            match poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 2) {
+                AdmissionPoll::Blocked => break,
+                AdmissionPoll::Ready(_) => panic!("producer has not reached its capture"),
+                AdmissionPoll::Empty => {
+                    let producer = shared_producer(&queue, &sibling, point, 0).unwrap();
+                    followers.push(Follower { producer, point, ready: receive.next().unwrap() });
+                }
+            }
+        }
+        assert_eq!(receive.len(), 3);
+        assert!(matches!(poll_admission(AdmissionPoll::Ready(9), &mut followers, &queue, 2),
+            AdmissionPoll::Ready(9)));
+        queue.iter_mut().next().unwrap().done = point;
+        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 2),
+            AdmissionPoll::Ready(1)));
+        // A matching producer is again live. Whether capture succeeded (warm
+        // despite stale resume 0) or failed (cold), sibling 2 must not requeue.
+        let p = queue.iter_mut().next().unwrap();
+        p.id = 10;
+        p.done = 0;
+        assert_eq!(shared_producer(&queue, &sibling, point, 0), Some(10));
+        assert!(matches!(poll_admission(AdmissionPoll::Empty, &mut followers, &queue, 1),
+            AdmissionPoll::Ready(2)));
+        assert!(followers.is_empty());
+        assert_eq!(receive.next(), Some(3));
+        queue.iter_mut().next().unwrap().id = 7;
         let mut waiting = vec![Follower { producer: 7, point, ready: 1 },
             Follower { producer: 8, point, ready: 2 }, Follower { producer: 7, point, ready: 3 }];
         assert_eq!(wake_follower(&mut waiting, &queue), Some(2));
