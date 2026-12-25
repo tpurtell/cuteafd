@@ -39,8 +39,8 @@ use cuteafd_api::{
     },
     sidecar::SidecarEntry,
     speech::{
-        encode_raw_pcm16_le, SpeechBackend, SpeechChunk, SpeechChunkReceiver, SpeechError,
-        SpeechFuture, SpeechOutput, SpeechStreamFuture, ValidatedSpeechRequest, SPEECH_SAMPLE_RATE,
+        SpeechBackend, SpeechChunk, SpeechChunkReceiver, SpeechEncoder, SpeechError, SpeechFuture,
+        SpeechOutput, SpeechStreamFuture, ValidatedSpeechRequest, G711, SPEECH_SAMPLE_RATE,
     },
 };
 use cuteafd_daemon_shared::shared::{
@@ -532,17 +532,21 @@ impl Synthesizer for TtsEngineClient {
                 .with_code("sidecar_unavailable"));
             }
             if let Some(reason) = client.0.health.reason() {
-                return Err(
-                    GatewayError::new(ErrorKind::Overloaded, reason).with_code("sidecar_unavailable")
-                );
+                return Err(GatewayError::new(ErrorKind::Overloaded, reason)
+                    .with_code("sidecar_unavailable"));
             }
-            if !req.format.eq_ignore_ascii_case("pcm16") {
-                return Err(GatewayError::unsupported(format!(
-                    "Qwen3-TTS synthesizer supports only 24 kHz mono 'pcm16' output (got '{}')",
-                    req.format
-                ))
-                .with_param("output_audio_format"));
-            }
+            let law = match req.format.to_ascii_lowercase().as_str() {
+                "pcm16" => None,
+                "g711_ulaw" => Some(G711::Ulaw),
+                "g711_alaw" => Some(G711::Alaw),
+                _ => {
+                    return Err(GatewayError::unsupported(format!(
+                        "Qwen3-TTS supports pcm16, g711_ulaw or g711_alaw (got '{}')",
+                        req.format
+                    ))
+                    .with_param("output_audio_format"))
+                }
+            };
             let resolved = client
                 .0
                 .config
@@ -675,6 +679,22 @@ impl Synthesizer for TtsEngineClient {
             let generation_id = req.generation_id;
             tokio::spawn(async move {
                 let mut seq = 0u64;
+                let mut encoder = SpeechEncoder::new(law);
+                let mut elapsed_bytes = 0u64;
+                let bytes_per_ms = if law.is_some() { 8 } else { 48 };
+                let mut packet = |bytes: Vec<u8>| {
+                    let start = elapsed_bytes / bytes_per_ms;
+                    elapsed_bytes += bytes.len() as u64;
+                    let duration_ms = (elapsed_bytes / bytes_per_ms - start) as u32;
+                    let chunk = AudioChunk {
+                        generation_id,
+                        seq,
+                        bytes,
+                        duration_ms,
+                    };
+                    seq += 1;
+                    chunk
+                };
                 let mut piece_offset = 0usize;
                 let mut synthesized_any = false;
                 let mut had_error = false;
@@ -785,17 +805,11 @@ impl Synthesizer for TtsEngineClient {
                                     continue;
                                 }
                                 synthesized_any = true;
-                                let bytes = encode_raw_pcm16_le(&chunk.pcm_i16);
-                                let duration_ms = ((chunk.pcm_i16.len() as u64 * 1000)
-                                    / u64::from(chunk.sample_rate.max(1)))
-                                    as u32;
-                                let out_chunk = AudioChunk {
-                                    generation_id,
-                                    seq,
-                                    bytes,
-                                    duration_ms,
-                                };
-                                seq = seq.saturating_add(1);
+                                let bytes = encoder.encode(&chunk.pcm_i16);
+                                if bytes.is_empty() {
+                                    continue;
+                                }
+                                let out_chunk = packet(bytes);
                                 let sent = tokio::select! {
                                     biased;
                                     _ = wait_watch_true(&mut prod_cancel) => {
@@ -832,6 +846,14 @@ impl Synthesizer for TtsEngineClient {
                     && !prod_cancelled.load(Ordering::Acquire)
                     && !*prod_cancel.borrow()
                 {
+                    let tail = encoder.finish();
+                    if !tail.is_empty() {
+                        tokio::select! {
+                            biased;
+                            _ = wait_watch_true(&mut prod_cancel) => return,
+                            result = audio_tx.send(Ok(packet(tail))) => if result.is_err() { return; },
+                        }
+                    }
                     client.0.utterances_total.fetch_add(1, Ordering::Relaxed);
                 }
             });
@@ -1813,7 +1835,7 @@ mod tests {
     use super::*;
     use cuteafd_api::{
         gateway::next_audio_chunk,
-        speech::{encode_wav_pcm16_mono, SpeechFormat},
+        speech::{encode_raw_pcm16_le, encode_wav_pcm16_mono, SpeechFormat},
     };
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
@@ -2486,14 +2508,14 @@ mod tests {
                     generation_id: 8,
                     voice: Some("alloy".into()),
                     language: None,
-                    format: "g711_ulaw".into(),
+                    format: "mp3".into(),
                 },
                 rx_bad_fmt,
                 cancel_bad_fmt,
             )
             .await
             .err()
-            .expect("g711_ulaw must be rejected");
+            .expect("mp3 must be rejected");
         assert_eq!(bad_fmt.param.as_deref(), Some("output_audio_format"));
 
         let (_, rx_bad_voice) = mpsc::channel(4);
@@ -2576,6 +2598,38 @@ mod tests {
             post_stats["totals"]["requests_admitted"],
             post_stats["totals"]["requests_retired"]
         );
+
+        for format in ["g711_ulaw", "g711_alaw"] {
+            let (tx, rx) = mpsc::channel(4);
+            let (_cancel, cancel_rx) = watch::channel(false);
+            let mut stream = synth
+                .synthesize_stream(
+                    SynthesisRequest {
+                        generation_id: 11,
+                        voice: Some("ballad".into()),
+                        language: None,
+                        format: format.into(),
+                    },
+                    rx,
+                    cancel_rx,
+                )
+                .await
+                .unwrap();
+            tx.send("Hello there! ".into()).await.unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (first.seq, first.duration_ms, first.bytes.len()),
+                (0, 18, 144)
+            );
+            drop(tx);
+            let tail = next_audio_chunk(&mut stream).await.unwrap().unwrap();
+            assert_eq!((tail.seq, tail.duration_ms, tail.bytes.len()), (1, 2, 16));
+            assert!(next_audio_chunk(&mut stream).await.is_none());
+        }
 
         running.shutdown().await;
         assert!(dropped.load(Ordering::Acquire));

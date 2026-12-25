@@ -308,7 +308,7 @@ impl SidecarEntry {
                     "strict_tools": false,
                 },
                 "sample_rate": crate::speech::SPEECH_SAMPLE_RATE,
-                "response_formats": ["wav", "pcm"],
+                "response_formats": ["wav", "pcm", "g711_ulaw", "g711_alaw"],
                 "max_input_chars": crate::speech::SPEECH_MAX_INPUT_CHARS,
                 "voices": voices,
                 "languages": languages,
@@ -2977,11 +2977,19 @@ mod tests {
         assert_eq!(pcm_bytes.len(), 8);
         assert_eq!(tts_calls.load(Ordering::SeqCst), 2);
 
+        for (format, mime) in [("g711_ulaw", "audio/pcmu"), ("g711_alaw", "audio/pcma")] {
+            let resp = app.clone().oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": TTS_ID, "input": "Hi", "voice": "vivian", "response_format": format}),
+            )).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], mime);
+            assert_eq!(to_bytes(resp.into_body(), 10).await.unwrap().len(), 2);
+        }
+
         // 3. Strict 400 validation across unsupported formats, speed, empty, >4096, instructions, sse.
         for bad in [
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "mp3"}),
-            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "g711_ulaw"}),
-            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "g711_alaw"}),
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.25}),
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.0000005}),
             json!({"model": "qwen3-tts", "input": "   ", "voice": "vivian"}),
@@ -3000,7 +3008,7 @@ mod tests {
             let body = json_body(resp).await;
             assert_eq!(body["error"]["type"], "invalid_request_error");
         }
-        assert_eq!(tts_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tts_calls.load(Ordering::SeqCst), 4);
 
         // 3b. Oversized speech body (> SPEECH_MAX_BODY_BYTES) returns JSON 413 consistently
         // at the shared middleware + speech router limit (never Axum plain-text 413).

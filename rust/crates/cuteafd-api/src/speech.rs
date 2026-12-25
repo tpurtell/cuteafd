@@ -4,8 +4,9 @@
 //! - Default `response_format = "wav"` (buffered 24 kHz mono PCM16 RIFF with
 //!   exact header byte lengths); `pcm` (raw 24 kHz mono s16le) streams chunks
 //!   incrementally over HTTP as each sentence/segment finishes decoding.
+//! - Raw g711_ulaw and g711_alaw stream 8 kHz mono bytes.
 //! - Explicit HTTP `400 invalid_request_error` for unsupported formats
-//!   (`mp3`, `opus`, `aac`, `flac`, `g711_ulaw`, `g711_alaw`), `speed != 1.0`,
+//!   (`mp3`, `opus`, `aac`, `flac`), `speed != 1.0`,
 //!   empty/whitespace `input`, `input.chars().count() > 4096`, non-empty
 //!   `instructions`, or `stream_format == "sse"`.
 //! - Faulted TTS sidecars fail closed with HTTP `503 sidecar_unavailable`
@@ -32,6 +33,9 @@ use crate::{
     usage::{Details, UsageHandle},
 };
 
+mod encoder;
+pub use encoder::{SpeechEncoder, G711};
+
 pub const SPEECH_SAMPLE_RATE: u32 = 24_000;
 pub const SPEECH_MAX_INPUT_CHARS: usize = 4096;
 /// Explicit shared body size limit enforced uniformly by both the pre-endpoint
@@ -42,6 +46,7 @@ pub const SPEECH_MAX_BODY_BYTES: usize = 1 << 20;
 pub enum SpeechFormat {
     Wav,
     Pcm,
+    G711(G711),
 }
 
 impl SpeechFormat {
@@ -49,6 +54,8 @@ impl SpeechFormat {
         match self {
             Self::Wav => "audio/wav",
             Self::Pcm => "audio/pcm",
+            Self::G711(G711::Ulaw) => "audio/pcmu",
+            Self::G711(G711::Alaw) => "audio/pcma",
         }
     }
 
@@ -56,6 +63,8 @@ impl SpeechFormat {
         match self {
             Self::Wav => "wav",
             Self::Pcm => "pcm",
+            Self::G711(G711::Ulaw) => "g711_ulaw",
+            Self::G711(G711::Alaw) => "g711_alaw",
         }
     }
 }
@@ -121,7 +130,7 @@ pub trait SpeechBackend: Send + Sync + 'static {
     fn synthesize(&self, request: ValidatedSpeechRequest) -> SpeechFuture;
 
     /// Stream incremental PCM16 chunks as each sentence/segment finishes decoding
-    /// (`response_format=pcm`). Default wraps [`Self::synthesize`] into one chunk.
+    /// (raw PCM or G.711). Default wraps [`Self::synthesize`] into one chunk.
     fn synthesize_stream(&self, request: ValidatedSpeechRequest) -> SpeechStreamFuture {
         let fut = self.synthesize(request);
         Box::pin(async move {
@@ -169,11 +178,13 @@ pub fn validate_speech_request(req: SpeechRequest) -> Result<ValidatedSpeechRequ
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
             "wav" => SpeechFormat::Wav,
             "pcm" => SpeechFormat::Pcm,
+            "g711_ulaw" => SpeechFormat::G711(G711::Ulaw),
+            "g711_alaw" => SpeechFormat::G711(G711::Alaw),
             other => {
                 return Err(SpeechError::BadRequest {
                     param: "response_format",
                     message: format!(
-                        "unsupported response_format '{other}'; supported formats are 'wav' (24 kHz mono PCM16) and 'pcm' (raw 24 kHz s16le)"
+                        "unsupported response_format '{other}'; supported formats are 'wav' (24 kHz mono PCM16), 'pcm' (raw 24 kHz s16le), 'g711_ulaw' and 'g711_alaw' (8 kHz mono)"
                     ),
                 });
             }
@@ -482,7 +493,7 @@ async fn handle_speech(
         u.details(Details {
             model_requested: Some(requested_model.clone()),
             model_served: Some(state.model_id.clone()),
-            stream: format == SpeechFormat::Pcm,
+            stream: format != SpeechFormat::Wav,
             n_audio: Some(1),
             ..Default::default()
         });
@@ -526,7 +537,7 @@ async fn handle_speech(
                 usage.as_ref().map(|u| &u.0),
             ),
         },
-        SpeechFormat::Pcm => {
+        SpeechFormat::Pcm | SpeechFormat::G711(_) => {
             let mut rx = match state.backend.synthesize_stream(validated).await {
                 Ok(rx) => rx,
                 Err(err) => {
@@ -578,13 +589,18 @@ async fn handle_speech(
             guard.record_chunk(&first);
             let body_stream = async_stream::stream! {
                 let mut guard = guard;
-                yield Ok::<Bytes, std::io::Error>(Bytes::from(encode_raw_pcm16_le(&first.pcm_i16)));
+                let mut encoder = SpeechEncoder::new(if let SpeechFormat::G711(law) = format { Some(law) } else { None });
+                let bytes = encoder.encode(&first.pcm_i16);
+                if !bytes.is_empty() {
+                    yield Ok::<Bytes, std::io::Error>(Bytes::from(bytes));
+                }
                 while let Some(item) = rx.recv().await {
                     match item {
                         Ok(chunk) => {
                             guard.record_chunk(&chunk);
-                            if !chunk.pcm_i16.is_empty() {
-                                yield Ok(Bytes::from(encode_raw_pcm16_le(&chunk.pcm_i16)));
+                            let bytes = encoder.encode(&chunk.pcm_i16);
+                            if !bytes.is_empty() {
+                                yield Ok(Bytes::from(bytes));
                             }
                         }
                         Err(err) => {
@@ -605,12 +621,14 @@ async fn handle_speech(
                         }
                     }
                 }
+                let tail = encoder.finish();
+                if !tail.is_empty() { yield Ok(Bytes::from(tail)); }
                 guard.finish_ok();
             };
             (
                 StatusCode::OK,
                 [
-                    (header::CONTENT_TYPE, SpeechFormat::Pcm.content_type()),
+                    (header::CONTENT_TYPE, format.content_type()),
                     (header::CACHE_CONTROL, "no-store"),
                 ],
                 Body::from_stream(body_stream),
@@ -677,9 +695,19 @@ mod tests {
 
     #[test]
     fn validation_rejects_unsupported_formats_speed_empty_long_instructions_and_sse() {
-        for fmt in ["mp3", "opus", "aac", "flac", "g711_ulaw", "g711_alaw", "ogg"] {
-            let err = validate_speech_request(req_with(|r| r.response_format = Some(fmt.into()))).unwrap_err();
-            assert!(matches!(err, SpeechError::BadRequest { param: "response_format", .. }), "fmt={fmt}");
+        for fmt in ["mp3", "opus", "aac", "flac", "ogg"] {
+            let err = validate_speech_request(req_with(|r| r.response_format = Some(fmt.into())))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    SpeechError::BadRequest {
+                        param: "response_format",
+                        ..
+                    }
+                ),
+                "fmt={fmt}"
+            );
         }
         for bad_speed in [0.5, 1.25, 0.0, -1.0, 1.0000005, 0.9999995, f64::NAN, f64::INFINITY] {
             let err = validate_speech_request(req_with(|r| r.speed = Some(bad_speed))).unwrap_err();
