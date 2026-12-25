@@ -34,12 +34,26 @@ use std::str::FromStr;
 pub const MAX_SPARK_RANKS: usize = 8;
 
 /// Measured SM121 driver 13020 first-use cuBLAS initialization (1x per `expertd-native` process).
-/// Matches `cuteafd-loader-placement/src/placement/planner/serving.rs:172`.
+/// Matches `cuteafd-loader-placement/src/placement/planner/serving.rs:178`.
 pub const SM121_CUBLAS_INIT_BYTES: u64 = 158_674_944;
 
+/// Measured SM121 driver 13020 first `cuBLASLt` plan initialization (`192.13 MiB`, triggered on
+/// first `cublasGemmEx` / Lt heuristic query in `CUDA_MODULE_LOADING=LAZY` mode).
+/// Matches `cuteafd-loader-placement/src/placement/planner/serving.rs:178`.
+pub const SM121_CUBLASLT_INIT_BYTES: u64 = 201_461_760;
+
 /// Measured SM121 driver 13020 per-thread cuBLAS handle pool (`64.38 MiB`).
-/// Matches `cuteafd-loader-placement/src/placement/planner/serving.rs:116`.
+/// Matches `cuteafd-loader-placement/src/placement/planner/serving.rs:114`.
 pub const SM121_CUBLAS_THREAD_BYTES: u64 = 67_508_224;
+
+/// Measured GB10 SM121 `libcufft` first-use plan initialization (`88.00 MiB`, triggered by
+/// `cufftPlan1d` in Qwen3-ASR Slaney mel STFT; measured on `kakapo` CUDA 13.2 job `#36559`).
+pub const SM121_CUFFT_INIT_BYTES: u64 = 92_274_688;
+
+/// Measured GB10 SM121 Qwen3-ASR host/driver runtime residency loaded during Interval 1
+/// (`194.31 MiB` = `135.00 MiB` 151k-vocab Qwen2 BPE tokenizer + `42.19 MiB` CUDA `/dev/zero`
+/// Shmem + `17.12 MiB` kernel `SUnreclaim` slab; measured on `kakapo` jobs `#36553` & `#36559`).
+pub const ASR_SPARK_RUNTIME_HOST_BYTES: u64 = 203_751_424;
 
 /// Canonical 300 s 16 kHz mono f32le PCM clip size (`300 * 16_000 * 4 B = 19,200,000 B`).
 pub const ASR_CANONICAL_CLIP_MAX_BYTES: u64 = 300 * 16_000 * 4;
@@ -260,6 +274,7 @@ pub struct SparkSidecarPrice {
     pub page_table_bytes: u64,
     pub blas_thread_bytes: u64,
     pub blas_init_bytes: u64,
+    pub runtime_overhead_bytes: u64,
     pub rpc_buffer_bytes: u64,
     pub process_resident_bytes: u64,
     pub total_bytes: u64,
@@ -303,6 +318,12 @@ pub fn price_spark_sidecar(
     } else {
         0
     };
+    let runtime_overhead_bytes = match kind {
+        SidecarKind::Asr => SM121_CUBLASLT_INIT_BYTES
+            .saturating_add(SM121_CUFFT_INIT_BYTES)
+            .saturating_add(ASR_SPARK_RUNTIME_HOST_BYTES),
+        SidecarKind::Tts | SidecarKind::Lfm3 => 0,
+    };
     let rpc_buffer_bytes = kind.rpc_buffer_bytes();
     let process_resident_bytes = if rank_has_existing_worker {
         0
@@ -313,6 +334,7 @@ pub fn price_spark_sidecar(
         .checked_add(page_table_bytes)
         .and_then(|v| v.checked_add(blas_thread_bytes))
         .and_then(|v| v.checked_add(blas_init_bytes))
+        .and_then(|v| v.checked_add(runtime_overhead_bytes))
         .and_then(|v| v.checked_add(rpc_buffer_bytes))
         .and_then(|v| v.checked_add(process_resident_bytes))
         .with_context(|| format!("SM121 physical price overflow for sidecar {}", kind.label()))?;
@@ -321,6 +343,7 @@ pub fn price_spark_sidecar(
         page_table_bytes,
         blas_thread_bytes,
         blas_init_bytes,
+        runtime_overhead_bytes,
         rpc_buffer_bytes,
         process_resident_bytes,
         total_bytes,
@@ -1179,9 +1202,13 @@ mod tests {
             solo_existing.page_table_bytes,
             DriverPageTableModel::Sm121Arena.bytes(asr_native)
         );
-        // Solo on existing expert worker ~= 2.73 GiB
+        assert_eq!(
+            solo_existing.runtime_overhead_bytes,
+            SM121_CUBLASLT_INIT_BYTES + SM121_CUFFT_INIT_BYTES + ASR_SPARK_RUNTIME_HOST_BYTES
+        );
+        // Solo on existing expert worker ~= 3.18 GiB (native + page tables + cuBLAS + cuBLASLt + cuFFT + host runtime + 57.6M RPC)
         assert!(
-            (2_750 * MIB..=2_900 * MIB).contains(&solo_existing.total_bytes),
+            (3_200 * MIB..=3_350 * MIB).contains(&solo_existing.total_bytes),
             "solo ASR price {} MiB",
             solo_existing.total_bytes / MIB
         );

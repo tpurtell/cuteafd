@@ -80,9 +80,12 @@ ASR_SIDECAR_WEIGHTS_BYTES = 1_564_852_480
 ASR_SIDECAR_KV_BYTES_PER_TOKEN = 28 * 2 * 8 * 128 * 2
 ASR_SIDECAR_WORK_BYTES = 115 * MIB
 ASR_SIDECAR_GRAPHS_BYTES = 64 * MIB
-# Exact SM121 GB10 Spark sidecar physical pricing constants (RFC §2.2, zero arbitrary margins):
-SM121_CUBLAS_INIT_BYTES = 158_674_944      # 151.32 MiB (1x per expert-native process)
-SM121_CUBLAS_THREAD_BYTES = 67_508_224     # 64.38 MiB per cuBLAS thread
+# Exact SM121 GB10 Spark sidecar physical pricing constants (measured on GB10 CUDA 13.2, zero arbitrary margins):
+SM121_CUBLAS_INIT_BYTES = 158_674_944      # 151.32 MiB (1x per expert-native process, serving.rs:178)
+SM121_CUBLASLT_INIT_BYTES = 201_461_760    # 192.13 MiB (cuBLASLt first plan on SM121, serving.rs:178)
+SM121_CUBLAS_THREAD_BYTES = 67_508_224     # 64.38 MiB per cuBLAS thread (serving.rs:114)
+SM121_CUFFT_INIT_BYTES = 92_274_688        # 88.00 MiB (cufftPlan1d SM121 first use, kakapo #36559)
+ASR_SPARK_RUNTIME_HOST_BYTES = 203_751_424 # 194.31 MiB (151k BPE tokenizer + CUDA Shmem/slab, kakapo #36553/#36559)
 ASR_SPARK_RPC_BUFFER_BYTES = 3 * 300 * 16_000 * 4  # 57,600,000 B (54.93 MiB = 1 active + 2 queued)
 SPARK_WORKER_PROCESS_RESIDENT_BYTES = 1_596_606_464  # ~1.487 GiB (sm_121 measured process + context)
 DEFAULT_IDLE_SPARK_FREE_BYTES = 120 * GIB
@@ -119,6 +122,11 @@ def price_spark_asr_bytes(
     page_tables = sm121_page_table_bytes(native_ledger_bytes)
     blas_thread = SM121_CUBLAS_THREAD_BYTES
     blas_init = 0 if has_blas else SM121_CUBLAS_INIT_BYTES
+    runtime_overhead = (
+        SM121_CUBLASLT_INIT_BYTES
+        + SM121_CUFFT_INIT_BYTES
+        + ASR_SPARK_RUNTIME_HOST_BYTES
+    )
     rpc_buffers = ASR_SPARK_RPC_BUFFER_BYTES
     process_resident = 0 if has_existing_worker else SPARK_WORKER_PROCESS_RESIDENT_BYTES
     total = (
@@ -126,6 +134,7 @@ def price_spark_asr_bytes(
         + page_tables
         + blas_thread
         + blas_init
+        + runtime_overhead
         + rpc_buffers
         + process_resident
     )
@@ -135,6 +144,7 @@ def price_spark_asr_bytes(
         "blas_thread_bytes": blas_thread,
         "blas_init_bytes": blas_init,
         "blas_bytes": blas_thread + blas_init,
+        "runtime_overhead_bytes": runtime_overhead,
         "rpc_buffer_bytes": rpc_buffers,
         "process_resident_bytes": process_resident,
         "post_context_bytes": total - process_resident,

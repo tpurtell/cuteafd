@@ -52,11 +52,12 @@ from typing import Any, Iterable
 GIB = 1 << 30
 MIB = 1 << 20
 
-# Exact SM121 GB10 solo bounds from locked RFC §2.2:
-# - Solo Qwen3-ASR (8192 tok): 2.739 GiB = 2,940,978,000 B (native + Sm121Arena + cuBLAS + 57.6M RPC)
-# - Shared-BLAS Qwen3-ASR: 2.591 GiB = 2,782,303,056 B
+# Exact SM121 GB10 solo bounds (measured on GB10 CUDA 13.2 `kakapo` jobs `#36553` & `#36559`):
+# - Solo Qwen3-ASR (8192 tok): 3.181 GiB = 3,415,958,912 B
+#   (2,604.2M native + 30.5M page tables + 226.2M cuBLAS + 201.5M cuBLASLt + 92.3M cuFFT + 203.8M host runtime + 57.6M RPC)
+# - Shared-BLAS Qwen3-ASR: 3.034 GiB = 3,257,283,968 B
 # - Process resident (--sidecar-only new worker): 1,596,606,464 B (~1.487 GiB)
-ASR_SOLO_SM121_BOUND_BYTES = int(2.739 * GIB)
+ASR_SOLO_SM121_BOUND_BYTES = 3_415_958_912
 SPARK_WORKER_PROCESS_RESIDENT_BYTES = 1_596_606_464
 DEFAULT_RSS_SLACK_BYTES = 64 * MIB  # narrow qualification slack (never masks 1.5 GiB host leak!)
 
@@ -252,7 +253,7 @@ def evaluate_standalone_sm121(
     elif process_rss > rss_upper_bound:
         failures.append(
             f"worker VmRSS {process_rss / GIB:.3f} GiB exceeds bound {rss_upper_bound / GIB:.3f} GiB "
-            f"(solo 2.739 GiB + process resident 1.487 GiB + slack)"
+            f"(solo 3.181 GiB + process resident 1.487 GiB + slack)"
         )
 
     return StandaloneCheckResult(
@@ -674,7 +675,7 @@ def run_self_test() -> int:
     assert not res_bad_other.passed and any("other_bytes" in f for f in res_bad_other.failures)
 
     leaked_rss = json.loads(json.dumps(good_probe))
-    leaked_rss["process_rss_bytes"] = int(5.75 * GIB)  # +1.5 GiB packed weight leak!
+    leaked_rss["process_rss_bytes"] = int(6.25 * GIB)  # +1.5 GiB packed weight leak!
     res_leaked = evaluate_standalone_sm121(leaked_rss, sidecar_only=True)
     assert not res_leaked.passed and any("VmRSS" in f for f in res_leaked.failures)
 
