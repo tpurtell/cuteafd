@@ -59,7 +59,7 @@ const IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
 
 /// The eight grounding markers that `1214`'s `_assistant_content()` preserves as
 /// control tokens in assistant content, reasoning, and tool-call arguments.
-const GROUNDING_TOKENS: [&str; 8] = [
+pub(crate) const GROUNDING_TOKENS: [&str; 8] = [
     "<｜/polygon｜>",
     "<｜polygon｜>",
     "<｜/point｜>",
