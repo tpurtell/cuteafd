@@ -560,6 +560,47 @@ pub fn pcm16_to_wav_bytes(pcm16_le: &[u8], sample_rate: u32) -> Result<Vec<u8>, 
     Ok(wav)
 }
 
+/// Returns `Ok(true)` when raw `/v1/realtime` input audio bytes represent an empty
+/// or sub-minimum (< 10 ms = `ASR_MIN_CLIP_SAMPLES` @ 16 kHz) clip in a valid
+/// realtime format (such as muted clients hitting `idle_timeout_ms` via `drain_idle`).
+/// Still rejects unsupported formats and misaligned odd-byte PCM16 payloads.
+pub fn realtime_audio_is_below_min_duration(
+    audio: &[u8],
+    format: &str,
+) -> Result<bool, GatewayError> {
+    let (frames, rate): (usize, u32) = match format {
+        "pcm16" | "pcm16_24k" | "audio/pcm" | "audio/pcm;rate=24000" => {
+            if audio.len() % 2 != 0 {
+                return Err(GatewayError::invalid(
+                    "PCM16 audio requires complete 16-bit samples",
+                ));
+            }
+            (audio.len() / 2, 24_000)
+        }
+        "pcm16_16k" | "audio/pcm;rate=16000" => {
+            if audio.len() % 2 != 0 {
+                return Err(GatewayError::invalid(
+                    "PCM16 audio requires complete 16-bit samples",
+                ));
+            }
+            (audio.len() / 2, 16_000)
+        }
+        "g711_ulaw" | "audio/pcmu" | "g711_alaw" | "audio/pcma" => (audio.len(), 8_000),
+        other => {
+            return Err(GatewayError::invalid(format!(
+                "unsupported realtime input audio format {other:?}"
+            )));
+        }
+    };
+    if frames == 0 {
+        return Ok(true);
+    }
+    let samples_16k = frames
+        .saturating_mul(cuteafd_loader_io::media::audio::ASR_SAMPLE_RATE as usize)
+        .div_ceil(rate as usize);
+    Ok(samples_16k < cuteafd_loader_io::media::audio::ASR_MIN_CLIP_SAMPLES)
+}
+
 /// Convert raw `/v1/realtime` input audio bytes (`pcm16` 24 kHz, `pcm16_16k` 16 kHz,
 /// `g711_ulaw` 8 kHz, or `g711_alaw` 8 kHz) into canonical mono PCM16 WAV bytes for
 /// in-process ASR decoding and resampling (`cuteafd_loader_io::media::audio::decode_asr_16k`).
@@ -1020,6 +1061,29 @@ mod tests {
         );
         assert_eq!(
             pcm16_to_wav_bytes(&[0u8; 4], 4_000).unwrap_err().kind,
+            ErrorKind::InvalidRequest
+        );
+
+        // 5. realtime_audio_is_below_min_duration identifies empty and <10 ms clips while
+        // still rejecting odd-byte PCM16 and unknown formats.
+        assert!(realtime_audio_is_below_min_duration(&[], "pcm16").unwrap());
+        assert!(realtime_audio_is_below_min_duration(&[], "g711_ulaw").unwrap());
+        assert!(realtime_audio_is_below_min_duration(&vec![0u8; 238 * 2], "pcm16").unwrap());
+        assert!(!realtime_audio_is_below_min_duration(&vec![0u8; 239 * 2], "pcm16").unwrap());
+        assert!(realtime_audio_is_below_min_duration(&vec![0u8; 159 * 2], "pcm16_16k").unwrap());
+        assert!(!realtime_audio_is_below_min_duration(&vec![0u8; 160 * 2], "pcm16_16k").unwrap());
+        assert!(realtime_audio_is_below_min_duration(&vec![0x80u8; 79], "g711_ulaw").unwrap());
+        assert!(!realtime_audio_is_below_min_duration(&vec![0x80u8; 80], "g711_ulaw").unwrap());
+        assert_eq!(
+            realtime_audio_is_below_min_duration(&[1, 2, 3], "pcm16")
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidRequest
+        );
+        assert_eq!(
+            realtime_audio_is_below_min_duration(&[], "opus")
+                .unwrap_err()
+                .kind,
             ErrorKind::InvalidRequest
         );
     }

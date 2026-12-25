@@ -1540,6 +1540,24 @@ pub trait AsrDecoderOps<A: AsrAudioOps> {
         page_table: &[i32],
         logits_out: Option<&mut [f32]>,
     ) -> Result<u32, Qwen3AsrError>;
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_chunk(
+        &mut self,
+        token_ids: &[u32],
+        _start_pos: usize,
+        encoded: &A::Encoded<'_>,
+        _audio_offset: usize,
+        page_table: &[i32],
+        finalize: bool,
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<Option<u32>, Qwen3AsrError> {
+        if finalize {
+            self.prefill(token_ids, encoded, page_table, logits_out)
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
     fn decode_one(
         &mut self,
         token_id: u32,
@@ -1575,6 +1593,29 @@ impl AsrDecoderOps<NativeQwen3AsrAudio> for NativeQwen3AsrDecoder {
             TOKEN_AUDIO_PAD,
             Some(encoded),
             page_table,
+            logits_out,
+        )
+    }
+
+    fn prefill_chunk(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        encoded: &cuteafd_ffi::qwen3_asr::EncodedAudio<'_>,
+        audio_offset: usize,
+        page_table: &[i32],
+        finalize: bool,
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<Option<u32>, Qwen3AsrError> {
+        NativeQwen3AsrDecoder::prefill_chunk(
+            self,
+            token_ids,
+            start_pos,
+            TOKEN_AUDIO_PAD,
+            Some(encoded),
+            audio_offset,
+            page_table,
+            finalize,
             logits_out,
         )
     }
@@ -1868,22 +1909,88 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
         }
 
         let sample_temp = temperature > 0.0;
-        let (first_tok, prefill) = {
-            let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
-            if is_cancelled() {
-                return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
-            }
-            let t_pre = Instant::now();
-            let tok = decoder
-                .prefill(
-                    &plan.token_ids,
-                    &encoded,
-                    page_table,
-                    sample_temp.then_some(logits_buf),
-                )
-                .map_err(|e| classify_native_error("decoder prefill", e))?;
-            (tok, t_pre.elapsed())
-        };
+        // On 2-GPU TP2 (`gpu_turn.is_some()`), split long prompt prefills into bounded
+        // 256-token chunks, releasing/re-acquiring `GpuTurn` and checking cancellation
+        // between chunks (pure ready-worker handover, zero throttling). Measured on
+        // 2x RTX PRO 6000:
+        // - `LFM3-1.7B-NVFP4` (TP2 heads + decode graphs): 300 s audio (3,918 prompt
+        //   tokens) drops from 387.4 ms single-turn prefill to 16 chunks (48.7 ms max),
+        //   raising during-300s-audio primary throughput from 5.88 to 18.59 tok/s
+        //   (whole-run 21.68 -> 33.03 tok/s); 60 s (798 tokens) drops from 29.8 ms to
+        //   4 chunks (10.0 ms max).
+        // - `GLM-5.3-Flash-EXL3-K4-MC` (`serve-glmf` custom scheduler loop, 2 concurrent
+        //   requests + 60 s real speech): 4 chunks (13.07 ms max, 37.25 ms total).
+        // On 1-GPU / Spark (`gpu_turn.is_none()`), run `prefill()` in one call with zero extra turns.
+        const PREFILL_TURN_CHUNK_TOKENS: usize = 256;
+        let mut prefill_chunks = 0usize;
+        let mut prefill_chunk_max = Duration::ZERO;
+        let mut prefill = Duration::ZERO;
+        let first_tok =
+            if gpu_turn.is_some() && plan.token_ids.len() > PREFILL_TURN_CHUNK_TOKENS {
+                let mut audio_offset = 0usize;
+                let mut last_tok = 0u32;
+                let total_len = plan.token_ids.len();
+                let mut start_pos = 0usize;
+                while start_pos < total_len {
+                    if is_cancelled() {
+                        return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+                    }
+                    let end_pos = (start_pos + PREFILL_TURN_CHUNK_TOKENS).min(total_len);
+                    let chunk = &plan.token_ids[start_pos..end_pos];
+                    let finalize = end_pos == total_len;
+                    let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
+                    if is_cancelled() {
+                        return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+                    }
+                    let t_chunk = Instant::now();
+                    let maybe_tok = decoder
+                        .prefill_chunk(
+                            chunk,
+                            start_pos,
+                            &encoded,
+                            audio_offset,
+                            page_table,
+                            finalize,
+                            (finalize && sample_temp).then_some(&mut *logits_buf),
+                        )
+                        .map_err(|e| {
+                            classify_native_error(
+                                &format!("decoder prefill chunk @{start_pos}..{end_pos}"),
+                                e,
+                            )
+                        })?;
+                    let chunk_dur = t_chunk.elapsed();
+                    prefill_chunks += 1;
+                    prefill += chunk_dur;
+                    prefill_chunk_max = prefill_chunk_max.max(chunk_dur);
+                    audio_offset += chunk.iter().filter(|&&id| id == TOKEN_AUDIO_PAD).count();
+                    if let Some(tok) = maybe_tok {
+                        last_tok = tok;
+                    }
+                    start_pos = end_pos;
+                }
+                debug_assert_eq!(audio_offset, plan.audio_tokens);
+                last_tok
+            } else {
+                let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
+                if is_cancelled() {
+                    return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+                }
+                let t_pre = Instant::now();
+                let tok = decoder
+                    .prefill(
+                        &plan.token_ids,
+                        &encoded,
+                        page_table,
+                        sample_temp.then_some(logits_buf),
+                    )
+                    .map_err(|e| classify_native_error("decoder prefill", e))?;
+                let dur = t_pre.elapsed();
+                prefill_chunks = 1;
+                prefill = dur;
+                prefill_chunk_max = dur;
+                tok
+            };
         drop(encoded);
         let prefill_ms = prefill.as_secs_f64() * 1000.0;
 
@@ -1903,11 +2010,21 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
         let mut pos = plan.token_ids.len() as i32;
         let t_dec = Instant::now();
         let prior_wait = turn_wait;
+        let mut decode_bursts = 0usize;
+        let mut decode_burst_max = Duration::ZERO;
 
-        // On 2-GPU TP2, take GpuTurn in bounded short bursts (8 tokens ~15-20 ms) so
-        // the primary scheduler interleaves cleanly while still checking cancellation
-        // before every autoregressive decode step.
+        // On 2-GPU TP2 (`gpu_turn.is_some()`), cap each decode turn to at most 8 tokens
+        // AND hand back `GpuTurn` once a burst reaches 25 ms wall time (pure ready-worker
+        // handover, zero throttling). Measured on 2x RTX PRO 6000:
+        // - `LFM3-1.7B-NVFP4` (TP2 heads + decode graphs):
+        //   * 15 s (~214 prompt tokens): 8-token burst = 23.2 ms max (21.1 ms mean)
+        //   * 60 s (~798 prompt tokens): 31.1 ms max burst (27.1 ms mean), primary max gap 63.6 ms (vs 112.2 ms uncapped)
+        //   * 300 s (~3,918 prompt tokens): 50.0 ms max burst (30.6 ms mean), during-audio primary tok/s 18.59 vs 5.88 uncapped (whole-run 33.03 vs 21.68)
+        // - `GLM-5.3-Flash-EXL3-K4-MC` (`serve-glmf` custom scheduler loop, 2 concurrent requests + 60 s):
+        //   * 42 decode bursts (31.29 ms max, 27.37 ms mean), 1:1 turn alternation (47 ASR turns / 48 primary steps),
+        //     primary during-ASR p50 41.0 ms (14.0 ms primary + 27.4 ms burst), max gap 90.2 ms, byte-identical output on both requests.
         const DECODE_TURN_BURST: usize = 8;
+        const DECODE_TURN_TARGET_MS: f64 = 25.0;
         while generated.len() < plan.effective_max_new_tokens {
             // Phase 4 cancel check: BEFORE EVERY autoregressive decode step!
             if is_cancelled() {
@@ -1922,6 +2039,7 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
                 break;
             }
             let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
+            let burst_started = Instant::now();
             let mut burst_steps = 0usize;
             loop {
                 if is_cancelled() {
@@ -1941,7 +2059,10 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
                     hit_eos = true;
                     break;
                 }
-                if gpu_turn.is_none() || burst_steps >= DECODE_TURN_BURST {
+                if gpu_turn.is_none()
+                    || burst_steps >= DECODE_TURN_BURST
+                    || burst_started.elapsed().as_secs_f64() * 1000.0 >= DECODE_TURN_TARGET_MS
+                {
                     break;
                 }
                 generated.push(next_tok);
@@ -1949,6 +2070,8 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
                     break;
                 }
             }
+            decode_bursts += 1;
+            decode_burst_max = decode_burst_max.max(burst_started.elapsed());
             if hit_eos || generated.len() >= plan.effective_max_new_tokens {
                 break;
             }
@@ -1973,10 +2096,15 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
             output_tokens = generated.len(),
             decode_steps = pos as usize - plan.token_ids.len(),
             truncated,
+            tp2_gpu_turn = gpu_turn.is_some(),
             audio_prep_us = prep.as_micros() as u64,
             encoder_us = encoder.as_micros() as u64,
             decoder_prefill_us = prefill.as_micros() as u64,
+            prefill_chunks,
+            prefill_chunk_max_us = prefill_chunk_max.as_micros() as u64,
             decoder_loop_us = decode.as_micros() as u64,
+            decode_bursts,
+            decode_burst_max_us = decode_burst_max.as_micros() as u64,
             gpu_turn_wait_us = turn_wait.as_micros() as u64,
             "Qwen3-ASR transcription stage wall times"
         );
@@ -3585,9 +3713,25 @@ mod tests {
         let cloned = tp2_spec.clone();
         assert!(Arc::ptr_eq(cloned.gpu_turn.as_ref().unwrap(), &shared_turn));
 
-        // 2. acquire_gpu_turn delegates to acquire_sidecar_turn and fails closed once closed.
+        // 2. acquire_gpu_turn delegates to acquire_sidecar_turn:
+        //    - None (1-card) -> Ok(None)
+        //    - Unattached paired GpuTurn (primary scheduler never attached) -> fails closed!
+        //    - Closed paired GpuTurn -> fails closed!
         let mut wait = Duration::ZERO;
         assert!(acquire_gpu_turn(None, &mut wait).unwrap().is_none());
+        let unattached_turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        match acquire_gpu_turn(Some(&unattached_turn), &mut wait) {
+            Err(AsrRunError::Recoverable(err)) => {
+                assert!(
+                    err.contains("never attached"),
+                    "unexpected unattached error: {err}"
+                );
+            }
+            other => panic!(
+                "expected Recoverable on unattached paired GpuTurn, got {:?}",
+                other.is_ok()
+            ),
+        }
         let closed_turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
         {
             let _sched = closed_turn.scheduler().unwrap();

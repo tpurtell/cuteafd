@@ -18,7 +18,7 @@ pub const MAX_G711_BYTES: usize = MAX_AUDIO_DURATION_MS * 8;
 /// Error code emitted when buffered or submitted input audio exceeds 300 s.
 pub const AUDIO_BUFFER_LIMIT_EXCEEDED: &str = "audio_buffer_limit_exceeded";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TranscriptionRequest {
     pub item_id: String,
     pub format: String,
@@ -27,6 +27,23 @@ pub struct TranscriptionRequest {
     pub language: Option<String>,
     pub prompt: Option<String>,
     pub cancel: tokio::sync::watch::Receiver<bool>,
+    /// Optional per-utterance child usage handle so in-process transcribers
+    /// record prompt/output token counts consistently with `/v1/audio/transcriptions`.
+    pub usage: Option<crate::usage::UsageHandle>,
+}
+
+impl std::fmt::Debug for TranscriptionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscriptionRequest")
+            .field("item_id", &self.item_id)
+            .field("format", &self.format)
+            .field("audio_bytes", &self.audio.len())
+            .field("model", &self.model)
+            .field("language", &self.language)
+            .field("prompt", &self.prompt)
+            .field("has_usage", &self.usage.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

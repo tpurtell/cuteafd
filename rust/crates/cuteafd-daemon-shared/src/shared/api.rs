@@ -1870,6 +1870,7 @@ mod tests {
                 language: Some("en".into()),
                 prompt: None,
                 cancel: cancel_rx,
+                usage: None,
             })
             .await
             .unwrap();

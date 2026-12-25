@@ -16,6 +16,10 @@ use tokio::sync::Notify;
 struct State {
     scheduler: bool,
     scheduler_owner: bool,
+    /// Set once a primary paired scheduler attaches via [`GpuTurn::scheduler`].
+    /// Never cleared on drop so `is_closed()` stays distinct from an unattached
+    /// paired turn where a primary scheduler forgot to register.
+    scheduler_attached: bool,
     scheduler_waiting: bool,
     /// Set when a `MediaTurn` finishes while the primary scheduler is waiting
     /// (and no `joining()` drain is active) so back-to-back `media()` bursts
@@ -42,6 +46,7 @@ impl std::fmt::Debug for GpuTurn {
         f.debug_struct("GpuTurn")
             .field("stall", &self.stall)
             .field("scheduler", &state.scheduler)
+            .field("scheduler_attached", &state.scheduler_attached)
             .field("media_waiting", &state.media_waiting)
             .field("joining", &state.joining)
             .field("stalled", &state.stalled)
@@ -86,6 +91,13 @@ impl GpuTurn {
         state.closed || state.stalled
     }
 
+    /// True once a primary paired scheduler has attached via [`Self::scheduler`].
+    /// Used by [`acquire_sidecar_turn`] to fail closed if a multi-RTX primary
+    /// scheduler forgot to attach to the shared TP2 turn.
+    pub fn is_scheduler_attached(&self) -> bool {
+        self.lock().scheduler_attached
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
@@ -112,6 +124,7 @@ impl GpuTurn {
                 "at most one primary SchedulerTurn may attach to a GpuTurn; co-resident sidecars must use GpuTurn::media()"
             );
             state.scheduler_owner = true;
+            state.scheduler_attached = true;
         }
         if let Err(err) = self.take() {
             self.lock().scheduler_owner = false;
@@ -415,12 +428,17 @@ pub fn primary_process_gpu_turn(paired: bool) -> Option<Arc<GpuTurn>> {
 
 /// Acquire a bounded co-resident GPU turn for an in-process sidecar step when
 /// sharing a 2-GPU paired primary process; returns `Ok(None)` with zero
-/// overhead on 1-GPU launches, and fails closed once the paired primary turn
-/// has closed or stalled.
+/// overhead on 1-GPU launches, and fails closed if no primary paired scheduler
+/// ever attached to the turn or once the paired primary turn has closed or stalled.
 pub fn acquire_sidecar_turn(turn: Option<&GpuTurn>) -> anyhow::Result<Option<MediaTurn<'_>>> {
     let Some(turn) = turn else {
         return Ok(None);
     };
+    if !turn.is_scheduler_attached() {
+        anyhow::bail!(
+            "paired primary scheduler never attached to shared TP2 GpuTurn; refusing unprotected sidecar CUDA work"
+        );
+    }
     let guard = turn.media();
     if guard.closed {
         anyhow::bail!("paired primary GPU turn closed; sidecar cannot submit CUDA work");
@@ -603,7 +621,18 @@ mod tests {
             assert!(Arc::ptr_eq(&primary, &shared));
             assert!(primary_process_gpu_turn(false).is_none());
 
+            // Fail closed before a primary SchedulerTurn attaches (unattached TP2 guard).
+            assert!(!shared.is_scheduler_attached());
+            let unattached_err = acquire_sidecar_turn(Some(&shared))
+                .err()
+                .expect("unattached paired GpuTurn must refuse sidecar CUDA work");
+            assert!(
+                format!("{unattached_err:#}").contains("never attached"),
+                "{unattached_err:#}"
+            );
+
             let scheduler = shared.scheduler().unwrap();
+            assert!(shared.is_scheduler_attached());
             assert!(!shared.has_waiters());
             let (entered, seen) = mpsc::channel();
             let sidecar = {

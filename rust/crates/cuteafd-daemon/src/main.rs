@@ -1219,6 +1219,7 @@ mod media_defaults_tests {
             );
             api.validate_sidecar_cpu(is_lfm3)?;
             super::validate_sidecar_asr_tp2_support(&cli.command)?;
+            super::validate_sidecar_paired_turn_contract(&cli.command, &matches)?;
             // TP2 ASR enforces CUDA_MODULE_LOADING=EAGER and refuses explicit LAZY.
             assert_eq!(
                 super::resolve_sidecar_cuda_module_loading(&cli.command, no_env)?,
@@ -1984,6 +1985,40 @@ fn configure_sidecar_cuda_module_loading(command: &Commands) -> Result<Option<&'
     )
 }
 
+/// Fail closed if any parsed serving CLI invocation enables multi-RTX flags
+/// (`--split-device` or `--rtx-gpus > 1`) with an active in-process sidecar while
+/// `command_is_paired_rtx` returned `false` (protects against a new family entry
+/// accidentally defaulting `command_is_paired_rtx` to `false`).
+fn validate_sidecar_paired_turn_contract(
+    command: &Commands,
+    matches: &clap::ArgMatches,
+) -> Result<()> {
+    let Some((api, _)) = command_api_args(command) else {
+        return Ok(());
+    };
+    if !api.sidecar.enabled() {
+        return Ok(());
+    }
+    let cli_multi_rtx = matches.subcommand().is_some_and(|(_, sub)| {
+        sub.try_get_one::<i32>("split_device")
+            .ok()
+            .flatten()
+            .is_some()
+            || sub
+                .try_get_one::<u32>("rtx_gpus")
+                .ok()
+                .flatten()
+                .copied()
+                .is_some_and(|n| n > 1)
+    });
+    anyhow::ensure!(
+        !cli_multi_rtx || command_is_paired_rtx(command),
+        "multi-RTX serving command does not enable shared TP2 GpuTurn in command_is_paired_rtx; \
+         refusing unprotected in-process sidecar"
+    );
+    Ok(())
+}
+
 /// Validate topology support when `--sidecar-asr-snapshot` is enabled.
 ///
 /// Matches `Commands` exhaustively (no wildcard `_` arm) so every future serve
@@ -2095,6 +2130,7 @@ fn main() -> Result<()> {
     if let Some((api, is_lfm3)) = command_api_args(&parsed.command) {
         api.validate_sidecar_cpu(is_lfm3)?;
         validate_sidecar_asr_tp2_support(&parsed.command)?;
+        validate_sidecar_paired_turn_contract(&parsed.command, &parsed.matches)?;
         validate_sidecar_tts_tp2_support(&parsed.command)?;
     }
     if let Some(note) = configure_sidecar_cuda_module_loading(&parsed.command)? {
@@ -2282,6 +2318,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         if sidecar.enabled() {
             api.validate_sidecar_cpu(primary_is_lfm3)?;
             validate_sidecar_asr_tp2_support(&command)?;
+            validate_sidecar_paired_turn_contract(&command, &matches)?;
             validate_sidecar_tts_tp2_support(&command)?;
             if sidecar.in_process_enabled() {
                 let loading = std::env::var("CUDA_MODULE_LOADING").unwrap_or_default();

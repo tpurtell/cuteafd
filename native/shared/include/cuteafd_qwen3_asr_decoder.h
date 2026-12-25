@@ -184,6 +184,28 @@ int32_t cuteafd_qwen3_asr_decoder_prefill(
     uint32_t* out_next_token,
     float* host_logits_opt);
 
+/* Run one bounded prefill chunk (`1 <= chunk_len <= 512`) starting at `start_pos`
+ * into the paged KV cache, allowing callers on 2-GPU TP2 to release/re-acquire
+ * `GpuTurn` and check cancellation cleanly between chunks on long (60-300 s)
+ * audio clips. When `finalize != 0`, runs final RMSNorm + LM head + argmax on
+ * the final chunk row and writes `*out_next_token_opt` (and optional `host_logits_opt`).
+ * Always drains `o->stream` before returning. */
+int32_t cuteafd_qwen3_asr_decoder_prefill_chunk(
+    void* owner,
+    const uint32_t* host_token_ids,
+    uint32_t start_pos,
+    uint32_t chunk_len,
+    uint32_t audio_pad_token_id,
+    const uint16_t* device_audio_embeds,
+    uint32_t audio_offset,
+    uint32_t audio_total_tokens,
+    void* audio_stream,
+    const int32_t* host_page_table,
+    uint32_t page_count,
+    uint32_t finalize,
+    uint32_t* out_next_token_opt,
+    float* host_logits_opt);
+
 /* Run one single- or multi-row decode step (1 <= batch_rows <= 4).
  * Each row r uses host_token_ids[r], host_positions[r], and
  * host_page_tables[r * page_table_stride ..].

@@ -727,6 +727,22 @@ type DecPrefillFn = unsafe extern "C" fn(
     *mut u32,
     *mut f32,
 ) -> i32;
+type DecPrefillChunkFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const u32,
+    u32,
+    u32,
+    u32,
+    *const u16,
+    u32,
+    u32,
+    *mut c_void,
+    *const i32,
+    u32,
+    u32,
+    *mut u32,
+    *mut f32,
+) -> i32;
 type DecDecodeBatchFn = unsafe extern "C" fn(
     *mut c_void,
     *const u32,
@@ -753,6 +769,7 @@ pub struct NativeQwen3AsrDecoder {
     library: Arc<Library>,
     owner: *mut c_void,
     prefill_fn: DecPrefillFn,
+    prefill_chunk_fn: DecPrefillChunkFn,
     decode_batch_fn: DecDecodeBatchFn,
     ledger_fn: DecLedgerFn,
     backings: DecoderBackings,
@@ -817,6 +834,8 @@ impl NativeQwen3AsrDecoder {
                 *library.get::<DecUploadFn>(b"cuteafd_qwen3_asr_decoder_upload_weights\0")?;
             let prefill_fn =
                 *library.get::<DecPrefillFn>(b"cuteafd_qwen3_asr_decoder_prefill\0")?;
+            let prefill_chunk_fn =
+                *library.get::<DecPrefillChunkFn>(b"cuteafd_qwen3_asr_decoder_prefill_chunk\0")?;
             let decode_batch_fn =
                 *library.get::<DecDecodeBatchFn>(b"cuteafd_qwen3_asr_decoder_decode_batch\0")?;
             let ledger_fn =
@@ -837,6 +856,7 @@ impl NativeQwen3AsrDecoder {
                 library,
                 owner,
                 prefill_fn,
+                prefill_chunk_fn,
                 decode_batch_fn,
                 ledger_fn,
                 backings: DecoderBackings::default(),
@@ -945,6 +965,78 @@ impl NativeQwen3AsrDecoder {
             ))?;
         }
         Ok(next_token)
+    }
+
+    /// Run one bounded prefill chunk (`1..=QWEN3_ASR_DEC_MAX_PREFILL_ROWS`) starting at
+    /// `start_pos`, draining the CUDA stream before returning so 2-GPU TP2 callers can
+    /// release/re-acquire `GpuTurn` and check cancellation cleanly between chunks.
+    /// Returns `Ok(Some(next_token))` when `finalize == true`, else `Ok(None)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_chunk(
+        &mut self,
+        chunk_token_ids: &[u32],
+        start_pos: usize,
+        audio_pad_token_id: u32,
+        audio: Option<&EncodedAudio<'_>>,
+        audio_offset: usize,
+        page_table: &[i32],
+        finalize: bool,
+        mut logits_out: Option<&mut [f32]>,
+    ) -> Result<Option<u32>, Qwen3AsrError> {
+        if chunk_token_ids.is_empty()
+            || chunk_token_ids.len() > QWEN3_ASR_DEC_MAX_PREFILL_ROWS
+            || start_pos.saturating_add(chunk_token_ids.len()) > self.pool_tokens
+        {
+            return Err(Qwen3AsrError::InvalidInput(
+                "prefill_chunk range out of bounds",
+            ));
+        }
+        if let Some(logits) = logits_out.as_ref() {
+            if !finalize || logits.len() != QWEN3_ASR_DEC_VOCAB {
+                return Err(Qwen3AsrError::InvalidInput("logits_out length mismatch"));
+            }
+        }
+        let (device_audio_embeds, audio_total_tokens, audio_stream) = match audio {
+            Some(encoded) => {
+                if encoded.device != self.device {
+                    return Err(Qwen3AsrError::InvalidInput(
+                        "audio embeddings and decoder reside on different CUDA devices",
+                    ));
+                }
+                (encoded.device_ptr, encoded.token_count, encoded.stream)
+            }
+            None => (std::ptr::null(), 0, std::ptr::null_mut()),
+        };
+        let mut next_token = 0u32;
+        let out_tok_ptr = if finalize {
+            &mut next_token as *mut u32
+        } else {
+            std::ptr::null_mut()
+        };
+        let logits_ptr = logits_out
+            .as_deref_mut()
+            .map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
+        // SAFETY: live owner, verified slice & pool bounds; `EncodedAudio<'_>` keeps
+        // device embeddings alive across the synchronous chunk call.
+        unsafe {
+            check((self.prefill_chunk_fn)(
+                self.owner,
+                chunk_token_ids.as_ptr(),
+                start_pos as u32,
+                chunk_token_ids.len() as u32,
+                audio_pad_token_id,
+                device_audio_embeds,
+                audio_offset as u32,
+                audio_total_tokens as u32,
+                audio_stream,
+                page_table.as_ptr(),
+                page_table.len() as u32,
+                u32::from(finalize),
+                out_tok_ptr,
+                logits_ptr,
+            ))?;
+        }
+        Ok(finalize.then_some(next_token))
     }
 
     /// Single-row decode step at `position` using `page_table`.
