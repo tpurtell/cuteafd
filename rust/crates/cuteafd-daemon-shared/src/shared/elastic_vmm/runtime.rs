@@ -171,13 +171,28 @@ fn fence_slot_with<O: CudaEventFenceOps>(
     slot_id: u32,
     timeout: Duration,
 ) -> BoundedFenceResult {
+    let deadline = Instant::now() + timeout;
     let Some(slot_lock) = registry.slot_lock(slot_id) else {
         return BoundedFenceResult::Completed;
     };
 
     let prev_dev: Option<i32>;
     let events: Vec<*mut c_void> = {
-        let guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Bound per-slot mutex acquisition by the same fence deadline so a coordinator reclaim
+        // racing a stalled worker retirement drain returns `TimedOut` (quarantining slabs cleanly)
+        // instead of blocking indefinitely outside the fence timeout.
+        let guard = loop {
+            match slot_lock.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return BoundedFenceResult::TimedOut;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+        };
         match &*guard {
             SlotStreamState::RetiredDrained => return BoundedFenceResult::Completed,
             SlotStreamState::Faulted(reason) => {
@@ -237,7 +252,6 @@ fn fence_slot_with<O: CudaEventFenceOps>(
         }
     };
 
-    let deadline = Instant::now() + timeout;
     let mut pending: Vec<bool> = vec![true; events.len()];
     let mut outcome = BoundedFenceResult::Completed;
     loop {
@@ -810,5 +824,147 @@ mod tests {
         assert!(report.reclaimed_sidecars.is_empty());
         assert_eq!(report.quarantined_slabs, 2);
         assert!(!report.pool_destroyed);
+    }
+
+    #[test]
+    fn held_slot_lock_times_out_within_fence_deadline_and_quarantines_slabs_without_blocking() {
+        use crate::shared::elastic_vmm::EvictOutcome;
+
+        let slab_bytes = MIN_SLAB_BYTES;
+        let plane_slabs = vec![4usize; 2];
+        let backend = MockVmmBackend::new(&plane_slabs, slab_bytes);
+        let vmm_driver =
+            SteppedElasticVmmPool::new(backend, 0, &plane_slabs, slab_bytes, std::ptr::null_mut())
+                .unwrap();
+        let page_bytes = 65_536;
+        let total_pages = (4 * slab_bytes) / page_bytes;
+        let slab_map = SlabMap::new(
+            &[page_bytes; 2],
+            &[4 * slab_bytes; 2],
+            slab_bytes,
+            total_pages,
+            1,
+        )
+        .unwrap();
+        let mut pool = RefPagePool::with_reserved(total_pages, 64, 1);
+
+        let registry = SidecarStreamRegistry::new();
+        let fake_driver = Arc::new(Mutex::new(FakeEventFenceDriver::new(vec![Ok(true)])));
+        let fence = RegistryBackedFakeFence {
+            registry: registry.clone(),
+            driver: Arc::clone(&fake_driver),
+        };
+        let mut coord = ElasticVmmCoordinator::new(
+            ElasticVmmConfig {
+                enabled: true,
+                prefix_floor: 0.10,
+                ..Default::default()
+            },
+            vmm_driver,
+            slab_map,
+            fence,
+        );
+        coord.set_timeouts(Duration::from_millis(20), Duration::from_millis(20));
+        let slot_bytes = 2 * slab_bytes;
+        let _gate = coord
+            .register_sidecar(SidecarSlotSpec {
+                slot_id: 0,
+                sidecar_id: "lfm3".into(),
+                priority: SidecarPriority::ActiveLlm,
+                slot_bytes,
+                active_weights_bytes: (slot_bytes / 2) as u64,
+                active_kv_bytes: (slot_bytes / 4) as u64,
+                active_workspace_bytes: (slot_bytes / 8) as u64,
+                static_graph_and_const_bytes: 128 << 20,
+                graphs_bytes: 122 << 20,
+                graphs_resident_bytes: Some((122 << 20, 122 << 20)),
+                graph_namespace: None,
+                host_weights_mirror_bytes: 1792 << 20,
+                pool_tokens: 131_072,
+                served_context: 131_072,
+            })
+            .unwrap();
+        registry.register_streams(0, &[0xDEAD_0001usize as *mut c_void]);
+        let t0 = Instant::now();
+        let gen = coord.begin_wake(0, &mut pool, t0).unwrap();
+        coord
+            .complete_wake(0, gen, Ok(()), &mut pool, t0)
+            .unwrap();
+
+        // Hold slot 0's per-slot mutex inside `retire_drained` (simulating a stalled drain)
+        // via a deterministic handshake (no sleep).
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let reg_holder = registry.clone();
+        let holder = std::thread::spawn(move || {
+            let _ = reg_holder.retire_drained(0, || {
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            });
+        });
+        locked_rx.recv().unwrap();
+
+        // 1. Direct fence_slot_with MUST return TimedOut promptly without blocking or touching CUDA ops!
+        let started = Instant::now();
+        let direct = {
+            let mut drv = fake_driver.lock().unwrap();
+            fence_slot_with(&mut *drv, &registry, 0, 0, Duration::from_millis(20))
+        };
+        assert_eq!(direct, BoundedFenceResult::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(fake_driver.lock().unwrap().recorded_streams.is_empty());
+
+        // 2. Normal coordinator urgent reclaim racing the held slot lock MUST NOT block:
+        //    it observes TimedOut, faults the slot, and quarantines all lent slabs cleanly!
+        let started = Instant::now();
+        let outcome = coord.evict_sidecar(0, &mut pool, true, Instant::now()).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            matches!(
+                outcome,
+                EvictOutcome::FaultedAndQuarantined {
+                    quarantined_slabs: 2,
+                    ..
+                }
+            ),
+            "expected FaultedAndQuarantined(2) on contended slot lock timeout, got {outcome:?}"
+        );
+        assert_eq!(
+            coord.slab_map().quarantined_slab_bytes(),
+            (2 * slab_bytes) as u64
+        );
+
+        // Release the holder thread cleanly.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // 3. Contention that clears BEFORE the fence deadline still completes cleanly!
+        let reg2 = SidecarStreamRegistry::new();
+        reg2.register_streams(1, &[0xDEAD_0002usize as *mut c_void]);
+        let (l2_tx, l2_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (r2_tx, r2_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let reg2_holder = reg2.clone();
+        let h2 = std::thread::spawn(move || {
+            reg2_holder
+                .retire_drained(1, || {
+                    l2_tx.send(()).unwrap();
+                    r2_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        l2_rx.recv().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            r2_tx.send(()).unwrap();
+        });
+        let mut drv2 = FakeEventFenceDriver::new(vec![Ok(true)]);
+        assert_eq!(
+            fence_slot_with(&mut drv2, &reg2, 0, 1, Duration::from_secs(1)),
+            BoundedFenceResult::Completed
+        );
+        releaser.join().unwrap();
+        h2.join().unwrap();
     }
 }

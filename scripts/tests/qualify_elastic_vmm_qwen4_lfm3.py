@@ -119,6 +119,8 @@ class CompletionTrace:
     http_status: int = 200
     error: str | None = None
     row_hashes: list[str] = field(default_factory=list)
+    row_positions: list[int] = field(default_factory=list)
+    probe_prompt_len: int | None = None
     ttft_ms: float | None = None
     inter_token_gaps_ms: list[float] = field(default_factory=list)
 
@@ -251,11 +253,59 @@ def prompt_hash(messages: list[dict[str, str]]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
-def compare_traces_bitwise(baseline: CompletionTrace, candidate: CompletionTrace) -> BitwiseDiff:
-    """Bit-for-bit token AND exact top-logprob/logit comparison (`claude #4676 B4`).
+def validate_probe_trace(trace: CompletionTrace, *, arm: str) -> str | None:
+    """Independently validate a single `/v1/bench/probe` trace BEFORE comparing arms:
+      - HTTP 200 with no error and non-empty text,
+      - Non-empty generated `token_ids`,
+      - Exact 1:1 coverage across `top_logprobs`, non-empty full-vocab `row_hashes`, and
+        contiguous decode `row_positions` `[prompt_len .. prompt_len + len(token_ids))`
+        (matching the producer convention in `cuteafd-bench/src/panels/lossless.rs::broken`,
+        where every generated token including an early EOS token records one row).
+    """
+    if trace.error is not None or trace.http_status != 200:
+        return f"{arm} request failed (status={trace.http_status}): {trace.error}"
+    if not trace.text:
+        return f"unqualified: {arm} empty output text"
+    n_gen = len(trace.token_ids)
+    if n_gen == 0:
+        return f"unqualified: {arm} missing token_ids for bitwise comparison"
+    if len(trace.top_logprobs) != n_gen:
+        return (
+            f"unqualified: {arm} top_logprobs coverage mismatch "
+            f"(rows={len(trace.top_logprobs)}, generated={n_gen})"
+        )
+    for step_idx, step in enumerate(trace.top_logprobs):
+        if not step:
+            return f"unqualified: {arm} empty top_logprobs entry at step {step_idx}"
+        for tok, lp in step:
+            if not math.isfinite(lp):
+                return f"unqualified: {arm} non-finite top_logprob at step {step_idx} token={tok!r}: {lp!r}"
+    if len(trace.row_hashes) != n_gen:
+        return (
+            f"unqualified: {arm} full-vocab row_hashes coverage mismatch "
+            f"(hashes={len(trace.row_hashes)}, generated={n_gen})"
+        )
+    for step_idx, h in enumerate(trace.row_hashes):
+        if not isinstance(h, str) or not h.strip():
+            return f"unqualified: {arm} empty row_hash at step {step_idx}"
+    start = trace.probe_prompt_len if trace.probe_prompt_len is not None else trace.prompt_tokens
+    if start <= 0:
+        return f"unqualified: {arm} missing positive prompt length for decode-position validation (start={start})"
+    expected_positions = list(range(start, start + n_gen))
+    if trace.row_positions != expected_positions:
+        return (
+            f"unqualified: {arm} decode row_positions mismatch "
+            f"(got {trace.row_positions[:8]}{'...' if len(trace.row_positions) > 8 else ''}, "
+            f"expected {start}..{start + n_gen})"
+        )
+    return None
 
-    Requires successful HTTP 200 responses AND populated non-empty token IDs and
-    top-logprob data on BOTH arms so missing/empty comparison fields can never pass.
+
+def compare_traces_bitwise(baseline: CompletionTrace, candidate: CompletionTrace) -> BitwiseDiff:
+    """Bit-for-bit token AND exact top-logprob/full-vocab-hash comparison (`claude #4676 B4`).
+
+    Independently validates BOTH arms for complete non-empty token IDs, top-logprobs,
+    full-vocabulary row hashes, and contiguous decode-position coverage before comparing.
     """
     if baseline.prompt_sha256 != candidate.prompt_sha256:
         return BitwiseDiff(
@@ -263,42 +313,12 @@ def compare_traces_bitwise(baseline: CompletionTrace, candidate: CompletionTrace
             prompt_id=candidate.prompt_id,
             reason=f"prompt hash mismatch: {baseline.prompt_sha256} != {candidate.prompt_sha256}",
         )
-    if baseline.error is not None or baseline.http_status != 200:
-        return BitwiseDiff(
-            matched=False,
-            prompt_id=candidate.prompt_id,
-            reason=f"baseline request failed (status={baseline.http_status}): {baseline.error}",
-        )
-    if candidate.error is not None or candidate.http_status != 200:
-        return BitwiseDiff(
-            matched=False,
-            prompt_id=candidate.prompt_id,
-            reason=f"candidate request failed (status={candidate.http_status}): {candidate.error}",
-        )
-    if not baseline.text or not candidate.text:
-        return BitwiseDiff(
-            matched=False,
-            prompt_id=candidate.prompt_id,
-            reason=f"unqualified: empty output text (baseline_len={len(baseline.text)}, candidate_len={len(candidate.text)})",
-        )
-    if not baseline.token_ids or not candidate.token_ids:
-        return BitwiseDiff(
-            matched=False,
-            prompt_id=candidate.prompt_id,
-            reason=(
-                f"unqualified: missing token_ids for bitwise comparison "
-                f"(baseline={len(baseline.token_ids)}, candidate={len(candidate.token_ids)})"
-            ),
-        )
-    if not baseline.top_logprobs or not candidate.top_logprobs:
-        return BitwiseDiff(
-            matched=False,
-            prompt_id=candidate.prompt_id,
-            reason=(
-                f"unqualified: missing top_logprobs for bitwise comparison "
-                f"(baseline={len(baseline.top_logprobs)}, candidate={len(candidate.top_logprobs)})"
-            ),
-        )
+    base_err = validate_probe_trace(baseline, arm="baseline")
+    if base_err is not None:
+        return BitwiseDiff(matched=False, prompt_id=candidate.prompt_id, reason=base_err)
+    cand_err = validate_probe_trace(candidate, arm="candidate")
+    if cand_err is not None:
+        return BitwiseDiff(matched=False, prompt_id=candidate.prompt_id, reason=cand_err)
     if baseline.text != candidate.text:
         idx = next(
             (i for i, (a, b) in enumerate(zip(baseline.token_ids, candidate.token_ids)) if a != b),
@@ -321,22 +341,15 @@ def compare_traces_bitwise(baseline: CompletionTrace, candidate: CompletionTrace
             reason=f"token_ids mismatch at index {idx}",
             first_token_mismatch=idx,
         )
-    if len(baseline.top_logprobs) != len(candidate.top_logprobs):
+    if baseline.row_positions != candidate.row_positions:
         return BitwiseDiff(
             matched=False,
             prompt_id=candidate.prompt_id,
-            reason=f"logprob length mismatch: {len(baseline.top_logprobs)} vs {len(candidate.top_logprobs)}",
-            first_logit_mismatch=min(len(baseline.top_logprobs), len(candidate.top_logprobs)),
+            reason=f"decode row_positions mismatch: {baseline.row_positions} != {candidate.row_positions}",
+            first_logit_mismatch=0,
         )
     max_diff = 0.0
     for step_idx, (b_step, c_step) in enumerate(zip(baseline.top_logprobs, candidate.top_logprobs)):
-        if not b_step or not c_step:
-            return BitwiseDiff(
-                matched=False,
-                prompt_id=candidate.prompt_id,
-                reason=f"unqualified: empty top_logprobs entry at step {step_idx}",
-                first_logit_mismatch=step_idx,
-            )
         if len(b_step) != len(c_step):
             return BitwiseDiff(
                 matched=False,
@@ -363,22 +376,14 @@ def compare_traces_bitwise(baseline: CompletionTrace, candidate: CompletionTrace
                     max_abs_logprob_diff=diff,
                 )
             max_diff = max(max_diff, abs(b_lp - c_lp))
-    if baseline.row_hashes or candidate.row_hashes:
-        if len(baseline.row_hashes) != len(candidate.row_hashes):
+    for step_idx, (b_hash, c_hash) in enumerate(zip(baseline.row_hashes, candidate.row_hashes)):
+        if b_hash != c_hash:
             return BitwiseDiff(
                 matched=False,
                 prompt_id=candidate.prompt_id,
-                reason=f"row_hashes length mismatch: {len(baseline.row_hashes)} vs {len(candidate.row_hashes)}",
-                first_logit_mismatch=min(len(baseline.row_hashes), len(candidate.row_hashes)),
+                reason=f"full-vocab logit row hash mismatch at step {step_idx}: {b_hash!r} vs {c_hash!r}",
+                first_logit_mismatch=step_idx,
             )
-        for step_idx, (b_hash, c_hash) in enumerate(zip(baseline.row_hashes, candidate.row_hashes)):
-            if not b_hash or not c_hash or b_hash != c_hash:
-                return BitwiseDiff(
-                    matched=False,
-                    prompt_id=candidate.prompt_id,
-                    reason=f"full-vocab logit row hash mismatch at step {step_idx}: {b_hash!r} vs {c_hash!r}",
-                    first_logit_mismatch=step_idx,
-                )
     return BitwiseDiff(matched=True, prompt_id=candidate.prompt_id, max_abs_logprob_diff=max_diff)
 
 
@@ -488,6 +493,68 @@ def evaluate_wake_bars(wake_latencies_ms: list[float]) -> tuple[bool, list[str]]
     return (len(failures) == 0, failures)
 
 
+def collect_churn_cycle_wake_sample(
+    prev_wakes_total: int,
+    sidecar_trace: CompletionTrace,
+    stats_cycle: dict[str, Any] | None,
+) -> tuple[int, bool, float | None, float | None]:
+    """Extract per-cycle wake timings ONLY when `wakes_total` strictly advanced in this cycle.
+
+    Returns `(next_wakes_total, confirmed_new_wake, wake_ttft_ms_or_none, server_wake_ms_or_none)`.
+    """
+    counters = ((stats_cycle or {}).get("elastic_vmm") or {}).get("counters") or {}
+    wakes_now = int(counters.get("wakes_total") or 0)
+    confirmed_new_wake = wakes_now > prev_wakes_total
+    next_wakes_total = max(prev_wakes_total, wakes_now)
+    if not confirmed_new_wake:
+        return next_wakes_total, False, None, None
+    ttft: float | None = None
+    if (
+        sidecar_trace.http_status == 200
+        and sidecar_trace.error is None
+        and sidecar_trace.ttft_ms is not None
+        and math.isfinite(sidecar_trace.ttft_ms)
+    ):
+        ttft = float(sidecar_trace.ttft_ms)
+    srv_raw = counters.get("last_wake_ms")
+    srv: float | None = None
+    if (
+        isinstance(srv_raw, (int, float))
+        and not isinstance(srv_raw, bool)
+        and math.isfinite(float(srv_raw))
+    ):
+        srv = float(srv_raw)
+    return next_wakes_total, True, ttft, srv
+
+
+def evaluate_phase2_wake_gate(
+    cycles: int,
+    wake_ttft_ms: list[float],
+    server_wake_ms: list[float],
+    confirmed_wake_cycles: int,
+) -> tuple[bool, list[str]]:
+    """Enforce RFC §6 wake latency p95/p99 bars strictly on end-to-end `wake_ttft_ms`
+    without ever silently substituting `server_wake_ms`, failing closed on incomplete coverage.
+    """
+    errors: list[str] = []
+    if confirmed_wake_cycles < cycles:
+        errors.append(
+            f"incomplete confirmed cold-wake cycles: {confirmed_wake_cycles}/{cycles} cycles advanced wakes_total"
+        )
+    if len(wake_ttft_ms) != cycles:
+        errors.append(
+            f"incomplete cold-wake TTFT coverage: got {len(wake_ttft_ms)}/{cycles} samples (refusing metric fallback)"
+        )
+    if len(server_wake_ms) != cycles:
+        errors.append(
+            f"incomplete confirmed server wake samples: got {len(server_wake_ms)}/{cycles}"
+        )
+    bars_ok, bar_errs = evaluate_wake_bars(wake_ttft_ms)
+    if not bars_ok:
+        errors.extend(bar_errs)
+    return (len(errors) == 0, errors)
+
+
 def evaluate_ab_bars(
     off_itl_p99_ms: float,
     on_itl_p99_ms: float,
@@ -574,29 +641,32 @@ def evaluate_negative_test_result(
     if primary_trace.http_status == 200 and primary_trace.error is None:
         return False, "NEGATIVE TEST FAILED: deliberate stray read succeeded without error!"
 
-    violations = int(
+    violations_before = int((ev_after_wake.get("counters") or {}).get("page_table_violations") or 0)
+    violations_after = int(
         (((stats_after_primary or {}).get("elastic_vmm") or {}).get("counters") or {}).get(
             "page_table_violations"
         )
         or 0
     )
+    new_violations = violations_after - violations_before
+    primary_err = primary_trace.error or ""
     combined_err = " ".join(
         part
         for part in (
-            primary_trace.error or "",
+            primary_err,
             json.dumps(health_after_primary) if health_after_primary else "",
         )
         if part
     )
     if mode == "assert_check":
-        if violations > 0 or "ELASTIC_VMM_PAGE_TABLE_VIOLATION" in combined_err:
+        if new_violations > 0 or "ELASTIC_VMM_PAGE_TABLE_VIOLATION" in primary_err:
             return (
                 True,
-                f"caught deliberate assert_check stray read (status={primary_trace.http_status}, violations={violations}, err={primary_trace.error})",
+                f"caught deliberate assert_check stray read (status={primary_trace.http_status}, new_violations={new_violations}, total_violations={violations_after}, err={primary_trace.error})",
             )
         return (
             False,
-            f"FAIL: assert_check primary failed with unrelated error (status={primary_trace.http_status}, violations={violations}, err={primary_trace.error})",
+            f"FAIL: assert_check primary failed with unrelated error (status={primary_trace.http_status}, violations_before={violations_before}, violations_after={violations_after}, err={primary_trace.error})",
         )
     if mode == "gpu_read":
         lower_err = combined_err.lower()
@@ -766,10 +836,13 @@ def query_completion_probe(
             http_status=status,
             error=f"probe error: {probe['error']}",
         )
+    prompt_ids = probe.get("prompt_ids")
+    probe_prompt_len = len(prompt_ids) if isinstance(prompt_ids, list) else None
     token_ids = [int(tid) for tid in (probe.get("generated") or [])]
     rows = probe.get("rows") or []
     top_lps: list[list[tuple[str, float]]] = []
     row_hashes: list[str] = []
+    row_positions: list[int] = []
     for row in rows:
         if row.get("finite") is False:
             return CompletionTrace(
@@ -780,17 +853,36 @@ def query_completion_probe(
                 token_ids=token_ids,
                 top_logprobs=[],
                 latency_ms=elapsed_ms,
-                prompt_tokens=0,
+                prompt_tokens=probe_prompt_len or 0,
                 completion_tokens=len(token_ids),
                 http_status=status,
                 error=f"non-finite logits in probe row at position {row.get('position')}",
+                probe_prompt_len=probe_prompt_len,
+            )
+        pos = row.get("position")
+        if not isinstance(pos, int) or isinstance(pos, bool):
+            return CompletionTrace(
+                prompt_id=item.prompt_id,
+                model=item.model,
+                prompt_sha256=p_hash,
+                text=text,
+                token_ids=token_ids,
+                top_logprobs=[],
+                latency_ms=elapsed_ms,
+                prompt_tokens=probe_prompt_len or 0,
+                completion_tokens=len(token_ids),
+                http_status=status,
+                error=f"missing integer position in probe row: {row!r}",
+                probe_prompt_len=probe_prompt_len,
             )
         step = [(str(tok_id), float(lp)) for tok_id, lp in (row.get("top") or [])]
         top_lps.append(step)
         row_hashes.append(str(row.get("hash") or ""))
+        row_positions.append(pos)
     timing = data.get("timing") or {}
     ttft_s = timing.get("ttft_s")
     total_s = timing.get("total_s")
+    prompt_tokens = probe_prompt_len if probe_prompt_len is not None else int(timing.get("prompt_tokens") or 0)
     return CompletionTrace(
         prompt_id=item.prompt_id,
         model=item.model,
@@ -799,11 +891,13 @@ def query_completion_probe(
         token_ids=token_ids,
         top_logprobs=top_lps,
         latency_ms=float(total_s) * 1000.0 if total_s is not None else elapsed_ms,
-        prompt_tokens=int(timing.get("prompt_tokens") or 0),
+        prompt_tokens=prompt_tokens,
         completion_tokens=int(timing.get("completion_tokens") or len(token_ids)),
         cached_tokens=int(timing.get("cached_tokens") or 0),
         http_status=status,
         row_hashes=row_hashes,
+        row_positions=row_positions,
+        probe_prompt_len=probe_prompt_len,
         ttft_ms=float(ttft_s) * 1000.0 if ttft_s is not None else None,
     )
 
@@ -816,12 +910,17 @@ def parse_sse_stream_events(
 ) -> CompletionTrace:
     """Parse timestamped SSE `data:` lines into a `CompletionTrace` with real
     TTFT and inter-token timestamp gaps (`inter_token_gaps_ms`).
+
+    Requires BOTH the terminal `data: [DONE]` marker AND a valid final `usage`
+    object (with integer `prompt_tokens` and `completion_tokens`) before marking
+    a measured stream successful; premature EOF or missing usage fails closed.
     """
     p_hash = prompt_hash(item.messages)
     reasoning_parts: list[str] = []
     content_parts: list[str] = []
     token_timestamps: list[float] = []
-    usage: dict[str, Any] = {}
+    usage: dict[str, Any] | None = None
+    saw_done = False
     stream_error: str | None = None
     last_ts = t0
 
@@ -831,8 +930,11 @@ def parse_sse_stream_events(
         if not stripped.startswith("data:"):
             continue
         payload_str = stripped[len("data:"):].strip()
-        if not payload_str or payload_str == "[DONE]":
+        if not payload_str:
             continue
+        if payload_str == "[DONE]":
+            saw_done = True
+            break
         try:
             obj = json.loads(payload_str)
         except ValueError as exc:
@@ -841,8 +943,19 @@ def parse_sse_stream_events(
         if isinstance(obj, dict) and obj.get("error"):
             stream_error = json.dumps(obj["error"])
             break
-        if isinstance(obj.get("usage"), dict):
-            usage = obj["usage"]
+        if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+            u = obj["usage"]
+            pt = u.get("prompt_tokens")
+            ct = u.get("completion_tokens")
+            if (
+                isinstance(pt, int)
+                and not isinstance(pt, bool)
+                and pt > 0
+                and isinstance(ct, int)
+                and not isinstance(ct, bool)
+                and ct >= 0
+            ):
+                usage = u
         choices = obj.get("choices") or []
         if choices:
             delta = (choices[0] or {}).get("delta") or {}
@@ -858,6 +971,14 @@ def parse_sse_stream_events(
             if emitted:
                 token_timestamps.append(ts)
 
+    if stream_error is None:
+        if not saw_done:
+            stream_error = "premature SSE EOF before terminal [DONE] marker"
+        elif usage is None:
+            stream_error = "SSE stream ended at [DONE] without requested usage payload"
+        elif token_timestamps and int(usage["completion_tokens"]) <= 0:
+            stream_error = "SSE stream emitted content deltas with non-positive completion_tokens"
+
     reasoning = "".join(reasoning_parts)
     content = "".join(content_parts)
     text = f"{reasoning}\n{content}" if (reasoning and content) else (reasoning or content)
@@ -866,7 +987,7 @@ def parse_sse_stream_events(
         (curr - prev) * 1000.0
         for prev, curr in zip(token_timestamps, token_timestamps[1:])
     ]
-    cached = ((usage.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0
+    cached = (((usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens")) or 0
     return CompletionTrace(
         prompt_id=item.prompt_id,
         model=item.model,
@@ -875,8 +996,8 @@ def parse_sse_stream_events(
         token_ids=[],
         top_logprobs=[],
         latency_ms=(last_ts - t0) * 1000.0,
-        prompt_tokens=int(usage.get("prompt_tokens") or 0),
-        completion_tokens=int(usage.get("completion_tokens") or len(token_timestamps)),
+        prompt_tokens=int(usage["prompt_tokens"]) if usage is not None else 0,
+        completion_tokens=int(usage["completion_tokens"]) if usage is not None else 0,
         cached_tokens=int(cached),
         http_status=200 if stream_error is None else 500,
         error=stream_error,
@@ -1238,20 +1359,38 @@ def run_self_test() -> int:
     assert any(p.role == "primary_host_spill" for p in schedule)
     assert any(p.role == "sidecar_lfm3" for p in schedule)
 
-    # Finding #17: Bitwise comparison requires successful HTTP 200 AND populated token_ids + logprobs!
+    # Finding #12/#17: Bitwise comparison validates EACH probe independently for complete
+    # non-empty token_ids, top_logprobs, full-vocab row_hashes, and contiguous decode positions!
     base = CompletionTrace(
         prompt_id="p0", model="qwen4", prompt_sha256="abc", text="11, 13, 17",
-        token_ids=[11, 13, 17], top_logprobs=[[("11", -0.01), ("12", -4.5)], [("13", -0.02)]],
+        token_ids=[11, 13, 17],
+        top_logprobs=[[("11", -0.01), ("12", -4.5)], [("13", -0.02)], [("17", -0.03)]],
         latency_ms=40.0, prompt_tokens=100, completion_tokens=3, cached_tokens=64,
-        row_hashes=["deadbeef", "cafebabe"],
+        row_hashes=["deadbeef", "cafebabe", "feedface"],
+        row_positions=[100, 101, 102],
+        probe_prompt_len=100,
     )
     assert compare_traces_bitwise(base, base).matched
+    # Early-EOS short trace (e.g. 1 content token + 1 EOS token = 2 rows at [100, 101]) passes cleanly.
+    eos_short = CompletionTrace(
+        prompt_id="p0", model="qwen4", prompt_sha256="abc", text="11",
+        token_ids=[11, 2],
+        top_logprobs=[[("11", -0.01)], [("2", -0.001)]],
+        latency_ms=20.0, prompt_tokens=100, completion_tokens=2, cached_tokens=64,
+        row_hashes=["deadbeef", "0000eos0"],
+        row_positions=[100, 101],
+        probe_prompt_len=100,
+    )
+    assert compare_traces_bitwise(eos_short, eos_short).matched
     # Even a 1e-6 logit change MUST fail bitwise check!
     drifted = CompletionTrace(
         prompt_id="p0", model="qwen4", prompt_sha256="abc", text="11, 13, 17",
-        token_ids=[11, 13, 17], top_logprobs=[[("11", -0.010001), ("12", -4.5)], [("13", -0.02)]],
+        token_ids=[11, 13, 17],
+        top_logprobs=[[("11", -0.010001), ("12", -4.5)], [("13", -0.02)], [("17", -0.03)]],
         latency_ms=40.0, prompt_tokens=100, completion_tokens=3, cached_tokens=64,
-        row_hashes=["deadbeef", "cafebabe"],
+        row_hashes=["deadbeef", "cafebabe", "feedface"],
+        row_positions=[100, 101, 102],
+        probe_prompt_len=100,
     )
     diff = compare_traces_bitwise(base, drifted)
     assert not diff.matched and diff.first_logit_mismatch == 0
@@ -1262,6 +1401,42 @@ def run_self_test() -> int:
     )
     d_empty = compare_traces_bitwise(empty_trace, empty_trace)
     assert not d_empty.matched and "unqualified" in d_empty.reason
+    # Matching partial traces (3 generated IDs with only 2 rows on BOTH arms) MUST FAIL!
+    partial_rows = CompletionTrace(
+        prompt_id="p0", model="qwen4", prompt_sha256="abc", text="11, 13, 17",
+        token_ids=[11, 13, 17],
+        top_logprobs=[[("11", -0.01)], [("13", -0.02)]],
+        latency_ms=40.0, prompt_tokens=100, completion_tokens=3, cached_tokens=64,
+        row_hashes=["deadbeef", "cafebabe"],
+        row_positions=[100, 101],
+        probe_prompt_len=100,
+    )
+    d_partial = compare_traces_bitwise(partial_rows, partial_rows)
+    assert not d_partial.matched and "unqualified" in d_partial.reason
+    # Matching empty row_hashes on BOTH arms MUST FAIL (never skipped)!
+    no_hashes = CompletionTrace(
+        prompt_id="p0", model="qwen4", prompt_sha256="abc", text="11, 13, 17",
+        token_ids=[11, 13, 17],
+        top_logprobs=[[("11", -0.01)], [("13", -0.02)], [("17", -0.03)]],
+        latency_ms=40.0, prompt_tokens=100, completion_tokens=3, cached_tokens=64,
+        row_hashes=[],
+        row_positions=[100, 101, 102],
+        probe_prompt_len=100,
+    )
+    d_no_hashes = compare_traces_bitwise(no_hashes, no_hashes)
+    assert not d_no_hashes.matched and "row_hashes" in d_no_hashes.reason
+    # Matching gapped/non-contiguous decode positions on BOTH arms MUST FAIL!
+    bad_positions = CompletionTrace(
+        prompt_id="p0", model="qwen4", prompt_sha256="abc", text="11, 13, 17",
+        token_ids=[11, 13, 17],
+        top_logprobs=[[("11", -0.01)], [("13", -0.02)], [("17", -0.03)]],
+        latency_ms=40.0, prompt_tokens=100, completion_tokens=3, cached_tokens=64,
+        row_hashes=["deadbeef", "cafebabe", "feedface"],
+        row_positions=[100, 101, 103],
+        probe_prompt_len=100,
+    )
+    d_bad_pos = compare_traces_bitwise(bad_positions, bad_positions)
+    assert not d_bad_pos.matched and "row_positions" in d_bad_pos.reason
     # Failed baseline MUST fail!
     bad_base = CompletionTrace(
         prompt_id="p0", model="qwen4", prompt_sha256="abc", text="",
@@ -1272,9 +1447,12 @@ def run_self_test() -> int:
     # Full-vocab row hash mismatch MUST fail even if top-k matches!
     bad_hash = CompletionTrace(
         prompt_id="p0", model="qwen4", prompt_sha256="abc", text="11, 13, 17",
-        token_ids=[11, 13, 17], top_logprobs=[[("11", -0.01), ("12", -4.5)], [("13", -0.02)]],
+        token_ids=[11, 13, 17],
+        top_logprobs=[[("11", -0.01), ("12", -4.5)], [("13", -0.02)], [("17", -0.03)]],
         latency_ms=40.0, prompt_tokens=100, completion_tokens=3, cached_tokens=64,
-        row_hashes=["deadbeef", "11111111"],
+        row_hashes=["deadbeef", "11111111", "feedface"],
+        row_positions=[100, 101, 102],
+        probe_prompt_len=100,
     )
     assert not compare_traces_bitwise(base, bad_hash).matched
 
@@ -1305,12 +1483,39 @@ def run_self_test() -> int:
     bad_violation["elastic_vmm"]["counters"]["page_table_violations"] = 1
     assert any("page_table_violations" in e for e in verify_reconcile_and_elastic_stats(bad_violation, expect_elastic=True))
 
-    # Finding #5: Wake bars enforced cleanly (empty or slow p95/p99 fails).
+    # Finding #5: Wake bars enforced strictly on wake_ttft_ms (never falling back to server_wake_ms)
+    # and server timings credited ONLY when wakes_total strictly advances!
     assert not evaluate_wake_bars([])[0]
     assert evaluate_wake_bars([90.0, 110.0, 140.0])[0]
     assert not evaluate_wake_bars([100.0] * 18 + [260.0, 270.0])[0]
 
-    # Finding #6: Streaming SSE parser computes true inter-token gaps & catches hidden decode stalls!
+    # Confirmed wake advances wakes_total -> credits both ttft_ms and last_wake_ms.
+    ok_wake_tr = CompletionTrace(
+        "s0", "lfm3", "h", "ok", [1], [[("1", -0.1)]], 80.0, 10, 1,
+        row_hashes=["aa"], row_positions=[10], probe_prompt_len=10, ttft_ms=115.0,
+    )
+    next_w, adv, ttft_v, srv_v = collect_churn_cycle_wake_sample(
+        5, ok_wake_tr, {"elastic_vmm": {"counters": {"wakes_total": 6, "last_wake_ms": 82.5}}}
+    )
+    assert (next_w, adv, ttft_v, srv_v) == (6, True, 115.0, 82.5)
+    # Stale cycle where wakes_total did NOT advance -> MUST NOT credit stale last_wake_ms or ttft!
+    next_w2, adv2, ttft_v2, srv_v2 = collect_churn_cycle_wake_sample(
+        6, ok_wake_tr, {"elastic_vmm": {"counters": {"wakes_total": 6, "last_wake_ms": 82.5}}}
+    )
+    assert (next_w2, adv2, ttft_v2, srv_v2) == (6, False, None, None)
+    # One missing TTFT sample MUST fail closed even when server_wake_ms is complete & fast!
+    gate_missing_ttft, gate_errs = evaluate_phase2_wake_gate(
+        cycles=3, wake_ttft_ms=[100.0, 110.0], server_wake_ms=[80.0, 81.0, 82.0], confirmed_wake_cycles=3,
+    )
+    assert not gate_missing_ttft and any("TTFT coverage" in e for e in gate_errs)
+    # Complete confirmed samples within bars PASS.
+    gate_ok, gate_ok_errs = evaluate_phase2_wake_gate(
+        cycles=3, wake_ttft_ms=[100.0, 110.0, 120.0], server_wake_ms=[80.0, 81.0, 82.0], confirmed_wake_cycles=3,
+    )
+    assert gate_ok and gate_ok_errs == []
+
+    # Finding #4/#6: Streaming SSE parser computes true inter-token gaps, catches hidden decode
+    # stalls, and REQUIRES terminal [DONE] + requested usage (failing closed on premature EOF)!
     sse_lines = [
         (1.000, 'data: {"choices":[{"delta":{"reasoning_content":"A"}}]}'),
         (1.005, 'data: {"choices":[{"delta":{"reasoning_content":"B"}}]}'),
@@ -1321,11 +1526,28 @@ def run_self_test() -> int:
         (1.101, "data: [DONE]"),
     ]
     tr_sse = parse_sse_stream_events(sse_lines, t0=0.900, item=schedule[0])
-    assert tr_sse.http_status == 200 and tr_sse.text == "AB\nCDE"
+    assert tr_sse.http_status == 200 and tr_sse.error is None and tr_sse.text == "AB\nCDE"
+    assert tr_sse.prompt_tokens == 20 and tr_sse.completion_tokens == 5
     assert tr_sse.ttft_ms is not None and abs(tr_sse.ttft_ms - 100.0) < 1e-6
     assert len(tr_sse.inter_token_gaps_ms) == 4
     assert abs(percentile(tr_sse.inter_token_gaps_ms, 50.0) - 5.0) < 1e-6
     assert abs(percentile(tr_sse.inter_token_gaps_ms, 99.0) - 80.0) < 1e-6
+
+    # Premature EOF before [DONE] (without usage AND even with usage) MUST fail closed!
+    tr_eof_no_usage = parse_sse_stream_events(sse_lines[:4], t0=0.900, item=schedule[0])
+    assert tr_eof_no_usage.http_status != 200
+    assert tr_eof_no_usage.error is not None and "[DONE]" in tr_eof_no_usage.error
+    assert tr_eof_no_usage.prompt_tokens == 0 and tr_eof_no_usage.completion_tokens == 0
+
+    tr_eof_with_usage = parse_sse_stream_events(sse_lines[:-1], t0=0.900, item=schedule[0])
+    assert tr_eof_with_usage.http_status != 200
+    assert tr_eof_with_usage.error is not None and "[DONE]" in tr_eof_with_usage.error
+
+    # Terminal [DONE] without requested usage MUST fail closed (never substituting chunk counts)!
+    tr_no_usage = parse_sse_stream_events(sse_lines[:5] + [sse_lines[-1]], t0=0.900, item=schedule[0])
+    assert tr_no_usage.http_status != 200
+    assert tr_no_usage.error is not None and "usage" in tr_no_usage.error
+    assert tr_no_usage.completion_tokens == 0
 
     # Finding #8: Bounded subprocess timeouts on stuck launch/stop commands.
     ok_stuck, err_stuck = launch_and_wait_ready(
@@ -1377,13 +1599,44 @@ def run_self_test() -> int:
         sidecar_trace=ok_sc, stats_after_wake=resident_stats,
         primary_trace=unrelated_pri, stats_after_primary=resident_stats,
     )[0]
-    # Genuine assert_check violation PASSES
+    # Genuine assert_check violation increment (0 -> 1) PASSES
     viol_stats = {"elastic_vmm": {"counters": {"page_table_violations": 1}}}
     pri_503 = CompletionTrace("p0", "qwen4", "h", "", [], [], 10.0, 0, 0, http_status=503, error="scheduler stopped")
     assert evaluate_negative_test_result(
         "assert_check", launched_ok=True, launch_err="",
         sidecar_trace=ok_sc, stats_after_wake=resident_stats,
         primary_trace=pri_503, stats_after_primary=viol_stats,
+    )[0]
+    # Finding #6: Pre-existing violation before primary request (1 -> 1) with unrelated primary
+    # error MUST FAIL (cannot credit stale pre-existing violation)!
+    preexisting_viol_wake = {
+        "elastic_vmm": {
+            "counters": {"wakes_total": 1, "page_table_violations": 1},
+            "slots": [{"slot_id": 0, "sidecar_id": "lfm3", "state": "resident", "lent_bytes": 1 << 30}],
+        }
+    }
+    assert not evaluate_negative_test_result(
+        "assert_check", launched_ok=True, launch_err="",
+        sidecar_trace=ok_sc, stats_after_wake=preexisting_viol_wake,
+        primary_trace=unrelated_pri, stats_after_primary=viol_stats,
+        health_after_primary={"reason": "stale ELASTIC_VMM_PAGE_TABLE_VIOLATION"},
+    )[0]
+    # Strict new violation increment (1 -> 2) PASSES
+    viol_stats_2 = {"elastic_vmm": {"counters": {"page_table_violations": 2}}}
+    assert evaluate_negative_test_result(
+        "assert_check", launched_ok=True, launch_err="",
+        sidecar_trace=ok_sc, stats_after_wake=preexisting_viol_wake,
+        primary_trace=pri_503, stats_after_primary=viol_stats_2,
+    )[0]
+    # Explicit violation marker directly in primary response PASSES even without counter increment
+    pri_explicit_viol = CompletionTrace(
+        "p0", "qwen4", "h", "", [], [], 10.0, 0, 0, http_status=500,
+        error="ELASTIC_VMM_PAGE_TABLE_VIOLATION: live page_table entry 256",
+    )
+    assert evaluate_negative_test_result(
+        "assert_check", launched_ok=True, launch_err="",
+        sidecar_trace=ok_sc, stats_after_wake=preexisting_viol_wake,
+        primary_trace=pri_explicit_viol, stats_after_primary=viol_stats,
     )[0]
     # Genuine gpu_read CUDA illegal access PASSES
     pri_trap = CompletionTrace(
@@ -1541,11 +1794,9 @@ def main() -> int:
             _, base_stats = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=api_key)
             base_errs = verify_reconcile_and_elastic_stats(base_stats, expect_elastic=False)
             for pid, tr in baseline_traces.items():
-                if tr.http_status != 200 or tr.error is not None or not tr.token_ids or not tr.top_logprobs:
-                    base_errs.append(
-                        f"baseline {pid} unqualified (status={tr.http_status}, tokens={len(tr.token_ids)}, "
-                        f"logprobs={len(tr.top_logprobs)}, err={tr.error})"
-                    )
+                probe_err = validate_probe_trace(tr, arm=f"baseline {pid}")
+                if probe_err is not None:
+                    base_errs.append(probe_err)
             base_other, base_cons = extract_reconcile_summary(base_stats)
             report["phase1_silent_damage"].append(asdict(VariantResult(
                 name="baseline_off", kv_format=kv_fmt, passed=(len(base_errs) == 0),
@@ -1708,15 +1959,21 @@ def main() -> int:
             wakes_before = int(counters_before.get("wakes_total") or 0)
             evicts_before = int(counters_before.get("evicts_total") or 0)
 
+            prev_wakes_total = wakes_before
+            confirmed_wake_cycles = 0
             for _ in range(args.cycles):
                 tr_sidecar = query_completion_probe(args.base_url, sched[1], api_key=api_key)
                 completion_ms.append(tr_sidecar.latency_ms)
-                if tr_sidecar.ttft_ms is not None:
-                    wake_ttft_ms.append(tr_sidecar.ttft_ms)
                 _, st_cycle = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=api_key)
-                srv_wake = ((st_cycle.get("elastic_vmm") or {}).get("counters") or {}).get("last_wake_ms")
-                if isinstance(srv_wake, (int, float)) and math.isfinite(float(srv_wake)):
-                    server_wake_ms.append(float(srv_wake))
+                prev_wakes_total, confirmed_new_wake, cycle_ttft, cycle_srv = (
+                    collect_churn_cycle_wake_sample(prev_wakes_total, tr_sidecar, st_cycle)
+                )
+                if confirmed_new_wake:
+                    confirmed_wake_cycles += 1
+                    if cycle_ttft is not None:
+                        wake_ttft_ms.append(cycle_ttft)
+                    if cycle_srv is not None:
+                        server_wake_ms.append(cycle_srv)
                 if lfm3_golden_baseline is not None and not compare_traces_bitwise(lfm3_golden_baseline, tr_sidecar).matched:
                     lfm3_parity_failures += 1
                 # Primary step + wait for idle evict window to force real Cold->Waking->Resident->Cold cycles.
@@ -1743,16 +2000,15 @@ def main() -> int:
             if vram_drift_bytes > MAX_VRAM_DRIFT_BYTES:
                 churn_errs.append(f"VRAM drift {vram_drift_bytes} B exceeds {MAX_VRAM_DRIFT_BYTES} B cap")
 
-            # Enforce RFC §6 wake latency p95/p99 bars in churn over separate wake latency!
-            measured_wake_ms = wake_ttft_ms if len(wake_ttft_ms) == args.cycles else server_wake_ms
-            if len(measured_wake_ms) < args.cycles:
-                churn_errs.append(
-                    f"incomplete cold-wake latency samples: got {len(measured_wake_ms)}/{args.cycles}"
-                )
-            wake_bars_ok, wake_bar_errs = evaluate_wake_bars(measured_wake_ms)
+            # Enforce RFC §6 wake latency p95/p99 bars strictly on end-to-end wake_ttft_ms
+            # (never falling back to server_wake_ms on incomplete TTFT coverage).
+            wake_bars_ok, wake_bar_errs = evaluate_phase2_wake_gate(
+                args.cycles, wake_ttft_ms, server_wake_ms, confirmed_wake_cycles
+            )
             if not wake_bars_ok:
                 churn_errs.extend(wake_bar_errs)
-            phase2_wake_latencies_ms = list(measured_wake_ms)
+            measured_wake_ms = wake_ttft_ms
+            phase2_wake_latencies_ms = list(wake_ttft_ms)
 
             pri_cap_before = _sum_captures((recaptures_before or {}).get("primary"))
             pri_cap_end = _sum_captures(st_end.get("graph_cache"))

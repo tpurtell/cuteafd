@@ -401,20 +401,15 @@ impl<'a> ElasticLfm3Controller<'a> {
             Ok(())
         })();
 
-        match stage_res {
-            Ok(()) => {
-                self.wake_tx
-                    .notify_upload_complete(self.slot_id, gen, Ok(()))
-                    .map_err(|e| format!("LFM3 upload completion notify failed: {e}"))?;
-            }
-            Err(err) => {
-                let msg = format!("{err:#}");
-                let _ = self
-                    .wake_tx
-                    .notify_upload_complete(self.slot_id, gen, Err(msg.clone()));
-                return Err(format!("LFM3 elastic sidecar wake staging failed: {msg}"));
-            }
-        }
+        publish_stage_outcome(
+            &self.wake_tx,
+            self.slot_id,
+            gen,
+            stage_res,
+            deadline,
+            self.config.stage_timeout_ms,
+            &self.stop_flag,
+        )?;
 
         // Wait bounded up to overall `SIDECAR_STAGE_TIMEOUT_MS` deadline for scheduler promotion.
         loop {
@@ -488,9 +483,47 @@ impl StreamWaitOps for &NativeLibrary {
     }
 }
 
+/// Publish the final staging outcome to the coordinator, rechecking shutdown and the wake
+/// deadline BEFORE emitting `UploadComplete(Ok(()))` so a worker descheduled across expiry
+/// cannot publish success for an expired or shutting-down wake.
+fn publish_stage_outcome(
+    wake_tx: &SidecarWakeSender,
+    slot_id: u32,
+    gen: u64,
+    stage_res: Result<()>,
+    deadline: Instant,
+    stage_timeout_ms: u64,
+    stop_flag: &AtomicBool,
+) -> std::result::Result<(), String> {
+    let checked = match stage_res {
+        Ok(()) if stop_flag.load(Ordering::Acquire) => {
+            Err(anyhow::anyhow!("LFM3 elastic staging aborted by sidecar shutdown before publish"))
+        }
+        Ok(()) if Instant::now() >= deadline => Err(anyhow::anyhow!(
+            "LFM3 elastic staging timed out after {stage_timeout_ms} ms before publish"
+        )),
+        other => other,
+    };
+    match checked {
+        Ok(()) => {
+            wake_tx
+                .notify_upload_complete(slot_id, gen, Ok(()))
+                .map_err(|e| format!("LFM3 upload completion notify failed: {e}"))?;
+            Ok(())
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            let _ = wake_tx.notify_upload_complete(slot_id, gen, Err(msg.clone()));
+            Err(format!("LFM3 elastic sidecar wake staging failed: {msg}"))
+        }
+    }
+}
+
 /// Deadline- and shutdown-aware CUDA stream completion wait using `cudaEventRecord` +
 /// non-blocking `cudaEventQuery` polling instead of unbounded `cudaStreamSynchronize`.
 ///
+/// Rechecks `stop_flag` and `deadline` BEFORE querying AND BEFORE accepting readiness so a
+/// worker descheduled across expiry never treats a late-ready event as an in-time completion.
 /// Always calls `cudaEventDestroy` before returning (CUDA defers release of recorded,
 /// incomplete events non-blockingly). Callers route timeout/stop errors through failed-wake
 /// `UploadComplete(Err)` cleanup so the coordinator fences/quarantines without unmapping
@@ -523,16 +556,38 @@ fn wait_stream_bounded_with<O: StreamWaitOps>(
             return Err(err).with_context(|| format!("cudaEventRecord failed for {stage}"));
         }
         let res = loop {
+            if stop_flag.load(Ordering::Acquire) {
+                break Err(anyhow::anyhow!(
+                    "{stage} aborted by sidecar shutdown while awaiting GPU completion"
+                ));
+            }
+            if Instant::now() >= deadline {
+                break Err(anyhow::anyhow!("{stage} timed out awaiting GPU completion"));
+            }
             // SAFETY: `ev` was recorded on `stream` on `device_id`.
             match unsafe { ops.event_query(ev) } {
-                Ok(true) => break Ok(()),
+                Ok(true) => {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break Err(anyhow::anyhow!(
+                            "{stage} aborted by sidecar shutdown before accepting GPU completion"
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        break Err(anyhow::anyhow!(
+                            "{stage} timed out before accepting GPU completion"
+                        ));
+                    }
+                    break Ok(());
+                }
                 Ok(false) => {}
                 Err(err) => {
                     break Err(err).with_context(|| format!("cudaEventQuery failed for {stage}"));
                 }
             }
             if stop_flag.load(Ordering::Acquire) {
-                break Err(anyhow::anyhow!("{stage} aborted by sidecar shutdown while awaiting GPU completion"));
+                break Err(anyhow::anyhow!(
+                    "{stage} aborted by sidecar shutdown while awaiting GPU completion"
+                ));
             }
             if Instant::now() >= deadline {
                 break Err(anyhow::anyhow!("{stage} timed out awaiting GPU completion"));
@@ -541,6 +596,96 @@ fn wait_stream_bounded_with<O: StreamWaitOps>(
         };
         // SAFETY: `ev` is destroyed exactly once; CUDA defers release if still incomplete.
         let _ = unsafe { ops.event_destroy(ev) };
+        res
+    })();
+
+    if let Some(prev) = prev_dev {
+        if prev != device_id {
+            let _ = ops.set_device(prev);
+        }
+    }
+    outcome
+}
+
+/// Deadline-bounded multi-stream drain for clean elastic sidecar retirement (replaces unbounded
+/// `cudaStreamSynchronize` so a stalled stream from a shutdown-interrupted wake fails cleanly
+/// within `timeout` instead of hanging forever while holding the slot stream mutex).
+pub(crate) fn drain_streams_bounded_with<O: StreamWaitOps>(
+    ops: &mut O,
+    device_id: i32,
+    streams: &[*mut std::ffi::c_void],
+    timeout: Duration,
+    stage: &str,
+) -> Result<()> {
+    let active: Vec<*mut std::ffi::c_void> =
+        streams.iter().copied().filter(|p| !p.is_null()).collect();
+    if active.is_empty() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + timeout;
+    let prev_dev = ops.get_device().ok();
+    ops.set_device(device_id)
+        .with_context(|| format!("cuda_set_device({device_id}) failed for {stage}"))?;
+
+    let outcome = (|| -> Result<()> {
+        let mut events: Vec<*mut std::ffi::c_void> = Vec::with_capacity(active.len());
+        for stream in active {
+            let ev = match ops.event_create_ordering() {
+                Ok(ev) => ev,
+                Err(err) => {
+                    for created in events {
+                        let _ = unsafe { ops.event_destroy(created) };
+                    }
+                    return Err(err).with_context(|| format!("cudaEventCreate failed for {stage}"));
+                }
+            };
+            // SAFETY: `ev` is newly created on `device_id`, `stream` is live on this worker thread.
+            if let Err(err) = unsafe { ops.event_record(ev, stream) } {
+                let _ = unsafe { ops.event_destroy(ev) };
+                for created in events {
+                    let _ = unsafe { ops.event_destroy(created) };
+                }
+                return Err(err).with_context(|| format!("cudaEventRecord failed for {stage}"));
+            }
+            events.push(ev);
+        }
+
+        let mut pending = vec![true; events.len()];
+        let res = loop {
+            let mut any_pending = false;
+            for (idx, &ev) in events.iter().enumerate() {
+                if !pending[idx] {
+                    continue;
+                }
+                // SAFETY: `ev` was recorded on a live stream of `device_id`.
+                match unsafe { ops.event_query(ev) } {
+                    Ok(true) => pending[idx] = false,
+                    Ok(false) => any_pending = true,
+                    Err(err) => {
+                        for created in &events {
+                            let _ = unsafe { ops.event_destroy(*created) };
+                        }
+                        return Err(err)
+                            .with_context(|| format!("cudaEventQuery failed for {stage}"));
+                    }
+                }
+            }
+            if !any_pending {
+                break Ok(());
+            }
+            if Instant::now() >= deadline {
+                break Err(anyhow::anyhow!(
+                    "{stage} timed out after {} ms awaiting stream retirement",
+                    timeout.as_millis()
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        };
+
+        for ev in events {
+            // SAFETY: each created event is destroyed exactly once (CUDA defers release if pending).
+            let _ = unsafe { ops.event_destroy(ev) };
+        }
         res
     })();
 
@@ -722,16 +867,34 @@ impl<'a> Runtime<'a> {
         self
     }
 
-    /// Synchronize/drain the sidecar's compute and H2D CUDA streams before retiring them on
-    /// clean shutdown (must run BEFORE `retire_sidecar_backend` destroys the streams).
-    pub fn drain_elastic_streams(&self) -> Result<()> {
-        for rank in &self.engine.ranks {
-            rank.stream.drain()?;
-        }
+    /// Deadline-bounded drain of the sidecar's compute and H2D CUDA streams before retiring them
+    /// on clean shutdown (must run BEFORE `retire_sidecar_backend` destroys the streams). Uses
+    /// non-blocking `cudaEventRecord` + `cudaEventQuery` polling instead of unbounded
+    /// `cudaStreamSynchronize` so a stalled stream from an interrupted wake fails closed within
+    /// `timeout` rather than hanging forever under the slot stream lock.
+    pub fn drain_elastic_streams_bounded(&self, timeout: Duration) -> Result<()> {
+        let Some(first_rank) = self.engine.ranks.first() else {
+            return Ok(());
+        };
+        let library = first_rank.stream.device.library;
+        let device_id = first_rank.stream.device.id;
+        let mut streams: Vec<*mut std::ffi::c_void> = self
+            .engine
+            .ranks
+            .iter()
+            .map(|r| r.stream.raw)
+            .collect();
         if let Some(ctrl) = &self.elastic {
-            ctrl.h2d_stream.drain()?;
+            streams.push(ctrl.h2d_stream.raw);
         }
-        Ok(())
+        let mut ops: &NativeLibrary = library;
+        drain_streams_bounded_with(
+            &mut ops,
+            device_id,
+            &streams,
+            timeout,
+            "LFM3 elastic retirement drain",
+        )
     }
 
     fn enter_elastic_inference(&self) -> Result<Option<LaunchGuard>> {
@@ -1772,6 +1935,8 @@ mod tests {
             queries_before_ready: usize,
             query_calls: usize,
             query_error: bool,
+            sleep_on_query: Option<Duration>,
+            set_stop_on_query: Option<Arc<AtomicBool>>,
         }
 
         impl MockStreamWait {
@@ -1784,6 +1949,8 @@ mod tests {
                     queries_before_ready,
                     query_calls: 0,
                     query_error: false,
+                    sleep_on_query: None,
+                    set_stop_on_query: None,
                 }
             }
         }
@@ -1813,6 +1980,12 @@ mod tests {
             unsafe fn event_query(&mut self, event: *mut std::ffi::c_void) -> Result<bool> {
                 assert!(self.live_events.contains(&(event as usize)));
                 self.query_calls += 1;
+                if let Some(delay) = self.sleep_on_query {
+                    std::thread::sleep(delay);
+                }
+                if let Some(flag) = &self.set_stop_on_query {
+                    flag.store(true, Ordering::Release);
+                }
                 if self.query_error {
                     bail!("simulated CUDA event query error");
                 }
@@ -1902,6 +2075,119 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("cudaEventQuery"), "{err:#}");
         assert!(err_ops.live_events.is_empty());
+
+        // 5. Ready-after-deadline (worker descheduled across deadline before/during query):
+        //    even though event_query returns Ok(true), wait MUST fail with timeout and destroy event!
+        let mut late_ready_ops = MockStreamWait::new(0);
+        late_ready_ops.sleep_on_query = Some(Duration::from_millis(25));
+        let err = wait_stream_bounded_with(
+            &mut late_ready_ops,
+            0,
+            fake_stream,
+            Instant::now() + Duration::from_millis(5),
+            &AtomicBool::new(false),
+            "LFM3 compute staging",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(late_ready_ops.live_events.is_empty());
+
+        // 6. Ready-after-shutdown: stop_flag trips concurrently while event_query returns Ok(true)
+        //    -> MUST fail with shutdown instead of accepting readiness!
+        let late_stop = Arc::new(AtomicBool::new(false));
+        let mut late_stop_ops = MockStreamWait::new(0);
+        late_stop_ops.set_stop_on_query = Some(Arc::clone(&late_stop));
+        let err = wait_stream_bounded_with(
+            &mut late_stop_ops,
+            0,
+            fake_stream,
+            Instant::now() + Duration::from_secs(1),
+            &late_stop,
+            "LFM3 compute staging",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("shutdown"), "{err:#}");
+        assert!(late_stop_ops.live_events.is_empty());
+
+        // 7. `publish_stage_outcome` rechecks deadline and stop_flag BEFORE emitting UploadComplete(Ok(())),
+        //    publishing UploadComplete(Err) for an expired or shutting-down wake!
+        {
+            use crate::shared::elastic_vmm::{sidecar_wake_channel, SidecarWakeEvent};
+            let (wake_tx, mut wake_rx) = sidecar_wake_channel();
+            let stop_false = AtomicBool::new(false);
+            let res_expired = publish_stage_outcome(
+                &wake_tx,
+                3,
+                9,
+                Ok(()),
+                Instant::now() - Duration::from_millis(1),
+                50,
+                &stop_false,
+            );
+            assert!(res_expired.is_err());
+            let evs = wake_rx.try_drain();
+            assert_eq!(evs.len(), 1);
+            assert!(matches!(
+                &evs[0],
+                SidecarWakeEvent::UploadComplete {
+                    slot_id: 3,
+                    generation: 9,
+                    outcome: Err(_),
+                }
+            ));
+
+            let stop_true = AtomicBool::new(true);
+            let res_stopped = publish_stage_outcome(
+                &wake_tx,
+                3,
+                10,
+                Ok(()),
+                Instant::now() + Duration::from_secs(5),
+                5000,
+                &stop_true,
+            );
+            assert!(res_stopped.is_err());
+            let evs2 = wake_rx.try_drain();
+            assert_eq!(evs2.len(), 1);
+            assert!(matches!(
+                &evs2[0],
+                SidecarWakeEvent::UploadComplete {
+                    slot_id: 3,
+                    generation: 10,
+                    outcome: Err(_),
+                }
+            ));
+        }
+
+        // 8. `drain_streams_bounded_with` drains multiple streams cleanly and times out promptly on stall.
+        let fake_stream2 = 0x2000usize as *mut std::ffi::c_void;
+        let mut drain_ok = MockStreamWait::new(1);
+        drain_ok.device = 2;
+        drain_streams_bounded_with(
+            &mut drain_ok,
+            0,
+            &[fake_stream, fake_stream2],
+            Duration::from_secs(1),
+            "LFM3 elastic retirement drain",
+        )?;
+        assert!(drain_ok.live_events.is_empty());
+        assert_eq!(drain_ok.destroyed_events.len(), 2);
+        assert_eq!(drain_ok.device, 2);
+
+        let mut drain_stalled = MockStreamWait::new(usize::MAX);
+        let t_start = Instant::now();
+        let err = drain_streams_bounded_with(
+            &mut drain_stalled,
+            0,
+            &[fake_stream, fake_stream2],
+            Duration::from_millis(15),
+            "LFM3 elastic retirement drain",
+        )
+        .unwrap_err();
+        assert!(t_start.elapsed() < Duration::from_secs(1));
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(drain_stalled.live_events.is_empty());
+        assert_eq!(drain_stalled.destroyed_events.len(), 2);
         Ok(())
     }
 

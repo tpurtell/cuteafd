@@ -934,3 +934,101 @@ def test_run_family_elastic_vmm_rechecks_lfm3_after_coresident_asr_and_tts_witho
         "elastic LFM3 recheck must not double-count LFM3's own static reserve: "
         + res_no_double_count.stderr
     )
+
+
+def test_run_family_sidecar_headroom_summary_is_per_device_and_elastic_recheck_does_not_clobber_asr(
+    tmp_path: Path,
+) -> None:
+    """Finding #7: `run-family.sh` tracks remaining primary KV headroom per logical GPU
+    (`rem_mib_by_device`), keeping the elastic LFM3 recheck in `lfm3_rem_mib` without
+    clobbering `asr_device`'s reported headroom when sidecars occupy different GPUs."""
+    run_family_path = ROOT / "scripts/launch/run-family.sh"
+    run_family_text = run_family_path.read_text()
+    assert "last_rem_mib" not in run_family_text, (
+        "run-family.sh must track remaining KV headroom per logical device, not via shared last_rem_mib"
+    )
+    assert 'rem_mib_by_device["$lfm3_device"]="$lfm3_rem_mib"' in run_family_text
+    assert 'rem_mib_by_device["$asr_device"]="$asr_rem_mib"' in run_family_text
+
+    # Extract the real `shared_sidecar_args()` function verbatim from `run-family.sh`
+    # and drive it against a stub `coordinator-gpus.py` where elastic LFM3 lands on
+    # logical GPU 0 (recheck remaining = 12,288 MiB) while ASR lands on logical GPU 1
+    # (remaining = 43,008 MiB): ASR's summary MUST report GPU 1's 43,008 MiB headroom
+    # rather than being overwritten with GPU 0's 12,288 MiB from the elastic LFM3 recheck!
+    fn_start = run_family_text.index("shared_sidecar_args() {")
+    fn_end = run_family_text.index("\n# CUDA_MODULE_LOADING", fn_start)
+    shared_sidecar_fn = run_family_text[fn_start:fn_end]
+
+    fake_repo = tmp_path / "fake-repo"
+    (fake_repo / "scripts/lib").mkdir(parents=True, exist_ok=True)
+    stub_selector = fake_repo / "scripts/lib/coordinator-gpus.py"
+    stub_selector.write_text(
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "kind = args[args.index('--kind') + 1]\n"
+        "if kind == 'lfm3':\n"
+        "    # Initial admit vs elastic recheck on logical GPU 0 (12 GiB remaining)\n"
+        "    print(json.dumps({\n"
+        "        'logical_device': 0,\n"
+        "        'estimated_bytes': 138 * (1 << 20),\n"
+        "        'remaining_primary_kv_bytes': 12 * (1 << 30),\n"
+        "        'elastic_slot_bytes': 2800 * (1 << 20),\n"
+        "        'lendable_kv_bytes': 9 * (1 << 30),\n"
+        "    }))\n"
+        "elif kind == 'asr':\n"
+        "    # ASR admitted on a different GPU (logical GPU 1, 42 GiB remaining)\n"
+        "    print(json.dumps({\n"
+        "        'logical_device': 1,\n"
+        "        'estimated_bytes': 2450 * (1 << 20),\n"
+        "        'remaining_primary_kv_bytes': 42 * (1 << 30),\n"
+        "    }))\n"
+        "else:\n"
+        "    raise SystemExit(f'unexpected kind: {kind}')\n"
+    )
+    lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    asr_snap = tmp_path / "asr-snap"
+    asr_snap.mkdir(parents=True, exist_ok=True)
+    (asr_snap / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}))
+
+    harness = tmp_path / "run_shared_sidecar.sh"
+    harness.write_text(
+        f'#!/usr/bin/env bash\n'
+        f'set -euo pipefail\n'
+        f'source "{COMMON}"\n'
+        f'repo_root="{fake_repo}"\n'
+        f'hf_home="{tmp_path}"\n'
+        f'declare -A cfg=(\n'
+        f'  [ELASTIC_VMM]=on\n'
+        f'  [SIDECAR_LFM3]="{lfm3_snap}"\n'
+        f'  [SIDECAR_ASR]="{asr_snap}"\n'
+        f')\n'
+        f'get() {{ printf "%s" "${{cfg[$1]:-${{2:-}}}}"; }}\n'
+        f'{shared_sidecar_fn}\n'
+        f'shared_sidecar_args qwen4 "{{}}" "{FAKE_GPU_UUIDS[0]}"\n'
+        f'printf "SUMMARY=%s\\n" "$sidecar_summary"\n'
+    )
+    res = subprocess.run(["bash", str(harness)], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "on logical GPU 0 via ELASTIC_VMM" in res.stdout, res.stdout
+    assert "on logical GPU 1" in res.stdout and "~43008 MiB primary KV headroom left" in res.stdout, (
+        f"ASR summary on logical GPU 1 must preserve GPU 1 headroom (43008 MiB) instead of LFM3 GPU 0 recheck (12288 MiB): {res.stdout}"
+    )
+    assert "~12288 MiB" not in res.stdout, res.stdout
+
+    # Also verify full end-to-end 1xRTX Qwen4 elastic LFM3 + ASR launch forwards both sidecar flags cleanly.
+    res_e2e = _family_launch_result(
+        tmp_path / "elastic-lfm3-plus-asr",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        (
+            "SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            f"SIDECAR_LFM3={lfm3_snap}\nELASTIC_VMM=on\n"
+            f"SIDECAR_ASR={asr_snap}\n"
+        ),
+        physical_gpus=(0,),
+    )
+    assert res_e2e.returncode == 0, res_e2e.stderr
+    e2e_argv = _extract_serve_argv(res_e2e, "serve-qwen4")
+    assert e2e_argv[e2e_argv.index("--elastic-vmm") + 1] == "on"
+    assert e2e_argv[e2e_argv.index("--sidecar-lfm3-device") + 1] == "0"
+    assert e2e_argv[e2e_argv.index("--sidecar-asr-device") + 1] == "0"

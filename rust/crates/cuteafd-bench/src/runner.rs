@@ -23,6 +23,38 @@ pub(crate) fn probe_server(model: &str, context: &crate::context::ServerContext)
         "snapshot": context.snapshot, "settings": context.settings, "build": crate::server::build_info()})
 }
 
+/// Resolve the effective request model for `/v1/bench/probe`:
+/// - `cache_exact` probes always target the discovered primary model.
+/// - Ordinary probes honor an explicit non-empty `body["model"]` (e.g. a registered
+///   sidecar model or alias), falling back to the primary model when omitted or empty.
+fn effective_probe_model(primary_model: &str, body: &Value, cache_exact: bool) -> String {
+    if !cache_exact {
+        if let Some(requested) = body.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return requested.to_owned();
+        }
+    }
+    primary_model.to_owned()
+}
+
+/// Execute a non-`cache_exact` probe chat against `client` using the effective target model
+/// and return the serialized response with `server.model` set to the resolved served model
+/// (falling back to the effective request model when the stream omits `model`).
+fn execute_probe_chat(
+    client: &mut Client,
+    primary_model: &str,
+    body: Value,
+    spec: cuteafd_api::openai::probe::ProbeSpec,
+    context: &crate::context::ServerContext,
+) -> anyhow::Result<Value> {
+    let effective_model = effective_probe_model(primary_model, &body, false);
+    client.model = effective_model.clone();
+    let chat = client.chat(body, Some(spec))?;
+    let server_model = chat.served_model.clone().unwrap_or(effective_model);
+    let mut value = serde_json::to_value(chat)?;
+    value["server"] = probe_server(&server_model, context);
+    Ok(value)
+}
+
 /// What a client asks to run.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RunRequest {
@@ -532,28 +564,22 @@ impl Bench {
         let _release = Release(self.clone(), active.id.clone());
         let mut client = Client::new(&base, Some(active.token), active.cancel).with_local_probes().with_api_key(self.api_key.get().cloned());
         client.discover()?;
-        let model = client.model.clone();
-        // Allow `/v1/bench/probe` callers to target a registered sidecar model/alias when
-        // `body["model"]` explicitly names one (preserving primary default when omitted).
-        if fixture.is_none() {
-            if let Some(requested) = body.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                if requested != client.model {
-                    client.model = requested.to_owned();
-                }
-            }
-        }
-        let mut value = if let Some(fixture) = fixture {
-            let info = self.server_info(&model);
+        let primary_model = client.model.clone();
+        let context = crate::context::get();
+        if let Some(fixture) = fixture {
+            client.model = effective_probe_model(&primary_model, &body, true);
+            let info = self.server_info(&primary_model);
             client.configuration = info.configuration.clone();
             let started = Instant::now();
             let mut check = crate::report::Check::new("cache_exact", "Media prefix-cache restore");
             crate::baseline::cache_exact_fixture(&client, &info, &mut check, Some(&fixture))?;
             check.seconds = started.elapsed().as_secs_f64();
-            json!({"cache_exact": check})
-        } else { serde_json::to_value(client.chat(body, Some(spec))?)? };
-        let context = crate::context::get();
-        value["server"] = probe_server(&model, &context);
-        Ok(value)
+            let mut value = json!({"cache_exact": check});
+            value["server"] = probe_server(&primary_model, &context);
+            Ok(value)
+        } else {
+            execute_probe_chat(&mut client, &primary_model, body, spec, &context)
+        }
     }
 
     /// The endpoint owns the same exclusion slot as ordinary benchmark runs.
@@ -1100,5 +1126,111 @@ mod tests {
         let packaged = cuteafd_core::build_identity();
         assert_eq!(status["build_identity"]["commit"].as_str(), Some(packaged.commit()));
         assert_eq!(status["build_identity"]["dirty"].as_str(), Some(packaged.dirty()));
+    }
+
+    #[test]
+    fn probe_reports_effective_or_served_sidecar_model_while_cache_exact_keeps_primary() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let primary = "Qwen/Qwen4-35B-A3B";
+        // 1. Model resolution rules: sidecar override applies only when cache_exact=false.
+        assert_eq!(
+            super::effective_probe_model(primary, &serde_json::json!({"model": "lfm3"}), false),
+            "lfm3"
+        );
+        assert_eq!(
+            super::effective_probe_model(primary, &serde_json::json!({"model": ""}), false),
+            primary
+        );
+        assert_eq!(
+            super::effective_probe_model(primary, &serde_json::json!({}), false),
+            primary
+        );
+        assert_eq!(
+            super::effective_probe_model(primary, &serde_json::json!({"model": "lfm3"}), true),
+            primary
+        );
+
+        // 2. End-to-end probe chat over loopback:
+        //    (a) sidecar alias requested, server returns canonical served model ID -> server.model uses served model;
+        //    (b) sidecar alias requested, server omits model in SSE chunks -> server.model uses effective request model ("lfm3"), NOT primary!
+        for (sse_model, expected_server_model) in [
+            (Some("LiquidAI/LFM3-1.7B-NVFP4"), "LiquidAI/LFM3-1.7B-NVFP4"),
+            (None, "lfm3"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let sse_model_owned = sse_model.map(str::to_owned);
+            let worker = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0usize;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut req_bytes = vec![0u8; length];
+                reader.read_exact(&mut req_bytes).unwrap();
+                let req_body: serde_json::Value = serde_json::from_slice(&req_bytes).unwrap();
+                assert_eq!(req_body["model"], "lfm3");
+
+                let mut chunk = serde_json::json!({
+                    "id": "chatcmpl-00000000-0000-0000-0000-000000000001",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1}
+                });
+                if let Some(m) = sse_model_owned {
+                    chunk["model"] = serde_json::json!(m);
+                }
+                let payload = format!("data: {}\n\ndata: [DONE]\n\n", chunk);
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                )
+                .unwrap();
+            });
+
+            let mut client = crate::client::Client::new(
+                &format!("http://{address}"),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .with_local_probes();
+            client.model = primary.to_owned();
+            let context = crate::context::ServerContext::default();
+            let value = super::execute_probe_chat(
+                &mut client,
+                primary,
+                serde_json::json!({
+                    "model": "lfm3",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 4,
+                    "temperature": 0
+                }),
+                cuteafd_api::openai::probe::ProbeSpec::default(),
+                &context,
+            )
+            .unwrap();
+            worker.join().unwrap();
+            assert_eq!(
+                value["server"]["model"].as_str(),
+                Some(expected_server_model),
+                "probe response server.model must reflect targeted sidecar model, not primary"
+            );
+            assert_eq!(value["content"].as_str(), Some("ok"));
+        }
     }
 }

@@ -1101,7 +1101,7 @@ shared_sidecar_args() {
   local lfm3_device="" lfm3_est_mib="" lfm3_rem_mib="" lfm3_slot_mib="" lfm3_lend_mib=""
   local asr_device="" asr_est_mib="" asr_rem_mib=""
   local tts_device="" tts_est_mib="" tts_rem_mib=""
-  local last_rem_mib=""
+  local -A rem_mib_by_device=()
   local -a non_lfm3_reserved_args=()
   local kind
   for kind in "${admit_order[@]}"; do
@@ -1126,7 +1126,7 @@ shared_sidecar_args() {
         lfm3_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$admit_json")"
       fi
       reserved_args+=(--reserved-bytes "${lfm3_device}:${est_bytes}")
-      last_rem_mib="$lfm3_rem_mib"
+      rem_mib_by_device["$lfm3_device"]="$lfm3_rem_mib"
     elif [[ "$kind" == asr ]]; then
       local asr_admit_json asr_est_bytes
       asr_admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
@@ -1140,7 +1140,7 @@ shared_sidecar_args() {
       asr_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$asr_admit_json")"
       reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
       non_lfm3_reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
-      last_rem_mib="$asr_rem_mib"
+      rem_mib_by_device["$asr_device"]="$asr_rem_mib"
     else
       local tts_admit_json tts_est_bytes
       tts_admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
@@ -1153,13 +1153,15 @@ shared_sidecar_args() {
       tts_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$tts_admit_json")"
       reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
       non_lfm3_reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
-      last_rem_mib="$tts_rem_mib"
+      rem_mib_by_device["$tts_device"]="$tts_rem_mib"
     fi
   done
 
   # Recheck elastic LFM3 lendable KV against the final co-resident reservations
   # (ASR/TTS admitted on the same GPU after LFM3), passing ONLY non-LFM3
   # reservations so LFM3's own static reserve is never double-counted.
+  # Keep the recheck headroom scoped strictly to `lfm3_device` so an ASR
+  # summary on a different GPU is never overwritten by `lfm3_device` headroom.
   if ((lfm3_enabled)) && [[ "$elastic_vmm" == on ]] && ((${#non_lfm3_reserved_args[@]} > 0)); then
     local recheck_json
     local -a lfm3_recheck_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor")
@@ -1172,7 +1174,7 @@ shared_sidecar_args() {
     lfm3_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$recheck_json")"
     lfm3_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$recheck_json")"
     lfm3_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$recheck_json")"
-    last_rem_mib="$lfm3_rem_mib"
+    rem_mib_by_device["$lfm3_device"]="$lfm3_rem_mib"
   fi
 
   # --- Phase 3: Emit deterministic sidecar flags & summaries ---
@@ -1222,9 +1224,10 @@ shared_sidecar_args() {
   fi
 
   if ((lfm3_enabled && asr_enabled)) && [[ "$lfm3_device" == "$asr_device" ]] && [[ "$elastic_vmm" != on ]]; then
+    local asr_dev_rem_mib="${rem_mib_by_device["$asr_device"]:-$asr_rem_mib}"
     summary_parts+=(
       "$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, ~${lfm3_est_mib} MiB in-process)"
-      "$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process; ~${last_rem_mib} MiB cumulative primary KV headroom left on logical GPU $asr_device)"
+      "$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process; ~${asr_dev_rem_mib} MiB cumulative primary KV headroom left on logical GPU $asr_device)"
     )
   else
     if ((lfm3_enabled)); then
@@ -1235,7 +1238,8 @@ shared_sidecar_args() {
       fi
     fi
     if ((asr_enabled)); then
-      summary_parts+=("$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process, ~${asr_rem_mib} MiB primary KV headroom left)")
+      local asr_dev_rem_mib="${rem_mib_by_device["$asr_device"]:-$asr_rem_mib}"
+      summary_parts+=("$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process, ~${asr_dev_rem_mib} MiB primary KV headroom left)")
     fi
   fi
   if ((tts_enabled)); then

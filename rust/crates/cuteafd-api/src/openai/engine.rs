@@ -554,6 +554,13 @@ impl Backend for Engine {
             let stops = built.stop_sequences.clone();
             // The gateway accounts the turn from its events; the engine fills
             // admission and retirement through the handle in the job.
+            // `Submitter::submit` awaits the worker's first `InferenceChunk` (`Ready` or
+            // pre-admission `Err(NativeFailure)` such as elastic cold-wake timeout/refusal)
+            // before returning `Ok(Running)`. Cold-wake admission therefore resolves BEFORE
+            // streaming front ends commit HTTP 200 SSE headers (preserving HTTP 503 +
+            // `Retry-After: 1` + Anthropic JSON error bodies on delayed wake failures) without
+            // waiting for the first generated token, while post-commit preemptions flow through
+            // `events()` as SSE error frames.
             let running = this.submitter().submit(this.profile(), built, turn.usage.clone(), false).await.map_err(rejection)?;
             Ok(events(running, names, stops))
         })

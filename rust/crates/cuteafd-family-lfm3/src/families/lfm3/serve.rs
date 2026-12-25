@@ -908,6 +908,60 @@ fn retire_sidecar_backend<T>(
     true
 }
 
+/// Bounded stream drain timeout for clean elastic LFM3 sidecar worker retirement (well within
+/// the primary coordinator's 5 s deterministic shutdown thread-join budget).
+const ELASTIC_RETIRE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Retire an elastic LFM3 sidecar worker after `schedule_sidecar` exits:
+/// - On clean exit without a prior graph drain fault, runs a deadline-bounded stream drain under
+///   `SidecarStreamRegistry::retire_drained`. If that drain times out or fails, `retire_drained`
+///   marks the slot `Faulted`, `worker_health` records the failure, and `retire_sidecar_backend`
+///   retains/quarantines `backend` (in `ManuallyDrop`) + `library` instead of destroying live CUDA
+///   resources still referenced by pending work.
+/// - On scheduler error, panic, or prior graph drain fault, marks the slot `Faulted` and
+///   quarantines `backend` + `library` immediately.
+#[allow(clippy::too_many_arguments)]
+fn retire_elastic_sidecar_worker<T, F>(
+    stream_registry: &crate::shared::elastic_vmm::SidecarStreamRegistry,
+    slot_id: u32,
+    backend: std::mem::ManuallyDrop<T>,
+    library: Option<&NativeLibrary>,
+    worker_health: &api::EngineHealth,
+    schedule_result: &Result<()>,
+    mut drain_faulted: bool,
+    drain_bounded: F,
+) -> bool
+where
+    F: FnOnce(&T) -> Result<()>,
+{
+    if schedule_result.is_ok() && !drain_faulted {
+        if let Err(err) = stream_registry.retire_drained(slot_id, || drain_bounded(&*backend)) {
+            drain_faulted = true;
+            worker_health.record_failure(format!(
+                "elastic LFM3 sidecar retirement stream drain failed: {err:#}"
+            ));
+            tracing::error!(
+                slot_id,
+                %err,
+                "elastic LFM3 sidecar failed to drain streams during retirement; marking slot faulted and retaining backend"
+            );
+        }
+    } else {
+        let reason = match schedule_result {
+            Err(err) => format!("elastic LFM3 sidecar stopped with error: {err:#}"),
+            Ok(()) => "elastic LFM3 sidecar graph drain faulted".into(),
+        };
+        stream_registry.mark_faulted(slot_id, reason);
+    }
+    retire_sidecar_backend(
+        backend,
+        library,
+        drain_faulted,
+        schedule_result.is_ok(),
+        None,
+    )
+}
+
 /// Boot an in-process LFM3 sidecar engine BEFORE the primary model loads so
 /// both share one CUDA context and the primary model's pre-weight VRAM sample
 /// automatically reflects LFM3's exact admitted footprint.
@@ -1570,35 +1624,17 @@ pub fn prepare_elastic_sidecar_plan(
                         worker_health.record_failure("elastic LFM3 sidecar scheduler panicked");
                         Err(anyhow::anyhow!("elastic LFM3 sidecar scheduler panicked"))
                     });
-                    let mut drain_faulted =
+                    let drain_faulted =
                         worker_drain_faulted.load(std::sync::atomic::Ordering::Acquire);
-                    if schedule_result.is_ok() && !drain_faulted {
-                        if let Err(err) = binding_stream_registry
-                            .retire_drained(slot_id, || backend.drain_elastic_streams())
-                        {
-                            drain_faulted = true;
-                            worker_health.record_failure(format!(
-                                "elastic LFM3 sidecar retirement stream drain failed: {err:#}"
-                            ));
-                            tracing::error!(
-                                slot_id,
-                                %err,
-                                "elastic LFM3 sidecar failed to drain streams during retirement; quarantining backend"
-                            );
-                        }
-                    } else {
-                        let reason = match &schedule_result {
-                            Err(err) => format!("elastic LFM3 sidecar stopped with error: {err:#}"),
-                            Ok(()) => "elastic LFM3 sidecar graph drain faulted".into(),
-                        };
-                        binding_stream_registry.mark_faulted(slot_id, reason);
-                    }
-                    let retired = retire_sidecar_backend(
+                    let retired = retire_elastic_sidecar_worker(
+                        &binding_stream_registry,
+                        slot_id,
                         backend,
                         Some(&library),
+                        &worker_health,
+                        &schedule_result,
                         drain_faulted,
-                        schedule_result.is_ok(),
-                        None,
+                        |rt| rt.drain_elastic_streams_bounded(ELASTIC_RETIRE_DRAIN_TIMEOUT),
                     );
                     if retired {
                         drop(programs);
@@ -2122,8 +2158,8 @@ mod tests {
         assert!(spawn.contains("scheduler::schedule_sidecar("));
         assert!(spawn.contains("retire_sidecar_backend("));
 
-        // 5. Verify elastic worker drains and retires streams BEFORE `retire_sidecar_backend`
-        //    destroys them (preventing invalid stream handle / spurious slab quarantine on clean shutdown).
+        // 5. Verify elastic worker uses deadline-bounded retirement via `retire_elastic_sidecar_worker`
+        //    (draining streams before `retire_sidecar_backend` destroys them, never unbounded sync).
         let elastic_spawn = src
             .split_once("pub fn prepare_elastic_sidecar_plan")
             .unwrap()
@@ -2131,16 +2167,93 @@ mod tests {
             .split_once("#[cfg(test)]")
             .unwrap()
             .0;
-        let retire_drained_pos = elastic_spawn
-            .find(".retire_drained(slot_id, || backend.drain_elastic_streams())")
-            .expect("elastic worker must drain & retire streams before destroying backend");
-        let retire_backend_pos = elastic_spawn
-            .find("retire_sidecar_backend(")
-            .expect("elastic worker must call retire_sidecar_backend");
         assert!(
-            retire_drained_pos < retire_backend_pos,
-            "retire_drained must run before retire_sidecar_backend destroys CUDA streams"
+            elastic_spawn.contains("retire_elastic_sidecar_worker("),
+            "elastic worker must retire through deadline-bounded retire_elastic_sidecar_worker"
         );
-        assert!(elastic_spawn.contains("binding_stream_registry.mark_faulted(slot_id, reason)"));
+        assert!(
+            elastic_spawn.contains("drain_elastic_streams_bounded(ELASTIC_RETIRE_DRAIN_TIMEOUT)"),
+            "elastic worker retirement drain must be deadline-bounded"
+        );
+        assert!(
+            !elastic_spawn.contains("drain_elastic_streams()"),
+            "elastic worker must not use unbounded stream synchronization on retirement"
+        );
+
+        // 6. Behavioral proof: retirement drain timeout marks slot Faulted, retains backend
+        //    (0 drops) and quarantines NativeLibrary rather than destroying live CUDA resources;
+        //    clean bounded drain retires cleanly and drops backend once.
+        {
+            use crate::shared::elastic_vmm::{
+                BoundedFenceResult, RealSidecarStreamFence, SidecarStreamFence, SidecarStreamRegistry,
+            };
+
+            // 6a. Retirement timeout -> slot Faulted, backend retained (0 drops), library quarantined.
+            let to_fixture =
+                cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+            let to_lib = Arc::new(to_fixture.load().unwrap());
+            let reg = SidecarStreamRegistry::new();
+            reg.register_streams(0, &[0x1234usize as *mut std::ffi::c_void]);
+            let health = api::EngineHealth::new();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let retired = retire_elastic_sidecar_worker(
+                &reg,
+                0,
+                std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&drops))),
+                Some(to_lib.as_ref()),
+                &health,
+                &Ok(()),
+                false,
+                |_| anyhow::bail!("LFM3 elastic retirement drain timed out after 500 ms"),
+            );
+            assert!(!retired, "retirement timeout must retain/leak-guard backend");
+            assert_eq!(drops.load(Ordering::SeqCst), 0, "backend must NOT be dropped on drain timeout");
+            assert!(to_lib.is_quarantined_after_failed_drain());
+            assert!(!health.is_healthy(), "worker health must record retirement drain timeout");
+            // Subsequent coordinator fence on the slot MUST fail closed (Faulted -> Error -> quarantine slabs)!
+            let mut fence = RealSidecarStreamFence::new(Arc::clone(&to_lib), 0, reg.clone());
+            let fence_res = fence.fence_sidecar(0, Duration::from_millis(50));
+            assert!(
+                matches!(fence_res, BoundedFenceResult::Error(ref msg) if msg.contains("faulted")),
+                "expected Faulted fence error after retirement timeout, got {fence_res:?}"
+            );
+            drop(fence);
+            drop(to_lib);
+            assert!(
+                to_fixture.resident().unwrap(),
+                "quarantined NativeLibrary must remain resident after retirement timeout"
+            );
+
+            // 6b. Clean bounded drain -> slot RetiredDrained, backend dropped cleanly, fence completes.
+            let ok_fixture =
+                cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+            let ok_lib = Arc::new(ok_fixture.load().unwrap());
+            let ok_reg = SidecarStreamRegistry::new();
+            ok_reg.register_streams(0, &[0x5678usize as *mut std::ffi::c_void]);
+            let ok_health = api::EngineHealth::new();
+            let ok_drops = Arc::new(AtomicUsize::new(0));
+            let retired_ok = retire_elastic_sidecar_worker(
+                &ok_reg,
+                0,
+                std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&ok_drops))),
+                Some(ok_lib.as_ref()),
+                &ok_health,
+                &Ok(()),
+                false,
+                |_| Ok(()),
+            );
+            assert!(retired_ok);
+            assert_eq!(ok_drops.load(Ordering::SeqCst), 1);
+            assert!(!ok_lib.is_quarantined_after_failed_drain());
+            assert!(ok_health.is_healthy());
+            let mut ok_fence = RealSidecarStreamFence::new(Arc::clone(&ok_lib), 0, ok_reg);
+            assert_eq!(
+                ok_fence.fence_sidecar(0, Duration::from_millis(50)),
+                BoundedFenceResult::Completed
+            );
+            drop(ok_fence);
+            drop(ok_lib);
+            assert!(!ok_fixture.resident().unwrap());
+        }
     }
 }

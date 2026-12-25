@@ -102,10 +102,12 @@ pub fn trim_static_eager_blas_pages(
         .and_then(|v| v.checked_add(index_pool_page_bytes))
         .ok_or_else(|| anyhow::anyhow!("Qwen4 EAGER BLAS MTP unit byte overflow"))?;
     let mut max_trim_units = 0usize;
-    for &(owner, n_full, has_mtp) in rank_planes {
-        if !need_ranks.contains(&owner) {
-            continue;
-        }
+    for &req_rank in need_ranks {
+        let Some(&(_, n_full, has_mtp)) = rank_planes.iter().find(|&&(owner, _, _)| owner == req_rank) else {
+            bail!(
+                "Qwen4 EAGER BLAS reserve admission failed: required rank {req_rank} missing from rank_planes (cannot reclaim {eager_blas_extra} B)"
+            );
+        };
         let mut rank_unit_bytes = n_full
             .checked_mul(unit_kv_bytes)
             .ok_or_else(|| anyhow::anyhow!("Qwen4 EAGER BLAS rank unit byte overflow"))?;
@@ -114,14 +116,20 @@ pub fn trim_static_eager_blas_pages(
                 .checked_add(unit_mtp_bytes)
                 .ok_or_else(|| anyhow::anyhow!("Qwen4 EAGER BLAS rank+MTP unit byte overflow"))?;
         }
-        if rank_unit_bytes > 0 {
-            max_trim_units = max_trim_units.max(eager_blas_extra.div_ceil(rank_unit_bytes));
-        }
+        ensure!(
+            rank_unit_bytes > 0,
+            "Qwen4 EAGER BLAS reserve admission failed: required rank {req_rank} has 0 reclaimable KV bytes/unit (n_full={n_full}, has_mtp={has_mtp}; cannot reserve {eager_blas_extra} B)"
+        );
+        max_trim_units = max_trim_units.max(eager_blas_extra.div_ceil(rank_unit_bytes));
     }
-    let trim_pages = max_trim_units.saturating_mul(UNIT_PAGES);
-    if trim_pages == 0 || pages <= trim_pages {
-        return Ok(pages);
-    }
+    let pool_units = pages / UNIT_PAGES;
+    ensure!(
+        max_trim_units < pool_units,
+        "Qwen4 EAGER BLAS reserve admission failed: reserving {eager_blas_extra} B requires trimming {max_trim_units} KV unit(s) out of {pool_units} available (need >= 1 KV unit remaining)"
+    );
+    let trim_pages = max_trim_units
+        .checked_mul(UNIT_PAGES)
+        .ok_or_else(|| anyhow::anyhow!("Qwen4 EAGER BLAS trim page overflow"))?;
     Ok(pages - trim_pages)
 }
 
@@ -1447,6 +1455,85 @@ mod tests {
         assert_eq!(
             trim_static_eager_blas_pages(orig_pages, kv_page, kv_page, idx_pool_page, &[(0, 10, false)], &[0], 0)?,
             orig_pages
+        );
+
+        // Exact 1-unit remaining boundary succeeds (`required == pool - 1` -> leaves `UNIT_PAGES`).
+        let exact_fit_units = freed_units + 1;
+        assert_eq!(
+            trim_static_eager_blas_pages(
+                exact_fit_units * UNIT_PAGES,
+                kv_page,
+                kv_page,
+                idx_pool_page,
+                &[(0, 10, false)],
+                &[0],
+                ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES,
+            )?,
+            UNIT_PAGES
+        );
+
+        // Required trim == pool (leaves 0 KV units) MUST fail admission, never silently return original!
+        let err_eq = trim_static_eager_blas_pages(
+            freed_units * UNIT_PAGES,
+            kv_page,
+            kv_page,
+            idx_pool_page,
+            &[(0, 10, false)],
+            &[0],
+            ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            err_eq.to_string().contains("need >= 1 KV unit remaining"),
+            "expected admission error when required == pool, got: {err_eq:#}"
+        );
+
+        // Required trim > pool MUST fail admission!
+        let err_gt = trim_static_eager_blas_pages(
+            (freed_units.saturating_sub(1).max(1)) * UNIT_PAGES,
+            kv_page,
+            kv_page,
+            idx_pool_page,
+            &[(0, 10, false)],
+            &[0],
+            ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            err_gt.to_string().contains("need >= 1 KV unit remaining"),
+            "expected admission error when required > pool, got: {err_gt:#}"
+        );
+
+        // Required rank with 0 reclaimable KV bytes/unit (`n_full=0, has_mtp=false`) MUST fail admission!
+        let err_zero_rank = trim_static_eager_blas_pages(
+            orig_pages,
+            kv_page,
+            kv_page,
+            idx_pool_page,
+            &[(0, 0, false), (1, 10, false)],
+            &[0],
+            ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            err_zero_rank.to_string().contains("0 reclaimable KV bytes/unit"),
+            "expected zero-reclaimable-rank error, got: {err_zero_rank:#}"
+        );
+
+        // Required rank missing from rank_planes MUST fail admission!
+        let err_missing_rank = trim_static_eager_blas_pages(
+            orig_pages,
+            kv_page,
+            kv_page,
+            idx_pool_page,
+            &[(1, 10, false)],
+            &[0],
+            ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            err_missing_rank.to_string().contains("missing from rank_planes"),
+            "expected missing-rank error, got: {err_missing_rank:#}"
         );
         Ok(())
     }

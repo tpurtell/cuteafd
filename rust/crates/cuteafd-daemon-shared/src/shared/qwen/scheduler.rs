@@ -956,132 +956,6 @@ mod readiness_tests {
     }
 
     #[test]
-    fn elastic_sidecar_stop_wait_enables_notified_before_flag_check_preventing_lost_wakeups() -> Result<()> {
-        use crate::shared::gpu_turn::SchedulerMedia;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        // Structural contract: `schedule(...)` enables `notified` BEFORE checking `stop_flag`.
-        let schedule = include_str!("scheduler.rs")
-            .split_once("\npub fn schedule")
-            .unwrap()
-            .1
-            .split_once("\n#[cfg(test)]")
-            .unwrap()
-            .0;
-        let stop_arm = schedule
-            .split_once("(None, Some((stop_flag, stop_notify))) => {")
-            .unwrap()
-            .1
-            .split_once("(None, None) =>")
-            .unwrap()
-            .0;
-        let enable_pos = stop_arm
-            .find("notified.as_mut().enable();")
-            .expect("stop wait must pin and enable notified before flag check");
-        let load_pos = stop_arm
-            .find("stop_flag.load(std::sync::atomic::Ordering::Acquire)")
-            .expect("stop wait must check stop_flag");
-        assert!(
-            enable_pos < load_pos,
-            "notified.as_mut().enable() must precede stop_flag.load(Acquire)"
-        );
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let turn = SchedulerMedia::new(None)?;
-
-        enum StopWait {
-            Job(Option<u32>),
-            Stopped,
-        }
-
-        // 1. Shutdown fires BEFORE entering wait (with HTTP channel sender still open!).
-        {
-            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let stop_notify = Arc::new(tokio::sync::Notify::new());
-            stop_flag.store(true, Ordering::Release);
-            stop_notify.notify_waiters();
-            let res = turn.receive_select(&runtime, async {
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    let notified = stop_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if stop_flag.load(Ordering::Acquire) {
-                        return StopWait::Stopped;
-                    }
-                    tokio::select! {
-                        job = rx.recv() => StopWait::Job(job),
-                        _ = notified => StopWait::Stopped,
-                    }
-                })
-                .await
-            })?;
-            assert!(matches!(res.expect("must not time out"), StopWait::Stopped));
-        }
-
-        // 2. Shutdown fires AFTER `enable()` and BEFORE `select!` polls (the exact race where
-        //    `notify_waiters()` would lose a wakeup if `notified()` were created after the flag check!).
-        {
-            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let stop_notify = Arc::new(tokio::sync::Notify::new());
-            let res = turn.receive_select(&runtime, async {
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    let notified = stop_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    // Simulate shutdown landing AFTER flag check returns false (by firing notify_waiters
-                    // after enable() while skipping the early-return path).
-                    stop_flag.store(true, Ordering::Release);
-                    stop_notify.notify_waiters();
-                    tokio::select! {
-                        job = rx.recv() => StopWait::Job(job),
-                        _ = notified => StopWait::Stopped,
-                    }
-                })
-                .await
-            })?;
-            assert!(matches!(res.expect("enabled waiter must receive notify_waiters"), StopWait::Stopped));
-        }
-
-        // 3. Concurrent shutdown from another thread while blocked in `select!`.
-        {
-            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let stop_notify = Arc::new(tokio::sync::Notify::new());
-            let sf = Arc::clone(&stop_flag);
-            let sn = Arc::clone(&stop_notify);
-            let stopper = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(10));
-                sf.store(true, Ordering::Release);
-                sn.notify_waiters();
-            });
-            let res = turn.receive_select(&runtime, async {
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    let notified = stop_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if stop_flag.load(Ordering::Acquire) {
-                        return StopWait::Stopped;
-                    }
-                    tokio::select! {
-                        job = rx.recv() => StopWait::Job(job),
-                        _ = notified => StopWait::Stopped,
-                    }
-                })
-                .await
-            })?;
-            stopper.join().expect("stopper thread joined");
-            assert!(matches!(res.expect("concurrent shutdown must wake select"), StopWait::Stopped));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn only_scoring_and_cold_replay_take_the_eager_path() {
         let source = include_str!("scheduler.rs").split_once("\npub fn schedule").unwrap().1
             .split_once("\n#[cfg(test)]").unwrap().0;
@@ -1811,6 +1685,36 @@ fn resolve_scheduler_gpu_turn(
     }
 }
 
+#[cfg(test)]
+struct TestStopWaitHooks {
+    on_enabled: Option<Box<dyn FnOnce()>>,
+    on_pending: Option<Box<dyn FnOnce()>>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_STOP_WAIT_HOOKS: RefCell<Option<TestStopWaitHooks>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+async fn await_with_pending_handshake<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::pin!(fut);
+    let mut signaled = false;
+    std::future::poll_fn(|cx| {
+        let poll = fut.as_mut().poll(cx);
+        if poll.is_pending() && !signaled {
+            signaled = true;
+            TEST_STOP_WAIT_HOOKS.with(|cell| {
+                if let Some(cb) = cell.borrow_mut().as_mut().and_then(|h| h.on_pending.take()) {
+                    cb();
+                }
+            });
+        }
+        poll
+    })
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>, max_sequences: usize,
@@ -2025,12 +1929,28 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                             let notified = stop_notify.notified();
                                             tokio::pin!(notified);
                                             notified.as_mut().enable();
+                                            #[cfg(test)]
+                                            TEST_STOP_WAIT_HOOKS.with(|cell| {
+                                                if let Some(cb) = cell.borrow_mut().as_mut().and_then(|h| h.on_enabled.take()) {
+                                                    cb();
+                                                }
+                                            });
                                             if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                                                 return StopWait::Stopped;
                                             }
-                                            tokio::select! {
-                                                job = receive.recv() => StopWait::Job(job),
-                                                _ = notified => StopWait::Stopped,
+                                            let select_fut = async {
+                                                tokio::select! {
+                                                    job = receive.recv() => StopWait::Job(job),
+                                                    _ = notified => StopWait::Stopped,
+                                                }
+                                            };
+                                            #[cfg(not(test))]
+                                            {
+                                                select_fut.await
+                                            }
+                                            #[cfg(test)]
+                                            {
+                                                await_with_pending_handshake(select_fut).await
                                             }
                                         })
                                     };
@@ -5109,6 +5029,8 @@ mod probed_decode_tests {
         family_drops: Arc<std::sync::atomic::AtomicUsize>,
         on_prefill: Box<dyn Fn() -> Result<()>>,
         on_decode: Box<dyn Fn() -> Result<()>>,
+        on_poll_idle: Option<Box<dyn Fn() -> Result<()>>>,
+        stop_signal: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>)>,
     }
 
     const SIDECAR_VOCAB: usize = 256;
@@ -5198,6 +5120,17 @@ mod probed_decode_tests {
             unreachable!()
         }
         fn accept(&self, _: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> { Ok(()) }
+        fn poll_idle(&self) -> Result<()> {
+            if let Some(cb) = &self.on_poll_idle {
+                cb()?;
+            }
+            Ok(())
+        }
+        fn elastic_sidecar_stop_signal(
+            &self,
+        ) -> Option<(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>)> {
+            self.stop_signal.clone()
+        }
     }
 
     fn make_native_request(prompt: &str, max_tokens: usize)
@@ -5276,6 +5209,8 @@ mod probed_decode_tests {
                 close_for_hook.store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
             }),
+            on_poll_idle: None,
+            stop_signal: None,
         };
         let stats = Mutex::new(serde_json::Value::Null);
         let mut media = MediaAdmission::new(
@@ -5395,6 +5330,8 @@ mod probed_decode_tests {
                 family_drops: Arc::clone(&family_drops),
                 on_prefill: Box::new(|| panic!("injected sidecar panic")),
                 on_decode: Box::new(|| Ok(())),
+                on_poll_idle: None,
+                stop_signal: None,
             };
             let stats = Mutex::new(serde_json::Value::Null);
             let mut media = MediaAdmission::new(
@@ -5477,6 +5414,8 @@ mod probed_decode_tests {
                         family_drops: drops_for_sidecar,
                         on_prefill: Box::new(|| Ok(())),
                         on_decode: Box::new(|| Ok(())),
+                        on_poll_idle: None,
+                        stop_signal: None,
                     };
                     let stats = Mutex::new(serde_json::Value::Null);
                     let mut media = MediaAdmission::new(
@@ -5597,6 +5536,8 @@ mod probed_decode_tests {
                 close_for_hook.store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
             }),
+            on_poll_idle: None,
+            stop_signal: None,
         };
         let stats = Mutex::new(serde_json::Value::Null);
         let health = crate::shared::api::EngineHealth::new();
@@ -5757,6 +5698,8 @@ mod probed_decode_tests {
                 }
             }),
             on_decode: Box::new(|| Ok(())),
+            on_poll_idle: None,
+            stop_signal: None,
         };
         let stats = Mutex::new(serde_json::Value::Null);
         let health = crate::shared::api::EngineHealth::new();
@@ -5828,6 +5771,269 @@ mod probed_decode_tests {
         assert_single_panic_err("popped prefill request", true, &mut ev_popped);
         assert_single_panic_err("receive-buffered request", false, &mut ev_buffered);
         assert_single_panic_err("media-queued request", false, &mut ev_media);
+        Ok(())
+    }
+
+    /// Finding #3 (Review #4830): exercise the REAL production `schedule_sidecar` idle-wait path
+    /// with the HTTP request sender (`_tx`) held open throughout and deterministic handshakes
+    /// (zero sleeps!) proving:
+    /// 1. Concurrent shutdown triggered AFTER `tokio::select!` has polled `Poll::Pending` wakes
+    ///    the registered `stop_notify` waiter and exits `schedule_sidecar` cleanly (`Ok(())`).
+    /// 2. Shutdown racing right after `notified.as_mut().enable()` before `stop_flag.load` exits
+    ///    cleanly without losing the wakeup.
+    /// 3. Shutdown triggered right before entering the idle wait (inside `poll_idle`) exits cleanly.
+    #[test]
+    fn production_schedule_sidecar_idle_wait_exits_on_stop_signal_with_open_request_sender() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        // Scenario 1: Concurrent shutdown AFTER production idle-wait `tokio::select!` is genuinely
+        // pending (synchronized via `await_with_pending_handshake`, zero `sleep`), with `_tx` open!
+        {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.configure_memory(&library, 0, 1 << 30)?;
+            fixture.immediate_copies(&library)?;
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_notify = Arc::new(tokio::sync::Notify::new());
+            let (_tx, mut rx) = mpsc::channel::<NativeRequest>(4);
+            let (pending_tx, pending_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+            let dir_path = dir.path().to_path_buf();
+            let sf_worker = Arc::clone(&stop_flag);
+            let sn_worker = Arc::clone(&stop_notify);
+            let family_drops = Arc::new(AtomicUsize::new(0));
+            let drops_worker = Arc::clone(&family_drops);
+
+            let lib_ref = &library;
+            std::thread::scope(|scope| {
+                let handle = scope.spawn(move || {
+                    TEST_STOP_WAIT_HOOKS.with(|cell| {
+                        *cell.borrow_mut() = Some(TestStopWaitHooks {
+                            on_enabled: None,
+                            on_pending: Some(Box::new(move || {
+                                let _ = pending_tx.send(());
+                            })),
+                        });
+                    });
+                    let res = (|| -> Result<()> {
+                        let device = Device { library: lib_ref, id: 0 };
+                        let stream = Stream::new(device)?;
+                        let head = Allocation::new(
+                            device,
+                            4 * SIDECAR_VOCAB * 4,
+                            Tag::workspace("test/stop-pending-head"),
+                        )?;
+                        let backend = SidecarFixtureBackend {
+                            library: lib_ref,
+                            head: head.buffer,
+                            stream: stream.raw,
+                            profile: RefCell::new([0.0; 2]),
+                            family_drops: drops_worker,
+                            on_prefill: Box::new(|| Ok(())),
+                            on_decode: Box::new(|| Ok(())),
+                            on_poll_idle: None,
+                            stop_signal: Some((sf_worker, sn_worker)),
+                        };
+                        let stats = Mutex::new(serde_json::Value::Null);
+                        let mut media = MediaAdmission::new(
+                            cuteafd_engine::media::EmbeddingCache::new(0),
+                            crate::shared::qwen::Encoder::Off,
+                            4,
+                        );
+                        let health = crate::shared::api::EngineHealth::new();
+                        let _health_guard = crate::shared::api::scope_engine_health(health);
+                        let _console_guard =
+                            console::scope_sidecar(Arc::new(console::EngineTotals::new()));
+                        schedule_sidecar(
+                            &backend,
+                            &dir_path,
+                            &mut rx,
+                            &stats,
+                            4,
+                            Drafts::None,
+                            DraftLength::default(),
+                            vec![],
+                            DecodeShareArgs { decode_share: 0.2 },
+                            &PrefixArgs::sidecar_device_only(4),
+                            LoopAbortConfig::default(),
+                            SelectPlacement::Host,
+                            &mut media,
+                            None,
+                            None,
+                            || Ok(()),
+                        )
+                    })();
+                    TEST_STOP_WAIT_HOOKS.with(|cell| {
+                        *cell.borrow_mut() = None;
+                    });
+                    let _ = done_tx.send(res);
+                });
+
+                // Wait deterministically until the real production `tokio::select!` has polled Pending!
+                pending_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("production schedule_sidecar must reach pending idle select");
+                assert!(
+                    !_tx.is_closed(),
+                    "request sender must remain open while idle-wait is pending"
+                );
+                // Now trigger shutdown from outside the scheduler thread while `_tx` stays open!
+                stop_flag.store(true, Ordering::Release);
+                stop_notify.notify_waiters();
+
+                let res = done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("production schedule_sidecar must exit promptly on stop_notify with sender open");
+                res.expect("schedule_sidecar must return Ok(()) on clean elastic stop");
+                handle.join().unwrap();
+            });
+            assert_eq!(family_drops.load(Ordering::SeqCst), 1);
+            assert!(!library.is_quarantined_after_failed_drain());
+            // `_tx` is dropped only AFTER schedule_sidecar has already exited cleanly!
+            drop(_tx);
+        }
+
+        // Scenario 2: Shutdown fires AFTER `notified.as_mut().enable()` and BEFORE `stop_flag.load`
+        // (zero lost wakeups) with `_tx` held open!
+        {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.configure_memory(&library, 0, 1 << 30)?;
+            fixture.immediate_copies(&library)?;
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_notify = Arc::new(tokio::sync::Notify::new());
+            let (_tx, mut rx) = mpsc::channel::<NativeRequest>(4);
+            let sf_hook = Arc::clone(&stop_flag);
+            let sn_hook = Arc::clone(&stop_notify);
+            TEST_STOP_WAIT_HOOKS.with(|cell| {
+                *cell.borrow_mut() = Some(TestStopWaitHooks {
+                    on_enabled: Some(Box::new(move || {
+                        sf_hook.store(true, Ordering::Release);
+                        sn_hook.notify_waiters();
+                    })),
+                    on_pending: None,
+                });
+            });
+            let device = Device { library: &library, id: 0 };
+            let stream = Stream::new(device)?;
+            let head = Allocation::new(
+                device,
+                4 * SIDECAR_VOCAB * 4,
+                Tag::workspace("test/stop-enabled-head"),
+            )?;
+            let family_drops = Arc::new(AtomicUsize::new(0));
+            let backend = SidecarFixtureBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                family_drops: Arc::clone(&family_drops),
+                on_prefill: Box::new(|| Ok(())),
+                on_decode: Box::new(|| Ok(())),
+                on_poll_idle: None,
+                stop_signal: Some((Arc::clone(&stop_flag), Arc::clone(&stop_notify))),
+            };
+            let stats = Mutex::new(serde_json::Value::Null);
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(0),
+                crate::shared::qwen::Encoder::Off,
+                4,
+            );
+            let health = crate::shared::api::EngineHealth::new();
+            let _health_guard = crate::shared::api::scope_engine_health(health);
+            let _console_guard = console::scope_sidecar(Arc::new(console::EngineTotals::new()));
+            let res = schedule_sidecar(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                DraftLength::default(),
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(4),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || Ok(()),
+            );
+            TEST_STOP_WAIT_HOOKS.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            res?;
+            assert_eq!(family_drops.load(Ordering::SeqCst), 1);
+            drop(_tx);
+        }
+
+        // Scenario 3: Shutdown fires in `poll_idle()` right before entering the idle wait, with `_tx` open!
+        {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.configure_memory(&library, 0, 1 << 30)?;
+            fixture.immediate_copies(&library)?;
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_notify = Arc::new(tokio::sync::Notify::new());
+            let (_tx, mut rx) = mpsc::channel::<NativeRequest>(4);
+            let sf_idle = Arc::clone(&stop_flag);
+            let sn_idle = Arc::clone(&stop_notify);
+            let device = Device { library: &library, id: 0 };
+            let stream = Stream::new(device)?;
+            let head = Allocation::new(
+                device,
+                4 * SIDECAR_VOCAB * 4,
+                Tag::workspace("test/stop-pre-idle-head"),
+            )?;
+            let family_drops = Arc::new(AtomicUsize::new(0));
+            let backend = SidecarFixtureBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                family_drops: Arc::clone(&family_drops),
+                on_prefill: Box::new(|| Ok(())),
+                on_decode: Box::new(|| Ok(())),
+                on_poll_idle: Some(Box::new(move || {
+                    sf_idle.store(true, Ordering::Release);
+                    sn_idle.notify_waiters();
+                    Ok(())
+                })),
+                stop_signal: Some((Arc::clone(&stop_flag), Arc::clone(&stop_notify))),
+            };
+            let stats = Mutex::new(serde_json::Value::Null);
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(0),
+                crate::shared::qwen::Encoder::Off,
+                4,
+            );
+            let health = crate::shared::api::EngineHealth::new();
+            let _health_guard = crate::shared::api::scope_engine_health(health);
+            let _console_guard = console::scope_sidecar(Arc::new(console::EngineTotals::new()));
+            schedule_sidecar(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                DraftLength::default(),
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(4),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || Ok(()),
+            )?;
+            assert_eq!(family_drops.load(Ordering::SeqCst), 1);
+            drop(_tx);
+        }
+
         Ok(())
     }
 }
