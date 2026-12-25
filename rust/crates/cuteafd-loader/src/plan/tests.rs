@@ -1249,7 +1249,13 @@ fn boot_concurrency_full_plan_matrix_glm54() {
                                 let package = installed.path().join(package);
                                 layouts.iter().map(move |layout| package.join(layout).join("v41_exl3.json"))
                             }).collect::<Vec<_>>();
-                            assert!(wanted.len() == ranks && wanted.iter().all(|path| path.is_file()), "{packages:?}");
+                            use cuteafd_loader_placement::plan::fitq_decode::ROUTED_CAPACITIES;
+                            let expected = (0..ranks).flat_map(|rank| {
+                                ROUTED_CAPACITIES.map(move |cap| format!("tp{ranks}-rank{rank}/m{cap}-a8-decode"))
+                            }).collect::<Vec<_>>();
+                            assert_eq!(packages.len(), 1, "{packages:?}");
+                            assert_eq!(packages.values().next().unwrap(), &expected);
+                            assert!(wanted.iter().all(|path| path.is_file()), "{packages:?}");
                         }
                     }
                 });
