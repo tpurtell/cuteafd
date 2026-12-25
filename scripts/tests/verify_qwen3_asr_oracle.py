@@ -22,15 +22,200 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import io
 import json
 import math
 import os
 import struct
 import sys
+import wave
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+
+def _load_wav_stdlib_mono_f32(path: Path) -> tuple[np.ndarray, int]:
+    """Load PCM (8/16/24/32-bit) or IEEE float (32/64-bit) WAV to mono float32 using stdlib + numpy."""
+    raw = path.read_bytes()
+    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise ValueError(f"Not a RIFF/WAVE file: {path}")
+    pos = 12
+    fmt_tag: int | None = None
+    channels = 0
+    sample_rate = 0
+    bits_per_sample = 0
+    data_bytes: bytes | None = None
+    while pos + 8 <= len(raw):
+        cid = raw[pos : pos + 4]
+        clen = struct.unpack_from("<I", raw, pos + 4)[0]
+        body_start = pos + 8
+        body_end = min(len(raw), body_start + clen)
+        if cid == b"fmt " and clen >= 16:
+            fmt_tag, channels, sample_rate, _br, _ba, bits_per_sample = struct.unpack_from(
+                "<HHIIHH", raw, body_start
+            )
+            if fmt_tag == 0xFFFE and clen >= 40:
+                sub_tag = struct.unpack_from("<H", raw, body_start + 24)[0]
+                fmt_tag = sub_tag
+        elif cid == b"data":
+            data_bytes = raw[body_start:body_end]
+        pos = body_start + clen + (clen & 1)
+    if fmt_tag is None or data_bytes is None or channels <= 0 or sample_rate <= 0:
+        raise ValueError(f"Incomplete WAV chunks in {path}")
+
+    if fmt_tag == 1:
+        # Use stdlib wave validation for standard PCM when possible, then decode cleanly.
+        with wave.open(str(path), "rb") as wf:
+            assert wf.getframerate() == sample_rate and wf.getnchannels() == channels
+            frames = wf.readframes(wf.getnframes())
+            sw = wf.getsampwidth()
+        if sw == 1:
+            pcm = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sw == 2:
+            pcm = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+        elif sw == 3:
+            b = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3)
+            vals = (
+                b[:, 0].astype(np.int32)
+                | (b[:, 1].astype(np.int32) << 8)
+                | (b[:, 2].astype(np.int32) << 16)
+            )
+            vals = np.where((vals & 0x800000) != 0, vals - 0x1000000, vals)
+            pcm = vals.astype(np.float32) / 8388608.0
+        elif sw == 4:
+            pcm = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+        else:
+            raise ValueError(f"Unsupported PCM sample width {sw} in {path}")
+    elif fmt_tag == 3:
+        if bits_per_sample == 32:
+            pcm = np.frombuffer(data_bytes, dtype="<f4").astype(np.float32, copy=True)
+        elif bits_per_sample == 64:
+            pcm = np.frombuffer(data_bytes, dtype="<f8").astype(np.float32)
+        else:
+            raise ValueError(f"Unsupported IEEE float bit depth {bits_per_sample} in {path}")
+    else:
+        raise ValueError(f"Unsupported WAV format tag {fmt_tag:#x} in {path}")
+
+    if channels > 1:
+        n_frames = pcm.size // channels
+        pcm = pcm[: n_frames * channels].reshape(n_frames, channels).mean(axis=1, dtype=np.float32)
+    return np.ascontiguousarray(pcm, dtype=np.float32), sample_rate
+
+
+def _load_audio_mono_f32(path: Path) -> tuple[np.ndarray, int]:
+    """Load WAV via stdlib+numpy (zero external deps); fall back to soundfile only for non-WAV."""
+    if path.suffix.lower() == ".wav":
+        return _load_wav_stdlib_mono_f32(path)
+    try:
+        import soundfile as sf  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Non-WAV audio {path} requires optional `soundfile`; pass a .wav file inside minimal containers"
+        ) from exc
+    wav_np, sr = sf.read(str(path), dtype="float32", always_2d=False)
+    if wav_np.ndim > 1:
+        wav_np = wav_np.mean(axis=-1).astype(np.float32)
+    return np.ascontiguousarray(wav_np, dtype=np.float32), int(sr)
+
+
+def _encode_wav_float32_stdlib(samples: np.ndarray, sr: int) -> bytes:
+    """Encode mono float32 samples into an IEEE float32 RIFF/WAVE payload using stdlib+numpy."""
+    pcm = np.ascontiguousarray(samples, dtype="<f4")
+    data = pcm.tobytes()
+    buf = io.BytesIO()
+    buf.write(b"RIFF")
+    buf.write(struct.pack("<I", 36 + len(data)))
+    buf.write(b"WAVE")
+    buf.write(b"fmt ")
+    buf.write(struct.pack("<IHHIIHH", 16, 3, 1, sr, sr * 4, 4, 32))
+    buf.write(b"data")
+    buf.write(struct.pack("<I", len(data)))
+    buf.write(data)
+    return buf.getvalue()
+
+
+def _resample_mono_f32(pcm: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    """Resample mono float32 audio using optional librosa/scipy or pure-numpy windowed-sinc."""
+    if orig_sr == target_sr or pcm.size == 0:
+        return np.ascontiguousarray(pcm, dtype=np.float32)
+    try:
+        import librosa  # type: ignore[import-not-found]
+        return np.ascontiguousarray(librosa.resample(pcm, orig_sr=orig_sr, target_sr=target_sr), dtype=np.float32)
+    except ImportError:
+        pass
+    try:
+        from scipy.signal import resample_poly  # type: ignore[import-not-found]
+        g = math.gcd(orig_sr, target_sr)
+        return np.ascontiguousarray(resample_poly(pcm, target_sr // g, orig_sr // g), dtype=np.float32)
+    except ImportError:
+        pass
+
+    # Pure-numpy band-limited Hann-windowed sinc resampler (zero external dependencies).
+    ratio = float(target_sr) / float(orig_sr)
+    out_len = max(1, int(round(pcm.size * ratio)))
+    cutoff = min(1.0, ratio)
+    half_width = int(math.ceil(16.0 / cutoff))
+    src_pos = np.arange(out_len, dtype=np.float64) / ratio
+    center = np.floor(src_pos).astype(np.int64)
+    offsets = np.arange(-half_width, half_width + 1, dtype=np.int64)
+    out = np.empty(out_len, dtype=np.float32)
+    block = 8192
+    for start in range(0, out_len, block):
+        end = min(out_len, start + block)
+        idx = center[start:end, None] + offsets[None, :]
+        dt = src_pos[start:end, None] - idx.astype(np.float64)
+        valid = (idx >= 0) & (idx < pcm.size)
+        safe_idx = np.clip(idx, 0, pcm.size - 1)
+        win = np.where(np.abs(dt) <= half_width, 0.5 * (1.0 + np.cos(math.pi * dt / half_width)), 0.0)
+        kernel = cutoff * np.sinc(cutoff * dt) * win * valid
+        denom = kernel.sum(axis=1)
+        num = (pcm[safe_idx].astype(np.float64) * kernel).sum(axis=1)
+        out[start:end] = np.where(denom > 1e-12, num / denom, 0.0).astype(np.float32)
+    return out
+
+
+def _slaney_mel_filterbank_f64() -> np.ndarray:
+    """Exact HuggingFace WhisperFeatureExtractor Slaney mel filterbank [128, 201]."""
+    def hz_to_mel(f: float) -> float:
+        if f >= 1000.0:
+            return 15.0 + math.log(f / 1000.0) * (27.0 / math.log(6.4))
+        return 3.0 * f / 200.0
+
+    def mel_to_hz(m: float) -> float:
+        if m >= 15.0:
+            return 1000.0 * math.exp((math.log(6.4) / 27.0) * (m - 15.0))
+        return 200.0 * m / 3.0
+
+    m_min, m_max = hz_to_mel(0.0), hz_to_mel(8000.0)
+    f_pts = [mel_to_hz(m_min + (m_max - m_min) * i / 129.0) for i in range(130)]
+    fft_freqs = np.linspace(0.0, 8000.0, 201, dtype=np.float64)
+    fb = np.zeros((128, 201), dtype=np.float64)
+    for m in range(128):
+        fl, fc, fr = f_pts[m], f_pts[m + 1], f_pts[m + 2]
+        down = (fft_freqs - fl) / (fc - fl)
+        up = (fr - fft_freqs) / (fr - fc)
+        fb[m] = np.maximum(0.0, np.minimum(down, up)) * (2.0 / (fr - fl))
+    return fb
+
+
+def _whisper_log_mel_oracle(pcm_16k: np.ndarray, hf_fe: Any | None = None) -> np.ndarray:
+    """Compute WhisperFeatureExtractor 128-bin log-mel [128, T] using HF if available,
+    otherwise an independent PyTorch torch.stft + Slaney filterbank oracle."""
+    if hf_fe is not None:
+        return hf_fe(pcm_16k, sampling_rate=16000, padding=False, truncation=False, return_tensors="pt")["input_features"][0].numpy()
+    import torch
+
+    wav_t = torch.from_numpy(np.ascontiguousarray(pcm_16k, dtype=np.float32))
+    window = torch.hann_window(400, periodic=True, dtype=torch.float32)
+    stft = torch.stft(wav_t, n_fft=400, hop_length=160, window=window, center=True, pad_mode="reflect", return_complex=True)
+    magnitudes = stft[..., :-1].abs().pow(2)  # [201, T]
+    fb = torch.from_numpy(_slaney_mel_filterbank_f64().astype(np.float32))  # [128, 201]
+    mel = fb @ magnitudes
+    log_spec = torch.clamp(mel, min=1e-10).log10()
+    log_spec = torch.maximum(log_spec, log_spec.max() - 8.0)
+    log_spec = (log_spec + 4.0) / 4.0
+    return log_spec.numpy()
 
 
 # --- Exact C ABI Struct Mirrors (cuteafd_qwen3_asr.h & cuteafd_qwen3_asr_decoder.h) ---
@@ -786,17 +971,12 @@ def run_oracle_verification(
 ) -> None:
     """Verify Mel, AuT [T_out, 1024], Decoder greedy token parity, and bitwise
     decode_batch_1 == decode_batch_4 against patched PyTorch oracle on real speech."""
-    import soundfile as sf
     import torch
-    from transformers import WhisperFeatureExtractor
 
     torch.cuda.set_device(device)
-    wav_np, sr = sf.read(str(speech_wav), dtype="float32", always_2d=False)
-    if wav_np.ndim > 1:
-        wav_np = wav_np.mean(axis=-1).astype(np.float32)
+    wav_np, sr = _load_audio_mono_f32(speech_wav)
     if sr != 16000:
-        import librosa
-        wav_np = librosa.resample(wav_np, orig_sr=sr, target_sr=16000).astype(np.float32)
+        wav_np = _resample_mono_f32(wav_np, sr, 16000)
     assert wav_np.size > 0 and np.max(np.abs(wav_np)) > 1e-4, "speech_wav must contain real speech audio"
 
     # Tile real speech cleanly to cover T=30000 (300 s = 4,800,000 samples) without synthetic zeros
@@ -841,7 +1021,12 @@ def run_oracle_verification(
     ) == 0
 
     try:
-        fe = WhisperFeatureExtractor(feature_size=128, sampling_rate=16000, hop_length=160, chunk_length=30, n_fft=400)
+        fe = None
+        try:
+            from transformers import WhisperFeatureExtractor  # type: ignore[import-not-found]
+            fe = WhisperFeatureExtractor(feature_size=128, sampling_rate=16000, hop_length=160, chunk_length=30, n_fft=400)
+        except ImportError:
+            print("[ORACLE] Using standalone torch.stft + Slaney mel oracle (transformers not installed)")
         standalone_oracle = StandaloneTorchQwen3AsrOracle(snapshot, device)
         hf_model = None
         try:
@@ -879,8 +1064,8 @@ def run_oracle_verification(
             )
             assert rc == 0, f"audio_encode failed at T={t_frames}: {rc}"
 
-            # 1. Verify Mel vs WhisperFeatureExtractor
-            hf_mel = fe(pcm, sampling_rate=16000, padding=False, truncation=False, return_tensors="pt")["input_features"][0].numpy()
+            # 1. Verify Mel vs WhisperFeatureExtractor / standalone torch.stft Slaney oracle
+            hf_mel = _whisper_log_mel_oracle(pcm, hf_fe=fe)
             native_mel = captured_mel["mel"].T  # [128, T]
             mel_max_abs = float(np.max(np.abs(native_mel - hf_mel)))
             mel_cos = float(np.dot(native_mel.ravel(), hf_mel.ravel()) / (
@@ -948,7 +1133,7 @@ def run_oracle_verification(
             ctypes.byref(nat_tok0), nat_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         ) == 0
         with torch.no_grad():
-            hf_mel_eval = fe(eval_pcm, sampling_rate=16000, padding=False, truncation=False, return_tensors="pt")["input_features"][0]
+            hf_mel_eval = torch.from_numpy(_whisper_log_mel_oracle(eval_pcm, hf_fe=fe))
             ref_aut_eval = standalone_oracle.encode_aut(hf_mel_eval.to(device=f"cuda:{device}", dtype=torch.bfloat16))
             ref_logits = standalone_oracle.decode_logits(speech_prompt, audio_embeds=ref_aut_eval).cpu().numpy()
         ref_tok0 = int(np.argmax(ref_logits))
@@ -1038,10 +1223,7 @@ def run_http_wer_and_hallucination_gate(
 ) -> None:
     """Evaluate live CuteAFD `POST /v1/audio/transcriptions` across multi-rate (8, 24, 44.1, 48 kHz)
     real speech clips (WER <= +0.1 pts vs official) AND silence/noise/music hallucination checks."""
-    import io
     import urllib.request
-    import soundfile as sf
-    import librosa
 
     def post_wav(wav_bytes: bytes, *, language: str | None = None) -> tuple[int, dict[str, Any], dict[str, str]]:
         boundary = "----CuteAfdWerGate"
@@ -1066,19 +1248,15 @@ def run_http_wer_and_hallucination_gate(
             return resp.status, json.loads(resp.read().decode()), dict(resp.headers.items())
 
     def encode_wav(samples: np.ndarray, sr: int) -> bytes:
-        buf = io.BytesIO()
-        sf.write(buf, samples.astype(np.float32), sr, format="WAV", subtype="FLOAT")
-        return buf.getvalue()
+        return _encode_wav_float32_stdlib(samples, sr)
 
     manifest = json.loads(audio_manifest.read_text())
     for rate in (8000, 16000, 24000, 44100, 48000):
         wers_native: list[float] = []
         wers_official: list[float] = []
         for item in manifest["speech"]:
-            wav, sr = sf.read(item["path"], dtype="float32", always_2d=False)
-            if wav.ndim > 1:
-                wav = wav.mean(axis=-1)
-            resampled = librosa.resample(wav, orig_sr=sr, target_sr=rate) if sr != rate else wav
+            wav, sr = _load_audio_mono_f32(Path(item["path"]))
+            resampled = _resample_mono_f32(wav, sr, rate) if sr != rate else wav
             status, payload, _ = post_wav(encode_wav(resampled, rate), language=item.get("language"))
             assert status == 200
             wers_native.append(compute_wer(item["reference"], payload["text"]))
@@ -1100,11 +1278,9 @@ def run_http_wer_and_hallucination_gate(
         ("white_noise", (rng.standard_normal(16000 * 3) * 0.05).astype(np.float32)),
     ]
     for extra in manifest.get("non_speech", []):
-        w, s = sf.read(extra["path"], dtype="float32", always_2d=False)
-        if w.ndim > 1:
-            w = w.mean(axis=-1)
+        w, s = _load_audio_mono_f32(Path(extra["path"]))
         if s != 16000:
-            w = librosa.resample(w, orig_sr=s, target_sr=16000)
+            w = _resample_mono_f32(w, s, 16000)
         non_speech.append((extra["label"], w))
 
     for label, wav in non_speech:
