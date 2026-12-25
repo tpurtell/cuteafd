@@ -256,7 +256,7 @@ impl ToolNames {
         // Legal names keep themselves. Where the conversation adds tools, only
         // those known from its start do: a later one must not take a name that
         // earlier turns already showed the model for another tool.
-        let kept = if turn.declared_names.is_empty() { names.len() } else { turn.declared_names.len() };
+        let kept = turn.declared_names.as_ref().map_or(names.len(), Vec::len);
         let mut taken: std::collections::HashSet<String> = names[..kept].iter().filter(|n| legal(n)).map(|n| n.to_string()).collect();
         for name in names {
             if out.to_wire.contains_key(name) { continue; }

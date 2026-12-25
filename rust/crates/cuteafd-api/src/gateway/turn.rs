@@ -156,9 +156,9 @@ pub struct TurnRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_tools: Option<Vec<ToolSpec>>,
     /// The names of every tool the client declared, also those the model may
-    /// not call yet, for a conversation that adds or removes tools (else empty).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub declared_names: Vec<String>,
+    /// not call yet. `None` where the conversation adds or removes no tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_names: Option<Vec<String>>,
     pub tool_choice: ToolChoice,
     pub parallel_tool_calls: Option<bool>,
     pub max_output_tokens: Option<u32>,
@@ -192,7 +192,7 @@ impl TurnRequest {
     /// Offer `tool` from the start of the conversation.
     pub fn offer(&mut self, tool: ToolSpec) {
         if let Some(head) = &mut self.head_tools { head.push(tool.clone()); }
-        if !self.declared_names.is_empty() { self.declared_names.push(tool.name.clone()); }
+        if let Some(names) = &mut self.declared_names { names.push(tool.name.clone()); }
         self.tools.push(tool);
     }
     /// Stop offering the tool, from the start of the conversation.
@@ -205,8 +205,10 @@ impl TurnRequest {
     /// declarations and history.
     pub fn tool_names(&self) -> Vec<&str> {
         let tools = self.tools.iter().map(|tool| tool.name.as_str());
-        let mut names: Vec<&str> = self.declared_names.iter().map(String::as_str).collect();
-        if names.is_empty() { names.extend(tools.clone()); }
+        let mut names: Vec<&str> = match &self.declared_names {
+            Some(declared) => declared.iter().map(String::as_str).collect(),
+            None => tools.clone().collect(),
+        };
         for item in &self.items {
             match item {
                 Item::ToolCall { name, .. } | Item::ServerToolCall { name, .. } => names.push(name),
@@ -219,7 +221,7 @@ impl TurnRequest {
                 _ => {}
             }
         }
-        if !self.declared_names.is_empty() { names.extend(tools); }
+        if self.declared_names.is_some() { names.extend(tools); }
         if let ToolChoice::Named { name } = &self.tool_choice { names.push(name); }
         names
     }

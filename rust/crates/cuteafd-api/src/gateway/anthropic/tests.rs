@@ -522,6 +522,10 @@ fn loaded_tools_stay_valid_for_a_messages_upstream() {
     // The last undeferred tool is removed: one loaded tool stands in, always the same.
     assert_eq!(forward(json!([hi, find, load(&["y"]), gone])).1, "");
     assert_eq!(forward(json!([hi, find, load(&["y"]), gone, find, load(&["x"])])).1, "x");
+    // The first loaded tool is removed too: the next one that is still there stands in.
+    let removed = change("tool_removal", json!({"type":"tool_reference","name":"x"}));
+    let (sent, deferred) = forward(json!([hi, find, load(&["x", "y"]), gone, removed]));
+    assert_eq!((sent["tools"].as_array().unwrap().len(), &sent["tools"][0]["name"], deferred.as_str()), (1, &json!("y"), ""), "{sent}");
     // A new definition of a loaded tool leaves the old one in the history.
     let (sent, deferred) = forward(json!([hi, find, load(&["x", "y"]), anew]));
     assert_eq!(deferred, "y");

@@ -371,7 +371,7 @@ impl Tools {
     /// What the model is offered at the end of the conversation.
     fn finish(self, turn: &mut TurnRequest) {
         let Self { known, active, mut head, loaded, first, search, .. } = self;
-        if self.deferring || self.changed { turn.declared_names = self.declared; }
+        if self.deferring || self.changed { turn.declared_names = Some(self.declared); }
         turn.tools = known.into_iter().filter(|tool| active.contains(&tool.name)).collect();
         // Claude Code may drop the mark of a tool it has loaded. The result that
         // loaded it still says where its definition belongs.

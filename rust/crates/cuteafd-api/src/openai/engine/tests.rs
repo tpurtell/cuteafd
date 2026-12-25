@@ -2439,3 +2439,22 @@ async fn aliases_of_loaded_tools_do_not_change_on_a_later_turn() {
     let names: std::collections::HashSet<_> = prompts[2].split("Tool \"").skip(1).map(|rest| rest.split('"').next().unwrap()).collect();
     assert_eq!(names.len(), 3, "{}", prompts[2]);
 }
+
+#[tokio::test]
+async fn aliases_do_not_change_where_a_conversation_starts_without_tools() {
+    let profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
+    let (app, worker) = serve(profile, None, vec![], false);
+    let add = |name: &str| json!({"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition",
+        "definition":{"name":name,"description":format!("does {name}"),"input_schema":{"type":"object"}}}}]});
+    let mut messages = vec![json!({"role":"user","content":"Go."}), add("functions.exec"), json!({"role":"user","content":"Added one."})];
+    let first = messages.clone();
+    messages.extend([json!({"role":"assistant","content":"Fine."}), add("exec"), json!({"role":"user","content":"Added two."})]);
+    for messages in [first, messages] {
+        let (status, text) = post(&app, "/v1/messages", json!({"model":"claude-sonnet-5","max_tokens":64,"stream":true,"messages":messages})).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+    let prompts = worker.prompts.lock().unwrap().clone();
+    let one = &prompts[0][..prompts[0].find("Added one.").unwrap()];
+    assert!(one.contains("\"exec\"") && one.contains("does functions.exec"), "{one}");
+    assert!(prompts[1].starts_with(one), "{one}\n{}", prompts[1]);
+}

@@ -272,7 +272,7 @@ fn anthropic(turn: &TurnRequest, config: &UpstreamConfig, names: &WireNames) -> 
     if !turn.tools.is_empty() {
         let deferred = |t: &ToolSpec| loaded.contains(&t.name.as_str())
             && turn.head_tools.as_ref().is_some_and(|head| !head.iter().any(|h| h.name == t.name));
-        // A request must keep one tool undeferred: the first loaded, which no later turn changes.
+        // A request must keep one tool undeferred: the first loaded one the model may still call.
         let kept = loaded.first().filter(|_| turn.tools.iter().all(deferred));
         request["tools"] = json!(turn.tools.iter().map(|t| {
             let mut tool = anthropic_tool(t, names);
