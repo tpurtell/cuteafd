@@ -2777,8 +2777,7 @@ class PackageProfileTests(unittest.TestCase):
             for geometry in ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash', 'hy4f'):
                 for cls, bits in package.FITQ_SLOT_CLASSES.items():
                     with self.subTest(role=role, geometry=geometry, cls=cls):
-                        allowed = (geometry in ('glmf', 'hy4f') or geometry == 'qwen4moe' and cls != 'X'
-                                   if role == 'coordinator' else cls != 'X' and geometry != 'hy4f')
+                        allowed = geometry in ('glmf', 'hy4f') or cls != 'X' and (geometry == 'qwen4moe' or role == 'spark')
                         self.assertEqual(package.supports_a8_decode(geometry, role, bits), allowed)
 
     def test_spark_int8_decode_adds_native_bf16_siblings_to_every_layout(self):
@@ -3011,17 +3010,16 @@ class PackageProfileTests(unittest.TestCase):
         for geometry, classes in (('qwen4moe', 'LMH-'), ('glmf', 'LMXX'), ('hy4f', 'LMXX'), ('nemochonk_nano', '----'),
                                   ('glm', 'LMH-')):
             self.assertEqual([package.fitq_slot_a8_decode(geometry, name) or '-' for name in 'LMHX'], list(classes))
-        # Spark builds have no class X decode (#1246).
-        for geometry, classes in (('qwen4moe', 'LMH-'), ('glmf', 'LMH-'), ('nemochonk_nano', 'LMH-'), ('hy4f', '----'),
+        # The Sparks have the same (#1246), and NemoChonk's too.
+        for geometry, classes in (('qwen4moe', 'LMH-'), ('glmf', 'LMXX'), ('nemochonk_nano', 'LMH-'), ('hy4f', 'LMXX'),
                                   ('glm', 'LMH-')):
             self.assertEqual([package.fitq_slot_a8_decode(geometry, name, role='spark') or '-' for name in 'LMHX'], list(classes))
         for name in 'HX':
-            int8 = [options for _, schedule, options in package.slot_exports('hy4f', 'coordinator', 1536, name, (16,),
-                    a8_decode=True) if schedule == package.A8_DECODE_SCHEDULE]
-            self.assertEqual([options['slot_class'] for options in int8], ['X'] * 3)
-            self.assertEqual({options.get('package_class', 'X') for options in int8}, {name})
-            self.assertFalse(any(schedule == package.A8_DECODE_SCHEDULE for _, schedule, _ in package.slot_exports(
-                'hy4f', 'spark', 1536, name, (16,), a8_decode=True)))
+            for role, width in (('coordinator', 1536), ('spark', 1536), ('spark', 768), ('spark', 384)):
+                int8 = [options for _, schedule, options in package.slot_exports('hy4f', role, width, name, (16,),
+                        a8_decode=True) if schedule == package.A8_DECODE_SCHEDULE]
+                self.assertEqual([options['slot_class'] for options in int8], ['X'] * 3)
+                self.assertEqual({options.get('package_class', 'X') for options in int8}, {name})
         with self.assertRaises(ValueError):
             package.check_codebook('qwen4moe', 'fitq', list(menus['L'][:-1]), 'coordinator')
         with self.assertRaisesRegex(ValueError, 'glm takes FITQ 2.0 slot packages only'):
@@ -3038,21 +3036,26 @@ class PackageProfileTests(unittest.TestCase):
 
     def test_class_h_packages_of_glm_flash_and_hy4_flash_hold_the_int8_decode_of_class_x(self):
         menus = package.FITQ_SLOT_CLASSES
-        for geometry, program in (('glmf', 'X'), ('hy4f', 'X'), ('qwen4moe', 'H')):
-            with self.subTest(geometry=geometry), tempfile.TemporaryDirectory() as root:
-                out, manifest, _, _ = self.build_fixture(Path(root), 'coordinator', menus['H'], geometry=geometry,
-                                                         capacities=(1, 80, 256), codebook='fitq', fitq_a8_decode=True)
+        sparks = tuple(f'tp{world}-rank{rank}' for world in (1, 2, 4) for rank in range(world))
+        for geometry, program, role, layouts in (
+                ('glmf', 'X', 'coordinator', ('rtx-tp1', 'rtx-tp2')), ('hy4f', 'X', 'coordinator', ('rtx-tp1', 'rtx-tp2')),
+                ('qwen4moe', 'H', 'coordinator', ('rtx-tp1', 'rtx-tp2')), ('hy4f', 'X', 'spark', sparks)):
+            with self.subTest(geometry=geometry, role=role), tempfile.TemporaryDirectory() as root:
+                out, manifest, _, _ = self.build_fixture(Path(root), role, menus['H'], geometry=geometry,
+                                                         capacities=(1, 80, 256), codebook='fitq', fitq_a8_decode=True,
+                                                         require=layouts)
                 metas = {v['directory']: json.loads((out / v['directory'] / 'v41_exl3.json').read_text())
                          for v in manifest['variants']}
                 int8 = {name for name in metas if name.endswith('-a8-decode')}
-                self.assertEqual(int8, {f'rtx-tp{w}/m{c}-a8-decode' for w in (1, 2) for c in (1, 16, 64)})
+                self.assertLessEqual({f'{layout}/m{c}-a8-decode' for layout in layouts for c in (1, 16, 64)}, int8)
+                self.assertEqual({name.split('/')[0] for name in int8}, {name.split('/')[0] for name in metas})
                 for name, meta in metas.items():
                     self.assertEqual(meta['bits'], list(menus['H']))
                     self.assertEqual(meta['fitq2_slots']['slot_class'], program if name in int8 else 'H')
                 with patch.dict(sys.modules, {'_sparkinfer_capabilities': self.caps}):
                     package.verify(out)
                     # Nor may it hold the other class's INT8 decode, or a class X program of another path.
-                    for name, other in (('rtx-tp2/m16-a8-decode', 'H' if program == 'X' else 'X'), ('rtx-tp2/m1', 'X')):
+                    for name, other in ((f'{layouts[-1]}/m16-a8-decode', 'H' if program == 'X' else 'X'), (f'{layouts[-1]}/m1', 'X')):
                         path = out / name / 'v41_exl3.json'
                         record = json.loads(path.read_text())
                         menu, mask = self.caps.routed_fitq2_slot_menus()['a8_decode', None][other]

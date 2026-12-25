@@ -23,7 +23,7 @@ FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_fl
 FITQ_A8_DECODE_TARGETS = {"coordinator": ((12, 0), "fp32"), "spark": ((12, 1), "bf16")}
 # The geometries whose slot packages can hold routed INT8 decode, by role (NemoChonk's waits on paired 2x RTX
 # measurements on the coordinator), and the classes whose kernel exists.
-FITQ_SLOT_A8_DECODE_GEOMETRIES = {"coordinator": ("qwen4moe", "glmf", "hy4f", "glm"), "spark": (*FITQ_A8_DECODE_GEOMETRIES, "glm")}
+FITQ_SLOT_A8_DECODE_GEOMETRIES = {"coordinator": ("qwen4moe", "glmf", "hy4f", "glm"), "spark": (*FITQ_A8_DECODE_GEOMETRIES, "hy4f", "glm")}
 FITQ_SLOT_A8_DECODE_CLASSES = ("L", "M", "H", "X")
 FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
 # Mirror exl3_storage::tier_tag.
@@ -79,13 +79,11 @@ def fitq_slot_bits(path, slot_class, bits):
 def fitq_slot_a8_decode(geometry, slot_class, *, role="coordinator"):
     """The class of the routed INT8 decode programs in this role's packages of this geometry and class, or None: the
     package's own, except that a class H package takes X's where the geometry has X. Class H serves fq5 on every other
-    path, and only X's INT8 decode has a body for it (#1193). The Sparks have no class X programs yet (#1246). The release check asks it with two arguments, for the
-    coordinator, in checkouts of other revisions."""
-    has_x = role == "coordinator" and geometry in FITQ_SLOT_CLASS_GEOMETRIES["X"]
+    path, and only X's INT8 decode has a body for it (#1193, on the Sparks #1246)."""
     if (geometry not in FITQ_SLOT_A8_DECODE_GEOMETRIES.get(role, ())
-            or geometry not in FITQ_SLOT_CLASS_GEOMETRIES.get(slot_class, ()) or slot_class == "X" and not has_x):
+            or geometry not in FITQ_SLOT_CLASS_GEOMETRIES.get(slot_class, ())):
         return None
-    return "X" if slot_class == "H" and has_x else slot_class
+    return "X" if slot_class == "H" and geometry in FITQ_SLOT_CLASS_GEOMETRIES["X"] else slot_class
 
 
 def fitq_slot_arguments(int8_prefill):

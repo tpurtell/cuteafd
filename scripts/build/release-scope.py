@@ -313,7 +313,7 @@ def fitq_slot_packages(repo, experts):
         result[item] = dict(geometry=geometry, bits=list(menu), programs={role: [
             f'm{capacity}' + (f'-{schedule}' if schedule else '') for capacity, schedule, _ in packager['slot_exports'](
                 geometry, 'spark' if role == 'expert' else role, 128, name, EXL3_CAPACITIES,
-                a8_decode=role == 'coordinator' and registry.fitq_slot_a8_decode(geometry, name))]
+                a8_decode=registry.fitq_slot_a8_decode(geometry, name, role='spark' if role == 'expert' else role))]
             for role in ('coordinator', 'expert')})
     return result
 
