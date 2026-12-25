@@ -3245,13 +3245,16 @@ mod tests {
         assert_eq!(sidecar_owners_snapshot(owner_name), json!([]));
     }
 
-    /// Review #4787 #4: dropping a timed-out startup future while `boot_engine()`
-    /// is still blocked MUST NOT block the async executor thread, and MUST still
-    /// drop GPU storage cleanly once `boot_engine()` finishes.
+    /// Review #4787 #4 + Review #4788 #1: dropping a timed-out startup future
+    /// while `boot_engine()` is still blocked MUST NOT block the async executor
+    /// thread, MUST reserve `GpuTurn::joining()` across the worker join while
+    /// boot is gated, and MUST release the join reservation once `boot_engine()`
+    /// finishes so a scheduler permit can be acquired cleanly.
     #[tokio::test]
     async fn dropping_startup_future_while_boot_blocked_does_not_block_async_executor_and_cleans_up() {
         let owner_name = "qwen3-tts-test-startup-timeout";
         let dropped = Arc::new(AtomicBool::new(false));
+        let turn = Arc::new(GpuTurn::new());
         let (boot_entered_tx, boot_entered_rx) = std::sync::mpsc::channel::<()>();
         let (boot_release_tx, boot_release_rx) = std::sync::mpsc::channel::<()>();
 
@@ -3266,7 +3269,7 @@ mod tests {
             device: 0,
             default_voice: crate::config::DEFAULT_TTS_VOICE.into(),
             native_lib: PathBuf::from("/nonexistent"),
-            gpu_turn: None,
+            gpu_turn: Some(turn.clone()),
         };
         let dropped_c = dropped.clone();
         let owner_for_acct = owner_name.to_owned();
@@ -3331,16 +3334,52 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!dropped.load(Ordering::Acquire));
 
-        // Release boot_engine -> worker observes closed ready_tx/queue and drops engine cleanly!
-        boot_release_tx.send(()).unwrap();
+        // Prove background cleanup reserved `GpuTurn::joining()` while `boot_engine()` is gated:
+        // `has_waiters()` becomes true with 0 media waiters, AND `turn.scheduler()` blocks!
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !dropped.load(Ordering::Acquire) {
+        while !turn.has_waiters() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "background cleanup must join worker and drop engine once boot_engine finishes"
+                "background cleanup must acquire GpuTurn::joining() while boot_engine is blocked"
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        assert_eq!(
+            turn.media_waiting(),
+            0,
+            "active waiter while boot is gated must be JoinTurn, not a media waiter"
+        );
+
+        let (sched_tx, mut sched_rx) = oneshot::channel::<()>();
+        let turn_for_sched = turn.clone();
+        let sched_task = tokio::task::spawn_blocking(move || {
+            let sched = turn_for_sched
+                .scheduler()
+                .expect("scheduler permit must succeed after join reservation releases");
+            let _ = sched_tx.send(());
+            drop(sched);
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut sched_rx)
+                .await
+                .is_err(),
+            "GpuTurn::scheduler() must remain blocked while cleanup holds JoinTurn across boot_engine"
+        );
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // Release boot_engine -> worker drops engine under MediaTurn, cleanup joins worker and
+        // releases JoinTurn -> blocked `turn.scheduler()` immediately acquires its permit!
+        boot_release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sched_rx)
+            .await
+            .expect("JoinTurn must release after worker exits so scheduler permit is acquired")
+            .unwrap();
+        sched_task.await.unwrap();
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "worker must have dropped mock engine before cleanup released JoinTurn"
+        );
+        assert!(!turn.has_waiters());
         assert_eq!(sidecar_owners_snapshot(owner_name), json!([]));
     }
 
