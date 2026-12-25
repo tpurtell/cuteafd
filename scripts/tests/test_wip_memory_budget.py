@@ -1330,7 +1330,8 @@ def test_peerswarm_toml_export_mem_definition_and_order_match_client():
     assert not export_def.get("pressure_check", False)
 
     ps = _load_ps_resource()
-    assert list(ps.ORDER) == order
+    assert set(order).issubset(set(ps.ORDER))
+    assert [name for name in ps.ORDER if name in order] == order
     assert MOD.peerswarm_has_resource(REPO, "export-mem") is True
     assert MOD.peerswarm_has_resource(REPO, "nonexistent-lock") is False
 

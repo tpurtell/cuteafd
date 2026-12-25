@@ -5,6 +5,10 @@ use crate::report::Report;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Busy wait timeout installed on every `bench.sqlite` connection (matches rusqlite's 5000 ms default).
+pub const BUSY_TIMEOUT_MS: u64 = 5000;
 
 pub struct Store {
     connection: Connection,
@@ -71,6 +75,8 @@ impl Store {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let path = dir.join("bench.sqlite");
         let connection = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        connection.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+            .with_context(|| format!("configuring busy_timeout on {}", path.display()))?;
         let store = Self { connection, path: Some(path) };
         store.migrate()?;
         Ok(store)
@@ -81,7 +87,14 @@ impl Store {
         let path = dir.join("bench.sqlite");
         let connection = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("opening {}", path.display()))?;
+        connection.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+            .with_context(|| format!("configuring busy_timeout on {}", path.display()))?;
         Ok(Self { connection, path: Some(path) })
+    }
+
+    /// Current SQLite `PRAGMA busy_timeout` in milliseconds.
+    pub fn busy_timeout_ms(&self) -> Result<i64> {
+        Ok(self.connection.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?)
     }
 
     /// A store that forgets everything at exit (no writable directory).
@@ -92,31 +105,48 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        self.connection.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS runs (
-                id TEXT PRIMARY KEY, created TEXT NOT NULL, fingerprint TEXT NOT NULL, profile TEXT NOT NULL,
-                status TEXT NOT NULL, model TEXT NOT NULL, hardware TEXT NOT NULL, quality_failed INTEGER NOT NULL,
-                report TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS runs_fingerprint ON runs(fingerprint, created);
-             CREATE INDEX IF NOT EXISTS runs_created ON runs(created);
-             CREATE TABLE IF NOT EXISTS profiles (name TEXT PRIMARY KEY, profile TEXT NOT NULL);")?;
-        let columns: Vec<String> = self.connection.prepare("PRAGMA table_info(runs)")?
-            .query_map([], |row| row.get::<_, String>(1))?.collect::<std::result::Result<_, _>>()?;
-        for (name, kind) in [("verdict_rule", "INTEGER NOT NULL DEFAULT 0"), ("panels", "TEXT NOT NULL DEFAULT ''"),
-            ("has_baseline", "INTEGER NOT NULL DEFAULT 0")] {
-            if !columns.iter().any(|c| c == name) {
-                self.connection.execute_batch(&format!("ALTER TABLE runs ADD COLUMN {name} {kind}"))?;
+        // journal_mode=WAL cannot run inside an explicit transaction; apply it first
+        // while busy_timeout serializes concurrent startups, then serialize DDL checks
+        // and ALTER TABLE additions under BEGIN IMMEDIATE so concurrent openers cannot
+        // race on duplicate column additions.
+        self.connection.execute_batch("PRAGMA journal_mode=WAL;")?;
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        let result = (|| -> Result<()> {
+            self.connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS runs (
+                    id TEXT PRIMARY KEY, created TEXT NOT NULL, fingerprint TEXT NOT NULL, profile TEXT NOT NULL,
+                    status TEXT NOT NULL, model TEXT NOT NULL, hardware TEXT NOT NULL, quality_failed INTEGER NOT NULL,
+                    report TEXT NOT NULL);
+                 CREATE INDEX IF NOT EXISTS runs_fingerprint ON runs(fingerprint, created);
+                 CREATE INDEX IF NOT EXISTS runs_created ON runs(created);
+                 CREATE TABLE IF NOT EXISTS profiles (name TEXT PRIMARY KEY, profile TEXT NOT NULL);")?;
+            let columns: Vec<String> = self.connection.prepare("PRAGMA table_info(runs)")?
+                .query_map([], |row| row.get::<_, String>(1))?.collect::<std::result::Result<_, _>>()?;
+            for (name, kind) in [("verdict_rule", "INTEGER NOT NULL DEFAULT 0"), ("panels", "TEXT NOT NULL DEFAULT ''"),
+                ("has_baseline", "INTEGER NOT NULL DEFAULT 0")] {
+                if !columns.iter().any(|c| c == name) {
+                    self.connection.execute_batch(&format!("ALTER TABLE runs ADD COLUMN {name} {kind}"))?;
+                }
+            }
+            // Covering indexes: the run list and an accumulated view's sources read
+            // only these columns, never the row's report (which sits in overflow
+            // pages, so a table scan for a later column pages the whole store in).
+            self.connection.execute_batch(
+                "CREATE INDEX IF NOT EXISTS runs_listing ON runs(created, id, fingerprint, profile, status, model, hardware, quality_failed, panels);
+                 CREATE INDEX IF NOT EXISTS runs_sources ON runs(fingerprint, created, id, panels, has_baseline);
+                 CREATE INDEX IF NOT EXISTS runs_rule ON runs(verdict_rule);")?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.connection.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(err)
             }
         }
-        // Covering indexes: the run list and an accumulated view's sources read
-        // only these columns, never the row's report (which sits in overflow
-        // pages, so a table scan for a later column pages the whole store in).
-        self.connection.execute_batch(
-            "CREATE INDEX IF NOT EXISTS runs_listing ON runs(created, id, fingerprint, profile, status, model, hardware, quality_failed, panels);
-             CREATE INDEX IF NOT EXISTS runs_sources ON runs(fingerprint, created, id, panels, has_baseline);
-             CREATE INDEX IF NOT EXISTS runs_rule ON runs(verdict_rule);")?;
-        Ok(())
     }
 
     /// Whether some rows still carry summaries from an older rule.
@@ -402,5 +432,79 @@ mod tests {
         drop(store);
         // Reopening keeps the runs.
         assert_eq!(Store::open(dir.path()).unwrap().list(10).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn open_sets_and_verifies_busy_timeout_5000ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.busy_timeout_ms().unwrap(), 5000);
+        let ro = Store::open_read(dir.path()).unwrap();
+        assert_eq!(ro.busy_timeout_ms().unwrap(), 5000);
+    }
+
+    #[test]
+    fn concurrent_startup_and_migrate_succeeds() {
+        use std::sync::{Arc, Barrier};
+
+        // 1. Fresh DB: 8 simultaneous openers racing WAL + DDL + saves.
+        let fresh = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let dir = fresh.path().to_path_buf();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || -> Result<()> {
+                b.wait();
+                let store = Store::open(&dir)?;
+                assert_eq!(store.busy_timeout_ms()?, 5000);
+                store.save(&report(
+                    &format!("fresh-{idx}"),
+                    "fp-fresh",
+                    &format!("2026-12-25T00:00:{idx:02}Z"),
+                ))?;
+                let _ = store.list(20)?;
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(Store::open(fresh.path()).unwrap().list(20).unwrap().len(), 8);
+
+        // 2. Legacy pre-migration DB (missing verdict_rule/panels/has_baseline):
+        //    8 simultaneous openers must serialize ALTER TABLE cleanly without
+        //    duplicate-column or SQLITE_BUSY errors.
+        let legacy = tempfile::tempdir().unwrap();
+        {
+            let conn = Connection::open(legacy.path().join("bench.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE runs (
+                    id TEXT PRIMARY KEY, created TEXT NOT NULL, fingerprint TEXT NOT NULL, profile TEXT NOT NULL,
+                    status TEXT NOT NULL, model TEXT NOT NULL, hardware TEXT NOT NULL, quality_failed INTEGER NOT NULL,
+                    report TEXT NOT NULL);",
+            ).unwrap();
+        }
+        let barrier2 = Arc::new(Barrier::new(8));
+        let mut handles2 = Vec::new();
+        for idx in 0..8 {
+            let dir = legacy.path().to_path_buf();
+            let b = Arc::clone(&barrier2);
+            handles2.push(std::thread::spawn(move || -> Result<()> {
+                b.wait();
+                let store = Store::open(&dir)?;
+                assert_eq!(store.busy_timeout_ms()?, 5000);
+                store.save(&report(
+                    &format!("legacy-{idx}"),
+                    "fp-legacy",
+                    &format!("2026-12-25T01:00:{idx:02}Z"),
+                ))?;
+                Ok(())
+            }));
+        }
+        for h in handles2 {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(Store::open(legacy.path()).unwrap().list(20).unwrap().len(), 8);
     }
 }

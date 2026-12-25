@@ -857,6 +857,21 @@ fn locks_for(entry: &Entry) -> Vec<&'static str> {
 
 /// Canonical order of the serving locks a run takes (`locks_for`'s order).
 const SERVING_LOCK_ORDER: [&str; 5] = ["sparks.lock", "gpu0.lock", "gpu1.lock", "rhea.lock", "moa.lock"];
+const LEGACY_SPARK_HOSTS: [&str; 4] = ["ostrich", "dodo", "emu", "kiwi"];
+
+fn concrete_spark_lock(host: &str) -> Option<&'static str> {
+    match host {
+        "ostrich" => Some("ostrich.lock"),
+        "dodo" => Some("dodo.lock"),
+        "emu" => Some("emu.lock"),
+        "kiwi" => Some("kiwi.lock"),
+        "rhea" => Some("rhea.lock"),
+        "moa" => Some("moa.lock"),
+        "kakapo" => Some("kakapo.lock"),
+        "cassowary" => Some("cassowary.lock"),
+        _ => None,
+    }
+}
 
 /// The union of every entry's locks, in canonical order.
 fn run_locks(entries: &[Entry]) -> Vec<&'static str> {
@@ -869,9 +884,69 @@ fn print_locks_line(entries: &[Entry]) -> String {
     run_locks(entries).iter().map(|lock| lock.trim_end_matches(".lock")).collect::<Vec<_>>().join(",")
 }
 
-/// Locks `entries` need beyond an enclosing hwlock hold.
+/// Locks `entries` need beyond an enclosing PeerSwarm/hwlock hold.
+///
+/// Accepts concrete Spark locks (`ostrich.lock`, `dodo.lock`, `emu.lock`,
+/// `kiwi.lock`, ...) matching every requested Spark host as well as legacy
+/// `sparks.lock` covering `ostrich..kiwi`. Never infers full 4-Spark ownership
+/// from a partial concrete grant.
 fn uncovered_locks(entries: &[Entry], held: &[String]) -> Vec<&'static str> {
-    run_locks(entries).into_iter().filter(|lock| !held.iter().any(|h| h == lock)).collect()
+    let has = |lock: &str| held.iter().any(|h| h == lock);
+    let mut missing: Vec<&'static str> = Vec::new();
+    let mut push_unique = |lock: &'static str| {
+        if !missing.contains(&lock) {
+            missing.push(lock);
+        }
+    };
+
+    let mut pool_hosts: Vec<&'static str> = Vec::new();
+    let mut gpus: Vec<u32> = Vec::new();
+    let mut dedicated_hosts: Vec<&'static str> = Vec::new();
+    for entry in entries {
+        for &gpu in entry.gpus.as_deref().unwrap_or(&[0]) {
+            if !gpus.contains(&gpu) {
+                gpus.push(gpu);
+            }
+        }
+        for host in entry.sparks.as_deref().unwrap_or(&[]) {
+            if let Some(&canonical) = LEGACY_SPARK_HOSTS.iter().find(|&&h| h == host.as_str()) {
+                if !pool_hosts.contains(&canonical) {
+                    pool_hosts.push(canonical);
+                }
+            } else if let Some(lock) = concrete_spark_lock(host) {
+                if !dedicated_hosts.contains(&lock) {
+                    dedicated_hosts.push(lock);
+                }
+            }
+        }
+    }
+
+    if !pool_hosts.is_empty() && !has("sparks.lock") {
+        let missing_concrete: Vec<&'static str> = pool_hosts.iter()
+            .filter_map(|h| concrete_spark_lock(h))
+            .filter(|lock| !has(lock))
+            .collect();
+        if !missing_concrete.is_empty() {
+            if missing_concrete.len() == pool_hosts.len() {
+                push_unique("sparks.lock");
+            } else {
+                for lock in missing_concrete {
+                    push_unique(lock);
+                }
+            }
+        }
+    }
+    for (gpu, lock) in [(0, "gpu0.lock"), (1, "gpu1.lock")] {
+        if gpus.contains(&gpu) && !has(lock) {
+            push_unique(lock);
+        }
+    }
+    for lock in dedicated_hosts {
+        if !has(lock) {
+            push_unique(lock);
+        }
+    }
+    missing
 }
 
 /// A nested `hwlock.py` hold names its locks in CUTEAFD_HW_LOCKS_HELD. An inner
@@ -1030,8 +1105,37 @@ impl Locks {
         }
     }
 
+    /// Takes locks for `entry`, honoring concrete Spark locks in an enclosing
+    /// PeerSwarm lease without requiring literal `"sparks"`.
+    fn take_for_entry(&mut self, entry: &Entry, wait: bool, cancelled: &dyn Fn() -> Option<i32>) -> Result<bool> {
+        let wait_secs = ["CUTEAFD_SMOKE_LOCK_WAIT_S", "CUTEAFD_HW_LOCK_WAIT_S"].iter()
+            .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse().ok())).unwrap_or(21600u64);
+        let ps = self.ps.clone();
+        self.take_for_entry_in(entry, wait, wait_secs, cancelled, ps.as_ref(),
+            &flock_dir(), &parent_locks())
+    }
+
+    fn take_for_entry_in(
+        &mut self, entry: &Entry, wait: bool, wait_secs: u64,
+        cancelled: &dyn Fn() -> Option<i32>, ps: Option<&(PathBuf, PathBuf)>,
+        dir: &Path, parent: &[String],
+    ) -> Result<bool> {
+        let names = locks_for(entry);
+        if !parent.is_empty() {
+            self.check_alive()?;
+            let missing = uncovered_locks(std::slice::from_ref(entry), parent);
+            if !missing.is_empty() {
+                bail!("nested resource lock: enclosing hold does not cover {missing:?}");
+            }
+            self.acquire_refs(&names);
+            return Ok(true);
+        }
+        self.take_in(&names, wait, wait_secs, cancelled, ps, dir, parent)
+    }
+
     /// Takes names through PeerSwarm whenever configured, even with an entry
     /// already running. A zero-wait request still goes through the FIFO queue.
+    #[cfg(test)]
     fn take(&mut self, names: &[&'static str], wait: bool, cancelled: &dyn Fn() -> Option<i32>) -> Result<bool> {
         let wait_secs = ["CUTEAFD_SMOKE_LOCK_WAIT_S", "CUTEAFD_HW_LOCK_WAIT_S"].iter()
             .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse().ok())).unwrap_or(21600u64);
@@ -1437,7 +1541,7 @@ pub fn run(args: SmokeArgs) -> Result<()> {
                 if running.is_empty() {
                     eprintln!("{}: waiting in line for {needed:?}", entry.name);
                 }
-                if locks.take(&needed, running.is_empty(), &|| inflight.cancelled())? {
+                if locks.take_for_entry(&entry, running.is_empty(), &|| inflight.cancelled())? {
                     queue.remove(index);
                     running.push(entry.clone());
                     started_one = true;
@@ -1611,10 +1715,99 @@ fn ensure_key_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Deterministic managed `(instance, api_port, expert_port)` matching `release-common.sh`.
+/// Active only under a managed serving lease (GPU/Spark lock or pool env), so build-only
+/// locks such as `peerswarm resource exec --locks build -- cargo test` do not hijack
+/// standalone smoke unit fixtures.
+fn managed_launch_defaults_from_env() -> Option<(String, u16, u16)> {
+    let ticket_raw = std::env::var("PEERSWARM_RESOURCE_TICKET").ok().unwrap_or_default();
+    let ticket_str = ticket_raw.trim();
+    let locks_raw = std::env::var("PEERSWARM_LOCKS_HELD").ok().unwrap_or_default();
+    let locks_str = locks_raw.trim();
+    let spark_env = std::env::var("PEERSWARM_SPARK_HOSTS").ok();
+    let gpu_dev_env = std::env::var("PEERSWARM_GPU_DEVICES").ok();
+    let gpu_lock_env = std::env::var("PEERSWARM_GPU_LOCKS").ok();
+    let has_serving_lock = locks_str.split(',').map(str::trim).any(|tok| {
+        tok == "sparks"
+            || concrete_spark_lock(tok).is_some()
+            || tok.strip_prefix("gpu").is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+    });
+    if !has_serving_lock && spark_env.is_none() && gpu_dev_env.is_none() && gpu_lock_env.is_none() {
+        return None;
+    }
+    let (instance, slot) = if !ticket_str.is_empty() {
+        let ticket: u64 = ticket_str.parse().ok().filter(|&v| v > 0)?;
+        (format!("ps-t{ticket}"), (ticket % 200) as u16)
+    } else {
+        let mut gpus: Vec<u32> = Vec::new();
+        let mut sparks: Vec<String> = Vec::new();
+        if let Some(raw) = gpu_dev_env {
+            for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(g) = tok.parse::<u32>() {
+                    if !gpus.contains(&g) { gpus.push(g); }
+                }
+            }
+        } else if let Some(raw) = gpu_lock_env {
+            for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(rest) = tok.strip_prefix("gpu") {
+                    if let Ok(g) = rest.parse::<u32>() {
+                        if !gpus.contains(&g) { gpus.push(g); }
+                    }
+                }
+            }
+        } else {
+            for tok in locks_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(rest) = tok.strip_prefix("gpu") {
+                    if let Ok(g) = rest.parse::<u32>() {
+                        if !gpus.contains(&g) { gpus.push(g); }
+                    }
+                }
+            }
+        }
+        if let Some(raw) = spark_env {
+            for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !sparks.iter().any(|s| s == tok) { sparks.push(tok.to_string()); }
+            }
+        } else {
+            for tok in locks_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if tok == "sparks" {
+                    for h in LEGACY_SPARK_HOSTS {
+                        if !sparks.iter().any(|s| s == h) { sparks.push(h.to_string()); }
+                    }
+                } else if concrete_spark_lock(tok).is_some() && !sparks.iter().any(|s| s == tok) {
+                    sparks.push(tok.to_string());
+                }
+            }
+        }
+        gpus.sort_unstable();
+        sparks.sort();
+        let spec = format!(
+            "g={};s={}",
+            gpus.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
+            sparks.join(",")
+        );
+        let digest = {
+            use sha2::Digest;
+            sha2::Sha256::digest(spec.as_bytes())
+        };
+        let h8 = format!("{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]);
+        let h_int = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+        let slot = match gpus.as_slice() {
+            [0] => (h_int % 64) as u16,
+            [1] => (64 + (h_int % 64)) as u16,
+            s if s.len() >= 2 => (128 + (h_int % 32)) as u16,
+            _ => (160 + (h_int % 40)) as u16,
+        };
+        (format!("ps-{h8}"), slot)
+    };
+    Some((instance, 18000 + slot, 20000 + slot * 200))
+}
+
 /// A config for the entry: the base file plus the entry's keys (later lines win).
 fn write_config(entry: &Entry, repo: &Path, configs: &Path, parallel: bool) -> Result<PathBuf> {
     let base = entry.config.as_ref().map(|c| repo.join(c)).unwrap_or_else(|| repo.join("cuteafd.config"));
     let mut text = std::fs::read_to_string(&base).with_context(|| format!("{}", base.display()))?;
+    let base_map = read_config(&base).unwrap_or_default();
     text.push_str(&format!("\n# bench smoke entry {}\n", entry.name));
     let mut set = entry.set.clone();
     // Smoke drives the run through /v1/bench, which the launcher serves only on request.
@@ -1622,6 +1815,24 @@ fn write_config(entry: &Entry, repo: &Path, configs: &Path, parallel: bool) -> R
     if parallel && entry.family.as_deref() != Some("deepseek_v41") {
         // Distinct coordinator containers for launches side by side.
         set.entry("INSTANCE".into()).or_insert_with(|| entry.name.clone());
+    }
+    if let Some((derived_instance, derived_api_port, derived_expert_port)) = managed_launch_defaults_from_env() {
+        let base_has_instance = base_map.get("INSTANCE").is_some_and(|v| !v.is_empty());
+        let set_has_instance = set.get("INSTANCE").is_some_and(|v| !v.is_empty());
+        if !base_has_instance && !set_has_instance {
+            set.insert("INSTANCE".into(), derived_instance);
+        }
+        let base_addr = base_map.get("ADDR").map(String::as_str).unwrap_or("");
+        let base_addr_default = base_addr.is_empty() || (!base_has_instance && !set_has_instance && base_addr.ends_with(":8000"));
+        if !set.contains_key("ADDR") && base_addr_default {
+            let host = base_addr.rsplit_once(':').map(|(h, _)| h).filter(|h| !h.is_empty()).unwrap_or("0.0.0.0");
+            set.insert("ADDR".into(), format!("{host}:{derived_api_port}"));
+        }
+        let base_ep = base_map.get("EXPERT_PORT").map(String::as_str).unwrap_or("");
+        let base_ep_default = base_ep.is_empty() || (!base_has_instance && !set_has_instance && base_ep == "19441");
+        if !set.contains_key("EXPERT_PORT") && base_ep_default {
+            set.insert("EXPERT_PORT".into(), derived_expert_port.to_string());
+        }
     }
     for (key, value) in &set {
         if matches!(key.as_str(), "BENCH_SIMULATED" | "BENCH_HARDWARE_CLASS") {
@@ -1666,9 +1877,79 @@ fn teardown_tool(program: &Path, args: &[&str], seconds: u64, deadline: Option<I
     command
 }
 
-fn worker_hosts(config: &HashMap<String, String>) -> impl Iterator<Item = &String> {
-    let count: usize = config.get("SPARK_COUNT").and_then(|v| v.parse().ok()).unwrap_or(0);
-    (0..count).filter_map(|rank| config.get(&format!("SPARK_{rank}_HOST")))
+fn leased_sparks_from_env() -> Option<Vec<String>> {
+    let locks_raw = std::env::var("PEERSWARM_LOCKS_HELD").ok().unwrap_or_default();
+    let spark_env = std::env::var("PEERSWARM_SPARK_HOSTS").ok();
+    let gpu_dev_env = std::env::var("PEERSWARM_GPU_DEVICES").ok();
+    let gpu_lock_env = std::env::var("PEERSWARM_GPU_LOCKS").ok();
+    let has_serving_lock = locks_raw.split(',').map(str::trim).any(|tok| {
+        tok == "sparks"
+            || concrete_spark_lock(tok).is_some()
+            || tok.strip_prefix("gpu").is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+    });
+    if !has_serving_lock && spark_env.is_none() && gpu_dev_env.is_none() && gpu_lock_env.is_none() {
+        return None;
+    }
+    let mut sparks: Vec<String> = Vec::new();
+    if let Some(raw) = spark_env {
+        for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !sparks.iter().any(|s| s == tok) {
+                sparks.push(tok.to_string());
+            }
+        }
+    } else {
+        for tok in locks_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if tok == "sparks" {
+                for h in LEGACY_SPARK_HOSTS {
+                    if !sparks.iter().any(|s| s == h) {
+                        sparks.push(h.to_string());
+                    }
+                }
+            } else if concrete_spark_lock(tok).is_some() && !sparks.iter().any(|s| s == tok) {
+                sparks.push(tok.to_string());
+            }
+        }
+    }
+    Some(sparks)
+}
+
+fn worker_hosts_with_lease(config: &HashMap<String, String>, leased: Option<&[String]>) -> Vec<String> {
+    let count: Option<usize> = config.get("SPARK_COUNT").and_then(|v| v.parse().ok());
+    let raw_hosts: Vec<String> = if let Some(csv) = config.get("SPARK_HOSTS").filter(|v| !v.trim().is_empty()) {
+        let mut hosts: Vec<String> = csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        if let Some(c) = count {
+            hosts.truncate(c);
+        }
+        hosts
+    } else {
+        let n = count.unwrap_or(0);
+        (0..n).filter_map(|rank| config.get(&format!("SPARK_{rank}_HOST")).cloned()).collect()
+    };
+    let Some(leased_hosts) = leased else {
+        return raw_hosts;
+    };
+    if leased_hosts.is_empty() || count == Some(0) || config.get("EXPERT_BACKEND").map(String::as_str) == Some("local") {
+        return Vec::new();
+    }
+    if config.get("SPARK_HOSTS").is_some_and(|v| !v.trim().is_empty()) {
+        return raw_hosts.into_iter().filter(|h| leased_hosts.iter().any(|l| l == h)).collect();
+    }
+    let want_n = count.unwrap_or_else(|| {
+        let has_any_cfg_host = (0..8).any(|r| config.get(&format!("SPARK_{r}_HOST")).is_some_and(|v| !v.is_empty()));
+        if has_any_cfg_host { leased_hosts.len() } else { 0 }
+    }).min(leased_hosts.len());
+    let all_cfg_leased = want_n > 0 && raw_hosts.len() >= want_n
+        && raw_hosts[..want_n].iter().all(|h| leased_hosts.iter().any(|l| l == h));
+    if all_cfg_leased {
+        raw_hosts[..want_n].to_vec()
+    } else {
+        leased_hosts[..want_n].to_vec()
+    }
+}
+
+fn worker_hosts(config: &HashMap<String, String>) -> Vec<String> {
+    let leased = leased_sparks_from_env();
+    worker_hosts_with_lease(config, leased.as_deref())
 }
 
 /// Rotate before launch, never during teardown: a cancellation can repeat teardown
@@ -1765,6 +2046,7 @@ fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, 
             let log_warnings = &log_warnings;
             let (base, port, ssh, failures) = (&base, &port, &ssh, &failures);
             scope.spawn(move || {
+                let host = host.as_str();
                 let worker = format!("cuteafd-spark-expert-{host}-{port}");
                 let capture = base.as_ref().context("entry log path unavailable").and_then(|p| {
                     collect_worker_log(&p.with_extension(format!("{host}.log")), deadline,
@@ -3639,6 +3921,37 @@ while True:
         let max = vec![entry("max", &[0, 1], &["ostrich", "rhea", "moa"], 8001)];
         assert_eq!(uncovered_locks(&max, &held(&["sparks", "gpu0"])).len(), 3);
         assert!(uncovered_locks(&max, &held(&["sparks", "gpu0", "gpu1", "rhea", "moa"])).is_empty());
+        // Concrete Spark locks matching requested hosts are accepted without literal "sparks".
+        assert!(uncovered_locks(&entries, &held(&["ostrich", "dodo", "emu", "gpu0"])).is_empty());
+        assert!(uncovered_locks(&max, &held(&["ostrich", "rhea", "moa", "gpu0", "gpu1"])).is_empty());
+        // Insufficient partial concrete grants MUST fail closed (never infer full 4-Spark ownership).
+        assert_eq!(uncovered_locks(&entries, &held(&["ostrich", "dodo", "gpu0"])), vec!["emu.lock"]);
+        let four = vec![entry("four", &[0], &["ostrich", "dodo", "emu", "kiwi"], 8002)];
+        assert_eq!(uncovered_locks(&four, &held(&["ostrich", "dodo", "emu", "gpu0"])), vec!["kiwi.lock"]);
+        assert!(uncovered_locks(&four, &held(&["ostrich", "dodo", "emu", "kiwi", "gpu0"])).is_empty());
+        // Locks::take_for_entry_in honors concrete parent grants and rejects partial grants without spawning peerswarm.
+        let dir = tempfile::tempdir().unwrap();
+        let mut locks = Locks::default();
+        assert!(locks.take_for_entry_in(&entries[0], false, 0, &|| None, None, dir.path(),
+            &held(&["ostrich", "dodo", "emu", "gpu0"])).unwrap());
+        let err = locks.take_for_entry_in(&entries[0], false, 0, &|| None, None, dir.path(),
+            &held(&["ostrich", "dodo", "gpu0"])).unwrap_err();
+        assert!(err.to_string().contains("emu.lock"), "{err:#}");
+        // worker_hosts honors SPARK_HOSTS alongside indexed SPARK_i_HOST keys and respects managed lease isolation.
+        let sh_cfg = HashMap::from([("SPARK_HOSTS".into(), "emu,kiwi".into()), ("SPARK_COUNT".into(), "2".into())]);
+        assert_eq!(worker_hosts_with_lease(&sh_cfg, None), vec!["emu".to_string(), "kiwi".to_string()]);
+        let default_cfg = HashMap::from([
+            ("SPARK_COUNT".into(), "2".into()),
+            ("SPARK_0_HOST".into(), "ostrich".into()),
+            ("SPARK_1_HOST".into(), "dodo".into()),
+        ]);
+        // GPU-only managed lease -> ZERO remote Spark hosts even if config names SPARK_0..1_HOST.
+        assert!(worker_hosts_with_lease(&default_cfg, Some(&[])).is_empty());
+        // Split-Spark managed lease (emu,kiwi) -> tears down ONLY emu,kiwi (never unleased ostrich,dodo!).
+        assert_eq!(
+            worker_hosts_with_lease(&default_cfg, Some(&["emu".into(), "kiwi".into()])),
+            vec!["emu".to_string(), "kiwi".to_string()]
+        );
     }
 
     #[test]

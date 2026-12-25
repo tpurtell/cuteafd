@@ -79,4 +79,5 @@ release_stop_services \
   "$RELEASE_SPARK_CONTAINER_PREFIX" || failed=1
 ((failed == 0)) ||
   release_die "one or more CUTEAFD services or containers could not be stopped"
+release_clear_launch_identity "${INSTANCE:-}"
 echo "CUTEAFD release and WIP services are stopped."

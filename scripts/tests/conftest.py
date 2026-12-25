@@ -46,7 +46,8 @@ HOME_CACHES = "Developer/cuteafd/peerswarm.state/caches"
 SCRIPTS = Path(__file__).resolve().parents[1]
 # What `peerswarm resource exec/hold` exports to the command it runs.
 LEASE_VARIABLES = ("CUTEAFD_HW_LOCKS_HELD", "PEERSWARM_LOCKS_HELD", "PEERSWARM_RESOURCE_TICKET",
-                   "PEERSWARM_LEASE_TICKET", "PEERSWARM_GATE_TICKETS", "CUTEAFD_HW_GATE_TICKETS")
+                   "PEERSWARM_LEASE_TICKET", "PEERSWARM_GATE_TICKETS", "CUTEAFD_HW_GATE_TICKETS",
+                   "PEERSWARM_SPARK_HOSTS", "PEERSWARM_GPU_DEVICES", "PEERSWARM_GPU_LOCKS")
 
 
 def _bind_repo_scripts_package() -> None:
