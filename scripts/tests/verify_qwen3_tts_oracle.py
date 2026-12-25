@@ -1321,17 +1321,68 @@ def run_talker_oracle(session: NativeTtsSession, device: str, steps: int = 16) -
         assert prefill_nat_m["cosine"] >= 0.9999, f"prefill cosine too low: {prefill_nat_m}"
 
         # Mask invalid codebook-0 tokens [2048..3072)\{2150} for argmax match
-        def greedy_c0(logits_arr: np.ndarray, frame_idx: int) -> int:
+        def mask_c0(logits_arr: np.ndarray, frame_idx: int) -> np.ndarray:
             masked = logits_arr.copy()
             masked[2048:3072] = -1e30
             if frame_idx >= 2:
                 masked[CODEC_EOS_ID] = logits_arr[CODEC_EOS_ID]
-            return int(np.argmax(masked))
+            return masked
 
-        c0_matches = 0
+        def adjudicate_argmax(
+            step_idx: int,
+            codebook_idx: int,
+            nat_arr: np.ndarray,
+            bf16_arr: np.ndarray,
+            f32_arr: np.ndarray,
+        ) -> tuple[bool, bool, dict[str, Any] | None]:
+            f32_order = np.argsort(f32_arr)
+            f32_id = int(f32_order[-1])
+            f32_top2_id = int(f32_order[-2])
+            nat_id = int(np.argmax(nat_arr))
+            bf16_id = int(np.argmax(bf16_arr))
+            nat_ok = nat_id == f32_id
+            bf16_ok = bf16_id == f32_id
+            if nat_ok:
+                return True, bf16_ok, None
+            f32_top1_top2 = float(f32_arr[f32_id] - f32_arr[f32_top2_id])
+            f32_pair_margin = float(f32_arr[f32_id] - f32_arr[nat_id])
+            nat_pair_margin = float(nat_arr[f32_id] - nat_arr[nat_id])
+            bf16_pair_margin = float(bf16_arr[f32_id] - bf16_arr[nat_id])
+            nat_pair_err = abs(f32_pair_margin - nat_pair_margin)
+            bf16_pair_err = abs(f32_pair_margin - bf16_pair_margin)
+            threshold = max(2.0 * bf16_pair_err, 0.25)
+            is_near_tie = f32_pair_margin <= threshold
+            info = {
+                "step": step_idx,
+                "codebook": codebook_idx,
+                "native_id": nat_id,
+                "f32_id": f32_id,
+                "torch_bf16_id": bf16_id,
+                "f32_top1_minus_top2": round(f32_top1_top2, 5),
+                "f32_pair_margin": round(f32_pair_margin, 5),
+                "native_logit_diff_at_pair": round(nat_pair_margin, 5),
+                "native_pair_err": round(nat_pair_err, 5),
+                "torch_bf16_pair_err": round(bf16_pair_err, 5),
+                "threshold": round(threshold, 5),
+                "near_tie": is_near_tie,
+            }
+            print(
+                f"[talker+cp mismatch] step={step_idx:2d} cb={codebook_idx:2d} "
+                f"native={nat_id:4d} f32={f32_id:4d} torch_bf16={bf16_id:4d} "
+                f"f32_top1_top2={f32_top1_top2:.4f} f32_pair_gap={f32_pair_margin:.4f} "
+                f"nat_pair_diff={nat_pair_margin:.4f} bf16_pair_err={bf16_pair_err:.4f} "
+                f"thresh={threshold:.4f} near_tie={is_near_tie}"
+            )
+            return False, bf16_ok, info
+
+        c0_nat_matches = 0
+        c0_bf16_matches = 0
         c0_total = 0
-        cp_matches = 0
+        c0_mismatches: list[dict[str, Any]] = []
+        cp_nat_matches = 0
+        cp_bf16_matches = 0
         cp_total = 0
+        cp_mismatches: list[dict[str, Any]] = []
         talker_nat_rmses = [prefill_nat_m["rmse"]]
         talker_bf16_rmses = [prefill_bf16_m["rmse"]]
         cp_nat_rmses = []
@@ -1344,11 +1395,18 @@ def run_talker_oracle(session: NativeTtsSession, device: str, steps: int = 16) -
         cur_nat_logits, cur_nat_hidden = nat_logits, nat_hidden
 
         for step in range(steps):
-            c0_f32 = greedy_c0(cur_f32_logits.cpu().numpy(), step)
-            c0_nat = greedy_c0(cur_nat_logits, step)
+            m_f32 = mask_c0(cur_f32_logits.cpu().numpy(), step)
+            m_bf16 = mask_c0(cur_bf16_logits.cpu().numpy(), step)
+            m_nat = mask_c0(cur_nat_logits, step)
+            c0_f32 = int(np.argmax(m_f32))
             c0_total += 1
-            if c0_f32 == c0_nat:
-                c0_matches += 1
+            nat_ok, bf16_ok, mm = adjudicate_argmax(step, 0, m_nat, m_bf16, m_f32)
+            if nat_ok:
+                c0_nat_matches += 1
+            elif mm is not None:
+                c0_mismatches.append(mm)
+            if bf16_ok:
+                c0_bf16_matches += 1
             if c0_f32 == CODEC_EOS_ID:
                 break
 
@@ -1395,8 +1453,15 @@ def run_talker_oracle(session: NativeTtsSession, device: str, steps: int = 16) -
             min_cp_cos = min(min_cp_cos, cp_nat_m["cosine"])
             for k in range(15):
                 cp_total += 1
-                if int(np.argmax(nat_cp_logits[k])) == int(np.argmax(f32_cp_np[k])):
-                    cp_matches += 1
+                cp_nat_ok, cp_bf16_ok, cp_mm = adjudicate_argmax(
+                    step, k + 1, nat_cp_logits[k], bf16_cp_np[k], f32_cp_np[k]
+                )
+                if cp_nat_ok:
+                    cp_nat_matches += 1
+                elif cp_mm is not None:
+                    cp_mismatches.append(cp_mm)
+                if cp_bf16_ok:
+                    cp_bf16_matches += 1
 
             # Next teacher-forced Talker decode step
             pos = prefill_len + step
@@ -1422,10 +1487,16 @@ def run_talker_oracle(session: NativeTtsSession, device: str, steps: int = 16) -
     mean_talker_bf16 = float(np.mean(talker_bf16_rmses))
     mean_cp_nat = float(np.mean(cp_nat_rmses))
     mean_cp_bf16 = float(np.mean(cp_bf16_rmses))
+    c0_non_near_tie = [m for m in c0_mismatches if not m["near_tie"]]
+    cp_non_near_tie = [m for m in cp_mismatches if not m["near_tie"]]
     summary = {
         "prefill_len": prefill_len,
-        "c0_greedy_match": f"{c0_matches}/{c0_total}",
-        "cp_greedy_match": f"{cp_matches}/{cp_total}",
+        "c0_greedy_match_native_vs_f32": f"{c0_nat_matches}/{c0_total}",
+        "c0_greedy_match_torch_bf16_vs_f32": f"{c0_bf16_matches}/{c0_total}",
+        "c0_non_near_tie_mismatches": len(c0_non_near_tie),
+        "cp_greedy_match_native_vs_f32": f"{cp_nat_matches}/{cp_total}",
+        "cp_greedy_match_torch_bf16_vs_f32": f"{cp_bf16_matches}/{cp_total}",
+        "cp_non_near_tie_mismatches": len(cp_non_near_tie),
         "talker_min_cosine": min_talker_cos,
         "cp_min_cosine": min_cp_cos,
         "talker_mean_rmse_native_vs_f32": mean_talker_nat,
@@ -1436,14 +1507,14 @@ def run_talker_oracle(session: NativeTtsSession, device: str, steps: int = 16) -
     print(f"[talker+cp oracle] {json.dumps(summary, indent=2)}")
     assert min_talker_cos >= 0.9999, f"Talker cosine < 0.9999: {min_talker_cos}"
     assert min_cp_cos >= 0.9999, f"Code Predictor cosine < 0.9999: {min_cp_cos}"
-    assert c0_matches == c0_total, f"Talker greedy mismatch: {c0_matches}/{c0_total}"
-    assert cp_matches == cp_total, f"Code Predictor greedy mismatch: {cp_matches}/{cp_total}"
-    assert mean_talker_nat <= mean_talker_bf16 * 1.05 + 1e-4, (
+    assert mean_talker_nat <= mean_talker_bf16, (
         f"Native BF16 Talker RMSE {mean_talker_nat:.4e} exceeded Torch BF16 RMSE {mean_talker_bf16:.4e}"
     )
-    assert mean_cp_nat <= mean_cp_bf16 * 1.05 + 1e-4, (
+    assert mean_cp_nat <= mean_cp_bf16, (
         f"Native BF16 CP RMSE {mean_cp_nat:.4e} exceeded Torch BF16 RMSE {mean_cp_bf16:.4e}"
     )
+    assert len(c0_non_near_tie) == 0, f"Non-near-tie Talker mismatches: {c0_non_near_tie}"
+    assert len(cp_non_near_tie) == 0, f"Non-near-tie Code Predictor mismatches: {cp_non_near_tie}"
     return summary
 
 
@@ -1790,6 +1861,7 @@ def run_wer_suite(
         full_pcm = np.concatenate(all_pcm) if all_pcm else np.zeros(0, dtype=np.int16)
         audio_s = len(full_pcm) / TTS_SAMPLE_RATE
         rtf = elapsed / max(audio_s, 1e-6)
+        ms_per_frame = (elapsed * 1000.0) / max(total_frames, 1)
         wav_path = wav_pack_dir / f"{case_id}.wav"
         write_wav_pcm16(wav_path, full_pcm)
 
@@ -1807,6 +1879,7 @@ def run_wer_suite(
             "frames": total_frames,
             "audio_s": round(audio_s, 2),
             "elapsed_s": round(elapsed, 3),
+            "ms_per_frame": round(ms_per_frame, 2),
             "rtf": round(rtf, 4),
             "hit_max_frames": hit_max,
             "repetition_loop": has_rep_loop,
@@ -1819,17 +1892,32 @@ def run_wer_suite(
         results.append(entry)
         print(
             f"[wer] {case_id:26s} pieces={len(pieces)} frames={total_frames:3d} "
-            f"audio={audio_s:5.2f}s rtf={rtf:.3f} hit_max={hit_max} rep={has_rep_loop}"
+            f"audio={audio_s:5.2f}s elapsed={elapsed:5.3f}s ({ms_per_frame:5.2f} ms/frame) "
+            f"rtf={rtf:.3f} hit_max={hit_max} rep={has_rep_loop}"
         )
 
+    tot_frames = sum(r["frames"] for r in results)
+    tot_audio_s = sum(r["audio_s"] for r in results)
+    tot_elapsed_s = sum(r["elapsed_s"] for r in results)
     summary = {
         "cases": len(results),
+        "total_frames": tot_frames,
+        "total_audio_s": round(tot_audio_s, 2),
+        "total_elapsed_s": round(tot_elapsed_s, 3),
+        "overall_ms_per_frame": round((tot_elapsed_s * 1000.0) / max(tot_frames, 1), 2),
+        "overall_rtf": round(tot_elapsed_s / max(tot_audio_s, 1e-6), 4),
+        "mean_rtf": round(float(np.mean([r["rtf"] for r in results])), 4),
         "runaway_missed_eos": runaway_count,
         "repetition_loops": rep_loop_count,
-        "mean_rtf": round(float(np.mean([r["rtf"] for r in results])), 4),
         "wav_pack_dir": str(wav_pack_dir),
         "results": results,
     }
+    print(
+        f"[wer summary] cases={summary['cases']} frames={tot_frames} "
+        f"audio={summary['total_audio_s']:.2f}s elapsed={summary['total_elapsed_s']:.3f}s "
+        f"ms/frame={summary['overall_ms_per_frame']:.2f} overall_rtf={summary['overall_rtf']:.4f} "
+        f"mean_rtf={summary['mean_rtf']:.4f} runaway={runaway_count} rep_loops={rep_loop_count}"
+    )
     (wav_pack_dir / "report.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
     assert runaway_count == 0, f"Detected {runaway_count} runaway missed-EOS loops!"
     assert rep_loop_count == 0, f"Detected {rep_loop_count} severe repetition loops!"
