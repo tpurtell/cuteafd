@@ -1031,8 +1031,8 @@ mod tests {
         Ok(())
     }
 
-    /// The rows on the card, read back, against the F32 reference's lookup: through the prefill path in one wave and
-    /// through the decode path in four.
+    /// The rows on the card, read back, against the F32 reference's lookup: in one wave with prefill priority and
+    /// in four waves with decode priority.
     #[test]
     #[ignore = "requires a card, CUTEAFD_NATIVE_LIB and the vendor's Hy4.1-flash as CUTEAFD_SNAPSHOT"]
     fn bf16_rows_reach_the_card_bit_for_bit() -> Result<()> {
@@ -1079,15 +1079,18 @@ mod tests {
             Ok(out)
         };
         let tokens = reference_tokens();
-        for (path, step, priority) in [("prefill", WAVE, ReadPriority::Prefill), ("decode", WAVE / 4, ReadPriority::Decode)] {
+        for (case, step, priority) in [
+            ("one wave, prefill priority", WAVE, ReadPriority::Prefill),
+            ("four waves, decode priority", WAVE / 4, ReadPriority::Decode),
+        ] {
             let rows = on_card(&tokens, step, priority)?;
             let mut changed = tokens.clone();
             changed[WAVE - 1] ^= 1;
             let other = on_card(&changed, step, priority)?;
             for (layer, reference) in REFERENCE_ROWS {
-                assert_eq!(f32_digest(&rows[&layer]), reference, "{path}, layer {layer}");
-                assert_ne!(f32_digest(&other[&layer]), reference, "{path}, layer {layer}: another last token");
-                println!("{path}, layer {layer}: {} bytes on the card equal the reference", rows[&layer].len());
+                assert_eq!(f32_digest(&rows[&layer]), reference, "{case}, layer {layer}");
+                assert_ne!(f32_digest(&other[&layer]), reference, "{case}, layer {layer}: another last token");
+                println!("{case}, layer {layer}: {} bytes on the card equal the reference", rows[&layer].len());
             }
         }
         Ok(())
