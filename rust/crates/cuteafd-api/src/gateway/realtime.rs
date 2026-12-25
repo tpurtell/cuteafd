@@ -35,6 +35,8 @@ use protocol::{id, invalid, string};
 
 const TRANSCRIPTION_CHANNEL_CAP: usize = 64;
 const TTS_TEXT_CHANNEL_CAP: usize = 32;
+const MAX_AUDIO_PARTS_PER_ITEM: usize = 16;
+const MAX_INFLIGHT_TRANSCRIPTIONS: usize = 32;
 
 pub fn routes(gateway: Arc<Gateway>) -> Router {
     Router::new()
@@ -181,12 +183,20 @@ async fn next_transcription(
     }
     std::future::poll_fn(|cx| {
         let len = transcriptions.len();
-        let start = if len == 0 { 0 } else { *cursor % len };
-        for offset in 0..len {
-            let idx = (start + offset) % len;
-            if let Some((key, active)) = transcriptions.iter_mut().nth(idx) {
+        if len == 0 {
+            return std::task::Poll::Pending;
+        }
+        let start = *cursor % len;
+        for (idx, (key, active)) in transcriptions.iter_mut().enumerate().skip(start) {
+            if let std::task::Poll::Ready(item) = active.rx.poll_recv(cx) {
+                *cursor = (idx + 1) % len;
+                return std::task::Poll::Ready((key.clone(), item));
+            }
+        }
+        if start > 0 {
+            for (idx, (key, active)) in transcriptions.iter_mut().enumerate().take(start) {
                 if let std::task::Poll::Ready(item) = active.rx.poll_recv(cx) {
-                    *cursor = (idx + 1) % len.max(1);
+                    *cursor = (idx + 1) % len;
                     return std::task::Poll::Ready((key.clone(), item));
                 }
             }
@@ -622,6 +632,32 @@ impl Connection {
         events
     }
 
+    fn will_spawn_transcription(&self, settings: &audio::Settings) -> bool {
+        let wants_transcription = settings.transcription || self.transcription;
+        self.gateway.transcriber.is_some()
+            && (wants_transcription || !self.gateway.backend.capabilities().audio_in)
+    }
+
+    fn check_transcription_capacity(
+        &self,
+        incoming: usize,
+        settings: &audio::Settings,
+    ) -> Result<(), GatewayError> {
+        if incoming == 0 || !self.will_spawn_transcription(settings) {
+            return Ok(());
+        }
+        if self.transcriptions.len().saturating_add(incoming) > MAX_INFLIGHT_TRANSCRIPTIONS {
+            return Err(GatewayError::new(
+                ErrorKind::Overloaded,
+                format!(
+                    "too many concurrent input audio transcriptions in flight (max {MAX_INFLIGHT_TRANSCRIPTIONS})"
+                ),
+            )
+            .with_code("too_many_transcriptions"));
+        }
+        Ok(())
+    }
+
     fn maybe_spawn_transcription(
         &mut self,
         item_id: &str,
@@ -996,6 +1032,31 @@ impl Connection {
                             .into(),
                     },
                 };
+                let mut decoded_audio_parts: Vec<(usize, String, Vec<u8>)> = Vec::new();
+                if let Item::Message {
+                    role: Role::User,
+                    content,
+                } = &item
+                {
+                    let audio_count = content
+                        .iter()
+                        .filter(|p| matches!(p, Part::Audio { .. }))
+                        .count();
+                    if audio_count > MAX_AUDIO_PARTS_PER_ITEM {
+                        return Err(GatewayError::invalid(format!(
+                            "too many input audio parts in one item (max {MAX_AUDIO_PARTS_PER_ITEM})"
+                        ))
+                        .with_param("item.content"));
+                    }
+                    self.check_transcription_capacity(audio_count, &settings)?;
+                    decoded_audio_parts.reserve(audio_count);
+                    for (content_index, part) in content.iter().enumerate() {
+                        if let Part::Audio { format, data, .. } = part {
+                            let bytes = audio::decode(data, format)?;
+                            decoded_audio_parts.push((content_index, format.clone(), bytes));
+                        }
+                    }
+                }
                 let mut session = self.session.lock().await;
                 session.apply_with_item_id(
                     SessionOp::Insert {
@@ -1008,31 +1069,14 @@ impl Connection {
                 let previous = index.checked_sub(1).map(|i| session.items[i].id.clone());
                 drop(session);
                 let mut events = self.item_events(&item_id, &item, previous);
-                if let Item::Message {
-                    role: Role::User,
-                    content,
-                } = &item
-                {
-                    let audio_parts: Vec<(usize, String, String)> = content
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, p)| match p {
-                            Part::Audio { format, data, .. } => {
-                                Some((idx, format.clone(), data.clone()))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    for (content_index, format, data) in audio_parts {
-                        let bytes = audio::decode(&data, &format)?;
-                        events.extend(self.maybe_spawn_transcription(
-                            &item_id,
-                            content_index,
-                            format,
-                            bytes,
-                            &settings,
-                        ));
-                    }
+                for (content_index, format, bytes) in decoded_audio_parts {
+                    events.extend(self.maybe_spawn_transcription(
+                        &item_id,
+                        content_index,
+                        format,
+                        bytes,
+                        &settings,
+                    ));
                 }
                 Ok(events)
             }
@@ -1180,6 +1224,7 @@ impl Connection {
             }
             "input_audio_buffer.commit" => {
                 let settings = audio::settings(&self.config, self.beta)?;
+                self.check_transcription_capacity(1, &settings)?;
                 let (id, bytes) = self.audio.commit(&settings)?;
                 self.commit(id, bytes).await
             }
@@ -1377,6 +1422,7 @@ impl Connection {
         if bytes.len() > settings.max_bytes() {
             return Err(audio::audio_limit_error(&settings.format));
         }
+        self.check_transcription_capacity(1, &settings)?;
         let item = Item::Message {
             role: Role::User,
             content: vec![Part::Audio {

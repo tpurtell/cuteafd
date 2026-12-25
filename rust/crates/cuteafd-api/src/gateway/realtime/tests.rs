@@ -3736,3 +3736,201 @@ async fn multi_audio_part_item_transcribes_and_projects_each_clip_independently(
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn asr_bounds_audio_parts_per_item_and_inflight_transcriptions_and_single_pass_poll() {
+    struct HoldingTranscriber {
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    struct DropCounter(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl audio::Transcriber for HoldingTranscriber {
+        fn transcribe_stream(
+            &self,
+            _req: audio::TranscriptionRequest,
+        ) -> BoxFuture<'static, Result<audio::TranscriptStream, GatewayError>> {
+            self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dropped = self.dropped.clone();
+            Box::pin(async move {
+                let s = async_stream::try_stream! {
+                    let _guard = DropCounter(dropped);
+                    std::future::pending::<()>().await;
+                    #[allow(unreachable_code)]
+                    {
+                        yield audio::TranscriptEvent::Delta(String::new());
+                    }
+                };
+                Ok(Box::pin(s) as audio::TranscriptStream)
+            })
+        }
+    }
+
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transcriber = Arc::new(HoldingTranscriber {
+        started: started.clone(),
+        dropped: dropped.clone(),
+    });
+    let s = server_with_audio(Arc::new(Scripted::default()), Some(transcriber), None).await;
+    let mut c = connect(&s, false).await;
+    emit(
+        &mut c,
+        json!({"type":"session.update","session":{"audio":{"input":{"turn_detection":null,"transcription":{"model":"qwen3-asr"}}}}}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "session.updated");
+
+    let audio_b64 = STANDARD.encode(vec![0u8; 4800]);
+    // 1) Item exceeding MAX_AUDIO_PARTS_PER_ITEM is rejected before insertion and spawns nothing.
+    let oversized_content: Vec<Value> = (0..=super::MAX_AUDIO_PARTS_PER_ITEM)
+        .map(|_| json!({"type": "input_audio", "audio": audio_b64}))
+        .collect();
+    emit(
+        &mut c,
+        json!({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "message",
+                "id": "oversized_item",
+                "role": "user",
+                "content": oversized_content
+            }
+        }),
+    )
+    .await;
+    let err = recv(&mut c).await;
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["error"]["param"], "item.content");
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // Confirm the rejected item was NOT inserted into the session.
+    emit(
+        &mut c,
+        json!({"type":"conversation.item.retrieve","item_id":"oversized_item"}),
+    )
+    .await;
+    let not_found = recv(&mut c).await;
+    assert_eq!(not_found["type"], "error");
+    assert_eq!(not_found["error"]["type"], "not_found_error");
+
+    // 2) Fill exactly MAX_INFLIGHT_TRANSCRIPTIONS across batches of MAX_AUDIO_PARTS_PER_ITEM.
+    let mut remaining = super::MAX_INFLIGHT_TRANSCRIPTIONS;
+    let mut batch_idx = 0usize;
+    while remaining > 0 {
+        let count = remaining.min(super::MAX_AUDIO_PARTS_PER_ITEM);
+        let content: Vec<Value> = (0..count)
+            .map(|_| json!({"type": "input_audio", "audio": audio_b64}))
+            .collect();
+        create(
+            &mut c,
+            json!({
+                "type": "message",
+                "id": format!("batch_{batch_idx}"),
+                "role": "user",
+                "content": content
+            }),
+            Value::Null,
+            false,
+        )
+        .await;
+        remaining -= count;
+        batch_idx += 1;
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while started.load(std::sync::atomic::Ordering::SeqCst)
+            < super::MAX_INFLIGHT_TRANSCRIPTIONS
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Another audio item creation must fail with too_many_transcriptions without inserting.
+    emit(
+        &mut c,
+        json!({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "message",
+                "id": "over_cap_item",
+                "role": "user",
+                "content": [{"type": "input_audio", "audio": audio_b64}]
+            }
+        }),
+    )
+    .await;
+    let over_err = recv(&mut c).await;
+    assert_eq!(over_err["type"], "error");
+    assert_eq!(over_err["error"]["code"], "too_many_transcriptions");
+    emit(
+        &mut c,
+        json!({"type":"conversation.item.retrieve","item_id":"over_cap_item"}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["error"]["type"], "not_found_error");
+
+    // input_audio_buffer.commit also enforces capacity without discarding buffered audio.
+    emit(
+        &mut c,
+        json!({"type":"input_audio_buffer.append","audio":audio_b64}),
+    )
+    .await;
+    emit(&mut c, json!({"type":"input_audio_buffer.commit"})).await;
+    let commit_err = recv(&mut c).await;
+    assert_eq!(commit_err["type"], "error");
+    assert_eq!(commit_err["error"]["code"], "too_many_transcriptions");
+    assert_eq!(
+        started.load(std::sync::atomic::Ordering::SeqCst),
+        super::MAX_INFLIGHT_TRANSCRIPTIONS
+    );
+
+    // Deleting batch_0 frees capacity; retrying commit immediately succeeds with preserved buffer.
+    emit(
+        &mut c,
+        json!({"type":"conversation.item.delete","item_id":"batch_0"}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "conversation.item.deleted");
+    emit(&mut c, json!({"type":"input_audio_buffer.commit"})).await;
+    assert_eq!(recv(&mut c).await["type"], "input_audio_buffer.committed");
+    assert_eq!(recv(&mut c).await["type"], "conversation.item.added");
+    assert_eq!(recv(&mut c).await["type"], "conversation.item.done");
+
+    // 3) Direct single-pass wrap-around check on next_transcription.
+    let mut map = std::collections::BTreeMap::new();
+    let mut senders = Vec::new();
+    for i in 0..4usize {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (cancel, _) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(std::future::pending::<()>());
+        map.insert(
+            (format!("item_{i}"), 0),
+            super::ActiveTranscription { rx, cancel, task },
+        );
+        senders.push(tx);
+    }
+    // Start cursor at index 2; make index 0 and index 3 ready -> index 3 must be served first,
+    // advancing cursor to 0, then index 0 served next!
+    senders[0]
+        .send(Ok(audio::TranscriptEvent::Delta("zero".into())))
+        .await
+        .unwrap();
+    senders[3]
+        .send(Ok(audio::TranscriptEvent::Delta("three".into())))
+        .await
+        .unwrap();
+    let mut cursor = 2usize;
+    let (k1, ev1) = super::next_transcription(&mut map, &mut cursor).await;
+    assert_eq!(k1, ("item_3".to_owned(), 0));
+    assert!(matches!(ev1, Some(Ok(audio::TranscriptEvent::Delta(ref s))) if s == "three"));
+    assert_eq!(cursor, 0);
+    let (k2, ev2) = super::next_transcription(&mut map, &mut cursor).await;
+    assert_eq!(k2, ("item_0".to_owned(), 0));
+    assert!(matches!(ev2, Some(Ok(audio::TranscriptEvent::Delta(ref s))) if s == "zero"));
+    assert_eq!(cursor, 1);
+}
