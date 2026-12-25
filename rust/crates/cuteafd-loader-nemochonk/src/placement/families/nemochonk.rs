@@ -219,10 +219,10 @@ pub fn check_fitq2_prefill(
 ///   `decode_rows` in `1..=128` (striped in 64-row chunks above 64), and `a8_block_size` compatible
 ///   with 128 (`Default` or `Block(128)`).
 /// - `rtx:int8` (`core:exact,rtx:int8`) is accepted for native FITQ 2.0 paired routed packages
-///   on 1 or 2 RTX GPUs (`sparks == 0`, `decode_rows <= 64`, `a8_block_size` compatible with 128,
+///   on 1 or 2 RTX GPUs with or without Sparks (`decode_rows <= 64`, `a8_block_size` compatible with 128,
 ///   non-`fq5` paired trunk and active MTP tiers).
 /// - `int8` (`core:int8,rtx:int8`) runs both stacked dense-core INT8 and paired routed INT8
-///   under all routed INT8 preconditions (`sparks == 0`, `decode_rows <= 64`, paired trunk +
+///   under all routed INT8 preconditions with or without Sparks (`decode_rows <= 64`, paired trunk +
 ///   active MTP, non-`fq5` tiers, `a8_block_size` compatible with 128).
 /// - Non-FITQ 2.0 checkpoints fail closed for any explicit INT8 selection.
 #[allow(clippy::too_many_arguments)]
@@ -265,16 +265,10 @@ pub fn check_fitq2_decode(
         decode.check_dense_rows(decode_rows)?;
     }
     if decode.routed == fitq_decode::Policy::Int8 {
-        decode.check_shape(decode_rows, false)?;
+        decode.check_routed_rows(decode_rows)?;
         anyhow::ensure!(
-            sparks == 0,
-            "NemoChonk FITQ 2.0 {}={request} refused: requires 0 Sparks (got {sparks}; any Spark rank, \
-             including a vision-only Spark, is refused); set {}=core:int8 for dense-core-only INT8 \
-             decode with Sparks, omit Sparks (set SPARK_COUNT=0 and place vision on RTX or off), or \
-             set {}=exact",
-            fitq_decode::KEY,
-            fitq_decode::KEY,
-            fitq_decode::KEY
+            sparks == 0 || a8_block.is_some(),
+            fitq_decode::NoInt8("Spark decode needs the native FITQ 2.0 activation block contract".into())
         );
         let routed_slot = matches!(routed, RoutedBackend::Exl3 { tiers, .. } if is_slot_tiers(tiers));
         let mtp_slot = mtp_tiers.is_some_and(is_slot_tiers);
@@ -304,22 +298,30 @@ pub fn spark_executions_for(
     decode_rows: u64,
     unit_rows: u64,
     waves: u64,
+    routed_decode: fitq_decode::Policy,
 ) -> anyhow::Result<cuteafd_core::SparkExecutions> {
     let decode = u32::try_from(decode_rows)?;
-    let backend = if routed.is_exl3() {
-        cuteafd_loader_plan::plan::spark_executions::SparkBackend::Exl3(
-            cuteafd_core::Exl3RowPolicy::for_geometry(geometry(cfg)),
-        )
-    } else {
-        cuteafd_loader_plan::plan::spark_executions::SparkBackend::Fp8
+    let programs = fitq_decode::RoutedPrograms {
+        decode: routed_decode,
+        ..fitq_decode::Policy::Exact.into()
     };
-    cuteafd_loader_plan::plan::spark_executions::admit_family(
-        "nemochonk",
-        &backend.exports(),
-        Some(decode),
-        unit_rows,
-        waves,
-    )
+    if routed_decode == fitq_decode::Policy::Int8 {
+        anyhow::ensure!(routed.codebook() == Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
+            "Spark INT8 decode requires native FITQ 2.0");
+        if let RoutedBackend::Exl3 { tiers, .. } = routed {
+            programs.check_decode_tiers(tiers)?;
+        }
+    }
+    let exports = if routed.is_exl3() {
+        programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry(cfg)), 4096)?
+    } else {
+        cuteafd_loader_plan::plan::spark_executions::SparkBackend::Fp8.exports()
+    };
+    let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
+        "nemochonk", &exports, Some(decode), unit_rows, waves,
+    )?;
+    programs.check_spark_executions(&executions)?;
+    Ok(executions)
 }
 
 /// Admitted SM121 FP8-family Spark executions for NemoChonk (`decode_rows`, `unit_rows`, `waves`).
@@ -1205,7 +1207,7 @@ pub fn contract(
     };
     let spark_exec = if inv.sparks > 0 {
         Some(
-            spark_executions_for(cfg, &inv.routed_backend, s.decode_rows, rows, s.prefill.waves)
+            spark_executions_for(cfg, &inv.routed_backend, s.decode_rows, rows, s.prefill.waves, s.fitq_decode.routed)
                 .map_err(refusal)?,
         )
     } else {
@@ -1324,7 +1326,7 @@ pub fn contract(
                                 .ok_or_else(|| invalid("nemochonk EXL3 Spark rank outside recipe"))?,
                         )
                         .map_err(|_| Refusal::Overflow("nemochonk EXL3 Spark width"))?;
-                        workspace::spark_exl3_workspace(cfg, width, executions, &inv.routed_backend).map_err(refusal)?
+                        workspace::spark_exl3_workspace(cfg, width, executions, &inv.routed_backend, s.fitq_decode.routed).map_err(refusal)?
                     }
                 } else {
                     let widths = spark_rank_widths(cfg, &remote_sublayers, inv.sparks, rank)?;

@@ -576,9 +576,15 @@ impl Fitq2SparkSource {
             config.capacity
         );
 
+        let codes = if programs.decode.routed() {
+            cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(&self.view)?
+        } else {
+            Default::default()
+        };
         let mut tile_order: Option<ExpertTileOrder> = None;
         for cap in caps {
             let meta = routed_capacity_manifest(directory, Exl3Codebook::FitqF32, cap, programs)?;
+            programs.check_codes(cap, &meta, codes.values().flatten().copied())?;
             let order = match meta.get("fitq2_routed_layout").and_then(serde_json::Value::as_str) {
                 Some("option_c_input_major") => ExpertTileOrder::InputMajor,
                 Some("option_c_n64_major") => ExpertTileOrder::N64Major,
@@ -830,7 +836,7 @@ impl Experts {
                     ensure!(!programs.prefill.routed() || source.family != "nemochonk",
                         "NemoChonk native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
                     crate::shared::experts::exl3::fitq2::check_spark_decode_tiers(
-                        &source.view, programs, source.tiers.iter().copied(),
+                        source.geometry, &source.view, programs, source.tiers.iter().copied(),
                     )?;
                     if programs.staging_policy().routed() {
                         source
@@ -3261,7 +3267,7 @@ mod fitq2_service_tests {
         let model = ModelAdmission::new(vec![SparkEndpoint { ring_depth: None, capacity: 64,
             ingress: SparkIngress::Bf16, partial_reply_bytes: None }],
             cuteafd_loader_plan::plan::layout::configured_spark_rings()?,
-            cuteafd_core::SparkExecutions::admit(&[64], 64, 64, 1, &[1, 16, 64])?)?;
+            cuteafd_core::SparkExecutions::admit(&[16, 64], 64, 64, 1, &[1, 16, 64])?)?;
 
         for block in [Some(128), Some(64), None] {
             let dir = tempfile::tempdir()?;
@@ -3273,6 +3279,17 @@ mod fitq2_service_tests {
             let id = WorkerIdentity::from_view_programs(&view, geometry, cfg.spark_world()?, None, None)?;
             let selection = WorkerSelection::new(id, &[1])?.with_model(model.clone())?.with_fitq_programs(programs)?;
             let admission = experts.admit_selection(&mut cfg, &selection);
+            if block == Some(128) {
+                // Check the admitted seal before setting up the direct staging test below.
+                let exports = cfg.exl3_exports(cuteafd_loader_io::Exl3Codebook::FitqF32)?;
+                assert_eq!(exports.programs(), programs);
+                for (lane, caps) in model.executions.decode.iter().zip([&[1, 16][..], &[1, 16, 64]]) {
+                    let bound: Vec<_> = exports.capacities(lane.capacity)?.into_iter()
+                        .map(|cap| exports.directory(dir.path(), cap)).collect();
+                    let expected: Vec<_> = caps.iter().map(|cap| dir.path().join(format!("m{cap}-a8-decode"))).collect();
+                    assert_eq!(bound, expected);
+                }
+            }
             // Even a direct staging caller must enforce the selected decode program's block size.
             cfg.fitq_programs = Some(programs);
             cfg.selected_layers = Some(vec![1]);

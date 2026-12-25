@@ -1255,7 +1255,7 @@ impl Family for NemoChonk {
                     fits: false,
                     hints: vec![Hint {
                         what: format!("NemoChonk FITQ 2.0 decode refused: {err}"),
-                        how: "Set EXL3_DECODE=core:int8 (dense core INT8, 1x/2x RTX with or without Sparks, DECODE_ROWS<=128), EXL3_DECODE=rtx:int8 (paired routed experts, 0 Sparks, DECODE_ROWS<=64), EXL3_DECODE=int8 (both, 0 Sparks, paired, DECODE_ROWS<=64), or EXL3_DECODE=exact.".into(),
+                        how: "Set EXL3_DECODE=core:int8 (dense core INT8, 1x/2x RTX with or without Sparks, DECODE_ROWS<=128), EXL3_DECODE=rtx:int8 (paired routed experts on RTX and Sparks, DECODE_ROWS<=64), EXL3_DECODE=int8 (both, paired, DECODE_ROWS<=64), or EXL3_DECODE=exact.".into(),
                     }],
                     deployment: base_deployment(catalog.has_mtp),
                 }));
@@ -1395,7 +1395,10 @@ impl Family for NemoChonk {
             )),
             speculator: Some(if outcome.mtp { "mtp" } else { "off" }),
             encoder: outcome.encoder,
-            exl3_decode: None,
+            exl3_decode: effective_decode.int8().then_some(cuteafd_loader_placement::plan::fitq_decode::Decision {
+                decode: effective_decode,
+                why_exact: None,
+            }),
         };
 
         if hints.is_empty() {

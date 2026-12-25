@@ -412,7 +412,7 @@ impl SparkAdmission {
                 .require_a8()
                 .context("FITQ 2.0 Spark INT8 rejected by checkpoint manifest")?;
         }
-        fitq2::check_spark_decode_tiers(view, programs,
+        fitq2::check_spark_decode_tiers(geometry, view, programs,
             ranks.iter().flat_map(|r| r.plans).flat_map(|p| &p.tiers).map(|t| t.marker as usize))?;
         model.validate(geometry)?;
         let selection = Self::selection(view, geometry, working, world, &model, None, None)?
@@ -744,6 +744,7 @@ impl SparkAdmission {
                 cap,
                 programs,
             )?;
+            programs.check_codes(cap, &meta, residencies.iter().flat_map(|r| r.tiers.iter().copied()))?;
             Exl3Execution::validate_fitq2_manifest(
                 &meta,
                 geometry,

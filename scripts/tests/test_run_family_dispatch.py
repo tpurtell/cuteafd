@@ -1515,7 +1515,9 @@ def check_exl3_decode(request):
             print(f"Error: test/model: EXL3_DECODE={request} asks for routed int8 decode, and muse_glimmer is a dense model", file=sys.stderr)
             sys.exit(2)
         return
-    if model_type in ("glm5_next", "glm5_flash", "nemochonk") and codebook == "fitq":
+    if model_type == "nemochonk" and codebook == "fitq":
+        return
+    if model_type in ("glm5_next", "glm5_flash") and codebook == "fitq":
         if core_i8:
             print(f"Error: test/model: EXL3_DECODE={request} needs int8 decode programs for the dense core", file=sys.stderr)
             sys.exit(2)
@@ -6816,12 +6818,13 @@ def test_exact_routed_launch_rejects_before_deployment(tmp_path, launch, name, s
     assert "--deployment" not in result.stderr
 
 
-@pytest.mark.parametrize("rtx_layers,waves", [
-    ("auto", "3"),
-    ("0", "2"),
-    ("1", "3"),
+@pytest.mark.parametrize("rtx_layers,waves,decode", [
+    ("auto", "3", None),
+    ("auto", "3", "int8"),
+    ("0", "2", None),
+    ("1", "3", None),
 ])
-def test_nemochonk_flash_hybrid_1x_rtx_plus_2_sparks_dispatch(tmp_path, rtx_layers, waves):
+def test_nemochonk_flash_hybrid_1x_rtx_plus_2_sparks_dispatch(tmp_path, rtx_layers, waves, decode):
     """M4b: 1x RTX + 2 Sparks hybrid NemoChonk-Flash launch forwards --peers, --rtx-expert-layers,
     --prefill-waves, and starts both Spark expert workers."""
     cfg = _nemochonk_config(with_mtp=True)
@@ -6832,6 +6835,8 @@ def test_nemochonk_flash_hybrid_1x_rtx_plus_2_sparks_dispatch(tmp_path, rtx_laye
     cfg["gdp"]["n_v_heads"] = 40
     cfg["moe"]["expert_latent_dim"] = 1536
     cfg["moe"]["expert_hidden_dim"] = 7168
+    if decode:
+        cfg["quantization_config"] = {"quant_method": "fitq"}
     ckpt = tmp_path / "nemochonk_flash_ckpt"
     ckpt.mkdir(parents=True)
     (ckpt / "config.json").write_text(json.dumps(cfg))
@@ -6842,6 +6847,8 @@ def test_nemochonk_flash_hybrid_1x_rtx_plus_2_sparks_dispatch(tmp_path, rtx_laye
         "RTX_GPUS=1\nSPARK_COUNT=2\nEXPERT_BACKEND=spark\n"
         f"RTX_EXPERT_LAYERS={rtx_layers}\nPREFILL_WAVES={waves}\n"
     )
+    if decode:
+        keys += f"EXL3_DECODE={decode}\n"
     result = _family_launch_result(
         tmp_path, cfg, "mistralai/NemoChonk-Flash-422B-A24B-Preview", keys,
         extra_args=("--wip", "nemochonk-m4b-test"), checkpoint_source=ckpt,
@@ -6850,6 +6857,9 @@ def test_nemochonk_flash_hybrid_1x_rtx_plus_2_sparks_dispatch(tmp_path, rtx_laye
     lines = result.stderr.splitlines()
     serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
     plan = next(line for line in lines if "cuteafd plan " in line)
+    if decode:
+        assert _kv_flag(plan, "--exl3-decode") == decode, plan
+        assert f"CUTEAFD_EXL3_DECODE={decode}" in serve, serve
     assert _kv_flag(serve, "--rtx-expert-layers") == rtx_layers, serve
     assert _kv_flag(serve, "--prefill-waves") == waves, serve
     assert _kv_flag(plan, "--host-cache-bytes") == "0", plan
