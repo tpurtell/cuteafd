@@ -149,6 +149,7 @@ std::string MuseToolCallingConverter::GenerateAny(const AnySpec& spec, const std
   return JSONSchemaConverter::GenerateAny(spec, name);
 }
 std::string MuseToolCallingConverter::GenerateConst(const ConstSpec& spec, const std::string& name) {
+  if (level_ == 0) throw std::invalid_argument("the arguments of a tool cannot be a constant");
   auto value = Parse(spec.json_value);
   // Inside JSON (and for non-strings at level 1): the JSON text.
   if (level_ != 1 || !value.is<std::string>()) return Literal(SafeJSON(value));

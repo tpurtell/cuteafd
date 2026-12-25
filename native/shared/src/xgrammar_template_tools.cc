@@ -1,10 +1,13 @@
 #include "xgrammar_template_tools.h"
+#include "regex_converter.h"
+#include "xgrammar_regular.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace xgrammar {
 namespace {
@@ -115,6 +118,33 @@ std::string ExcludeFromStrings(std::string grammar, const std::vector<std::strin
   return grammar.replace(at, line - at, rule("") + added);
 }
 
+std::string RawText(const std::optional<std::string>& pattern, int shortest, int longest, const std::string& text,
+    const std::string& marker, EBNFScriptCreator& script) {
+  std::string body;
+  if (pattern) {
+    body = RegexToEBNF(*pattern, false);
+  } else {
+    if (shortest == 0 && longest == -1) return text;
+    auto count = [](const std::string& unit, int least, int most) {
+      return unit + "{" + std::to_string(least) + "," + (most == -1 ? "" : std::to_string(most)) + "}";
+    };
+    if (longest > kCountedExactly) {
+      // Too many states to count beside the marker. A '<' and the character
+      // after it count as two, so half the limit always holds for them.
+      const auto characters = Characters(marker);
+      const auto plain = count("[^" + characters[0] + "]", shortest, longest);
+      if (shortest > longest / 2) return plain;
+      return plain + " | " + count("([^" + characters[0] + "] | " + Literal(characters[0]) + " [^" + characters[0] + characters[1] + "])",
+          shortest, longest / 2);
+    }
+    body = count("[^]", shortest, longest);
+  }
+  auto safe = V41Subtract(V41RegularFSM(Grammar::FromEBNF("root ::= " + body)),
+      V41RegularFSM(Grammar::FromEBNF("root ::= [^]* " + Literal(marker) + " [^]*")));
+  if (V41Empty(safe)) throw std::invalid_argument("a string schema admits only text that contains " + marker);
+  return V41EmitFSM(safe, script);
+}
+
 // The upstream format only selects a wrapper; this class writes its own.
 TemplateToolCallingConverter::TemplateToolCallingConverter(RefResolver resolver, JSONFormat format)
     : XMLToolCallingConverter(std::nullopt, std::make_pair(std::string(Form(format).item), std::string(Form(format).pair)),
@@ -143,8 +173,9 @@ std::string TemplateToolCallingConverter::GenerateNumber(const NumberSpec& spec,
 }
 std::string TemplateToolCallingConverter::GenerateString(const StringSpec& spec, const std::string& name) {
   if (!Outer()) return XMLToolCallingConverter::GenerateString(spec, name);
-  const bool constrained = spec.format || spec.pattern || spec.min_length != 0 || spec.max_length != -1;
-  return Typed("string", constrained ? XMLToolCallingConverter::GenerateString(spec, name) : kText);
+  return Typed("string", RawText(
+      spec.pattern ? spec.pattern : spec.format ? JSONFormatToRegexPattern(*spec.format) : std::nullopt,
+      spec.min_length, spec.max_length, kText, form_.end_marker, ebnf_script_creator_));
 }
 std::string TemplateToolCallingConverter::GenerateBoolean(const BooleanSpec& spec, const std::string& name) {
   if (!Outer()) return XMLToolCallingConverter::GenerateBoolean(spec, name);
@@ -161,7 +192,9 @@ std::string TemplateToolCallingConverter::GenerateArray(const ArraySpec& spec, c
 }
 std::string TemplateToolCallingConverter::GenerateObject(const ObjectSpec& spec, const std::string& name, bool) {
   const bool outer = Outer();
+  const bool root = std::exchange(root_, false);
   auto value = XMLToolCallingConverter::GenerateObject(spec, name);
+  root_ = root;
   // Only a parameter's value has braces here; the arguments themselves have none.
   const bool braces = value.compare(0, 3, "\"{\"") == 0 || value.compare(0, 4, "(\"{\"") == 0;
   return outer && braces ? Typed("object", value) : CloseEmptyAlternative(value, "\"\"");
@@ -174,13 +207,12 @@ std::string TemplateToolCallingConverter::GenerateAny(const AnySpec& spec, const
       Typed("null", kBasicNull), Typed("array", kBasicArray), Typed("object", kBasicObject)});
 }
 std::string TemplateToolCallingConverter::GenerateConst(const ConstSpec& spec, const std::string& name) {
+  if (root_) throw std::invalid_argument("the arguments of a tool cannot be a constant");
   const auto value = Parse(spec.json_value);
   auto json = TemplateJSON(value, form_.item, form_.pair);
-  if (const std::string marker = form_.end_marker; !Outer()) {
-    // Inside JSON an escape keeps the closing tag out, as in ExcludeFromStrings.
-    for (size_t at = 0; (at = json.find(marker, at)) != std::string::npos;) json.replace(at, 1, "\\u003c");
-    return Literal(json);
-  }
+  // Inside JSON an escape keeps the closing tag out, as in ExcludeFromStrings.
+  for (size_t at = 0; (at = json.find(form_.end_marker, at)) != std::string::npos;) json.replace(at, 1, "\\u003c");
+  if (!Outer()) return Literal(json);
   if (value.is<std::string>()) {
     const auto& text = value.get<std::string>();
     if (text.find(form_.end_marker) != std::string::npos)
@@ -210,10 +242,22 @@ std::string TemplateToolCallingConverter::GenerateRef(const RefSpec& spec, const
   ebnf_script_creator_.AddRuleWithAllocatedName(name, body);
   return name;
 }
+// A declared name as the template writes it. Only Kimi's template escapes names.
+std::string TemplateToolCallingConverter::Name(const std::string& key) const {
+  const bool quoted = std::string(form_.open).back() == '"';
+  if (!form_.typed) {
+    if (key.find_first_of(quoted ? "\"\n" : "<>\n") != std::string::npos)
+      throw std::invalid_argument("the tool syntax cannot carry the parameter name " + key);
+    return key;
+  }
+  std::string name;
+  for (char byte : key) name += byte == '&' ? "&amp;" : byte == '"' ? "&quot;" : std::string(1, byte);
+  return name;
+}
 std::string TemplateToolCallingConverter::FormatProperty(const std::string& key, const std::string& value,
     const std::string& name, int64_t index) {
   if (!Outer()) return XMLToolCallingConverter::FormatProperty(key, value, name, index);
-  return Literal(form_.open + key + form_.name_end) + " (" + value + ") " + Literal(form_.close);
+  return Literal(form_.open + Name(key) + form_.name_end) + " (" + value + ") " + Literal(form_.close);
 }
 std::string TemplateToolCallingConverter::FormatOtherProperty(const std::string& key, const std::string& value,
     const std::string& name, const std::string& suffix) {

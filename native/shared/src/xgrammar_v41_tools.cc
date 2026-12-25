@@ -180,15 +180,9 @@ V41_SCALAR(Null, NullSpec)
 std::string V41ToolCallingConverter::GenerateString(const StringSpec& spec, const std::string& name) {
   if (key_context_) return EncodedString(spec);
   if (level_ != 1) return JSONSchemaConverter::GenerateString(spec, name);
-  std::string body = kRaw;
-  if (spec.format) {
-    if (auto pattern = JSONFormatToRegexPattern(*spec.format)) body = RegexToEBNF(*pattern, false);
-  }
-  if (spec.pattern) body = RegexToEBNF(*spec.pattern, false);
-  else if (!spec.format && (spec.min_length != 0 || spec.max_length != -1)) {
-    body = "[^]{" + std::to_string(spec.min_length) + "," +
-        (spec.max_length == -1 ? "" : std::to_string(spec.max_length)) + "}";
-  }
+  auto body = RawText(
+      spec.pattern ? spec.pattern : spec.format ? JSONFormatToRegexPattern(*spec.format) : std::nullopt,
+      spec.min_length, spec.max_length, kRaw, kEndPrefix, ebnf_script_creator_);
   if (regular_context_)
     return Flag(body, true) + " | " + Flag(EncodedString(spec));
   return Flag(body, true);

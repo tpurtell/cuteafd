@@ -46,13 +46,23 @@ class TemplateToolCallingConverter : public XMLToolCallingConverter {
   std::unordered_map<std::string, std::string> refs_;
   // Whether a parameter, not JSON inside its value, is being written.
   bool Outer() const { return GetKeyPattern() != kBasicString; }
+  // Whether the arguments themselves, not a parameter, are being written.
+  bool root_ = true;
   std::string Typed(const char* type, const std::string& value) const;
+  std::string Name(const std::string& key) const;
 };
 std::string TemplateToolSchemaToEBNF(const TemplateToolForm& form, const picojson::value& schema, bool strict);
 
 // Upstream leaves the empty alternative of an object without braces and blanks
 // blank, which is no valid grammar: write `empty` there.
 std::string CloseEmptyAlternative(std::string body, const std::string& empty);
+
+// A string parameter written raw: `text`, the rule for any text without the
+// closing `marker`, or what a pattern or else the length (-1: no limit) leaves of it.
+std::string RawText(const std::optional<std::string>& pattern, int shortest, int longest, const std::string& text,
+    const std::string& marker, EBNFScriptCreator& script);
+// Longer limits on a raw string's length are counted without a state for each.
+constexpr int kCountedExactly = 256;
 
 // `value` as a template's JSON filter writes it; upstream's constants have no
 // blanks and 17 digits.
