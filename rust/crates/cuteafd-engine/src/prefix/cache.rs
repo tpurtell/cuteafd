@@ -258,9 +258,8 @@ pub struct PrefixStats {
     /// replay (pages from its taint row on, or its positional mark); labelled ApproximateReplay.
     pub approximate_lineage_hits: u64,
     pub hit_tokens: u64,
-    /// Host-tier restores: a lookup that re-inserted the entry from the host cache
-    /// (`host_mark: Some(..)`). Not [`Self::mark_promotions`], which counts host mark
-    /// copies that do not copy resident pages.
+    /// Host-tier restores: a lookup that re-inserted the entry from the host cache. Not
+    /// [`Self::mark_promotions`], which counts host mark copies that do not copy resident pages.
     ///
     /// The wire key stays `promotions` so existing `/v1/stats` consumers do not break.
     #[serde(rename = "promotions")]
@@ -2249,9 +2248,11 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.clock += 1;
         let id = self.next_id;
         self.next_id += 1;
+        // Only a mark ties the entry to its host copy: a pages-only entry leaves it evictable.
+        let host_mark = (self.layout.mark_bytes > 0).then_some(hit.key);
         self.entries.insert(id, Entry { session, tokens: snapshot_tokens.clone(), media: saved_media, kind: hit.kind, pages, mark, after,
-            meta, approximate_from, draft, last_use: self.clock, ticket: None, host_mark: Some(hit.key), host_mirrored: true, identity });
-        self.host.as_mut().expect("promoted from the host").pin(hit.key);
+            meta, approximate_from, draft, last_use: self.clock, ticket: None, host_mark, host_mirrored: true, identity });
+        if let Some(key) = host_mark { self.host.as_mut().expect("promoted from the host").pin(key); }
         if let Some(evicted) = self.retained.bank_mut(hit.kind).insert(&snapshot_tokens, id) {
             self.evict(family, evicted)?;
         }
