@@ -16,6 +16,8 @@ pub mod hy4;
 pub mod muse_vision;
 pub mod perception_vision;
 mod resize;
+mod video_resize;
+pub use video_resize::resize_video_cubic;
 pub mod rope;
 mod spans;
 pub mod step5;
