@@ -4886,6 +4886,12 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
         let programs = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
         let exec = cuteafd_core::SparkExecutions::admit(&[16, 64], 128, 128, 1, &[1, 16, 64, 256])?;
         let slots = |class| Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false });
+        // SM121 TP2 class L, SparkInfer 12dfcc9d0666. Sum the recorded manifests'
+        // distinct allocations, private LUTs, sentinels and I/O per owner.
+        let tp2 = Qwen4Fitq2Topology::new(1, 2, 0, cfg.layers, 128, 1, 64, MountMode::DirectMount)?;
+        let recorded = spark_census_workspace_bound(slots(SlotClass::L), &tp2.spark_partition(&cfg, 1)?, &exec, programs)?;
+        assert_eq!(recorded.device_bytes, 7_685_284 + 11_827_820 + 40_474_036);
+        assert_eq!(recorded.pinned_bytes, 13_312);
         for world in [4, 8] {
             let topology = Qwen4Fitq2Topology::new(1, world, 0, cfg.layers, 128, 1, 64, MountMode::DirectMount)?;
             let part = topology.spark_partition(&cfg, world - 1)?;

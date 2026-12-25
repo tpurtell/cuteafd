@@ -417,19 +417,21 @@ pub(super) fn plan_fitq2_spark_admission(
     rtx_gpus: usize,
     world: usize,
     model: ModelAdmission,
-    policy: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    programs: impl Into<cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms>,
     manifest_path: &std::path::Path,
     native_lib: Option<&std::path::Path>,
     bank: Option<&fitq2::Fitq2ProgramBankReport>,
     spark_device_budgets: &[usize],
 ) -> Result<SparkAdmission> {
+    let programs = programs.into();
+    programs.check_spark_executions(&model.executions)?;
     ensure!(
         spark_device_budgets.len() == world,
         "NemoChonk FITQ 2.0 Spark admission device budget count ({}) differs from world ({world})",
         spark_device_budgets.len()
     );
     if working.spark_layers.is_empty() {
-        return SparkAdmission::plan_fitq2(view, geometry, working, world, model, policy, &[]);
+        return SparkAdmission::plan_fitq2(view, geometry, working, world, model, programs, &[]);
     }
     let trunk_tiers = catalog.routed_manifest.decoder_tiers();
     let pkg_dir = fitq2::fitq2_package_dir(manifest_path, native_lib, cfg, trunk_tiers)?;
@@ -449,7 +451,7 @@ pub(super) fn plan_fitq2_spark_admission(
                 &format!("tp{world}-rank{rank}"),
             )?;
             let tile_order =
-                fitq2::fitq2_spark_package_tile_order(&pkg, geometry, &model.executions, policy)?;
+                fitq2::fitq2_spark_package_tile_order(&pkg, geometry, &model.executions, programs)?;
             let mut all_plans = fitq2::plan_trunk_routed_staging(
                 cfg, catalog, view, world, rank, true, tile_order,
             )?;
@@ -472,7 +474,7 @@ pub(super) fn plan_fitq2_spark_admission(
                 device_budget: spark_device_budgets[rank],
             })
             .collect();
-        return SparkAdmission::plan_fitq2(view, geometry, working, world, model, policy, &rank_inputs);
+        return SparkAdmission::plan_fitq2(view, geometry, working, world, model, programs, &rank_inputs);
     }
     // Remote workers are priced from the coordinator's workspace formula.
 
@@ -492,11 +494,11 @@ pub(super) fn plan_fitq2_spark_admission(
         "NemoChonk FITQ 2.0 coordinator package {} lacks verified {rtx_layout} layout",
         pkg_dir.display()
     );
-    let tile_order = fitq2::fitq2_package_tile_order(
+    let tile_order = fitq2::fitq2_package_tile_order_for(
         &rtx_pkg,
         geometry,
-        model.executions.compiled_capacity() as usize,
-        policy,
+        model.executions.capacity() as usize,
+        programs,
     )?;
     let width = u32::try_from(cfg.moe.expert_hidden_dim / world)
         .context("NemoChonk FITQ 2.0 Spark width overflows u32")?;
@@ -505,6 +507,7 @@ pub(super) fn plan_fitq2_spark_admission(
         width,
         &model.executions,
         &catalog.routed_backend(),
+        programs.decode,
     )?;
     let mut per_rank_plans = Vec::with_capacity(world);
     for rank in 0..world {
@@ -534,7 +537,7 @@ pub(super) fn plan_fitq2_spark_admission(
         working,
         world,
         model,
-        policy,
+        programs,
         &remote_inputs,
     )
 }
@@ -667,6 +670,8 @@ fn resolve_fitq2_spark_exl3_workspaces(
     spark_world: usize,
     executions: &cuteafd_core::SparkExecutions,
     fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode,
+    drafting: bool,
     manifest_path: &std::path::Path,
 ) -> Result<Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>> {
     workspace::spark_exl3_workspaces_from_fitq2_if_installed(
@@ -676,6 +681,8 @@ fn resolve_fitq2_spark_exl3_workspaces(
         spark_world,
         executions,
         fitq_prefill,
+        fitq_decode,
+        (drafting && fitq2.mtp_routed_is_fitq2).then(|| fitq2.routed_manifest.draft_decoder_tiers()),
         Some(fitq2.a8_block),
         Some(manifest_path),
     )
@@ -696,17 +703,21 @@ struct Fitq2RoutedStartupPlan {
     )>,
 }
 
+fn routed_programs(resolved: &Resolved) -> cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+    cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+        prefill: resolved.routed_prefill,
+        decode: resolved.fitq_decode.routed,
+        c6_decode: false,
+    }
+}
+
 fn rtx_routed_decode_wiring(
     resolved: &Resolved,
 ) -> (
     cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
     RtxSelectionPolicy,
 ) {
-    let programs = cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
-        prefill: resolved.routed_prefill,
-        decode: resolved.fitq_decode.routed,
-        c6_decode: false,
-    };
+    let programs = routed_programs(resolved);
     let selection = if programs.decode == cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8
     {
         RtxSelectionPolicy::Int8Decode
@@ -1147,6 +1158,7 @@ pub(super) fn with_runtime<T>(
             resolved.decode_rows as u64,
             resolved.prefill.unit_rows,
             resolved.prefill.waves,
+            resolved.fitq_decode.routed,
         )?;
         if let Some(fitq2) = fitq2_catalog.as_ref() {
             let RoutedBackend::Exl3 { codebook, tiers } = &routed_backend else {
@@ -1160,6 +1172,8 @@ pub(super) fn with_runtime<T>(
                 peers.len(),
                 &executions,
                 resolved.fitq_prefill,
+                resolved.fitq_decode,
+                drafting,
                 args.manifest.as_path(),
             )?
         } else {
@@ -1438,6 +1452,7 @@ pub(super) fn with_runtime<T>(
                     resolved.decode_rows as u64,
                     resolved.prefill.unit_rows,
                     resolved.prefill.waves,
+                    resolved.fitq_decode.routed,
                 )?;
                 let model = ModelAdmission::for_clients(
                     geom,
@@ -1467,7 +1482,7 @@ pub(super) fn with_runtime<T>(
                         ranks,
                         peers.len(),
                         model,
-                        resolved.routed_prefill,
+                        routed_programs(&resolved),
                         &args.manifest,
                         Some(&args.native_lib),
                         bank_report,
@@ -1998,6 +2013,7 @@ pub(super) fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_loader_placement::plan::{fitq_decode::Decode, fitq_prefill::Policy};
     use crate::families::nemochonk::options::{self, tests::nano_config};
     use clap::Parser;
 
@@ -2548,7 +2564,7 @@ mod tests {
         )?;
         assert_eq!(inv.spark_ingress(), cuteafd_core::SparkIngress::Bf16);
         let onboard = 8usize;
-        let executions = recipe::spark_executions_for(&cfg, &inv.routed_backend, 64, 2752, 3)?;
+        let executions = recipe::spark_executions_for(&cfg, &inv.routed_backend, 64, 2752, 3, Policy::Exact)?;
 
         // Derive exact per-rank Spark execution owners from the installed SM121 package (as startup.rs does).
         let mut spark_exl3_ws = Vec::with_capacity(2);
@@ -3757,13 +3773,14 @@ mod tests {
         );
         let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
         let inv = plan::header_inventory_for(&cfg, &input, cat.core_mode, true, rtx_gpus, sparks)?;
-        let executions = recipe::spark_executions_for(&cfg, &inv.routed_backend, 64, 2752, 3)?;
+        let executions = recipe::spark_executions_for(&cfg, &inv.routed_backend, 64, 2752, 3, Policy::Exact)?;
         let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
             unreachable!("FITQ 2.0 routed backend")
         };
         assert_eq!(tiers.as_slice(), SlotClass::L.menu());
         let spark_exl3_ws = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
-            &cfg, *codebook, tiers, sparks, &executions, fitq_prefill::Request::Auto, inv.a8_block,
+            &cfg, *codebook, tiers, sparks, &executions, fitq_prefill::Request::Auto,
+            Decode::EXACT, None, inv.a8_block,
             Some(&manifest),
         )?
         .expect("the slot bank installs its SM121 Spark layouts");
@@ -3922,6 +3939,7 @@ mod tests {
                 64,
                 2752,
                 3,
+                Policy::Exact,
             )?;
             let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
                 unreachable!("FITQ 2.0 routed backend")
@@ -3933,6 +3951,8 @@ mod tests {
                 sparks,
                 &executions,
                 fitq_prefill::Request::Auto,
+                Decode::EXACT,
+                None,
                 inv.a8_block,
                 Some(&manifest),
             )?
@@ -4214,6 +4234,7 @@ mod tests {
             64,
             2752,
             3,
+            Policy::Exact,
         )?;
         let working = SparkWorkingSet {
             rtx_layers: vec![],
@@ -4582,6 +4603,7 @@ mod tests {
                 64,
                 256,
                 1,
+                Policy::Exact,
             )?;
             let real_working = SparkWorkingSet {
                 rtx_layers: vec![],
@@ -4978,7 +5000,7 @@ mod tests {
         assert!(!report_tp2.spark_bank_verified_locally);
         let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
         let inv4 = plan::header_inventory_for(&cfg, &input, cat_tp2.core_mode, true, 2, 4)?;
-        let executions4 = recipe::spark_executions_for(&cfg, &inv4.routed_backend, 64, 2752, 3)?;
+        let executions4 = recipe::spark_executions_for(&cfg, &inv4.routed_backend, 64, 2752, 3, Policy::Exact)?;
         let solve_settings4 = recipe::Settings {
             context: p::Context::resolve(262_144, Some(262_144)),
             pool: Some(262_144),
@@ -5224,7 +5246,7 @@ mod tests {
         let RoutedBackend::Exl3 { codebook, tiers } = &pair_backend else {
             unreachable!("FITQ 2.0 routed backend")
         };
-        let pair_exec = recipe::spark_executions_for(&pair_cfg, &pair_backend, 64, 2752, 3)?;
+        let pair_exec = recipe::spark_executions_for(&pair_cfg, &pair_backend, 64, 2752, 3, Policy::Exact)?;
 
         let unified_bank = tempfile::tempdir()?;
         let unified_manifest = write_synthetic_nemochonk_fitq2_program_bank(
@@ -5246,6 +5268,8 @@ mod tests {
             sparks,
             &pair_exec,
             fitq_prefill::Request::Auto,
+            Decode::EXACT,
+            false,
             &unified_manifest,
         )?;
         assert_eq!(unified_ws.as_ref().map(Vec::len), Some(sparks));
@@ -5270,6 +5294,8 @@ mod tests {
             sparks,
             &pair_exec,
             fitq_prefill::Request::Auto,
+            Decode::EXACT,
+            false,
             &sep_manifest,
         )?;
         assert!(
@@ -5316,7 +5342,7 @@ mod tests {
         else {
             unreachable!("FITQ 2.0 slot routed backend")
         };
-        let slot_exec = recipe::spark_executions_for(&slot_cfg, &slot_backend, 64, 2752, 3)?;
+        let slot_exec = recipe::spark_executions_for(&slot_cfg, &slot_backend, 64, 2752, 3, Policy::Exact)?;
 
         let slot_sep_bank = tempfile::tempdir()?;
         let slot_sep_manifest = write_synthetic_nemochonk_fitq2_program_bank(
@@ -5337,9 +5363,59 @@ mod tests {
             sparks,
             &slot_exec,
             fitq_prefill::Request::Auto,
+            Decode::EXACT,
+            false,
             &slot_sep_manifest,
         )?;
         assert!(separated.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "CPU preflight with CUTEAFD_FITQ2_SNAPSHOT and a real TP2 CUTEAFD_FITQ2_SPARK_PACKAGE"]
+    fn fitq2_spark_int8_flash_checkpoint_admission() -> Result<()> {
+        use cuteafd_core::{SparkEndpoint, SparkIngress};
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use std::path::PathBuf;
+
+        let snapshot = PathBuf::from(std::env::var("CUTEAFD_FITQ2_SNAPSHOT")?);
+        let package = PathBuf::from(std::env::var("CUTEAFD_FITQ2_SPARK_PACKAGE")?).canonicalize()?;
+        let view = CheckpointView::select(&snapshot, CoreView::Original)?;
+        let cfg = NemoChonkConfig::from_params(&cuteafd_loader_io::read_json_file(&snapshot.join("params.json"))?)?;
+        let catalog = fitq2::Fitq2Catalog::open(&cfg, &view, 1)?;
+        let backend = catalog.routed_backend();
+        let RoutedBackend::Exl3 { codebook, tiers } = &backend else { anyhow::bail!("FITQ 2.0 expected") };
+        let geometry = recipe::geometry(&cfg);
+        let root = tempfile::tempdir()?;
+        let exl3 = root.path().join("exl3");
+        std::fs::create_dir(&exl3)?;
+        std::os::unix::fs::symlink(package, exl3.join(codebook.package_name("nemochonk_flash", tiers)))?;
+        let manifest = root.path().join("PROGRAMS.json");
+        let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0", "--vision", "off",
+            "--decode-rows", "64", "--exl3-decode", "int8"])?.args;
+        let resolved = options::resolve_for_checkpoint_view(&args, &cfg, &view, catalog.has_mtp, 2, &backend)?;
+        let programs = routed_programs(&resolved);
+        assert_eq!(programs.decode, Policy::Int8);
+        assert_eq!(programs.prefill, Policy::Exact);
+        let layers = cfg.moe_blocks().into_iter().map(|i| cfg.blocks[i].mixer_sublayer).collect();
+        let working = SparkWorkingSet { rtx_layers: vec![], spark_layers: layers, spark_ranks: 2, prefill_lanes: 1 };
+        for (rows, waves) in [(128, 1), (2752, 3)] {
+            let executions = recipe::spark_executions_for(&cfg, &backend, 64, rows, waves, programs.decode)?;
+            let installed = resolve_fitq2_spark_exl3_workspaces(
+                &cfg, &catalog, *codebook, tiers, 2, &executions, resolved.fitq_prefill, resolved.fitq_decode, false, &manifest,
+            )?.context("missing SM121 TP2 layouts")?;
+            let offline = workspace::spark_exl3_workspace(&cfg, geometry.intermediate / 2, &executions, &backend, programs.decode)?;
+            assert_eq!(installed, [offline; 2]);
+            let endpoint = SparkEndpoint { capacity: executions.capacity(), ingress: SparkIngress::Bf16,
+                ring_depth: None, partial_reply_bytes: None };
+            let model = ModelAdmission::for_clients(geometry, endpoint,
+                cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(2)?, 1, executions)?;
+            let admission = plan_fitq2_spark_admission(&cfg, &catalog, &view, geometry, &working, 1, 2, model,
+                programs, &manifest, None, None, &[128usize << 30; 2])?;
+            assert_eq!(admission.selection_for_test().fitq_programs(), Some(programs));
+            assert_eq!(admission.execution_owners(), Some(installed.as_slice()));
+            println!("Flash TP2 int8 decode 64 + prefill {rows} x {waves}: {offline:?}");
+        }
         Ok(())
     }
 
@@ -5415,9 +5491,9 @@ mod tests {
             // 4 Sparks (`width = 1792`): decode `14,971,564` + prefill `324,439,604` = `339,411,168 B`.
             (4usize, 339_411_168u64, 665_600u64),
         ] {
-            let executions = recipe::spark_executions_for(&cfg, &backend, 64, 2752, 3)?;
+            let executions = recipe::spark_executions_for(&cfg, &backend, 64, 2752, 3, Policy::Exact)?;
             let width = u32::try_from(cfg.moe.expert_hidden_dim / world)?;
-            let expected_ws = workspace::spark_exl3_workspace(&cfg, width, &executions, &backend)?;
+            let expected_ws = workspace::spark_exl3_workspace(&cfg, width, &executions, &backend, Policy::Exact)?;
             assert_eq!(
                 (expected_ws.device_bytes, expected_ws.pinned_bytes),
                 (expected_device, expected_pinned),

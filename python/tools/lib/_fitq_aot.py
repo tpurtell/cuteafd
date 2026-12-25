@@ -22,7 +22,7 @@ FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_fl
 # Native compute capability and top-k reply type of both paired and slot decode programs.
 FITQ_A8_DECODE_TARGETS = {"coordinator": ((12, 0), "fp32"), "spark": ((12, 1), "bf16")}
 # The geometries whose slot packages can hold routed INT8 decode, by role (NemoChonk's waits on paired 2x RTX
-# measurements; builds ship the Sparks' for glm only, #1105), and the classes whose kernel exists.
+# measurements on the coordinator), and the classes whose kernel exists.
 FITQ_SLOT_A8_DECODE_GEOMETRIES = {"coordinator": ("qwen4moe", "glmf", "hy4f", "glm"), "spark": (*FITQ_A8_DECODE_GEOMETRIES, "glm")}
 FITQ_SLOT_A8_DECODE_CLASSES = ("L", "M", "H", "X")
 FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
