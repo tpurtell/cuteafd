@@ -1525,16 +1525,63 @@ def run_oracle_verification(
 
         # 3D. Optional multi-rate (8/24/44.1/48 kHz) resampling + silence/noise hallucination check (claude #4669 I6, I8)
         if check_edge_cases:
-            base_text = _extract_asr_text(fmt_preview(nat_gen))
+            # Evaluate on full clip (not truncated 8-word prefix) with standard punctuation-normalized WER
+            # plus an exact IEEE F32/BF16 oracle cross-check on the resampled 44.1 kHz audio.
+            full_en_nat = native_transcribe_pcm(wav_np, max_steps=128)
+            base_text = _extract_asr_text(fmt_preview(full_en_nat))
+            print(f"[EDGE RATE BASE] 16000 Hz full ({wav_np.size/16000:.2f}s, {len(full_en_nat)} tok): {base_text!r}")
             for rate in (8000, 24000, 44100, 48000):
-                rt_pcm = _resample_mono_f32(_resample_mono_f32(eval_pcm, 16000, rate), rate, 16000)
-                rt_ids = native_transcribe_pcm(rt_pcm, max_steps=16)
+                rt_pcm = _resample_mono_f32(_resample_mono_f32(wav_np, 16000, rate), rate, 16000)
+                rt_ids = native_transcribe_pcm(rt_pcm, max_steps=128)
                 rt_text = _extract_asr_text(fmt_preview(rt_ids))
                 wer_rt = compute_wer(base_text, rt_text)
-                rate_ok = (wer_rt == 0.0) if rate >= 24000 else (wer_rt <= 0.25)
-                print(f"[EDGE RATE {'PASS' if rate_ok else 'FAIL'}] {rate:5d} Hz -> 16 kHz: wer={wer_rt*100:.2f}% text={rt_text!r}")
+                rate_ok = (wer_rt <= 0.05) if rate >= 24000 else (wer_rt <= 0.20)
+                print(f"[EDGE RATE {'PASS' if rate_ok else 'FAIL'}] {rate:5d} Hz -> 16 kHz (EN): wer={wer_rt*100:.2f}% text={rt_text!r}")
                 if not rate_ok:
-                    failures.append(f"Multi-rate {rate} Hz WER={wer_rt:.3f} text={rt_text!r} vs base={base_text!r}")
+                    failures.append(f"Multi-rate EN {rate} Hz WER={wer_rt:.3f} text={rt_text!r} vs base={base_text!r}")
+
+            if speech_zh_wav is not None:
+                zh_base_text = _extract_asr_text(zh_nat_txt)
+                for rate in (8000, 24000, 44100, 48000):
+                    zh_rt = _resample_mono_f32(_resample_mono_f32(zh_16k, 16000, rate), rate, 16000)
+                    zh_rt_ids = native_transcribe_pcm(zh_rt, max_steps=32)
+                    zh_rt_text = _extract_asr_text(fmt_preview(zh_rt_ids))
+                    zh_cer = compute_cer(zh_base_text, zh_rt_text)
+                    zh_rate_ok = (zh_cer <= 0.05) if rate >= 24000 else (zh_cer <= 0.25)
+                    print(f"[EDGE RATE {'PASS' if zh_rate_ok else 'FAIL'}] {rate:5d} Hz -> 16 kHz (ZH): cer={zh_cer*100:.2f}% text={zh_rt_text!r}")
+                    if not zh_rate_ok:
+                        failures.append(f"Multi-rate ZH {rate} Hz CER={zh_cer:.3f} text={zh_rt_text!r} vs base={zh_base_text!r}")
+                    if rate == 44100:
+                        # Cross-check native == IEEE F32/BF16 oracle on the exact resampled 44.1 kHz ZH PCM
+                        zh_rt_t_out = output_tokens_for_mel_frames(zh_rt.size // 160)
+                        zh_rt_prompt = np.array(
+                            [151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669]
+                            + [151676] * zh_rt_t_out
+                            + [151670, 151645, 198, 151644, 77091, 198],
+                            dtype=np.uint32,
+                        )
+                        with torch.no_grad():
+                            zh_rt_mel = torch.from_numpy(_whisper_log_mel_oracle(zh_rt, hf_fe=fe)).to(device=f"cuda:{device}", dtype=torch.float32)
+                            zh_rt_aut_f32 = standalone_oracle.encode_aut(zh_rt_mel, dtype=torch.float32)
+                            zh_rt_aut_bf16 = standalone_oracle.encode_aut(zh_rt_mel, dtype=torch.bfloat16)
+
+                            def rollout_zh_rt(aut_e: Any, dt: Any) -> list[int]:
+                                ids_seq = zh_rt_prompt.tolist()
+                                gen: list[int] = []
+                                for _ in range(len(zh_rt_ids)):
+                                    nxt = int(torch.argmax(standalone_oracle.decode_logits(np.array(ids_seq, dtype=np.uint32), audio_embeds=aut_e, dtype=dt)).item())
+                                    gen.append(nxt)
+                                    ids_seq.append(nxt)
+                                    if nxt in (151643, 151645):
+                                        break
+                                return gen
+
+                            zh_rt_f32 = rollout_zh_rt(zh_rt_aut_f32, torch.float32)
+                            zh_rt_bf16 = rollout_zh_rt(zh_rt_aut_bf16, torch.bfloat16)
+                        rt_oracle_ok = (zh_rt_ids == zh_rt_f32) or (zh_rt_ids == zh_rt_bf16)
+                        print(f"[EDGE RATE 44.1k ORACLE {'PASS' if rt_oracle_ok else 'FAIL'}] exact_f32={zh_rt_ids == zh_rt_f32} exact_bf16={zh_rt_ids == zh_rt_bf16}")
+                        if not rt_oracle_ok:
+                            failures.append(f"Multi-rate 44.1 kHz ZH oracle mismatch: nat={fmt_preview(zh_rt_ids)!r} vs f32={fmt_preview(zh_rt_f32)!r}")
 
             rng = np.random.default_rng(1234)
             edge_non_speech = [
@@ -1613,9 +1660,32 @@ def run_oracle_verification(
         lib.cuteafd_qwen3_asr_decoder_destroy(d_owner)
 
 
+def _normalize_wer_words(text: str) -> list[str]:
+    import re
+    return re.sub(r"[^\w']+", " ", text.lower()).split()
+
+
 def compute_wer(reference: str, hypothesis: str) -> float:
-    ref = reference.lower().split()
-    hyp = hypothesis.lower().split()
+    ref = _normalize_wer_words(reference)
+    hyp = _normalize_wer_words(hypothesis)
+    if not ref:
+        return 0.0 if not hyp else 1.0
+    dp = [[0] * (len(hyp) + 1) for _ in range(len(ref) + 1)]
+    for i in range(len(ref) + 1):
+        dp[i][0] = i
+    for j in range(len(hyp) + 1):
+        dp[0][j] = j
+    for i in range(1, len(ref) + 1):
+        for j in range(1, len(hyp) + 1):
+            cost = 0 if ref[i - 1] == hyp[j - 1] else 1
+            dp[i][j] = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+    return dp[len(ref)][len(hyp)] / len(ref)
+
+
+def compute_cer(reference: str, hypothesis: str) -> float:
+    import re
+    ref = list(re.sub(r"[\s\W_]+", "", reference.lower(), flags=re.UNICODE))
+    hyp = list(re.sub(r"[\s\W_]+", "", hypothesis.lower(), flags=re.UNICODE))
     if not ref:
         return 0.0 if not hyp else 1.0
     dp = [[0] * (len(hyp) + 1) for _ in range(len(ref) + 1)]
