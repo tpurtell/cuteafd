@@ -3,7 +3,7 @@
 use super::*;
 use std::{process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{self, AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::Semaphore,
 };
@@ -14,6 +14,7 @@ const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(600);
 static SLOTS: Semaphore = Semaphore::const_new(4);
 const MAX_SAMPLES: usize = 600 * SPEECH_SAMPLE_RATE as usize;
 const MAX_BYTES: usize = 32 << 20;
+const MAX_DIAGNOSTIC: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compression {
@@ -118,8 +119,8 @@ async fn encode(codec: Compression, samples: &[i16]) -> std::io::Result<Vec<u8>>
         .kill_on_drop(true)
         .spawn()?;
     let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap().take(MAX_BYTES as u64 + 1);
-    let mut bytes = Vec::new();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
     // Drain concurrently to avoid deadlock on full OS pipe buffers.
     let write = async move {
         for chunk in samples.chunks(8192) {
@@ -127,29 +128,86 @@ async fn encode(codec: Compression, samples: &[i16]) -> std::io::Result<Vec<u8>>
         }
         Ok::<_, std::io::Error>(())
     };
-    // FFmpeg sees only fixed flags and raw PCM on stdin. Bound diagnostics
-    // independently, never exposing subprocess details in the HTTP body.
-    let mut stderr = child.stderr.take().unwrap().take(4096);
-    let mut diagnostic = Vec::new();
-    let (written, read, _) = tokio::join!(
-        write,
-        stdout.read_to_end(&mut bytes),
-        stderr.read_to_end(&mut diagnostic)
-    );
+    // A broken stdin often means FFmpeg has a diagnostic to report. Defer
+    // that error until both readers finish, but abort on output overflow
+    // immediately, dropping the kill-on-drop child even if stdin is blocked.
+    let (written, bytes, diagnostic) = tokio::try_join!(
+        async { Ok::<_, io::Error>(write.await) },
+        read_audio(stdout, MAX_BYTES),
+        drain_diagnostic(stderr)
+    )?;
     if !diagnostic.is_empty() {
         tracing::debug!(?codec, stderr = ?String::from_utf8_lossy(&diagnostic), "speech encoder diagnostic");
     }
     written?;
-    read?;
-    if bytes.len() > MAX_BYTES || !child.wait().await?.success() || bytes.is_empty() {
+    if !child.wait().await?.success() || bytes.is_empty() {
         return Err(std::io::Error::other("invalid encoder output"));
     }
     Ok(bytes)
 }
 
+async fn read_audio(mut stdout: impl AsyncRead + Unpin, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    (&mut stdout)
+        .take(limit as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    // Avoid growing a full response buffer just to check the next byte.
+    if bytes.len() == limit && stdout.read(&mut [0]).await? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encoded speech exceeds output limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+async fn drain_diagnostic(mut stderr: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut diagnostic = Vec::with_capacity(MAX_DIAGNOSTIC);
+    (&mut stderr)
+        .take(MAX_DIAGNOSTIC as u64)
+        .read_to_end(&mut diagnostic)
+        .await?;
+    // Keep reading after the retained prefix so the child can always exit.
+    io::copy(&mut stderr, &mut io::sink()).await?;
+    Ok(diagnostic)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verbose_encoder_drains_beyond_pipe_capacity_and_retains_only_prefix() {
+        let (mut tx, rx) = io::duplex(1024);
+        let writer = async move {
+            tx.write_all(&[b'a'; MAX_DIAGNOSTIC]).await.unwrap();
+            for _ in 0..256 {
+                tx.write_all(&[b'b'; 8192]).await.unwrap();
+            }
+        };
+        let (_, diagnostic) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(writer, drain_diagnostic(rx))
+        })
+        .await
+        .unwrap();
+        assert_eq!(diagnostic.unwrap(), vec![b'a'; MAX_DIAGNOSTIC]);
+    }
+
+    #[tokio::test]
+    async fn oversized_audio_fails_without_waiting_for_eof_or_other_pipes() {
+        let (mut tx, rx) = io::duplex(32);
+        tx.write_all(b"12345").await.unwrap();
+        let (_stderr_tx, stderr_rx) = io::duplex(32);
+        let error = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::try_join!(read_audio(rx, 4), drain_diagnostic(stderr_rx))
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(read_audio(&b"1234"[..], 4).await.unwrap(), b"1234");
+    }
 
     async fn request(backend: Arc<dyn SpeechBackend>, format: &str) -> Response {
         let state = SpeechState {
