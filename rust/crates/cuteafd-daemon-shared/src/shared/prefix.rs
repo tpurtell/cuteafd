@@ -149,7 +149,7 @@ impl PrefixArgs {
             host_cache_headroom_bytes: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR,
             host_cache_min_tokens: cuteafd_core::prefix::DEFAULT_HOST_CACHE_MIN_TOKENS,
             prefix_point_gap: 0,
-            prefix_point_boundaries: 0,
+            prefix_point_boundaries: Some(0),
             prefix_points_per_request: 4,
             prefix_partial: Toggle::Off,
             reserve: crate::shared::kv_reserve::ReserveArgs::default(),
