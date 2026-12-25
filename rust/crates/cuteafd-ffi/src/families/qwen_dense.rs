@@ -233,9 +233,19 @@ pub fn validate_record_entry(name: &str, entry: &Value) -> Result<()> {
           ("kv_slots", "int64", "[rows]", "in"), ("kv_cache", "uint8", &cache, "inout"),
           ("query", "bfloat16", &query, "out"), ("gate", "bfloat16", &gate, "out")]
     } else {
-        &[("query", "bfloat16", &query, "in"), ("kv_cache", "uint8", &cache, "in"),
-          ("positions", "int64", "[rows]", "in"), ("page_table", "int32", "[rows|1,table_stride]", "in"),
-          ("out", "bfloat16", &query, "out"), ("scratch", "uint8", "[full_attention_scratch_bytes]", "scratch")]
+        let live_name = name.ends_with("_live");
+        let live_geom = entry["geometry"].get("live_rows").and_then(Value::as_bool).unwrap_or(false);
+        ensure!(live_name == live_geom, "{name}: live_rows suffix/geometry mismatch");
+        if live_name {
+            &[("query", "bfloat16", &query, "in"), ("kv_cache", "uint8", &cache, "in"),
+              ("positions", "int64", "[rows]", "in"), ("page_table", "int32", "[rows|1,table_stride]", "in"),
+              ("out", "bfloat16", &query, "out"), ("scratch", "uint8", "[full_attention_scratch_bytes]", "scratch"),
+              ("live_rows_ptr", "int32", "[1]", "in")]
+        } else {
+            &[("query", "bfloat16", &query, "in"), ("kv_cache", "uint8", &cache, "in"),
+              ("positions", "int64", "[rows]", "in"), ("page_table", "int32", "[rows|1,table_stride]", "in"),
+              ("out", "bfloat16", &query, "out"), ("scratch", "uint8", "[full_attention_scratch_bytes]", "scratch")]
+        }
     };
     let scalars: &[&str] = if writer { &["rows"] } else { &["rows", "table_stride", "splits"] };
     crate::programs::validate_integer_record_operands(name, entry, operands, scalars)
@@ -531,6 +541,53 @@ mod tests {
                 assert!(validate_record_entry(&reader_name, &bad_chunk).is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_decode_live_integer_reader_requires_trailing_live_rows_ptr_and_matching_geometry() -> Result<()> {
+        let format = GqaRowIntKvLayout::I8I4;
+        let row = format.record_bytes(4, 256, 256);
+        let entry = json!({
+            "geometry": { "kv_format": "i8:i4", "max_rows": 128, "live_rows": true },
+            "pointers": [
+                {"name": "query", "dtype": "bfloat16", "shape": "[rows,24,256]", "role": "in"},
+                {"name": "kv_cache", "dtype": "uint8", "shape": format!("[record_slots,{row}]"), "role": "in"},
+                {"name": "positions", "dtype": "int64", "shape": "[rows]", "role": "in"},
+                {"name": "page_table", "dtype": "int32", "shape": "[rows|1,table_stride]", "role": "in"},
+                {"name": "out", "dtype": "bfloat16", "shape": "[rows,24,256]", "role": "out"},
+                {"name": "scratch", "dtype": "uint8", "shape": "[full_attention_scratch_bytes]", "role": "scratch"},
+                {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"}
+            ],
+            "scalars": [
+                {"name": "rows", "type": "int32"},
+                {"name": "table_stride", "type": "int32"},
+                {"name": "splits", "type": "int32"}
+            ]
+        });
+        let name = "qwen38_full_gqa_kv_i8_i4_m128_live";
+        validate_record_entry(name, &entry)?;
+
+        // Missing live_rows_ptr fails.
+        let mut missing_ptr = entry.clone();
+        missing_ptr["pointers"].as_array_mut().unwrap().pop();
+        assert!(validate_record_entry(name, &missing_ptr).is_err());
+
+        // Wrong live_rows_ptr dtype/shape/role/name fails.
+        for (field, wrong) in [("name", "bad"), ("dtype", "int64"), ("shape", "[rows]"), ("role", "out")] {
+            let mut bad_ptr = entry.clone();
+            bad_ptr["pointers"][6][field] = wrong.into();
+            assert!(validate_record_entry(name, &bad_ptr).is_err(), "{field}");
+        }
+
+        // Suffix/geometry mismatch fails in both directions.
+        let mut missing_geom = entry.clone();
+        missing_geom["geometry"].as_object_mut().unwrap().remove("live_rows");
+        assert!(validate_record_entry(name, &missing_geom).is_err());
+        let mut false_geom = entry.clone();
+        false_geom["geometry"]["live_rows"] = false.into();
+        assert!(validate_record_entry(name, &false_geom).is_err());
+        assert!(validate_record_entry("qwen38_full_gqa_kv_i8_i4_m128", &entry).is_err());
         Ok(())
     }
 }
