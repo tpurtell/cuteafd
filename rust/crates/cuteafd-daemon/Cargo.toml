@@ -17,6 +17,7 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "cuteafd-daemon-sh
 # Test-only request-local fault hooks (#1817, src/shared/fault.rs) for WIP
 # hardware checks via CUTEAFD_WIP_CARGO_FEATURES; release builds refuse dev-*.
 dev-fault-hooks = ["cuteafd-loader-placement/dev-fault-hooks", "cuteafd-daemon-shared/dev-fault-hooks"]
+dev-glmf-fitq2 = ["cuteafd-loader-glm5-flash/dev-glmf-fitq2"]
 # Private opt-in RHT-128 (`i4mr`) candidate engine constructors for hardware
 # qualification (#493); disabled unless explicitly requested via --features.
 bms-rht128-candidate = [

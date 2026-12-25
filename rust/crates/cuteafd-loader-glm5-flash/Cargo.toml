@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+dev-glmf-fitq2 = []
 test-support = ["cuteafd-loader-plan/test-support"]
 
 [dependencies]

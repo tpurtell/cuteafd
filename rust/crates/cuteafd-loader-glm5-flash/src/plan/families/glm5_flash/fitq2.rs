@@ -23,6 +23,82 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod mtp;
 
+/// Only qualification WIP builds may submit the staged target to the server solver.
+pub const PRIVATE_SERVER: bool = cfg!(feature = "dev-glmf-fitq2");
+
+pub fn validate_geometry(cfg: &GlmNextConfig) -> Result<()> {
+    let g = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    ensure!(
+        cfg.layers == g.layers as usize
+            && cfg.hidden == g.hidden as usize
+            && cfg.experts == g.experts as usize
+            && cfg.topk == g.topk as usize
+            && cfg.moe_intermediate == g.intermediate as usize
+            && Some(cfg.swiglu_limit) == g.swiglu_limit().map(f64::from),
+        "expected native GLM Flash geometry for the FITQ package"
+    );
+    Ok(())
+}
+
+pub(crate) fn admit_local(
+    view: &CheckpointView,
+    input: crate::placement::families::glm5_flash::GlmfInputs<'_>,
+    sms: usize,
+    options: &cuteafd_loader_plan::plan::layout::LayoutOptions,
+    process: crate::placement::families::glm5_flash::admission::ProcessOwners,
+) -> Result<crate::placement::families::glm5_flash::admission::AdmittedGlmf> {
+    use crate::placement::families::glm5_flash::admission::fitq2::{Rtx, admit_rtx};
+    use cuteafd_loader_io::Exl3Codebook;
+    use cuteafd_loader_placement::{
+        placement::rtx_onboard::package_ships_a8,
+        serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout, exl3_rtx_output_bytes},
+    };
+
+    validate_geometry(input.cfg)?;
+    let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    let programs = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
+    let book = Exl3Codebook::FitqF32;
+    let name = book.package_name(geometry.family().context("GLM Flash family")?, programs.bits());
+    let package = cuteafd_loader_plan::plan::fitq_bank::package_root_beside(
+        options.workspace_manifest.as_deref().unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")),
+        &name,
+    )?.join("rtx-tp2");
+    let prefill = options.fitq_prefill.routed_for(Some(book), package_ships_a8(&package)?)?;
+    let policy = programs.rtx(prefill, options.fitq_decode.opt_in().routed);
+    let rows = crate::serving_capacity::glmf_expert_rows(input.prefill_rows, input.decode_rows);
+    let capacities = policy.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), usize::try_from(rows)?)?;
+    let codes = fitq2_layer_codes(view)?.into_values().flatten().collect::<BTreeSet<_>>();
+    let layout = cuteafd_loader_plan::plan::fitq_bank::RoutedLayout {
+        geometry, width: input.cfg.moe_intermediate / 2, experts: input.cfg.experts,
+        routed: programs, spark: false,
+    };
+    let mut order = cuteafd_loader_plan::plan::fitq_bank::TileOrder::default();
+    let mut manifests = Vec::new();
+    for &capacity in &capacities {
+        let meta = layout.check_installed(&package, &policy.export(capacity), capacity,
+            policy.slot_kernel(capacity), &mut order)?;
+        policy.check_export(capacity, &meta)?;
+        policy.check_codes(capacity, &meta, codes.iter().copied())?;
+        manifests.push(meta);
+    }
+    ensure!(order.get() == Some(ExpertTileOrder::InputMajor), "GLM Flash requires input-major FITQ");
+    let physical = Exl3WorkspaceLayout::from_manifests_with_align(
+        &manifests, !geometry.exl3_bf16_input(), Exl3Epilogue::Sum,
+        Exl3WorkspaceAlign::for_rtx_geometry(geometry),
+    )?;
+    let mut requests = Exl3WorkspaceLayout::rtx_receipts(
+        physical.owners.iter().map(|owner| (owner.name.as_str(), owner.bytes)), &capacities,
+    )?;
+    requests.push(("output".into(), exl3_rtx_output_bytes(rows, input.cfg.hidden as u64)?));
+    let rtx = Rtx {
+        devices: &[0, 1],
+        policy,
+        requests: requests.into_iter().map(|(name, n)| Ok((name, usize::try_from(n)?))).collect::<Result<_>>()?,
+        int8_codes: codes.into_iter().collect(),
+    };
+    Ok(admit_rtx(view, input, sms, rtx, process)?.0)
+}
+
 pub const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
 pub const HEAD: &str = "lm_head.weight";
 
@@ -1538,6 +1614,69 @@ pub fn generate_fixture_with_dense_codes(
 mod tests {
     use super::*;
     use cuteafd_loader_plan::plan::{PlanInput, PlanOptions, render};
+
+    #[test]
+    fn glmf_fitq2_nextn_request_stays_staging_only() -> Result<()> {
+        use cuteafd_loader_plan::plan::{ExpertPlacement, layout::LayoutOptions, spec::DraftOwnership};
+        let dir = tempfile::tempdir()?;
+        generate_mtp_checkpoint(dir.path(), "fq6")?;
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        let options = PlanOptions {
+            placement: ExpertPlacement::Local,
+            draft_ownership: Some(DraftOwnership::NativeMtp),
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2],
+                glmf_drafter_disabled: true,
+                decode_graphs: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let report = input.plan(&options)?;
+        assert!(!report.executable() && !report.wip_launchable());
+        assert!(report.memory_layout.is_none());
+        assert!(report.fitq2.unwrap().resident_accounting.is_some());
+        Ok(())
+    }
+
+    #[cfg(feature = "dev-glmf-fitq2")]
+    #[test]
+    #[ignore = "mounted GLM Flash FITQ TP2 checkpoint and installed coordinator exports"]
+    fn glmf_fitq2_mounted_deployment_is_wip_only() -> Result<()> {
+        use cuteafd_loader_plan::plan::{
+            ExpertPlacement, MediaMode, deployment::{DeploymentOptions, DeploymentSpec},
+            layout::LayoutOptions, spec::DraftOwnership, testing::BudgetedPlanInput,
+        };
+        let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_TEST_GLMF_FITQ2_PACKAGE")?);
+        let input = BudgetedPlanInput::open_with_families(&snapshot, crate::FAMILIES)?;
+        let mut options = PlanOptions {
+            placement: ExpertPlacement::Local,
+            draft_ownership: Some(DraftOwnership::None),
+            vision: MediaMode::Off,
+            audio: MediaMode::Off,
+            decode_rows: Some(64),
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2],
+                head_split: true,
+                glmf_drafter_disabled: true,
+                decode_graphs: true,
+                workspace_manifest: Some(std::env::var("CUTEAFD_DEPLOYMENT_TEST_PROGRAMS")?.into()),
+                fitq_prefill: "core:int8,rtx:exact".parse().unwrap(),
+                fitq_decode: "exact".parse().unwrap(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let report = input.plan_spark_count(&options, 0, Some(0))?;
+        assert!(!report.executable() && report.wip_launchable(), "{:?}", report.hints);
+        let launch = DeploymentOptions { rtx_gpus: 2, speculator: "off".into(), ..Default::default() };
+        let spec = DeploymentSpec::from_report(&report, &launch)?;
+        assert!(spec.wip_launchable && !spec.executable && spec.spark_roles.is_empty());
+        assert_eq!(report.onboard_layers, Some(report.spec.as_ref().unwrap().moe_layers()));
+        options.layout.as_mut().unwrap().glmf_drafter_disabled = false;
+        assert!(!input.plan(&options)?.wip_launchable());
+        Ok(())
+    }
 
     #[test]
     fn glmf_fitq2_rejects_wrong_mla_shapes() -> Result<()> {
