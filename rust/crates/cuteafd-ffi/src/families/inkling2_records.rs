@@ -153,13 +153,25 @@ impl BmsGeometry {
             channels: layout.channels(kv_heads, 128, 128), kv_heads, heads })
     }
 
-    /// Native Inkling BMS readers retain the same split partial and LSE
-    /// extents as their K1 peers. The direct prefill has one 1 KiB dummy
-    /// scratch binding rather than allocating decode partials per prefill row.
+    /// Two 128-row queues of 8 splits plus a half-stripe of 32 splits.
+    /// The queue headers and panel decision round up to 9 KiB. Partial
+    /// vectors and log-sum-exp values reuse the same slots across waves.
+    pub fn prefill_scratch(self) -> usize {
+        9 * 1024 + 4096 * self.heads * (128 * 4 + 4)
+    }
+
+    pub fn validate_split_prefill(geometry: &Value) -> Result<()> {
+        ensure!(geometry["split_prefill"] == true && geometry["split_window_rows"] == 128
+            && geometry["split_parallel_stripes"] == 2 && geometry["runtime_sm_count"] == true
+            && geometry["max_splits"] == 32 && geometry["split_chunk"] == 512,
+            "Inkling BMS split prefill plan differs");
+        Ok(())
+    }
+
     pub fn attention_scratch(self, route: &str, capacity: usize) -> Result<u64> {
         match (route, capacity) {
             ("decode", 64 | 128) => Ok((capacity * 32 * self.heads * (128 * 4 + 4)) as u64),
-            ("prefill", 4096) => Ok(1024),
+            ("prefill", 4096) => Ok(self.prefill_scratch() as u64),
             _ => anyhow::bail!("Inkling BMS reader scratch capacity differs"),
         }
     }
@@ -210,15 +222,19 @@ fn validate_bms_entry(name: &str, entry: &Value, core: &str, mini: bool, parts: 
         ensure!(match route { "prefill" => capacity == 4096, "decode" => matches!(capacity,64|128), _ => false },
             "{name}: unsupported BMS reader route/capacity");
         let decode = route == "decode";
+        if !decode {
+            BmsGeometry::validate_split_prefill(geometry)?;
+            ensure!(entry["params"]["split_prefill"] == true, "{name}: missing split prefill parameter");
+        }
         ensure!(entry["op"] == "attention" && entry["capacity_rows"] == capacity && geometry["max_rows"] == capacity
             && geometry["kind"] == "global" && geometry["route"] == route && geometry["cache_abi"] == 2
             && geometry["scale_offset"] == 0 && geometry["heads"] == g.heads
             && geometry["kv_heads"] == g.kv_heads && geometry["head_dim"] == 128
             && geometry["record_elems"] == 2*g.kv_heads*128 && geometry["ring_rows"] == 1088
             && geometry["extent"] == 1024 && geometry["window"] == 0 && geometry["sinks"] == "per_row_head"
-            && geometry["runtime_sm_count"] == decode
-            && geometry["max_splits"] == if decode { 32 } else { 1 }
-            && geometry["split_chunk"] == if decode { 512 } else { 0 }
+            && geometry["runtime_sm_count"] == true
+            && geometry["max_splits"] == 32
+            && geometry["split_chunk"] == 512
             && geometry["rows_per_cta"] == if decode { 1 } else if mini { 21 } else { 10 },
             "{name}: BMS biased-sink reader geometry/capacity differs");
         let scratch = entry["scratch_bytes_at_capacity"].as_object().context("Inkling BMS reader scratch manifest")?;
@@ -228,7 +244,7 @@ fn validate_bms_entry(name: &str, entry: &Value, core: &str, mini: bool, parts: 
             ("page_table","int32","[tables,table_stride]","in"), ("table_indices","int32","[rows]","in"),
             ("seq_first","int32","[rows]","in"), ("tile_rows","int32","[tiles]","in"), ("rel","bfloat16",&rel,"in"),
             ("sinks","float32",&sinks,"in"), ("out","bfloat16",&q,"out"), ("scratch","uint8","[attention_scratch_bytes]","scratch")];
-        // The native table appends cudaDevAttr SM count for the split decode only.
+        // The native table appends cudaDevAttr SM count for both split routes.
         scalars = &[("rows","int32"), ("table_stride","int32"), ("tiles","int32")];
     } else {
         let from_rows = core == format!("bms_seal_from_kv_{tag}");
