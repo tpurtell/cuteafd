@@ -169,6 +169,40 @@ fn fold(events: &[Value]) -> Value {
 }
 
 #[tokio::test]
+async fn omitted_thinking_keeps_signatures_and_usage_in_json_and_sse() {
+    for kind in ["enabled", "adaptive", "between_tools", "disabled"] {
+        let script = vec![
+            TurnEvent::ReasoningDelta { text: "private plan".into() },
+            TurnEvent::ReasoningDelta { text: "private details".into() },
+            TurnEvent::ReasoningSignature { signature: "upstream".into() },
+            text("answer"),
+            usage_event(5, 0, 0, 8, 6),
+            done(StopReason::EndTurn),
+        ];
+        let (app, _) = router(vec![script.clone(), script]);
+        for stream in [false, true] {
+            let mut value = prompt(stream);
+            value["thinking"] = json!({"type":kind,"display":"omitted"});
+            let (status, _, body) = wire(app.clone(), request(value)).await;
+            assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+            assert!(!body.contains("private"));
+            assert!(!body.contains("thinking_delta"));
+            let message = if stream {
+                fold(&frames(&body))
+            } else {
+                serde_json::from_str(&body).unwrap()
+            };
+            assert_eq!(message["content"], json!([
+                {"type":"thinking","thinking":"","signature":"upstream"},
+                {"type":"text","text":"answer"}
+            ]));
+            assert_eq!(message["usage"]["output_tokens"], 8);
+            assert_eq!(message["usage"]["output_tokens_details"]["thinking_tokens"], 6);
+        }
+    }
+}
+
+#[tokio::test]
 async fn thinking_signature_and_parallel_tools_round_trip() {
     let script = vec![
         TurnEvent::ReasoningDelta {
@@ -925,6 +959,15 @@ async fn errors_before_first_event_and_mid_stream() {
 
 #[tokio::test(start_paused = true)]
 async fn initial_silence_keeps_stream_live_and_drop_cancels() {
+    check_keepalive(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn omitted_reasoning_keeps_stream_live_and_drop_cancels() {
+    check_keepalive(true).await;
+}
+
+async fn check_keepalive(omitted: bool) {
     use futures::StreamExt;
     use gateway::backend::{Backend, BackendCapabilities, ModelInfo, TurnStream};
     use std::sync::{
@@ -940,6 +983,7 @@ async fn initial_silence_keeps_stream_live_and_drop_cancels() {
         }
     }
     struct Delayed {
+        omitted: bool,
         release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         cancelled: Arc<AtomicBool>,
     }
@@ -954,11 +998,18 @@ async fn initial_silence_keeps_stream_live_and_drop_cancels() {
             Vec::new()
         }
         fn start(&self, _: TurnRequest) -> BoxFuture<'static, Result<TurnStream, GatewayError>> {
+            let omitted = self.omitted;
             let release = self.release.lock().unwrap().take().unwrap();
             let cancel = Cancel(self.cancelled.clone());
             Box::pin(async move {
                 let stream: TurnStream = Box::pin(async_stream::stream! {
                     let _cancel = cancel;
+                    if omitted {
+                        for _ in 0..9 {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                            yield Ok(TurnEvent::ReasoningDelta { text: "private".into() });
+                        }
+                    }
                     let _ = release.await;
                     yield Ok(text("after silence"));
                     yield Ok(done(StopReason::EndTurn));
@@ -974,14 +1025,19 @@ async fn initial_silence_keeps_stream_live_and_drop_cancels() {
         let (release, receiver) = tokio::sync::oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let backend = Delayed {
+            omitted,
             release: Mutex::new(Some(receiver)),
             cancelled: cancelled.clone(),
         };
         let mut models = ModelMap::single("served-model");
         models.accept_any = true;
         let app = gateway::router(Arc::new(Gateway::new(Arc::new(backend), models)));
+        let mut value = prompt(true);
+        if omitted {
+            value["thinking"] = json!({"type":"adaptive","display":"omitted"});
+        }
         let response =
-            tokio::time::timeout(Duration::from_secs(10), app.oneshot(request(prompt(true))))
+            tokio::time::timeout(Duration::from_secs(10), app.oneshot(request(value)))
                 .await
                 .expect("headers must not wait for a model token")
                 .unwrap();
@@ -998,23 +1054,32 @@ async fn initial_silence_keeps_stream_live_and_drop_cancels() {
                 kind
             );
         }
+        if omitted {
+            let bytes = body.next().await.unwrap().unwrap();
+            let start = std::str::from_utf8(&bytes).unwrap();
+            assert!(!start.contains("private"));
+            assert_eq!(frames(start)[0]["type"], "content_block_start");
+        }
         if complete {
-            let bytes = tokio::time::timeout(Duration::from_secs(60), body.next())
-                .await
-                .expect("silent backend must receive a keepalive")
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                frames(std::str::from_utf8(&bytes).unwrap())[0]["type"],
-                "ping"
-            );
+            for _ in 0..2 {
+                let since = tokio::time::Instant::now();
+                let bytes = tokio::time::timeout(Duration::from_secs(16), body.next())
+                    .await
+                    .expect("wire silence must trigger a keepalive")
+                    .unwrap()
+                    .unwrap();
+                assert!(since.elapsed() >= Duration::from_secs(15));
+                assert_eq!(frames(std::str::from_utf8(&bytes).unwrap()), [json!({"type":"ping"})]);
+            }
             release.send(()).unwrap();
             let mut remaining = String::new();
             while let Some(bytes) = body.next().await {
                 remaining.push_str(std::str::from_utf8(&bytes.unwrap()).unwrap());
             }
             let events = frames(&remaining);
-            assert_eq!(events[1]["delta"]["text"], "after silence");
+            assert!(!remaining.contains("private"));
+            assert!(!remaining.contains("thinking_delta"));
+            assert!(events.iter().any(|event| event["delta"]["text"] == "after silence"));
             assert_eq!(events.last().unwrap()["type"], "message_stop");
         }
         drop(body);
@@ -1152,6 +1217,7 @@ impl gateway::SearchProvider for Search {
 #[tokio::test]
 async fn hosted_search_loop_and_round_trip() {
     let first = vec![
+        TurnEvent::ReasoningDelta { text: "search plan".into() },
         text("searching"),
         TurnEvent::ToolCallStart {
             index: 0,
@@ -1173,15 +1239,20 @@ async fn hosted_search_loop_and_round_trip() {
         Gateway::new(Arc::new(backend.clone()), models).with_search(Arc::new(Search)),
     ));
     let mut value = prompt(true);
+    value["thinking"] = json!({"type":"adaptive","display":"omitted"});
     value["tools"] = json!([{"type":"web_search_20250305","name":"web_search"}]);
     let (status, _, body) = wire(app, request(value)).await;
     assert_eq!(status, StatusCode::OK);
     let result = fold(&frames(&body));
-    assert_eq!(result["content"][1]["type"], "server_tool_use");
-    assert_eq!(result["content"][2]["type"], "web_search_tool_result");
+    assert!(!body.contains("search plan"));
+    assert_eq!(result["content"][0]["signature"], super::render::thinking_signature(""));
+    assert_eq!(result["content"][1]["text"], "searching");
+    assert!(backend.turns()[1].items.iter().any(|item| matches!(item, Item::Reasoning { text, .. } if text == "search plan")));
+    assert_eq!(result["content"][2]["type"], "server_tool_use");
+    assert_eq!(result["content"][3]["type"], "web_search_tool_result");
     assert_eq!(
-        result["content"][1]["id"],
-        result["content"][2]["tool_use_id"]
+        result["content"][2]["id"],
+        result["content"][3]["tool_use_id"]
     );
     assert_eq!(result["usage"]["server_tool_use"]["web_search_requests"], 1);
     let value = json!({"model":"m","messages":[{"role":"assistant","content":result["content"]}]});
@@ -1192,7 +1263,7 @@ async fn hosted_search_loop_and_round_trip() {
 
 #[test]
 fn hosted_error_and_backend_signature() {
-    let mut r = super::render::Renderer::new("m".into());
+    let mut r = super::render::Renderer::new("m".into(), true);
     r.push(TurnEvent::ReasoningDelta { text: "r".into() })
         .unwrap();
     r.push(TurnEvent::ReasoningSignature {
