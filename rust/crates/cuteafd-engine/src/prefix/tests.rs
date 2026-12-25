@@ -23,6 +23,7 @@ use super::cache::Captured;
 
 include!("media_tests.rs");
 include!("plan_tests.rs");
+include!("shared_start_tests.rs");
 
 const ROWS: usize = 4; // page rows
 const RING: usize = 16; // ring slots per sequence

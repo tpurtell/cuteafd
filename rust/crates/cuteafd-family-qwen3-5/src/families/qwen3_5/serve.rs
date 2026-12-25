@@ -259,6 +259,7 @@ impl<'e, 'a> Backend<'a> for DenseBackend<'e, 'a> {
         scheduler::Geometry { family: "qwen3_5", vocab_size: engine.cfg.vocab, max_context: engine.cfg.max_context,
             slots: engine.slot_count(), prefill_rows: prefill_unit_rows(self.drafter.is_some()), decode_rows: engine.decode_rows() }
     }
+    fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::CHATML_USER) }
     fn library(&self) -> &'a NativeLibrary { self.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
     fn prefix_cache(&self, args: &PrefixArgs, _lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>>)> {

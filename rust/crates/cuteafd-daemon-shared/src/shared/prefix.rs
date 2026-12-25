@@ -70,10 +70,12 @@ pub struct PrefixArgs {
     #[arg(long, env = "CUTEAFD_PREFIX_POINT_GAP", default_value_t = 0)]
     pub prefix_point_gap: usize,
     /// Intermediate snapshot points at the last N message boundaries of the rendered prompt
-    /// (before the generation prompt, before the last message, ...; 0 = none, e.g. 2).
-    #[arg(long, env = "CUTEAFD_PREFIX_POINT_BOUNDARIES", default_value_t = 0)]
-    pub prefix_point_boundaries: usize,
-    /// Most intermediate points per prompt (the deepest are kept).
+    /// (before the generation prompt, before the last message, ...; unset = none, e.g. 2).
+    /// A family that names its user header also keeps the start of the first user message (the
+    /// end of tools and system prompt, from 1024 tokens on). An explicit 0 turns both off.
+    #[arg(long, env = "CUTEAFD_PREFIX_POINT_BOUNDARIES")]
+    pub prefix_point_boundaries: Option<usize>,
+    /// Most intermediate points per prompt: the shared start, then the deepest (0 = none).
     #[arg(long, env = "CUTEAFD_PREFIX_POINTS_PER_REQUEST", default_value_t = 4)]
     pub prefix_points_per_request: usize,
     /// Partial reuse: MiMo replays the SWA window before the aligned common prefix
@@ -210,8 +212,15 @@ impl PrefixArgs {
     }
 
     pub fn points(&self) -> PointPolicy {
-        PointPolicy { gap: self.prefix_point_gap, boundaries: self.prefix_point_boundaries,
+        PointPolicy { gap: self.prefix_point_gap, boundaries: self.prefix_point_boundaries.unwrap_or(0),
             per_request: self.prefix_points_per_request }
+    }
+
+    /// Where the first user message starts, unless `--prefix-point-boundaries 0` asks for the
+    /// prompt-end and turn-end snapshots only.
+    pub fn shared_start(&self, tokens: &[u32], user_header: &[u32]) -> Option<usize> {
+        if self.prefix_point_boundaries == Some(0) { return None; }
+        cuteafd_engine::prefix::first_header(tokens, user_header)
     }
 
     /// Carve embedding-cache bytes in addition to the usual host-prefix headroom.
@@ -357,6 +366,22 @@ pub fn marker_ids(snapshot: &std::path::Path, markers: &[&str]) -> Result<Vec<u3
     Ok(cuteafd_loader_io::cached_tokenizer(snapshot)?.added_token_ids(markers))
 }
 
+/// How the checkpoints' chat templates open a user message: control token, role name.
+pub const CHATML_USER: (&str, &str) = ("<|im_start|>", "user");
+pub const HY4_USER: (&str, &str) = ("<｜hy_start:opensource｜>", "user");
+
+/// Token ids that open a message of `role`: the chat template's `control` token and the role's
+/// name. Request text can spell the control token but never encodes to its id, so these ids
+/// only match headers the template wrote.
+pub fn header_ids(snapshot: &std::path::Path, (control, role): (&str, &str)) -> Result<Vec<u32>> {
+    let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot)?;
+    let ids = tokenizer.encode_ids(&format!("{control}{role}"))?;
+    let first = tokenizer.added_token_ids(&[control]);
+    anyhow::ensure!(first.len() == 1 && ids.len() > 1 && ids[0] == first[0],
+        "{control:?} is not a control token of this checkpoint");
+    Ok(ids)
+}
+
 /// Positions of any of `markers` in `tokens` (message boundaries, in order).
 pub fn boundaries(tokens: &[u32], markers: &[u32]) -> Vec<usize> {
     tokens.iter().enumerate().filter(|(_, t)| markers.contains(t)).map(|(i, _)| i).collect()
@@ -390,6 +415,9 @@ pub fn view(buffer: CuteafdDeviceBuffer, offset: usize, bytes: usize) -> Result<
         "view {offset}+{bytes} past a {}-byte buffer", buffer.bytes);
     Ok(CuteafdDeviceBuffer { ptr: buffer.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes, ..buffer })
 }
+
+#[cfg(test)]
+mod user_start_tests;
 
 #[cfg(test)]
 mod tests {
@@ -449,6 +477,14 @@ mod tests {
         assert_eq!(Cli::parse_from(["serve", "--host-cache-evict-tokens", "0"]).prefix.host_cache_evict_tokens, 0);
         assert_eq!(cli.prefix.prefix_partial, Toggle::Off);
         assert_eq!(cli.prefix.points(), PointPolicy { gap: 0, boundaries: 0, per_request: 4 });
+        // The shared start needs a named header and no option; an explicit 0 turns it off.
+        let tokens = [7, 5, 1, 7, 3, 2];
+        assert_eq!(cli.prefix.shared_start(&tokens, &[7, 3]), Some(3));
+        assert_eq!(cli.prefix.shared_start(&tokens, &[]), None);
+        for (boundaries, start) in [("0", None), ("1", Some(3))] {
+            let cli = Cli::parse_from(["serve", "--prefix-point-boundaries", boundaries]);
+            assert_eq!(cli.prefix.shared_start(&tokens, &[7, 3]), start);
+        }
         let cli = Cli::parse_from(["serve", "--prefix-partial", "on", "--prefix-point-gap", "8192",
             "--prefix-point-boundaries", "2"]);
         assert_eq!(cli.prefix.points(), PointPolicy { gap: 8192, boundaries: 2, per_request: 4 });

@@ -1829,9 +1829,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// directly: the host cache then reclaims unpinned slabs in its normal order.
     fn host_pressure_victim(&self, incoming: EntryId) -> Option<EntryId> {
         let host = self.host.as_ref()?;
-        let tokens = &self.entries.get(&incoming)?.tokens;
+        let Entry { tokens, pages: own, .. } = self.entries.get(&incoming)?;
+        let own: std::collections::HashSet<u32> = own.iter().copied().collect();
         // A page reference not owned by a retained or queued entry belongs to
-        // a live placement (or quarantine); conservatively leave it alone.
+        // a live placement (or quarantine); conservatively leave it alone. Pages the incoming
+        // snapshot holds too say nothing: its own request is live on them, and conversations
+        // behind one shared start all have them (#1298).
         let mut held = BTreeMap::<u32, u32>::new();
         for entry in self.entries.values().chain(self.pending.iter().map(|p| &p.entry)) {
             for &page in &entry.pages { *held.entry(page).or_default() += 1; }
@@ -1840,7 +1843,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             && entry.ticket.is_none() && entry.mark.is_none()
             && entry.host_mark.is_some_and(|key| host.singly_pinned(key))
             && !tokens.starts_with(&entry.tokens)
-            && entry.pages.iter().all(|page| self.pool.refs(*page) == held[page]))
+            && entry.pages.iter().all(|page| own.contains(page) || self.pool.refs(*page) == held[page]))
             .min_by_key(|(&id, entry)| {
                 let ancestor = self.entries.values().any(|other| other.len() > entry.len()
                     && other.tokens.starts_with(&entry.tokens));

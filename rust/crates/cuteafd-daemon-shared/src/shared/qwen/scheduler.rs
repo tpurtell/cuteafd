@@ -115,6 +115,10 @@ pub trait Backend<'a> {
     /// whose verify waves hold fewer rows per sequence return their limit.
     fn max_verify_rows_per_sequence(&self) -> Option<usize> { None }
     fn message_starts(&self) -> &[&str] { &MESSAGE_STARTS }
+    /// How the chat template opens a user message: its control token and the role's name.
+    /// Naming it keeps a snapshot of everything before the first one (tools and system prompt)
+    /// for other conversations. `None`: not checked for this family, nothing changes.
+    fn user_header(&self) -> Option<(&str, &str)> { None }
     fn library(&self) -> &'a NativeLibrary;
     fn profile(&self) -> &RefCell<[f64; 2]>;
     /// Observe the scheduler's sole selector before readiness. Families whose
@@ -941,7 +945,7 @@ mod readiness_tests {
         assert!(open_draft_point(&plan, 0, boundary, true));
         assert!(!open_draft_point(&plan, 0, boundary, false));
         assert!(!open_draft_point(&plan, 1, tokens.len(), true));
-        for fragment in ["prefix.points()", "finish_point(", "retain_prompt(", "SnapshotKind::Turn"] {
+        for fragment in ["prefix.points()", "prefix.shared_start(", "plan_shared_points(", "finish_point(", "retain_prompt(", "SnapshotKind::Turn"] {
             assert!(source.contains(fragment), "scheduler lost {fragment}");
         }
         Ok(())
@@ -1268,7 +1272,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     // Publish readiness only after all fallible scheduler-owned startup work.
     let gpu_turn = media.encoder().gpu_turn();
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
-    let (family, mut cache, markers, mut grammars, tokenizer, mut selector, mut shared, mut trace, mut prefills, mut reserve, runtime) = initialize(|| {
+    let (family, mut cache, markers, user_header, mut grammars, tokenizer, mut selector, mut shared, mut trace, mut prefills, mut reserve, runtime) = initialize(|| {
         let (family, cache) = engine.prefix_cache(prefix, max_sequences)?;
         if streamed_scoring {
             if !console::is_sidecar_scope() {
@@ -1276,6 +1280,8 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             }
         }
         let markers = crate::shared::prefix::marker_ids(snapshot, engine.message_starts())?;
+        let user_header = engine.user_header().map(|header| crate::shared::prefix::header_ids(snapshot, header))
+            .transpose()?.unwrap_or_default();
         let grammars = crate::shared::constraints::Compiler::with_vocab(
             engine.library(), snapshot.join("tokenizer.json"), geometry.vocab_size, eos);
         let cache = cache;
@@ -1291,7 +1297,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         let prefills = prefill_queue::<B::Placement, B::Draft>(decode_share)?;
         let reserve = Reserve::new(prefix.reserve.config(geometry.max_context)?, cache.pool().page_rows());
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        Ok((family, cache, markers, grammars, tokenizer, selector, shared, trace, prefills, reserve, runtime))
+        Ok((family, cache, markers, user_header, grammars, tokenizer, selector, shared, trace, prefills, reserve, runtime))
     }, initialized)?;
     let mut free_slots: Vec<i32> = (0..geometry.slots as i32).rev().collect();
     let mut active: Vec<Active<'_, B::Placement, B::Draft>> = Vec::new();
@@ -1541,13 +1547,17 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     host = source.host, "prefix cache hit");
             }
             // A cold probe keeps the same chunk plan (identical numerics); it only skips the captures.
+            let first_user = prefix.shared_start(&tokens, &user_header);
             let plan = if cache.enabled() {
-                cuteafd_engine::prefix::plan_media_points(resume, tokens.len(), geometry.prefill_rows,
-                    &crate::shared::prefix::boundaries(&tokens, &markers), family.capture_reach(),
+                cuteafd_engine::prefix::plan_shared_points(resume, tokens.len(), geometry.prefill_rows,
+                    &crate::shared::prefix::boundaries(&tokens, &markers), first_user, family.capture_reach(),
                     prefix.prefix_cache_min_tokens, prefix.points(), keys.spans())
             } else {
-                cuteafd_engine::prefix::plan_points(resume, tokens.len(), geometry.prefill_rows, &[], 0, 0,
-                    PointPolicy { gap: 0, boundaries: 0, per_request: 0 })
+                // Cut at the shared start as with the cache on. The other points and their cuts
+                // (dense Qwen's in front of the answer) need the cache, so results can differ.
+                PointPlan { points: Vec::new(), ..cuteafd_engine::prefix::plan_shared_points(resume, tokens.len(),
+                    geometry.prefill_rows, &[], first_user, 0, prefix.prefix_cache_min_tokens,
+                    PointPolicy { gap: 0, boundaries: 0, ..prefix.points() }, keys.spans()) }
             };
             // A whole-prompt hit brings its first token's logits: nothing to prefill.
             let logits = admitted.after.and_then(|after| after.logits).map(|logits| logits.to_vec());

@@ -4786,6 +4786,15 @@ def test_hy4_flash_fitq_plans_and_serves_one_engram_source(tmp_path: Path, keys:
     assert f"Engram tables: {source[0]}@{source[1]}" in result.stdout
 
 
+def test_hy4_flash_can_turn_the_shared_start_snapshot_off(tmp_path: Path) -> None:
+    """#1298: unset leaves the server's default (on); 0 reaches it."""
+    own = {"engram_fp8": {"format": "fp8"}}
+    for name, key, passed in (("unset", "", None), ("off", "PREFIX_POINT_BOUNDARIES=0\n", "0")):
+        result = _family_launch_result(tmp_path / name, HY4F_FITQ_CONFIG, "test/hy41f-fitq", HY4F_KEYS + key, addendum=own)
+        assert result.returncode == 0, result.stderr
+        assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
+
+
 def test_hy4_flash_fitq_with_its_own_fp8_tables_starts_without_a_second_checkpoint(tmp_path: Path) -> None:
     """#1237: nothing else is downloaded, and naming another source is an error."""
     own = {"engram_fp8": {"format": "fp8"}}
