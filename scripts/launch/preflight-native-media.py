@@ -17,6 +17,10 @@ REQUIRED = {
     'pcm-audio': ('PCM audio AOT', 'AUDIO_AOT', 'AUDIO', (
         'cuteafd_pcm_create', '_mlir_cuteafd_audio_pcm_causal_conv7_h256_cuda_init',
     )),
+    'qwen3-asr': ('Qwen3-ASR native runtime', 'QWEN3_ASR', 'SIDECAR_ASR', (
+        'cuteafd_qwen3_asr_audio_required',
+        'cuteafd_qwen3_asr_decoder_required',
+    )),
 }
 
 

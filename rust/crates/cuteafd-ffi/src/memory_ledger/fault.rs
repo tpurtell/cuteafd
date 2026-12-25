@@ -633,6 +633,14 @@ pub fn device_memory_observer(device: i32) -> anyhow::Result<Option<(usize, usiz
     Ok(Some((free, total, observer)))
 }
 
+/// Whether a CUDA runtime/driver error code permanently poisons the shared CUDA context
+/// (`cudaErrorIllegalAddress`, `cudaErrorContextIsDestroyed`, `cudaErrorAssert`,
+/// `cudaErrorHardwareStackError`, `cudaErrorIllegalInstruction`, `cudaErrorMisalignedAddress`,
+/// `cudaErrorInvalidAddressSpace`, `cudaErrorInvalidPc`, `cudaErrorLaunchFailure`).
+pub const fn is_sticky_cuda_code(code: i32) -> bool {
+    matches!(code, 700 | 709 | 710 | 714 | 715 | 716 | 717 | 718 | 719)
+}
+
 fn capture(raw: &NativeFailure, before_cleanup: bool) -> Option<Arc<FailureReport>> {
     let id = sequence();
     trigger_record(raw, id, None, "capture attempted");
@@ -643,7 +651,7 @@ fn capture(raw: &NativeFailure, before_cleanup: bool) -> Option<Arc<FailureRepor
     let prefix = if census { "memory-census" } else { "memory-failure" };
     let path = service.directory.join(format!("{prefix}-{timestamp}-{}-{}-{}-{}.json", sanitize(&service.host), service.role, std::process::id(), id));
     let Some((mut file, spool_path)) = service.spools.pop() else { trigger_record(raw, id, None, "detailed spools exhausted"); eprintln!("memory failure dump unavailable: preopened spool exhausted; original error retained"); return None; };
-    let sticky = native_text(raw.domain) == "cuda" && matches!(raw.code, 700 | 709 | 710 | 714 | 715 | 716 | 717 | 718 | 719);
+    let sticky = native_text(raw.domain) == "cuda" && is_sticky_cuda_code(raw.code);
     let mut devices = [-1i32; 32];
     let mut device_count = 0;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {

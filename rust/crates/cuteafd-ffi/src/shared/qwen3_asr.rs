@@ -411,6 +411,30 @@ pub enum Qwen3AsrError {
     Library(libloading::Error),
 }
 
+impl Qwen3AsrError {
+    /// Extract the underlying native CUDA/status code when this error originated
+    /// from a native call (including wrapped `Failure(anyhow::Error)` chains).
+    pub fn native_status_code(&self) -> Option<i32> {
+        match self {
+            Self::Native(code) => Some(*code),
+            Self::Failure(err) => err.chain().find_map(|cause| {
+                cause.downcast_ref::<Self>().and_then(|inner| match inner {
+                    Self::Native(code) => Some(*code),
+                    _ => None,
+                })
+            }),
+            Self::InvalidInput(_) | Self::Library(_) => None,
+        }
+    }
+
+    /// Whether this error carries a sticky CUDA context fault code (`700, 709, 710, 714-719`)
+    /// that permanently poisons the shared CUDA context.
+    pub fn is_sticky_cuda_fault(&self) -> bool {
+        self.native_status_code()
+            .is_some_and(crate::memory_ledger::fault::is_sticky_cuda_code)
+    }
+}
+
 impl fmt::Display for Qwen3AsrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

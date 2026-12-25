@@ -207,6 +207,7 @@ ENABLE_BENCH
 CONSOLE_ASSETS
 USAGE
 GATEWAY
+SIDECAR_DEVICE
 SIDECAR_LFM3
 SIDECAR_LFM3_REVISION
 SIDECAR_LFM3_POOL_TOKENS
@@ -668,14 +669,14 @@ release_deployment_spark_roles() {
     all(.spark_roles[];
       (.rank | type) == "number" and .rank == (.rank | floor) and
       .rank >= 0 and .rank < $inventory and
-      (.experts or .engram or .encoder or .audio_encoder or .drafter)) and
+      (.experts or .engram or .encoder or .audio_encoder or .drafter or ((.sidecars // []) | length > 0))) and
     ([.spark_roles[] | select(.experts == true) | .rank] == [range($world)]) and
     ([.spark_roles[] | select(.engram == true) | .rank] == [range($engram_world)]) and
     ($world == 0 or $engram_world == 0 or $engram_world == $world) and
     all(.spark_roles[]; (.experts | type) == "boolean") and
     all(.spark_roles[]; (.engram == null or (.engram | type) == "boolean"))' <<<"$deployment" >/dev/null ||
     release_die "the deployment plan has inconsistent Spark roles"
-  mapfile -t spark_worker_ranks < <(jq -r '.spark_roles[] | select(.experts or .engram or .encoder or .audio_encoder or .drafter) | .rank' <<<"$deployment")
+  mapfile -t spark_worker_ranks < <(jq -r '.spark_roles[] | select(.experts or .engram or .encoder or .audio_encoder or .drafter or ((.sidecars // []) | length > 0)) | .rank' <<<"$deployment")
   mapfile -t spark_expert_ranks < <(jq -r '.spark_roles[] | select(.experts) | .rank' <<<"$deployment")
   mapfile -t spark_engram_ranks < <(jq -r '.spark_roles[] | select(.engram == true) | .rank' <<<"$deployment")
   spark_engram_world="${#spark_engram_ranks[@]}"
@@ -683,6 +684,7 @@ release_deployment_spark_roles() {
   ((spark_transport_world > 0)) || spark_transport_world="$spark_engram_world"
   mapfile -t spark_vision_ranks < <(jq -r '.spark_roles[] | select(.encoder) | .rank' <<<"$deployment")
   mapfile -t spark_audio_ranks < <(jq -r '.spark_roles[] | select(.audio_encoder) | .rank' <<<"$deployment")
+  mapfile -t spark_sidecar_ranks < <(jq -r '.spark_roles[] | select(((.sidecars // []) | length) > 0) | .rank' <<<"$deployment")
   jq -e 'all(.spark_roles[]; .drafter == null)' <<<"$deployment" >/dev/null ||
     release_die "unsupported Spark drafter role: no standalone drafter worker is available"
   local rank
@@ -705,6 +707,8 @@ release_spark_role_ready_marker() {
   local deployment="$1" rank="$2"
   if release_spark_role_has_transport_worker "$deployment" "$rank"; then
     echo 'worker bootstrap ready'
+  elif jq -e --argjson rank "$rank" '.spark_roles[] | select(.rank == $rank) | ((.sidecars // []) | length) > 0' <<<"$deployment" >/dev/null; then
+    echo 'sidecar-only worker ready'
   elif jq -e --argjson rank "$rank" '.spark_roles[] | select(.rank == $rank) | .audio_encoder' <<<"$deployment" >/dev/null; then
     echo 'audio encoder ready'
   else
@@ -784,6 +788,7 @@ ENGRAM_MODEL_REVISION
 EXPERT_PORT
 FP8_PREFILL
 GATEWAY
+SIDECAR_DEVICE
 SIDECAR_LFM3
 SIDECAR_LFM3_REVISION
 SIDECAR_LFM3_POOL_TOKENS

@@ -144,7 +144,7 @@ mod selection_tests {
         let geometry = cuteafd_core::ExpertGeometry::MIMO_V26_PRO;
         let identity = WorkerIdentity::from_snapshot(dir.path(), geometry, cuteafd_transport::expert::SparkWorld::canonical(6).unwrap()).unwrap();
         // Every backend consumes the same exact selected IDs within checkpoint bounds.
-        let mut config = NativeExpertServiceConfig { attention: Default::default(), encoder: None, audio_encoder: None,
+        let mut config = NativeExpertServiceConfig { attention: Default::default(), encoder: None, audio_encoder: None, sidecars: None,
             library: "/native.so".into(), exl3_aot_dir: None, exl3_schedule: Default::default(), fitq_programs: Default::default(), fp8_package: None,
             snapshot: dir.path().into(), exlr8_manifest: None, exlr8_prefill_activations: Default::default(), rank: 0, world: 6, model_admission: None, selected_layers: None, capacity: 4096, device_budget: 121 << 30, max_frame_bytes: 64 << 20,
             rdma_endpoints: 3, declared_world: cuteafd_transport::expert::SparkWorld::canonical(6).unwrap(), native_spark_roles: super::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None, fitq_slot_class: None };
@@ -261,7 +261,7 @@ mod selection_tests {
         fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
         let device = Device { library: &library, id: 0 };
         let config = NativeExpertServiceConfig {
-            attention: Default::default(), encoder: None, audio_encoder: None,
+            attention: Default::default(), encoder: None, audio_encoder: None, sidecars: None,
             library: fixture.module_path().to_path_buf(), exl3_aot_dir: None,
             exl3_schedule: Default::default(), fitq_programs: Default::default(), fp8_package: None, snapshot: "/tmp".into(),
             exlr8_manifest: None, exlr8_prefill_activations: Default::default(),
@@ -655,12 +655,18 @@ fn run_empty_selection(
             cuteafd_transport::remote_arena::NativeRemoteArenaResponderDriver,
         >,
     >,
+    fatal_wake: crate::shared::qwen3_asr::WorkerFatalWake,
 ) -> Result<()> {
-    listener.set_nonblocking(false)?;
+    listener.set_nonblocking(true)?;
     let counters = WorkerAcceptCounters::new();
-    for accepted in listener.incoming() {
-        let stream = match accepted {
-            Ok(stream) => stream,
+    loop {
+        fatal_wake.check_fatal()?;
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
         };
@@ -704,7 +710,6 @@ fn run_empty_selection(
             },
         );
     }
-    Ok(())
 }
 
 /// Device-resident ledger bytes: ordinary device allocations plus lent display carveout.
@@ -932,16 +937,90 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let pre_media_allocatable = library
         .cuda_allocatable_memory_info()
         .context("query Spark pre-media allocatable memory")?;
-    // The vision owner loads in this process/device's primary CUDA context,
-    // never beside expertd in a second process. Charge it before expert admission.
-    let (_encoder, _audio_encoder, reserved) = crate::shared::vision::worker::start_encoders(
+    // The vision/audio encoders and any co-hosted Spark sidecars load in this
+    // process/device's primary CUDA context, never beside expertd in a second
+    // process. Charge both before PreweightMemorySample and before borrow_carveout().
+    let fatal_wake = crate::shared::qwen3_asr::WorkerFatalWake::new();
+    let (_encoder, _audio_encoder, encoder_reserved) = crate::shared::vision::worker::start_encoders(
         config.encoder.as_ref(), config.audio_encoder.as_ref(), &view,
         config.library.clone(), config.device_budget as u64)?;
-    let media_loaded = _encoder.is_some() || _audio_encoder.is_some();
+    let sidecar_remaining_budget = (config.device_budget as u64)
+        .checked_sub(encoder_reserved)
+        .context("media reservation exceeds Spark budget")?;
+    let running_sidecars = if let Some(sidecar_cfg) = config.sidecars.as_ref() {
+        let initial_sample = cuteafd_transport::worker_selection::PreweightMemorySample {
+            rank: config.rank,
+            world: config.world,
+            session_id: worker_session_id,
+            device_id: worker_device_id,
+            device_name: worker_device_name.clone(),
+            arch: worker_arch.clone(),
+            sm_major: worker_sm_major,
+            sm_minor: worker_sm_minor,
+            phase: cuteafd_transport::worker_selection::PreweightSamplePhase::PostMediaPreweight,
+            physical_bytes: pre_media_allocatable.1 as u64,
+            free_bytes: pre_media_allocatable.0 as u64,
+            pre_media_free_bytes: Some(pre_media_allocatable.0 as u64),
+            media_reserved_bytes: encoder_reserved,
+            source: format!(
+                "live spark{} pre-weight with sidecars ({worker_arch}, {worker_device_name}, session={worker_session_id:#018x})",
+                config.rank
+            ),
+        };
+        Some(crate::shared::qwen3_asr::start_spark_sidecars(
+            sidecar_cfg,
+            config.library.clone(),
+            sidecar_remaining_budget,
+            initial_sample,
+            fatal_wake.clone(),
+        )?)
+    } else {
+        None
+    };
+    let sidecar_reserved = running_sidecars
+        .as_ref()
+        .map_or(0, crate::shared::qwen3_asr::RunningSparkSidecars::reserved_bytes);
+    let reserved = encoder_reserved
+        .checked_add(sidecar_reserved)
+        .context("media + sidecar reservation overflow")?;
+    let media_loaded = _encoder.is_some() || _audio_encoder.is_some() || running_sidecars.is_some();
     if media_loaded {
-        // Drop media upload transients before serving any post-media pre-weight
-        // rendezvous sample so live headroom reflects only retained media owners.
+        // Drop media + sidecar upload transients before serving any post-media pre-weight
+        // rendezvous sample so live headroom reflects only retained owners.
         library.release_sync_h2d_staging()?;
+        if let Some(sidecars) = &running_sidecars {
+            let (free, total) = library
+                .cuda_allocatable_memory_info()
+                .context("query Spark post-sidecar allocatable memory")?;
+            ensure!(
+                total == pre_media_allocatable.1,
+                "Spark rank {} physical capacity changed across media/sidecar load ({} -> {})",
+                config.rank,
+                pre_media_allocatable.1,
+                total
+            );
+            sidecars.update_preweight_sample(
+                cuteafd_transport::worker_selection::PreweightMemorySample {
+                    rank: config.rank,
+                    world: config.world,
+                    session_id: worker_session_id,
+                    device_id: worker_device_id,
+                    device_name: worker_device_name.clone(),
+                    arch: worker_arch.clone(),
+                    sm_major: worker_sm_major,
+                    sm_minor: worker_sm_minor,
+                    phase: cuteafd_transport::worker_selection::PreweightSamplePhase::PostMediaPreweight,
+                    physical_bytes: total as u64,
+                    free_bytes: free as u64,
+                    pre_media_free_bytes: Some(pre_media_allocatable.0 as u64),
+                    media_reserved_bytes: reserved,
+                    source: format!(
+                        "live spark{} pre-weight with sidecars ({worker_arch}, {worker_device_name}, session={worker_session_id:#018x}, allocatable {free}/{total})",
+                        config.rank
+                    ),
+                },
+            );
+        }
     }
     census.sample("after_media_owners_before_expert_bootstrap", None)?;
     let mut preweight_ledger = cuteafd_ffi::memory_ledger::snapshot();
@@ -965,6 +1044,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         );
         let deadline = Instant::now() + Duration::from_secs(1200);
         let (mut stream, selection) = loop {
+            fatal_wake.check_fatal()?;
             ensure!(Instant::now() < deadline, "coordinator worker selection timed out");
             match listener.accept() {
                 Ok((stream, _)) => match cuteafd_transport::worker_selection::receive_worker_selection_with_preweight(
@@ -1141,7 +1221,13 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     prepop_engram,
                 ),
             );
-            return run_empty_selection(listener, config.rank, Arc::new(installed), remote_arenas);
+            return run_empty_selection(
+                listener,
+                config.rank,
+                Arc::new(installed),
+                remote_arenas,
+                fatal_wake,
+            );
         }
         (listener, stream, selection)
     };
@@ -1648,22 +1734,31 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let profile_queue = std::env::var("CUTEAFD_EXPERT_TIMING").is_ok_and(|value| value == "1");
     let mut prefill_overlap_high_water = 1usize;
     let result = (|| -> Result<()> { loop {
+        fatal_wake.check_fatal()?;
         let mut progressed = false;
         for (owner, execution) in executions.iter_mut().enumerate() {
             progressed |= queues.complete_ready(owner, execution)?;
         }
         if connections.is_empty() {
-            connections.push(incoming.recv().context("native RoCE admission stopped")?);
-            holding.push(std::collections::VecDeque::new());
-            progressed = true;
-            pending_steady_log = true;
-            log_spark_memory_if_enabled(
-                &library,
-                &config,
-                "connection owned after accept",
-                Some(connections.len()),
-                Some((ring_budget_log.used(), ring_budget_log.peak())),
-            );
+            match incoming.recv_timeout(Duration::from_millis(100)) {
+                Ok(connection) => {
+                    connections.push(connection);
+                    holding.push(std::collections::VecDeque::new());
+                    progressed = true;
+                    pending_steady_log = true;
+                    log_spark_memory_if_enabled(
+                        &library,
+                        &config,
+                        "connection owned after accept",
+                        Some(connections.len()),
+                        Some((ring_budget_log.used(), ring_budget_log.peak())),
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    anyhow::bail!("native RoCE admission stopped");
+                }
+            }
         } else if let Ok(connection) = incoming.try_recv() {
             progressed = true;
             if connections.len() < 16 {

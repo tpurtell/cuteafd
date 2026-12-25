@@ -1,6 +1,6 @@
 //! Planner-owned launch decisions. Live artifact proof and measured placement
 //! remain launcher/runtime responsibilities, not offline identity claims.
-use super::{encoder::EncoderPlacement, PlanReport};
+use super::{encoder::EncoderPlacement, sidecar::SparkSidecarRole, PlanReport};
 use cuteafd_loader_placement::placement::Placement;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -45,6 +45,8 @@ pub struct SparkRankRoles {
     pub encoder: Option<EncoderPlacement>,
     pub audio_encoder: Option<EncoderPlacement>,
     pub drafter: Option<EncoderPlacement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidecars: Vec<SparkSidecarRole>,
 }
 
 /// All Spark owners are selected over the startup TCP protocol after the live solve.
@@ -109,6 +111,8 @@ pub struct DeploymentSpec<'a> {
     pub encoder: Option<&'a EncoderPlacement>,
     pub audio_encoder: Option<&'a EncoderPlacement>,
     pub encoder_plan_hash: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub sidecar_plan_hash: &'a str,
     pub artifact_requirements: ArtifactRequirements<'a>,
     pub executable: bool,
     /// Includes release-ready deployments and native-admitted, unqualified WIP runtimes.
@@ -171,10 +175,19 @@ impl<'a> DeploymentSpec<'a> {
         };
         let encoder_ranks = report.encoder.as_ref().map_or_else(Vec::new, EncoderPlacement::spark_ranks);
         let audio_ranks = report.audio_encoder.as_ref().map_or_else(Vec::new, EncoderPlacement::spark_ranks);
+        let sidecar_ranks = report
+            .sidecar_plan
+            .as_ref()
+            .map_or_else(Vec::new, super::sidecar::SidecarPlan::spark_ranks);
+        ensure!(
+            sidecar_ranks.iter().all(|&rank| rank < 8),
+            "Spark sidecar placement supports at most eight ranks (0..7)"
+        );
         let transport_ranks = ranks.max(engram_ranks);
         let physical = encoder_ranks
             .iter()
             .chain(&audio_ranks)
+            .chain(&sidecar_ranks)
             .copied()
             .max()
             .map_or(transport_ranks, |r| transport_ranks.max(r + 1));
@@ -186,8 +199,12 @@ impl<'a> DeploymentSpec<'a> {
             audio_encoder: audio_ranks.contains(&rank).then(|| report.audio_encoder.clone()).flatten(),
             // Drafter placement is coordinator-only until a solved Spark owner exists.
             drafter: None,
+            sidecars: report
+                .sidecar_plan
+                .as_ref()
+                .map_or_else(Vec::new, |plan| plan.roles_for_rank(rank)),
         }).filter(|role| role.experts || role.engram || role.encoder.is_some()
-            || role.audio_encoder.is_some() || role.drafter.is_some()).collect::<Vec<_>>();
+            || role.audio_encoder.is_some() || role.drafter.is_some() || !role.sidecars.is_empty()).collect::<Vec<_>>();
         let physical = spark_roles.len();
         let exl3 = report.experts.as_ref().is_some_and(|e| e.package.contains("exl3"));
         let topology = Topology { tp: ranks };
@@ -297,6 +314,11 @@ impl<'a> DeploymentSpec<'a> {
             estimated_placement: report.solver_placement.as_ref(), draft_experts, memory_layout,
             encoder: report.encoder.as_ref(), audio_encoder: report.audio_encoder.as_ref(),
             encoder_plan_hash: &report.encoder_plan_hash,
+            sidecar_plan_hash: report
+                .sidecar_plan
+                .as_ref()
+                .map(|p| p.sidecar_plan_hash.as_str())
+                .unwrap_or(report.sidecar_plan_hash.as_str()),
             artifact_requirements: ArtifactRequirements { pmul_roles, spark_packages, verify_live_identity: true,
                 verify_resolved_config_fingerprint: family == "deepseek_v41",
                 require_symbols_verified: spark_tp_role.is_some(),
@@ -348,6 +370,8 @@ mod tests {
             vision_attention_label: None,
             audio_encoder: None,
             encoder_plan_hash: String::new(),
+            sidecar_plan: None,
+            sidecar_plan_hash: String::new(),
             max_image_tokens: None,
             snapshot: "/tmp/snapshot".into(),
             family: Some(family.into()),
@@ -541,6 +565,54 @@ mod tests {
         let mut too_many = minimal_report("qwen4_moe", 9);
         too_many.engram_placement = hybrid.engram_placement.clone();
         assert!(DeploymentSpec::from_report(&too_many, &DeploymentOptions { rtx_gpus: 1, ..Default::default() }).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn spark_rank_roles_carry_sidecar_only_and_cohosted_roles_with_plan_hash() -> Result<()> {
+        use super::super::sidecar::{
+            solve_sidecar_placement, SidecarDevicePolicy, SidecarGpuOverride,
+            SidecarPlacementHardware, SidecarRequest, SidecarSparkBudget,
+        };
+        let asr = SidecarRequest::asr(
+            "Qwen/Qwen3-ASR-0.6B",
+            "/snap/asr",
+            SidecarGpuOverride::Auto,
+            8_192,
+            512,
+        )?;
+        let hw = SidecarPlacementHardware {
+            sparks: vec![SidecarSparkBudget {
+                rank: 0,
+                host: "ostrich".into(),
+                is_idle_spark: true,
+                has_existing_worker: false,
+                has_media_encoder: false,
+                has_blas: false,
+                remaining_free_bytes: 120u64 << 30,
+            }],
+            rtx: Vec::new(),
+            sidecar_port: 9203,
+        };
+        let plan = solve_sidecar_placement(SidecarDevicePolicy::SparkIdle, &[asr], &hw)?;
+        let mut report = minimal_report("deepseek_v41", 0);
+        report.sidecar_plan_hash = plan.sidecar_plan_hash.clone();
+        report.sidecar_plan = Some(plan.clone());
+
+        let deploy_opts = DeploymentOptions {
+            rtx_gpus: 2,
+            ..Default::default()
+        };
+        let spec = DeploymentSpec::from_report(&report, &deploy_opts)?;
+        assert_eq!(spec.spark_expert_world, 0);
+        assert_eq!(spec.spark_ranks, 1);
+        assert_eq!(spec.sidecar_plan_hash, plan.sidecar_plan_hash);
+        assert_eq!(spec.spark_roles.len(), 1);
+        assert!(!spec.spark_roles[0].experts);
+        assert!(!spec.spark_roles[0].engram);
+        assert_eq!(spec.spark_roles[0].sidecars.len(), 1);
+        assert!(spec.spark_roles[0].sidecars[0].sidecar_only);
+        assert!(spec.spark_roles[0].sidecars[0].truly_dedicated);
         Ok(())
     }
 }

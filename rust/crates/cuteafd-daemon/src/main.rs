@@ -1238,12 +1238,68 @@ mod media_defaults_tests {
                 "cuteafd", "serve-glmf", "--snapshot", "/model", "--native-lib", "/native.so",
                 "--split-device", "1", "--sidecar-lfm3-snapshot", "/lfm3",
             ],
+            // Spark-hosted remote ASR (`--sidecar-asr-peer`) runs on the Spark over TCP CAFDSC03
+            // without touching coordinator RTX CUDA contexts, so 2-card TP2 launches succeed!
+            vec![
+                "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--rtx-gpus", "2",
+                "--sidecar-asr-peer", "10.0.0.3:9203",
+                "--sidecar-asr-auth-file", "/run/cuteafd/sidecar/auth.key",
+                "--sidecar-asr-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "--sidecar-asr-spark-rank", "2",
+            ],
+            vec![
+                "cuteafd", "serve-glmf", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--split-device", "1",
+                "--sidecar-asr-peer", "10.0.0.1:9103",
+                "--sidecar-asr-auth-file", "/run/cuteafd/sidecar/auth.key",
+                "--sidecar-asr-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "--sidecar-asr-spark-rank", "0",
+            ],
         ] {
             let matches = super::commands::family::command().try_get_matches_from(argv)?;
             let cli = super::Cli::from_arg_matches(&matches)?;
             let (api, _) = super::command_api_args(&cli.command).expect("serve command has api args");
             super::validate_sidecar_topology(&api.sidecar, &matches)?;
         }
+
+        // Coordinator with remote Spark ASR only does NOT require coordinator CUDA_MODULE_LOADING=EAGER,
+        // and Spark `expertd-native` workers (zero CUDA graph capture sites; full startup warm-up pass)
+        // keep CUDA's default LAZY loading to avoid ~1.60 GiB of eager libcublasLt/libcufft UMA bloat
+        // measured on GB10 SM121.
+        let remote_cmd = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so",
+            "--rtx-gpus", "2",
+            "--sidecar-asr-peer", "10.0.0.3:9203",
+            "--sidecar-asr-auth-file", "/run/cuteafd/sidecar/auth.key",
+            "--sidecar-asr-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--sidecar-asr-spark-rank", "2",
+        ])?
+        .command;
+        assert_eq!(
+            super::resolve_sidecar_cuda_module_loading(&remote_cmd, |_| Some("LAZY".into()))?,
+            super::SidecarCudaLoadingAction::NotApplicable
+        );
+
+        let spark_worker_cmd = super::cli::Cli::try_parse_from([
+            "cuteafd", "expertd-native", "--native-lib", "/native.so",
+            "--rank", "0",
+            "--device-budget-bytes", "128849018880",
+            "--sidecar-only",
+            "--sidecar-listen", "127.0.0.1:9203",
+            "--sidecar-auth-file", "/run/cuteafd/sidecar/auth.key",
+            "--sidecar-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--sidecar-asr-snapshot", "/asr",
+        ])?
+        .command;
+        assert_eq!(
+            super::resolve_sidecar_cuda_module_loading(&spark_worker_cmd, |_| None)?,
+            super::SidecarCudaLoadingAction::NotApplicable
+        );
+        assert_eq!(
+            super::resolve_sidecar_cuda_module_loading(&spark_worker_cmd, |_| Some("LAZY".into()))?,
+            super::SidecarCudaLoadingAction::NotApplicable
+        );
 
         // TTS sidecar flags parse cleanly, coexist with LFM3, and are even allowed on serve-lfm3.
         let both_cmd = super::cli::Cli::try_parse_from([
@@ -1818,11 +1874,16 @@ fn resolve_sidecar_cuda_module_loading(
     command: &Commands,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<SidecarCudaLoadingAction> {
+    // Only coordinator in-process RTX sidecars require CUDA_MODULE_LOADING=EAGER (to avoid
+    // lazy module loads colliding with primary LLM CUDA graph capture on the shared RTX context).
+    // Remote Spark ASR (`--sidecar-asr-peer`) does not run on the coordinator GPU, and Spark
+    // `expertd-native` workers have zero CUDA graph capture sites, run a full startup warm-up
+    // pass, and stay on CUDA's default LAZY loading (avoiding ~1.60 GiB of eager fatbin UMA bloat).
     let enabled = matches!(
         command_api_args(command),
         Some((api, is_lfm3))
             if (!is_lfm3 && api.sidecar.lfm3_enabled())
-                || api.sidecar.asr_enabled()
+                || api.sidecar.asr_in_process_enabled()
                 || api.sidecar.tts_enabled()
     );
     if !enabled {
@@ -1877,7 +1938,7 @@ fn validate_sidecar_topology(
     sidecar: &shared::api::SidecarArgs,
     matches: &clap::ArgMatches,
 ) -> Result<()> {
-    if sidecar.asr_enabled() && command_is_multi_rtx(matches) {
+    if sidecar.asr_in_process_enabled() && command_is_multi_rtx(matches) {
         anyhow::bail!(
             "in-process Qwen3-ASR sidecar (--sidecar-asr-snapshot) is currently restricted to single-GPU (1xRTX) primary launches; 2-card TP2 launches are refused until shared TP2 GpuTurn fairness and full-family scheduler coverage land (follow-up #1572)"
         );
@@ -2093,6 +2154,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
     let mut _sidecar_turn_guard = None;
     let mut _sidecar_lfm3_runtime = None;
     let mut _sidecar_asr_runtime = None;
+    let mut _sidecar_asr_remote_runtime = None;
     let mut sidecar_tts_runtime = None;
     let mut _sidecar_registration = None;
     if let Some((api, primary_is_lfm3)) = command_api_args(&command) {
@@ -2101,13 +2163,15 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             api.validate_sidecar_cpu(primary_is_lfm3)?;
             validate_sidecar_topology(sidecar, &matches)?;
             validate_sidecar_tts_tp2_support(&command)?;
-            let loading = std::env::var("CUDA_MODULE_LOADING").unwrap_or_default();
-            anyhow::ensure!(
-                loading.trim().eq_ignore_ascii_case("EAGER"),
-                "in-process sidecar requires CUDA_MODULE_LOADING=EAGER (got {:?}); \
-                 unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER",
-                loading
-            );
+            if sidecar.in_process_enabled() {
+                let loading = std::env::var("CUDA_MODULE_LOADING").unwrap_or_default();
+                anyhow::ensure!(
+                    loading.trim().eq_ignore_ascii_case("EAGER"),
+                    "in-process sidecar requires CUDA_MODULE_LOADING=EAGER (got {:?}); \
+                     unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER",
+                    loading
+                );
+            }
             let sub_matches = matches.subcommand().map(|(_, sub)| sub);
             let native_lib = sub_matches
                 .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("native_lib").ok().flatten().cloned())
@@ -2136,7 +2200,12 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                 entries.push(running.entry());
                 _sidecar_lfm3_runtime = Some(running);
             }
-            if sidecar.asr_enabled() {
+            if sidecar.asr_remote_enabled() {
+                let spec = shared::qwen3_asr::RemoteSparkAsrSpec::from_args(sidecar)?;
+                let running = shared::qwen3_asr::connect_remote_spark_asr_sidecar(spec).await?;
+                entries.push(running.entry());
+                _sidecar_asr_remote_runtime = Some(running);
+            } else if sidecar.asr_in_process_enabled() {
                 let spec = shared::qwen3_asr::InProcessAsrSidecarSpec::from_args(
                     sidecar,
                     native_lib.clone(),

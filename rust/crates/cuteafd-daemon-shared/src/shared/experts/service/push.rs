@@ -1025,6 +1025,7 @@ mod engram_dispatch_tests {
             fitq_slot_class: None,
             encoder: None,
             audio_encoder: None,
+            sidecars: None,
         }
     }
 

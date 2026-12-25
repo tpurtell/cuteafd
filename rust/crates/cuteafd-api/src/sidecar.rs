@@ -2412,6 +2412,8 @@ mod tests {
                     output_tokens: if truncate { 512 } else { 7 },
                     truncated: truncate,
                     finish_reason: if truncate { "length" } else { "stop" }.into(),
+                    compute_start_ms: Some(1_700_000_000_100),
+                    compute_end_ms: Some(1_700_000_000_250),
                 })
             })
         }
@@ -2553,6 +2555,14 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "model={model}");
             assert_eq!(resp.headers().get("x-cuteafd-truncated").unwrap(), "false");
+            assert_eq!(
+                resp.headers().get("x-cuteafd-asr-compute-start-ms").unwrap(),
+                "1700000000100"
+            );
+            assert_eq!(
+                resp.headers().get("x-cuteafd-asr-compute-end-ms").unwrap(),
+                "1700000000250"
+            );
             let body = json_body(resp).await;
             assert_eq!(body, json!({"text": "transcribed:en:domain"}));
         }
@@ -2716,6 +2726,8 @@ mod tests {
                         output_tokens: 1,
                         truncated: false,
                         finish_reason: "stop".into(),
+                        compute_start_ms: Some(1_700_000_001_000),
+                        compute_end_ms: Some(1_700_000_001_050),
                     })
                 })
             }

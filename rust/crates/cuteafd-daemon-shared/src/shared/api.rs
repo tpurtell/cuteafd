@@ -101,6 +101,34 @@ pub struct SidecarArgs {
     /// are always registered).
     #[arg(long = "sidecar-tts-alias", value_delimiter = ',')]
     pub tts_aliases: Vec<String>,
+    /// Remote Spark `CAFDSC03` endpoint (`<SPARK_r_LANE_A>:<sidecar_port>`) hosting Qwen3-ASR.
+    #[arg(long = "sidecar-asr-peer")]
+    pub asr_peer: Option<String>,
+    /// Path to `0600` 32-byte HMAC secret file authenticating `CAFDSC03` RPC to the Spark worker.
+    #[arg(long = "sidecar-asr-auth-file")]
+    pub asr_auth_file: Option<PathBuf>,
+    /// Deterministic 64-lowercase-hex SHA-256 sidecar placement plan hash verified on `CAFDSC03`.
+    #[arg(long = "sidecar-asr-plan-hash")]
+    pub asr_plan_hash: Option<String>,
+    /// Physical Spark rank (`0..=7`) hosting remote Qwen3-ASR.
+    #[arg(long = "sidecar-asr-spark-rank")]
+    pub asr_spark_rank: Option<usize>,
+    /// Exact SM121 total admitted sidecar deduction bytes on `asr_spark_rank`.
+    #[arg(long = "sidecar-asr-deduction-bytes")]
+    pub asr_deduction_bytes: Option<u64>,
+    /// Exact native CUDA ledger bytes for `SidecarPreweightOwner` on `asr_spark_rank`.
+    #[arg(long = "sidecar-asr-native-ledger-bytes")]
+    pub asr_native_ledger_bytes: Option<u64>,
+    /// Exact SM121 cuBLAS allowance bytes for `SidecarPreweightOwner` on `asr_spark_rank`.
+    #[arg(long = "sidecar-asr-blas-bytes")]
+    pub asr_blas_bytes: Option<u64>,
+    /// True only when the Spark rank is truly dedicated (`experts=0, engram=0, encoder=0,
+    /// audio=0, drafter=0`), enabling independent `503` + 5 s `HEALTH` restart recovery.
+    #[arg(long = "sidecar-asr-dedicated", default_value_t = false)]
+    pub asr_dedicated: bool,
+    /// Human-readable placement decision reason logged at startup and surfaced under `/v1/stats`.
+    #[arg(long = "sidecar-asr-placement-reason")]
+    pub asr_placement_reason: Option<String>,
 }
 
 impl Default for SidecarArgs {
@@ -129,25 +157,46 @@ impl Default for SidecarArgs {
             tts_owner_bytes: None,
             tts_default_voice: "vivian".into(),
             tts_aliases: Vec::new(),
+            asr_peer: None,
+            asr_auth_file: None,
+            asr_plan_hash: None,
+            asr_spark_rank: None,
+            asr_deduction_bytes: None,
+            asr_native_ledger_bytes: None,
+            asr_blas_bytes: None,
+            asr_dedicated: false,
+            asr_placement_reason: None,
         }
     }
 }
 
 impl SidecarArgs {
+    pub fn enabled(&self) -> bool {
+        self.lfm3_enabled() || self.asr_enabled() || self.tts_enabled()
+    }
+
+    pub fn in_process_enabled(&self) -> bool {
+        self.lfm3_enabled() || self.asr_in_process_enabled() || self.tts_enabled()
+    }
+
     pub fn lfm3_enabled(&self) -> bool {
         self.lfm3_snapshot.is_some()
     }
 
     pub fn asr_enabled(&self) -> bool {
+        self.asr_snapshot.is_some() || self.asr_peer.is_some()
+    }
+
+    pub fn asr_in_process_enabled(&self) -> bool {
         self.asr_snapshot.is_some()
+    }
+
+    pub fn asr_remote_enabled(&self) -> bool {
+        self.asr_peer.is_some()
     }
 
     pub fn tts_enabled(&self) -> bool {
         self.tts_snapshot.is_some()
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.lfm3_enabled() || self.asr_enabled() || self.tts_enabled()
     }
 
     /// Parse configured extra aliases plus the default short alias `"lfm3"`.
@@ -315,13 +364,68 @@ impl SidecarArgs {
             lfm3_tokens = Some((canonical, aliases));
         }
 
-        if let Some(snapshot) = &self.asr_snapshot {
+        if self.asr_peer.is_none() {
             anyhow::ensure!(
-                !snapshot.as_os_str().is_empty(),
-                "--sidecar-asr-snapshot must not be empty"
+                self.asr_auth_file.is_none()
+                    && self.asr_plan_hash.is_none()
+                    && self.asr_spark_rank.is_none()
+                    && self.asr_deduction_bytes.is_none()
+                    && self.asr_native_ledger_bytes.is_none()
+                    && self.asr_blas_bytes.is_none()
+                    && !self.asr_dedicated
+                    && self.asr_placement_reason.is_none(),
+                "remote Spark ASR options (--sidecar-asr-auth-file, --sidecar-asr-plan-hash, \
+                 --sidecar-asr-spark-rank, --sidecar-asr-deduction-bytes, \
+                 --sidecar-asr-native-ledger-bytes, --sidecar-asr-blas-bytes, \
+                 --sidecar-asr-dedicated, --sidecar-asr-placement-reason) require --sidecar-asr-peer"
             );
-            if let Some(dev) = self.asr_device {
-                anyhow::ensure!(dev >= 0, "--sidecar-asr-device must be non-negative (got {dev})");
+        }
+
+        if self.asr_enabled() {
+            if let Some(peer) = &self.asr_peer {
+                anyhow::ensure!(
+                    self.asr_snapshot.is_none(),
+                    "--sidecar-asr-peer (Spark remote) and --sidecar-asr-snapshot (RTX local) are mutually exclusive"
+                );
+                anyhow::ensure!(
+                    self.asr_device.is_none(),
+                    "--sidecar-asr-device cannot be combined with Spark-hosted --sidecar-asr-peer"
+                );
+                peer.parse::<std::net::SocketAddr>().with_context(|| {
+                    format!("--sidecar-asr-peer {peer:?} must be IP:PORT")
+                })?;
+                let auth_file = self
+                    .asr_auth_file
+                    .as_ref()
+                    .context("--sidecar-asr-auth-file is required with --sidecar-asr-peer")?;
+                anyhow::ensure!(
+                    !auth_file.as_os_str().is_empty(),
+                    "--sidecar-asr-auth-file must not be empty"
+                );
+                let plan_hash = self
+                    .asr_plan_hash
+                    .as_deref()
+                    .context("--sidecar-asr-plan-hash is required with --sidecar-asr-peer")?;
+                cuteafd_transport::sidecar_rpc::parse_hex_32(plan_hash)
+                    .context("--sidecar-asr-plan-hash must be 64 hexadecimal digits")?;
+                let rank = self
+                    .asr_spark_rank
+                    .context("--sidecar-asr-spark-rank is required with --sidecar-asr-peer")?;
+                anyhow::ensure!(
+                    rank < 8,
+                    "--sidecar-asr-spark-rank must be in 0..=7 (got {rank})"
+                );
+            } else if let Some(snapshot) = &self.asr_snapshot {
+                anyhow::ensure!(
+                    !snapshot.as_os_str().is_empty(),
+                    "--sidecar-asr-snapshot must not be empty"
+                );
+                if let Some(dev) = self.asr_device {
+                    anyhow::ensure!(
+                        dev >= 0,
+                        "--sidecar-asr-device must be non-negative (got {dev})"
+                    );
+                }
             }
             anyhow::ensure!(
                 self.asr_pool_tokens >= 4_096
@@ -1450,9 +1554,58 @@ mod tests {
         // --gateway off is rejected when ASR sidecar is enabled.
         let mut api = ApiArgs::default();
         api.gateway = "off".into();
-        api.sidecar = valid_asr;
+        api.sidecar = valid_asr.clone();
         assert!(api.validate_sidecar_cpu(false).is_err());
         assert!(api.load().is_err());
+
+        // Remote-only ASR options without `--sidecar-asr-peer` MUST fail closed, both
+        // standalone and when paired with a local `--sidecar-asr-snapshot`.
+        let remote_only_cases: Vec<SidecarArgs> = vec![
+            SidecarArgs {
+                asr_auth_file: Some(PathBuf::from("/run/cuteafd/sidecar/auth.key")),
+                ..Default::default()
+            },
+            SidecarArgs {
+                asr_plan_hash: Some("a".repeat(64)),
+                ..Default::default()
+            },
+            SidecarArgs {
+                asr_spark_rank: Some(0),
+                ..Default::default()
+            },
+            SidecarArgs {
+                asr_deduction_bytes: Some(2_918_471_040),
+                ..Default::default()
+            },
+            SidecarArgs {
+                asr_native_ledger_bytes: Some(2_604_170_240),
+                ..Default::default()
+            },
+            SidecarArgs {
+                asr_blas_bytes: Some(226_183_168),
+                ..Default::default()
+            },
+            SidecarArgs {
+                asr_dedicated: true,
+                ..Default::default()
+            },
+            SidecarArgs {
+                asr_placement_reason: Some("idle spark".into()),
+                ..Default::default()
+            },
+            SidecarArgs {
+                asr_auth_file: Some(PathBuf::from("/run/cuteafd/sidecar/auth.key")),
+                asr_spark_rank: Some(1),
+                ..valid_asr
+            },
+        ];
+        for case in remote_only_cases {
+            let err = case
+                .validate_cpu(false)
+                .expect_err("expected missing --sidecar-asr-peer failure")
+                .to_string();
+            assert!(err.contains("require --sidecar-asr-peer"), "unexpected error: {err}");
+        }
     }
 
     #[test]

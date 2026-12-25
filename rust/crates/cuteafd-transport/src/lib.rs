@@ -33,6 +33,7 @@ pub mod expert;
 pub mod protocol_v2;
 pub mod remote_arena;
 pub mod route_log;
+pub mod sidecar_rpc;
 pub mod worker_selection;
 // Old module path, kept for one release (naming pass).
 pub use expert as v41_expert;

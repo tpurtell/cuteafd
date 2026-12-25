@@ -18,6 +18,7 @@ pub mod fitq_bank;
 pub mod fp8_prefill;
 pub mod layout;
 pub mod rope;
+pub mod sidecar;
 pub mod spec;
 pub mod spark_range;
 pub mod spark_executions;
@@ -429,6 +430,10 @@ pub struct PlanReport {
     pub vision_attention_label: Option<&'static str>,
     pub audio_encoder: Option<encoder::EncoderPlacement>,
     pub encoder_plan_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_plan: Option<sidecar::SidecarPlan>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sidecar_plan_hash: String,
     /// Qualified family ceiling in merged image rows, even when vision is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_image_tokens: Option<usize>,
@@ -1350,6 +1355,8 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
         vision_attention_label: None,
         audio_encoder: None,
         encoder_plan_hash: String::new(),
+        sidecar_plan: None,
+        sidecar_plan_hash: String::new(),
         max_image_tokens: None,
         snapshot: checkpoint.snapshot.display().to_string(),
         family: None,
