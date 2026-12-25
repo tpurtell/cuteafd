@@ -969,7 +969,6 @@ mod readiness_tests {
     fn qwen_rewritten_assistant_history_keeps_an_exact_prefill_boundary() -> Result<()> {
         use clap::Parser;
         use cuteafd_api::openai::chat::qwen4::{ChatTemplate, QwenPromptOptions, template_context};
-        use cuteafd_api::openai::chat::qwen4::prompt::QwenToolChoice;
         use serde_json::json;
         #[derive(Parser)]
         struct Args { #[command(flatten)] prefix: PrefixArgs }
@@ -983,7 +982,7 @@ mod readiness_tests {
         let template = ChatTemplate::new(&fixture.replace(historical_thinking,
             "loop.index0 > ns.last_query_index"))?;
         let options = QwenPromptOptions { thinking: false, tool_names: vec![],
-            tool_choice: QwenToolChoice::Auto, response_format: None };
+            response_format: None };
         let mut body = json!({"messages":[{"role":"system", "content":"notes ".repeat(30)},
             {"role":"user", "content":"first question"}]});
         let first = template.render(&template_context(&body, &options).map_err(anyhow::Error::msg)?)?;

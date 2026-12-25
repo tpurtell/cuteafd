@@ -5,21 +5,9 @@
 //! OpenAI `tools` list, `reasoning_effort` and `clear_thinking`. The template
 //! has no off switch, so a request that turns thinking off renders the
 //! server's [`GlmThinkingOff`] form: strictly off (an empty think block) by
-//! default, or Low effort when the server opts in. As in glmrt,
-//! `tool_choice` and `response_format` requirements are stated in leading
-//! system messages.
+//! default, or Low effort when the server opts in. As in glmrt, a
+//! `response_format` is stated in a leading system message.
 use serde_json::{json, Map, Value};
-
-/// Tool selection after `tool_choice` normalization.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GlmToolChoice {
-    /// The model may answer or call any declared tool.
-    Auto,
-    /// The model must call at least one declared tool.
-    Required,
-    /// The model must call this tool (the only one declared).
-    Named(String),
-}
 
 /// How a request that turns thinking off renders. The checkpoint template
 /// has no off switch: it always opens `<think>`, and of `reasoning_effort`
@@ -65,7 +53,6 @@ pub struct GlmPromptOptions {
     /// Names of the tools the prompt declares, in request order. Empty when
     /// tools are absent or `tool_choice` is `none`.
     pub tool_names: Vec<String>,
-    pub tool_choice: GlmToolChoice,
     /// The raw `response_format` object, when present.
     pub response_format: Option<Value>,
 }
@@ -147,18 +134,9 @@ fn clear_thinking(body: &Value) -> Result<Option<bool>, String> {
 /// Build the template context for `body` (an OpenAI chat request).
 pub fn template_context(body: &Value, options: &GlmPromptOptions) -> Result<Value, String> {
     let raw = body.get("messages").and_then(Value::as_array).ok_or("messages must be an array")?;
-    let mut messages = Vec::with_capacity(raw.len() + 2);
+    let mut messages = Vec::with_capacity(raw.len() + 1);
     if let Some(instruction) = options.response_format.as_ref().and_then(response_format_instruction) {
         messages.push(json!({"role": "system", "content": instruction}));
-    }
-    if !options.tool_names.is_empty() {
-        match &options.tool_choice {
-            GlmToolChoice::Auto => {}
-            GlmToolChoice::Required => messages.push(json!({"role": "system",
-                "content": "You must call at least one provided function."})),
-            GlmToolChoice::Named(name) => messages.push(json!({"role": "system",
-                "content": format!("You must call the function {name}.")})),
-        }
     }
     for (index, message) in raw.iter().enumerate() {
         messages.push(template_message(message, index)?);
@@ -315,7 +293,7 @@ mod tests {
                 {"id": "b", "type": "function", "function": {"name": "g", "arguments": ""}}]},
             {"role": "tool", "tool_call_id": "a", "content": "1"}]});
         let options = GlmPromptOptions { thinking: false, reasoning_effort: None, tool_names: vec![],
-            tool_choice: GlmToolChoice::Auto, response_format: None };
+            response_format: None };
         let context = template_context(&body, &options).unwrap();
         assert_eq!(context, json!({"messages": [
             {"role": "user", "content": "go"},
@@ -329,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_choice_and_response_format_become_leading_system_messages() {
+    fn a_response_format_becomes_a_leading_system_message() {
         let body = json!({"messages": [{"role": "user", "content": "go"}],
             "tools": [{"type": "function", "function": {"name": "a"}}, {"type": "function", "function": {"name": "b"}}],
             "reasoning_effort": "High", "thinking": {"type": "enabled", "clear_thinking": true}});
@@ -337,11 +315,11 @@ mod tests {
             "schema": {"type": "object"}}});
         let thinking = resolve_glm_thinking(&body, GlmThinkingOff::Low).unwrap();
         let options = GlmPromptOptions { thinking: thinking.enabled, reasoning_effort: thinking.effort,
-            tool_names: vec!["b".into()], tool_choice: GlmToolChoice::Named("b".into()), response_format: Some(format) };
+            tool_names: vec!["b".into()], response_format: Some(format) };
         let context = template_context(&body, &options).unwrap();
         assert_eq!(context["messages"][0]["content"],
             "Return only one valid JSON object matching the JSON Schema named out: {\"type\":\"object\"}\nSchema purpose: Why");
-        assert_eq!(context["messages"][1]["content"], "You must call the function b.");
+        assert_eq!(context["messages"][1]["content"], "go");
         assert_eq!(context["tools"], json!([{"type": "function", "function": {"name": "b"}}]));
         assert_eq!(context["reasoning_effort"], "high");
         assert_eq!(context["clear_thinking"], true);

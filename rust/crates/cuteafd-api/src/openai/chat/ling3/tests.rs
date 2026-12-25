@@ -22,7 +22,7 @@ pub(crate) fn encoding() -> LingEncoding {
 
 fn options(thinking: bool, names: Vec<String>) -> GlmPromptOptions {
     GlmPromptOptions { thinking, reasoning_effort: None, tool_names: names,
-        tool_choice: GlmToolChoice::Auto, response_format: None }
+        response_format: None }
 }
 
 fn compare_goldens(encoding: &LingEncoding) {
@@ -140,7 +140,6 @@ fn structured_and_assisted_calls_cannot_bypass_reasoning_boundary() {
             "type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}}],
         "tool_choice":"required"});
     let built = build(&profile, Default::default(), &Default::default(), body.clone()).unwrap();
-    assert!(built.prompt.contains("You must call at least one provided function."));
     assert!(!built.stop_token_ids.contains(&156896));
     let grammar: Value = serde_json::from_str(&built.constraint.unwrap().0).unwrap();
     assert_eq!(grammar["format"]["elements"][0]["excludes"], json!([

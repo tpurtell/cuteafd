@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::path::Path;
 
 pub use super::qwen4::parser::{self, QwenOutputParser as Lfm3OutputParser, QwenParserOptions as Lfm3ParserOptions};
-pub use super::qwen4::prompt::{resolve_thinking, template_context, QwenPromptOptions as Lfm3PromptOptions, QwenToolChoice as Lfm3ToolChoice};
+pub use super::qwen4::prompt::{resolve_thinking, template_context, QwenPromptOptions as Lfm3PromptOptions};
 pub use super::qwen4::ChatTemplate;
 
 /// LFM3's template writes Qwen's tags, with nothing before a call and an empty line between two.

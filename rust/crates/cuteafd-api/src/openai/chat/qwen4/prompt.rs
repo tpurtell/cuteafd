@@ -3,13 +3,13 @@
 //! The context mirrors what Transformers hands the checkpoint's template: raw
 //! messages with tool-call arguments decoded to objects, the OpenAI `tools`
 //! list, `enable_thinking` and `reasoning_effort` (the template knows xhigh,
-//! medium and low). `tool_choice` and `response_format` requirements are
-//! appended to the leading system message: the template renders only a first
-//! system message and rejects later ones.
+//! medium and low). A `response_format` is stated at the end of the leading
+//! system message: the template renders only a first system message and
+//! rejects later ones.
 use serde_json::{json, Map, Value};
 
 use crate::openai::chat::glm5::prompt::{reasoning_effort, response_format_instruction, template_message};
-pub use crate::openai::chat::glm5::prompt::{resolve_thinking, GlmToolChoice as QwenToolChoice};
+pub use crate::openai::chat::glm5::prompt::resolve_thinking;
 
 /// Request-level prompt settings resolved by the API layer.
 #[derive(Debug, Clone)]
@@ -19,7 +19,6 @@ pub struct QwenPromptOptions {
     /// Names of the tools the prompt declares, in request order. Empty when
     /// tools are absent or `tool_choice` is `none`.
     pub tool_names: Vec<String>,
-    pub tool_choice: QwenToolChoice,
     /// The raw `response_format` object, when present.
     pub response_format: Option<Value>,
 }
@@ -47,13 +46,6 @@ pub fn template_context(body: &Value, options: &QwenPromptOptions) -> Result<Val
     let mut instructions = Vec::new();
     if let Some(instruction) = options.response_format.as_ref().and_then(response_format_instruction) {
         instructions.push(instruction);
-    }
-    if !options.tool_names.is_empty() {
-        match &options.tool_choice {
-            QwenToolChoice::Auto => {}
-            QwenToolChoice::Required => instructions.push("You must call at least one provided function.".into()),
-            QwenToolChoice::Named(name) => instructions.push(format!("You must call the function {name}.")),
-        }
     }
     if !instructions.is_empty() {
         let text = instructions.join("\n\n");

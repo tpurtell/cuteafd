@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::glm5::template::ChatTemplate;
 pub use parser::{Step5OutputParser, Step5ParserOptions};
-pub use prompt::{Step5PromptOptions, Step5ToolChoice};
+pub use prompt::Step5PromptOptions;
 
 /// Step-5's template writes Qwen's tags and Python's `True`, with nothing before or between calls.
 pub const CALL_FORM: super::qwen4::CallForm =

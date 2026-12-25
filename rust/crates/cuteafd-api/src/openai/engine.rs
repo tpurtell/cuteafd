@@ -75,15 +75,15 @@ pub(crate) fn system_placement(profile: &ModelProfile) -> SystemPlacement {
     let rejects = match &profile.encoding {
         ModelEncoding::Ergo(encoding) => encoding.render(&body, false, &[]).is_err(),
         ModelEncoding::Qwen(encoding) => encoding.render(&body, &super::qwen4::QwenPromptOptions { thinking: false,
-            tool_names: Vec::new(), tool_choice: super::qwen4::prompt::QwenToolChoice::Auto, response_format: None }).is_err(),
+            tool_names: Vec::new(), response_format: None }).is_err(),
         ModelEncoding::Lfm3(encoding) => encoding.render(&body, &super::lfm3::Lfm3PromptOptions { thinking: false,
-            tool_names: Vec::new(), tool_choice: super::lfm3::Lfm3ToolChoice::Auto, response_format: None }).is_err(),
+            tool_names: Vec::new(), response_format: None }).is_err(),
         ModelEncoding::Glm(encoding) => encoding.render(&body, &super::glm5::GlmPromptOptions { thinking: false,
-            reasoning_effort: None, tool_names: Vec::new(), tool_choice: super::glm5::GlmToolChoice::Auto, response_format: None }).is_err(),
+            reasoning_effort: None, tool_names: Vec::new(), response_format: None }).is_err(),
         ModelEncoding::Step5(encoding) => encoding.render(&body, &super::step5::Step5PromptOptions {
-            tool_names: Vec::new(), tool_choice: super::step5::Step5ToolChoice::Auto, response_format: None }).is_err(),
+            tool_names: Vec::new(), response_format: None }).is_err(),
         ModelEncoding::Muse(encoding) => encoding.render(&body, &super::chat::muse::MusePromptOptions {
-            tool_names: Vec::new(), tool_choice: super::chat::muse::MuseToolChoice::Auto, response_format: None }).is_err(),
+            tool_names: Vec::new(), response_format: None }).is_err(),
         ModelEncoding::Mistral(encoding) => encoding.render(&body, &super::mistral::MistralPromptOptions {
             tool_names: Vec::new(), response_format: None }).is_err(),
         ModelEncoding::Inkling(encoding) => encoding.render(&body, &super::inkling2::InklingPromptOptions::default()).is_err(),
@@ -304,9 +304,9 @@ fn function_tool(tool: &ToolSpec, names: &ToolNames) -> Value {
 }
 
 /// The chat `tools` the head of the prompt defines instead of the ones the
-/// model may call. A named choice shows only its tool there, as always.
+/// model may call.
 fn head_tools(turn: &TurnRequest, names: &ToolNames) -> Option<Value> {
-    turn.head_tools.as_ref().filter(|_| !matches!(turn.tool_choice, ToolChoice::None | ToolChoice::Named { .. }))
+    turn.head_tools.as_ref().filter(|_| turn.tool_choice != ToolChoice::None)
         .map(|tools| tools.iter().map(|tool| function_tool(tool, names)).collect())
 }
 
@@ -501,7 +501,7 @@ impl Engine {
     fn built(&self, turn: &TurnRequest, names: &ToolNames, receipt: Option<super::Receipt>) -> Result<super::Built, GatewayError> {
         // The native chat builder is the authority for supported formats,
         // schema validity, tool selection and per-request grammar construction.
-        let late = turn.declared_names.is_some() && !matches!(turn.tool_choice, ToolChoice::Named { .. } | ToolChoice::None)
+        let late = turn.declared_names.is_some() && turn.tool_choice != ToolChoice::None
             && late_tools::supported(&self.profile().encoding);
         let body = chat_body_with(turn, self.profile(), names, self.systems, late)?;
         super::build_with_receipt(self.profile(), self.limits(), &HeaderMap::new(), body, head_tools(turn, names), late, receipt).map_err(rejection)

@@ -21,7 +21,6 @@ pub use parser::{GlmOutputParser, GlmParserOptions, GlmStop};
 pub use processor::{GlmStreamProcessor, TextParser};
 pub use prompt::{
     resolve_glm_thinking, resolve_thinking, template_context, GlmPromptOptions, GlmThinking, GlmThinkingOff,
-    GlmToolChoice,
 };
 pub use template::ChatTemplate;
 
@@ -262,7 +261,7 @@ fn supports_images(encoding: &GlmEncoding, snapshot: &Path, config: &Value, mark
     let text = config.get("text_config").unwrap_or(config);
     let vocabulary = u32::try_from(text["vocab_size"].as_u64().context("vocab_size")?)?;
     let span = cuteafd_loader_io::media::SpanExpander::from_config(&config, vocabulary)?;
-    let options = GlmPromptOptions { thinking: true, reasoning_effort: None, tool_names: vec![], tool_choice: GlmToolChoice::Auto, response_format: None };
+    let options = GlmPromptOptions { thinking: true, reasoning_effort: None, tool_names: vec![], response_format: None };
     for kind in ["image", "image_url"] {
         let body = json!({"messages":[{"role":"user","content":[
             {"type":kind,"image":"unused","image_url":{"url":"unused"}},

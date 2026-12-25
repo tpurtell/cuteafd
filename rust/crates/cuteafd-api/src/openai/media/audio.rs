@@ -278,7 +278,6 @@ mod tests {
     #[test]
     fn official_mimo_template_matches_transformers_processor_audio_span() {
         use crate::openai::chat::qwen4::{QwenEncoding, QwenPromptOptions};
-        use crate::openai::chat::qwen4::prompt::QwenToolChoice;
         let snapshot = std::path::Path::new("/mnt/sparknest/hf-home/hub/models--XiaomiMiMo--MiMo-V2.6-Flash-MOPD/snapshots/2479e2d0029eca9a34cc7e7f55a121925f81908e");
         if !snapshot.exists() { return; }
         let mut body = json!({"enable_thinking":false,"messages":[{"role":"user","content":[
@@ -286,7 +285,7 @@ mod tests {
             {"type":"text","text":"after"}]}]});
         let owned = take_audio_sources(&mut body).unwrap();
         let options = QwenPromptOptions { thinking: false, tool_names: vec![],
-            tool_choice: QwenToolChoice::Auto, response_format: None };
+            response_format: None };
         let rendered = QwenEncoding::from_snapshot(snapshot).unwrap().render(&body, &options).unwrap();
         // Transformers at 62d7ebd7 + SHA-checked MiMoOmniProcessor (audio_reference.py
         // SOURCES["vllm"]): one second of zero PCM -> mel [101,128], seven LM rows.

@@ -101,19 +101,29 @@ struct Family<'a> {
 
 struct Turn { prompt: Vec<u32>, constraint: Option<NativeConstraint>, stops: Vec<u32> }
 
-/// Where the reply to `prompt` starts in the `next` one. Kimi's prompt for a
-/// required call ends in a note that moves on with the conversation; there the
-/// reply follows the same opening of the assistant's turn.
-fn reply_start(prompt: &[u32], next: &[u32]) -> Option<usize> {
-    let same = prompt.iter().zip(next).take_while(|(a, b)| a == b).count();
-    if same == prompt.len() { return Some(same); }
-    (1..=prompt.len()).rev().find_map(|length| {
-        let opening = &prompt[prompt.len() - length..];
-        (0..=same).rev().find(|&at| next[at..].starts_with(opening)).map(|at| at + length)
-    })
-}
-
 impl Family<'_> {
+    /// Where the reply to `prompt` starts in the `next` one, which must repeat `prompt` from its first token.
+    /// Only Kimi's official encoding prevents that: it closes the prompt of a `required` call with a note in
+    /// front of the assistant's opening, and the next prompt no longer has it there.
+    fn reply_start(&self, prompt: &[u32], next: &[u32]) -> Result<usize> {
+        let same = prompt.iter().zip(next).take_while(|(a, b)| a == b).count();
+        if same == prompt.len() { return Ok(same); }
+        if matches!(self.profile.encoding, ModelEncoding::Kimi(_)) {
+            let moved = (1..=prompt.len()).rev().find_map(|length| {
+                let opening = &prompt[prompt.len() - length..];
+                (0..=same).rev().find(|&at| next[at..].starts_with(opening)).map(|at| (at, prompt.len() - length))
+            });
+            if let Some((at, end)) = moved.filter(|(at, end)| at < end) {
+                let gone = self.text(&prompt[at..end]);
+                if gone.contains("The system is invoked with `tool_choice=required`.") && gone.matches("<|end_of_msg|>").count() == 1 {
+                    return Ok(at + prompt.len() - end);
+                }
+            }
+        }
+        let near = |ids: &[u32]| self.text(&ids[same.min(ids.len())..ids.len().min(same + 8)]);
+        anyhow::bail!("the next prompt repeats {same} of {} tokens, then has {:?} instead of {:?}", prompt.len(), near(next), near(prompt))
+    }
+
     /// The prompt, grammar and stops of `body`; with a reply, also the message our parser makes of it.
     async fn send(&self, body: &Value, reply: Option<&[u32]>) -> Result<(Turn, Value)> {
         let (turn, answer) = self.post("/v1/chat/completions", body, reply).await?;
@@ -188,7 +198,7 @@ impl Family<'_> {
 
     /// Whether the `next` prompt repeats `reply` after `prompt`.
     fn same_tokens(&self, prompt: &[u32], next: &[u32], reply: &[u32]) -> Result<()> {
-        let next = &next[reply_start(prompt, next).context("the prompt itself changes")?..];
+        let next = &next[self.reply_start(prompt, next)?..];
         let same = reply.iter().zip(next).take_while(|(a, b)| a == b).count();
         let near = |ids: &[u32]| self.text(&ids[same.min(ids.len())..ids.len().min(same + 6)]);
         ensure!(same == reply.len(), "comes back as {:?} instead of {:?} after {:?}", near(next), near(reply),
@@ -289,6 +299,9 @@ fn shapes(narrows: bool) -> Vec<Shape> {
         shape(json!({"type": "string", "enum": ["a", "long"], "maxLength": 1}), vec![json!("a")], if narrows { vec![json!("long")] } else { vec![] }),
         shape(json!({"anyOf": [{"oneOf": colors}, {"type": "string", "pattern": "^a$"}]}), vec![], vec![json!("green")]),
         shape(json!({"anyOf": [{"type": "string"}, {"anyOf": [{"const": true}, {"type": "integer"}]}]}), vec![], vec![json!(false)]),
+        // Listed values that their own branch does not admit.
+        shape(json!({"anyOf": [{"type": "string"}, {"type": "string", "enum": [true, false, "x"]}]}), vec![], if narrows { vec![json!(true), json!(false)] } else { vec![] }),
+        shape(json!({"anyOf": [{"type": "integer"}, {"anyOf": [{"type": "string", "const": true}]}]}), if narrows { vec![json!(42)] } else { vec![] }, if narrows { vec![json!(true)] } else { vec![] }),
         shape(json!({"type": "string", "minLength": 1}), vec![json!("a b")], vec![json!("")]),
         shape(json!({"type": "string", "pattern": "^a.*b$"}), vec![json!("a, b")], vec![json!("ba")]),
         shape(json!({"type": "string", "maxLength": 3}), vec![json!("a<b"), json!("")], vec![json!("abcd")]),
@@ -355,7 +368,7 @@ impl Family<'_> {
     async fn canonical(&self, mode: &Mode, calls: &[(&str, Value)]) -> Result<(Turn, Vec<u32>)> {
         let first = self.send(&mode.body, None).await?.0;
         let next = self.send(&Self::next(&mode.body, &message(mode, calls)), None).await?.0.prompt;
-        let start = reply_start(&first.prompt, &next).context("the prompt itself changes")?;
+        let start = self.reply_start(&first.prompt, &next)?;
         let end = next[start..].iter().position(|id| first.stops.contains(id)).context("no stop after the reply")?;
         Ok((first, next[start..=start + end].to_vec()))
     }
@@ -373,9 +386,19 @@ impl Family<'_> {
         self.round_trip(&mode.body, &reply).await
     }
 
-    /// A forced call of a tool that a search loaded through the Messages API
-    /// (Claude Code's tool search): the reply a declared tool gets must fit too.
-    async fn check_loaded(&mut self, mode: &Mode, choice: Value) -> Result<()> {
+    /// A turn that calls a tool with the tool choice `first`, then one with `second`.
+    async fn check_choices(&self, mode: &Mode, first: &Value, second: &Value) -> Result<()> {
+        let mut mode = Mode { label: String::new(), body: mode.body.clone(), ..*mode };
+        mode.body["tool_choice"] = first.clone();
+        let (turn, reply) = self.canonical(&mode, &[("get_weather", json!({"city": "Paris", "unit": "celsius"}))]).await?;
+        let mut next = Self::next(&mode.body, &self.send(&mode.body, Some(&reply)).await?.1);
+        next["tool_choice"] = second.clone();
+        self.same_tokens(&turn.prompt, &self.send(&next, None).await?.0.prompt, &reply)
+    }
+
+    /// A call, with the tool choice `first`, of a tool that a search loaded through the Messages API
+    /// (Claude Code's tool search): the reply a declared tool gets must fit too. The next turn has the choice `second`.
+    async fn check_loaded(&mut self, mode: &Mode, first: Value, second: Value) -> Result<()> {
         let call = [("get_weather", json!({"city": "Paris", "unit": "celsius"}))];
         let find = json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]});
         let weather = &mode.body["tools"][0]["function"];
@@ -387,7 +410,7 @@ impl Family<'_> {
                 "function": {"name": "find", "arguments": "{\"query\": \"weather\"}"}}]},
             {"role": "tool", "tool_call_id": "call_find", "content": "get_weather"}]);
         let reply = self.canonical(&declared, &call).await?.1;
-        let mut body = json!({"model": mode.body["model"], "max_tokens": 2048, "thinking": mode.body["thinking"], "tool_choice": choice,
+        let mut body = json!({"model": mode.body["model"], "max_tokens": 2048, "thinking": mode.body["thinking"], "tool_choice": first,
             "tools": [{"name": "find", "input_schema": find},
                 {"name": "get_weather", "input_schema": weather["parameters"], "strict": true, "defer_loading": true}],
             "messages": [{"role": "user", "content": ask},
@@ -407,8 +430,7 @@ impl Family<'_> {
         let messages = body["messages"].as_array_mut().expect("messages");
         messages.push(json!({"role": "assistant", "content": answer["content"]}));
         messages.push(json!({"role": "user", "content": result}));
-        // A named choice leaves only that tool in the prompt, so `auto` would change its head.
-        if body["tool_choice"]["type"] == "any" { body["tool_choice"] = json!({"type": "auto"}); }
+        body["tool_choice"] = second;
         let next = self.post("/v1/messages", &body, None).await?.0.prompt;
         self.same_tokens(&turn.prompt, &next, &reply)
     }
@@ -504,6 +526,14 @@ async fn qwen4_text_and_other_values_stay_apart() -> Result<()> {
         (json!({"enum": ["a", "\"b\"", [1, 2]]}), vec![("a", some(json!("a"))), ("\"\\\"b\\\"\"", some(json!("\"b\""))), ("\"b\"", None), ("[1, 2]", some(json!([1, 2])))]),
         (json!({"anyOf": [{"type": "string"}, {"const": true}]}), vec![("\"red\"", some(json!("red"))), ("true", some(json!(true))),
             ("\"false\"", some(json!("false"))), ("false", None)]),
+        (json!({"anyOf": [{"type": "string"}, {"type": "string", "enum": [true, false, "x"]}]}), vec![("\"x\"", some(json!("x"))),
+            ("\"red\"", some(json!("red"))), ("\"false\"", some(json!("false"))), ("false", None), ("true", None)]),
+        (json!({"anyOf": [{"type": "string"}, {"type": "string", "enum": [null, "x"]}]}), vec![("\"null\"", some(json!("null"))), ("null", None)]),
+        (json!({"anyOf": [{"type": "string"}, {"type": "string", "const": true}]}), vec![("\"true\"", some(json!("true"))), ("true", None)]),
+        (json!({"anyOf": [{"type": "integer"}, {"anyOf": [{"type": "string", "const": true}]}]}), vec![("42", some(json!(42))), ("true", None)]),
+        // No possible value: the request still gets a grammar.
+        (json!({"anyOf": [{"anyOf": [{"type": "string", "const": true}]}]}), vec![("42", None)]),
+        (json!({"anyOf": [{"type": "string"}, {"type": "boolean"}]}), vec![("red", some(json!("red"))), ("false", some(json!(false)))]),
         (json!({"anyOf": [{"enum": ["a", "b"]}, {"type": "null"}]}), vec![("a", some(json!("a"))), ("null", some(Value::Null)), ("c", None)]),
         (json!({"type": "string", "pattern": "^[A-Z]{2}\\d+$"}), vec![("AB12", some(json!("AB12"))), ("ab", None)]),
         (json!({"type": "string", "pattern": "^.+@.+$"}), vec![("\"a@b\"", some(json!("a@b"))), ("a@b", None)]),
@@ -638,9 +668,19 @@ async fn forced_calls_come_back_as_written() -> Result<()> {
         }
         for mode in offered.iter().filter(|mode| mode.body["tool_choice"] == "required"
             && mode.body["tools"][0]["function"]["strict"] == true) {
-            for choice in [json!({"type": "tool", "name": "get_weather"}), json!({"type": "any"})] {
-                if let Err(error) = family.check_loaded(mode, choice.clone()).await {
-                    failures.push(format!("{name}, {}, loaded tool, {choice}: {error:#}", mode.label));
+            let (named, any, auto) = (json!({"type": "tool", "name": "get_weather"}), json!({"type": "any"}), json!({"type": "auto"}));
+            for (first, second) in [(&named, &auto), (&auto, &named), (&any, &auto), (&auto, &any)] {
+                if let Err(error) = family.check_loaded(mode, first.clone(), second.clone()).await {
+                    failures.push(format!("{name}, {}, loaded tool, {first} then {second}: {error:#}", mode.label));
+                }
+            }
+        }
+        for mode in offered.iter().filter(|mode| mode.body["tool_choice"] == "required") {
+            let named = json!({"type": "function", "function": {"name": "get_weather"}});
+            let (required, auto) = (json!("required"), json!("auto"));
+            for (first, second) in [(&named, &auto), (&auto, &named), (&required, &auto), (&auto, &required)] {
+                if let Err(error) = family.check_choices(mode, first, second).await {
+                    failures.push(format!("{name}, {}, {first} then {second}: {error:#}", mode.label));
                 }
             }
         }

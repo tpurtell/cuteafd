@@ -3,7 +3,7 @@ use crate::openai::{engine::system_placement, ModelEncoding, ModelProfile};
 use serde_json::json;
 use std::sync::Arc;
 
-fn prompt_options(body: &Value, tool_choice: Lfm3ToolChoice, response_format: Option<Value>) -> Lfm3PromptOptions {
+fn prompt_options(body: &Value, response_format: Option<Value>) -> Lfm3PromptOptions {
     let tool_names = body["tools"]
         .as_array()
         .into_iter()
@@ -13,7 +13,6 @@ fn prompt_options(body: &Value, tool_choice: Lfm3ToolChoice, response_format: Op
     Lfm3PromptOptions {
         thinking: resolve_thinking(body).unwrap(),
         tool_names,
-        tool_choice,
         response_format,
     }
 }
@@ -72,7 +71,7 @@ fn lfm3_encoding_renders_bos_preserve_thinking_and_stop_ids() {
         ],
         "chat_template_kwargs": { "preserve_thinking": true }
     });
-    let options = prompt_options(&body, Lfm3ToolChoice::Auto, None);
+    let options = prompt_options(&body, None);
     let rendered = encoding.render(&body, &options).unwrap();
     assert!(rendered.starts_with("<|startoftext|><|im_start|>user\n"));
     assert!(rendered.contains("<think>trace</think>Hello."));
@@ -105,7 +104,7 @@ fn lfm3_nvfp4_template_matches_transformers() {
     .unwrap();
     for case in cases {
         let body = &case["body"];
-        let options = prompt_options(body, Lfm3ToolChoice::Auto, None);
+        let options = prompt_options(body, None);
         let rendered = encoding.render(body, &options).unwrap();
         assert_eq!(rendered, case["expected"].as_str().unwrap(), "{}", case["name"]);
     }
