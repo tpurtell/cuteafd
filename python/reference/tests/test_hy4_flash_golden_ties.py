@@ -23,3 +23,17 @@ def test_only_a_tie_follows_the_official_router(gap, follows):
     assert model.routing is own
     assert sorted(ids[0].tolist()) == ([0, 2] if follows else [0, 1])
     assert len(ties) == follows and probs.sum().item() == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("independent,official", [([0, 3], [0, 1]), ([0, 1], [2, 1])])
+def test_non_ties_survive_a_worse_independent_pick_or_equal_minima(monkeypatch, independent, official):
+    scores = torch.tensor([[0.9, 0.5, 0.5, 0.1]])
+    weights = {"mlp.gate.weight": torch.logit(scores).T, "mlp.gate.e_score_correction_bias": torch.zeros(4)}
+    ids = torch.tensor([independent])
+    probs = scores.gather(1, ids)
+    monkeypatch.setattr(model, "routing", lambda x, w, c: (ids, probs))
+    ties = []
+    with golden.official_ties({"official_experts": torch.tensor([official])}, ties):
+        actual, weights_out = model.routing(torch.ones(1, 1), weights, CONFIG)
+    assert torch.equal(actual, ids) and torch.equal(weights_out, probs)
+    assert not ties

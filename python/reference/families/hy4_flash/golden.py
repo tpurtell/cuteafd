@@ -327,8 +327,15 @@ def official_ties(module, ties):
     def routing(x, w, c):
         ids, probs = own(x, w, c)
         scores, choice = hy4_common.routing_scores(x, w, c)
-        gap = choice.gather(1, ids).amin(-1) - choice.gather(1, chosen).amin(-1)
-        tied = (ids.sort(-1).values != chosen.sort(-1).values).any(-1) & (gap < TIED_SCORES)
+        # Equal minima alone can hide a missing high-scoring expert. Every
+        # exchanged expert must lie at the cutoff, in either direction.
+        match = ids[:, :, None] == chosen[:, None, :]
+        own_scores = choice.gather(1, ids)
+        cutoff = own_scores.amin(-1, keepdim=True)
+        exchanged = torch.cat((own_scores, choice.gather(1, chosen)), dim=1)
+        shared = torch.cat((match.any(2), match.any(1)), dim=1)
+        gap = (exchanged - cutoff).abs().masked_fill(shared, 0.0).amax(-1)
+        tied = (~shared).any(-1) & (gap < TIED_SCORES)
         ties.extend(gap[tied].tolist())
         follow = torch.full_like(choice, -torch.inf).scatter(1, chosen, choice.gather(1, chosen))
         other_ids, other_probs = hy4_common.native_routes(scores, follow, c)
@@ -380,7 +387,8 @@ def preflight(family, snapshot, out):
                     "expert_tie_score_gaps": ties}
         if index == 0:
             g = family.official_forward(module, index, long_hidden, long_tokens)
-            h = model.layer_forward(long_hidden[0], long_tokens, module["weights"], family.config, index).unsqueeze(0)
+            with official_ties(module, ties) if routed else nullcontext():
+                h = model.layer_forward(long_hidden[0], long_tokens, module["weights"], family.config, index).unsqueeze(0)
             evidence["active_indexer_relative_l2"] = rel_l2(h, g)
             del g, h, long_hidden
         checks.append(evidence)
