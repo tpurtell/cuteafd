@@ -1,9 +1,9 @@
 //! Device-only qualification of the bundled FITQ draft. This module is compiled
 //! solely for the family test binary. Each run takes one JSON array of CLI args.
-use super::{GoldenArgs, mtp_golden, open, weights::fitq2_mtp::DraftExecution};
+use super::{GoldenArgs, mtp_golden, open_for, weights::fitq2_mtp::DraftExecution};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use cuteafd_loader_qwen4::families::qwen4::fitq2::{MtpNative, MtpNativeFormat};
+use cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNativeFormat;
 
 #[derive(Parser)]
 struct Invocation {
@@ -45,20 +45,16 @@ fn fitq2_mtp_device() -> Result<()> {
     let pilot = mtp_golden::moe_pilot(&args.golden)?;
     let _ = tracing_subscriber::fmt().try_init();
 
-    // Open the unmodified, target-only public gate. Bind the independent draft
-    // to that exact view and bank before live admission or device allocation.
-    let mut target = args.engine.clone();
-    target.mtp = 0;
-    let opened = open(&target)?;
+    let (opened, native) = open_for(&args.engine, Some(format))?;
+    let native = native.context("expected admitted native FITQ MTP")?;
     let fitq = opened
         .fitq2
         .as_deref()
         .context("expected Qwen4 MoE FITQ 2.0")?;
-    let native = MtpNative::plan(&fitq.view, format, fitq.bank.tile_order, target.device)?;
     let draft = DraftExecution::plan(
         &fitq.view,
         &native,
-        &target.manifest,
+        &args.engine.manifest,
         fitq.topology.bound_rows(),
         fitq.topology.decode,
     )?;
@@ -81,14 +77,14 @@ fn fitq2_mtp_device() -> Result<()> {
             );
             println!(
                 "Qwen4 FITQ MTP snapshot={} residency={residency} routed={:?} feedback_format={}",
-                target.snapshot.display(),
+                args.engine.snapshot.display(),
                 native.programs,
                 mtp.feedback.format()
             );
             engine.prepare_serving_workspaces()?;
             engine.configure_graph_cache()?;
             if engine.use_graphs {
-                engine.warm_decode_graphs(target.slots, true)?;
+                engine.warm_decode_graphs(args.engine.slots, true)?;
             }
             if args.spec_check {
                 let gaps = engine.check_speculation(&pilot.windows[0].tokens, true)?;

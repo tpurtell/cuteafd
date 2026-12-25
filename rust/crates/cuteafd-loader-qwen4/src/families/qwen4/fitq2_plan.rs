@@ -108,6 +108,37 @@ use std::{
 const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
 const FITQ2_EXACT_PREFIX: &str = "model.language_model.";
 
+#[derive(Debug, thiserror::Error)]
+enum MtpBinding {
+    #[error("Qwen4 FITQ MTP needs a complete {0} core and quantized experts")]
+    Checkpoint(&'static str),
+    #[error("Qwen4 FITQ MTP core program bank")]
+    Core,
+    #[error("Qwen4 FITQ MTP TP1 program bank")]
+    Routed(String),
+}
+
+/// Bind the independent whole-rank draft inside the target's decode resolution.
+pub fn bind_mtp_programs(
+    view: &CheckpointView,
+    format: MtpNativeFormat,
+    device: i32,
+    manifest: &std::path::Path,
+    topology: &Qwen4Fitq2Topology,
+    bank: &mut ProgramBankVerification,
+    rank_sms: &[usize],
+) -> Result<(MtpNative, super::RtxWorkspace)> {
+    let source = match format {
+        MtpNativeFormat::Fq6 => "fq6",
+        MtpNativeFormat::Bf16 | MtpNativeFormat::BlockFp8 => "BF16",
+    };
+    let plan = MtpNative::plan(view, format, bank.tile_order, device).context(MtpBinding::Checkpoint(source))?;
+    plan.admit_programs(bank, topology, rank_sms, manifest).context(MtpBinding::Core)?;
+    let workspace = plan.installed_workspace(manifest, topology)
+        .with_context(|| MtpBinding::Routed(super::package_name(plan.programs.bits())))?;
+    Ok((plan, workspace))
+}
+
 struct Fitq2ExactEntry<'a> {
     record_shape: &'a [usize],
     dtype: &'a DType,
@@ -2636,15 +2667,6 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         parsed,
         sequences,
     });
-    #[derive(Debug, thiserror::Error)]
-    enum MtpBinding {
-        #[error("Qwen4 FITQ MTP needs a complete fq6 core and quantized experts")]
-        Checkpoint,
-        #[error("Qwen4 FITQ MTP core program bank")]
-        Core,
-        #[error("Qwen4 FITQ MTP TP1 program bank")]
-        Routed(String),
-    }
     let ((topology, bank, mtp), why_exact) = match resolve_decode_and(
         &catalog,
         &topology,
@@ -2654,16 +2676,8 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         spark_reply,
         &rank_sms,
         external_bank,
-        |topology, bank| {
-            if !native {
-                return Ok(None);
-            }
-            let plan = MtpNative::plan(ctx.view, MtpNativeFormat::Fq6, bank.tile_order, 0)
-                .context(MtpBinding::Checkpoint)?;
-            plan.admit_programs(bank, topology, &rank_sms, &manifest_path).context(MtpBinding::Core)?;
-            let workspace = plan.installed_workspace(&manifest_path, topology)
-                .with_context(|| MtpBinding::Routed(super::package_name(plan.programs.bits())))?;
-            Ok(Some((plan, workspace)))
+        |topology, bank, sms| {
+            native.then(|| bind_mtp_programs(ctx.view, MtpNativeFormat::Fq6, 0, &manifest_path, topology, bank, sms)).transpose()
         },
     ) {
         Ok(resolved) => resolved,
@@ -2676,7 +2690,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         Err(err) => {
             if let Some(binding) = err.downcast_ref::<MtpBinding>() {
                 let how = match binding {
-                    MtpBinding::Checkpoint => "Use a bundled fq6 MTP checkpoint with quantized experts.".into(),
+                    MtpBinding::Checkpoint(_) => "Use a bundled fq6 MTP checkpoint with quantized experts.".into(),
                     MtpBinding::Core => "Install PROGRAMS.json with the matching MTP core exports.".into(),
                     MtpBinding::Routed(package) => format!(
                         "Install the draft package exl3/{package}/rtx-tp1 beside --workspace-manifest."

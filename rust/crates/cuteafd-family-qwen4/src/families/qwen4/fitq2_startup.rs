@@ -53,7 +53,7 @@ use cuteafd_loader_qwen4::{
         fitq2::{
             build_fitq2_qwen_host, fitq2_ple_table_info_from_checkpoint,
             solve_fitq2_memory_layout_with_draft, spark_census_workspace_bound,
-            resolve_decode, Fitq2DraftAdmission,
+            resolve_decode, resolve_decode_and, bind_mtp_programs, MtpNative, MtpNativeFormat, Fitq2DraftAdmission,
             Fitq2ExternalDraftBank, Fitq2LiveRtxSample, Fitq2LiveSamples, Fitq2LiveSparkSample,
             ProgramBankVerification, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable,
             Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
@@ -103,7 +103,7 @@ pub fn validate_qwen4_fitq2_cli_and_catalog(
     view: &CheckpointView,
     mount_mode: MountMode,
 ) -> Result<(Qwen4Fitq2Catalog, Qwen4Fitq2Topology)> {
-    validate_execution(args, cfg, view, mount_mode, None)
+    validate_execution(args, cfg, view, mount_mode, false)
 }
 
 // Only the private device qualification caller supplies a draft. Resolve the
@@ -113,7 +113,7 @@ pub(super) fn validate_execution(
     cfg: &Qwen4Config,
     view: &CheckpointView,
     mount_mode: MountMode,
-    draft: Option<&DraftExecution<'_>>,
+    native_mtp: bool,
 ) -> Result<(Qwen4Fitq2Catalog, Qwen4Fitq2Topology)> {
     ensure!(
         cfg.architecture == Qwen4Architecture::Moe,
@@ -126,14 +126,14 @@ pub(super) fn validate_execution(
     );
     check_draft_target(cfg.architecture, args)?;
     ensure!(
-        !(args.draft.is_some() && draft.is_some()),
+        !(args.draft.is_some() && native_mtp),
         "Qwen4 MoE native FITQ 2.0 cannot combine external --draft (DFlash2) with native MTP"
     );
     ensure!(
         args.warm_prefix.is_none(),
         "Qwen4 MoE native FITQ 2.0 does not enable --qwen4-moe-prefix-draft (warm DFlash2 prefix rings); use cold DFlash2"
     );
-    if draft.is_some() {
+    if native_mtp {
         ensure!((1..engine::DECODE_ROWS).contains(&args.mtp) && args.kv_format.bms_layout().is_none(),
             "Qwen4 FITQ MTP requires a positive draft depth below decode capacity and non-BMS KV");
     } else {
@@ -648,11 +648,22 @@ fn resolve_launch_decode(
     spark_reply: SparkReplyFormat,
     rank_sms: &[usize],
     external_bank: Option<Fitq2ExternalDraftBank<'_>>,
-) -> Result<(Qwen4Fitq2Topology, ProgramBankVerification)> {
-    let (topology, bank, why_exact) = resolve_decode(catalog, topology, &args.manifest, args.fitq_decode, args.fitq_prefill,
-        spark_reply, rank_sms, external_bank)?;
+    native: Option<(&CheckpointView, MtpNativeFormat)>,
+) -> Result<(Qwen4Fitq2Topology, ProgramBankVerification, Option<MtpNative>)> {
+    let ((topology, bank, draft), why_exact) = resolve_decode_and(
+        catalog, topology, &args.manifest, args.fitq_decode, args.fitq_prefill,
+        spark_reply, rank_sms, external_bank,
+        |topology, bank, sms| native.map(|(view, format)| {
+            let (plan, workspace) = bind_mtp_programs(
+                view, format, args.device, &args.manifest, topology, bank, sms,
+            )?;
+            let execution = DraftExecution::plan(view, &plan, &args.manifest, topology.bound_rows(), topology.decode)?;
+            ensure!(execution.workspace() == workspace, "FITQ MTP TP1 workspace differs from admission");
+            Ok(plan)
+        }).transpose(),
+    )?;
     tracing::info!(requested = %args.fitq_decode, decode = %topology.decode, why_exact = why_exact.as_deref(), "EXL3 decode");
-    Ok((topology, bank))
+    Ok((topology, bank, draft))
 }
 
 /// Verified bank + staging-plan + Option-C RTX/Spark execution gate run strictly BEFORE
@@ -664,8 +675,18 @@ pub fn prepare_fitq2_execution_gate(
     mount_mode: MountMode,
     rank_sms: &[usize],
 ) -> Result<OpenedFitq2> {
-    let (catalog, topology) =
-        validate_qwen4_fitq2_cli_and_catalog(args, cfg, &view, mount_mode)?;
+    Ok(prepare_execution(args, cfg, view, mount_mode, rank_sms, None)?.0)
+}
+
+pub(super) fn prepare_execution(
+    args: &EngineArgs,
+    cfg: &Qwen4Config,
+    view: CheckpointView,
+    mount_mode: MountMode,
+    rank_sms: &[usize],
+    native: Option<MtpNativeFormat>,
+) -> Result<(OpenedFitq2, Option<MtpNative>)> {
+    let (catalog, topology) = validate_execution(args, cfg, &view, mount_mode, native.is_some())?;
     let spark_reply = SparkReplyFormat::resolve(
         cuteafd_core::spark_reply::requested().prefill,
         false,
@@ -676,8 +697,8 @@ pub fn prepare_fitq2_execution_gate(
         parsed,
         sequences,
     });
-    let (topology, bank) = resolve_launch_decode(
-        args, &catalog, &topology, spark_reply, rank_sms, external_bank)?;
+    let (topology, bank, draft) = resolve_launch_decode(
+        args, &catalog, &topology, spark_reply, rank_sms, external_bank, native.map(|format| (&view, format)))?;
     let staging = Qwen4Fitq2StagingPlan::build(
         &view,
         &catalog,
@@ -718,14 +739,14 @@ pub fn prepare_fitq2_execution_gate(
         )?;
     }
 
-    Ok(OpenedFitq2 {
+    Ok((OpenedFitq2 {
         view,
         catalog,
         topology,
         bank,
         staging,
         spark_reply,
-    })
+    }, draft))
 }
 
 /// Sample post-program-load, pre-weight allocatable `(free, total)` VRAM plus measured
@@ -1320,6 +1341,31 @@ pub(super) mod tests {
         Ok(Cli::try_parse_from(argv)?.engine)
     }
 
+    #[test]
+    #[ignore = "requires the real bundled fq6 checkpoint and installed SM120 program kit"]
+    fn fitq2_mtp_preflight_real_snapshot() -> Result<()> {
+        let root = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT")?);
+        let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_MANIFEST")?);
+        let cfg = Qwen4Config::read(&root)?;
+        let view = CheckpointView::select(&root, CoreView::Original)?;
+        let args = make_args(&root, &manifest, &[
+            "--local-experts", "--slots", "16", "--mtp", "2", "--decode-rows", "64",
+            "--prefill-rows", "2048", "--prefill-waves", "1", "--exl3-prefill", "exact",
+            "--exl3-decode", "exact", "--gqa-kv-cache", "fp8",
+        ])?;
+        let mode = MountMode::DirectMount;
+        let refusal = prepare_fitq2_execution_gate(&args, &cfg, view.clone(), mode, &[]).unwrap_err();
+        assert!(refusal.to_string().contains("leave stored MTP weights inactive"));
+        let (opened, draft) = prepare_execution(&args, &cfg, view, mode, &[], Some(MtpNativeFormat::Fq6))?;
+        let draft = draft.context("missing admitted draft")?;
+        let mut target = args.clone();
+        target.mtp = 0;
+        let base = prepare_fitq2_execution_gate(&target, &cfg, opened.view, mode, &[])?;
+        assert_eq!(opened.bank.core_charges.ranks[0].body.len(),
+            base.bank.core_charges.ranks[0].body.len() + draft.dense().len());
+        Ok(())
+    }
+
     // The target generator emits an intentionally incomplete inactive draft. Exercise
     // admission with the separately generated native draft used by the mount test.
     pub(crate) fn check_draft_admission(
@@ -1702,15 +1748,15 @@ pub(super) mod tests {
             let args = make_args(snap.path(), &manifests[programs], &extra)?;
             let cfg = Qwen4Config::read(snap.path())?;
             let view = CheckpointView::select(snap.path(), CoreView::Original)?;
-            let (catalog, topology) = validate_execution(&args, &cfg, &view, MountMode::DirectMount, None)?;
+            let (catalog, topology) = validate_execution(&args, &cfg, &view, MountMode::DirectMount, false)?;
             let sms = vec![188; topology.rtx_ranks];
-            let resolved = resolve_launch_decode(&args, &catalog, &topology, SparkReplyFormat::Bf16, &sms, None);
+            let resolved = resolve_launch_decode(&args, &catalog, &topology, SparkReplyFormat::Bf16, &sms, None, None);
             let Some(runs) = runs else {
                 let error = format!("{:#}", resolved.err().with_context(|| at.clone())?);
                 assert!(error.contains("EXL3_DECODE asks for int8 decode"), "{at}: {error}");
                 continue;
             };
-            let (topology, bank) = resolved.with_context(|| at.clone())?;
+            let (topology, bank, _) = resolved.with_context(|| at.clone())?;
             assert_eq!(topology.decode.to_string(), runs, "{at}");
             assert_eq!(bank, cuteafd_loader_qwen4::families::qwen4::fitq2::verify_program_bank(&catalog, &topology,
                 &args.manifest, args.fitq_prefill, SparkReplyFormat::Bf16, &sms)?, "{at}: the bank of that decode");
@@ -1722,8 +1768,8 @@ pub(super) mod tests {
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
         let start = |asked| -> Result<String> {
             let args = make_args(snap.path(), &manifests[1], &["--local-experts", "--exl3-decode", asked])?;
-            let (catalog, topology) = validate_execution(&args, &cfg, &view, MountMode::DirectMount, None)?;
-            Ok(resolve_launch_decode(&args, &catalog, &topology, SparkReplyFormat::Bf16, &[188], None)?.0.decode.to_string())
+            let (catalog, topology) = validate_execution(&args, &cfg, &view, MountMode::DirectMount, false)?;
+            Ok(resolve_launch_decode(&args, &catalog, &topology, SparkReplyFormat::Bf16, &[188], None, None)?.0.decode.to_string())
         };
         std::fs::write(&layouts, &whole[..whole.len() / 2])?;
         for asked in ["auto", "int8", "core:exact,rtx:auto"] {
