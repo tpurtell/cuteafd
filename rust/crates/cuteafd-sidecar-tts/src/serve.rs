@@ -1,32 +1,50 @@
-//! In-process Qwen3-TTS-12Hz-0.6B-CustomVoice sidecar runtime & HTTP wiring (`#1293` PR 1).
+//! In-process Qwen3-TTS-12Hz-0.6B-CustomVoice sidecar runtime, incremental PCM
+//! producer, HTTP `/v1/audio/speech` backend, and `/v1/realtime` `Synthesizer`
+//! (`#1293` PR 1 + PR 2).
 //!
 //! - Boots BEFORE the primary engine loads so both engines share one CUDA context
 //!   and primary admission sees Qwen3-TTS's exact resident VRAM footprint.
-//! - Serializes synthesis on one dedicated worker thread scoped with
-//!   `scope_engine_health`, `console::scope_sidecar`, and `memory_ledger::owner("sidecar/qwen3-tts")`.
-//! - Publishes exact runtime-derived `SidecarOwnerAccounting` (`other_bytes == 0`) via
-//!   `record_sidecar_owners`.
-//! - Isolates device faults via `EngineHealth` (`503 sidecar_unavailable` on `/v1/audio/speech`,
-//!   primary `/health` untouched).
+//! - Serializes synthesis on one dedicated worker OS thread scoped with
+//!   `scope_engine_health`, `console::scope_sidecar`, and
+//!   `memory_ledger::owner("sidecar/qwen3-tts")`.
+//! - Drives BOTH `POST /v1/audio/speech` (`response_format=pcm` chunked streaming
+//!   and buffered `response_format=wav`) AND `/v1/realtime` [`Synthesizer`] from
+//!   one shared incremental PCM producer with bounded backpressure and strict
+//!   cancellation / generation isolation.
+//! - Publishes exact runtime-derived `SidecarOwnerAccounting` (`other_bytes == 0`)
+//!   via `record_sidecar_owners` and ties owner retirement strictly to worker
+//!   quiesce + join (preserving GPU fault quarantine via `ManuallyDrop`).
+//! - Isolates device faults via `EngineHealth` (`503 sidecar_unavailable` on
+//!   `/v1/audio/speech` and `sidecar_unavailable` on `/v1/realtime`, primary
+//!   `/health` untouched).
 
 use std::{
+    collections::VecDeque,
+    future::Future,
+    mem::ManuallyDrop,
     path::PathBuf,
+    pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
     },
+    time::Duration,
 };
 
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::{
+    gateway::{
+        audio_chunk_stream_from_receiver, AudioChunk, AudioChunkStream, ErrorKind, GatewayError,
+        SynthesisRequest, Synthesizer,
+    },
     sidecar::SidecarEntry,
     speech::{
-        SpeechBackend, SpeechError, SpeechFuture, SpeechOutput, ValidatedSpeechRequest,
-        SPEECH_SAMPLE_RATE,
+        encode_raw_pcm16_le, SpeechBackend, SpeechChunk, SpeechChunkReceiver, SpeechError,
+        SpeechFuture, SpeechOutput, SpeechStreamFuture, ValidatedSpeechRequest, SPEECH_SAMPLE_RATE,
     },
 };
 use cuteafd_daemon_shared::shared::{
-    api::{scope_engine_health, watch_sidecar_scheduler, EngineHealth, SidecarArgs},
+    api::{scope_engine_health, EngineHealth, SidecarArgs},
     console::{self, EngineTotals},
     gpu_turn::GpuTurn,
     memory_report::reconcile::{
@@ -36,16 +54,23 @@ use cuteafd_daemon_shared::shared::{
 };
 use cuteafd_ffi::tts::{NativeTts, TtsError, TtsSamplingParams};
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     config::{Qwen3TtsConfig, ResolvedVoiceLanguage},
-    splitter::{piece_max_frames, split_text_into_pieces, MAX_PIECE_CHARS},
+    splitter::{
+        piece_max_frames, split_sentences, split_text_into_pieces, StreamingSentenceSplitter,
+        MAX_PIECE_CHARS,
+    },
     tokenizer::{NonStreamingPrompt, Qwen3TtsTokenizer},
     weights::{build_weight_plan, upload_weights},
 };
 
 const QUEUE_CAPACITY: usize = 64;
+const HTTP_STREAM_CHUNK_CAP: usize = 16;
+const REALTIME_SENTENCE_QUEUE_CAP: usize = 4;
+const REALTIME_PIECE_CHUNK_CAP: usize = 8;
+const REALTIME_AUDIO_OUT_CAP: usize = 8;
 
 #[derive(Clone)]
 pub struct InProcessTtsSidecarSpec {
@@ -101,51 +126,672 @@ impl InProcessTtsSidecarSpec {
     }
 }
 
-struct TtsWorkItem {
-    request: ValidatedSpeechRequest,
-    seed: u64,
-    reply: oneshot::Sender<Result<SpeechOutput, SpeechError>>,
+trait TtsPieceEngine: 'static {
+    fn max_prefill_tokens(&self) -> usize;
+    fn max_talker_positions(&self) -> usize;
+    fn synthesize_piece(
+        &mut self,
+        prompt: &NonStreamingPrompt,
+        config: &Qwen3TtsConfig,
+        sampling: &TtsSamplingParams,
+    ) -> Result<(Vec<i16>, u32, bool), TtsError>;
 }
 
-struct ChannelSpeechBackend {
-    tx: mpsc::Sender<TtsWorkItem>,
+impl TtsPieceEngine for NativeTts {
+    fn max_prefill_tokens(&self) -> usize {
+        self.max_prefill_tokens() as usize
+    }
+
+    fn max_talker_positions(&self) -> usize {
+        self.max_talker_positions() as usize
+    }
+
+    fn synthesize_piece(
+        &mut self,
+        prompt: &NonStreamingPrompt,
+        config: &Qwen3TtsConfig,
+        sampling: &TtsSamplingParams,
+    ) -> Result<(Vec<i16>, u32, bool), TtsError> {
+        let r = &config.root;
+        let tc = &r.talker_config;
+        NativeTts::synthesize_piece(
+            self,
+            prompt.role_ids,
+            &prompt.meta_codec_ids,
+            &prompt.text_ids,
+            r.tts_bos_token_id,
+            r.tts_eos_token_id,
+            r.tts_pad_token_id,
+            tc.codec_pad_id,
+            tc.codec_bos_id,
+            tc.codec_eos_token_id,
+            sampling,
+        )
+    }
+}
+
+struct TtsPieceTask {
+    prompts: Vec<NonStreamingPrompt>,
+    speaker: String,
+    language_name: String,
+    base_seed: u64,
+    piece_index_offset: usize,
+    cancelled: Arc<AtomicBool>,
+    chunk_tx: mpsc::Sender<Result<SpeechChunk, SpeechError>>,
+    count_utterance_on_complete: bool,
+    _permit: OwnedSemaphorePermit,
+}
+
+struct QueueState {
+    items: VecDeque<TtsPieceTask>,
+    closed: bool,
+}
+
+/// Bounded FIFO queue with explicit shutdown quiescing that wakes the worker
+/// immediately even when external router/synthesizer clones still exist.
+struct TtsWorkQueue {
+    state: Mutex<QueueState>,
+    cv: Condvar,
+    permits: Arc<Semaphore>,
+    shutting_down: AtomicBool,
+}
+
+impl TtsWorkQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                items: VecDeque::with_capacity(capacity),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+            permits: Arc::new(Semaphore::new(capacity)),
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit, SpeechError> {
+        if self.is_shutting_down() {
+            return Err(SpeechError::Unavailable(
+                "qwen3-tts sidecar shutting down".into(),
+            ));
+        }
+        self.permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| SpeechError::Unavailable("qwen3-tts sidecar shutting down".into()))
+    }
+
+    fn push(&self, task: TtsPieceTask) -> Result<(), SpeechError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || self.shutting_down.load(Ordering::Acquire) {
+            return Err(SpeechError::Unavailable(
+                "qwen3-tts sidecar shutting down".into(),
+            ));
+        }
+        guard.items.push_back(task);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn pop_blocking(&self) -> Option<TtsPieceTask> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.closed {
+                return None;
+            }
+            if let Some(item) = guard.items.pop_front() {
+                return Some(item);
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Quiesce all future submissions, cancel and drain queued tasks, and wake
+    /// the worker thread immediately regardless of lingering client clones.
+    fn close_and_drain(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.permits.close();
+        let drained: Vec<TtsPieceTask> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.items.drain(..).collect()
+        };
+        self.cv.notify_all();
+        for task in drained {
+            task.cancelled.store(true, Ordering::Release);
+            let _ = task.chunk_tx.try_send(Err(SpeechError::Unavailable(
+                "qwen3-tts sidecar shutting down".into(),
+            )));
+        }
+    }
+}
+
+/// Unified client backing BOTH `POST /v1/audio/speech` (`SpeechBackend`:
+/// buffered `wav` + chunked streaming `pcm`) AND `/v1/realtime` [`Synthesizer`].
+struct TtsEngineInner {
+    queue: Arc<TtsWorkQueue>,
+    config: Arc<Qwen3TtsConfig>,
+    tokenizer: Arc<Qwen3TtsTokenizer>,
+    default_voice: String,
+    max_prefill_tokens: usize,
+    max_talker_positions: usize,
     health: EngineHealth,
+    utterances_total: Arc<AtomicU64>,
     next_seed: AtomicU64,
 }
 
-impl SpeechBackend for ChannelSpeechBackend {
+#[derive(Clone)]
+struct TtsEngineClient(Arc<TtsEngineInner>);
+
+impl TtsEngineClient {
+    fn next_seed(&self) -> u64 {
+        self.0.next_seed.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn prepare_http_pieces(
+        &self,
+        request: &ValidatedSpeechRequest,
+        streaming_sentences: bool,
+    ) -> Result<(ResolvedVoiceLanguage, Vec<NonStreamingPrompt>), SpeechError> {
+        let resolved = self
+            .0
+            .config
+            .resolve_voice_and_language(
+                request.voice.as_deref(),
+                request.language.as_deref(),
+                &self.0.default_voice,
+            )
+            .map_err(|err| {
+                let msg = format!("{err:#}");
+                let param = if msg.contains("language") {
+                    "language"
+                } else {
+                    "voice"
+                };
+                SpeechError::BadRequest {
+                    param,
+                    message: msg,
+                }
+            })?;
+
+        let raw_pieces = if streaming_sentences {
+            split_sentences(&request.input, MAX_PIECE_CHARS)
+        } else {
+            split_text_into_pieces(&request.input, MAX_PIECE_CHARS)
+        };
+        if raw_pieces.is_empty() {
+            return Err(SpeechError::BadRequest {
+                param: "input",
+                message: "input produced zero synthesizable text pieces".into(),
+            });
+        }
+
+        let prompts = build_fitting_prompts(
+            &raw_pieces,
+            &resolved,
+            &self.0.config,
+            &self.0.tokenizer,
+            self.0.max_prefill_tokens,
+            self.0.max_talker_positions,
+        )?;
+        Ok((resolved, prompts))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_prompts(
+        &self,
+        prompts: Vec<NonStreamingPrompt>,
+        resolved: &ResolvedVoiceLanguage,
+        base_seed: u64,
+        piece_index_offset: usize,
+        cancelled: Arc<AtomicBool>,
+        count_utterance_on_complete: bool,
+        channel_cap: usize,
+    ) -> Result<SpeechChunkReceiver, SpeechError> {
+        if self.0.queue.is_shutting_down() {
+            return Err(SpeechError::Unavailable(
+                "qwen3-tts sidecar shutting down".into(),
+            ));
+        }
+        if let Some(reason) = self.0.health.reason() {
+            return Err(SpeechError::Unavailable(reason));
+        }
+        let permit = self.0.queue.acquire_permit().await?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(SpeechError::Unavailable(
+                "speech request cancelled by client".into(),
+            ));
+        }
+        if let Some(reason) = self.0.health.reason() {
+            return Err(SpeechError::Unavailable(reason));
+        }
+        let (chunk_tx, chunk_rx) = mpsc::channel(channel_cap.max(1));
+        self.0.queue.push(TtsPieceTask {
+            prompts,
+            speaker: resolved.speaker.clone(),
+            language_name: resolved.language_name.clone(),
+            base_seed,
+            piece_index_offset,
+            cancelled,
+            chunk_tx,
+            count_utterance_on_complete,
+            _permit: permit,
+        })?;
+        Ok(chunk_rx)
+    }
+}
+
+impl SpeechBackend for TtsEngineClient {
     fn synthesize(&self, request: ValidatedSpeechRequest) -> SpeechFuture {
-        let tx = self.tx.clone();
-        let health = self.health.clone();
-        let seed = self.next_seed.fetch_add(1, Ordering::Relaxed);
+        let client = self.clone();
+        let seed = self.next_seed();
         Box::pin(async move {
-            if let Some(reason) = health.reason() {
+            if client.0.queue.is_shutting_down() {
+                return Err(SpeechError::Unavailable(
+                    "qwen3-tts sidecar shutting down".into(),
+                ));
+            }
+            if let Some(reason) = client.0.health.reason() {
                 return Err(SpeechError::Unavailable(reason));
             }
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx
-                .send(TtsWorkItem {
-                    request,
+            let (resolved, prompts) = client.prepare_http_pieces(&request, false)?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut rx = client
+                .enqueue_prompts(
+                    prompts,
+                    &resolved,
                     seed,
-                    reply: reply_tx,
-                })
-                .await
-                .is_err()
-            {
-                let reason = health
-                    .reason()
-                    .unwrap_or_else(|| "qwen3-tts sidecar worker stopped".into());
-                return Err(SpeechError::Unavailable(reason));
+                    0,
+                    cancelled,
+                    true,
+                    HTTP_STREAM_CHUNK_CAP,
+                )
+                .await?;
+
+            let mut all_pcm: Vec<i16> = Vec::new();
+            let mut total_text_tokens = 0u64;
+            let mut total_codec_frames = 0u64;
+            let mut any_hit_max = false;
+            let mut sample_rate = SPEECH_SAMPLE_RATE;
+
+            while let Some(item) = rx.recv().await {
+                let chunk = item?;
+                sample_rate = chunk.sample_rate;
+                total_text_tokens = total_text_tokens.saturating_add(chunk.text_tokens);
+                total_codec_frames = total_codec_frames.saturating_add(chunk.codec_frames);
+                any_hit_max |= chunk.hit_max_frames;
+                all_pcm.extend_from_slice(&chunk.pcm_i16);
             }
-            match reply_rx.await {
-                Ok(result) => result,
-                Err(_) => {
-                    let reason = health
-                        .reason()
-                        .unwrap_or_else(|| "qwen3-tts sidecar worker dropped request".into());
-                    Err(SpeechError::Unavailable(reason))
+
+            if total_codec_frames == 0 {
+                if let Some(reason) = client.0.health.reason() {
+                    return Err(SpeechError::Unavailable(reason));
+                }
+                if client.0.queue.is_shutting_down() {
+                    return Err(SpeechError::Unavailable(
+                        "qwen3-tts sidecar shutting down".into(),
+                    ));
                 }
             }
+
+            Ok(SpeechOutput {
+                pcm_i16: all_pcm,
+                sample_rate,
+                text_tokens: total_text_tokens,
+                codec_frames: total_codec_frames,
+                hit_max_frames: any_hit_max,
+            })
+        })
+    }
+
+    fn synthesize_stream(&self, request: ValidatedSpeechRequest) -> SpeechStreamFuture {
+        let client = self.clone();
+        let seed = self.next_seed();
+        Box::pin(async move {
+            if client.0.queue.is_shutting_down() {
+                return Err(SpeechError::Unavailable(
+                    "qwen3-tts sidecar shutting down".into(),
+                ));
+            }
+            if let Some(reason) = client.0.health.reason() {
+                return Err(SpeechError::Unavailable(reason));
+            }
+            let (resolved, prompts) = client.prepare_http_pieces(&request, true)?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            client
+                .enqueue_prompts(
+                    prompts,
+                    &resolved,
+                    seed,
+                    0,
+                    cancelled,
+                    true,
+                    HTTP_STREAM_CHUNK_CAP,
+                )
+                .await
+        })
+    }
+}
+
+fn speech_error_to_gateway(err: SpeechError) -> GatewayError {
+    match err {
+        SpeechError::BadRequest { param, message } => {
+            GatewayError::invalid(message).with_param(param)
+        }
+        SpeechError::Unavailable(reason) => {
+            GatewayError::new(ErrorKind::Overloaded, reason).with_code("sidecar_unavailable")
+        }
+        SpeechError::Internal(msg) => GatewayError::upstream(msg),
+    }
+}
+
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    // Sender dropped without flipping true; stay pending so normal EOF wins.
+    std::future::pending::<()>().await;
+}
+
+impl Synthesizer for TtsEngineClient {
+    fn synthesize_stream(
+        &self,
+        req: SynthesisRequest,
+        mut text_rx: mpsc::Receiver<String>,
+        cancel: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<AudioChunkStream, GatewayError>> + Send + 'static>>
+    {
+        let client = self.clone();
+        let base_seed = self.next_seed();
+
+        Box::pin(async move {
+            if client.0.queue.is_shutting_down() {
+                return Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "qwen3-tts sidecar shutting down",
+                )
+                .with_code("sidecar_unavailable"));
+            }
+            if let Some(reason) = client.0.health.reason() {
+                return Err(
+                    GatewayError::new(ErrorKind::Overloaded, reason).with_code("sidecar_unavailable")
+                );
+            }
+            if !req.format.eq_ignore_ascii_case("pcm16") {
+                return Err(GatewayError::unsupported(format!(
+                    "Qwen3-TTS synthesizer supports only 24 kHz mono 'pcm16' output (got '{}')",
+                    req.format
+                ))
+                .with_param("output_audio_format"));
+            }
+            let resolved = client
+                .0
+                .config
+                .resolve_voice_and_language(
+                    req.voice.as_deref(),
+                    req.language.as_deref(),
+                    &client.0.default_voice,
+                )
+                .map_err(|err| {
+                    let msg = format!("{err:#}");
+                    let param = if msg.contains("language") {
+                        "language"
+                    } else {
+                        "voice"
+                    };
+                    GatewayError::invalid(msg).with_param(param)
+                })?;
+
+            let cancelled = Arc::new(AtomicBool::new(*cancel.borrow()));
+            let (audio_tx, audio_rx) =
+                mpsc::channel::<Result<AudioChunk, GatewayError>>(REALTIME_AUDIO_OUT_CAP);
+
+            if cancelled.load(Ordering::Acquire) {
+                drop(audio_tx);
+                return Ok(audio_chunk_stream_from_receiver(audio_rx, || {}));
+            }
+
+            let (sentence_tx, mut sentence_rx) =
+                mpsc::channel::<String>(REALTIME_SENTENCE_QUEUE_CAP);
+
+            // Stage 1: incrementally drain LLM text deltas into complete
+            // sentences/clauses with bounded backpressure.
+            let mut split_cancel = cancel.clone();
+            let split_cancelled = cancelled.clone();
+            tokio::spawn(async move {
+                let mut splitter = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+                loop {
+                    if split_cancelled.load(Ordering::Acquire) || *split_cancel.borrow() {
+                        split_cancelled.store(true, Ordering::Release);
+                        return;
+                    }
+                    let next_delta = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut split_cancel) => {
+                            split_cancelled.store(true, Ordering::Release);
+                            return;
+                        }
+                        _ = sentence_tx.closed() => return,
+                        delta = text_rx.recv() => delta,
+                    };
+                    match next_delta {
+                        Some(delta) => {
+                            for piece in splitter.push(&delta) {
+                                let sent = tokio::select! {
+                                    biased;
+                                    _ = wait_watch_true(&mut split_cancel) => {
+                                        split_cancelled.store(true, Ordering::Release);
+                                        return;
+                                    }
+                                    res = sentence_tx.send(piece) => res.is_ok(),
+                                };
+                                if !sent {
+                                    return;
+                                }
+                            }
+                        }
+                        None => {
+                            for piece in splitter.finish() {
+                                let sent = tokio::select! {
+                                    biased;
+                                    _ = wait_watch_true(&mut split_cancel) => {
+                                        split_cancelled.store(true, Ordering::Release);
+                                        return;
+                                    }
+                                    res = sentence_tx.send(piece) => res.is_ok(),
+                                };
+                                if !sent {
+                                    return;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+
+            // Stage 2: feed each ready sentence into the shared TTS worker
+            // incremental PCM producer and emit generation-tagged AudioChunks.
+            let mut prod_cancel = cancel;
+            let prod_cancelled = cancelled.clone();
+            let generation_id = req.generation_id;
+            tokio::spawn(async move {
+                let mut seq = 0u64;
+                let mut piece_offset = 0usize;
+                let mut synthesized_any = false;
+                let mut had_error = false;
+
+                loop {
+                    if prod_cancelled.load(Ordering::Acquire) || *prod_cancel.borrow() {
+                        prod_cancelled.store(true, Ordering::Release);
+                        return;
+                    }
+                    let next_sentence = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut prod_cancel) => {
+                            prod_cancelled.store(true, Ordering::Release);
+                            return;
+                        }
+                        _ = audio_tx.closed() => {
+                            prod_cancelled.store(true, Ordering::Release);
+                            return;
+                        }
+                        sentence = sentence_rx.recv() => sentence,
+                    };
+                    let Some(sentence) = next_sentence else {
+                        break;
+                    };
+
+                    let prompts = match build_fitting_prompts(
+                        &[sentence],
+                        &resolved,
+                        &client.0.config,
+                        &client.0.tokenizer,
+                        client.0.max_prefill_tokens,
+                        client.0.max_talker_positions,
+                    ) {
+                        Ok(prompts) => prompts,
+                        Err(err) => {
+                            had_error = true;
+                            tokio::select! {
+                                biased;
+                                _ = wait_watch_true(&mut prod_cancel) => return,
+                                _ = audio_tx.send(Err(speech_error_to_gateway(err))) => {}
+                            }
+                            break;
+                        }
+                    };
+                    let prompt_count = prompts.len();
+
+                    let enqueue_res = tokio::select! {
+                        biased;
+                        _ = wait_watch_true(&mut prod_cancel) => {
+                            prod_cancelled.store(true, Ordering::Release);
+                            return;
+                        }
+                        _ = audio_tx.closed() => {
+                            prod_cancelled.store(true, Ordering::Release);
+                            return;
+                        }
+                        res = client.enqueue_prompts(
+                            prompts,
+                            &resolved,
+                            base_seed,
+                            piece_offset,
+                            prod_cancelled.clone(),
+                            false,
+                            REALTIME_PIECE_CHUNK_CAP,
+                        ) => res,
+                    };
+                    piece_offset = piece_offset.saturating_add(prompt_count);
+
+                    let mut chunk_rx = match enqueue_res {
+                        Ok(rx) => rx,
+                        Err(err) => {
+                            if prod_cancelled.load(Ordering::Acquire) || *prod_cancel.borrow() {
+                                return;
+                            }
+                            had_error = true;
+                            tokio::select! {
+                                biased;
+                                _ = wait_watch_true(&mut prod_cancel) => return,
+                                _ = audio_tx.send(Err(speech_error_to_gateway(err))) => {}
+                            }
+                            break;
+                        }
+                    };
+
+                    loop {
+                        let next_chunk = tokio::select! {
+                            biased;
+                            _ = wait_watch_true(&mut prod_cancel) => {
+                                prod_cancelled.store(true, Ordering::Release);
+                                drop(chunk_rx);
+                                return;
+                            }
+                            _ = audio_tx.closed() => {
+                                prod_cancelled.store(true, Ordering::Release);
+                                drop(chunk_rx);
+                                return;
+                            }
+                            item = chunk_rx.recv() => item,
+                        };
+                        match next_chunk {
+                            Some(Ok(chunk)) => {
+                                if prod_cancelled.load(Ordering::Acquire) || *prod_cancel.borrow() {
+                                    prod_cancelled.store(true, Ordering::Release);
+                                    drop(chunk_rx);
+                                    return;
+                                }
+                                if chunk.pcm_i16.is_empty() {
+                                    continue;
+                                }
+                                synthesized_any = true;
+                                let bytes = encode_raw_pcm16_le(&chunk.pcm_i16);
+                                let duration_ms = ((chunk.pcm_i16.len() as u64 * 1000)
+                                    / u64::from(chunk.sample_rate.max(1)))
+                                    as u32;
+                                let out_chunk = AudioChunk {
+                                    generation_id,
+                                    seq,
+                                    bytes,
+                                    duration_ms,
+                                };
+                                seq = seq.saturating_add(1);
+                                let sent = tokio::select! {
+                                    biased;
+                                    _ = wait_watch_true(&mut prod_cancel) => {
+                                        prod_cancelled.store(true, Ordering::Release);
+                                        drop(chunk_rx);
+                                        return;
+                                    }
+                                    res = audio_tx.send(Ok(out_chunk)) => res.is_ok(),
+                                };
+                                if !sent {
+                                    prod_cancelled.store(true, Ordering::Release);
+                                    drop(chunk_rx);
+                                    return;
+                                }
+                            }
+                            Some(Err(err)) => {
+                                if prod_cancelled.load(Ordering::Acquire) || *prod_cancel.borrow() {
+                                    return;
+                                }
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_watch_true(&mut prod_cancel) => return,
+                                    _ = audio_tx.send(Err(speech_error_to_gateway(err))) => {}
+                                }
+                                return;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+
+                if !had_error
+                    && synthesized_any
+                    && !prod_cancelled.load(Ordering::Acquire)
+                    && !*prod_cancel.borrow()
+                {
+                    client.0.utterances_total.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+            let drop_cancelled = cancelled;
+            Ok(audio_chunk_stream_from_receiver(audio_rx, move || {
+                drop_cancelled.store(true, Ordering::Release);
+            }))
         })
     }
 }
@@ -153,10 +799,10 @@ impl SpeechBackend for ChannelSpeechBackend {
 /// Running in-process Qwen3-TTS sidecar handle; keep alive for the lifetime of the server.
 pub struct RunningTtsSidecar {
     entry: SidecarEntry,
-    #[cfg(test)]
-    backend: Arc<dyn SpeechBackend>,
-    _memory_guard: SidecarMemoryTelemetryGuard,
-    _watcher: tokio::task::JoinHandle<()>,
+    client: TtsEngineClient,
+    gpu_turn: Option<Arc<GpuTurn>>,
+    worker_handle: Option<std::thread::JoinHandle<()>>,
+    memory_guard: Option<SidecarMemoryTelemetryGuard>,
 }
 
 impl RunningTtsSidecar {
@@ -164,24 +810,73 @@ impl RunningTtsSidecar {
         self.entry.clone()
     }
 
+    pub fn synthesizer(&self) -> Arc<dyn Synthesizer> {
+        Arc::new(self.client.clone())
+    }
+
     #[cfg(test)]
-    async fn shutdown(self) {
-        let Self {
-            entry,
-            backend,
-            _memory_guard,
-            _watcher,
-        } = self;
-        drop(entry);
-        drop(backend);
-        let _ = _watcher.await;
-        drop(_memory_guard);
+    fn backend(&self) -> Arc<dyn SpeechBackend> {
+        Arc::new(self.client.clone())
+    }
+
+    /// Quiesce new TTS requests, coordinate paired `GpuTurn` retirement, join
+    /// the dedicated TTS worker thread (synchronizing & freeing healthy CUDA
+    /// storage, or preserving fault quarantine via `ManuallyDrop`), and ONLY
+    /// THEN retire sidecar memory accounting owners.
+    pub async fn shutdown(mut self) {
+        self.client.0.queue.close_and_drain();
+        let handle = self.worker_handle.take();
+        let gpu_turn = self.gpu_turn.take();
+        if let Some(handle) = handle {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _join_turn = gpu_turn.as_deref().map(GpuTurn::joining);
+                let _ = handle.join();
+            })
+            .await;
+        }
+        drop(self.memory_guard.take());
     }
 }
 
+impl Drop for RunningTtsSidecar {
+    fn drop(&mut self) {
+        self.client.0.queue.close_and_drain();
+        if let Some(handle) = self.worker_handle.take() {
+            let _join_turn = self.gpu_turn.as_deref().map(GpuTurn::joining);
+            let _ = handle.join();
+        }
+        drop(self.memory_guard.take());
+    }
+}
+
+struct WorkerExitGuard {
+    health: EngineHealth,
+    queue: Arc<TtsWorkQueue>,
+    clean_exit: bool,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        if !self.clean_exit && !self.queue.is_shutting_down() {
+            let reason = "qwen3-tts sidecar worker exited unexpectedly".to_owned();
+            tracing::error!(%reason);
+            self.health.record_failure(reason);
+        }
+    }
+}
+
+struct WorkerBootOutput<E: TtsPieceEngine> {
+    engine: E,
+    accounting: SidecarOwnerAccounting,
+    omitted_encoder_tensors: usize,
+    omitted_encoder_mib: u64,
+}
+
 /// Boot the in-process Qwen3-TTS-12Hz-0.6B-CustomVoice sidecar on its dedicated
-/// serialized CUDA worker thread BEFORE the primary family loads.
-pub async fn spawn_in_process_tts_sidecar(spec: InProcessTtsSidecarSpec) -> Result<RunningTtsSidecar> {
+/// serialized CUDA worker OS thread BEFORE the primary family loads.
+pub async fn spawn_in_process_tts_sidecar(
+    spec: InProcessTtsSidecarSpec,
+) -> Result<RunningTtsSidecar> {
     let config = Arc::new(Qwen3TtsConfig::from_snapshot(&spec.snapshot)?);
     let tokenizer = Arc::new(Qwen3TtsTokenizer::from_snapshot(&spec.snapshot)?);
     let weight_plan = build_weight_plan(&spec.snapshot)?;
@@ -205,174 +900,252 @@ pub async fn spawn_in_process_tts_sidecar(spec: InProcessTtsSidecarSpec) -> Resu
     );
     let total_required = required_ledger.total_bytes()?;
 
+    let max_talker_positions = weight_plan.spec.max_talker_positions;
+    let omitted_encoder_tensors = weight_plan.omitted_encoder_tensors;
+    let omitted_encoder_mib = weight_plan.omitted_encoder_bytes / (1 << 20);
+
+    let boot_spec = spec.clone();
+    let boot_config = config.clone();
+    let boot_tokenizer = tokenizer.clone();
+
+    spawn_tts_sidecar_with_engine(
+        spec,
+        config,
+        tokenizer,
+        "qwen3-tts".to_owned(),
+        move || {
+            let mut tts = NativeTts::create(
+                &boot_spec.native_lib,
+                &weight_plan.spec,
+                boot_spec.device,
+                total_required,
+            )
+            .map_err(anyhow::Error::from)?;
+            upload_weights(&mut tts, &weight_plan)?;
+            drop(weight_plan);
+
+            // Run one short startup warm-up synthesis (Talker + Code Predictor + 12Hz
+            // F32 decoder) BEFORE reporting readiness so all cuBLAS kernels & workspaces
+            // materialize before primary KV sizing (never bumping user request counters).
+            warmup_native_tts(
+                &mut tts,
+                &boot_config,
+                &boot_tokenizer,
+                &boot_spec.default_voice,
+            )?;
+
+            let live_ledger = tts.ledger().map_err(anyhow::Error::from)?;
+            let accounting = SidecarOwnerAccounting {
+                sidecar: "qwen3-tts".into(),
+                device: boot_spec.device,
+                weights_bytes: live_ledger.weights_bytes,
+                kv_bytes: live_ledger.kv_bytes,
+                workspace_bytes: live_ledger.workspace_bytes,
+                graphs_bytes: live_ledger.graphs_bytes,
+                graphs_resident_bytes: Some((0, 0)),
+                graph_namespace: None,
+                other_bytes: live_ledger.other_bytes,
+                pool_tokens: u64::from(max_talker_positions),
+                served_context: max_talker_positions as usize,
+                ..Default::default()
+            };
+            Ok(WorkerBootOutput {
+                engine: tts,
+                accounting,
+                omitted_encoder_tensors,
+                omitted_encoder_mib,
+            })
+        },
+    )
+    .await
+}
+
+async fn spawn_tts_sidecar_with_engine<E, F>(
+    spec: InProcessTtsSidecarSpec,
+    config: Arc<Qwen3TtsConfig>,
+    tokenizer: Arc<Qwen3TtsTokenizer>,
+    owner_name: String,
+    boot_engine: F,
+) -> Result<RunningTtsSidecar>
+where
+    E: TtsPieceEngine,
+    F: FnOnce() -> Result<WorkerBootOutput<E>> + Send + 'static,
+{
     let health = EngineHealth::new();
     let totals = Arc::new(EngineTotals::new());
     let utterances_total = Arc::new(AtomicU64::new(0));
     let frames_total = Arc::new(AtomicU64::new(0));
     let truncations_total = Arc::new(AtomicU64::new(0));
+    let queue = Arc::new(TtsWorkQueue::new(QUEUE_CAPACITY));
 
-    let max_talker_positions = weight_plan.spec.max_talker_positions;
-    let omitted_encoder_tensors = weight_plan.omitted_encoder_tensors;
-    let omitted_encoder_mib = weight_plan.omitted_encoder_bytes / (1 << 20);
+    struct ReadyInfo {
+        accounting: SidecarOwnerAccounting,
+        max_prefill_tokens: usize,
+        max_talker_positions: usize,
+        omitted_encoder_tensors: usize,
+        omitted_encoder_mib: u64,
+    }
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<ReadyInfo>>();
 
-    let (tx, mut rx) = mpsc::channel::<TtsWorkItem>(QUEUE_CAPACITY);
-    let (ready_tx, ready_rx) = oneshot::channel::<Result<cuteafd_ffi::tts::TtsLedger>>();
-
-    let worker_spec = spec.clone();
+    let worker_queue = queue.clone();
     let worker_config = config.clone();
-    let worker_tokenizer = tokenizer.clone();
     let worker_health = health.clone();
     let worker_totals = totals.clone();
     let worker_utterances = utterances_total.clone();
     let worker_frames = frames_total.clone();
     let worker_truncations = truncations_total.clone();
+    let worker_gpu_turn = spec.gpu_turn.clone();
+    let ledger_owner_label = format!("sidecar/{owner_name}");
 
-    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
-        let _health_scope = scope_engine_health(worker_health.clone());
-        let _console_scope = console::scope_sidecar(worker_totals.clone());
-        let _ledger_owner = cuteafd_ffi::memory_ledger::owner("sidecar/qwen3-tts");
+    let worker_handle = std::thread::Builder::new()
+        .name("qwen3-tts".into())
+        .spawn(move || {
+            let _health_scope = scope_engine_health(worker_health.clone());
+            let _console_scope = console::scope_sidecar(worker_totals.clone());
+            let _ledger_owner = cuteafd_ffi::memory_ledger::owner(&ledger_owner_label);
+            let mut exit_guard = WorkerExitGuard {
+                health: worker_health.clone(),
+                queue: worker_queue.clone(),
+                clean_exit: false,
+            };
 
-        let mut tts = match NativeTts::create(
-            &worker_spec.native_lib,
-            &weight_plan.spec,
-            worker_spec.device,
-            total_required,
-        )
-        .map_err(anyhow::Error::from)
-        .and_then(|mut engine| {
-            upload_weights(&mut engine, &weight_plan)?;
-            Ok(engine)
-        }) {
-            Ok(engine) => engine,
-            Err(err) => {
-                let _ = ready_tx.send(Err(err));
-                return Ok(());
+            let booted = match boot_engine() {
+                Ok(b) => b,
+                Err(err) => {
+                    exit_guard.clean_exit = true;
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            let max_prefill_tokens = booted.engine.max_prefill_tokens();
+            let max_talker_positions = booted.engine.max_talker_positions();
+            // Wrap engine in `ManuallyDrop` so faulted or unwinding exits
+            // NEVER call `NativeTts::drop` (`cudaFree`/`cublasDestroy`) on a
+            // faulted shared CUDA context.
+            let mut engine = ManuallyDrop::new(booted.engine);
+
+            if ready_tx
+                .send(Ok(ReadyInfo {
+                    accounting: booted.accounting,
+                    max_prefill_tokens,
+                    max_talker_positions,
+                    omitted_encoder_tensors: booted.omitted_encoder_tensors,
+                    omitted_encoder_mib: booted.omitted_encoder_mib,
+                }))
+                .is_err()
+            {
+                // Startup caller dropped before receiving readiness; tear down cleanly.
+                let _media = worker_gpu_turn.as_deref().map(GpuTurn::media);
+                // SAFETY: `engine` was just initialized cleanly and will never be used again.
+                unsafe {
+                    ManuallyDrop::drop(&mut engine);
+                }
+                exit_guard.clean_exit = true;
+                return;
             }
-        };
-        drop(weight_plan);
 
-        // Run one short startup warm-up synthesis (Talker + Code Predictor + 12Hz
-        // F32 decoder) BEFORE reporting readiness so all cuBLAS kernels & workspaces
-        // materialize before primary KV sizing (never bumping user request counters).
-        if let Err(err) = warmup_native_tts(
-            &mut tts,
-            &worker_config,
-            &worker_tokenizer,
-            &worker_spec.default_voice,
-        ) {
-            let _ = ready_tx.send(Err(err));
-            return Ok(());
-        }
-
-        let live_ledger = match tts.ledger().map_err(anyhow::Error::from) {
-            Ok(l) => l,
-            Err(err) => {
-                let _ = ready_tx.send(Err(err));
-                return Ok(());
-            }
-        };
-        let _ = ready_tx.send(Ok(live_ledger));
-
-        while let Some(item) = rx.blocking_recv() {
-            if item.reply.is_closed() {
-                tracing::debug!(seed = item.seed, "skipping cancelled queued Qwen3-TTS request");
-                continue;
-            }
-            if let Some(reason) = worker_health.reason() {
-                let _ = item.reply.send(Err(SpeechError::Unavailable(reason)));
-                continue;
-            }
-            // Catch unexpected panics inside per-request processing so we never
-            // unwind and drop/cudaFree GPU handles while the primary model is
-            // actively decoding on the shared CUDA context.
-            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                synthesize_utterance(
-                    &mut tts,
-                    &worker_config,
-                    &worker_tokenizer,
-                    &worker_spec.default_voice,
-                    &item.request,
-                    item.seed,
-                    worker_spec.gpu_turn.as_deref(),
-                    || item.reply.is_closed(),
-                    &worker_health,
-                    &worker_totals,
-                    &worker_utterances,
-                    &worker_frames,
-                    &worker_truncations,
-                )
-            })) {
-                Ok(res) => res,
-                Err(_) => {
+            while let Some(task) = worker_queue.pop_blocking() {
+                let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = run_piece_task_with_runner(
+                        &worker_config,
+                        &task,
+                        worker_gpu_turn.as_deref(),
+                        &worker_queue.shutting_down,
+                        || false,
+                        &worker_health,
+                        &worker_totals,
+                        &worker_utterances,
+                        &worker_frames,
+                        &worker_truncations,
+                        |prompt, sampling| {
+                            engine.synthesize_piece(prompt, &worker_config, sampling)
+                        },
+                    );
+                }));
+                if panic_res.is_err() {
                     let reason = "qwen3-tts sidecar worker panicked during synthesis".to_owned();
                     tracing::error!(%reason);
                     worker_health.record_failure(reason.clone());
-                    Err(SpeechError::Unavailable(reason))
+                    let _ = task.chunk_tx.try_send(Err(SpeechError::Unavailable(reason)));
                 }
-            };
-            let _ = item.reply.send(result);
-        }
-        // If a fatal GPU fault occurred while serving, quarantine `tts` rather than
-        // calling cudaFree/cublasDestroy on a faulted handle on the shared context.
-        if !worker_health.is_healthy() {
-            tracing::error!(
-                "quarantining Qwen3-TTS sidecar GPU storage after fault to protect shared CUDA context"
-            );
-            std::mem::forget(tts);
-        }
-        Ok(())
-    });
+            }
 
-    let live_ledger = match ready_rx.await {
-        Ok(Ok(ledger)) => ledger,
-        Ok(Err(err)) => return Err(err).context("initializing in-process Qwen3-TTS sidecar"),
+            if worker_health.is_healthy() {
+                let _media = worker_gpu_turn.as_deref().map(GpuTurn::media);
+                // SAFETY: loop exited cleanly and engine is healthy; no further use.
+                unsafe {
+                    ManuallyDrop::drop(&mut engine);
+                }
+            } else {
+                tracing::error!(
+                    "quarantining Qwen3-TTS sidecar GPU storage after fault to protect shared CUDA context"
+                );
+            }
+            exit_guard.clean_exit = true;
+        })
+        .context("spawning dedicated qwen3-tts worker thread")?;
+
+    let ready = match ready_rx.await {
+        Ok(Ok(info)) => info,
+        Ok(Err(err)) => {
+            let _ = tokio::task::spawn_blocking(move || worker_handle.join()).await;
+            return Err(err).context("initializing in-process Qwen3-TTS sidecar");
+        }
         Err(_) => {
-            let join_err = worker.await;
-            anyhow::bail!("in-process Qwen3-TTS sidecar worker exited during startup: {join_err:?}");
+            let join_res = tokio::task::spawn_blocking(move || worker_handle.join()).await;
+            anyhow::bail!(
+                "in-process Qwen3-TTS sidecar worker exited during startup: {join_res:?}"
+            );
         }
     };
 
-    let accounting = SidecarOwnerAccounting {
-        sidecar: "qwen3-tts".into(),
-        device: spec.device,
-        weights_bytes: live_ledger.weights_bytes,
-        kv_bytes: live_ledger.kv_bytes,
-        workspace_bytes: live_ledger.workspace_bytes,
-        graphs_bytes: live_ledger.graphs_bytes,
-        graphs_resident_bytes: Some((0, 0)),
-        graph_namespace: None,
-        other_bytes: live_ledger.other_bytes,
-        pool_tokens: u64::from(max_talker_positions),
-        served_context: max_talker_positions as usize,
-        ..Default::default()
+    let weights_mib = ready.accounting.weights_bytes / (1 << 20);
+    let kv_mib = ready.accounting.kv_bytes / (1 << 20);
+    let workspace_mib = ready.accounting.workspace_bytes / (1 << 20);
+    let memory_guard = match record_sidecar_owners(ready.accounting) {
+        Ok(guard) => guard,
+        Err(err) => {
+            queue.close_and_drain();
+            let gpu_turn = spec.gpu_turn.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _join_turn = gpu_turn.as_deref().map(GpuTurn::joining);
+                let _ = worker_handle.join();
+            })
+            .await;
+            return Err(err);
+        }
     };
-    let memory_guard = record_sidecar_owners(accounting)?;
 
     tracing::info!(
         model_id = %spec.model_id,
         aliases = ?spec.aliases,
         device = spec.device,
         default_voice = %spec.default_voice,
-        weights_mib = live_ledger.weights_bytes / (1 << 20),
-        kv_mib = live_ledger.kv_bytes / (1 << 20),
-        workspace_mib = live_ledger.workspace_bytes / (1 << 20),
-        omitted_encoder_tensors,
-        omitted_encoder_mib,
+        weights_mib,
+        kv_mib,
+        workspace_mib,
+        omitted_encoder_tensors = ready.omitted_encoder_tensors,
+        omitted_encoder_mib = ready.omitted_encoder_mib,
         "in-process Qwen3-TTS sidecar ready"
     );
 
-    let watcher = tokio::spawn(watch_sidecar_scheduler(worker, health.clone()));
-
-    let backend: Arc<dyn SpeechBackend> = Arc::new(ChannelSpeechBackend {
-        tx,
+    let client = TtsEngineClient(Arc::new(TtsEngineInner {
+        queue,
+        config: config.clone(),
+        tokenizer,
+        default_voice: spec.default_voice.clone(),
+        max_prefill_tokens: ready.max_prefill_tokens,
+        max_talker_positions: ready.max_talker_positions,
         health: health.clone(),
+        utterances_total: utterances_total.clone(),
         next_seed: AtomicU64::new(1),
-    });
+    }));
 
     let stats_totals = totals.clone();
+    let stats_owner_name = owner_name;
     let stats_provider: Arc<dyn Fn() -> serde_json::Value + Send + Sync> = Arc::new(move || {
         json!({
-            "memory": sidecar_owners_snapshot("qwen3-tts"),
+            "memory": sidecar_owners_snapshot(&stats_owner_name),
             "utterances_total": utterances_total.load(Ordering::Relaxed),
             "frames_generated_total": frames_total.load(Ordering::Relaxed),
             "max_frames_truncations_total": truncations_total.load(Ordering::Relaxed),
@@ -380,22 +1153,25 @@ pub async fn spawn_in_process_tts_sidecar(spec: InProcessTtsSidecarSpec) -> Resu
         })
     });
 
+    let speech_backend: Arc<dyn SpeechBackend> = Arc::new(client.clone());
+    let realtime_synthesizer: Arc<dyn Synthesizer> = Arc::new(client.clone());
     let entry = SidecarEntry::from_tts_engine(
         spec.model_id.clone(),
         spec.aliases.clone(),
         health.witness(),
         config.advertised_voices(),
         config.advertised_languages(),
-        backend.clone(),
+        speech_backend,
         Some(stats_provider),
-    );
+    )
+    .with_tts_synthesizer(realtime_synthesizer);
 
     Ok(RunningTtsSidecar {
         entry,
-        #[cfg(test)]
-        backend,
-        _memory_guard: memory_guard,
-        _watcher: watcher,
+        client,
+        gpu_turn: spec.gpu_turn,
+        worker_handle: Some(worker_handle),
+        memory_guard: Some(memory_guard),
     })
 }
 
@@ -530,59 +1306,228 @@ fn build_fitting_prompts(
     Ok(prompts)
 }
 
+/// Send one chunk onto a bounded `mpsc::Sender` from the blocking worker thread
+/// without holding `GpuTurn`, waking immediately on receiver drop, barge-in
+/// cancellation, or shutdown.
+fn send_chunk_cancellable(
+    tx: &mpsc::Sender<Result<SpeechChunk, SpeechError>>,
+    mut item: Result<SpeechChunk, SpeechError>,
+    is_cancelled: &impl Fn() -> bool,
+) -> bool {
+    loop {
+        if is_cancelled() {
+            return false;
+        }
+        match tx.try_send(item) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                item = returned;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+/// Shared incremental PCM producer running on the serialized TTS worker thread.
+/// Serves HTTP `/v1/audio/speech` (`wav` + streaming `pcm`) AND `/v1/realtime`
+/// [`Synthesizer`] identically. Returns `true` if aborted by cancellation/shutdown.
 #[allow(clippy::too_many_arguments)]
-fn synthesize_utterance(
-    tts: &mut NativeTts,
+fn run_piece_task_with_runner(
     config: &Qwen3TtsConfig,
-    tokenizer: &Qwen3TtsTokenizer,
-    default_voice: &str,
-    request: &ValidatedSpeechRequest,
-    base_seed: u64,
+    task: &TtsPieceTask,
     gpu_turn: Option<&GpuTurn>,
-    is_cancelled: impl Fn() -> bool,
+    shutting_down: &AtomicBool,
+    extra_cancelled: impl Fn() -> bool,
     health: &EngineHealth,
     totals: &EngineTotals,
     utterances_total: &AtomicU64,
     frames_total: &AtomicU64,
     truncations_total: &AtomicU64,
-) -> Result<SpeechOutput, SpeechError> {
-    let max_prefill_tokens = tts.max_prefill_tokens() as usize;
-    let max_talker_positions = tts.max_talker_positions() as usize;
-    let r = &config.root;
-    let tc = &r.talker_config;
+    mut run_piece: impl FnMut(
+        &NonStreamingPrompt,
+        &TtsSamplingParams,
+    ) -> Result<(Vec<i16>, u32, bool), TtsError>,
+) -> bool {
+    let base_cancelled = || {
+        task.cancelled.load(Ordering::Acquire)
+            || task.chunk_tx.is_closed()
+            || shutting_down.load(Ordering::Acquire)
+    };
+    let is_cancelled = || base_cancelled() || extra_cancelled();
 
-    synthesize_utterance_with_runner(
-        config,
-        tokenizer,
-        default_voice,
-        request,
-        base_seed,
-        max_prefill_tokens,
-        max_talker_positions,
-        gpu_turn,
-        is_cancelled,
-        health,
+    if base_cancelled() {
+        if shutting_down.load(Ordering::Acquire) && !task.chunk_tx.is_closed() {
+            let _ = task.chunk_tx.try_send(Err(SpeechError::Unavailable(
+                "qwen3-tts sidecar shutting down".into(),
+            )));
+        }
+        return true;
+    }
+    if let Some(reason) = health.reason() {
+        let _ = task.chunk_tx.try_send(Err(SpeechError::Unavailable(reason)));
+        return false;
+    }
+
+    struct TotalsRetireGuard<'a> {
+        totals: &'a EngineTotals,
+        frames_total: &'a AtomicU64,
+        codec_frames: u64,
+    }
+    impl Drop for TotalsRetireGuard<'_> {
+        fn drop(&mut self) {
+            self.totals.output(self.codec_frames as usize);
+            self.totals.retired();
+            self.frames_total
+                .fetch_add(self.codec_frames, Ordering::Relaxed);
+        }
+    }
+
+    totals.admitted(task.prompts.len(), 0);
+    let mut guard = TotalsRetireGuard {
         totals,
-        utterances_total,
         frames_total,
-        truncations_total,
-        |prompt, sampling| {
-            tts.synthesize_piece(
-                prompt.role_ids,
-                &prompt.meta_codec_ids,
-                &prompt.text_ids,
-                r.tts_bos_token_id,
-                r.tts_eos_token_id,
-                r.tts_pad_token_id,
-                tc.codec_pad_id,
-                tc.codec_bos_id,
-                tc.codec_eos_token_id,
-                sampling,
-            )
-        },
-    )
+        codec_frames: 0,
+    };
+
+    let g = &config.generation;
+    let mut cancelled = false;
+    let mut task_err: Option<SpeechError> = None;
+
+    for (local_idx, prompt) in task.prompts.iter().enumerate() {
+        if is_cancelled() {
+            tracing::debug!(
+                piece_index = task.piece_index_offset + local_idx,
+                total_pieces = task.prompts.len(),
+                "aborting Qwen3-TTS synthesis between pieces because caller cancelled or shutdown started"
+            );
+            cancelled = true;
+            break;
+        }
+
+        let piece_idx = task.piece_index_offset.saturating_add(local_idx);
+        let piece_tokens = prompt.text_ids.len();
+        let max_frames = piece_max_frames(piece_tokens);
+
+        let piece_seed = task
+            .base_seed
+            .wrapping_mul(0x9e3779b97f4a7c15)
+            .wrapping_add((piece_idx as u64).wrapping_add(1));
+
+        let sampling = TtsSamplingParams {
+            do_sample: u32::from(g.do_sample),
+            temperature: g.temperature,
+            top_k: g.top_k,
+            top_p: g.top_p,
+            repetition_penalty: g.repetition_penalty,
+            subtalker_do_sample: u32::from(g.subtalker_dosample),
+            subtalker_temperature: g.subtalker_temperature,
+            subtalker_top_k: g.subtalker_top_k,
+            subtalker_top_p: g.subtalker_top_p,
+            min_new_tokens: 2,
+            max_frames,
+            utterance_seed: piece_seed,
+        };
+
+        // On 2-card TP2, take the shared GpuTurn per piece so native TTS CUDA
+        // calls never race with paired peer pushes and the primary scheduler
+        // can interleave cleanly between pieces.
+        let turn = gpu_turn.map(GpuTurn::media);
+        if turn.as_ref().is_some_and(|t| t.closed) {
+            drop(turn);
+            if is_cancelled() {
+                tracing::debug!(
+                    piece_index = piece_idx,
+                    "aborting Qwen3-TTS piece after closed GpuTurn during cancel/shutdown"
+                );
+                cancelled = true;
+                break;
+            }
+            let reason = "primary TP2 GPU turn closed; refusing new TTS CUDA work".to_owned();
+            health.record_failure(reason.clone());
+            task_err = Some(SpeechError::Unavailable(reason));
+            break;
+        }
+        if is_cancelled() {
+            drop(turn);
+            tracing::debug!(
+                piece_index = piece_idx,
+                total_pieces = task.prompts.len(),
+                "aborting Qwen3-TTS synthesis after GpuTurn wait because caller cancelled or shutdown started"
+            );
+            cancelled = true;
+            break;
+        }
+
+        let piece_res = run_piece(prompt, &sampling);
+        // Release GpuTurn immediately before emitting PCM chunks over channels.
+        drop(turn);
+
+        match piece_res {
+            Ok((pcm_piece, frames, hit_max)) => {
+                if hit_max {
+                    truncations_total.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        piece_index = piece_idx,
+                        total_pieces = task.prompts.len(),
+                        piece_text_tokens = piece_tokens,
+                        max_frames,
+                        speaker = %task.speaker,
+                        language = %task.language_name,
+                        "qwen3-tts piece reached max_frames cap without EOS; truncating cleanly"
+                    );
+                }
+                guard.codec_frames = guard.codec_frames.saturating_add(u64::from(frames));
+                let chunk = SpeechChunk {
+                    pcm_i16: pcm_piece,
+                    sample_rate: SPEECH_SAMPLE_RATE,
+                    text_tokens: piece_tokens as u64,
+                    codec_frames: u64::from(frames),
+                    hit_max_frames: hit_max,
+                };
+                if !send_chunk_cancellable(&task.chunk_tx, Ok(chunk), &is_cancelled) {
+                    cancelled = true;
+                    break;
+                }
+            }
+            Err(TtsError::InvalidInput(msg)) => {
+                task_err = Some(SpeechError::BadRequest {
+                    param: "input",
+                    message: format!("invalid Qwen3-TTS synthesis input: {msg}"),
+                });
+                break;
+            }
+            Err(other) => {
+                let reason = format!("qwen3-tts CUDA synthesis fault: {other}");
+                tracing::error!(%reason);
+                health.record_failure(reason.clone());
+                task_err = Some(SpeechError::Unavailable(reason));
+                break;
+            }
+        }
+    }
+
+    drop(guard);
+
+    if let Some(err) = task_err {
+        let _ = task.chunk_tx.try_send(Err(err));
+        return false;
+    }
+    if cancelled {
+        if shutting_down.load(Ordering::Acquire) && !task.chunk_tx.is_closed() {
+            let _ = task.chunk_tx.try_send(Err(SpeechError::Unavailable(
+                "qwen3-tts sidecar shutting down".into(),
+            )));
+        }
+        return true;
+    }
+    if task.count_utterance_on_complete {
+        utterances_total.fetch_add(1, Ordering::Relaxed);
+    }
+    false
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn synthesize_utterance_with_runner(
     config: &Qwen3TtsConfig,
@@ -599,7 +1544,10 @@ fn synthesize_utterance_with_runner(
     utterances_total: &AtomicU64,
     frames_total: &AtomicU64,
     truncations_total: &AtomicU64,
-    mut run_piece: impl FnMut(&NonStreamingPrompt, &TtsSamplingParams) -> Result<(Vec<i16>, u32, bool), TtsError>,
+    run_piece: impl FnMut(
+        &NonStreamingPrompt,
+        &TtsSamplingParams,
+    ) -> Result<(Vec<i16>, u32, bool), TtsError>,
 ) -> Result<SpeechOutput, SpeechError> {
     let resolved = config
         .resolve_voice_and_language(
@@ -609,13 +1557,16 @@ fn synthesize_utterance_with_runner(
         )
         .map_err(|err| {
             let msg = format!("{err:#}");
-            let param = if msg.contains("language") { "language" } else { "voice" };
+            let param = if msg.contains("language") {
+                "language"
+            } else {
+                "voice"
+            };
             SpeechError::BadRequest {
                 param,
                 message: msg,
             }
         })?;
-
     let raw_pieces = split_text_into_pieces(&request.input, MAX_PIECE_CHARS);
     if raw_pieces.is_empty() {
         return Err(SpeechError::BadRequest {
@@ -623,7 +1574,6 @@ fn synthesize_utterance_with_runner(
             message: "input produced zero synthesizable text pieces".into(),
         });
     }
-
     let prompts = build_fitting_prompts(
         &raw_pieces,
         &resolved,
@@ -633,118 +1583,53 @@ fn synthesize_utterance_with_runner(
         max_talker_positions,
     )?;
 
-    let g = &config.generation;
+    let (chunk_tx, mut chunk_rx) = mpsc::channel(prompts.len().max(1) + 2);
+    let shutting_down = AtomicBool::new(false);
+    let sem = Arc::new(Semaphore::new(1));
+    let permit = sem.try_acquire_owned().unwrap();
+    let task = TtsPieceTask {
+        prompts,
+        speaker: resolved.speaker,
+        language_name: resolved.language_name,
+        base_seed,
+        piece_index_offset: 0,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        chunk_tx,
+        count_utterance_on_complete: true,
+        _permit: permit,
+    };
 
-    let mut all_pcm: Vec<i16> = Vec::new();
+    let cancelled_observed = run_piece_task_with_runner(
+        config,
+        &task,
+        gpu_turn,
+        &shutting_down,
+        is_cancelled,
+        health,
+        totals,
+        utterances_total,
+        frames_total,
+        truncations_total,
+        run_piece,
+    );
+    drop(task);
+
+    let mut all_pcm = Vec::new();
     let mut total_text_tokens = 0u64;
     let mut total_codec_frames = 0u64;
     let mut any_hit_max = false;
-    let mut cancelled = false;
-
-    totals.admitted(prompts.len(), 0);
-    let synth_result = (|| -> Result<(), SpeechError> {
-        for (piece_idx, prompt) in prompts.iter().enumerate() {
-            if is_cancelled() {
-                tracing::debug!(
-                    piece_index = piece_idx,
-                    total_pieces = prompts.len(),
-                    "aborting Qwen3-TTS synthesis between pieces because caller disconnected"
-                );
-                cancelled = true;
-                return Ok(());
-            }
-
-            let piece_tokens = prompt.text_ids.len();
-            let max_frames = piece_max_frames(piece_tokens);
-            total_text_tokens += piece_tokens as u64;
-
-            // Independent per-piece seed derived deterministically from (base_seed, piece_idx).
-            let piece_seed = base_seed
-                .wrapping_mul(0x9e3779b97f4a7c15)
-                .wrapping_add((piece_idx as u64).wrapping_add(1));
-
-            let sampling = TtsSamplingParams {
-                do_sample: u32::from(g.do_sample),
-                temperature: g.temperature,
-                top_k: g.top_k,
-                top_p: g.top_p,
-                repetition_penalty: g.repetition_penalty,
-                subtalker_do_sample: u32::from(g.subtalker_dosample),
-                subtalker_temperature: g.subtalker_temperature,
-                subtalker_top_k: g.subtalker_top_k,
-                subtalker_top_p: g.subtalker_top_p,
-                min_new_tokens: 2,
-                max_frames,
-                utterance_seed: piece_seed,
-            };
-
-            // On 2-card TP2, take the shared GpuTurn per piece so native TTS CUDA
-            // calls never race with paired peer pushes and the primary scheduler can
-            // interleave cleanly between pieces.
-            let turn = gpu_turn.map(GpuTurn::media);
-            if turn.as_ref().is_some_and(|t| t.closed) {
-                let reason = "primary TP2 GPU turn closed; refusing new TTS CUDA work".to_owned();
-                health.record_failure(reason.clone());
-                return Err(SpeechError::Unavailable(reason));
-            }
-            if is_cancelled() {
-                drop(turn);
-                tracing::debug!(
-                    piece_index = piece_idx,
-                    total_pieces = prompts.len(),
-                    "aborting Qwen3-TTS synthesis after GpuTurn wait because caller disconnected"
-                );
-                cancelled = true;
-                return Ok(());
-            }
-            let (pcm_piece, frames, hit_max) = run_piece(prompt, &sampling).map_err(|err| {
-                match err {
-                    TtsError::InvalidInput(msg) => SpeechError::BadRequest {
-                        param: "input",
-                        message: format!("invalid Qwen3-TTS synthesis input: {msg}"),
-                    },
-                    other => {
-                        let reason = format!("qwen3-tts CUDA synthesis fault: {other}");
-                        tracing::error!(%reason);
-                        health.record_failure(reason.clone());
-                        SpeechError::Unavailable(reason)
-                    }
-                }
-            })?;
-            drop(turn);
-
-            if hit_max {
-                any_hit_max = true;
-                truncations_total.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    piece_index = piece_idx,
-                    total_pieces = prompts.len(),
-                    piece_text_tokens = piece_tokens,
-                    max_frames,
-                    speaker = %resolved.speaker,
-                    language = %resolved.language_name,
-                    "qwen3-tts piece reached max_frames cap without EOS; truncating cleanly"
-                );
-            }
-
-            total_codec_frames += u64::from(frames);
-            all_pcm.extend_from_slice(&pcm_piece);
-        }
-        Ok(())
-    })();
-    totals.output(total_codec_frames as usize);
-    totals.retired();
-    synth_result?;
-    if cancelled {
-        frames_total.fetch_add(total_codec_frames, Ordering::Relaxed);
+    while let Ok(item) = chunk_rx.try_recv() {
+        let chunk = item?;
+        total_text_tokens += chunk.text_tokens;
+        total_codec_frames += chunk.codec_frames;
+        any_hit_max |= chunk.hit_max_frames;
+        all_pcm.extend_from_slice(&chunk.pcm_i16);
+    }
+    if cancelled_observed {
         return Err(SpeechError::Unavailable(
             "speech request cancelled by client".into(),
         ));
     }
-
-    utterances_total.fetch_add(1, Ordering::Relaxed);
-    frames_total.fetch_add(total_codec_frames, Ordering::Relaxed);
-
     Ok(SpeechOutput {
         pcm_i16: all_pcm,
         sample_rate: SPEECH_SAMPLE_RATE,
@@ -757,15 +1642,15 @@ fn synthesize_utterance_with_runner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_api::speech::SpeechFormat;
+    use cuteafd_api::{
+        gateway::next_audio_chunk,
+        speech::{encode_wav_pcm16_mono, SpeechFormat},
+    };
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
 
     fn write_byte_fallback_test_tokenizer(dir: &Path) {
-        // Minimal byte-level BPE where ASCII chars + UTF-8 byte symbols map 1 byte -> 1 token,
-        // so multi-byte UTF-8 chars expand to 3-4 tokens per char.
         let mut vocab = serde_json::Map::new();
-        // Standard GPT-2 byte-to-unicode table so any arbitrary UTF-8 string encodes cleanly.
         let mut bs: Vec<u8> = (b'!'..=b'~')
             .chain(0xA1u8..=0xACu8)
             .chain(0xAEu8..=0xFFu8)
@@ -822,6 +1707,97 @@ mod tests {
         std::fs::write(dir.join("tokenizer_config.json"), tok_cfg.to_string()).unwrap();
     }
 
+    struct MockPieceEngine<F> {
+        max_prefill: usize,
+        max_pos: usize,
+        dropped: Arc<AtomicBool>,
+        handler: F,
+    }
+
+    impl<F> Drop for MockPieceEngine<F> {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    impl<F> TtsPieceEngine for MockPieceEngine<F>
+    where
+        F: FnMut(&NonStreamingPrompt, &TtsSamplingParams) -> Result<(Vec<i16>, u32, bool), TtsError>
+            + Send
+            + 'static,
+    {
+        fn max_prefill_tokens(&self) -> usize {
+            self.max_prefill
+        }
+        fn max_talker_positions(&self) -> usize {
+            self.max_pos
+        }
+        fn synthesize_piece(
+            &mut self,
+            prompt: &NonStreamingPrompt,
+            _config: &Qwen3TtsConfig,
+            sampling: &TtsSamplingParams,
+        ) -> Result<(Vec<i16>, u32, bool), TtsError> {
+            (self.handler)(prompt, sampling)
+        }
+    }
+
+    async fn spawn_mock_sidecar<F>(
+        owner_name: &str,
+        gpu_turn: Option<Arc<GpuTurn>>,
+        dropped: Arc<AtomicBool>,
+        handler: F,
+    ) -> RunningTtsSidecar
+    where
+        F: FnMut(&NonStreamingPrompt, &TtsSamplingParams) -> Result<(Vec<i16>, u32, bool), TtsError>
+            + Send
+            + 'static,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        write_byte_fallback_test_tokenizer(dir.path());
+        let tok = Arc::new(Qwen3TtsTokenizer::from_snapshot(dir.path()).unwrap());
+        let cfg = Arc::new(Qwen3TtsConfig::custom_voice_0b6_default());
+        let spec = InProcessTtsSidecarSpec {
+            snapshot: dir.path().to_path_buf(),
+            model_id: crate::config::DEFAULT_TTS_MODEL_ID.into(),
+            aliases: vec!["qwen3-tts".into(), "tts-1".into()],
+            device: 0,
+            default_voice: crate::config::DEFAULT_TTS_VOICE.into(),
+            native_lib: PathBuf::from("/nonexistent"),
+            gpu_turn,
+        };
+        let owner = owner_name.to_owned();
+        let owner_for_acct = owner.clone();
+        spawn_tts_sidecar_with_engine(spec, cfg, tok, owner, move || {
+            Ok(WorkerBootOutput {
+                engine: MockPieceEngine {
+                    max_prefill: 512,
+                    max_pos: 4096,
+                    dropped,
+                    handler,
+                },
+                accounting: SidecarOwnerAccounting {
+                    sidecar: owner_for_acct,
+                    device: 0,
+                    weights_bytes: 1024,
+                    kv_bytes: 512,
+                    workspace_bytes: 256,
+                    graphs_bytes: 0,
+                    graphs_resident_bytes: Some((0, 0)),
+                    graph_namespace: None,
+                    other_bytes: 0,
+                    pool_tokens: 4096,
+                    served_context: 4096,
+                    ..Default::default()
+                },
+                omitted_encoder_tensors: 0,
+                omitted_encoder_mib: 0,
+            })
+        })
+        .await
+        .expect("mock TTS sidecar must boot cleanly")
+    }
+
     #[test]
     fn oversized_tokenized_piece_splits_recursively_on_utf8_boundaries_and_preserves_health() {
         let dir = tempfile::tempdir().unwrap();
@@ -829,8 +1805,6 @@ mod tests {
         let tok = Qwen3TtsTokenizer::from_snapshot(dir.path()).unwrap();
         let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
 
-        // 200 4-byte emoji characters fit under MAX_PIECE_CHARS (220 chars) as 1 splitter piece,
-        // but byte-level tokenization expands them to 800 text tokens (+11 overhead = 811 > 512)!
         let emoji_input = "😀".repeat(200);
         assert!(emoji_input.chars().count() <= MAX_PIECE_CHARS);
         let req = ValidatedSpeechRequest {
@@ -885,8 +1859,6 @@ mod tests {
         assert_eq!(out.text_tokens, 800);
         assert!(health.is_healthy());
 
-        // Single unsplittable character exceeding a tiny prefill cap returns HTTP 400
-        // WITHOUT poisoning EngineHealth!
         let tiny_req = ValidatedSpeechRequest {
             model: "qwen3-tts".into(),
             input: "😀".into(),
@@ -900,7 +1872,7 @@ mod tests {
             "vivian",
             &tiny_req,
             42,
-            12, // 11 metadata overhead + 4 UTF-8 byte tokens = 15 > 12, 1 char cannot split
+            12,
             4096,
             None,
             || false,
@@ -965,7 +1937,6 @@ mod tests {
             &truncs,
             |_prompt, _sampling| {
                 native_calls.fetch_add(1, Ordering::SeqCst);
-                // Simulate HTTP client disconnecting during piece 0!
                 client_gone.store(true, Ordering::Relaxed);
                 Ok((vec![0i16; 4], 1, false))
             },
@@ -978,11 +1949,13 @@ mod tests {
             1,
             "must stop after the in-flight piece once caller disconnects"
         );
-        assert!(health.is_healthy(), "client disconnect must never mark engine unhealthy");
+        assert!(
+            health.is_healthy(),
+            "client disconnect must never mark engine unhealthy"
+        );
         assert_eq!(utterances.load(Ordering::Relaxed), 0);
         assert_eq!(frames.load(Ordering::Relaxed), 1);
 
-        // Also verify oneshot::Sender::is_closed() triggers immediately when receiver is dropped.
         let (tx, rx) = oneshot::channel::<Result<SpeechOutput, SpeechError>>();
         assert!(!tx.is_closed());
         drop(rx);
@@ -997,7 +1970,6 @@ mod tests {
         let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
 
         let turn = Arc::new(GpuTurn::new());
-        // Acquiring and dropping the scheduler turn closes it permanently.
         {
             let _sched = turn.scheduler().unwrap();
         }
@@ -1044,7 +2016,6 @@ mod tests {
         let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
 
         let turn = Arc::new(GpuTurn::new());
-        // Primary scheduler holds the turn so GpuTurn::media() blocks until offered.
         let sched = turn.scheduler().unwrap();
 
         let req = ValidatedSpeechRequest {
@@ -1101,9 +2072,6 @@ mod tests {
             })
         };
 
-        // Wait deterministically until the worker has completed its pre-turn
-        // cancellation check (returning false) and registered as a blocked waiter
-        // inside `GpuTurn::media()`, BEFORE marking the client disconnected.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while turn.media_waiting() == 0 {
             assert!(
@@ -1116,34 +2084,697 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        assert_eq!(
-            cancel_checks.load(Ordering::SeqCst),
-            1,
-            "worker must have completed exactly its pre-turn check before blocking on GpuTurn"
-        );
+        assert_eq!(cancel_checks.load(Ordering::SeqCst), 1);
         client_gone.store(true, Ordering::Release);
 
-        // With the waiter already registered on `GpuTurn`, a single `offer()` hands
-        // off the turn and blocks until the woken worker sees cancellation, drops
-        // its `MediaTurn`, and returns the turn to the scheduler.
         sched.offer().unwrap();
 
         let err = worker.join().unwrap().unwrap_err();
         assert!(matches!(err, SpeechError::Unavailable(_)));
-        assert_eq!(
-            cancel_checks.load(Ordering::SeqCst),
-            2,
-            "must check cancellation both before and after acquiring GpuTurn"
-        );
+        assert_eq!(cancel_checks.load(Ordering::SeqCst), 2);
         assert_eq!(native_calls.load(Ordering::SeqCst), 0);
-        assert!(health.is_healthy(), "cancellation must never poison health");
-        assert_eq!(totals.active(), 0, "cancelled request must retire totals");
+        assert!(health.is_healthy());
+        assert_eq!(totals.active(), 0);
         let snap = totals.snapshot();
         assert_eq!(snap["requests_admitted"], 1);
         assert_eq!(snap["requests_retired"], 1);
         assert_eq!(utterances.load(Ordering::Relaxed), 0);
         assert_eq!(frames.load(Ordering::Relaxed), 0);
-        assert!(sched.check().is_ok(), "primary GpuTurn must stay healthy");
+        assert!(sched.check().is_ok());
+    }
+
+    #[tokio::test]
+    async fn shared_producer_streams_pcm_incrementally_before_next_sentence_and_preserves_wav() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let piece_idx = Arc::new(AtomicUsize::new(0));
+        let (p1_entered_tx, p1_entered_rx) = std::sync::mpsc::channel::<()>();
+        let (p1_release_tx, p1_release_rx) = std::sync::mpsc::channel::<()>();
+        let p1_release = Arc::new(Mutex::new(Some(p1_release_rx)));
+        let p1_entered = Arc::new(Mutex::new(Some(p1_entered_tx)));
+        let piece_idx_c = piece_idx.clone();
+
+        let running = spawn_mock_sidecar("qwen3-tts-test-stream", None, dropped.clone(), move |_prompt, _| {
+            let idx = piece_idx_c.fetch_add(1, Ordering::SeqCst);
+            if idx == 1 {
+                if let Some(tx) = p1_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = p1_release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+            let tag = (idx as i16 + 1) * 100;
+            Ok((vec![tag; 480], 1, false))
+        })
+        .await;
+
+        let backend = running.backend();
+        let stats_fn = running.entry().stats.expect("stats provider");
+
+        // 1. Streaming PCM yields chunk 0 BEFORE sentence 1 finishes!
+        let mut rx = backend
+            .synthesize_stream(ValidatedSpeechRequest {
+                model: "qwen3-tts".into(),
+                input: "First sentence. Second sentence.".into(),
+                voice: Some("alloy".into()),
+                response_format: SpeechFormat::Pcm,
+                language: Some("english".into()),
+            })
+            .await
+            .unwrap();
+
+        let chunk0 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("chunk 0 must arrive before sentence 1 is released")
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunk0.pcm_i16, vec![100i16; 480]);
+        assert_eq!(chunk0.codec_frames, 1);
+
+        // Confirm worker is now blocked inside piece 1 before releasing it.
+        p1_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must have started sentence 1");
+        p1_release_tx.send(()).unwrap();
+
+        let chunk1 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunk1.pcm_i16, vec![200i16; 480]);
+        assert!(rx.recv().await.is_none());
+
+        let stats = stats_fn();
+        assert_eq!(stats["utterances_total"], 1);
+        assert_eq!(stats["frames_generated_total"], 2);
+        assert_eq!(stats["totals"]["requests_admitted"], 1);
+        assert_eq!(stats["totals"]["requests_retired"], 1);
+        assert_eq!(stats["memory"]["other_bytes"], 0);
+
+        // 2. Buffered WAV returns exact RIFF header + full payload and increments stats.
+        let wav_out = backend
+            .synthesize(ValidatedSpeechRequest {
+                model: "qwen3-tts".into(),
+                input: "Single buffered sentence.".into(),
+                voice: Some("ballad".into()),
+                response_format: SpeechFormat::Wav,
+                language: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(wav_out.pcm_i16, vec![300i16; 480]);
+        let wav = encode_wav_pcm16_mono(&wav_out.pcm_i16, wav_out.sample_rate);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + 480 * 2);
+
+        let stats2 = stats_fn();
+        assert_eq!(stats2["utterances_total"], 2);
+        assert_eq!(stats2["totals"]["requests_admitted"], 2);
+        assert_eq!(stats2["totals"]["requests_retired"], 2);
+
+        running.shutdown().await;
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn realtime_synthesizer_streams_before_eos_maps_voices_and_cancels_cleanly_on_barge_in() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let seen_speakers: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_speakers_c = seen_speakers.clone();
+        let calls_c = calls.clone();
+
+        let running = spawn_mock_sidecar("qwen3-tts-test-rt", None, dropped.clone(), move |prompt, _| {
+            let n = calls_c.fetch_add(1, Ordering::SeqCst);
+            // Speaker ID is always the final entry of `meta_codec_ids`.
+            seen_speakers_c
+                .lock()
+                .unwrap()
+                .push(*prompt.meta_codec_ids.last().unwrap());
+            let sample_val = (n as i16 + 1) * 10;
+            // 480 samples = 20 ms at 24 kHz
+            Ok((vec![sample_val; 480], 1, false))
+        })
+        .await;
+
+        let synth = running.synthesizer();
+        let entry = running.entry();
+        assert!(
+            entry.tts_synthesizer.is_some(),
+            "SidecarEntry must carry in-process Synthesizer"
+        );
+
+        // 1. Multi-sentence incremental streaming BEFORE LLM EOS (`text_tx` stays open!).
+        let (text_tx, text_rx) = mpsc::channel(16);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut stream = synth
+            .synthesize_stream(
+                SynthesisRequest {
+                    generation_id: 7,
+                    voice: Some("ballad".into()), // maps to ryan (3061)
+                    language: None,
+                    format: "pcm16".into(),
+                },
+                text_rx,
+                cancel_rx,
+            )
+            .await
+            .unwrap();
+
+        text_tx.send("First sentence.".into()).await.unwrap();
+        // Chunk 0 MUST arrive while `text_tx` is still open (before LLM EOS!).
+        let c0 = tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream))
+            .await
+            .expect("first audio chunk must arrive before LLM EOS")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c0.generation_id, 7);
+        assert_eq!(c0.seq, 0);
+        assert_eq!(c0.duration_ms, 20);
+        assert_eq!(c0.bytes, encode_raw_pcm16_le(&vec![10i16; 480]));
+
+        text_tx.send(" Second sentence!".into()).await.unwrap();
+        let c1 = tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.generation_id, 7);
+        assert_eq!(c1.seq, 1);
+        assert_eq!(c1.bytes, encode_raw_pcm16_le(&vec![20i16; 480]));
+
+        // Close LLM input -> stream ends cleanly.
+        drop(text_tx);
+        assert!(next_audio_chunk(&mut stream).await.is_none());
+        assert_eq!(*seen_speakers.lock().unwrap(), vec![3061, 3061]);
+
+        let stats_fn = entry.stats.as_ref().unwrap();
+        assert_eq!(stats_fn()["utterances_total"], 1);
+
+        // 2. Unsupported output format and unknown voice fail cleanly without poisoning health.
+        let (_, rx_bad_fmt) = mpsc::channel(4);
+        let (_, cancel_bad_fmt) = watch::channel(false);
+        let bad_fmt = synth
+            .synthesize_stream(
+                SynthesisRequest {
+                    generation_id: 8,
+                    voice: Some("alloy".into()),
+                    language: None,
+                    format: "g711_ulaw".into(),
+                },
+                rx_bad_fmt,
+                cancel_bad_fmt,
+            )
+            .await
+            .err()
+            .expect("g711_ulaw must be rejected");
+        assert_eq!(bad_fmt.param.as_deref(), Some("output_audio_format"));
+
+        let (_, rx_bad_voice) = mpsc::channel(4);
+        let (_, cancel_bad_voice) = watch::channel(false);
+        let bad_voice = synth
+            .synthesize_stream(
+                SynthesisRequest {
+                    generation_id: 9,
+                    voice: Some("unknown_voice_xyz".into()),
+                    language: None,
+                    format: "pcm16".into(),
+                },
+                rx_bad_voice,
+                cancel_bad_voice,
+            )
+            .await
+            .err()
+            .expect("unknown voice must be rejected");
+        assert_eq!(bad_voice.param.as_deref(), Some("voice"));
+        assert!(entry.health.reason().is_none());
+
+        // 3. Barge-in cancellation stops remaining sentences promptly & emits zero stale chunks.
+        let (text_tx2, text_rx2) = mpsc::channel(16);
+        let (cancel_tx2, cancel_rx2) = watch::channel(false);
+        let mut stream2 = synth
+            .synthesize_stream(
+                SynthesisRequest {
+                    generation_id: 10,
+                    voice: Some("marin".into()), // maps to vivian (3065)
+                    language: None,
+                    format: "pcm16".into(),
+                },
+                text_rx2,
+                cancel_rx2,
+            )
+            .await
+            .unwrap();
+        text_tx2.send("Barge sentence one.".into()).await.unwrap();
+        let b0 = tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream2))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(b0.generation_id, 10);
+        assert_eq!(b0.seq, 0);
+
+        // Flip cancel before sending more sentences -> remaining work never executes!
+        cancel_tx2.send(true).unwrap();
+        let calls_at_cancel = calls.load(Ordering::SeqCst);
+        let _ = text_tx2
+            .send("Should never be synthesized. Nor this.".into())
+            .await;
+        drop(text_tx2);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream2))
+                .await
+                .unwrap()
+                .is_none(),
+            "cancelled stream must terminate without emitting stale chunks"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_at_cancel,
+            "barge-in cancel must prevent synthesizing subsequent sentences"
+        );
+        // Cancelled turn must NOT bump utterances_total and must retire totals cleanly.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while stats_fn()["totals"]["requests_retired"] != stats_fn()["totals"]["requests_admitted"]
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancelled turn totals did not retire: {}",
+                stats_fn()
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let post_stats = stats_fn();
+        assert_eq!(post_stats["utterances_total"], 1);
+        assert_eq!(
+            post_stats["totals"]["requests_admitted"],
+            post_stats["totals"]["requests_retired"]
+        );
+
+        running.shutdown().await;
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    /// Audit #4775 #2 test 1: shutdown during an active piece with lingering
+    /// backend/synthesizer clones must quiesce new work immediately, keep
+    /// memory accounting registered until the worker finishes & drops the
+    /// engine, join cleanly despite clones, and ONLY THEN retire owners.
+    #[tokio::test]
+    async fn shutdown_during_active_piece_quiesces_joins_with_clones_and_retires_owners_after_drop() {
+        let owner_name = "qwen3-tts-test-shutdown-active";
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(Mutex::new(Some(release_rx)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+
+        let running = spawn_mock_sidecar(owner_name, None, dropped.clone(), move |_, _| {
+            let n = calls_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                if let Some(tx) = entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+            Ok((vec![1i16; 16], 1, false))
+        })
+        .await;
+
+        // Deliberately retain clones of entry, backend, and synthesizer across shutdown!
+        let lingering_entry = running.entry();
+        let lingering_backend = running.backend();
+        let lingering_synth = running.synthesizer();
+        assert!(sidecar_owners_snapshot(owner_name).is_object());
+
+        let mut inflight_rx = lingering_backend
+            .synthesize_stream(ValidatedSpeechRequest {
+                model: "qwen3-tts".into(),
+                input: "Sentence one. Sentence two. Sentence three.".into(),
+                voice: Some("vivian".into()),
+                response_format: SpeechFormat::Pcm,
+                language: Some("english".into()),
+            })
+            .await
+            .unwrap();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must enter piece 0");
+
+        let shutdown_task = tokio::spawn(async move {
+            running.shutdown().await;
+        });
+
+        // Wait until shutdown has closed the queue.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            lingering_backend
+                .synthesize(ValidatedSpeechRequest {
+                    model: "qwen3-tts".into(),
+                    input: "Rejected during shutdown.".into(),
+                    voice: Some("vivian".into()),
+                    response_format: SpeechFormat::Wav,
+                    language: None,
+                })
+                .await,
+            Err(SpeechError::Unavailable(_))
+        ) {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Realtime synthesizer must also reject new requests while quiescing!
+        let (_, rx_q) = mpsc::channel(2);
+        let (_, cancel_q) = watch::channel(false);
+        assert!(lingering_synth
+            .synthesize_stream(
+                SynthesisRequest {
+                    generation_id: 99,
+                    voice: None,
+                    language: None,
+                    format: "pcm16".into(),
+                },
+                rx_q,
+                cancel_q,
+            )
+            .await
+            .is_err());
+
+        // While piece 0 is still active, engine MUST NOT be dropped and memory
+        // owners MUST STILL be registered!
+        assert!(!dropped.load(Ordering::Acquire));
+        assert!(
+            sidecar_owners_snapshot(owner_name).is_object(),
+            "memory owners must stay registered until worker joins"
+        );
+        assert!(!shutdown_task.is_finished());
+
+        // Release piece 0 -> worker skips pieces 1 & 2, drops healthy engine, exits,
+        // shutdown joins despite lingering clones, and retires memory owners!
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), shutdown_task)
+            .await
+            .expect("shutdown must not hang on lingering router/backend clones")
+            .unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "shutdown must skip remaining pieces after the active piece"
+        );
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "healthy engine must be dropped before shutdown returns"
+        );
+        assert_eq!(
+            sidecar_owners_snapshot(owner_name),
+            json!([]),
+            "memory owners must retire strictly after worker join"
+        );
+        let stats = (lingering_entry.stats.as_ref().unwrap())();
+        assert_eq!(
+            stats["totals"]["requests_admitted"],
+            stats["totals"]["requests_retired"]
+        );
+        let _ = inflight_rx.recv().await;
+        drop((lingering_entry, lingering_backend, lingering_synth));
+    }
+
+    /// Audit #4775 #2 test 2: shutdown with a closed paired `GpuTurn` must
+    /// refuse CUDA execution on queued work, join cleanly without hanging,
+    /// and retire memory owners after join.
+    #[tokio::test]
+    async fn shutdown_with_closed_gpu_turn_skips_cuda_joins_and_retires_owners() {
+        let owner_name = "qwen3-tts-test-shutdown-closed-turn";
+        let dropped = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+
+        let turn = Arc::new(GpuTurn::new());
+        let sched = turn.scheduler().unwrap();
+
+        let running =
+            spawn_mock_sidecar(owner_name, Some(turn.clone()), dropped.clone(), move |_, _| {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                Ok((vec![1i16; 16], 1, false))
+            })
+            .await;
+
+        let backend = running.backend();
+        let mut rx = backend
+            .synthesize_stream(ValidatedSpeechRequest {
+                model: "qwen3-tts".into(),
+                input: "Waiting on turn.".into(),
+                voice: Some("vivian".into()),
+                response_format: SpeechFormat::Pcm,
+                language: None,
+            })
+            .await
+            .unwrap();
+
+        // Wait until worker queues on GpuTurn::media().
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while turn.media_waiting() == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Primary closes GpuTurn (dropping SchedulerTurn).
+        drop(sched);
+
+        // Request fails closed without running CUDA.
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, Err(SpeechError::Unavailable(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Shutdown joins cleanly and retires memory owners.
+        tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+            .await
+            .expect("shutdown with closed GpuTurn must join cleanly");
+        assert_eq!(sidecar_owners_snapshot(owner_name), json!([]));
+    }
+
+    /// Audit #4775 #2 test 3: shutdown after a GPU fault MUST preserve fault
+    /// quarantine (never dropping/calling cudaFree on the faulted engine),
+    /// still join the worker thread, and retire memory owners after join.
+    #[tokio::test]
+    async fn shutdown_after_gpu_fault_preserves_quarantine_and_retires_owners() {
+        let owner_name = "qwen3-tts-test-shutdown-fault";
+        let dropped = Arc::new(AtomicBool::new(false));
+        let running = spawn_mock_sidecar(owner_name, None, dropped.clone(), move |_, _| {
+            Err(TtsError::Native(-5))
+        })
+        .await;
+
+        let entry = running.entry();
+        let backend = running.backend();
+        let err = backend
+            .synthesize(ValidatedSpeechRequest {
+                model: "qwen3-tts".into(),
+                input: "Trigger fault.".into(),
+                voice: Some("vivian".into()),
+                response_format: SpeechFormat::Wav,
+                language: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SpeechError::Unavailable(_)));
+        assert!(entry.health.reason().is_some());
+        // While server is still alive after fault, memory accounting stays registered!
+        assert!(sidecar_owners_snapshot(owner_name).is_object());
+
+        // Subsequent realtime synthesis also reports sidecar_unavailable immediately.
+        let (_, text_rx) = mpsc::channel(2);
+        let (_, cancel_rx) = watch::channel(false);
+        let rt_err = running
+            .synthesizer()
+            .synthesize_stream(
+                SynthesisRequest {
+                    generation_id: 42,
+                    voice: Some("alloy".into()),
+                    language: None,
+                    format: "pcm16".into(),
+                },
+                text_rx,
+                cancel_rx,
+            )
+            .await
+            .err()
+            .expect("faulted TTS sidecar must reject realtime synthesis");
+        assert_eq!(rt_err.code.as_deref(), Some("sidecar_unavailable"));
+
+        tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+            .await
+            .expect("shutdown after GPU fault must join cleanly");
+
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "faulted TTS engine MUST remain quarantined (never dropped/cudaFree'd)"
+        );
+        assert_eq!(
+            sidecar_owners_snapshot(owner_name),
+            json!([]),
+            "memory owners must retire once worker has joined"
+        );
+    }
+
+    #[tokio::test]
+    async fn healthy_shutdown_after_primary_closes_gpu_turn_drops_engine_and_retires_owners() {
+        let owner_name = "qwen3-tts-test-shutdown-healthy-closed-turn";
+        let dropped = Arc::new(AtomicBool::new(false));
+        let turn = Arc::new(GpuTurn::new());
+        let sched = turn.scheduler().unwrap();
+
+        let running =
+            spawn_mock_sidecar(owner_name, Some(turn.clone()), dropped.clone(), move |_, _| {
+                Ok((vec![1i16; 16], 1, false))
+            })
+            .await;
+
+        // Primary finishes cleanly and closes GpuTurn before TTS sidecar shuts down.
+        drop(sched);
+        tokio::time::timeout(Duration::from_secs(5), running.shutdown())
+            .await
+            .expect("healthy shutdown with closed GpuTurn must join cleanly");
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "healthy engine must drop and free CUDA storage on clean primary retirement"
+        );
+        assert_eq!(sidecar_owners_snapshot(owner_name), json!([]));
+    }
+
+    #[tokio::test]
+    async fn streaming_pcm_client_drop_cancels_remaining_sentences_and_retires_totals() {
+        let owner_name = "qwen3-tts-test-pcm-drop";
+        let dropped = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (p0_done_tx, p0_done_rx) = std::sync::mpsc::channel::<()>();
+        let (p1_gate_tx, p1_gate_rx) = std::sync::mpsc::channel::<()>();
+        let p0_done = Arc::new(Mutex::new(Some(p0_done_tx)));
+        let p1_gate = Arc::new(Mutex::new(Some(p1_gate_rx)));
+        let calls_c = calls.clone();
+
+        let running = spawn_mock_sidecar(owner_name, None, dropped.clone(), move |_, _| {
+            let n = calls_c.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                if let Some(tx) = p0_done.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = p1_gate.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+            Ok((vec![(n as i16 + 1) * 5; 64], 1, false))
+        })
+        .await;
+
+        let stats_fn = running.entry().stats.expect("stats");
+        let rx = running
+            .backend()
+            .synthesize_stream(ValidatedSpeechRequest {
+                model: "qwen3-tts".into(),
+                input: "One. Two. Three. Four.".into(),
+                voice: Some("vivian".into()),
+                response_format: SpeechFormat::Pcm,
+                language: None,
+            })
+            .await
+            .unwrap();
+
+        p0_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Client disconnects while piece 0 is still finishing -> pieces 1..3 must be skipped!
+        drop(rx);
+        p1_gate_tx.send(()).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while stats_fn()["totals"]["requests_retired"] != 1 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stats_fn()["utterances_total"], 0);
+        assert_eq!(stats_fn()["totals"]["requests_admitted"], 1);
+        assert_eq!(stats_fn()["totals"]["requests_retired"], 1);
+        assert!(running.entry().health.reason().is_none());
+
+        running.shutdown().await;
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn realtime_barge_in_during_gpu_turn_wait_releases_turn_without_cuda_work() {
+        let owner_name = "qwen3-tts-test-rt-turn-barge";
+        let dropped = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let turn = Arc::new(GpuTurn::new());
+        let sched = turn.scheduler().unwrap();
+
+        let running =
+            spawn_mock_sidecar(owner_name, Some(turn.clone()), dropped.clone(), move |_, _| {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                Ok((vec![7i16; 480], 1, false))
+            })
+            .await;
+
+        let stats_fn = running.entry().stats.expect("stats");
+        let (text_tx, text_rx) = mpsc::channel(8);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut stream = running
+            .synthesizer()
+            .synthesize_stream(
+                SynthesisRequest {
+                    generation_id: 55,
+                    voice: Some("echo".into()),
+                    language: None,
+                    format: "pcm16".into(),
+                },
+                text_rx,
+                cancel_rx,
+            )
+            .await
+            .unwrap();
+
+        text_tx.send("Blocked behind primary decode.".into()).await.unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while turn.media_waiting() == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Barge-in cancels while waiting on GpuTurn::media().
+        cancel_tx.send(true).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Offering the turn wakes the worker, which sees cancellation, drops turn
+        // WITHOUT running CUDA, and retires EngineTotals cleanly!
+        sched.offer().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while stats_fn()["totals"]["requests_retired"] != 1 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stats_fn()["utterances_total"], 0);
+        assert!(running.entry().health.reason().is_none());
+        assert!(sched.check().is_ok());
+        drop(sched);
+        running.shutdown().await;
+        assert!(dropped.load(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -1174,15 +2805,13 @@ mod tests {
         .await
         .expect("spawn_in_process_tts_sidecar must boot and warm up cleanly");
 
-        // Startup warm-up must NOT bump user utterance counters.
         let stats_fn = running.entry().stats.expect("tts stats provider");
         let pre_stats = stats_fn();
         assert_eq!(pre_stats["utterances_total"], 0);
         assert_eq!(pre_stats["frames_generated_total"], 0);
 
-        // Run a real synthesis through the live ChannelSpeechBackend -> worker thread.
         let out = running
-            .backend
+            .backend()
             .synthesize(ValidatedSpeechRequest {
                 model: "qwen3-tts".into(),
                 input: "Hello from CuteAFD.".into(),
@@ -1194,7 +2823,11 @@ mod tests {
             .expect("live Rust in-process TTS synthesis must succeed");
 
         assert_eq!(out.sample_rate, SPEECH_SAMPLE_RATE);
-        assert!(out.codec_frames >= 2, "expected >=2 codec frames, got {}", out.codec_frames);
+        assert!(
+            out.codec_frames >= 2,
+            "expected >=2 codec frames, got {}",
+            out.codec_frames
+        );
         assert_eq!(
             out.pcm_i16.len(),
             (out.codec_frames as usize) * cuteafd_ffi::tts::TTS_SAMPLES_PER_FRAME
@@ -1216,10 +2849,13 @@ mod tests {
             .sum::<f64>()
             / (out.pcm_i16.len() as f64))
             .sqrt();
-        assert!(peak > 500, "synthesized WAV is unexpectedly silent (peak={peak})");
+        assert!(
+            peak > 500,
+            "synthesized WAV is unexpectedly silent (peak={peak})"
+        );
         assert!(rms > 100.0, "synthesized WAV RMS too low ({rms:.1})");
 
-        let wav = cuteafd_api::speech::encode_wav_pcm16_mono(&out.pcm_i16, out.sample_rate);
+        let wav = encode_wav_pcm16_mono(&out.pcm_i16, out.sample_rate);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24_000);

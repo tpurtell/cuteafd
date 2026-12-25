@@ -257,6 +257,18 @@ printf 'OK:%s:%s:%s:%s' "$SIDECAR_TTS" "$SIDECAR_TTS_GPU" "$SIDECAR_TTS_DEFAULT_
     assert res.returncode == 0, res.stderr
     assert res.stdout == "OK:on:auto:serena:qwen3-tts,tts-1,tts-1-hd"
 
+    for rt_voice in ("ballad", "cedar", "fable", "marin", "onyx"):
+        vcfg = tmp_path / f"voice-{rt_voice}.config"
+        vcfg.write_text(
+            f"MODEL_ID=LiquidAI/Test-Primary\nSIDECAR_TTS=on\nSIDECAR_TTS_DEFAULT_VOICE={rt_voice}\n"
+        )
+        vres = subprocess.run(
+            ["bash", "-c", f'set -euo pipefail; source "{COMMON}"; release_load_config "{vcfg}" stop'],
+            capture_output=True,
+            text=True,
+        )
+        assert vres.returncode == 0, f"{rt_voice}: {vres.stderr}"
+
 
 @pytest.mark.parametrize("bad_line,expected_err", [
     ("SIDECAR_TTS_REVISION=not-a-sha", "40..64 lowercase hex"),

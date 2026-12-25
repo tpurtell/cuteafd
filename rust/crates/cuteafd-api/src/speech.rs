@@ -1,8 +1,9 @@
 //! OpenAI-compatible `POST /v1/audio/speech` surface for in-process TTS sidecars.
 //!
-//! PR 1 contract (`#1293`):
-//! - Default `response_format = "wav"` (24 kHz mono PCM16 RIFF); `pcm` (raw
-//!   24 kHz mono s16le) is also supported.
+//! Contract (`#1293`):
+//! - Default `response_format = "wav"` (buffered 24 kHz mono PCM16 RIFF with
+//!   exact header byte lengths); `pcm` (raw 24 kHz mono s16le) streams chunks
+//!   incrementally over HTTP as each sentence/segment finishes decoding.
 //! - Explicit HTTP `400 invalid_request_error` for unsupported formats
 //!   (`mp3`, `opus`, `aac`, `flac`, `g711_ulaw`, `g711_alaw`), `speed != 1.0`,
 //!   empty/whitespace `input`, `input.chars().count() > 4096`, non-empty
@@ -14,7 +15,7 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{rejection::BytesRejection, DefaultBodyLimit, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -96,6 +97,15 @@ pub struct SpeechOutput {
 }
 
 #[derive(Debug, Clone)]
+pub struct SpeechChunk {
+    pub pcm_i16: Vec<i16>,
+    pub sample_rate: u32,
+    pub text_tokens: u64,
+    pub codec_frames: u64,
+    pub hit_max_frames: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum SpeechError {
     BadRequest { param: &'static str, message: String },
     Unavailable(String),
@@ -103,9 +113,32 @@ pub enum SpeechError {
 }
 
 pub type SpeechFuture = Pin<Box<dyn Future<Output = Result<SpeechOutput, SpeechError>> + Send>>;
+pub type SpeechChunkReceiver = tokio::sync::mpsc::Receiver<Result<SpeechChunk, SpeechError>>;
+pub type SpeechStreamFuture =
+    Pin<Box<dyn Future<Output = Result<SpeechChunkReceiver, SpeechError>> + Send>>;
 
 pub trait SpeechBackend: Send + Sync + 'static {
     fn synthesize(&self, request: ValidatedSpeechRequest) -> SpeechFuture;
+
+    /// Stream incremental PCM16 chunks as each sentence/segment finishes decoding
+    /// (`response_format=pcm`). Default wraps [`Self::synthesize`] into one chunk.
+    fn synthesize_stream(&self, request: ValidatedSpeechRequest) -> SpeechStreamFuture {
+        let fut = self.synthesize(request);
+        Box::pin(async move {
+            let output = fut.await?;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let _ = tx
+                .send(Ok(SpeechChunk {
+                    pcm_i16: output.pcm_i16,
+                    sample_rate: output.sample_rate,
+                    text_tokens: output.text_tokens,
+                    codec_frames: output.codec_frames,
+                    hit_max_frames: output.hit_max_frames,
+                }))
+                .await;
+            Ok(rx)
+        })
+    }
 }
 
 /// Validate an incoming `/v1/audio/speech` JSON payload per PR 1 contract.
@@ -297,6 +330,99 @@ pub fn router(
         .with_state(state)
 }
 
+fn speech_error_response(
+    err: SpeechError,
+    state: &SpeechState,
+    headers: &HeaderMap,
+    requested_model: &str,
+    usage: Option<&UsageHandle>,
+) -> Response {
+    match err {
+        SpeechError::BadRequest { param, message } => speech_invalid_request(Some(param), message),
+        SpeechError::Unavailable(reason) => {
+            if let Some(u) = usage {
+                u.engine_error("sidecar_unavailable");
+            }
+            sidecar_unavailable_response("/v1/audio/speech", headers, requested_model, &reason)
+        }
+        SpeechError::Internal(msg) => {
+            if let Some(reason) = state.health.reason() {
+                if let Some(u) = usage {
+                    u.engine_error("sidecar_unavailable");
+                }
+                return sidecar_unavailable_response(
+                    "/v1/audio/speech",
+                    headers,
+                    requested_model,
+                    &reason,
+                );
+            }
+            if let Some(u) = usage {
+                u.engine_error("worker");
+            }
+            speech_internal_error(msg)
+        }
+    }
+}
+
+struct StreamUsageGuard {
+    usage: Option<UsageHandle>,
+    text_tokens: u64,
+    codec_frames: u64,
+    hit_max_frames: bool,
+    finalized: bool,
+}
+
+impl StreamUsageGuard {
+    fn new(usage: Option<UsageHandle>) -> Self {
+        Self {
+            usage,
+            text_tokens: 0,
+            codec_frames: 0,
+            hit_max_frames: false,
+            finalized: false,
+        }
+    }
+
+    fn record_chunk(&mut self, chunk: &SpeechChunk) {
+        self.text_tokens = self.text_tokens.saturating_add(chunk.text_tokens);
+        self.codec_frames = self.codec_frames.saturating_add(chunk.codec_frames);
+        self.hit_max_frames |= chunk.hit_max_frames;
+    }
+
+    fn finish_ok(&mut self) {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(u) = &self.usage {
+                u.tokens(self.text_tokens, 0, self.codec_frames, 0);
+                u.stop(if self.hit_max_frames { "length" } else { "stop" });
+            }
+        }
+    }
+
+    fn finish_err(&mut self, code: &'static str) {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(u) = &self.usage {
+                u.tokens(self.text_tokens, 0, self.codec_frames, 0);
+                u.engine_error(code);
+            }
+        }
+    }
+}
+
+impl Drop for StreamUsageGuard {
+    fn drop(&mut self) {
+        if !self.finalized {
+            self.finalized = true;
+            if let Some(u) = &self.usage {
+                u.tokens(self.text_tokens, 0, self.codec_frames, 0);
+                u.stop("cancelled");
+            }
+        }
+    }
+}
+
 async fn handle_speech(
     State(state): State<SpeechState>,
     headers: HeaderMap,
@@ -340,22 +466,27 @@ async fn handle_speech(
 
     let validated = match validate_speech_request(parsed) {
         Ok(v) => v,
-        Err(SpeechError::BadRequest { param, message }) => {
-            return speech_invalid_request(Some(param), message);
-        }
-        Err(SpeechError::Unavailable(reason)) => {
-            if let Some(axum::Extension(u)) = &usage {
-                u.engine_error("sidecar_unavailable");
-            }
-            return sidecar_unavailable_response(
-                "/v1/audio/speech",
+        Err(err) => {
+            return speech_error_response(
+                err,
+                &state,
                 &headers,
                 &requested_model,
-                &reason,
+                usage.as_ref().map(|u| &u.0),
             );
         }
-        Err(SpeechError::Internal(msg)) => return speech_internal_error(msg),
     };
+
+    let format = validated.response_format;
+    if let Some(axum::Extension(u)) = &usage {
+        u.details(Details {
+            model_requested: Some(requested_model.clone()),
+            model_served: Some(state.model_id.clone()),
+            stream: format == SpeechFormat::Pcm,
+            n_audio: Some(1),
+            ..Default::default()
+        });
+    }
 
     if let Some(reason) = state.health.reason() {
         if let Some(axum::Extension(u)) = &usage {
@@ -369,52 +500,118 @@ async fn handle_speech(
         );
     }
 
-    let format = validated.response_format;
-    match state.backend.synthesize(validated).await {
-        Ok(output) => {
-            if let Some(axum::Extension(u)) = &usage {
-                u.tokens(output.text_tokens, 0, output.codec_frames, 0);
-                u.stop(if output.hit_max_frames { "length" } else { "stop" });
+    match format {
+        SpeechFormat::Wav => match state.backend.synthesize(validated).await {
+            Ok(output) => {
+                if let Some(axum::Extension(u)) = &usage {
+                    u.tokens(output.text_tokens, 0, output.codec_frames, 0);
+                    u.stop(if output.hit_max_frames { "length" } else { "stop" });
+                }
+                let payload = encode_wav_pcm16_mono(&output.pcm_i16, output.sample_rate);
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, SpeechFormat::Wav.content_type()),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    payload,
+                )
+                    .into_response()
             }
-            let payload = match format {
-                SpeechFormat::Wav => encode_wav_pcm16_mono(&output.pcm_i16, output.sample_rate),
-                SpeechFormat::Pcm => encode_raw_pcm16_le(&output.pcm_i16),
+            Err(err) => speech_error_response(
+                err,
+                &state,
+                &headers,
+                &requested_model,
+                usage.as_ref().map(|u| &u.0),
+            ),
+        },
+        SpeechFormat::Pcm => {
+            let mut rx = match state.backend.synthesize_stream(validated).await {
+                Ok(rx) => rx,
+                Err(err) => {
+                    return speech_error_response(
+                        err,
+                        &state,
+                        &headers,
+                        &requested_model,
+                        usage.as_ref().map(|u| &u.0),
+                    );
+                }
+            };
+            // Await the first decoded PCM chunk before committing HTTP 200 headers
+            // so pre-flight/first-piece 400/503 errors still return exact JSON status
+            // codes without adding any latency to time-to-first-audio-byte.
+            let first = match rx.recv().await {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(err)) => {
+                    return speech_error_response(
+                        err,
+                        &state,
+                        &headers,
+                        &requested_model,
+                        usage.as_ref().map(|u| &u.0),
+                    );
+                }
+                None => {
+                    let err = match state.health.reason() {
+                        Some(reason) => SpeechError::Unavailable(reason),
+                        None => SpeechError::Unavailable(
+                            "speech backend closed stream before producing audio".into(),
+                        ),
+                    };
+                    return speech_error_response(
+                        err,
+                        &state,
+                        &headers,
+                        &requested_model,
+                        usage.as_ref().map(|u| &u.0),
+                    );
+                }
+            };
+            let health = state.health.clone();
+            let usage_handle = usage.map(|axum::Extension(u)| u);
+            let body_stream = async_stream::stream! {
+                let mut guard = StreamUsageGuard::new(usage_handle);
+                guard.record_chunk(&first);
+                yield Ok::<Bytes, std::io::Error>(Bytes::from(encode_raw_pcm16_le(&first.pcm_i16)));
+                while let Some(item) = rx.recv().await {
+                    match item {
+                        Ok(chunk) => {
+                            guard.record_chunk(&chunk);
+                            if !chunk.pcm_i16.is_empty() {
+                                yield Ok(Bytes::from(encode_raw_pcm16_le(&chunk.pcm_i16)));
+                            }
+                        }
+                        Err(err) => {
+                            let (code, detail) = match err {
+                                SpeechError::Unavailable(reason) => ("sidecar_unavailable", reason),
+                                SpeechError::BadRequest { message, .. } => ("invalid_request", message),
+                                SpeechError::Internal(msg) => {
+                                    if let Some(reason) = health.reason() {
+                                        ("sidecar_unavailable", reason)
+                                    } else {
+                                        ("worker", msg)
+                                    }
+                                }
+                            };
+                            guard.finish_err(code);
+                            yield Err(std::io::Error::other(detail));
+                            return;
+                        }
+                    }
+                }
+                guard.finish_ok();
             };
             (
                 StatusCode::OK,
                 [
-                    (header::CONTENT_TYPE, format.content_type()),
+                    (header::CONTENT_TYPE, SpeechFormat::Pcm.content_type()),
                     (header::CACHE_CONTROL, "no-store"),
                 ],
-                payload,
+                Body::from_stream(body_stream),
             )
                 .into_response()
-        }
-        Err(SpeechError::BadRequest { param, message }) => {
-            speech_invalid_request(Some(param), message)
-        }
-        Err(SpeechError::Unavailable(reason)) => {
-            if let Some(axum::Extension(u)) = &usage {
-                u.engine_error("sidecar_unavailable");
-            }
-            sidecar_unavailable_response("/v1/audio/speech", &headers, &requested_model, &reason)
-        }
-        Err(SpeechError::Internal(msg)) => {
-            if let Some(reason) = state.health.reason() {
-                if let Some(axum::Extension(u)) = &usage {
-                    u.engine_error("sidecar_unavailable");
-                }
-                return sidecar_unavailable_response(
-                    "/v1/audio/speech",
-                    &headers,
-                    &requested_model,
-                    &reason,
-                );
-            }
-            if let Some(axum::Extension(u)) = &usage {
-                u.engine_error("worker");
-            }
-            speech_internal_error(msg)
         }
     }
 }
@@ -597,5 +794,266 @@ mod tests {
             serde_json::from_slice(&to_bytes(resp_400.into_body(), 1 << 20).await.unwrap())
                 .unwrap();
         assert_eq!(parsed_400["error"]["param"], "input");
+    }
+
+    async fn next_body_frame(body: &mut Body) -> Option<Result<Bytes, axum::Error>> {
+        use http_body::Body as _;
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx))
+            .await
+            .map(|res| res.map(|frame| frame.into_data().unwrap_or_default()))
+    }
+
+    #[tokio::test]
+    async fn pcm_streams_incrementally_across_sentences_cancels_on_drop_and_preserves_wav() {
+        use axum::{body::to_bytes, http::Request};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        };
+        use tower::ServiceExt;
+
+        struct GatedStreamingBackend {
+            gate_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+            drop_observed: Arc<AtomicBool>,
+            fail_mode: Mutex<Option<SpeechError>>,
+            mid_stream_fail: AtomicBool,
+        }
+
+        impl SpeechBackend for GatedStreamingBackend {
+            fn synthesize(&self, _request: ValidatedSpeechRequest) -> SpeechFuture {
+                Box::pin(async {
+                    Ok(SpeechOutput {
+                        pcm_i16: vec![10, -10, 20, -20, 30, -30],
+                        sample_rate: SPEECH_SAMPLE_RATE,
+                        text_tokens: 6,
+                        codec_frames: 3,
+                        hit_max_frames: false,
+                    })
+                })
+            }
+
+            fn synthesize_stream(&self, _request: ValidatedSpeechRequest) -> SpeechStreamFuture {
+                let fail = self.fail_mode.lock().unwrap().take();
+                let gate = self.gate_rx.lock().unwrap().take();
+                let drop_observed = self.drop_observed.clone();
+                let mid_fail = self.mid_stream_fail.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if let Some(err) = fail {
+                        return Err(err);
+                    }
+                    let (tx, rx) = tokio::sync::mpsc::channel(4);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(SpeechChunk {
+                                pcm_i16: vec![10, -10],
+                                sample_rate: SPEECH_SAMPLE_RATE,
+                                text_tokens: 2,
+                                codec_frames: 1,
+                                hit_max_frames: false,
+                            }))
+                            .await;
+                        if let Some(gate_rx) = gate {
+                            let _ = gate_rx.await;
+                        }
+                        if tx.is_closed() {
+                            drop_observed.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        if mid_fail {
+                            let _ = tx
+                                .send(Err(SpeechError::Unavailable("mid-stream fault".into())))
+                                .await;
+                            return;
+                        }
+                        let _ = tx
+                            .send(Ok(SpeechChunk {
+                                pcm_i16: vec![20, -20],
+                                sample_rate: SPEECH_SAMPLE_RATE,
+                                text_tokens: 2,
+                                codec_frames: 1,
+                                hit_max_frames: false,
+                            }))
+                            .await;
+                        let _ = tx
+                            .send(Ok(SpeechChunk {
+                                pcm_i16: vec![30, -30],
+                                sample_rate: SPEECH_SAMPLE_RATE,
+                                text_tokens: 2,
+                                codec_frames: 1,
+                                hit_max_frames: false,
+                            }))
+                            .await;
+                    });
+                    Ok(rx)
+                })
+            }
+        }
+
+        // 1. Streaming PCM yields frame 0 BEFORE sentence 1 gate is released,
+        // then yields frames 1 & 2 matching WAV payload byte-for-byte!
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        let drop_observed = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(GatedStreamingBackend {
+            gate_rx: Mutex::new(Some(gate_rx)),
+            drop_observed: drop_observed.clone(),
+            fail_mode: Mutex::new(None),
+            mid_stream_fail: AtomicBool::new(false),
+        });
+        let app = router(
+            "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice".into(),
+            backend.clone(),
+            HealthWitness(Arc::new(|| None)),
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "model": "qwen3-tts",
+                            "input": "One. Two. Three.",
+                            "response_format": "pcm",
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/pcm");
+        assert!(
+            resp.headers().get(header::CONTENT_LENGTH).is_none(),
+            "chunked streaming PCM must not buffer behind a fixed Content-Length"
+        );
+
+        let mut body = resp.into_body();
+        let frame0 = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            next_body_frame(&mut body),
+        )
+        .await
+        .expect("chunk 0 must stream before chunk 1 gate is released")
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame0.as_ref(), &encode_raw_pcm16_le(&[10, -10]));
+
+        gate_tx.send(()).unwrap();
+        let frame1 = next_body_frame(&mut body).await.unwrap().unwrap();
+        let frame2 = next_body_frame(&mut body).await.unwrap().unwrap();
+        assert!(next_body_frame(&mut body).await.is_none());
+        assert_eq!(frame1.as_ref(), &encode_raw_pcm16_le(&[20, -20]));
+        assert_eq!(frame2.as_ref(), &encode_raw_pcm16_le(&[30, -30]));
+
+        // WAV still returns exact 44-byte RIFF header + identical PCM payload.
+        let wav_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "model": "qwen3-tts",
+                            "input": "One. Two. Three.",
+                            "response_format": "wav",
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wav_resp.status(), StatusCode::OK);
+        assert_eq!(wav_resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/wav");
+        let wav_bytes = to_bytes(wav_resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_bytes[44..], &[frame0, frame1, frame2].concat()[..]);
+
+        // 2. Client dropping PCM stream after frame 0 notifies backend via closed channel.
+        let (gate_tx2, gate_rx2) = tokio::sync::oneshot::channel();
+        *backend.gate_rx.lock().unwrap() = Some(gate_rx2);
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "model": "qwen3-tts",
+                            "input": "One. Two.",
+                            "response_format": "pcm",
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut body2 = resp2.into_body();
+        let _ = next_body_frame(&mut body2).await.unwrap().unwrap();
+        drop(body2);
+        gate_tx2.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !drop_observed.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // 3. Pre-first-chunk BadRequest returns exact JSON 400 (never 200).
+        *backend.fail_mode.lock().unwrap() = Some(SpeechError::BadRequest {
+            param: "voice",
+            message: "unsupported voice 'bogus'".into(),
+        });
+        let resp_400 = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "model": "qwen3-tts",
+                            "input": "Hello.",
+                            "voice": "bogus",
+                            "response_format": "pcm",
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_400.status(), StatusCode::BAD_REQUEST);
+        let body_400: Value =
+            serde_json::from_slice(&to_bytes(resp_400.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(body_400["error"]["param"], "voice");
+
+        // 4. Mid-stream backend fault aborts the HTTP stream with an explicit error frame.
+        backend.mid_stream_fail.store(true, Ordering::SeqCst);
+        let resp_mid = app
+            .oneshot(
+                Request::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "model": "qwen3-tts",
+                            "input": "One. Two.",
+                            "response_format": "pcm",
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_mid.status(), StatusCode::OK);
+        let mut body_mid = resp_mid.into_body();
+        assert!(next_body_frame(&mut body_mid).await.unwrap().is_ok());
+        assert!(
+            next_body_frame(&mut body_mid).await.unwrap().is_err(),
+            "mid-stream error must abort HTTP chunked transfer with an error frame"
+        );
     }
 }

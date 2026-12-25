@@ -15,8 +15,9 @@ pub const BUILTIN_SPEAKERS: [&str; 9] = [
     "serena", "vivian", "uncle_fu", "ryan", "aiden", "ono_anna", "sohee", "eric", "dylan",
 ];
 
-pub const OPENAI_VOICE_ALIASES: [&str; 8] = [
-    "alloy", "ash", "coral", "echo", "nova", "sage", "shimmer", "verse",
+pub const OPENAI_VOICE_ALIASES: [&str; 13] = [
+    "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage",
+    "shimmer", "verse",
 ];
 
 /// Validate a configured `--sidecar-tts-default-voice` value (CPU-only).
@@ -580,18 +581,19 @@ impl Qwen3TtsConfig {
         if tc.spk_id.contains_key(&lower) {
             return Ok(lower);
         }
-        // Deterministic OpenAI voice alias mapping onto non-dialect built-in speakers
-        // so English requests using OpenAI aliases with language="auto" never bind
-        // a regional Chinese dialect unexpectedly.
+        // Deterministic OpenAI Speech + Realtime voice alias mapping onto
+        // non-dialect built-in speakers so English requests using OpenAI
+        // aliases with language="auto" never bind a regional Chinese dialect
+        // unexpectedly.
         let mapped = match lower.as_str() {
             "alloy" => fallback_for_alloy,
-            "shimmer" => "serena",
+            "shimmer" | "fable" => "serena",
+            "marin" => "vivian",
             "nova" => "sohee",
             "coral" => "ono_anna",
-            "echo" => "ryan",
-            "ash" => "aiden",
-            "sage" => "uncle_fu",
-            "verse" => "aiden",
+            "echo" | "ballad" => "ryan",
+            "ash" | "onyx" | "verse" => "aiden",
+            "sage" | "cedar" => "uncle_fu",
             _ => {
                 let supported = self.advertised_voices().join(", ");
                 bail!("unsupported voice '{raw}'; supported voices: {supported}");
@@ -656,14 +658,20 @@ mod tests {
         let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
         for (alias, expected) in [
             ("alloy", "vivian"),
-            ("shimmer", "serena"),
-            ("nova", "sohee"),
+            ("ash", "aiden"),
+            ("ballad", "ryan"),
+            ("cedar", "uncle_fu"),
             ("coral", "ono_anna"),
             ("echo", "ryan"),
-            ("ash", "aiden"),
+            ("fable", "serena"),
+            ("marin", "vivian"),
+            ("nova", "sohee"),
+            ("onyx", "aiden"),
             ("sage", "uncle_fu"),
+            ("shimmer", "serena"),
             ("verse", "aiden"),
         ] {
+            assert!(is_valid_default_voice(alias), "alias={alias}");
             let r = cfg
                 .resolve_voice_and_language(Some(alias), None, DEFAULT_TTS_VOICE)
                 .unwrap();

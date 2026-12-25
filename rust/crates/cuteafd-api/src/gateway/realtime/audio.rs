@@ -75,6 +75,39 @@ pub trait Synthesizer: Send + Sync {
     ) -> BoxFuture<'static, Result<AudioChunkStream, GatewayError>>;
 }
 
+/// Wrap a bounded `mpsc::Receiver` of [`AudioChunk`] items into an
+/// [`AudioChunkStream`], invoking `on_drop` synchronously if the stream is
+/// dropped (for example on barge-in, cancellation, or client disconnect).
+pub fn audio_chunk_stream_from_receiver(
+    mut rx: tokio::sync::mpsc::Receiver<Result<AudioChunk, GatewayError>>,
+    on_drop: impl FnOnce() + Send + 'static,
+) -> AudioChunkStream {
+    struct DropHook<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for DropHook<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+    let stream = async_stream::stream! {
+        let _hook = DropHook(Some(on_drop));
+        while let Some(item) = rx.recv().await {
+            yield item;
+        }
+    };
+    Box::pin(stream)
+}
+
+/// Pull the next item from an [`AudioChunkStream`] (convenience helper for
+/// downstream crates that do not depend on `futures` directly).
+pub async fn next_audio_chunk(
+    stream: &mut AudioChunkStream,
+) -> Option<Result<AudioChunk, GatewayError>> {
+    use futures::StreamExt;
+    stream.next().await
+}
+
 /// Map OpenAI's `[0.0, 1.0]` VAD threshold wire value onto a calibrated
 /// linear RMS amplitude via a log-dBFS curve:
 /// - `0.0 -> -60 dBFS (0.00100 RMS)`

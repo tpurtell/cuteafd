@@ -1639,8 +1639,8 @@ release_validate_sidecar_tts_values() {
   if [[ -n "$default_voice" ]]; then
     local lower_voice="${default_voice,,}"
     case "$lower_voice" in
-      serena|vivian|uncle_fu|ryan|aiden|ono_anna|sohee|eric|dylan|alloy|ash|coral|echo|nova|sage|shimmer|verse) ;;
-      *) release_die "SIDECAR_TTS_DEFAULT_VOICE=$default_voice is invalid; expected a built-in speaker (serena, vivian, uncle_fu, ryan, aiden, ono_anna, sohee, eric, dylan) or OpenAI alias (alloy, ash, coral, echo, nova, sage, shimmer, verse)" ;;
+      serena|vivian|uncle_fu|ryan|aiden|ono_anna|sohee|eric|dylan|alloy|ash|ballad|cedar|coral|echo|fable|marin|nova|onyx|sage|shimmer|verse) ;;
+      *) release_die "SIDECAR_TTS_DEFAULT_VOICE=$default_voice is invalid; expected a built-in speaker (serena, vivian, uncle_fu, ryan, aiden, ono_anna, sohee, eric, dylan) or OpenAI alias (alloy, ash, ballad, cedar, coral, echo, fable, marin, nova, onyx, sage, shimmer, verse)" ;;
     esac
   fi
   [[ -z "$aliases" || "$aliases" != *[[:space:]]* ]] ||

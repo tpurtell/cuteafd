@@ -5,6 +5,7 @@
 //! loops are structurally impossible.
 
 pub const MAX_PIECE_CHARS: usize = 220;
+pub const MIN_CLAUSE_FLUSH_CHARS: usize = 80;
 pub const MIN_PIECE_FRAMES: u32 = 64;
 pub const MAX_PIECE_FRAMES: u32 = 400;
 
@@ -89,6 +90,233 @@ pub fn split_text_into_pieces(input: &str, max_chars: usize) -> Vec<String> {
     }
     flush(&mut cur_range, &mut pieces);
     pieces
+}
+
+/// Split `input` on sentence boundaries without coalescing separate sentences
+/// into a single `max_chars` block (used for incremental `response_format=pcm`
+/// streaming so chunk 0 starts streaming as soon as sentence 0 decodes).
+/// Individual sentences exceeding `max_chars` still split on clause/word/char
+/// boundaries.
+pub fn split_sentences(input: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let raw_spans = split_sentence_spans(trimmed);
+    let mut pieces = Vec::new();
+    for (s_start, s_end) in raw_spans {
+        let s = trimmed[s_start..s_end].trim();
+        if s.is_empty() {
+            continue;
+        }
+        if s.chars().count() <= max_chars {
+            pieces.push(s.to_owned());
+        } else {
+            for sub in split_long_sentence(s, max_chars) {
+                let sub_t = sub.trim();
+                if !sub_t.is_empty() {
+                    pieces.push(sub_t.to_owned());
+                }
+            }
+        }
+    }
+    pieces
+}
+
+fn is_orphan_closing_only(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| is_closing_punct(c) || c.is_whitespace())
+}
+
+/// Incremental sentence/clause splitter for streaming LLM text deltas
+/// (`/v1/realtime` `Synthesizer`).
+///
+/// Emits complete sentences immediately on sentence terminators while:
+/// - deferring a trailing `.` after an ASCII digit (`"3."`) until the next
+///   delta arrives (or [`Self::finish`]) so decimals (`"3.14"`) never split
+///   across token boundaries;
+/// - preserving internal periods (`"api.example.com"`, `"v2.0"`) and numeric
+///   thousands commas (`"1,000"`);
+/// - flushing long sentences early on clause separators once buffered length
+///   reaches [`MIN_CLAUSE_FLUSH_CHARS`], or on word/char boundaries at
+///   `max_chars`;
+/// - skipping stray closing-punctuation-only fragments after an emitted piece.
+#[derive(Debug, Clone)]
+pub struct StreamingSentenceSplitter {
+    max_chars: usize,
+    clause_flush_chars: usize,
+    buf: String,
+    emitted_any: bool,
+}
+
+impl StreamingSentenceSplitter {
+    pub fn new(max_chars: usize) -> Self {
+        let max_chars = max_chars.max(1);
+        Self {
+            max_chars,
+            clause_flush_chars: MIN_CLAUSE_FLUSH_CHARS.min(max_chars).max(1),
+            buf: String::new(),
+            emitted_any: false,
+        }
+    }
+
+    pub fn push(&mut self, delta: &str) -> Vec<String> {
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        self.buf.push_str(delta);
+        let mut out = Vec::new();
+        self.drain_ready(&mut out);
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<String> {
+        let rem = std::mem::take(&mut self.buf);
+        let mut out = Vec::new();
+        for piece in split_sentences(&rem, self.max_chars) {
+            if self.emitted_any && is_orphan_closing_only(&piece) {
+                continue;
+            }
+            self.emitted_any = true;
+            out.push(piece);
+        }
+        out
+    }
+
+    fn emit_chunk(&mut self, raw: &str, out: &mut Vec<String>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || (self.emitted_any && is_orphan_closing_only(trimmed)) {
+            return;
+        }
+        if trimmed.chars().count() <= self.max_chars {
+            self.emitted_any = true;
+            out.push(trimmed.to_owned());
+        } else {
+            for sub in split_long_sentence(trimmed, self.max_chars) {
+                let sub_t = sub.trim();
+                if sub_t.is_empty() || (self.emitted_any && is_orphan_closing_only(sub_t)) {
+                    continue;
+                }
+                self.emitted_any = true;
+                out.push(sub_t.to_owned());
+            }
+        }
+    }
+
+    fn drain_ready(&mut self, out: &mut Vec<String>) {
+        loop {
+            let lead_ws = self.buf.len() - self.buf.trim_start().len();
+            if lead_ws > 0 {
+                self.buf.drain(..lead_ws);
+            }
+            if self.buf.is_empty() {
+                break;
+            }
+            let chars: Vec<(usize, char)> = self.buf.char_indices().collect();
+            let mut sentence_cut: Option<usize> = None;
+            let mut defer_trailing_decimal = false;
+            for i in 0..chars.len() {
+                let c = chars[i].1;
+                if !is_sentence_terminator(c) {
+                    continue;
+                }
+                if c == '.' {
+                    if i > 0
+                        && i + 1 < chars.len()
+                        && chars[i - 1].1.is_ascii_alphanumeric()
+                        && chars[i + 1].1.is_ascii_alphanumeric()
+                    {
+                        continue;
+                    }
+                    if i + 1 == chars.len() && i > 0 && chars[i - 1].1.is_ascii_digit() {
+                        defer_trailing_decimal = true;
+                        break;
+                    }
+                }
+                let mut end_i = i + 1;
+                while end_i < chars.len()
+                    && (is_sentence_terminator(chars[end_i].1) || is_closing_punct(chars[end_i].1))
+                {
+                    if chars[end_i].1 == '\n' && c != '\n' {
+                        break;
+                    }
+                    end_i += 1;
+                }
+                let end_byte = if end_i < chars.len() {
+                    chars[end_i].0
+                } else {
+                    self.buf.len()
+                };
+                sentence_cut = Some(end_byte);
+                break;
+            }
+            if let Some(end_byte) = sentence_cut {
+                let head = self.buf[..end_byte].to_owned();
+                self.buf.drain(..end_byte);
+                self.emit_chunk(&head, out);
+                continue;
+            }
+            if defer_trailing_decimal && chars.len() < self.max_chars {
+                break;
+            }
+
+            // Flush long clauses early at clause punctuation once buffer reaches
+            // `clause_flush_chars` (avoiding numeric thousands commas like "1,000").
+            if chars.len() >= self.clause_flush_chars {
+                let min_idx = (self.clause_flush_chars / 2).max(1);
+                let upper = chars.len().min(self.max_chars);
+                let mut clause_cut: Option<usize> = None;
+                for idx in (min_idx..upper).rev() {
+                    let c = chars[idx].1;
+                    if !is_clause_separator(c) {
+                        continue;
+                    }
+                    if c == ',' && idx > 0 && chars[idx - 1].1.is_ascii_digit() {
+                        if idx + 1 >= chars.len() || chars[idx + 1].1.is_ascii_digit() {
+                            continue;
+                        }
+                    }
+                    let end_i = idx + 1;
+                    clause_cut = Some(if end_i < chars.len() {
+                        chars[end_i].0
+                    } else {
+                        self.buf.len()
+                    });
+                    break;
+                }
+                if let Some(cut_byte) = clause_cut {
+                    let head = self.buf[..cut_byte].to_owned();
+                    self.buf.drain(..cut_byte);
+                    self.emit_chunk(&head, out);
+                    continue;
+                }
+            }
+
+            // Hard bound at `max_chars` when no sentence or clause break exists.
+            if chars.len() >= self.max_chars {
+                let mut cut_idx = None;
+                for idx in (1..=self.max_chars).rev() {
+                    let c = if idx < chars.len() { chars[idx].1 } else { ' ' };
+                    if c.is_whitespace() {
+                        cut_idx = Some(idx);
+                        break;
+                    }
+                }
+                let cut_idx = cut_idx.unwrap_or(self.max_chars).min(chars.len());
+                let cut_byte = if cut_idx < chars.len() {
+                    chars[cut_idx].0
+                } else {
+                    self.buf.len()
+                };
+                let head = self.buf[..cut_byte].to_owned();
+                self.buf.drain(..cut_byte);
+                self.emit_chunk(&head, out);
+                continue;
+            }
+
+            break;
+        }
+    }
 }
 
 fn trim_span_bounds(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
@@ -313,5 +541,81 @@ mod tests {
             "CJK merge must not inject ASCII spaces: {:?}",
             cjk_pieces[0]
         );
+    }
+
+    #[test]
+    fn split_sentences_emits_each_sentence_without_coalescing_and_protects_decimals() {
+        let short_multi = "Hello world. Pi is 3.14159! Visit api.example.com now?";
+        assert_eq!(
+            split_sentences(short_multi, MAX_PIECE_CHARS),
+            vec![
+                "Hello world.",
+                "Pi is 3.14159!",
+                "Visit api.example.com now?",
+            ]
+        );
+        let cjk = "今天天气很好。明天去公园！";
+        assert_eq!(
+            split_sentences(cjk, MAX_PIECE_CHARS),
+            vec!["今天天气很好。", "明天去公园！"]
+        );
+        assert!(split_sentences("   \n\t ", MAX_PIECE_CHARS).is_empty());
+    }
+
+    #[test]
+    fn streaming_sentence_splitter_handles_deltas_decimals_clauses_cjk_and_orphans() {
+        // 1. Token-by-token English with split decimal ("3" + "." + "14")
+        let mut s = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+        assert!(s.push("Pi").is_empty());
+        assert!(s.push(" is 3").is_empty());
+        assert!(s.push(".").is_empty(), "must defer trailing dot after digit");
+        assert!(s.push("14").is_empty(), "3.14 must stay intact");
+        assert_eq!(s.push("!"), vec!["Pi is 3.14!"]);
+        assert!(s.push(" Second").is_empty());
+        assert_eq!(s.push(" sentence."), vec!["Second sentence."]);
+        assert!(s.push("\"").is_empty());
+        assert!(
+            s.finish().is_empty(),
+            "orphan closing quote after emitted sentence must be skipped"
+        );
+
+        // 2. Trailing decimal at EOF flushes cleanly on finish()
+        let mut s2 = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+        assert!(s2.push("The answer is 3.").is_empty());
+        assert_eq!(s2.finish(), vec!["The answer is 3."]);
+
+        // 3. CJK streaming emits immediately on '。' while retaining tail
+        let mut s3 = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+        assert!(s3.push("今天天气很好").is_empty());
+        assert_eq!(s3.push("。明天"), vec!["今天天气很好。"]);
+        assert_eq!(s3.finish(), vec!["明天"]);
+
+        // 4. Long clause flushes early at comma once >= MIN_CLAUSE_FLUSH_CHARS,
+        // without splitting numeric thousands commas ("1,000").
+        let mut s4 = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+        let long_clause = format!(
+            "We measured 1,000 samples across the entire cluster {}, and latency dropped sharply",
+            "with steady utilization"
+        );
+        assert!(long_clause.chars().count() >= MIN_CLAUSE_FLUSH_CHARS);
+        let emitted = s4.push(&long_clause);
+        assert_eq!(emitted.len(), 1);
+        assert!(emitted[0].contains("1,000"), "got {:?}", emitted[0]);
+        assert!(emitted[0].ends_with(','), "got {:?}", emitted[0]);
+        assert_eq!(s4.finish(), vec!["and latency dropped sharply"]);
+
+        // 5. Long unpunctuated stream flushes at word boundary <= max_chars.
+        let mut s5 = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+        let unpunctuated = "alpha beta gamma delta ".repeat(15);
+        let first = s5.push(&unpunctuated);
+        assert!(!first.is_empty());
+        assert!(first.iter().all(|p| p.chars().count() <= MAX_PIECE_CHARS));
+        let rest = s5.finish();
+        assert!(rest.iter().all(|p| p.chars().count() <= MAX_PIECE_CHARS));
+
+        // 6. Pure whitespace produces zero pieces.
+        let mut s6 = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+        assert!(s6.push("  \t ").is_empty());
+        assert!(s6.finish().is_empty());
     }
 }

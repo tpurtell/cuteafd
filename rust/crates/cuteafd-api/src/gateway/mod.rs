@@ -34,8 +34,9 @@ pub use backend::{Backend, BackendCapabilities, ModelInfo, TurnStream};
 pub use error::{ErrorKind, GatewayError};
 pub use models::ModelMap;
 pub use realtime::audio::{
-    AudioChunk, AudioChunkStream, SynthesisRequest, Synthesizer, Transcriber, TranscriptEvent,
-    TranscriptStream, TranscriptionRequest,
+    audio_chunk_stream_from_receiver, next_audio_chunk, AudioChunk, AudioChunkStream,
+    SynthesisRequest, Synthesizer, Transcriber, TranscriptEvent, TranscriptStream,
+    TranscriptionRequest,
 };
 pub use search::SearchProvider;
 pub use session::SessionStore;

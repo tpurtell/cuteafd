@@ -101,6 +101,9 @@ pub struct SidecarEntry {
     /// Optional ASR transcription backend for `SidecarRole::SidecarAsr` entries
     /// (serves `POST /v1/audio/transcriptions` directly without double-parsing multipart).
     pub asr_backend: Option<Arc<dyn TranscriptionBackend>>,
+    /// Optional streaming TTS synthesizer for `SidecarRole::SidecarTts` entries
+    /// (wires `/v1/realtime` audio output directly in-process with zero HTTP loopback).
+    pub tts_synthesizer: Option<Arc<dyn crate::gateway::Synthesizer>>,
 }
 
 impl std::fmt::Debug for SidecarEntry {
@@ -209,6 +212,7 @@ impl SidecarEntry {
             sessions,
             router,
             asr_backend: None,
+            tts_synthesizer: None,
         }
     }
 
@@ -265,6 +269,7 @@ impl SidecarEntry {
             sessions: SessionStore::default(),
             router: Router::new(),
             asr_backend: Some(backend),
+            tts_synthesizer: None,
         }
     }
 
@@ -320,7 +325,18 @@ impl SidecarEntry {
             sessions: SessionStore::default(),
             router,
             asr_backend: None,
+            tts_synthesizer: None,
         }
+    }
+
+    /// Attach an in-process `/v1/realtime` [`crate::gateway::Synthesizer`]
+    /// backed by this TTS sidecar engine.
+    pub fn with_tts_synthesizer(
+        mut self,
+        synthesizer: Arc<dyn crate::gateway::Synthesizer>,
+    ) -> Self {
+        self.tts_synthesizer = Some(synthesizer);
+        self
     }
 
     /// Exact (non-wildcard) aliases advertised alongside the canonical ID.
@@ -492,6 +508,15 @@ impl SidecarRouter {
 
     pub fn has_tts(&self) -> bool {
         self.entries.iter().any(|e| e.role == SidecarRole::SidecarTts)
+    }
+
+    /// Return the in-process `/v1/realtime` synthesizer attached to a registered
+    /// TTS sidecar, if any.
+    pub fn tts_synthesizer(&self) -> Option<Arc<dyn crate::gateway::Synthesizer>> {
+        self.entries
+            .iter()
+            .find(|e| e.role == SidecarRole::SidecarTts)
+            .and_then(|e| e.tts_synthesizer.clone())
     }
 
     /// Return the shared Responses [`SessionStore`] when all LLM sidecars share one
@@ -2025,6 +2050,7 @@ mod tests {
             sessions: SessionStore::default(),
             router: Router::new(),
             asr_backend: None,
+            tts_synthesizer: None,
         };
         assert!(SidecarRouter::new(vec![dummy(LFM3_ID, vec!["*"])]).is_err());
         assert!(SidecarRouter::new(vec![dummy(LFM3_ID, vec!["bad*mid"])]).is_err());
@@ -3389,5 +3415,420 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_llm_only_merged.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn tts_sidecar_auto_wires_realtime_synthesizer_and_streams_pcm_through_middleware() {
+        use crate::gateway::{
+            audio_chunk_stream_from_receiver, AudioChunk, AudioChunkStream, SynthesisRequest,
+            Synthesizer,
+        };
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        const TTS_ID: &str = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice";
+
+        struct StreamingTtsStub {
+            gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+            synth_calls: Arc<AtomicUsize>,
+            barge_cancelled: Arc<AtomicBool>,
+        }
+
+        impl crate::speech::SpeechBackend for StreamingTtsStub {
+            fn synthesize(
+                &self,
+                _req: crate::speech::ValidatedSpeechRequest,
+            ) -> crate::speech::SpeechFuture {
+                Box::pin(async {
+                    Ok(crate::speech::SpeechOutput {
+                        pcm_i16: vec![1, 2, 3, 4],
+                        sample_rate: crate::speech::SPEECH_SAMPLE_RATE,
+                        text_tokens: 2,
+                        codec_frames: 2,
+                        hit_max_frames: false,
+                    })
+                })
+            }
+
+            fn synthesize_stream(
+                &self,
+                _req: crate::speech::ValidatedSpeechRequest,
+            ) -> crate::speech::SpeechStreamFuture {
+                let gate = self.gate.lock().unwrap().take();
+                Box::pin(async move {
+                    let (tx, rx) = mpsc::channel(4);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(crate::speech::SpeechChunk {
+                                pcm_i16: vec![1, 2],
+                                sample_rate: crate::speech::SPEECH_SAMPLE_RATE,
+                                text_tokens: 1,
+                                codec_frames: 1,
+                                hit_max_frames: false,
+                            }))
+                            .await;
+                        if let Some(g) = gate {
+                            let _ = g.await;
+                        }
+                        let _ = tx
+                            .send(Ok(crate::speech::SpeechChunk {
+                                pcm_i16: vec![3, 4],
+                                sample_rate: crate::speech::SPEECH_SAMPLE_RATE,
+                                text_tokens: 1,
+                                codec_frames: 1,
+                                hit_max_frames: false,
+                            }))
+                            .await;
+                    });
+                    Ok(rx)
+                })
+            }
+        }
+
+        impl Synthesizer for StreamingTtsStub {
+            fn synthesize_stream(
+                &self,
+                req: SynthesisRequest,
+                mut text_rx: mpsc::Receiver<String>,
+                mut cancel: tokio::sync::watch::Receiver<bool>,
+            ) -> futures::future::BoxFuture<'static, Result<AudioChunkStream, GatewayError>> {
+                let call = self.synth_calls.fetch_add(1, Ordering::SeqCst);
+                let barge_cancelled = self.barge_cancelled.clone();
+                Box::pin(async move {
+                    let (tx, rx) = mpsc::channel(8);
+                    tokio::spawn(async move {
+                        let mut seq = 0u64;
+                        let mut buf = String::new();
+                        loop {
+                            let next = tokio::select! {
+                                biased;
+                                _ = cancel.changed(), if !*cancel.borrow() => {
+                                    if *cancel.borrow() {
+                                        barge_cancelled.store(true, Ordering::SeqCst);
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                item = text_rx.recv() => item,
+                            };
+                            match next {
+                                Some(delta) => {
+                                    buf.push_str(&delta);
+                                    if buf.contains('.') {
+                                        let _ = tx
+                                            .send(Ok(AudioChunk {
+                                                generation_id: req.generation_id,
+                                                seq,
+                                                bytes: vec![(call as u8) + 1; 480],
+                                                duration_ms: 10,
+                                            }))
+                                            .await;
+                                        seq += 1;
+                                        buf.clear();
+                                    }
+                                }
+                                None => {
+                                    if !buf.trim().is_empty() && !*cancel.borrow() {
+                                        let _ = tx
+                                            .send(Ok(AudioChunk {
+                                                generation_id: req.generation_id,
+                                                seq,
+                                                bytes: vec![0x22; 480],
+                                                duration_ms: 10,
+                                            }))
+                                            .await;
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                    Ok(audio_chunk_stream_from_receiver(rx, || {}))
+                })
+            }
+        }
+
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        let synth_calls = Arc::new(AtomicUsize::new(0));
+        let barge_cancelled = Arc::new(AtomicBool::new(false));
+        let stub = Arc::new(StreamingTtsStub {
+            gate: Mutex::new(Some(gate_rx)),
+            synth_calls: synth_calls.clone(),
+            barge_cancelled: barge_cancelled.clone(),
+        });
+
+        let tts_entry = SidecarEntry::from_tts_engine(
+            TTS_ID.into(),
+            vec!["qwen3-tts".into()],
+            HealthWitness(Arc::new(|| None)),
+            vec!["vivian".into()],
+            vec!["english".into()],
+            stub.clone(),
+            None,
+        )
+        .with_tts_synthesizer(stub);
+        let sidecars = Arc::new(SidecarRouter::new(vec![tts_entry]).unwrap());
+        assert!(sidecars.tts_synthesizer().is_some());
+
+        // Primary worker emitting a two-sentence reply (turn 1) and a long stalled turn (turn 2 for barge-in).
+        let (p_tx, mut p_rx) = mpsc::channel::<NativeRequest>(8);
+        let turn_num = Arc::new(AtomicUsize::new(0));
+        let turn_num_w = turn_num.clone();
+        tokio::spawn(async move {
+            while let Some(job) = p_rx.recv().await {
+                let n = turn_num_w.fetch_add(1, Ordering::SeqCst);
+                let _ = job.events.send(Ok(InferenceChunk::Ready {
+                    system_fingerprint: None,
+                    prompt_usage: PromptUsage {
+                        prompt_tokens: 4,
+                        prompt_cache_hit_tokens: 0,
+                    },
+                }));
+                let _ = job.events.send(Ok(InferenceChunk::Text {
+                    content: "</think>Sentence one.".into(),
+                    content_tokens: 2,
+                }));
+                if n == 0 {
+                    let _ = job.events.send(Ok(InferenceChunk::Text {
+                        content: " Sentence two.".into(),
+                        content_tokens: 2,
+                    }));
+                    let _ = job.events.send(Ok(InferenceChunk::Finish {
+                        finish_reason: InferenceFinishReason::Stop,
+                    }));
+                } else {
+                    // Keep stream open until client cancels via response.cancel!
+                    job.events.closed().await;
+                }
+            }
+        });
+
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            transcriber: None,
+            synthesizer: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecars);
+        let app = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        );
+
+        // 1. Streaming PCM passes straight through sidecar::route_middleware without buffering!
+        let resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "qwen3-tts", "input": "One. Two.", "response_format": "pcm"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        let f0 = tokio::time::timeout(Duration::from_secs(2), async {
+            use http_body::Body as _;
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+        })
+        .await
+        .expect("chunk 0 must stream through sidecar middleware before chunk 1 gate opens")
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+        assert_eq!(f0.as_ref(), &crate::speech::encode_raw_pcm16_le(&[1, 2]));
+        gate_tx.send(()).unwrap();
+        let f1 = {
+            use http_body::Body as _;
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+        };
+        assert_eq!(f1.as_ref(), &crate::speech::encode_raw_pcm16_le(&[3, 4]));
+
+        // 2. Real `/v1/realtime` WebSocket session synthesizes audio deltas via auto-wired sidecar Synthesizer!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("ws://{addr}/v1/realtime?model={PRIMARY_ID}");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        // session.created
+        let created: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(created["type"], "session.created");
+
+        // Enable GA audio output modality with OpenAI voice alias.
+        ws.send(WsMsg::Text(
+            json!({
+                "type": "session.update",
+                "session": {
+                    "output_modalities": ["audio"],
+                    "audio": {
+                        "input": {"turn_detection": null},
+                        "output": {"voice": "alloy", "format": {"type": "audio/pcm", "rate": 24000}}
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let updated: Value =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(updated["type"], "session.updated");
+
+        ws.send(WsMsg::Text(
+            json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Hello realtime TTS!"}]
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        // Wait for conversation.item.added + conversation.item.done
+        for _ in 0..2 {
+            let _ = ws.next().await.unwrap().unwrap();
+        }
+
+        ws.send(WsMsg::Text(json!({"type": "response.create"}).to_string()))
+            .await
+            .unwrap();
+
+        let mut audio_deltas = 0usize;
+        let mut got_done = false;
+        while let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+        {
+            let ev: Value = serde_json::from_str(&txt).unwrap();
+            match ev["type"].as_str() {
+                Some("response.output_audio.delta") => audio_deltas += 1,
+                Some("response.done") => {
+                    assert_eq!(
+                        ev["response"]["status"], "completed",
+                        "unexpected response.done: {ev}"
+                    );
+                    got_done = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(got_done);
+        assert_eq!(
+            audio_deltas, 2,
+            "multi-sentence realtime response must stream 2 audio delta chunks"
+        );
+        assert_eq!(synth_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Barge-in `response.cancel` cancels the in-flight sidecar synthesizer cleanly!
+        ws.send(WsMsg::Text(json!({"type": "response.create"}).to_string()))
+            .await
+            .unwrap();
+        // Wait for the first audio delta of turn 2 before sending response.cancel.
+        while let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+        {
+            let ev: Value = serde_json::from_str(&txt).unwrap();
+            if ev["type"] == "response.output_audio.delta" {
+                break;
+            }
+        }
+        ws.send(WsMsg::Text(json!({"type": "response.cancel"}).to_string()))
+            .await
+            .unwrap();
+        let mut got_cancelled = false;
+        while let Some(Ok(WsMsg::Text(txt))) =
+            tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+        {
+            let ev: Value = serde_json::from_str(&txt).unwrap();
+            if ev["type"] == "response.done" {
+                assert_eq!(ev["response"]["status"], "cancelled");
+                got_cancelled = true;
+                break;
+            }
+        }
+        assert!(got_cancelled);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !barge_cancelled.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        server.abort();
+
+        // 4. Without TTS sidecar, `/v1/realtime` refuses `output_modalities: ["audio"]` cleanly.
+        let (p_tx_off, mut p_rx_off) = mpsc::channel::<NativeRequest>(4);
+        tokio::spawn(async move { while p_rx_off.recv().await.is_some() {} });
+        let mut off_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        off_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            transcriber: None,
+            synthesizer: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        let app_off = router_for_model(
+            p_tx_off,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            off_profile,
+        );
+        let listener_off = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_off = listener_off.local_addr().unwrap();
+        let server_off = tokio::spawn(async move {
+            let _ = axum::serve(listener_off, app_off).await;
+        });
+        let (mut ws_off, _) =
+            tokio_tungstenite::connect_async(&format!("ws://{addr_off}/v1/realtime?model={PRIMARY_ID}"))
+                .await
+                .unwrap();
+        let _ = ws_off.next().await.unwrap().unwrap();
+        ws_off
+            .send(WsMsg::Text(
+                json!({
+                    "type": "session.update",
+                    "session": {"output_modalities": ["audio"]}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        let err_ev: Value =
+            serde_json::from_str(&ws_off.next().await.unwrap().unwrap().into_text().unwrap())
+                .unwrap();
+        assert_eq!(err_ev["type"], "error");
+        assert!(err_ev["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no Synthesizer configured"));
+        server_off.abort();
     }
 }
