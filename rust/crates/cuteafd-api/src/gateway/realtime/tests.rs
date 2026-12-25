@@ -937,6 +937,7 @@ async fn idle_preserves_deadline_for_silence_and_drains_buffer() {
         next_generation_id: 0,
         transcriptions: Default::default(),
         transcription_states: Default::default(),
+        pending_vad_commits: Default::default(),
         pending_response: None,
         poll_cursor: 0,
     };
@@ -1119,6 +1120,7 @@ async fn session_update_rearms_changed_idle_timeout() {
         next_generation_id: 0,
         transcriptions: Default::default(),
         transcription_states: Default::default(),
+        pending_vad_commits: Default::default(),
         pending_response: None,
         poll_cursor: 0,
     };
@@ -3933,4 +3935,218 @@ async fn asr_bounds_audio_parts_per_item_and_inflight_transcriptions_and_single_
     assert_eq!(k2, ("item_0".to_owned(), 0));
     assert!(matches!(ev2, Some(Ok(audio::TranscriptEvent::Delta(ref s))) if s == "zero"));
     assert_eq!(cursor, 1);
+}
+
+#[tokio::test]
+async fn server_vad_retains_utterances_at_transcription_capacity_and_drains_on_slot_free() {
+    struct SelectiveTranscriber {
+        started: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl audio::Transcriber for SelectiveTranscriber {
+        fn transcribe_stream(
+            &self,
+            req: audio::TranscriptionRequest,
+        ) -> BoxFuture<'static, Result<audio::TranscriptStream, GatewayError>> {
+            self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let item_id = req.item_id;
+            Box::pin(async move {
+                let s = async_stream::try_stream! {
+                    if item_id.starts_with("hold_") {
+                        std::future::pending::<()>().await;
+                    } else {
+                        yield audio::TranscriptEvent::Completed {
+                            text: format!("vad:{item_id}"),
+                            language: Some("en".into()),
+                            truncated: false,
+                        };
+                    }
+                };
+                Ok(Box::pin(s) as audio::TranscriptStream)
+            })
+        }
+    }
+
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transcriber = Arc::new(SelectiveTranscriber {
+        started: started.clone(),
+    });
+    let backend = Arc::new(Scripted::new(vec![vec![
+        TurnEvent::TextDelta {
+            text: "vad ok".into(),
+        },
+        TurnEvent::Done {
+            stop: StopReason::EndTurn,
+        },
+    ]]));
+    let s = server_with_audio(backend.clone(), Some(transcriber), None).await;
+    let mut c = connect(&s, false).await;
+    // Enable server VAD with create_response=true and transcription enabled.
+    emit(
+        &mut c,
+        json!({
+            "type": "session.update",
+            "session": {
+                "output_modalities": ["text"],
+                "audio": {
+                    "input": {
+                        "turn_detection": {
+                            "type": "server_vad",
+                            "threshold": 0.5,
+                            "prefix_padding_ms": 300,
+                            "silence_duration_ms": 500,
+                            "create_response": true,
+                            "interrupt_response": true
+                        },
+                        "transcription": {"model": "qwen3-asr"}
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "session.updated");
+
+    // Fill all MAX_INFLIGHT_TRANSCRIPTIONS slots with holding items.
+    let quiet_b64 = STANDARD.encode(vec![0u8; 4800]);
+    let mut remaining = super::MAX_INFLIGHT_TRANSCRIPTIONS;
+    let mut batch_idx = 0usize;
+    while remaining > 0 {
+        let count = remaining.min(super::MAX_AUDIO_PARTS_PER_ITEM);
+        let content: Vec<Value> = (0..count)
+            .map(|_| json!({"type": "input_audio", "audio": quiet_b64}))
+            .collect();
+        create(
+            &mut c,
+            json!({
+                "type": "message",
+                "id": format!("hold_{batch_idx}"),
+                "role": "user",
+                "content": content
+            }),
+            Value::Null,
+            false,
+        )
+        .await;
+        remaining -= count;
+        batch_idx += 1;
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while started.load(std::sync::atomic::Ordering::SeqCst)
+            < super::MAX_INFLIGHT_TRANSCRIPTIONS
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Build a spoken + 500ms trailing silence PCM16 (24kHz) utterance that triggers server VAD.
+    let loud_sample = 16000i16.to_le_bytes();
+    let mut utterance = Vec::with_capacity(48 * (200 + 600));
+    for _ in 0..(24 * 200) {
+        utterance.extend_from_slice(&loud_sample);
+    }
+    utterance.extend(std::iter::repeat_n(0u8, 48 * 600));
+    let utterance_b64 = STANDARD.encode(&utterance);
+
+    // Send MAX_PENDING_VAD_COMMITS completed utterances while all active slots are full:
+    // none may be dropped or error!
+    let mut vad_item_ids = Vec::new();
+    for _ in 0..super::MAX_PENDING_VAD_COMMITS {
+        emit(
+            &mut c,
+            json!({"type": "input_audio_buffer.append", "audio": utterance_b64}),
+        )
+        .await;
+        let started_ev = recv(&mut c).await;
+        assert_eq!(started_ev["type"], "input_audio_buffer.speech_started");
+        let stopped_ev = recv(&mut c).await;
+        assert_eq!(stopped_ev["type"], "input_audio_buffer.speech_stopped");
+        assert_eq!(stopped_ev["item_id"], started_ev["item_id"]);
+        vad_item_ids.push(stopped_ev["item_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        started.load(std::sync::atomic::Ordering::SeqCst),
+        super::MAX_INFLIGHT_TRANSCRIPTIONS
+    );
+
+    // Next append while both active AND pending VAD slots are saturated rejects cleanly
+    // before mutating the audio buffer.
+    emit(
+        &mut c,
+        json!({"type": "input_audio_buffer.append", "audio": utterance_b64}),
+    )
+    .await;
+    let sat_err = recv(&mut c).await;
+    assert_eq!(sat_err["type"], "error");
+    assert_eq!(sat_err["error"]["code"], "too_many_transcriptions");
+
+    // Delete all holding items -> frees active capacity and automatically drains every retained
+    // VAD utterance in exact FIFO order without losing a single utterance!
+    for idx in 0..batch_idx {
+        emit(
+            &mut c,
+            json!({"type": "conversation.item.delete", "item_id": format!("hold_{idx}")}),
+        )
+        .await;
+    }
+    let mut committed_ids = Vec::new();
+    let mut completed_ids = Vec::new();
+    let mut saw_response_done = false;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while completed_ids.len() < vad_item_ids.len() || !saw_response_done {
+            let ev = recv(&mut c).await;
+            if ev["type"] == "input_audio_buffer.committed" {
+                committed_ids.push(ev["item_id"].as_str().unwrap().to_owned());
+            } else if ev["type"] == "conversation.item.input_audio_transcription.completed" {
+                let id = ev["item_id"].as_str().unwrap().to_owned();
+                assert_eq!(ev["transcript"], format!("vad:{id}"));
+                completed_ids.push(id);
+            } else if ev["type"] == "response.done" {
+                assert_eq!(ev["response"]["status"], "completed");
+                saw_response_done = true;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(committed_ids, vad_item_ids);
+    for id in &vad_item_ids {
+        assert!(completed_ids.contains(id));
+    }
+
+    // Verify Buffer::append_with_limit pauses cleanly without dropping audio when a single
+    // chunk contains more completed utterances than max_stops, and drain_ready_vad finalizes
+    // the held utterance once capacity opens.
+    let mut cfg = protocol::defaults("served-model", false, false);
+    cfg["audio"]["input"]["turn_detection"] = json!({
+        "type": "server_vad",
+        "threshold": 0.5,
+        "prefix_padding_ms": 300,
+        "silence_duration_ms": 500,
+        "create_response": true,
+        "interrupt_response": true
+    });
+    let vad_settings = audio::settings(&cfg, false).unwrap();
+    let mut two_utterances = utterance.clone();
+    two_utterances.extend_from_slice(&utterance);
+    let mut buf = audio::Buffer::default();
+    let (ev1, paused) = buf
+        .append_with_limit(&STANDARD.encode(&two_utterances), &vad_settings, 1)
+        .unwrap();
+    assert!(paused);
+    assert_eq!(
+        ev1.iter()
+            .filter(|a| matches!(a, audio::Activity::Stopped { .. }))
+            .count(),
+        1
+    );
+    let (ev2, paused2) = buf.drain_ready_vad(&vad_settings, 2);
+    assert!(!paused2);
+    assert_eq!(
+        ev2.iter()
+            .filter(|a| matches!(a, audio::Activity::Stopped { .. }))
+            .count(),
+        1
+    );
 }

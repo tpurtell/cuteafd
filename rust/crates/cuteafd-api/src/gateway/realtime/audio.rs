@@ -428,22 +428,67 @@ impl Buffer {
         data: &str,
         settings: &Settings,
     ) -> Result<Vec<Activity>, GatewayError> {
+        self.append_with_limit(data, settings, usize::MAX)
+            .map(|(events, _)| events)
+    }
+    pub fn append_with_limit(
+        &mut self,
+        data: &str,
+        settings: &Settings,
+        max_stops: usize,
+    ) -> Result<(Vec<Activity>, bool), GatewayError> {
         let bytes = decode(data, &settings.format)?;
         if self.bytes.len() + self.pending.len() + bytes.len() > settings.max_bytes() {
             // Preserve already-accumulated audio so the client can commit or clear.
             return Err(audio_limit_error(&settings.format));
         }
-        let Some(vad) = &settings.vad else {
+        if settings.vad.is_none() {
             self.bytes.extend(bytes);
-            return Ok(vec![]);
-        };
+            return Ok((vec![], false));
+        }
         self.pending.extend(bytes);
+        Ok(self.process_vad_frames(settings, max_stops))
+    }
+    pub fn drain_ready_vad(
+        &mut self,
+        settings: &Settings,
+        max_stops: usize,
+    ) -> (Vec<Activity>, bool) {
+        self.process_vad_frames(settings, max_stops)
+    }
+    fn process_vad_frames(
+        &mut self,
+        settings: &Settings,
+        max_stops: usize,
+    ) -> (Vec<Activity>, bool) {
+        let Some(vad) = &settings.vad else {
+            return (vec![], false);
+        };
+        let mut events = Vec::new();
+        let mut stops_emitted = 0usize;
+        let min_silence = vad.silence_ms.max(10);
+        if self.speech.is_some() && self.silence_ms >= min_silence {
+            if stops_emitted < max_stops {
+                let item_id = self.speech.take().unwrap();
+                events.push(Activity::Stopped {
+                    item_id,
+                    end_ms: self.timeline_ms,
+                    audio: std::mem::take(&mut self.bytes),
+                });
+                self.silence_ms = 0;
+                stops_emitted += 1;
+            } else {
+                return (events, true);
+            }
+        }
         let frame_bytes = settings.bytes_per_ms() * 10;
         let full = self.pending.len() / frame_bytes * frame_bytes;
+        if full == 0 {
+            return (events, false);
+        }
         let frames: Vec<u8> = self.pending.drain(..full).collect();
         let threshold = rms_threshold(vad.threshold);
-        let mut events = Vec::new();
-        for frame in frames.chunks_exact(frame_bytes) {
+        for (frame_idx, frame) in frames.chunks_exact(frame_bytes).enumerate() {
             let energy = energy(frame, &settings.format);
             if energy >= threshold && energy > 0.0 {
                 if self.speech.is_none() {
@@ -461,14 +506,25 @@ impl Buffer {
             }
             self.bytes.extend_from_slice(frame);
             self.timeline_ms += 10;
-            if self.speech.is_some() && self.silence_ms >= vad.silence_ms.max(10) {
-                let item_id = self.speech.take().unwrap();
-                events.push(Activity::Stopped {
-                    item_id,
-                    end_ms: self.timeline_ms,
-                    audio: std::mem::take(&mut self.bytes),
-                });
-                self.silence_ms = 0;
+            if self.speech.is_some() && self.silence_ms >= min_silence {
+                if stops_emitted < max_stops {
+                    let item_id = self.speech.take().unwrap();
+                    events.push(Activity::Stopped {
+                        item_id,
+                        end_ms: self.timeline_ms,
+                        audio: std::mem::take(&mut self.bytes),
+                    });
+                    self.silence_ms = 0;
+                    stops_emitted += 1;
+                } else {
+                    let consumed = (frame_idx + 1) * frame_bytes;
+                    if consumed < frames.len() {
+                        let mut tail = frames[consumed..].to_vec();
+                        tail.extend_from_slice(&self.pending);
+                        self.pending = tail;
+                    }
+                    return (events, true);
+                }
             } else if self.speech.is_none() {
                 let keep = vad.prefix_ms as usize * settings.bytes_per_ms();
                 if self.bytes.len() > keep {
@@ -476,7 +532,7 @@ impl Buffer {
                 }
             }
         }
-        Ok(events)
+        (events, false)
     }
 }
 

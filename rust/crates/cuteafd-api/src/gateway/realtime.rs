@@ -22,7 +22,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
 };
 use tokio::sync::Mutex;
@@ -37,6 +37,7 @@ const TRANSCRIPTION_CHANNEL_CAP: usize = 64;
 const TTS_TEXT_CHANNEL_CAP: usize = 32;
 const MAX_AUDIO_PARTS_PER_ITEM: usize = 16;
 const MAX_INFLIGHT_TRANSCRIPTIONS: usize = 32;
+const MAX_PENDING_VAD_COMMITS: usize = 4;
 
 pub fn routes(gateway: Arc<Gateway>) -> Router {
     Router::new()
@@ -139,6 +140,13 @@ struct PendingResponse {
     from_vad: bool,
 }
 
+struct PendingVadCommit {
+    item_id: String,
+    format: String,
+    audio: Vec<u8>,
+    create_response: bool,
+}
+
 struct Connection {
     gateway: Arc<Gateway>,
     session: Arc<Mutex<Session>>,
@@ -156,6 +164,7 @@ struct Connection {
     next_generation_id: u64,
     transcriptions: BTreeMap<TranscriptionKey, ActiveTranscription>,
     transcription_states: HashMap<TranscriptionKey, TranscriptionState>,
+    pending_vad_commits: VecDeque<PendingVadCommit>,
     pending_response: Option<PendingResponse>,
     poll_cursor: usize,
 }
@@ -271,6 +280,7 @@ async fn serve(
         next_generation_id: 0,
         transcriptions: BTreeMap::new(),
         transcription_states: HashMap::new(),
+        pending_vad_commits: VecDeque::new(),
         pending_response: None,
         poll_cursor: 0,
     };
@@ -566,26 +576,28 @@ async fn serve(
                 c.idle = None;
                 let settings =
                     audio::settings(&c.config, c.beta).expect("validated session audio config");
-                let (item_id, bytes, start, end) = c.audio.drain_idle(&settings);
-                let mut events = vec![
-                    json!({"type":"input_audio_buffer.timeout_triggered","item_id":item_id,"audio_start_ms":start,"audio_end_ms":end}),
-                ];
-                match c.commit(item_id, bytes).await {
-                    Ok(e) => events.extend(e),
-                    Err(e) => events.push(protocol::error(e, None, None)),
-                };
-                if !c.transcription
-                    && audio::settings(&c.config, c.beta)
-                        .ok()
-                        .and_then(|s| s.vad)
-                        .is_some_and(|v| v.create_response)
-                {
-                    match c.start_or_queue_response(&json!({}), true).await {
-                        Ok(e) => events.extend(e),
-                        Err(e) => events.push(protocol::error(e, None, None)),
-                    };
+                if c.vad_commit_budget(&settings) == 0 {
+                    c.arm_idle();
+                    vec![]
+                } else {
+                    let (item_id, bytes, start, end) = c.audio.drain_idle(&settings);
+                    let mut events = vec![
+                        json!({"type":"input_audio_buffer.timeout_triggered","item_id":item_id,"audio_start_ms":start,"audio_end_ms":end}),
+                    ];
+                    let create_response = settings.vad.as_ref().is_some_and(|v| v.create_response);
+                    events.extend(
+                        c.commit_or_queue_vad(
+                            item_id,
+                            settings.format.clone(),
+                            bytes,
+                            create_response,
+                            &settings,
+                            None,
+                        )
+                        .await,
+                    );
+                    events
                 }
-                events
             }
         };
         let mut open = true;
@@ -608,6 +620,7 @@ async fn serve(
     // Cancel all active transcription streams cleanly on socket close/drop.
     c.pending_response = None;
     c.transcriptions.clear();
+    c.pending_vad_commits.clear();
     // Retain the final partial contents for any shared holders before closing.
     c.finish(Some(StopReason::Cancelled), None).await;
     c.cancel.take();
@@ -646,7 +659,11 @@ impl Connection {
         if incoming == 0 || !self.will_spawn_transcription(settings) {
             return Ok(());
         }
-        if self.transcriptions.len().saturating_add(incoming) > MAX_INFLIGHT_TRANSCRIPTIONS {
+        let current = self
+            .transcriptions
+            .len()
+            .saturating_add(self.pending_vad_commits.len());
+        if current.saturating_add(incoming) > MAX_INFLIGHT_TRANSCRIPTIONS {
             return Err(GatewayError::new(
                 ErrorKind::Overloaded,
                 format!(
@@ -656,6 +673,170 @@ impl Connection {
             .with_code("too_many_transcriptions"));
         }
         Ok(())
+    }
+
+    fn vad_commit_budget(&self, settings: &audio::Settings) -> usize {
+        if !self.will_spawn_transcription(settings) {
+            return usize::MAX;
+        }
+        let pending_free = MAX_PENDING_VAD_COMMITS.saturating_sub(self.pending_vad_commits.len());
+        if !self.pending_vad_commits.is_empty() {
+            pending_free
+        } else {
+            MAX_INFLIGHT_TRANSCRIPTIONS
+                .saturating_sub(self.transcriptions.len())
+                .saturating_add(pending_free)
+        }
+    }
+
+    async fn commit_or_queue_vad(
+        &mut self,
+        item_id: String,
+        format: String,
+        audio: Vec<u8>,
+        create_response: bool,
+        settings: &audio::Settings,
+        event_id: Option<&str>,
+    ) -> Vec<Value> {
+        if self.will_spawn_transcription(settings)
+            && (!self.pending_vad_commits.is_empty()
+                || self.transcriptions.len() >= MAX_INFLIGHT_TRANSCRIPTIONS)
+        {
+            self.pending_vad_commits.push_back(PendingVadCommit {
+                item_id,
+                format,
+                audio,
+                create_response,
+            });
+            return vec![];
+        }
+        let mut events = match self
+            .commit_with_format(item_id, format, audio, settings)
+            .await
+        {
+            Ok(e) => e,
+            Err(e) => return vec![protocol::error(e, event_id, None)],
+        };
+        if create_response && !self.transcription {
+            match self.start_or_queue_response(&json!({}), true).await {
+                Ok(e) => events.extend(e),
+                Err(e) => events.push(protocol::error(e, event_id, None)),
+            }
+        }
+        events
+    }
+
+    async fn handle_vad_activities(
+        &mut self,
+        activities: Vec<audio::Activity>,
+        settings: &audio::Settings,
+        event_id: Option<&str>,
+    ) -> Vec<Value> {
+        let mut events = vec![];
+        let create_response = settings.vad.as_ref().is_some_and(|v| v.create_response);
+        let interrupt_response = settings.vad.as_ref().is_some_and(|v| v.interrupt_response);
+        for activity in activities {
+            match activity {
+                audio::Activity::Started { item_id, start_ms } => {
+                    events.push(json!({"type":"input_audio_buffer.speech_started","item_id":item_id,"audio_start_ms":start_ms}));
+                    if interrupt_response {
+                        if self.active.is_some() {
+                            events.extend(self.finish(Some(StopReason::Cancelled), None).await);
+                        } else if let Some(pending) = self.pending_response.take() {
+                            events.extend(self.cancel_pending_response(pending).await);
+                        }
+                    }
+                }
+                audio::Activity::Stopped {
+                    item_id,
+                    end_ms,
+                    audio,
+                } => {
+                    events.push(json!({"type":"input_audio_buffer.speech_stopped","item_id":item_id,"audio_end_ms":end_ms}));
+                    events.extend(
+                        self.commit_or_queue_vad(
+                            item_id,
+                            settings.format.clone(),
+                            audio,
+                            create_response,
+                            settings,
+                            event_id,
+                        )
+                        .await,
+                    );
+                }
+            }
+        }
+        events
+    }
+
+    async fn drain_pending_vad_commits(&mut self) -> Vec<Value> {
+        let Ok(settings) = audio::settings(&self.config, self.beta) else {
+            return vec![];
+        };
+        let mut events = vec![];
+        let mut any_create_response = false;
+        while !self.pending_vad_commits.is_empty() {
+            if self.will_spawn_transcription(&settings)
+                && self.transcriptions.len() >= MAX_INFLIGHT_TRANSCRIPTIONS
+            {
+                break;
+            }
+            let next = self.pending_vad_commits.pop_front().unwrap();
+            match self
+                .commit_with_format(next.item_id, next.format, next.audio, &settings)
+                .await
+            {
+                Ok(e) => {
+                    events.extend(e);
+                    any_create_response |= next.create_response;
+                }
+                Err(e) => events.push(protocol::error(e, None, None)),
+            }
+        }
+        if any_create_response && !self.transcription {
+            match self.start_or_queue_response(&json!({}), true).await {
+                Ok(re) => events.extend(re),
+                Err(e) => events.push(protocol::error(e, None, None)),
+            }
+        }
+        let available = self.vad_commit_budget(&settings);
+        if available > 0 && settings.vad.is_some() {
+            let (activities, _) = self.audio.drain_ready_vad(&settings, available);
+            if !activities.is_empty() {
+                events.extend(self.handle_vad_activities(activities, &settings, None).await);
+            }
+        }
+        events
+    }
+
+    async fn try_start_pending_response(&mut self) -> Vec<Value> {
+        let Some(mut pending) = self.pending_response.take() else {
+            return vec![];
+        };
+        if !pending.explicit_input && !self.gateway.backend.capabilities().audio_in {
+            let remaining = {
+                let session = self.session.lock().await;
+                let mut keys = Vec::new();
+                for stored in &session.items {
+                    for key in self.pending_transcriptions_for_item(&stored.id, &stored.item) {
+                        if !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
+                }
+                keys
+            };
+            if !remaining.is_empty() {
+                pending.required_transcriptions = remaining;
+                self.pending_response = Some(pending);
+                return vec![];
+            }
+        }
+        match self.start(&pending.overrides, Some(pending.id)).await {
+            Ok(e) => e,
+            Err(e) => vec![protocol::error(e, None, None)],
+        }
     }
 
     fn maybe_spawn_transcription(
@@ -808,12 +989,9 @@ impl Connection {
                     false
                 };
                 if ready {
-                    let pending = self.pending_response.take().unwrap();
-                    match self.start(&pending.overrides, Some(pending.id)).await {
-                        Ok(e) => events.extend(e),
-                        Err(e) => events.push(protocol::error(e, None, None)),
-                    }
+                    events.extend(self.try_start_pending_response().await);
                 }
+                events.extend(self.drain_pending_vad_commits().await);
                 events
             }
             Some(Err(err)) => self.fail_transcription(key, err).await,
@@ -870,6 +1048,7 @@ impl Connection {
             .with_code(code);
             events.extend(self.fail_pending_response(pending, dep_err).await);
         }
+        events.extend(self.drain_pending_vad_commits().await);
         events
     }
 
@@ -1007,9 +1186,11 @@ impl Connection {
                 self.arm_idle();
                 self.session.lock().await.system =
                     self.config["instructions"].as_str().map(str::to_owned);
-                Ok(vec![
+                let mut events = vec![
                     json!({"type":if self.beta && self.transcription {"transcription_session.updated"} else {"session.updated"},"session":self.config}),
-                ])
+                ];
+                events.extend(self.drain_pending_vad_commits().await);
+                Ok(events)
             }
             "conversation.item.create" => {
                 let settings = audio::settings(&self.config, self.beta)?;
@@ -1154,68 +1335,60 @@ impl Connection {
                         events.extend(self.cancel_pending_response(pending).await);
                     }
                     Some(Ok(false)) => {
-                        let pending = self.pending_response.take().unwrap();
-                        match self.start(&pending.overrides, Some(pending.id)).await {
-                            Ok(e) => events.extend(e),
-                            Err(e) => events.push(protocol::error(e, None, None)),
-                        }
+                        events.extend(self.try_start_pending_response().await);
                     }
                     None => {}
                 }
+                events.extend(self.drain_pending_vad_commits().await);
                 Ok(events)
             }
             "conversation.item.truncate" => self.truncate_item(event).await,
             "input_audio_buffer.append" => {
                 let settings = audio::settings(&self.config, self.beta)?;
-                let activities = self.audio.append(string(event, "audio")?, &settings)?;
+                let budget = self.vad_commit_budget(&settings);
+                if settings.vad.is_some() && budget == 0 {
+                    return Err(GatewayError::new(
+                        ErrorKind::Overloaded,
+                        format!(
+                            "too many concurrent input audio transcriptions in flight (max {MAX_INFLIGHT_TRANSCRIPTIONS})"
+                        ),
+                    )
+                    .with_code("too_many_transcriptions"));
+                }
+                let (activities, paused) =
+                    self.audio
+                        .append_with_limit(string(event, "audio")?, &settings, budget)?;
                 if self.audio.speaking()
                     || !activities.is_empty()
                     || self.active.is_some()
                     || self.pending_response.is_some()
+                    || !self.pending_vad_commits.is_empty()
                 {
                     self.idle = None;
                 } else if self.idle.is_none() {
                     self.arm_idle();
                 }
-                let mut events = vec![];
-                for activity in activities {
-                    match activity {
-                        audio::Activity::Started { item_id, start_ms } => {
-                            events.push(json!({"type":"input_audio_buffer.speech_started","item_id":item_id,"audio_start_ms":start_ms}));
-                            if settings.vad.as_ref().is_some_and(|v| v.interrupt_response) {
-                                if self.active.is_some() {
-                                    events
-                                        .extend(self.finish(Some(StopReason::Cancelled), None).await);
-                                } else if let Some(pending) = self.pending_response.take() {
-                                    events.extend(self.cancel_pending_response(pending).await);
-                                }
-                            }
-                        }
-                        audio::Activity::Stopped {
-                            item_id,
-                            end_ms,
-                            audio,
-                        } => {
-                            events.push(json!({"type":"input_audio_buffer.speech_stopped","item_id":item_id,"audio_end_ms":end_ms}));
-                            events.extend(self.commit(item_id, audio).await?);
-                            if settings.vad.as_ref().is_some_and(|v| v.create_response)
-                                && !self.transcription
-                            {
-                                match self.start_or_queue_response(&json!({}), true).await {
-                                    Ok(e) => events.extend(e),
-                                    Err(e) => events.push(protocol::error(
-                                        e,
-                                        event.get("event_id").and_then(Value::as_str),
-                                        None,
-                                    )),
-                                };
-                            }
-                        }
-                    }
+                let event_id = event.get("event_id").and_then(Value::as_str);
+                let mut events = self
+                    .handle_vad_activities(activities, &settings, event_id)
+                    .await;
+                if paused {
+                    events.push(protocol::error(
+                        GatewayError::new(
+                            ErrorKind::Overloaded,
+                            format!(
+                                "too many concurrent input audio transcriptions in flight (max {MAX_INFLIGHT_TRANSCRIPTIONS})"
+                            ),
+                        )
+                        .with_code("too_many_transcriptions"),
+                        event_id,
+                        None,
+                    ));
                 }
                 if !self.audio.speaking()
                     && self.active.is_none()
                     && self.pending_response.is_none()
+                    && self.pending_vad_commits.is_empty()
                     && self.idle.is_none()
                 {
                     self.arm_idle();
@@ -1419,14 +1592,36 @@ impl Connection {
         bytes: Vec<u8>,
     ) -> Result<Vec<Value>, GatewayError> {
         let settings = audio::settings(&self.config, self.beta)?;
-        if bytes.len() > settings.max_bytes() {
-            return Err(audio::audio_limit_error(&settings.format));
-        }
         self.check_transcription_capacity(1, &settings)?;
+        self.commit_with_format(item_id, settings.format.clone(), bytes, &settings)
+            .await
+    }
+
+    async fn commit_with_format(
+        &mut self,
+        item_id: String,
+        format: String,
+        bytes: Vec<u8>,
+        settings: &audio::Settings,
+    ) -> Result<Vec<Value>, GatewayError> {
+        if bytes.len() > audio::max_bytes_for_format(&format) {
+            return Err(audio::audio_limit_error(&format));
+        }
+        if self.will_spawn_transcription(settings)
+            && self.transcriptions.len() >= MAX_INFLIGHT_TRANSCRIPTIONS
+        {
+            return Err(GatewayError::new(
+                ErrorKind::Overloaded,
+                format!(
+                    "too many concurrent input audio transcriptions in flight (max {MAX_INFLIGHT_TRANSCRIPTIONS})"
+                ),
+            )
+            .with_code("too_many_transcriptions"));
+        }
         let item = Item::Message {
             role: Role::User,
             content: vec![Part::Audio {
-                format: settings.format.clone(),
+                format: format.clone(),
                 data: STANDARD.encode(&bytes),
                 transcript: None,
             }],
@@ -1445,13 +1640,7 @@ impl Connection {
             json!({"type":"input_audio_buffer.committed","item_id":item_id,"previous_item_id":previous}),
         ];
         events.extend(self.item_events(&item_id, &item, previous));
-        events.extend(self.maybe_spawn_transcription(
-            &item_id,
-            0,
-            settings.format.clone(),
-            bytes,
-            &settings,
-        ));
+        events.extend(self.maybe_spawn_transcription(&item_id, 0, format, bytes, settings));
         Ok(events)
     }
 
@@ -1957,7 +2146,11 @@ impl Connection {
     }
 
     fn arm_idle(&mut self) {
-        if self.audio.speaking() || self.active.is_some() || self.pending_response.is_some() {
+        if self.audio.speaking()
+            || self.active.is_some()
+            || self.pending_response.is_some()
+            || !self.pending_vad_commits.is_empty()
+        {
             self.idle = None;
             return;
         }
