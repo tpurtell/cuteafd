@@ -464,7 +464,8 @@ if(CUTEAFD_ENABLE_CUDA)
   include("${CMAKE_CURRENT_BINARY_DIR}/cuteafd_mxfp4_artifacts.cmake")
   # Extract the real undocumented registration ABI; upgrades must match our
   # forwarding static_assert rather than silently corrupting registrations.
-  file(READ "${CUDAToolkit_INCLUDE_DIRS}/crt/host_runtime.h" CUTEAFD_CUDA_HOST_RUNTIME)
+  list(GET CUDAToolkit_INCLUDE_DIRS 0 CUTEAFD_CUDA_FIRST_INCLUDE_DIR)
+  file(READ "${CUTEAFD_CUDA_FIRST_INCLUDE_DIR}/crt/host_runtime.h" CUTEAFD_CUDA_HOST_RUNTIME)
   string(REGEX MATCH "extern void CUDARTAPI __cudaRegisterFunction\\([^;]*;"
     CUTEAFD_CUDA_REGISTRATION_ABI "${CUTEAFD_CUDA_HOST_RUNTIME}")
   if(NOT CUTEAFD_CUDA_REGISTRATION_ABI)
@@ -527,6 +528,7 @@ if(CUTEAFD_ENABLE_CUDA)
     shared/cuda/token_io.cu
     shared/cuda/sampling.cu
     shared/cuda/sampling_gpu.cu
+    shared/cuda/tts_qwen3.cu
     shared/cuda/nibbles.cu
     shared/cuda/nvfp4_payload.cu
     shared/cuda/nvfp4_scale.cu

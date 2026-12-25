@@ -1268,7 +1268,7 @@ release_known_key() {
     SPECULATOR|SPECULATOR_MODEL_ID|SPECULATOR_MODEL_REVISION|SPECULATOR_DEPTH|DRAFT_LENGTH|SPECULATOR_FP8|SPECULATION_TRACE|TP2_DFLASH) return 0 ;;
     DRAFT_POLICY) return 0 ;;
     CUDA_MODULE_LOADING) return 0 ;; # V4.1 and GLM Flash coordinator CUDA module loading (LAZY or EAGER).
-    MAPPED_SCALE_PRELOAD_GIB|ENGRAM_WARM|ENGRAM_PLACEMENT|ENGRAM_MODEL_ID|ENGRAM_MODEL_REVISION|PREFIX_CACHE_MARK_MIB|PREFIX_POINT_BOUNDARIES|API_KEY_FILE|ENABLE_BENCH|CONSOLE_ASSETS|USAGE|EXPERT_USAGE|GATEWAY|SIDECAR_LFM3|SIDECAR_LFM3_REVISION|SIDECAR_LFM3_POOL_TOKENS|SIDECAR_LFM3_MAX_CONCURRENT|SIDECAR_LFM3_PREFILL_CHUNK|SIDECAR_LFM3_GPU|SIDECAR_LFM3_ALIAS) return 0 ;;
+    MAPPED_SCALE_PRELOAD_GIB|ENGRAM_WARM|ENGRAM_PLACEMENT|ENGRAM_MODEL_ID|ENGRAM_MODEL_REVISION|PREFIX_CACHE_MARK_MIB|PREFIX_POINT_BOUNDARIES|API_KEY_FILE|ENABLE_BENCH|CONSOLE_ASSETS|USAGE|EXPERT_USAGE|GATEWAY|SIDECAR_LFM3|SIDECAR_LFM3_REVISION|SIDECAR_LFM3_POOL_TOKENS|SIDECAR_LFM3_MAX_CONCURRENT|SIDECAR_LFM3_PREFILL_CHUNK|SIDECAR_LFM3_GPU|SIDECAR_LFM3_ALIAS|SIDECAR_TTS|SIDECAR_TTS_REVISION|SIDECAR_TTS_GPU|SIDECAR_TTS_DEFAULT_VOICE|SIDECAR_TTS_ALIAS) return 0 ;;
     GLM5_FLASH_KDA_FP8|GLM5_FLASH_FP8_HEAD|GLM5_FLASH_KDA_SPLIT|GLM5_FLASH_PREFILL_LANES|GLM5_FLASH_PREFILL_LANE_ROWS|GLM5_FLASH_EXL3_WORKER_PATH|GLM5_FLASH_EXL3_ROUTE_DUMP|GLM5_FLASH_EXL3_ROUTE_DUMP_CALLS|GLM5_FLASH_INDEX_CACHE) return 0 ;;
     MIMO_PREFIX_DRAFT|MIMO_PREFILL_CHUNK_S|MIMO_SNAPSHOT_WAIT|QWEN4_MOE_PREFIX_DRAFT) return 0 ;;
     MIMO_WEIGHT_POLICY|MIMO_FP8_HEAD|MIMO_FP8_O_PROJ|QWEN_FP8_DECODE|QWEN_FP8_HEAD|POOL_TOKENS|PREFIX_PARTIAL|MLA_KV_CACHE|GQA_KV_CACHE|SWA_KV_CACHE|DECODE_GRAPHS|DECODE_GRAPH_BUCKETS|EXPERT_INPUT|DECODE_SHARE|L2_PREFETCH|FP8_SCALES|DRAFT_CONTEXT_WINDOW|DRAFT_CONTEXT_SLOTS|DRAFT_SEQUENCES|DRAFT_KV_CACHE|SERVED_MODEL_ID|COORDINATOR_GPUS|COORDINATOR_SPLIT|INSTANCE|WIP_INSTANCE|WIP_ROOT|FP8_PREFILL|SPARK_INTAKE|CONSOLE_TEXT|THERMAL|EXPERT_BACKEND) return 0 ;;
@@ -1604,6 +1604,29 @@ release_validate_sidecar_lfm3_values() {
     release_die "SIDECAR_LFM3_ALIAS must not contain whitespace"
 }
 
+# Shared syntax validation for SIDECAR_TTS* keys.
+release_validate_sidecar_tts_values() {
+  local rev="$1" gpu_sel="$2" default_voice="$3" aliases="$4"
+  [[ -z "$rev" || "$rev" =~ ^[0-9a-f]{40,64}$ ]] ||
+    release_die "SIDECAR_TTS_REVISION must be empty or a 40..64 lowercase hex revision"
+  if [[ -n "$gpu_sel" ]]; then
+    if [[ "$gpu_sel" == spark* ]]; then
+      release_die "SIDECAR_TTS_GPU=$gpu_sel is unsupported: Qwen3-TTS sidecar runs on coordinator RTX GPUs only; use auto, rtx, rtx:0 or rtx:1"
+    fi
+    [[ "$gpu_sel" =~ ^(auto|rtx(:[01])?)$ ]] ||
+      release_die "SIDECAR_TTS_GPU must be auto, rtx, rtx:0 or rtx:1"
+  fi
+  if [[ -n "$default_voice" ]]; then
+    local lower_voice="${default_voice,,}"
+    case "$lower_voice" in
+      serena|vivian|uncle_fu|ryan|aiden|ono_anna|sohee|eric|dylan|alloy|ash|coral|echo|nova|sage|shimmer|verse) ;;
+      *) release_die "SIDECAR_TTS_DEFAULT_VOICE=$default_voice is invalid; expected a built-in speaker (serena, vivian, uncle_fu, ryan, aiden, ono_anna, sohee, eric, dylan) or OpenAI alias (alloy, ash, coral, echo, nova, sage, shimmer, verse)" ;;
+    esac
+  fi
+  [[ -z "$aliases" || "$aliases" != *[[:space:]]* ]] ||
+    release_die "SIDECAR_TTS_ALIAS must not contain whitespace"
+}
+
 release_load_config() {
   local config="$1"
   local mode="${2:-launch}"
@@ -1644,6 +1667,11 @@ release_load_config() {
   SIDECAR_LFM3_PREFILL_CHUNK=
   SIDECAR_LFM3_GPU=
   SIDECAR_LFM3_ALIAS=
+  SIDECAR_TTS=
+  SIDECAR_TTS_REVISION=
+  SIDECAR_TTS_GPU=
+  SIDECAR_TTS_DEFAULT_VOICE=
+  SIDECAR_TTS_ALIAS=
   MAX_CONTEXT_TOKENS=auto
   MAX_OUTPUT_TOKENS=131072
   KV_DECODE_RESERVE_CHUNK=
@@ -1944,6 +1972,9 @@ release_load_config() {
     "$SIDECAR_LFM3_REVISION" "$SIDECAR_LFM3_POOL_TOKENS" \
     "$SIDECAR_LFM3_MAX_CONCURRENT" "$SIDECAR_LFM3_PREFILL_CHUNK" \
     "$SIDECAR_LFM3_GPU" "$SIDECAR_LFM3_ALIAS"
+  release_validate_sidecar_tts_values \
+    "$SIDECAR_TTS_REVISION" "$SIDECAR_TTS_GPU" \
+    "$SIDECAR_TTS_DEFAULT_VOICE" "$SIDECAR_TTS_ALIAS"
   [[ -z "$DRAFT_LENGTH" || "$DRAFT_LENGTH" =~ ^[1-9][0-9]*$ ]] ||
     release_die "DRAFT_LENGTH must be a positive integer"
   if [[ "$mode" == stop ]]; then

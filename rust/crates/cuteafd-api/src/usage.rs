@@ -524,6 +524,7 @@ pub async fn track(State(state): State<Middleware>, mut request: Request, next: 
         "/v1/messages/count_tokens" => "count_tokens",
         "/v1/responses" => "responses",
         "/v1/realtime" => "realtime",
+        "/v1/audio/speech" => "audio_speech",
         "/v1/models" => "models",
         _ => "other",
     };

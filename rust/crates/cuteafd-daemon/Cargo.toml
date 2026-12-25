@@ -58,6 +58,7 @@ cuteafd-family-qwen3-5 = { path = "../cuteafd-family-qwen3-5" }
 cuteafd-family-qwen4 = { path = "../cuteafd-family-qwen4" }
 cuteafd-family-step5 = { path = "../cuteafd-family-step5" }
 cuteafd-ffi = { path = "../cuteafd-ffi" }
+cuteafd-sidecar-tts = { path = "../cuteafd-sidecar-tts" }
 cuteafd-hostcache = { path = "../cuteafd-hostcache" }
 cuteafd-engine = { path = "../cuteafd-engine" }
 cuteafd-loader = { path = "../cuteafd-loader" }

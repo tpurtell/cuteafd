@@ -878,6 +878,60 @@ mod media_defaults_tests {
             api.validate_sidecar_cpu(is_lfm3).is_err(),
             "serve-lfm3 must refuse attaching an LFM3 sidecar"
         );
+
+        // TTS sidecar flags parse cleanly, coexist with LFM3, and are even allowed on serve-lfm3.
+        let both_cmd = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-glmf",
+            "--snapshot",
+            "/model",
+            "--native-lib",
+            "/native.so",
+            "--sidecar-lfm3-snapshot",
+            "/lfm3",
+            "--sidecar-tts-snapshot",
+            "/tts",
+            "--sidecar-tts-default-voice",
+            "eric",
+            "--sidecar-tts-alias",
+            "gpt-4o-mini-tts",
+        ])?
+        .command;
+        let (api_both, is_lfm3_both) = super::command_api_args(&both_cmd).unwrap();
+        assert!(api_both.sidecar.lfm3_enabled());
+        assert!(api_both.sidecar.tts_enabled());
+        api_both.validate_sidecar_cpu(is_lfm3_both)?;
+
+        let tts_on_lfm3 = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-lfm3",
+            "--snapshot",
+            "/lfm3",
+            "--native-lib",
+            "/native.so",
+            "--sidecar-tts-snapshot",
+            "/tts",
+        ])?
+        .command;
+        let (api_tol, is_lfm3_tol) = super::command_api_args(&tts_on_lfm3).unwrap();
+        assert!(is_lfm3_tol);
+        api_tol.validate_sidecar_cpu(is_lfm3_tol)?;
+
+        let bad_voice = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-glmf",
+            "--snapshot",
+            "/model",
+            "--native-lib",
+            "/native.so",
+            "--sidecar-tts-snapshot",
+            "/tts",
+            "--sidecar-tts-default-voice",
+            "nonexistent",
+        ])?
+        .command;
+        let (api_bad, is_lfm3_bad) = super::command_api_args(&bad_voice).unwrap();
+        assert!(api_bad.validate_sidecar_cpu(is_lfm3_bad).is_err());
         Ok(())
     }
 }
@@ -1107,15 +1161,16 @@ async fn run() -> Result<()> {
         }
         _ => {}
     }
-    // Opt-in in-process LFM3 sidecar boots BEFORE the primary family loads so
-    // both engines share one CUDA context and primary pre-weight admission sees
-    // LFM3's exact resident VRAM footprint (off by default -> zero overhead).
-    let mut _sidecar_runtime = None;
+    // Opt-in in-process sidecars (LFM3 and/or Qwen3-TTS) boot BEFORE the primary
+    // family loads so all engines share one CUDA context and primary pre-weight
+    // admission sees every sidecar's exact resident VRAM footprint (off by default -> zero overhead).
+    let mut _sidecar_lfm3_runtime = None;
+    let mut _sidecar_tts_runtime = None;
     let mut _sidecar_registration = None;
-    if let Some((api, false)) = command_api_args(&command) {
+    if let Some((api, is_lfm3)) = command_api_args(&command) {
         let sidecar = &api.sidecar;
         if sidecar.enabled() {
-            api.validate_sidecar_cpu(false)?;
+            api.validate_sidecar_cpu(is_lfm3)?;
             let sub_matches = matches.subcommand().map(|(_, sub)| sub);
             let native_lib = sub_matches
                 .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("native_lib").ok().flatten().cloned())
@@ -1126,16 +1181,31 @@ async fn run() -> Result<()> {
             let default_device = sub_matches
                 .and_then(|sub| sub.try_get_one::<i32>("device").ok().flatten().copied())
                 .unwrap_or(0);
-            let spec = families::lfm3::serve::InProcessSidecarSpec::from_args(
-                sidecar,
-                native_lib,
-                manifest,
-                default_device,
-            )?;
-            let running = families::lfm3::serve::spawn_in_process_sidecar(spec).await?;
-            let guard = shared::api::install_process_sidecars(vec![running.entry()])?;
-            _sidecar_runtime = Some(running);
-            _sidecar_registration = Some(guard);
+            let mut entries = Vec::new();
+            if sidecar.lfm3_enabled() {
+                let spec = families::lfm3::serve::InProcessSidecarSpec::from_args(
+                    sidecar,
+                    native_lib.clone(),
+                    manifest,
+                    default_device,
+                )?;
+                let running = families::lfm3::serve::spawn_in_process_sidecar(spec).await?;
+                entries.push(running.entry());
+                _sidecar_lfm3_runtime = Some(running);
+            }
+            if sidecar.tts_enabled() {
+                let spec = cuteafd_sidecar_tts::serve::InProcessTtsSidecarSpec::from_args(
+                    sidecar,
+                    native_lib,
+                    default_device,
+                )?;
+                let running = cuteafd_sidecar_tts::serve::spawn_in_process_tts_sidecar(spec).await?;
+                entries.push(running.entry());
+                _sidecar_tts_runtime = Some(running);
+            }
+            if !entries.is_empty() {
+                _sidecar_registration = Some(shared::api::install_process_sidecars(entries)?);
+            }
         }
     }
     match command {

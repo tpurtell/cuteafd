@@ -57,6 +57,25 @@ pub struct SidecarArgs {
     /// e.g. `--sidecar-lfm3-alias claude-haiku-*`; `lfm3` is always registered).
     #[arg(long = "sidecar-lfm3-alias", value_delimiter = ',')]
     pub lfm3_aliases: Vec<String>,
+    /// Local snapshot path for the opt-in in-process Qwen3-TTS sidecar (`SIDECAR_TTS`).
+    #[arg(long = "sidecar-tts-snapshot", env = "CUTEAFD_SIDECAR_TTS_SNAPSHOT")]
+    pub tts_snapshot: Option<PathBuf>,
+    /// Public model ID advertised for the in-process Qwen3-TTS sidecar (defaults to
+    /// the HF repo ID derived from `--sidecar-tts-snapshot`).
+    #[arg(long = "sidecar-tts-model-id")]
+    pub tts_model_id: Option<String>,
+    /// Logical RTX CUDA device ordinal for the in-process Qwen3-TTS sidecar (defaults
+    /// to the primary engine's device 0).
+    #[arg(long = "sidecar-tts-device")]
+    pub tts_device: Option<i32>,
+    /// Default built-in speaker or OpenAI voice alias for the in-process Qwen3-TTS sidecar.
+    #[arg(long = "sidecar-tts-default-voice", default_value = "vivian")]
+    pub tts_default_voice: String,
+    /// Extra model aliases or trailing-`*` patterns routed to Qwen3-TTS (repeatable,
+    /// e.g. `--sidecar-tts-alias gpt-4o-mini-tts`; `qwen3-tts`, `tts-1`, and `tts-1-hd`
+    /// are always registered).
+    #[arg(long = "sidecar-tts-alias", value_delimiter = ',')]
+    pub tts_aliases: Vec<String>,
 }
 
 impl Default for SidecarArgs {
@@ -73,21 +92,65 @@ impl Default for SidecarArgs {
             lfm3_swa_kv_cache: cuteafd_core::KvPrecision::Fp8,
             lfm3_decode_graphs: true,
             lfm3_aliases: Vec::new(),
+            tts_snapshot: None,
+            tts_model_id: None,
+            tts_device: None,
+            tts_default_voice: "vivian".into(),
+            tts_aliases: Vec::new(),
         }
     }
 }
 
 impl SidecarArgs {
-    pub fn enabled(&self) -> bool {
+    pub fn lfm3_enabled(&self) -> bool {
         self.lfm3_snapshot.is_some()
+    }
+
+    pub fn tts_enabled(&self) -> bool {
+        self.tts_snapshot.is_some()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.lfm3_enabled() || self.tts_enabled()
     }
 
     /// Parse configured extra aliases plus the default short alias `"lfm3"`.
     /// Accepts either `PATTERN` or `PATTERN=TARGET` (where `TARGET` is `"lfm3"`
     /// or matches `canonical_model_id`).
     pub fn resolved_aliases(&self, canonical_model_id: &str) -> anyhow::Result<Vec<String>> {
-        let mut out = vec!["lfm3".to_owned()];
-        for raw in &self.lfm3_aliases {
+        Self::parse_sidecar_aliases(
+            &self.lfm3_aliases,
+            &["lfm3"],
+            "lfm3",
+            canonical_model_id,
+            "--sidecar-lfm3-alias",
+        )
+    }
+
+    /// Parse configured extra aliases plus default TTS aliases (`qwen3-tts`, `tts-1`, `tts-1-hd`).
+    pub fn resolved_tts_aliases(&self, canonical_model_id: &str) -> anyhow::Result<Vec<String>> {
+        Self::parse_sidecar_aliases(
+            &self.tts_aliases,
+            &["qwen3-tts", "tts-1", "tts-1-hd"],
+            "qwen3-tts",
+            canonical_model_id,
+            "--sidecar-tts-alias",
+        )
+    }
+
+    fn parse_sidecar_aliases(
+        raw_aliases: &[String],
+        defaults: &[&str],
+        short_target: &str,
+        canonical_model_id: &str,
+        flag: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut out: Vec<String> = defaults
+            .iter()
+            .filter(|&&d| d != canonical_model_id)
+            .map(|&d| d.to_owned())
+            .collect();
+        for raw in raw_aliases {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
@@ -95,8 +158,8 @@ impl SidecarArgs {
             let pattern = match trimmed.split_once('=') {
                 Some((lhs, rhs)) => {
                     anyhow::ensure!(
-                        rhs == "lfm3" || rhs == canonical_model_id,
-                        "--sidecar-lfm3-alias {trimmed:?} targets unknown model {rhs:?} (expected 'lfm3' or {canonical_model_id:?})"
+                        rhs == short_target || rhs == canonical_model_id,
+                        "{flag} {trimmed:?} targets unknown model {rhs:?} (expected {short_target:?} or {canonical_model_id:?})"
                     );
                     lhs
                 }
@@ -104,17 +167,17 @@ impl SidecarArgs {
             };
             anyhow::ensure!(
                 !pattern.is_empty() && !pattern.chars().any(char::is_whitespace),
-                "invalid --sidecar-lfm3-alias pattern {pattern:?}"
+                "invalid {flag} pattern {pattern:?}"
             );
             if let Some(prefix) = pattern.strip_suffix('*') {
                 anyhow::ensure!(
                     !prefix.is_empty() && !prefix.contains('*'),
-                    "invalid wildcard --sidecar-lfm3-alias pattern {pattern:?}"
+                    "invalid wildcard {flag} pattern {pattern:?}"
                 );
             } else {
                 anyhow::ensure!(
                     !pattern.contains('*'),
-                    "invalid wildcard --sidecar-lfm3-alias pattern {pattern:?}"
+                    "invalid wildcard {flag} pattern {pattern:?}"
                 );
             }
             if pattern != canonical_model_id && !out.iter().any(|existing| existing == pattern) {
@@ -138,46 +201,96 @@ impl SidecarArgs {
             .unwrap_or_else(|| "LiquidAI/LFM3-1.7B-NVFP4".to_owned())
     }
 
+    /// Resolve the canonical served model ID for the in-process Qwen3-TTS sidecar.
+    pub fn resolved_tts_model_id(&self) -> String {
+        self.tts_model_id
+            .clone()
+            .or_else(|| {
+                self.tts_snapshot
+                    .as_deref()
+                    .and_then(cuteafd_api::openai::snapshot_model_id)
+            })
+            .unwrap_or_else(|| "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice".to_owned())
+    }
+
     /// CPU-only startup validation before touching any GPU or worker state.
     pub fn validate_cpu(&self, primary_is_lfm3: bool) -> anyhow::Result<()> {
-        let Some(snapshot) = &self.lfm3_snapshot else {
-            return Ok(());
-        };
-        anyhow::ensure!(
-            !primary_is_lfm3,
-            "--sidecar-lfm3-snapshot cannot be enabled when the primary model is already serve-lfm3"
-        );
-        anyhow::ensure!(
-            !snapshot.as_os_str().is_empty(),
-            "--sidecar-lfm3-snapshot must not be empty"
-        );
-        if let Some(dev) = self.lfm3_device {
-            anyhow::ensure!(dev >= 0, "--sidecar-lfm3-device must be non-negative (got {dev})");
-        }
-        anyhow::ensure!(
-            self.lfm3_pool_tokens >= 64 && self.lfm3_pool_tokens % 64 == 0,
-            "--sidecar-lfm3-pool-tokens must be a positive multiple of 64 (got {})",
-            self.lfm3_pool_tokens
-        );
-        anyhow::ensure!(
-            (1..=64).contains(&self.lfm3_max_sequences),
-            "--sidecar-lfm3-max-sequences must be in 1..=64 (got {})",
-            self.lfm3_max_sequences
-        );
-        if let Some(rows) = self.lfm3_prefill_rows {
+        let mut lfm3_tokens: Option<(String, Vec<String>)> = None;
+        if let Some(snapshot) = &self.lfm3_snapshot {
             anyhow::ensure!(
-                (64..=4096).contains(&rows),
-                "--sidecar-lfm3-prefill-rows must be in 64..=4096 (got {rows})"
+                !primary_is_lfm3,
+                "--sidecar-lfm3-snapshot cannot be enabled when the primary model is already serve-lfm3"
             );
-        }
-        if let Some(ctx) = self.lfm3_max_context_tokens {
             anyhow::ensure!(
-                ctx >= 64 && ctx as u64 <= self.lfm3_pool_tokens && ctx <= 262_144,
-                "--sidecar-lfm3-max-context-tokens ({ctx}) must be in 64..=min(pool_tokens, 262144)"
+                !snapshot.as_os_str().is_empty(),
+                "--sidecar-lfm3-snapshot must not be empty"
             );
+            if let Some(dev) = self.lfm3_device {
+                anyhow::ensure!(dev >= 0, "--sidecar-lfm3-device must be non-negative (got {dev})");
+            }
+            anyhow::ensure!(
+                self.lfm3_pool_tokens >= 64 && self.lfm3_pool_tokens % 64 == 0,
+                "--sidecar-lfm3-pool-tokens must be a positive multiple of 64 (got {})",
+                self.lfm3_pool_tokens
+            );
+            anyhow::ensure!(
+                (1..=64).contains(&self.lfm3_max_sequences),
+                "--sidecar-lfm3-max-sequences must be in 1..=64 (got {})",
+                self.lfm3_max_sequences
+            );
+            if let Some(rows) = self.lfm3_prefill_rows {
+                anyhow::ensure!(
+                    (64..=4096).contains(&rows),
+                    "--sidecar-lfm3-prefill-rows must be in 64..=4096 (got {rows})"
+                );
+            }
+            if let Some(ctx) = self.lfm3_max_context_tokens {
+                anyhow::ensure!(
+                    ctx >= 64 && ctx as u64 <= self.lfm3_pool_tokens && ctx <= 262_144,
+                    "--sidecar-lfm3-max-context-tokens ({ctx}) must be in 64..=min(pool_tokens, 262144)"
+                );
+            }
+            let canonical = self.resolved_model_id();
+            let aliases = self.resolved_aliases(&canonical)?;
+            lfm3_tokens = Some((canonical, aliases));
         }
-        let canonical = self.resolved_model_id();
-        let _ = self.resolved_aliases(&canonical)?;
+
+        if let Some(snapshot) = &self.tts_snapshot {
+            anyhow::ensure!(
+                !snapshot.as_os_str().is_empty(),
+                "--sidecar-tts-snapshot must not be empty"
+            );
+            if let Some(dev) = self.tts_device {
+                anyhow::ensure!(dev >= 0, "--sidecar-tts-device must be non-negative (got {dev})");
+            }
+            let voice = self.tts_default_voice.trim().to_ascii_lowercase();
+            const VALID_VOICES: [&str; 17] = [
+                "serena", "vivian", "uncle_fu", "ryan", "aiden", "ono_anna", "sohee", "eric",
+                "dylan", "alloy", "ash", "coral", "echo", "nova", "sage", "shimmer", "verse",
+            ];
+            anyhow::ensure!(
+                VALID_VOICES.contains(&voice.as_str()),
+                "invalid --sidecar-tts-default-voice {:?} (expected one of: {})",
+                self.tts_default_voice,
+                VALID_VOICES.join(", ")
+            );
+            let canonical = self.resolved_tts_model_id();
+            let aliases = self.resolved_tts_aliases(&canonical)?;
+            if let Some((lfm3_id, lfm3_aliases)) = &lfm3_tokens {
+                anyhow::ensure!(
+                    lfm3_id != &canonical,
+                    "sidecar TTS model_id {:?} collides with sidecar LFM3 model_id",
+                    canonical
+                );
+                for alias in &aliases {
+                    anyhow::ensure!(
+                        alias != lfm3_id && !lfm3_aliases.iter().any(|a| a == alias),
+                        "sidecar TTS alias {:?} collides with sidecar LFM3",
+                        alias
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }

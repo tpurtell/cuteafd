@@ -44,6 +44,7 @@ pub(crate) mod token_io;
 pub mod vision;
 pub mod audio;
 pub mod pcm_audio;
+pub mod tts;
 pub mod remote_arena;
 pub(crate) mod media_backings;
 pub(crate) mod vocab_head;
