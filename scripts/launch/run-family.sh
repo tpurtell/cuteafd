@@ -883,7 +883,7 @@ shared_sidecar_cleanup_auth_files() {
   sidecar_spark_asr_auth_file=""
   sidecar_spark_asr_remote_auth_dir=""
   sidecar_spark_asr_remote_auth_file=""
-  if [[ -n "$local_dir" ]]; then
+  if [[ -n "$local_dir" && "$local_dir" =~ /cuteafd-sidecar-auth-[0-9a-f]{32}$ ]]; then
     rm -rf -- "$local_dir" 2>/dev/null || true
   fi
   if [[ -n "$remote_dir" && -n "$host" && "$remote_dir" =~ ^/tmp/cuteafd-sidecar-auth-[0-9a-f]{32}$ ]]; then
@@ -899,12 +899,15 @@ shared_sidecar_prepare_auth_file() {
   [[ -n "$sidecar_spark_asr_rank" ]] || return 0
   local host="$sidecar_spark_asr_host"
   local auth_root="${TMPDIR:-/tmp}"
-  sidecar_spark_asr_auth_dir="$(umask 077 && mktemp -d "$auth_root/cuteafd-sidecar-auth.XXXXXX")"
-  chmod 0700 "$sidecar_spark_asr_auth_dir"
-  sidecar_spark_asr_auth_file="$sidecar_spark_asr_auth_dir/auth.key"
+  auth_root="${auth_root%/}"
+  [[ -n "$auth_root" ]] || auth_root="/tmp"
   local launch_id
   launch_id="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   [[ "$launch_id" =~ ^[0-9a-f]{32}$ ]] || release_die "failed generating private sidecar auth launch id"
+  sidecar_spark_asr_auth_dir="$auth_root/cuteafd-sidecar-auth-${launch_id}"
+  (umask 077 && mkdir -m 0700 "$sidecar_spark_asr_auth_dir") ||
+    release_die "failed creating private sidecar auth directory $sidecar_spark_asr_auth_dir"
+  sidecar_spark_asr_auth_file="$sidecar_spark_asr_auth_dir/auth.key"
   (
     umask 077
     head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$sidecar_spark_asr_auth_file"
@@ -5192,7 +5195,7 @@ if [[ "$restart" == 1 ]]; then
       for peer in "${previous_peers[@]}"; do
         old_port="${peer##*:}"
         if [[ "${peer%:*}" == "$lane" && "$old_port" =~ ^[0-9]+$ ]]; then
-          release_stop_remote_containers "$host" "cuteafd-spark-expert-$host-$old_port" "cuteafd-phase0-tcp-expertd-$host-$old_port" || true
+          release_rm_remote_container_and_auth "$host" "cuteafd-spark-expert-$host-$old_port" || true
         fi
       done
     done

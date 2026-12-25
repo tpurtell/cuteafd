@@ -479,7 +479,6 @@ def parse_sse_decode_steps(
                 return [], 0, False, f"malformed SSE delta field: {type(raw_delta).__name__}"
             if raw_delta.get("content") or raw_delta.get("reasoning_content"):
                 has_token_delta = True
-                break
         if not has_token_delta:
             continue
         emitted_chunks += 1
@@ -863,6 +862,17 @@ def run_self_test() -> int:
         (cur_epoch + 10.0, cur_mono + 0.010, "data: [DONE]"),
     ])
     assert not bad_delta_ok and bad_delta_steps == [] and bad_delta_msg and "delta" in bad_delta_msg
+    # Valid token in choice 0 MUST NOT short-circuit validation of error/malformed delta in choice 1!
+    mixed_err_steps, _, mixed_err_ok, mixed_err_msg = parse_sse_decode_steps([
+        (cur_epoch, cur_mono, 'data: {"choices": [{"delta": {"content": "ok"}}, {"error": {"message": "choice1_err"}}]}'),
+        (cur_epoch + 10.0, cur_mono + 0.010, "data: [DONE]"),
+    ])
+    assert not mixed_err_ok and mixed_err_steps == [] and mixed_err_msg and "choice1_err" in mixed_err_msg
+    mixed_delta_steps, _, mixed_delta_ok, mixed_delta_msg = parse_sse_decode_steps([
+        (cur_epoch, cur_mono, 'data: {"choices": [{"delta": {"content": "ok"}}, {"delta": "bad"}]}'),
+        (cur_epoch + 10.0, cur_mono + 0.010, "data: [DONE]"),
+    ])
+    assert not mixed_delta_ok and mixed_delta_steps == [] and mixed_delta_msg and "delta" in mixed_delta_msg
 
     # 4. 3-arm unthrottled contention evaluation using exact emitted CLI arm names (`baseline`,
     #    `loaded_idle`, `live_300s`), 0 B RTX KV delta, separate wire/drain, and fault isolation.

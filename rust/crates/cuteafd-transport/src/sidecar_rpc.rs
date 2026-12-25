@@ -1341,16 +1341,49 @@ impl SidecarRpcClient {
         Ok(stream)
     }
 
-    async fn read_response(
-        stream: &mut TcpStream,
+    async fn read_response<R: tokio::io::AsyncRead + Unpin>(
+        stream: &mut R,
         timeout: Option<Duration>,
     ) -> std::result::Result<(u16, Vec<u8>), SidecarRpcClientError> {
-        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
-        Self::read_response_until(stream, deadline).await
+        let mut hdr = [0u8; RESPONSE_HEADER_LEN];
+        let hdr_res = match timeout {
+            Some(t) => tokio::time::timeout(t, stream.read_exact(&mut hdr))
+                .await
+                .map_err(|_| {
+                    SidecarRpcClientError::Transport("CAFDSC03 response header timeout".into())
+                })?,
+            None => stream.read_exact(&mut hdr).await,
+        };
+        hdr_res.map_err(|e| {
+            SidecarRpcClientError::Transport(format!("CAFDSC03 response closed/failed: {e}"))
+        })?;
+
+        let status = u16::from_le_bytes([hdr[0], hdr[1]]);
+        let len = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+        if len > MAX_RESPONSE_PAYLOAD_BYTES {
+            return Err(SidecarRpcClientError::Transport(format!(
+                "CAFDSC03 response payload {len} exceeds {MAX_RESPONSE_PAYLOAD_BYTES} B limit"
+            )));
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            let body_res = match timeout {
+                Some(t) => tokio::time::timeout(t, stream.read_exact(&mut payload))
+                    .await
+                    .map_err(|_| {
+                        SidecarRpcClientError::Transport("CAFDSC03 response body timeout".into())
+                    })?,
+                None => stream.read_exact(&mut payload).await,
+            };
+            body_res.map_err(|e| {
+                SidecarRpcClientError::Transport(format!("CAFDSC03 response body truncated: {e}"))
+            })?;
+        }
+        Ok((status, payload))
     }
 
-    async fn read_response_until(
-        stream: &mut TcpStream,
+    async fn read_response_until<R: tokio::io::AsyncRead + Unpin>(
+        stream: &mut R,
         deadline: Option<tokio::time::Instant>,
     ) -> std::result::Result<(u16, Vec<u8>), SidecarRpcClientError> {
         let mut hdr = [0u8; RESPONSE_HEADER_LEN];
@@ -2432,51 +2465,74 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn probe_with_timeout_enforces_single_deadline_across_header_and_body() -> Result<()> {
-        let (secret, plan_hash, _plan_hex) = test_secret_and_hash();
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let slow_addr = listener.local_addr()?;
+        // Deterministic paused-clock verification on in-memory `tokio::io::duplex` (zero OS TCP
+        // scheduling jitter under CI load!):
+        //
+        // 1. `read_response_until` (used by `probe_with_timeout`) enforces ONE shared absolute
+        //    deadline across header + body: when the header arrives at t = 140 ms under a 220 ms
+        //    deadline, the body times out at EXACTLY t = 220 ms (NOT t = 140 + 220 = 360 ms).
+        {
+            let (mut client_io, mut server_io) = tokio::io::duplex(256);
+            let start = tokio::time::Instant::now();
+            let deadline = start + Duration::from_millis(220);
+            let mut read_task = tokio::spawn(async move {
+                SidecarRpcClient::read_response_until(&mut client_io, Some(deadline)).await
+            });
 
-        // Mock server answers auth immediately, sleeps 140 ms (under the 220 ms total budget),
-        // writes the 6-byte response header on time, then stalls another 160 ms before the body.
-        // Under a single absolute deadline (220 ms), header + body MUST time out at ~220 ms
-        // rather than getting a fresh 220 ms timer for the body (~300+ ms)!
-        let mock_server = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut greeting = [0u8; SERVER_GREETING_LEN];
-                greeting[0..8].copy_from_slice(SIDECAR_RPC_MAGIC);
-                let _ = sock.write_all(&greeting).await;
-                let mut client_hdr = [0u8; CLIENT_HEADER_LEN];
-                if sock.read_exact(&mut client_hdr).await.is_ok() {
-                    tokio::time::sleep(Duration::from_millis(140)).await;
-                    let mut resp_hdr = [0u8; RESPONSE_HEADER_LEN];
-                    resp_hdr[0..2].copy_from_slice(&STATUS_OK.to_le_bytes());
-                    resp_hdr[2..6].copy_from_slice(&64u32.to_le_bytes());
-                    let _ = sock.write_all(&resp_hdr).await;
-                    let _ = sock.flush().await;
-                    tokio::time::sleep(Duration::from_millis(160)).await;
-                    let _ = sock.write_all(&[b'x'; 64]).await;
-                }
-            }
-        });
+            // Deliver header at t = 140 ms (on time), then hold the body open.
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            let mut resp_hdr = [0u8; RESPONSE_HEADER_LEN];
+            resp_hdr[0..2].copy_from_slice(&STATUS_OK.to_le_bytes());
+            resp_hdr[2..6].copy_from_slice(&64u32.to_le_bytes());
+            server_io.write_all(&resp_hdr).await?;
+            tokio::task::yield_now().await;
+            assert!(
+                !read_task.is_finished(),
+                "read_response_until must still be parked on the body at t=140ms"
+            );
 
-        let client = SidecarRpcClient::new(slow_addr, secret, plan_hash);
-        let started = Instant::now();
-        let err = client
-            .probe_with_timeout(Duration::from_millis(220))
-            .await
-            .unwrap_err();
-        let elapsed = started.elapsed();
-        assert!(
-            matches!(err, SidecarRpcClientError::Transport(ref m) if m.contains("response body timeout")),
-            "expected response body timeout under shared deadline, got {err:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(320),
-            "expected single shared 220 ms deadline (not two separate timers), elapsed={elapsed:?}"
-        );
-        let _ = mock_server.await;
+            // Auto-advance resolves the body timeout at the exact shared 220 ms deadline.
+            let err = (&mut read_task).await?.unwrap_err();
+            let elapsed = tokio::time::Instant::now().duration_since(start);
+            assert!(
+                matches!(err, SidecarRpcClientError::Transport(ref m) if m.contains("response body timeout")),
+                "expected response body timeout under shared deadline, got {err:?}"
+            );
+            assert_eq!(
+                elapsed,
+                Duration::from_millis(220),
+                "expected exact single 220 ms deadline (not two separate timers)"
+            );
+            drop(server_io);
+        }
+
+        // 2. `read_response` (used by HEALTH and ASR admission responses) preserves independent
+        //    per-read timeouts: a header arriving at t = 140 ms followed by a body at t = 260 ms
+        //    (120 ms after the header, within its own 220 ms per-read budget) SUCCEEDS cleanly!
+        {
+            let (mut client_io, mut server_io) = tokio::io::duplex(256);
+            let read_task = tokio::spawn(async move {
+                SidecarRpcClient::read_response(&mut client_io, Some(Duration::from_millis(220)))
+                    .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            let mut resp_hdr = [0u8; RESPONSE_HEADER_LEN];
+            resp_hdr[0..2].copy_from_slice(&STATUS_QUEUE_FULL.to_le_bytes());
+            resp_hdr[2..6].copy_from_slice(&8u32.to_le_bytes());
+            server_io.write_all(&resp_hdr).await?;
+            tokio::task::yield_now().await;
+
+            // Body arrives 120 ms after header (total 260 ms > 220 ms, per-read 120 ms < 220 ms).
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            server_io.write_all(b"rejected").await?;
+
+            let (status, body) = read_task.await??;
+            assert_eq!(status, STATUS_QUEUE_FULL);
+            assert_eq!(body, b"rejected");
+        }
         Ok(())
     }
 }

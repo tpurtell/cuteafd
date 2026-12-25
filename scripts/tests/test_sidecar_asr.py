@@ -834,6 +834,7 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
     teardown_env = {
         **minimal_env(),
         "PATH": f"{fake_bin}:{minimal_env()['PATH']}",
+        "TMPDIR": str(local_auth_file.parent.parent),
         "FAKE_AUTH_SRC": str(local_auth_file),
     }
     stop_local = subprocess.run(
@@ -849,10 +850,34 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
     assert stop_local.returncode == 0, stop_local.stderr
     assert not local_auth_file.parent.exists(), "release_stop_local_container did not delete local auth dir"
 
+    # 2a. R4 Finding #2: custom auth bind-mount paths outside the launcher temp root OR
+    #     not matching `cuteafd-sidecar-auth-<32hex>/auth.key` MUST NEVER be deleted!
+    custom_outside_dir = tmp_path / "user-secrets" / f"cuteafd-sidecar-auth-{'c' * 32}"
+    custom_outside_dir.mkdir(parents=True, mode=0o700)
+    custom_outside_file = custom_outside_dir / "auth.key"
+    custom_outside_file.write_text("2" * 64)
+    custom_bad_name_dir = local_auth_file.parent.parent / "cuteafd-sidecar-auth.custom"
+    custom_bad_name_dir.mkdir(parents=True, mode=0o700)
+    custom_bad_name_file = custom_bad_name_dir / "auth.key"
+    custom_bad_name_file.write_text("3" * 64)
+    for custom_file in (custom_outside_file, custom_bad_name_file):
+        stop_custom = subprocess.run(
+            [
+                "bash", "-lc",
+                f"source {shlex.quote(str(COMMON))} && release_rm_local_container_and_auth test-coord",
+            ],
+            capture_output=True,
+            text=True,
+            env={**teardown_env, "FAKE_AUTH_SRC": str(custom_file)},
+            timeout=30,
+        )
+        assert stop_custom.returncode == 0, stop_custom.stderr
+        assert custom_file.is_file(), f"custom auth bind-mount path was erroneously deleted: {custom_file}"
+
     # 2b. R3 Finding #8: if `docker rm -f` FAILS (even when caller invokes under `||`,
     #     which disables errexit!), `release_stop_local_container` MUST return nonzero AND
     #     preserve the bind-mount auth directory for the still-existing container!
-    guarded_dir = tmp_path / "cuteafd-sidecar-auth.guarded"
+    guarded_dir = local_auth_file.parent.parent / f"cuteafd-sidecar-auth-{'b' * 32}"
     guarded_dir.mkdir(mode=0o700)
     guarded_file = guarded_dir / "auth.key"
     guarded_file.write_text("1" * 64)
@@ -924,6 +949,53 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
         for l in restart_res.stderr.splitlines()
     ), f"unmanaged --restart did not clean remote Spark auth mount: {restart_res.stderr}"
 
+    # 2d. R4 Finding #1: `release_rm_remote_container_and_auth` scopes strictly to the single
+    #     requested container (never touches legacy containers) and refuses PeerSwarm-leased
+    #     containers from an unmanaged shell!
+    (fake_bin / "docker").write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo \"docker $*\" >> {shlex.quote(str(rm_log))}\n"
+        "if [[ \"$1\" == container && \"$2\" == inspect ]]; then exit 0; fi\n"
+        "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then\n"
+        "  case \"$3\" in\n"
+        "    *'io.peerswarm.ticket_seq'*) printf '99|0|h0\\n' ;;\n"
+        "    *) printf '' ;;\n"
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    rm_leased = subprocess.run(
+        [
+            "bash", "-lc",
+            f"source {shlex.quote(str(COMMON))} && release_rm_remote_container_and_auth h0 cuteafd-spark-expert-h0-9100",
+        ],
+        capture_output=True,
+        text=True,
+        env=teardown_env,
+        timeout=30,
+    )
+    assert rm_leased.returncode != 0, rm_leased.stdout + rm_leased.stderr
+    assert "refusing to stop PeerSwarm-leased container" in rm_leased.stderr, rm_leased.stderr
+    assert "phase0-tcp-expertd" not in rm_leased.stderr
+    # Restore working stub docker for remote teardown test below.
+    (fake_bin / "docker").write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo \"docker $*\" >> {shlex.quote(str(rm_log))}\n"
+        "if [[ \"$1\" == container && \"$2\" == inspect ]]; then exit 0; fi\n"
+        "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then\n"
+        "  case \"$3\" in\n"
+        "    *'/run/cuteafd/sidecar/auth.key'*) printf '%s\\n' \"$FAKE_AUTH_SRC\" ;;\n"
+        "    *'State.Running'*) printf 'false\\n' ;;\n"
+        "    *) printf '' ;;\n"
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+
     # Remote teardown cleans up `/tmp/cuteafd-sidecar-auth-<32hex>` when present!
     remote_dir_path = Path(fake_remote_dir)
     remote_dir_path.mkdir(mode=0o700, exist_ok=True)
@@ -982,8 +1054,8 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
     assert f"rm -rf -- '{m_fail.group(0)}'" in fail_res.stderr, (
         f"failed startup trap did not clean up remote auth dir {m_fail.group(0)}: {fail_res.stderr}"
     )
-    assert not list(auth_tmp_fail.glob("cuteafd-sidecar-auth.*")), (
-        f"failed startup trap left local auth dir behind: {list(auth_tmp_fail.iterdir())}"
+    assert not list((fail_dir / "launch-tmp").glob("cuteafd-sidecar-auth-*")), (
+        f"failed startup trap left local auth dir behind: {list((fail_dir / 'launch-tmp').iterdir())}"
     )
 
 

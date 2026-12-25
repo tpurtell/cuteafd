@@ -2962,11 +2962,15 @@ release_stop_hosts() {
 }
 
 release_sidecar_auth_dir_for_local_container() {
-  local container="$1" src="" dir=""
+  local container="$1" src="" dir="" parent="" base="" allowed_root="${TMPDIR:-/tmp}"
+  allowed_root="${allowed_root%/}"
+  [[ -n "$allowed_root" ]] || allowed_root="/tmp"
   src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$container" 2>/dev/null || true)"
   if [[ -n "$src" && "$(basename "$src")" == auth.key ]]; then
     dir="$(dirname "$src")"
-    if [[ "$(basename "$dir")" =~ ^cuteafd-sidecar-auth\. ]]; then
+    parent="$(dirname "$dir")"
+    base="$(basename "$dir")"
+    if [[ ( "$parent" == "/tmp" || "$parent" == "$allowed_root" ) && "$base" =~ ^cuteafd-sidecar-auth-[0-9a-f]{32}$ ]]; then
       printf '%s\n' "$dir"
     fi
   fi
@@ -2983,9 +2987,29 @@ release_rm_local_container_and_auth() {
 
 release_rm_remote_container_and_auth() {
   local host="$1" container="$2"
-  release_ssh "$host" bash -s -- "$container" <<'REMOTE'
+  release_ssh "$host" bash -s -- "$host" "$container" "${RELEASE_MANAGED_LEASE:-0}" <<'REMOTE'
 set -euo pipefail
-container="$1"
+host="$1"
+container="$2"
+managed="${3:-0}"
+if ! docker container inspect "$container" >/dev/null 2>&1; then
+  exit 0
+fi
+if ((!managed)); then
+  meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.peerswarm.spark_host"}}' "$container" 2>/dev/null || true)"
+  tseq="" cgpus="" cspark=""
+  if [[ "$meta" == *'|'*'|'* ]]; then
+    IFS='|' read -r tseq cgpus cspark <<<"$meta"
+    [[ "$tseq" != "<no value>" ]] || tseq=""
+    [[ "$cgpus" != "<no value>" ]] || cgpus=""
+    [[ "$cspark" != "<no value>" ]] || cspark=""
+  fi
+  if [[ -n "$tseq$cgpus$cspark" ]]; then
+    desc="$(printf '%s' "${tseq:+ticket=$tseq}" "${cgpus:+ gpus=$cgpus}" "${cspark:+ spark=$cspark}" | sed 's/^ //; s/ /,/g')"
+    echo "  $host: refusing to stop PeerSwarm-leased container $container ($desc) from an unmanaged shell; stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)" >&2
+    exit 1
+  fi
+fi
 sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$container" 2>/dev/null || true)"
 docker rm -f "$container" >/dev/null 2>&1 || exit $?
 if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
