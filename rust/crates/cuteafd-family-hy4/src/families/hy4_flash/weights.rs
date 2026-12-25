@@ -682,6 +682,11 @@ fn pack_kv_b_absorbed_from_transposed(
     Ok(out)
 }
 
+// Whole-layer owners read the complete source, including on physical rank 1.
+fn source_rank(rank: usize, parts: usize) -> usize {
+    if parts == 1 { 0 } else { rank }
+}
+
 /// The plain tensors that fill the view `name` of `bytes`, with their offsets, and whether [`DenseSource::finish`]
 /// decodes the rest of it.
 pub(super) fn plain_parts(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig, name: &str, rank: usize, gpus: usize, bytes: usize,
@@ -712,6 +717,7 @@ impl<'a> Hy4RankWeights<'a> {
         programs: &'a Programs<'a>,
         checkpoint: &Checkpoint,
         cfg: &Hy4FlashConfig,
+        placement: AttentionPlacement,
         max_rows: usize,
         decode_rows: usize,
         max_head_rows: usize,
@@ -720,18 +726,21 @@ impl<'a> Hy4RankWeights<'a> {
     ) -> Result<Vec<Self>> {
         let gpus = devices.len();
         ensure!(matches!(gpus, 1 | 2), "Hy4-flash supports 1 or 2 coordinator GPUs, not {gpus}");
+        let parts = hy4_placement::target_parts(gpus, placement);
+        ensure!(parts == gpus || fitq2.is_none(),
+            "Hy4 Flash Layers needs owner-local FITQ2 dense programs, not TP2 column shards");
         let fitq2 = DenseSource::of(checkpoint, cfg, fitq2, gpus, max_rows, decode_rows)?;
         let core = match &fitq2 {
             Some(source) => source.dense.core.clone(),
             None => hy4_plan::Model::open(checkpoint)?.core,
         };
-        let modes = hy4_placement::layer_modes(cfg, gpus, AttentionPlacement::Heads);
+        let modes = hy4_placement::layer_modes(cfg, gpus, placement);
         let layouts = target_arenas(checkpoint, cfg, &core, &modes, gpus)?;
         ensure!(layouts.len() == gpus, "target_arenas rank count mismatch");
 
         let library = devices[0].library;
         let dense = DenseLoad::mount(library);
-        let mount = cuteafd_loader_hy4::families::hy4_flash::weight_layout::target_mount_load(checkpoint, gpus)?;
+        let mount = cuteafd_loader_hy4::families::hy4_flash::weight_layout::target_mount_load(checkpoint, parts)?;
         // At most a serial native conversion reader and the shared dense
         // reader can coexist on a mounted snapshot.
         let mount_owners = [("hy4_flash/dense-mount-source", 2 * mount.pinned_source),
@@ -743,6 +752,7 @@ impl<'a> Hy4RankWeights<'a> {
             let mut ranks = Vec::with_capacity(gpus);
             for (rank, layout) in layouts.into_iter().enumerate() {
                 let device = devices[rank];
+                let source = source_rank(rank, parts);
                 let arena = DeviceWeightArena::new(
                     device,
                     layout.arena.clone(),
@@ -838,7 +848,7 @@ impl<'a> Hy4RankWeights<'a> {
                             let nope = cfg.qk_nope_dim;
                             let v = cfg.v_head_dim;
                             let lat = cfg.kv_lora_rank;
-                            let rect = dense_rect(checkpoint, name, rank, gpus)?;
+                            let rect = dense_rect(checkpoint, name, source, parts)?;
                             let heads = rect.rows.len() / (nope + v);
                             let uk_bytes = heads * lat * nope * 2;
                             let uv_bytes = heads * v * lat * 2;
@@ -852,7 +862,7 @@ impl<'a> Hy4RankWeights<'a> {
                             }] }, std::ptr::null_mut())?;
                         }
                     } else {
-                        let (lands, decoded) = plain_parts(checkpoint, cfg, name, rank, gpus, alloc.buffer.bytes, fitq2.as_ref())?;
+                        let (lands, decoded) = plain_parts(checkpoint, cfg, name, source, parts, alloc.buffer.bytes, fitq2.as_ref())?;
                         if !decoded {
                             dense.operand(Operand { device: device.id, buffer: alloc.buffer, lands, bytes: alloc.buffer.bytes })?;
                         } else {
@@ -870,7 +880,7 @@ impl<'a> Hy4RankWeights<'a> {
                 let inv_freq_dsa = inv_freq_dsa.context("Hy4-flash target arena missing inv_freq_dsa view")?;
                 let inv_freq_swa = inv_freq_swa.context("Hy4-flash target arena missing inv_freq_swa view")?;
 
-                let local_vocab = cfg.vocab_size / gpus;
+                let local_vocab = layout.local_vocab(cfg, parts);
                 let (head_ws, head) = if views.contains_key("lm_head.weight") {
                     let ws = Allocation::new(device, HEAD_WS_BYTES, Tag::workspace("hy4_flash/head-cublas-ws"))?;
                     let h = device.run(|| {
@@ -925,8 +935,8 @@ impl<'a> Hy4RankWeights<'a> {
                     continue;
                 };
                 let Some(proj) = core.get(stem) else { continue };
-                let local_heads = proj.shape[0] / gpus / (cfg.qk_nope_dim + cfg.v_head_dim);
-                dequant_kv_b_trellis_absorbed(r.device, programs, checkpoint, proj, r.rank, gpus, local_heads,
+                let local_heads = proj.shape[0] / parts / (cfg.qk_nope_dim + cfg.v_head_dim);
+                dequant_kv_b_trellis_absorbed(r.device, programs, checkpoint, proj, source_rank(r.rank, parts), parts, local_heads,
                     cfg.qk_nope_dim, cfg.v_head_dim, cfg.kv_lora_rank, dst.buffer)?;
             }
         }
@@ -1001,7 +1011,6 @@ impl<'a> Hy4RankWeights<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
     use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
 
     #[test]
@@ -1033,26 +1042,124 @@ mod tests {
 
     #[test]
     #[ignore = "requires installed Hy4-flash-EXL3-K4-MC checkpoint in HF_HOME"]
+    fn installed_flash_owner_cache_and_scratch() -> Result<()> {
+        use cuteafd_loader_hy4::families::hy4_flash::{
+            draft::verify_key_bytes,
+            execution::{CacheLayers, CacheLayout, SharedScratchLayout, WaveScratchLayout},
+        };
+        use cuteafd_core::MlaKvLayout::I8;
+        use AttentionPlacement::{Context, Heads, Layers};
+
+        let snap = std::path::PathBuf::from(std::env::var("HOME")?).join(
+            ".cache/huggingface/hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d",
+        );
+        let cfg = Hy4FlashConfig::read(&snap)?;
+        let checkpoint = Checkpoint::open_view(&CheckpointView::select(&snap, CoreView::K8Compact)?)?;
+        let model = hy4_plan::Model::open(&checkpoint)?;
+        let full = CacheLayout::for_unit(&cfg, I8, I8, 2, 12, 30, 128)?;
+        for (gpus, placement) in [(1, Heads), (2, Heads), (2, Context), (2, Layers)] {
+            let modes = hy4_placement::layer_modes(&cfg, gpus, placement);
+            let parts = hy4_placement::target_parts(gpus, placement);
+            let targets = target_arenas(&checkpoint, &cfg, &model.core, &modes, gpus)?;
+            let copies = if placement == Layers { 1 } else { gpus };
+            let mut residual_rank = 0;
+            let mut moves = Vec::new();
+            for (layer, &mode) in modes.iter().enumerate() {
+                let active = super::super::execution::target_ranks(mode);
+                assert_eq!(active.len(), parts);
+                for target in &targets {
+                    assert_eq!(active.contains(&target.rank), target.layers.contains(&layer));
+                }
+                if !active.contains(&residual_rank) {
+                    moves.push((layer, residual_rank, active.start));
+                    residual_rank = active.start;
+                }
+            }
+            if placement == Layers {
+                assert_eq!(moves, [(21, 0, 1)]);
+            } else {
+                assert!(moves.is_empty());
+            }
+            let mut marks = 0;
+            let mut verify = 0;
+            for target in targets {
+                let rank = target.rank;
+                let local = CacheLayers::new(&cfg, &target.layers)?;
+                let (dsa, swa) = (local.dsa.len(), local.swa.len());
+                assert_eq!((dsa, swa), if placement == Layers { (6, 15) } else { (12, 30) });
+                for layer in 0..cfg.layers {
+                    let owned = placement != Layers || layer / 21 == rank;
+                    let index = if cfg.sparse_layer[layer] { local.dsa_index(layer) } else { local.swa_index(layer) };
+                    assert_eq!(index.is_ok(), owned);
+                    if owned {
+                        let layers = if cfg.sparse_layer[layer] { &local.dsa } else { &local.swa };
+                        assert_eq!(layers[index?], layer);
+                    }
+                }
+                let cache = CacheLayout::for_unit(&cfg, I8, I8, 2, dsa, swa, 128)?;
+                assert_eq!(cache.active_swa_ring_bytes * gpus, full.active_swa_ring_bytes * copies);
+                assert_eq!(cache.active_indexer_pending_bytes * gpus, full.active_indexer_pending_bytes * copies);
+                marks += cache.mark_bytes_per_slot;
+                verify += verify_key_bytes(&cfg, 64, dsa);
+                let terminal = target.arena.view("model.norm.weight").is_some();
+                assert_eq!(terminal, rank == usize::from(placement == Layers));
+                let vocab = target.local_vocab(&cfg, parts);
+                assert_eq!(vocab, if placement == Layers && rank == 0 { 0 } else { cfg.vocab_size / parts });
+                let shared = SharedScratchLayout::for_target(
+                    &cfg, rank, parts, 128, 64, 32, 2, vocab, placement == Context, terminal,
+                )?;
+                let wave = WaveScratchLayout::new_with_context(
+                    &cfg, rank, 0, parts, 128, 32, 2, placement == Context,
+                )?;
+                assert_eq!(shared.arena.view("head_logits_f32").is_some(), terminal);
+                assert_eq!(shared.arena.view("gate").unwrap().bytes(), 128 * 64 * cfg.v_head_dim * 2 / parts);
+                assert_eq!(shared.arena.view("ffn_gate").unwrap().bytes(), 128 * cfg.intermediate * 2 / parts);
+                assert_eq!(wave.arena.view("shared_f32").unwrap().bytes(),
+                    if parts == 1 { 256 } else { 128 * cfg.hidden * 4 });
+            }
+            assert_eq!(marks, copies * full.mark_bytes_per_slot);
+            assert_eq!(verify, copies * 12 * 64 * cfg.indexer_head_dim * 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires installed Hy4-flash-EXL3-K4-MC checkpoint in HF_HOME"]
     fn installed_hy4_target_arena_views_match_checkpoint_headers() -> Result<()> {
         let snap = std::path::PathBuf::from(std::env::var("HOME")?).join(
             ".cache/huggingface/hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d",
         );
         let cfg = Hy4FlashConfig::read(&snap)?;
-        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact, CoreView::Fp8Compact] {
+        // The pinned snapshot publishes original, K8 and K6 only.
+        for view in [CoreView::Original, CoreView::K8Compact, CoreView::K6Compact] {
             let selected = CheckpointView::select(&snap, view)?;
             let checkpoint = Checkpoint::open_view(&selected)?;
             let model = hy4_plan::Model::open(&checkpoint)?;
-            for gpus in [1usize, 2usize] {
-                let modes = hy4_placement::layer_modes(&cfg, gpus, AttentionPlacement::Heads);
+            for (gpus, placement) in [
+                (1usize, AttentionPlacement::Heads),
+                (2, AttentionPlacement::Heads),
+                (2, AttentionPlacement::Context),
+                (2, AttentionPlacement::Layers),
+            ] {
+                let modes = hy4_placement::layer_modes(&cfg, gpus, placement);
+                let parts = hy4_placement::target_parts(gpus, placement);
                 let layouts = target_arenas(&checkpoint, &cfg, &model.core, &modes, gpus)?;
                 assert_eq!(layouts.len(), gpus);
                 for (rank, layout) in layouts.iter().enumerate() {
+                    let source = source_rank(rank, parts);
+                    if placement == AttentionPlacement::Layers {
+                        assert_eq!((source, parts), (0, 1));
+                        assert_eq!(layout.layers, (rank * 21..(rank + 1) * 21).collect::<Vec<_>>());
+                        for name in layout.arena.views().keys() {
+                            if let Some(rest) = name.strip_prefix("model.layers.") {
+                                let layer = rest.split_once('.').unwrap().0.parse::<usize>()?;
+                                assert!(layout.layers.contains(&layer), "rank {rank} allocated {name}");
+                            }
+                        }
+                    }
                     if matches!(view, CoreView::K8Compact | CoreView::K6Compact) {
                         assert!(!layout.core.is_empty(), "view={view} must populate native EXL3 core");
                         assert!(layout.fp8.is_empty());
-                    } else if view == CoreView::Fp8Compact {
-                        assert!(layout.core.is_empty());
-                        assert!(!layout.fp8.is_empty(), "view={view} must populate native FP8 core");
                     } else {
                         assert!(layout.core.is_empty() && layout.fp8.is_empty());
                     }
@@ -1080,7 +1187,7 @@ mod tests {
                             continue;
                         }
                         if name.ends_with(".packed") || name.ends_with(".packed.weight") || name.ends_with(".packed.bias") {
-                            let (packed, decoded) = plain_parts(&checkpoint, &cfg, name, rank, gpus, view_meta.bytes(), None)?;
+                            let (packed, decoded) = plain_parts(&checkpoint, &cfg, name, source, parts, view_meta.bytes(), None)?;
                             assert!(!decoded && packed.len() > 1, "missing packed handler for {name}");
                             assert_eq!(packed.iter().map(|(rect, _)| rect.bytes()).sum::<usize>(), view_meta.bytes(), "view={view} rank {rank}/{gpus} {name}");
                             continue;
@@ -1088,27 +1195,11 @@ mod tests {
                         let stem = name.strip_suffix(".weight").unwrap_or(name);
                         if stem.ends_with(".self_attn.kv_b_proj") && model.core.contains_key(stem) {
                             let proj = &model.core[stem];
-                            let expected = (proj.shape[0] / gpus) * proj.shape[1] * 2;
+                            let expected = (proj.shape[0] / parts) * proj.shape[1] * 2;
                             assert_eq!(expected, view_meta.bytes(), "view={view} rank {rank}/{gpus} {name}");
                             continue;
                         }
-                        let entry = checkpoint
-                            .tensors
-                            .iter()
-                            .find(|t| t.meta.name == *name)
-                            .with_context(|| format!("view={view} rank {rank}/{gpus} missing checkpoint tensor {name}"))?;
-                        let raw_bytes = usize::try_from(entry.meta.byte_length)?;
-                        let expected = if stem.ends_with(".self_attn.learnable_sink_param") {
-                            raw_bytes / gpus
-                        } else if gpus == 2 && entry.meta.shape.len() == 2 {
-                            let split = if stem == "lm_head" { CoreSplit::Output } else { core_split(stem) };
-                            match split {
-                                CoreSplit::Output | CoreSplit::Input => raw_bytes / 2,
-                                CoreSplit::Whole => raw_bytes,
-                            }
-                        } else {
-                            raw_bytes
-                        };
+                        let expected = dense_rect(&checkpoint, name, source, parts)?.bytes();
                         assert_eq!(expected, view_meta.bytes(), "view={view} rank {rank}/{gpus} {name}");
                     }
                 }

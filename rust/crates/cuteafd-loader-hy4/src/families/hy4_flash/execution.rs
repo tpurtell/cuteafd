@@ -160,6 +160,32 @@ pub fn swa_ring_pages(sliding_window: usize, unit_rows: usize) -> usize {
     ((sliding_window + unit_rows).div_ceil(PAGE_ROWS) + 1).max(SWA_RING_PAGES)
 }
 
+/// Dense cache ordinals in the same order as the resident target layers.
+/// Pending index keys, verify rows and prefix marks all use these local ordinals.
+#[derive(Debug)]
+pub struct CacheLayers {
+    pub dsa: Vec<usize>,
+    pub swa: Vec<usize>,
+}
+
+impl CacheLayers {
+    pub fn new(cfg: &Hy4FlashConfig, layers: &[usize]) -> Result<Self> {
+        ensure!(layers.windows(2).all(|pair| pair[0] < pair[1])
+            && layers.last().is_some_and(|&last| last < cfg.layers),
+            "invalid Hy4-flash resident layer list");
+        let (dsa, swa) = layers.iter().copied().partition(|&layer| cfg.sparse_layer[layer]);
+        Ok(Self { dsa, swa })
+    }
+
+    pub fn dsa_index(&self, layer: usize) -> Result<usize> {
+        self.dsa.binary_search(&layer).ok().with_context(|| format!("no local DSA layer {layer}"))
+    }
+
+    pub fn swa_index(&self, layer: usize) -> Result<usize> {
+        self.swa.binary_search(&layer).ok().with_context(|| format!("no local SWA layer {layer}"))
+    }
+}
+
 /// Persistent per-sequence SWA-512 ring & prefix-mark bytes for one GPU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheLayout {
@@ -449,8 +475,28 @@ impl SharedScratchLayout {
         local_vocab: usize,
         context_split: bool,
     ) -> Result<Self> {
+        ensure!(rank < tp, "invalid Hy4-flash scratch rank");
+        Self::for_target(cfg, rank, tp, max_rows, decode_rows, max_seq_pages, max_sequences,
+            local_vocab, context_split, rank == 0)
+    }
+
+    /// Physical rank selects the arena name. Projection partitions determine
+    /// scratch widths independently of the terminal logits destination.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_target(
+        cfg: &Hy4FlashConfig,
+        rank: usize,
+        tp: usize,
+        max_rows: usize,
+        decode_rows: usize,
+        max_seq_pages: usize,
+        max_sequences: usize,
+        local_vocab: usize,
+        context_split: bool,
+        terminal: bool,
+    ) -> Result<Self> {
         ensure!(
-            matches!(tp, 1 | 2) && rank < tp && max_rows > 0 && decode_rows > 0 && max_sequences > 0
+            matches!(tp, 1 | 2) && rank < 2 && max_rows > 0 && decode_rows > 0 && max_sequences > 0
                 && (!context_split || tp == 2),
             "invalid Hy4-flash SharedScratchLayout shape"
         );
@@ -536,7 +582,7 @@ impl SharedScratchLayout {
             views.push(("ctx_lse_peer".into(), (decode_rows * half_dsa_heads * 4).max(256)));
             views.push(("ctx_draft_slots".into(), (decode_rows * cfg.indexer_candidate_topk * 4).max(256)));
         }
-        if rank == 0 {
+        if terminal {
             views.push((
                 "head_logits_f32".into(),
                 (head_logits_rows(decode_rows) * cfg.vocab_size * 4).max(256),

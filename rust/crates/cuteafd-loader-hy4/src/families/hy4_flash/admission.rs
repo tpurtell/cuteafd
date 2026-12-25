@@ -364,6 +364,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         })?;
 
     let shape = request.prefill;
+    let parts = hy4_flash::target_parts(gpus, request.attention);
     let modes = hy4_flash::layer_modes(cfg, gpus, request.attention);
     let targets = target_arenas(request.checkpoint, cfg, request.model_core, &modes, gpus)
         .map_err(|error| {
@@ -391,17 +392,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let per_dsa_layer_page_bytes = request.kv_format.page_bytes(cuteafd_core::MLA_ROPE_DIMS, PAGE_ROWS) as u64
         + (PAGE_ROWS / cfg.indexer_compress_ratio) as u64 * INDEX_GROUP_RECORD_BYTES as u64;
     let dsa_layers_on = |gpu: usize| -> u64 {
-        modes
-            .iter()
-            .enumerate()
-            .filter(|&(layer, mode)| {
-                cfg.sparse_layer[layer]
-                    && match *mode {
-                        LayerMode::Whole { gpu: owner, .. } => usize::from(owner) == gpu,
-                        LayerMode::HeadSplit | LayerMode::ContextSplit => true,
-                    }
-            })
-            .count() as u64
+        targets[gpu].layers.iter().filter(|&&layer| cfg.sparse_layer[layer]).count() as u64
     };
     let bytes_per_dsa_page_total: u64 =
         (0..gpus).map(|g| dsa_layers_on(g) * per_dsa_layer_page_bytes).sum();
@@ -454,15 +445,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         }
     };
 
-    let head_gpu = if modes
-        .iter()
-        .all(|m| matches!(m, LayerMode::HeadSplit | LayerMode::ContextSplit))
-    {
-        0u8
-    } else {
-        (gpus - 1) as u8
-    };
-    let links = hy4_flash::spark_link(head_gpu, ranks, link_shape, request.replies).map_err(|error| {
+    // The Spark intake and reply buffers stay on rank zero even when
+    // the final target layer and vocabulary head reside on rank one.
+    let links = hy4_flash::spark_link(0, ranks, link_shape, request.replies).map_err(|error| {
         refused(
             format!("Hy4-flash Spark transport refused: {error}"),
             "Use supported Spark rank count and prefill shape.",
@@ -568,7 +553,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let mut code = Vec::with_capacity(gpus);
     let mut graph_reserve = Vec::with_capacity(gpus);
     let graph_layout = crate::serving_capacity::hy4_graphs::Hy4GraphLayout::resolve(gpus, ranks);
-    let twins = crate::families::hy4_common::live_twins_proof(request.manifest_path, ["hy4f", "hy4f2"][usize::from(gpus == 2)]).is_ok();
+    let twins = crate::families::hy4_common::live_twins_proof(request.manifest_path, ["hy4f", "hy4f2"][usize::from(parts == 2)]).is_ok();
     let buckets = crate::families::hy4_common::buckets_charged(request.decode_graph_buckets, crate::serving_capacity::hy4_graphs::BUCKETS_QUALIFIED,
         request.decode_graphs, request.decode_rows, request.kv_format.is_bms(), twins);
     match &request.coordinator {
@@ -664,7 +649,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         headroom: host_headroom,
     });
 
-    let target_mount_load = super::weight_layout::target_mount_load(request.checkpoint, gpus)
+    let target_mount_load = super::weight_layout::target_mount_load(
+        request.checkpoint, parts,
+    )
         .map_err(|error| refused(
             format!("Hy4-flash dense load staging refused: {error:#}"),
             "Check dense tensor header extents.",
@@ -675,7 +662,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let records = super::records::record_programs_for_rows(
         formats,
         crate::families::hy4_records::RecordScope {
-            gpus,
+            gpus: parts,
             context_split,
             draft_tp,
         },
@@ -703,7 +690,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
                 // SWA decode m128 across ALL formats including BF16/FP8, and native FP8 m128).
                 crate::families::hy4_records::require_hy4_flash_wide_decode_installed(
                     manifest_path,
-                    gpus,
+                    parts,
                     formats,
                     context_split,
                     draft_tp,

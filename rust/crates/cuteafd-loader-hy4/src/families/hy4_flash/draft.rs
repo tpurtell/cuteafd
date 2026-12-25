@@ -54,8 +54,8 @@ pub fn attention_scratch_bytes(block_rows: usize, slots: usize, tp: usize) -> us
     (block_rows * 32 * 16 * (512 * 2 + 4) / tp) * slots
 }
 
-pub fn verify_key_bytes(cfg: &Hy4FlashConfig, rows: usize) -> usize {
-    cfg.sparse_layers().len() * rows * cfg.indexer_head_dim * 2
+pub fn verify_key_bytes(cfg: &Hy4FlashConfig, rows: usize, owned_dsa: usize) -> usize {
+    owned_dsa * rows * cfg.indexer_head_dim * 2
 }
 
 pub fn matrix_split(suffix: &str) -> CoreSplit {
@@ -472,7 +472,7 @@ pub struct Admission {
     pub slots: usize,
     pub block_rows: usize,
     pub ranks: Vec<RankAdmission>,
-    pub verify_bytes: usize,
+    verify_bytes_per_layer: usize,
 }
 
 impl Admission {
@@ -571,7 +571,7 @@ impl Admission {
             slots,
             block_rows,
             ranks,
-            verify_bytes: verify_key_bytes(text, rows),
+            verify_bytes_per_layer: verify_key_bytes(text, rows, 1),
         })
     }
 
@@ -583,9 +583,13 @@ impl Admission {
         self.ranks.get(gpu)
     }
 
-    pub fn backing_bytes(&self, rank: usize) -> Result<u64> {
+    pub fn verify_bytes(&self, owned_dsa: usize) -> usize {
+        owned_dsa * self.verify_bytes_per_layer
+    }
+
+    pub fn backing_bytes(&self, rank: usize, owned_dsa: usize) -> Result<u64> {
         use cuteafd_loader_placement::placement::planner::allocation_granularity_forecast;
-        let mut owners = vec![self.verify_bytes as u64];
+        let mut owners = vec![self.verify_bytes(owned_dsa) as u64];
         if let Some(local) = self.rank(rank) {
             owners.extend([
                 local.weights.arena.bytes() as u64,

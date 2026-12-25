@@ -17,6 +17,7 @@ use cuteafd_loader_placement::{formats::mul1_prefill, plan::checkpoint::CoreView
 use cuteafd_loader_hy4::families::hy4_flash::{second_source::with_source, Hy4FlashConfig};
 use cuteafd_core::MlaKvLayout;
 use cuteafd_loader_hy4::families::hy4_flash::{fitq2::dense::DenseRows, records::KvFormats};
+use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::{plan::checkpoint::Checkpoint, plan::checkpoint::CheckpointView};
 use cuteafd_loader_hy4::plan::families::hy4_flash as hy4_plan;
 use sha2::{Digest, Sha256};
@@ -64,8 +65,8 @@ pub struct GoldenArgs {
     /// Optional second CUDA device for 2x RTX TP2 coordinator execution.
     #[arg(long)]
     pub split_device: Option<i32>,
-    /// Attention placement on 2 GPUs (`auto` -> `context`, or explicit `heads` / `context`).
-    #[arg(long, default_value = "auto", value_parser = ["auto", "heads", "context"])]
+    /// Attention placement on 2 GPUs. Auto selects context. Layers requires eager execution without DFly2.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "heads", "context", "layers"])]
     pub attention_placement: String,
     /// Spark worker peer endpoints (`host:port,...`) for routed experts.
     #[arg(long, value_delimiter = ',')]
@@ -219,6 +220,25 @@ fn check_headers_only(
     Ok(())
 }
 
+fn golden_placement(args: &GoldenArgs, gpus: usize) -> Result<AttentionPlacement> {
+    if args.attention_placement == "layers" {
+        ensure!(gpus == 2, "hy4f-golden Layers requires --split-device");
+        return Ok(AttentionPlacement::Layers);
+    }
+    Ok(super::serve::resolve_attention_placement(gpus, &args.attention_placement)?.1)
+}
+
+fn check_layers_execution(args: &GoldenArgs, mul1_qualification: bool) -> Result<()> {
+    ensure!(!args.decode_graphs && args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On,
+        "hy4f-golden Layers supports eager execution only");
+    ensure!(!args.resume_dfly2 && !args.tp2_dflash, "hy4f-golden Layers does not support DFly2 recall");
+    ensure!(!mul1_qualification, "hy4f-golden Layers cannot qualify split MUL1 projections");
+    ensure!(args.prefill_units != Some(0), "hy4f-golden Layers requires positive prefill units");
+    ensure!(args.last_layer == 0 || args.expert_package.is_some() || !args.peers.is_empty() || args.skip_routed_experts,
+        "hy4f-golden Layers needs --expert-package or --peers for MoE layers, or --skip-routed-experts for diagnostics");
+    Ok(())
+}
+
 pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     let qualification = mul1_prefill::qualification_precision()?;
     if qualification.is_some() {
@@ -229,7 +249,8 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         ensure!(second != args.device, "--split-device must differ from --device");
         device_ids.push(second);
     }
-    let (_, attention) = super::serve::resolve_attention_placement(device_ids.len(), args.attention_placement.as_str())?;
+    let attention = golden_placement(&args, device_ids.len())?;
+    let layers = attention == AttentionPlacement::Layers;
     // Header reports plan weights only. KV admission applies to execution.
     let execution = if args.check_headers {
         None
@@ -245,6 +266,11 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     if args.check_headers && qualification.is_none() {
         return check_headers_only(&args, &checkpoint, &cfg, attention);
     }
+    if layers {
+        check_layers_execution(&args, qualification.is_some())?;
+        cuteafd_core::unqualified_work::warn_unqualified_work("golden", "hy4_flash", "tp2_layers",
+            "Private eager whole-layer qualification without a drafter");
+    }
 
     let golden_dir = args
         .golden
@@ -258,6 +284,12 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     } else {
         None
     };
+    if layers {
+        ensure!(args.last_layer < cfg.layers, "hy4f-golden Layers target ends outside the checkpoint");
+        ensure!(args.last_layer + 1 == cfg.layers ||
+            (published.is_none() && args.resume_at.is_empty() && !args.verify_waves),
+            "hy4f-golden Layers partial execution requires raw tokens without resume or wave verification");
+    }
     let (selected_windows, raw_tokens, raw_window_dir) = if let Some(ref_set) = &published {
         let wins = match &args.window {
             Some(w) if w.trim() == "all-quick" => {
@@ -497,6 +529,10 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
         )?;
         engine.attach_spark(link, Vec::new());
     }
+    if layers {
+        println!("hy4f-golden attention=Layers devices={device_ids:?} cut={} logits_device={} graphs=off drafter=off skip_routed={} waves={prefill_waves}",
+            cfg.layers.div_ceil(2), engine.logits_device_id(), args.skip_routed_experts);
+    }
     engine.configure_l2_prefetch(&args.l2)?;
 
     if args.resume_dfly2 {
@@ -604,7 +640,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
             return held_restore_tests::check(&mut engine, &tokens, &args.resume_at, args.resume_rows, unit);
         }
         return run_resume_check(&mut engine, &tokens, &args.resume_at, args.resume_rows, unit,
-            args.resume_host, args.resume_dfly2, args.resume_verify, args.decode_graphs, args.save_logits.as_deref());
+            args.resume_host, args.resume_dfly2, args.resume_verify, layers, args.decode_graphs, args.save_logits.as_deref());
     }
 
     let vocab = cfg.vocab_size;
@@ -625,7 +661,7 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
                 for pos in prefix..(win.tokens.len() - 1) {
                     let next_pos = pos + 1;
                     let need = wanted_set.contains(&next_pos);
-                    let row = if args.decode_graphs {
+                    let row = if args.decode_graphs || layers {
                         engine.forward_decode_step(win.tokens[pos], args.last_layer, need)?
                     } else {
                         engine.forward_chunk_opts(&win.tokens[pos..pos + 1], args.last_layer, need)?
@@ -796,11 +832,11 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> {
     };
 
     if args.last_layer + 1 < cfg.layers {
-        let res = engine.read_residual_f32(tokens.len().min(unit))?;
+        let res = engine.read_residual_f32()?;
         println!(
             "hy4f-golden layer {} complete: rows={} residual_digest={}",
             args.last_layer,
-            tokens.len().min(unit),
+            res.len() / (cfg.hc_mult * cfg.hidden),
             digest_f32(&res)
         );
         return Ok(());
@@ -910,6 +946,7 @@ fn run_resume_check(
     use_host: bool,
     dfly2: bool,
     forced_verify: bool,
+    disjoint_layers: bool,
     graph_parity: bool,
     output: Option<&std::path::Path>,
 ) -> Result<()> {
@@ -997,11 +1034,9 @@ fn run_resume_check(
         result?;
         let mut next = next.into_iter().next().unwrap();
         if rows > 1 {
-            engine.commit_provisional_keys(placement.slot, pos, 0, keep)?;
-            engine.accept_draft(placement.slot, keep - 1, pos + keep)?;
             next.len = pos + keep;
-            next.state_len = next.len;
-            next.engram_tail = cuteafd_loader_hy4::families::hy4_flash::advance_tail(placement.engram_tail, input, keep);
+            engine.commit_verified(&mut next, pos, 0, input, keep)?;
+            engine.accept_draft(placement.slot, keep - 1, next.len)?;
         }
         *placement = next;
         check_target_logits(&logits, rows, vocab)?;
@@ -1032,12 +1067,16 @@ fn run_resume_check(
         }
 
         // 2) Restore B from PrefixCache into slot 1 (different slot + COW tail copy + mark restore).
-        let admitted_b = cache.admit(&family, &tokens[..at + resume_rows], cap, false, |units| {
-            Hy4Placement::new(units, 1, pad_id)
-        })?;
-        ensure!(admitted_b.resume == at, "--resume-at {at}: expected resume={at}, got {}", admitted_b.resume);
-        let mut p_b = admitted_b.placement;
-        p_b.set_engram_tail_from_prefix(&tokens[..at], pad_id);
+        let restore = |cache: &mut PrefixCache<CudaCopyEngine<'_>>| -> Result<Hy4Placement> {
+            let admitted = cache.admit(&family, &tokens[..at + resume_rows], cap, false, |units| {
+                Hy4Placement::new(units, 1, pad_id)
+            })?;
+            ensure!(admitted.resume == at, "--resume-at {at}: expected resume={at}, got {}", admitted.resume);
+            let mut restored = admitted.placement;
+            restored.set_engram_tail_from_prefix(&tokens[..at], pad_id);
+            Ok(restored)
+        };
+        let mut p_b = restore(&mut cache)?;
 
         // 3) Byte-exact state comparison across all ranks (DSA KV, DSA index, pending keys/counts, SWA-512 ring, Engram tail).
         let state_b = engine.dump_state(&p_b)?;
@@ -1053,6 +1092,9 @@ fn run_resume_check(
             );
         }
 
+        let rank_count = state_a.len();
+        drop((state_a, state_b));
+
         if forced_verify {
             let greedy = |logits: &[f32]| -> Result<u32> {
                 ensure!(logits.iter().all(|f| f.is_finite()), "nonfinite target logits in forced verify");
@@ -1060,6 +1102,7 @@ fn run_resume_check(
                 for i in 1..logits.len() { if logits[i] > logits[best] { best = i; } }
                 Ok(best as u32)
             };
+            let mut first_state = None;
             let mut next = greedy(&logits_p)?;
             let mut input = Vec::with_capacity(resume_rows);
             let mut serial = Vec::with_capacity(resume_rows);
@@ -1067,6 +1110,9 @@ fn run_resume_check(
                 input.push(next);
                 engine.dump_dir = if j == 0 { dump_root.as_ref().map(|p| p.join(format!("{at}/singleton"))) } else { None };
                 let logits = run_verify(engine, &mut p_a, &[next], 1)?;
+                if disjoint_layers && j == 0 {
+                    first_state = Some(engine.dump_state(&p_a)?);
+                }
                 next = greedy(&logits)?;
                 serial.push(logits);
             }
@@ -1083,13 +1129,44 @@ fn run_resume_check(
                 println!("hy4f-golden forced verify prefix={at} row={j} hash_match={} mismatches={mismatches} max_abs={max_abs:.8e} argmax_match={ids_equal}", mismatches == 0);
             }
             let left = engine.dump_state(&p_a)?;
-            let right = engine.dump_state(&p_b)?;
-            let state_exact = !left.is_empty() && left.len() == right.len() && left.iter().zip(&right).all(|(a, b)| a.diff(b).is_empty());
-            println!("hy4f-golden forced verify prefix={at} exact={exact}/{resume_rows} argmax={matching_ids}/{resume_rows} state_exact={state_exact}");
-            cache.release(&family, &p_a.units)?;
-            cache.release(&family, &p_b.units)?;
+            let check_state = |engine: &Hy4Engine<'_>, phase: &str,
+                               expected: &[super::cache::Hy4RankStateSnapshot], p: &Hy4Placement| -> Result<()> {
+                ensure!(p.state_len == p.len, "{phase}: uncommitted frontier at prefix={at}");
+                let actual = engine.dump_state(p)?;
+                ensure!(expected.len() == rank_count && actual.len() == expected.len()
+                    && (!disjoint_layers || actual.len() == 2), "{phase}: incomplete rank snapshot at prefix={at}");
+                for (rank, (a, b)) in expected.iter().zip(&actual).enumerate() {
+                    let diffs = a.diff(b);
+                    ensure!(diffs.is_empty(), "{phase} prefix={at} rank={rank}: {}", diffs.join("; "));
+                }
+                Ok(())
+            };
             exact_rows(at, exact, resume_rows)?;
-            ensure!(state_exact, "Hy4 Flash forced verify state differed at prefix={at}");
+            check_state(engine, "forced verify", &left, &p_b)?;
+            println!("hy4f-golden forced verify prefix={at} exact={exact}/{resume_rows} argmax={matching_ids}/{resume_rows} state_exact=true");
+            cache.release(&family, &p_b.units)?;
+
+            if let Some(first) = first_state {
+                // Reuse slot 1 after a full commit. Restore the original mark,
+                // then reject every draft token after the mandatory first row.
+                let mut replay = restore(&mut cache)?;
+                let mut proposed = input.clone();
+                for token in &mut proposed[1..] {
+                    *token = (*token + 1) % vocab as u32;
+                }
+                let kept = run_verify(engine, &mut replay, &proposed, 1)?;
+                ensure!(target_diff(&serial[0], &kept)?.0 == 0, "rollback prefix={at} accepted logits differ");
+                check_state(engine, "rollback", &first, &replay)?;
+                for j in 1..resume_rows {
+                    let logits = run_verify(engine, &mut replay, &input[j..=j], 1)?;
+                    let (mismatches, max_abs) = target_diff(&serial[j], &logits)?;
+                    ensure!(mismatches == 0, "replay prefix={at} row={j} mismatches={mismatches} max_abs={max_abs}");
+                }
+                check_state(engine, "replay", &left, &replay)?;
+                cache.release(&family, &replay.units)?;
+                println!("hy4f-golden Layers rollback prefix={at} kept=1 rejected={} replay_exact=true state_exact=true", resume_rows - 1);
+            }
+            cache.release(&family, &p_a.units)?;
             continue;
         }
 
@@ -1169,7 +1246,7 @@ fn run_resume_check(
             if step == 0 || (dfly2 && step <= 2) {
                 let after_a = engine.dump_state(&p_a)?;
                 let after_b = engine.dump_state(&p_b)?;
-                ensure!(after_a.len() == state_a.len() && after_b.len() == state_a.len(),
+                ensure!(after_a.len() == rank_count && after_b.len() == rank_count,
                     "incomplete Hy4 Flash rank snapshot after step {}", step + 1);
                 for (rank_idx, (sa, sb)) in after_a.iter().zip(&after_b).enumerate() {
                     let diffs = sa.diff(sb);
@@ -1344,7 +1421,8 @@ mod tests {
         assert!(!Golden(Heads).context_split(2, i8)?);
         assert!(Serving(Heads).context_split(2, i8).is_err());
         assert!(Golden(Context).context_split(2, i8)?);
-        assert!(Golden(Layers).context_split(2, i8).is_err());
+        assert!(!Golden(Layers).context_split(2, i8)?);
+        assert!(Golden(Layers).context_split(1, i8).is_err());
         assert!(Serving(Layers).context_split(2, i8).is_err());
         assert!(Golden(Heads).context_split(3, i8).is_err());
         assert!(i8.check_tp2_dflash(2, true, false).is_err());
@@ -1365,7 +1443,7 @@ mod tests {
     #[ignore = "requires installed Hy4-flash-EXL3-K4-MC checkpoint in HF_HOME"]
     async fn installed_flash_header_placement_is_independent_of_kv_admission() -> anyhow::Result<()> {
         let snap = installed_flash_snapshot()?;
-        for (placement, kv) in [("auto", "i8"), ("context", "i8"), ("heads", "i8"), ("heads", "i4"), ("heads", "i4m")] {
+        for (placement, kv) in [("auto", "i8"), ("context", "i8"), ("heads", "i8"), ("heads", "i4"), ("heads", "i4m"), ("layers", "i8")] {
             let cli = crate::cli::Cli::try_parse_from([
                 "cuteafd", "hy4f-golden", "--snapshot", snap.to_str().unwrap(),
                 "--core-view", "k8-compact", "--split-device", "1", "--check-headers",
@@ -1389,8 +1467,28 @@ mod tests {
         Ok(home.join("hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d"))
     }
 
-    // A valid target arena is insufficient for execution. The live loader uses
-    // head shards on both ranks, while Layers needs one full-width owner.
+    #[test]
+    fn layers_golden_requires_eager_pair_without_drafter() -> anyhow::Result<()> {
+        let cli = crate::cli::Cli::try_parse_from([
+            "cuteafd", "hy4f-golden", "--snapshot", "/snapshot", "--attention-placement", "layers",
+            "--split-device", "1", "--resume-at", "63,65", "--resume-verify", "--expert-package", "/experts",
+        ])?;
+        let crate::cli::Commands::Hy4fGolden(mut args) = cli.command else { unreachable!() };
+        assert!(super::golden_placement(&args, 1).is_err());
+        assert_eq!(super::golden_placement(&args, 2)?, super::AttentionPlacement::Layers);
+        super::check_layers_execution(&args, false)?;
+        assert!(super::check_layers_execution(&args, true).is_err());
+        args.decode_graphs = true;
+        assert!(super::check_layers_execution(&args, false).is_err());
+        args.decode_graphs = false;
+        args.resume_dfly2 = true;
+        assert!(super::check_layers_execution(&args, false).is_err());
+        args.resume_dfly2 = false;
+        args.decode_graph_buckets = crate::shared::decode_graph::DecodeGraphBuckets::On;
+        assert!(super::check_layers_execution(&args, false).is_err());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires installed Hy4-flash-EXL3-K4-MC checkpoint in HF_HOME"]
     fn installed_flash_i8_layers_require_whole_rank_weights() -> anyhow::Result<()> {
@@ -1425,7 +1523,7 @@ mod tests {
                 }
             }
         }
-        assert!(EnginePlacement::Golden(Layers).context_split(2, formats).is_err());
+        assert!(!EnginePlacement::Golden(Layers).context_split(2, formats)?);
         assert!(EnginePlacement::Serving(Layers).context_split(2, formats).is_err());
         Ok(())
     }

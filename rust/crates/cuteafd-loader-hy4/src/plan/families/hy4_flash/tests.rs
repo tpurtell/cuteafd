@@ -554,8 +554,8 @@ fn installed_hy4_flash_plan_across_all_mc_views_and_two_cards() {
             assert!(facts.ranks[0].weights.arena.view(&format!("{stem}.weight")).is_some());
             assert!(facts.ranks[0].weights.arena.view(&format!("{stem}.trellis")).is_none());
         }
-        assert!(facts.backing_bytes(0).unwrap() > facts.ranks[0].weights.arena.bytes() as u64);
-        assert!(facts.backing_bytes(1).unwrap() < 1 << 22);
+        assert!(facts.backing_bytes(0, model.cfg.sparse_layers().len()).unwrap() > facts.ranks[0].weights.arena.bytes() as u64);
+        assert!(facts.backing_bytes(1, model.cfg.sparse_layers().len()).unwrap() < 1 << 22);
 
         let split = draft::Admission::new_tp(&draft_checkpoint, &model.cfg, &draft_config, &model.core,
             cuteafd_core::MlaKvLayout::Fp8, 16, 64, 2).unwrap();
@@ -1622,15 +1622,22 @@ fn check_hy4_flash_bms_plans_charge_open_page_staging(
         resident_weight_limit: None, vision: cuteafd_loader_plan::plan::MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
     });
     let scope = RecordScope { gpus: 2, context_split: true, draft_tp: None };
-    let layers = RecordScope { gpus: 2, context_split: false, draft_tp: None };
+    let layers = RecordScope { gpus: 1, context_split: false, draft_tp: None };
     for (plain, bms, ring) in [(I4, I4m, I8), (I4RopeI8, I4mRopeI8, I8RopeI8)] {
         let formats = KvFormats { dsa: bms, swa: ring };
-        let mut programs = record_programs(formats, scope);
-        programs.extend(record_programs(KvFormats { dsa: plain, swa: ring }, layers));
+        // A two-device Layers target runs the full-width programs on each owner.
+        let target = KvFormats { dsa: plain, swa: ring };
+        let split_only = record_programs(target, RecordScope { gpus: 2, ..layers });
+        std::fs::write(&manifest, exported_manifest(&split_only).to_string()).unwrap();
+        let missing = gather(plain, ring, AttentionPlacement::Layers).unwrap_err().what;
+        assert!(missing.contains("missing") && missing.contains("hy4f_"), "{missing}");
+        std::fs::write(&manifest, exported_manifest(&record_programs(target, layers)).to_string()).unwrap();
+        gather(plain, ring, AttentionPlacement::Layers).unwrap();
+
+        let programs = record_programs(formats, scope);
         std::fs::write(&manifest, exported_manifest(&programs).to_string()).unwrap();
         let refused = gather(bms, ring, AttentionPlacement::Layers).unwrap_err().what;
         assert!(refused.contains("runs ContextSplit only, not ATTENTION_PLACEMENT=layers"), "{bms:?}: {refused}");
-        gather(plain, ring, AttentionPlacement::Layers).unwrap();
         let inputs = gather(bms, ring, AttentionPlacement::Context).unwrap();
         let request = hy4_place::request(inputs.context, None, cuteafd_loader_placement::placement::Onboard::Auto, prefill,
             Operation::Serving, inputs.resident_weight_limit, replies);

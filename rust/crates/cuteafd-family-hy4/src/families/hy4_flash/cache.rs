@@ -14,6 +14,7 @@ use crate::shared::prefix::cuda_copy::SnapshotOwner;
 use crate::shared::prefix::{PrefixCopies, Reader};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
+use cuteafd_loader_hy4::families::hy4_flash::execution::CacheLayers;
 use cuteafd_loader_hy4::{families::hy4_flash::execution::CacheLayout, families::hy4_flash::execution::PAGE_ROWS, families::hy4_flash::execution::SWA_RING_PAGES, families::hy4_flash::records::KvFormats, families::hy4_flash::Hy4FlashConfig};
 use crate::families::hy4_common::bms::BmsCache;
 use cuteafd_core::{BmsStaging, KV_BMS_MLA_CHANNELS};
@@ -35,6 +36,7 @@ pub struct Hy4CacheRank<'a> {
     /// DSA pages store `formats.dsa`; the SWA rings and their marks `formats.swa`.
     pub formats: KvFormats,
     pub layout: CacheLayout,
+    pub layers: CacheLayers,
     pub dsa_layers: usize,
     pub swa_layers: usize,
     pub pages: usize,
@@ -65,6 +67,7 @@ impl<'a> Hy4CacheRank<'a> {
     pub fn new(
         readers: Vec<Rc<Stream<'a>>>,
         cfg: &Hy4FlashConfig,
+        resident_layers: &[usize],
         formats: KvFormats,
         pages: usize,
         sequences: usize,
@@ -79,8 +82,8 @@ impl<'a> Hy4CacheRank<'a> {
             "Hy4-flash cache reader devices differ"
         );
         ensure!(pages > 0 && sequences > 0, "Hy4-flash cache requires positive pages and sequences");
-        let dsa_layers = cfg.sparse_layers().len();
-        let swa_layers = cfg.swa_layers().len();
+        let layers = CacheLayers::new(cfg, resident_layers)?;
+        let (dsa_layers, swa_layers) = (layers.dsa.len(), layers.swa.len());
         let layout = CacheLayout::for_unit(cfg, formats.dsa, formats.swa, sequences, dsa_layers, swa_layers, max_chunk_rows)?;
         let swa_ring_pages = layout.swa_ring_pages;
         let swa_ring_rows = layout.swa_ring_rows;
@@ -143,6 +146,7 @@ impl<'a> Hy4CacheRank<'a> {
             device,
             formats,
             layout,
+            layers,
             dsa_layers,
             swa_layers,
             pages,
@@ -320,7 +324,7 @@ impl<'a> Hy4CacheRank<'a> {
         Ok(())
     }
 
-    /// Exact COW partial-page copy: copies `rows` KV rows and `rows / 4` complete indexer groups across all 12 DSA layers.
+    /// Exact COW partial-page copy: copies `rows` KV rows and `rows / 4` complete indexer groups across resident DSA layers.
     pub fn copy_page_rows(&self, from: usize, to: usize, rows: usize) -> Result<()> {
         ensure!(from != to && (1..=PAGE_ROWS).contains(&rows), "Hy4-flash page tail copy aliases or exceeds page");
         let kv_bytes = rows * self.formats.dsa.record_bytes();
@@ -618,6 +622,7 @@ pub struct Hy4Prefix<'a> {
     pad_id: u32,
     parity: bool,
     engram_source: Option<[u8; 32]>,
+    identity: cuteafd_core::PrefixIdentity,
 }
 
 impl<'a> Hy4Prefix<'a> {
@@ -637,7 +642,21 @@ impl<'a> Hy4Prefix<'a> {
             );
             PrefixCopies::pair([(&ranks[0].copies, 0, &ranks[0].readers), (&ranks[1].copies, 0, &ranks[1].readers)])?;
         }
-        let built = Self { ranks, pad_id, parity, engram_source: None };
+        // Heads historically uses KvSplit::layers(2) for its replicated records.
+        // Keep that key and bind only disjoint layouts to their ordered cache planes.
+        let mut identity = prefix_identity(ranks[0].formats, ranks.len(), parity);
+        let first = &ranks[0].layers;
+        if !parity && ranks.iter().skip(1).any(|r| r.layers.dsa != first.dsa || r.layers.swa != first.swa) {
+            let mut geometry = Vec::new();
+            for rank in &ranks {
+                for plane in [&rank.layers.dsa, &rank.layers.swa] {
+                    geometry.push(plane.len() as u64);
+                    geometry.extend(plane.iter().map(|&layer| layer as u64));
+                }
+            }
+            identity = identity.with_geometry(&geometry);
+        }
+        let built = Self { ranks, pad_id, parity, identity, engram_source: None };
         let layout = cuteafd_engine::prefix::PrefixFamily::layout(&built);
         for rank in &built.ranks { rank.copies.check_layout(&layout)?; }
         Ok(built)
@@ -700,7 +719,7 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
     /// Hy4-flash's 512 + 64 MLA records, its SWA-512 rings in the marks, layer-split or
     /// parity-split.
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
-        prefix_identity(self.ranks[0].formats, self.ranks.len(), self.parity).with_companion(self.engram_source)
+        self.identity.with_companion(self.engram_source)
     }
 
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
@@ -958,8 +977,8 @@ mod tests {
         let cfg = test_cfg();
         let plain = KvFormats { dsa: MlaKvLayout::I4, swa: MlaKvLayout::I8 };
         let bms = KvFormats { dsa: MlaKvLayout::I4m, swa: MlaKvLayout::I8 };
-        let base = Rc::new(Hy4CacheRank::new(vec![reader.clone()], &cfg, plain, 32, 2, 64, 3, 64)?);
-        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, bms, 32, 2, 64, 3, 64)?);
+        let base = Rc::new(Hy4CacheRank::new(vec![reader.clone()], &cfg, &(0..cfg.layers).collect::<Vec<_>>(), plain, 32, 2, 64, 3, 64)?);
+        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, &(0..cfg.layers).collect::<Vec<_>>(), bms, 32, 2, 64, 3, 64)?);
         assert!(base.bms_staging.is_none() && BmsCache::bms_staging(&*base).is_none());
         let (staging, layout) = BmsCache::bms_staging(&*rank).context("BMS staging")?;
         // One open page per request slot: two slots, whatever the launch width.
@@ -1015,7 +1034,7 @@ mod tests {
         let device = Device { library: &library, id: 0 };
         let reader = Rc::new(Stream::new(device)?);
         let cfg = test_cfg();
-        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, formats, 32, 2, 64, 3, 64)?);
+        let rank = Rc::new(Hy4CacheRank::new(vec![reader], &cfg, &(0..cfg.layers).collect::<Vec<_>>(), formats, 32, 2, 64, 3, 64)?);
         assert_eq!(rank.mark_bytes_per_slot, rank.layout.mark_bytes_per_slot);
         let family = Hy4Prefix::new(vec![rank.clone()], cfg.engram_pad_id, false)?;
         let mut cache: PrefixCache<CudaCopyEngine<'_>> = PrefixCache::new(
@@ -1116,6 +1135,144 @@ mod tests {
     }
 
     #[test]
+    fn layers_and_heads_decline_each_others_snapshots() -> Result<()> {
+        use cuteafd_core::{KvRecords, KvSplit, PrefixIdentity};
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let mut cfg = test_cfg();
+        cfg.layers = 4;
+        cfg.sparse_layer = vec![true, false, true, false];
+        cfg.dense_layer.resize(cfg.layers, false);
+        let formats = KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 };
+        let rank = |id, layers: &[usize]| {
+            let stream = Rc::new(Stream::new(Device { library: &library, id })?);
+            Hy4CacheRank::new(vec![stream], &cfg, layers, formats, 8, 2, 64, 3, 64).map(Rc::new)
+        };
+        let both = vec![rank(0, &[0, 1, 2, 3])?, rank(1, &[0, 1, 2, 3])?];
+        let tp1 = Hy4Prefix::new(vec![both[0].clone()], cfg.engram_pad_id, false)?;
+        let heads = Hy4Prefix::new(both.clone(), cfg.engram_pad_id, false)?;
+        let context = Hy4Prefix::new(both, cfg.engram_pad_id, true)?;
+        let layers = Hy4Prefix::new(vec![rank(0, &[0, 1])?, rank(1, &[2, 3])?], cfg.engram_pad_id, false)?;
+        let legacy = PrefixIdentity::new("hy4_flash_swa_rings_v1", KvRecords::mla(formats.dsa))
+            .with_swa(KvRecords::mla(formats.swa));
+        assert_eq!(tp1.record_format(), legacy.with_split(KvSplit::Whole));
+        assert_eq!(heads.record_format(), legacy.with_split(KvSplit::Layers { ranks: 2 }));
+        assert_eq!(context.record_format(), legacy.with_split(KvSplit::Tokens { ranks: 2 }));
+        assert_ne!(layers.record_format(), heads.record_format());
+
+        let tokens: Vec<u32> = (0..71).collect();
+        for (source, other) in [(&heads, &layers), (&layers, &heads)] {
+            let mut cache: PrefixCache<CudaCopyEngine<'_>> = PrefixCache::new(
+                source.layout(), PrefixConfig { entries: 3, mark_slots: 3, keep_logits: true, min_tokens: 1 }, None,
+            )?;
+            let mut src = cache.admit_cold(source, tokens.len(), 128, |units| {
+                Hy4Placement::new(units, 0, cfg.engram_pad_id)
+            })?.placement;
+            src.len = tokens.len();
+            src.state_len = tokens.len();
+            assert!(cache.capture(source, SnapshotKind::Prompt, &tokens, &src, After::from_logits(&[1.0, 0.0], true))?);
+            cache.release(source, &src.units)?;
+            // The incompatible lookup must leave the compatible entry reusable.
+            for (family, expected) in [(other, 0), (source, tokens.len())] {
+                let admitted = cache.admit(family, &tokens, 128, false, |units| {
+                    Hy4Placement::new(units, 1, cfg.engram_pad_id)
+                })?;
+                assert_eq!(admitted.resume, expected);
+                cache.release(family, &admitted.placement.units)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_layer_owners_restore_marks_and_copy_partial_pages() -> Result<()> {
+        use crate::shared::prefix::cuda_copy::range;
+        use cuteafd_engine::prefix::{MarkSlot, PageOwners};
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        let mut cfg = test_cfg();
+        cfg.layers = 4;
+        cfg.sparse_layer = vec![true, false, true, false];
+        cfg.dense_layer.resize(cfg.layers, false);
+        let formats = KvFormats { dsa: MlaKvLayout::I8, swa: MlaKvLayout::I8 };
+        let mut ranks = Vec::new();
+        for (id, layers) in [[0, 1], [2, 3]].into_iter().enumerate() {
+            let stream = Rc::new(Stream::new(Device { library: &library, id: id as i32 })?);
+            let rank = Rc::new(Hy4CacheRank::new(vec![stream], &cfg, &layers, formats, 8, 2, 64, 3, 64)?);
+            assert_eq!(rank.layers.dsa_index(layers[0])?, 0);
+            assert_eq!(rank.layers.swa_index(layers[1])?, 0);
+            assert!(rank.layers.dsa_index(layers[0] ^ 2).is_err());
+            assert!(rank.layers.swa_index(layers[1] ^ 2).is_err());
+            ranks.push(rank);
+        }
+        let family = Hy4Prefix::new(ranks.clone(), cfg.engram_pad_id, false)?;
+        let layout = family.layout();
+        assert_eq!(layout.page_owners, PageOwners::Uniform);
+        assert_eq!((layout.pages, layout.page_rows), (8, PAGE_ROWS));
+        assert_eq!(family.page_device(1), None);
+        let mut pages = Vec::new();
+        let mut marks = Vec::new();
+        for rank in &ranks {
+            pages.extend([range(rank.dsa_kv_page(0, 1)?), range(rank.dsa_index_page(0, 1)?)]);
+            marks.push(range(rank.mark(0)?));
+        }
+        assert_eq!(family.page_segments(1), pages);
+        assert_eq!(family.mark_segments(MarkSlot(0)), marks);
+        assert_eq!(layout.page_bytes, pages.iter().map(|p| p.bytes).sum::<usize>());
+        assert_eq!(layout.mark_bytes, marks.iter().map(|m| m.bytes).sum::<usize>());
+
+        let mut cache: PrefixCache<CudaCopyEngine<'_>> = PrefixCache::new(
+            layout, PrefixConfig { entries: 3, mark_slots: 3, keep_logits: true, min_tokens: 1 }, None,
+        )?;
+        // Seven tail rows include one complete index group and three pending keys.
+        let len = PAGE_ROWS + 7;
+        let mut tokens: Vec<u32> = (0..len as u32).collect();
+        let mut src = cache.admit(&family, &tokens, 128, false, |units| {
+            Hy4Placement::new(units, 0, cfg.engram_pad_id)
+        })?.placement;
+        for (id, rank) in ranks.iter().enumerate() {
+            rank.device.run(|| {
+                let fill = |buf: CuteafdDeviceBuffer, tag: u8| {
+                    library.copy_h2d(buf, &vec![tag + id as u8; buf.bytes])
+                };
+                for (j, &page) in src.units.iter().enumerate() {
+                    fill(rank.dsa_kv_page(0, page as usize)?, 0x10 + 2 * j as u8)?;
+                    fill(rank.dsa_index_page(0, page as usize)?, 0x20 + 2 * j as u8)?;
+                }
+                fill(rank.swa_ring(0, 0)?, 0x30)?;
+                fill(rank.pending_key_slot(0, 0)?, 0x40)?;
+                Ok(())
+            })?;
+            rank.pending_counts.borrow_mut()[0].fill(len % 4);
+        }
+        src.len = len;
+        src.state_len = len;
+        src.set_engram_tail_from_prefix(&tokens, cfg.engram_pad_id);
+        let expected = ranks.iter().map(|r| r.dump_state(&src, None)).collect::<Result<Vec<_>>>()?;
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &src, After::from_logits(&[1.0, 0.0], true))?);
+        tokens.push(999);
+        let restored = cache.admit(&family, &tokens, 128, false, |units| {
+            Hy4Placement::new(units, 1, cfg.engram_pad_id)
+        })?;
+        assert_eq!(restored.resume, len);
+        let mut dst = restored.placement;
+        dst.set_engram_tail_from_prefix(&tokens[..len], cfg.engram_pad_id);
+        assert_eq!(src.units[0], dst.units[0]);
+        assert_ne!(src.units[1], dst.units[1]);
+        for (id, rank) in ranks.iter().enumerate() {
+            let diffs = expected[id].diff(&rank.dump_state(&dst, None)?);
+            assert!(diffs.is_empty(), "rank {id}: {diffs:?}");
+        }
+        cache.release(&family, &src.units)?;
+        cache.release(&family, &dst.units)?;
+        Ok(())
+    }
+
+    #[test]
     fn hy4_parity_prefix_cache_exact_restore_and_cow_tail() -> Result<()> {
         FORMATS.into_iter().try_for_each(parity_restore)
     }
@@ -1194,8 +1351,8 @@ mod tests {
             video_token_id: 120_124,
             eos: vec![120_025],
         };
-        let rank0 = Rc::new(Hy4CacheRank::new(vec![r0_stream], &cfg, formats, 16, 2, 64, 3, 64)?);
-        let rank1 = Rc::new(Hy4CacheRank::new(vec![r1_stream], &cfg, formats, 16, 2, 64, 3, 64)?);
+        let rank0 = Rc::new(Hy4CacheRank::new(vec![r0_stream], &cfg, &(0..cfg.layers).collect::<Vec<_>>(), formats, 16, 2, 64, 3, 64)?);
+        let rank1 = Rc::new(Hy4CacheRank::new(vec![r1_stream], &cfg, &(0..cfg.layers).collect::<Vec<_>>(), formats, 16, 2, 64, 3, 64)?);
         let family = Hy4Prefix::new(vec![rank0.clone(), rank1.clone()], cfg.engram_pad_id, true)?;
         let layout = family.layout();
         assert_eq!(layout.page_rows, PAGE_ROWS);
