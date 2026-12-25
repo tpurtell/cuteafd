@@ -37,8 +37,9 @@ pub(super) enum ToolSyntax {
     /// DeepSeek V4 `<｜DSML｜tool_calls>` blocks: V4.1's form with other tag names.
     DsmlV4,
     /// GLM `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`
-    /// (XGrammar's native `glm_xml` JSON-schema style, as glmrt served it).
     GlmXml,
+    /// Ling: GLM's tags, each on its own line.
+    LingXml,
     /// Qwen3-Coder `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`
     /// with the line breaks of the checkpoint's own template.
     QwenXml(super::chat::qwen4::CallForm),
@@ -60,7 +61,7 @@ pub(super) enum ToolSyntax {
     /// delimited by resolved added-token IDs so XGrammar never allows BPE-spelled XML tags.
     Hy4Xml(super::chat::hy4_flash::Hy4ToolTokens),
     /// ERNIE `<ernie:tool_call>\n<invoke name="NAME"><parameter name="k">v</parameter></invoke>\n</ernie:tool_call>`:
-    /// raw string values, JSON otherwise (XGrammar's `minimax_xml` parameter style).
+    /// raw string values, JSON otherwise.
     ErnieXml,
 }
 
@@ -241,6 +242,25 @@ fn ernie_grammar_schema(parameters: &Value) -> Value {
     schema
 }
 
+/// `schema` with its properties in the order of a template that sorts a call's
+/// arguments; with `nested`, also the objects inside them.
+fn sorted_properties(schema: &Value, nested: bool) -> Value {
+    match schema {
+        Value::Object(object) => Value::Object(object.iter().map(|(key, value)| (key.clone(), match (key.as_str(), value) {
+            ("enum" | "const" | "default" | "examples", value) => value.clone(),
+            ("properties", Value::Object(properties)) => {
+                let mut sorted: Vec<_> = properties.iter().collect();
+                sorted.sort_by_key(|(name, _)| *name);
+                Value::Object(sorted.into_iter().map(|(name, value)| (name.clone(), if nested { sorted_properties(value, nested) } else { value.clone() })).collect())
+            }
+            (_, value) if nested => sorted_properties(value, nested),
+            (_, value) => value.clone(),
+        })).collect()),
+        Value::Array(values) => values.iter().map(|value| sorted_properties(value, nested)).collect(),
+        other => other.clone(),
+    }
+}
+
 impl ToolConstraints {
     pub fn new(tools: &[ToolDefinition], choice: ToolChoice, required: bool, parallel: bool, assistance: bool,
         syntax: ToolSyntax) -> Result<Option<Self>> {
@@ -267,7 +287,7 @@ impl ToolConstraints {
                         decoder cannot tell apart under constrained decoding; give it one type", tool.name);
                 }
             }
-            let schema = if syntax == ToolSyntax::ErnieXml { ernie_grammar_schema(&tool.parameters) }
+            let schema = if syntax == ToolSyntax::ErnieXml { sorted_properties(&ernie_grammar_schema(&tool.parameters), true) }
                 else if strict || syntax == ToolSyntax::MiniMaxXml { tool.parameters.clone() }
                 else { json!({"type":"object", "additionalProperties":true}) };
             let validator = if strict { Some(super::constraints::compile_schema(&tool.parameters)
@@ -321,18 +341,19 @@ impl ToolConstraints {
                 ToolSyntax::DsmlV4 => json!({"type":"tag", "begin":format!("<｜DSML｜invoke name=\"{}\">\n", tool.name),
                     "content":{"type":"ds4_tool_schema", "strict":strict, "json_schema":schema},
                     "end":"</｜DSML｜invoke>"}),
-                ToolSyntax::GlmXml => {
+                ToolSyntax::GlmXml | ToolSyntax::LingXml => {
                     // An absent parameter schema converts to `{}`; glmrt
                     // constrained such tools to zero arguments.
                     let schema = if strict && schema.as_object().is_some_and(|object| object.is_empty()) {
                         json!({"type":"object", "properties":{}, "required":[], "additionalProperties":false})
                     } else { schema };
-                    json!({"type":"tag", "begin":format!("<tool_call>{}", tool.name),
-                        "content":{"type":"json_schema", "json_schema":schema, "style":"glm_xml", "any_order":false},
+                    let (style, line) = if syntax == ToolSyntax::LingXml { ("ling", "\n") } else { ("glm", "") };
+                    json!({"type":"tag", "begin":format!("<tool_call>{}{line}", tool.name),
+                        "content":{"type":"template_tool_schema", "style":style, "strict":strict, "json_schema":schema},
                         "end":"</tool_call>"})
                 }
                 ToolSyntax::ErnieXml => json!({"type":"tag", "begin":format!("<invoke name=\"{}\">", tool.name),
-                    "content":{"type":"json_schema", "json_schema":schema, "style":"minimax_xml", "any_order":false},
+                    "content":{"type":"template_tool_schema", "style":"ernie", "strict":true, "json_schema":schema},
                     "end":"</invoke>"}),
                 ToolSyntax::Hy4Xml(_) => {
                     // Hy4 uses a token-delimited tag regex rather than a JSON-schema argument grammar.
@@ -415,8 +436,8 @@ impl ToolConstraints {
                     "tags":[calls("")], "at_least_one":false, "stop_after_first":true});
                 (calls("\n\n"), triggered)
             }
-            ToolSyntax::GlmXml => (
-                json!({"type":"tags_with_separator", "tags":tags, "separator":"", "at_least_one":true,
+            ToolSyntax::GlmXml | ToolSyntax::LingXml => (
+                json!({"type":"tags_with_separator", "tags":tags, "separator":if syntax == ToolSyntax::LingXml { "\n" } else { "" }, "at_least_one":true,
                     "stop_after_first":!parallel}),
                 json!({"type":"triggered_tags", "triggers":["<tool_call>"], "tags":tags, "at_least_one":false,
                     "stop_after_first":!parallel}),
@@ -832,6 +853,7 @@ mod tests {
             (ToolSyntax::Dsml, "<｜DSML｜ invoke name=\"refresh\">\n", "</｜DSML｜ invoke>"),
             (ToolSyntax::DsmlV4, "<｜DSML｜invoke name=\"refresh\">\n", "</｜DSML｜invoke>"),
             (ToolSyntax::GlmXml, "<tool_call>refresh", "</tool_call>"),
+            (ToolSyntax::LingXml, "<tool_call>refresh\n", "</tool_call>"),
             (ToolSyntax::QwenXml(Default::default()), "<tool_call>\n<function=refresh>\n", "</function>\n</tool_call>"),
             (ToolSyntax::KimiXtml, "<|open|>call tool=\"refresh\" index=\"", "<|close|>call<|sep|>"),
             (ToolSyntax::MistralCalls, "[TOOL_CALLS]refresh[ARGS]", ""),

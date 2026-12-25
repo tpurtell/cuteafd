@@ -136,10 +136,11 @@ async fn native_fragmented_json_history() -> Result<()> {
                     encoding,
                     "</think>",
                     "<think>",
-                    concat!(
-                        "<tool_call>get_weather<arg_key>city</arg_key>",
-                        "<arg_value>Taipei</arg_value></tool_call>"
-                    ),
+                    if matches!(family, Family::Ling) {
+                        "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Taipei</arg_value>\n</tool_call>"
+                    } else {
+                        "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Taipei</arg_value></tool_call>"
+                    },
                     vocab,
                 )
             }

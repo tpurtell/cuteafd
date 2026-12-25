@@ -1117,7 +1117,7 @@ mod router {
                 assert_eq!((calls["type"].as_str(), calls["at_least_one"].as_bool(), calls["stop_after_first"].as_bool()),
                     (Some("tags_with_separator"), Some(true), Some(true)));
                 assert_eq!(calls["tags"][0]["begin"], "<tool_call>lookup");
-                assert_eq!(calls["tags"][0]["content"]["style"], "glm_xml");
+                assert_eq!(calls["tags"][0]["content"]["style"], "glm");
                 assert_eq!(calls["tags"].as_array().unwrap().len(), if named { 1 } else { 2 });
                 let instruction = if named { "<|system|>You must call the function lookup." }
                     else { "<|system|>You must call at least one provided function." };

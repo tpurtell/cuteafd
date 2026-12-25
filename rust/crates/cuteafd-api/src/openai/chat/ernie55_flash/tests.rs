@@ -491,7 +491,7 @@ fn ernie_constraints_use_the_shared_structural_tag_path() {
     assert_eq!(calls["content"]["stop_after_first"], true);
     let tag = &calls["content"]["tags"][0];
     assert_eq!((tag["begin"].as_str(), tag["end"].as_str()), (Some("<invoke name=\"get_weather\">"), Some("</invoke>")));
-    assert_eq!(tag["content"]["style"], "minimax_xml");
+    assert_eq!(tag["content"]["style"], "ernie");
     // Named choice keeps only that tool's tag.
     let named = format(&request(json!({"tools":[weather, tool_goldens()["cases"][0]["tools"][1]],
         "tool_choice":{"type":"function","function":{"name":"search"}}})));

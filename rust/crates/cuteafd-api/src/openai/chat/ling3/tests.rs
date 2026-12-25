@@ -147,7 +147,7 @@ fn structured_and_assisted_calls_cannot_bypass_reasoning_boundary() {
         "</think>", "<|endoftext|>", "<|role_end|>", "<|startoftext|>", "<role>", "</role>",
         "<tool_response>", "</tool_response>", "<tool_call>"]));
     assert_eq!(grammar["format"]["elements"][1]["type"], "or");
-    assert!(grammar.to_string().contains("glm_xml"));
+    assert!(grammar.to_string().contains("\"style\":\"ling\""));
     let mut disabled = body.clone();
     disabled["tool_choice"] = json!("none");
     disabled["messages"][0]["content"] = json!("Reply in JSON.");

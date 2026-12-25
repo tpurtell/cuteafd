@@ -1473,7 +1473,8 @@ fn build_shielded(
     let response_validator = constraints::response_validator(output_format).map_err(Rejection::bad)?;
     let tool_constraints = {
         let syntax = match &glm_request {
-            Some((Templated::Glm(_) | Templated::Ling3(_), _, _)) => tools::ToolSyntax::GlmXml,
+            Some((Templated::Glm(_), _, _)) => tools::ToolSyntax::GlmXml,
+            Some((Templated::Ling3(_), _, _)) => tools::ToolSyntax::LingXml,
             Some((Templated::Qwen4Moe(_), _, _)) => tools::ToolSyntax::Qwen4Moe,
             Some((Templated::Qwen(encoding), _, _)) => tools::ToolSyntax::QwenXml(encoding.call_form()),
             Some((Templated::Lfm3(_), _, _)) => tools::ToolSyntax::QwenXml(lfm3::CALL_FORM),
