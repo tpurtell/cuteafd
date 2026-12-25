@@ -2,7 +2,8 @@
 use super::super::{DenseRank, ProcessOwners};
 use super::*;
 use crate::families::glm5_flash::{
-    draft_cli_tests, engine::Allocator, open_selected, speculate, unit_check,
+    EngineArgs, draft_cli_tests, engine::Allocator, open_selected, select_launch, speculate,
+    unit_check,
 };
 use crate::shared::memory::TEST;
 use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
@@ -53,24 +54,34 @@ fn nextn_cal_v5_plan() -> Result<()> {
     let path = PathBuf::from(env::var("CUTEAFD_GLMF_SNAPSHOT")?);
     let view = CheckpointView::select(&path, CoreView::Original)?;
     let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-    let lib = PathBuf::from(env::var("CUTEAFD_NATIVE_LIB")?);
-    owners(
-        &view,
-        &cfg,
-        lib.parent().context("missing kit")?,
-        Request::EXACT,
-    )?;
+    for precision in ["fp8", "bf16"] {
+        let args = kit_args(&["--attention-precision", precision, "--exl3-decode", "exact"])?;
+        for sms in [170, 188] {
+            owners(&view, &cfg, &args, sms)?;
+        }
+    }
     Ok(())
+}
+
+fn kit_args(extra: &[&str]) -> Result<EngineArgs> {
+    let mut args = draft_cli_tests::parse(extra);
+    args.native_lib = env::var("CUTEAFD_NATIVE_LIB")?.into();
+    args.manifest = args.native_lib.with_file_name("PROGRAMS.json");
+    Ok(args)
 }
 
 fn owners(
     view: &CheckpointView,
     cfg: &GlmNextConfig,
-    kit: &std::path::Path,
-    request: Request,
+    args: &EngineArgs,
+    sms: u32,
 ) -> Result<kv::MlaBytes> {
     use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::HEAD;
     use cuteafd_loader_io::formats::exl3_storage::core_width;
+    let kit = args.native_lib.parent().context("kit directory")?;
+    let request = args.fitq_decode;
+    let launch = select_launch(args, cfg.kv_cache)?;
+    let card = launch.for_card(sms)?;
     let (ranks, draft) = plans(view)?;
     let decode = request.for_a8_block(draft.a8_block())?.opt_in();
     ensure!(!decode.core.dense(), "replay plans exact dense scratch");
@@ -109,20 +120,21 @@ fn owners(
     )?;
     let bytes = kv::replay_bytes(
         cfg,
-        kit,
+        &card,
         input.layout.bytes(),
         expert_requests(kit, request)?.1,
     )?;
     eprintln!(
-        "NextN rank 0 draft={} execution={bytes:?}",
+        "NextN rank 0 sms={sms} precision={} draft={} execution={bytes:?}",
+        launch.launch().precision,
         draft.layout().bytes()
     );
     Ok(bytes)
 }
 
-fn pick(logits: &[f32]) -> Result<u32> {
+fn greedy_token(cfg: &GlmNextConfig, logits: &[f32]) -> Result<u32> {
     ensure!(
-        logits.len() == 154880
+        logits.len() == cfg.vocab_size
             && logits.iter().all(|v| v.is_finite())
             && logits.iter().any(|&v| v != logits[0])
     );
@@ -238,7 +250,7 @@ fn nextn_cal_v5_routed_int8_device() -> Result<()> {
 }
 
 fn run_device(prefill: &str, decode: &str) -> Result<()> {
-    let mut args = draft_cli_tests::parse(&[
+    let mut args = kit_args(&[
         "--split-device",
         "1",
         "--local-experts",
@@ -250,9 +262,8 @@ fn run_device(prefill: &str, decode: &str) -> Result<()> {
         prefill,
         "--exl3-decode",
         decode,
-    ]);
+    ])?;
     args.snapshot = env::var("CUTEAFD_GLMF_SNAPSHOT")?.into();
-    args.native_lib = env::var("CUTEAFD_NATIVE_LIB")?.into();
     let kit = args.native_lib.parent().context("kit directory")?;
     let opened = open_selected(&args, true)?;
     let cfg = &opened.cfg;
@@ -262,7 +273,10 @@ fn run_device(prefill: &str, decode: &str) -> Result<()> {
     )?;
     let prompt = tokens.get(..32).context("short golden")?;
     let request = args.fitq_decode;
-    let bytes = owners(&opened.view, cfg, kit, request)?;
+    let sms = crate::shared::peer_split::on_device(&opened.library, args.device, || {
+        opened.library.sm_count()
+    })?;
+    let bytes = owners(&opened.view, cfg, &args, sms.try_into()?)?;
     args.nextn_replay = Some(bytes);
     opened.with_engine(&args, |engine| replay(engine, kit, bytes, request, prompt))
 }
@@ -275,13 +289,14 @@ fn replay(
     prompt: &[u32],
 ) -> Result<()> {
     let cfg = &engine.cfg;
+    let pick = |logits: &[f32]| greedy_token(cfg, logits);
 
     let weights = engine.nextn.as_ref().context("missing resident NextN")?;
     let lib = engine.library;
-    lib.cuda_set_device(0)?;
+    lib.cuda_set_device(engine.device)?;
     let device = Device {
         library: lib,
-        id: 0,
+        id: engine.device,
     };
     let operands = InputWeights::from_target(
         weights,
@@ -334,7 +349,7 @@ fn replay(
     use crate::families::glm5_flash::prefix::{GlmfPrefix, PrefixMarks, paged_rows};
     let family = GlmfPrefix::new(engine, PrefixMarks::Arena, |_| 0)?;
     ensure!(states.len() == 32 * cfg.hidden * 2);
-    lib.cuda_set_device(0)?;
+    lib.cuda_set_device(engine.device)?;
     let upload = |data: &[u8]| -> Result<_> {
         let a = Allocation::new(device, data.len(), TEST)?;
         // SAFETY: fresh allocation on the lane device. Complete the copy before returning ownership.
@@ -346,9 +361,15 @@ fn replay(
     let read = |output: kv::NextNOutput| -> Result<(Vec<u8>, u32)> {
         let mut raw = vec![0; output.logits.bytes];
         stream.copy_d2h(&mut raw, output.logits)?;
-        let row = raw
-            .last_chunk::<{ 154880 * 4 }>()
-            .context("missing draft logits")?;
+        let row_bytes = cfg
+            .vocab_size
+            .checked_mul(size_of::<f32>())
+            .context("draft row overflow")?;
+        ensure!(
+            row_bytes > 0 && raw.len() >= row_bytes && raw.len().is_multiple_of(row_bytes),
+            "invalid draft logits"
+        );
+        let row = &raw[raw.len() - row_bytes..];
         let logits = row
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
@@ -361,12 +382,13 @@ fn replay(
     shifted.push(anchor);
     let mut emitted = Vec::new();
     let mut accepted = 0;
+    let mut refreshed_accepted = false;
     for round in 0..10 {
         let start = placement.len;
         ensure!(start == serial.len && start == prompt.len() + emitted.len());
         let prefix = start - shifted.len();
         ensure!(states.len() == shifted.len() * cfg.hidden * 2 && shifted.last() == Some(&anchor));
-        lib.cuda_set_device(0)?;
+        lib.cuda_set_device(engine.device)?;
         let slots = (prefix as i64..start as i64).collect::<Vec<_>>();
         let mut propose = || -> Result<_> {
             let hidden = upload(&states)?;
@@ -389,6 +411,7 @@ fn replay(
             Ok((first, read(result?)?))
         };
         let proposals = propose()?;
+        refreshed_accepted |= round > 0 && shifted.len() > 1;
         if round == 0 {
             ensure!(proposals == propose()?, "NextN replay changed logits");
         }
@@ -447,6 +470,14 @@ fn replay(
     }
     allocator.release(placement);
     allocator.release(serial);
+    ensure!(
+        accepted > 0,
+        "NextN accepted no draft tokens in 20 proposals"
+    );
+    ensure!(
+        refreshed_accepted,
+        "NextN never refreshed an accepted draft token"
+    );
     eprintln!(
         "NextN TP2 {bytes:?} accepted={accepted}/20 exact generated IDs, logits and committed state {emitted:?}"
     );

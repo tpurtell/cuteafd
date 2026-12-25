@@ -218,7 +218,9 @@ impl<'w, 'a> InputWeights<'w, 'a> {
             ),
             #[cfg(test)]
             Embedding::Target(table) => ensure!(
-                std::ptr::eq(table.owner().library, device.library)
+                table.placement() == crate::shared::token_io::EmbedPlacement::Gpu
+                    && table.supports_live_gather()
+                    && std::ptr::eq(table.owner().library, device.library)
                     && table.vocab() == cfg.vocab_size
                     && table.hidden() == cfg.hidden
                     && cfg.vocab_size.checked_mul(row_bytes) == Some(table.device_bytes()),

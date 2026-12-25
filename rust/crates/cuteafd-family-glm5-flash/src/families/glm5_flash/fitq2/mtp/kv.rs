@@ -1204,14 +1204,13 @@ fn glmf_fitq2_mtp_causal_history() -> Result<()> {
 #[cfg(test)]
 pub(super) fn replay_bytes(
     cfg: &GlmNextConfig,
-    kit: &Path,
+    card: &cuteafd_core::coordinator_programs::launch::CardManifest,
     input: usize,
     experts: [usize; 2],
 ) -> Result<MlaBytes> {
     let rows = 64;
     ensure!(cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8 && rows <= Storage::dense_limit(cfg)?);
-    let manifest: serde_json::Value =
-        serde_json::from_reader(std::fs::File::open(kit.join("PROGRAMS.json"))?)?;
+    let manifest = card.manifest();
     let exports = manifest["programs"].as_array().context("missing exports")?;
     let program = |name: &str| {
         exports

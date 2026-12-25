@@ -476,22 +476,9 @@ pub fn load_local_with_mtp<'a>(
     process: ProcessOwners,
 ) -> Result<LocalMtpMount<'a>> {
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
-    let policy = policy.into();
-    validate_geometry(&input)?;
-    let (requests, int8_codes) = rtx_requests(view, &input, package, policy)?;
     let ordinals = devices.iter().map(|d| d.id).collect::<Vec<_>>();
-    let (admitted, plans, draft) = admit_rtx_with_mtp(
-        view,
-        input,
-        sms,
-        Rtx {
-            devices: &ordinals,
-            policy,
-            requests,
-            int8_codes,
-        },
-        process,
-    )?;
+    let rtx = local_rtx(view, &input, &ordinals, package, policy.into())?;
+    let (admitted, plans, draft) = admit_rtx_with_mtp(view, input, sms, rtx, process)?;
     ensure!(
         admitted.solved.decisions.draft_home == Some(0),
         "expected local MTP on rank zero"
