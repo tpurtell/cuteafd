@@ -196,6 +196,10 @@ struct Tools {
     active: HashSet<String>,
     /// `tools` without the entries marked `defer_loading`.
     head: Vec<ToolSpec>,
+    /// The names in `tools`, marked or not.
+    declared: Vec<String>,
+    /// Whether the conversation holds a `tool_addition` or `tool_removal`.
+    changed: bool,
     /// Whether any definition is marked `defer_loading`. Without one, a
     /// `tool_reference` in a tool result says nothing new and is skipped.
     deferring: bool,
@@ -226,6 +230,7 @@ impl Tools {
                 out.active.insert(spec.name.clone());
                 out.head.push(spec.clone());
             }
+            out.declared.push(spec.name.clone());
             out.known.push(spec);
         }
         out.deferring = deferred > 0;
@@ -304,6 +309,7 @@ impl Tools {
     /// Apply one `tool_addition` or `tool_removal` block. The part, if any,
     /// tells the model; a hosted search changes the head of the prompt instead.
     fn change(&mut self, change: &Value) -> Result<Option<Part>, GatewayError> {
+        self.changed = true;
         let tool = object(change, "tool")?;
         let add = change["type"] == "tool_addition";
         match string(&tool, "type")?.as_str() {
@@ -365,13 +371,15 @@ impl Tools {
     /// What the model is offered at the end of the conversation.
     fn finish(self, turn: &mut TurnRequest) {
         let Self { known, active, mut head, loaded, first, search, .. } = self;
+        if self.deferring || self.changed { turn.declared_names = self.declared; }
         turn.tools = known.into_iter().filter(|tool| active.contains(&tool.name)).collect();
         // Claude Code may drop the mark of a tool it has loaded. The result that
         // loaded it still says where its definition belongs.
         if head.iter().any(|tool| !loaded.contains(&tool.name)) || search.is_some() {
             head.retain(|tool| !loaded.contains(&tool.name));
         }
-        // Templates explain how to call a tool only next to a definition.
+        // Templates explain how to call a tool only next to a definition in the
+        // head, so the first tool of a conversation without any goes there too.
         if head.is_empty() && search.is_none() {
             head.extend(first);
         }

@@ -155,6 +155,10 @@ pub struct TurnRequest {
     /// [`Part::ToolRemoved`], so the head stays the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_tools: Option<Vec<ToolSpec>>,
+    /// The names of every tool the client declared, also those the model may
+    /// not call yet, for a conversation that adds or removes tools (else empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_names: Vec<String>,
     pub tool_choice: ToolChoice,
     pub parallel_tool_calls: Option<bool>,
     pub max_output_tokens: Option<u32>,
@@ -188,6 +192,7 @@ impl TurnRequest {
     /// Offer `tool` from the start of the conversation.
     pub fn offer(&mut self, tool: ToolSpec) {
         if let Some(head) = &mut self.head_tools { head.push(tool.clone()); }
+        if !self.declared_names.is_empty() { self.declared_names.push(tool.name.clone()); }
         self.tools.push(tool);
     }
     /// Stop offering the tool, from the start of the conversation.
@@ -195,22 +200,27 @@ impl TurnRequest {
         if let Some(head) = &mut self.head_tools { head.retain(|tool| tool.name != name); }
         self.tools.retain(|tool| tool.name != name);
     }
-    /// Every tool name the turn holds, in a fixed order and with repeats.
+    /// Every tool name the turn holds, with repeats. Where the conversation
+    /// adds or removes tools, a later turn only appends to the names of its
+    /// declarations and history.
     pub fn tool_names(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.tools.iter().map(|tool| tool.name.as_str()).collect();
+        let tools = self.tools.iter().map(|tool| tool.name.as_str());
+        let mut names: Vec<&str> = self.declared_names.iter().map(String::as_str).collect();
+        if names.is_empty() { names.extend(tools.clone()); }
         for item in &self.items {
-            if let Item::ToolCall { name, .. } | Item::ServerToolCall { name, .. } = item { names.push(name); }
+            match item {
+                Item::ToolCall { name, .. } | Item::ServerToolCall { name, .. } => names.push(name),
+                Item::Message { content, .. } | Item::ToolResult { content, .. } =>
+                    names.extend(content.iter().filter_map(|part| match part {
+                        Part::ToolAdded { tool } => Some(tool.name.as_str()),
+                        Part::ToolRemoved { name } => Some(name.as_str()),
+                        _ => None,
+                    })),
+                _ => {}
+            }
         }
+        if !self.declared_names.is_empty() { names.extend(tools); }
         if let ToolChoice::Named { name } = &self.tool_choice { names.push(name); }
-        names.extend(self.head_tools.iter().flatten().map(|tool| tool.name.as_str()));
-        for item in &self.items {
-            let (Item::Message { content, .. } | Item::ToolResult { content, .. }) = item else { continue };
-            names.extend(content.iter().filter_map(|part| match part {
-                Part::ToolAdded { tool } => Some(tool.name.as_str()),
-                Part::ToolRemoved { name } => Some(name.as_str()),
-                _ => None,
-            }));
-        }
         names
     }
 }

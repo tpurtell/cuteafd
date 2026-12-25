@@ -214,11 +214,16 @@ fn append_block(messages: &mut Vec<Value>, role: &str, block: Value) {
     if messages.last().is_none_or(|m| m["role"] != role) { messages.push(json!({"role":role,"content":[]})); }
     messages.last_mut().unwrap()["content"].as_array_mut().unwrap().push(block);
 }
+fn anthropic_tool(tool: &ToolSpec, names: &WireNames) -> Value {
+    let mut out = json!({"name":names.wire(&tool.name),"description":tool.description.clone().unwrap_or_default(),"input_schema":tool.parameters});
+    if tool.strict { out["strict"] = json!(true); }
+    out
+}
 fn anthropic(turn: &TurnRequest, config: &UpstreamConfig, names: &WireNames) -> Result<Value, GatewayError> {
     let mut messages = Vec::new();
     let mut system = turn.system.clone().unwrap_or_default();
     // Tools a result loaded stay out of that server's prompt head too.
-    let mut loaded = std::collections::HashSet::new();
+    let mut loaded: Vec<&str> = Vec::new();
     for item in &turn.items {
         match item {
             Item::Message { role: Role::System, content } => {
@@ -245,9 +250,14 @@ fn anthropic(turn: &TurnRequest, config: &UpstreamConfig, names: &WireNames) -> 
                 let mut blocks = parts(content, Flavor::Anthropic, names)?;
                 for (part, block) in content.iter().zip(blocks.as_array_mut().into_iter().flatten()) {
                     if let Part::ToolAdded { tool } = part {
-                        if !turn.tools.iter().any(|t| t.name == tool.name) { continue; }
-                        *block = json!({"type":"tool_reference","tool_name":names.wire(&tool.name)});
-                        loaded.insert(tool.name.as_str());
+                        if turn.tools.contains(tool) {
+                            *block = json!({"type":"tool_reference","tool_name":names.wire(&tool.name)});
+                            loaded.push(&tool.name);
+                        } else {
+                            // Removed or defined anew since: `tools` no longer holds this definition.
+                            *block = json!({"type":"text","text":format!("Tool \"{}\" is now available. Its definition:\n{}\n",
+                                names.wire(&tool.name), anthropic_tool(tool, names))});
+                        }
                     }
                 }
                 append_block(&mut messages, "user", json!({"type":"tool_result","tool_use_id":call_id,"content":blocks,"is_error":is_error}));
@@ -260,12 +270,13 @@ fn anthropic(turn: &TurnRequest, config: &UpstreamConfig, names: &WireNames) -> 
     let mut request = json!({"model":turn.model,"messages":messages,"stream":true,"max_tokens":turn.max_output_tokens.unwrap_or(4096)});
     if !system.is_empty() { request["system"] = json!(system); }
     if !turn.tools.is_empty() {
+        let deferred = |t: &ToolSpec| loaded.contains(&t.name.as_str())
+            && turn.head_tools.as_ref().is_some_and(|head| !head.iter().any(|h| h.name == t.name));
+        // A request must keep one tool undeferred: the first loaded, which no later turn changes.
+        let kept = loaded.first().filter(|_| turn.tools.iter().all(deferred));
         request["tools"] = json!(turn.tools.iter().map(|t| {
-            let mut tool = json!({"name":names.wire(&t.name),"description":t.description.clone().unwrap_or_default(),"input_schema":t.parameters});
-            if t.strict { tool["strict"] = json!(true); }
-            if loaded.contains(t.name.as_str()) && turn.head_tools.as_ref().is_some_and(|head| !head.iter().any(|h| h.name == t.name)) {
-                tool["defer_loading"] = json!(true);
-            }
+            let mut tool = anthropic_tool(t, names);
+            if deferred(t) && kept.is_none_or(|name| *name != t.name) { tool["defer_loading"] = json!(true); }
             tool
         }).collect::<Vec<_>>());
         request["tool_choice"] = match &turn.tool_choice { ToolChoice::Auto => json!({"type":"auto"}), ToolChoice::None => json!({"type":"none"}),

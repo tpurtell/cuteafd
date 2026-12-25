@@ -253,10 +253,14 @@ impl ToolNames {
     fn new(turn: &TurnRequest) -> Self {
         let names = turn.tool_names();
         let mut out = Self::default();
-        let mut taken: std::collections::HashSet<String> = names.iter().filter(|n| legal(n)).map(|n| n.to_string()).collect();
+        // Legal names keep themselves. Where the conversation adds tools, only
+        // those known from its start do: a later one must not take a name that
+        // earlier turns already showed the model for another tool.
+        let kept = if turn.declared_names.is_empty() { names.len() } else { turn.declared_names.len() };
+        let mut taken: std::collections::HashSet<String> = names[..kept].iter().filter(|n| legal(n)).map(|n| n.to_string()).collect();
         for name in names {
             if out.to_wire.contains_key(name) { continue; }
-            let wire = if legal(name) { name.to_owned() } else {
+            let wire = if legal(name) && !out.to_client.contains_key(name) { name.to_owned() } else {
                 // `functions.exec` reads as `exec` to the model when that is free;
                 // otherwise `functions__exec`, then a numbered variant.
                 let local = name.rsplit('.').next().unwrap_or(name);

@@ -2407,3 +2407,35 @@ async fn a_loaded_tool_can_be_called() {
             (&json!("tool_use"), &json!("weather"), &json!({"city":"Taipei"})), "{id}: {text}");
     }
 }
+
+#[tokio::test]
+async fn aliases_of_loaded_tools_do_not_change_on_a_later_turn() {
+    let profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
+    let (app, worker) = serve(profile, None, vec![], false);
+    let tool = |name: &str, defer: bool| json!({"name":name,"description":format!("does {name}"),"input_schema":{"type":"object"},"defer_loading":defer});
+    let turn = |id: &str, name: &str| [
+        json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":"find","input":{}}]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":[{"type":"tool_reference","tool_name":name}]},
+            {"type":"text","text":format!("Loaded in {id}.")}]})];
+    let mut messages = vec![json!({"role":"user","content":"Go."})];
+    messages.extend(turn("one", "a.lookup"));
+    let first = messages.clone();
+    messages.push(json!({"role":"assistant","content":[{"type":"tool_use","id":"call","name":"a.lookup","input":{}}]}));
+    messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call","content":"found"}]}));
+    messages.extend(turn("two", "b.lookup"));
+    let second = messages.clone();
+    // A tool that arrives later under the very name an earlier one goes by.
+    messages.push(json!({"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":tool("lookup", false)}}]}));
+    for messages in [first, second, messages] {
+        let (status, text) = post(&app, "/v1/messages", json!({"model":"claude-sonnet-5","max_tokens":64,"stream":true,"messages":messages,
+            "tools":[tool("find", false), tool("b.lookup", true), tool("a.lookup", true)]})).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+    let prompts = worker.prompts.lock().unwrap().clone();
+    let upto = |prompt: &str, end: &str| prompt[..prompt.find(end).unwrap() + end.len()].to_owned();
+    assert!(prompts[1].starts_with(&upto(&prompts[0], "Loaded in one.")), "{}\n{}", prompts[0], prompts[1]);
+    assert!(prompts[2].starts_with(&upto(&prompts[1], "Loaded in two.")), "{}\n{}", prompts[1], prompts[2]);
+    // Each definition keeps a name of its own.
+    let names: std::collections::HashSet<_> = prompts[2].split("Tool \"").skip(1).map(|rest| rest.split('"').next().unwrap()).collect();
+    assert_eq!(names.len(), 3, "{}", prompts[2]);
+}
