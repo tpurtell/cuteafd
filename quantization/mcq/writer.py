@@ -173,6 +173,8 @@ class Plan:
                 if extent.name in seen:
                     continue      # read again for its arithmetic; written once, by its first unit
                 seen.add(extent.name)
+                if extent.whole:
+                    raise ValueError(f"an EXL3 package does not store a table read in parts: {extent.whole}")
                 role = adapter.role(extent.name)
                 if role == "expert":
                     raise ValueError(f"routed expert in a core read unit: {extent.name}")
