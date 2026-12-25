@@ -23,7 +23,7 @@ use super::prefix::GlmPrefix;
 use crate::shared::prefix::HostCopyEngine;
 use crate::shared::prefix::{PrefixArgs, Toggle};
 use crate::shared::probe;
-use cuteafd_engine::prefix::{After, PointPlan, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
+use cuteafd_engine::prefix::{After, PointPlan, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 
 use super::{open, Opened};
 use crate::shared::token_io::{SelectBatch, SelectPlacement, TokenSelector};
@@ -699,8 +699,8 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
     media: &mut MediaAdmission<ml4_media::Prompt, ml4_media::Encoder>,
     expander: Option<&cuteafd_loader_io::media::MistralSpanExpander>, ready: impl FnOnce()) -> Result<()> {
     let (family, mut cache) = prefix_cache(engine, prefix, max_sequences)?;
-    let markers = crate::shared::prefix::marker_ids(&opened.snapshot,
-        &crate::shared::serve::GLM_MESSAGE_STARTS)?;
+    let starts = crate::shared::prefix::MessageStarts::load(&opened.snapshot,
+        &crate::shared::serve::GLM_MESSAGE_STARTS, None)?;
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, opened.snapshot.join("tokenizer.json"), engine.cfg.vocab_size, engine.cfg.eos_tokens.clone());
     let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&opened.snapshot)?;
@@ -968,14 +968,8 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                     host = source.host, partial = source.partial, "prefix cache hit");
             }
             // A cold probe keeps the same chunk plan (identical numerics); it only skips the captures.
-            let plan = if cache.enabled() {
-                cuteafd_engine::prefix::plan_media_points(resume, tokens.len(), engine.prefill_capacity(),
-                    &crate::shared::prefix::boundaries(&tokens, &markers), family.capture_reach(),
-                    prefix.prefix_cache_min_tokens, prefix.points(), keys.spans())
-            } else {
-                cuteafd_engine::prefix::plan_points(resume, tokens.len(), engine.prefill_capacity(), &[], 0, 0,
-                    PointPolicy { gap: 0, boundaries: 0, per_request: 0 })
-            };
+            let plan = prefix.plan(&starts, &tokens, resume, engine.prefill_capacity(),
+                cache.enabled().then(|| family.capture_reach()), keys.spans());
             // A whole-prompt hit brings its first token's logits: nothing to prefill.
             let logits = admitted.after.and_then(|after| after.logits).map(|logits| logits.to_vec());
             let plan = if logits.is_some() { PointPlan::default() } else { plan };

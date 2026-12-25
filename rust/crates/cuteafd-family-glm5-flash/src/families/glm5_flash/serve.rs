@@ -36,7 +36,7 @@ use crate::shared::console;
 use crate::shared::serve::lanes::{self, LaneCommit, LaneLease, LaneSet};
 use crate::shared::kv_reserve::{reserved_drafts, Holding, Reserve, Reserving};
 use cuteafd_engine::reserve::Lease;
-use cuteafd_engine::prefix::{After, PointPlan, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
+use cuteafd_engine::prefix::{After, PointPlan, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use crate::shared::speculation::dflash::{ContextRow, Draft, DraftSeq, TAP_ROWS};
 use super::Opened;
 use crate::shared::token_io::{RowResult, SelectBatch, SelectPlacement, TokenSelector};
@@ -881,7 +881,6 @@ fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, acti
 }
 
 /// Message starts of the GLM chat template: a snapshot right before one is a message boundary.
-pub use crate::shared::serve::GLM_MESSAGE_STARTS as MESSAGE_STARTS;
 
 #[allow(clippy::too_many_arguments)]
 fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path,
@@ -898,7 +897,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
         Some(selector) => selector,
         None => TokenSelector::new(&opened.library, select, engine.cfg.vocab_size, engine.decode_rows)?,
     };
-    let markers = crate::shared::prefix::marker_ids(snapshot, &MESSAGE_STARTS)?;
+    let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::serve::GLM_MESSAGE_STARTS, None)?;
     let mut free_kda: Vec<i32> = (0..engine.slots as i32).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, snapshot.join("tokenizer.json"), engine.cfg.vocab_size, engine.cfg.eos.clone());
@@ -1172,14 +1171,8 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
                     host = source.host, "prefix cache hit");
             }
             // A cold probe keeps the same chunk plan (identical numerics); it only skips the captures.
-            let plan = if cache.enabled() {
-                cuteafd_engine::prefix::plan_media_points(resume, tokens.len(), engine.prefill_capacity(),
-                    &crate::shared::prefix::boundaries(&tokens, &markers), family.capture_reach(),
-                    prefix.prefix_cache_min_tokens, prefix.points(), keys.spans())
-            } else {
-                cuteafd_engine::prefix::plan_points(resume, tokens.len(), engine.prefill_capacity(), &[], 0, 0,
-                    PointPolicy { gap: 0, boundaries: 0, per_request: 0 })
-            };
+            let plan = prefix.plan(&starts, &tokens, resume, engine.prefill_capacity(),
+                cache.enabled().then(|| family.capture_reach()), keys.spans());
             // A whole-prompt hit brings its first token's logits: nothing to prefill.
             let logits = admitted.after.and_then(|after| after.logits).map(|logits| logits.to_vec());
             let plan = cold_replay_plan(&job.probe, plan, logits.is_some());

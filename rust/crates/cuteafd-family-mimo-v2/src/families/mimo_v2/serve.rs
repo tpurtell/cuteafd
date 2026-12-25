@@ -23,7 +23,7 @@ use super::prefix::MimoPrefix;
 use super::serve_failures::FailureRecipients;
 use crate::shared::prefix::HostCopyEngine;
 use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaPoll, MediaReady, MediaWaiter, RequestMedia, MediaKeys};
-use cuteafd_engine::prefix::{After, MarkArena, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
+use cuteafd_engine::prefix::{After, MarkArena, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use crate::shared::draft::history::{self, Policy as DraftPolicy, Proposal};
 use crate::shared::draft::length::DraftLength;
 use super::{open, Opened};
@@ -587,9 +587,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
             drafter.set_selector_readback(traced && trace.is_some(), scored); }
     }
     let (family, cache, selector) = owners.parts();
-    // Messages start with `<|im_start|>`: a snapshot right before one is a message boundary.
-    let message_start = *QwenEncoding::from_snapshot(snapshot)?.tokens().turn_markers.first()
-        .context("the chat template names no message-start token")?;
+    let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::qwen::scheduler::MESSAGE_STARTS, None)?;
     let mut free_rings: Vec<i32> = (0..engine.rings as i32).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, snapshot.join("tokenizer.json"), engine.cfg.vocab_size, QwenEncoding::from_snapshot(snapshot)?.tokens().eos.clone());
@@ -842,15 +840,9 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                 tracing::info!(tokens = tokens.len(), resume, kind = ?source.kind, frontier = source.frontier,
                     host = source.host, partial = source.partial, "prefix cache hit");
             }
-            let boundaries = cuteafd_engine::prefix::message_boundaries(&tokens, message_start);
             // A cold probe keeps the same chunk plan (identical numerics); it only skips the captures.
-            let plan = if cache.enabled() {
-                cuteafd_engine::prefix::plan_media_points(resume, tokens.len(), engine.prefill_capacity(), &boundaries,
-                    family.capture_reach(), prefix.prefix_cache_min_tokens, prefix.points(), keys.spans())
-            } else {
-                cuteafd_engine::prefix::plan_points(resume, tokens.len(), engine.prefill_capacity(), &[], 0, 0,
-                    PointPolicy { gap: 0, boundaries: 0, per_request: 0 })
-            };
+            let plan = prefix.plan(&starts, &tokens, resume, engine.prefill_capacity(),
+                cache.enabled().then(|| family.capture_reach()), keys.spans());
             // A whole-prompt hit brings its first token's logits: nothing to prefill.
             let logits = admitted.after.and_then(|after| after.logits).map(|logits| logits.to_vec());
             let plan = if let Some(probe) = job.probe.as_ref().filter(|p| !p.spec.cold_steps.is_empty()) {
