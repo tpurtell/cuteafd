@@ -83,6 +83,88 @@ pub enum PrefixError {
     /// A selected entry had no mark on either tier; it was evicted (admission retries selection).
     #[error("retained snapshot lost its positional mark")]
     DeadMark,
+    /// Recoverable elastic VMM reclaim/coordination error (e.g. sidecar faulted with 0 VA holes).
+    #[error("elastic VMM: {0}")]
+    ElasticVmm(String),
+    /// Fatal elastic VMM primary KV VA hole fail-stop error: primary must halt cleanly before compute.
+    #[error("FATAL elastic VMM VA-hole fail-stop: {0}")]
+    ElasticVmmFailStop(String),
+}
+
+/// Opt-in hook wired into [`PrefixCache`] when `ELASTIC_VMM=on` (`#1290` Track 5).
+///
+/// When not installed (`None`, the default `ELASTIC_VMM=off`), `PrefixCache` and `RefPagePool`
+/// incur zero overhead and keep their unmodified LIFO behavior.
+pub trait SlabReclaimer {
+    /// Reclaim lent elastic slabs back into `pool` (after synchronized zero-scrub) to satisfy
+    /// `need`. Returns the number of newly republished primary KV pages.
+    fn reclaim_for(&mut self, pool: &mut RefPagePool, need: Need) -> Result<usize, PrefixError>;
+
+    /// Priority 3 hook: reclaim only idle `Resident` sidecars (LRU order) before evicting
+    /// device-only prefix entries. Defaults to a no-op so simple implementations only need
+    /// [`Self::reclaim_for`].
+    fn reclaim_idle_for(
+        &mut self,
+        _pool: &mut RefPagePool,
+        _need: Need,
+    ) -> Result<usize, PrefixError> {
+        Ok(0)
+    }
+
+    /// Priority 5 hook: preempt active `Quiescing` / `Waking` sidecars under urgent primary KV
+    /// pressure after device-only prefix entries are exhausted. Defaults to [`Self::reclaim_for`].
+    fn reclaim_active_for(
+        &mut self,
+        pool: &mut RefPagePool,
+        need: Need,
+    ) -> Result<usize, PrefixError> {
+        self.reclaim_for(pool, need)
+    }
+
+    /// Distinct reclaimable lent pages per half, deduplicated across border pages and excluding
+    /// permanently quarantined pages.
+    fn lent_reclaimable_halves(&self) -> [usize; 2];
+
+    /// Distinct permanently quarantined pages per half (deducted from `pool.capacity()`).
+    fn quarantined_pages_halves(&self) -> [usize; 2];
+
+    /// True while any lend or reclaim transition is in flight, causing [`PrefixCache::settled`]
+    /// to return `false` so `KvReserve::round` never prematurely terminates requests.
+    fn transition_in_flight(&self) -> bool;
+}
+
+impl<T: SlabReclaimer> SlabReclaimer for std::rc::Rc<std::cell::RefCell<T>> {
+    fn reclaim_for(&mut self, pool: &mut RefPagePool, need: Need) -> Result<usize, PrefixError> {
+        self.borrow_mut().reclaim_for(pool, need)
+    }
+
+    fn reclaim_idle_for(
+        &mut self,
+        pool: &mut RefPagePool,
+        need: Need,
+    ) -> Result<usize, PrefixError> {
+        self.borrow_mut().reclaim_idle_for(pool, need)
+    }
+
+    fn reclaim_active_for(
+        &mut self,
+        pool: &mut RefPagePool,
+        need: Need,
+    ) -> Result<usize, PrefixError> {
+        self.borrow_mut().reclaim_active_for(pool, need)
+    }
+
+    fn lent_reclaimable_halves(&self) -> [usize; 2] {
+        self.borrow().lent_reclaimable_halves()
+    }
+
+    fn quarantined_pages_halves(&self) -> [usize; 2] {
+        self.borrow().quarantined_pages_halves()
+    }
+
+    fn transition_in_flight(&self) -> bool {
+        self.borrow().transition_in_flight()
+    }
 }
 
 fn draft_exhaustion(mut error: &(dyn std::error::Error + 'static)) -> Option<PoolExhausted> {
@@ -296,6 +378,8 @@ pub struct PrefixCache<E: CopyEngine, M = ()> {
     restored_session: Option<String>,
     stats: PrefixStats,
     serving_detail: std::cell::RefCell<Option<(std::time::Instant, [usize; 5])>>,
+    /// Opt-in elastic VMM slab reclaimer (`None` when `ELASTIC_VMM=off`).
+    reclaimer: Option<Box<dyn SlabReclaimer>>,
 }
 
 /// A retained snapshot holds other state than this engine reads (an older layout, for one).
@@ -353,9 +437,32 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             restored_session: None,
             stats: PrefixStats::default(),
             serving_detail: std::cell::RefCell::new(None),
+            reclaimer: None,
             layout,
             config,
         })
+    }
+
+    /// Install or remove an opt-in elastic VMM [`SlabReclaimer`] (`None` when `ELASTIC_VMM=off`).
+    pub fn set_reclaimer(&mut self, reclaimer: Option<Box<dyn SlabReclaimer>>) {
+        self.reclaimer = reclaimer;
+    }
+
+    /// Read-only view of the installed elastic VMM reclaimer, if any.
+    pub fn reclaimer(&self) -> Option<&dyn SlabReclaimer> {
+        self.reclaimer.as_deref()
+    }
+
+    /// Execute `f` with simultaneous mutable access to the page pool and the installed
+    /// [`SlabReclaimer`] (for primary scheduler thread lend/reclaim/quarantine operations).
+    pub fn with_pool_and_reclaimer<R>(
+        &mut self,
+        f: impl for<'a> FnOnce(&'a mut RefPagePool, Option<&'a mut (dyn SlabReclaimer + 'static)>) -> R,
+    ) -> R {
+        let mut reclaimer = self.reclaimer.take();
+        let out = f(&mut self.pool, reclaimer.as_deref_mut());
+        self.reclaimer = reclaimer;
+        out
     }
 
     /// The session the last admission restored from, if it restored.
@@ -1134,7 +1241,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         };
         let entry = Entry { session: self.capture_session.clone(), tokens: tokens.to_vec(),
             media: snapshot_media(len, media), kind, pages: fork_pages, mark, after, meta, approximate_from, draft,
-            last_use: 0, ticket: None, host_mark: None, identity: family.record_format() };
+            last_use: 0, ticket: None, host_mark: None, host_mirrored: false, identity: family.record_format() };
         Ok(Some(Prepared { entry, copies }))
     }
 
@@ -1205,30 +1312,132 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     }
 
     /// [`PrefixCache::make_room`] for fresh pages per half (both halves of a parity pool must fit).
+    ///
+    /// When no elastic VMM reclaimer is installed (`ELASTIC_VMM=off`), behavior is unchanged.
+    /// When an elastic [`SlabReclaimer`] is installed, reclamation follows the strict 5-tier
+    /// priority order: (1) free local pages -> (2) host-mirrored prefix entries -> (3) LRU idle
+    /// `Resident` sidecars -> (4) device-only prefix entries -> (5) active `Quiescing` sidecars.
     pub fn make_room_for<F: PrefixFamily<M>>(&mut self, family: &F, need: Need, keep: Option<EntryId>)
         -> Result<bool, PrefixError> {
         let frees = family.eviction() == Eviction::FreesPages;
+        if self.reclaimer.is_none() {
+            while !self.pool.fits(need) {
+                let victim = if frees { self.freeing_victim(keep) } else { self.victim(keep) };
+                match victim {
+                    Some(id) => self.evict(family, id)?,
+                    None => {
+                        if frees {
+                            self.stats.eviction_skips += self.entries.len().saturating_sub(usize::from(keep.is_some())) as u64;
+                        }
+                        return Ok(false);
+                    }
+                }
+            }
+            return Ok(true);
+        }
+
+        // Priority (1): free local pages.
+        if self.pool.fits(need) {
+            return Ok(true);
+        }
+
+        // Priority (2): host-mirrored prefix entries.
+        while !self.pool.fits(need) {
+            match self.filtered_victim(keep, frees, true) {
+                Some(id) => self.evict(family, id)?,
+                None => break,
+            }
+        }
+        if self.pool.fits(need) {
+            return Ok(true);
+        }
+
+        // Priority (3): LRU idle Resident sidecars.
+        self.invoke_reclaimer(|r, pool| r.reclaim_idle_for(pool, need))?;
+        if self.pool.fits(need) {
+            return Ok(true);
+        }
+
+        // Priority (4): device-only prefix entries.
         while !self.pool.fits(need) {
             let victim = if frees { self.freeing_victim(keep) } else { self.victim(keep) };
             match victim {
                 Some(id) => self.evict(family, id)?,
-                None => {
-                    if frees {
-                        self.stats.eviction_skips += self.entries.len().saturating_sub(usize::from(keep.is_some())) as u64;
-                    }
-                    return Ok(false);
-                }
+                None => break,
             }
         }
-        Ok(true)
+        if self.pool.fits(need) {
+            return Ok(true);
+        }
+
+        // Priority (5): active Quiescing / Waking sidecars.
+        self.invoke_reclaimer(|r, pool| r.reclaim_active_for(pool, need))?;
+        if self.pool.fits(need) {
+            return Ok(true);
+        }
+        if frees {
+            self.stats.eviction_skips += self.entries.len().saturating_sub(usize::from(keep.is_some())) as u64;
+        }
+        Ok(false)
+    }
+
+    fn invoke_reclaimer(
+        &mut self,
+        f: impl FnOnce(&mut dyn SlabReclaimer, &mut RefPagePool) -> Result<usize, PrefixError>,
+    ) -> Result<usize, PrefixError> {
+        let Some(mut reclaimer) = self.reclaimer.take() else {
+            return Ok(0);
+        };
+        let result = f(reclaimer.as_mut(), &mut self.pool);
+        self.reclaimer = Some(reclaimer);
+        result
+    }
+
+    fn entry_is_host_mirrored(&self, entry: &Entry<M>) -> bool {
+        if !entry.host_mirrored {
+            return false;
+        }
+        let Some(host) = &self.host else {
+            return false;
+        };
+        if let Some(key) = entry.host_mark {
+            return host.payload(key).is_some();
+        }
+        entry.ticket.is_none()
+            && host
+                .peek(&entry.tokens)
+                .is_some_and(|h| h.common == entry.tokens.len() && h.frontier == entry.tokens.len())
+    }
+
+    fn filtered_victim(&self, keep: Option<EntryId>, frees: bool, host_mirrored_only: bool) -> Option<EntryId> {
+        let freeable: Option<std::collections::BTreeSet<u32>> =
+            frees.then(|| self.snapshot_only_pages().collect());
+        victim(
+            self.entries
+                .iter()
+                .filter(|(&id, e)| {
+                    Some(id) != keep
+                        && (!host_mirrored_only || self.entry_is_host_mirrored(e))
+                        && freeable.as_ref().is_none_or(|set| {
+                            e.pages.iter().chain(e.mark_pages()).any(|p| set.contains(p))
+                        })
+                })
+                .map(|(&id, e)| (id, e.kind, e.last_use)),
+        )
     }
 
     /// Whether `pages` more pages could be had, evicting only what [`PrefixCache::make_room`]
     /// would. Changes nothing.
     pub fn could_free(&self, pages: usize) -> bool {
         // Under either eviction order, the pages that come back are those only retained
-        // snapshots hold (a page a placement holds never frees).
-        self.pool.free() >= pages || self.pool.free() + self.snapshot_only_pages().count() >= pages
+        // snapshots hold (a page a placement holds never frees) plus deduplicated reclaimable
+        // elastic VMM lent pages.
+        let lent = self.reclaimer.as_ref().map_or(0, |r| {
+            let h = r.lent_reclaimable_halves();
+            h[0] + h[1]
+        });
+        self.pool.free() >= pages
+            || self.pool.free() + self.snapshot_only_pages().count() + lent >= pages
     }
 
     /// Pages every reference to which a retained snapshot holds.
@@ -1300,13 +1509,19 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         for page in self.snapshot_only_pages() {
             halves[if self.pool.is_parity() { (page & 1) as usize } else { 0 }] += 1;
         }
+        if let Some(reclaimer) = &self.reclaimer {
+            let lent = reclaimer.lent_reclaimable_halves();
+            halves[0] += lent[0];
+            halves[1] += lent[1];
+        }
         crate::reserve::Room { halves, parity: self.pool.is_parity(), draft: None }
     }
 
     /// Whether every retained page is visible to [`PrefixCache::reservable`]: no capture is
-    /// still queued (its pages come back as an evictable snapshot when it lands).
+    /// still queued and no elastic VMM slab lend/reclaim transition is in flight.
     pub fn settled(&self) -> bool {
         self.pending.is_empty()
+            && !self.reclaimer.as_ref().is_some_and(|r| r.transition_in_flight())
     }
 
     /// Private append lease: share complete pages and COW the partial tail.
@@ -1346,6 +1561,9 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                     entry.ticket = None;
                     let key = report.committed.iter().find_map(|&(done, key)|
                         (done == ticket && host.payload(key).is_some()).then_some(key));
+                    if key.is_some() {
+                        entry.host_mirrored = true;
+                    }
                     if let Some(key) = key.filter(|_| entry.mark.is_some()) {
                         // The host copy now holds the entry's only mark: pin it for the
                         // entry's lifetime, so host pressure cannot orphan its pages.
@@ -1429,6 +1647,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                         let entry = self.entries.get_mut(&id).unwrap();
                         entry.ticket = None;
                         if let Some(key) = key {
+                            entry.host_mirrored = true;
                             host.pin(key);
                             entry.host_mark = Some(key);
                             let mark = entry.mark.take();
@@ -2028,7 +2247,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let id = self.next_id;
         self.next_id += 1;
         self.entries.insert(id, Entry { session, tokens: snapshot_tokens.clone(), media: saved_media, kind: hit.kind, pages, mark, after,
-            meta, approximate_from, draft, last_use: self.clock, ticket: None, host_mark: Some(hit.key), identity });
+            meta, approximate_from, draft, last_use: self.clock, ticket: None, host_mark: Some(hit.key), host_mirrored: true, identity });
         self.host.as_mut().expect("promoted from the host").pin(hit.key);
         if let Some(evicted) = self.retained.bank_mut(hit.kind).insert(&snapshot_tokens, id) {
             self.evict(family, evicted)?;

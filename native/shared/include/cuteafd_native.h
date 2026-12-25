@@ -49,6 +49,8 @@ typedef enum cuteafd_device_buffer_flags_t {
   CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST = 4,
   /* One VMM range: imported display-carveout slices, then a cuMemCreate tail. */
   CUTEAFD_DEVICE_BUFFER_FLAG_CARVEOUT = 8,
+  /* Production elastic VMM slab pool (owned and torn down by cuteafd_elastic_vmm_destroy). */
+  CUTEAFD_DEVICE_BUFFER_FLAG_VMM_ELASTIC = 16,
 } cuteafd_device_buffer_flags_t;
 
 typedef enum cuteafd_host_buffer_flags_t {

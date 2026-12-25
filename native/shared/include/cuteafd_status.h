@@ -16,6 +16,7 @@ typedef enum cuteafd_status_t {
   CUTEAFD_STATUS_NCCL_UNAVAILABLE = 8,
   CUTEAFD_STATUS_CAPTURE_REQUIRES_PREPARE = 9,
   CUTEAFD_STATUS_GRAPH_TOO_SMALL = 10,
+  CUTEAFD_STATUS_VMM_VA_HOLE_FAIL_STOP = 11,
 } cuteafd_status_t;
 
 #ifdef __cplusplus

@@ -71,6 +71,10 @@ pub(crate) struct Entry<M> {
     pub ticket: Option<StoreTicket>,
     /// Host-only mark; if the host evicts this key, restoring it is a cache miss.
     pub host_mark: Option<cuteafd_hostcache::snapshot::Key>,
+    /// True once this entry's pages have landed cleanly on the host tier (so elastic VMM
+    /// pressure evicts host-mirrored prefix entries ahead of idle sidecars and device-only
+    /// prefix entries).
+    pub host_mirrored: bool,
     /// The family's identity when the snapshot was captured: its bytes restore only into a
     /// family of the same identity, on the device and from the host.
     pub identity: cuteafd_core::PrefixIdentity,

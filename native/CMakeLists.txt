@@ -227,7 +227,7 @@ function(cuteafd_host_isa_options target isa)
   endif()
 endfunction()
 
-set(CUTEAFD_NATIVE_SOURCES shared/src/cuteafd_native.cc shared/src/remote_arena.cc)
+set(CUTEAFD_NATIVE_SOURCES shared/src/cuteafd_native.cc shared/src/remote_arena.cc shared/src/elastic_vmm.cc)
 # Headers live beside their code: shared/ and one families/<id>/ tree per
 # family. Kernels include common.h/expert_hidden.cuh and the expert family
 # sources include v41_experts.cc by name, so shared/cuda and shared/src are
