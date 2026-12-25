@@ -80,6 +80,12 @@ ASR_SIDECAR_WEIGHTS_BYTES = 1_564_852_480
 ASR_SIDECAR_KV_BYTES_PER_TOKEN = 28 * 2 * 8 * 128 * 2
 ASR_SIDECAR_WORK_BYTES = 115 * MIB
 ASR_SIDECAR_GRAPHS_BYTES = 64 * MIB
+# Exact SM121 GB10 Spark sidecar physical pricing constants (RFC §2.2, zero arbitrary margins):
+SM121_CUBLAS_INIT_BYTES = 158_674_944      # 151.32 MiB (1x per expert-native process)
+SM121_CUBLAS_THREAD_BYTES = 67_508_224     # 64.38 MiB per cuBLAS thread
+ASR_SPARK_RPC_BUFFER_BYTES = 3 * 300 * 16_000 * 4  # 57,600,000 B (54.93 MiB = 1 active + 2 queued)
+SPARK_WORKER_PROCESS_RESIDENT_BYTES = 1_596_606_464  # ~1.487 GiB (sm_121 measured process + context)
+DEFAULT_IDLE_SPARK_FREE_BYTES = 120 * GIB
 # Minimum primary KV headroom preserved on a GPU co-hosting an in-process sidecar
 # when the deployment plan does not specify an explicit tighter floor.
 MIN_PRIMARY_KV_HEADROOM_BYTES = 512 * MIB
@@ -98,6 +104,42 @@ TTS_SIDECAR_WORKSPACE_BYTES = 102_811_648
 
 def estimate_tts_sidecar_bytes() -> int:
     return TTS_SIDECAR_WEIGHTS_BYTES + TTS_SIDECAR_KV_BYTES + TTS_SIDECAR_WORKSPACE_BYTES
+
+
+def sm121_page_table_bytes(backing_bytes: int) -> int:
+    return ((backing_bytes + 4095) // 4096) * 48
+
+
+def price_spark_asr_bytes(
+    native_ledger_bytes: int,
+    *,
+    has_existing_worker: bool,
+    has_blas: bool,
+) -> dict[str, int]:
+    page_tables = sm121_page_table_bytes(native_ledger_bytes)
+    blas_thread = SM121_CUBLAS_THREAD_BYTES
+    blas_init = 0 if has_blas else SM121_CUBLAS_INIT_BYTES
+    rpc_buffers = ASR_SPARK_RPC_BUFFER_BYTES
+    process_resident = 0 if has_existing_worker else SPARK_WORKER_PROCESS_RESIDENT_BYTES
+    total = (
+        native_ledger_bytes
+        + page_tables
+        + blas_thread
+        + blas_init
+        + rpc_buffers
+        + process_resident
+    )
+    return {
+        "native_ledger_bytes": native_ledger_bytes,
+        "page_table_bytes": page_tables,
+        "blas_thread_bytes": blas_thread,
+        "blas_init_bytes": blas_init,
+        "blas_bytes": blas_thread + blas_init,
+        "rpc_buffer_bytes": rpc_buffers,
+        "process_resident_bytes": process_resident,
+        "post_context_bytes": total - process_resident,
+        "total_bytes": total,
+    }
 
 
 def estimate_asr_sidecar_bytes(
@@ -209,7 +251,13 @@ def parse_args() -> argparse.Namespace:
                          help="sidecar engine kind: lfm3 (default), asr (Qwen3-ASR), or tts (Qwen3-TTS-0.6B)")
     sidecar.add_argument("--uuids", required=True, help="selected primary coordinator GPU UUIDs, logical order")
     sidecar.add_argument("--deployment", required=True, help="primary deployment plan JSON file")
-    sidecar.add_argument("--gpu", default="auto", help="SIDECAR_*_GPU: auto, rtx, rtx:0 or rtx:1")
+    sidecar.add_argument("--sidecar-device", default="auto",
+                         choices=("auto", "rtx", "spark", "spark-idle"),
+                         help="global SIDECAR_DEVICE policy (default: auto)")
+    sidecar.add_argument("--gpu", default="auto",
+                         help="SIDECAR_*_GPU: auto, rtx, rtx:0, rtx:1, spark, or spark:0..7")
+    sidecar.add_argument("--configured-sparks", type=int, default=0,
+                         help="number of configured serving Sparks (0..8) available to the launch")
     sidecar.add_argument("--pool-tokens", type=int, default=None)
     sidecar.add_argument("--max-concurrent", type=int, default=8)
     sidecar.add_argument("--no-decode-graphs", action="store_true")
@@ -496,14 +544,18 @@ def admit(args: argparse.Namespace) -> None:
 
 
 def sidecar_admit(args: argparse.Namespace) -> dict:
-    """Verify an in-process sidecar (LFM3, Qwen3-ASR, or Qwen3-TTS) fits beside
-    the primary model's fixed owners, any already-admitted co-resident sidecars,
-    and minimum KV headroom on a selected coordinator RTX GPU."""
+    """Resolve Spark-first or coordinator RTX placement for an opt-in sidecar
+    (LFM3, Qwen3-ASR, or Qwen3-TTS) following the locked deterministic rules
+    (`plan/sidecar.rs` / RFC §3.2)."""
     kind = getattr(args, "kind", "lfm3")
+    device_policy = (getattr(args, "sidecar_device", "auto") or "auto").strip()
+    if device_policy not in ("auto", "rtx", "spark", "spark-idle"):
+        raise SelectionError(
+            f"SIDECAR_DEVICE={device_policy} is invalid; expected auto, rtx, spark, or spark-idle"
+        )
     if kind == "asr":
         gpu_key = "SIDECAR_ASR_GPU"
         label = "Qwen3-ASR"
-        spark_msg = "Qwen3-ASR has no SM121 Spark kernels yet; use auto, rtx, rtx:0 or rtx:1"
         remediation = "reduce SIDECAR_ASR_POOL_TOKENS or disable SIDECAR_ASR"
         pool_tokens = 8_192 if args.pool_tokens is None else args.pool_tokens
         sidecar_bytes = estimate_asr_sidecar_bytes(
@@ -513,13 +565,11 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
     elif kind == "tts":
         gpu_key = "SIDECAR_TTS_GPU"
         label = "Qwen3-TTS"
-        spark_msg = "Qwen3-TTS sidecar runs on coordinator RTX GPUs only; use auto, rtx, rtx:0 or rtx:1"
         remediation = "disable SIDECAR_TTS or move to a GPU with more headroom"
         sidecar_bytes = estimate_tts_sidecar_bytes()
     else:
         gpu_key = "SIDECAR_LFM3_GPU"
         label = "LFM3"
-        spark_msg = "LFM3 has no SM121 Spark kernels yet; use auto, rtx, rtx:0 or rtx:1"
         remediation = "reduce SIDECAR_LFM3_POOL_TOKENS or disable SIDECAR_LFM3"
         pool_tokens = 131_072 if args.pool_tokens is None else args.pool_tokens
         sidecar_bytes = estimate_lfm3_sidecar_bytes(
@@ -529,14 +579,167 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         )
 
     placement = (args.gpu or "auto").strip()
-    if placement.startswith("spark"):
-        raise SelectionError(f"{gpu_key}={placement} is unsupported: {spark_msg}")
-    if placement in ("auto", "rtx"):
-        pinned_rank: int | None = None
+    pinned_spark_rank: int | None = None
+    pinned_rtx_rank: int | None = None
+    if placement == "auto":
+        effective = device_policy if kind == "asr" else ("rtx" if device_policy == "auto" else device_policy)
+    elif placement == "rtx":
+        effective = "rtx"
     elif re.fullmatch(r"rtx:[01]", placement):
-        pinned_rank = int(placement.split(":", 1)[1])
+        effective = "rtx-pin"
+        pinned_rtx_rank = int(placement.split(":", 1)[1])
+    elif placement == "spark":
+        effective = "spark"
+    elif re.fullmatch(r"spark:[0-7]", placement):
+        effective = "spark-pin"
+        pinned_spark_rank = int(placement.split(":", 1)[1])
     else:
-        raise SelectionError(f"{gpu_key}={placement} is invalid; expected auto, rtx, rtx:0 or rtx:1")
+        if kind == "asr":
+            raise SelectionError(
+                f"{gpu_key}={placement} is invalid; expected auto, rtx, rtx:0, rtx:1, spark, or spark:0..7"
+            )
+        raise SelectionError(
+            f"{gpu_key}={placement} is invalid; expected auto, rtx, rtx:0 or rtx:1"
+        )
+
+    if kind == "lfm3" and effective in ("spark", "spark-idle", "spark-pin"):
+        raise SelectionError(
+            f"{gpu_key}={placement} (SIDECAR_DEVICE={device_policy}) is unsupported: "
+            "LFM3 has no SM121 Spark kernels yet (Phase B / PR 2c); use auto, rtx, rtx:0 or rtx:1"
+        )
+    if kind == "tts" and effective in ("spark", "spark-idle", "spark-pin"):
+        raise SelectionError(
+            f"{gpu_key}={placement} (SIDECAR_DEVICE={device_policy}) is unsupported: "
+            "Qwen3-TTS sidecar runs on coordinator RTX GPUs only; use auto, rtx, rtx:0 or rtx:1"
+        )
+
+    try:
+        with open(args.deployment) as stream:
+            deployment = json.load(stream)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise SelectionError(f"the primary deployment plan names no coordinator memory layout: {error}") from error
+
+    # --- Spark placement attempt for SM121-capable sidecars (Qwen3-ASR) ---
+    if kind == "asr" and effective in ("auto", "spark", "spark-idle", "spark-pin"):
+        spark_roles_list = deployment.get("spark_roles") or []
+        role_by_rank = {int(r["rank"]): r for r in spark_roles_list if "rank" in r}
+        spark_devices = {
+            int(d["index"]): d
+            for d in (deployment.get("memory_layout", {}).get("devices") or [])
+            if d.get("kind") == "spark" and "index" in d
+        }
+        configured_sparks = max(
+            int(getattr(args, "configured_sparks", 0) or 0),
+            int(deployment.get("spark_ranks") or 0),
+            int(deployment.get("spark_expert_world") or 0),
+            (max(role_by_rank) + 1) if role_by_rank else 0,
+            (max(spark_devices) + 1) if spark_devices else 0,
+        )
+        spark_candidates = []
+        for rank in range(configured_sparks):
+            role = role_by_rank.get(rank, {})
+            has_experts = bool(role.get("experts")) or (
+                not role_by_rank and rank < int(deployment.get("spark_expert_world") or 0)
+            )
+            has_engram = bool(role.get("engram"))
+            has_media = bool(role.get("encoder")) or bool(role.get("audio_encoder"))
+            has_drafter = bool(role.get("drafter"))
+            sidecar_count = len(role.get("sidecars") or [])
+            is_idle = (not has_experts) and (not has_engram)
+            has_worker = has_experts or has_engram or has_media or has_drafter or (sidecar_count > 0)
+            has_blas = has_media or (sidecar_count > 0)
+            dev = spark_devices.get(rank)
+            if dev is not None:
+                budget = int(dev.get("worker_budget_bytes") or dev.get("capacity_bytes") or DEFAULT_IDLE_SPARK_FREE_BYTES)
+                used = sum(int(item.get("bytes") or 0) for item in (dev.get("items") or []))
+                free_bytes = max(0, budget - used)
+            else:
+                free_bytes = DEFAULT_IDLE_SPARK_FREE_BYTES
+            spark_candidates.append({
+                "rank": rank,
+                "is_idle": is_idle,
+                "has_worker": has_worker,
+                "has_media": has_media,
+                "has_blas": has_blas,
+                "sidecar_count": sidecar_count,
+                "free_bytes": free_bytes,
+            })
+
+        idle_only = effective in ("auto", "spark-idle")
+        if effective == "spark-pin":
+            assert pinned_spark_rank is not None
+            matching = [c for c in spark_candidates if c["rank"] == pinned_spark_rank]
+            if not matching:
+                raise SelectionError(
+                    f"SIDECAR_ASR_GPU=spark:{pinned_spark_rank} requested rank {pinned_spark_rank}, "
+                    f"but only {configured_sparks} Spark rank(s) are configured"
+                )
+            eligible = matching
+        else:
+            eligible = [c for c in spark_candidates if (not idle_only) or c["is_idle"]]
+            # RFC §3.2 fixed deterministic rank order (`remaining_free` is NEVER a sort key!):
+            eligible.sort(key=lambda c: (not c["is_idle"], c["sidecar_count"], c["has_media"], c["rank"]))
+
+        chosen_spark = None
+        chosen_price = None
+        spark_shortfalls = []
+        for cand in eligible:
+            price = price_spark_asr_bytes(
+                sidecar_bytes,
+                has_existing_worker=cand["has_worker"],
+                has_blas=cand["has_blas"],
+            )
+            if cand["free_bytes"] >= price["total_bytes"]:
+                chosen_spark = cand
+                chosen_price = price
+                break
+            shortfall = price["total_bytes"] - cand["free_bytes"]
+            spark_shortfalls.append(
+                f"spark{cand['rank']} (free {cand['free_bytes'] // MIB} MiB, "
+                f"need {math.ceil(price['total_bytes'] / MIB)} MiB, shortfall {math.ceil(shortfall / MIB)} MiB)"
+            )
+
+        if chosen_spark is not None and chosen_price is not None:
+            rank = chosen_spark["rank"]
+            sidecar_only = chosen_spark["is_idle"]
+            truly_dedicated = sidecar_only and (not chosen_spark["has_media"]) and (not chosen_spark["has_worker"])
+            reason = (
+                f"explicit pin spark:{rank}"
+                if effective == "spark-pin"
+                else (
+                    f"idle Spark spark{rank} (--sidecar-only, 0 primary expert interference)"
+                    if chosen_spark["is_idle"]
+                    else f"shared expert Spark spark{rank} (explicit SIDECAR_DEVICE=spark / override)"
+                )
+            )
+            return {
+                "kind": "asr",
+                "placement": "spark",
+                "spark_rank": rank,
+                "idle_spark": chosen_spark["is_idle"],
+                "sidecar_only": sidecar_only,
+                "truly_dedicated": truly_dedicated,
+                "native_ledger_bytes": chosen_price["native_ledger_bytes"],
+                "page_table_bytes": chosen_price["page_table_bytes"],
+                "blas_bytes": chosen_price["blas_bytes"],
+                "rpc_buffer_bytes": chosen_price["rpc_buffer_bytes"],
+                "process_resident_bytes": chosen_price["process_resident_bytes"],
+                "deduction_bytes": chosen_price["post_context_bytes"],
+                "estimated_bytes": chosen_price["total_bytes"],
+                "primary_kv_delta_bytes": 0,
+                "reason": reason,
+            }
+
+        if effective != "auto":
+            detail = "; ".join(spark_shortfalls) if spark_shortfalls else (
+                "no idle/non-expert Spark ranks configured"
+                if idle_only
+                else "no Spark ranks configured"
+            )
+            raise SelectionError(
+                f"Qwen3-ASR cannot be placed on Spark ({gpu_key}={placement}, SIDECAR_DEVICE={device_policy}): {detail}"
+            )
+        # `auto` with no eligible idle Spark falls back cleanly to coordinator RTX below!
 
     reserved_by_rank: dict[int, int] = {}
     for entry in getattr(args, "reserved_bytes", []) or []:
@@ -555,15 +758,13 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         selected.append(found[0])
     if not selected:
         raise SelectionError("no coordinator RTX GPUs selected for sidecar admission")
-    if pinned_rank is not None and pinned_rank >= len(selected):
+    if pinned_rtx_rank is not None and pinned_rtx_rank >= len(selected):
         raise SelectionError(
-            f"{gpu_key}={placement} requests logical GPU {pinned_rank}, "
+            f"{gpu_key}={placement} requests logical GPU {pinned_rtx_rank}, "
             f"but only {len(selected)} coordinator RTX GPU(s) are selected"
         )
 
     try:
-        with open(args.deployment) as stream:
-            deployment = json.load(stream)
         flexible = {"kv"} | ({"experts"} if deployment.get("spark_expert_world") else set())
         devices = sorted(
             (device for device in deployment["memory_layout"]["devices"] if device["kind"] == "rtx"),
@@ -585,7 +786,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
             f"the primary deployment plans {len(fixed_per_rank)} coordinator GPU(s) for {len(selected)} selected"
         )
 
-    candidate_ranks = [pinned_rank] if pinned_rank is not None else list(range(len(selected)))
+    candidate_ranks = [pinned_rtx_rank] if pinned_rtx_rank is not None else list(range(len(selected)))
     min_kv = max(0, int(args.min_primary_kv_bytes))
     evaluated = []
     reasons = []
@@ -629,12 +830,15 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
     _has_reserved, remaining, logical, gpu, headroom = evaluated[0]
     return {
         "kind": kind,
+        "placement": "rtx",
         "logical_device": logical,
         "gpu_index": gpu.index,
         "gpu_uuid": gpu.uuid,
         "estimated_bytes": sidecar_bytes,
         "primary_kv_headroom_bytes": headroom,
         "remaining_primary_kv_bytes": remaining,
+        "primary_kv_delta_bytes": max(0, kv_per_rank[logical] - remaining),
+        "reason": f"coordinator rtx:{logical}",
     }
 
 

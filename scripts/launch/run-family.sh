@@ -849,20 +849,83 @@ if ((${#sidecar_mount_args[@]})); then
 fi
 }
 
-# Opt-in in-process sidecars (`SIDECAR_LFM3`, `SIDECAR_ASR`, and/or `SIDECAR_TTS`; default off -> zero args, zero overhead).
-# Resolves snapshots & aliases, refuses unsupported Spark placement or self-sidecar on lfm3,
-# and verifies coordinator VRAM headroom alongside the primary deployment plan (accounting for
-# cumulative headroom when multiple sidecars coexist) before any container starts (including --dry-run).
+# Opt-in sidecars (`SIDECAR_LFM3`, `SIDECAR_ASR`, and/or `SIDECAR_TTS`; default off -> zero args, zero overhead).
+# Resolves snapshots, `SIDECAR_DEVICE` (`auto|rtx|spark|spark-idle`), and aliases, refuses
+# unsupported Spark placement (LFM3 Phase A -> PR 2c, TTS RTX-only) or self-sidecar on lfm3,
+# and verifies Spark/RTX physical headroom alongside the primary deployment plan before any container starts.
 sidecar_api_args=()
 sidecar_mount_args=()
 sidecar_summary=""
 sidecar_tts_summary=""
+sidecar_spark_asr_rank=""
+sidecar_spark_asr_port=""
+sidecar_spark_asr_lane=""
+sidecar_spark_asr_host=""
+sidecar_spark_asr_plan_hash=""
+sidecar_spark_asr_snapshot=""
+sidecar_spark_asr_snapshot_rel=""
+sidecar_spark_asr_model_id=""
+sidecar_spark_asr_pool=""
+sidecar_spark_asr_max_new=""
+sidecar_spark_asr_sidecar_only=0
+sidecar_spark_asr_dedicated=0
+sidecar_spark_asr_auth_file=""
+sidecar_spark_asr_auth_dir=""
+sidecar_spark_asr_remote_auth_file=""
+
+shared_sidecar_prepare_auth_file() {
+  [[ -n "$sidecar_spark_asr_rank" ]] || return 0
+  local host="$sidecar_spark_asr_host"
+  local auth_root="${TMPDIR:-/tmp}"
+  sidecar_spark_asr_auth_dir="$(umask 077 && mktemp -d "$auth_root/cuteafd-sidecar-auth.XXXXXX")"
+  chmod 0700 "$sidecar_spark_asr_auth_dir"
+  sidecar_spark_asr_auth_file="$sidecar_spark_asr_auth_dir/auth.key"
+  (
+    umask 077
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$sidecar_spark_asr_auth_file"
+    chmod 0600 "$sidecar_spark_asr_auth_file"
+  )
+  sidecar_mount_args+=(-v "$sidecar_spark_asr_auth_file:/run/cuteafd/sidecar/auth.key:ro")
+  local remote_dir="/tmp/cuteafd-sidecar-auth-${sidecar_spark_asr_port}"
+  sidecar_spark_asr_remote_auth_file="$remote_dir/auth.key"
+  # Stage the 32-byte secret over SSH stdin (never in remote argv or logs).
+  if declare -F release_ssh >/dev/null 2>&1; then
+    release_ssh "$host" "install -d -m 0700 '$remote_dir' && install -m 0600 /dev/stdin '$sidecar_spark_asr_remote_auth_file'" <"$sidecar_spark_asr_auth_file" ||
+      release_die "$host: failed staging 0600 CAFDSC02 sidecar auth secret"
+  else
+    ssh "$host" "install -d -m 0700 '$remote_dir' && install -m 0600 /dev/stdin '$sidecar_spark_asr_remote_auth_file'" <"$sidecar_spark_asr_auth_file" ||
+      release_die "$host: failed staging 0600 CAFDSC02 sidecar auth secret"
+  fi
+}
+
 shared_sidecar_args() {
   local primary_family="$1" deployment_json="$2" gpu_uuids_csv="$3"
+  local configured_sparks="${4:-0}" expert_port_base="${5:-9100}"
   sidecar_api_args=()
   sidecar_mount_args=()
   sidecar_summary=""
   sidecar_tts_summary=""
+  sidecar_spark_asr_rank=""
+  sidecar_spark_asr_port=""
+  sidecar_spark_asr_lane=""
+  sidecar_spark_asr_host=""
+  sidecar_spark_asr_plan_hash=""
+  sidecar_spark_asr_snapshot=""
+  sidecar_spark_asr_snapshot_rel=""
+  sidecar_spark_asr_model_id=""
+  sidecar_spark_asr_pool=""
+  sidecar_spark_asr_max_new=""
+  sidecar_spark_asr_sidecar_only=0
+  sidecar_spark_asr_dedicated=0
+  sidecar_spark_asr_auth_file=""
+  sidecar_spark_asr_auth_dir=""
+  sidecar_spark_asr_remote_auth_file=""
+
+  local sidecar_device
+  sidecar_device="$(get SIDECAR_DEVICE auto)"
+  [[ -n "$sidecar_device" ]] || sidecar_device=auto
+  release_validate_sidecar_device_value "$sidecar_device"
+
   local -a extra=() reserved_args=() summary_parts=()
   ((${dry_run_total_capacity:-0} == 0)) || extra=(--total-capacity)
 
@@ -920,9 +983,10 @@ shared_sidecar_args() {
     [[ "$lfm3_gpu_sel" == rtx:* ]] && lfm3_pinned=1
   fi
 
+  # --- 2. Parse, validate & resolve Qwen3-ASR STT sidecar (`SIDECAR_ASR`, RTX or SM121 Spark) ---
   local asr_enabled=0 asr_pinned=0
   local asr_pool="" asr_max_new="" asr_gpu="" asr_rev="" asr_aliases=""
-  local asr_model_id="" asr_snapshot=""
+  local asr_model_id="" asr_snapshot="" asr_snapshot_rel="" asr_is_local_path=0
   local asr_spec
   asr_spec="$(get SIDECAR_ASR "")"
   if [[ -n "$asr_spec" && "$asr_spec" != off ]]; then
@@ -945,7 +1009,7 @@ shared_sidecar_args() {
       asr_snapshot="$(release_resolve_bounded "$asr_spec")" || exit 2
       [[ -d "$asr_snapshot" ]] || release_die "SIDECAR_ASR local snapshot directory not found: $asr_spec"
       asr_model_id="$default_asr_id"
-      sidecar_mount_args+=(-v "$asr_snapshot:$asr_snapshot:ro")
+      asr_is_local_path=1
     elif [[ "$asr_spec" == */* && "$asr_spec" != *[[:space:]]* ]]; then
       asr_model_id="$asr_spec"
       if [[ -z "$asr_rev" && "$asr_model_id" == "$default_asr_id" ]]; then
@@ -962,10 +1026,10 @@ shared_sidecar_args() {
       fi
       [[ "$asr_rev" =~ ^[0-9a-f]{40,64}$ ]] ||
         release_die "resolved SIDECAR_ASR_REVISION is not 40..64 lowercase hex: $asr_rev"
-      local rel="hub/models--${asr_model_id//\//--}/snapshots/$asr_rev"
-      asr_snapshot="$(release_resolve_bounded "$hf_home/$rel")" || exit 2
+      asr_snapshot_rel="hub/models--${asr_model_id//\//--}/snapshots/$asr_rev"
+      asr_snapshot="$(release_resolve_bounded "$hf_home/$asr_snapshot_rel")" || exit 2
       [[ -d "$asr_snapshot" ]] ||
-        release_die "SIDECAR_ASR snapshot is missing: $asr_model_id@$asr_rev ($hf_home/$rel)"
+        release_die "SIDECAR_ASR snapshot is missing: $asr_model_id@$asr_rev ($hf_home/$asr_snapshot_rel)"
     fi
     [[ "$asr_gpu" == rtx:* ]] && asr_pinned=1
   fi
@@ -1023,27 +1087,22 @@ shared_sidecar_args() {
     return 0
   fi
 
-  local -a primary_gpu_uuids=()
-  if [[ -n "$gpu_uuids_csv" ]]; then
-    IFS=',' read -r -a primary_gpu_uuids <<<"$gpu_uuids_csv"
-  fi
-  if ((asr_enabled && ${#primary_gpu_uuids[@]} > 1)); then
-    release_die "SIDECAR_ASR is currently restricted to single-GPU (1xRTX) primary launches (selected ${#primary_gpu_uuids[@]} coordinator RTX GPUs); set RTX_GPUS=1 / COORDINATOR_SPLIT=off or wait for 2-card TP2 GpuTurn fairness and full-family scheduler coverage (#1572)"
-  fi
-
-  # --- Phase 2: Admit explicitly pinned (`rtx:<idx>`) sidecars BEFORE automatic (`auto`/`rtx`) ---
-  # Ensures an automatic sidecar never steals a rank pinned by another sidecar
-  # when another coordinator RTX GPU can host the automatic sidecar.
+  # --- Phase 2: Admit explicitly pinned (`spark*` / `rtx:<idx>`) sidecars BEFORE `auto`/`rtx` ---
+  # Ensures e.g. SIDECAR_LFM3_GPU=auto + SIDECAR_ASR_GPU=rtx:0 on a 2-GPU host
+  # places ASR on rank 0 first and lets LFM3 auto-select rank 1 cleanly, and lets
+  # Spark-placed ASR take 0 B RTX VRAM before LFM3/TTS compute coordinator headroom.
   local -a admit_order=()
+  if ((asr_enabled)) && [[ "$asr_gpu" == spark* ]]; then admit_order+=(asr); fi
   ((lfm3_enabled && lfm3_pinned)) && admit_order+=(lfm3)
   ((asr_enabled && asr_pinned)) && admit_order+=(asr)
   ((tts_enabled && tts_pinned)) && admit_order+=(tts)
   ((lfm3_enabled && !lfm3_pinned)) && admit_order+=(lfm3)
-  ((asr_enabled && !asr_pinned)) && admit_order+=(asr)
+  if ((asr_enabled)) && [[ "$asr_gpu" != spark* && "$asr_gpu" != rtx:* ]]; then admit_order+=(asr); fi
   ((tts_enabled && !tts_pinned)) && admit_order+=(tts)
 
   local lfm3_device="" lfm3_est_mib="" lfm3_rem_mib=""
-  local asr_device="" asr_est_mib="" asr_rem_mib=""
+  local asr_placement="" asr_device="" asr_est_mib="" asr_rem_mib=""
+  local asr_admit_json=""
   local tts_device="" tts_est_mib="" tts_rem_mib=""
   local last_rem_mib=""
   local kind
@@ -1051,7 +1110,9 @@ shared_sidecar_args() {
     if [[ "$kind" == lfm3 ]]; then
       local admit_json est_bytes
       admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
-        --kind lfm3 --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "$lfm3_gpu_sel" \
+        --kind lfm3 --uuids "$gpu_uuids_csv" --deployment /dev/stdin \
+        --sidecar-device "$sidecar_device" --gpu "$lfm3_gpu_sel" \
+        --configured-sparks "$configured_sparks" \
         --pool-tokens "$lfm3_pool" --max-concurrent "$lfm3_max_concurrent" \
         ${reserved_args[@]+"${reserved_args[@]}"} \
         ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
@@ -1062,22 +1123,28 @@ shared_sidecar_args() {
       reserved_args+=(--reserved-bytes "${lfm3_device}:${est_bytes}")
       last_rem_mib="$lfm3_rem_mib"
     elif [[ "$kind" == asr ]]; then
-      local asr_admit_json asr_est_bytes
       asr_admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
-        --kind asr --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "$asr_gpu" \
+        --kind asr --uuids "$gpu_uuids_csv" --deployment /dev/stdin \
+        --sidecar-device "$sidecar_device" --gpu "$asr_gpu" \
+        --configured-sparks "$configured_sparks" \
         --pool-tokens "$asr_pool" \
         ${reserved_args[@]+"${reserved_args[@]}"} \
         ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
-      asr_device="$(jq -er '.logical_device' <<<"$asr_admit_json")" || release_die "invalid ASR sidecar admission JSON"
-      asr_est_bytes="$(jq -er '.estimated_bytes' <<<"$asr_admit_json")"
-      asr_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$asr_admit_json")"
-      asr_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$asr_admit_json")"
-      reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
-      last_rem_mib="$asr_rem_mib"
+      asr_placement="$(jq -er '.placement // "rtx"' <<<"$asr_admit_json")" || release_die "invalid ASR sidecar admission JSON"
+      if [[ "$asr_placement" != spark ]]; then
+        local asr_est_bytes
+        asr_device="$(jq -er '.logical_device' <<<"$asr_admit_json")" || release_die "invalid ASR sidecar admission JSON"
+        asr_est_bytes="$(jq -er '.estimated_bytes' <<<"$asr_admit_json")"
+        asr_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$asr_admit_json")"
+        asr_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$asr_admit_json")"
+        reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
+        last_rem_mib="$asr_rem_mib"
+      fi
     else
       local tts_admit_json tts_est_bytes
       tts_admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
-        --kind tts --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "$tts_gpu_sel" \
+        --kind tts --uuids "$gpu_uuids_csv" --deployment /dev/stdin \
+        --sidecar-device "$sidecar_device" --gpu "$tts_gpu_sel" \
         ${reserved_args[@]+"${reserved_args[@]}"} \
         ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
       tts_device="$(jq -er '.logical_device' <<<"$tts_admit_json")" || release_die "invalid TTS sidecar admission JSON"
@@ -1089,7 +1156,17 @@ shared_sidecar_args() {
     fi
   done
 
-  # --- Phase 3: Emit deterministic sidecar flags & summaries ---
+  # --- Phase 3: Enforce in-process RTX constraints & emit deterministic sidecar flags ---
+  # PR 1 restricts IN-PROCESS coordinator RTX Qwen3-ASR to single-GPU (1xRTX) primary launches
+  # until 2-card TP2 GpuTurn fairness lands (#1572); Spark-hosted remote ASR runs over TCP CAFDSC02
+  # without touching coordinator RTX CUDA contexts and works cleanly on 2-card TP2 launches.
+  local -a primary_gpu_uuids=()
+  if [[ -n "$gpu_uuids_csv" ]]; then
+    IFS=',' read -r -a primary_gpu_uuids <<<"$gpu_uuids_csv"
+  fi
+  if ((asr_enabled)) && [[ "$asr_placement" != spark ]] && ((${#primary_gpu_uuids[@]} > 1)); then
+    release_die "SIDECAR_ASR is currently restricted to single-GPU (1xRTX) primary launches (selected ${#primary_gpu_uuids[@]} coordinator RTX GPUs); set RTX_GPUS=1 / COORDINATOR_SPLIT=off, host ASR on a Spark (SIDECAR_DEVICE=spark / SIDECAR_ASR_GPU=spark), or wait for 2-card TP2 GpuTurn fairness and full-family scheduler coverage (#1572)"
+  fi
   if ((lfm3_enabled)); then
     sidecar_api_args+=(
       --sidecar-lfm3-snapshot "$lfm3_snapshot"
@@ -1102,15 +1179,76 @@ shared_sidecar_args() {
     [[ -z "$lfm3_aliases" ]] || sidecar_api_args+=(--sidecar-lfm3-alias "$lfm3_aliases")
   fi
 
+  local asr_spark_summary=""
   if ((asr_enabled)); then
-    sidecar_api_args+=(
-      --sidecar-asr-snapshot "$asr_snapshot"
-      --sidecar-asr-model-id "$asr_model_id"
-      --sidecar-asr-device "$asr_device"
-      --sidecar-asr-pool-tokens "$asr_pool"
-      --sidecar-asr-max-new-tokens "$asr_max_new"
-    )
-    [[ -z "$asr_aliases" ]] || sidecar_api_args+=(--sidecar-asr-alias "$asr_aliases")
+    if [[ "$asr_placement" == spark ]]; then
+      local asr_rank asr_est_bytes asr_deduction_bytes asr_native_bytes asr_blas_bytes asr_reason
+      local asr_sidecar_only_flag asr_dedicated_flag
+      asr_rank="$(jq -er '.spark_rank' <<<"$asr_admit_json")"
+      asr_est_bytes="$(jq -er '.estimated_bytes' <<<"$asr_admit_json")"
+      asr_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$asr_admit_json")"
+      asr_deduction_bytes="$(jq -er '.deduction_bytes' <<<"$asr_admit_json")"
+      asr_native_bytes="$(jq -er '.native_ledger_bytes' <<<"$asr_admit_json")"
+      asr_blas_bytes="$(jq -er '.blas_bytes' <<<"$asr_admit_json")"
+      asr_reason="$(jq -er '.reason' <<<"$asr_admit_json")"
+      asr_sidecar_only_flag="$(jq -r 'if .sidecar_only then 1 else 0 end' <<<"$asr_admit_json")"
+      asr_dedicated_flag="$(jq -r 'if .truly_dedicated then 1 else 0 end' <<<"$asr_admit_json")"
+
+      local asr_lane asr_host asr_port
+      asr_host="$(get "SPARK_${asr_rank}_HOST" "")"
+      asr_lane="$(get "SPARK_${asr_rank}_LANE_A" "")"
+      [[ -n "$asr_host" && -n "$asr_lane" ]] ||
+        release_die "Spark ASR rank $asr_rank has no configured SPARK_${asr_rank}_HOST / SPARK_${asr_rank}_LANE_A"
+      if [[ "$primary_family" == deepseek_v41 ]]; then
+        asr_port=$((expert_port_base + 103))
+      else
+        asr_port=$((expert_port_base + 3))
+      fi
+      local asr_plan_hash
+      asr_plan_hash="$(printf 'cuteafd-sidecar-plan-v1\nqwen3-asr|%s|rank=%s|port=%s|pool=%s|max_new=%s|native=%s|total=%s\n' \
+        "$asr_model_id" "$asr_rank" "$asr_port" "$asr_pool" "$asr_max_new" "$asr_native_bytes" "$asr_est_bytes" \
+        | sha256sum | awk '{print $1}')"
+
+      sidecar_spark_asr_rank="$asr_rank"
+      sidecar_spark_asr_port="$asr_port"
+      sidecar_spark_asr_lane="$asr_lane"
+      sidecar_spark_asr_host="$asr_host"
+      sidecar_spark_asr_plan_hash="$asr_plan_hash"
+      sidecar_spark_asr_snapshot="$asr_snapshot"
+      sidecar_spark_asr_snapshot_rel="$asr_snapshot_rel"
+      sidecar_spark_asr_model_id="$asr_model_id"
+      sidecar_spark_asr_pool="$asr_pool"
+      sidecar_spark_asr_max_new="$asr_max_new"
+      sidecar_spark_asr_sidecar_only="$asr_sidecar_only_flag"
+      sidecar_spark_asr_dedicated="$asr_dedicated_flag"
+
+      sidecar_api_args+=(
+        --sidecar-asr-peer "${asr_lane}:${asr_port}"
+        --sidecar-asr-auth-file /run/cuteafd/sidecar/auth.key
+        --sidecar-asr-plan-hash "$asr_plan_hash"
+        --sidecar-asr-spark-rank "$asr_rank"
+        --sidecar-asr-model-id "$asr_model_id"
+        --sidecar-asr-pool-tokens "$asr_pool"
+        --sidecar-asr-max-new-tokens "$asr_max_new"
+        --sidecar-asr-deduction-bytes "$asr_deduction_bytes"
+        --sidecar-asr-native-ledger-bytes "$asr_native_bytes"
+        --sidecar-asr-blas-bytes "$asr_blas_bytes"
+        --sidecar-asr-placement-reason "$asr_reason"
+      )
+      ((asr_dedicated_flag == 0)) || sidecar_api_args+=(--sidecar-asr-dedicated)
+      [[ -z "$asr_aliases" ]] || sidecar_api_args+=(--sidecar-asr-alias "$asr_aliases")
+      asr_spark_summary="$asr_model_id on Spark rank $asr_rank ($asr_host, ${asr_lane}:${asr_port}, pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB SM121, 0 B RTX KV delta)"
+    else
+      ((asr_is_local_path == 0)) || sidecar_mount_args+=(-v "$asr_snapshot:$asr_snapshot:ro")
+      sidecar_api_args+=(
+        --sidecar-asr-snapshot "$asr_snapshot"
+        --sidecar-asr-model-id "$asr_model_id"
+        --sidecar-asr-device "$asr_device"
+        --sidecar-asr-pool-tokens "$asr_pool"
+        --sidecar-asr-max-new-tokens "$asr_max_new"
+      )
+      [[ -z "$asr_aliases" ]] || sidecar_api_args+=(--sidecar-asr-alias "$asr_aliases")
+    fi
   fi
 
   if ((tts_enabled)); then
@@ -1124,7 +1262,7 @@ shared_sidecar_args() {
     sidecar_tts_summary="$tts_model_id on logical GPU $tts_device (default_voice=$tts_default_voice, ~${tts_est_mib} MiB in-process, ~${tts_rem_mib} MiB primary KV headroom left)"
   fi
 
-  if ((lfm3_enabled && asr_enabled)) && [[ "$lfm3_device" == "$asr_device" ]]; then
+  if ((lfm3_enabled && asr_enabled)) && [[ "$asr_placement" != spark && "$lfm3_device" == "$asr_device" ]]; then
     summary_parts+=(
       "$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, ~${lfm3_est_mib} MiB in-process)"
       "$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process; ~${last_rem_mib} MiB cumulative primary KV headroom left on logical GPU $asr_device)"
@@ -1134,7 +1272,11 @@ shared_sidecar_args() {
       summary_parts+=("$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, ~${lfm3_est_mib} MiB in-process, ~${lfm3_rem_mib} MiB primary KV headroom left)")
     fi
     if ((asr_enabled)); then
-      summary_parts+=("$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process, ~${asr_rem_mib} MiB primary KV headroom left)")
+      if [[ "$asr_placement" == spark ]]; then
+        summary_parts+=("$asr_spark_summary")
+      else
+        summary_parts+=("$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process, ~${asr_rem_mib} MiB primary KV headroom left)")
+      fi
     fi
   fi
   if ((tts_enabled)); then
@@ -1145,6 +1287,9 @@ shared_sidecar_args() {
   for part in "${summary_parts[@]}"; do
     sidecar_summary+="${sidecar_summary:+; }$part"
   done
+  # Re-resolve coordinator CUDA_MODULE_LOADING now that Spark vs RTX ASR placement is final
+  # (remote Spark ASR does not run in-process on coordinator RTX and does not force EAGER).
+  shared_module_loading_args resolved
 }
 
 # CUDA_MODULE_LOADING (LAZY or EAGER; unset: the CUDA default, LAZY), coordinator
@@ -1152,19 +1297,32 @@ shared_sidecar_args() {
 # never happens behind a stream wait only the engine thread releases (a cold 5090
 # card hung in a first-shape cuBLAS draft GEMM). EAGER loads every library kernel
 # at startup instead: about 17 s and 212 MiB more on an RTX 5090.
-# When any in-process sidecar (`SIDECAR_LFM3`, `SIDECAR_ASR`, or `SIDECAR_TTS`) is
-# enabled, unset automatically defaults to EAGER so CUDA modules load before
-# primary KV sizing and never deadlock a live primary decode behind a stream wait;
-# explicit LAZY fails closed.
+# When any in-process coordinator sidecar (`SIDECAR_LFM3`, RTX `SIDECAR_ASR`, or
+# `SIDECAR_TTS`) is enabled, unset automatically defaults to EAGER so CUDA modules
+# load before primary KV sizing and never deadlock a live primary decode behind a
+# stream wait; explicit LAZY fails closed. Remote Spark ASR (`sidecar_spark_asr_rank`)
+# does not force coordinator EAGER.
 coordinator_module_loading_args=()
 shared_module_loading_args() {
+  local phase="${1:-early}"
   local mode lfm3_spec asr_spec tts_spec sidecar_active=0
   mode="$(get CUDA_MODULE_LOADING "")"
   lfm3_spec="$(get SIDECAR_LFM3 "")"
   asr_spec="$(get SIDECAR_ASR "")"
   tts_spec="$(get SIDECAR_TTS "")"
   [[ -n "$lfm3_spec" && "$lfm3_spec" != off ]] && sidecar_active=1
-  [[ -n "$asr_spec" && "$asr_spec" != off ]] && sidecar_active=1
+  if [[ -n "$asr_spec" && "$asr_spec" != off ]]; then
+    if [[ "$phase" == resolved ]]; then
+      [[ -n "$sidecar_spark_asr_rank" ]] || sidecar_active=1
+    else
+      local asr_gpu_hint sidecar_dev_hint
+      asr_gpu_hint="$(get SIDECAR_ASR_GPU auto)"
+      sidecar_dev_hint="$(get SIDECAR_DEVICE auto)"
+      if [[ "$asr_gpu_hint" != spark* && "$sidecar_dev_hint" != spark && "$sidecar_dev_hint" != spark-idle ]]; then
+        sidecar_active=1
+      fi
+    fi
+  fi
   [[ -n "$tts_spec" && "$tts_spec" != off ]] && sidecar_active=1
   coordinator_module_loading_args=()
   case "$mode" in
@@ -1790,7 +1948,27 @@ shared_probe_args
 shared_profile_args "$count_plan" "$COORDINATOR_DOCKER_INFERENCE"
 shared_graph_census_args
 shared_thermal_args
-shared_sidecar_args deepseek_v41 "$count_plan" "$gpu_uuid_csv"
+shared_sidecar_args deepseek_v41 "$count_plan" "$gpu_uuid_csv" "$SPARK_COUNT" "$EXPERT_PORT"
+v41_module_loading_args=(${coordinator_module_loading_args[@]+"${coordinator_module_loading_args[@]}"})
+if [[ -n "$sidecar_spark_asr_rank" ]]; then
+  if [[ " ${spark_worker_ranks[*]} " != *" $sidecar_spark_asr_rank "* ]]; then
+    spark_worker_ranks+=("$sidecar_spark_asr_rank")
+  fi
+  # Verify Qwen3-ASR native symbols on the assigned Spark before stopping any service (RFC §1).
+  v41_asr_check="$repo_root/scripts/launch/preflight-native-media.py"
+  v41_asr_host="${hosts[$sidecar_spark_asr_rank]}"
+  if [[ -n "$wip_slot" ]]; then
+    v41_asr_slot_path="slots/$wip_slot/spark-expert/workspace/.cuteafd-wip/libcuteafd_native.so"
+    printf -v v41_asr_cmd 'root=$(docker inspect -f %q %q 2>/dev/null || true); exec python3 - "${root:-%s}/%s" WIP qwen3-asr' \
+      '{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}' \
+      "$wip_spark_container" "$(release_remote_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}" "$v41_asr_slot_path"
+  else
+    printf -v v41_asr_cmd '%q ' docker run --rm --network none -i --entrypoint python3 "$SPARK_EXPERT_DOCKER_INFERENCE" \
+      - /opt/cuteafd/lib/libcuteafd_native.so RELEASE qwen3-asr
+  fi
+  release_ssh -T -o ConnectTimeout=10 "$v41_asr_host" "$v41_asr_cmd" <"$v41_asr_check" ||
+    release_die "$v41_asr_host lacks Qwen3-ASR native runtime symbols (before startup)"
+fi
 fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 
 if ((dry_run)); then
@@ -1818,6 +1996,7 @@ if ((dry_run)); then
   printf '%s\n' "$count_plan"
   exit 0
 fi
+shared_sidecar_prepare_auth_file
 shared_api_state "$COORDINATOR_DOCKER_INFERENCE" "${INSTANCE:-default}"
 if ((restart)); then
   if [[ -z "${restart_stopped:-}" ]]; then
@@ -1850,7 +2029,11 @@ ss -ltn "sport = :${ADDR##*:}" 2>/dev/null | tail -n +2 | grep -q . &&
   release_die "API port ${ADDR##*:} is already in use"
 for i in "${spark_worker_ranks[@]}"; do
   worker_port="$EXPERT_PORT"
-  release_spark_role_has_transport_worker "$count_plan" "$i" || worker_port=$((EXPERT_PORT + 100))
+  if [[ "$i" == "$sidecar_spark_asr_rank" ]] && ! release_spark_role_has_transport_worker "$count_plan" "$i"; then
+    worker_port="$sidecar_spark_asr_port"
+  else
+    release_spark_role_has_transport_worker "$count_plan" "$i" || worker_port=$((EXPERT_PORT + 100))
+  fi
   release_ssh "${hosts[$i]}" \
     "! ss -ltn 'sport = :$worker_port' 2>/dev/null | tail -n +2 | grep -q ." ||
     release_die "${hosts[$i]}:$worker_port is already in use; stop the development worker first"
@@ -1884,6 +2067,7 @@ cleanup() {
     release_clear_launch_identity "${INSTANCE:-}"
   fi
   cleanup_wip_ephemeral_dirs
+  [[ -z "${sidecar_spark_asr_auth_dir:-}" ]] || rm -rf "$sidecar_spark_asr_auth_dir" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'cleanup; trap - EXIT; trap - INT; kill -INT $$' INT
@@ -2053,7 +2237,7 @@ for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"; remote="${spark_prefix}-${host}-${EXPERT_PORT}"
   # ssh joins its arguments into one remote command line, which drops empty
   # arguments and shifts every later position; quote each one explicitly.
-  worker_budget="$(release_spark_role_budget "$count_plan" "$i")" || exit 1
+  worker_budget="$(release_spark_role_budget "$count_plan" "$i" 2>/dev/null || echo $((120 * 1024 * 1024 * 1024)))"
   v41_worker_layout_slot="__none__"
   if [[ -n "$wip_slot" ]]; then
     v41_worker_layout_slot="${v41_spark_wip_layout_slot[$i]:-}"
@@ -2067,6 +2251,19 @@ for i in "${spark_worker_ranks[@]}"; do
   done
   remote_args+=("$worker_encoder_rank" "$encoder_port" "$encoder_hash" "$RELEASE_MODEL_REVISION")
   if release_spark_role_has_transport_worker "$count_plan" "$i"; then remote_args+=(1); else remote_args+=(0); fi
+  # Optional Spark-hosted Qwen3-ASR sidecar args (`--sidecar-args ...`)
+  if [[ "$i" == "$sidecar_spark_asr_rank" ]]; then
+    remote_args+=(--sidecar-args
+      "${sidecar_spark_asr_lane}:${sidecar_spark_asr_port}"
+      "$sidecar_spark_asr_remote_auth_file"
+      "$sidecar_spark_asr_plan_hash"
+      "$sidecar_spark_asr_snapshot"
+      "${sidecar_spark_asr_snapshot_rel:-__local__}"
+      "$sidecar_spark_asr_model_id"
+      "$sidecar_spark_asr_pool"
+      "$sidecar_spark_asr_max_new"
+      "$sidecar_spark_asr_sidecar_only")
+  fi
   # Docker options for this worker follow a sentinel, after every positional argument:
   # PROFILE switches (absent unless set), the shared worker environment and a
   # PROFILE_SPARK rank's stop options; its profiler argv follows --profile-wrapper.
@@ -2120,7 +2317,36 @@ for ((memory_at = 1; memory_at <= $#; memory_at++)); do
 done
 profile_args=() profile_wrapper=()
 for ((profile_at = 1; profile_at <= $#; profile_at++)); do
-  [[ "${!profile_at}" != --profile-args ]] || { profile_args=("${@:profile_at+1}"); break; }
+  [[ "${!profile_at}" != --profile-args ]] || { profile_args=("${@:profile_at+1}"); set -- "${@:1:profile_at-1}"; break; }
+done
+sidecar_worker_args=() sidecar_worker_mounts=()
+for ((sc_at = 1; sc_at <= $#; sc_at++)); do
+  if [[ "${!sc_at}" == --sidecar-args ]]; then
+    sc_vals=("${@:sc_at+1}")
+    sc_listen="${sc_vals[0]}" sc_auth="${sc_vals[1]}" sc_hash="${sc_vals[2]}"
+    sc_snap="${sc_vals[3]}" sc_snap_rel="${sc_vals[4]}" sc_model="${sc_vals[5]}"
+    sc_pool="${sc_vals[6]}" sc_max_new="${sc_vals[7]}" sc_only="${sc_vals[8]}"
+    sidecar_worker_mounts+=(-e CUDA_MODULE_LOADING=EAGER -v "$sc_auth:/run/cuteafd/sidecar/auth.key:ro")
+    if [[ "$sc_snap_rel" != __local__ ]]; then
+      release_hub_mounts "$namespace_root" "$CUTEAFD_SITE_HUB" "${HF_HOME:?missing HF_HOME}" "$sc_snap_rel"
+      sc_worker_snap="$RELEASE_HUB_SNAPSHOT"
+      sidecar_worker_mounts+=("${RELEASE_HUB_MOUNTS[@]}")
+    else
+      sc_worker_snap="$sc_snap"
+      sidecar_worker_mounts+=(-v "$sc_snap:$sc_snap:ro")
+    fi
+    [[ "$sc_only" != 1 ]] || sidecar_worker_args+=(--sidecar-only)
+    sidecar_worker_args+=(
+      --sidecar-listen "$sc_listen"
+      --sidecar-auth-file /run/cuteafd/sidecar/auth.key
+      --sidecar-plan-hash "$sc_hash"
+      --sidecar-asr-snapshot "$sc_worker_snap"
+      --sidecar-asr-model-id "$sc_model"
+      --sidecar-asr-pool-tokens "$sc_pool"
+      --sidecar-asr-max-new-tokens "$sc_max_new"
+    )
+    break
+  fi
 done
 for ((profile_at = 0; profile_at < ${#profile_args[@]}; profile_at++)); do
   if [[ "${profile_args[profile_at]}" == --profile-wrapper ]]; then
@@ -2161,7 +2387,7 @@ trap 'rm -rf "$cid_dir"' EXIT
 trap 'rm_started_cid; exit 143' HUP INT TERM
 trap 'rm_started_cid; exit 141' PIPE
 run_rc=0
-docker run -d --cidfile "$cid_file" "${RELEASE_SERVING_ARGS[@]}" --name "$name" --restart no "${CUTEAFD_CDI_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband -e "CUTEAFD_RELEASE_CONFIG_SHA256=$fingerprint" -e "RUST_LOG=$rust_log" "${rdma_args[@]}" "${wip_args[@]}" ${profile_args[@]+"${profile_args[@]}"} "${worker_mounts[@]}" "$image" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd ${memory_args[@]+"${memory_args[@]}"} expertd-native --snapshot "$worker_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so "${expert_args[@]}" "${encoder_args[@]}" >/dev/null || run_rc=$?
+docker run -d --cidfile "$cid_file" "${RELEASE_SERVING_ARGS[@]}" --name "$name" --restart no "${CUTEAFD_CDI_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband -e "CUTEAFD_RELEASE_CONFIG_SHA256=$fingerprint" -e "RUST_LOG=$rust_log" "${rdma_args[@]}" "${wip_args[@]}" ${profile_args[@]+"${profile_args[@]}"} "${worker_mounts[@]}" ${sidecar_worker_mounts[@]+"${sidecar_worker_mounts[@]}"} "$image" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd ${memory_args[@]+"${memory_args[@]}"} expertd-native --snapshot "$worker_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so "${expert_args[@]}" "${encoder_args[@]}" ${sidecar_worker_args[@]+"${sidecar_worker_args[@]}"} >/dev/null || run_rc=$?
 if [[ -s "$cid_file" ]]; then
   if ! printf 'CUTEAFD_CID=%s\n' "$(tr -d '[:space:]' <"$cid_file")"; then
     rm_started_cid
@@ -2180,7 +2406,11 @@ release_managed_docker_labels "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT" "$gpu_index
 
 for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"; remote="${spark_prefix}-${host}-${EXPERT_PORT}"
-  ready_marker="$(release_spark_role_ready_marker "$count_plan" "$i")"
+  if [[ "$i" == "$sidecar_spark_asr_rank" ]] && ! release_spark_role_has_transport_worker "$count_plan" "$i"; then
+    ready_marker='sidecar-only worker ready'
+  else
+    ready_marker="$(release_spark_role_ready_marker "$count_plan" "$i")"
+  fi
   # A connect-and-close probe is an invalid selection frame and kills the worker.
   until release_ssh "$host" "test \"\$(docker inspect -f '{{.State.Status}}' '$remote' 2>/dev/null)\" = running && docker logs '$remote' 2>&1 | grep -q '$ready_marker'" 2>/dev/null; do
     ((SECONDS < deadline)) || { release_ssh "$host" "docker logs --tail 100 '$remote'" >&2 || true; release_die "$host native expert did not become ready"; }
@@ -4508,7 +4738,7 @@ audio_encoder_hash=""
   ((restart == 0)) || release_coordinator_reclaim_args "$coordinator_name"
   release_admit_coordinator_gpus "$(IFS=,; printf '%s' "${coordinator_uuids[*]}")" "$plan_json" \
     ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"}
-  shared_sidecar_args "$family" "$plan_json" "$(IFS=,; printf '%s' "${coordinator_uuids[*]}")"
+  shared_sidecar_args "$family" "$plan_json" "$(IFS=,; printf '%s' "${coordinator_uuids[*]}")" "$ranks" "$port"
   selected_ranks="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["spark_ranks"])' <<<"$plan_json")"
   if ((count_explicit)) || [[ "$backend" == local ]]; then
     ((selected_ranks <= ranks)) || release_die "planner requested more Spark ranks than configured: $selected_ranks > $ranks"
@@ -4522,6 +4752,9 @@ audio_encoder_hash=""
   # admission policy and endpoints come from the typed deployment above.
   deployment_json="$plan_json"
   release_deployment_spark_roles "$deployment_json" "$ranks"
+  if [[ -n "$sidecar_spark_asr_rank" ]] && [[ " ${spark_worker_ranks[*]} " != *" $sidecar_spark_asr_rank "* ]]; then
+    spark_worker_ranks+=("$sidecar_spark_asr_rank")
+  fi
   if ((spark_engram_world > 0)) && ! family_supports_engram_peers "$family"; then
     release_die "deployment plan requested Spark Remote Engram roles for $family, but its serve CLI does not accept --engram-peers in this build"
   fi
@@ -4830,6 +5063,7 @@ fi
 for rank in "${spark_worker_ranks[@]}"; do
   media_capabilities "$([[ " ${encoder_ranks[*]} " == *" $rank "* ]] && echo true || echo false)" \
     "$([[ " ${audio_encoder_ranks[*]} " == *" $rank "* ]] && echo true || echo false)"
+  [[ "$rank" != "$sidecar_spark_asr_rank" ]] || media_caps+=(qwen3-asr)
   ((${#media_caps[@]})) || continue
   host="$(get "SPARK_${rank}_HOST")"
   if [[ -n "$wip_slot" ]]; then
@@ -5059,6 +5293,7 @@ STAGE
     spark_wip_layout_slot[$rank]="$staged_slot"
   done
 fi
+shared_sidecar_prepare_auth_file
 generic_launched_sparks=()
 for rank in "${spark_worker_ranks[@]}"; do generic_launched_sparks+=("$(get "SPARK_${rank}_HOST")"); done
 if command -v ss >/dev/null 2>&1; then
@@ -5067,7 +5302,11 @@ if command -v ss >/dev/null 2>&1; then
   for rank in "${spark_worker_ranks[@]}"; do
     host="$(get "SPARK_${rank}_HOST")"
     worker_port="$port"
-    release_spark_role_has_transport_worker "$deployment_json" "$rank" || worker_port="$encoder_port"
+    if [[ "$rank" == "$sidecar_spark_asr_rank" ]] && ! release_spark_role_has_transport_worker "$deployment_json" "$rank"; then
+      worker_port="$sidecar_spark_asr_port"
+    else
+      release_spark_role_has_transport_worker "$deployment_json" "$rank" || worker_port="$encoder_port"
+    fi
     ssh "$host" "! ss -ltn 'sport = :$worker_port' 2>/dev/null | tail -n +2 | grep -q ." ||
       release_die "${host}:${worker_port} is already in use"
   done
@@ -5102,6 +5341,7 @@ generic_startup_cleanup() {
     release_clear_launch_identity "$instance"
   fi
   cleanup_wip_ephemeral_dirs
+  [[ -z "${sidecar_spark_asr_auth_dir:-}" ]] || rm -rf "$sidecar_spark_asr_auth_dir" 2>/dev/null || true
 }
 trap generic_startup_cleanup EXIT
 trap 'generic_startup_cleanup; trap - EXIT; trap - INT; kill -INT $$' INT
@@ -5109,8 +5349,11 @@ trap 'generic_startup_cleanup; trap - EXIT; trap - TERM; kill -TERM $$' TERM
 for rank in "${spark_worker_ranks[@]}"; do
   host="$(get "SPARK_${rank}_HOST")"
   encoder_args=""
+  sidecar_worker_args=""
+  sidecar_worker_mounts=""
+  sidecar_worker_prep=""
   encoder_flag=--encoder audio_encoder_flag=--audio-encoder
-  worker_budget="$(release_spark_role_budget "$deployment_json" "$rank")" || exit 1
+  worker_budget="$(release_spark_role_budget "$deployment_json" "$rank" 2>/dev/null || echo $((120 * 1024 * 1024 * 1024)))"
   expert_args="--rank $rank --device-budget-bytes $worker_budget"
   if release_spark_role_has_transport_worker "$deployment_json" "$rank"; then
     expert_args="--rank $rank --world $spark_transport_world --device-budget-bytes $worker_budget $spark_worker_args --listen 0.0.0.0:$port"
@@ -5127,6 +5370,19 @@ for rank in "${spark_worker_ranks[@]}"; do
       encoder_args+=" $audio_encoder_flag --audio-encoder-listen 0.0.0.0:$audio_encoder_port --audio-encoder-plan-hash $audio_encoder_hash --audio-encoder-revision $revision"
     fi
   done
+  if [[ "$rank" == "$sidecar_spark_asr_rank" ]]; then
+    local_sc_only=""
+    release_spark_role_has_transport_worker "$deployment_json" "$rank" || local_sc_only="--sidecar-only"
+    sidecar_worker_mounts=" -e CUDA_MODULE_LOADING=EAGER -v $(printf '%q' "$sidecar_spark_asr_remote_auth_file:/run/cuteafd/sidecar/auth.key:ro")"
+    if [[ -n "$sidecar_spark_asr_snapshot_rel" ]]; then
+      sidecar_worker_prep="release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$sidecar_spark_asr_snapshot_rel"); SIDECAR_ASR_SNAP=\"\$RELEASE_HUB_SNAPSHOT\"; SIDECAR_ASR_MOUNTS=(\"\${RELEASE_HUB_MOUNTS[@]}\"); "
+      sidecar_worker_mounts+=" \"\${SIDECAR_ASR_MOUNTS[@]}\""
+      sidecar_worker_args="$local_sc_only --sidecar-listen ${sidecar_spark_asr_lane}:${sidecar_spark_asr_port} --sidecar-auth-file /run/cuteafd/sidecar/auth.key --sidecar-plan-hash $sidecar_spark_asr_plan_hash --sidecar-asr-snapshot \"\$SIDECAR_ASR_SNAP\" --sidecar-asr-model-id $(printf '%q' "$sidecar_spark_asr_model_id") --sidecar-asr-pool-tokens $sidecar_spark_asr_pool --sidecar-asr-max-new-tokens $sidecar_spark_asr_max_new"
+    else
+      sidecar_worker_mounts+=" -v $(printf '%q' "$sidecar_spark_asr_snapshot:$sidecar_spark_asr_snapshot:ro")"
+      sidecar_worker_args="$local_sc_only --sidecar-listen ${sidecar_spark_asr_lane}:${sidecar_spark_asr_port} --sidecar-auth-file /run/cuteafd/sidecar/auth.key --sidecar-plan-hash $sidecar_spark_asr_plan_hash --sidecar-asr-snapshot $(printf '%q' "$sidecar_spark_asr_snapshot") --sidecar-asr-model-id $(printf '%q' "$sidecar_spark_asr_model_id") --sidecar-asr-pool-tokens $sidecar_spark_asr_pool --sidecar-asr-max-new-tokens $sidecar_spark_asr_max_new"
+    fi
+  fi
   release_profile_docker_args "$(get PROFILE)" "$(get PROFILE_DIR)" "$host" "$(get PROFILE_SPARK)"
   spark_profile_wrapper_for "$host" "$rank" "$ranks"
   RELEASE_PROFILE_ARGS+=(${spark_profile_wrapper_args[@]+"${spark_profile_wrapper_args[@]}"})
@@ -5151,11 +5407,11 @@ for rank in "${spark_worker_ranks[@]}"; do
   release_managed_docker_labels "$instance" "$addr" "$port" "" "$host"
   worker_managed_labels_str=""
   ((${#RELEASE_MANAGED_LABELS[@]} == 0)) || worker_managed_labels_str=" $(printf '%q ' "${RELEASE_MANAGED_LABELS[@]}")"
-  ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; _cid_dir=\$(mktemp -d \"\${TMPDIR:-/tmp}/cuteafd-worker-cid-XXXXXX\"); _cid_file=\"\$_cid_dir/cid\"; _rm_cid() { if [[ -s \"\$_cid_file\" ]]; then local _c; _c=\$(tr -d \"[:space:]\" <\"\$_cid_file\" 2>/dev/null || true); [[ -z \"\$_c\" ]] || docker rm -f \"\$_c\" >/dev/null 2>&1 || true; fi; rm -rf \"\$_cid_dir\"; }; trap 'rm -rf \"\$_cid_dir\"' EXIT; trap '_rm_cid; exit 143' HUP INT TERM; trap '_rm_cid; exit 141' PIPE; _run_rc=0; ${worker_prep}docker run -d --cidfile \"\$_cid_file\" --name cuteafd-spark-expert-$host-$port --restart no${worker_managed_labels_str} \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
+  ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); ${sidecar_worker_prep}release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; _cid_dir=\$(mktemp -d \"\${TMPDIR:-/tmp}/cuteafd-worker-cid-XXXXXX\"); _cid_file=\"\$_cid_dir/cid\"; _rm_cid() { if [[ -s \"\$_cid_file\" ]]; then local _c; _c=\$(tr -d \"[:space:]\" <\"\$_cid_file\" 2>/dev/null || true); [[ -z \"\$_c\" ]] || docker rm -f \"\$_c\" >/dev/null 2>&1 || true; fi; rm -rf \"\$_cid_dir\"; }; trap 'rm -rf \"\$_cid_dir\"' EXIT; trap '_rm_cid; exit 143' HUP INT TERM; trap '_rm_cid; exit 141' PIPE; _run_rc=0; ${worker_prep}docker run -d --cidfile \"\$_cid_file\" --name cuteafd-spark-expert-$host-$port --restart no${worker_managed_labels_str} \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
     --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $rank_wip_worker_args $device_map_env$worker_profile \
-    \"\${RELEASE_HUB_MOUNTS[@]}\" '$spark_image' \
+    \"\${RELEASE_HUB_MOUNTS[@]}\"${sidecar_worker_mounts} '$spark_image' \
     ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$RELEASE_HUB_SNAPSHOT\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so \
-    $expert_args $encoder_args >/dev/null || _run_rc=\$?; if [[ -s \"\$_cid_file\" ]]; then if ! printf 'CUTEAFD_CID=%s\\n' \"\$(tr -d '[:space:]' <\"\$_cid_file\")\"; then _rm_cid; exit 141; fi; fi; exit \"\$_run_rc\"" >"$generic_started_dir/rank-${rank}-${host}.cid" &
+    $expert_args $encoder_args $sidecar_worker_args >/dev/null || _run_rc=\$?; if [[ -s \"\$_cid_file\" ]]; then if ! printf 'CUTEAFD_CID=%s\\n' \"\$(tr -d '[:space:]' <\"\$_cid_file\")\"; then _rm_cid; exit 141; fi; fi; exit \"\$_run_rc\"" >"$generic_started_dir/rank-${rank}-${host}.cid" &
   generic_worker_start_pids+=("$!")
 done
 generic_worker_start_failed=0
@@ -5166,7 +5422,11 @@ for rank in "${spark_worker_ranks[@]}"; do
   host="$(get "SPARK_${rank}_HOST")"
   # A placement worker bootstraps after media admission and waits for the
   # coordinator solve before expert weights load.
-  ready_marker="$(release_spark_role_ready_marker "$deployment_json" "$rank")"
+  if [[ "$rank" == "$sidecar_spark_asr_rank" ]] && ! release_spark_role_has_transport_worker "$deployment_json" "$rank"; then
+    ready_marker='sidecar-only worker ready'
+  else
+    ready_marker="$(release_spark_role_ready_marker "$deployment_json" "$rank")"
+  fi
   ready_deadline=$((SECONDS + 900))
   until ssh "$host" "docker logs cuteafd-spark-expert-$host-$port 2>&1 | grep -q '$ready_marker'"; do
     ((SECONDS < ready_deadline)) || { echo "$host readiness timed out" >&2; exit 1; }

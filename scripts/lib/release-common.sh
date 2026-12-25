@@ -1268,7 +1268,7 @@ release_known_key() {
     SPECULATOR|SPECULATOR_MODEL_ID|SPECULATOR_MODEL_REVISION|SPECULATOR_DEPTH|DRAFT_LENGTH|SPECULATOR_FP8|SPECULATION_TRACE|TP2_DFLASH) return 0 ;;
     DRAFT_POLICY) return 0 ;;
     CUDA_MODULE_LOADING) return 0 ;; # V4.1 and GLM Flash coordinator CUDA module loading (LAZY or EAGER).
-    MAPPED_SCALE_PRELOAD_GIB|ENGRAM_WARM|ENGRAM_PLACEMENT|ENGRAM_MODEL_ID|ENGRAM_MODEL_REVISION|PREFIX_CACHE_MARK_MIB|PREFIX_POINT_BOUNDARIES|API_KEY_FILE|ENABLE_BENCH|CONSOLE_ASSETS|USAGE|EXPERT_USAGE|GATEWAY|SIDECAR_LFM3|SIDECAR_LFM3_REVISION|SIDECAR_LFM3_POOL_TOKENS|SIDECAR_LFM3_MAX_CONCURRENT|SIDECAR_LFM3_PREFILL_CHUNK|SIDECAR_LFM3_GPU|SIDECAR_LFM3_ALIAS|SIDECAR_ASR|SIDECAR_ASR_REVISION|SIDECAR_ASR_POOL_TOKENS|SIDECAR_ASR_MAX_NEW_TOKENS|SIDECAR_ASR_GPU|SIDECAR_ASR_ALIAS|SIDECAR_TTS|SIDECAR_TTS_REVISION|SIDECAR_TTS_GPU|SIDECAR_TTS_DEFAULT_VOICE|SIDECAR_TTS_ALIAS) return 0 ;;
+    MAPPED_SCALE_PRELOAD_GIB|ENGRAM_WARM|ENGRAM_PLACEMENT|ENGRAM_MODEL_ID|ENGRAM_MODEL_REVISION|PREFIX_CACHE_MARK_MIB|PREFIX_POINT_BOUNDARIES|API_KEY_FILE|ENABLE_BENCH|CONSOLE_ASSETS|USAGE|EXPERT_USAGE|GATEWAY|SIDECAR_DEVICE|SIDECAR_LFM3|SIDECAR_LFM3_REVISION|SIDECAR_LFM3_POOL_TOKENS|SIDECAR_LFM3_MAX_CONCURRENT|SIDECAR_LFM3_PREFILL_CHUNK|SIDECAR_LFM3_GPU|SIDECAR_LFM3_ALIAS|SIDECAR_ASR|SIDECAR_ASR_REVISION|SIDECAR_ASR_POOL_TOKENS|SIDECAR_ASR_MAX_NEW_TOKENS|SIDECAR_ASR_GPU|SIDECAR_ASR_ALIAS|SIDECAR_TTS|SIDECAR_TTS_REVISION|SIDECAR_TTS_GPU|SIDECAR_TTS_DEFAULT_VOICE|SIDECAR_TTS_ALIAS) return 0 ;;
     GLM5_FLASH_KDA_FP8|GLM5_FLASH_FP8_HEAD|GLM5_FLASH_KDA_SPLIT|GLM5_FLASH_PREFILL_LANES|GLM5_FLASH_PREFILL_LANE_ROWS|GLM5_FLASH_EXL3_WORKER_PATH|GLM5_FLASH_EXL3_ROUTE_DUMP|GLM5_FLASH_EXL3_ROUTE_DUMP_CALLS|GLM5_FLASH_INDEX_CACHE) return 0 ;;
     MIMO_PREFIX_DRAFT|MIMO_PREFILL_CHUNK_S|MIMO_SNAPSHOT_WAIT|QWEN4_MOE_PREFIX_DRAFT) return 0 ;;
     MIMO_WEIGHT_POLICY|MIMO_FP8_HEAD|MIMO_FP8_O_PROJ|QWEN_FP8_DECODE|QWEN_FP8_HEAD|POOL_TOKENS|PREFIX_PARTIAL|MLA_KV_CACHE|GQA_KV_CACHE|SWA_KV_CACHE|DECODE_GRAPHS|DECODE_GRAPH_BUCKETS|EXPERT_INPUT|DECODE_SHARE|L2_PREFETCH|FP8_SCALES|DRAFT_CONTEXT_WINDOW|DRAFT_CONTEXT_SLOTS|DRAFT_SEQUENCES|DRAFT_KV_CACHE|SERVED_MODEL_ID|COORDINATOR_GPUS|COORDINATOR_SPLIT|INSTANCE|WIP_INSTANCE|WIP_ROOT|FP8_PREFILL|SPARK_INTAKE|CONSOLE_TEXT|THERMAL|EXPERT_BACKEND) return 0 ;;
@@ -1580,6 +1580,13 @@ release_validate_media_placement() {
 # value-safety check stay in force while launch-only topology/readiness
 # requirements are skipped. A launch-incomplete but syntactically valid file
 # can therefore clean every host it names.
+# Shared validation for SIDECAR_DEVICE (`auto`, `rtx`, `spark`, `spark-idle`).
+release_validate_sidecar_device_value() {
+  local dev="${1:-}"
+  [[ -z "$dev" || "$dev" =~ ^(auto|rtx|spark|spark-idle)$ ]] ||
+    release_die "SIDECAR_DEVICE must be auto, rtx, spark, or spark-idle (got $dev)"
+}
+
 # Shared bounded numeric & syntax validation for SIDECAR_LFM3* keys.
 # Caps decimal digit counts BEFORE Bash arithmetic so oversized values such as
 # 18446744073709551680 cannot wrap mod 2^64 into an accepted range.
@@ -1595,7 +1602,7 @@ release_validate_sidecar_lfm3_values() {
     release_die "SIDECAR_LFM3_PREFILL_CHUNK must be in 64..4096"
   if [[ -n "$gpu_sel" ]]; then
     if [[ "$gpu_sel" == spark* ]]; then
-      release_die "SIDECAR_LFM3_GPU=$gpu_sel is unsupported: LFM3 has no SM121 Spark kernels yet; use auto, rtx, rtx:0 or rtx:1"
+      release_die "SIDECAR_LFM3_GPU=$gpu_sel is unsupported: LFM3 has no SM121 Spark kernels yet (Phase B / PR 2c); use auto, rtx, rtx:0 or rtx:1"
     fi
     [[ "$gpu_sel" =~ ^(auto|rtx(:[01])?)$ ]] ||
       release_die "SIDECAR_LFM3_GPU must be auto, rtx, rtx:0 or rtx:1"
@@ -1614,11 +1621,8 @@ release_validate_sidecar_asr_values() {
   [[ -z "$max_new_tokens" || ( "$max_new_tokens" =~ ^[1-9][0-9]{0,3}$ && max_new_tokens -ge 1 && max_new_tokens -le 4096 ) ]] ||
     release_die "SIDECAR_ASR_MAX_NEW_TOKENS must be in 1..4096"
   if [[ -n "$gpu_sel" ]]; then
-    if [[ "$gpu_sel" == spark* ]]; then
-      release_die "SIDECAR_ASR_GPU=$gpu_sel is unsupported: Qwen3-ASR has no SM121 Spark sidecar kernels yet; use auto, rtx, rtx:0 or rtx:1"
-    fi
-    [[ "$gpu_sel" =~ ^(auto|rtx(:[01])?)$ ]] ||
-      release_die "SIDECAR_ASR_GPU must be auto, rtx, rtx:0 or rtx:1"
+    [[ "$gpu_sel" =~ ^(auto|rtx(:[01])?|spark(:[0-7])?)$ ]] ||
+      release_die "SIDECAR_ASR_GPU must be auto, rtx, rtx:0, rtx:1, spark, or spark:0..7"
   fi
   [[ -z "$aliases" || "$aliases" != *[[:space:]]* ]] ||
     release_die "SIDECAR_ASR_ALIAS must not contain whitespace"
@@ -1680,6 +1684,7 @@ release_load_config() {
   HOST_CACHE_PLACEMENT=auto
   API_KEY_FILE="${API_KEY_FILE:-}"
   ENABLE_BENCH=on
+  SIDECAR_DEVICE=
   SIDECAR_LFM3=
   SIDECAR_LFM3_REVISION=
   SIDECAR_LFM3_POOL_TOKENS=
@@ -1994,6 +1999,7 @@ release_load_config() {
 
   release_validate_media_placement VISION "$VISION"
   release_validate_media_placement AUDIO "$AUDIO"
+  release_validate_sidecar_device_value "$SIDECAR_DEVICE"
   release_validate_sidecar_lfm3_values \
     "$SIDECAR_LFM3_REVISION" "$SIDECAR_LFM3_POOL_TOKENS" \
     "$SIDECAR_LFM3_MAX_CONCURRENT" "$SIDECAR_LFM3_PREFILL_CHUNK" \

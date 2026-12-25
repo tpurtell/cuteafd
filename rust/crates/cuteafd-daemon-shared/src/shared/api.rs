@@ -98,6 +98,34 @@ pub struct SidecarArgs {
     /// are always registered).
     #[arg(long = "sidecar-tts-alias", value_delimiter = ',')]
     pub tts_aliases: Vec<String>,
+    /// Remote Spark `CAFDSC02` endpoint (`<SPARK_r_LANE_A>:<sidecar_port>`) hosting Qwen3-ASR.
+    #[arg(long = "sidecar-asr-peer")]
+    pub asr_peer: Option<String>,
+    /// Path to `0600` 32-byte HMAC secret file authenticating `CAFDSC02` RPC to the Spark worker.
+    #[arg(long = "sidecar-asr-auth-file")]
+    pub asr_auth_file: Option<PathBuf>,
+    /// Deterministic 64-lowercase-hex SHA-256 sidecar placement plan hash verified on `CAFDSC02`.
+    #[arg(long = "sidecar-asr-plan-hash")]
+    pub asr_plan_hash: Option<String>,
+    /// Physical Spark rank (`0..=7`) hosting remote Qwen3-ASR.
+    #[arg(long = "sidecar-asr-spark-rank")]
+    pub asr_spark_rank: Option<usize>,
+    /// Exact SM121 total admitted sidecar deduction bytes on `asr_spark_rank`.
+    #[arg(long = "sidecar-asr-deduction-bytes")]
+    pub asr_deduction_bytes: Option<u64>,
+    /// Exact native CUDA ledger bytes for `SidecarPreweightOwner` on `asr_spark_rank`.
+    #[arg(long = "sidecar-asr-native-ledger-bytes")]
+    pub asr_native_ledger_bytes: Option<u64>,
+    /// Exact SM121 cuBLAS allowance bytes for `SidecarPreweightOwner` on `asr_spark_rank`.
+    #[arg(long = "sidecar-asr-blas-bytes")]
+    pub asr_blas_bytes: Option<u64>,
+    /// True only when the Spark rank is truly dedicated (`experts=0, engram=0, encoder=0,
+    /// audio=0, drafter=0`), enabling independent `503` + 5 s `HEALTH` restart recovery.
+    #[arg(long = "sidecar-asr-dedicated", default_value_t = false)]
+    pub asr_dedicated: bool,
+    /// Human-readable placement decision reason logged at startup and surfaced under `/v1/stats`.
+    #[arg(long = "sidecar-asr-placement-reason")]
+    pub asr_placement_reason: Option<String>,
 }
 
 impl Default for SidecarArgs {
@@ -125,25 +153,46 @@ impl Default for SidecarArgs {
             tts_device: None,
             tts_default_voice: "vivian".into(),
             tts_aliases: Vec::new(),
+            asr_peer: None,
+            asr_auth_file: None,
+            asr_plan_hash: None,
+            asr_spark_rank: None,
+            asr_deduction_bytes: None,
+            asr_native_ledger_bytes: None,
+            asr_blas_bytes: None,
+            asr_dedicated: false,
+            asr_placement_reason: None,
         }
     }
 }
 
 impl SidecarArgs {
+    pub fn enabled(&self) -> bool {
+        self.lfm3_enabled() || self.asr_enabled() || self.tts_enabled()
+    }
+
+    pub fn in_process_enabled(&self) -> bool {
+        self.lfm3_enabled() || self.asr_in_process_enabled() || self.tts_enabled()
+    }
+
     pub fn lfm3_enabled(&self) -> bool {
         self.lfm3_snapshot.is_some()
     }
 
     pub fn asr_enabled(&self) -> bool {
+        self.asr_snapshot.is_some() || self.asr_peer.is_some()
+    }
+
+    pub fn asr_in_process_enabled(&self) -> bool {
         self.asr_snapshot.is_some()
+    }
+
+    pub fn asr_remote_enabled(&self) -> bool {
+        self.asr_peer.is_some()
     }
 
     pub fn tts_enabled(&self) -> bool {
         self.tts_snapshot.is_some()
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.lfm3_enabled() || self.asr_enabled() || self.tts_enabled()
     }
 
     /// Parse configured extra aliases plus the default short alias `"lfm3"`.
@@ -311,13 +360,51 @@ impl SidecarArgs {
             lfm3_tokens = Some((canonical, aliases));
         }
 
-        if let Some(snapshot) = &self.asr_snapshot {
-            anyhow::ensure!(
-                !snapshot.as_os_str().is_empty(),
-                "--sidecar-asr-snapshot must not be empty"
-            );
-            if let Some(dev) = self.asr_device {
-                anyhow::ensure!(dev >= 0, "--sidecar-asr-device must be non-negative (got {dev})");
+        if self.asr_enabled() {
+            if let Some(peer) = &self.asr_peer {
+                anyhow::ensure!(
+                    self.asr_snapshot.is_none(),
+                    "--sidecar-asr-peer (Spark remote) and --sidecar-asr-snapshot (RTX local) are mutually exclusive"
+                );
+                anyhow::ensure!(
+                    self.asr_device.is_none(),
+                    "--sidecar-asr-device cannot be combined with Spark-hosted --sidecar-asr-peer"
+                );
+                peer.parse::<std::net::SocketAddr>().with_context(|| {
+                    format!("--sidecar-asr-peer {peer:?} must be IP:PORT")
+                })?;
+                let auth_file = self
+                    .asr_auth_file
+                    .as_ref()
+                    .context("--sidecar-asr-auth-file is required with --sidecar-asr-peer")?;
+                anyhow::ensure!(
+                    !auth_file.as_os_str().is_empty(),
+                    "--sidecar-asr-auth-file must not be empty"
+                );
+                let plan_hash = self
+                    .asr_plan_hash
+                    .as_deref()
+                    .context("--sidecar-asr-plan-hash is required with --sidecar-asr-peer")?;
+                cuteafd_transport::sidecar_rpc::parse_hex_32(plan_hash)
+                    .context("--sidecar-asr-plan-hash must be 64 hexadecimal digits")?;
+                let rank = self
+                    .asr_spark_rank
+                    .context("--sidecar-asr-spark-rank is required with --sidecar-asr-peer")?;
+                anyhow::ensure!(
+                    rank < 8,
+                    "--sidecar-asr-spark-rank must be in 0..=7 (got {rank})"
+                );
+            } else if let Some(snapshot) = &self.asr_snapshot {
+                anyhow::ensure!(
+                    !snapshot.as_os_str().is_empty(),
+                    "--sidecar-asr-snapshot must not be empty"
+                );
+                if let Some(dev) = self.asr_device {
+                    anyhow::ensure!(
+                        dev >= 0,
+                        "--sidecar-asr-device must be non-negative (got {dev})"
+                    );
+                }
             }
             anyhow::ensure!(
                 self.asr_pool_tokens >= 4_096

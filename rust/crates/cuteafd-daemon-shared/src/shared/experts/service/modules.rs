@@ -719,6 +719,7 @@ mod tests {
             fitq_slot_class: None,
             encoder: None,
             audio_encoder: None,
+            sidecars: None,
         };
 
         // Exact package selection + metadata contract checks validate `fp8-ergo/tp4-w1024` and ReLU^2,
@@ -965,6 +966,7 @@ mod tests {
             fitq_slot_class: None,
             encoder: None,
             audio_encoder: None,
+            sidecars: None,
         };
 
         // SAFETY: CPU fixture DSOs implement the static FP8 package ABI.

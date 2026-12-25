@@ -33,30 +33,260 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
         Ok(report) => tracing::info!(target: "cuteafd::fabric", rails = report.rails.use_rails, "{}", report.summary()),
         Err(error) => tracing::warn!(target: "cuteafd::fabric", "fabric discovery failed: {error:#}"),
     }
+    let snapshot_for_encoder = args.snapshot.clone();
     let encoder = if args.encoder || args.encoder_only {
+        let snap = snapshot_for_encoder
+            .as_ref()
+            .context("--snapshot is required with --encoder / --encoder-only")?;
+        let revision = args
+            .encoder_revision
+            .clone()
+            .or_else(|| snap.file_name().and_then(|s| s.to_str()).map(str::to_owned))
+            .context("encoder revision required")?;
         Some(crate::shared::vision::worker::EncoderWorkerConfig {
             listen: args.encoder_listen.clone(),
-            plan_hash: crate::shared::vision::worker::parse_plan_hash(args.encoder_plan_hash.as_deref().context("--encoder-plan-hash required")?)?,
-            revision: args.encoder_revision.clone().or_else(|| args.snapshot.file_name().and_then(|s| s.to_str()).map(str::to_owned)).context("encoder revision required")?,
+            plan_hash: crate::shared::vision::worker::parse_plan_hash(
+                args.encoder_plan_hash
+                    .as_deref()
+                    .context("--encoder-plan-hash required")?,
+            )?,
+            revision,
             max_tokens: args.encoder_max_tokens as usize,
         })
-    } else { None };
+    } else {
+        None
+    };
     let audio_encoder = if args.audio_encoder || args.audio_encoder_only {
+        let snap = snapshot_for_encoder
+            .as_ref()
+            .context("--snapshot is required with --audio-encoder / --audio-encoder-only")?;
+        let revision = args
+            .audio_encoder_revision
+            .clone()
+            .or_else(|| snap.file_name().and_then(|s| s.to_str()).map(str::to_owned))
+            .context("audio encoder revision required")?;
         Some(crate::shared::vision::worker::AudioWorkerConfig {
             listen: args.audio_encoder_listen.clone(),
-            plan_hash: crate::shared::vision::worker::parse_plan_hash(args.audio_encoder_plan_hash.as_deref().context("--audio-encoder-plan-hash required")?)?,
-            revision: args.audio_encoder_revision.clone().or_else(|| args.snapshot.file_name().and_then(|s| s.to_str()).map(str::to_owned)).context("audio encoder revision required")?,
+            plan_hash: crate::shared::vision::worker::parse_plan_hash(
+                args.audio_encoder_plan_hash
+                    .as_deref()
+                    .context("--audio-encoder-plan-hash required")?,
+            )?,
+            revision,
         })
-    } else { None };
-    if args.encoder_only || args.audio_encoder_only {
+    } else {
+        None
+    };
+    let sidecars = if args.sidecar_only || args.sidecar_asr_snapshot.is_some() {
+        let listen = args
+            .sidecar_listen
+            .clone()
+            .context("--sidecar-listen <SPARK_r_LANE_A>:<port> is required for Spark sidecars")?;
+        let auth_file = args
+            .sidecar_auth_file
+            .clone()
+            .context("--sidecar-auth-file is required for Spark sidecars")?;
+        let plan_hash = cuteafd_transport::sidecar_rpc::parse_hex_32(
+            args.sidecar_plan_hash
+                .as_deref()
+                .context("--sidecar-plan-hash is required for Spark sidecars")?,
+        )
+        .context("parsing --sidecar-plan-hash")?;
+        let asr = args.sidecar_asr_snapshot.clone().map(|asr_snapshot| {
+            let model_id = args
+                .sidecar_asr_model_id
+                .clone()
+                .or_else(|| cuteafd_api::openai::snapshot_model_id(&asr_snapshot))
+                .unwrap_or_else(|| crate::shared::qwen3_asr::DEFAULT_MODEL_ID.to_owned());
+            crate::shared::qwen3_asr::SparkAsrWorkerSpec {
+                snapshot: asr_snapshot,
+                model_id,
+                pool_tokens: args.sidecar_asr_pool_tokens,
+                max_new_tokens: args.sidecar_asr_max_new_tokens,
+            }
+        });
+        ensure!(
+            asr.is_some(),
+            "--sidecar-only requires at least one Spark sidecar snapshot (e.g. --sidecar-asr-snapshot)"
+        );
+        Some(crate::shared::qwen3_asr::SparkSidecarWorkerConfig {
+            listen,
+            auth_file,
+            plan_hash,
+            rank: args.rank as usize,
+            world: args.world as usize,
+            sidecar_only: args.sidecar_only,
+            asr,
+        })
+    } else {
+        None
+    };
+    if args.sidecar_only {
+        let sidecar_cfg = sidecars.context("--sidecar-only requires Spark sidecar configuration")?;
         return tokio::task::spawn_blocking(move || -> Result<()> {
-            let view = args.attention.select_with_manifest(&args.snapshot, args.exlr8_manifest.as_deref())?;
-            args.attention.validate_view(&view)?;
-            let (_vision, _audio, _) = crate::shared::vision::worker::start_encoders(encoder.as_ref(), audio_encoder.as_ref(),
-                &view, args.native_lib, args.device_budget_bytes as u64)?;
-            loop { thread::park(); }
-        }).await.context("encoder-only owner failed")?;
+            // SAFETY: NativeLibrary stays alive for the --sidecar-only worker's lifetime.
+            let library = Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
+            let device = library.cuda_get_device()?;
+            library.cuda_set_device(device)?;
+            library.cuda_device_synchronize()?;
+            let session_id = cuteafd_transport::worker_selection::generate_worker_session_id();
+            let info = library.cuda_device_info(device)?;
+            let sm_major = u32::try_from(info.compute_capability_major)?;
+            let sm_minor = u32::try_from(info.compute_capability_minor)?;
+            let arch = format!("sm_{sm_major}{sm_minor}");
+            let device_name = {
+                // SAFETY: native info call NUL-terminates fixed-width device name.
+                let raw = unsafe { std::ffi::CStr::from_ptr(info.name.as_ptr()) }
+                    .to_string_lossy()
+                    .trim()
+                    .to_owned();
+                if raw.is_empty() { format!("cuda:{device}") } else { raw }
+            };
+            let pre_media = library
+                .cuda_allocatable_memory_info()
+                .context("query --sidecar-only pre-media allocatable memory")?;
+
+            let mut total_reserved = 0u64;
+            let mut _vision_server = None;
+            let mut _audio_server = None;
+            if encoder.is_some() || audio_encoder.is_some() {
+                let snap = args
+                    .snapshot
+                    .as_ref()
+                    .context("--snapshot required when co-hosting vision/audio encoders on --sidecar-only")?;
+                let view = args
+                    .attention
+                    .select_with_manifest(snap, args.exlr8_manifest.as_deref())?;
+                args.attention.validate_view(&view)?;
+                let (v, a, media_reserved) = crate::shared::vision::worker::start_encoders(
+                    encoder.as_ref(),
+                    audio_encoder.as_ref(),
+                    &view,
+                    args.native_lib.clone(),
+                    args.device_budget_bytes as u64,
+                )?;
+                _vision_server = v;
+                _audio_server = a;
+                total_reserved = total_reserved
+                    .checked_add(media_reserved)
+                    .context("media reservation overflow")?;
+            }
+
+            let remaining_budget = (args.device_budget_bytes as u64)
+                .checked_sub(total_reserved)
+                .context("media reservation exceeds Spark --sidecar-only device budget")?;
+            let initial_sample = cuteafd_transport::worker_selection::PreweightMemorySample {
+                rank: sidecar_cfg.rank,
+                world: sidecar_cfg.world,
+                session_id,
+                device_id: device,
+                device_name: device_name.clone(),
+                arch: arch.clone(),
+                sm_major,
+                sm_minor,
+                phase: cuteafd_transport::worker_selection::PreweightSamplePhase::PostMediaPreweight,
+                physical_bytes: pre_media.1 as u64,
+                free_bytes: pre_media.0 as u64,
+                pre_media_free_bytes: Some(pre_media.0 as u64),
+                media_reserved_bytes: total_reserved,
+                source: format!(
+                    "live spark{} --sidecar-only preweight ({arch}, {device_name}, session={session_id:#018x})",
+                    sidecar_cfg.rank
+                ),
+            };
+            let fatal_wake = crate::shared::qwen3_asr::WorkerFatalWake::new();
+            let running = crate::shared::qwen3_asr::start_spark_sidecars(
+                &sidecar_cfg,
+                args.native_lib.clone(),
+                remaining_budget,
+                initial_sample,
+                fatal_wake.clone(),
+            )?;
+            total_reserved = total_reserved
+                .checked_add(running.reserved_bytes())
+                .context("sidecar reservation overflow")?;
+            library.release_sync_h2d_staging()?;
+            let (post_free, post_total) = library
+                .cuda_allocatable_memory_info()
+                .context("query --sidecar-only post-sidecar allocatable memory")?;
+            ensure!(
+                post_total == pre_media.1,
+                "spark{} physical capacity changed across sidecar load ({} -> {})",
+                sidecar_cfg.rank,
+                pre_media.1,
+                post_total
+            );
+            let settled_sample = cuteafd_transport::worker_selection::PreweightMemorySample {
+                rank: sidecar_cfg.rank,
+                world: sidecar_cfg.world,
+                session_id,
+                device_id: device,
+                device_name: device_name.clone(),
+                arch: arch.clone(),
+                sm_major,
+                sm_minor,
+                phase: cuteafd_transport::worker_selection::PreweightSamplePhase::PostMediaPreweight,
+                physical_bytes: post_total as u64,
+                free_bytes: post_free as u64,
+                pre_media_free_bytes: Some(pre_media.0 as u64),
+                media_reserved_bytes: total_reserved,
+                source: format!(
+                    "live spark{} --sidecar-only preweight ({arch}, {device_name}, session={session_id:#018x}, allocatable {post_free}/{post_total})",
+                    sidecar_cfg.rank
+                ),
+            };
+            running.update_preweight_sample(settled_sample);
+            let probe = running.probe_snapshot();
+            for ledger in &probe.sidecar_ledgers {
+                ensure!(
+                    ledger.other_bytes == 0,
+                    "spark{} --sidecar-only ledger {} carries forbidden nonzero other_bytes ({})",
+                    sidecar_cfg.rank,
+                    ledger.sidecar,
+                    ledger.other_bytes
+                );
+            }
+            tracing::info!(
+                rank = sidecar_cfg.rank,
+                world = sidecar_cfg.world,
+                address = %running.address(),
+                admitted_bytes = total_reserved,
+                rss_bytes = probe.process_rss_bytes,
+                other_bytes = 0u64,
+                "sidecar-only worker ready"
+            );
+            let reason = fatal_wake.wait_for_fatal();
+            anyhow::bail!("{reason}")
+        })
+        .await
+        .context("sidecar-only owner failed")?;
     }
+    if args.encoder_only || args.audio_encoder_only {
+        let snapshot = args
+            .snapshot
+            .context("--snapshot is required with --encoder-only / --audio-encoder-only")?;
+        return tokio::task::spawn_blocking(move || -> Result<()> {
+            let view = args
+                .attention
+                .select_with_manifest(&snapshot, args.exlr8_manifest.as_deref())?;
+            args.attention.validate_view(&view)?;
+            let (_vision, _audio, _) = crate::shared::vision::worker::start_encoders(
+                encoder.as_ref(),
+                audio_encoder.as_ref(),
+                &view,
+                args.native_lib,
+                args.device_budget_bytes as u64,
+            )?;
+            loop {
+                thread::park();
+            }
+        })
+        .await
+        .context("encoder-only owner failed")?;
+    }
+    let snapshot = args
+        .snapshot
+        .context("--snapshot is required for expert worker mode")?;
     if args.exlr8_manifest.is_none() {
         ensure!(
             args.exlr8_prefill_activations == crate::shared::experts::exlr8::Exlr8PrefillActivations::A16,
@@ -70,7 +300,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
         exl3_schedule: args.exl3_schedule,
         fitq_programs: None,
         fp8_package: args.fp8_package,
-        snapshot: args.snapshot,
+        snapshot,
         exlr8_manifest: args.exlr8_manifest,
         exlr8_prefill_activations: args.exlr8_prefill_activations,
         rank: args.rank as usize,
@@ -88,6 +318,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
         fitq_slot_class: None,
         encoder,
         audio_encoder,
+        sidecars,
     };
     tokio::task::spawn_blocking(move || local::run(config, &args.listen))
         .await
@@ -99,6 +330,7 @@ pub struct NativeExpertServiceConfig {
     pub attention: crate::cli::CoreViewArgs,
     pub encoder: Option<crate::shared::vision::worker::EncoderWorkerConfig>,
     pub audio_encoder: Option<crate::shared::vision::worker::AudioWorkerConfig>,
+    pub sidecars: Option<crate::shared::qwen3_asr::SparkSidecarWorkerConfig>,
     pub library: PathBuf,
     pub exl3_aot_dir: Option<PathBuf>,
     /// Decode schedule of the EXL3 exports (`m<capacity>` or, for GB10,
@@ -1564,6 +1796,7 @@ mod tests {
             fitq_slot_class: None,
             encoder: None,
             audio_encoder: None,
+            sidecars: None,
         }
     }
 
@@ -2938,6 +3171,7 @@ mod fitq2_service_tests {
             },
             encoder: None,
             audio_encoder: None,
+            sidecars: None,
             library,
             exl3_aot_dir,
             exl3_schedule: crate::shared::experts::exl3::execution::Exl3Schedule::Default,

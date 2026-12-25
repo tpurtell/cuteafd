@@ -123,15 +123,16 @@ def test_asr_sidecar_admit_footprint_and_pool_token_scaling(tmp_path: Path) -> N
     assert data_8k["estimated_bytes"] - data_4k["estimated_bytes"] == 4096 * 114_688
 
 
-def test_asr_sidecar_admit_refuses_spark_and_tracks_reserved_coexistence(tmp_path: Path) -> None:
+def test_asr_sidecar_admit_spark_placement_and_reserved_coexistence(tmp_path: Path) -> None:
     deployment = _write_deployment(tmp_path / "plan.json", [
         {"kind": "rtx", "index": 0, "items": [
             {"category": "weights", "bytes": 90 * GIB},
             {"category": "kv", "bytes": 6 * GIB},
         ]},
     ])
-    spark = _selector(
-        tmp_path / "spark",
+    # 1. Explicit spark:0 with 0 configured Sparks fails closed with clear diagnostic.
+    no_spark = _selector(
+        tmp_path / "no-spark",
         "sidecar-admit",
         "--kind", "asr",
         "--uuids", FAKE_GPU_UUIDS[0],
@@ -139,11 +140,97 @@ def test_asr_sidecar_admit_refuses_spark_and_tracks_reserved_coexistence(tmp_pat
         "--gpu", "spark:0",
         gpus=fake_gpus(1, free_mib=96 << 10),
     )
-    assert spark.returncode == 2
-    assert "SIDECAR_ASR_GPU=spark:0 is unsupported" in spark.stderr
+    assert no_spark.returncode == 2
+    assert "SIDECAR_ASR_GPU=spark:0 requested rank 0" in no_spark.stderr
 
-    # 6 GiB headroom fits ASR (~2.45 GiB) alone, but reserving 3.5 GiB for LFM3 leaves
-    # only 6 - 3.5 - 2.45 = 0.05 GiB < 512 MiB floor -> refused cleanly!
+    # 2. Idle Spark configured (`--configured-sparks 1`, 0 expert Sparks): `auto` and `spark-idle`
+    #    both select idle Spark rank 0 (`--sidecar-only`, 0 B RTX KV loss, exact 57.6M RPC cap).
+    for policy in ("auto", "spark-idle"):
+        idle = _selector(
+            tmp_path / f"idle-{policy}",
+            "sidecar-admit",
+            "--kind", "asr",
+            "--uuids", FAKE_GPU_UUIDS[0],
+            "--deployment", str(deployment),
+            "--sidecar-device", policy,
+            "--configured-sparks", "1",
+            "--gpu", "auto",
+            "--pool-tokens", "8192",
+            gpus=fake_gpus(1, free_mib=96 << 10),
+        )
+        assert idle.returncode == 0, idle.stderr
+        data = json.loads(idle.stdout)
+        assert data["placement"] == "spark"
+        assert data["spark_rank"] == 0
+        assert data["idle_spark"] is True
+        assert data["sidecar_only"] is True
+        assert data["truly_dedicated"] is True
+        assert data["rpc_buffer_bytes"] == 57_600_000
+        assert data["primary_kv_delta_bytes"] == 0
+
+    # 3. Shared expert Sparks only (S0 has vision encoder, S1 clean):
+    #    - `SIDECAR_DEVICE=spark-idle` fails closed (no idle Spark, no RTX fallback)
+    #    - `SIDECAR_DEVICE=spark` picks S1 (avoids vision-bearing S0 deterministically)
+    #    - `SIDECAR_ASR_GPU=spark:0` honors explicit pin and shares BLAS init (0 blas_init_bytes)
+    shared_dep = tmp_path / "shared_plan.json"
+    shared_dep.write_text(json.dumps({
+        "spark_ranks": 2,
+        "spark_expert_world": 2,
+        "spark_roles": [
+            {"rank": 0, "experts": True, "engram": False, "encoder": {"kind": {"kind": "spark", "rank": 0}}},
+            {"rank": 1, "experts": True, "engram": False, "encoder": None},
+        ],
+        "memory_layout": {"devices": [
+            {"kind": "rtx", "index": 0, "items": [
+                {"category": "weights", "bytes": 90 * GIB},
+                {"category": "kv", "bytes": 6 * GIB},
+            ]},
+            {"kind": "spark", "index": 0, "worker_budget_bytes": 120 * GIB, "items": [{"category": "weights", "bytes": 60 * GIB}]},
+            {"kind": "spark", "index": 1, "worker_budget_bytes": 120 * GIB, "items": [{"category": "weights", "bytes": 80 * GIB}]},
+        ]},
+    }))
+    idle_fail = _selector(
+        tmp_path / "shared-idle-fail",
+        "sidecar-admit", "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(shared_dep),
+        "--sidecar-device", "spark-idle", "--configured-sparks", "2", "--gpu", "auto",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert idle_fail.returncode == 2
+    assert "no idle/non-expert Spark" in idle_fail.stderr
+
+    # S0 has MORE free memory (60 GiB) than S1 (40 GiB), yet S1 MUST win because
+    # S0 has a media encoder and `remaining_free` is strictly a yes/no predicate, never a sort key!
+    spark_pick = _selector(
+        tmp_path / "shared-spark-pick",
+        "sidecar-admit", "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(shared_dep),
+        "--sidecar-device", "spark", "--configured-sparks", "2", "--gpu", "auto",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert spark_pick.returncode == 0, spark_pick.stderr
+    picked = json.loads(spark_pick.stdout)
+    assert picked["placement"] == "spark"
+    assert picked["spark_rank"] == 1
+    assert picked["sidecar_only"] is False
+    assert picked["truly_dedicated"] is False
+    assert picked["process_resident_bytes"] == 0
+
+    pin0 = _selector(
+        tmp_path / "shared-pin0",
+        "sidecar-admit", "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(shared_dep),
+        "--sidecar-device", "auto", "--configured-sparks", "2", "--gpu", "spark:0",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert pin0.returncode == 0, pin0.stderr
+    pin0_data = json.loads(pin0.stdout)
+    assert pin0_data["spark_rank"] == 0
+    # Shared BLAS on S0 saves SM121 cuBLAS init (158,674,944 B)!
+    assert picked["blas_bytes"] - pin0_data["blas_bytes"] == 158_674_944
+
+    # 4. 6 GiB RTX headroom fits ASR (~2.45 GiB) alone, but reserving 3.5 GiB for LFM3 leaves
+    #    only 6 - 3.5 - 2.45 = 0.05 GiB < 512 MiB floor -> refused cleanly!
     tight = _selector(
         tmp_path / "coexist-tight",
         "sidecar-admit",
@@ -166,34 +253,37 @@ def test_release_load_config_accepts_sidecar_asr_keys(tmp_path: Path) -> None:
     cfg = tmp_path / "asr.config"
     cfg.write_text(
         "MODEL_ID=LiquidAI/Test-Primary\n"
+        "SIDECAR_DEVICE=spark-idle\n"
         "SIDECAR_ASR=on\n"
         "SIDECAR_ASR_POOL_TOKENS=8192\n"
         "SIDECAR_ASR_MAX_NEW_TOKENS=512\n"
-        "SIDECAR_ASR_GPU=auto\n"
+        "SIDECAR_ASR_GPU=spark:2\n"
         "SIDECAR_ASR_ALIAS=qwen3-asr,whisper-1\n"
     )
     script = f'''set -euo pipefail
 source "{COMMON}"
 source "{FAMILY_KEYS}"
-for k in SIDECAR_ASR SIDECAR_ASR_REVISION SIDECAR_ASR_POOL_TOKENS SIDECAR_ASR_MAX_NEW_TOKENS SIDECAR_ASR_GPU SIDECAR_ASR_ALIAS; do
+for k in SIDECAR_DEVICE SIDECAR_ASR SIDECAR_ASR_REVISION SIDECAR_ASR_POOL_TOKENS SIDECAR_ASR_MAX_NEW_TOKENS SIDECAR_ASR_GPU SIDECAR_ASR_ALIAS; do
   release_known_key "$k"
 done
 release_load_config "{cfg}" stop
-printf 'OK:%s:%s:%s:%s:%s' "$SIDECAR_ASR" "$SIDECAR_ASR_POOL_TOKENS" "$SIDECAR_ASR_MAX_NEW_TOKENS" "$SIDECAR_ASR_GPU" "$SIDECAR_ASR_ALIAS"
+printf 'OK:%s:%s:%s:%s:%s:%s' "$SIDECAR_DEVICE" "$SIDECAR_ASR" "$SIDECAR_ASR_POOL_TOKENS" "$SIDECAR_ASR_MAX_NEW_TOKENS" "$SIDECAR_ASR_GPU" "$SIDECAR_ASR_ALIAS"
 '''
     res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
-    assert res.stdout == "OK:on:8192:512:auto:qwen3-asr,whisper-1"
+    assert res.stdout == "OK:spark-idle:on:8192:512:spark:2:qwen3-asr,whisper-1"
 
 
 @pytest.mark.parametrize("bad_line,expected_err", [
+    ("SIDECAR_DEVICE=cpu", "auto, rtx, spark, or spark-idle"),
     ("SIDECAR_ASR_POOL_TOKENS=2048", "4096..65536"),
     ("SIDECAR_ASR_POOL_TOKENS=8200", "multiple of 64"),
     ("SIDECAR_ASR_POOL_TOKENS=18446744073709551680", "4096..65536"),
     ("SIDECAR_ASR_MAX_NEW_TOKENS=0", "1..4096"),
     ("SIDECAR_ASR_MAX_NEW_TOKENS=5000", "1..4096"),
-    ("SIDECAR_ASR_GPU=spark:0", "no SM121 Spark sidecar kernels yet"),
-    ("SIDECAR_ASR_GPU=rtx:2", "auto, rtx, rtx:0 or rtx:1"),
+    ("SIDECAR_ASR_GPU=spark:8", "spark:0..7"),
+    ("SIDECAR_ASR_GPU=rtx:2", "spark:0..7"),
+    ("SIDECAR_LFM3_GPU=spark:0", "PR 2c"),
     ("SIDECAR_ASR_REVISION=badsha", "40..64 lowercase hex"),
     ("SIDECAR_ASR_ALIAS=whisper-1 bad", "whitespace"),
 ])
@@ -400,3 +490,68 @@ def test_sidecar_asr_v41_1gpu_forwards_flags_and_changes_fingerprint(tmp_path: P
     off_fp = next(a for a in off_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
     on_fp = next(a for a in on_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
     assert off_fp != on_fp
+
+
+def test_preflight_native_media_declares_qwen3_asr_symbols() -> None:
+    preflight = ROOT / "scripts/launch/preflight-native-media.py"
+    res = subprocess.run(
+        [sys.executable, "-c", (
+            "import importlib.util, pathlib\n"
+            f"spec = importlib.util.spec_from_file_location('p', {str(preflight)!r})\n"
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+            "assert 'qwen3-asr' in mod.REQUIRED\n"
+            "syms = set(mod.REQUIRED['qwen3-asr'][3])\n"
+            "assert 'cuteafd_qwen3_asr_audio_required' in syms\n"
+            "assert 'cuteafd_qwen3_asr_decoder_required' in syms\n"
+            "print('OK')\n"
+        )],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "OK"
+
+
+def test_sidecar_asr_spark_v41_forwards_remote_peer_and_auth_args(tmp_path: Path) -> None:
+    asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
+    sparks = "SPARK_COUNT=4\n" + "".join(
+        f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
+    )
+    base = (
+        "MODEL_REVISION=\nEXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+        "SIDECAR_DEVICE=spark\n"
+        f"SIDECAR_ASR={asr_snap}\n"
+        "SIDECAR_ASR_GPU=spark:2\n"
+        "SIDECAR_ASR_ALIAS=whisper-1\n"
+        + sparks
+    )
+    res = _family_launch_result(
+        tmp_path / "v41-spark-asr",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        base,
+        physical_gpus=(0, 1),
+        extra_args=("--wip", "sidecar"),
+    )
+    assert res.returncode == 0, res.stderr
+    argv = _extract_serve_argv(res, "serve-native")
+    # Coordinator gets remote CAFDSC02 peer/auth/plan-hash/deduction flags, NOT local --sidecar-asr-snapshot!
+    assert "--sidecar-asr-snapshot" not in argv
+    assert "--sidecar-asr-device" not in argv
+    assert argv[argv.index("--sidecar-asr-peer") + 1] == "10.0.0.3:9203"
+    assert argv[argv.index("--sidecar-asr-auth-file") + 1] == "/run/cuteafd/sidecar/auth.key"
+    assert len(argv[argv.index("--sidecar-asr-plan-hash") + 1]) == 64
+    assert argv[argv.index("--sidecar-asr-spark-rank") + 1] == "2"
+    assert argv[argv.index("--sidecar-asr-max-new-tokens") + 1] == "4096"
+    assert int(argv[argv.index("--sidecar-asr-deduction-bytes") + 1]) > 0
+    assert argv[argv.index("--sidecar-asr-alias") + 1] == "whisper-1"
+    # Coordinator does NOT run in-process ASR CUDA kernels -> no forced coordinator EAGER.
+    assert "CUDA_MODULE_LOADING=EAGER" not in argv
+    # Verify Spark rank 2 worker launch received --sidecar-args with 10.0.0.3:9203 and 4096 max_new_tokens!
+    assert "--sidecar-args" in res.stderr
+    assert "10.0.0.3:9203" in res.stderr
+    assert "/run/cuteafd/sidecar/auth.key" in res.stderr
+    # Verify run-family.sh exports CUDA_MODULE_LOADING=EAGER into Spark sidecar worker containers.
+    run_family_src = (ROOT / "scripts/launch/run-family.sh").read_text()
+    assert "sidecar_worker_mounts+=(-e CUDA_MODULE_LOADING=EAGER" in run_family_src
+    assert 'sidecar_worker_mounts=" -e CUDA_MODULE_LOADING=EAGER' in run_family_src

@@ -18,11 +18,14 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
+    net::SocketAddr,
+    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -32,6 +35,7 @@ use cuteafd_api::{
         MAX_PROMPT_BYTES,
     },
     gateway::{ErrorKind, GatewayError},
+    openai::health::HealthWitness,
     sidecar::SidecarEntry,
 };
 use cuteafd_core::DType;
@@ -41,14 +45,27 @@ use cuteafd_ffi::{
         build_audio_spec, build_decoder_spec, mel_frames_for_samples,
         output_tokens_for_mel_frames, NativeQwen3AsrAudio, NativeQwen3AsrDecoder,
         Qwen3AsrAudioLedger, Qwen3AsrAudioSpec, Qwen3AsrDecoderLedger, Qwen3AsrDecoderSpec,
-        QWEN3_ASR_AUT_LAYERS, QWEN3_ASR_DEC_LAYERS, QWEN3_ASR_DEC_PAGE_SIZE,
+        Qwen3AsrError, QWEN3_ASR_AUT_LAYERS, QWEN3_ASR_DEC_LAYERS, QWEN3_ASR_DEC_PAGE_SIZE,
         QWEN3_ASR_DEC_VOCAB, QWEN3_ASR_MAX_SAMPLES,
     },
     NativeLibrary,
 };
 use cuteafd_loader_io::{
-    media::audio::{decode_asr_16k, AudioDecodeLimits, AudioError, ASR_SAMPLE_RATE},
+    media::audio::{
+        decode_asr_16k, AudioDecodeLimits, AudioError, AudioFormat, ASR_MAX_CLIP_SAMPLES,
+        ASR_MIN_CLIP_SAMPLES, ASR_SAMPLE_RATE,
+    },
     read_safetensors_metadata, LoadedTokenizer, SafetensorsTensorMetadata,
+};
+use cuteafd_transport::{
+    sidecar_rpc::{
+        encode_hex_32, parse_hex_32, CancelPhase, SidecarAsrExecutionError, SidecarAsrRequestMeta,
+        SidecarAsrResponse, SidecarAuthSecret, SidecarCancelMetricsSnapshot, SidecarHealthResponse,
+        SidecarLedgerReport, SidecarModelMetadata, SidecarProbeResponse, SidecarRpcClient,
+        SidecarRpcClientError, SidecarRpcHandler, SidecarRpcServer, SidecarRpcServerConfig,
+        ASR_BYTE_SEMAPHORE_CAP,
+    },
+    worker_selection::PreweightMemorySample,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -60,7 +77,9 @@ use crate::shared::{
     console,
     memory_report::reconcile::{
         self, SidecarMemoryTelemetryGuard, SidecarOwnerAccounting,
+        DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES,
     },
+    placement::preweight::{self, SidecarPreweightOwner},
 };
 
 pub const DEFAULT_MODEL_ID: &str = "Qwen/Qwen3-ASR-0.6B";
@@ -784,6 +803,150 @@ pub fn asr_sidecar_owner_accounting(
     }
 }
 
+/// Validate the target CUDA device for `Qwen3-ASR-0.6B`.
+///
+/// Discrete GPUs (`integrated == 0`) are always allowed. Integrated unified-memory GPUs
+/// are allowed **only** on GB10 Spark SM121 (`(sm_major, sm_minor) == (12, 1)`) when
+/// launched in Spark sidecar mode (`allow_spark_sm121 == true`); all other integrated GPUs
+/// fail closed.
+pub fn validate_asr_cuda_device(
+    cuda_available: i32,
+    integrated: i32,
+    sm_major: i32,
+    sm_minor: i32,
+    allow_spark_sm121: bool,
+    device: i32,
+) -> Result<()> {
+    ensure!(
+        cuda_available != 0,
+        "Qwen3-ASR sidecar requires a CUDA-capable GPU (device {device} unavailable)"
+    );
+    if integrated == 0 {
+        return Ok(());
+    }
+    ensure!(
+        allow_spark_sm121 && (sm_major, sm_minor) == (12, 1),
+        "Qwen3-ASR sidecar requires a discrete CUDA GPU or SM121 GB10 Spark in Spark sidecar mode (device {device}: integrated={integrated}, sm={sm_major}.{sm_minor}, spark_mode={allow_spark_sm121})"
+    );
+    Ok(())
+}
+
+/// CPU-only audio container decode & resample to canonical `16 kHz mono f32le` PCM
+/// (`<= 4,800,000` samples = `<= 19,200,000 B`).
+///
+/// For Spark-hosted ASR, this runs strictly on the coordinator (`raptor`) BEFORE opening
+/// `CAFDSC02` so zero `256 MiB` multi-channel source PCM ever touches Spark UMA (RFC §2.2/§4.2).
+pub fn decode_audio_to_16k_mono(
+    audio_bytes: &[u8],
+    format: AudioFormat,
+) -> std::result::Result<Vec<f32>, GatewayError> {
+    let pcm_16k = match catch_unwind(AssertUnwindSafe(|| {
+        decode_asr_16k(audio_bytes, format, AudioDecodeLimits::default())
+    })) {
+        Ok(Ok(pcm)) => pcm,
+        Ok(Err(AudioError::TooLong)) => {
+            return Err(GatewayError::invalid(
+                "audio clip exceeds 300 second unsplit ASR limit",
+            ));
+        }
+        Ok(Err(other)) => return Err(GatewayError::invalid(other.to_string())),
+        Err(_) => {
+            tracing::warn!(
+                ?format,
+                "ASR CPU audio decoder panicked on client upload; rejecting request with HTTP 400"
+            );
+            return Err(GatewayError::invalid(
+                "malformed or unsupported audio payload",
+            ));
+        }
+    };
+    if pcm_16k.len() < ASR_MIN_CLIP_SAMPLES {
+        return Err(GatewayError::invalid(format!(
+            "audio clip too short ({} samples at 16 kHz; minimum {ASR_MIN_CLIP_SAMPLES})",
+            pcm_16k.len()
+        )));
+    }
+    if pcm_16k.len() > ASR_MAX_CLIP_SAMPLES {
+        return Err(GatewayError::invalid(
+            "audio clip exceeds 300 second unsplit ASR limit",
+        ));
+    }
+    Ok(pcm_16k)
+}
+
+/// Shared worker-level fatal wake handle so a sticky CUDA context fault (`700, 709, 710, 714-719`)
+/// inside a co-hosted Spark sidecar wakes even an idle expert loop or `--sidecar-only` worker
+/// immediately instead of hanging (RFC §5.1).
+#[derive(Clone, Default)]
+pub struct WorkerFatalWake {
+    triggered: Arc<AtomicBool>,
+    reason: Arc<Mutex<Option<String>>>,
+    cond: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl WorkerFatalWake {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify_fatal(&self, reason: impl Into<String>) {
+        let msg = reason.into();
+        {
+            let mut slot = self.reason.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(msg);
+            }
+        }
+        self.triggered.store(true, Ordering::Release);
+        let (lock, cv) = &*self.cond;
+        let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *flag = true;
+        cv.notify_all();
+    }
+
+    pub fn is_fatal(&self) -> bool {
+        self.triggered.load(Ordering::Acquire)
+    }
+
+    pub fn reason(&self) -> Option<String> {
+        self.reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn check_fatal(&self) -> Result<()> {
+        if self.triggered.load(Ordering::Acquire) {
+            let reason = self
+                .reason()
+                .unwrap_or_else(|| "fatal sticky CUDA fault in co-hosted Spark sidecar".into());
+            bail!("{reason}");
+        }
+        Ok(())
+    }
+
+    /// Block until `notify_fatal()` fires (used by `--sidecar-only` worker main thread).
+    pub fn wait_for_fatal(&self) -> String {
+        let (lock, cv) = &*self.cond;
+        let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*flag {
+            flag = cv.wait(flag).unwrap_or_else(|e| e.into_inner());
+        }
+        self.reason()
+            .unwrap_or_else(|| "fatal sticky CUDA fault in Spark sidecar worker".into())
+    }
+}
+
+fn current_process_rss_bytes() -> u64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    let Some(line) = status.lines().find_map(|l| l.strip_prefix("VmRSS:")) else {
+        return 0;
+    };
+    let Some(kib) = line.split_whitespace().next().and_then(|t| t.parse::<u64>().ok()) else {
+        return 0;
+    };
+    kib.saturating_mul(1024)
+}
+
 /// Configuration for running `Qwen/Qwen3-ASR-0.6B` as an in-process sidecar.
 #[derive(Clone)]
 pub struct InProcessAsrSidecarSpec {
@@ -795,6 +958,9 @@ pub struct InProcessAsrSidecarSpec {
     pub pool_tokens: u32,
     pub max_new_tokens: usize,
     pub gpu_turn: Option<Arc<crate::shared::gpu_turn::GpuTurn>>,
+    /// Allow SM121 GB10 Spark unified-memory GPU for in-process qualification tests
+    /// (`false` in coordinator RTX production launches so non-discrete GPUs fail closed).
+    pub allow_spark_sm121: bool,
 }
 
 impl std::fmt::Debug for InProcessAsrSidecarSpec {
@@ -808,6 +974,7 @@ impl std::fmt::Debug for InProcessAsrSidecarSpec {
             .field("pool_tokens", &self.pool_tokens)
             .field("max_new_tokens", &self.max_new_tokens)
             .field("has_gpu_turn", &self.gpu_turn.is_some())
+            .field("allow_spark_sm121", &self.allow_spark_sm121)
             .finish()
     }
 }
@@ -833,6 +1000,7 @@ impl InProcessAsrSidecarSpec {
             pool_tokens: args.asr_pool_tokens,
             max_new_tokens: args.asr_max_new_tokens,
             gpu_turn: None,
+            allow_spark_sm121: false,
         })
     }
 
@@ -1024,11 +1192,14 @@ pub async fn spawn_in_process_asr_sidecar(
             let library = Arc::new(unsafe { NativeLibrary::load(&boot.native_lib)? });
             library.cuda_set_device(boot.device)?;
             let gpu = library.cuda_device_info(boot.device)?;
-            ensure!(
-                gpu.cuda_available != 0 && gpu.integrated == 0,
-                "Qwen3-ASR sidecar requires a discrete CUDA GPU (device {})",
-                boot.device
-            );
+            validate_asr_cuda_device(
+                gpu.cuda_available,
+                gpu.integrated,
+                gpu.compute_capability_major,
+                gpu.compute_capability_minor,
+                boot.allow_spark_sm121,
+                boot.device,
+            )?;
 
             let audio_req = NativeQwen3AsrAudio::required(&boot.native_lib, &packed.audio_spec)?;
             let dec_req = NativeQwen3AsrDecoder::required(&boot.native_lib, &packed.decoder_spec)?;
@@ -1115,7 +1286,14 @@ pub async fn spawn_in_process_asr_sidecar(
                 boot.device,
                 boot.pool_tokens,
             );
+            let total_admitted_bytes = accounting.total_bytes();
             tracing::info!(
+                sidecar = "qwen3-asr",
+                placement = "rtx",
+                rank_or_device = %format!("rtx:{}", boot.device),
+                reason = "in-process RTX sidecar",
+                bytes = total_admitted_bytes,
+                primary_kv_delta_bytes = 0u64,
                 model = %boot.model_id,
                 device = boot.device,
                 tied_weights = tied_lm_head,
@@ -1124,7 +1302,7 @@ pub async fn spawn_in_process_asr_sidecar(
                 kv_bytes = accounting.kv_bytes,
                 workspace_bytes = accounting.workspace_bytes,
                 fft_workspace_bytes = audio_ledger.fft_workspace,
-                total_mib = accounting.total_bytes() / (1 << 20),
+                total_mib = total_admitted_bytes / (1 << 20),
                 tp2_gpu_turn = boot.gpu_turn.is_some(),
                 "in-process Qwen3-ASR sidecar ready"
             );
@@ -1135,12 +1313,13 @@ pub async fn spawn_in_process_asr_sidecar(
 
             let mut logits_buf = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
             let mut rng_state: u64 = 0x517c_c1b7_2722_0a95;
+            let never_cancelled = AtomicBool::new(false);
 
             while let Some(job) = rx.blocking_recv() {
                 if job.reply.is_closed() {
                     continue;
                 }
-                let run_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let run_outcome = catch_unwind(AssertUnwindSafe(|| {
                     run_single_transcription(
                         &mut audio_rt,
                         &mut dec_rt,
@@ -1153,7 +1332,9 @@ pub async fn spawn_in_process_asr_sidecar(
                         boot.max_new_tokens,
                         boot.gpu_turn.as_deref(),
                         &job.req,
+                        &never_cancelled,
                         || job.reply.is_closed(),
+                        false,
                     )
                 }));
                 let res = match run_outcome {
@@ -1164,8 +1345,8 @@ pub async fn spawn_in_process_asr_sidecar(
                             .copied()
                             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                             .unwrap_or("unexpected panic in ASR worker");
-                        Err(AsrRunError::Fatal(anyhow::anyhow!(
-                            "ASR worker panic: {msg}"
+                        Err(AsrRunError::Recoverable(format!(
+                            "isolated ASR worker panic (sidecar healthy): {msg}"
                         )))
                     }
                 };
@@ -1188,14 +1369,28 @@ pub async fn spawn_in_process_asr_sidecar(
                             .fetch_add((out.duration_seconds * 1000.0) as u64, Ordering::Relaxed);
                         let _ = job.reply.send(Ok(out));
                     }
-                    Err(AsrRunError::Cancelled) => {
+                    Err(AsrRunError::Cancelled(_)) => {
+                        if !job.reply.is_closed() {
+                            let _ = job.reply.send(Err(GatewayError::new(
+                                ErrorKind::Overloaded,
+                                "ASR transcription cancelled",
+                            )));
+                        }
                         continue;
                     }
                     Err(AsrRunError::Client(err)) => {
                         let _ = job.reply.send(Err(err));
                     }
-                    Err(AsrRunError::Fatal(err)) => {
-                        let reason = format!("Qwen3-ASR sidecar CUDA/engine error: {err:#}");
+                    Err(AsrRunError::Recoverable(reason)) => {
+                        let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason);
+                        reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                        let _ = job.reply.send(Err(reply_err));
+                    }
+                    Err(AsrRunError::StickyCudaFault { code, detail }) => {
+                        let reason = format!(
+                            "fatal sticky CUDA fault in sidecar/qwen3-asr on rtx:{}: code {code}: {detail}",
+                            boot.device
+                        );
                         tracing::error!(
                             %reason,
                             "Qwen3-ASR sidecar faulted; marking sidecar 503 and keeping native GPU owners alive until process shutdown"
@@ -1235,15 +1430,24 @@ pub async fn spawn_in_process_asr_sidecar(
     let watcher = tokio::spawn(api::watch_sidecar_scheduler(worker, health.clone()));
     let stats_counters = Arc::clone(&counters);
     let stats_tied = Arc::clone(&tied_flag);
+    let stats_device = spec.device;
     let stats_provider: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(move || {
+        let mem = reconcile::sidecar_owners_snapshot("qwen3-asr");
+        let total_bytes = mem.get("total_bytes").and_then(Value::as_u64).unwrap_or(0);
         json!({
+            "sidecar": "qwen3-asr",
+            "placement": "rtx",
+            "rank_or_device": format!("rtx:{stats_device}"),
+            "reason": "in-process RTX sidecar",
+            "bytes": total_bytes,
+            "primary_kv_delta_bytes": 0,
             "requests": stats_counters.requests.load(Ordering::Relaxed),
             "truncated_requests": stats_counters.truncated_requests.load(Ordering::Relaxed),
             "prompt_tokens": stats_counters.prompt_tokens.load(Ordering::Relaxed),
             "output_tokens": stats_counters.output_tokens.load(Ordering::Relaxed),
             "audio_seconds": (stats_counters.audio_ms.load(Ordering::Relaxed) as f64) / 1000.0,
             "tied_weights": *stats_tied.lock().unwrap_or_else(|e| e.into_inner()),
-            "memory": reconcile::sidecar_owners_snapshot("qwen3-asr"),
+            "memory": mem,
         })
     });
 
@@ -1270,10 +1474,110 @@ pub async fn spawn_in_process_asr_sidecar(
     })
 }
 
-enum AsrRunError {
-    Cancelled,
+/// Split execution error classification for Qwen3-ASR (RFC §5.1).
+#[derive(Debug)]
+pub enum AsrRunError {
+    /// Invalid user input (HTTP 400).
     Client(GatewayError),
-    Fatal(anyhow::Error),
+    /// Request cancelled cleanly at an explicit phase boundary.
+    Cancelled(CancelPhase),
+    /// Recoverable error (HTTP 503): pre-launch allocation failure, caught panic,
+    /// or non-sticky native error — does NOT poison the worker or shared CUDA context.
+    Recoverable(String),
+    /// Sticky CUDA context fault (`700, 709, 710, 714-719`): shared context is poisoned
+    /// and the owning worker MUST quarantine (RTX) or exit fatally (Spark).
+    StickyCudaFault { code: i32, detail: String },
+}
+
+fn classify_native_error(stage: &str, err: Qwen3AsrError) -> AsrRunError {
+    if err.is_sticky_cuda_fault() {
+        let code = err.native_status_code().unwrap_or(700);
+        AsrRunError::StickyCudaFault {
+            code,
+            detail: format!("{stage} failed: {err}"),
+        }
+    } else {
+        AsrRunError::Recoverable(format!("{stage} failed (non-sticky): {err}"))
+    }
+}
+
+/// Lifetime-safe audio encoder abstraction so CPU unit tests exercise the exact same
+/// 4-phase cancellation & split fault-classification state machine as native CUDA execution
+/// while preserving `EncodedAudio<'_>` borrow checking on real CUDA owners.
+pub trait AsrAudioOps {
+    type Encoded<'a>
+    where
+        Self: 'a;
+
+    fn encode_audio(&mut self, pcm_16k: &[f32]) -> Result<Self::Encoded<'_>, Qwen3AsrError>;
+    fn encoded_token_count(encoded: &Self::Encoded<'_>) -> usize;
+}
+
+/// Lifetime-safe decoder abstraction paired with [`AsrAudioOps`].
+pub trait AsrDecoderOps<A: AsrAudioOps> {
+    fn prefill(
+        &mut self,
+        token_ids: &[u32],
+        encoded: &A::Encoded<'_>,
+        page_table: &[i32],
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<u32, Qwen3AsrError>;
+    fn decode_one(
+        &mut self,
+        token_id: u32,
+        pos: i32,
+        page_table: &[i32],
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<u32, Qwen3AsrError>;
+}
+
+impl AsrAudioOps for NativeQwen3AsrAudio {
+    type Encoded<'a> = cuteafd_ffi::qwen3_asr::EncodedAudio<'a>;
+
+    fn encode_audio(&mut self, pcm_16k: &[f32]) -> Result<Self::Encoded<'_>, Qwen3AsrError> {
+        self.encode_to_device(pcm_16k)
+    }
+
+    fn encoded_token_count(encoded: &Self::Encoded<'_>) -> usize {
+        encoded.token_count()
+    }
+}
+
+impl AsrDecoderOps<NativeQwen3AsrAudio> for NativeQwen3AsrDecoder {
+    fn prefill(
+        &mut self,
+        token_ids: &[u32],
+        encoded: &cuteafd_ffi::qwen3_asr::EncodedAudio<'_>,
+        page_table: &[i32],
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<u32, Qwen3AsrError> {
+        NativeQwen3AsrDecoder::prefill(
+            self,
+            token_ids,
+            TOKEN_AUDIO_PAD,
+            Some(encoded),
+            page_table,
+            logits_out,
+        )
+    }
+
+    fn decode_one(
+        &mut self,
+        token_id: u32,
+        pos: i32,
+        page_table: &[i32],
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<u32, Qwen3AsrError> {
+        NativeQwen3AsrDecoder::decode_one(self, token_id, pos, page_table, logits_out)
+    }
+}
+
+/// Phase-timing detail returned alongside [`TranscriptionOutput`].
+#[derive(Debug, Clone)]
+pub struct TranscriptionTimings {
+    pub encode_ms: f64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
 }
 
 fn acquire_gpu_turn(
@@ -1284,11 +1588,236 @@ fn acquire_gpu_turn(
     };
     let guard = turn.media();
     if guard.closed {
-        return Err(AsrRunError::Fatal(anyhow::anyhow!(
-            "primary TP2 GpuTurn closed or stalled"
-        )));
+        return Err(AsrRunError::Recoverable(
+            "primary TP2 GpuTurn closed or stalled".into(),
+        ));
     }
     Ok(Some(guard))
+}
+
+/// Execute one Qwen3-ASR transcription on canonical `16 kHz mono f32` PCM with explicit
+/// 4-phase cancellation checks (`Queued` before encode, `PostEncode` immediately after AuT
+/// encode, `PostPrefill` immediately after decoder prefill, and `MidDecode` before every
+/// autoregressive decode step) plus split recoverable vs sticky CUDA fault classification.
+#[allow(clippy::too_many_arguments)]
+pub fn run_single_transcription_pcm<A: AsrAudioOps, D: AsrDecoderOps<A>>(
+    audio: &mut A,
+    decoder: &mut D,
+    tokenizer: &LoadedTokenizer,
+    cfg: &Qwen3AsrCheckpointConfig,
+    page_table: &[i32],
+    logits_buf: &mut [f32],
+    rng_state: &mut u64,
+    pool_tokens: usize,
+    configured_max_new_tokens: usize,
+    gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
+    pcm_16k: &[f32],
+    language: Option<&str>,
+    prompt: Option<&str>,
+    temperature: f32,
+    cancelled: &AtomicBool,
+    extra_cancelled: impl Fn() -> bool,
+    inject_prelaunch_alloc_failure: bool,
+) -> std::result::Result<(TranscriptionOutput, TranscriptionTimings), AsrRunError> {
+    let is_cancelled = || cancelled.load(Ordering::Acquire) || extra_cancelled();
+    if is_cancelled() {
+        return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+    }
+    if inject_prelaunch_alloc_failure {
+        return Err(AsrRunError::Recoverable(
+            "injected pre-launch allocation failure (zero CUDA context corruption)".into(),
+        ));
+    }
+
+    let forced_lang = match language {
+        Some(lang) => Some(resolve_language(lang).map_err(AsrRunError::Client)?),
+        None => None,
+    };
+    if let Some(ctx) = prompt {
+        let max_prompt_bytes = MAX_PROMPT_BYTES.min(pool_tokens.saturating_mul(8));
+        if ctx.len() > max_prompt_bytes {
+            return Err(AsrRunError::Client(GatewayError::invalid(format!(
+                "ASR prompt ({} bytes) exceeds {max_prompt_bytes} byte limit",
+                ctx.len()
+            ))));
+        }
+    }
+
+    if pcm_16k.len() < ASR_MIN_CLIP_SAMPLES || pcm_16k.len() > ASR_MAX_CLIP_SAMPLES {
+        return Err(AsrRunError::Client(GatewayError::invalid(format!(
+            "canonical 16 kHz PCM length {} out of {ASR_MIN_CLIP_SAMPLES}..={ASR_MAX_CLIP_SAMPLES} range",
+            pcm_16k.len()
+        ))));
+    }
+
+    let duration_seconds = pcm_16k.len() as f64 / f64::from(ASR_SAMPLE_RATE);
+    let mel_frames = mel_frames_for_samples(pcm_16k.len());
+    let expected_audio_tokens = output_tokens_for_mel_frames(mel_frames);
+
+    let plan = build_asr_prompt_and_reserve_kv(
+        tokenizer,
+        expected_audio_tokens,
+        prompt,
+        forced_lang.as_deref(),
+        pool_tokens,
+        configured_max_new_tokens,
+    )
+    .map_err(AsrRunError::Client)?;
+
+    // Check cancellation right before launching AuT encode.
+    if is_cancelled() {
+        return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+    }
+
+    let run_result = catch_unwind(AssertUnwindSafe(|| {
+        let t_enc = Instant::now();
+        let encoded = {
+            let _turn = acquire_gpu_turn(gpu_turn)?;
+            if is_cancelled() {
+                return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+            }
+            audio
+                .encode_audio(pcm_16k)
+                .map_err(|e| classify_native_error("AuT encode", e))?
+        };
+        let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        let actual_audio_tokens = A::encoded_token_count(&encoded);
+        if actual_audio_tokens != plan.audio_tokens {
+            return Err(AsrRunError::Recoverable(format!(
+                "AuT token count mismatch: expected {}, got {actual_audio_tokens}",
+                plan.audio_tokens
+            )));
+        }
+
+        // Phase 2 cancel check: IMMEDIATELY after AuT encode before decoder prefill!
+        if is_cancelled() {
+            return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+        }
+
+        let sample_temp = temperature > 0.0;
+        let t_pre = Instant::now();
+        let first_tok = {
+            let _turn = acquire_gpu_turn(gpu_turn)?;
+            if is_cancelled() {
+                return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+            }
+            decoder
+                .prefill(
+                    &plan.token_ids,
+                    &encoded,
+                    page_table,
+                    sample_temp.then_some(logits_buf),
+                )
+                .map_err(|e| classify_native_error("decoder prefill", e))?
+        };
+        drop(encoded);
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        // Phase 3 cancel check: IMMEDIATELY after decoder prefill before decode step 0!
+        if is_cancelled() {
+            return Err(AsrRunError::Cancelled(CancelPhase::PostPrefill));
+        }
+
+        let mut next_tok = if sample_temp {
+            sample_logits_temperature(logits_buf, temperature, rng_state)
+        } else {
+            first_tok
+        };
+
+        let mut generated = Vec::with_capacity(plan.effective_max_new_tokens.min(512));
+        let mut hit_eos = false;
+        let mut pos = plan.token_ids.len() as i32;
+        let t_dec = Instant::now();
+
+        // On 2-GPU TP2, take GpuTurn in bounded short bursts (8 tokens ~15-20 ms) so
+        // the primary scheduler interleaves cleanly while still checking cancellation
+        // before every autoregressive decode step.
+        const DECODE_TURN_BURST: usize = 8;
+        while generated.len() < plan.effective_max_new_tokens {
+            // Phase 4 cancel check: BEFORE EVERY autoregressive decode step!
+            if is_cancelled() {
+                return Err(AsrRunError::Cancelled(CancelPhase::MidDecode));
+            }
+            if cfg.eos_token_ids.contains(&next_tok) {
+                hit_eos = true;
+                break;
+            }
+            generated.push(next_tok);
+            if generated.len() >= plan.effective_max_new_tokens {
+                break;
+            }
+            let _turn = acquire_gpu_turn(gpu_turn)?;
+            let mut burst_steps = 0usize;
+            loop {
+                if is_cancelled() {
+                    return Err(AsrRunError::Cancelled(CancelPhase::MidDecode));
+                }
+                let step_tok = decoder
+                    .decode_one(next_tok, pos, page_table, sample_temp.then_some(logits_buf))
+                    .map_err(|e| classify_native_error("decoder step", e))?;
+                pos += 1;
+                next_tok = if sample_temp {
+                    sample_logits_temperature(logits_buf, temperature, rng_state)
+                } else {
+                    step_tok
+                };
+                burst_steps += 1;
+                if cfg.eos_token_ids.contains(&next_tok) {
+                    hit_eos = true;
+                    break;
+                }
+                if gpu_turn.is_none() || burst_steps >= DECODE_TURN_BURST {
+                    break;
+                }
+                generated.push(next_tok);
+                if generated.len() >= plan.effective_max_new_tokens {
+                    break;
+                }
+            }
+            if hit_eos || generated.len() >= plan.effective_max_new_tokens {
+                break;
+            }
+        }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+
+        let truncated = !hit_eos && generated.len() >= plan.effective_max_new_tokens;
+        let raw_text = tokenizer
+            .decode_ids(&generated, false)
+            .map_err(|e| AsrRunError::Recoverable(format!("token decode failed: {e}")))?
+            .text;
+        let (detected_lang, text) = parse_asr_output(&raw_text, forced_lang.as_deref());
+
+        Ok((
+            TranscriptionOutput {
+                text,
+                language: detected_lang,
+                duration_seconds,
+                prompt_tokens: plan.token_ids.len() as u64,
+                output_tokens: generated.len() as u64,
+                truncated,
+                finish_reason: if truncated { "length" } else { "stop" }.into(),
+            },
+            TranscriptionTimings {
+                encode_ms,
+                prefill_ms,
+                decode_ms,
+            },
+        ))
+    }));
+
+    match run_result {
+        Ok(res) => res,
+        Err(panic_payload) => {
+            let msg = panic_payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| panic_payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            Err(AsrRunError::Recoverable(format!(
+                "isolated ASR compute panic (worker healthy): {msg}"
+            )))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1304,15 +1833,13 @@ fn run_single_transcription(
     configured_max_new_tokens: usize,
     gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
     req: &TranscriptionRequest,
-    is_cancelled: impl Fn() -> bool,
+    cancelled: &AtomicBool,
+    extra_cancelled: impl Fn() -> bool,
+    inject_prelaunch_alloc_failure: bool,
 ) -> std::result::Result<TranscriptionOutput, AsrRunError> {
-    if is_cancelled() {
-        return Err(AsrRunError::Cancelled);
+    if cancelled.load(Ordering::Acquire) || extra_cancelled() {
+        return Err(AsrRunError::Cancelled(CancelPhase::Queued));
     }
-    let forced_lang = match req.language.as_deref() {
-        Some(lang) => Some(resolve_language(lang).map_err(AsrRunError::Client)?),
-        None => None,
-    };
     if let Some(prompt) = req.prompt.as_deref() {
         let max_prompt_bytes = MAX_PROMPT_BYTES.min(pool_tokens.saturating_mul(8));
         if prompt.len() > max_prompt_bytes {
@@ -1322,171 +1849,1042 @@ fn run_single_transcription(
             ))));
         }
     }
-
-    let pcm_16k = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        decode_asr_16k(&req.audio_bytes, req.format, AudioDecodeLimits::default())
-    })) {
-        Ok(Ok(pcm)) => pcm,
-        Ok(Err(AudioError::TooLong)) => {
-            return Err(AsrRunError::Client(GatewayError::invalid(
-                "audio clip exceeds 300 second unsplit ASR limit",
-            )));
-        }
-        Ok(Err(other)) => {
-            return Err(AsrRunError::Client(GatewayError::invalid(
-                other.to_string(),
-            )));
-        }
-        Err(_) => {
-            tracing::warn!(
-                format = ?req.format,
-                "ASR CPU audio decoder panicked on client upload; rejecting request with HTTP 400"
-            );
-            return Err(AsrRunError::Client(GatewayError::invalid(
-                "malformed or unsupported audio payload",
-            )));
-        }
-    };
-
-    if is_cancelled() {
-        return Err(AsrRunError::Cancelled);
-    }
-
-    let duration_seconds = pcm_16k.len() as f64 / f64::from(ASR_SAMPLE_RATE);
-    let mel_frames = mel_frames_for_samples(pcm_16k.len());
-    let expected_audio_tokens = output_tokens_for_mel_frames(mel_frames);
-
-    let plan = build_asr_prompt_and_reserve_kv(
+    let pcm_16k =
+        decode_audio_to_16k_mono(&req.audio_bytes, req.format).map_err(AsrRunError::Client)?;
+    let (out, _timings) = run_single_transcription_pcm(
+        audio_rt,
+        dec_rt,
         tokenizer,
-        expected_audio_tokens,
-        req.prompt.as_deref(),
-        forced_lang.as_deref(),
+        cfg,
+        page_table,
+        logits_buf,
+        rng_state,
         pool_tokens,
         configured_max_new_tokens,
-    )
-    .map_err(AsrRunError::Client)?;
+        gpu_turn,
+        &pcm_16k,
+        req.language.as_deref(),
+        req.prompt.as_deref(),
+        req.temperature,
+        cancelled,
+        extra_cancelled,
+        inject_prelaunch_alloc_failure,
+    )?;
+    Ok(out)
+}
 
-    if is_cancelled() {
-        return Err(AsrRunError::Cancelled);
+// ============================================================================
+// Spark Worker Hosting (`expertd-native` single primary CUDA context + CAFDSC02)
+// ============================================================================
+
+/// Configuration for hosting `Qwen3-ASR-0.6B` inside `expertd-native` on a GB10 Spark.
+#[derive(Debug, Clone)]
+pub struct SparkAsrWorkerSpec {
+    pub snapshot: PathBuf,
+    pub model_id: String,
+    pub pool_tokens: u32,
+    pub max_new_tokens: usize,
+}
+
+/// Complete Spark-sidecar configuration passed to `expertd-native` (shared expert rank OR
+/// `--sidecar-only` rank).
+#[derive(Debug, Clone)]
+pub struct SparkSidecarWorkerConfig {
+    pub listen: String,
+    pub auth_file: PathBuf,
+    pub plan_hash: [u8; 32],
+    pub rank: usize,
+    pub world: usize,
+    pub sidecar_only: bool,
+    pub asr: Option<SparkAsrWorkerSpec>,
+}
+
+struct SparkAsrWorkItem {
+    meta: SidecarAsrRequestMeta,
+    pcm_16k: Vec<f32>,
+    cancelled: Arc<AtomicBool>,
+    reply: std::sync::mpsc::SyncSender<std::result::Result<SidecarAsrResponse, SidecarAsrExecutionError>>,
+}
+
+struct SparkSidecarRpcService {
+    plan_hash_hex: String,
+    rank: usize,
+    world: usize,
+    sidecar_only: bool,
+    asr_tx: std::sync::mpsc::SyncSender<SparkAsrWorkItem>,
+    probe_state: Arc<Mutex<SidecarProbeResponse>>,
+    fatal_wake: WorkerFatalWake,
+}
+
+impl SidecarRpcHandler for SparkSidecarRpcService {
+    fn probe(&self) -> Result<SidecarProbeResponse> {
+        let mut snap = self
+            .probe_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        snap.process_rss_bytes = current_process_rss_bytes();
+        Ok(snap)
     }
 
-    let encoded_audio = {
-        let _turn = acquire_gpu_turn(gpu_turn)?;
-        if is_cancelled() {
-            return Err(AsrRunError::Cancelled);
+    fn health(&self) -> SidecarHealthResponse {
+        let reason = self.fatal_wake.reason();
+        SidecarHealthResponse {
+            ok: reason.is_none(),
+            plan_hash: self.plan_hash_hex.clone(),
+            rank: self.rank,
+            sidecar_only: self.sidecar_only,
+            active_asr_requests: 0,
+            queued_asr_bytes: 0,
+            asr_byte_cap: ASR_BYTE_SEMAPHORE_CAP,
+            cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+            reason,
         }
-        audio_rt
-            .encode_to_device(&pcm_16k)
-            .map_err(|e| AsrRunError::Fatal(anyhow::anyhow!("AuT encode failed: {e}")))?
-    };
-    if encoded_audio.token_count() != plan.audio_tokens {
-        return Err(AsrRunError::Fatal(anyhow::anyhow!(
-            "AuT token count mismatch: expected {}, got {}",
-            plan.audio_tokens,
-            encoded_audio.token_count()
-        )));
     }
 
-    if is_cancelled() {
-        return Err(AsrRunError::Cancelled);
-    }
-
-    let sample_temp = req.temperature > 0.0;
-    let first_tok = {
-        let _turn = acquire_gpu_turn(gpu_turn)?;
-        if is_cancelled() {
-            return Err(AsrRunError::Cancelled);
+    fn transcribe_pcm(
+        &self,
+        meta: SidecarAsrRequestMeta,
+        pcm_16k: Vec<f32>,
+        cancelled: Arc<AtomicBool>,
+    ) -> std::result::Result<SidecarAsrResponse, SidecarAsrExecutionError> {
+        if let Some(reason) = self.fatal_wake.reason() {
+            return Err(SidecarAsrExecutionError::FatalCuda {
+                code: 700,
+                message: reason,
+            });
         }
-        dec_rt
-            .prefill(
-                &plan.token_ids,
-                TOKEN_AUDIO_PAD,
-                Some(&encoded_audio),
-                page_table,
-                sample_temp.then_some(logits_buf),
-            )
-            .map_err(|e| AsrRunError::Fatal(anyhow::anyhow!("decoder prefill failed: {e}")))?
-    };
-    drop(encoded_audio);
-
-    let mut next_tok = if sample_temp {
-        sample_logits_temperature(logits_buf, req.temperature, rng_state)
-    } else {
-        first_tok
-    };
-
-    let mut generated = Vec::with_capacity(plan.effective_max_new_tokens.min(512));
-    let mut hit_eos = false;
-    let mut pos = plan.token_ids.len() as i32;
-
-    // On 2-GPU TP2, take GpuTurn in bounded short bursts (8 tokens ~15-20 ms) so
-    // the primary scheduler interleaves cleanly and the 60 s stall timer never trips.
-    const DECODE_TURN_BURST: usize = 8;
-    while generated.len() < plan.effective_max_new_tokens {
-        if is_cancelled() {
-            return Err(AsrRunError::Cancelled);
-        }
-        if cfg.eos_token_ids.contains(&next_tok) {
-            hit_eos = true;
-            break;
-        }
-        generated.push(next_tok);
-        if generated.len() >= plan.effective_max_new_tokens {
-            break;
-        }
-        let _turn = acquire_gpu_turn(gpu_turn)?;
-        let mut burst_steps = 0usize;
-        loop {
-            if is_cancelled() {
-                return Err(AsrRunError::Cancelled);
-            }
-            let step_tok = dec_rt
-                .decode_one(
-                    next_tok,
-                    pos,
-                    page_table,
-                    sample_temp.then_some(logits_buf),
-                )
-                .map_err(|e| AsrRunError::Fatal(anyhow::anyhow!("decoder step failed: {e}")))?;
-            pos += 1;
-            next_tok = if sample_temp {
-                sample_logits_temperature(logits_buf, req.temperature, rng_state)
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.asr_tx
+            .send(SparkAsrWorkItem {
+                meta,
+                pcm_16k,
+                cancelled,
+                reply: reply_tx,
+            })
+            .map_err(|_| {
+                SidecarAsrExecutionError::Recoverable("Spark ASR compute thread stopped".into())
+            })?;
+        reply_rx.recv().map_err(|_| {
+            if let Some(reason) = self.fatal_wake.reason() {
+                SidecarAsrExecutionError::FatalCuda {
+                    code: 700,
+                    message: reason,
+                }
             } else {
-                step_tok
+                SidecarAsrExecutionError::Recoverable(
+                    "Spark ASR compute thread dropped request".into(),
+                )
+            }
+        })?
+    }
+
+    fn on_fatal_cuda(&self, code: i32, message: &str) {
+        let attribution = format!(
+            "fatal sticky CUDA fault in sidecar/qwen3-asr on spark{}: code {code}: {message}",
+            self.rank
+        );
+        tracing::error!("{attribution}");
+        self.fatal_wake.notify_fatal(attribution);
+    }
+}
+
+/// Live handle keeping Spark-hosted sidecar GPU allocations and the `CAFDSC02` RPC server alive
+/// inside `expertd-native`.
+pub struct RunningSparkSidecars {
+    server: SidecarRpcServer,
+    probe_state: Arc<Mutex<SidecarProbeResponse>>,
+    reserved_bytes: u64,
+    _worker_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RunningSparkSidecars {
+    pub fn address(&self) -> SocketAddr {
+        self.server.address()
+    }
+
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    /// Update the `PreweightMemorySample` served by `CAFDSC02` `PROBE` after
+    /// `release_sync_h2d_staging()` settles post-media/post-sidecar UMA headroom.
+    pub fn update_preweight_sample(&self, sample: PreweightMemorySample) {
+        let mut guard = self.probe_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.preweight = sample;
+        guard.process_rss_bytes = current_process_rss_bytes();
+    }
+
+    pub fn probe_snapshot(&self) -> SidecarProbeResponse {
+        let mut snap = self
+            .probe_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        snap.process_rss_bytes = current_process_rss_bytes();
+        snap
+    }
+}
+
+/// Start Spark-hosted sidecars inside `expertd-native` on the **same primary CUDA context**
+/// (device 0), right after `start_encoders()` and BEFORE `release_sync_h2d_staging()` and
+/// `borrow_carveout()`. Drops `PackedQwen3AsrWeights` (~1.5 GiB) immediately after GPU upload!
+#[allow(clippy::too_many_arguments)]
+pub fn start_spark_sidecars(
+    config: &SparkSidecarWorkerConfig,
+    native_lib_path: PathBuf,
+    device_budget: u64,
+    initial_preweight: PreweightMemorySample,
+    fatal_wake: WorkerFatalWake,
+) -> Result<RunningSparkSidecars> {
+    let asr_spec = config
+        .asr
+        .clone()
+        .context("SparkSidecarWorkerConfig requires at least one enabled sidecar (asr)")?;
+    let secret = SidecarAuthSecret::load_from_file(&config.auth_file)?;
+    let listen_addr: SocketAddr = config
+        .listen
+        .parse()
+        .with_context(|| format!("parsing --sidecar-listen {:?}", config.listen))?;
+    let plan_hash_hex = encode_hex_32(&config.plan_hash);
+
+    let cfg = load_checkpoint_config(&asr_spec.snapshot)?;
+    let tokenizer = Arc::new(
+        LoadedTokenizer::from_snapshot(&asr_spec.snapshot).with_context(|| {
+            format!(
+                "loading Spark Qwen3-ASR tokenizer from {}",
+                asr_spec.snapshot.display()
+            )
+        })?,
+    );
+
+    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<SparkAsrWorkItem>(4);
+    let (ready_tx, ready_rx) =
+        std::sync::mpsc::sync_channel::<Result<(SidecarLedgerReport, bool)>>(1);
+
+    let worker_rank = config.rank;
+    let worker_fatal = fatal_wake.clone();
+    let boot_asr = asr_spec.clone();
+    let worker_thread = std::thread::Builder::new()
+        .name(format!("spark{worker_rank}-asr-sidecar"))
+        .spawn(move || {
+            let boot = (|| -> Result<(NativeQwen3AsrAudio, NativeQwen3AsrDecoder, SidecarLedgerReport, bool)> {
+                let packed =
+                    load_and_pack_weights(&boot_asr.snapshot, &cfg, boot_asr.pool_tokens)?;
+                // SAFETY: `NativeLibrary` handle is kept alive via runtime owners on device 0.
+                let library = unsafe { NativeLibrary::load(&native_lib_path)? };
+                library.cuda_set_device(0)?;
+                let gpu = library.cuda_device_info(0)?;
+                validate_asr_cuda_device(
+                    gpu.cuda_available,
+                    gpu.integrated,
+                    gpu.compute_capability_major,
+                    gpu.compute_capability_minor,
+                    true,
+                    0,
+                )?;
+
+                let audio_req = NativeQwen3AsrAudio::required(&native_lib_path, &packed.audio_spec)?;
+                let dec_req =
+                    NativeQwen3AsrDecoder::required(&native_lib_path, &packed.decoder_spec)?;
+                let total_needed = audio_req.total_bytes()?.saturating_add(dec_req.total_bytes()?);
+                ensure!(
+                    total_needed <= device_budget,
+                    "spark{worker_rank} Qwen3-ASR sidecar native ledger ({total_needed} B) exceeds device budget ({device_budget} B)"
+                );
+                let (free_bytes, _) = library.cuda_allocatable_memory_info()?;
+                ensure!(
+                    (free_bytes as u64) >= total_needed,
+                    "spark{worker_rank} insufficient allocatable memory for Qwen3-ASR: need {total_needed} B, free {free_bytes} B"
+                );
+
+                let _ledger_owner = cuteafd_ffi::memory_ledger::owner("sidecar/qwen3-asr");
+                let mut audio_rt = NativeQwen3AsrAudio::load(
+                    &native_lib_path,
+                    &packed.audio_spec,
+                    0,
+                    audio_req.total_bytes()?,
+                    &packed.audio_weights,
+                    MediaTags::new("sidecar/qwen3-asr"),
+                )?;
+                let tied_lm_head = packed.tied_lm_head;
+                let mut dec_rt = NativeQwen3AsrDecoder::load(
+                    &native_lib_path,
+                    &packed.decoder_spec,
+                    0,
+                    dec_req.total_bytes()?,
+                    &packed.decoder_weights,
+                )?;
+                // Drop ~1.5 GiB packed host staging buffers immediately after GPU upload (RFC §2.2).
+                drop(packed);
+
+                // Static linear page table [0, 1, ..., num_pages - 1] reused per serialized utterance.
+                let num_pages = (boot_asr.pool_tokens as usize) / QWEN3_ASR_DEC_PAGE_SIZE;
+                let warmup_page_table: Vec<i32> = (0..num_pages as i32).collect();
+
+                // Run ONE real startup warm-up pass (1 s silent PCM -> AuT encode -> decoder prefill
+                // -> 1 decode step) BEFORE publishing readiness so SM121 cuFFT plans, cuBLAS kernels,
+                // and native AuT/decoder modules materialize before `PreweightMemorySample` and
+                // before any live expert RPCs.
+                {
+                    let warmup_pcm = vec![0.0f32; ASR_SAMPLE_RATE as usize];
+                    let warmup_audio_tokens =
+                        output_tokens_for_mel_frames(mel_frames_for_samples(warmup_pcm.len()));
+                    let warmup_plan = build_asr_prompt_and_reserve_kv(
+                        &tokenizer,
+                        warmup_audio_tokens,
+                        None,
+                        None,
+                        boot_asr.pool_tokens as usize,
+                        1,
+                    )
+                    .map_err(|e| anyhow::anyhow!("Spark ASR warm-up prompt build failed: {e}"))?;
+                    let encoded_warmup = audio_rt
+                        .encode_to_device(&warmup_pcm)
+                        .context("Spark ASR startup warm-up AuT encode failed")?;
+                    let warmup_tok0 = dec_rt
+                        .prefill(
+                            &warmup_plan.token_ids,
+                            TOKEN_AUDIO_PAD,
+                            Some(&encoded_warmup),
+                            &warmup_page_table,
+                            None,
+                        )
+                        .context("Spark ASR startup warm-up decoder prefill failed")?;
+                    drop(encoded_warmup);
+                    let _warmup_tok1 = dec_rt
+                        .decode_one(
+                            warmup_tok0,
+                            warmup_plan.token_ids.len() as i32,
+                            &warmup_page_table,
+                            None,
+                        )
+                        .context("Spark ASR startup warm-up decoder step failed")?;
+                }
+
+                let audio_ledger = audio_rt.ledger()?;
+                let dec_ledger = dec_rt.ledger()?;
+                let report = SidecarLedgerReport {
+                    sidecar: "qwen3-asr".into(),
+                    device: 0,
+                    weights_bytes: audio_ledger.weights.saturating_add(dec_ledger.weights),
+                    kv_bytes: dec_ledger.kv,
+                    workspace_bytes: audio_ledger
+                        .workspace_total
+                        .saturating_add(dec_ledger.workspace_total),
+                    graphs_bytes: 0,
+                    other_bytes: 0,
+                    pool_tokens: u64::from(boot_asr.pool_tokens),
+                    served_context: boot_asr.pool_tokens as usize,
+                    rpc_buffer_cap_bytes: ASR_BYTE_SEMAPHORE_CAP as u64,
+                };
+                Ok((audio_rt, dec_rt, report, tied_lm_head))
+            })();
+
+            let (mut audio_rt, mut dec_rt) = match boot {
+                Ok((audio_rt, dec_rt, report, tied)) => {
+                    let _ = ready_tx.send(Ok((report, tied)));
+                    (audio_rt, dec_rt)
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
             };
-            burst_steps += 1;
-            if cfg.eos_token_ids.contains(&next_tok) {
-                hit_eos = true;
-                break;
+
+            let num_pages = (boot_asr.pool_tokens as usize) / QWEN3_ASR_DEC_PAGE_SIZE;
+            let page_table: Vec<i32> = (0..num_pages as i32).collect();
+            let mut logits_buf = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
+            let mut rng_state: u64 = 0x517c_c1b7_2722_0a95;
+
+            while let Ok(item) = work_rx.recv() {
+                let max_new = item
+                    .meta
+                    .max_new_tokens
+                    .unwrap_or(boot_asr.max_new_tokens)
+                    .clamp(1, MAX_ALLOWED_NEW_TOKENS);
+                let res = run_single_transcription_pcm(
+                    &mut audio_rt,
+                    &mut dec_rt,
+                    &tokenizer,
+                    &cfg,
+                    &page_table,
+                    &mut logits_buf,
+                    &mut rng_state,
+                    boot_asr.pool_tokens as usize,
+                    max_new,
+                    None,
+                    &item.pcm_16k,
+                    item.meta.language.as_deref(),
+                    item.meta.prompt.as_deref(),
+                    item.meta.temperature,
+                    &item.cancelled,
+                    || false,
+                    item.meta.inject_prelaunch_alloc_failure,
+                );
+                match res {
+                    Ok((out, timings)) => {
+                        let _ = item.reply.send(Ok(SidecarAsrResponse {
+                            text: out.text,
+                            language: out.language,
+                            duration_seconds: out.duration_seconds,
+                            prompt_tokens: out.prompt_tokens,
+                            output_tokens: out.output_tokens,
+                            truncated: out.truncated,
+                            finish_reason: out.finish_reason,
+                            encode_ms: timings.encode_ms,
+                            prefill_ms: timings.prefill_ms,
+                            decode_ms: timings.decode_ms,
+                        }));
+                    }
+                    Err(AsrRunError::Client(err)) => {
+                        let _ = item
+                            .reply
+                            .send(Err(SidecarAsrExecutionError::BadRequest(err.message)));
+                    }
+                    Err(AsrRunError::Cancelled(phase)) => {
+                        let _ = item
+                            .reply
+                            .send(Err(SidecarAsrExecutionError::Cancelled(phase)));
+                    }
+                    Err(AsrRunError::Recoverable(msg)) => {
+                        let _ = item
+                            .reply
+                            .send(Err(SidecarAsrExecutionError::Recoverable(msg)));
+                    }
+                    Err(AsrRunError::StickyCudaFault { code, detail }) => {
+                        let attribution = format!(
+                            "fatal sticky CUDA fault in sidecar/qwen3-asr on spark{worker_rank}: code {code}: {detail}"
+                        );
+                        tracing::error!("{attribution}");
+                        worker_fatal.notify_fatal(attribution.clone());
+                        let _ = item.reply.send(Err(SidecarAsrExecutionError::FatalCuda {
+                            code,
+                            message: attribution,
+                        }));
+                        break;
+                    }
+                }
             }
-            if burst_steps >= DECODE_TURN_BURST {
-                break;
+        })
+        .context("spawning Spark Qwen3-ASR compute thread")?;
+
+    let (ledger_report, tied_weights) = ready_rx
+        .recv()
+        .context("Spark Qwen3-ASR compute thread exited before readiness")??;
+    ensure!(
+        ledger_report.other_bytes == 0,
+        "spark{} Qwen3-ASR ledger carries forbidden nonzero other_bytes ({})",
+        config.rank,
+        ledger_report.other_bytes
+    );
+    let reserved_bytes = ledger_report.total_bytes();
+
+    let probe_state = Arc::new(Mutex::new(SidecarProbeResponse {
+        plan_hash: plan_hash_hex.clone(),
+        rank: config.rank,
+        world: config.world,
+        sidecar_only: config.sidecar_only,
+        preweight: initial_preweight,
+        sidecar_ledgers: vec![ledger_report],
+        process_rss_bytes: current_process_rss_bytes(),
+        models: vec![SidecarModelMetadata {
+            kind: "qwen3-asr".into(),
+            model_id: asr_spec.model_id.clone(),
+            pool_tokens: u64::from(asr_spec.pool_tokens),
+            max_new_tokens: asr_spec.max_new_tokens,
+            tied_weights,
+        }],
+        cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+    }));
+
+    let service = Arc::new(SparkSidecarRpcService {
+        plan_hash_hex,
+        rank: config.rank,
+        world: config.world,
+        sidecar_only: config.sidecar_only,
+        asr_tx: work_tx,
+        probe_state: Arc::clone(&probe_state),
+        fatal_wake,
+    });
+    let server = SidecarRpcServer::start(
+        SidecarRpcServerConfig::new(listen_addr, secret, config.plan_hash),
+        service,
+    )?;
+
+    tracing::info!(
+        rank = config.rank,
+        sidecar_only = config.sidecar_only,
+        address = %server.address(),
+        model = %asr_spec.model_id,
+        admitted_bytes = reserved_bytes,
+        other_bytes = 0u64,
+        "Spark Qwen3-ASR CAFDSC02 sidecar loaded on primary CUDA context"
+    );
+
+    Ok(RunningSparkSidecars {
+        server,
+        probe_state,
+        reserved_bytes,
+        _worker_thread: Some(worker_thread),
+    })
+}
+
+// ============================================================================
+// Coordinator-Side Remote Spark ASR Backend (`RemoteSparkAsrBackend`)
+// ============================================================================
+
+/// Configuration for connecting the coordinator (`raptor`) to a Spark-hosted Qwen3-ASR sidecar.
+#[derive(Debug, Clone)]
+pub struct RemoteSparkAsrSpec {
+    pub peer: SocketAddr,
+    pub secret: SidecarAuthSecret,
+    pub plan_hash: [u8; 32],
+    pub spark_rank: usize,
+    pub model_id: String,
+    pub aliases: Vec<String>,
+    pub pool_tokens: u32,
+    pub max_new_tokens: usize,
+    pub deduction_bytes: Option<u64>,
+    pub native_ledger_bytes: Option<u64>,
+    pub blas_bytes: Option<u64>,
+    /// True ONLY when the Spark rank is truly dedicated (`experts=0, engram=0, encoder=0,
+    /// audio=0, drafter=0`), enabling independent `503` + 5 s `HEALTH` recovery.
+    pub dedicated: bool,
+    pub placement_reason: String,
+    /// Background `HEALTH` recovery poll interval for truly dedicated ranks (default 5 s).
+    pub health_poll_interval: Duration,
+    /// Whether to install process-wide `spark_memory::install_sidecar_deductions` +
+    /// `preweight::install_sidecar_preweight_owners` (true in production; tests can disable
+    /// to avoid process-global `OnceLock` collisions across parallel tests).
+    pub install_process_deductions: bool,
+}
+
+impl RemoteSparkAsrSpec {
+    pub fn from_args(args: &SidecarArgs) -> Result<Self> {
+        let peer_str = args
+            .asr_peer
+            .as_deref()
+            .context("--sidecar-asr-peer is required for Spark-hosted Qwen3-ASR")?;
+        let peer: SocketAddr = peer_str
+            .parse()
+            .with_context(|| format!("invalid --sidecar-asr-peer {peer_str:?}"))?;
+        let auth_file = args
+            .asr_auth_file
+            .as_ref()
+            .context("--sidecar-asr-auth-file is required for Spark-hosted Qwen3-ASR")?;
+        let secret = SidecarAuthSecret::load_from_file(auth_file)?;
+        let plan_hash_str = args
+            .asr_plan_hash
+            .as_deref()
+            .context("--sidecar-asr-plan-hash is required for Spark-hosted Qwen3-ASR")?;
+        let plan_hash = parse_hex_32(plan_hash_str)?;
+        let spark_rank = args
+            .asr_spark_rank
+            .context("--sidecar-asr-spark-rank is required for Spark-hosted Qwen3-ASR")?;
+        ensure!(
+            spark_rank < 8,
+            "--sidecar-asr-spark-rank must be in 0..=7 (got {spark_rank})"
+        );
+        let model_id = args.resolved_asr_model_id();
+        let aliases = args.resolved_asr_aliases(&model_id)?;
+        let placement_reason = args.asr_placement_reason.clone().unwrap_or_else(|| {
+            if args.asr_dedicated {
+                format!("idle Spark spark{spark_rank} (--sidecar-only)")
+            } else {
+                format!("shared expert Spark spark{spark_rank}")
             }
-            generated.push(next_tok);
-            if generated.len() >= plan.effective_max_new_tokens {
-                break;
-            }
-        }
-        if hit_eos || generated.len() >= plan.effective_max_new_tokens {
-            break;
+        });
+        Ok(Self {
+            peer,
+            secret,
+            plan_hash,
+            spark_rank,
+            model_id,
+            aliases,
+            pool_tokens: args.asr_pool_tokens,
+            max_new_tokens: args.asr_max_new_tokens,
+            deduction_bytes: args.asr_deduction_bytes,
+            native_ledger_bytes: args.asr_native_ledger_bytes,
+            blas_bytes: args.asr_blas_bytes,
+            dedicated: args.asr_dedicated,
+            placement_reason,
+            health_poll_interval: Duration::from_secs(5),
+            install_process_deductions: true,
+        })
+    }
+}
+
+struct RemoteHealthState {
+    healthy: AtomicBool,
+    reason: Mutex<Option<String>>,
+    last_cancel_metrics: Mutex<SidecarCancelMetricsSnapshot>,
+    last_worker_rss: AtomicU64,
+}
+
+impl RemoteHealthState {
+    fn new(initial_rss: u64, initial_cancel: SidecarCancelMetricsSnapshot) -> Arc<Self> {
+        Arc::new(Self {
+            healthy: AtomicBool::new(true),
+            reason: Mutex::new(None),
+            last_cancel_metrics: Mutex::new(initial_cancel),
+            last_worker_rss: AtomicU64::new(initial_rss),
+        })
+    }
+
+    fn mark_unhealthy(&self, reason: impl Into<String>) {
+        let msg = reason.into();
+        *self.reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        self.healthy.store(false, Ordering::Release);
+    }
+
+    fn mark_healthy(&self) {
+        *self.reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.healthy.store(true, Ordering::Release);
+    }
+
+    fn current_reason(&self) -> Option<String> {
+        if self.healthy.load(Ordering::Acquire) {
+            None
+        } else {
+            Some(
+                self.reason
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| "remote Spark ASR sidecar unavailable".into()),
+            )
         }
     }
 
-    let truncated = !hit_eos && generated.len() >= plan.effective_max_new_tokens;
-    let raw_text = tokenizer
-        .decode_ids(&generated, false)
-        .map_err(|e| AsrRunError::Fatal(anyhow::anyhow!("token decode failed: {e}")))?
-        .text;
-    let (language, text) = parse_asr_output(&raw_text, forced_lang.as_deref());
+    fn witness(self: &Arc<Self>) -> HealthWitness {
+        let state = Arc::clone(self);
+        HealthWitness(Arc::new(move || state.current_reason()))
+    }
+}
 
-    Ok(TranscriptionOutput {
-        text,
-        language,
-        duration_seconds,
-        prompt_tokens: plan.token_ids.len() as u64,
-        output_tokens: generated.len() as u64,
-        truncated,
-        finish_reason: if truncated { "length" } else { "stop" }.into(),
+/// Coordinator-side `TranscriptionBackend` talking to a GB10 Spark `Qwen3-ASR-0.6B` worker
+/// over `CAFDSC02`. Runs CPU-only `decode_audio_to_16k_mono()` on the coordinator first so
+/// only canonical `16 kHz mono f32le` (`<= 19,200,000 B`) ever traverses the wire.
+pub struct RemoteSparkAsrBackend {
+    client: SidecarRpcClient,
+    spark_rank: usize,
+    dedicated: bool,
+    max_new_tokens: usize,
+    health: Arc<RemoteHealthState>,
+    counters: Arc<AsrStatsCounters>,
+}
+
+impl RemoteSparkAsrBackend {
+    fn new(
+        client: SidecarRpcClient,
+        spark_rank: usize,
+        dedicated: bool,
+        max_new_tokens: usize,
+        health: Arc<RemoteHealthState>,
+        counters: Arc<AsrStatsCounters>,
+    ) -> Self {
+        Self {
+            client,
+            spark_rank,
+            dedicated,
+            max_new_tokens,
+            health,
+            counters,
+        }
+    }
+}
+
+impl TranscriptionBackend for RemoteSparkAsrBackend {
+    fn transcribe(
+        &self,
+        req: TranscriptionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<TranscriptionOutput, GatewayError>> + Send + 'static>> {
+        let client = self.client.clone();
+        let spark_rank = self.spark_rank;
+        let dedicated = self.dedicated;
+        let max_new_tokens = self.max_new_tokens;
+        let health = Arc::clone(&self.health);
+        let counters = Arc::clone(&self.counters);
+
+        Box::pin(async move {
+            if let Some(reason) = health.current_reason() {
+                let mut err = GatewayError::new(
+                    ErrorKind::Overloaded,
+                    format!("Spark ASR sidecar unavailable: {reason}"),
+                );
+                err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                return Err(err);
+            }
+            if let Some(prompt) = req.prompt.as_deref() {
+                if prompt.len() > MAX_PROMPT_BYTES {
+                    return Err(GatewayError::invalid(format!(
+                        "ASR prompt ({} bytes) exceeds {MAX_PROMPT_BYTES} byte limit",
+                        prompt.len()
+                    )));
+                }
+            }
+
+            // Coordinator-side CPU audio decode/resample BEFORE opening CAFDSC02 (RFC §2.2/§4.2):
+            // Zero 256 MiB multi-channel source PCM ever touches Spark UMA!
+            let audio_bytes = req.audio_bytes;
+            let format = req.format;
+            let pcm_16k =
+                tokio::task::spawn_blocking(move || decode_audio_to_16k_mono(&audio_bytes, format))
+                    .await
+                    .map_err(|e| {
+                        GatewayError::new(
+                            ErrorKind::Overloaded,
+                            format!("coordinator audio decode worker failed: {e}"),
+                        )
+                    })??;
+
+            let meta = SidecarAsrRequestMeta {
+                language: req.language,
+                prompt: req.prompt,
+                temperature: req.temperature,
+                max_new_tokens: Some(max_new_tokens),
+                sample_count: pcm_16k.len() as u32,
+                inject_prelaunch_alloc_failure: false,
+            };
+
+            match client.transcribe_asr(meta, &pcm_16k).await {
+                Ok(resp) => {
+                    counters.requests.fetch_add(1, Ordering::Relaxed);
+                    if resp.truncated {
+                        counters.truncated_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                    counters
+                        .prompt_tokens
+                        .fetch_add(resp.prompt_tokens, Ordering::Relaxed);
+                    counters
+                        .output_tokens
+                        .fetch_add(resp.output_tokens, Ordering::Relaxed);
+                    counters
+                        .audio_ms
+                        .fetch_add((resp.duration_seconds * 1000.0) as u64, Ordering::Relaxed);
+                    Ok(TranscriptionOutput {
+                        text: resp.text,
+                        language: resp.language,
+                        duration_seconds: resp.duration_seconds,
+                        prompt_tokens: resp.prompt_tokens,
+                        output_tokens: resp.output_tokens,
+                        truncated: resp.truncated,
+                        finish_reason: resp.finish_reason,
+                    })
+                }
+                Err(SidecarRpcClientError::BadRequest(msg)) => Err(GatewayError::invalid(msg)),
+                Err(SidecarRpcClientError::QueueFull { message, .. }) => {
+                    let mut err = GatewayError::new(ErrorKind::Overloaded, message);
+                    err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                    Err(err)
+                }
+                Err(SidecarRpcClientError::Recoverable(msg)) => {
+                    // Recoverable error (e.g., pre-launch alloc failure, caught panic):
+                    // return 503 for this request ONLY without marking the sidecar dead!
+                    let mut err = GatewayError::new(ErrorKind::Overloaded, msg);
+                    err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+                    Err(err)
+                }
+                Err(SidecarRpcClientError::Cancelled) => Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "ASR transcription cancelled",
+                )),
+                Err(SidecarRpcClientError::FatalCuda(msg)) => {
+                    let reason = format!("spark{spark_rank} sticky CUDA fault: {msg}");
+                    health.mark_unhealthy(reason.clone());
+                    Err(GatewayError::new(ErrorKind::Overloaded, reason))
+                }
+                Err(SidecarRpcClientError::Transport(msg)) => {
+                    let reason = format!("spark{spark_rank} CAFDSC02 transport error: {msg}");
+                    if dedicated {
+                        // RFC §5.1: on truly dedicated --sidecar-only rank disconnect, flip
+                        // health = false (503) so the 5 s HEALTH probe manages recovery.
+                        health.mark_unhealthy(reason.clone());
+                    }
+                    Err(GatewayError::new(ErrorKind::Overloaded, reason))
+                }
+            }
+        })
+    }
+}
+
+/// Live handle for a connected Spark-hosted Qwen3-ASR sidecar on the coordinator.
+pub struct RunningRemoteSparkAsrSidecar {
+    entry: SidecarEntry,
+    health_state: Arc<RemoteHealthState>,
+    probe: SidecarProbeResponse,
+    reconcile_report: Option<preweight::SidecarOnlyReconcileReport>,
+    health_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RunningRemoteSparkAsrSidecar {
+    pub fn entry(&self) -> SidecarEntry {
+        self.entry.clone()
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        self.health_state.healthy.load(Ordering::Acquire)
+    }
+
+    pub fn probe(&self) -> &SidecarProbeResponse {
+        &self.probe
+    }
+
+    pub fn reconcile_report(&self) -> Option<&preweight::SidecarOnlyReconcileReport> {
+        self.reconcile_report.as_ref()
+    }
+}
+
+impl Drop for RunningRemoteSparkAsrSidecar {
+    fn drop(&mut self) {
+        if let Some(handle) = self.health_task.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Connect coordinator to a Spark-hosted `Qwen3-ASR-0.6B` sidecar via authenticated `CAFDSC02`
+/// `PROBE`, reconcile Interval 1 (for `--sidecar-only` ranks), install centralized
+/// `spark_memory::install_sidecar_deductions` + `preweight::install_sidecar_preweight_owners`
+/// (zero double-deduction), log structured placement, and start dedicated 5 s `HEALTH` recovery.
+pub async fn connect_remote_spark_asr_sidecar(
+    spec: RemoteSparkAsrSpec,
+) -> Result<RunningRemoteSparkAsrSidecar> {
+    let expected_hash_hex = encode_hex_32(&spec.plan_hash);
+    let client = SidecarRpcClient::new(spec.peer, spec.secret.clone(), spec.plan_hash);
+
+    let probe = client
+        .probe()
+        .await
+        .with_context(|| format!("CAFDSC02 PROBE failed for spark{} at {}", spec.spark_rank, spec.peer))?;
+    ensure!(
+        probe.plan_hash == expected_hash_hex,
+        "spark{} CAFDSC02 PROBE plan_hash mismatch: expected {expected_hash_hex}, got {}",
+        spec.spark_rank,
+        probe.plan_hash
+    );
+    ensure!(
+        probe.rank == spec.spark_rank,
+        "spark{} CAFDSC02 PROBE rank mismatch: expected {}, got {}",
+        spec.spark_rank,
+        spec.spark_rank,
+        probe.rank
+    );
+    for ledger in &probe.sidecar_ledgers {
+        ensure!(
+            ledger.other_bytes == 0,
+            "spark{} sidecar {} PROBE carries forbidden nonzero other_bytes ({})",
+            spec.spark_rank,
+            ledger.sidecar,
+            ledger.other_bytes
+        );
+    }
+
+    let asr_ledger = probe
+        .sidecar_ledgers
+        .iter()
+        .find(|l| l.sidecar == "qwen3-asr")
+        .context("CAFDSC02 PROBE missing qwen3-asr ledger")?
+        .clone();
+    let native_ledger_bytes = spec
+        .native_ledger_bytes
+        .unwrap_or_else(|| asr_ledger.total_bytes());
+    let blas_bytes = spec.blas_bytes.unwrap_or(
+        cuteafd_loader_plan::plan::sidecar::SM121_CUBLAS_THREAD_BYTES
+            + cuteafd_loader_plan::plan::sidecar::SM121_CUBLAS_INIT_BYTES,
+    );
+    let post_context_total = spec.deduction_bytes.unwrap_or_else(|| {
+        cuteafd_loader_plan::plan::sidecar::price_spark_sidecar(
+            cuteafd_loader_plan::plan::sidecar::SidecarKind::Asr,
+            native_ledger_bytes,
+            true,
+            blas_bytes <= cuteafd_loader_plan::plan::sidecar::SM121_CUBLAS_THREAD_BYTES,
+        )
+        .map(|p| p.total_bytes)
+        .unwrap_or(native_ledger_bytes.saturating_add(blas_bytes))
+    });
+
+    let owner = SidecarPreweightOwner {
+        rank: spec.spark_rank,
+        planned_total_bytes: post_context_total,
+        planned_native_ledger_bytes: native_ledger_bytes,
+        planned_blas_bytes: blas_bytes,
+        sidecar_names: vec!["qwen3-asr".into()],
+    };
+    owner.validate()?;
+
+    let reconcile_report = if spec.dedicated || probe.sidecar_only {
+        let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+        let report = preweight::reconcile_sidecar_only_sample(
+            &probe.preweight,
+            probe.world,
+            &owner,
+            asr_ledger.other_bytes,
+            policy.spark_cap,
+            policy.spark_reserve.unwrap_or(0),
+            DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES,
+        )
+        .with_context(|| {
+            format!(
+                "reconciling --sidecar-only Interval 1 for spark{}",
+                spec.spark_rank
+            )
+        })?;
+        Some(report)
+    } else {
+        None
+    };
+
+    if spec.install_process_deductions {
+        let mut deductions = vec![0u64; spec.spark_rank + 1];
+        deductions[spec.spark_rank] = owner.planned_total_bytes;
+        cuteafd_loader_placement::serving_capacity::spark_memory::install_sidecar_deductions(
+            &deductions,
+        )?;
+        preweight::install_sidecar_preweight_owners(std::slice::from_ref(&owner))?;
+    }
+
+    tracing::info!(
+        sidecar = "qwen3-asr",
+        placement = "spark",
+        rank_or_device = %format!("spark{}", spec.spark_rank),
+        reason = %spec.placement_reason,
+        bytes = owner.planned_total_bytes,
+        primary_kv_delta_bytes = 0u64,
+        dedicated = spec.dedicated,
+        peer = %spec.peer,
+        plan_hash = %expected_hash_hex,
+        worker_rss_bytes = probe.process_rss_bytes,
+        other_bytes = 0u64,
+        "connected remote Spark Qwen3-ASR sidecar"
+    );
+
+    let health_state = RemoteHealthState::new(probe.process_rss_bytes, probe.cancel_metrics.clone());
+    let counters = Arc::new(AsrStatsCounters::default());
+
+    // Dedicated --sidecar-only background HEALTH recovery loop (RFC §5.1):
+    // When unhealthy, polls authenticated CAFDSC02 HEALTH every 5 s (configurable in tests)
+    // and flips health = true ONLY when `ok == true` AND `plan_hash == expected_hash_hex`!
+    let health_task = if spec.dedicated {
+        let bg_client = client.clone();
+        let bg_health = Arc::clone(&health_state);
+        let bg_hash = expected_hash_hex.clone();
+        let bg_rank = spec.spark_rank;
+        let poll_interval = spec.health_poll_interval;
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(poll_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await; // skip immediate tick
+            loop {
+                interval.tick().await;
+                match bg_client.health().await {
+                    Ok(h) => {
+                        *bg_health
+                            .last_cancel_metrics
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = h.cancel_metrics.clone();
+                        if h.ok && h.plan_hash == bg_hash {
+                            if !bg_health.healthy.load(Ordering::Acquire) {
+                                tracing::info!(
+                                    rank = bg_rank,
+                                    plan_hash = %bg_hash,
+                                    "dedicated Spark ASR sidecar recovered via authenticated HEALTH"
+                                );
+                            }
+                            bg_health.mark_healthy();
+                        } else if h.plan_hash != bg_hash {
+                            bg_health.mark_unhealthy(format!(
+                                "spark{bg_rank} HEALTH plan_hash mismatch (expected {bg_hash}, got {})",
+                                h.plan_hash
+                            ));
+                        } else {
+                            bg_health.mark_unhealthy(
+                                h.reason
+                                    .unwrap_or_else(|| format!("spark{bg_rank} HEALTH ok=false")),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        bg_health.mark_unhealthy(format!(
+                            "spark{bg_rank} HEALTH probe failed: {err}"
+                        ));
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let backend: Arc<dyn TranscriptionBackend> = Arc::new(RemoteSparkAsrBackend::new(
+        client,
+        spec.spark_rank,
+        spec.dedicated,
+        spec.max_new_tokens,
+        Arc::clone(&health_state),
+        Arc::clone(&counters),
+    ));
+
+    let stats_counters = Arc::clone(&counters);
+    let stats_health = Arc::clone(&health_state);
+    let stats_rank = spec.spark_rank;
+    let stats_reason = spec.placement_reason.clone();
+    let stats_bytes = owner.planned_total_bytes;
+    let stats_dedicated = spec.dedicated;
+    let stats_ledger = asr_ledger;
+    let stats_provider: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(move || {
+        let cancel = stats_health
+            .last_cancel_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        json!({
+            "sidecar": "qwen3-asr",
+            "placement": "spark",
+            "rank_or_device": format!("spark{stats_rank}"),
+            "reason": stats_reason,
+            "bytes": stats_bytes,
+            "primary_kv_delta_bytes": 0,
+            "dedicated": stats_dedicated,
+            "worker_rss_bytes": stats_health.last_worker_rss.load(Ordering::Relaxed),
+            "requests": stats_counters.requests.load(Ordering::Relaxed),
+            "truncated_requests": stats_counters.truncated_requests.load(Ordering::Relaxed),
+            "prompt_tokens": stats_counters.prompt_tokens.load(Ordering::Relaxed),
+            "output_tokens": stats_counters.output_tokens.load(Ordering::Relaxed),
+            "audio_seconds": (stats_counters.audio_ms.load(Ordering::Relaxed) as f64) / 1000.0,
+            "cancel_metrics": cancel,
+            "memory": {
+                "device": stats_ledger.device,
+                "weights_bytes": stats_ledger.weights_bytes,
+                "kv_bytes": stats_ledger.kv_bytes,
+                "workspace_bytes": stats_ledger.workspace_bytes,
+                "graphs_bytes": stats_ledger.graphs_bytes,
+                "other_bytes": stats_ledger.other_bytes,
+                "rpc_buffer_cap_bytes": stats_ledger.rpc_buffer_cap_bytes,
+                "total_bytes": stats_ledger.total_bytes(),
+                "pool_tokens": stats_ledger.pool_tokens,
+                "served_context": stats_ledger.served_context,
+            }
+        })
+    });
+
+    let entry = SidecarEntry::from_asr_backend(
+        spec.model_id,
+        spec.aliases,
+        spec.pool_tokens as usize,
+        spec.max_new_tokens,
+        health_state.witness(),
+        Some(stats_provider),
+        backend,
+    );
+
+    Ok(RunningRemoteSparkAsrSidecar {
+        entry,
+        health_state,
+        probe,
+        reconcile_report,
+        health_task,
     })
 }
 
@@ -1731,6 +3129,7 @@ mod tests {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
+        let allow_spark_sm121 = std::env::var("QWEN3_ASR_ALLOW_SM121").as_deref() == Ok("1");
 
         let sidecar = spawn_in_process_asr_sidecar(InProcessAsrSidecarSpec {
             snapshot,
@@ -1741,6 +3140,7 @@ mod tests {
             pool_tokens: DEFAULT_POOL_TOKENS,
             max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
             gpu_turn: None,
+            allow_spark_sm121,
         })
         .await
         .expect("spawn_in_process_asr_sidecar failed");
@@ -1867,5 +3267,822 @@ mod tests {
         assert_eq!(stats_after["requests"], 3);
         assert_eq!(stats_after["truncated_requests"], 0);
         assert_eq!(stats_after["memory"]["other_bytes"], 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live --sidecar-only cuteafd worker (set QWEN3_ASR_LIVE_PEER, QWEN3_ASR_LIVE_AUTH_FILE, QWEN3_ASR_LIVE_PLAN_HASH, QWEN3_ASR_EN_WAV, QWEN3_ASR_ZH_WAV)"]
+    async fn qwen3_asr_live_sidecar_only_worker_loopback_sm121() -> Result<()> {
+        let peer: SocketAddr = std::env::var("QWEN3_ASR_LIVE_PEER")
+            .expect("set QWEN3_ASR_LIVE_PEER")
+            .parse()?;
+        let auth_file = PathBuf::from(
+            std::env::var("QWEN3_ASR_LIVE_AUTH_FILE").expect("set QWEN3_ASR_LIVE_AUTH_FILE"),
+        );
+        let plan_hash_hex =
+            std::env::var("QWEN3_ASR_LIVE_PLAN_HASH").expect("set QWEN3_ASR_LIVE_PLAN_HASH");
+        let plan_hash = parse_hex_32(&plan_hash_hex)?;
+        let en_wav = PathBuf::from(
+            std::env::var("QWEN3_ASR_EN_WAV").expect("set QWEN3_ASR_EN_WAV"),
+        );
+        let zh_wav = PathBuf::from(
+            std::env::var("QWEN3_ASR_ZH_WAV").expect("set QWEN3_ASR_ZH_WAV"),
+        );
+        let report_path = std::env::var("QWEN3_ASR_LOOPBACK_REPORT")
+            .ok()
+            .map(PathBuf::from);
+        let secret = SidecarAuthSecret::load_from_file(&auth_file)?;
+
+        let remote = connect_remote_spark_asr_sidecar(RemoteSparkAsrSpec {
+            peer,
+            secret: secret.clone(),
+            plan_hash,
+            spark_rank: 0,
+            model_id: DEFAULT_MODEL_ID.into(),
+            aliases: vec!["qwen3-asr".into(), "whisper-1".into()],
+            pool_tokens: DEFAULT_POOL_TOKENS,
+            max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
+            deduction_bytes: None,
+            native_ledger_bytes: None,
+            blas_bytes: None,
+            dedicated: true,
+            placement_reason: "kakapo SM121 --sidecar-only loopback qualification".into(),
+            health_poll_interval: Duration::from_secs(5),
+            install_process_deductions: false,
+        })
+        .await?;
+
+        assert!(remote.is_healthy(), "live remote sidecar not healthy");
+        let probe = remote.probe().clone();
+        assert!(probe.sidecar_only, "expected sidecar_only == true");
+        assert_eq!(probe.plan_hash, plan_hash_hex);
+        assert_eq!(probe.sidecar_ledgers.len(), 1);
+        assert_eq!(probe.sidecar_ledgers[0].other_bytes, 0);
+        let rec = remote
+            .reconcile_report()
+            .expect("missing reconcile_sidecar_only_sample report")
+            .clone();
+        assert_eq!(rec.other_bytes, 0, "other_bytes must be 0");
+
+        let entry = remote.entry();
+        let backend = entry.asr_backend.clone().expect("ASR backend missing");
+
+        // 1. Live CAFDSC02 HMAC RPC English WAV transcription
+        let en_bytes = std::fs::read(&en_wav)?;
+        let t_en = Instant::now();
+        let en_resp = cuteafd_api::audio_transcriptions::execute_transcription(
+            &entry.model_id,
+            Arc::clone(&backend),
+            TranscriptionRequest {
+                audio_bytes: en_bytes.clone(),
+                format: AudioFormat::Wav,
+                filename: Some("qwen_asr_en.wav".into()),
+                model: "qwen3-asr".into(),
+                language: None,
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            },
+            None,
+        )
+        .await;
+        let en_wall_ms = t_en.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(en_resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(en_resp.headers().get("x-cuteafd-truncated").unwrap(), "false");
+        assert_eq!(en_resp.headers().get("x-cuteafd-finish-reason").unwrap(), "stop");
+        let en_body = axum::body::to_bytes(en_resp.into_body(), 1 << 20).await?;
+        let en_json: Value = serde_json::from_slice(&en_body)?;
+        let en_text = en_json["text"].as_str().unwrap().to_owned();
+        eprintln!("[CAFDSC02 LOOPBACK EN] ({en_wall_ms:.1} ms) {en_text:?}");
+        assert!(
+            en_text.to_ascii_lowercase().contains("mister quilter")
+                || en_text.to_ascii_lowercase().contains("quilter")
+                || en_text.len() > 20,
+            "unexpected English loopback transcript: {en_text:?}"
+        );
+
+        // 2. Live CAFDSC02 HMAC RPC Chinese WAV transcription
+        let zh_bytes = std::fs::read(&zh_wav)?;
+        let t_zh = Instant::now();
+        let zh_resp = cuteafd_api::audio_transcriptions::execute_transcription(
+            &entry.model_id,
+            Arc::clone(&backend),
+            TranscriptionRequest {
+                audio_bytes: zh_bytes,
+                format: AudioFormat::Wav,
+                filename: Some("qwen_asr_zh.wav".into()),
+                model: "qwen3-asr".into(),
+                language: None,
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            },
+            None,
+        )
+        .await;
+        let zh_wall_ms = t_zh.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(zh_resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(zh_resp.headers().get("x-cuteafd-truncated").unwrap(), "false");
+        let zh_body = axum::body::to_bytes(zh_resp.into_body(), 1 << 20).await?;
+        let zh_json: Value = serde_json::from_slice(&zh_body)?;
+        let zh_text = zh_json["text"].as_str().unwrap().to_owned();
+        eprintln!("[CAFDSC02 LOOPBACK ZH] ({zh_wall_ms:.1} ms) {zh_text:?}");
+        assert!(
+            zh_text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "expected CJK characters in Chinese loopback transcript: {zh_text:?}"
+        );
+
+        // 3. Corrupt audio returns HTTP 400 on coordinator before touching Spark, worker stays healthy.
+        let bad_resp = cuteafd_api::audio_transcriptions::execute_transcription(
+            &entry.model_id,
+            Arc::clone(&backend),
+            TranscriptionRequest {
+                audio_bytes: b"RIFF\x10\x00\x00\x00WAVEcorrupt-payload".to_vec(),
+                format: AudioFormat::Wav,
+                filename: Some("corrupt.wav".into()),
+                model: "qwen3-asr".into(),
+                language: None,
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            },
+            None,
+        )
+        .await;
+        assert_eq!(bad_resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(remote.is_healthy());
+
+        // 4. Forced-English parity + authenticated HEALTH check.
+        let forced_resp = cuteafd_api::audio_transcriptions::execute_transcription(
+            &entry.model_id,
+            Arc::clone(&backend),
+            TranscriptionRequest {
+                audio_bytes: en_bytes,
+                format: AudioFormat::Wav,
+                filename: Some("qwen_asr_en.wav".into()),
+                model: "qwen3-asr".into(),
+                language: Some("en".into()),
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            },
+            None,
+        )
+        .await;
+        assert_eq!(forced_resp.status(), axum::http::StatusCode::OK);
+        let forced_body = axum::body::to_bytes(forced_resp.into_body(), 1 << 20).await?;
+        let forced_json: Value = serde_json::from_slice(&forced_body)?;
+        assert_eq!(forced_json["text"].as_str().unwrap(), en_text);
+
+        let raw_client = SidecarRpcClient::new(peer, secret, plan_hash);
+        let health = raw_client.health().await?;
+        assert!(health.ok && health.plan_hash == plan_hash_hex);
+        let post_probe = raw_client.probe().await?;
+        assert_eq!(post_probe.sidecar_ledgers[0].other_bytes, 0);
+
+        let stats = (entry.stats.as_ref().unwrap())();
+        assert_eq!(stats["requests"], 3);
+        assert_eq!(stats["truncated_requests"], 0);
+        assert_eq!(stats["memory"]["other_bytes"], 0);
+
+        let summary = json!({
+            "verdict": "PASS",
+            "peer": peer.to_string(),
+            "plan_hash": plan_hash_hex,
+            "probe_initial": probe,
+            "probe_post_requests": post_probe,
+            "health_post_requests": health,
+            "reconcile_sidecar_only": {
+                "witness": rec.witness,
+                "interval1_consumed_bytes": rec.interval1_consumed_bytes,
+                "remaining_free_bytes": rec.remaining_free_bytes,
+                "other_bytes": rec.other_bytes,
+            },
+            "transcriptions": {
+                "en": { "text": en_text, "wall_ms": en_wall_ms },
+                "zh": { "text": zh_text, "wall_ms": zh_wall_ms },
+                "forced_en_matches_auto_en": true,
+                "corrupt_wav_status": 400,
+            },
+            "stats": stats,
+        });
+        eprintln!("[CAFDSC02 LOOPBACK SUMMARY] {}", serde_json::to_string_pretty(&summary)?);
+        if let Some(path) = report_path {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, serde_json::to_string_pretty(&summary)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sm121_device_validation_accepts_spark_gb10_and_refuses_other_integrated_gpus() {
+        // Discrete RTX GPU: always accepted.
+        assert!(validate_asr_cuda_device(1, 0, 12, 0, false, 0).is_ok());
+        assert!(validate_asr_cuda_device(1, 0, 12, 0, true, 0).is_ok());
+        // SM121 GB10 Spark: accepted ONLY in Spark sidecar mode.
+        assert!(validate_asr_cuda_device(1, 1, 12, 1, true, 0).is_ok());
+        assert!(validate_asr_cuda_device(1, 1, 12, 1, false, 0).is_err());
+        // Non-SM121 integrated GPUs (e.g., Jetson Orin SM87 / Tegra): refused even in Spark mode!
+        assert!(validate_asr_cuda_device(1, 1, 8, 7, true, 0).is_err());
+        assert!(validate_asr_cuda_device(1, 1, 12, 0, true, 0).is_err());
+        // No CUDA available: refused.
+        assert!(validate_asr_cuda_device(0, 0, 12, 0, false, 0).is_err());
+    }
+
+    struct MockAsrAudio {
+        cancel_after_encode: Option<Arc<AtomicBool>>,
+        encode_calls: usize,
+        inject_error: Option<fn() -> Qwen3AsrError>,
+        panic_in_encode: bool,
+    }
+
+    struct MockAsrDecoder {
+        cancel_after_prefill: Option<Arc<AtomicBool>>,
+        cancel_after_decode_step: Option<(usize, Arc<AtomicBool>)>,
+        prefill_calls: usize,
+        decode_calls: usize,
+    }
+
+    impl MockAsrAudio {
+        fn new() -> Self {
+            Self {
+                cancel_after_encode: None,
+                encode_calls: 0,
+                inject_error: None,
+                panic_in_encode: false,
+            }
+        }
+    }
+
+    impl MockAsrDecoder {
+        fn new() -> Self {
+            Self {
+                cancel_after_prefill: None,
+                cancel_after_decode_step: None,
+                prefill_calls: 0,
+                decode_calls: 0,
+            }
+        }
+    }
+
+    impl AsrAudioOps for MockAsrAudio {
+        type Encoded<'a> = usize;
+
+        fn encode_audio(&mut self, pcm_16k: &[f32]) -> Result<usize, Qwen3AsrError> {
+            self.encode_calls += 1;
+            if self.panic_in_encode {
+                panic!("simulated panic in AuT encode");
+            }
+            if let Some(f) = self.inject_error {
+                return Err(f());
+            }
+            if let Some(flag) = &self.cancel_after_encode {
+                flag.store(true, Ordering::Release);
+            }
+            let mel = mel_frames_for_samples(pcm_16k.len());
+            Ok(output_tokens_for_mel_frames(mel))
+        }
+
+        fn encoded_token_count(encoded: &usize) -> usize {
+            *encoded
+        }
+    }
+
+    impl AsrDecoderOps<MockAsrAudio> for MockAsrDecoder {
+        fn prefill(
+            &mut self,
+            _token_ids: &[u32],
+            _encoded: &usize,
+            _page_table: &[i32],
+            _logits_out: Option<&mut [f32]>,
+        ) -> Result<u32, Qwen3AsrError> {
+            self.prefill_calls += 1;
+            if let Some(flag) = &self.cancel_after_prefill {
+                flag.store(true, Ordering::Release);
+            }
+            Ok(b'A' as u32)
+        }
+
+        fn decode_one(
+            &mut self,
+            _token_id: u32,
+            _pos: i32,
+            _page_table: &[i32],
+            _logits_out: Option<&mut [f32]>,
+        ) -> Result<u32, Qwen3AsrError> {
+            self.decode_calls += 1;
+            if let Some((step, flag)) = &self.cancel_after_decode_step {
+                if self.decode_calls == *step {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            if self.decode_calls >= 5 {
+                Ok(TOKEN_IM_END)
+            } else {
+                Ok(b'B' as u32)
+            }
+        }
+    }
+
+    fn test_ckpt_cfg() -> Qwen3AsrCheckpointConfig {
+        Qwen3AsrCheckpointConfig {
+            rms_eps: 1e-6,
+            rope_theta: 1e6,
+            eos_token_ids: vec![TOKEN_ENDOFTEXT, TOKEN_IM_END],
+            tie_word_embeddings: true,
+        }
+    }
+
+    #[test]
+    fn four_phase_cancellation_checks_inside_transcription_runner() {
+        let tok = test_qwen2_tokenizer();
+        let cfg = test_ckpt_cfg();
+        let page_table: Vec<i32> = (0..128).collect();
+        let mut logits = vec![0.0f32; 16];
+        let mut rng = 1u64;
+        let pcm = vec![0.0f32; 16_000];
+
+        // 1. Pre-encode (queued) cancel -> 0 GPU work launched.
+        {
+            let mut audio = MockAsrAudio::new();
+            let mut dec = MockAsrDecoder::new();
+            let cancelled = AtomicBool::new(true);
+            let err = run_single_transcription_pcm(
+                &mut audio, &mut dec, &tok, &cfg, &page_table, &mut logits, &mut rng,
+                8192, 64, None, &pcm, Some("en"), None, 0.0, &cancelled, || false, false,
+            ).unwrap_err();
+            assert!(matches!(err, AsrRunError::Cancelled(CancelPhase::Queued)));
+            assert_eq!(audio.encode_calls, 0);
+        }
+
+        // 2. Post-encode cancel -> caught immediately after AuT encode (prefill_calls == 0).
+        {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut audio = MockAsrAudio::new();
+            let mut dec = MockAsrDecoder::new();
+            audio.cancel_after_encode = Some(Arc::clone(&cancelled));
+            let err = run_single_transcription_pcm(
+                &mut audio, &mut dec, &tok, &cfg, &page_table, &mut logits, &mut rng,
+                8192, 64, None, &pcm, Some("en"), None, 0.0, &cancelled, || false, false,
+            ).unwrap_err();
+            assert!(matches!(err, AsrRunError::Cancelled(CancelPhase::PostEncode)));
+            assert_eq!(audio.encode_calls, 1);
+            assert_eq!(dec.prefill_calls, 0);
+        }
+
+        // 3. Post-prefill cancel -> caught immediately after prefill (decode_calls == 0).
+        {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut audio = MockAsrAudio::new();
+            let mut dec = MockAsrDecoder::new();
+            dec.cancel_after_prefill = Some(Arc::clone(&cancelled));
+            let err = run_single_transcription_pcm(
+                &mut audio, &mut dec, &tok, &cfg, &page_table, &mut logits, &mut rng,
+                8192, 64, None, &pcm, Some("en"), None, 0.0, &cancelled, || false, false,
+            ).unwrap_err();
+            assert!(matches!(err, AsrRunError::Cancelled(CancelPhase::PostPrefill)));
+            assert_eq!(audio.encode_calls, 1);
+            assert_eq!(dec.prefill_calls, 1);
+            assert_eq!(dec.decode_calls, 0);
+        }
+
+        // 4. Mid-decode cancel -> stops before step 3 after 2 decode steps.
+        {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut audio = MockAsrAudio::new();
+            let mut dec = MockAsrDecoder::new();
+            dec.cancel_after_decode_step = Some((2, Arc::clone(&cancelled)));
+            let err = run_single_transcription_pcm(
+                &mut audio, &mut dec, &tok, &cfg, &page_table, &mut logits, &mut rng,
+                8192, 64, None, &pcm, Some("en"), None, 0.0, &cancelled, || false, false,
+            ).unwrap_err();
+            assert!(matches!(err, AsrRunError::Cancelled(CancelPhase::MidDecode)));
+            assert_eq!(dec.decode_calls, 2);
+        }
+    }
+
+    #[test]
+    fn split_fault_classification_and_idle_worker_fatal_wake() {
+        let tok = test_qwen2_tokenizer();
+        let cfg = test_ckpt_cfg();
+        let page_table: Vec<i32> = (0..128).collect();
+        let mut logits = vec![0.0f32; 16];
+        let mut rng = 1u64;
+        let pcm = vec![0.0f32; 16_000];
+        let cancelled = AtomicBool::new(false);
+
+        // 1. Pre-launch allocation failure injection -> Recoverable (503), zero GPU calls.
+        {
+            let mut audio = MockAsrAudio::new();
+            let mut dec = MockAsrDecoder::new();
+            let err = run_single_transcription_pcm(
+                &mut audio, &mut dec, &tok, &cfg, &page_table, &mut logits, &mut rng,
+                8192, 64, None, &pcm, Some("en"), None, 0.0, &cancelled, || false, true,
+            ).unwrap_err();
+            assert!(matches!(err, AsrRunError::Recoverable(_)), "{err:?}");
+            assert_eq!(audio.encode_calls, 0);
+        }
+
+        // 2. Caught panic inside compute -> Recoverable (503), worker not poisoned.
+        {
+            let mut audio = MockAsrAudio::new();
+            let mut dec = MockAsrDecoder::new();
+            audio.panic_in_encode = true;
+            let err = run_single_transcription_pcm(
+                &mut audio, &mut dec, &tok, &cfg, &page_table, &mut logits, &mut rng,
+                8192, 64, None, &pcm, Some("en"), None, 0.0, &cancelled, || false, false,
+            ).unwrap_err();
+            assert!(matches!(err, AsrRunError::Recoverable(msg) if msg.contains("panic")));
+        }
+
+        // 3. Non-sticky CUDA OOM (code 2) -> Recoverable (503), NOT StickyCudaFault.
+        {
+            let mut audio = MockAsrAudio::new();
+            let mut dec = MockAsrDecoder::new();
+            audio.inject_error = Some(|| Qwen3AsrError::Native(2));
+            let err = run_single_transcription_pcm(
+                &mut audio, &mut dec, &tok, &cfg, &page_table, &mut logits, &mut rng,
+                8192, 64, None, &pcm, Some("en"), None, 0.0, &cancelled, || false, false,
+            ).unwrap_err();
+            assert!(matches!(err, AsrRunError::Recoverable(_)), "{err:?}");
+        }
+
+        // 4. Sticky CUDA fault (code 700) -> StickyCudaFault + WorkerFatalWake wakes idle loop!
+        {
+            let mut audio = MockAsrAudio::new();
+            let mut dec = MockAsrDecoder::new();
+            audio.inject_error = Some(|| Qwen3AsrError::Failure(anyhow::Error::new(Qwen3AsrError::Native(700))));
+            let err = run_single_transcription_pcm(
+                &mut audio, &mut dec, &tok, &cfg, &page_table, &mut logits, &mut rng,
+                8192, 64, None, &pcm, Some("en"), None, 0.0, &cancelled, || false, false,
+            ).unwrap_err();
+            assert!(matches!(err, AsrRunError::StickyCudaFault { code: 700, .. }), "{err:?}");
+
+            let wake = WorkerFatalWake::new();
+            let idle_wake = wake.clone();
+            let idle_thread = std::thread::spawn(move || idle_wake.wait_for_fatal());
+            std::thread::sleep(Duration::from_millis(10));
+            wake.notify_fatal("fatal sticky CUDA fault in sidecar/qwen3-asr on spark2: code 700");
+            let reason = idle_thread.join().unwrap();
+            assert!(reason.contains("sidecar/qwen3-asr on spark2"));
+            assert!(reason.contains("code 700"));
+            assert!(wake.check_fatal().is_err());
+        }
+    }
+
+    fn make_pcm16_wav(sample_rate: u32, channels: u16, frames: usize) -> Vec<u8> {
+        let data_bytes = (frames * usize::from(channels) * 2) as u32;
+        let riff_size = 36 + data_bytes;
+        let byte_rate = sample_rate * u32::from(channels) * 2;
+        let block_align = channels * 2;
+        let mut out = Vec::with_capacity(44 + data_bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let v = ((i as f32 * 0.05).sin() * 12000.0) as i16;
+            for _ in 0..channels {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    struct LoopbackRemoteAsrHandler {
+        plan_hash_hex: String,
+        rank: usize,
+        hold: Arc<AtomicBool>,
+        last_received_samples: Arc<AtomicU64>,
+    }
+
+    impl SidecarRpcHandler for LoopbackRemoteAsrHandler {
+        fn probe(&self) -> Result<SidecarProbeResponse> {
+            let gb10 = 130_594_156_544u64;
+            let pre_free = 120u64 << 30;
+            let native = cuteafd_loader_plan::plan::sidecar::qwen3_asr_native_ledger_bytes(8_192)?;
+            let post_free = pre_free - native;
+            Ok(SidecarProbeResponse {
+                plan_hash: self.plan_hash_hex.clone(),
+                rank: self.rank,
+                world: 1,
+                sidecar_only: true,
+                preweight: PreweightMemorySample {
+                    rank: self.rank,
+                    world: 1,
+                    session_id: 0xbeef_1290,
+                    device_id: 0,
+                    device_name: "NVIDIA GB10".into(),
+                    arch: "sm_121".into(),
+                    sm_major: 12,
+                    sm_minor: 1,
+                    phase: cuteafd_transport::worker_selection::PreweightSamplePhase::PostMediaPreweight,
+                    physical_bytes: gb10,
+                    free_bytes: post_free,
+                    pre_media_free_bytes: Some(pre_free),
+                    media_reserved_bytes: native,
+                    source: "loopback spark0".into(),
+                },
+                sidecar_ledgers: vec![SidecarLedgerReport {
+                    sidecar: "qwen3-asr".into(),
+                    device: 0,
+                    weights_bytes: 1_564_852_480,
+                    kv_bytes: 939_524_096,
+                    workspace_bytes: native - 1_564_852_480 - 939_524_096,
+                    graphs_bytes: 0,
+                    other_bytes: 0,
+                    pool_tokens: 8_192,
+                    served_context: 8_192,
+                    rpc_buffer_cap_bytes: ASR_BYTE_SEMAPHORE_CAP as u64,
+                }],
+                process_rss_bytes: 4_500_000_000,
+                models: vec![SidecarModelMetadata {
+                    kind: "qwen3-asr".into(),
+                    model_id: DEFAULT_MODEL_ID.into(),
+                    pool_tokens: 8_192,
+                    max_new_tokens: 512,
+                    tied_weights: true,
+                }],
+                cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+            })
+        }
+
+        fn health(&self) -> SidecarHealthResponse {
+            SidecarHealthResponse {
+                ok: true,
+                plan_hash: self.plan_hash_hex.clone(),
+                rank: self.rank,
+                sidecar_only: true,
+                active_asr_requests: 0,
+                queued_asr_bytes: 0,
+                asr_byte_cap: ASR_BYTE_SEMAPHORE_CAP,
+                cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+                reason: None,
+            }
+        }
+
+        fn transcribe_pcm(
+            &self,
+            _meta: SidecarAsrRequestMeta,
+            pcm_16k: Vec<f32>,
+            _cancelled: Arc<AtomicBool>,
+        ) -> std::result::Result<SidecarAsrResponse, SidecarAsrExecutionError> {
+            self.last_received_samples
+                .store(pcm_16k.len() as u64, Ordering::Relaxed);
+            while self.hold.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(SidecarAsrResponse {
+                text: format!("transcribed:{}", pcm_16k.len()),
+                language: Some("English".into()),
+                duration_seconds: pcm_16k.len() as f64 / 16_000.0,
+                prompt_tokens: 40,
+                output_tokens: 5,
+                truncated: false,
+                finish_reason: "stop".into(),
+                encode_ms: 1.0,
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            })
+        }
+
+        fn on_fatal_cuda(&self, _code: i32, _message: &str) {}
+    }
+
+    #[tokio::test]
+    async fn coordinator_side_stereo_48k_decode_and_full_57_6m_spark_queue_503() -> Result<()> {
+        let secret = SidecarAuthSecret::from_bytes([0x11; 32]);
+        let plan_hash = [0x22; 32];
+        let plan_hex = encode_hex_32(&plan_hash);
+        let hold = Arc::new(AtomicBool::new(false));
+        let last_samples = Arc::new(AtomicU64::new(0));
+        let handler = Arc::new(LoopbackRemoteAsrHandler {
+            plan_hash_hex: plan_hex,
+            rank: 0,
+            hold: Arc::clone(&hold),
+            last_received_samples: Arc::clone(&last_samples),
+        });
+        let server = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            handler,
+        )?;
+
+        let remote = connect_remote_spark_asr_sidecar(RemoteSparkAsrSpec {
+            peer: server.address(),
+            secret: secret.clone(),
+            plan_hash,
+            spark_rank: 0,
+            model_id: DEFAULT_MODEL_ID.into(),
+            aliases: vec!["qwen3-asr".into()],
+            pool_tokens: 8_192,
+            max_new_tokens: 512,
+            deduction_bytes: None,
+            native_ledger_bytes: None,
+            blas_bytes: None,
+            dedicated: true,
+            placement_reason: "idle Spark test".into(),
+            health_poll_interval: Duration::from_millis(50),
+            install_process_deductions: false,
+        })
+        .await?;
+        assert!(remote.reconcile_report().is_some());
+        assert_eq!(remote.reconcile_report().unwrap().other_bytes, 0);
+
+        // 1. Send a high-rate 48 kHz STEREO WAV (0.5 s = 24,000 stereo frames = 96 KB WAV).
+        //    Coordinator MUST decode & resample to canonical 16 kHz MONO (~8,000 samples) BEFORE CAFDSC02!
+        let stereo_wav = make_pcm16_wav(48_000, 2, 24_000);
+        let backend = remote.entry().asr_backend.clone().unwrap();
+        let out = backend
+            .transcribe(TranscriptionRequest {
+                audio_bytes: stereo_wav.clone(),
+                format: AudioFormat::Wav,
+                filename: Some("stereo48k.wav".into()),
+                model: "qwen3-asr".into(),
+                language: Some("en".into()),
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            })
+            .await
+            .unwrap();
+        assert_eq!(last_samples.load(Ordering::Relaxed), 8_000);
+        assert_eq!(out.text, "transcribed:8000");
+
+        // 2. Saturate Spark's exact 57,600,000 B byte semaphore (3 x 19,200,000 B clips), then
+        //    verify a 4th coordinator WAV request fails fast with HTTP 503 (Overloaded)!
+        hold.store(true, Ordering::Release);
+        let raw_client = SidecarRpcClient::new(server.address(), secret, plan_hash);
+        let clip_300s = Arc::new(vec![0.0f32; 4_800_000]);
+        let mut holders = Vec::new();
+        for _ in 0..3 {
+            let c = raw_client.clone();
+            let p = Arc::clone(&clip_300s);
+            holders.push(tokio::spawn(async move {
+                c.transcribe_asr(
+                    SidecarAsrRequestMeta {
+                        language: None,
+                        prompt: None,
+                        temperature: 0.0,
+                        max_new_tokens: None,
+                        sample_count: 4_800_000,
+                        inject_prelaunch_alloc_failure: false,
+                    },
+                    &p,
+                )
+                .await
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.byte_semaphore().snapshot() != (ASR_BYTE_SEMAPHORE_CAP, 3) {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let err = backend
+            .transcribe(TranscriptionRequest {
+                audio_bytes: stereo_wav,
+                format: AudioFormat::Wav,
+                filename: Some("stereo48k.wav".into()),
+                model: "qwen3-asr".into(),
+                language: Some("en".into()),
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Overloaded);
+        assert!(err.message.contains("queue full"), "{}", err.message);
+
+        hold.store(false, Ordering::Release);
+        for h in holders {
+            h.await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dedicated_sidecar_only_restart_readiness_requires_matching_plan_hash() -> Result<()> {
+        let secret = SidecarAuthSecret::from_bytes([0x33; 32]);
+        let plan_hash = [0x44; 32];
+        let plan_hex = encode_hex_32(&plan_hash);
+        let hold = Arc::new(AtomicBool::new(false));
+        let last_samples = Arc::new(AtomicU64::new(0));
+
+        // 1. Boot dedicated Spark ASR server on an ephemeral loopback port.
+        let server1 = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            Arc::new(LoopbackRemoteAsrHandler {
+                plan_hash_hex: plan_hex.clone(),
+                rank: 0,
+                hold: Arc::clone(&hold),
+                last_received_samples: Arc::clone(&last_samples),
+            }),
+        )?;
+        let addr = server1.address();
+
+        let remote = connect_remote_spark_asr_sidecar(RemoteSparkAsrSpec {
+            peer: addr,
+            secret: secret.clone(),
+            plan_hash,
+            spark_rank: 0,
+            model_id: DEFAULT_MODEL_ID.into(),
+            aliases: vec!["qwen3-asr".into()],
+            pool_tokens: 8_192,
+            max_new_tokens: 512,
+            deduction_bytes: None,
+            native_ledger_bytes: None,
+            blas_bytes: None,
+            dedicated: true,
+            placement_reason: "dedicated --sidecar-only test".into(),
+            health_poll_interval: Duration::from_millis(40),
+            install_process_deductions: false,
+        })
+        .await?;
+        assert!(remote.is_healthy());
+        let stats = (remote.entry().stats.as_ref().unwrap())();
+        assert_eq!(stats["placement"], "spark");
+        assert_eq!(stats["rank_or_device"], "spark0");
+        assert_eq!(stats["primary_kv_delta_bytes"], 0);
+        assert_eq!(stats["memory"]["other_bytes"], 0);
+
+        // 2. Stop the dedicated worker -> next request fails with 503 and flips healthy = false!
+        drop(server1);
+        let wav = make_pcm16_wav(16_000, 1, 1600);
+        let backend = remote.entry().asr_backend.clone().unwrap();
+        let err = backend
+            .transcribe(TranscriptionRequest {
+                audio_bytes: wav.clone(),
+                format: AudioFormat::Wav,
+                filename: None,
+                model: "qwen3-asr".into(),
+                language: None,
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Overloaded);
+        assert!(!remote.is_healthy());
+
+        // 3. Restart on SAME port with MISMATCHED plan_hash in HEALTH -> MUST stay unhealthy (503)!
+        let wrong_hex = encode_hex_32(&[0x99; 32]);
+        let server_wrong = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new(addr, secret.clone(), plan_hash),
+            Arc::new(LoopbackRemoteAsrHandler {
+                plan_hash_hex: wrong_hex,
+                rank: 0,
+                hold: Arc::clone(&hold),
+                last_received_samples: Arc::clone(&last_samples),
+            }),
+        )?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !remote.is_healthy(),
+            "mismatched plan_hash in HEALTH must keep dedicated sidecar unhealthy (503)"
+        );
+        drop(server_wrong);
+
+        // 4. Restart on SAME port with MATCHING plan_hash -> background HEALTH flips healthy = true!
+        let _server_good = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new(addr, secret, plan_hash),
+            Arc::new(LoopbackRemoteAsrHandler {
+                plan_hash_hex: plan_hex,
+                rank: 0,
+                hold,
+                last_received_samples: last_samples,
+            }),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !remote.is_healthy() {
+            assert!(Instant::now() < deadline, "dedicated sidecar did not recover via HEALTH");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ok = backend
+            .transcribe(TranscriptionRequest {
+                audio_bytes: wav,
+                format: AudioFormat::Wav,
+                filename: None,
+                model: "qwen3-asr".into(),
+                language: None,
+                prompt: None,
+                temperature: 0.0,
+                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok.text, "transcribed:1600");
+        Ok(())
     }
 }
