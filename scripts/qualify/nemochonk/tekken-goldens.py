@@ -35,6 +35,16 @@ def msg(role, content, **kw):
     return dict(role=role, content=content, **kw)
 
 
+def seated(messages):
+    """The order this checkpoint takes: an empty user turn before a system message after an answer or a tool result."""
+    out = []
+    for message in messages:
+        if message["role"] == "system" and out and out[-1]["role"] in ("assistant", "tool"):
+            out.append({"role": "user", "content": ""})
+        out.append(message)
+    return out
+
+
 def cases(literal):
     user = msg("user", "Where is the nearest station?")
     system = msg("system", "Reply in French.\n")
@@ -50,7 +60,7 @@ def cases(literal):
     thinking = msg("assistant", None, reasoning_content="T")
     yield "thinking_then_text", {"messages": [user, thinking, assistant, user]}, False
     yield "text_then_thinking", {"messages": [user, assistant, thinking, user]}, False
-    yield "system_after_assistant", {"messages": [user, assistant, system, user]}, True
+    yield "system_after_assistant", {"messages": [user, assistant, system, user]}, False
     yield "short_turn", {"messages": [system]}, False
     yield "adjacent_user", {"messages": [user, user]}, False
     yield "adjacent_assistant", {"messages": [user, assistant, assistant, user]}, False
@@ -122,7 +132,9 @@ def cases(literal):
     calls = history(["abc"], "ok")
     yield "text_then_call", {"messages": [*calls[:2], assistant, *calls[2:]], "tools": tools}, False
     yield "call_then_text", {"messages": [*calls[:3], assistant, calls[-1]], "tools": tools}, False
-    yield "system_after_tool", {"messages": [*calls, system, user], "tools": tools}, True
+    yield "system_after_tool", {"messages": [*calls, system, user], "tools": tools}, False
+    parallel = history(["abc", "def"], literal)
+    yield "systems_after_parallel_tools", {"messages": [*parallel, system, system], "tools": tools}, False
     yield "partial_results", {"messages": history(["abc", "def"], "ok")[:-1], "tools": tools}, True
     yield "tools", {"messages": [system, user], "tools": tools}, False
     for name, ids, text in [
@@ -225,7 +237,7 @@ def run(file):
     for name, request, negative in cases(literal):
         result = results[name] = {"request": request}
         try:
-            req = ChatCompletionRequest.from_openai(**deepcopy(request))
+            req = ChatCompletionRequest.from_openai(**{**deepcopy(request), "messages": seated(deepcopy(request["messages"]))})
             tokens = tokenizer.encode_chat_completion(req).tokens
             if name == "partial_results":
                 # Test mode allows incomplete histories. Match the vendor server.

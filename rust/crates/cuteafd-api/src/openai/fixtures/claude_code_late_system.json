@@ -1,0 +1,463 @@
+[
+ {
+  "model": "claude-opus-5-6",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<system-reminder>\nEnd git commit messages with a summary line.\n</system-reminder>\n"
+     },
+     {
+      "type": "text",
+      "text": "Start an agent, then read missing.txt."
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": "# Environment\n - Primary working directory: /work\n - Platform: linux",
+    "output_config": {
+     "effort": "medium"
+    }
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "thinking",
+      "thinking": "Step 1.",
+      "signature": "c2ln"
+     },
+     {
+      "type": "tool_use",
+      "id": "toolu_5",
+      "name": "Agent",
+      "input": {
+       "description": "sub",
+       "prompt": "say hi",
+       "subagent_type": "general-purpose"
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "tool_use_id": "toolu_5",
+      "type": "tool_result",
+      "content": [
+       {
+        "type": "text",
+        "text": "Async agent launched successfully."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "thinking",
+      "thinking": "Step 2.",
+      "signature": "c2ln"
+     },
+     {
+      "type": "tool_use",
+      "id": "toolu_8",
+      "name": "Read",
+      "input": {
+       "file_path": "/work/missing.txt"
+      }
+     },
+     {
+      "type": "tool_use",
+      "id": "toolu_9",
+      "name": "Bash",
+      "input": {
+       "command": "exit 3",
+       "description": "fail"
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "tool_result",
+      "content": "File does not exist. Note: your current working directory is /work.",
+      "is_error": true,
+      "tool_use_id": "toolu_8"
+     },
+     {
+      "type": "tool_result",
+      "content": "Exit code 3",
+      "is_error": true,
+      "tool_use_id": "toolu_9"
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\n\n<task-notification>\n<status>completed</status>\n<summary>Agent \"sub\" finished</summary>\n</task-notification>",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ]
+   }
+  ],
+  "system": [
+   {
+    "type": "text",
+    "text": "x-anthropic-billing-header: cc_version=2.1.358.3ce; cc_entrypoint=sdk-cli;"
+   },
+   {
+    "type": "text",
+    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    "cache_control": {
+     "type": "ephemeral"
+    }
+   },
+   {
+    "type": "text",
+    "text": "\nYou are an agent working with the user toward their goals.",
+    "cache_control": {
+     "type": "ephemeral"
+    }
+   }
+  ],
+  "tools": [
+   {
+    "name": "Agent",
+    "description": "Launch a new agent to handle complex, multi-step tasks. Each",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "description": {
+       "type": "string"
+      },
+      "prompt": {
+       "type": "string"
+      },
+      "subagent_type": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "description",
+      "prompt"
+     ]
+    }
+   },
+   {
+    "name": "Bash",
+    "description": "Executes a bash command and returns its output.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout": {
+       "type": "number"
+      },
+      "description": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   },
+   {
+    "name": "Read",
+    "description": "Reads a file from the local filesystem.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "file_path": {
+       "type": "string"
+      },
+      "offset": {
+       "type": "integer"
+      },
+      "limit": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "file_path"
+     ]
+    }
+   }
+  ],
+  "max_tokens": 1024,
+  "thinking": {
+   "type": "adaptive",
+   "display": "updates"
+  },
+  "context_management": {
+   "edits": [
+    {
+     "type": "clear_thinking_20251015",
+     "keep": "all"
+    }
+   ]
+  },
+  "output_config": {
+   "effort": "medium"
+  },
+  "stream": true
+ },
+ {
+  "model": "claude-opus-5-6",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<system-reminder>\nEnd git commit messages with a summary line.\n</system-reminder>\n"
+     },
+     {
+      "type": "text",
+      "text": "Start an agent, then read missing.txt."
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": "# Environment\n - Primary working directory: /work\n - Platform: linux",
+    "output_config": {
+     "effort": "medium"
+    }
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "thinking",
+      "thinking": "Step 1.",
+      "signature": "c2ln"
+     },
+     {
+      "type": "tool_use",
+      "id": "toolu_5",
+      "name": "Agent",
+      "input": {
+       "description": "sub",
+       "prompt": "say hi",
+       "subagent_type": "general-purpose"
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "tool_use_id": "toolu_5",
+      "type": "tool_result",
+      "content": [
+       {
+        "type": "text",
+        "text": "Async agent launched successfully."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "thinking",
+      "thinking": "Step 2.",
+      "signature": "c2ln"
+     },
+     {
+      "type": "tool_use",
+      "id": "toolu_8",
+      "name": "Read",
+      "input": {
+       "file_path": "/work/missing.txt"
+      }
+     },
+     {
+      "type": "tool_use",
+      "id": "toolu_9",
+      "name": "Bash",
+      "input": {
+       "command": "exit 3",
+       "description": "fail"
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "tool_result",
+      "content": "File does not exist. Note: your current working directory is /work.",
+      "is_error": true,
+      "tool_use_id": "toolu_8"
+     },
+     {
+      "type": "tool_result",
+      "content": "Exit code 3",
+      "is_error": true,
+      "tool_use_id": "toolu_9"
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": "[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\n\n<task-notification>\n<status>completed</status>\n<summary>Agent \"sub\" finished</summary>\n</task-notification>"
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "thinking",
+      "thinking": "Step 3.",
+      "signature": "c2ln"
+     },
+     {
+      "type": "tool_use",
+      "id": "toolu_14",
+      "name": "WebSearch",
+      "input": {
+       "query": "cute gpu"
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "tool_use_id": "toolu_14",
+      "type": "tool_result",
+      "content": "Web search results for query: \"cute gpu\"\n\nFinished.\n\n\nREMINDER: You MUST include the sources above in your response to the user using markdown hyperlinks.",
+      "cache_control": {
+       "type": "ephemeral"
+      }
+     }
+    ]
+   }
+  ],
+  "system": [
+   {
+    "type": "text",
+    "text": "x-anthropic-billing-header: cc_version=2.1.358.3ce; cc_entrypoint=sdk-cli;"
+   },
+   {
+    "type": "text",
+    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    "cache_control": {
+     "type": "ephemeral"
+    }
+   },
+   {
+    "type": "text",
+    "text": "\nYou are an agent working with the user toward their goals.",
+    "cache_control": {
+     "type": "ephemeral"
+    }
+   }
+  ],
+  "tools": [
+   {
+    "name": "Agent",
+    "description": "Launch a new agent to handle complex, multi-step tasks. Each",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "description": {
+       "type": "string"
+      },
+      "prompt": {
+       "type": "string"
+      },
+      "subagent_type": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "description",
+      "prompt"
+     ]
+    }
+   },
+   {
+    "name": "Bash",
+    "description": "Executes a bash command and returns its output.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "command": {
+       "type": "string"
+      },
+      "timeout": {
+       "type": "number"
+      },
+      "description": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "command"
+     ]
+    }
+   },
+   {
+    "name": "Read",
+    "description": "Reads a file from the local filesystem.",
+    "input_schema": {
+     "type": "object",
+     "properties": {
+      "file_path": {
+       "type": "string"
+      },
+      "offset": {
+       "type": "integer"
+      },
+      "limit": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "file_path"
+     ]
+    }
+   }
+  ],
+  "max_tokens": 1024,
+  "thinking": {
+   "type": "adaptive",
+   "display": "updates"
+  },
+  "context_management": {
+   "edits": [
+    {
+     "type": "clear_thinking_20251015",
+     "keep": "all"
+    }
+   ]
+  },
+  "output_config": {
+   "effort": "medium"
+  },
+  "stream": true
+ }
+]

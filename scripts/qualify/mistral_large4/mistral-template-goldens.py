@@ -78,7 +78,29 @@ CASES = {
     "assistant_prefix_history": {"messages": [
         {"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi! How can I help?"},
         {"role": "user", "content": "Tell me a joke."}], "reasoning_effort": "high"},
+    "system_after_answer": {"messages": [
+        {"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi!"},
+        {"role": "system", "content": "Answer in French."}, {"role": "user", "content": "Tell me a joke."}]},
+    "systems_after_parallel_results": {"tools": [WEATHER, RUN], "messages": [
+        {"role": "user", "content": "Weather in Oslo, then run tests."},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "a1b2c3d4e", "type": "function",
+             "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\"}"}},
+            {"id": "f5g6h7i8j", "type": "function", "function": {"name": "run_tests", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a1b2c3d4e", "name": "get_weather", "content": "3 °C"},
+        {"role": "tool", "tool_call_id": "f5g6h7i8j", "name": "run_tests", "content": "ok"},
+        {"role": "system", "content": "The build finished."}, {"role": "system", "content": "Be brief."}]},
 }
+
+
+def seated(messages):
+    """The order this checkpoint takes: an empty user turn before a system message after an answer or a tool result."""
+    out = []
+    for message in messages:
+        if message["role"] == "system" and out and out[-1]["role"] in ("assistant", "tool"):
+            out.append({"role": "user", "content": ""})
+        out.append(message)
+    return out
 
 
 def hf_render(tokenizer, body):
@@ -148,8 +170,9 @@ def main():
     mistral = MistralTokenizer.from_file(str(args.snapshot / "tekken.json"))
     goldens = []
     for name, body in CASES.items():
-        expected = hf_render(hf, body)
-        text, tokens = mistral_render(mistral, body)
+        vendor = {**body, "messages": seated(body["messages"])}
+        expected = hf_render(hf, vendor)
+        text, tokens = mistral_render(mistral, vendor)
         assert text == expected, f"{name}: template and mistral_common differ\n{expected!r}\n{text!r}"
         ids = raw.encode(expected, add_special_tokens=False).ids
         assert ids == tokens, f"{name}: tokenizer.json and tekken token ids differ"

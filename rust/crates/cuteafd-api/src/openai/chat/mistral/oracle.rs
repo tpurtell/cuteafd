@@ -204,7 +204,7 @@ async fn vendor_tekken_v15() {
             }
             counts[0] += 1;
         }
-        assert_eq!(counts, [36, 17, 18, 5]);
+        assert_eq!(counts, [39, 15, 18, 5]);
         println!(
             "{} 1000 controls, 4119 BPE, {} chat prompts, {} rejections, {} grammar and {} parser passes",
             path.display(),

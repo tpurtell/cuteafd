@@ -887,5 +887,355 @@
    1046,
    4
   ]
+ },
+ {
+  "name": "system_after_answer",
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi!"
+    },
+    {
+     "role": "system",
+     "content": "Answer in French."
+    },
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    }
+   ]
+  },
+  "expected": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]Hi!</s>[INST][/INST][SYSTEM_PROMPT]Answer in French.[/SYSTEM_PROMPT][INST]Tell me a joke.[/INST]",
+  "token_ids": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   21424,
+   4,
+   25415,
+   1033,
+   2,
+   3,
+   4,
+   17,
+   22566,
+   1320,
+   25111,
+   1046,
+   18,
+   3,
+   177312,
+   1775,
+   1263,
+   133394,
+   1046,
+   4
+  ]
+ },
+ {
+  "name": "systems_after_parallel_results",
+  "request": {
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city (°C).",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. 台北"
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 7
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "run_tests",
+      "description": "Run the suite.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo, then run tests."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "a1b2c3d4e",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\":\"Oslo\"}"
+       }
+      },
+      {
+       "id": "f5g6h7i8j",
+       "type": "function",
+       "function": {
+        "name": "run_tests",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a1b2c3d4e",
+     "name": "get_weather",
+     "content": "3 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "f5g6h7i8j",
+     "name": "run_tests",
+     "content": "ok"
+    },
+    {
+     "role": "system",
+     "content": "The build finished."
+    },
+    {
+     "role": "system",
+     "content": "Be brief."
+    }
+   ]
+  },
+  "expected": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather for a city (°C).\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name, e.g. 台北\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"maximum\": 7}}, \"required\": [\"city\"]}}}, {\"type\": \"function\", \"function\": {\"name\": \"run_tests\", \"description\": \"Run the suite.\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Oslo, then run tests.[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\"}[TOOL_CALLS]run_tests[ARGS]{}</s>[TOOL_RESULTS]3 °C[/TOOL_RESULTS][TOOL_RESULTS]ok[/TOOL_RESULTS][INST][/INST][SYSTEM_PROMPT]The build finished.[/SYSTEM_PROMPT][SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT]",
+  "token_ids": [
+   1,
+   5,
+   1091,
+   3745,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   1751,
+   1095,
+   45333,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   13218,
+   29317,
+   1476,
+   1263,
+   11205,
+   165098,
+   1067,
+   110012,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   6333,
+   27348,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   3711,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   27830,
+   2715,
+   1044,
+   1294,
+   4043,
+   1046,
+   37582,
+   17847,
+   10274,
+   1418,
+   48897,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   37375,
+   1588,
+   1418,
+   113747,
+   1557,
+   1032,
+   1049,
+   1044,
+   1418,
+   105661,
+   1557,
+   1032,
+   1055,
+   29147,
+   1418,
+   21036,
+   1557,
+   10003,
+   27348,
+   6230,
+   3500,
+   2424,
+   6333,
+   4999,
+   1557,
+   1418,
+   3980,
+   1588,
+   1418,
+   3980,
+   1557,
+   6333,
+   2061,
+   1557,
+   1418,
+   23563,
+   134297,
+   1588,
+   1418,
+   8490,
+   1557,
+   1418,
+   19774,
+   1327,
+   17807,
+   11069,
+   1418,
+   27766,
+   1557,
+   6333,
+   4999,
+   1557,
+   1418,
+   6692,
+   1588,
+   1418,
+   58455,
+   1557,
+   1426,
+   3500,
+   3500,
+   1093,
+   6,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   34037,
+   23665,
+   37,
+   3,
+   54892,
+   1320,
+   79706,
+   1044,
+   3351,
+   5198,
+   14999,
+   1046,
+   4,
+   9,
+   1751,
+   1095,
+   45333,
+   32,
+   3745,
+   27348,
+   1557,
+   1418,
+   13508,
+   1471,
+   23665,
+   9,
+   23563,
+   134297,
+   32,
+   25742,
+   2,
+   7,
+   1051,
+   11518,
+   1067,
+   8,
+   7,
+   1755,
+   8,
+   3,
+   4,
+   17,
+   2599,
+   6546,
+   30368,
+   1046,
+   18,
+   17,
+   5123,
+   24966,
+   1046,
+   18
+  ]
  }
 ]
