@@ -173,6 +173,8 @@ impl VideoReader {
     pub fn frames(&self) -> usize {
         self.frames
     }
+    /// Average source rate, or `None` for an unknown or invalid rate.
+    /// The family chooses whether to substitute a default or reject the clip.
     pub fn fps(&self) -> Option<f64> {
         self.fps
     }

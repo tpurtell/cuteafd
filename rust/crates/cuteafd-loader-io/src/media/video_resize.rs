@@ -44,13 +44,23 @@ pub fn resize_video_cubic(image: &RgbImage, width: u32, height: u32) -> Result<R
         return Ok(image.clone());
     }
     let mut data = vec![0; w * h * 3];
-    // Bound coefficient storage even for extreme aspect ratios.
-    for start in (0..w).step_by(1024) {
-        let columns: Vec<_> = (start..w.min(start + 1024))
+    // Calculate each axis tap once. With the 64-megapixel limit, a
+    // multi-block image has fewer than BLOCK rows, so caching its vertical
+    // taps also bounds total storage to at most 2 * BLOCK tap sets.
+    const BLOCK: usize = 8192;
+    let rows = (w > BLOCK).then(|| (0..h).map(|y| taps(y, ih, h)).collect::<Vec<_>>());
+    for start in (0..w).step_by(BLOCK) {
+        let columns: Vec<_> = (start..w.min(start + BLOCK))
             .map(|i| taps(i, iw, w))
             .collect();
         for (y, row) in data.chunks_exact_mut(w * 3).enumerate() {
-            let vertical = taps(y, ih, h);
+            let streamed;
+            let vertical = if let Some(rows) = &rows {
+                &rows[y]
+            } else {
+                streamed = taps(y, ih, h);
+                &streamed
+            };
             for (x, horizontal) in columns.iter().enumerate() {
                 for channel in 0..3 {
                     // The IPP RGB8 horizontal pass accumulates left to right.
@@ -65,7 +75,7 @@ pub fn resize_video_cubic(image: &RgbImage, width: u32, height: u32) -> Result<R
                     let [a, b, c, d] = vertical.weight;
                     let v =
                         a.mul_add(values[0], b * values[1]) + c.mul_add(values[2], d * values[3]);
-                    row[3 * (start + x) + channel] = v.round_ties_even() as u8;
+                    row[3 * (start + x) + channel] = v.round_ties_even().clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -107,6 +117,18 @@ mod tests {
                 608,
                 416,
                 "bb1017782300896269bdad2adc193bdec01bd2fe0da136bb42a4f249803cb56f",
+            ),
+            (
+                "000000039769.png",
+                1312,
+                992,
+                "ae95ad03fe243ab8a87af05b4ee6aec97459db13374b8c2d494b4c449b7025cb",
+            ),
+            (
+                "000000039769.png",
+                8448,
+                128,
+                "9652ec385efecdb224076048712c53a685a4ff761b31d18961dd1202f6a2209c",
             ),
         ] {
             let source =
