@@ -169,6 +169,13 @@ impl RankCandidate {
     pub fn family(&self) -> &'static str { if self.mini {"inkling2_mini"} else {"inkling2"} }
     pub fn location(&self) -> Location { Location::coordinator(self.rank) }
 
+    fn plan_prefill_scratch(&mut self, before: usize) -> Result<()> {
+        let id = format!("{}.unit.{}.0.attention_scratch", self.family(), self.rank);
+        let location = self.location();
+        change(&mut self.owners, id, location, Some(before), self.bms.geometry.prefill_scratch(),
+            Category::Workspace, "Inkling BMS split prefill scratch")
+    }
+
     fn is_page_owner(&self,id:&str)->bool {
         GLOBAL_VISITS.into_iter().any(|visit|id==format!("{}.kv.{visit}.{}.records",self.family(),self.rank))
     }
@@ -195,6 +202,9 @@ impl RankCandidate {
             if name.contains("_global_attention_") {
                 let route = if name.contains("_decode_") { "decode" } else { "prefill" };
                 let capacity = if route == "decode" { 64 } else { 4096 };
+                if route == "prefill" {
+                    cuteafd_ffi::inkling2::records::BmsGeometry::validate_split_prefill(&program.geometry)?;
+                }
                 ensure!(program.capacity_rows as usize == capacity &&
                     program.scratch.len() == 1 &&
                     program.scratch.get("scratch").copied() == Some(geometry.attention_scratch(route, capacity)?),
@@ -251,6 +261,9 @@ impl RankCandidate {
         ensure!(candidate.slots== (0..rows*4) && candidate.backing_bytes==rows*4,
             "Inkling Small stage table plan differs");
         layout.kv_format=format;
+        if !decode {
+            layout.buffers.insert("attention_scratch".into(), self.bms.geometry.prefill_scratch());
+        }
         ensure!(layout.buffers.insert("bms_staging_slots".into(),candidate.backing_bytes).is_none(),"duplicate BMS stage table");
         ensure!(layout.upload_shape(cfg,self.shape.sequences.min(rows))?==candidate.uploads,"Inkling Small BMS upload plan differs");
         Ok(layout)
@@ -265,6 +278,9 @@ impl RankCandidate {
         ensure!(candidate.slots.start==layout.metadata.bytes && candidate.slots.len()==rows*4
             && candidate.backing_bytes==candidate.slots.end.next_multiple_of(16),"Mini packed stage table plan differs");
         layout.kv_format=format;
+        if !decode {
+            layout.buffers.insert("attention_scratch".into(), self.bms.geometry.prefill_scratch());
+        }
         layout.metadata.bms_staging_slots=Some(candidate.slots.clone());
         layout.metadata.bytes=candidate.backing_bytes;
         layout.buffers.insert("metadata".into(),candidate.backing_bytes);
@@ -388,6 +404,7 @@ impl CandidateAdmission {
                 cache.prefix_identity(parts,None))?;
             candidate.decode = unit_small(cfg,&decode,shape.sequences.min(shape.decode_rows),
                 &format!("inkling2.decode.{rank}"),candidate.location(),&mut candidate.owners)?;
+            candidate.plan_prefill_scratch(prefill.buffers["attention_scratch"])?;
             candidate.prefill = unit_small(cfg,&prefill,shape.sequences.min(shape.prefill_rows),
                 &format!("inkling2.unit.{rank}.0"),candidate.location(),&mut candidate.owners)?;
             ranks.push(candidate);
@@ -411,6 +428,7 @@ impl CandidateAdmission {
             cache.active_bytes()?,cache.conv.bytes()?,cache.prefix_identity(None))?;
         candidate.decode = unit_mini(cfg,&decode,shape.sequences.min(shape.decode_rows),
             "inkling2_mini.decode.0",candidate.location(),&mut candidate.owners)?;
+        candidate.plan_prefill_scratch(prefill.buffers["attention_scratch"])?;
         candidate.prefill = unit_mini(cfg,&prefill,shape.sequences.min(shape.prefill_rows),
             "inkling2_mini.unit.0.0",candidate.location(),&mut candidate.owners)?;
         Self::assemble(vec![candidate],u64::try_from(cache.sequence_bytes)?)
@@ -568,6 +586,13 @@ mod tests {
                     rank.check_program_specs(|name| specs.get(name).context("not linked"))?;
                     // A linked role cannot substitute an unattached, incomplete,
                     // or under-described scratch extent even when the name exists.
+                    let prefill = names.iter().find(|n|n.contains("_global_attention_prefill_")).unwrap();
+                    let mut stale = specs[prefill].clone();
+                    stale.geometry["split_parallel_stripes"] = 1.into();
+                    assert!(rank.check_program_specs(|name| if name == prefill {Ok(&stale)} else {specs.get(name).context("not linked")}).is_err());
+                    stale = specs[prefill].clone();
+                    stale.scratch.insert("scratch".into(), 1024);
+                    assert!(rank.check_program_specs(|name| if name == prefill {Ok(&stale)} else {specs.get(name).context("not linked")}).is_err());
                     let selected = names.iter().find(|n|n.contains("_global_attention_decode_")).unwrap();
                     let mut bad = specs[selected].clone();
                     bad.geometry = Value::Null;
@@ -607,6 +632,9 @@ mod tests {
                     for rank in &plan.ranks {
                         assert!(rank.owners.iter().all(|c|all_ids.insert(c.after.id.clone())));
                         assert_eq!(rank.bms.geometry.page.stride(),stride);
+                        let scratch = rank.owner(&format!("inkling2.unit.{}.0.attention_scratch",rank.rank))?;
+                        assert_eq!(scratch.bytes, if parts == 1 {101_458_944} else {50_734_080});
+                        assert_eq!(rank.small_unit_layout(&cfg,false)?.buffers["attention_scratch"] as u64, scratch.bytes);
                         assert_eq!(rank.mark_offset,rank.base_mark_bytes);
                         assert_eq!(rank.mark_bytes,rank.base_mark_bytes+rank.bms.staging.slot_bytes()?);
                         let mark = rank.owner(&format!("inkling2.cache.{}.marks",rank.rank))?;
@@ -674,6 +702,9 @@ mod tests {
                     assert_eq!(unit.uploads.bytes-unit.before_uploads.bytes,4*(unit.backing_bytes-before.metadata.bytes));
                     assert_eq!(rank.owner(&format!("{prefix}.uploads"))?.bytes,unit.uploads.capacity_bytes()? as u64);
                 }
+                let scratch = rank.owner("inkling2_mini.unit.0.0.attention_scratch")?;
+                assert_eq!(scratch.bytes, 50_734_080);
+                assert_eq!(rank.mini_unit_layout(&cfg,false)?.buffers["attention_scratch"] as u64, scratch.bytes);
                 assert_eq!(rank.bms.staging.layers,8);
                 assert_eq!(rank.identity.schema,"inkling2_mini_swa_rings_conv_f32_bms_v1");
                 assert!(MiniCacheLayout::with_formats(&cfg,s.sequences,s.pool_pages,bms_fmt,swa).is_err());

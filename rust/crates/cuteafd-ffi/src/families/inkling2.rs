@@ -206,7 +206,7 @@ impl<'a> Attention<'a> {
         let scalars = [Scalar::I32(b.rows as i32), Scalar::I32(stride as i32), Scalar::I32(b.tiles as i32)];
         // SAFETY: checked extents, device, alignment and writer aliases;
         // owner validates table contents and retains all operands until drain.
-        // For global decode, dsv4_programs.cc injects device_sm_count from
+        // For split global attention, dsv4_programs.cc injects device_sm_count from
         // cudaDevAttrMultiProcessorCount for the trailing 's' scalar slot.
         let mut pointers = vec![b.q.ptr, b.kv.ptr, b.positions.ptr, global.page_table.ptr, global.table_indices.ptr, global.first.ptr, b.tile_rows.ptr,
             b.relative.ptr, b.sinks.ptr, b.output.ptr, b.scratch.ptr];
@@ -226,34 +226,41 @@ impl<'a> Attention<'a> {
 
 fn validate_manifest(spec: &ProgramSpec, kind: Kind, route: Route, format: Kv, parts: usize, capacity: usize) -> Result<usize> {
     let pointers = if kind == Kind::Local { LOCAL } else { GLOBAL };
-    // Global decode exports kinds="iiis" (device_sm_count injected by dsv4_programs.cc);
+    // Split global attention exports kinds="iiis" (device_sm_count injected by dsv4_programs.cc);
     // cuteafd_dsv4_program_info exposes the 3 public scalars b"iii".
     let scalars: &[u8] = match kind { Kind::Local => b"ii", Kind::Global => b"iii" };
     ensure!(spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied())
         && spec.scalar_kinds == scalars && spec.capacity_rows as usize == capacity,
         "Inkling attention export ABI/capacity differs");
     let g = &spec.geometry;
-    if let Some(layout) = format.bms_layout() {
+    let bms = if let Some(layout) = format.bms_layout() {
         ensure!(kind == Kind::Global, "Inkling BMS is global-only");
-        records::BmsGeometry::new(false, parts, layout)?.validate(layout, g)?;
-    }
-    let global_decode = kind == Kind::Global && route == Route::Decode;
+        let bms = records::BmsGeometry::new(false, parts, layout)?;
+        bms.validate(layout, g)?;
+        if route == Route::Prefill {
+            records::BmsGeometry::validate_split_prefill(g)?;
+        }
+        Some(bms)
+    } else { None };
+    let split = kind == Kind::Global && (route == Route::Decode || bms.is_some());
     for (key, value) in [("heads", 48 / parts), ("kv_heads", 8 / parts), ("head_dim", 128), ("record_elems", 2048 / parts),
         ("record_bytes", format.record_bytes(8 / parts, 128)), ("cache_abi", 2),
         ("scale_offset", if format == Kv::Fp8 { 2048 / parts } else { 0 }), ("page_rows", PAGE_ROWS), ("ring_rows", RING_ROWS),
         ("extent", 1024), ("max_rows", capacity),
         ("window", if kind == Kind::Local { 1024 } else { 0 }),
-        ("max_splits", if global_decode { 32 } else { 1 }),
-        ("split_chunk", if global_decode { 512 } else { 0 }),
+        ("max_splits", if split { 32 } else { 1 }),
+        ("split_chunk", if split { 512 } else { 0 }),
         ("rows_per_cta", if route == Route::Decode { 1 } else { 10 })] {
         ensure!(g[key].as_u64() == Some(value as u64), "Inkling attention export geometry {key} differs");
     }
-    ensure!(g["runtime_sm_count"].as_bool() == Some(global_decode),
+    ensure!(g["runtime_sm_count"].as_bool() == Some(split),
         "Inkling attention export runtime_sm_count differs");
     ensure!(g["kv_format"] == format.label()
         && g["kind"] == kind.name() && g["route"] == route.name() && g["sinks"] == "per_row_head",
         "Inkling attention export bias/sink convention differs");
-    let expected = if global_decode {
+    let expected = if let Some(bms) = bms {
+        usize::try_from(bms.attention_scratch(route.name(), capacity)?)?
+    } else if split {
         capacity * 32 * (48 / parts) * (128 * 4 + 4)
     } else { 1024 };
     ensure!(spec.scratch.len() == 1 && spec.scratch.get("scratch") == Some(&(expected as u64)),

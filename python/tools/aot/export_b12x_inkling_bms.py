@@ -1,7 +1,6 @@
 """Opt-in global BMS candidates for the Inkling Small and Mini target owners.
 
-The frozen shipping pin does not have these compiler entry points. Do not
-change K1/SWA/draft exports, or substitute a headerless record.
+Only private global BMS prefill uses the bounded split queue.
 """
 import dataclasses
 from functools import partial
@@ -48,9 +47,11 @@ def programs(family, decode_rows, prefill_rows):
                          max_rows=prefill_rows, kv_format=fmt))
             for route, rows in (("decode", decode_rows), ("prefill", prefill_rows),
                                 *((("decode", 128),) if decode_rows < 128 else ())):
+                params = dict(kind="global", route=route, max_rows=rows, kv_format=fmt)
+                if route == "prefill":
+                    params["split_prefill"] = True
                 add(f"global_attention_{route}_{tag}_v2_m{rows}{tp}", "attention",
-                    a.compile_inkling2_attention_aot,
-                    dict(kind="global", route=route, max_rows=rows, kv_format=fmt), owner)
+                    a.compile_inkling2_attention_aot, params, owner)
             for stem, fn in (("bms_seal_kv", seal), ("bms_seal_from_kv", seal_rows)):
                 name = f"{stem}_{tag}{tp}"
                 add(name, stem, fn, dict(kv_format=fmt, name=f"{family}_{name}"), owner)

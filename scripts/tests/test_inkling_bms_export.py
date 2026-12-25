@@ -87,8 +87,10 @@ def test_inkling_bms_exact_family_roles(exporter):
                 op, meta, (call, (owner,), kwargs) = actual[family, stem]
                 assert op == call == "attention"
                 assert (owner.heads, owner.kv_heads) == (heads, kv_heads)
-                assert meta == kwargs == dict(kind="global", route=route,
-                                              max_rows=rows, kv_format=fmt)
+                params = dict(kind="global", route=route, max_rows=rows, kv_format=fmt)
+                if route == "prefill":
+                    params["split_prefill"] = True
+                assert meta == kwargs == params
             for op, call in (("bms_seal_kv", "seal"), ("bms_seal_from_kv", "seal_rows")):
                 stem = f"{op}_{tag}{suffix}"
                 expected.add((family, stem))
