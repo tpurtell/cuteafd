@@ -427,6 +427,10 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
         ("max", ModelEncoding::Qwen4Moe(_)) => "xhigh",
         ("minimal", ModelEncoding::Qwen4Moe(_)) if turn.reasoning.enabled == Some(true) => "low",
         ("minimal" | "none", ModelEncoding::Qwen4Moe(_)) => "off",
+        // Kimi K3 knows low/high/max; K3.1 adds medium.
+        ("medium", ModelEncoding::Kimi(encoding)) if !encoding.knows_effort("medium") => "high",
+        ("xhigh", ModelEncoding::Kimi(_)) => "max",
+        ("minimal", ModelEncoding::Kimi(_)) => "low",
         (e, _) => e,
     });
     // ERNIE's effort vocabulary has no "none": it is the explicit thinking switch.

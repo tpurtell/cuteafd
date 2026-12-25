@@ -104,6 +104,7 @@ reports only that server's status, without the numbers.
 - `output_tokens_details.thinking_tokens` counts reasoning; `stop_details` is
   `null` except for a refusal.
 - A response the engine aborts ends in an error, never in `end_turn`.
+- Kimi K3 has no `medium` effort and runs it as `high`; K3 and K3.1 run `xhigh` as `max`.
 - A PDF or another document the server cannot read becomes a short note to the
   model that says so; the rest of the conversation runs.
 - `tool_addition` and `tool_removal` blocks take effect for the next response.

@@ -3576,6 +3576,7 @@ mod tests {
             "163587":{"content":kimi::OPEN},"163588":{"content":kimi::CLOSE},
             "163589":{"content":kimi::SEP},"163586":{"content":kimi::END}}}).to_string()).unwrap();
         std::fs::write(root.path().join("generation_config.json"), "{\"eos_token_id\":163586}").unwrap();
+        std::fs::write(root.path().join("config.json"), "{\"model_type\":\"kimi_k3\"}").unwrap();
         for encoding in [ModelEncoding::Kimi(Arc::new(kimi::KimiEncoding::from_snapshot(root.path()).unwrap())),
             ModelEncoding::MiniMax(Arc::new(minimax::fixtures::encoding()))] {
         let profile = ModelProfile::new(MODEL, encoding).with_probe_media(preparer.clone());
@@ -3754,6 +3755,7 @@ mod tests {
             "163587":{"content":kimi::OPEN},"163588":{"content":kimi::CLOSE},
             "163589":{"content":kimi::SEP},"163586":{"content":kimi::END}}}).to_string()).unwrap();
         std::fs::write(root.path().join("generation_config.json"),"{\"eos_token_id\":163586}").unwrap();
+        std::fs::write(root.path().join("config.json"),"{\"model_type\":\"kimi_k3\"}").unwrap();
         let encodings=[ModelEncoding::Kimi(Arc::new(kimi::KimiEncoding::from_snapshot(root.path()).unwrap())),
             ModelEncoding::MiniMax(Arc::new(minimax::fixtures::encoding()))];
         let url=format!("data:image/png;base64,{}",base64::engine::general_purpose::STANDARD.encode(include_bytes!("openai/fixtures/black.png")));

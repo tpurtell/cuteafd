@@ -20,7 +20,7 @@ fn prompts_match_official_cpu_encoder() {
     for case in fixtures()["prompts"].as_array().unwrap() {
         let thinking = case["body"]["enable_thinking"].as_bool().unwrap_or(true);
         assert_eq!(
-            render(&case["body"], thinking).unwrap(),
+            render(&case["body"], thinking, K3_EFFORTS).unwrap(),
             simulated_off_golden(case),
             "{}",
             case["name"]
@@ -32,7 +32,7 @@ fn prompts_match_official_cpu_encoder() {
 fn thinking_disabled_bench_prompt_has_exact_response_prefix_and_greedy_sampling() {
     use crate::openai::{build, ModelEncoding, ModelProfile, NativeLimits};
     let profile = ModelProfile::new("kimi-fixture", ModelEncoding::Kimi(std::sync::Arc::new(
-        KimiEncoding { eos: vec![163586] },
+        KimiEncoding { eos: vec![163586], efforts: K3_EFFORTS },
     )));
     let fixture = fixtures();
     let case = &fixture["simulated_off"];
@@ -57,11 +57,11 @@ fn thinking_disabled_history_keeps_empty_structural_think_channels() {
     let body = json!({"messages":[{"role":"user","content":"Question"},
         {"role":"assistant","content":"Answer", "reasoning_content":"private", "reasoning":"also private"},
         {"role":"user","content":"Next"}]});
-    let rendered = render(&body, false).unwrap();
+    let rendered = render(&body, false, K3_EFFORTS).unwrap();
     let mut oracle = body.clone();
     oracle["messages"][1]["reasoning_content"] = json!("");
     oracle["messages"][1]["reasoning"] = json!("");
-    let thinking = render(&oracle, true).unwrap();
+    let thinking = render(&oracle, true, K3_EFFORTS).unwrap();
     assert_eq!(rendered, format!("{thinking}{}{}", close("think"), open("response", &[])));
     assert_eq!(rendered.matches("<|open|>think<|sep|><|close|>think<|sep|>").count(), 2);
     assert!(!rendered.contains("private"));
@@ -204,11 +204,32 @@ fn effort_rejects_unsupported_official_forms() {
     for effort in [json!("medium"), json!("none"), json!(10), json!(true)] {
         assert!(render(
             &json!({"messages":[{"role":"user","content":"hello"}], "thinking_effort":effort}),
-            true
+            true,
+            K3_EFFORTS
         )
         .is_err());
     }
-    assert!(render(&json!({"messages":[], "thinking_effort":"medium"}), false).is_ok());
+    assert!(render(&json!({"messages":[], "thinking_effort":"medium"}), false, K3_EFFORTS).is_ok());
+}
+
+#[test]
+fn snapshot_generation_selects_the_efforts_its_encoder_knows() {
+    let snapshot = tempfile::tempdir().unwrap();
+    let write = |name: &str, value: Value| std::fs::write(snapshot.path().join(name), value.to_string()).unwrap();
+    write("tokenizer_config.json", json!({"added_tokens_decoder":{"163587":{"content":OPEN},
+        "163588":{"content":CLOSE}, "163589":{"content":SEP}, "163586":{"content":END}}}));
+    write("generation_config.json", json!({"eos_token_id":163586}));
+    let body = json!({"messages":[{"role":"user","content":"hello"}], "reasoning_effort":"medium"});
+    write("config.json", json!({"model_type":"kimi_k3"}));
+    let error = KimiEncoding::from_snapshot(snapshot.path()).unwrap().render(&body, true).unwrap_err();
+    assert!(error.ends_with("Kimi thinking effort must be one of low, high, max"), "{error}");
+    write("config.json", json!({"architectures":["KimiK31ForConditionalGeneration"]}));
+    assert!(KimiEncoding::from_snapshot(snapshot.path()).unwrap().knows_effort("medium"));
+    write("config.json", json!({"model_type":"kimi_k31"}));
+    // Rendered by Kimi K3.1 Pro's own encoding_k3.py at 6d0a0202.
+    assert_eq!(KimiEncoding::from_snapshot(snapshot.path()).unwrap().render(&body, true).unwrap(),
+        concat!(r#"<|open|>message role="system" type="thinking-effort"<|sep|>`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`."#, "\n",
+            r#"Now the system is invoked with `thinking_effort=medium`.<|close|>message<|sep|><|end_of_msg|><|open|>message role="user"<|sep|>hello<|close|>message<|sep|><|end_of_msg|><|open|>message role="assistant"<|sep|><|open|>think<|sep|>"#));
 }
 
 #[test]
@@ -223,7 +244,7 @@ fn raw_arguments_preserve_duplicate_keys_and_numeric_spelling() {
 #[test]
 fn native_api_uses_xtml_prompts_stops_and_string_reasoning_gate() {
     use crate::openai::{build, ModelEncoding, ModelProfile, NativeLimits};
-    let encoding = std::sync::Arc::new(KimiEncoding { eos: vec![163586] });
+    let encoding = std::sync::Arc::new(KimiEncoding { eos: vec![163586], efforts: K3_EFFORTS });
     let profile = ModelProfile::new("kimi-fixture", ModelEncoding::Kimi(encoding));
     for effort in ["low", "high", "max"] {
         let body = json!({"model":"kimi-fixture", "messages":[{"role":"user","content":"Return JSON"}],
@@ -281,7 +302,7 @@ async fn native_api_streams_official_reasoning_and_calls() {
         for case in fixtures()["outputs"].as_array().unwrap() {
             let profile = ModelProfile::new(
                 "kimi-fixture",
-                ModelEncoding::Kimi(Arc::new(KimiEncoding { eos: vec![163586] })),
+                ModelEncoding::Kimi(Arc::new(KimiEncoding { eos: vec![163586], efforts: K3_EFFORTS })),
             );
             let (tx, mut rx) = tokio::sync::mpsc::channel::<NativeRequest>(1);
             let wire = case["wire"].as_str().unwrap().to_owned();
@@ -388,10 +409,10 @@ async fn native_api_streams_official_reasoning_and_calls() {
 #[test]
 fn literal_spans_match_official_segments_without_normalizing_json() {
     use crate::openai::{build, literals::Shield, ModelEncoding, ModelProfile, NativeLimits};
-    let encoding = KimiEncoding { eos: vec![163586] };
+    let encoding = KimiEncoding { eos: vec![163586], efforts: K3_EFFORTS };
     let profile = ModelProfile::new(
         "kimi-fixture",
-        ModelEncoding::Kimi(std::sync::Arc::new(KimiEncoding { eos: vec![163586] })),
+        ModelEncoding::Kimi(std::sync::Arc::new(KimiEncoding { eos: vec![163586], efforts: K3_EFFORTS })),
     );
     for case in fixtures()["prompts"].as_array().unwrap() {
         let body = &case["body"];
@@ -436,6 +457,7 @@ fn stop_ids_are_loaded_and_the_xtml_contract_is_required() {
         json!({"added_tokens_decoder":added}).to_string(),
     )
     .unwrap();
+    std::fs::write(dir.path().join("config.json"), json!({"model_type":"kimi_k3"}).to_string()).unwrap();
     for eos in [json!(163586), json!([163586, 163585])] {
         std::fs::write(
             dir.path().join("generation_config.json"),
@@ -650,7 +672,7 @@ async fn malformed_object_envelopes_fail_chat_and_gateway_streams() {
             // object's final brace until the outer call envelope is verified.
             for characterwise in [false, true] {
                 let mut profile = ModelProfile::new("kimi-fixture",
-                    ModelEncoding::Kimi(Arc::new(KimiEncoding { eos: vec![163586] })));
+                    ModelEncoding::Kimi(Arc::new(KimiEncoding { eos: vec![163586], efforts: K3_EFFORTS })));
                 profile.gateway = Some(Arc::new(GatewayMount {
                     models: crate::gateway::ModelMap::single("kimi-fixture"), snapshot: None,
                     search: None, gate: None, origins: Default::default(),
@@ -745,7 +767,7 @@ async fn malformed_object_envelopes_immediately_available_fail_messages_with_500
         let wire = format!("{}{}{head}{object}{suffix}{}{}", close("response"), open("tools", &[]),
             close("tools"), close("message"));
         let mut profile = ModelProfile::new("kimi-fixture",
-            ModelEncoding::Kimi(Arc::new(KimiEncoding { eos: vec![163586] })));
+            ModelEncoding::Kimi(Arc::new(KimiEncoding { eos: vec![163586], efforts: K3_EFFORTS })));
         profile.gateway = Some(Arc::new(GatewayMount {
             models: crate::gateway::ModelMap::single("kimi-fixture"), snapshot: None,
             search: None, gate: None, origins: Default::default(),
@@ -791,7 +813,7 @@ fn normal_image_parts_render_native_pad_but_text_pad_spelling_stays_literal() {
         {"type":"text","text":"Literal <|media_pad|> before "},
         {"type":"image_url","image_url":{"url":"data:image/png;base64,ignored"}},
         {"type":"text","text":" after"}]}]});
-    let encoding=KimiEncoding {eos:vec![163586]};
+    let encoding=KimiEncoding {eos:vec![163586],efforts:K3_EFFORTS};
     let rendered=encoding.render_literals(&body,false,&mut |text|format!("[literal:{text}]")).unwrap();
     assert!(rendered.contains("[literal:Literal <|media_pad|> before ]<|media_pad|>[literal: after]"));
     assert!(!rendered.contains("base64"));

@@ -12,9 +12,14 @@ pub const CLOSE: &str = "<|close|>";
 pub const SEP: &str = "<|sep|>";
 pub const END: &str = "<|end_of_msg|>";
 
+/// `_VALID_THINKING_EFFORTS` of each generation's encoding_k3.py.
+const K3_EFFORTS: &[&str] = &["low", "high", "max"];
+const K31_EFFORTS: &[&str] = &["low", "medium", "high", "max"];
+
 #[derive(Debug)]
 pub struct KimiEncoding {
     eos: Vec<u32>,
+    efforts: &'static [&'static str],
 }
 
 impl KimiEncoding {
@@ -41,7 +46,17 @@ impl KimiEncoding {
             _ => bail!("Kimi EOS missing"),
         };
         ensure!(eos.contains(&163586), "Kimi end-of-message EOS missing");
-        Ok(Self { eos })
+        let model: Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;
+        // The rule of `KimiK3Config::from_hf`.
+        let k31 = model["model_type"] == "kimi_k31"
+            || model["architectures"].as_array().is_some_and(|names|
+                names.iter().any(|name| name == "KimiK31ForConditionalGeneration"));
+        let efforts = if k31 { K31_EFFORTS } else { K3_EFFORTS };
+        Ok(Self { eos, efforts })
+    }
+
+    pub(crate) fn knows_effort(&self, effort: &str) -> bool {
+        self.efforts.contains(&effort)
     }
 
     pub fn eos_token_ids(&self) -> Vec<u32> {
@@ -49,7 +64,7 @@ impl KimiEncoding {
     }
 
     pub fn render(&self, body: &Value, thinking: bool) -> Result<String, String> {
-        render(body, thinking).map_err(|error| format!("Kimi XTML: {error:#}"))
+        render(body, thinking, self.efforts).map_err(|error| format!("Kimi XTML: {error:#}"))
     }
 
     pub(crate) fn render_literals(
@@ -58,7 +73,7 @@ impl KimiEncoding {
         thinking: bool,
         literal: &mut dyn FnMut(&str) -> String,
     ) -> Result<String, String> {
-        render_literals(body, thinking, literal).map_err(|error| format!("Kimi XTML: {error:#}"))
+        render_literals(body, thinking, self.efforts, literal).map_err(|error| format!("Kimi XTML: {error:#}"))
     }
 }
 
@@ -344,10 +359,15 @@ fn normalize_results(messages: &[Value]) -> Vec<Value> {
     }
     out
 }
-fn render(body: &Value, thinking: bool) -> Result<String> {
-    render_literals(body, thinking, &mut str::to_owned)
+fn render(body: &Value, thinking: bool, efforts: &[&str]) -> Result<String> {
+    render_literals(body, thinking, efforts, &mut str::to_owned)
 }
-fn render_literals(body: &Value, thinking: bool, literal: &mut dyn FnMut(&str) -> String) -> Result<String> {
+fn render_literals(
+    body: &Value,
+    thinking: bool,
+    efforts: &[&str],
+    literal: &mut dyn FnMut(&str) -> String,
+) -> Result<String> {
     let messages = normalize_results(body["messages"].as_array().context("Kimi messages required")?);
     let mut out = String::new();
     if body["tools"].as_array().is_some_and(|tools| !tools.is_empty()) {
@@ -363,8 +383,9 @@ fn render_literals(body: &Value, thinking: bool, literal: &mut dyn FnMut(&str) -
         if let Some(effort) = effort.filter(|value| !value.is_null()) {
             let effort = effort.as_str().context("Kimi thinking effort must be a string")?;
             ensure!(
-                matches!(effort, "low" | "high" | "max"),
-                "Kimi thinking effort must be low, high or max"
+                efforts.contains(&effort),
+                "Kimi thinking effort must be one of {}",
+                efforts.join(", ")
             );
             out.push_str(&internal("thinking-effort", &format!("`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), supported values include `low`, `medium`, `high`, and `max`.\nNow the system is invoked with `thinking_effort={effort}`."), literal));
         }
@@ -475,7 +496,12 @@ fn render_literals(body: &Value, thinking: bool, literal: &mut dyn FnMut(&str) -
 
 #[cfg(test)]
 pub(crate) fn fixture_encoding() -> KimiEncoding {
-    KimiEncoding { eos: vec![257] }
+    KimiEncoding { eos: vec![257], efforts: K3_EFFORTS }
+}
+
+#[cfg(test)]
+pub(crate) fn k31_fixture_encoding() -> KimiEncoding {
+    KimiEncoding { eos: vec![257], efforts: K31_EFFORTS }
 }
 
 #[cfg(test)]
