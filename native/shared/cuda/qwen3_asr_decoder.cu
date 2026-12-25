@@ -1120,6 +1120,11 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_prefill(
   if (page_count < needed_pages || page_count > static_cast<uint32_t>(o->max_pages)) {
     return cudaErrorInvalidValue;
   }
+  for (uint32_t i = 0; i < needed_pages; ++i) {
+    if (host_page_table[i] < 0 || host_page_table[i] >= o->max_pages) {
+      return cudaErrorInvalidValue;
+    }
+  }
   if (audio_token_count > 0 && device_audio_embeds == nullptr) {
     return cudaErrorInvalidValue;
   }
@@ -1272,6 +1277,12 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_decode_batch(
     }
     const uint32_t req_pages = static_cast<uint32_t>(host_positions[r]) / kPageSize + 1;
     if (req_pages > page_table_stride) return cudaErrorInvalidValue;
+    const int32_t* row_pt = host_page_tables + static_cast<size_t>(r) * page_table_stride;
+    for (uint32_t p = 0; p < req_pages; ++p) {
+      if (row_pt[p] < 0 || row_pt[p] >= o->max_pages) {
+        return cudaErrorInvalidValue;
+      }
+    }
     h_kvl[r] = host_positions[r] + 1;
   }
 

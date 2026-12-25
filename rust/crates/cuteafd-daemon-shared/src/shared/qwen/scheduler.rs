@@ -1266,7 +1266,10 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         && max_sequences <= geometry.slots, "scheduler lanes exceed target decode/state capacity");
     let width = match drafts { Drafts::Neural { depth, .. } => depth, Drafts::None => 0 };
     // Publish readiness only after all fallible scheduler-owned startup work.
-    let gpu_turn = media.encoder().gpu_turn();
+    let gpu_turn = media
+        .encoder()
+        .gpu_turn()
+        .or_else(crate::shared::gpu_turn::primary_paired_turn);
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
     let (family, mut cache, markers, mut grammars, tokenizer, mut selector, mut shared, mut trace, mut prefills, mut reserve, runtime) = initialize(|| {
         let (family, cache) = engine.prefix_cache(prefix, max_sequences)?;

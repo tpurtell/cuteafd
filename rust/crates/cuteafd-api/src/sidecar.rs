@@ -45,7 +45,7 @@ use tower::ServiceExt;
 
 use crate::{
     audio_transcriptions::{
-        self, TranscriptionBackend, MAX_MULTIPART_BODY_BYTES,
+        self, TranscriptionBackend, MAX_INFLIGHT_ASR_REQUESTS, MAX_MULTIPART_BODY_BYTES,
     },
     gateway::{ErrorKind, GatewayError, ModelMap, SessionStore, TurnGate},
     openai::{
@@ -554,6 +554,7 @@ pub(crate) struct SidecarMiddlewareState {
     max_body_bytes: usize,
     primary_models: Arc<dyn Fn() -> Vec<Value> + Send + Sync>,
     gate: Option<TurnGate>,
+    asr_upload_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl SidecarMiddlewareState {
@@ -568,6 +569,7 @@ impl SidecarMiddlewareState {
             max_body_bytes,
             primary_models,
             gate,
+            asr_upload_sem: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_ASR_REQUESTS)),
         }
     }
 }
@@ -839,8 +841,21 @@ async fn handle_audio_transcriptions_post(
     state: &SidecarMiddlewareState,
     request: Request,
 ) -> Response {
+    // Bound concurrent ASR multipart buffering + execution before reading the body so
+    // excess uploads fail fast with HTTP 503 + Retry-After: 1 instead of growing host RAM.
+    let Ok(_asr_permit) = state.asr_upload_sem.clone().try_acquire_owned() else {
+        if let Some(usage) = request.extensions().get::<UsageHandle>() {
+            usage.engine_error("asr_queue_full");
+        }
+        let mut err = GatewayError::new(
+            ErrorKind::Overloaded,
+            "ASR transcription queue is full; retry shortly",
+        );
+        err.retry_after = Some(header::HeaderValue::from_static("1"));
+        return err.openai_response();
+    };
     let (parts, body) = request.into_parts();
-    let max_bytes = state.max_body_bytes.max(MAX_MULTIPART_BODY_BYTES);
+    let max_bytes = MAX_MULTIPART_BODY_BYTES;
     let bytes = match to_bytes(body, max_bytes).await {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -855,6 +870,8 @@ async fn handle_audio_transcriptions_post(
         Ok(req) => req,
         Err(err) => return err.openai_response(),
     };
+    // Release raw multipart upload buffer immediately; `req` owns the extracted audio bytes.
+    drop(bytes);
     let usage = parts.extensions.get::<UsageHandle>().cloned();
     let Some(entry) = state.router.resolve(&req.model) else {
         return GatewayError::invalid(format!(
@@ -2393,5 +2410,128 @@ mod tests {
             .unwrap()
             .iter()
             .any(|m| m["role"] == "sidecar_asr"));
+    }
+
+    #[tokio::test]
+    async fn asr_route_enforces_33mib_cap_and_bounds_concurrent_uploads() {
+        struct BlockingAsrBackend {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl TranscriptionBackend for BlockingAsrBackend {
+            fn transcribe(
+                &self,
+                _req: audio_transcriptions::TranscriptionRequest,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<audio_transcriptions::TranscriptionOutput, GatewayError>,
+            > {
+                let started = self.started.clone();
+                let release = self.release.clone();
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(audio_transcriptions::TranscriptionOutput {
+                        text: "ok".into(),
+                        language: Some("English".into()),
+                        duration_seconds: 1.0,
+                        prompt_tokens: 1,
+                        output_tokens: 1,
+                        truncated: false,
+                        finish_reason: "stop".into(),
+                    })
+                })
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (p_tx, p_rx) = mpsc::channel(4);
+        spawn_echo_worker(p_rx, "from-primary", Arc::new(AtomicUsize::new(0)));
+        let asr_entry = SidecarEntry::from_asr_backend(
+            "Qwen/Qwen3-ASR-0.6B".into(),
+            vec!["qwen3-asr".into()],
+            8192,
+            512,
+            HealthWitness(Arc::new(|| None)),
+            None,
+            Arc::new(BlockingAsrBackend {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+        );
+        let sidecar_router = Arc::new(SidecarRouter::new(vec![asr_entry]).unwrap());
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecar_router);
+        // Primary with media preparer sets max_body_bytes = 256 MiB; ASR route must still cap at 33 MiB.
+        let app = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        );
+
+        // 1. Body exceeding MAX_MULTIPART_BODY_BYTES (33 MiB) is rejected with 413.
+        let oversized = vec![b'x'; MAX_MULTIPART_BODY_BYTES + 1];
+        let oversized_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v1/audio/transcriptions")
+                    .header(header::CONTENT_TYPE, "multipart/form-data; boundary=B1")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 2. Filling MAX_INFLIGHT_ASR_REQUESTS causes the next concurrent request to fail fast
+        //    with HTTP 503 + Retry-After: 1 before buffering.
+        let wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00";
+        let mut handles = Vec::new();
+        for _ in 0..MAX_INFLIGHT_ASR_REQUESTS {
+            let app_c = app.clone();
+            let req = post_multipart(
+                "/v1/audio/transcriptions",
+                "B1",
+                &[
+                    ("model", None, None, b"qwen3-asr"),
+                    ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                ],
+            );
+            handles.push(tokio::spawn(async move {
+                app_c.oneshot(req).await.unwrap()
+            }));
+            started.notified().await;
+        }
+
+        let overload_resp = app
+            .clone()
+            .oneshot(post_multipart(
+                "/v1/audio/transcriptions",
+                "B1",
+                &[
+                    ("model", None, None, b"qwen3-asr"),
+                    ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(overload_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(overload_resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
+
+        release.notify_waiters();
+        for h in handles {
+            assert_eq!(h.await.unwrap().status(), StatusCode::OK);
+        }
     }
 }

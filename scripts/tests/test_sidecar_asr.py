@@ -222,6 +222,7 @@ def test_default_off_emits_zero_sidecar_asr_flags(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     argv = _extract_serve_argv(result, "serve-glmf")
     assert not any(arg.startswith("--sidecar-asr") for arg in argv), argv
+    assert "CUDA_MODULE_LOADING=EAGER" not in argv, argv
 
 
 def test_opt_in_sidecar_asr_forwards_flags_and_coexists_with_lfm3(tmp_path: Path) -> None:
@@ -254,6 +255,41 @@ def test_opt_in_sidecar_asr_forwards_flags_and_coexists_with_lfm3(tmp_path: Path
     assert argv[argv.index("--sidecar-asr-alias") + 1] == "qwen3-asr,whisper-1"
     assert f"{asr_snap}:{asr_snap}:ro" in argv
     assert f"{lfm3_snap}:{lfm3_snap}:ro" in argv
+    assert "CUDA_MODULE_LOADING=EAGER" in argv
+    # Check summary join uses explicit `"; "` and cumulative headroom on shared GPU (no duplicate stale headroom).
+    summary_line = next((l for l in res.stdout.splitlines() if "in-process sidecar(s):" in l), "")
+    if summary_line:
+        assert "; Qwen/Qwen3-ASR-0.6B" in summary_line
+        assert "cumulative primary KV headroom left on logical GPU 0" in summary_line
+
+
+def test_sidecar_asr_pinned_rtx0_admitted_before_auto_lfm3_on_tight_2gpu_host(tmp_path: Path) -> None:
+    """With SIDECAR_LFM3_GPU=auto and SIDECAR_ASR_GPU=rtx:0 on a tight 2-GPU host
+    where each GPU has 5 GiB free (fits either sidecar alone, not both together),
+    explicitly pinned ASR must be admitted on rank 0 first so auto LFM3 lands on rank 1."""
+    asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
+    lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    res = _family_launch_result(
+        tmp_path / "pinned-first",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "SPECULATOR=off\nVISION=off\nAUDIO=off\n"
+            f"SIDECAR_LFM3={lfm3_snap}\n"
+            "SIDECAR_LFM3_GPU=auto\n"
+            f"SIDECAR_ASR={asr_snap}\n"
+            "SIDECAR_ASR_GPU=rtx:0\n"
+        ),
+        physical_gpus=(0, 1),
+        plan_rtx_bytes=91 * GIB,
+    )
+    assert res.returncode == 0, res.stderr
+    argv = _extract_serve_argv(res, "serve-glmf")
+    assert argv[argv.index("--sidecar-asr-device") + 1] == "0"
+    assert argv[argv.index("--sidecar-lfm3-device") + 1] == "1"
+    # Default max_new_tokens is now 4096 (preventing truncation on 300 s dense speech).
+    assert argv[argv.index("--sidecar-asr-max-new-tokens") + 1] == "4096"
+    assert "CUDA_MODULE_LOADING=EAGER" in argv
 
 
 def test_sidecar_asr_is_allowed_on_primary_lfm3(tmp_path: Path) -> None:
@@ -268,6 +304,25 @@ def test_sidecar_asr_is_allowed_on_primary_lfm3(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stderr
     argv = _extract_serve_argv(res, "serve-lfm3")
     assert argv[argv.index("--sidecar-asr-snapshot") + 1] == str(asr_snap)
+    assert argv[argv.index("--sidecar-asr-max-new-tokens") + 1] == "4096"
+    assert "CUDA_MODULE_LOADING=EAGER" in argv
+
+
+def test_sidecar_asr_refuses_explicit_cuda_module_loading_lazy(tmp_path: Path) -> None:
+    asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
+    res = _family_launch_result(
+        tmp_path,
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            "CUDA_MODULE_LOADING=LAZY\n"
+            f"SIDECAR_ASR={asr_snap}\n"
+        ),
+        physical_gpus=(0,),
+    )
+    assert res.returncode == 2, res.stderr
+    assert "CUDA_MODULE_LOADING=LAZY cannot be combined with in-process sidecars" in res.stderr
 
 
 def test_sidecar_asr_v41_forwards_flags_and_changes_fingerprint(tmp_path: Path) -> None:

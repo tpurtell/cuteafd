@@ -24,7 +24,13 @@ use crate::{
 pub const MAX_AUDIO_FILE_BYTES: usize = ASR_MAX_ENCODED_BYTES;
 /// Maximum HTTP multipart request body size (32 MiB file + 1 MiB form fields/headers).
 pub const MAX_MULTIPART_BODY_BYTES: usize = MAX_AUDIO_FILE_BYTES + (1 << 20);
+/// Maximum byte length of the optional `prompt` bias text field (sized well within the KV token pool
+/// so oversized prompts are rejected before audio decoding or BPE tokenization).
+pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
+/// Maximum concurrent in-flight ASR multipart uploads buffered or queued per server instance.
+pub const MAX_INFLIGHT_ASR_REQUESTS: usize = 16;
 const MAX_MULTIPART_PARTS: usize = 64;
+const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptionResponseFormat {
@@ -73,13 +79,46 @@ struct MultipartPart {
     body: Vec<u8>,
 }
 
+/// Split a header value on `;` delimiters outside double-quoted strings (respecting `\` escapes).
+fn split_header_params(header_val: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = header_val.as_bytes();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match b {
+                b'\\' => escaped = true,
+                b'"' => in_quotes = false,
+                _ => {}
+            }
+        } else {
+            match b {
+                b'"' => in_quotes = true,
+                b';' => {
+                    out.push(&header_val[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    out.push(&header_val[start..]);
+    out
+}
+
 /// Extract the `boundary` parameter from a `multipart/form-data` `Content-Type` header.
 pub fn extract_multipart_boundary(headers: &HeaderMap) -> Result<String, GatewayError> {
     let raw = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| GatewayError::invalid("missing Content-Type: multipart/form-data header"))?;
-    let mut parts = raw.split(';');
+    let mut parts = split_header_params(raw).into_iter();
     let media_type = parts
         .next()
         .map(str::trim)
@@ -118,7 +157,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn parse_disposition_param(header_val: &str, target: &str) -> Option<String> {
-    for segment in header_val.split(';').skip(1) {
+    for segment in split_header_params(header_val).into_iter().skip(1) {
         let segment = segment.trim();
         let Some((k, v)) = segment.split_once('=') else {
             continue;
@@ -155,6 +194,27 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPar
     let mut cursor = first + delim_bytes.len();
     let mut parts = Vec::new();
 
+    // Detect the body's line ending ONCE from the opening delimiter and use only
+    // that line ending for every header terminator and part boundary so binary
+    // payloads containing `\r\n` can never swallow an LF-only part and total
+    // scanning stays strictly linear O(body.len()).
+    let initial_rest = body.get(cursor..).unwrap_or(&[]);
+    if initial_rest.starts_with(b"--") {
+        return Ok(parts);
+    }
+    let (eol, hdr_sep): (&[u8], &[u8]) = if initial_rest.starts_with(b"\r\n") {
+        (b"\r\n", b"\r\n\r\n")
+    } else if initial_rest.starts_with(b"\n") {
+        (b"\n", b"\n\n")
+    } else {
+        return Err(GatewayError::invalid(
+            "malformed multipart body: unexpected bytes after boundary",
+        ));
+    };
+    let mut next_delim = Vec::with_capacity(eol.len() + delim_bytes.len());
+    next_delim.extend_from_slice(eol);
+    next_delim.extend_from_slice(delim_bytes);
+
     loop {
         if parts.len() >= MAX_MULTIPART_PARTS {
             return Err(GatewayError::invalid("multipart form exceeds maximum part count"));
@@ -163,23 +223,19 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPar
         if rest.starts_with(b"--") {
             break;
         }
-        if rest.starts_with(b"\r\n") {
-            cursor += 2;
-        } else if rest.starts_with(b"\n") {
-            cursor += 1;
+        if rest.starts_with(eol) {
+            cursor += eol.len();
         } else {
             return Err(GatewayError::invalid(
                 "malformed multipart body: unexpected bytes after boundary",
             ));
         }
 
-        // Split part headers from part body (`\r\n\r\n` or `\n\n`).
+        // Split part headers from part body using only the detected line ending,
+        // bounded to MAX_PART_HEADER_BYTES so malformed headers never scan the full file.
         let part_slice = body.get(cursor..).unwrap_or(&[]);
-        let (hdr_end, sep_len) = if let Some(pos) = find_bytes(part_slice, b"\r\n\r\n") {
-            (pos, 4)
-        } else if let Some(pos) = find_bytes(part_slice, b"\n\n") {
-            (pos, 2)
-        } else {
+        let hdr_window = &part_slice[..part_slice.len().min(MAX_PART_HEADER_BYTES)];
+        let Some(hdr_end) = find_bytes(hdr_window, hdr_sep) else {
             return Err(GatewayError::invalid(
                 "malformed multipart part: missing header terminator",
             ));
@@ -208,20 +264,14 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPar
             GatewayError::invalid("multipart part missing Content-Disposition name")
         })?;
 
-        let data_start = cursor + hdr_end + sep_len;
+        let data_start = cursor + hdr_end + hdr_sep.len();
         let remaining = body.get(data_start..).unwrap_or(&[]);
-        // Next delimiter is preceded by `\r\n` or `\n`.
-        let crlf_delim = [b"\r\n".as_slice(), delim_bytes].concat();
-        let lf_delim = [b"\n".as_slice(), delim_bytes].concat();
-        let (data_end_rel, next_cursor) = if let Some(pos) = find_bytes(remaining, &crlf_delim) {
-            (pos, data_start + pos + 2 + delim_bytes.len())
-        } else if let Some(pos) = find_bytes(remaining, &lf_delim) {
-            (pos, data_start + pos + 1 + delim_bytes.len())
-        } else {
+        let Some(data_end_rel) = find_bytes(remaining, &next_delim) else {
             return Err(GatewayError::invalid(
                 "malformed multipart body: missing closing boundary",
             ));
         };
+        let next_cursor = data_start + data_end_rel + next_delim.len();
 
         parts.push(MultipartPart {
             name,
@@ -295,7 +345,13 @@ pub fn detect_audio_format(
         return Ok(AudioFormat::Flac);
     }
     if bytes.starts_with(b"ID3")
-        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+        || (bytes.len() >= 2
+            && bytes[0] == 0xFF
+            && (bytes[1] & 0xE0) == 0xE0
+            && (bytes[1] & 0x18) != 0x08
+            && (bytes[1] & 0x06) != 0
+            && bytes[1] != 0xFE
+            && bytes[1] != 0xFF)
     {
         return Ok(AudioFormat::Mp3);
     }
@@ -374,6 +430,12 @@ pub fn parse_transcription_request(
                 }
             }
             "prompt" => {
+                if part.body.len() > MAX_PROMPT_BYTES {
+                    return Err(GatewayError::invalid(format!(
+                        "prompt field exceeds {} byte limit",
+                        MAX_PROMPT_BYTES
+                    )));
+                }
                 let s = String::from_utf8(part.body)
                     .map_err(|_| GatewayError::invalid("prompt field must be UTF-8"))?;
                 if !s.is_empty() {
@@ -660,6 +722,100 @@ mod tests {
                 ErrorKind::InvalidRequest,
                 "field={field}"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_overlong_prompt_and_handles_lf_binary_quoted_filenames_and_mp3_sniff() {
+        let boundary = "----CuteAfdEdgeBoundary";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        let wav = wav_header_bytes();
+
+        // 1. Overlong prompt (> MAX_PROMPT_BYTES) rejected immediately with HTTP 400.
+        let huge_prompt = vec![b'a'; MAX_PROMPT_BYTES + 1];
+        let overlong_body = build_multipart(
+            boundary,
+            &[
+                ("model", None, None, b"qwen3-asr"),
+                ("file", Some("a.wav"), Some("audio/wav"), &wav),
+                ("prompt", None, None, &huge_prompt),
+            ],
+        );
+        let err = parse_transcription_request(&headers, &overlong_body).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidRequest);
+        assert!(err.message.contains("prompt field exceeds"), "{}", err.message);
+
+        // 2. Quoted filename containing semicolons and escaped quotes keeps its extension.
+        let non_magic_payload = b"raw-bytes-requiring-ext-fallback";
+        let quoted_body = build_multipart(
+            boundary,
+            &[
+                ("model", None, None, b"qwen3-asr"),
+                ("file", Some(r#"a;b\"c;d.wav"#), None, non_magic_payload),
+            ],
+        );
+        let req = parse_transcription_request(&headers, &quoted_body).unwrap();
+        assert_eq!(req.filename.as_deref(), Some(r#"a;b"c;d.wav"#));
+        assert_eq!(req.format, AudioFormat::Wav);
+
+        // 3. LF-only multipart body with `\r\n\r\n` inside binary audio must NOT swallow
+        //    later parts or split headers in the wrong place.
+        let mut binary_with_crlf = wav_header_bytes();
+        binary_with_crlf.extend_from_slice(b"\r\n\r\nfake-header-in-audio\r\n");
+        let mut lf_body = Vec::new();
+        lf_body.extend_from_slice(format!("--{boundary}\n").as_bytes());
+        lf_body.extend_from_slice(b"Content-Disposition: form-data; name=\"file\"; filename=\"lf.wav\"\nContent-Type: audio/wav\n\n");
+        lf_body.extend_from_slice(&binary_with_crlf);
+        lf_body.extend_from_slice(format!("\n--{boundary}\n").as_bytes());
+        lf_body.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\n\nqwen3-asr");
+        lf_body.extend_from_slice(format!("\n--{boundary}\n").as_bytes());
+        lf_body.extend_from_slice(b"Content-Disposition: form-data; name=\"language\"\n\nen");
+        lf_body.extend_from_slice(format!("\n--{boundary}--\n").as_bytes());
+        let lf_req = parse_transcription_request(&headers, &lf_body).unwrap();
+        assert_eq!(lf_req.model, "qwen3-asr");
+        assert_eq!(lf_req.language.as_deref(), Some("en"));
+        assert_eq!(lf_req.audio_bytes, binary_with_crlf);
+
+        // 4. CRLF multipart body with `\n\n` and `\n--boundary` inside binary payload preserves exact bytes.
+        let mut binary_with_lf_delim = wav_header_bytes();
+        binary_with_lf_delim.extend_from_slice(format!("\n\n\n--{boundary}\nstill-audio").as_bytes());
+        let crlf_body = build_multipart(
+            boundary,
+            &[
+                ("file", Some("crlf.wav"), Some("audio/wav"), &binary_with_lf_delim),
+                ("model", None, None, b"qwen3-asr"),
+            ],
+        );
+        let crlf_req = parse_transcription_request(&headers, &crlf_body).unwrap();
+        assert_eq!(crlf_req.audio_bytes, binary_with_lf_delim);
+
+        // 5. MP3 sync-word sniff accepts valid MPEG frames and rejects AAC ADTS & UTF-16LE BOM.
+        assert_eq!(
+            detect_audio_format(&[0xFF, 0xFB, 0x90, 0x64], None, None).unwrap(),
+            AudioFormat::Mp3
+        );
+        assert_eq!(
+            detect_audio_format(&[0xFF, 0xF3, 0x48, 0x00], None, None).unwrap(),
+            AudioFormat::Mp3
+        );
+        assert_eq!(
+            detect_audio_format(b"ID3\x03\x00\x00\x00", None, None).unwrap(),
+            AudioFormat::Mp3
+        );
+        for bad in [
+            [0xFF, 0xF1, 0x50, 0x80].as_slice(), // AAC ADTS (MPEG-4)
+            [0xFF, 0xF9, 0x50, 0x80].as_slice(), // AAC ADTS (MPEG-2)
+            [0xFF, 0xFE, 0x68, 0x00].as_slice(), // UTF-16LE BOM
+            [0xFF, 0xFF, 0x00, 0x00].as_slice(), // non-MP3 padding
+        ] {
+            let err = detect_audio_format(bad, None, None).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidRequest, "bytes={bad:02x?}");
         }
     }
 }

@@ -473,6 +473,32 @@ type AudioOutputPtrFn =
     unsafe extern "C" fn(*mut c_void, *mut *const u16, *mut *mut c_void) -> i32;
 type AudioLedgerFn = unsafe extern "C" fn(*mut c_void, *mut Qwen3AsrAudioLedger) -> i32;
 
+/// Borrowed handle to device-resident BF16 AuT embeddings `[token_count, 1024]`
+/// produced by [`NativeQwen3AsrAudio::encode_to_device`].
+///
+/// Ties the device buffer's lifetime to `&'a NativeQwen3AsrAudio` so safe Rust cannot
+/// drop the encoder, overwrite its output buffer with a subsequent `encode_to_device`,
+/// or pass an out-of-range token count or wrong device to [`NativeQwen3AsrDecoder::prefill`].
+pub struct EncodedAudio<'a> {
+    _owner: &'a NativeQwen3AsrAudio,
+    device_ptr: *const u16,
+    stream: *mut c_void,
+    token_count: usize,
+    device: i32,
+}
+
+impl<'a> EncodedAudio<'a> {
+    #[inline]
+    pub fn token_count(&self) -> usize {
+        self.token_count
+    }
+
+    #[inline]
+    pub fn device(&self) -> i32 {
+        self.device
+    }
+}
+
 /// Thread-confined native CUDA owner for Qwen3-ASR's AuT audio encoder.
 pub struct NativeQwen3AsrAudio {
     library: Arc<Library>,
@@ -481,6 +507,7 @@ pub struct NativeQwen3AsrAudio {
     output_ptr_fn: AudioOutputPtrFn,
     ledger_fn: AudioLedgerFn,
     backings: super::media_backings::MediaBackings,
+    device: i32,
     max_samples: usize,
     _thread: PhantomData<Rc<()>>,
 }
@@ -544,6 +571,7 @@ impl NativeQwen3AsrAudio {
                 output_ptr_fn,
                 ledger_fn,
                 backings: Default::default(),
+                device,
                 max_samples: spec.max_samples as usize,
                 _thread: PhantomData,
             };
@@ -576,11 +604,11 @@ impl NativeQwen3AsrAudio {
     }
 
     /// Encode 16 kHz mono finite f32 PCM onto device (`aut_out` BF16 `[T_out, 1024]`),
-    /// returning `(device_ptr, audio_stream, token_count)`.
+    /// returning a lifetime-bound [`EncodedAudio`] handle tied to this encoder.
     pub fn encode_to_device(
         &mut self,
         pcm_16k: &[f32],
-    ) -> Result<(*const u16, *mut c_void, usize), Qwen3AsrError> {
+    ) -> Result<EncodedAudio<'_>, Qwen3AsrError> {
         if pcm_16k.len() < QWEN3_ASR_MIN_SAMPLES as usize || pcm_16k.len() > self.max_samples {
             return Err(Qwen3AsrError::InvalidInput(
                 "AuT PCM length out of 160..=max_samples bounds",
@@ -602,7 +630,13 @@ impl NativeQwen3AsrAudio {
             let mut ptr = std::ptr::null();
             let mut stream = std::ptr::null_mut();
             check((self.output_ptr_fn)(self.owner, &mut ptr, &mut stream))?;
-            Ok((ptr, stream, tokens))
+            Ok(EncodedAudio {
+                _owner: self,
+                device_ptr: ptr,
+                stream,
+                token_count: tokens,
+                device: self.device,
+            })
         }
     }
 }
@@ -698,6 +732,7 @@ pub struct NativeQwen3AsrDecoder {
     decode_batch_fn: DecDecodeBatchFn,
     ledger_fn: DecLedgerFn,
     backings: DecoderBackings,
+    device: i32,
     pool_tokens: usize,
     _thread: PhantomData<Rc<()>>,
 }
@@ -781,6 +816,7 @@ impl NativeQwen3AsrDecoder {
                 decode_batch_fn,
                 ledger_fn,
                 backings: DecoderBackings::default(),
+                device,
                 pool_tokens: spec.pool_tokens as usize,
                 _thread: PhantomData,
             };
@@ -833,17 +869,14 @@ impl NativeQwen3AsrDecoder {
         Ok(out)
     }
 
-    /// Prefill prompt tokens with device-resident BF16 `audio_embeds` injected into
-    /// `<|audio_pad|>` slots. Returns greedy argmax token ID and optionally fills
-    /// `logits_out` (must have len `QWEN3_ASR_DEC_VOCAB` when `Some`).
-    #[allow(clippy::too_many_arguments)]
+    /// Prefill prompt tokens with optional lifetime-bound device-resident BF16 `audio`
+    /// embeddings injected into `<|audio_pad|>` slots. Returns greedy argmax token ID and
+    /// optionally fills `logits_out` (must have len `QWEN3_ASR_DEC_VOCAB` when `Some`).
     pub fn prefill(
         &mut self,
         token_ids: &[u32],
         audio_pad_token_id: u32,
-        device_audio_embeds: *const u16,
-        audio_token_count: usize,
-        audio_stream: *mut c_void,
+        audio: Option<&EncodedAudio<'_>>,
         page_table: &[i32],
         mut logits_out: Option<&mut [f32]>,
     ) -> Result<u32, Qwen3AsrError> {
@@ -855,11 +888,23 @@ impl NativeQwen3AsrDecoder {
                 return Err(Qwen3AsrError::InvalidInput("logits_out length mismatch"));
             }
         }
+        let (device_audio_embeds, audio_token_count, audio_stream) = match audio {
+            Some(encoded) => {
+                if encoded.device != self.device {
+                    return Err(Qwen3AsrError::InvalidInput(
+                        "audio embeddings and decoder reside on different CUDA devices",
+                    ));
+                }
+                (encoded.device_ptr, encoded.token_count, encoded.stream)
+            }
+            None => (std::ptr::null(), 0, std::ptr::null_mut()),
+        };
         let mut next_token = 0u32;
         let logits_ptr = logits_out
             .as_deref_mut()
             .map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
-        // SAFETY: live owner, verified slice lengths, caller guarantees device_audio_embeds valid on stream.
+        // SAFETY: live owner, verified slice lengths; `EncodedAudio<'_>` borrows `NativeQwen3AsrAudio`
+        // so `device_audio_embeds`, `audio_token_count`, `audio_stream`, and `device` are guaranteed valid.
         unsafe {
             check((self.prefill_fn)(
                 self.owner,
@@ -1030,5 +1075,35 @@ mod tests {
                 + audio_ledger.fft_workspace
         );
         assert_eq!(audio_ledger.workspace_total % 256, 0);
+    }
+
+    #[test]
+    #[ignore = "requires native CUDA library (set CUTEAFD_NATIVE_LIB)"]
+    fn native_required_ledgers_match_rust_layout_mirrors() {
+        let lib_path = std::env::var_os("CUTEAFD_NATIVE_LIB")
+            .map(std::path::PathBuf::from)
+            .expect("set CUTEAFD_NATIVE_LIB to libcuteafd_native.so");
+
+        for max_samples in [480_000u32, QWEN3_ASR_MAX_SAMPLES] {
+            let audio_spec = build_audio_spec(max_samples);
+            let native_audio = NativeQwen3AsrAudio::required(&lib_path, &audio_spec)
+                .expect("cuteafd_qwen3_asr_audio_required failed");
+            let mirrored_audio = expected_audio_ledger(&audio_spec, native_audio.fft_workspace);
+            assert_eq!(
+                native_audio, mirrored_audio,
+                "audio ledger drift for max_samples={max_samples}"
+            );
+        }
+
+        for (pool_tokens, tied) in [(4096u32, true), (8192, true), (8192, false)] {
+            let dec_spec = build_decoder_spec(pool_tokens, tied, 1e-6, 1e6);
+            let native_dec = NativeQwen3AsrDecoder::required(&lib_path, &dec_spec)
+                .expect("cuteafd_qwen3_asr_decoder_required failed");
+            let mirrored_dec = expected_decoder_ledger(&dec_spec);
+            assert_eq!(
+                native_dec, mirrored_dec,
+                "decoder ledger drift for pool_tokens={pool_tokens} tied={tied}"
+            );
+        }
     }
 }

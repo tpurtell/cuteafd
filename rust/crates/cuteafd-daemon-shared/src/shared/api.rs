@@ -72,8 +72,8 @@ pub struct SidecarArgs {
     /// 896.00 MiB BF16 KV supporting up to 300 s unsplit + up to 4096 output tokens).
     #[arg(long = "sidecar-asr-pool-tokens", default_value_t = 8_192)]
     pub asr_pool_tokens: u32,
-    /// Default output token cap per transcription request (1..=4096, default 512).
-    #[arg(long = "sidecar-asr-max-new-tokens", default_value_t = 512)]
+    /// Default output token cap per transcription request (1..=4096, default 4096).
+    #[arg(long = "sidecar-asr-max-new-tokens", default_value_t = 4_096)]
     pub asr_max_new_tokens: usize,
     /// Extra model aliases or trailing-`*` patterns routed to Qwen3-ASR (repeatable,
     /// e.g. `--sidecar-asr-alias whisper-1,gpt-4o-transcribe`; `qwen3-asr` is always registered).
@@ -99,7 +99,7 @@ impl Default for SidecarArgs {
             asr_model_id: None,
             asr_device: None,
             asr_pool_tokens: 8_192,
-            asr_max_new_tokens: 512,
+            asr_max_new_tokens: 4_096,
             asr_aliases: Vec::new(),
         }
     }
@@ -1266,7 +1266,7 @@ mod tests {
         let valid_asr = SidecarArgs {
             asr_snapshot: Some(PathBuf::from("/fixture/qwen3-asr")),
             asr_pool_tokens: 8192,
-            asr_max_new_tokens: 512,
+            asr_max_new_tokens: 4096,
             asr_aliases: vec!["whisper-1".into(), "stt=qwen3-asr".into()],
             ..Default::default()
         };

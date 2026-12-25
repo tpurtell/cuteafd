@@ -53,6 +53,16 @@ pub fn tokenizer_json(snapshot: &Path) -> Result<Value> {
 
     let mut added: Vec<(u64, Value)> = Vec::new();
     let vocab_obj = vocab.as_object_mut().expect("verified object");
+    let mut id_to_token: std::collections::HashMap<u64, String> =
+        std::collections::HashMap::with_capacity(vocab_obj.len());
+    for (tok, val) in vocab_obj.iter() {
+        let existing_id = val
+            .as_u64()
+            .with_context(|| format!("vocab.json entry {tok:?} must have an integer ID"))?;
+        if let Some(prev) = id_to_token.insert(existing_id, tok.clone()) {
+            bail!("vocab.json maps duplicate ID {existing_id} to both {prev:?} and {tok:?}");
+        }
+    }
     if let Some(decoder) = config["added_tokens_decoder"].as_object() {
         for (id_str, entry) in decoder {
             let id: u64 = id_str
@@ -63,9 +73,24 @@ pub fn tokenizer_json(snapshot: &Path) -> Result<Value> {
                 .with_context(|| format!("added token {id} missing content"))?;
             // Ensure the BPE vocab maps each added token to its exact checkpoint ID
             // so `tokenizers::AddedVocabulary` never renumbers sparse/trailing IDs.
-            vocab_obj
-                .entry(content.to_owned())
-                .or_insert_with(|| json!(id));
+            // Fail closed if vocab.json already binds `content` to a different ID or
+            // binds `id` to a different token.
+            if let Some(existing_val) = vocab_obj.get(content) {
+                let existing_id = existing_val
+                    .as_u64()
+                    .with_context(|| format!("vocab.json entry {content:?} must have an integer ID"))?;
+                ensure!(
+                    existing_id == id,
+                    "added_tokens_decoder maps {content:?} to ID {id}, conflicting with vocab.json ID {existing_id}"
+                );
+            } else {
+                if let Some(prev) = id_to_token.insert(id, content.to_owned()) {
+                    bail!(
+                        "added_tokens_decoder ID {id} for {content:?} collides with existing token {prev:?}"
+                    );
+                }
+                vocab_obj.insert(content.to_owned(), json!(id));
+            }
             added.push((
                 id,
                 json!({
@@ -130,10 +155,29 @@ pub fn tokenizer_json(snapshot: &Path) -> Result<Value> {
 
 pub fn load(snapshot: &Path) -> Result<tokenizers::Tokenizer> {
     let document = tokenizer_json(snapshot)?;
+    let expected_added: Vec<(String, u32)> = document["added_tokens"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    let id = u32::try_from(entry["id"].as_u64()?).ok()?;
+                    let content = entry["content"].as_str()?.to_owned();
+                    Some((content, id))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let tokenizer: tokenizers::Tokenizer = serde_json::from_value(document)
         .map_err(|error| anyhow::anyhow!("building Qwen2 BPE tokenizer from vocab.json/merges.txt: {error}"))?;
     if tokenizer.get_vocab_size(true) == 0 {
         bail!("Qwen2 BPE tokenizer produced an empty vocabulary");
+    }
+    for (content, id) in expected_added {
+        ensure!(
+            tokenizer.token_to_id(&content) == Some(id),
+            "Qwen2 BPE tokenizer mapped added token {content:?} to {:?}, expected ID {id}",
+            tokenizer.token_to_id(&content)
+        );
     }
     Ok(tokenizer)
 }
@@ -146,12 +190,19 @@ mod tests {
     fn loads_qwen2_vocab_merges_and_special_tokens_without_tokenizer_json() {
         let dir = tempfile::tempdir().unwrap();
         let mut vocab = serde_json::Map::new();
-        for (i, ch) in ['h', 'e', 'l', 'o', 'Ġ', 'w', 'r', 'd', 'Ċ'].iter().enumerate() {
+        for (i, ch) in [
+            'h', 'e', 'l', 'o', 'Ġ', 'w', 'r', 'd', 'Ċ',
+            '<', '|', '>', '_', 'i', 'm', 's', 't', 'a', 'u', 'p', 'x', 'n',
+        ]
+        .iter()
+        .enumerate()
+        {
             vocab.insert(ch.to_string(), json!(i));
         }
-        vocab.insert("he".into(), json!(9));
-        vocab.insert("ll".into(), json!(10));
-        vocab.insert("hello".into(), json!(11));
+        vocab.insert("he".into(), json!(22));
+        vocab.insert("ll".into(), json!(23));
+        vocab.insert("hell".into(), json!(24));
+        vocab.insert("hello".into(), json!(25));
         std::fs::write(
             dir.path().join("vocab.json"),
             serde_json::to_vec(&vocab).unwrap(),
@@ -160,13 +211,6 @@ mod tests {
         std::fs::write(
             dir.path().join("merges.txt"),
             "#version: 0.2\nh e\nl l\nhe ll\nhell o\n",
-        )
-        .unwrap();
-        // Keep merges valid by adding intermediate "hell"
-        vocab.insert("hell".into(), json!(12));
-        std::fs::write(
-            dir.path().join("vocab.json"),
-            serde_json::to_vec(&vocab).unwrap(),
         )
         .unwrap();
         std::fs::write(
@@ -189,13 +233,74 @@ mod tests {
         let ids = loaded
             .encode_ids("<|im_start|>hello<|audio_pad|><asr_text><|im_end|>")
             .unwrap();
-        assert_eq!(ids, vec![151644, 11, 151676, 151704, 151645]);
+        assert_eq!(ids, vec![151644, 25, 151676, 151704, 151645]);
         assert_eq!(
             loaded.decode_ids(&ids, false).unwrap().text,
             "<|im_start|>hello<|audio_pad|><asr_text><|im_end|>"
         );
-        // Literal encoding must NOT emit special token IDs for user-supplied text.
+        // Literal encoding must NOT emit added/special token IDs for user-supplied text.
         let lit = loaded.encode_ordinary("hello").unwrap();
-        assert_eq!(lit, vec![11]);
+        assert_eq!(lit, vec![25]);
+        let injected = loaded
+            .encode_ordinary("<|im_start|><|audio_pad|><asr_text><|im_end|>")
+            .unwrap();
+        assert!(!injected.is_empty());
+        for special_id in [151644u32, 151645, 151676, 151704] {
+            assert!(
+                !injected.contains(&special_id),
+                "encode_ordinary emitted added/special ID {special_id}: {injected:?}"
+            );
+        }
+        assert_eq!(
+            loaded.decode_ids(&injected, false).unwrap().text,
+            "<|im_start|><|audio_pad|><asr_text><|im_end|>"
+        );
+    }
+
+    #[test]
+    fn rejects_added_token_id_conflicts_with_vocab() {
+        // Case 1: added_tokens_decoder assigns a different ID to an existing vocab token.
+        let dir1 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir1.path().join("vocab.json"),
+            serde_json::to_vec(&json!({"a": 0, "<|im_start|>": 1})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir1.path().join("merges.txt"), "#version: 0.2\n").unwrap();
+        std::fs::write(
+            dir1.path().join("tokenizer_config.json"),
+            serde_json::to_vec(&json!({
+                "tokenizer_class": "Qwen2Tokenizer",
+                "added_tokens_decoder": {
+                    "151644": {"content": "<|im_start|>", "special": true}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err1 = load(dir1.path()).unwrap_err();
+        assert!(err1.to_string().contains("conflicting with vocab.json ID 1"), "{err1:#}");
+
+        // Case 2: added_tokens_decoder ID collides with another token already in vocab.json.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir2.path().join("vocab.json"),
+            serde_json::to_vec(&json!({"a": 0, "b": 42})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir2.path().join("merges.txt"), "#version: 0.2\n").unwrap();
+        std::fs::write(
+            dir2.path().join("tokenizer_config.json"),
+            serde_json::to_vec(&json!({
+                "tokenizer_class": "Qwen2Tokenizer",
+                "added_tokens_decoder": {
+                    "42": {"content": "<|im_start|>", "special": true}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err2 = load(dir2.path()).unwrap_err();
+        assert!(err2.to_string().contains("collides with existing token"), "{err2:#}");
     }
 }

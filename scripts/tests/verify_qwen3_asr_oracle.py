@@ -5,14 +5,18 @@ Multi-Rate WER, and Hallucination Qualification Harness for `#1292` PR 1 (`Qwen/
 Run ONLY via `peerswarm job run` + `peerswarm resource exec` on a granted RTX GPU (`raptor`/`maxq`).
 
 Modes:
-  --mode oracle       Torch AuT + Qwen3-0.6B decoder oracle using FlashAttention 2 OR an
-                      explicitly patched 104-token block-diagonal attention mask (NEVER raw HF
-                      SDPA/eager without window mask; claude #4669 B1), across T=99,100,101,
-                      799,800,801,3000,30000, plus bitwise decode_batch_1 == decode_batch_4.
-  --mode guard-pages  Unmapped CUDA VMM PROT_NONE guard-page & big-pid 64-bit KV addressing
-                      stress across odd lengths, T=1, T=99/100/101, T=30000. Run under
-                      `compute-sanitizer --tool memcheck --error-exitcode 1` to satisfy
-                      claude #4669 I10 and AGENTS.md 64-bit addressing.
+  --mode oracle       Standalone Torch AuT + Qwen3-0.6B decoder oracle (strict IEEE-754 FP32
+                      and Torch BF16 with explicit 104-token block-diagonal AuT window
+                      attention), across T=1,99,100,101,799,800,801,3000,6000,30000,
+                      multi-chunk 60 s & 300 s decoder prefill/rollout, page-table bounds
+                      checks, and all-4-row bitwise decode_batch_1 == decode_batch_4.
+  --mode guard-pages  Unmapped CUDA VMM PROT_NONE guard-page checks for all 4 exported
+                      standalone ASR CUDA kernels (qknorm_neox_rope_kv_store_bf16,
+                      gqa_bf16_paged, silu_mul_split_bf16, argmax_f32) across odd/tail
+                      shapes + big-pid (> 2^31 / page_stride) 64-bit KV addressing test.
+                      Owner-internal kernels (audio STFT/Mel/CNN/AuT and decoder embed/
+                      inject/RMSNorm/LM-head) are verified via `compute-sanitizer --tool
+                      memcheck` on `--mode oracle` owner runs.
   --mode wer          Multi-rate (8, 24, 44.1, 48 kHz) LibriSpeech/FLEURS WER gate
                       (<= +0.1 WER pts vs official QwenLM/Qwen3-ASR) + silence/noise/music
                       hallucination & truncation checks (auto + forced English).
@@ -674,7 +678,8 @@ class VmmGuardedBuffer:
     """Allocates a CUDA VMM buffer with an unmapped PROT_NONE guard page immediately
     following the end of the valid payload so any 1-byte OOB write/read faults cleanly."""
 
-    def __init__(self, cuda: ctypes.CDLL, device: int, payload_bytes: int):
+    def __init__(self, cuda: ctypes.CDLL, device: int, payload_bytes: int, align: int = 4):
+        assert align > 0 and (align & (align - 1)) == 0, f"align must be power of 2, got {align}"
         self.cuda = cuda
         self.device = device
         self.payload_bytes = payload_bytes
@@ -703,10 +708,10 @@ class VmmGuardedBuffer:
         desc.flags = 3         # CU_MEM_ACCESS_FLAGS_PROT_READWRITE
         rc = cuda.cuMemSetAccess(self.va_base, self.mapped_size, ctypes.byref(desc), 1)
         assert rc == 0, f"cuMemSetAccess failed: {rc}"
-        # Right-align payload directly against the unmapped PROT_NONE guard page!
-        self.ptr = self.va_base.value + (self.mapped_size - payload_bytes)
-        # Keep 16-byte alignment for uint4 / BF16 loads
-        self.ptr &= ~15
+        # Right-align payload directly against the unmapped PROT_NONE guard page.
+        # int32 buffers sit flush with 4-byte alignment (0 slack bytes); payloads that are
+        # multiples of 16 remain 16-byte aligned because mapped_size is granule-aligned.
+        self.ptr = (self.va_base.value + (self.mapped_size - payload_bytes)) & ~(align - 1)
 
     def close(self) -> None:
         if getattr(self, "va_base", None) and self.va_base.value:
@@ -717,10 +722,14 @@ class VmmGuardedBuffer:
 
 
 def run_guard_page_and_big_pid_checks(native_lib: Path, device: int) -> None:
-    """Exercise every new ASR CUDA kernel against VMM PROT_NONE guard pages AND a
-    big-pid (> 2^31 / page_stride) virtual KV pool so any 32-bit offset overflow or
-    1-byte tail overrun traps immediately (claude #4669 I10 + AGENTS.md)."""
+    """Exercise all 4 exported standalone ASR CUDA kernels (`qknorm_neox_rope_kv_store_bf16`,
+    `gqa_bf16_paged`, `silu_mul_split_bf16`, `argmax_f32`) against right-aligned VMM PROT_NONE
+    guard pages AND a big-pid (> 2^31 / page_stride) virtual KV pool so any 32-bit offset
+    overflow or 1-element tail overrun traps immediately. Owner-internal kernels (audio STFT/
+    Mel/CNN/AuT and decoder embed/inject/RMSNorm/LM-head) are verified under `compute-sanitizer
+    --tool memcheck` via `--mode oracle` owner runs."""
     import torch
+    import torch.nn.functional as F
 
     torch.cuda.set_device(device)
     torch.cuda.init()
@@ -783,7 +792,60 @@ def run_guard_page_and_big_pid_checks(native_lib: Path, device: int) -> None:
             for b in (q_buf, k_buf, v_buf, qn_buf, kn_buf, pos_buf, kvl_buf, pt_buf, kc_buf, vc_buf, out_buf):
                 b.close()
 
-    # 2. Big-PID 64-bit addressing test (AGENTS.md):
+    # 2. Guard-page check on `cuteafd_cuda_qwen3_silu_mul_split_bf16_async` across odd & production widths
+    for rows, inter in ((1, 1), (1, DEC_INTERMEDIATE), (3, 257), (7, 3073), (17, DEC_INTERMEDIATE)):
+        nbytes = rows * inter * 2
+        g_buf = VmmGuardedBuffer(cuda, device, nbytes, align=2)
+        u_buf = VmmGuardedBuffer(cuda, device, nbytes, align=2)
+        o_buf = VmmGuardedBuffer(cuda, device, nbytes, align=2)
+        try:
+            g_t = torch.randn(rows, inter, dtype=torch.bfloat16, device=f"cuda:{device}")
+            u_t = torch.randn(rows, inter, dtype=torch.bfloat16, device=f"cuda:{device}")
+            assert cuda.cuMemcpyDtoD_v2(g_buf.ptr, g_t.data_ptr(), nbytes) == 0
+            assert cuda.cuMemcpyDtoD_v2(u_buf.ptr, u_t.data_ptr(), nbytes) == 0
+            rc = lib.cuteafd_cuda_qwen3_silu_mul_split_bf16_async(
+                ctypes.c_void_p(g_buf.ptr), ctypes.c_void_p(u_buf.ptr), ctypes.c_void_p(o_buf.ptr),
+                ctypes.c_int32(rows), ctypes.c_int32(inter), ctypes.c_void_p(0),
+            )
+            assert rc == 0, f"silu_mul_split failed for ({rows}, {inter}): {rc}"
+            torch.cuda.synchronize()
+            got_u16 = np.empty((rows, inter), dtype=np.uint16)
+            assert cuda.cuMemcpyDtoH_v2(ctypes.c_void_p(got_u16.ctypes.data), ctypes.c_uint64(o_buf.ptr), ctypes.c_size_t(nbytes)) == 0
+            got_f32 = torch.from_numpy(got_u16).view(torch.bfloat16).float().numpy()
+            ref_f32 = (F.silu(g_t.float()) * u_t.float()).to(torch.bfloat16).float().cpu().numpy()
+            max_err = float(np.max(np.abs(got_f32 - ref_f32)))
+            assert max_err <= 2e-2, f"silu_mul_split numerical mismatch ({rows}, {inter}): max_err={max_err}"
+        finally:
+            for b in (g_buf, u_buf, o_buf):
+                b.close()
+
+    # 3. Guard-page check on `cuteafd_cuda_qwen3_argmax_f32_async` across odd & full vocab widths
+    for rows, vocab in ((1, 1), (1, 257), (3, 1025), (4, DEC_VOCAB)):
+        logits_buf = VmmGuardedBuffer(cuda, device, rows * vocab * 4, align=4)
+        ids_buf = VmmGuardedBuffer(cuda, device, rows * 4, align=4)
+        try:
+            logits_t = torch.randn(rows, vocab, dtype=torch.float32, device=f"cuda:{device}")
+            # Put unique winners including the final column `vocab - 1` so tail reads are exercised.
+            expected = []
+            for r in range(rows):
+                win = vocab - 1 if r == 0 else (r * 97) % vocab
+                logits_t[r, win] = 100.0 + r
+                expected.append(win)
+            assert cuda.cuMemcpyDtoD_v2(logits_buf.ptr, logits_t.data_ptr(), logits_t.nbytes) == 0
+            rc = lib.cuteafd_cuda_qwen3_argmax_f32_async(
+                ctypes.c_void_p(logits_buf.ptr), ctypes.c_void_p(ids_buf.ptr),
+                ctypes.c_int32(rows), ctypes.c_int32(vocab), ctypes.c_void_p(0),
+            )
+            assert rc == 0, f"argmax_f32 failed for ({rows}, {vocab}): {rc}"
+            torch.cuda.synchronize()
+            got_ids = np.empty(rows, dtype=np.uint32)
+            assert cuda.cuMemcpyDtoH_v2(ctypes.c_void_p(got_ids.ctypes.data), ctypes.c_uint64(ids_buf.ptr), ctypes.c_size_t(got_ids.nbytes)) == 0
+            assert got_ids.tolist() == expected, f"argmax_f32 mismatch ({rows}, {vocab}): {got_ids.tolist()} vs {expected}"
+        finally:
+            logits_buf.close()
+            ids_buf.close()
+
+    # 4. Big-PID 64-bit addressing test (AGENTS.md):
     # Park a live KV page past the 2^31 / page_stride line via VMM sparse VA reservation!
     # page_stride_elems = 8 * 64 * 128 = 65,536 elements -> 2^31 / 65,536 = 32,768 pages (4 GiB VA).
     # Reserve 4.5 GiB VA, map ONLY page 33,000 (int32 product 33,000 * 65,536 = 2,162,688,000 > INT32_MAX!).
@@ -799,8 +861,6 @@ def run_guard_page_and_big_pid_checks(native_lib: Path, device: int) -> None:
     map_start = (byte_offset // gran.value) * gran.value
     map_len = gran.value * 2
     reserve_len = map_start + map_len + gran.value
-    for name in ("K", "V"):
-        pass
     va_k = ctypes.c_uint64(0)
     va_v = ctypes.c_uint64(0)
     h_k = ctypes.c_uint64(0)
@@ -845,7 +905,7 @@ def run_guard_page_and_big_pid_checks(native_lib: Path, device: int) -> None:
         assert rc == 0, f"big-pid gqa failed: {rc}"
         torch.cuda.synchronize()
         assert torch.isfinite(out).all() and out.abs().sum().item() > 0.0
-        print(f"[PASS] VMM PROT_NONE guard pages + big-pid={big_pid} (>2^31 elements) 64-bit addressing clean")
+        print(f"[PASS] VMM PROT_NONE guard pages (all 4 standalone kernels) + big-pid={big_pid} (>2^31 elements) 64-bit addressing clean")
     finally:
         if h_k.value:
             cuda.cuMemUnmap(ctypes.c_uint64(va_k.value + map_start), map_len)
@@ -855,82 +915,6 @@ def run_guard_page_and_big_pid_checks(native_lib: Path, device: int) -> None:
             cuda.cuMemRelease(h_v)
         cuda.cuMemAddressFree(va_k, reserve_len)
         cuda.cuMemAddressFree(va_v, reserve_len)
-
-
-def run_patched_torch_aut_oracle(encoder, input_features, feature_lens):
-    """Execute official PyTorch Qwen3ASRAudioEncoder with FlashAttention 2 OR an explicitly
-    constructed 104-token block-diagonal attention mask (NEVER raw HF SDPA/eager without mask;
-    fixes upstream modeling_qwen3_asr.py:648-664,725-730 bug noted in claude #4669 B1)."""
-    import torch
-    import torch.nn.functional as F
-
-    orig_forward = encoder.forward
-    if getattr(encoder.config, "_attn_implementation", "eager") == "flash_attention_2":
-        return orig_forward(input_features, feature_lens=feature_lens)
-
-    # Explicitly build & pass the 104-token block-diagonal attention mask into every layer.
-    aftercnn_lens = torch.tensor(
-        [output_tokens_for_mel_frames(int(x)) for x in feature_lens.tolist()],
-        device=feature_lens.device,
-        dtype=torch.long,
-    )
-    chunk_num = torch.ceil(feature_lens / (encoder.n_window * 2)).long()
-    chunk_lengths = torch.tensor(
-        [encoder.n_window * 2] * int(chunk_num.sum()),
-        dtype=torch.long,
-        device=feature_lens.device,
-    )
-    tail_chunk_index = F.pad(chunk_num, (1, 0), value=-1).cumsum(0)[1:]
-    chunk_lengths[tail_chunk_index] = feature_lens % (encoder.n_window * 2)
-    chunk_lengths[chunk_lengths == 0] = encoder.n_window * 2
-
-    chunk_list = input_features.T.split(chunk_lengths.tolist(), dim=0)
-    padded_feature = torch.nn.utils.rnn.pad_sequence(chunk_list, batch_first=True).transpose(1, 2)
-    feature_lens_after_cnn = torch.tensor(
-        [output_tokens_for_mel_frames(int(x)) for x in chunk_lengths.tolist()],
-        device=feature_lens.device,
-        dtype=torch.long,
-    )
-    padded_mask_after_cnn = torch.nn.utils.rnn.pad_sequence(
-        [torch.ones(int(l), dtype=torch.bool, device=padded_feature.device) for l in feature_lens_after_cnn],
-        batch_first=True,
-    )
-    padded_feature = padded_feature.unsqueeze(1)
-    padded_embeds = []
-    for chunk in padded_feature.split(encoder.conv_chunksize, dim=0):
-        pe = F.gelu(encoder.conv2d1(chunk))
-        pe = F.gelu(encoder.conv2d2(pe))
-        pe = F.gelu(encoder.conv2d3(pe))
-        padded_embeds.append(pe)
-    padded_embed = torch.cat(padded_embeds, dim=0)
-    b, c, f_dim, t = padded_embed.size()
-    padded_embed = encoder.conv_out(padded_embed.permute(0, 3, 1, 2).contiguous().view(b, t, c * f_dim))
-    pos_emb = (
-        encoder.positional_embedding.positional_embedding[: padded_embed.shape[1], :]
-        .unsqueeze(0)
-        .to(padded_embed.dtype)
-    )
-    padded_embed = padded_embed + pos_emb
-    hidden_states = padded_embed[padded_mask_after_cnn]
-
-    cu_chunk_lens = [0]
-    window_aftercnn = padded_mask_after_cnn.shape[-1] * (encoder.n_window_infer // (encoder.n_window * 2))
-    for cnn_len in aftercnn_lens:
-        cl = int(cnn_len)
-        cu_chunk_lens += [window_aftercnn] * (cl // window_aftercnn)
-        rem = cl % window_aftercnn
-        if rem != 0:
-            cu_chunk_lens += [rem]
-    cu_seqlens = torch.tensor(cu_chunk_lens, device=aftercnn_lens.device).cumsum(-1, dtype=torch.int32)
-    attention_mask = encoder._prepare_attention_mask(hidden_states, cu_seqlens)
-
-    for layer in encoder.layers:
-        hidden_states = layer(hidden_states, cu_seqlens, attention_mask=attention_mask)[0]
-    hidden_states = encoder.ln_post(hidden_states)
-    hidden_states = encoder.proj1(hidden_states)
-    hidden_states = encoder.act(hidden_states)
-    hidden_states = encoder.proj2(hidden_states)
-    return hidden_states
 
 
 class StandaloneTorchQwen3AsrOracle:
@@ -981,9 +965,16 @@ class StandaloneTorchQwen3AsrOracle:
         mask = torch.nn.utils.rnn.pad_sequence(
             [torch.ones(l, dtype=torch.bool, device=self.dev) for l in t_after], batch_first=True
         )
-        x = F.gelu(F.conv2d(padded, self._w("thinker.audio_tower.conv2d1.weight", dtype), self._w("thinker.audio_tower.conv2d1.bias", dtype), stride=2, padding=1))
-        x = F.gelu(F.conv2d(x, self._w("thinker.audio_tower.conv2d2.weight", dtype), self._w("thinker.audio_tower.conv2d2.bias", dtype), stride=2, padding=1))
-        x = F.gelu(F.conv2d(x, self._w("thinker.audio_tower.conv2d3.weight", dtype), self._w("thinker.audio_tower.conv2d3.bias", dtype), stride=2, padding=1))
+        w1, b1 = self._w("thinker.audio_tower.conv2d1.weight", dtype), self._w("thinker.audio_tower.conv2d1.bias", dtype)
+        w2, b2 = self._w("thinker.audio_tower.conv2d2.weight", dtype), self._w("thinker.audio_tower.conv2d2.bias", dtype)
+        w3, b3 = self._w("thinker.audio_tower.conv2d3.weight", dtype), self._w("thinker.audio_tower.conv2d3.bias", dtype)
+        conv_outs = []
+        for chunk in padded.split(64, dim=0):
+            c_x = F.gelu(F.conv2d(chunk, w1, b1, stride=2, padding=1))
+            c_x = F.gelu(F.conv2d(c_x, w2, b2, stride=2, padding=1))
+            c_x = F.gelu(F.conv2d(c_x, w3, b3, stride=2, padding=1))
+            conv_outs.append(c_x)
+        x = torch.cat(conv_outs, dim=0)
         b, c, f_dim, t = x.shape
         x = F.linear(x.permute(0, 3, 1, 2).contiguous().view(b, t, c * f_dim), self._w("thinker.audio_tower.conv_out.weight", dtype))
         sin_pos = self.sin_pos_f32 if dtype == torch.float32 else self.sin_pos_bf16
@@ -1083,6 +1074,108 @@ class StandaloneTorchQwen3AsrOracle:
         lm_key = "thinker.lm_head.weight" if "thinker.lm_head.weight" in self.sd_bf16 else "thinker.model.embed_tokens.weight"
         return F.linear(h_last.float(), self._w(lm_key, torch.float32))[0]
 
+    def rollout_greedy(
+        self,
+        prompt_ids: np.ndarray,
+        audio_embeds: Any | None,
+        n_steps: int,
+        *,
+        audio_pad_id: int = 151676,
+        dtype: Any | None = None,
+    ) -> tuple[np.ndarray, list[int]]:
+        """KV-cached exact greedy rollout (returns first-step FP32 logits + up to `n_steps` tokens).
+        Supports 60 s (`seq ~ 795`) and 300 s (`seq ~ 3915`) sequences cleanly in both FP32 & BF16."""
+        import torch
+        import torch.nn.functional as F
+
+        if dtype is None:
+            dtype = torch.bfloat16
+        ids_t = torch.from_numpy(prompt_ids.astype(np.int64)).to(self.dev)
+        h = F.embedding(ids_t, self._w("thinker.model.embed_tokens.weight", dtype))
+        if audio_embeds is not None:
+            pad_mask = ids_t == audio_pad_id
+            h = h.clone()
+            h[pad_mask] = audio_embeds.to(device=self.dev, dtype=dtype)
+        seq = int(h.shape[0])
+        pos = torch.arange(seq, device=self.dev)
+        k_caches: list[Any] = []
+        v_caches: list[Any] = []
+        attn_scale = DEC_HEAD_DIM ** -0.5
+
+        for i in range(DEC_LAYERS):
+            p = f"thinker.model.layers.{i}"
+            res = h
+            xn = self._rms_norm(h, self._w(f"{p}.input_layernorm.weight", dtype))
+            q = F.linear(xn, self._w(f"{p}.self_attn.q_proj.weight", dtype)).view(seq, DEC_Q_HEADS, DEC_HEAD_DIM)
+            k = F.linear(xn, self._w(f"{p}.self_attn.k_proj.weight", dtype)).view(seq, DEC_KV_HEADS, DEC_HEAD_DIM)
+            v = F.linear(xn, self._w(f"{p}.self_attn.v_proj.weight", dtype)).view(seq, DEC_KV_HEADS, DEC_HEAD_DIM)
+            q = self._apply_neox_rope(self._rms_norm(q, self._w(f"{p}.self_attn.q_norm.weight", dtype)), pos)
+            k = self._apply_neox_rope(self._rms_norm(k, self._w(f"{p}.self_attn.k_norm.weight", dtype)), pos)
+            k_caches.append(k)
+            v_caches.append(v)
+            k_rep = k.repeat_interleave(DEC_Q_HEADS // DEC_KV_HEADS, dim=1)
+            v_rep = v.repeat_interleave(DEC_Q_HEADS // DEC_KV_HEADS, dim=1)
+            # Chunk query rows for long 300 s sequences to bound attention score memory cleanly.
+            ctx_chunks = []
+            q_t = q.transpose(0, 1)  # [H, S, D]
+            k_t = k_rep.transpose(0, 1).transpose(-2, -1)  # [H, D, S]
+            v_t = v_rep.transpose(0, 1)  # [H, S, D]
+            for qs in range(0, seq, 512):
+                qe = min(qs + 512, seq)
+                q_idx = torch.arange(qs, qe, device=self.dev)[:, None]
+                k_idx = torch.arange(0, qe, device=self.dev)[None, :]
+                cmask = torch.where(k_idx > q_idx, float("-inf"), 0.0)
+                sc = torch.matmul(q_t[:, qs:qe, :].float(), k_t[:, :, :qe].float()) * attn_scale
+                pr = torch.softmax(sc + cmask[None, :, :], dim=-1).to(dtype)
+                ctx_chunks.append(torch.matmul(pr, v_t[:, :qe, :]).transpose(0, 1).contiguous().view(qe - qs, DEC_Q_HEADS * DEC_HEAD_DIM))
+            ctx = torch.cat(ctx_chunks, dim=0)
+            h = res + F.linear(ctx, self._w(f"{p}.self_attn.o_proj.weight", dtype))
+            res = h
+            xn = self._rms_norm(h, self._w(f"{p}.post_attention_layernorm.weight", dtype))
+            mid = F.silu(F.linear(xn, self._w(f"{p}.mlp.gate_proj.weight", dtype))) * F.linear(xn, self._w(f"{p}.mlp.up_proj.weight", dtype))
+            h = res + F.linear(mid, self._w(f"{p}.mlp.down_proj.weight", dtype))
+
+        lm_key = "thinker.lm_head.weight" if "thinker.lm_head.weight" in self.sd_bf16 else "thinker.model.embed_tokens.weight"
+        lm_w = self._w(lm_key, torch.float32)
+        h_last = self._rms_norm(h[-1:], self._w("thinker.model.norm.weight", dtype))
+        logits0_t = F.linear(h_last.float(), lm_w)[0]
+        logits0 = logits0_t.cpu().numpy()
+        cur = int(torch.argmax(logits0_t).item())
+        gen = [cur]
+
+        for step in range(n_steps - 1):
+            if cur in (151643, 151645):
+                break
+            tid = torch.tensor([cur], dtype=torch.int64, device=self.dev)
+            h = F.embedding(tid, self._w("thinker.model.embed_tokens.weight", dtype))
+            p_pos = torch.tensor([seq + step], dtype=torch.int64, device=self.dev)
+            for i in range(DEC_LAYERS):
+                p = f"thinker.model.layers.{i}"
+                res = h
+                xn = self._rms_norm(h, self._w(f"{p}.input_layernorm.weight", dtype))
+                q = F.linear(xn, self._w(f"{p}.self_attn.q_proj.weight", dtype)).view(1, DEC_Q_HEADS, DEC_HEAD_DIM)
+                k = F.linear(xn, self._w(f"{p}.self_attn.k_proj.weight", dtype)).view(1, DEC_KV_HEADS, DEC_HEAD_DIM)
+                v = F.linear(xn, self._w(f"{p}.self_attn.v_proj.weight", dtype)).view(1, DEC_KV_HEADS, DEC_HEAD_DIM)
+                q = self._apply_neox_rope(self._rms_norm(q, self._w(f"{p}.self_attn.q_norm.weight", dtype)), p_pos)
+                k = self._apply_neox_rope(self._rms_norm(k, self._w(f"{p}.self_attn.k_norm.weight", dtype)), p_pos)
+                k_caches[i] = torch.cat([k_caches[i], k], dim=0)
+                v_caches[i] = torch.cat([v_caches[i], v], dim=0)
+                k_rep = k_caches[i].repeat_interleave(DEC_Q_HEADS // DEC_KV_HEADS, dim=1)
+                v_rep = v_caches[i].repeat_interleave(DEC_Q_HEADS // DEC_KV_HEADS, dim=1)
+                sc = torch.matmul(q.transpose(0, 1).float(), k_rep.transpose(0, 1).float().transpose(-2, -1)) * attn_scale
+                pr = torch.softmax(sc, dim=-1).to(dtype)
+                ctx = torch.matmul(pr, v_rep.transpose(0, 1)).transpose(0, 1).contiguous().view(1, DEC_Q_HEADS * DEC_HEAD_DIM)
+                h = res + F.linear(ctx, self._w(f"{p}.self_attn.o_proj.weight", dtype))
+                res = h
+                xn = self._rms_norm(h, self._w(f"{p}.post_attention_layernorm.weight", dtype))
+                mid = F.silu(F.linear(xn, self._w(f"{p}.mlp.gate_proj.weight", dtype))) * F.linear(xn, self._w(f"{p}.mlp.up_proj.weight", dtype))
+                h = res + F.linear(mid, self._w(f"{p}.mlp.down_proj.weight", dtype))
+            h_last = self._rms_norm(h, self._w("thinker.model.norm.weight", dtype))
+            cur = int(torch.argmax(F.linear(h_last.float(), lm_w)[0]).item())
+            gen.append(cur)
+
+        return logits0, gen
+
 
 def run_oracle_verification(
     native_lib: Path,
@@ -1093,8 +1186,10 @@ def run_oracle_verification(
     speech_zh_wav: Path | None = None,
     check_edge_cases: bool = False,
 ) -> None:
-    """Verify Mel, AuT [T_out, 1024], Decoder greedy token parity, and bitwise
-    decode_batch_1 == decode_batch_4 against patched PyTorch oracle on real speech."""
+    """Verify Mel, AuT [T_out, 1024] (including 60 s and 300 s unsplit), multi-chunk
+    decoder prefill & greedy token parity, host page-table bounds checks, and all-4-row
+    bitwise decode_batch_1 == decode_batch_4 against StandaloneTorchQwen3AsrOracle
+    (both strict IEEE-754 FP32 and Torch BF16)."""
     import torch
 
     torch.cuda.set_device(device)
@@ -1152,18 +1247,10 @@ def run_oracle_verification(
         except ImportError:
             print("[ORACLE] Using standalone torch.stft + Slaney mel oracle (transformers not installed)")
         standalone_oracle = StandaloneTorchQwen3AsrOracle(snapshot, device)
-        hf_model = None
-        try:
-            from qwen_asr.core.transformers_backend.modeling_qwen3_asr import Qwen3ASRForConditionalGeneration
-            hf_model = Qwen3ASRForConditionalGeneration.from_pretrained(
-                str(snapshot), torch_dtype=torch.bfloat16, device_map={"": f"cuda:{device}"}
-            ).eval()
-            print("[ORACLE] Also cross-checking against patched qwen_asr.Qwen3ASRForConditionalGeneration")
-        except ImportError:
-            print("[ORACLE] Using StandaloneTorchQwen3AsrOracle (104-tok block-diagonal window attention)")
+        print("[ORACLE] Validating against StandaloneTorchQwen3AsrOracle (IEEE FP32 + Torch BF16, 104-tok block-diagonal window attention)")
 
         failures: list[str] = []
-        for t_frames in (1, 99, 100, 101, 799, 800, 801, 3000, 30000):
+        for t_frames in (1, 99, 100, 101, 799, 800, 801, 3000, 6000, 30000):
             n_samples = max(240, t_frames * 160) if t_frames == 1 else t_frames * 160
             pcm = np.ascontiguousarray(real_speech_300s[:n_samples], dtype=np.float32)
             t_out = output_tokens_for_mel_frames(n_samples // 160)
@@ -1207,65 +1294,67 @@ def run_oracle_verification(
                 print(f"[FAIL] {msg}")
                 failures.append(msg)
 
-            # 2. Verify AuT [T_out, 1024] against BOTH strict F32 oracle AND Torch BF16 oracle
-            if t_frames <= 3000:
-                with torch.no_grad():
-                    feat_f32 = torch.from_numpy(hf_mel).to(device=f"cuda:{device}", dtype=torch.float32)
-                    if capture_all_stages:
-                        ref_f32_t, f32_stages = standalone_oracle.encode_aut(feat_f32, dtype=torch.float32, collect_stages=True)
-                        ref_bf16_t, bf16_stages = standalone_oracle.encode_aut(feat_f32, dtype=torch.bfloat16, collect_stages=True)
-                    else:
-                        ref_f32_t = standalone_oracle.encode_aut(feat_f32, dtype=torch.float32)
-                        ref_bf16_t = standalone_oracle.encode_aut(feat_f32, dtype=torch.bfloat16)
-                    ref_f32 = ref_f32_t.float().cpu().numpy()
-                    ref_bf16 = ref_bf16_t.float().cpu().numpy()
-                nat_f32 = torch.from_numpy(host_out).view(torch.bfloat16).float().numpy()
+            # 2. Verify AuT [T_out, 1024] finiteness AND numerical parity against BOTH strict F32
+            #    oracle AND Torch BF16 oracle at EVERY length up to T=30000 (300 s unsplit)!
+            nat_f32 = torch.from_numpy(host_out).view(torch.bfloat16).float().numpy()
+            if not np.isfinite(nat_f32).all():
+                msg = f"Non-finite AuT output at T={t_frames} (T_out={t_out})"
+                print(f"[FAIL] {msg}")
+                failures.append(msg)
+                continue
 
-                nat_vs_f32_max = float(np.max(np.abs(nat_f32.astype(np.float64) - ref_f32.astype(np.float64))))
-                nat_vs_f32_cos = _cosine_f64(nat_f32, ref_f32)
-                bf16_vs_f32_max = float(np.max(np.abs(ref_bf16.astype(np.float64) - ref_f32.astype(np.float64))))
-                bf16_vs_f32_cos = _cosine_f64(ref_bf16, ref_f32)
-                nat_vs_bf16_max = float(np.max(np.abs(nat_f32.astype(np.float64) - ref_bf16.astype(np.float64))))
-                nat_vs_bf16_cos = _cosine_f64(nat_f32, ref_bf16)
-
-                # Native BF16 passes if it clears tight absolute bar OR stays on par with Torch BF16 vs F32 oracle.
-                aut_ok = (nat_vs_f32_cos >= 0.9995 and nat_vs_f32_max <= 2e-2) or (
-                    nat_vs_f32_cos >= bf16_vs_f32_cos - 5e-4
-                    and nat_vs_f32_max <= max(2e-2, 1.5 * bf16_vs_f32_max)
-                )
-                tag = "PASS" if (mel_ok and aut_ok) else "FAIL"
-                print(
-                    f"[ORACLE {tag}] T={t_frames:5d} T_out={t_out:4d}: "
-                    f"mel={mel_max_abs:.2e}/{mel_cos:.9f} | "
-                    f"nat_vs_f32={nat_vs_f32_max:.2e}/{nat_vs_f32_cos:.6f} | "
-                    f"tbf16_vs_f32={bf16_vs_f32_max:.2e}/{bf16_vs_f32_cos:.6f} | "
-                    f"nat_vs_tbf16={nat_vs_bf16_max:.2e}/{nat_vs_bf16_cos:.6f}"
-                )
+            with torch.no_grad():
+                feat_f32 = torch.from_numpy(hf_mel).to(device=f"cuda:{device}", dtype=torch.float32)
                 if capture_all_stages:
-                    print(f"[STAGE BISECT T={t_frames}] stage: nat_vs_f32(max/cos) | tbf16_vs_f32(max/cos)")
-                    for st in sorted(captured_stages.keys()):
-                        n_s = captured_stages[st]
-                        f_s = f32_stages[st]
-                        b_s = bf16_stages[st]
-                        nm = float(np.max(np.abs(n_s.astype(np.float64) - f_s.astype(np.float64))))
-                        nc = _cosine_f64(n_s, f_s)
-                        bm = float(np.max(np.abs(b_s.astype(np.float64) - f_s.astype(np.float64))))
-                        bc = _cosine_f64(b_s, f_s)
-                        print(f"  stage {st:2d}: nat_vs_f32={nm:.3e}/{nc:.6f} | tbf16_vs_f32={bm:.3e}/{bc:.6f}")
-                if not aut_ok:
-                    top3 = _format_top_mismatches(nat_f32, ref_f32, ("tok", "dim"))
-                    msg = (
-                        f"AuT mismatch at T={t_frames}: nat_vs_f32={nat_vs_f32_cos:.6f}/{nat_vs_f32_max:.3e} "
-                        f"(tbf16_vs_f32={bf16_vs_f32_cos:.6f}/{bf16_vs_f32_max:.3e}) | top3: {top3}"
-                    )
-                    print(f"[FAIL] {msg}")
-                    failures.append(msg)
-            else:
-                tag = "PASS" if mel_ok else "FAIL"
-                print(
-                    f"[ORACLE {tag}] T={t_frames:5d} T_out={t_out:4d}: "
-                    f"mel={mel_max_abs:.2e}/{mel_cos:.9f} (300 s unsplit encode)"
+                    ref_f32_t, f32_stages = standalone_oracle.encode_aut(feat_f32, dtype=torch.float32, collect_stages=True)
+                    ref_bf16_t, bf16_stages = standalone_oracle.encode_aut(feat_f32, dtype=torch.bfloat16, collect_stages=True)
+                else:
+                    ref_f32_t = standalone_oracle.encode_aut(feat_f32, dtype=torch.float32)
+                    ref_bf16_t = standalone_oracle.encode_aut(feat_f32, dtype=torch.bfloat16)
+                ref_f32 = ref_f32_t.float().cpu().numpy()
+                ref_bf16 = ref_bf16_t.float().cpu().numpy()
+                del feat_f32, ref_f32_t, ref_bf16_t
+
+            nat_vs_f32_max = float(np.max(np.abs(nat_f32.astype(np.float64) - ref_f32.astype(np.float64))))
+            nat_vs_f32_cos = _cosine_f64(nat_f32, ref_f32)
+            bf16_vs_f32_max = float(np.max(np.abs(ref_bf16.astype(np.float64) - ref_f32.astype(np.float64))))
+            bf16_vs_f32_cos = _cosine_f64(ref_bf16, ref_f32)
+            nat_vs_bf16_max = float(np.max(np.abs(nat_f32.astype(np.float64) - ref_bf16.astype(np.float64))))
+            nat_vs_bf16_cos = _cosine_f64(nat_f32, ref_bf16)
+
+            # Native BF16 passes if it clears tight absolute bar OR stays on par with Torch BF16 vs F32 oracle.
+            aut_ok = (nat_vs_f32_cos >= 0.9995 and nat_vs_f32_max <= 2e-2) or (
+                nat_vs_f32_cos >= bf16_vs_f32_cos - 5e-4
+                and nat_vs_f32_max <= max(2e-2, 1.5 * bf16_vs_f32_max)
+            )
+            tag = "PASS" if (mel_ok and aut_ok) else "FAIL"
+            print(
+                f"[ORACLE {tag}] T={t_frames:5d} T_out={t_out:4d}: "
+                f"mel={mel_max_abs:.2e}/{mel_cos:.9f} | "
+                f"nat_vs_f32={nat_vs_f32_max:.2e}/{nat_vs_f32_cos:.6f} | "
+                f"tbf16_vs_f32={bf16_vs_f32_max:.2e}/{bf16_vs_f32_cos:.6f} | "
+                f"nat_vs_tbf16={nat_vs_bf16_max:.2e}/{nat_vs_bf16_cos:.6f}"
+            )
+            if capture_all_stages:
+                print(f"[STAGE BISECT T={t_frames}] stage: nat_vs_f32(max/cos) | tbf16_vs_f32(max/cos)")
+                for st in sorted(captured_stages.keys()):
+                    n_s = captured_stages[st]
+                    f_s = f32_stages[st]
+                    b_s = bf16_stages[st]
+                    nm = float(np.max(np.abs(n_s.astype(np.float64) - f_s.astype(np.float64))))
+                    nc = _cosine_f64(n_s, f_s)
+                    bm = float(np.max(np.abs(b_s.astype(np.float64) - f_s.astype(np.float64))))
+                    bc = _cosine_f64(b_s, f_s)
+                    print(f"  stage {st:2d}: nat_vs_f32={nm:.3e}/{nc:.6f} | tbf16_vs_f32={bm:.3e}/{bc:.6f}")
+            if not aut_ok:
+                top3 = _format_top_mismatches(nat_f32, ref_f32, ("tok", "dim"))
+                msg = (
+                    f"AuT mismatch at T={t_frames}: nat_vs_f32={nat_vs_f32_cos:.6f}/{nat_vs_f32_max:.3e} "
+                    f"(tbf16_vs_f32={bf16_vs_f32_cos:.6f}/{bf16_vs_f32_max:.3e}) | top3: {top3}"
                 )
+                print(f"[FAIL] {msg}")
+                failures.append(msg)
+            torch.cuda.empty_cache()
 
         # 3A. Isolated Decoder Verification (exact same inputs -> separates decoder precision from AuT drift!)
         id_to_tok = _load_id_to_token(snapshot)
@@ -1604,40 +1693,167 @@ def run_oracle_verification(
                 if not forced_eos:
                     failures.append(f"Forced-English non-speech runaway on {label}: raw={forced_raw!r}")
 
-        # 4. Verify bitwise decode_batch_1 == decode_batch_4 on the decoder owner
-        pt_single = np.arange(4, dtype=np.int32)
-        prompt = np.array([151644, 8948, 198, 151645, 198, 151644, 872, 198, 151645, 198, 151644, 77091, 198], dtype=np.uint32)
-        tok1 = ctypes.c_uint32(0)
-        assert lib.cuteafd_qwen3_asr_decoder_prefill(
-            d_owner, prompt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(prompt),
-            151676, None, 0, None, pt_single.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            len(pt_single), ctypes.byref(tok1), None,
-        ) == 0
+        # 3E. Multi-chunk 512-token decoder prefill + greedy 16-step rollout at 60 s (T=6000,
+        #     T_out=780 -> 2 chunks) and 300 s (T=30000, T_out=3900 -> 8 chunks), exercising
+        #     `chunk_audio_start > 0` in `qwen3_asr_decoder.cu` end-to-end vs IEEE FP32 & Torch BF16!
+        for dur_s in (60, 300):
+            long_samples = dur_s * 16000
+            long_pcm = np.ascontiguousarray(real_speech_300s[:long_samples], dtype=np.float32)
+            long_t_out = output_tokens_for_mel_frames(long_samples // 160)
+            long_prompt = np.array(
+                [151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669]
+                + [151676] * long_t_out
+                + [151670, 151645, 198, 151644, 77091, 198],
+                dtype=np.uint32,
+            )
+            long_chunks = (len(long_prompt) + 511) // 512
+            assert long_chunks >= 2, f"expected multi-chunk prefill for {dur_s}s, got {long_chunks}"
+            long_pt = np.arange((len(long_prompt) + 32 + 63) // 64 + 2, dtype=np.int32)
 
-        # Run 1-row decode at pos=len(prompt)
-        in_tok1 = np.array([tok1.value], dtype=np.uint32)
-        in_pos1 = np.array([len(prompt)], dtype=np.int32)
-        out_tok1 = np.zeros(1, dtype=np.uint32)
-        logits1 = np.zeros(DEC_VOCAB, dtype=np.float32)
-        assert lib.cuteafd_qwen3_asr_decoder_decode_batch(
-            d_owner,
-            in_tok1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
-            in_pos1.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            pt_single.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            1, len(pt_single),
-            out_tok1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
-            logits1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-        ) == 0
+            assert lib.cuteafd_qwen3_asr_audio_encode(
+                a_owner, long_pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.c_uint32(long_samples),
+                None, ctypes.c_uint64(0), AUDIO_OBSERVER_CB(0), None,
+            ) == 0
+            la_ptr = ctypes.c_void_p()
+            la_str = ctypes.c_void_p()
+            assert lib.cuteafd_qwen3_asr_audio_output_ptr(a_owner, ctypes.byref(la_ptr), ctypes.byref(la_str)) == 0
+            lt0 = ctypes.c_uint32(0)
+            l_nat_logits = np.zeros(DEC_VOCAB, dtype=np.float32)
+            assert lib.cuteafd_qwen3_asr_decoder_prefill(
+                d_owner, long_prompt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(long_prompt),
+                151676, la_ptr, long_t_out, la_str,
+                long_pt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(long_pt),
+                ctypes.byref(lt0), l_nat_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ) == 0
+            l_nat_gen = [int(lt0.value)]
+            cur_lt = int(lt0.value)
+            for st in range(15):
+                if cur_lt in (151643, 151645):
+                    break
+                it = np.array([cur_lt], dtype=np.uint32)
+                ip = np.array([len(long_prompt) + st], dtype=np.int32)
+                ot = np.zeros(1, dtype=np.uint32)
+                assert lib.cuteafd_qwen3_asr_decoder_decode_batch(
+                    d_owner, it.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                    ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    long_pt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    1, len(long_pt), ot.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), None,
+                ) == 0
+                cur_lt = int(ot[0])
+                l_nat_gen.append(cur_lt)
 
-        # Run 4-row decode where all 4 rows read the same KV prefix on distinct tail pages
-        in_tok4 = np.array([tok1.value, 100, 200, 300], dtype=np.uint32)
-        in_pos4 = np.array([len(prompt), len(prompt), len(prompt), len(prompt)], dtype=np.int32)
-        pt4 = np.vstack([
+            with torch.no_grad():
+                l_mel = torch.from_numpy(_whisper_log_mel_oracle(long_pcm, hf_fe=fe)).to(device=f"cuda:{device}", dtype=torch.float32)
+                l_aut_f32 = standalone_oracle.encode_aut(l_mel, dtype=torch.float32)
+                l_aut_bf16 = standalone_oracle.encode_aut(l_mel, dtype=torch.bfloat16)
+                l_f32_logits, l_f32_gen = standalone_oracle.rollout_greedy(long_prompt, l_aut_f32, len(l_nat_gen), dtype=torch.float32)
+                l_bf16_logits, l_bf16_gen = standalone_oracle.rollout_greedy(long_prompt, l_aut_bf16, len(l_nat_gen), dtype=torch.bfloat16)
+                del l_mel, l_aut_f32, l_aut_bf16
+            torch.cuda.empty_cache()
+
+            l_nat_cos = _cosine_f64(l_nat_logits, l_f32_logits)
+            l_nat_max = float(np.max(np.abs(l_nat_logits.astype(np.float64) - l_f32_logits.astype(np.float64))))
+            l_bf16_cos = _cosine_f64(l_bf16_logits, l_f32_logits)
+            l_bf16_max = float(np.max(np.abs(l_bf16_logits.astype(np.float64) - l_f32_logits.astype(np.float64))))
+            l_tok_exact = (l_nat_gen == l_f32_gen) or (l_nat_gen == l_bf16_gen)
+            l_ok = (
+                np.isfinite(l_nat_logits).all()
+                and l_tok_exact
+                and (l_nat_cos >= 0.998 or l_nat_cos >= l_bf16_cos - 1e-3)
+                and l_nat_max <= max(1.0, 1.5 * l_bf16_max)
+            )
+            print(
+                f"[E2E LONG {dur_s:3d}s {'PASS' if l_ok else 'FAIL'}] chunks={long_chunks} prompt_len={len(long_prompt)} "
+                f"nat_vs_f32={l_nat_max:.3e}/{l_nat_cos:.6f} | "
+                f"tbf16_vs_f32={l_bf16_max:.3e}/{l_bf16_cos:.6f} | "
+                f"exact_f32={l_nat_gen == l_f32_gen} exact_bf16={l_nat_gen == l_bf16_gen}"
+            )
+            print(f"  {dur_s}s nat_preview  = {fmt_preview(l_nat_gen)!r}")
+            print(f"  {dur_s}s f32_preview  = {fmt_preview(l_f32_gen)!r}")
+            if not l_ok:
+                failures.append(
+                    f"E2E {dur_s}s multi-chunk mismatch: nat_vs_f32={l_nat_cos:.6f}/{l_nat_max:.3e} "
+                    f"(tbf16_vs_f32={l_bf16_cos:.6f}/{l_bf16_max:.3e}), "
+                    f"nat={fmt_preview(l_nat_gen)!r} vs f32={fmt_preview(l_f32_gen)!r} / bf16={fmt_preview(l_bf16_gen)!r}"
+                )
+
+        # 4. Verify host page-table bounds checks (`[IMPORTANT 7]`) reject negative & >= max_pages IDs
+        max_pages = 8192 // DEC_PAGE_SIZE
+        base_prompt = np.array([151644, 8948, 198, 151645, 198, 151644, 872, 198, 151645, 198, 151644, 77091, 198], dtype=np.uint32)
+        for bad_pid in (-1, max_pages, max_pages + 7):
+            bad_pt = np.array([bad_pid, 1, 2, 3], dtype=np.int32)
+            dummy_tok = ctypes.c_uint32(0)
+            rc_pre = lib.cuteafd_qwen3_asr_decoder_prefill(
+                d_owner, base_prompt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(base_prompt),
+                151676, None, 0, None, bad_pt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                len(bad_pt), ctypes.byref(dummy_tok), None,
+            )
+            assert rc_pre != 0, f"prefill accepted out-of-range page_id={bad_pid}"
+            in_t = np.array([100], dtype=np.uint32)
+            in_p = np.array([5], dtype=np.int32)
+            out_t = np.zeros(1, dtype=np.uint32)
+            rc_dec = lib.cuteafd_qwen3_asr_decoder_decode_batch(
+                d_owner, in_t.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                in_p.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                bad_pt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                1, len(bad_pt), out_t.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), None,
+            )
+            assert rc_dec != 0, f"decode_batch accepted out-of-range page_id={bad_pid}"
+        print(f"[PASS] Host page-table bounds validation rejects negative and >= {max_pages} page IDs")
+
+        # 5. Verify bitwise decode_batch_1 == decode_batch_4 across ALL 4 rows with distinct
+        #    prompts, distinct disjoint multi-page tables (including >64-tok 2-page rows!),
+        #    distinct positions, and distinct input tokens (`[IMPORTANT 13]`).
+        row_prompts = [
+            np.array([151644, 8948, 198, 151645, 198, 151644, 872, 198, 151645, 198, 151644, 77091, 198], dtype=np.uint32),
+            np.array([151644, 8948, 198, 35, 36, 37, 38, 151645, 198, 151644, 872, 198, 90, 91, 92, 93, 151645, 198, 151644, 77091, 198], dtype=np.uint32),
+            np.array([151644, 8948, 198] + [200 + (i % 50) for i in range(56)] + [151645, 198, 151644, 77091, 198, 11528], dtype=np.uint32),
+            np.array([151644, 8948, 198] + [400 + (i % 60) for i in range(61)] + [151645, 198, 151644, 77091, 198, 6364], dtype=np.uint32),
+        ]
+        row_pts = [
             np.array([0, 1, 2, 3], dtype=np.int32),
             np.array([4, 5, 6, 7], dtype=np.int32),
-            np.array([8, 9, 10, 11], dtype=np.int32),
-            np.array([12, 13, 14, 15], dtype=np.int32),
-        ])
+            np.array([10, 11, 12, 13], dtype=np.int32),
+            np.array([20, 21, 22, 23], dtype=np.int32),
+        ]
+        in_toks_list: list[int] = []
+        in_pos_list: list[int] = []
+        ref_tok1_list: list[int] = []
+        ref_logits1_list: list[np.ndarray] = []
+
+        for r in range(4):
+            pr = row_prompts[r]
+            pt = row_pts[r]
+            tok0 = ctypes.c_uint32(0)
+            assert lib.cuteafd_qwen3_asr_decoder_prefill(
+                d_owner, pr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(pr),
+                151676, None, 0, None, pt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                len(pt), ctypes.byref(tok0), None,
+            ) == 0
+            in_tok_r = int(tok0.value) if r == 0 else (int(tok0.value) + r * 17) % 10000
+            in_pos_r = len(pr)
+            in_toks_list.append(in_tok_r)
+            in_pos_list.append(in_pos_r)
+
+            in_t1 = np.array([in_tok_r], dtype=np.uint32)
+            in_p1 = np.array([in_pos_r], dtype=np.int32)
+            out_t1 = np.zeros(1, dtype=np.uint32)
+            lg1 = np.zeros(DEC_VOCAB, dtype=np.float32)
+            assert lib.cuteafd_qwen3_asr_decoder_decode_batch(
+                d_owner,
+                in_t1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                in_p1.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                pt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                1, len(pt),
+                out_t1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                lg1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ) == 0
+            ref_tok1_list.append(int(out_t1[0]))
+            ref_logits1_list.append(lg1)
+
+        in_tok4 = np.array(in_toks_list, dtype=np.uint32)
+        in_pos4 = np.array(in_pos_list, dtype=np.int32)
+        pt4 = np.ascontiguousarray(np.vstack(row_pts), dtype=np.int32)
         out_tok4 = np.zeros(4, dtype=np.uint32)
         logits4 = np.zeros((4, DEC_VOCAB), dtype=np.float32)
         assert lib.cuteafd_qwen3_asr_decoder_decode_batch(
@@ -1649,10 +1865,28 @@ def run_oracle_verification(
             out_tok4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
             logits4.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         ) == 0
-        batch_ok = (out_tok1[0] == out_tok4[0]) and np.array_equal(logits1.view(np.uint32), logits4[0].view(np.uint32))
-        print(f"[{'PASS' if batch_ok else 'FAIL'}] decode_batch_1 == decode_batch_4 bitwise exact on tokens & FP32 logits")
-        if not batch_ok:
-            failures.append(f"decode_batch_1 != decode_batch_4: tok {out_tok1[0]} vs {out_tok4[0]}")
+        # Ensure rows produced distinct logits (proving no cross-row aliasing) AND each row
+        # matches its own batch-1 run bitwise on tokens & all 151,936 FP32 logits!
+        all_rows_ok = True
+        for r in range(4):
+            row_ok = (
+                int(out_tok4[r]) == ref_tok1_list[r]
+                and np.array_equal(ref_logits1_list[r].view(np.uint32), logits4[r].view(np.uint32))
+            )
+            if not row_ok:
+                all_rows_ok = False
+                failures.append(
+                    f"decode_batch_1 != decode_batch_4 on row {r} (pos={in_pos_list[r]}): "
+                    f"tok {ref_tok1_list[r]} vs {int(out_tok4[r])}"
+                )
+        for r in range(1, 4):
+            assert not np.array_equal(logits4[0].view(np.uint32), logits4[r].view(np.uint32)), (
+                f"row {r} logits unexpectedly identical to row 0"
+            )
+        print(
+            f"[{'PASS' if all_rows_ok else 'FAIL'}] decode_batch_1 == decode_batch_4 bitwise exact "
+            f"across ALL 4 rows (lens={in_pos_list}, distinct multi-page tables)"
+        )
 
         assert not failures, "Oracle verification failures:\n  - " + "\n  - ".join(failures)
     finally:
@@ -1729,31 +1963,40 @@ def run_http_wer_and_hallucination_gate(
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=120) as resp:
-            return resp.status, json.loads(resp.read().decode()), dict(resp.headers.items())
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, json.loads(resp.read().decode()), hdrs
 
     def encode_wav(samples: np.ndarray, sr: int) -> bytes:
         return _encode_wav_float32_stdlib(samples, sr)
 
+    assert audio_manifest.is_file(), f"WER audio manifest not found: {audio_manifest}"
     manifest = json.loads(audio_manifest.read_text())
+    speech_items = manifest.get("speech")
+    assert isinstance(speech_items, list) and len(speech_items) > 0, (
+        f"WER audio manifest {audio_manifest} must contain a non-empty 'speech' list"
+    )
+    for idx, item in enumerate(speech_items):
+        assert isinstance(item, dict), f"speech[{idx}] in {audio_manifest} must be an object"
+        for req_key in ("path", "reference", "official_text"):
+            assert req_key in item and isinstance(item[req_key], str), (
+                f"speech[{idx}] in {audio_manifest} is missing required string field {req_key!r}"
+            )
+
     for rate in (8000, 16000, 24000, 44100, 48000):
         wers_native: list[float] = []
         wers_official: list[float] = []
-        for item in manifest["speech"]:
+        for item in speech_items:
             wav, sr = _load_audio_mono_f32(Path(item["path"]))
             resampled = _resample_mono_f32(wav, sr, rate) if sr != rate else wav
             status, payload, _ = post_wav(encode_wav(resampled, rate), language=item.get("language"))
             assert status == 200
             wers_native.append(compute_wer(item["reference"], payload["text"]))
-            if "official_text" in item:
-                wers_official.append(compute_wer(item["reference"], item["official_text"]))
-        mean_nat = 100.0 * sum(wers_native) / max(1, len(wers_native))
-        if wers_official:
-            mean_off = 100.0 * sum(wers_official) / len(wers_official)
-            delta = mean_nat - mean_off
-            print(f"[WER] rate={rate:5d} Hz: native={mean_nat:.3f}% official={mean_off:.3f}% delta={delta:+.3f} pts")
-            assert delta <= 0.1, f"WER delta {delta:+.3f} exceeds +0.1 pts stop bar at {rate} Hz"
-        else:
-            print(f"[WER] rate={rate:5d} Hz: native={mean_nat:.3f}%")
+            wers_official.append(compute_wer(item["reference"], item["official_text"]))
+        mean_nat = 100.0 * sum(wers_native) / len(wers_native)
+        mean_off = 100.0 * sum(wers_official) / len(wers_official)
+        delta = mean_nat - mean_off
+        print(f"[WER] rate={rate:5d} Hz: native={mean_nat:.3f}% official={mean_off:.3f}% delta={delta:+.3f} pts")
+        assert delta <= 0.1, f"WER delta {delta:+.3f} exceeds +0.1 pts stop bar at {rate} Hz"
 
     # Hallucination gate: operational digital silence + ambient noise + music clips (not reference fixtures)
     rng = np.random.default_rng(1234)
@@ -1777,6 +2020,9 @@ def run_http_wer_and_hallucination_gate(
         status, forced_payload, hdrs = post_wav(wav_bytes, language="English")
         assert status == 200
         print(f"[HALLUCINATION forced] {label:14s} -> len={len(forced_payload['text'])} finish={hdrs.get('x-cuteafd-finish-reason')}")
+        assert hdrs.get("x-cuteafd-truncated") == "false", (
+            f"Forced-English runaway on {label}: finish={hdrs.get('x-cuteafd-finish-reason')!r} text={forced_payload['text']!r}"
+        )
 
 
 def main() -> int:
@@ -1807,7 +2053,10 @@ def main() -> int:
             speech_zh_wav=args.speech_zh_wav,
             check_edge_cases=args.check_edge_cases,
         )
-    if args.mode in ("wer", "all") and args.audio_manifest:
+    if args.mode == "wer":
+        assert args.audio_manifest, "--audio-manifest is required for --mode wer"
+        run_http_wer_and_hallucination_gate(args.server_url, args.audio_manifest)
+    elif args.mode == "all" and args.audio_manifest:
         run_http_wer_and_hallucination_gate(args.server_url, args.audio_manifest)
     return 0
 

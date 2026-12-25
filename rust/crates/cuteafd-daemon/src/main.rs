@@ -878,6 +878,24 @@ mod media_defaults_tests {
             api.validate_sidecar_cpu(is_lfm3).is_err(),
             "serve-lfm3 must refuse attaching an LFM3 sidecar"
         );
+
+        let asr_cmd = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-glmf",
+            "--snapshot",
+            "/model",
+            "--native-lib",
+            "/native.so",
+            "--sidecar-asr-snapshot",
+            "/asr",
+        ])?
+        .command;
+        let (asr_api, asr_is_lfm3) = super::command_api_args(&asr_cmd).unwrap();
+        assert!(!asr_is_lfm3);
+        assert!(asr_api.sidecar.asr_enabled());
+        assert_eq!(asr_api.sidecar.asr_pool_tokens, 8_192);
+        assert_eq!(asr_api.sidecar.asr_max_new_tokens, 4_096);
+        asr_api.validate_sidecar_cpu(asr_is_lfm3)?;
         Ok(())
     }
 }
@@ -1112,6 +1130,7 @@ async fn run() -> Result<()> {
     // admission sees their exact resident VRAM footprint (off by default -> zero overhead).
     let mut _sidecar_lfm3_runtime = None;
     let mut _sidecar_asr_runtime = None;
+    let mut _sidecar_gpu_turn_guard = None;
     let mut _sidecar_registration = None;
     if let Some((api, primary_is_lfm3)) = command_api_args(&command) {
         let sidecar = &api.sidecar;
@@ -1127,6 +1146,12 @@ async fn run() -> Result<()> {
             let default_device = sub_matches
                 .and_then(|sub| sub.try_get_one::<i32>("device").ok().flatten().copied())
                 .unwrap_or(0);
+            let paired_primary = sub_matches
+                .and_then(|sub| sub.try_get_one::<i32>("split_device").ok().flatten().copied())
+                .is_some()
+                || sub_matches
+                    .and_then(|sub| sub.try_get_one::<u32>("rtx_gpus").ok().flatten().copied())
+                    .is_some_and(|n| n > 1);
             let mut entries = Vec::new();
             if sidecar.lfm3_enabled() {
                 let spec = families::lfm3::serve::InProcessSidecarSpec::from_args(
@@ -1140,11 +1165,19 @@ async fn run() -> Result<()> {
                 _sidecar_lfm3_runtime = Some(running);
             }
             if sidecar.asr_enabled() {
+                let asr_turn = if paired_primary {
+                    let (turn, guard) = shared::gpu_turn::install_process_paired_turn();
+                    _sidecar_gpu_turn_guard = Some(guard);
+                    Some(turn)
+                } else {
+                    None
+                };
                 let spec = shared::qwen3_asr::InProcessAsrSidecarSpec::from_args(
                     sidecar,
                     native_lib,
                     default_device,
-                )?;
+                )?
+                .with_gpu_turn(asr_turn);
                 let running = shared::qwen3_asr::spawn_in_process_asr_sidecar(spec).await?;
                 entries.push(running.entry());
                 _sidecar_asr_runtime = Some(running);

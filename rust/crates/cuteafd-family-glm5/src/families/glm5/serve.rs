@@ -737,7 +737,10 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
         let devices = engine.census_physical_devices()?;
         opened.startup_probe(&devices, "glm/ready", Some(&census), true)?;
     }
-    let gpu_turn = media.encoder().gpu_turn();
+    let gpu_turn = media
+        .encoder()
+        .gpu_turn()
+        .or_else(crate::shared::gpu_turn::primary_paired_turn);
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
     let offer = || turn.offer(|| engine.require_live());
     // The first sample exists before readiness, so the stats never lack host_cache.
