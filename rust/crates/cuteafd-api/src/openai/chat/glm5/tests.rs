@@ -1119,9 +1119,8 @@ mod router {
                 assert_eq!(calls["tags"][0]["begin"], "<tool_call>lookup");
                 assert_eq!(calls["tags"][0]["content"]["style"], "glm");
                 assert_eq!(calls["tags"].as_array().unwrap().len(), if named { 1 } else { 2 });
-                let instruction = if named { "<|system|>You must call the function lookup." }
-                    else { "<|system|>You must call at least one provided function." };
-                assert!(job.prompt.contains(instruction), "{}", job.prompt);
+                assert_eq!(job.prompt.contains("<|system|>You must call at least one provided function."), !named, "{}", job.prompt);
+                assert!(job.prompt.contains("other"), "{}", job.prompt);
             }).await;
             assert_eq!(status, if valid { StatusCode::OK } else { StatusCode::INTERNAL_SERVER_ERROR });
         }

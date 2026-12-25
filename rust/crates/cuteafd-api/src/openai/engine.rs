@@ -304,9 +304,9 @@ fn function_tool(tool: &ToolSpec, names: &ToolNames) -> Value {
 }
 
 /// The chat `tools` the head of the prompt defines instead of the ones the
-/// model may call. A named choice shows only its tool there, as always.
+/// model may call.
 fn head_tools(turn: &TurnRequest, names: &ToolNames) -> Option<Value> {
-    turn.head_tools.as_ref().filter(|_| !matches!(turn.tool_choice, ToolChoice::None | ToolChoice::Named { .. }))
+    turn.head_tools.as_ref().filter(|_| turn.tool_choice != ToolChoice::None)
         .map(|tools| tools.iter().map(|tool| function_tool(tool, names)).collect())
 }
 
@@ -501,7 +501,7 @@ impl Engine {
     fn built(&self, turn: &TurnRequest, names: &ToolNames, receipt: Option<super::Receipt>) -> Result<super::Built, GatewayError> {
         // The native chat builder is the authority for supported formats,
         // schema validity, tool selection and per-request grammar construction.
-        let late = turn.declared_names.is_some() && !matches!(turn.tool_choice, ToolChoice::Named { .. } | ToolChoice::None)
+        let late = turn.declared_names.is_some() && turn.tool_choice != ToolChoice::None
             && late_tools::supported(&self.profile().encoding);
         let body = chat_body_with(turn, self.profile(), names, self.systems, late)?;
         super::build_with_receipt(self.profile(), self.limits(), &HeaderMap::new(), body, head_tools(turn, names), late, receipt).map_err(rejection)

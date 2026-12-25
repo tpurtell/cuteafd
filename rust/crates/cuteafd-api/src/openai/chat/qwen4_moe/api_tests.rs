@@ -257,7 +257,7 @@ async fn official_qwen4_moe_tool_requests() {
     );
     named["tools"][1]["function"]["parameters"] = json!({"type":"object","properties":{}});
     let selected = build_request(named).unwrap();
-    assert!(!selected.prompt.contains("another"));
+    assert!(selected.prompt.contains("another"));
     assert!(!selected.constraint.unwrap().0.contains("another"));
 
     let case = oracle["outputs"]

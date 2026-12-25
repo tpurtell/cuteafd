@@ -43,7 +43,6 @@ pub fn template_context(body: &Value, options: &Step5PromptOptions, bos: &str) -
         match &options.tool_choice {
             Step5ToolChoice::Auto => {}
             Step5ToolChoice::Required => instructions.push("You must call at least one provided function.".into()),
-            Step5ToolChoice::Named(name) => instructions.push(format!("You must call the function {name}.")),
         }
     }
     if !instructions.is_empty() {

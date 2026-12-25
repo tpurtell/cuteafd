@@ -85,11 +85,11 @@ fn tool_choice_and_response_format_join_the_leading_system_message() {
     let encoding = encoding();
     let body = json!({"messages": [{"role": "system", "content": "Be terse."}, {"role": "user", "content": "Go"}],
         "tools": [{"type": "function", "function": {"name": "a"}}, {"type": "function", "function": {"name": "b"}}]});
-    let mut options = prompt_options(&body, QwenToolChoice::Named("b".into()), Some(json!({"type": "json_object"})));
+    let mut options = prompt_options(&body, QwenToolChoice::Required, Some(json!({"type": "json_object"})));
     options.tool_names = vec!["b".into()];
     let context = template_context(&body, &options).unwrap();
     assert_eq!(context["messages"][0]["content"],
-        "Be terse.\n\nReturn only one valid JSON object with no surrounding prose or markdown.\n\nYou must call the function b.");
+        "Be terse.\n\nReturn only one valid JSON object with no surrounding prose or markdown.\n\nYou must call at least one provided function.");
     assert_eq!(context["tools"], json!([{"type": "function", "function": {"name": "b"}}]));
     let prompt = encoding.render(&body, &options).unwrap();
     assert!(prompt.contains("</IMPORTANT>\n\nBe terse.\n\nReturn only"));

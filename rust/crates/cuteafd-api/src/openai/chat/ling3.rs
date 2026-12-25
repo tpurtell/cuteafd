@@ -134,7 +134,6 @@ impl LingEncoding {
             match &options.tool_choice {
                 GlmToolChoice::Auto => {}
                 GlmToolChoice::Required => instructions.push("You must call at least one provided function.".to_owned()),
-                GlmToolChoice::Named(name) => instructions.push(format!("You must call the function {}.", literal(name))),
             }
         }
         if !instructions.is_empty() {

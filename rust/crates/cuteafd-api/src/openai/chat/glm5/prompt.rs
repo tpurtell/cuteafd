@@ -17,8 +17,6 @@ pub enum GlmToolChoice {
     Auto,
     /// The model must call at least one declared tool.
     Required,
-    /// The model must call this tool (the only one declared).
-    Named(String),
 }
 
 /// How a request that turns thinking off renders. The checkpoint template
@@ -156,8 +154,6 @@ pub fn template_context(body: &Value, options: &GlmPromptOptions) -> Result<Valu
             GlmToolChoice::Auto => {}
             GlmToolChoice::Required => messages.push(json!({"role": "system",
                 "content": "You must call at least one provided function."})),
-            GlmToolChoice::Named(name) => messages.push(json!({"role": "system",
-                "content": format!("You must call the function {name}.")})),
         }
     }
     for (index, message) in raw.iter().enumerate() {
@@ -337,11 +333,11 @@ mod tests {
             "schema": {"type": "object"}}});
         let thinking = resolve_glm_thinking(&body, GlmThinkingOff::Low).unwrap();
         let options = GlmPromptOptions { thinking: thinking.enabled, reasoning_effort: thinking.effort,
-            tool_names: vec!["b".into()], tool_choice: GlmToolChoice::Named("b".into()), response_format: Some(format) };
+            tool_names: vec!["b".into()], tool_choice: GlmToolChoice::Required, response_format: Some(format) };
         let context = template_context(&body, &options).unwrap();
         assert_eq!(context["messages"][0]["content"],
             "Return only one valid JSON object matching the JSON Schema named out: {\"type\":\"object\"}\nSchema purpose: Why");
-        assert_eq!(context["messages"][1]["content"], "You must call the function b.");
+        assert_eq!(context["messages"][1]["content"], "You must call at least one provided function.");
         assert_eq!(context["tools"], json!([{"type": "function", "function": {"name": "b"}}]));
         assert_eq!(context["reasoning_effort"], "high");
         assert_eq!(context["clear_thinking"], true);

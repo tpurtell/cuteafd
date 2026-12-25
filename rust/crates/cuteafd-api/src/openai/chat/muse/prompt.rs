@@ -65,7 +65,6 @@ pub(super) fn template_context_for(body: &Value, options: &MusePromptOptions, bo
         match &options.tool_choice {
             MuseToolChoice::Auto => {}
             MuseToolChoice::Required => instructions.push("You must call at least one provided function.".into()),
-            MuseToolChoice::Named(name) => instructions.push(format!("You must call the function {name}.")),
         }
     }
     if !instructions.is_empty() {

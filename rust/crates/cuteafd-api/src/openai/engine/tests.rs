@@ -2676,14 +2676,14 @@ async fn a_loaded_tool_leaves_the_prompt_before_it_unchanged_for_every_family() 
         assert!(!constraints[0].as_ref().is_some_and(|c| c.0.contains("weather")), "{id}");
         assert!(constraints[1].as_ref().is_some_and(|c| c.0.contains("weather") && !c.0.contains("unloaded")), "{id}");
         assert_eq!(constraints[1], constraints[5], "{id}");
-        // Naming the loaded tool keeps its definition in the prompt, as for any
-        // tool. (The scripted answer has no call, which is its own error.)
+        // Naming the loaded tool does not change the prompt.
+        // (The scripted answer has no call, which is its own error.)
         let mut forced = marked[1].clone();
         forced["tool_choice"] = json!({"type":"tool","name":"weather"});
         let (_, text) = post(&app, "/v1/messages", forced).await;
         let prompts = worker.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 7, "{id}: {text}");
-        assert!(prompts[6].contains("City weather."), "{id}: {}", prompts[6]);
+        assert_eq!(prompts[6], prompts[1], "{id}");
     }
 }
 

@@ -1418,6 +1418,7 @@ fn build_shielded(
     if let Some(marker) = v41_image_escape.as_deref() {
         deepseek::v41_turns::unescape_recipe_image_token_tools(&mut converted.conversation.tools, marker);
     }
+    let declared_tools = converted.conversation.tools.clone();
     selection.apply(&mut converted.conversation.tools).map_err(Rejection::bad)?;
     if let Some((_, _, thinking)) = &glm_request {
         converted.conversation.thinking_mode = thinking.enabled;
@@ -1568,7 +1569,7 @@ fn build_shielded(
             }
             tools
         }
-        None => converted.conversation.tools.clone(),
+        None => declared_tools,
     };
     let prompt_tools_offered = !prompt_tools.is_empty()
         && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
@@ -1584,9 +1585,6 @@ fn build_shielded(
             }
         }
     }
-    let prompt_selected_name = selection.name().map(|name| {
-        if prompt_tools_shielded { shield.literal(name, &profile.literal_tokens) } else { name.to_owned() }
-    });
     let (prompt, image_sources, processor) = match glm_request {
         Some((Templated::Ergo(encoding), raw, thinking)) => {
             let offered = tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
@@ -1622,8 +1620,7 @@ fn build_shielded(
         Some((Templated::Qwen4Moe(encoding), raw, thinking)) => {
             let mut options = qwen4_moe::Options::from_chat(&raw).map_err(Rejection::bad)?;
             if prompt_tools_offered {
-                options.tools = raw["tools"].as_array().map(|list| list.iter()
-                    .filter(|t| selection.name().is_none_or(|n| t["function"]["name"] == n)).cloned().collect());
+                options.tools = raw["tools"].as_array().cloned();
             }
             // Native probe ids already contain image rows, irrespective of chat template.
             let prompt = if expanded_media_probe {
@@ -1651,14 +1648,7 @@ fn build_shielded(
                 .with_stop_policy(stop_policy, processor_stops.clone())
                 .with_finish_detail(finish_detail.clone())))
         }
-        Some((Templated::Kimi(encoding), mut raw, thinking)) => {
-            // Keep selected tools and the rendered declaration in agreement.
-            if let Some(name) = selection.name() {
-                if let Some(declared) = raw["tools"].as_array_mut() {
-                    declared.retain(|tool| tool["function"]["name"] == name);
-                }
-                raw["tool_choice"] = json!("required");
-            }
+        Some((Templated::Kimi(encoding), raw, thinking)) => {
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render_literals(&raw, thinking.enabled, &mut |text| shield.literal(text, &profile.literal_tokens)).map_err(Rejection::bad)?
             };
@@ -1671,11 +1661,7 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Ling3(encoding), raw, thinking)) => {
-            let tool_choice = match (selection.name(), selection.required) {
-                (Some(name), _) => glm5::GlmToolChoice::Named(name.to_owned()),
-                (None, true) => glm5::GlmToolChoice::Required,
-                (None, false) => glm5::GlmToolChoice::Auto,
-            };
+            let tool_choice = if selection.any() { glm5::GlmToolChoice::Required } else { glm5::GlmToolChoice::Auto };
             let options = glm5::GlmPromptOptions {
                 thinking: thinking.enabled, reasoning_effort: None, tool_choice, response_format,
                 tool_names: if prompt_tools_offered { prompt_tool_names } else { Vec::new() },
@@ -1694,11 +1680,7 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Glm(encoding), raw, thinking)) => {
-            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
-                (Some(name), _) => glm5::GlmToolChoice::Named(name.to_owned()),
-                (None, true) => glm5::GlmToolChoice::Required,
-                (None, false) => glm5::GlmToolChoice::Auto,
-            };
+            let tool_choice = if selection.any() { glm5::GlmToolChoice::Required } else { glm5::GlmToolChoice::Auto };
             let options = glm5::GlmPromptOptions { thinking: thinking.enabled, reasoning_effort: thinking.effort,
                 tool_names: prompt_tool_names,
                 tool_choice, response_format };
@@ -1716,11 +1698,7 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Step5(encoding), raw, _thinking)) => {
-            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
-                (Some(name), _) => step5::Step5ToolChoice::Named(name.to_owned()),
-                (None, true) => step5::Step5ToolChoice::Required,
-                (None, false) => step5::Step5ToolChoice::Auto,
-            };
+            let tool_choice = if selection.any() { step5::Step5ToolChoice::Required } else { step5::Step5ToolChoice::Auto };
             let options = step5::Step5PromptOptions {
                 tool_names: prompt_tool_names,
                 tool_choice, response_format };
@@ -1738,11 +1716,7 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Muse(encoding), raw, thinking)) => {
-            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
-                (Some(name), _) => muse::MuseToolChoice::Named(name.to_owned()),
-                (None, true) => muse::MuseToolChoice::Required,
-                (None, false) => muse::MuseToolChoice::Auto,
-            };
+            let tool_choice = if selection.any() { muse::MuseToolChoice::Required } else { muse::MuseToolChoice::Auto };
             let options = muse::MusePromptOptions {
                 tool_names: prompt_tool_names,
                 tool_choice, response_format };
@@ -1815,11 +1789,7 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Qwen(encoding), raw, thinking)) => {
-            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
-                (Some(name), _) => qwen4::prompt::QwenToolChoice::Named(name.to_owned()),
-                (None, true) => qwen4::prompt::QwenToolChoice::Required,
-                (None, false) => qwen4::prompt::QwenToolChoice::Auto,
-            };
+            let tool_choice = if selection.any() { qwen4::prompt::QwenToolChoice::Required } else { qwen4::prompt::QwenToolChoice::Auto };
             let options = qwen4::QwenPromptOptions { thinking: thinking.enabled,
                 tool_names: prompt_tool_names,
                 tool_choice, response_format };
@@ -1837,11 +1807,7 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Lfm3(encoding), raw, thinking)) => {
-            let tool_choice = match (prompt_selected_name.as_deref(), selection.required) {
-                (Some(name), _) => lfm3::Lfm3ToolChoice::Named(name.to_owned()),
-                (None, true) => lfm3::Lfm3ToolChoice::Required,
-                (None, false) => lfm3::Lfm3ToolChoice::Auto,
-            };
+            let tool_choice = if selection.any() { lfm3::Lfm3ToolChoice::Required } else { lfm3::Lfm3ToolChoice::Auto };
             let options = lfm3::Lfm3PromptOptions { thinking: thinking.enabled,
                 tool_names: prompt_tool_names,
                 tool_choice, response_format };

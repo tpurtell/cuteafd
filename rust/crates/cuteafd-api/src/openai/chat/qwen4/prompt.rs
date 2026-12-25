@@ -52,7 +52,6 @@ pub fn template_context(body: &Value, options: &QwenPromptOptions) -> Result<Val
         match &options.tool_choice {
             QwenToolChoice::Auto => {}
             QwenToolChoice::Required => instructions.push("You must call at least one provided function.".into()),
-            QwenToolChoice::Named(name) => instructions.push(format!("You must call the function {name}.")),
         }
     }
     if !instructions.is_empty() {

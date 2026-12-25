@@ -17,8 +17,10 @@ impl Selection {
         if required { request.tool_choice = Some(Choice::Mode(Mode::Auto)); }
         Self { required, name }
     }
-    /// The tool a named `tool_choice` selected.
-    pub fn name(&self) -> Option<&str> { self.name.as_deref() }
+    /// Whether the model may choose among the tools of a forced call.
+    pub fn any(&self) -> bool { self.required && self.name.is_none() }
+    /// Leave only the callable tools. The prompt still declares them all: a list that
+    /// changed with the choice would end the prefix cache there.
     pub fn apply(&self, tools: &mut Vec<ToolDefinition>) -> Result<()> {
         if let Some(name) = &self.name {
             ensure!(tools.iter().any(|tool| &tool.name == name), "tool_choice: no tool named '{name}' was specified");
