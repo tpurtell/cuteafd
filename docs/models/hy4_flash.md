@@ -69,7 +69,8 @@ Two things have to be there before the first start:
 ./run.sh --config examples/configs/hy4-flash-fitq2-4bpw-min.config --wip SLOT
 ```
 
-Prefill runs in INT8 on the RTX cards and on Sparks for both FITQ 2.0 slot packages and native two-code Q-pair packages (`EXL3_PREFILL=auto`; falling back to 16 bits on Sparks only when an installed Spark layout lacks A8 programs), and `EXL3_PREFILL=exact` runs all of it in 16 bits. Decode runs in INT8 too (`EXL3_DECODE=auto`), the dense core and the experts. With expert layers on Sparks, all experts decode in 16 bits for now, those on the RTX cards included, and only the core in INT8; #1246 changes that. With `DECODE_ROWS` above 64 the experts stay in 16 bits too. The server log names the reason in both cases. `EXL3_DECODE=exact` runs all of it in 16 bits. See [FITQ INT8 decode](../options.md#fitq-int8-decode).
+Prefill runs in INT8 on the RTX cards and on Sparks (`EXL3_PREFILL=auto`; falling back to 16 bits on Sparks only when an installed Spark layout lacks A8 programs), and `EXL3_PREFILL=exact` runs all of it in 16 bits. Decode runs in INT8 too (`EXL3_DECODE=auto`), the dense core and the experts. With expert layers on Sparks, all experts decode in 16 bits for now, those on the RTX cards included, and only the core in INT8; #1246 changes that. With `DECODE_ROWS` above 64 the experts stay in 16 bits too. The server log names the reason in both cases. `EXL3_DECODE=exact` runs all of it in 16 bits. See [FITQ INT8 decode](../options.md#fitq-int8-decode).
+Packages with one or two expert widths, such as `fq4` for all experts, run the same programs as packages with mixed widths.
 
 Prompts that arrive together may be prefilled in one unit, which can change the wording of an answer.
 `PREFILL_PACKING=exact` prefills each prompt alone; it needs a build with #1240, older builds refuse to start with it.

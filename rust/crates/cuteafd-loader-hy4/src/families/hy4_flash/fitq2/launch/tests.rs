@@ -103,16 +103,26 @@ fn every_layout_has_a_plan_that_starts() -> Result<()> {
 /// A build with class X alone runs a package that needs less, and the plan names the programs it takes.
 #[test]
 fn the_plan_names_the_wider_class_it_takes() -> Result<()> {
+    takes_the_wider_class(|expert| ["fq3", "fq4", "fq4p5"][expert % 3], false)
+}
+
+/// The same for a package with one width for all experts.
+#[test]
+fn a_package_of_one_code_plans_with_the_programs_of_a_mixed_one() -> Result<()> {
+    takes_the_wider_class(|_| "fq4", true)
+}
+
+fn takes_the_wider_class(code: impl Fn(usize) -> &'static str, c6_decode: bool) -> Result<()> {
     use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotPrograms};
     use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
     let dir = tempfile::tempdir()?;
     let low = install(dir.path(), |name| {
         let (_, tail) = name.split_once(".mlp.experts.")?;
-        Some(["fq3", "fq4", "fq4p5"][tail.split('.').next()?.parse::<usize>().ok()? % 3])
+        Some(code(tail.split('.').next()?.parse().ok()?))
     });
     let needed = Catalog::open(&low.view)?.routed_programs()?;
     let wider = Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::X, c6_decode: false });
-    assert_eq!(needed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode: false }));
+    assert_eq!(needed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode }));
     let exl3 = low.programs.with_file_name("exl3");
     for (installed, noted) in [(needed, false), (wider, true)] {
         if noted {
@@ -138,16 +148,16 @@ fn the_plan_names_the_wider_class_it_takes() -> Result<()> {
     Ok(())
 }
 
-/// Two-code Q-pair packages also default to Spark INT8 prefill and shrink Spark workspace accordingly (#1194).
+/// Two-code packages also default to Spark INT8 prefill and shrink Spark workspace accordingly (#1194).
 #[test]
-fn a_paired_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
+fn a_two_code_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pair = install(dir.path(), |name| {
         let (_, tail) = name.split_once(".mlp.experts.")?;
         Some(if tail.split('.').next()?.parse::<usize>().ok()? % 2 == 0 { "fq3" } else { "fq3p5" })
     });
     assert!(matches!(Catalog::open(&pair.view)?.routed_programs()?,
-        cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Paired(_)));
+        cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(_)));
     for layout in [[1, 1], [1, 2], [1, 4]] {
         let mut spark_ws = Vec::new();
         for prefill in [Request::Auto, Request::Int8, Request::Exact] {
@@ -156,7 +166,7 @@ fn a_paired_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
                 |_, opts| {
                     opts.workspace_manifest = Some(pair.programs.clone());
                     opts.fitq_prefill = prefill;
-                    // Keep routed layers on Sparks so the 3.25-bit pair does not onboard all 41 layers onto 1x RTX.
+                    // Keep routed layers on Sparks so the 3.25-bit package does not onboard all 41 layers onto 1x RTX.
                     opts.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
                 },
             ))?;

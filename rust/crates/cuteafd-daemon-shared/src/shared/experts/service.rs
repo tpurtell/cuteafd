@@ -449,7 +449,6 @@ impl Fitq2SparkSource {
                 use cuteafd_loader_hy4::families::hy4_flash::fitq2::{routed, Catalog};
                 let catalog = Catalog::open(view)?;
                 let programs = catalog.routed_programs()?;
-                routed::check_spark_programs(programs)?;
                 Ok(Self {
                     family: "hy4_flash",
                     view: view.clone(),
@@ -3785,6 +3784,17 @@ mod fitq2_service_tests {
     /// never choose for itself.
     #[test]
     fn a_hy4_flash_spark_runs_the_coordinators_slot_class_or_refuses() -> Result<()> {
+        hy4_flash_spark_class(|expert| ["fq3", "fq4", "fq4p5"][expert % 3], false)
+    }
+
+    /// The same for a package with one width for all experts (#1280).
+    #[test]
+    fn a_hy4_flash_spark_runs_a_package_of_one_code_by_slot_class() -> Result<()> {
+        hy4_flash_spark_class(|_| "fq4", true)
+    }
+
+    /// `code` names the code of each expert; they need class H, with the C6 decode if `c6_decode`.
+    fn hy4_flash_spark_class(code: impl Fn(usize) -> &'static str, c6_decode: bool) -> Result<()> {
         use cuteafd_core::SparkReplyFormat;
         use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::{self, RoutedBank, RoutedRequest}, Catalog};
         use cuteafd_loader_io::formats::fitq2::slots::{SlotClass::{self, H, L, X}, SlotPrograms};
@@ -3793,14 +3803,14 @@ mod fitq2_service_tests {
 
         let geometry = ExpertGeometry::HY4_FLASH;
         let dir = tempfile::tempdir()?;
-        // These codes need class H.
         fixture::write_with(dir.path(), |name| {
             let (_, tail) = name.split_once(".mlp.experts.")?;
-            Some(["fq3", "fq4", "fq4p5"][tail.split('.').next()?.parse::<usize>().ok()? % 3])
+            Some(code(tail.split('.').next()?.parse().ok()?))
         }, |_| {});
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Catalog::open(&view)?;
-        let of = |class| Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false });
+        // Class X has no C6 decode.
+        let of = |class| Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: c6_decode && class != X });
         let build = |name: &str, classes: &[SlotClass], cards: &[usize], sparks: &[usize]| {
             let root = dir.path().join(name);
             std::fs::create_dir_all(&root).unwrap();
@@ -4270,20 +4280,6 @@ mod fitq2_service_tests {
             }
         }
         ensure!(wrong.is_empty(), "{}", wrong.join("; "));
-        Ok(())
-    }
-
-    /// A Spark refuses a package it has no programs for by itself, whatever the coordinator let through.
-    #[test]
-    fn a_hy4_flash_spark_refuses_an_fq4_fq6_package() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        cuteafd_loader_hy4::families::hy4_flash::fitq2::fixture::write_with(dir.path(), |name| {
-            name.contains(".mlp.experts.").then_some(if name.ends_with(".down") { "fq6" } else { "fq4" })
-        }, |_| {});
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let config = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 1, 0)?;
-        let Err(error) = Experts::open(&config, &view, "hy4_flash") else { anyhow::bail!("the package was accepted") };
-        assert!(format!("{error:#}").contains("fq4 and fq6 has no Spark programs"), "{error:#}");
         Ok(())
     }
 }

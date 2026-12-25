@@ -629,6 +629,8 @@ _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
 # Each with a geometry of its packages, which has the family's slot classes (both NemoChonk sizes have the same).
 _FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'glm54': 'glm', 'qwen4_moe': 'qwen4moe', 'nemochonk': 'nemochonk_nano',
                           'hy4_flash': 'hy4f'}
+# The families whose loader binds slot packages only, also for one or two codes.
+_FITQ2_SLOT_ONLY_FAMILIES = frozenset({'glm54', 'hy4_flash'})
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
 _FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'hy4_flash': 'Hy4-flash'}
 _FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
@@ -1019,10 +1021,10 @@ def _fitq2_bank_scope(family, manifest_path, layer_codes, registry) -> str:
                          "and GLM-5.4's experts run in INT8 only, which has no decode for fq5 and fq5p5")
     markers = {_FITQ2_ROUTED_MARKERS[code] for code in routed_codes}
     # As fitq2_routed_abi in cuteafd-loader-placement: a pair package serves every layer, or the slot package of
-    # the smallest class that holds every code does (#1053).
+    # the smallest class that holds every code does (#1053). Some families never take a pair.
     pairs = [_FITQ2_UNIFORM_PAIRS[code] for code in markers if code in _FITQ2_UNIFORM_PAIRS] if len(markers) == 1 else [
         pair for pair in registry.FITQ_NATIVE_TAGS if set(pair) == markers]
-    if _FITQ2_SLOT_GEOMETRIES.get(family) in registry.FITQ_SLOT_ONLY_GEOMETRIES:
+    if family in _FITQ2_SLOT_ONLY_FAMILIES:
         pairs = []
     if pairs:
         tag = registry.FITQ_NATIVE_TAGS[pairs[0]]
