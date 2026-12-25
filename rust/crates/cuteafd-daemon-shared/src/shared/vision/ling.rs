@@ -59,18 +59,42 @@ impl TowerSpec {
     }
 }
 
-impl VitRuntime {
-    /// Private qualification only. Input is resized RGB8 THWC, with the
-    /// original frame count and the spatial grid measured in 16px patches.
-    pub fn encode_ling_video_into(
-        &mut self,
-        rgb: &[u8],
+/// A single owner turn covers every grid, including an unpaired tail.
+/// Move the decoded buffer into the queue without a second THWC copy.
+pub(super) struct ClipJob {
+    rgb: Vec<u8>,
+    frames_hw: [usize; 3],
+    lut: Box<[f32; 768]>,
+    pub(super) output: Vec<u16>,
+}
+
+impl ClipJob {
+    pub(super) fn encode(mut self, runtime: &mut VitRuntime) -> Result<Vec<u16>> {
+        runtime.native.encode_ling_video_into(
+            &self.rgb,
+            self.frames_hw,
+            &self.lut,
+            &mut self.output,
+        )?;
+        Ok(self.output)
+    }
+}
+
+impl EncoderService {
+    /// Unpadded RGB8 THWC, original frame count and H/W in 16px patches.
+    pub fn submit_ling_clip(
+        &self,
+        rgb: Vec<u8>,
         frames_hw: [usize; 3],
-        lut: &[f32; 768],
-        output: &mut [u16],
-    ) -> Result<()> {
-        self.native.encode_ling_video_into(rgb, frames_hw, lut, output)?;
-        Ok(())
+        lut: [f32; 768],
+        output: Vec<u16>,
+    ) -> Result<EncoderTicket> {
+        self.submit_job(EncoderJob::LingClip(ClipJob {
+            rgb,
+            frames_hw,
+            lut: Box::new(lut),
+            output,
+        }))
     }
 }
 

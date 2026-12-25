@@ -1,4 +1,4 @@
-use super::{DecodedClip, EncodedClip, Positions, StillProcessor, TowerSpec, VitRuntime};
+use super::{EncodedClip, EncoderService, Positions, StillProcessor, TowerSpec};
 use anyhow::{Result, ensure};
 use cuteafd_ffi::vision::NativeVision;
 use std::{env, fs, path::PathBuf};
@@ -107,16 +107,19 @@ pub(super) fn compare(actual: &[u16], expected: &[u16]) -> Result<()> {
 pub(super) fn run_native(case: Case) -> Result<(Reference, EncodedClip)> {
     let library = PathBuf::from(env::var("CUTEAFD_VISION_LIBRARY")?);
     let bytes = NativeVision::required(&library, &case.spec.native)?.total_bytes();
-    let mut tower = VitRuntime::load(case.spec, &library, 0, bytes)?;
+    let service = EncoderService::start(case.spec, library, 0, bytes)?;
     let r = &case.reference;
-    let clip = DecodedClip {
-        rgb: &case.rgb,
-        frames_hw: r.frames_hw,
-        timestamps: &r.timestamps,
-    };
     let encoded = case
         .processor
-        .encode_video(&mut tower, &case.template, clip, r.tokens.len())?;
+        .submit_video(
+            &service,
+            &case.template,
+            case.rgb,
+            r.frames_hw,
+            &r.timestamps,
+            r.tokens.len(),
+        )?
+        .wait()?;
     let (tokens, positions) = encoded.prompt();
     r.check_prompt(tokens, positions)?;
     assert_eq!(encoded.grids().len(), 2);

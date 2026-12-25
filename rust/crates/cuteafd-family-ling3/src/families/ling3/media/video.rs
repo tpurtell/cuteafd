@@ -5,7 +5,7 @@ use cuteafd_api::openai::media::{MediaLimits, video::VideoReader};
 use cuteafd_loader_io::media::resize_video_cubic;
 use std::time::Instant;
 
-/// Owned unpadded frames for StillProcessor::encode_video.
+/// Owned unpadded frames for StillProcessor::submit_video.
 pub struct SampledClip {
     sample: VideoSampling,
     rgb: Vec<u8>,
@@ -69,6 +69,25 @@ impl SampledClip {
             rgb,
             hw: [h as usize, w as usize],
         })
+    }
+
+    /// Transfer the decoded buffer directly to the shared encoder owner.
+    pub fn submit(
+        self,
+        processor: &super::StillProcessor,
+        service: &super::EncoderService,
+        template: &[u32],
+        context: usize,
+    ) -> Result<super::PendingClip> {
+        let shape = self.clip()?.frames_hw;
+        processor.submit_video(
+            service,
+            template,
+            self.rgb,
+            shape,
+            &self.sample.timestamps,
+            context,
+        )
     }
 
     pub fn clip(&self) -> Result<DecodedClip<'_>> {

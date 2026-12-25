@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run from the checkout under a durable gpu0 or gpu1 lease. The build directory
-# contains the uninstrumented vision library, DSL runtime, clip_oracle test
+# contains the full native runtime with Ling d72 and paired vision, DSL runtime, clip_oracle test
 # executable, diagnostic CPU clip.rgb and clip.json, build commit (HEAD) and
 # SHA256SUMS, prepared without GPU locks.
 set -euo pipefail

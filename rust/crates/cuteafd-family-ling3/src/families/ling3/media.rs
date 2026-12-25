@@ -6,7 +6,7 @@ pub use video::SampledClip;
 use crate::shared::{
     probe,
     qwen::scheduler::Prompt,
-    vision::{TowerSpec, VitRuntime},
+    vision::{EncoderService, EncoderTicket, TowerSpec},
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_api::openai::{NativeRequest, media::MediaPreparer};
@@ -123,6 +123,31 @@ pub struct EncodedClip {
     grid_elements: usize,
 }
 
+/// Dropping the ticket cancels unpublished work. The queue owns both
+/// buffers until CUDA drains, even when the request is cancelled.
+pub struct PendingClip {
+    ticket: EncoderTicket,
+    encoded: Option<EncodedClip>,
+}
+
+impl PendingClip {
+    pub fn poll(&mut self) -> Result<Option<EncodedClip>> {
+        let Some(features) = self.ticket.poll()? else {
+            return Ok(None);
+        };
+        let mut clip = self.encoded.take().context("clip already consumed")?;
+        clip.features = features;
+        Ok(Some(clip))
+    }
+
+    /// Offline qualification only. Serving must poll.
+    pub fn wait(self) -> Result<EncodedClip> {
+        let mut clip = self.encoded.context("clip already consumed")?;
+        clip.features = self.ticket.wait()?;
+        Ok(clip)
+    }
+}
+
 impl EncodedClip {
     pub fn prompt(&self) -> (&[u32], &Positions) {
         (&self.tokens, &self.positions)
@@ -234,22 +259,36 @@ impl StillProcessor {
         self.preparer.clone()
     }
 
-    /// Encode with the already admitted Ling owner. Only publish the prompt
-    /// and its projected rows after every temporal group has completed.
-    pub fn encode_video(
+    /// Submit one unpadded THWC clip to the admitted tower. Validate prompt,
+    /// temporal layout and context before occupying the bounded owner queue.
+    pub fn submit_video(
         &self,
-        tower: &mut VitRuntime,
+        service: &EncoderService,
         template: &[u32],
-        clip: DecodedClip<'_>,
+        rgb: Vec<u8>,
+        frames_hw: [usize; 3],
+        timestamps: &[f64],
         context: usize,
-    ) -> Result<EncodedClip> {
-        self.encode_video_with(template, clip, context, |shape, output| {
-            let lut = self.preparer.config().normalization_parameters();
-            tower.encode_ling_video_into(clip.rgb, shape, &lut, output)?;
-            Ok(())
+    ) -> Result<PendingClip> {
+        let clip = DecodedClip {
+            rgb: &rgb,
+            frames_hw,
+            timestamps,
+        };
+        let (shape, mut encoded) = self.plan_video(template, clip, context)?;
+        let ticket = service.submit_ling_clip(
+            rgb,
+            shape,
+            self.preparer.config().normalization_parameters(),
+            std::mem::take(&mut encoded.features),
+        )?;
+        Ok(PendingClip {
+            ticket,
+            encoded: Some(encoded),
         })
     }
 
+    #[cfg(test)]
     fn encode_video_with(
         &self,
         template: &[u32],
@@ -257,6 +296,17 @@ impl StillProcessor {
         context: usize,
         encode: impl FnOnce([usize; 3], &mut [u16]) -> Result<()>,
     ) -> Result<EncodedClip> {
+        let (shape, mut encoded) = self.plan_video(template, clip, context)?;
+        encode(shape, &mut encoded.features)?;
+        Ok(encoded)
+    }
+
+    fn plan_video(
+        &self,
+        template: &[u32],
+        clip: DecodedClip<'_>,
+        context: usize,
+    ) -> Result<([usize; 3], EncodedClip)> {
         let [frames, height, width] = clip.frames_hw;
         let patch = self.preparer.config().patch as usize;
         clip.validate_rgb()?;
@@ -276,14 +326,16 @@ impl StillProcessor {
         let mut features = Vec::new();
         features.try_reserve_exact(elements)?;
         features.resize(elements, 0);
-        encode(shape, &mut features)?;
-        Ok(EncodedClip {
-            tokens,
-            positions,
-            features,
-            hidden: self.hidden,
-            grid_elements,
-        })
+        Ok((
+            shape,
+            EncodedClip {
+                tokens,
+                positions,
+                features,
+                hidden: self.hidden,
+                grid_elements,
+            },
+        ))
     }
 
     /// Private qualification only. The e3042e5f chat template emits one

@@ -714,6 +714,10 @@ pub struct EncoderTicket {
 impl EncoderTicket {
     /// Published by the owner before its completed features, excluding queue/poll delays.
     pub fn encode_ms(&self) -> f64 { self.encode_ns.load(Ordering::Acquire) as f64 / 1_000_000.0 }
+    /// Blocking consumer for offline qualification only. Schedulers use poll.
+    pub fn wait(self) -> Result<Vec<u16>> {
+        self.result.recv().map_err(|_| VisionError::Unavailable)?
+    }
     pub fn poll(&self) -> Result<Option<Vec<u16>>> {
         match self.result.try_recv() {
             Ok(result) => result.map(Some),
@@ -732,6 +736,7 @@ impl Drop for EncoderTicket {
 }
 enum EncoderJob {
     Vision(EncodeJob),
+    LingClip(ling::ClipJob),
     /// Several stills in one owner turn (towers with `NativeVision::supports_batch`):
     /// the reply packs each image's rows in order.
     VisionBatch(Vec<EncodeJob>),
@@ -955,6 +960,10 @@ impl EncoderService {
                                     Some(pixels) => runtime.native.encode_pixels_into(&job.rgb,job.grid,pixels,&job.lut,&mut job.output).map_err(VisionError::from),
                                     None => runtime.encode_into(&job.rgb,job.grid,&job.lut,&mut job.output),
                                 }.map(|()| job.output),
+                                None => Err(VisionError::Unsupported("vision encoder is not loaded".into())),
+                            },
+                            EncoderJob::LingClip(job) => match vision.as_mut() {
+                                Some(runtime) => job.encode(runtime),
                                 None => Err(VisionError::Unsupported("vision encoder is not loaded".into())),
                             },
                             EncoderJob::VisionBatch(jobs) => match vision.as_mut() {
@@ -1201,6 +1210,7 @@ mod tests {
             while let Ok(work) = jobs.recv() {
                 let (kind, output) = match work.job {
                     EncoderJob::Vision(job) => ("vision", job.output),
+                    EncoderJob::LingClip(job) => ("vision", job.output),
                     EncoderJob::VisionBatch(jobs) => ("vision", jobs.into_iter().flat_map(|job| job.output).collect()),
                     EncoderJob::Audio(job) => ("audio", job.output),
                 };
