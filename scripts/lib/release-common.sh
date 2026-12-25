@@ -1580,6 +1580,30 @@ release_validate_media_placement() {
 # value-safety check stay in force while launch-only topology/readiness
 # requirements are skipped. A launch-incomplete but syntactically valid file
 # can therefore clean every host it names.
+# Shared bounded numeric & syntax validation for SIDECAR_LFM3* keys.
+# Caps decimal digit counts BEFORE Bash arithmetic so oversized values such as
+# 18446744073709551680 cannot wrap mod 2^64 into an accepted range.
+release_validate_sidecar_lfm3_values() {
+  local rev="$1" pool_tokens="$2" max_concurrent="$3" prefill_chunk="$4" gpu_sel="$5" aliases="$6"
+  [[ -z "$rev" || "$rev" =~ ^[0-9a-f]{40,64}$ ]] ||
+    release_die "SIDECAR_LFM3_REVISION must be empty or a 40..64 lowercase hex revision"
+  [[ -z "$pool_tokens" || ( "$pool_tokens" =~ ^[1-9][0-9]{0,17}$ && $((pool_tokens % 64)) -eq 0 ) ]] ||
+    release_die "SIDECAR_LFM3_POOL_TOKENS must be a positive multiple of 64"
+  [[ -z "$max_concurrent" || ( "$max_concurrent" =~ ^[1-9][0-9]{0,1}$ && max_concurrent -le 64 ) ]] ||
+    release_die "SIDECAR_LFM3_MAX_CONCURRENT must be in 1..64"
+  [[ -z "$prefill_chunk" || ( "$prefill_chunk" =~ ^[1-9][0-9]{0,3}$ && prefill_chunk -ge 64 && prefill_chunk -le 4096 ) ]] ||
+    release_die "SIDECAR_LFM3_PREFILL_CHUNK must be in 64..4096"
+  if [[ -n "$gpu_sel" ]]; then
+    if [[ "$gpu_sel" == spark* ]]; then
+      release_die "SIDECAR_LFM3_GPU=$gpu_sel is unsupported: LFM3 has no SM121 Spark kernels yet; use auto, rtx, rtx:0 or rtx:1"
+    fi
+    [[ "$gpu_sel" =~ ^(auto|rtx(:[01])?)$ ]] ||
+      release_die "SIDECAR_LFM3_GPU must be auto, rtx, rtx:0 or rtx:1"
+  fi
+  [[ -z "$aliases" || "$aliases" != *[[:space:]]* ]] ||
+    release_die "SIDECAR_LFM3_ALIAS must not contain whitespace"
+}
+
 release_load_config() {
   local config="$1"
   local mode="${2:-launch}"
@@ -1758,23 +1782,10 @@ release_load_config() {
 
   release_validate_media_placement VISION "$VISION"
   release_validate_media_placement AUDIO "$AUDIO"
-  [[ -z "$SIDECAR_LFM3_REVISION" || "$SIDECAR_LFM3_REVISION" =~ ^[0-9a-f]{40,64}$ ]] ||
-    release_die "SIDECAR_LFM3_REVISION must be empty or a 40..64 lowercase hex revision"
-  [[ -z "$SIDECAR_LFM3_POOL_TOKENS" || ( "$SIDECAR_LFM3_POOL_TOKENS" =~ ^[1-9][0-9]*$ && $((SIDECAR_LFM3_POOL_TOKENS % 64)) -eq 0 ) ]] ||
-    release_die "SIDECAR_LFM3_POOL_TOKENS must be a positive multiple of 64"
-  [[ -z "$SIDECAR_LFM3_MAX_CONCURRENT" || ( "$SIDECAR_LFM3_MAX_CONCURRENT" =~ ^[1-9][0-9]*$ && SIDECAR_LFM3_MAX_CONCURRENT -le 64 ) ]] ||
-    release_die "SIDECAR_LFM3_MAX_CONCURRENT must be in 1..64"
-  [[ -z "$SIDECAR_LFM3_PREFILL_CHUNK" || ( "$SIDECAR_LFM3_PREFILL_CHUNK" =~ ^[1-9][0-9]*$ && SIDECAR_LFM3_PREFILL_CHUNK -ge 64 && SIDECAR_LFM3_PREFILL_CHUNK -le 4096 ) ]] ||
-    release_die "SIDECAR_LFM3_PREFILL_CHUNK must be in 64..4096"
-  if [[ -n "$SIDECAR_LFM3_GPU" ]]; then
-    if [[ "$SIDECAR_LFM3_GPU" == spark* ]]; then
-      release_die "SIDECAR_LFM3_GPU=$SIDECAR_LFM3_GPU is unsupported: LFM3 has no SM121 Spark kernels yet; use auto, rtx, rtx:0 or rtx:1"
-    fi
-    [[ "$SIDECAR_LFM3_GPU" =~ ^(auto|rtx(:[01])?)$ ]] ||
-      release_die "SIDECAR_LFM3_GPU must be auto, rtx, rtx:0 or rtx:1"
-  fi
-  [[ -z "$SIDECAR_LFM3_ALIAS" || "$SIDECAR_LFM3_ALIAS" != *[[:space:]]* ]] ||
-    release_die "SIDECAR_LFM3_ALIAS must not contain whitespace"
+  release_validate_sidecar_lfm3_values \
+    "$SIDECAR_LFM3_REVISION" "$SIDECAR_LFM3_POOL_TOKENS" \
+    "$SIDECAR_LFM3_MAX_CONCURRENT" "$SIDECAR_LFM3_PREFILL_CHUNK" \
+    "$SIDECAR_LFM3_GPU" "$SIDECAR_LFM3_ALIAS"
   [[ -z "$DRAFT_LENGTH" || "$DRAFT_LENGTH" =~ ^[1-9][0-9]*$ ]] ||
     release_die "DRAFT_LENGTH must be a positive integer"
   if [[ "$mode" == stop ]]; then

@@ -124,6 +124,20 @@ impl SidecarArgs {
         Ok(out)
     }
 
+    /// Resolve the canonical served model ID consistently across CPU validation
+    /// and runtime sidecar boot (`--sidecar-lfm3-model-id`, else HF snapshot ID,
+    /// else `LiquidAI/LFM3-1.7B-NVFP4`).
+    pub fn resolved_model_id(&self) -> String {
+        self.lfm3_model_id
+            .clone()
+            .or_else(|| {
+                self.lfm3_snapshot
+                    .as_deref()
+                    .and_then(cuteafd_api::openai::snapshot_model_id)
+            })
+            .unwrap_or_else(|| "LiquidAI/LFM3-1.7B-NVFP4".to_owned())
+    }
+
     /// CPU-only startup validation before touching any GPU or worker state.
     pub fn validate_cpu(&self, primary_is_lfm3: bool) -> anyhow::Result<()> {
         let Some(snapshot) = &self.lfm3_snapshot else {
@@ -162,11 +176,8 @@ impl SidecarArgs {
                 "--sidecar-lfm3-max-context-tokens ({ctx}) must be in 64..=min(pool_tokens, 262144)"
             );
         }
-        let canonical = self
-            .lfm3_model_id
-            .as_deref()
-            .unwrap_or("LiquidAI/LFM3-1.7B-NVFP4");
-        let _ = self.resolved_aliases(canonical)?;
+        let canonical = self.resolved_model_id();
+        let _ = self.resolved_aliases(&canonical)?;
         Ok(())
     }
 }
@@ -357,7 +368,26 @@ struct GatewayPolicy {
     search: Option<Arc<dyn cuteafd_api::gateway::SearchProvider>>,
 }
 impl ApiArgs {
+    /// Validate sidecar flags together with `--gateway` policy before any GPU
+    /// initialization starts.
+    pub fn validate_sidecar_cpu(&self, primary_is_lfm3: bool) -> anyhow::Result<()> {
+        self.sidecar.validate_cpu(primary_is_lfm3)?;
+        if self.sidecar.enabled() {
+            anyhow::ensure!(
+                self.gateway == "on",
+                "in-process sidecars require --gateway on (Anthropic Messages and OpenAI Responses routes must be mounted)"
+            );
+        }
+        Ok(())
+    }
+
     pub fn load(&self) -> anyhow::Result<ApiPolicy> {
+        if self.sidecar.enabled() {
+            anyhow::ensure!(
+                self.gateway == "on",
+                "in-process sidecars require --gateway on (Anthropic Messages and OpenAI Responses routes must be mounted)"
+            );
+        }
         let key = self.api_key_file.as_deref().map(ApiKey::from_file).transpose()?;
         let usage = if self.usage.as_deref() == Some("off") { None } else { Some(cuteafd_usage::Store::open(self.usage_dir.as_deref())?) };
         let gate = self.console_secret_file.as_deref().map(|p| cuteafd_api::console_gate::ConsoleGate::from_file(p, self.console_cookie_secure)).transpose()?.unwrap_or_else(cuteafd_api::console_gate::ConsoleGate::locked);
@@ -417,6 +447,10 @@ impl ApiPolicy {
         }
         let sidecars = registered_process_sidecars();
         if !sidecars.is_empty() {
+            anyhow::ensure!(
+                self.gateway.is_some(),
+                "in-process sidecars require --gateway on (Anthropic Messages and OpenAI Responses routes must be mounted)"
+            );
             let router = Arc::new(cuteafd_api::sidecar::SidecarRouter::new(sidecars)?);
             router.validate_primary_id(&profile.id)?;
             profile = profile.with_sidecars(router);
@@ -1066,5 +1100,43 @@ mod tests {
         assert!(bad_alias.validate_cpu(false).is_err());
         let bad_target = SidecarArgs { lfm3_aliases: vec!["x=other".into()], ..valid };
         assert!(bad_target.validate_cpu(false).is_err());
+    }
+
+    #[test]
+    fn sidecar_args_resolved_model_id_matches_snapshot_derived_id_for_aliases() {
+        // Without explicit --sidecar-lfm3-model-id, validate_cpu must resolve
+        // the canonical ID from the HF snapshot path so aliases targeting that
+        // snapshot-derived ID are accepted consistently with InProcessSidecarSpec.
+        let snapshot = PathBuf::from(
+            "/hf/hub/models--CustomOrg--LFM3-Custom/snapshots/0123456789abcdef0123456789abcdef01234567",
+        );
+        let args = SidecarArgs {
+            lfm3_snapshot: Some(snapshot),
+            lfm3_model_id: None,
+            lfm3_aliases: vec!["fast=CustomOrg/LFM3-Custom".into()],
+            ..Default::default()
+        };
+        assert_eq!(args.resolved_model_id(), "CustomOrg/LFM3-Custom");
+        args.validate_cpu(false)
+            .expect("alias targeting snapshot-derived canonical model ID must be accepted");
+        let aliases = args.resolved_aliases(&args.resolved_model_id()).unwrap();
+        assert_eq!(aliases, vec!["lfm3", "fast"]);
+    }
+
+    #[test]
+    fn sidecar_rejects_gateway_off_at_load_and_validate_cpu() {
+        let mut api = ApiArgs::default();
+        api.gateway = "off".into();
+        api.sidecar.lfm3_snapshot = Some(PathBuf::from("/fixture/lfm3"));
+        let err = api.validate_sidecar_cpu(false).unwrap_err().to_string();
+        assert!(err.contains("--gateway on"), "unexpected error: {err}");
+        let load_err = api.load().err().expect("load must reject --gateway off with sidecar").to_string();
+        assert!(load_err.contains("--gateway on"), "unexpected error: {load_err}");
+
+        // Without sidecars, --gateway off remains valid.
+        let mut off_no_sidecar = ApiArgs::default();
+        off_no_sidecar.gateway = "off".into();
+        off_no_sidecar.validate_sidecar_cpu(false).unwrap();
+        assert!(off_no_sidecar.load().is_ok());
     }
 }

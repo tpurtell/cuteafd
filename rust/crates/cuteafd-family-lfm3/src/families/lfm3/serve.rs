@@ -715,18 +715,14 @@ impl InProcessSidecarSpec {
             .lfm3_snapshot
             .clone()
             .context("--sidecar-lfm3-snapshot is required to start the LFM3 sidecar")?;
-        let canonical = args
-            .lfm3_model_id
-            .clone()
-            .or_else(|| cuteafd_api::openai::snapshot_model_id(&snapshot))
-            .unwrap_or_else(|| "LiquidAI/LFM3-1.7B-NVFP4".into());
+        let canonical = args.resolved_model_id();
         let aliases = args.resolved_aliases(&canonical)?;
         Ok(Self {
             snapshot,
             native_lib,
             manifest,
             device: args.lfm3_device.unwrap_or(default_device),
-            model_id: args.lfm3_model_id.clone(),
+            model_id: Some(canonical),
             aliases,
             pool_tokens: args.lfm3_pool_tokens,
             max_sequences: args.lfm3_max_sequences,
@@ -786,11 +782,14 @@ impl InProcessSidecarSpec {
     }
 }
 
-/// Named device owner breakdown derived from an admitted LFM3 plan (`other_bytes == 0`).
+/// Named device owner breakdown derived from an admitted LFM3 plan (`other_bytes == 0`),
+/// separating admitted graph reserve (`graphs_bytes`) from actually resident graph bytes.
 pub fn sidecar_owner_accounting(
     plan: &p::ResolvedPlan,
     graph_policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
     device: i32,
+    graphs_resident_bytes: Option<(u64, u64)>,
+    graph_namespace: Option<String>,
 ) -> crate::shared::memory_report::reconcile::SidecarOwnerAccounting {
     use cuteafd_core::memory_layout::Category;
     let mut weights_bytes = 0u64;
@@ -819,6 +818,8 @@ pub fn sidecar_owner_accounting(
         kv_bytes,
         workspace_bytes,
         graphs_bytes,
+        graphs_resident_bytes,
+        graph_namespace,
         other_bytes: 0,
         pool_tokens: plan.pool_tokens,
         served_context: usize::try_from(plan.served_context()).unwrap_or(0),
@@ -1031,7 +1032,17 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
             engine.enable_graphs(&graph_policy)?;
             engine.prewarm_graphs(decode_rows)?;
 
-            let accounting = sidecar_owner_accounting(&admitted.plan, &graph_policy, boot.device);
+            let sidecar_graph_resident = crate::shared::decode_graph::device::snapshots_for_namespace("sidecar/lfm3")
+                .into_iter()
+                .find(|sample| sample.device == boot.device)
+                .map(|sample| (sample.level.unwrap_or(sample.charged), sample.charged));
+            let accounting = sidecar_owner_accounting(
+                &admitted.plan,
+                &graph_policy,
+                boot.device,
+                sidecar_graph_resident,
+                Some("sidecar/lfm3".into()),
+            );
             let total_mib = accounting.total_bytes() / (1 << 20);
             tracing::info!(
                 model = %model_id,

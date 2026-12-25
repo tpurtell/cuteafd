@@ -379,6 +379,10 @@ impl SessionStore {
     pub fn response_document(&self, id: &str) -> Option<serde_json::Value> {
         self.inner.lock().unwrap().responses.get(id).and_then(|entry| entry.1.clone())
     }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 
 #[cfg(test)]

@@ -777,21 +777,8 @@ shared_sidecar_args() {
   rev="$(get SIDECAR_LFM3_REVISION "")"
   aliases="$(get SIDECAR_LFM3_ALIAS "")"
 
-  [[ "$pool_tokens" =~ ^[1-9][0-9]*$ && $((pool_tokens % 64)) -eq 0 ]] ||
-    release_die "SIDECAR_LFM3_POOL_TOKENS must be a positive multiple of 64"
-  [[ "$max_concurrent" =~ ^[1-9][0-9]*$ && max_concurrent -le 64 ]] ||
-    release_die "SIDECAR_LFM3_MAX_CONCURRENT must be in 1..64"
-  [[ -z "$prefill_chunk" || ( "$prefill_chunk" =~ ^[1-9][0-9]*$ && prefill_chunk -ge 64 && prefill_chunk -le 4096 ) ]] ||
-    release_die "SIDECAR_LFM3_PREFILL_CHUNK must be in 64..4096"
-  if [[ "$gpu_sel" == spark* ]]; then
-    release_die "SIDECAR_LFM3_GPU=$gpu_sel is unsupported: LFM3 has no SM121 Spark kernels yet; use auto, rtx, rtx:0 or rtx:1"
-  fi
-  [[ "$gpu_sel" =~ ^(auto|rtx(:[01])?)$ ]] ||
-    release_die "SIDECAR_LFM3_GPU must be auto, rtx, rtx:0 or rtx:1"
-  [[ -z "$rev" || "$rev" =~ ^[0-9a-f]{40,64}$ ]] ||
-    release_die "SIDECAR_LFM3_REVISION must be empty or a 40..64 lowercase hex revision"
-  [[ -z "$aliases" || "$aliases" != *[[:space:]]* ]] ||
-    release_die "SIDECAR_LFM3_ALIAS must not contain whitespace"
+  release_validate_sidecar_lfm3_values \
+    "$rev" "$pool_tokens" "$max_concurrent" "$prefill_chunk" "$gpu_sel" "$aliases"
 
   local sidecar_model_id="" sidecar_snapshot=""
   local default_lfm3_id="LiquidAI/LFM3-1.7B-NVFP4"

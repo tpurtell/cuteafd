@@ -521,22 +521,22 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         fixed = fixed_per_rank[logical]
         planned_kv = kv_per_rank[logical]
         free_bytes = gpu.effective_free_mib * MIB
-        # Remaining free headroom on this GPU after primary fixed owners.
+        # Remaining physical free VRAM on this GPU after primary fixed owners.
         after_fixed = free_bytes - fixed
-        # When the deployment plan explicitly sized a tight KV pool on this card
-        # (e.g. V4.1 Max 2xRTX with 1.66 + 1.11 GiB KV), bound headroom by the
-        # smaller of physical post-fixed free bytes and the planned KV budget so
-        # we never approve a sidecar that wipes out the primary KV pool.
-        effective_kv_headroom = min(after_fixed, planned_kv) if planned_kv > 0 else after_fixed
-        remaining = effective_kv_headroom - sidecar_bytes
+        # Subtract the sidecar from physical post-fixed free memory FIRST so
+        # spare VRAM outside a smaller planned KV allocation still hosts the
+        # sidecar cleanly, then cap remaining KV capacity at the planned KV.
+        after_sidecar = after_fixed - sidecar_bytes
+        remaining = min(after_sidecar, planned_kv) if planned_kv > 0 else after_sidecar
         if remaining >= min_kv:
-            evaluated.append((remaining, logical, gpu, effective_kv_headroom))
+            evaluated.append((remaining, logical, gpu, after_fixed))
         else:
             reasons.append(
                 f"logical GPU {logical} (host GPU {gpu.index}, {gpu.uuid}) has "
-                f"{effective_kv_headroom // MIB} MiB primary KV headroom after fixed owners, "
-                f"but in-process LFM3 sidecar needs {math.ceil(sidecar_bytes / MIB)} MiB "
-                f"plus {math.ceil(min_kv / MIB)} MiB minimum primary KV floor"
+                f"{after_fixed // MIB} MiB physical headroom after fixed owners "
+                f"(planned primary KV {planned_kv // MIB} MiB), "
+                f"leaving {remaining // MIB} MiB after {math.ceil(sidecar_bytes / MIB)} MiB "
+                f"in-process LFM3 sidecar, below the {math.ceil(min_kv / MIB)} MiB primary KV floor"
             )
 
     if not evaluated:

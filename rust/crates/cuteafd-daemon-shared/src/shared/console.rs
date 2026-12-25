@@ -126,7 +126,12 @@ thread_local! {
 }
 
 /// Restores the previous thread-local sidecar console scope on drop.
-pub struct SidecarConsoleGuard(Option<Arc<EngineTotals>>);
+/// `!Send` so it can never be dropped on a different thread and leave the
+/// creating worker's TLS slot routed to the sidecar.
+pub struct SidecarConsoleGuard(
+    Option<Arc<EngineTotals>>,
+    std::marker::PhantomData<std::rc::Rc<()>>,
+);
 
 impl Drop for SidecarConsoleGuard {
     fn drop(&mut self) {
@@ -141,7 +146,7 @@ impl Drop for SidecarConsoleGuard {
 #[must_use = "the sidecar console scope ends when the guard drops"]
 pub fn scope_sidecar(totals: Arc<EngineTotals>) -> SidecarConsoleGuard {
     let prev = SIDECAR_TOTALS.with(|slot| slot.borrow_mut().replace(totals));
-    SidecarConsoleGuard(prev)
+    SidecarConsoleGuard(prev, std::marker::PhantomData)
 }
 
 /// True while the current thread is executing inside an in-process sidecar scope.

@@ -567,6 +567,20 @@ pub fn router_with_console(queue: mpsc::Sender<NativeRequest>, limits: NativeLim
 /// The serving router for `profile` (its model id and prompt encoding).
 pub fn router_for_model(queue: mpsc::Sender<NativeRequest>, limits: NativeLimits,
     stats: SharedStats, wait: std::time::Duration, console: Arc<ConsoleHub>, profile: ModelProfile) -> Router {
+    router_for_model_with_sessions(queue, limits, stats, wait, console, profile, None)
+}
+
+/// Internal builder allowing an in-process sidecar and primary gateway to share
+/// one Responses [`crate::gateway::SessionStore`].
+pub(crate) fn router_for_model_with_sessions(
+    queue: mpsc::Sender<NativeRequest>,
+    limits: NativeLimits,
+    stats: SharedStats,
+    wait: std::time::Duration,
+    console: Arc<ConsoleHub>,
+    profile: ModelProfile,
+    shared_sessions: Option<crate::gateway::SessionStore>,
+) -> Router {
     let mut profile = profile;
     if let Some(&(vision, audio)) = MEDIA_INPUT_POLICY.get() {
         profile.capabilities.vision &= vision;
@@ -617,17 +631,36 @@ pub fn router_for_model(queue: mpsc::Sender<NativeRequest>, limits: NativeLimits
     // chat route's fields, so existing readers see the same record first.
     if mount.is_none() { routes = routes.route("/v1/models", get(models)); }
     let mut router = routes.layer(body_limit).with_state(state.clone()).merge(console_routes).merge(expert_routes).merge(memory_routes);
-    if let Some(mount) = mount {
+    let sessions_to_use = shared_sessions.or_else(|| sidecars.as_ref().and_then(|s| s.shared_sessions()));
+    let (primary_models, primary_gate): (
+        Arc<dyn Fn() -> Vec<Value> + Send + Sync>,
+        Option<crate::gateway::TurnGate>,
+    ) = if let Some(mount) = mount {
         let backend = engine::backend(state.clone(), mount.snapshot.clone());
         let mut gateway = crate::gateway::Gateway::new(backend, mount.models.clone());
+        if let Some(sessions) = sessions_to_use {
+            gateway.sessions = sessions;
+        }
         if let Some(search) = &mount.search { gateway = gateway.with_search(search.clone()); }
-        gateway.gate = mount.gate.clone();
+        let gate = mount.gate.clone();
+        gateway.gate = gate.clone();
         gateway.origins = mount.origins.clone();
-        router = router.merge(crate::gateway::router(Arc::new(gateway)).layer(body_limit));
-    }
+        let gateway = Arc::new(gateway);
+        let gw_models = gateway.clone();
+        router = router.merge(crate::gateway::router(gateway).layer(body_limit));
+        (Arc::new(move || crate::gateway::all_model_entries(&gw_models)), gate)
+    } else {
+        let st = state.clone();
+        (Arc::new(move || vec![model_record(&st)]), None)
+    };
     let router = router.layer(axum::middleware::from_fn_with_state(recorded_health, health::require_ready));
     if let Some(sidecars) = sidecars {
-        let middleware = crate::sidecar::SidecarMiddlewareState::new(sidecars, max_body_bytes);
+        let middleware = crate::sidecar::SidecarMiddlewareState::new(
+            sidecars,
+            max_body_bytes,
+            primary_models,
+            primary_gate,
+        );
         router.layer(axum::middleware::from_fn_with_state(middleware, crate::sidecar::route_middleware))
     } else {
         router

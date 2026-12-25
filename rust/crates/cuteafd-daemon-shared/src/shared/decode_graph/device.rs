@@ -638,7 +638,11 @@ thread_local! {
 }
 
 /// Restores the thread's previous graph device-cache namespace on drop.
-pub struct DeviceNamespaceGuard(Option<&'static str>);
+/// `!Send` so it must always drop on the thread that installed the scope.
+pub struct DeviceNamespaceGuard(
+    Option<&'static str>,
+    std::marker::PhantomData<std::rc::Rc<()>>,
+);
 
 impl Drop for DeviceNamespaceGuard {
     fn drop(&mut self) {
@@ -652,7 +656,7 @@ impl Drop for DeviceNamespaceGuard {
 #[must_use = "the graph device namespace ends when the guard drops"]
 pub fn scope_device_namespace(namespace: &'static str) -> DeviceNamespaceGuard {
     let prev = DEVICE_NAMESPACE.with(|slot| slot.replace(Some(namespace)));
-    DeviceNamespaceGuard(prev)
+    DeviceNamespaceGuard(prev, std::marker::PhantomData)
 }
 
 #[inline]
@@ -912,7 +916,7 @@ fn untracked(free: u64, total: u64, tracked: u64, rounding: u64, unclaimed: u64)
 pub type GraphVisitor<'a> = dyn FnMut(i32, &'static str, bool,
     &mut dyn super::CacheAttached) -> anyhow::Result<()> + 'a;
 
-pub fn snapshots_for_namespace(namespace: &'static str) -> Vec<Snapshot> {
+pub fn snapshots_for_namespace(namespace: &str) -> Vec<Snapshot> {
     let caches: Vec<_> = NAMESPACED_DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner())
         .iter()
         .filter(|((_, ns), _)| *ns == namespace)

@@ -278,31 +278,31 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
 
 /// Extract opt-in in-process sidecar configuration from any serving command.
 /// Matches `Commands` exhaustively so adding a new serve command automatically
-/// wires in-process sidecar support.
-fn command_sidecar_args(command: &Commands) -> Option<(&shared::api::SidecarArgs, bool)> {
+/// wires in-process sidecar support and `--gateway` validation.
+fn command_api_args(command: &Commands) -> Option<(&shared::api::ApiArgs, bool)> {
     match command {
-        Commands::ServeNative(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeDsv4(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeGlm(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeGlmf(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeGlm54(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeMimo(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeQwen4(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeQwen35(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeKimi(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeStep5(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeMinimax(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeMuseGlimmer(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeMuse(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeErgo(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeLing3(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeNemoChonk(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeErnie55f(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeInkling2(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeInkling2Mini(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeHy4f(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeHy4(args) => Some((&args.api.sidecar, false)),
-        Commands::ServeLfm3(args) => Some((&args.api.sidecar, true)),
+        Commands::ServeNative(args) => Some((&args.api, false)),
+        Commands::ServeDsv4(args) => Some((&args.api, false)),
+        Commands::ServeGlm(args) => Some((&args.api, false)),
+        Commands::ServeGlmf(args) => Some((&args.api, false)),
+        Commands::ServeGlm54(args) => Some((&args.api, false)),
+        Commands::ServeMimo(args) => Some((&args.api, false)),
+        Commands::ServeQwen4(args) => Some((&args.api, false)),
+        Commands::ServeQwen35(args) => Some((&args.api, false)),
+        Commands::ServeKimi(args) => Some((&args.api, false)),
+        Commands::ServeStep5(args) => Some((&args.api, false)),
+        Commands::ServeMinimax(args) => Some((&args.api, false)),
+        Commands::ServeMuseGlimmer(args) => Some((&args.api, false)),
+        Commands::ServeMuse(args) => Some((&args.api, false)),
+        Commands::ServeErgo(args) => Some((&args.api, false)),
+        Commands::ServeLing3(args) => Some((&args.api, false)),
+        Commands::ServeNemoChonk(args) => Some((&args.api, false)),
+        Commands::ServeErnie55f(args) => Some((&args.api, false)),
+        Commands::ServeInkling2(args) => Some((&args.api, false)),
+        Commands::ServeInkling2Mini(args) => Some((&args.api, false)),
+        Commands::ServeHy4f(args) => Some((&args.api, false)),
+        Commands::ServeHy4(args) => Some((&args.api, false)),
+        Commands::ServeLfm3(args) => Some((&args.api, true)),
         Commands::Gateway(_)
         | Commands::Usage(_)
         | Commands::Doctor(_)
@@ -835,12 +835,31 @@ mod media_defaults_tests {
                 "claude-haiku-*",
             ])?
             .command;
-            let (sidecar, is_lfm3) =
-                super::command_sidecar_args(&cmd).expect("serve command exposes sidecar args");
+            let (api, is_lfm3) =
+                super::command_api_args(&cmd).expect("serve command exposes api/sidecar args");
             assert!(!is_lfm3);
-            assert!(sidecar.enabled());
-            sidecar.validate_cpu(is_lfm3)?;
+            assert!(api.sidecar.enabled());
+            api.validate_sidecar_cpu(is_lfm3)?;
         }
+
+        let gateway_off = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-glmf",
+            "--snapshot",
+            "/model",
+            "--native-lib",
+            "/native.so",
+            "--gateway",
+            "off",
+            "--sidecar-lfm3-snapshot",
+            "/lfm3",
+        ])?
+        .command;
+        let (api_off, is_lfm3_off) = super::command_api_args(&gateway_off).unwrap();
+        assert!(
+            api_off.validate_sidecar_cpu(is_lfm3_off).is_err(),
+            "--gateway off must refuse attaching an LFM3 sidecar"
+        );
 
         let lfm3_cmd = super::cli::Cli::try_parse_from([
             "cuteafd",
@@ -853,10 +872,10 @@ mod media_defaults_tests {
             "/lfm3",
         ])?
         .command;
-        let (sidecar, is_lfm3) = super::command_sidecar_args(&lfm3_cmd).unwrap();
+        let (api, is_lfm3) = super::command_api_args(&lfm3_cmd).unwrap();
         assert!(is_lfm3);
         assert!(
-            sidecar.validate_cpu(is_lfm3).is_err(),
+            api.validate_sidecar_cpu(is_lfm3).is_err(),
             "serve-lfm3 must refuse attaching an LFM3 sidecar"
         );
         Ok(())
@@ -959,8 +978,8 @@ async fn run() -> Result<()> {
     // Fail closed BEFORE decode-graph configuration or fault-spool preopening so rejected
     // `--host-cache-placement spark` or invalid sidecar invocations create zero process-level side effects.
     validate_command_host_cache_placement(&command)?;
-    if let Some((sidecar, is_lfm3)) = command_sidecar_args(&command) {
-        sidecar.validate_cpu(is_lfm3)?;
+    if let Some((api, is_lfm3)) = command_api_args(&command) {
+        api.validate_sidecar_cpu(is_lfm3)?;
     }
     // Spanning graph sites always prewarm, so `off` is safe on every layout (#2303).
     let no_prewarm = initial_graph_policy.0 || family_graph_policy.0;
@@ -1093,8 +1112,10 @@ async fn run() -> Result<()> {
     // LFM3's exact resident VRAM footprint (off by default -> zero overhead).
     let mut _sidecar_runtime = None;
     let mut _sidecar_registration = None;
-    if let Some((sidecar, false)) = command_sidecar_args(&command) {
+    if let Some((api, false)) = command_api_args(&command) {
+        let sidecar = &api.sidecar;
         if sidecar.enabled() {
+            api.validate_sidecar_cpu(false)?;
             let sub_matches = matches.subcommand().map(|(_, sub)| sub);
             let native_lib = sub_matches
                 .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("native_lib").ok().flatten().cloned())

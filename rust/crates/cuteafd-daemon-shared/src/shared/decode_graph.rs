@@ -252,7 +252,11 @@ thread_local! {
 }
 
 /// Restores the thread's previous [`FatalDrainPolicy`] on drop.
-pub struct FatalDrainPolicyGuard(FatalDrainPolicy);
+/// `!Send` so it must always drop on the thread that installed the scope.
+pub struct FatalDrainPolicyGuard(
+    FatalDrainPolicy,
+    std::marker::PhantomData<std::rc::Rc<()>>,
+);
 
 impl Drop for FatalDrainPolicyGuard {
     fn drop(&mut self) {
@@ -265,7 +269,7 @@ impl Drop for FatalDrainPolicyGuard {
 #[must_use = "the fatal drain policy ends when the guard drops"]
 pub fn scope_fatal_drain_policy(policy: FatalDrainPolicy) -> FatalDrainPolicyGuard {
     let prev = FATAL_DRAIN_POLICY.with(|slot| slot.replace(policy));
-    FatalDrainPolicyGuard(prev)
+    FatalDrainPolicyGuard(prev, std::marker::PhantomData)
 }
 
 /// Apply `policy` to a storage-drain `result`. Returns `true` when `result`
@@ -295,6 +299,29 @@ pub fn fatal_drain_with(policy: &FatalDrainPolicy, result: anyhow::Result<()>, s
 pub fn fatal_drain_checked(result: anyhow::Result<()>, site: &str) -> bool {
     let policy = FATAL_DRAIN_POLICY.with(|slot| slot.borrow().clone());
     fatal_drain_with(&policy, result, site)
+}
+
+/// Drop `resources` ONLY when `drain_result` succeeded (via [`fatal_drain_checked`]);
+/// otherwise quarantine `resources` without running their destructors so unproved
+/// GPU buffers, streams, and graph banks are never freed on a shared CUDA context
+/// (including during panic unwind).
+///
+/// # Safety
+/// Must be called at most once from the owning wrapper's `Drop::drop`, with no
+/// subsequent access to `resources`.
+pub unsafe fn drop_or_quarantine<T>(
+    resources: &mut std::mem::ManuallyDrop<T>,
+    drain_result: anyhow::Result<()>,
+    site: &str,
+) -> bool {
+    if fatal_drain_checked(drain_result, site) {
+        // SAFETY: caller invokes this once during Drop and confirmed drain succeeded.
+        unsafe { std::mem::ManuallyDrop::drop(resources) };
+        true
+    } else {
+        tracing::error!(site, "quarantining GPU resources after unproved drain");
+        false
+    }
 }
 
 pub fn fatal_drain(result: anyhow::Result<()>, site: &str) {
@@ -1243,5 +1270,85 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, "sidecar lfm3 teardown");
         assert!(entries[0].1.contains("simulated cuda stream drain failure"));
+    }
+
+    #[test]
+    fn fault_engine_drop_or_quarantine_skips_resource_drop_on_failed_drain_and_unwind() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        struct Sentinel(Arc<AtomicUsize>);
+        impl Drop for Sentinel {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct Wrapper {
+            fail_drain: bool,
+            resources: std::mem::ManuallyDrop<Sentinel>,
+        }
+        impl Drop for Wrapper {
+            fn drop(&mut self) {
+                let res = if self.fail_drain {
+                    Err(anyhow::anyhow!("drain failed"))
+                } else {
+                    Ok(())
+                };
+                // SAFETY: called once in Drop with no further access to `resources`.
+                unsafe {
+                    super::drop_or_quarantine(&mut self.resources, res, "test wrapper teardown");
+                }
+            }
+        }
+
+        let faults: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = faults.clone();
+        let policy = super::FatalDrainPolicy::FaultEngine(Arc::new(move |site, err| {
+            sink.lock().unwrap().push(format!("{site}: {err:#}"));
+        }));
+        let _guard = super::scope_fatal_drain_policy(policy);
+
+        // 1. Confirmed drain drops resources cleanly.
+        let ok_drops = Arc::new(AtomicUsize::new(0));
+        {
+            let _w = Wrapper {
+                fail_drain: false,
+                resources: std::mem::ManuallyDrop::new(Sentinel(ok_drops.clone())),
+            };
+        }
+        assert_eq!(ok_drops.load(Ordering::SeqCst), 1);
+        assert!(faults.lock().unwrap().is_empty());
+
+        // 2. Failed drain on normal drop records fault and quarantines (never drops Sentinel).
+        let fail_drops = Arc::new(AtomicUsize::new(0));
+        {
+            let _w = Wrapper {
+                fail_drain: true,
+                resources: std::mem::ManuallyDrop::new(Sentinel(fail_drops.clone())),
+            };
+        }
+        assert_eq!(fail_drops.load(Ordering::SeqCst), 0, "unproved resources must stay quarantined");
+        assert_eq!(faults.lock().unwrap().len(), 1);
+
+        // 3. Failed drain during panic unwind ALSO quarantines resources without freeing them!
+        let unwind_drops = Arc::new(AtomicUsize::new(0));
+        let unwind_drops_inner = unwind_drops.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _w = Wrapper {
+                fail_drain: true,
+                resources: std::mem::ManuallyDrop::new(Sentinel(unwind_drops_inner)),
+            };
+            panic!("simulated worker panic before normal shutdown");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            unwind_drops.load(Ordering::SeqCst),
+            0,
+            "unproved resources must stay quarantined on panic unwind too"
+        );
+        assert_eq!(faults.lock().unwrap().len(), 2);
     }
 }

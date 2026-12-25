@@ -256,7 +256,7 @@ pub(super) fn reserve(ranks: usize, decode_graphs: bool) -> Result<Vec<Resolved>
         .collect::<std::result::Result<_, _>>()?)
 }
 
-pub struct Graphs<'a> {
+pub struct GraphsResources<'a> {
     banks: Vec<RefCell<GraphBank<Key, GraphOwner<'a, ()>>>>,
     /// TP2: every executable captures peer operations and spans both ranks.
     spanning: bool,
@@ -270,6 +270,17 @@ pub struct Graphs<'a> {
     cycle: Cell<Cycle>,
     cycles: RefCell<EventCycles<'a>>,
     limits: Limits,
+}
+
+pub struct Graphs<'a> {
+    resources: std::mem::ManuallyDrop<GraphsResources<'a>>,
+}
+
+impl<'a> std::ops::Deref for Graphs<'a> {
+    type Target = GraphsResources<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.resources
+    }
 }
 
 impl<'a> Graphs<'a> {
@@ -319,17 +330,19 @@ impl<'a> Graphs<'a> {
             eager.push(RefCell::new(HashSet::new()));
         }
         Ok(Some(Self {
-            banks,
-            spanning,
-            refused: RefCell::new(HashSet::new()),
-            streams,
-            touched,
-            eager,
-            first_touch: FirstTouchGate::default(),
-            warming: Warming::default(),
-            cycle: Cell::new(Cycle::Other),
-            cycles: RefCell::new(EventCycles::new(lib, &event_streams)?),
-            limits,
+            resources: std::mem::ManuallyDrop::new(GraphsResources {
+                banks,
+                spanning,
+                refused: RefCell::new(HashSet::new()),
+                streams,
+                touched,
+                eager,
+                first_touch: FirstTouchGate::default(),
+                warming: Warming::default(),
+                cycle: Cell::new(Cycle::Other),
+                cycles: RefCell::new(EventCycles::new(lib, &event_streams)?),
+                limits,
+            }),
         }))
     }
 
@@ -660,7 +673,15 @@ impl Drop for Graphs<'_> {
             }
             Ok(())
         })();
-        let _ = decode_graph::fatal_drain_checked(drain_all, "LFM3 decode graph owner teardown");
+        // SAFETY: called once in Drop with no further access to `self.resources`;
+        // on failed drain under FaultEngine, graph banks and streams stay quarantined.
+        unsafe {
+            decode_graph::drop_or_quarantine(
+                &mut self.resources,
+                drain_all,
+                "LFM3 decode graph owner teardown",
+            );
+        }
     }
 }
 
