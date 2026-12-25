@@ -82,7 +82,7 @@ pub(super) async fn run(gateway: Arc<Gateway>, mut turn: TurnRequest) -> Result<
             return Err(GatewayError::invalid(format!(
                 "a client tool named '{}' conflicts with the hosted web search tool", search::TOOL_NAME)));
         }
-        turn.tools.push(search::tool_spec(spec));
+        turn.offer(search::tool_spec(spec));
     }
     let backend = gateway.backend.clone();
     let first = backend.start(turn.clone()).await?;
@@ -184,7 +184,7 @@ pub(super) async fn run(gateway: Arc<Gateway>, mut turn: TurnRequest) -> Result<
                 turn.tool_choice = ToolChoice::Auto;
             }
             if total.web_search_requests >= max_rounds || rounds >= MAX_HOSTED_ROUNDS {
-                turn.tools.retain(|tool| tool.name != search::TOOL_NAME);
+                turn.withdraw(search::TOOL_NAME);
                 if turn.tools.is_empty() { turn.tool_choice = ToolChoice::Auto; }
             }
             if client_calls {

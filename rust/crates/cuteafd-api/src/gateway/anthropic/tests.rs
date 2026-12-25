@@ -438,6 +438,104 @@ fn null_optional_fields_are_absent_fields() {
 }
 
 #[test]
+fn deferred_tools_are_defined_where_the_conversation_loads_them() {
+    let tool = |name: &str, defer: bool| {
+        let mut tool = json!({"name":name,"description":name,"input_schema":{"type":"object"}});
+        if defer { tool["defer_loading"] = json!(true); }
+        tool
+    };
+    let load = |name: &str| json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"s","content":[{"type":"tool_reference","tool_name":name}]}]});
+    let call = |name: &str| json!({"role":"assistant","content":[{"type":"tool_use","id":"s","name":name,"input":{}}]});
+    let names = |tools: &[ToolSpec]| tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>().join(" ");
+    // (callable tools, tools in the prompt head, tools the conversation defines)
+    let offered = |tools: Value, messages: Value| {
+        let mut value = prompt(false);
+        value["tools"] = tools;
+        value["messages"] = messages;
+        super::request::parse(&value, true).map(|(turn, _)| {
+            let added: Vec<_> = turn.items.iter().flat_map(|item| match item {
+                Item::ToolResult { content, .. } | Item::Message { content, .. } => content.clone(),
+                _ => vec![],
+            }).filter_map(|part| match part { Part::ToolAdded { tool } => Some(tool), _ => None }).collect();
+            (names(&turn.tools), names(turn.head_tools.as_ref().unwrap_or(&turn.tools)), names(&added))
+        })
+    };
+    let hi = json!({"role":"user","content":"hi"});
+    let user = || hi.clone();
+    let result = |a: &str, b: &str, c: &str| (a.to_owned(), b.to_owned(), c.to_owned());
+    let tools = |x: bool| json!([tool("a", false), tool("x", x), tool("z", true)]);
+    let define = json!({"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":tool("n", false)}}]});
+    for (tools, messages, expected) in [
+        (tools(true), json!([user()]), result("a", "a", "")),
+        (tools(true), json!([user(), call("a"), load("x")]), result("a x", "a", "x")),
+        (tools(true), json!([user(), call("a"), load("x"), call("x"), load("x")]), result("a x", "a", "x x")),
+        // The client may drop the mark once it has loaded the tool.
+        (tools(false), json!([user(), call("a"), load("x"), call("x")]), result("a x", "a", "x")),
+        // Used before any result named it: it was offered from the start.
+        (tools(false), json!([user(), call("x"), load("x")]), result("a x", "a x", "x")),
+        // Nothing deferred: a reference says nothing new.
+        (json!([tool("a", false), tool("x", false)]), json!([user(), call("a"), load("x"), call("a"), load("gone")]), result("a x", "a x", "")),
+        // The head keeps at least one definition.
+        (json!([tool("x", false), tool("z", true)]), json!([user(), call("a"), load("x")]), result("x", "x", "x")),
+        (json!([tool("z", true)]), json!([user(), define]), result("n", "n", "n")),
+        (json!([]), json!([user(), define, define]), result("n", "n", "n")),
+    ] {
+        assert_eq!(offered(tools.clone(), messages.clone()).unwrap(), expected, "{tools} {messages}");
+    }
+    for (tools, messages, error) in [
+        (tools(true), json!([user(), call("a"), load("gone")]), "Tool reference 'gone' not found in available tools"),
+        (json!([tool("x", true)]), json!([user()]), "At least one tool must have defer_loading=false. All tools cannot be deferred."),
+    ] {
+        let refused = offered(tools, messages).unwrap_err();
+        assert_eq!((refused.status(), refused.message.as_str()), (400, error));
+    }
+}
+
+/// What the gateway sends a Messages server for `value` is a request it accepts itself.
+#[test]
+fn loaded_tools_stay_valid_for_a_messages_upstream() {
+    use crate::gateway::upstream::{Flavor, Upstream, UpstreamConfig};
+    let upstream = Upstream::new(UpstreamConfig::new("http://localhost/v1", Flavor::Anthropic, "m")).unwrap();
+    let forward = |messages: Value| {
+        let mut value = prompt(false);
+        value["tools"] = json!([{"name":"find","input_schema":{"type":"object"}},
+            {"name":"x","input_schema":{"type":"object","title":"old"},"defer_loading":true},
+            {"name":"y","input_schema":{"type":"object"},"defer_loading":true}]);
+        value["messages"] = messages;
+        let (turn, _) = super::request::parse(&value, true).unwrap();
+        let sent = upstream.map_request(&turn).unwrap();
+        let (again, _) = super::request::parse(&sent, true).unwrap_or_else(|e| panic!("{}: {sent}", e.message));
+        let names = |turn: &TurnRequest| turn.tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&again), names(&turn), "{sent}");
+        let deferred: Vec<_> = sent["tools"].as_array().unwrap().iter().filter(|t| t["defer_loading"] == true)
+            .map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+        (sent, deferred.join(" "))
+    };
+    let find = json!({"role":"assistant","content":[{"type":"tool_use","id":"s","name":"find","input":{}}]});
+    let load = |names: &[&str]| json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"s","content":
+        names.iter().map(|name| json!({"type":"tool_reference","tool_name":name})).collect::<Vec<_>>()}]});
+    let change = |kind: &str, tool: Value| json!({"role":"system","content":[{"type":kind,"tool":tool}]});
+    let hi = json!({"role":"user","content":"hi"});
+    let gone = change("tool_removal", json!({"type":"tool_reference","name":"find"}));
+    let anew = change("tool_addition", json!({"type":"tool_definition","definition":{"name":"x","input_schema":{"type":"object","title":"new"}}}));
+    assert_eq!(forward(json!([hi, find, load(&["x"])])).1, "x");
+    // The last undeferred tool is removed: one loaded tool stands in, always the same.
+    assert_eq!(forward(json!([hi, find, load(&["y"]), gone])).1, "");
+    assert_eq!(forward(json!([hi, find, load(&["y"]), gone, find, load(&["x"])])).1, "x");
+    // The first loaded tool is removed too: the next one that is still there stands in.
+    let removed = change("tool_removal", json!({"type":"tool_reference","name":"x"}));
+    let (sent, deferred) = forward(json!([hi, find, load(&["x", "y"]), gone, removed]));
+    assert_eq!((sent["tools"].as_array().unwrap().len(), &sent["tools"][0]["name"], deferred.as_str()), (1, &json!("y"), ""), "{sent}");
+    // A new definition of a loaded tool leaves the old one in the history.
+    let (sent, deferred) = forward(json!([hi, find, load(&["x", "y"]), anew]));
+    assert_eq!(deferred, "y");
+    let result = &sent["messages"][2]["content"][0]["content"];
+    assert!(result[0]["text"].as_str().unwrap().contains("\"title\":\"old\""), "{sent}");
+    assert_eq!(result[1], json!({"type":"tool_reference","tool_name":"y"}));
+    assert_eq!(sent["tools"][1]["input_schema"]["title"], "new");
+}
+
+#[test]
 fn mid_conversation_tool_changes_apply_in_order() {
     let tool = |name: &str, description: &str| json!({"name":name,"description":description,"input_schema":{"type":"object"}});
     let offered = |blocks: Value| {
@@ -445,7 +543,9 @@ fn mid_conversation_tool_changes_apply_in_order() {
         value["tools"] = json!([tool("a", "one"), tool("b", "one"), {"type":"web_search_20250305","name":"web_search"}]);
         value["messages"] = json!([{"role":"user","content":"hi"},{"role":"system","content":blocks}]);
         super::request::parse(&value, true).map(|(turn, _)| {
-            assert_eq!(turn.items.len(), 1, "a tool change is not conversation text");
+            let head = turn.head_tools.as_ref().unwrap_or(&turn.tools);
+            let head: Vec<_> = head.iter().map(|t| (t.name.as_str(), t.description.as_deref().unwrap())).collect();
+            assert_eq!(head, [("a", "one"), ("b", "one")], "the prompt head stays as it was");
             let mut names: Vec<String> = turn
                 .tools
                 .iter()

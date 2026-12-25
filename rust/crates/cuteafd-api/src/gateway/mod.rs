@@ -123,7 +123,7 @@ impl Gateway {
     /// Prompt tokens for `turn` (exact when the backend can count).
     pub async fn count_tokens(self: &Arc<Self>, mut turn: TurnRequest) -> Result<u32, GatewayError> {
         turn.model = self.models.resolve(&turn.requested_model)?;
-        if let Some(spec) = turn.hosted.web_search.take() { turn.tools.push(search::tool_spec(&spec)); }
+        if let Some(spec) = turn.hosted.web_search.take() { turn.offer(search::tool_spec(&spec)); }
         let usage = turn.usage.clone();
         if let Some(usage) = &usage { usage.served_model(&turn.model); }
         let tokens = self.backend.count_tokens(turn).await?;

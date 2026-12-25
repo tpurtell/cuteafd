@@ -37,6 +37,10 @@ pub enum Part {
     /// A document/file the backend cannot read natively; front ends may
     /// flatten it to text first.
     File { name: Option<String>, media_type: Option<String>, data: String },
+    /// From here on the model may call `tool`, as defined here.
+    ToolAdded { tool: ToolSpec },
+    /// From here on the model may no longer call the tool.
+    ToolRemoved { name: String },
 }
 
 impl Part {
@@ -144,7 +148,17 @@ pub struct TurnRequest {
     pub model: String,
     pub system: Option<String>,
     pub items: Vec<Item>,
+    /// The tools the model may call now.
     pub tools: Vec<ToolSpec>,
+    /// The tools the head of the prompt defines, when those are not `tools`:
+    /// the conversation adds and removes others with [`Part::ToolAdded`] and
+    /// [`Part::ToolRemoved`], so the head stays the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_tools: Option<Vec<ToolSpec>>,
+    /// The names of every tool the client declared, also those the model may
+    /// not call yet. `None` where the conversation adds or removes no tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_names: Option<Vec<String>>,
     pub tool_choice: ToolChoice,
     pub parallel_tool_calls: Option<bool>,
     pub max_output_tokens: Option<u32>,
@@ -172,6 +186,45 @@ pub struct TurnRequest {
     /// Requested provider scheduling tier.
     #[serde(default)]
     pub service_tier: Option<String>,
+}
+
+impl TurnRequest {
+    /// Offer `tool` from the start of the conversation.
+    pub fn offer(&mut self, tool: ToolSpec) {
+        if let Some(head) = &mut self.head_tools { head.push(tool.clone()); }
+        if let Some(names) = &mut self.declared_names { names.push(tool.name.clone()); }
+        self.tools.push(tool);
+    }
+    /// Stop offering the tool, from the start of the conversation.
+    pub fn withdraw(&mut self, name: &str) {
+        if let Some(head) = &mut self.head_tools { head.retain(|tool| tool.name != name); }
+        self.tools.retain(|tool| tool.name != name);
+    }
+    /// Every tool name the turn holds, with repeats. Where the conversation
+    /// adds or removes tools, a later turn only appends to the names of its
+    /// declarations and history.
+    pub fn tool_names(&self) -> Vec<&str> {
+        let tools = self.tools.iter().map(|tool| tool.name.as_str());
+        let mut names: Vec<&str> = match &self.declared_names {
+            Some(declared) => declared.iter().map(String::as_str).collect(),
+            None => tools.clone().collect(),
+        };
+        for item in &self.items {
+            match item {
+                Item::ToolCall { name, .. } | Item::ServerToolCall { name, .. } => names.push(name),
+                Item::Message { content, .. } | Item::ToolResult { content, .. } =>
+                    names.extend(content.iter().filter_map(|part| match part {
+                        Part::ToolAdded { tool } => Some(tool.name.as_str()),
+                        Part::ToolRemoved { name } => Some(name.as_str()),
+                        _ => None,
+                    })),
+                _ => {}
+            }
+        }
+        if self.declared_names.is_some() { names.extend(tools); }
+        if let ToolChoice::Named { name } = &self.tool_choice { names.push(name); }
+        names
+    }
 }
 
 pub use crate::usage::UsageHandle;

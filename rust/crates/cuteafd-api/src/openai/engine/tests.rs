@@ -2299,3 +2299,162 @@ async fn messages_split_engine_prompt_usage_by_cache_from_the_first_event() {
     let (_, text) = post(&app, "/v1/messages", body).await;
     assert_eq!(fresh_and_cached(&serde_json::from_str::<Value>(&text).unwrap()["usage"]), (Some(8), Some(3)));
 }
+
+/// Messages requests over one growing conversation that searches for a tool,
+/// loads it and calls it. `mark` keeps `defer_loading` on the loaded tool.
+fn deferred_requests(mark: bool) -> [Value; 3] {
+    let schema = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false});
+    let mut weather = json!({"name":"weather","description":"City weather.","input_schema":schema,"strict":true});
+    if mark { weather["defer_loading"] = json!(true); }
+    let messages = [
+        json!({"role":"user","content":"Weather in Taipei?"}),
+        json!({"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"find","input":{"query":"weather"}}]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"tool_reference","tool_name":"weather"}]},
+            {"type":"text","text":"Tool loaded."}]}),
+        json!({"role":"assistant","content":[{"type":"tool_use","id":"call_2","name":"weather","input":{"city":"Taipei"}}]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_2","content":"sunny"}]}),
+    ];
+    [1, 3, 5].map(|n| json!({"model":"claude-sonnet-5","system":"Be terse.","max_tokens":64,"stream":true,"thinking":{"type":"enabled"},"messages":messages[..n],"tools":[
+        {"name":"find","description":"Find tools.","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}},
+        weather, {"name":"unloaded","description":"Never loaded.","input_schema":{"type":"object"},"defer_loading":true}]}))
+}
+
+#[tokio::test]
+async fn a_loaded_tool_leaves_the_prompt_before_it_unchanged_for_every_family() {
+    for profile in structured_profiles() {
+        let id = profile.id.clone();
+        let (app, worker) = serve(profile, None, vec![], false);
+        let marked = deferred_requests(true);
+        for request in marked.iter().chain(&deferred_requests(false)[1..]) {
+            let (status, text) = post(&app, "/v1/messages", request.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{id}: {text}");
+        }
+        // The same tools declared up front, as a chat client would.
+        let mut plain = marked[1].clone();
+        plain["tools"].as_array_mut().unwrap().pop();
+        plain["tools"][1].as_object_mut().unwrap().remove("defer_loading");
+        let (status, text) = post(&app, "/v1/messages", plain).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {text}");
+        let prompts = worker.prompts.lock().unwrap().clone();
+        let [searching, loaded, called, loaded_unmarked, called_unmarked, plain] = prompts.as_slice() else { panic!("{id}: {}", prompts.len()) };
+        for prompt in &prompts { assert!(!prompt.contains("unloaded"), "{id}: {prompt}"); }
+        assert!(!searching.contains("City weather."), "{id}: {searching}");
+        let head = searching.find("Taipei?").expect("user text") + "Taipei?".len();
+        assert!(loaded.starts_with(&searching[..head]), "{id}: {loaded}");
+        assert_eq!(loaded.matches("City weather.").count(), 1, "{id}: {loaded}");
+        let defined = loaded.find("City weather.").unwrap();
+        assert!(defined > loaded.rfind("is now available. Its definition:").unwrap_or(usize::MAX), "{id}: {loaded}");
+        let end = loaded.find("Tool loaded.").expect("text after the result") + "Tool loaded.".len();
+        assert!(called.starts_with(&loaded[..end]), "{id}: {called}");
+        assert_eq!((loaded, called), (loaded_unmarked, called_unmarked), "{id}");
+        assert!(plain.find("City weather.").unwrap() < plain.find("Taipei?").unwrap() || id == "test-mistral", "{id}: {plain}");
+        // The grammar knows the tool from the turn that loaded it on.
+        let constraints = worker.constraints.lock().unwrap().clone();
+        assert!(!constraints[0].as_ref().is_some_and(|c| c.0.contains("weather")), "{id}");
+        assert!(constraints[1].as_ref().is_some_and(|c| c.0.contains("weather") && !c.0.contains("unloaded")), "{id}");
+        assert_eq!(constraints[1], constraints[5], "{id}");
+        // Naming the loaded tool keeps its definition in the prompt, as for any
+        // tool. (The scripted answer has no call, which is its own error.)
+        let mut forced = marked[1].clone();
+        forced["tool_choice"] = json!({"type":"tool","name":"weather"});
+        let (_, text) = post(&app, "/v1/messages", forced).await;
+        let prompts = worker.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 7, "{id}: {text}");
+        assert!(prompts[6].contains("City weather."), "{id}: {}", prompts[6]);
+    }
+}
+
+#[tokio::test]
+async fn a_removed_tool_stays_in_the_prompt_head_but_not_in_the_grammar() {
+    for profile in structured_profiles() {
+        let id = profile.id.clone();
+        let (app, worker) = serve(profile, None, vec![], false);
+        let change = |kind: &str| json!({"type":kind,"tool":{"type":"tool_reference","name":"weather"}});
+        let mut request = deferred_requests(false)[0].clone();
+        for blocks in [json!([]), json!([change("tool_removal")]), json!([change("tool_removal"), change("tool_addition")])] {
+            request["messages"] = json!([{"role":"user","content":"Weather in Taipei?"},{"role":"system","content":blocks}]);
+            let (status, text) = post(&app, "/v1/messages", request.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{id}: {text}");
+        }
+        let (prompts, constraints) = (worker.prompts.lock().unwrap().clone(), worker.constraints.lock().unwrap().clone());
+        let head = prompts[0].find("Taipei?").unwrap();
+        assert!(prompts[0].contains("City weather."), "{id}");
+        for prompt in &prompts[1..] { assert!(prompt.starts_with(&prompts[0][..head]), "{id}: {prompt}"); }
+        assert!(prompts[1].contains("Tool \"weather\" is no longer available."), "{id}: {}", prompts[1]);
+        assert!(prompts[2].contains("Tool \"weather\" is now available."), "{id}: {}", prompts[2]);
+        assert!(!constraints[1].as_ref().is_some_and(|c| c.0.contains("weather")), "{id}");
+        assert_eq!(constraints[0], constraints[2], "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_loaded_tool_can_be_called() {
+    for (profile, reply) in [
+        (ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding()))),
+            "<tool_call>\n<function=weather>\n<parameter=city>\nTaipei\n</parameter>\n</function>\n</tool_call>"),
+        (ModelProfile::new("test-glm", ModelEncoding::Glm(Arc::new(glm5::fixtures::encoding()))),
+            "<tool_call>weather<arg_key>city</arg_key><arg_value>Taipei</arg_value></tool_call>"),
+    ] {
+        let id = profile.id.clone();
+        let (app, _) = serve(profile, None, vec![reply], false);
+        let mut request = deferred_requests(true)[1].clone();
+        request["stream"] = json!(false);
+        request["thinking"] = json!({"type":"disabled"});
+        let (status, text) = post(&app, "/v1/messages", request).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {text}");
+        let message: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((&message["stop_reason"], &message["content"][0]["name"], &message["content"][0]["input"]),
+            (&json!("tool_use"), &json!("weather"), &json!({"city":"Taipei"})), "{id}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn aliases_of_loaded_tools_do_not_change_on_a_later_turn() {
+    let profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
+    let (app, worker) = serve(profile, None, vec![], false);
+    let tool = |name: &str, defer: bool| json!({"name":name,"description":format!("does {name}"),"input_schema":{"type":"object"},"defer_loading":defer});
+    let turn = |id: &str, name: &str| [
+        json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":"find","input":{}}]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":[{"type":"tool_reference","tool_name":name}]},
+            {"type":"text","text":format!("Loaded in {id}.")}]})];
+    let mut messages = vec![json!({"role":"user","content":"Go."})];
+    messages.extend(turn("one", "a.lookup"));
+    let first = messages.clone();
+    messages.push(json!({"role":"assistant","content":[{"type":"tool_use","id":"call","name":"a.lookup","input":{}}]}));
+    messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call","content":"found"}]}));
+    messages.extend(turn("two", "b.lookup"));
+    let second = messages.clone();
+    // A tool that arrives later under the very name an earlier one goes by.
+    messages.push(json!({"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":tool("lookup", false)}}]}));
+    for messages in [first, second, messages] {
+        let (status, text) = post(&app, "/v1/messages", json!({"model":"claude-sonnet-5","max_tokens":64,"stream":true,"messages":messages,
+            "tools":[tool("find", false), tool("b.lookup", true), tool("a.lookup", true)]})).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+    let prompts = worker.prompts.lock().unwrap().clone();
+    let upto = |prompt: &str, end: &str| prompt[..prompt.find(end).unwrap() + end.len()].to_owned();
+    assert!(prompts[1].starts_with(&upto(&prompts[0], "Loaded in one.")), "{}\n{}", prompts[0], prompts[1]);
+    assert!(prompts[2].starts_with(&upto(&prompts[1], "Loaded in two.")), "{}\n{}", prompts[1], prompts[2]);
+    // Each definition keeps a name of its own.
+    let names: std::collections::HashSet<_> = prompts[2].split("Tool \"").skip(1).map(|rest| rest.split('"').next().unwrap()).collect();
+    assert_eq!(names.len(), 3, "{}", prompts[2]);
+}
+
+#[tokio::test]
+async fn aliases_do_not_change_where_a_conversation_starts_without_tools() {
+    let profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
+    let (app, worker) = serve(profile, None, vec![], false);
+    let add = |name: &str| json!({"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition",
+        "definition":{"name":name,"description":format!("does {name}"),"input_schema":{"type":"object"}}}}]});
+    let mut messages = vec![json!({"role":"user","content":"Go."}), add("functions.exec"), json!({"role":"user","content":"Added one."})];
+    let first = messages.clone();
+    messages.extend([json!({"role":"assistant","content":"Fine."}), add("exec"), json!({"role":"user","content":"Added two."})]);
+    for messages in [first, messages] {
+        let (status, text) = post(&app, "/v1/messages", json!({"model":"claude-sonnet-5","max_tokens":64,"stream":true,"messages":messages})).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+    let prompts = worker.prompts.lock().unwrap().clone();
+    let one = &prompts[0][..prompts[0].find("Added one.").unwrap()];
+    assert!(one.contains("\"exec\"") && one.contains("does functions.exec"), "{one}");
+    assert!(prompts[1].starts_with(one), "{one}\n{}", prompts[1]);
+}

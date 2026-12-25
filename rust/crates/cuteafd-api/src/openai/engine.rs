@@ -46,7 +46,7 @@ use super::{ChatChunk, ModelEncoding, ModelProfile, NativeLimits, NativeState, R
 use crate::gateway::{
     backend::{Backend, BackendCapabilities, ModelInfo, TurnStream},
     error::{ErrorKind, GatewayError},
-    turn::{ImageSource, Item, Part, Role, StopReason, ToolChoice, TurnEvent, TurnRequest, Usage},
+    turn::{ImageSource, Item, Part, Role, StopReason, ToolChoice, ToolSpec, TurnEvent, TurnRequest, Usage},
 };
 
 /// The serving engine as a gateway [`Backend`].
@@ -133,7 +133,7 @@ fn image_url(source: &ImageSource) -> String {
 /// else a part list, so each family's chat conversion joins parts by its own
 /// rule (DeepSeek's recipe joins text parts with a blank line) exactly as
 /// for a chat client sending the same parts.
-fn content(content: &[Part], role: &str) -> Result<Value, GatewayError> {
+fn content(content: &[Part], role: &str, names: &ToolNames) -> Result<Value, GatewayError> {
     match content {
         [] => return Ok(Value::String(String::new())),
         [Part::Text { text }] => return Ok(Value::String(text.clone())),
@@ -152,6 +152,10 @@ fn content(content: &[Part], role: &str) -> Result<Value, GatewayError> {
                 let (format, data) = if format == "pcm16" { ("wav".to_owned(), pcm16_wav(data)?) } else { (format.clone(), data.clone()) };
                 json!({"type":"input_audio","input_audio":{"format":format,"data":data}})
             }
+            Part::ToolAdded { tool } => json!({"type":"text","text":
+                format!("Tool \"{}\" is now available. Its definition:\n{}\n", names.wire(&tool.name), function_tool(tool, names))}),
+            Part::ToolRemoved { name } => json!({"type":"text","text":
+                format!("Tool \"{}\" is no longer available.\n", names.wire(name))}),
             Part::File { name, .. } => return Err(GatewayError::unsupported(format!(
                 "file input{} is not supported in {role} content; send its text", name.as_deref().map(|n| format!(" '{n}'")).unwrap_or_default()))),
         });
@@ -247,16 +251,16 @@ fn legal(name: &str) -> bool {
 
 impl ToolNames {
     fn new(turn: &TurnRequest) -> Self {
-        let mut names: Vec<&str> = turn.tools.iter().map(|t| t.name.as_str()).collect();
-        for item in &turn.items {
-            if let Item::ToolCall { name, .. } | Item::ServerToolCall { name, .. } = item { names.push(name); }
-        }
-        if let ToolChoice::Named { name } = &turn.tool_choice { names.push(name); }
+        let names = turn.tool_names();
         let mut out = Self::default();
-        let mut taken: std::collections::HashSet<String> = names.iter().filter(|n| legal(n)).map(|n| n.to_string()).collect();
+        // Legal names keep themselves. Where the conversation adds tools, only
+        // those known from its start do: a later one must not take a name that
+        // earlier turns already showed the model for another tool.
+        let kept = turn.declared_names.as_ref().map_or(names.len(), Vec::len);
+        let mut taken: std::collections::HashSet<String> = names[..kept].iter().filter(|n| legal(n)).map(|n| n.to_string()).collect();
         for name in names {
             if out.to_wire.contains_key(name) { continue; }
-            let wire = if legal(name) { name.to_owned() } else {
+            let wire = if legal(name) && !out.to_client.contains_key(name) { name.to_owned() } else {
                 // `functions.exec` reads as `exec` to the model when that is free;
                 // otherwise `functions__exec`, then a numbered variant.
                 let local = name.rsplit('.').next().unwrap_or(name);
@@ -280,6 +284,25 @@ impl ToolNames {
     }
     fn wire(&self, name: &str) -> String { self.to_wire.get(name).cloned().unwrap_or_else(|| name.to_owned()) }
     fn client(&self, name: &str) -> String { self.to_client.get(name).cloned().unwrap_or_else(|| name.to_owned()) }
+}
+
+/// `tool` as an entry of chat `tools`.
+fn function_tool(tool: &ToolSpec, names: &ToolNames) -> Value {
+    // Templates render tool JSON in key order (Jinja preserve_order):
+    // the conventional OpenAI order name, description, parameters.
+    let mut function = Map::new();
+    function.insert("name".into(), json!(names.wire(&tool.name)));
+    if let Some(description) = &tool.description { function.insert("description".into(), json!(description)); }
+    function.insert("parameters".into(), tool.parameters.clone());
+    if tool.strict { function.insert("strict".into(), json!(true)); }
+    json!({"type":"function","function":function})
+}
+
+/// The chat `tools` the head of the prompt defines instead of the ones the
+/// model may call. A named choice shows only its tool there, as always.
+fn head_tools(turn: &TurnRequest, names: &ToolNames) -> Option<Value> {
+    turn.head_tools.as_ref().filter(|_| !matches!(turn.tool_choice, ToolChoice::None | ToolChoice::Named { .. }))
+        .map(|tools| tools.iter().map(|tool| function_tool(tool, names)).collect())
 }
 
 /// Map `turn` onto a Chat Completions request body for `profile`.
@@ -319,13 +342,13 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     for item in &turn.items {
         match item {
             Item::Message { role: Role::System, content: parts } => {
-                messages.push(json!({"role":"system","content":content(parts, "system")?}));
+                messages.push(json!({"role":"system","content":content(parts, "system", names)?}));
             }
             Item::Message { role: Role::User, content: parts } => {
-                messages.push(json!({"role":"user","content":content(parts, "user")?}));
+                messages.push(json!({"role":"user","content":content(parts, "user", names)?}));
             }
             Item::Message { role: Role::Assistant, content: parts } => {
-                let added = content(parts, "assistant")?;
+                let added = content(parts, "assistant", names)?;
                 let message = current(&mut messages);
                 // The chat path joins parts by the family's rule and decides
                 // whether the family can carry assistant media.
@@ -351,7 +374,7 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
                 server_calls.push((id.clone(), input.clone()));
             }
             Item::ToolResult { call_id, content: parts, is_error } => {
-                let mut body = content(parts, "tool")?;
+                let mut body = content(parts, "tool", names)?;
                 // Chat has no error flag on tool results; the text says so.
                 if *is_error {
                     match &mut body {
@@ -389,16 +412,7 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     let mut body = json!({"model": profile.id, "messages": messages, "stream": true,
         "stream_options": {"include_usage": true}});
     if !turn.tools.is_empty() && turn.tool_choice != ToolChoice::None {
-        body["tools"] = Value::Array(turn.tools.iter().map(|tool| {
-            // Templates render tool JSON in key order (Jinja preserve_order):
-            // the conventional OpenAI order name, description, parameters.
-            let mut function = Map::new();
-            function.insert("name".into(), json!(names.wire(&tool.name)));
-            if let Some(description) = &tool.description { function.insert("description".into(), json!(description)); }
-            function.insert("parameters".into(), tool.parameters.clone());
-            if tool.strict { function.insert("strict".into(), json!(true)); }
-            json!({"type":"function","function":function})
-        }).collect());
+        body["tools"] = turn.tools.iter().map(|tool| function_tool(tool, names)).collect();
         body["tool_choice"] = match &turn.tool_choice {
             ToolChoice::Auto | ToolChoice::None => json!("auto"),
             ToolChoice::Required => json!("required"),
@@ -479,7 +493,7 @@ impl Engine {
         // The native chat builder is the authority for supported formats,
         // schema validity, tool selection and per-request grammar construction.
         let body = chat_body_with(turn, self.profile(), names, self.systems)?;
-        super::build_with_receipt(self.profile(), self.limits(), &HeaderMap::new(), body, receipt).map_err(rejection)
+        super::build_with_receipt(self.profile(), self.limits(), &HeaderMap::new(), body, head_tools(turn, names), receipt).map_err(rejection)
     }
 }
 
