@@ -61,6 +61,6 @@ pub trait Backend: Send + Sync + 'static {
 pub fn estimate_tokens(turn: &TurnRequest) -> u32 {
     let mut bytes = turn.system.as_ref().map_or(0, String::len);
     bytes += serde_json::to_string(&turn.items).map_or(0, |s| s.len());
-    bytes += serde_json::to_string(&turn.tools).map_or(0, |s| s.len());
+    bytes += serde_json::to_string(turn.head_tools.as_ref().unwrap_or(&turn.tools)).map_or(0, |s| s.len());
     u32::try_from(bytes.div_ceil(4)).unwrap_or(u32::MAX)
 }

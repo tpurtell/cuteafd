@@ -37,11 +37,7 @@ fn hashed(name: &str) -> String {
 
 impl WireNames {
     pub(super) fn new(turn: &TurnRequest) -> Self {
-        let mut names: Vec<&str> = turn.tools.iter().map(|t| t.name.as_str()).collect();
-        for item in &turn.items {
-            if let Item::ToolCall { name, .. } | Item::ServerToolCall { name, .. } = item { names.push(name); }
-        }
-        if let ToolChoice::Named { name } = &turn.tool_choice { names.push(name); }
+        let mut names = turn.tool_names();
         names.sort_unstable(); names.dedup();
         let local = |n: &str| n.rsplit('.').next().unwrap_or(n).to_string();
         let mut local_count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -85,11 +81,20 @@ pub(super) fn wire_name(name: &str) -> String {
     if legal(name) && !name.starts_with("cf_") { name.to_string() } else { hashed(name) }
 }
 fn role(role: Role) -> &'static str { match role { Role::User => "user", Role::Assistant => "assistant", Role::System => "system" } }
-fn parts(content: &[Part], flavor: Flavor) -> Result<Value, GatewayError> {
+/// What a chat upstream reads for a tool change: its definition is in `tools`.
+fn tool_change(part: &Part, names: &WireNames) -> Option<String> {
+    match part {
+        Part::ToolAdded { tool } => Some(format!("Tool \"{}\" is now available.\n", names.wire(&tool.name))),
+        Part::ToolRemoved { name } => Some(format!("Tool \"{}\" is no longer available.\n", names.wire(name))),
+        _ => None,
+    }
+}
+fn parts(content: &[Part], flavor: Flavor, names: &WireNames) -> Result<Value, GatewayError> {
     let mut out = Vec::new();
     for part in content {
         out.push(match part {
             Part::Text { text } => json!({"type":"text", "text":text}),
+            Part::ToolAdded { .. } | Part::ToolRemoved { .. } => json!({"type":"text", "text":tool_change(part, names)}),
             Part::Image { source, detail } => match flavor {
                 Flavor::OpenaiChat => {
                     let url = match source { ImageSource::Url { url } => url.clone(), ImageSource::Base64 { media_type, data } => format!("data:{media_type};base64,{data}") };
@@ -108,11 +113,10 @@ fn parts(content: &[Part], flavor: Flavor) -> Result<Value, GatewayError> {
     }
     Ok(Value::Array(out))
 }
-fn chat_content(content: &[Part]) -> Result<Value, GatewayError> {
-    if content.iter().all(|p| matches!(p, Part::Text { .. })) {
-        return Ok(json!(content.iter().filter_map(|p| if let Part::Text { text } = p { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("")));
-    }
-    parts(content, Flavor::OpenaiChat)
+fn chat_content(content: &[Part], names: &WireNames) -> Result<Value, GatewayError> {
+    let text = |part: &Part| if let Part::Text { text } = part { Some(text.clone()) } else { tool_change(part, names) };
+    if let Some(texts) = content.iter().map(text).collect::<Option<Vec<_>>>() { return Ok(json!(texts.join(""))); }
+    parts(content, Flavor::OpenaiChat, names)
 }
 fn assistant(messages: &mut Vec<Value>) -> &mut Value {
     if messages.last().is_none_or(|m| m["role"] != "assistant") {
@@ -132,14 +136,14 @@ fn chat(turn: &TurnRequest, config: &UpstreamConfig, names: &WireNames) -> Resul
     for item in &turn.items {
         match item {
             Item::Message { role: r, content } => {
-                let content = chat_content(content)?;
+                let content = chat_content(content, names)?;
                 if *r == Role::Assistant && messages.last().is_some_and(|m| m["role"] == "assistant" && m["content"].is_null()) {
                     assistant(&mut messages)["content"] = content;
                 } else { messages.push(json!({"role":role(*r),"content":content})); }
             }
             Item::Reasoning { text, .. } => { assistant(&mut messages)["reasoning_content"] = json!(text); }
             Item::ToolCall { id, name, arguments } => add_chat_call(&mut messages, id, &names.wire(name), arguments),
-            Item::ToolResult { call_id, content, .. } => messages.push(json!({"role":"tool","tool_call_id":call_id,"content":chat_content(content)?})),
+            Item::ToolResult { call_id, content, .. } => messages.push(json!({"role":"tool","tool_call_id":call_id,"content":chat_content(content, names)?})),
             Item::ServerToolCall { id, name, input } => add_chat_call(&mut messages, id, &names.wire(name), &input.to_string()),
             Item::ServerToolResult { call_id, output, .. } => messages.push(json!({"role":"tool","tool_call_id":call_id,"content":output.to_string()})),
         }
@@ -213,13 +217,17 @@ fn append_block(messages: &mut Vec<Value>, role: &str, block: Value) {
 fn anthropic(turn: &TurnRequest, config: &UpstreamConfig, names: &WireNames) -> Result<Value, GatewayError> {
     let mut messages = Vec::new();
     let mut system = turn.system.clone().unwrap_or_default();
+    // Tools a result loaded stay out of that server's prompt head too.
+    let mut loaded = std::collections::HashSet::new();
     for item in &turn.items {
         match item {
             Item::Message { role: Role::System, content } => {
                 for part in content { if let Part::Text { text } = part { if !system.is_empty() { system.push('\n'); } system.push_str(text); }
+                    // Its effect is in `tools`; here it would only move the system prompt.
+                    else if matches!(part, Part::ToolAdded { .. } | Part::ToolRemoved { .. }) {}
                     else { return Err(GatewayError::unsupported("non-text system content is not supported")); } }
             }
-            Item::Message { role, content } => for block in parts(content, Flavor::Anthropic)?.as_array().unwrap() { append_block(&mut messages, self::role(*role), block.clone()); },
+            Item::Message { role, content } => for block in parts(content, Flavor::Anthropic, names)?.as_array().unwrap() { append_block(&mut messages, self::role(*role), block.clone()); },
             Item::Reasoning { text, signature } => {
                 if let Some(data) = signature.as_ref().and_then(|s| s.strip_prefix("redacted:")) {
                     append_block(&mut messages,"assistant",json!({"type":"redacted_thinking","data":data}));
@@ -233,7 +241,17 @@ fn anthropic(turn: &TurnRequest, config: &UpstreamConfig, names: &WireNames) -> 
                 let input: Value = serde_json::from_str(arguments).map_err(|_| GatewayError::invalid("tool call arguments must be JSON"))?;
                 append_block(&mut messages, "assistant", json!({"type":"tool_use","id":id,"name":names.wire(name),"input":input}));
             }
-            Item::ToolResult { call_id, content, is_error } => append_block(&mut messages, "user", json!({"type":"tool_result","tool_use_id":call_id,"content":parts(content, Flavor::Anthropic)?,"is_error":is_error})),
+            Item::ToolResult { call_id, content, is_error } => {
+                let mut blocks = parts(content, Flavor::Anthropic, names)?;
+                for (part, block) in content.iter().zip(blocks.as_array_mut().into_iter().flatten()) {
+                    if let Part::ToolAdded { tool } = part {
+                        if !turn.tools.iter().any(|t| t.name == tool.name) { continue; }
+                        *block = json!({"type":"tool_reference","tool_name":names.wire(&tool.name)});
+                        loaded.insert(tool.name.as_str());
+                    }
+                }
+                append_block(&mut messages, "user", json!({"type":"tool_result","tool_use_id":call_id,"content":blocks,"is_error":is_error}));
+            }
             Item::ServerToolCall { id, name, input } => append_block(&mut messages, "assistant", json!({"type":"tool_use","id":id,"name":names.wire(name),"input":input})),
             Item::ServerToolResult { call_id, output, .. } => append_block(&mut messages, "user", json!({"type":"tool_result","tool_use_id":call_id,"content":output.to_string()})),
         }
@@ -245,6 +263,9 @@ fn anthropic(turn: &TurnRequest, config: &UpstreamConfig, names: &WireNames) -> 
         request["tools"] = json!(turn.tools.iter().map(|t| {
             let mut tool = json!({"name":names.wire(&t.name),"description":t.description.clone().unwrap_or_default(),"input_schema":t.parameters});
             if t.strict { tool["strict"] = json!(true); }
+            if loaded.contains(t.name.as_str()) && turn.head_tools.as_ref().is_some_and(|head| !head.iter().any(|h| h.name == t.name)) {
+                tool["defer_loading"] = json!(true);
+            }
             tool
         }).collect::<Vec<_>>());
         request["tool_choice"] = match &turn.tool_choice { ToolChoice::Auto => json!({"type":"auto"}), ToolChoice::None => json!({"type":"none"}),

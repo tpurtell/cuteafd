@@ -1050,11 +1050,21 @@ impl Built {
 /// free of side effects except claiming a benchmark probe.
 pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, body: Value)
     -> Result<Built, Rejection> {
-    build_with_receipt(profile, limits, headers, body, None)
+    build_with_receipt(profile, limits, headers, body, None, None)
 }
 
+/// Where a request body holds the tools its prompt head defines, while they
+/// are not the `tools` the model may call. Never read from a client.
+const HEAD_TOOLS: &str = "cuteafd_head_tools";
+
+/// `head_tools`, when given, is what the head of the prompt defines in place of
+/// the body's `tools`; parsers and grammars follow `tools`.
 fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, mut body: Value,
-    receipt: Option<Receipt>) -> Result<Built, Rejection> {
+    head_tools: Option<Value>, receipt: Option<Receipt>) -> Result<Built, Rejection> {
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove(HEAD_TOOLS);
+        fields.extend(head_tools.map(|tools| (HEAD_TOOLS.to_owned(), tools)));
+    }
     if matches!(profile.encoding, ModelEncoding::Ernie55Flash(_)) {
         ernie55_flash::prepare_request(&mut body).map_err(Rejection::bad)?;
     }
@@ -1102,6 +1112,14 @@ fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &ax
     })
 }
 
+/// Chat `tools` as the chat conversion reads them.
+fn head_definitions(tools: Value) -> Result<Vec<deepseek_recipe_core::tools::ToolDefinition>, Rejection> {
+    if tools.as_array().is_some_and(Vec::is_empty) { return Ok(Vec::new()); }
+    let request: ChatCompletionRequest = serde_json::from_value(json!({"model":"", "messages":[{"role":"user","content":""}], "tools":tools}))
+        .map_err(Rejection::bad)?;
+    Ok(request.convert(ConversionOptions::default()).map_err(Rejection::bad)?.conversation.tools)
+}
+
 fn build_shielded(
     profile: &ModelProfile,
     limits: NativeLimits,
@@ -1116,6 +1134,7 @@ fn build_shielded(
     } else {
         None
     };
+    let head_tools = body.as_object_mut().and_then(|fields| fields.remove(HEAD_TOOLS));
     let tekken = match &profile.encoding {
         ModelEncoding::Mistral(encoding) => encoding.tekken_settings(),
         _ => None,
@@ -1252,7 +1271,11 @@ fn build_shielded(
     // adapter below still validates it and owns tools and sampling options.
     let glm_request = match glm.map(|encoding| (encoding.thinking(&body), encoding)) {
         None => None,
-        Some((Ok(thinking), encoding)) => Some((encoding, body.clone(), thinking)),
+        Some((Ok(thinking), encoding)) => {
+            let mut raw = body.clone();
+            if let Some(tools) = &head_tools { raw["tools"] = tools.clone(); }
+            Some((encoding, raw, thinking))
+        }
         Some((Err(message), _)) => return Err(Rejection::bad(message)),
     };
     if !videos.is_empty() {
@@ -1438,19 +1461,29 @@ fn build_shielded(
         shield.response_format(&mut response_format, &profile.literal_tokens);
         true
     });
-    let prompt_tool_names: Vec<String> = if prompt_tools_shielded {
-        converted.conversation.tools.iter().map(|tool| shield.literal(&tool.name, &profile.literal_tokens)).collect()
-    } else {
-        converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect()
+    // The tools the head of the prompt defines.
+    let prompt_tools = match head_tools {
+        Some(tools) => {
+            let mut tools = head_definitions(tools)?;
+            if let Some(marker) = v41_image_escape.as_deref() {
+                deepseek::v41_turns::unescape_recipe_image_token_tools(&mut tools, marker);
+            }
+            tools
+        }
+        None => converted.conversation.tools.clone(),
     };
+    let prompt_tools_offered = !prompt_tools.is_empty()
+        && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
+    let prompt_tool_names: Vec<String> = prompt_tools.iter().map(|tool| {
+        if prompt_tools_shielded { shield.literal(&tool.name, &profile.literal_tokens) } else { tool.name.clone() }
+    }).collect();
     let prompt_selected_name = selection.name().map(|name| {
         if prompt_tools_shielded { shield.literal(name, &profile.literal_tokens) } else { name.to_owned() }
     });
     let (prompt, image_sources, processor) = match glm_request {
         Some((Templated::Ergo(encoding), raw, thinking)) => {
             let offered = tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
-            let tool_names = if offered { converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>() }
-                else { Vec::new() };
+            let tool_names = if prompt_tools_offered { prompt_tool_names } else { Vec::new() };
             let prompt = encoding.render_literals(&raw, thinking.enabled, &tool_names,
                 &mut |text| shield.literal(text, &profile.literal_tokens)).map_err(Rejection::bad)?;
             let parser = ergo::ErgoOutputParser::with_stream_args(ergo::ErgoParserOptions {
@@ -1481,7 +1514,7 @@ fn build_shielded(
         }
         Some((Templated::Qwen4Moe(encoding), raw, thinking)) => {
             let mut options = qwen4_moe::Options::from_chat(&raw).map_err(Rejection::bad)?;
-            if tools_declared && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None {
+            if prompt_tools_offered {
                 options.tools = raw["tools"].as_array().map(|list| list.iter()
                     .filter(|t| selection.name().is_none_or(|n| t["function"]["name"] == n)).cloned().collect());
             }
@@ -1496,7 +1529,8 @@ fn build_shielded(
                 direct_literals = Some(spans);
                 prompt
             };
-            let permitted = options.tools.iter().flatten().filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned)).collect();
+            let permitted = if tools_offered { converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() }
+                else { Vec::new() };
             let outcomes = tool_constraints
                 .as_ref()
                 .map(|constraints| constraints.outcomes().clone())
@@ -1536,8 +1570,7 @@ fn build_shielded(
             };
             let options = glm5::GlmPromptOptions {
                 thinking: thinking.enabled, reasoning_effort: None, tool_choice, response_format,
-                tool_names: if tools_offered { converted.conversation.tools.iter().map(|tool| tool.name.clone()).collect() }
-                    else { Vec::new() },
+                tool_names: if prompt_tools_offered { prompt_tool_names } else { Vec::new() },
             };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render_literals(&raw, &options, &mut |text| shield.literal(text, &profile.literal_tokens))
@@ -1732,6 +1765,7 @@ fn build_shielded(
                     .with_stop_policy(stop_policy, processor_stops.clone())
                     .with_finish_detail(finish_detail.clone())))
             } else {
+            converted.conversation.tools = prompt_tools;
             if !v41_isolated {
                 shield.tool_definitions(&mut converted.conversation.tools, &profile.literal_tokens);
             }
@@ -2149,7 +2183,7 @@ async fn chat(ChatReceipt(receipt): ChatReceipt, State(state): State<NativeState
             usage.cache_session(key);
         }
     }
-    let built = match build_with_receipt(&state.profile, state.limits, &headers, body, receipt) {
+    let built = match build_with_receipt(&state.profile, state.limits, &headers, body, None, receipt) {
         Ok(built) => built,
         Err(rejection) => return rejection.into_response(),
     };

@@ -37,6 +37,10 @@ pub enum Part {
     /// A document/file the backend cannot read natively; front ends may
     /// flatten it to text first.
     File { name: Option<String>, media_type: Option<String>, data: String },
+    /// From here on the model may call `tool`, as defined here.
+    ToolAdded { tool: ToolSpec },
+    /// From here on the model may no longer call the tool.
+    ToolRemoved { name: String },
 }
 
 impl Part {
@@ -144,7 +148,13 @@ pub struct TurnRequest {
     pub model: String,
     pub system: Option<String>,
     pub items: Vec<Item>,
+    /// The tools the model may call now.
     pub tools: Vec<ToolSpec>,
+    /// The tools the head of the prompt defines, when those are not `tools`:
+    /// the conversation adds and removes others with [`Part::ToolAdded`] and
+    /// [`Part::ToolRemoved`], so the head stays the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_tools: Option<Vec<ToolSpec>>,
     pub tool_choice: ToolChoice,
     pub parallel_tool_calls: Option<bool>,
     pub max_output_tokens: Option<u32>,
@@ -172,6 +182,37 @@ pub struct TurnRequest {
     /// Requested provider scheduling tier.
     #[serde(default)]
     pub service_tier: Option<String>,
+}
+
+impl TurnRequest {
+    /// Offer `tool` from the start of the conversation.
+    pub fn offer(&mut self, tool: ToolSpec) {
+        if let Some(head) = &mut self.head_tools { head.push(tool.clone()); }
+        self.tools.push(tool);
+    }
+    /// Stop offering the tool, from the start of the conversation.
+    pub fn withdraw(&mut self, name: &str) {
+        if let Some(head) = &mut self.head_tools { head.retain(|tool| tool.name != name); }
+        self.tools.retain(|tool| tool.name != name);
+    }
+    /// Every tool name the turn holds, in a fixed order and with repeats.
+    pub fn tool_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.tools.iter().map(|tool| tool.name.as_str()).collect();
+        for item in &self.items {
+            if let Item::ToolCall { name, .. } | Item::ServerToolCall { name, .. } = item { names.push(name); }
+        }
+        if let ToolChoice::Named { name } = &self.tool_choice { names.push(name); }
+        names.extend(self.head_tools.iter().flatten().map(|tool| tool.name.as_str()));
+        for item in &self.items {
+            let (Item::Message { content, .. } | Item::ToolResult { content, .. }) = item else { continue };
+            names.extend(content.iter().filter_map(|part| match part {
+                Part::ToolAdded { tool } => Some(tool.name.as_str()),
+                Part::ToolRemoved { name } => Some(name.as_str()),
+                _ => None,
+            }));
+        }
+        names
+    }
 }
 
 pub use crate::usage::UsageHandle;

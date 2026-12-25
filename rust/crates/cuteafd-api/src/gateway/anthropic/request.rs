@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 
@@ -42,7 +44,7 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
         .get("messages")
         .and_then(Value::as_array)
         .ok_or_else(|| GatewayError::invalid("messages must be an array"))?;
-    let mut changes = Vec::new();
+    let mut tools = Tools::declared(field(value, "tools"), messages)?;
     for message in messages {
         let role = match string(message, "role")?.as_str() {
             "user" => Role::User,
@@ -70,15 +72,19 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
         let mut pending = Vec::new();
         for block in blocks {
             let item = match string(block, "type")?.as_str() {
-                "tool_use" => Some(Item::ToolCall {
-                    id: string(block, "id")?,
-                    name: string(block, "name")?,
-                    arguments: object(block, "input")?.to_string(),
-                }),
+                "tool_use" => {
+                    let name = string(block, "name")?;
+                    tools.called.insert(name.clone());
+                    Some(Item::ToolCall {
+                        id: string(block, "id")?,
+                        name,
+                        arguments: object(block, "input")?.to_string(),
+                    })
+                }
                 "tool_result" => Some(Item::ToolResult {
                     call_id: string(block, "tool_use_id")?,
                     content: field(block, "content")
-                        .map(parts)
+                        .map(|content| tools.result(content))
                         .transpose()?
                         .unwrap_or_default(),
                     is_error: boolean(block, "is_error")?.unwrap_or(false),
@@ -105,7 +111,7 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
                     output: search_output(block.get("content").unwrap_or(&Value::Null)),
                 }),
                 "tool_addition" | "tool_removal" => {
-                    changes.push(block);
+                    pending.extend(tools.change(block)?);
                     None
                 }
                 _ => {
@@ -130,15 +136,7 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
             });
         }
     }
-    if let Some(tools) = field(value, "tools") {
-        for tool in tools
-            .as_array()
-            .ok_or_else(|| GatewayError::invalid("tools must be an array"))?
-        {
-            add_tool(&mut turn, tool)?;
-        }
-    }
-    change_tools(&mut turn, &changes)?;
+    tools.finish(&mut turn);
     if let Some(choice) = field(value, "tool_choice") {
         turn.tool_choice = match string(choice, "type")?.as_str() {
             "auto" => ToolChoice::Auto,
@@ -186,12 +184,71 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
 
 const ONE_SEARCH: &str = "only one hosted web search tool is supported";
 
-/// Add one entry of `tools` to what the model is offered.
-fn add_tool(turn: &mut TurnRequest, tool: &Value) -> Result<(), GatewayError> {
-    let kind = optional_string(tool, "type")?.unwrap_or_else(|| "custom".into());
-    let kind = kind.as_str();
-    if kind.starts_with("web_search_") {
-        if turn.hosted.web_search.is_some() {
+/// The tools of a conversation, followed through its messages. The model finds
+/// a definition in the head of the prompt when `tools` offers it from the start
+/// and otherwise where the conversation adds it, so that adding one leaves
+/// everything before it, and its place in the prefix cache, as it was.
+#[derive(Default)]
+struct Tools {
+    /// Every definition known so far, in `tools` order; the latest of a name.
+    known: Vec<ToolSpec>,
+    /// Names the model may call at this point.
+    active: HashSet<String>,
+    /// `tools` without the entries marked `defer_loading`.
+    head: Vec<ToolSpec>,
+    /// Whether any definition is marked `defer_loading`. Without one, a
+    /// `tool_reference` in a tool result says nothing new and is skipped.
+    deferring: bool,
+    /// Names called so far.
+    called: HashSet<String>,
+    /// Names a tool result loaded before the model ever called them.
+    loaded: HashSet<String>,
+    /// The first definition the conversation added.
+    first: Option<ToolSpec>,
+    search: Option<WebSearchSpec>,
+    /// Hosted searches taken out of the one active slot, kept for a later reference.
+    searches: Vec<WebSearchSpec>,
+}
+
+impl Tools {
+    fn declared(tools: Option<&Value>, messages: &[Value]) -> Result<Self, GatewayError> {
+        let mut out = Self::default();
+        let Some(tools) = tools else { return Ok(out) };
+        let tools = tools
+            .as_array()
+            .ok_or_else(|| GatewayError::invalid("tools must be an array"))?;
+        let mut deferred = 0;
+        for tool in tools {
+            let defer = boolean(tool, "defer_loading")?.unwrap_or(false);
+            deferred += usize::from(defer);
+            let Some(spec) = out.define(tool)? else { continue };
+            if !defer {
+                out.active.insert(spec.name.clone());
+                out.head.push(spec.clone());
+            }
+            out.known.push(spec);
+        }
+        out.deferring = deferred > 0;
+        let adds = |message: &Value| {
+            let blocks = message["content"].as_array().into_iter().flatten();
+            blocks.into_iter().any(|block| block["type"] == "tool_addition")
+        };
+        if deferred > 0 && deferred == tools.len() && !messages.iter().any(adds) {
+            return Err(GatewayError::invalid(
+                "At least one tool must have defer_loading=false. All tools cannot be deferred.",
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Read one definition: a client tool, or `None` for a hosted search, which
+    /// takes the active slot.
+    fn define(&mut self, tool: &Value) -> Result<Option<ToolSpec>, GatewayError> {
+        let kind = optional_string(tool, "type")?.unwrap_or_else(|| "custom".into());
+        if !kind.starts_with("web_search_") {
+            return client_tool(tool, &kind).map(Some);
+        }
+        if self.search.is_some() {
             return Err(GatewayError::invalid(ONE_SEARCH));
         }
         let allowed_domains = strings(tool, "allowed_domains")?;
@@ -201,15 +258,130 @@ fn add_tool(turn: &mut TurnRequest, tool: &Value) -> Result<(), GatewayError> {
                 "web search accepts allowed_domains or blocked_domains, not both",
             ));
         }
-        turn.hosted.web_search = Some(WebSearchSpec {
+        self.search = Some(WebSearchSpec {
             name: string(tool, "name")?,
             max_uses: number(tool, "max_uses")?,
             allowed_domains,
             blocked_domains,
             user_location: field(tool, "user_location").cloned(),
         });
-        return Ok(());
+        Ok(None)
     }
+
+    /// Offer `tool` from this point on.
+    fn add(&mut self, tool: ToolSpec) -> Part {
+        self.active.insert(tool.name.clone());
+        self.first.get_or_insert_with(|| tool.clone());
+        Part::ToolAdded { tool }
+    }
+
+    /// Tool result content, with the definition of each tool it loads.
+    fn result(&mut self, content: &Value) -> Result<Vec<Part>, GatewayError> {
+        let Some(blocks) = content.as_array().filter(|_| self.deferring) else {
+            return parts(content);
+        };
+        let mut out = Vec::new();
+        for block in blocks {
+            if block["type"] != "tool_reference" {
+                out.extend(part(block)?);
+                continue;
+            }
+            let name = string(block, "tool_name")?;
+            if let Some(tool) = self.known.iter().find(|tool| tool.name == name).cloned() {
+                if !self.called.contains(&name) {
+                    self.loaded.insert(name);
+                }
+                out.push(self.add(tool));
+            } else if self.search.as_ref().is_none_or(|search| search.name != name) {
+                return Err(GatewayError::invalid(format!(
+                    "Tool reference '{name}' not found in available tools"
+                )));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Apply one `tool_addition` or `tool_removal` block. The part, if any,
+    /// tells the model; a hosted search changes the head of the prompt instead.
+    fn change(&mut self, change: &Value) -> Result<Option<Part>, GatewayError> {
+        let tool = object(change, "tool")?;
+        let add = change["type"] == "tool_addition";
+        match string(&tool, "type")?.as_str() {
+            "tool_definition" if add => {
+                let definition = object(&tool, "definition")?;
+                let name = string(&definition, "name")?;
+                self.search.take_if(|search| search.name == name);
+                self.searches.retain(|search| search.name != name);
+                let at = self.known.iter().position(|tool| tool.name == name);
+                let Some(spec) = self.define(&definition)? else {
+                    let replaced = at.map(|at| self.known.remove(at).name);
+                    return Ok(replaced.filter(|name| self.active.remove(name)).map(|name| Part::ToolRemoved { name }));
+                };
+                let same = at.is_some_and(|at| self.known[at] == spec);
+                match at {
+                    Some(at) => self.known[at] = spec.clone(),
+                    None => self.known.push(spec.clone()),
+                }
+                if boolean(&definition, "defer_loading")?.unwrap_or(false) {
+                    self.deferring = true;
+                    return Ok(self.active.remove(&name).then_some(Part::ToolRemoved { name }));
+                }
+                Ok((!same || !self.active.contains(&name)).then(|| self.add(spec)))
+            }
+            "tool_reference" => {
+                let name = string(&tool, "name")?;
+                if let Some(at) = self.searches.iter().position(|search| search.name == name) {
+                    if add {
+                        if self.search.is_some() {
+                            return Err(GatewayError::invalid(ONE_SEARCH));
+                        }
+                        self.search = Some(self.searches.remove(at));
+                    }
+                    return Ok(None);
+                }
+                if self.search.as_ref().is_some_and(|search| search.name == name) {
+                    if !add {
+                        self.searches.extend(self.search.take());
+                    }
+                    return Ok(None);
+                }
+                let Some(spec) = self.known.iter().find(|tool| tool.name == name).cloned() else {
+                    return Err(GatewayError::invalid(format!(
+                        "tool reference '{name}' is not declared in tools"
+                    )));
+                };
+                if add {
+                    return Ok((!self.active.contains(&name)).then(|| self.add(spec)));
+                }
+                Ok(self.active.remove(&name).then_some(Part::ToolRemoved { name }))
+            }
+            kind => Err(GatewayError::unsupported(format!(
+                "{} of a {kind} is not supported",
+                string(change, "type")?
+            ))),
+        }
+    }
+
+    /// What the model is offered at the end of the conversation.
+    fn finish(self, turn: &mut TurnRequest) {
+        let Self { known, active, mut head, loaded, first, search, .. } = self;
+        turn.tools = known.into_iter().filter(|tool| active.contains(&tool.name)).collect();
+        // Claude Code may drop the mark of a tool it has loaded. The result that
+        // loaded it still says where its definition belongs.
+        if head.iter().any(|tool| !loaded.contains(&tool.name)) || search.is_some() {
+            head.retain(|tool| !loaded.contains(&tool.name));
+        }
+        // Templates explain how to call a tool only next to a definition.
+        if head.is_empty() && search.is_none() {
+            head.extend(first);
+        }
+        turn.head_tools = (head != turn.tools).then_some(head);
+        turn.hosted.web_search = search;
+    }
+}
+
+/// Read the definition of a tool the client runs.
+fn client_tool(tool: &Value, kind: &str) -> Result<ToolSpec, GatewayError> {
     let mut parameters = if kind == "custom" {
         object(tool, "input_schema")?
     } else {
@@ -238,78 +410,12 @@ fn add_tool(turn: &mut TurnRequest, tool: &Value) -> Result<(), GatewayError> {
         let details = format!("Display: {width}x{height} pixels; display_number={display:?}; enable_zoom={zoom}. Coordinates are [x,y] pixels.");
         description = Some(format!("{} {details}", description.unwrap_or_default()));
     }
-    turn.tools.push(ToolSpec {
+    Ok(ToolSpec {
         name: string(tool, "name")?,
         description,
         parameters,
         strict: boolean(tool, "strict")?.unwrap_or(false),
-    });
-    Ok(())
-}
-
-/// Apply the conversation's `tool_addition` and `tool_removal` blocks in order:
-/// the model is offered the tools as they stand at its end.
-fn change_tools(turn: &mut TurnRequest, changes: &[&Value]) -> Result<(), GatewayError> {
-    let mut withdrawn = std::collections::HashSet::new();
-    // Hosted searches taken out of the one active slot, kept for a later reference.
-    let mut searches: Vec<WebSearchSpec> = Vec::new();
-    for change in changes {
-        let tool = object(change, "tool")?;
-        let add = change["type"] == "tool_addition";
-        let name = match string(&tool, "type")?.as_str() {
-            "tool_definition" if add => {
-                let definition = object(&tool, "definition")?;
-                let name = string(&definition, "name")?;
-                turn.hosted.web_search.take_if(|search| search.name == name);
-                searches.retain(|search| search.name != name);
-                let known = turn.tools.iter().position(|tool| tool.name == name);
-                let count = turn.tools.len();
-                add_tool(turn, &definition)?;
-                if let Some(known) = known {
-                    if turn.tools.len() > count {
-                        turn.tools.swap_remove(known);
-                    } else {
-                        turn.tools.remove(known);
-                    }
-                }
-                name
-            }
-            "tool_reference" => {
-                let name = string(&tool, "name")?;
-                let active = &mut turn.hosted.web_search;
-                if let Some(at) = searches.iter().position(|search| search.name == name) {
-                    if add {
-                        if active.is_some() {
-                            return Err(GatewayError::invalid(ONE_SEARCH));
-                        }
-                        *active = Some(searches.remove(at));
-                    }
-                } else if active.as_ref().is_some_and(|search| search.name == name) {
-                    if !add {
-                        searches.extend(active.take());
-                    }
-                } else if !turn.tools.iter().any(|tool| tool.name == name) {
-                    return Err(GatewayError::invalid(format!(
-                        "tool reference '{name}' is not declared in tools"
-                    )));
-                }
-                name
-            }
-            kind => {
-                return Err(GatewayError::unsupported(format!(
-                    "{} of a {kind} is not supported",
-                    string(change, "type")?
-                )))
-            }
-        };
-        if add {
-            withdrawn.remove(&name);
-        } else {
-            withdrawn.insert(name);
-        }
-    }
-    turn.tools.retain(|tool| !withdrawn.contains(&tool.name));
-    Ok(())
+    })
 }
 
 /// An optional field: JSON `null` is the same as leaving it out.
@@ -483,8 +589,8 @@ fn part(block: &Value) -> Result<Vec<Part>, GatewayError> {
                 "content block {kind} is not supported"
             )));
         }
-        // Forward-compatible content such as container_upload/tool_reference is
-        // not executable input. Preserve readable text if provided, otherwise skip.
+        // Forward-compatible content such as container_upload is not
+        // executable input. Preserve readable text if provided, otherwise skip.
         _ => block
             .get("text")
             .and_then(Value::as_str)

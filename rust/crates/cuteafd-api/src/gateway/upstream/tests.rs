@@ -531,3 +531,27 @@ fn ignore_eos_and_min_tokens_forward_to_openai_and_refuse_anthropic_upstream() {
     turn.sampling.min_tokens = Some(0);
     assert!(anthropic.map_request(&turn).is_ok());
 }
+
+#[test]
+fn loaded_tools_map_to_each_upstream() {
+    let tool = |name: &str| ToolSpec { name: name.into(), description: None, parameters: json!({"type":"object"}), strict: false };
+    let mut turn = turn();
+    turn.tools = vec![tool("find"), tool("weather")];
+    turn.head_tools = Some(vec![tool("find"), tool("gone")]);
+    turn.items.extend([
+        Item::ToolCall { id: "c".into(), name: "find".into(), arguments: "{}".into() },
+        Item::ToolResult { call_id: "c".into(), content: vec![Part::ToolAdded { tool: tool("weather") }], is_error: false },
+        Item::Message { role: Role::System, content: vec![Part::ToolRemoved { name: "gone".into() }] },
+    ]);
+    let request = backend(Flavor::Anthropic).map_request(&turn).unwrap();
+    let result = request["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["content"][0]["content"], json!([{"type":"tool_reference","tool_name":"weather"}]));
+    assert_eq!(request["tools"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["defer_loading"] == true)).collect::<Vec<_>>(),
+        [("find", false), ("weather", true)]);
+    assert!(request.get("system").is_none());
+    let request = backend(Flavor::OpenaiChat).map_request(&turn).unwrap();
+    let messages = request["messages"].as_array().unwrap();
+    assert_eq!(messages[messages.len() - 2]["content"], "Tool \"weather\" is now available.\n");
+    assert_eq!(messages[messages.len() - 1]["content"], "Tool \"gone\" is no longer available.\n");
+    assert_eq!(request["tools"].as_array().unwrap().len(), 2);
+}

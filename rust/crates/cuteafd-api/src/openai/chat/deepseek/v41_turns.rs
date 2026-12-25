@@ -45,6 +45,8 @@ use deepseek_recipe_encoding::v4::{
 use deepseek_recipe_encoding::{PromptEncoding, RenderedPrompt};
 use serde_json::Value;
 
+use crate::openai::HEAD_TOOLS;
+
 /// The 1214 checkpoint: drop-completed history plus `_Prompt`/`tokenize_prompt` isolation.
 pub const V41_1214_MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
 /// The checkpoint whose own encoding introduced the turn-scoped rule.
@@ -275,7 +277,7 @@ pub struct IsolatedPrompt {
 /// substring.
 pub(crate) fn escape_recipe_image_token(body: &mut Value) -> Option<String> {
     let present = body.get("messages").is_some_and(|v| value_contains(v, IMAGE_SPECIAL_TOKEN))
-        || body.get("tools").is_some_and(|v| value_contains(v, IMAGE_SPECIAL_TOKEN));
+        || ["tools", HEAD_TOOLS].iter().any(|key| body.get(key).is_some_and(|v| value_contains(v, IMAGE_SPECIAL_TOKEN)));
     if !present {
         return None;
     }
@@ -309,8 +311,8 @@ pub(crate) fn escape_recipe_image_token(body: &mut Value) -> Option<String> {
             }
         }
     }
-    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
-        for tool in tools {
+    for key in ["tools", HEAD_TOOLS] {
+        for tool in body.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
             if let Some(function) = tool.get_mut("function") {
                 for field in ["description", "parameters"] {
                     if let Some(value) = function.get_mut(field) {

@@ -106,9 +106,16 @@ reports only that server's status, without the numbers.
 - A response the engine aborts ends in an error, never in `end_turn`.
 - A PDF or another document the server cannot read becomes a short note to the
   model that says so; the rest of the conversation runs.
-- `tool_addition` and `tool_removal` blocks take effect for the next response.
-  Changing the tools changes the start of the prompt, so that turn misses the
-  prefix cache.
+- A tool with `defer_loading: true` stays out of the prompt until a
+  `tool_reference` in a tool result names it. Its definition then stands at that
+  place, so everything before it stays in the prefix cache, and grammars for
+  `strict` tools know it from that response on. Claude Code's ToolSearch works
+  this way. The server-side `tool_search_tool_*` types are not supported.
+- `tool_addition` and `tool_removal` blocks work the same way: the model reads the
+  change where the block is. Adding or removing the hosted web search still
+  changes the start of the prompt, so that turn misses the prefix cache.
+- A chat upstream behind `cuteafd gateway` gets loaded tools in its normal tool
+  list.
 
 **Browser sockets.** A Responses or Realtime WebSocket opened from a web
 page of another origin is refused unless it carries the key or the origin is
