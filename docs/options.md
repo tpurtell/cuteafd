@@ -1946,7 +1946,9 @@ step sizes:
 
 - The routed experts run INT8 in steps of more than 128 rows and exact A16 arithmetic in shorter ones. Beside INT8
   decode, prefill steps of up to 64 rows run the INT8 decode programs and all wider ones the INT8 prefill programs
-  ([how a step picks its program](#fitq-int8-decode)).
+  ([how a step picks its program](#fitq-int8-decode)). FITQ 2.0 routed-expert INT8 prefill programs (#1062) also select
+  between FP16 and scaled-INT10 (`s10`) gate-projection arithmetic by bitrate pair and exported capacity, so the last
+  BF16 bit can differ across step capacities (each capacity matches its own CPU reference).
 - The dense core of the `k8-compact` and `k6-compact` views runs INT8 in every prefill step. A step too small to
   fill the GPU adds up the same products in another order, which changes the last bits.
 
