@@ -84,7 +84,7 @@ fn engram_gather_timeout(cause: anyhow::Error) -> anyhow::Error {
 }
 
 /// Request-owned early Engram I/O wave spanning all Engram layers in one unit.
-/// Background gather + FP8->BF16 decode runs overlapped with GPU layers; dropping
+/// Background gather (and FP8->BF16 decode) runs overlapped with GPU layers; dropping
 /// the wave cancels any unconsumed tickets and returns their pinned staging slots.
 pub struct Hy4EngramWave {
     tables: Arc<Vec<Arc<Hy4EngramTable>>>,
@@ -489,7 +489,7 @@ impl Hy4EngramHost {
     }
 
     /// Hash all Engram layers in `layer_span` from forked rolling histories (never mutating
-    /// committed tails) and submit background gather + FP8->BF16 decode into pinned staging
+    /// committed tails) and submit background gather (and FP8->BF16 decode) into pinned staging
     /// immediately so execution overlaps with GPU layers.
     pub fn begin_wave(
         &self,
@@ -564,7 +564,7 @@ impl Hy4EngramHost {
                 continue;
             }
             tracing::info!(
-                table = %format!("hy4_engram.{}.fp8_strided", self.layer_ids[idx]),
+                table = %table.stats_name(),
                 layer = self.layer_ids[idx],
                 event,
                 cache_hit_rows = d.cache_hit_rows,
@@ -1028,6 +1028,71 @@ mod tests {
         let a = pack_kv_b_absorbed(&row_major, heads, nope, v_dim, kv_lora)?;
         let b = pack_kv_b_absorbed_from_transposed(&col_major, heads, nope, v_dim, kv_lora)?;
         assert_eq!(a, b);
+        Ok(())
+    }
+
+    /// The rows on the card, read back, against the F32 reference's lookup: in one wave with prefill priority and
+    /// in four waves with decode priority.
+    #[test]
+    #[ignore = "requires a card, CUTEAFD_NATIVE_LIB and the vendor's Hy4.1-flash as CUTEAFD_SNAPSHOT"]
+    fn bf16_rows_reach_the_card_bit_for_bit() -> Result<()> {
+        use crate::shared::{memory::device::Stream, token_table::{enqueue as enqueue_table_h2d, CopyPlane}};
+        use cuteafd_loader_hy4::families::hy4_flash::second_source::test_fixture::{f32_digest, reference_tokens, REFERENCE_ROWS};
+        use std::env;
+        const WAVE: usize = 256;
+        let checkpoint = Checkpoint::open_view(&CheckpointView::select(env::var("CUTEAFD_SNAPSHOT")?.as_ref(), CoreView::Original)?)?;
+        let cfg = Hy4FlashConfig::from_hf(&checkpoint.config)?;
+        ensure!(!cfg.engram_fp8_embedding, "not a model with BF16 rows");
+        // SAFETY: operator-supplied linked build for this family.
+        let library = unsafe { NativeLibrary::load_for_experts(env::var("CUTEAFD_NATIVE_LIB")?, cuteafd_core::ExpertGeometry::HY4_FLASH)? };
+        library.cuda_set_device(0)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        // SAFETY: the vendor's files are not written while the test runs.
+        let host = unsafe { Hy4EngramHost::open(&library, &checkpoint, &cfg, WAVE, 1, WAVE / 4)? };
+        let raw = Allocation::new(device, WAVE * ENGRAM_DECODED_TOKEN_BYTES, Tag::workspace("test/hy4f-engram"))?;
+        // Every layer's rows for `tokens` in waves of `step`, as the engine copies them.
+        let on_card = |tokens: &[u32], step: usize, priority: ReadPriority| -> Result<BTreeMap<usize, Vec<u8>>> {
+            let mut out: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+            let mut tail = [cfg.engram_pad_id; 2];
+            for part in tokens.chunks(step) {
+                let mut wave = host.begin_wave(&(0..cfg.layers), &[(tail, part)], priority)?;
+                for &layer in &cfg.engram_layers {
+                    let (mut lease, bytes, _) = wave.take_layer(layer)?;
+                    ensure!(bytes == part.len() * ENGRAM_DECODED_TOKEN_BYTES);
+                    let pinned = lease.slot_mut().context("empty lease")?;
+                    // SAFETY: the lease is retained until its copy is done, and the stream is drained before the plane is read.
+                    unsafe {
+                        enqueue_table_h2d(&library, pinned.bytes.buffer(),
+                            &[CopyPlane { destination: raw.buffer, offset: 0, bytes }], stream.raw)?;
+                        pinned.bytes.copied_on(stream.raw)?;
+                    }
+                    wave.retain_copy(lease);
+                    stream.drain()?;
+                    let mut read = vec![0; bytes];
+                    library.copy_d2h_quiescent(&mut read, raw.buffer)?;
+                    out.entry(layer).or_default().extend(read);
+                }
+                tail = [part[part.len() - 2], part[part.len() - 1]];
+            }
+            host.drain()?;
+            Ok(out)
+        };
+        let tokens = reference_tokens();
+        for (case, step, priority) in [
+            ("one wave, prefill priority", WAVE, ReadPriority::Prefill),
+            ("four waves, decode priority", WAVE / 4, ReadPriority::Decode),
+        ] {
+            let rows = on_card(&tokens, step, priority)?;
+            let mut changed = tokens.clone();
+            changed[WAVE - 1] ^= 1;
+            let other = on_card(&changed, step, priority)?;
+            for (layer, reference) in REFERENCE_ROWS {
+                assert_eq!(f32_digest(&rows[&layer]), reference, "{case}, layer {layer}");
+                assert_ne!(f32_digest(&other[&layer]), reference, "{case}, layer {layer}: another last token");
+                println!("{case}, layer {layer}: {} bytes on the card equal the reference", rows[&layer].len());
+            }
+        }
         Ok(())
     }
 
