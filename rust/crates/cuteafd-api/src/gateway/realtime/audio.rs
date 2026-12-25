@@ -75,6 +75,40 @@ pub trait Synthesizer: Send + Sync {
     ) -> BoxFuture<'static, Result<AudioChunkStream, GatewayError>>;
 }
 
+/// Wrap a bounded `mpsc::Receiver` of [`AudioChunk`] items into an
+/// [`AudioChunkStream`], invoking `on_drop` synchronously if the stream is
+/// dropped (including before its first poll, e.g. on barge-in or disconnect).
+pub fn audio_chunk_stream_from_receiver(
+    mut rx: tokio::sync::mpsc::Receiver<Result<AudioChunk, GatewayError>>,
+    on_drop: impl FnOnce() + Send + 'static,
+) -> AudioChunkStream {
+    struct DropHook<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for DropHook<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+    let hook = DropHook(Some(on_drop));
+    let stream = async_stream::stream! {
+        let _hook = hook;
+        while let Some(item) = rx.recv().await {
+            yield item;
+        }
+    };
+    Box::pin(stream)
+}
+
+/// Pull the next item from an [`AudioChunkStream`] (convenience helper for
+/// downstream crates that do not depend on `futures` directly).
+pub async fn next_audio_chunk(
+    stream: &mut AudioChunkStream,
+) -> Option<Result<AudioChunk, GatewayError>> {
+    use futures::StreamExt;
+    stream.next().await
+}
+
 /// Map OpenAI's `[0.0, 1.0]` VAD threshold wire value onto a calibrated
 /// linear RMS amplitude via a log-dBFS curve:
 /// - `0.0 -> -60 dBFS (0.00100 RMS)`
@@ -840,5 +874,28 @@ mod tests {
             let err = decode(&STANDARD.encode(&oversized), format).unwrap_err();
             assert_eq!(err.code.as_deref(), Some(AUDIO_BUFFER_LIMIT_EXCEEDED));
         }
+    }
+
+    #[test]
+    fn audio_chunk_stream_drop_hook_runs_when_dropped_before_first_poll() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_c = dropped.clone();
+        let stream = audio_chunk_stream_from_receiver(rx, move || {
+            dropped_c.store(true, Ordering::SeqCst);
+        });
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(!tx.is_closed());
+        // Drop without ever polling the stream!
+        drop(stream);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "on_drop callback must fire even when AudioChunkStream is dropped before its first poll"
+        );
+        assert!(tx.is_closed());
     }
 }

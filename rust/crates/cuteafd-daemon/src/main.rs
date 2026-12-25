@@ -2093,7 +2093,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
     let mut _sidecar_turn_guard = None;
     let mut _sidecar_lfm3_runtime = None;
     let mut _sidecar_asr_runtime = None;
-    let mut _sidecar_tts_runtime = None;
+    let mut sidecar_tts_runtime = None;
     let mut _sidecar_registration = None;
     if let Some((api, primary_is_lfm3)) = command_api_args(&command) {
         let sidecar = &api.sidecar;
@@ -2155,7 +2155,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                 .with_gpu_turn(gpu_turn);
                 let running = cuteafd_sidecar_tts::serve::spawn_in_process_tts_sidecar(spec).await?;
                 entries.push(running.entry());
-                _sidecar_tts_runtime = Some(running);
+                sidecar_tts_runtime = Some(running);
             }
             if !entries.is_empty() {
                 let guard = shared::api::install_process_sidecars(entries)?;
@@ -2163,7 +2163,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             }
         }
     }
-    match command {
+    let result = match command {
         Commands::Serve(_) | Commands::Golden(_) => unreachable!("resolved to a family command above"),
         Commands::Gateway(args) => commands::gateway::run(args).await,
         Commands::Usage(args) => commands::usage::run(args).await,
@@ -2259,7 +2259,12 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         Commands::BenchRdmaRing(args) => run_bench_rdma_ring(args),
         Commands::BenchRemoteArena(args) => run_bench_remote_arena(args),
         Commands::TransportCapabilities(args) => run_transport_capabilities(args),
+    };
+    drop(_sidecar_registration);
+    if let Some(tts) = sidecar_tts_runtime.take() {
+        tts.shutdown().await;
     }
+    result
 }
 
 pub(crate) fn command_probe(program: &str, args: &[&str]) -> Probe {

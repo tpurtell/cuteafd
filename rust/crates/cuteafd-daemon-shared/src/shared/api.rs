@@ -357,9 +357,10 @@ impl SidecarArgs {
                 anyhow::ensure!(dev >= 0, "--sidecar-tts-device must be non-negative (got {dev})");
             }
             let voice = self.tts_default_voice.trim().to_ascii_lowercase();
-            const VALID_VOICES: [&str; 17] = [
+            const VALID_VOICES: [&str; 22] = [
                 "serena", "vivian", "uncle_fu", "ryan", "aiden", "ono_anna", "sohee", "eric",
-                "dylan", "alloy", "ash", "coral", "echo", "nova", "sage", "shimmer", "verse",
+                "dylan", "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin",
+                "nova", "onyx", "sage", "shimmer", "verse",
             ];
             anyhow::ensure!(
                 VALID_VOICES.contains(&voice.as_str()),
@@ -661,26 +662,32 @@ impl ApiPolicy {
         tracing::info!(layout = %drafter.label(), gpu_uuids = ?drafter.gpu_uuids, "resolved serving drafter");
         cuteafd_bench::context::set_drafter(drafter);
         profile.stats_diagnostics = Some(collect_stats);
-        if let Some(policy) = &self.gateway {
-            use cuteafd_api::gateway::ModelMap;
-            let mut models = if policy.official { ModelMap::official_names(profile.id.clone()) } else { ModelMap::single(profile.id.clone()) };
-            if let Some(text) = &policy.names_file { models.apply_names_file(text).map_err(anyhow::Error::msg)?; }
-            let snapshot = Some(snapshot.to_path_buf());
-            profile.gateway = Some(Arc::new(cuteafd_api::openai::GatewayMount { models, snapshot,
-                search: policy.search.clone(),
-                transcriber: None,
-                synthesizer: None,
-                gate: self.bench.then(|| cuteafd_bench::http::gate(cuteafd_bench::Bench::global())),
-                origins: cuteafd_api::gateway::OriginPolicy { key: self.key.clone(), allowed: policy.allowed_origins.clone() } }));
-        }
         let sidecars = registered_process_sidecars();
-        if !sidecars.is_empty() {
+        let sidecar_router = if !sidecars.is_empty() {
             anyhow::ensure!(
                 self.gateway.is_some(),
                 "in-process sidecars require --gateway on (Anthropic Messages and OpenAI Responses routes must be mounted)"
             );
             let router = Arc::new(cuteafd_api::sidecar::SidecarRouter::new(sidecars)?);
             router.validate_primary_id(&profile.id)?;
+            Some(router)
+        } else {
+            None
+        };
+        if let Some(policy) = &self.gateway {
+            use cuteafd_api::gateway::ModelMap;
+            let mut models = if policy.official { ModelMap::official_names(profile.id.clone()) } else { ModelMap::single(profile.id.clone()) };
+            if let Some(text) = &policy.names_file { models.apply_names_file(text).map_err(anyhow::Error::msg)?; }
+            let snapshot = Some(snapshot.to_path_buf());
+            let synthesizer = sidecar_router.as_ref().and_then(|r| r.tts_synthesizer());
+            profile.gateway = Some(Arc::new(cuteafd_api::openai::GatewayMount { models, snapshot,
+                search: policy.search.clone(),
+                transcriber: None,
+                synthesizer,
+                gate: self.bench.then(|| cuteafd_bench::http::gate(cuteafd_bench::Bench::global())),
+                origins: cuteafd_api::gateway::OriginPolicy { key: self.key.clone(), allowed: policy.allowed_origins.clone() } }));
+        }
+        if let Some(router) = sidecar_router {
             profile = profile.with_sidecars(router);
         }
         Ok(profile)
@@ -1487,5 +1494,98 @@ mod tests {
             ..Default::default()
         };
         valid_pair.validate_cpu(false).unwrap();
+
+        // OpenAI Realtime/Speech default voice aliases are accepted.
+        for voice in ["ballad", "cedar", "fable", "marin", "onyx", "alloy", "echo", "shimmer"] {
+            let valid_voice = SidecarArgs {
+                tts_snapshot: Some(PathBuf::from("/fixture/tts")),
+                tts_default_voice: voice.into(),
+                ..Default::default()
+            };
+            valid_voice.validate_cpu(false).unwrap();
+        }
+    }
+
+    #[test]
+    fn api_policy_serve_wires_gateway_synthesizer_only_when_tts_sidecar_is_installed() {
+        use cuteafd_api::{
+            gateway::{audio_chunk_stream_from_receiver, AudioChunkStream, GatewayError, SynthesisRequest, Synthesizer},
+            openai::{health::HealthWitness, ModelEncoding, ModelProfile},
+            sidecar::SidecarEntry,
+            speech::{SpeechBackend, SpeechFuture, SpeechOutput, ValidatedSpeechRequest, SPEECH_SAMPLE_RATE},
+        };
+        use std::sync::Mutex;
+
+        static PROCESS_SIDECAR_TEST_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let _lock = PROCESS_SIDECAR_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        struct DummyTts;
+        impl SpeechBackend for DummyTts {
+            fn synthesize(&self, _req: ValidatedSpeechRequest) -> SpeechFuture {
+                Box::pin(async {
+                    Ok(SpeechOutput {
+                        pcm_i16: vec![0, 1],
+                        sample_rate: SPEECH_SAMPLE_RATE,
+                        text_tokens: 1,
+                        codec_frames: 1,
+                        hit_max_frames: false,
+                    })
+                })
+            }
+        }
+        impl Synthesizer for DummyTts {
+            fn synthesize_stream(
+                &self,
+                _req: SynthesisRequest,
+                _text_rx: tokio::sync::mpsc::Receiver<String>,
+                _cancel: tokio::sync::watch::Receiver<bool>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AudioChunkStream, GatewayError>> + Send + 'static>>
+            {
+                Box::pin(async {
+                    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+                    Ok(audio_chunk_stream_from_receiver(rx, || {}))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        cuteafd_loader_io::tokenizer::testing::write_kimi_tokenizer(dir.path());
+        let policy = ApiArgs {
+            usage: Some("off".into()),
+            gateway: "on".into(),
+            ..Default::default()
+        }
+        .load()
+        .unwrap();
+
+        // 1. No TTS sidecar installed -> GatewayMount.synthesizer is None.
+        let without_tts = policy
+            .serve(ModelProfile::new("test/primary", ModelEncoding::DeepseekV41), dir.path())
+            .unwrap();
+        assert!(without_tts.gateway.as_ref().unwrap().synthesizer.is_none());
+        assert!(without_tts.gateway.as_ref().unwrap().transcriber.is_none());
+
+        // 2. TTS sidecar installed -> GatewayMount.synthesizer is automatically wired.
+        let dummy = Arc::new(DummyTts);
+        let entry = SidecarEntry::from_tts_engine(
+            "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice".into(),
+            vec!["qwen3-tts".into()],
+            HealthWitness(Arc::new(|| None)),
+            vec!["vivian".into()],
+            vec!["auto".into()],
+            dummy.clone(),
+            None,
+        )
+        .with_tts_synthesizer(dummy);
+        let guard = install_process_sidecars(vec![entry]).unwrap();
+        let with_tts = policy
+            .serve(ModelProfile::new("test/primary", ModelEncoding::DeepseekV41), dir.path())
+            .unwrap();
+        assert!(with_tts.gateway.as_ref().unwrap().synthesizer.is_some());
+        assert!(with_tts.gateway.as_ref().unwrap().transcriber.is_none());
+        drop(guard);
     }
 }

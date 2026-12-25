@@ -686,7 +686,11 @@ pub(crate) fn router_for_model_with_sessions(
         }
         if let Some(search) = &mount.search { gateway = gateway.with_search(search.clone()); }
         if let Some(transcriber) = &mount.transcriber { gateway = gateway.with_transcriber(transcriber.clone()); }
-        if let Some(synthesizer) = &mount.synthesizer { gateway = gateway.with_synthesizer(synthesizer.clone()); }
+        let synthesizer = mount
+            .synthesizer
+            .clone()
+            .or_else(|| sidecars.as_ref().and_then(|s| s.tts_synthesizer()));
+        if let Some(synthesizer) = synthesizer { gateway = gateway.with_synthesizer(synthesizer); }
         let gate = mount.gate.clone();
         gateway.gate = gate.clone();
         gateway.origins = mount.origins.clone();
