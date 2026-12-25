@@ -6,7 +6,7 @@ use super::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxSelectionPolic
 use crate::shared::experts::{
     exl3::{
         execution::{
-            Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Modules, Exl3Prefill, Exl3ReductionPlan,
+            plane_rows, Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Modules, Exl3Prefill, Exl3ReductionPlan,
             Exl3RowPolicy, Exl3Workspace, Exl3WorkspaceAlign,
         },
         Exl3Weights,
@@ -1284,18 +1284,24 @@ impl Exl3Tp2<'_> {
                 buffer(routes.ids, self.geometry.topk as usize * 4),
                 buffer(routes.weights, self.geometry.topk as usize * 4),
             ];
-            let selected = self.execution_index(phase, rows)?;
-            self.device.run(|| {
-                let executions = self.executions.as_mut().expect("initialized EXL3 rank");
-                let execution = &mut executions[selected];
-                // SAFETY: caller owns rank-local inputs and exclusive stream/arena/output use through completion.
-                unsafe {
-                    let index = super::resident_index(&self.layers, layer)?;
-                    execution.launch_layer_into(index, inputs, rows, stream, output)
-                }
-            })
+            let programs = programs(self.selection, self.prefill);
+            let index = super::resident_index(&self.layers, layer)?;
+            let sum_bytes = self.geometry.hidden as usize * 4;
+            ensure!(output.bytes >= rows * sum_bytes, "EXL3 output buffer contract mismatch");
+            for launch in programs.launches(phase == UsagePhase::Prefill, rows) {
+                let selected = self.execution_index(phase, launch.len())?;
+                let inputs = inputs.map(|plane| plane_rows(plane, &launch, plane.bytes / rows));
+                let output = plane_rows(output, &launch, sum_bytes);
+                self.device.run(|| {
+                    let executions = self.executions.as_mut().expect("initialized EXL3 rank");
+                    // SAFETY: caller owns rank-local inputs and exclusive stream/arena/output use through completion.
+                    // Launches follow each other on the stream, so they may share the arena.
+                    unsafe { executions[selected].launch_layer_into(index, inputs, launch.len(), stream, output) }
+                })?;
+            }
+            Ok(())
         })();
-        self.completion.finish(result.map(|_| ()), stream, abort)
+        self.completion.finish(result, stream, abort)
     }
 }
 

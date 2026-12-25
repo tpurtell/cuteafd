@@ -12,15 +12,11 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::dense_trellis::{A8StackKey, FITQ_A8_DECODE_MAX_ROWS, package_a8_stack, validate_package_a8_decode_striped};
 use cuteafd_loader_placement::plan::fitq_decode::Request;
 
-/// A dense-only request uses the striped row budget. Routed INT8 still
-/// requires a single stripe and all experts resident on RTX.
+/// Routed INT8 requires all experts resident on RTX.
 pub fn check_decode(request: Request, rows: usize, sparks: bool) -> Result<()> {
     request.check_dense_rows(rows)?;
     request.opt_in().check_routed_rows(rows)?;
-    if request.opt_in().routed == Policy::Int8 {
-        request.opt_in().check_shape(rows, sparks)?;
-    }
-    Ok(())
+    request.opt_in().check_spark_layers(sparks)
 }
 
 impl CoreInventory {

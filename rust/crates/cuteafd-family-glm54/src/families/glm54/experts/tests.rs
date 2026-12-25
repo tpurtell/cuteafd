@@ -1,10 +1,10 @@
 use super::*;
 use crate::families::glm54::schedule::{Op, Schedule};
 use crate::shared::prefill_pipeline::{prefill_schedule, Step, Unit};
-use cuteafd_loader_glm54::families::glm54::{routed::{onboard_order, RoutedRequest}, testing, Catalog};
+use cuteafd_loader_glm54::families::glm54::{routed::{onboard_order, package_name, RoutedRequest}, testing, Catalog};
 use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
 use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms};
 use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_prefill::Request};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -54,6 +54,64 @@ fn cards_hold_a_looped_layer_once_and_bind_the_planned_bytes() -> Result<()> {
         assert!(error.contains("exceeds admitted budget"), "{error}");
         assert!(check(&[], 0)?.is_empty());
         assert!(mount_cards(&[], view, &bank, checked).is_err());
+    }
+    Ok(())
+}
+
+/// What each card launches for a step, with fake programs: decode steps of 65 to 128 rows take two launches of decode
+/// programs, whose rows follow each other in every plane. Prefill steps take one, with the prefill program from 65 rows on.
+#[test]
+fn a_card_runs_65_to_128_decode_rows_as_two_launches() -> Result<()> {
+    use super::card_tests::mount;
+    use crate::shared::experts::rtx::{exl3::fitq2::fixture::install_cpu_slot_modules, RtxExpertLayer};
+    use cuteafd_ffi::{expert_usage::UsagePhase, native_library_lifetime_fixture::Fixture};
+    use cuteafd_loader_glm54::families::glm54::live::{self, Rows};
+    if let Err(set) = cuteafd_core::set_expert_geometry(GEOMETRY) { ensure!(set == GEOMETRY, "geometry {set:?}"); }
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    let dir = tempfile::tempdir_in(fixture.directory())?;
+    testing::write_live(dir.path(), &[], live::three_bits);
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let routed = Catalog::open(&view)?.routed_programs(&view)?;
+    let programs = testing::write_programs(dir.path(), routed, &[1, 2], &[]);
+    let hidden = GEOMETRY.hidden as usize;
+    for cards in [1usize, 2] {
+        for card in 0..cards { fixture.configure_memory(&library, card as i32, 96 << 30)?; }
+        let layout = dir.path().join("exl3").join(package_name(routed)).join(format!("rtx-tp{cards}"));
+        write_slot_programs(&layout, GEOMETRY, cards, class(routed), ExpertTileOrder::InputMajor, PROGRAMS, false, 4096)?;
+        let capacities = PROGRAMS.capacities(cuteafd_core::Exl3RowPolicy::Nearest, 4096)?;
+        let directories: Vec<_> = capacities.iter().map(|&capacity| layout.join(PROGRAMS.export(capacity))).collect();
+        let modules = install_cpu_slot_modules(&directories, GEOMETRY, cards, class(routed), 4)?;
+        let mut mounted = mount(&library, &programs, cards, dir.path(), &[54], "M", 128)?;
+        for card in &mut mounted {
+            let planes = [&card.wire, &card.ids, &card.weights].map(|plane| plane.buffer.ptr as usize);
+            let output = card.experts.output() as usize;
+            for phase in [UsagePhase::Decode, UsagePhase::Prefill] {
+                for rows in [1usize, 63, 64, 65, 127, 128] {
+                    card.call(&library, phase, 54, &Rows::new(rows, 0))?;
+                    let launches = if phase == UsagePhase::Decode && rows > 64 { vec![(0, 64), (64, rows - 64)] } else { vec![(0, rows)] };
+                    let wire: Vec<_> = Fixture::take_exl3_launches(&library)?.into_iter().map(|launch| (launch.kind, launch.ptrs[0], launch.rows)).collect();
+                    assert_eq!(wire, launches.iter().map(|&(first, rows)| ('w', planes[0] + first * (hidden + hidden / 32), rows)).collect::<Vec<_>>());
+                    let mut expected: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
+                    for (first, rows) in launches {
+                        expected.entry(*capacities.iter().find(|&&capacity| capacity as usize >= rows).unwrap()).or_default().push((first, rows));
+                    }
+                    for (&capacity, module) in capacities.iter().zip(&modules) {
+                        let took = Fixture::take_exl3_launches(module)?;
+                        let expected = expected.remove(&capacity).unwrap_or_default();
+                        let label = format!("{cards} cards, {rows} rows in {phase:?}, m{capacity}");
+                        let routes: Vec<_> = took.iter().filter(|launch| launch.kind == 'r').map(|launch| (launch.ptrs[0], launch.rows)).collect();
+                        assert_eq!(routes, expected.iter().map(|&(first, rows)| (planes[1] + first * 32, rows)).collect::<Vec<_>>(), "{label}");
+                        for (launch, (first, _)) in took.split(|launch| launch.kind == 'r').skip(1).zip(expected) {
+                            assert!(launch.iter().any(|call| call.kind == 'c'), "{label}");
+                            let ptrs: Vec<_> = launch.iter().flat_map(|call| &call.ptrs).collect();
+                            for ptr in [planes[2] + first * 32, output + first * hidden * 4] { assert!(ptrs.contains(&&ptr), "{label}, from row {first}"); }
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

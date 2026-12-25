@@ -91,6 +91,13 @@ impl Rows {
 
     pub fn count(&self) -> usize { self.values.len() / HIDDEN }
 
+    /// The rows of `range` alone.
+    pub fn part(&self, range: std::ops::Range<usize>) -> Self {
+        fn cut<T: Clone>(values: &[T], width: usize, range: &std::ops::Range<usize>) -> Vec<T> { values[range.start * width..range.end * width].to_vec() }
+        Self { wire: cut(&self.wire, PITCH, &range), values: cut(&self.values, HIDDEN, &range), ids: cut(&self.ids, TOPK, &range),
+            weights: cut(&self.weights, TOPK, &range) }
+    }
+
     /// These rows again and again until there are `rows`.
     pub fn repeated(&self, rows: usize) -> Self {
         fn repeat<T: Clone>(values: &[T], width: usize, rows: usize) -> Vec<T> { values.iter().cycle().take(rows * width).cloned().collect() }

@@ -349,8 +349,8 @@ pub fn install(dir: &Path, cfg: &GlmLoopConfig, routed: Fitq2RoutedPrograms, scr
     let mut all = dense_programs_of(cfg);
     let list = all["programs"].as_array_mut().unwrap();
     let mut names = BTreeSet::new();
-    for gpus in [1, 2] {
-        for program in super::programs::manifest(cfg, gpus, 64, &scratch)["programs"].as_array().unwrap() {
+    for (gpus, decode_rows) in [(1, 64), (1, 128), (2, 64), (2, 128)] {
+        for program in super::programs::manifest(cfg, gpus, decode_rows, &scratch)["programs"].as_array().unwrap() {
             if names.insert(program["name"].to_string()) { list.push(program.clone()); }
         }
     }

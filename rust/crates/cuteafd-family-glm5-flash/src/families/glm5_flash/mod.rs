@@ -805,9 +805,8 @@ mod draft_cli_tests {
         assert_eq!(rtx_selection(&routed_args), RtxSelectionPolicy::Int8Decode);
         let snap = std::path::Path::new("/hub/models--org--GLM-5.3-Flash-FITQ2/snapshots/abc");
         routed_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::FitqF32)).unwrap();
-        routed_args.fitq_decode.opt_in().check_shape(64, false).unwrap();
-        assert!(routed_args.fitq_decode.opt_in().check_shape(128, false).is_err());
-        assert!(routed_args.fitq_decode.opt_in().check_shape(64, true).is_err());
+        for rows in [64, 65, 128] { check_decode(routed_args.fitq_decode, rows, false).unwrap(); }
+        assert!(check_decode(routed_args.fitq_decode, 64, true).is_err());
         assert!(routed_args.fitq_decode.check_checkpoint(snap, "glm5_flash", Some(Exl3Codebook::Mul1)).is_err());
 
         for flag in ["int8", "core:int8"] {
@@ -818,7 +817,7 @@ mod draft_cli_tests {
             for rows in [64, 128, 129] {
                 for sparks in [false, true] {
                     assert_eq!(check_decode(dense_args.fitq_decode, rows, sparks).is_ok(),
-                        if flag == "int8" { rows <= 64 && !sparks } else { rows <= 128 });
+                        rows <= 128 && !(flag == "int8" && sparks));
                 }
             }
         }

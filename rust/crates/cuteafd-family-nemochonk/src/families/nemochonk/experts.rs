@@ -952,9 +952,9 @@ impl<'a> MtpExpertsBackend<'a> {
         );
         if policy.decode == fitq_prefill::Policy::Int8 {
             ensure!(
-                max_rows <= fitq_decode::MAX_ROWS as usize,
+                max_rows <= fitq_decode::STRIPED_MAX_ROWS,
                 "NemoChonk native FITQ 2.0 MTP INT8 decode requires DECODE_ROWS <= {}, got {max_rows}",
-                fitq_decode::MAX_ROWS
+                fitq_decode::STRIPED_MAX_ROWS
             );
         }
         let requests = fitq2_rtx_workspace_requests(geometry, package, 1, max_rows, policy, tile_order)?;
@@ -1021,9 +1021,9 @@ impl<'a> MtpExpertsBackend<'a> {
                 "NemoChonk FITQ 2.0 MTP INT8 decode is paired-only; slot packages are deferred"
             );
             ensure!(
-                workspace.rows <= fitq_decode::MAX_ROWS as usize,
+                workspace.rows <= fitq_decode::STRIPED_MAX_ROWS,
                 "NemoChonk FITQ 2.0 MTP INT8 decode requires DECODE_ROWS <= {}, got {}",
-                fitq_decode::MAX_ROWS,
+                fitq_decode::STRIPED_MAX_ROWS,
                 workspace.rows
             );
             fitq_decode::Decode {

@@ -123,7 +123,7 @@ the server.
 
 | Setting | Limit |
 | --- | --- |
-| `DECODE_ROWS` | 64, the default |
+| `DECODE_ROWS` | up to 128, or 64 with `i4m` KV; the default is 64 |
 | `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. What they gain is not measured yet |
 | `EMBEDDING` | `gpu` |
 | `L2_PREFETCH` | omit this key. The launcher rejects even `off` |

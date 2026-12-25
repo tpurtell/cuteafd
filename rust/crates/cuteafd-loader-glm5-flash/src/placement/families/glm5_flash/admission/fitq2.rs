@@ -513,7 +513,7 @@ fn admit_target<'a>(
             core: Policy::Exact,
             routed: Policy::Int8,
         }
-        .check_shape(usize::try_from(input.decode_rows)?, false)?;
+        .check_routed_rows(usize::try_from(input.decode_rows)?)?;
         check_decode_codes(view, rtx.policy.decode, &rtx.int8_codes)?;
     }
     let routed_policy = programs.map_or(rtx.policy, |p| p.rtx(rtx.policy.prefill, rtx.policy.decode));
@@ -562,10 +562,7 @@ fn admit_target<'a>(
             core: Policy::Exact,
             routed: Policy::Int8,
         }
-        .check_shape(
-            usize::try_from(input.decode_rows)?,
-            !admitted.working.spark_layers.is_empty(),
-        )?;
+        .check_spark_layers(!admitted.working.spark_layers.is_empty())?;
     }
     admitted.fitq2_workspace = (!admitted.working.rtx_layers.is_empty()).then_some(workspace);
     let placement = &admitted.placement;
@@ -1319,23 +1316,25 @@ mod tests {
             assert!(err.to_string().contains("a8_block_size=128"), "{err:#}");
         }
 
-        // DECODE_ROWS > 64 fails closed under routed INT8 decode.
-        input.decode_rows = 128;
-        let err = admit_rtx(
-            view,
-            input,
-            188,
-            Rtx {
-                devices: &[0, 1],
-                policy: int8,
-                requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
-                int8_codes: vec![],
-            },
-            process,
-        )
-        .err()
-        .context("accepted decode_rows=128 with routed INT8 decode")?;
-        assert!(err.to_string().contains("DECODE_ROWS"), "{err:#}");
+        // Two launches take 128 rows, and nothing takes more.
+        let mut wide = |rows| {
+            input.decode_rows = rows;
+            admit_rtx(
+                view,
+                input.clone(),
+                188,
+                Rtx {
+                    devices: &[0, 1],
+                    policy: int8,
+                    requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
+                    int8_codes: vec![],
+                },
+                process.clone(),
+            )
+        };
+        wide(128)?;
+        let err = wide(129).err().context("accepted decode_rows=129 with routed INT8 decode")?;
+        assert!(err.to_string().contains("DECODE_ROWS is 129"), "{err:#}");
         Ok(())
     }
 

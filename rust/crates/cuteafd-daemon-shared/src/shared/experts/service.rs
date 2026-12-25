@@ -4135,9 +4135,10 @@ mod fitq2_service_tests {
 
         const HIDDEN: usize = routed::GEOMETRY.hidden as usize;
         let view = CheckpointView::select(dir, CoreView::Original)?;
+        let decode_rows = calls.iter().filter(|(call, _)| call.2).map(|(call, _)| call.1).max().unwrap_or(0).max(64);
         let model = ModelAdmission::for_clients(routed::GEOMETRY,
             SparkEndpoint { ring_depth: None, capacity: 4096, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
-            cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, routed::spark_executions(4096, 64, 1)?)?;
+            cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, routed::spark_executions(4096, decode_rows, 1)?)?;
 
         let mut out: Vec<Vec<Vec<u8>>> = vec![Vec::new(); calls.len()];
         for rank in 0..world {
@@ -4226,6 +4227,83 @@ mod fitq2_service_tests {
         Ok(out)
     }
 
+    /// What a Spark launches for a request, with fake programs: decode requests of 65 to 128 rows take two launches of
+    /// decode programs, whose rows follow each other in every plane and in the reply. Prefill requests take one, with the
+    /// prefill program from 65 rows on.
+    #[test]
+    fn a_spark_runs_65_to_128_decode_rows_as_two_launches() -> Result<()> {
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs};
+        use cuteafd_core::SparkReplyFormat::Bf16;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_glm54::families::glm54::{live::{self, Rows}, routed::{self, package_name}, testing, Catalog};
+        use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms};
+        const CHILD: &str = "CUTEAFD_SPARK_LAUNCHES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "shared::experts::service::fitq2_service_tests::a_spark_runs_65_to_128_decode_rows_as_two_launches", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            ensure!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return Ok(());
+        }
+        let geometry = routed::GEOMETRY;
+        cuteafd_core::set_expert_geometry(geometry).map_err(|set| anyhow::anyhow!("geometry {set:?}"))?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_memory(&library, 0, 96 << 30)?;
+        fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        testing::write_live(dir.path(), &[], live::three_bits);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let routed_programs = Catalog::open(&view)?.routed_programs(&view)?;
+        let Fitq2RoutedPrograms::Slots(slots) = routed_programs else { anyhow::bail!("expected slot programs") };
+        testing::write_programs(dir.path(), routed_programs, &[1], &[2]);
+        let capacities = routed::PROGRAMS.capacities(cuteafd_core::Exl3RowPolicy::Nearest, 4096)?;
+        let modules = (0..2).map(|rank| {
+            let layout = dir.path().join("exl3").join(package_name(routed_programs)).join(format!("tp2-rank{rank}"));
+            write_slot_programs(&layout, geometry, 2, slots.class, ExpertTileOrder::InputMajor, routed::PROGRAMS, true, 4096)?;
+            let directories: Vec<_> = capacities.iter().map(|&capacity| layout.join(routed::PROGRAMS.export(capacity))).collect();
+            install_cpu_slot_modules(&directories, geometry, 2, slots.class, 2)
+        }).collect::<Result<Vec<_>>>()?;
+        // Every rank serves the prefill requests before the decode requests.
+        let calls: Vec<_> = [false, true].into_iter().flat_map(|decode| [128usize, 127, 65, 64, 63, 1].map(|rows| (26, rows, decode))).collect();
+        glm54_spark_replies(&library, &dir.path().join("lib.so"), 2, dir.path(), &[26], &Rows::new(128, 0),
+            &calls.iter().map(|&call| (call, Bf16)).collect::<Vec<_>>())?;
+        // The first row and the number of rows of each launch.
+        let expected: Vec<(usize, usize)> = calls.iter().flat_map(|&(_, rows, decode)|
+            if decode && rows > 64 { vec![(0, 64), (64, rows - 64)] } else { vec![(0, rows)] }).collect();
+        let (hidden, pitch) = (geometry.hidden as usize, geometry.hidden as usize * 33 / 32);
+        let wire = Fixture::take_exl3_launches(&library)?;
+        assert_eq!(wire.len(), 2 * expected.len());
+        for (modules, wire) in modules.iter().zip(wire.chunks(expected.len())) {
+            // Per program its launches in order, each with its routes, its rows and all other pointers.
+            let mut launched = modules.iter().map(|module| {
+                let took = Fixture::take_exl3_launches(module)?;
+                let routes = took.iter().filter(|call| call.kind == 'r');
+                Ok(routes.zip(took.split(|call| call.kind == 'r').skip(1)).map(|(routes, calls)|
+                    (routes.ptrs[0], routes.rows, calls.iter().flat_map(|call| call.ptrs.clone()).collect::<Vec<_>>())).collect())
+            }).collect::<Result<Vec<std::collections::VecDeque<_>>>>()?;
+            let mut start = (0, 0, Vec::new());
+            for (wire, &(first, rows)) in wire.iter().zip(&expected) {
+                let program = capacities.iter().position(|&capacity| capacity as usize >= rows).unwrap();
+                let (routes, count, pointers) = launched[program].pop_front().with_context(|| format!("no launch of {rows} rows"))?;
+                assert_eq!((wire.kind, wire.rows, count), ('w', rows, rows));
+                if first == 0 {
+                    start = (wire.ptrs[0], routes, pointers);
+                    continue;
+                }
+                assert_eq!((wire.ptrs[0] - start.0, routes - start.1), (first * pitch, first * 32));
+                // The weights and the reply lie as far behind those of the first launch.
+                for step in [first * 32, first * hidden * 2] {
+                    assert!(start.2.iter().any(|ptr| pointers.contains(&(ptr + step))), "{rows} rows from {first} on: nothing moved by {step} bytes");
+                }
+            }
+            assert!(launched.iter().all(|left| left.is_empty()), "launches nobody asked for: {launched:?}");
+        }
+        Ok(())
+    }
+
     /// The number of Sparks and the native library that the environment names.
     fn glm54_spark_setup() -> Result<(usize, PathBuf, NativeLibrary)> {
         let geometry = cuteafd_loader_glm54::families::glm54::routed::GEOMETRY;
@@ -4271,6 +4349,50 @@ mod fitq2_service_tests {
         }
         println!("{world} Sparks: largest error {largest:.5}, smallest error with a mistake {smallest:.5}, limit {LIMIT}");
         ensure!(largest <= LIMIT && smallest > LIMIT, "the limit {LIMIT} is not between {largest:.5} and {smallest:.5}");
+        Ok(())
+    }
+
+    /// A row of a step of up to 128 rows has the bits it has alone, wherever the step is cut into two launches, in each
+    /// format of the reply. Prefill steps stay one launch.
+    #[test]
+    #[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB of a release build with GLM-5.4's Spark programs beside it, and CUTEAFD_SPARK_WORLD (2 or 4)"]
+    fn glm54_spark_rows_have_the_same_bits_alone_and_among_128() -> Result<()> {
+        use cuteafd_core::SparkReplyFormat::{Bf16, Fp8, Nvfp4};
+        use cuteafd_loader_glm54::families::glm54::{live::{self, Rows}, routed::GEOMETRY, testing};
+        let hidden = GEOMETRY.hidden as usize;
+        let (world, native, library) = glm54_spark_setup()?;
+        let (dir, rows) = (tempfile::tempdir()?, Rows::new(128, 0));
+        testing::write_live(dir.path(), &[26], live::code);
+        let counts = [128usize, 127, 65, 64, 63, 1];
+        let calls = [Bf16, Fp8, Nvfp4].into_iter().flat_map(|format| counts.map(|count| ((26, count, true), format))).collect::<Vec<_>>();
+        // Within a load the shorter steps are compared with the longest one. The other loads start at another row, so that
+        // the cut falls elsewhere, and the first row of each runs alone.
+        let mut first = Vec::new();
+        for start in [0usize, 1, 37, 64, 127] {
+            let [head, tail] = [start..128, 0..start].map(|part| rows.part(part));
+            let base = Rows { wire: [head.wire, tail.wire].concat(), values: [head.values, tail.values].concat(),
+                ids: [head.ids, tail.ids].concat(), weights: [head.weights, tail.weights].concat() };
+            let mut replies = glm54_spark_replies(&library, &native, world, dir.path(), &[26], &base, &calls)?;
+            if start == 0 { first = std::mem::take(&mut replies); continue; }
+            for (index, &((_, count, _), format)) in calls.iter().enumerate() {
+                let width = format.row_bytes(hidden).context("the width of a reply")?;
+                let whole = &first[calls.iter().position(|call| call.1 == format).unwrap()];
+                for (rank, (got, whole)) in replies[index].iter().zip(whole).enumerate() {
+                    for (at, got) in got.chunks_exact(width).enumerate() {
+                        let row = (start + at) % 128;
+                        ensure!(got == &whole[row * width..][..width], "rank {rank}, {format}: row {row} differs in {count} decode rows from row {start} on");
+                    }
+                }
+            }
+            println!("{world} Sparks, from row {start} on: every row as in the first load");
+        }
+        let work = tempfile::tempdir()?;
+        let want = live::reference(work.path(), 26, &rows, None)?;
+        let calls = [(26, 128, true), (26, 65, false), (26, 128, false)];
+        for (&(_, count, decode), sum) in calls.iter().zip(glm54_spark_sums(&library, &native, world, dir.path(), &[26], &rows, &calls)?) {
+            let error = live::check("128 rows", &sum, &want[..count * hidden])?;
+            println!("{world} Sparks, {count} rows, decode {decode}: largest error {error:.5}");
+        }
         Ok(())
     }
 
