@@ -211,6 +211,7 @@ pub async fn spawn_in_process_tts_sidecar(spec: InProcessTtsSidecarSpec) -> Resu
                 return Ok(());
             }
         };
+        drop(weight_plan);
 
         let live_ledger = match tts.ledger().map_err(anyhow::Error::from) {
             Ok(l) => l,
