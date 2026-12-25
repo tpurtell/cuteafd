@@ -95,6 +95,31 @@ def source_pass(root, subject, outputs=()):
     return boundaries
 
 
+def without_encoding(monkeypatch, seen):
+    """An output for an encoding pass whose encodes only record ``{matrix: (Hessian, weight)}`` of the core."""
+    class Encodes:
+        parallel = False
+
+        def __init__(self, captures, device, **_):
+            for modules, raw, widths in captures:
+                assert tuple(widths) == (6,)
+                for name, weight in modules.items():
+                    seen[name] = raw["H"].clone(), weight.clone(), raw["count"]
+
+        def results(self):
+            return iter(())
+        __enter__, __exit__ = lambda self: self, lambda self, *_: None
+
+    class Sink:
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+
+    monkeypatch.setattr(encode, "CoreEncodes", Encodes)
+    monkeypatch.setattr(encode, "fit_groups", lambda *args, _fit=encode.fit_groups, **options: _fit(
+        *args, **dict(options, codecs=(), commit=lambda group, results: None)))
+    return calibrate.Output(encode.Fitq2Codec(), Sink())
+
+
 def errors(snapshot, root):
     """The pass's worst NMSE per layer against ``expected_stack``."""
     subject = adapter(snapshot)
@@ -241,8 +266,43 @@ def test_a_long_record_costs_its_length_and_the_working_set_counts_it(snapshots,
         with torch.inference_mode(), Live() as live:
             subject._forward(module, hidden, subject.prompts[0])
         peaks.append(live.peak)
-        assert .4 < live.peak / subject.working_set(1)["device"]["attention"] < 1     # with its finished rows
+        assert .4 < live.peak / subject._forward_bytes() < 1     # with its finished rows
     assert peaks[1] < 2.1 * peaks[0]
+
+
+def test_the_working_set_counts_the_journals_buffers(snapshots, tmp_path, monkeypatch):
+    """The edge's reader, the next edge's writer and the attention's reader live at once, each with its own buffers."""
+    monkeypatch.setattr(journaling, "STAGE_BYTES", 1 << 12)
+    buffers, peak, reserve = weakref.WeakSet(), 0, journaling._Buffer.reserve
+
+    def counted(self, nbytes):
+        nonlocal peak
+        value = reserve(self, nbytes)
+        buffers.add(self)
+        peak = max(peak, sum(buffer.capacity for buffer in buffers))
+        return value
+    monkeypatch.setattr(journaling._Buffer, "reserve", counted)
+    subject = adapter(snapshots[False], tiny.prompts([700] * 8))
+    source_pass(tmp_path, subject, [without_encoding(monkeypatch, {})])
+    staging = subject.working_set(1)["host"]["record_staging"]
+    assert staging / 2 < peak <= staging
+
+
+def test_admission_counts_the_staging_buffers_in_unified_memory(snapshots):
+    subject = adapter(snapshots[False])
+    reads = [read for unit in subject.units() for read in subject.read_plan(unit)]
+
+    def admit(available, device="cuda:0"):
+        return cli._admit_memory(subject, reads, profiles.profile("gb10"), 1, device, dict(
+            mem_available=available + profiles.OS_RESERVE_BYTES, container_remaining=None, device_free=1 << 40,
+            device_cap=1 << 40))
+    pool = admit(1 << 40)["pools"][0]
+    staging = subject.working_set(1)["host"]["record_staging"]
+    assert pool["owners"]["record_staging"] == pool["owners"]["pinned_staging_cache"] == staging > 0
+    admit(pool["required"])
+    for short in (1, staging, 2 * staging):
+        with pytest.raises(MemoryError, match="unified RAM"):
+            admit(pool["required"] - short)
 
 
 def test_the_probe_compares_every_layer_kind_past_the_token_budget(snapshots, tmp_path):
@@ -363,34 +423,15 @@ def core_inputs(snapshot, prompts, index):
 @pytest.mark.parametrize("index", range(tiny.LAYERS))
 def test_every_core_hessian_is_of_the_rows_its_projection_reads(snapshots, tmp_path, monkeypatch, index):
     seen = {}
-
-    class Encodes:
-        parallel = False
-
-        def __init__(self, captures, device, **_):
-            for modules, raw, widths in captures:
-                assert raw["count"] == sum(tiny.PROMPTS) and tuple(widths) == (6,)
-                for name, weight in modules.items():
-                    seen[name] = raw["H"].clone(), weight.clone()
-
-        def results(self):
-            return iter(())
-        __enter__, __exit__ = lambda self: self, lambda self, *_: None
-
-    class Sink:
-        def __getattr__(self, name):
-            return lambda *args, **kwargs: None
-
-    monkeypatch.setattr(encode, "CoreEncodes", Encodes)
-    monkeypatch.setattr(encode, "fit_groups", lambda *args, _fit=encode.fit_groups, **options: _fit(
-        *args, **dict(options, codecs=(), commit=lambda group, results: None)))
+    output = without_encoding(monkeypatch, seen)
     subject = adapter(snapshots[True], units=["embed", *[f"layer-{i:02d}" for i in range(index + 1)]])
-    source_pass(tmp_path, subject, [calibrate.Output(encode.Fitq2Codec(), Sink())])
+    source_pass(tmp_path, subject, [output])
     prefix, tensors = f"model.layers.{index}.", reference.Checkpoint(snapshots[True])
     expected = core_inputs(snapshots[True], subject.prompts, index)
     assert {name.removeprefix(prefix) for name in seen if name.startswith(prefix)} == set(expected)
     for name, rows in expected.items():
-        hessian, weight = seen[prefix + name]
+        hessian, weight, count = seen[prefix + name]
+        assert count == sum(tiny.PROMPTS)
         rows = rows.double()
         assert probe.nmse(hessian, rows.T @ rows) < 1e-9, name
         assert torch.equal(weight, tensors.load(f"{prefix}{name}.weight")), name
@@ -557,8 +598,18 @@ def test_the_cli_reads_a_prepared_panel_v5_whole(snapshots, packages, tmp_path):
     rows, manifest = cli._records(tmp_path, recipe, "calibration")
     assert [len(row["input_ids"]) for row in rows] == tiny.PROMPTS
     assert manifest["dataset"]["manifest_sha256"] == hashlib.sha256((tmp_path / "corpus/manifest.json").read_bytes()).hexdigest()
+    assert manifest["chat"]["reasoning_effort"] == dict(high=len(rows)) and not manifest["chat"]["add_generation_prompt"]
+    assert provenance["chat"] == manifest["chat"]
     with pytest.raises(ValueError, match="long_context"):
         cli._records(tmp_path, dataclasses.replace(recipe, long_context="windowed"), "calibration")
+    with pytest.raises(ValueError, match="needs panel_manifest_sha256"):
+        cli._records(tmp_path, dataclasses.replace(recipe, panel_manifest_sha256=None), "calibration")
+    # The same rows in another order, with every hash inside the corpus made to fit.
+    swapped = tiny.write_corpus(tmp_path, snapshots[False], order=[1, 0, *range(2, len(rows))])
+    assert cli._records(tmp_path, dataclasses.replace(recipe, panel_manifest_sha256=swapped), "calibration")
+    with pytest.raises(ValueError):
+        cli._records(tmp_path, recipe, "calibration")
+    tiny.write_corpus(tmp_path, snapshots[False])
     # A corpus of the other checkpoint, and one with other tokens.
     other = tiny.write_snapshot(tiny.snapshot_path(tmp_path, "other"), new=True)
     with pytest.raises(ValueError, match="contract differs"):
@@ -577,8 +628,11 @@ def test_the_corpus_command_renders_panel_v5(snapshots, tmp_path, monkeypatch):
 
     def render(source, panel, output, *, source_repo):
         seen.append((source, panel, output, source_repo))
-        tiny.write_corpus(tmp_path, snapshots[False])
+        return dict(manifest_sha256=tiny.write_corpus(tmp_path, snapshots[False]))
     monkeypatch.setattr(panel_v5, "prepare_panel_v5", render)
     manifest = cli.corpus(recipe, tmp_path, tmp_path / "panel")
     assert seen == [(recipe.source, tmp_path / "panel/calibration.jsonl", tmp_path / "corpus", "test/hy4-flash-tiny")]
     assert manifest["components"].keys() == naming.PANEL_V5_COMPONENTS
+    assert manifest["panel_manifest_sha256"] == recipe.panel_manifest_sha256
+    with pytest.raises(ValueError, match="not the recipe's"):
+        cli.corpus(dataclasses.replace(recipe, panel_manifest_sha256="0" * 64), tmp_path, tmp_path / "panel")

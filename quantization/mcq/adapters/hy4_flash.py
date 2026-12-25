@@ -33,7 +33,7 @@ import threading
 import torch
 import torch.nn.functional as F
 
-from .. import calibrate, encode, engram_fp8, source as sourcing
+from .. import calibrate, encode, engram_fp8, journal as journaling, source as sourcing
 from ..fork import REPOSITORY
 from . import Module, ling3
 from .glm5_flash import _fresh, _joined_windows
@@ -306,8 +306,9 @@ class Adapter:
                     engram_fp8_embedding=bool(c.engram_fp8_embedding))
 
     def working_set(self, workers):
-        """Peak owners by name, from geometry. The core's encodes and the experts' never run together, so
-        ``core_encode`` is what the larger of the two adds."""
+        """Peak owners by name, from geometry. The core's encodes and the experts' never run together, so ``core_encode``
+        is what the larger of the two adds. The forward's attention is gone before either: ``attention`` is what it adds
+        to them."""
         c, tokens, latent, inner = self.config, self.tokens("embed"), self.latent, self.config.moe_intermediate_size
         experts = encode.group_bytes(latent, inner, workers=workers, group_size=GROUP_SIZE, chunk_rows=CHUNK_ROWS,
                                      row_bytes=4 * (2 * latent + 4 * inner))
@@ -315,7 +316,7 @@ class Adapter:
         experts["workspace"] += ((workers + 1) * 3 * latent * inner * 4
                                  + encode.batch_bytes(latent, inner, encode.EXPERT_BATCH - 16))
         layers = [index for unit in self._units if (index := self._index(unit)) is not None]
-        core = hessians = largest = kept = 0
+        core = hessians = largest = 0
         for index in layers:
             prefix = f"{PREFIX}{index}."
             shapes = [self.inventory[f"{prefix}{leaf}.weight"].shape for leaf in self._core(index)]
@@ -323,11 +324,32 @@ class Adapter:
             widths = [self.inventory[f"{prefix}{tap}.weight"].shape[1] for tap, _ in self._taps(index)]
             hessians = max(hessians, sum(4 * width * width for width in widths))
             largest = max(largest, *(2 * 4 * n * k + 4 * 8 * k * k for n, k in shapes))
-            kept = max(kept, 4 * (sum(widths) + self.width + latent))
+        output_sum, core_encode = tokens * latent * 4, max(0, 2 * largest - sum(experts.values()))
+        attention = max(0, self._forward_bytes() - output_sum - core_encode - sum(experts.values()))
+        device = dict(input_bank=tokens * latent * 4, output_sum=output_sum,
+                      routes=tokens * c.num_experts_per_tok * (12 + 2 * (4 + 8 + 8 + 8 + 4 + 4)), core=core,
+                      attention=attention, core_hessians=hessians,
+                      core_encode=core_encode, **experts)
+        tables = [self.inventory[f"{PREFIX}{index}.{TABLE}"] for index in layers if self._engram(index)]
+        gathered = max((min(extent.shape[0], tokens * len(c.vocab_sizes(index))) * (extent.shape[1] * 2 + 8)
+                        for index, extent in zip((i for i in layers if self._engram(i)), tables)), default=0)
+        attended = tokens * self.width * 4
+        # ``finish`` reads this layer's edge and its attention and writes the next edge, each through buffers of its own.
+        # The held-out records go the same way, and their core inputs to disk.
+        longest, stream = self._busiest(1), 4 * c.hc_mult * self.width
+        beside = min(longest, self.reference_tokens)
+        records = [longest * stream, longest * stream, longest * 4 * self.width, beside * stream, beside * stream,
+                   beside * self._kept_bytes()]
+        staging = journaling.STAGE_DEPTH * sum(map(self._buffer, records)) if longest else 0
+        return dict(device=device, host=dict(engram_rows=gathered, record_staging=staging), attention=attended,
+                    disk=dict(edge=2 * tokens * c.hc_mult * self.width * 4, scratch=attended))
+
+    def _forward_bytes(self):
+        """What the recorded forwards of a layer hold beside its weights and its expert bank."""
         # A record in flight, over every layer kind: its streams and twice its queries, keys, values and gates (the
         # projections with their split copies, then the output beside them). A block's scores span the window, or in
         # an indexed layer the whole record: four copies, with the indexer's own queries and scores.
-        held = tile = 0
+        c, held, tile = self.config, 0, 0
         for index in range(c.num_hidden_layers):
             count, nope, rope, value = c.attention(index)
             floats = count * (4 * (nope + rope) + 4 * value) + c.hc_mult * self.width
@@ -339,18 +361,19 @@ class Adapter:
                                                         + 4 * (nope + rope) + 4 * value))
         # Finished records wait for the caller and for the Hessian feed with their core inputs.
         queued = calibrate.FORWARD_AHEAD + calibrate.FEED_DEPTH + 2
-        attention = (self._busiest(calibrate.FORWARD_WORKERS) * held + calibrate.FORWARD_WORKERS * tile
-                     + self._busiest(queued) * (kept + 4 * c.hc_mult * self.width))
-        device = dict(input_bank=tokens * latent * 4, output_sum=tokens * latent * 4,
-                      routes=tokens * c.num_experts_per_tok * (12 + 2 * (4 + 8 + 8 + 8 + 4 + 4)), core=core,
-                      attention=attention, core_hessians=hessians,
-                      core_encode=max(0, 2 * largest - sum(experts.values())), **experts)
-        tables = [self.inventory[f"{PREFIX}{index}.{TABLE}"] for index in layers if self._engram(index)]
-        gathered = max((min(extent.shape[0], tokens * len(c.vocab_sizes(index))) * (extent.shape[1] * 2 + 8)
-                        for index, extent in zip((i for i in layers if self._engram(i)), tables)), default=0)
-        attended = tokens * self.width * 4
-        return dict(device=device, host=dict(engram_rows=gathered), attention=attended,
-                    disk=dict(edge=2 * tokens * c.hc_mult * self.width * 4, scratch=attended))
+        return (self._busiest(calibrate.FORWARD_WORKERS) * held + calibrate.FORWARD_WORKERS * tile
+                + self._busiest(queued) * (self._kept_bytes() + 4 * c.hc_mult * self.width))
+
+    def _kept_bytes(self):
+        """What a finished record holds a token: its core inputs, the attention output and the latent row."""
+        return 4 * (self.width + self.latent + max(
+            sum(self.inventory[f"{PREFIX}{index}.{tap}.weight"].shape[1] for tap, _ in self._taps(index))
+            for index in range(self.config.num_hidden_layers)))
+
+    @staticmethod
+    def _buffer(nbytes):
+        """The journal's staging buffer for a record of this size (``journal._Buffer.reserve``)."""
+        return max(journaling.STAGE_BYTES, 1 << (journaling._aligned(nbytes) - 1).bit_length())
 
     def _busiest(self, count):
         """The most tokens in ``count`` consecutive records."""
@@ -468,6 +491,8 @@ class Adapter:
                 kept.append(record)
                 del record, seen
         kept.complete()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()           # the encodes and the routed sum take the attention's place
         context.state.update(kept=kept, routes=routes)
         if inputs is not None:
             inputs.complete()

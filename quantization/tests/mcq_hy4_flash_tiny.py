@@ -6,12 +6,14 @@ one of Hy4.1-flash, whose config also turns the FP8 rounding of the Engram rows 
 structure at a fraction of its size. The SwiGLU limit is small enough to act.
 """
 import argparse
+import hashlib
 import itertools
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 
 import torch
 from safetensors.torch import save_file
@@ -140,31 +142,39 @@ def prompts(counts=PROMPTS, seed=3):
     return [torch.randint(0, VOCAB, (count,), generator=g) for count in counts]
 
 
-def write_corpus(root, snapshot):
-    """The prompts as ``mcq corpus`` prepares Panel v5, one record per component."""
+def write_corpus(root, snapshot, order=None):
+    """The prompts as ``mcq corpus`` prepares Panel v5, one record per component; ``order`` puts them in another one.
+    Returns the manifest's SHA-256."""
     directory = Path(root) / "corpus"
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
-    rows, offsets = prompts(), [0, *itertools.accumulate(PROMPTS)]
+    rows = prompts() if order is None else [prompts()[index] for index in order]
+    offsets = [0, *itertools.accumulate(map(len, rows))]
     path = directory / "calibration.safetensors"
     save_file(dict(input_ids=torch.cat(rows), offsets=torch.tensor(offsets)), str(path))
     source = SnapshotSource(snapshot)
-    (directory / "manifest.json").write_text(json.dumps(dict(
-        schema=panel_corpus.V5_PREPARED_SCHEMA, status="passed", checkpoint=source.repo, revision=source.revision,
+    content = json.dumps(dict(
+        schema=panel_corpus.V5_PREPARED_SCHEMA, status="passed", reasoning_effort_rows=dict(high=len(rows)),
+        checkpoint=source.repo, revision=source.revision,
         tokenizer=dict(vocab_size=VOCAB, files={}), tokens=offsets[-1], sha256=panel_corpus.sha256_file(path),
         records=[dict(id=f"record-{i}", component=component, offset=offset, tokens=len(row),
                       input_ids_sha256=panel_corpus.ids_sha256(row.tolist()))
-                 for i, (component, offset, row) in enumerate(zip(sorted(panel_corpus.V5_COMPONENTS), offsets, rows))])))
+                 for i, (component, offset, row) in enumerate(zip(sorted(panel_corpus.V5_COMPONENTS), offsets, rows))]))
+    (directory / "manifest.json").write_text(content)
+    return hashlib.sha256(content.encode()).hexdigest()
 
 
 def write_recipe(path, snapshot, output):
     path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as directory:
+        pin = write_corpus(directory, snapshot)
     path.write_text(f"""adapter = "hy4_flash"
 source = "{snapshot}"
 codebooks = ["fitq2"]
 expert_bits = 4
 core_widths = []
 panel_revision = "{naming.PANEL_V5_REVISION}"
+panel_manifest_sha256 = "{pin}"
 output = "{output}"
 long_context = "full"
 
