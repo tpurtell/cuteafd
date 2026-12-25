@@ -2996,11 +2996,15 @@ if ! docker container inspect "$container" >/dev/null 2>&1; then
   exit 0
 fi
 if ((!managed)); then
-  if ! meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.peerswarm.spark_host"}}' "$container" 2>/dev/null)"; then
-    if ! docker container inspect "$container" >/dev/null 2>&1; then
+  if ! meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.peerswarm.spark_host"}}' "$container" 2>&1)"; then
+    # Return 0 ONLY when absence is positively confirmed (never when Docker is unavailable).
+    if [[ "$meta" == *"No such object"* || "$meta" == *"No such container"* ]]; then
       exit 0
     fi
-    echo "  $host: refusing to remove $container: failed to inspect PeerSwarm lease labels" >&2
+    if listed="$(docker ps -a --format '{{.Names}}' 2>/dev/null)" && ! grep -Fqx -- "$container" <<<"$listed"; then
+      exit 0
+    fi
+    echo "  $host: refusing to remove $container: failed to inspect PeerSwarm lease labels${meta:+ ($meta)}" >&2
     exit 1
   fi
   if [[ "$meta" != *'|'*'|'* ]]; then

@@ -874,23 +874,27 @@ sidecar_spark_asr_auth_file=""
 sidecar_spark_asr_auth_dir=""
 sidecar_spark_asr_remote_auth_dir=""
 sidecar_spark_asr_remote_auth_file=""
+sidecar_spark_asr_remote_auth_token=""
 
 shared_sidecar_cleanup_auth_files() {
   local local_dir="${sidecar_spark_asr_auth_dir:-}"
   local remote_dir="${sidecar_spark_asr_remote_auth_dir:-}"
+  local remote_token="${sidecar_spark_asr_remote_auth_token:-}"
   local host="${sidecar_spark_asr_host:-}"
   sidecar_spark_asr_auth_dir=""
   sidecar_spark_asr_auth_file=""
   sidecar_spark_asr_remote_auth_dir=""
   sidecar_spark_asr_remote_auth_file=""
+  sidecar_spark_asr_remote_auth_token=""
   if [[ -n "$local_dir" && "$local_dir" =~ /cuteafd-sidecar-auth-[0-9a-f]{32}$ ]]; then
     rm -rf -- "$local_dir" 2>/dev/null || true
   fi
-  if [[ -n "$remote_dir" && -n "$host" && "$remote_dir" =~ ^/tmp/cuteafd-sidecar-auth-[0-9a-f]{32}$ ]]; then
+  if [[ -n "$remote_dir" && -n "$host" && "$remote_dir" =~ ^/tmp/cuteafd-sidecar-auth-[0-9a-f]{32}$ && "$remote_token" =~ ^[0-9a-f]{32}$ ]]; then
+    local rm_cmd="if [ -f '$remote_dir/owner.token' ] && [ \"\$(cat '$remote_dir/owner.token' 2>/dev/null)\" = '$remote_token' ]; then rm -rf -- '$remote_dir'; fi"
     if declare -F release_ssh >/dev/null 2>&1; then
-      release_ssh -o ConnectTimeout=5 "$host" "rm -rf -- '$remote_dir'" >/dev/null || true
+      release_ssh -o ConnectTimeout=5 "$host" "$rm_cmd" >/dev/null || true
     else
-      ssh -o ConnectTimeout=5 "$host" "rm -rf -- '$remote_dir'" >/dev/null || true
+      ssh -o ConnectTimeout=5 "$host" "$rm_cmd" >/dev/null || true
     fi
   fi
 }
@@ -901,9 +905,11 @@ shared_sidecar_prepare_auth_file() {
   local auth_root="${TMPDIR:-/tmp}"
   auth_root="${auth_root%/}"
   [[ -n "$auth_root" ]] || auth_root="/tmp"
-  local launch_id
+  local launch_id owner_token
   launch_id="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   [[ "$launch_id" =~ ^[0-9a-f]{32}$ ]] || release_die "failed generating private sidecar auth launch id"
+  owner_token="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  [[ "$owner_token" =~ ^[0-9a-f]{32}$ ]] || release_die "failed generating private sidecar auth owner token"
   local candidate_local_dir="$auth_root/cuteafd-sidecar-auth-${launch_id}"
   (umask 077 && mkdir -m 0700 "$candidate_local_dir") ||
     release_die "failed creating private sidecar auth directory $candidate_local_dir"
@@ -918,10 +924,16 @@ shared_sidecar_prepare_auth_file() {
   sidecar_auth_mount_args=(-v "$sidecar_spark_asr_auth_file:/run/cuteafd/sidecar/auth.key:ro")
   local remote_dir="/tmp/cuteafd-sidecar-auth-${launch_id}"
   local remote_file="$remote_dir/auth.key"
+  # Record remote_dir + per-launch owner_token BEFORE SSH staging so ambiguous SSH failures
+  # still trigger ownership-verified rollback (deleting ONLY if `owner.token` matches this launch,
+  # never touching any pre-existing directory where `mkdir` failed).
+  sidecar_spark_asr_remote_auth_dir="$remote_dir"
+  sidecar_spark_asr_remote_auth_file="$remote_file"
+  sidecar_spark_asr_remote_auth_token="$owner_token"
   # Stage the 32-byte secret into a private per-launch 0700 directory over SSH stdin
   # (never in remote argv or logs, atomic `mkdir` refuses pre-existing paths/symlinks,
-  # and only a directory created by this launch is cleaned up on install error or trap).
-  local stage_cmd="umask 077 && mkdir -m 0700 '$remote_dir' && { install -m 0600 /dev/stdin '$remote_file' || { rm -rf -- '$remote_dir'; exit 1; }; }"
+  # and `owner.token` binds ownership strictly to this launch).
+  local stage_cmd="umask 077 && mkdir -m 0700 '$remote_dir' && { printf '%s\n' '$owner_token' > '$remote_dir/owner.token' && chmod 0600 '$remote_dir/owner.token' && install -m 0600 /dev/stdin '$remote_file' || { rm -rf -- '$remote_dir'; exit 1; }; }"
   if declare -F release_ssh >/dev/null 2>&1; then
     release_ssh "$host" "$stage_cmd" <"$sidecar_spark_asr_auth_file" ||
       release_die "$host: failed staging 0600 CAFDSC03 sidecar auth secret"
@@ -929,8 +941,6 @@ shared_sidecar_prepare_auth_file() {
     ssh "$host" "$stage_cmd" <"$sidecar_spark_asr_auth_file" ||
       release_die "$host: failed staging 0600 CAFDSC03 sidecar auth secret"
   fi
-  sidecar_spark_asr_remote_auth_dir="$remote_dir"
-  sidecar_spark_asr_remote_auth_file="$remote_file"
 }
 
 shared_sidecar_args() {
@@ -958,6 +968,7 @@ shared_sidecar_args() {
   sidecar_spark_asr_auth_dir=""
   sidecar_spark_asr_remote_auth_dir=""
   sidecar_spark_asr_remote_auth_file=""
+  sidecar_spark_asr_remote_auth_token=""
 
   local sidecar_device
   sidecar_device="$(get SIDECAR_DEVICE auto)"

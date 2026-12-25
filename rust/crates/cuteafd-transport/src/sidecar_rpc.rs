@@ -2623,6 +2623,86 @@ mod tests {
             );
             drop(server_io);
         }
+
+        // 4. Caller-level flush timeout: wrap DuplexStream so `poll_flush` stays Pending and
+        //    verify `probe_over_stream_with_timeout` returns the PROBE flush timeout at the
+        //    EXACT original 220 ms deadline!
+        {
+            struct PendingFlushStream<S>(S);
+
+            impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PendingFlushStream<S> {
+                fn poll_read(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                    buf: &mut tokio::io::ReadBuf<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+                }
+            }
+
+            impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PendingFlushStream<S> {
+                fn poll_write(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                    buf: &[u8],
+                ) -> std::task::Poll<std::io::Result<usize>> {
+                    std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+                }
+
+                fn poll_flush(
+                    self: std::pin::Pin<&mut Self>,
+                    _cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::task::Poll::Pending
+                }
+
+                fn poll_shutdown(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+                }
+            }
+
+            let (secret, plan_hash, _plan_hex) = test_secret_and_hash();
+            let client =
+                SidecarRpcClient::new("127.0.0.1:1".parse()?, secret.clone(), plan_hash);
+            let (client_io, mut server_io) = tokio::io::duplex(256);
+            let start = tokio::time::Instant::now();
+            let deadline = start + Duration::from_millis(220);
+            let mut probe_task = tokio::spawn(async move {
+                client
+                    .probe_over_stream_with_timeout(PendingFlushStream(client_io), deadline)
+                    .await
+            });
+
+            // Complete auth at t = 50 ms so flush hangs until the original 220 ms deadline.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut greeting = [0u8; SERVER_GREETING_LEN];
+            greeting[0..8].copy_from_slice(SIDECAR_RPC_MAGIC);
+            greeting[8..40].copy_from_slice(&[0x44; 32]);
+            server_io.write_all(&greeting).await?;
+            let mut client_hdr = [0u8; CLIENT_HEADER_LEN];
+            server_io.read_exact(&mut client_hdr).await?;
+            tokio::task::yield_now().await;
+            assert!(
+                !probe_task.is_finished(),
+                "probe_over_stream_with_timeout must still be parked on flush at t=50ms"
+            );
+
+            let err = (&mut probe_task).await?.unwrap_err();
+            let elapsed = tokio::time::Instant::now().duration_since(start);
+            assert!(
+                matches!(err, SidecarRpcClientError::Transport(ref m) if m.contains("PROBE flush timeout")),
+                "expected PROBE flush timeout under original deadline, got {err:?}"
+            );
+            assert_eq!(
+                elapsed,
+                Duration::from_millis(220),
+                "PROBE flush timeout must expire at exact original 220 ms deadline"
+            );
+            drop(server_io);
+        }
         Ok(())
     }
 }

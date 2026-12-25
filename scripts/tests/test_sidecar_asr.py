@@ -980,12 +980,21 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
     assert "refusing to stop PeerSwarm-leased container" in rm_leased.stderr, rm_leased.stderr
     assert "phase0-tcp-expertd" not in rm_leased.stderr
 
-    # 2e. R5 Finding #3: `release_rm_remote_container_and_auth` MUST fail closed (never running
-    #     `docker rm -f`) if lease-label `docker inspect -f` fails OR returns unexpected format!
+    # 2e. R5 Finding #3 + R6 Finding #2: `release_rm_remote_container_and_auth` MUST fail closed
+    #     (never running `docker rm -f`) if lease-label `docker inspect -f` fails (including when
+    #     Docker daemon becomes unavailable so both inspect AND `docker ps -a` fail!) OR returns
+    #     unexpected format, and return 0 ONLY when absence is positively confirmed!
     for case_name, inspect_body, expected_err in [
         (
-            "inspect_fail",
-            "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then exit 1; fi\n",
+            "inspect_fail_still_listed",
+            "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then echo 'transient error' >&2; exit 1; fi\n"
+            "if [[ \"$1\" == ps ]]; then printf 'cuteafd-spark-expert-h0-9100\\n'; exit 0; fi\n",
+            "failed to inspect PeerSwarm lease labels",
+        ),
+        (
+            "both_checks_fail_daemon_down",
+            "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then echo 'Cannot connect to Docker daemon' >&2; exit 1; fi\n"
+            "if [[ \"$1\" == ps ]]; then echo 'Cannot connect to Docker daemon' >&2; exit 1; fi\n",
             "failed to inspect PeerSwarm lease labels",
         ),
         (
@@ -1016,6 +1025,29 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
         assert rm_bad.returncode != 0, f"{case_name}: {rm_bad.stdout}{rm_bad.stderr}"
         assert expected_err in rm_bad.stderr, f"{case_name}: {rm_bad.stderr}"
         assert not rm_marker.exists(), f"{case_name}: docker rm ran despite lease-inspect failure!"
+
+    # Positively confirmed absence (`No such object`) returns 0 cleanly without running `docker rm`.
+    rm_absent_marker = tmp_path / "rm-called-absent"
+    (fake_bin / "docker").write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"$1\" == container && \"$2\" == inspect ]]; then exit 0; fi\n"
+        "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then echo 'Error: No such object: cuteafd-spark-expert-h0-9100' >&2; exit 1; fi\n"
+        f"if [[ \"$1\" == rm ]]; then touch {shlex.quote(str(rm_absent_marker))}; exit 0; fi\n"
+        "exit 0\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    rm_absent = subprocess.run(
+        [
+            "bash", "-lc",
+            f"source {shlex.quote(str(COMMON))} && release_rm_remote_container_and_auth h0 cuteafd-spark-expert-h0-9100",
+        ],
+        capture_output=True,
+        text=True,
+        env=teardown_env,
+        timeout=30,
+    )
+    assert rm_absent.returncode == 0, rm_absent.stdout + rm_absent.stderr
+    assert not rm_absent_marker.exists()
     # Restore working stub docker for remote teardown test below.
     (fake_bin / "docker").write_text(
         "#!/usr/bin/env bash\n"
