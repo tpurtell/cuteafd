@@ -1667,6 +1667,80 @@ fn pages_only_family_restores_from_device_and_host_without_a_mark() {
     assert_eq!(cache.pool().free(), 24);
 }
 
+/// Idle, one mark per entry of a mark family and none of a pages-only one, on whichever tier: after
+/// a capture, a restore from the host and the restored entry's eviction. The host copy of a
+/// restored entry is pinned only while that entry needs it for its mark.
+#[test]
+fn marks_match_entries_after_a_host_restore_and_its_eviction() {
+    for (name, fake) in [("pages-only", Fake { markless: true, ..Fake::new(64, 4, 1) }), ("arena", Fake::new(64, 4, 2)),
+        ("pooled", Fake::pooled(64, 4))] {
+        let mark_family = !fake.markless;
+        let mut cache = cache(&fake, 8, 1 << 20);
+        let check = |cache: &mut PrefixCache<Shared>, entries: usize, step: &str| {
+            fake.mem.borrow_mut().advance(10_000_000);
+            cache.tick();
+            let stats = cache.stats();
+            assert_eq!(stats.entries_prompt + stats.entries_turn, entries, "{name}: {step}");
+            assert_eq!(stats.mark_family, mark_family, "{name}: {step}");
+            assert_eq!(stats.marks_in_use + stats.marks_on_host, if mark_family { entries } else { 0 }, "{name}: {step}");
+            assert_eq!(cache.host_mark_keys().len(), stats.marks_on_host, "{name}: {step}");
+            assert_eq!(stats.pages - stats.pages_free, stats.pages_retained, "{name}: {step}");
+            assert_eq!((stats.marks_lost, stats.dead_marks), (0, 0), "{name}: {step}");
+        };
+        let prompts = [seq(100, 22), seq(1000, 13)];
+        for prompt in &prompts {
+            let (_, _, p) = serve(&mut cache, &fake, 0, prompt, &[], 32);
+            cache.release(&fake, &p.pages).unwrap();
+        }
+        check(&mut cache, 2, "captured");
+        cache.clear(&fake).unwrap();
+        check(&mut cache, 0, "evicted");
+        for (n, prompt) in prompts.iter().enumerate() {
+            let (resume, _, p) = serve(&mut cache, &fake, 1, prompt, &[], 32);
+            assert_eq!(resume, prompt.len(), "{name}");
+            cache.release(&fake, &p.pages).unwrap();
+            assert_eq!(cache.stats().host_promotions, n as u64 + 1, "{name}");
+            check(&mut cache, n + 1, "restored");
+            let key = cache.host_mut().unwrap().peek(prompt).unwrap().key;
+            assert_eq!(cache.host_mut().unwrap().pinned(key), mark_family, "{name}");
+        }
+        cache.clear(&fake).unwrap();
+        check(&mut cache, 0, "restored entries evicted");
+        for prompt in &prompts {
+            let host = cache.host_mut().unwrap();
+            let key = host.peek(prompt).unwrap().key;
+            assert!(!host.pinned(key), "{name}");
+        }
+    }
+}
+
+/// A pages-only family's restored entries leave their host copies evictable: with the quota full of
+/// them, a new snapshot still reaches the host.
+#[test]
+fn restored_pages_only_entries_do_not_block_the_host_quota() {
+    let fake = Fake { markless: true, ..Fake::new(64, 4, 1) };
+    // Four two-page snapshots, a chunk each, and one chunk of stand-in tails.
+    let host = HostConfig { bytes: 5 * 64, chunk_bytes: 64, min_tokens: 1, ..HostConfig::default() };
+    let mut cache = PrefixCache::new(fake.layout(), config(8, 0), Some((host, Shared(fake.mem.clone())))).unwrap();
+    let mut request = |cache: &mut PrefixCache<Shared>, prompt: &[u32]| {
+        let (resume, _, p) = serve(cache, &fake, 0, prompt, &[], 16);
+        cache.release(&fake, &p.pages).unwrap();
+        settle(cache, &fake);
+        resume
+    };
+    let prompts: Vec<_> = (0..4).map(|i| seq(100 + i * 100, 8)).collect();
+    for prompt in &prompts { assert_eq!(request(&mut cache, prompt), 0); }
+    cache.clear(&fake).unwrap();
+    for prompt in &prompts { assert_eq!(request(&mut cache, prompt), 8); }
+    assert_eq!(cache.stats().host_promotions, 4);
+    let new = seq(1000, 8);
+    assert_eq!(request(&mut cache, &new), 0);
+    let stats = cache.stats();
+    assert_eq!((stats.host_store_skips, stats.host.unwrap().stores_completed), (0, 5));
+    cache.clear(&fake).unwrap();
+    assert_eq!(request(&mut cache, &new), 8, "the new snapshot comes back from the host");
+}
+
 /// Randomized conversations over shared system prompts, with rings reused across requests and a
 /// small pool, so eviction, forks, copies and host promotions interleave. Every forward checks its
 /// whole context; at the end every page and slot is back.
