@@ -1045,35 +1045,40 @@ struct RoundTrip {
 }
 
 impl RoundTrip {
-    /// The last token of a reply is never run, so no cache holds it, and a template may end the turn
-    /// with another one. `parts` is set for a reply whose reasoning a template may leave out.
+    /// The last token of a reply is never run, so no cache holds it. Unless the token limit `cut` the
+    /// reply, that is a stop token, and a template may end the turn with another one. `parts` is set for
+    /// a reply whose reasoning a template may leave out.
     fn judge(first: &ProbeRecord, next: &ProbeRecord, cut: bool, caching: bool, parts: Option<Result<Parts>>) -> Self {
         let common = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
         let (prompt, reply) = (&first.prompt_ids[..], &first.generated[..]);
         let prompt_same = common(prompt, &next.prompt_ids);
         let reply_same = common(reply, &next.prompt_ids[prompt_same..]);
+        let needed = if cut { reply.len() } else { reply.len().saturating_sub(1) };
         // All of the reasoning may be missing, and the markers around it, but nothing of the visible answer.
         let turn = [prompt, reply].concat();
         let from = common(&turn, &next.prompt_ids);
         let unreasoned = parts.and_then(|parts| parts.map(|Parts { reasoning, answer, markers }| {
             if from > prompt.len() + reasoning.start { return None; }
-            let end = answer.end.max(reply.len() - 1);
-            let at = (reasoning.end..=answer.start).find(|&at| next.prompt_ids[from..].starts_with(&reply[at..end]))?;
-            Some((from.saturating_sub(prompt.len())..reasoning.start).chain(reasoning.end..at).all(|i| markers[i]))
+            let goes_on = |end: usize| (reasoning.end..=answer.start).find(|&at| next.prompt_ids[from..].starts_with(&reply[at..end]));
+            let Some(at) = goes_on(answer.end.max(needed)) else {
+                return (cut && goes_on(answer.start + 1).is_some()).then_some(Returned::Cut);
+            };
+            let known = (from.saturating_sub(prompt.len())..reasoning.start).chain(reasoning.end..at).all(|i| markers[i]);
+            Some(if known { Returned::Unreasoned } else { Returned::Unjudged })
         }).transpose());
         let unjudged = match &unreasoned {
             Some(Err(error)) => Some(format!("{error:#}")),
-            Some(Ok(false)) => Some("more than the reasoning and known markers is missing before the answer".into()),
+            Some(Ok(Returned::Unjudged)) => Some("more than the reasoning and known markers is missing before the answer".into()),
             _ => None,
         };
-        let returned = if reply_same > 0 && reply_same + 1 >= reply.len() {
+        let returned = if reply_same > 0 && reply_same >= needed {
             if prompt_same < prompt.len() { Returned::Reopened }
             else if caching && next.cached_tokens + 1 < prompt.len() + reply.len() { Returned::Uncached }
             else { Returned::Same }
-        } else if matches!(unreasoned, Some(Ok(true))) {
-            if caching && from >= prompt.len() && next.cached_tokens + 1 < prompt.len() { Returned::Uncached }
+        } else if matches!(unreasoned, Some(Ok(Returned::Unreasoned))) {
+            if caching && from >= prompt.len() && next.cached_tokens < prompt.len() { Returned::Uncached }
             else { Returned::Unreasoned }
-        } else if cut && (prompt_same == prompt.len() || reply_same > 0) { Returned::Cut }
+        } else if cut && (prompt_same == prompt.len() || reply_same > 0) || matches!(unreasoned, Some(Ok(Returned::Cut))) { Returned::Cut }
         else if unjudged.is_some() { Returned::Unjudged } else { Returned::Changed };
         let ids = |ids: &[u32], from: usize| ids[from..].iter().take(4).copied().collect();
         Self { returned, prompt_tokens: prompt.len(), reply_tokens: reply.len(), prompt_same, reply_same,
@@ -2084,12 +2089,39 @@ mod tests {
             let trip = RoundTrip::judge(&first, &record(next, &[120], 3), false, true, Some(parts));
             assert_eq!(trip.returned, returned, "{next:?}: {}", trip.describe());
         }
-        // An answer that stops at the token limit is all needed, its last token too.
-        let first = record(&[1, 2, 3], &[7, close, 20, 21, 22], 0);
-        for (next, returned) in [(&[1, 2, 3, close, 20, 21, 22, END, 5][..], Unreasoned), (&[1, 2, 3, close, 20, 21, END, 5], Returned::Cut)] {
-            let parts = parts(&first.generated, "w7", "w20 w21 w22");
-            let trip = RoundTrip::judge(&first, &record(next, &[120], 3), true, true, Some(parts));
-            assert_eq!(trip.returned, returned, "{next:?}: {}", trip.describe());
+    }
+
+    #[test]
+    fn template_needs_the_last_visible_token_of_every_reply() {
+        use Returned::{Changed, Cut, Reopened, Same, Uncached, Unreasoned};
+        let (close, other_end) = (303, 305);
+        let judge = |cut: bool, next: &[u32], cached_tokens: usize, thought: bool| {
+            let mut generated = vec![7, close, 20, 21, 22];
+            if !cut { generated.push(END); }
+            let parts = thought.then(|| parts(&generated, "w7", "w20 w21 w22"));
+            let first = ProbeRecord { prompt_ids: vec![1, 2, 3], generated, ..ProbeRecord::default() };
+            RoundTrip::judge(&first, &ProbeRecord { prompt_ids: next.into(), cached_tokens, ..ProbeRecord::default() }, cut, true, parts).returned
+        };
+        for cut in [false, true] {
+            // All that comes from the cache: the prompt and the reply without its last token.
+            let all = if cut { 7 } else { 8 };
+            // What stands before the answer: all of it, no reasoning, also no opening, only no opening.
+            for (before, cached, whole) in [(&[1, 2, 3, 7, close][..], all, Same), (&[1, 2, 3, close], 3, Unreasoned),
+                (&[1, 2, close], 0, Unreasoned), (&[1, 2, 7, close], 0, Reopened)] {
+                let lost = if cut { Cut } else { Changed };
+                for (answer, returned) in [(&[20, 21, 22, END, 5][..], whole), (&[20, 21, 22, other_end, 5], whole),
+                    (&[20, 21, END, 5], lost), (&[20, 21, 5], lost)] {
+                    let next = [before, answer].concat();
+                    // Only a missing reasoning needs to be known as such.
+                    for thought in [true, false] {
+                        if !thought && whole == Unreasoned { continue; }
+                        assert_eq!(judge(cut, &next, cached, thought), returned, "cut {cut}, thought {thought}, {next:?}");
+                    }
+                    if returned == whole && cached > 0 {
+                        assert_eq!(judge(cut, &next, cached - 1, true), Uncached, "cut {cut}, {next:?}");
+                    }
+                }
+            }
         }
     }
 
