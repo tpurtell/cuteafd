@@ -187,6 +187,13 @@ impl Reserve {
         Some(self.policy.admission_rows(lease).min(pages * self.policy.page_rows()))
     }
 
+    /// The longest prompt the idle pool admits instead of the refused `lease` (`output` tokens
+    /// at most, within `limit` rows): what a client can shorten its prompt to.
+    pub fn largest_prompt<E: CopyEngine, M: Clone + Default, F: PrefixFamily<M>>(&self, cache: &PrefixCache<E, M>,
+        family: &F, lease: &Lease, output: usize, limit: usize) -> usize {
+        self.policy.largest_prompt(cache.room(family), lease, output, limit, family.draft_admission(0))
+    }
+
     /// Plan and apply this round's reservations. On return `active` holds the requests that
     /// run (grown as needed) and `stalled` those that wait. A request that ends now (early
     /// termination, the deadlock break) or a stalled one whose client left is handed to `end`,

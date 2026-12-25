@@ -125,7 +125,12 @@ pub(super) async fn run(gateway: Arc<Gateway>, mut turn: TurnRequest) -> Result<
                             yield Ok(TurnEvent::ToolCallEnd { index: *out });
                         }
                     }
-                    TurnEvent::Usage { usage } => round_usage = usage,
+                    TurnEvent::Usage { usage } => {
+                        round_usage = usage;
+                        let mut so_far = total;
+                        so_far.add(usage);
+                        yield Ok(TurnEvent::Usage { usage: so_far });
+                    }
                     TurnEvent::Done { stop: reason } => { stop = Some(reason); break; }
                     other => yield Ok(other),
                 }
@@ -323,5 +328,21 @@ mod hosted_tests {
         assert!(seen[3].tools.iter().all(|t| t.name != search::TOOL_NAME), "tool withdrawn after max_uses");
         let usage = events.iter().rev().find_map(|e| if let TurnEvent::Usage { usage } = e { Some(*usage) } else { None }).unwrap();
         assert_eq!(usage.web_search_requests, 2, "third search answered max_uses_exceeded, not executed");
+    }
+
+    #[tokio::test]
+    async fn prompt_usage_passes_through_at_once_and_accumulates_over_rounds() {
+        let prompt = |input, cached| TurnEvent::Usage { usage: Usage { input_tokens: input, cached_input_tokens: cached, ..Default::default() } };
+        let mut first = vec![prompt(10, 4)];
+        first.extend(search_round("s"));
+        let backend = Scripted::new(vec![first, vec![prompt(20, 10), TurnEvent::Done { stop: StopReason::EndTurn }]]);
+        let gateway = Arc::new(Gateway::new(Arc::new(backend), ModelMap::single("served-model")).with_search(Arc::new(Fixed)));
+        let turn = TurnRequest { requested_model: "served-model".into(),
+            hosted: crate::gateway::turn::HostedTools { web_search: Some(WebSearchSpec { name: "web_search".into(), ..Default::default() }) },
+            ..Default::default() };
+        let events: Vec<TurnEvent> = gateway.run(turn).await.unwrap().map(Result::unwrap).collect().await;
+        assert_eq!(events[0], prompt(10, 4));
+        let Some(TurnEvent::Usage { usage }) = events.iter().rev().find(|e| matches!(e, TurnEvent::Usage { .. })) else { panic!() };
+        assert_eq!((usage.input_tokens, usage.cached_input_tokens, usage.web_search_requests), (30, 14, 1));
     }
 }

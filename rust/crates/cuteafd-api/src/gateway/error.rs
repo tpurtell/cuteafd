@@ -35,11 +35,15 @@ pub struct GatewayError {
     pub param: Option<String>,
     /// HTTP status an upstream returned, preserved for pass-through.
     pub upstream_status: Option<u16>,
+    /// Seconds after which a refused request may be sent again, when known.
+    pub retry_after: Option<u32>,
+    /// An oversized prompt's tokens and the longest prompt accepted.
+    pub too_long: Option<(usize, usize)>,
 }
 
 impl GatewayError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: bounded(message.into()), param: None, upstream_status: None }
+        Self { kind, message: bounded(message.into()), param: None, upstream_status: None, retry_after: None, too_long: None }
     }
     pub fn invalid(message: impl Into<String>) -> Self { Self::new(ErrorKind::InvalidRequest, message) }
     pub fn unsupported(message: impl Into<String>) -> Self { Self::new(ErrorKind::Unsupported, message) }
@@ -108,9 +112,15 @@ impl GatewayError {
             _ => "server_error",
         }
     }
-    /// Anthropic error body: `{"type":"error","error":{"type","message"}}`.
+    /// Anthropic error body: `{"type":"error","error":{"type","message"}}`. An
+    /// oversized prompt gets that API's exact wording: Claude Code compacts the
+    /// conversation when it matches and gives up when it does not.
     pub fn anthropic_body(&self) -> serde_json::Value {
-        serde_json::json!({"type": "error", "error": {"type": self.anthropic_type(), "message": self.message}})
+        let message = match self.too_long {
+            Some((tokens, maximum)) => format!("prompt is too long: {tokens} tokens > {maximum} maximum"),
+            None => self.message.clone(),
+        };
+        serde_json::json!({"type": "error", "error": {"type": self.anthropic_type(), "message": message}})
     }
     /// OpenAI error body: `{"error":{"message","type","param","code"}}`.
     pub fn openai_body(&self) -> serde_json::Value {
@@ -130,11 +140,17 @@ impl GatewayError {
         let status = if self.kind == ErrorKind::Overloaded { 529 } else { self.status() };
         let mut response = (status_code(status), axum::Json(body)).into_response();
         response.headers_mut().insert("request-id", request_id.parse().unwrap());
-        response
+        self.retry_header(response)
     }
     pub fn openai_response(&self) -> axum::response::Response {
         use axum::response::IntoResponse;
-        (status_code(self.status()), axum::Json(self.openai_body())).into_response()
+        self.retry_header((status_code(self.status()), axum::Json(self.openai_body())).into_response())
+    }
+    fn retry_header(&self, mut response: axum::response::Response) -> axum::response::Response {
+        if let Some(seconds) = self.retry_after {
+            response.headers_mut().insert(axum::http::header::RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }
 

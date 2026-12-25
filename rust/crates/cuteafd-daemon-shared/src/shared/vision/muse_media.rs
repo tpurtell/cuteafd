@@ -87,10 +87,7 @@ impl Binding<'_> {
                     "unexpected Muse media boundary in unexpanded prompt"
                 );
                 output.push(token);
-                ensure!(
-                    output.len() <= context,
-                    "expanded Muse media prompt exceeds context limit"
-                );
+                ensure!(output.len() <= context, too_long(output.len(), context));
                 continue;
             };
             let &(actual, len, key) = if kind == Kind::Audio {
@@ -108,10 +105,8 @@ impl Binding<'_> {
                 .checked_add(len)
                 .and_then(|n| n.checked_add(if marker.is_some() { 2 } else { 0 }))
                 .context("Muse media extent overflow")?;
-            ensure!(
-                len > 0 && extent <= context,
-                "expanded Muse media prompt exceeds context limit"
-            );
+            ensure!(len > 0, "Muse media has no rows");
+            ensure!(extent <= context, too_long(extent, context));
             if let Some(m) = marker {
                 output.push(m.start);
             }
@@ -378,6 +373,10 @@ pub fn pcm_hash(pcm: &[f32]) -> String {
         hash.update(value.to_le_bytes());
     }
     format!("{:x}", hash.finalize())
+}
+
+fn too_long(tokens: usize, context: usize) -> cuteafd_core::PromptTooLong {
+    cuteafd_core::PromptTooLong::new(tokens, context, "expanded Muse media prompt exceeds context limit")
 }
 
 fn feature_end(

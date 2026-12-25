@@ -25,7 +25,7 @@ impl Prepared {
                 &prompt,
                 std::mem::take(&mut job.images),
                 limits.context() as usize,
-            ).map_err(|error| cuteafd_api::openai::NativeFailure::BadRequest(format!("{error:#}")))?;
+            ).map_err(cuteafd_api::openai::NativeFailure::bad_request)?;
             (expanded.tokens, expanded.images)
         };
         if let Some(from) = super::super::scoring_frontier(&job.probe, prompt.len()) {
@@ -37,7 +37,7 @@ impl Prepared {
         // An oversized prompt is the client's fault, not the replica's: report it
         // as a bad request so the gateway does not mark this replica down.
         job.max_tokens = limits.output_for_prompt(prompt.len(), job.max_tokens)
-            .map_err(|error| cuteafd_api::openai::NativeFailure::BadRequest(format!("{error:#}")))?;
+            .map_err(cuteafd_api::openai::NativeFailure::bad_request)?;
         Ok(Self {
             job,
             prompt,
@@ -307,7 +307,8 @@ mod tests {
             admitted += 1;
         }
         assert_eq!(admitted, 1, "admission must continue after rejecting a client request");
-        assert!(matches!(output.try_recv().unwrap(), Err(cuteafd_api::openai::NativeFailure::BadRequest(_))));
+        assert!(matches!(output.try_recv().unwrap(), Err(cuteafd_api::openai::NativeFailure::BadRequest(_)
+            | cuteafd_api::openai::NativeFailure::PromptTooLong(_))));
         assert!(output.try_recv().is_err(), "reject only the bad request");
     }
 

@@ -8,6 +8,8 @@ const _: () = assert!(MAX_SPARK_WORLD <= u8::BITS as usize);
 pub mod tap_site;
 pub use tap_site::TapSite;
 pub mod paths;
+mod prompt_limit;
+pub use prompt_limit::PromptTooLong;
 mod build_identity;
 pub use build_identity::{build_identity, BuildIdentity};
 pub mod aligned_device;

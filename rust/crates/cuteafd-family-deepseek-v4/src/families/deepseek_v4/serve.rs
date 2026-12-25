@@ -847,13 +847,16 @@ fn schedule(
                 probe::prompt_ids(&job.probe, || Ok(job.encode_prompt(&tokenizer)?))) else { continue; };
             let cold = probe::cold(&job.probe);
             if tokens.is_empty() || tokens.len() >= engine.max_context {
-                reject(&job, format!("prompt of {} tokens is outside 1..{}", tokens.len(), engine.max_context));
+                let _ = job.events.send(Err(NativeFailure::prompt_outside(tokens.len(), engine.max_context)));
                 continue;
             }
             let lease = match reserve.lease(tokens.len(), job.max_tokens, engine.verify_rows,
                 Reserve::limit(&cache, &family, engine.max_context)) {
                 Ok(lease) => lease,
-                Err(error) => { reject(&job, format!("{error}")); continue; }
+                Err(error) => {
+                    let _ = job.events.send(Err(NativeFailure::prompt_too_long(error.prompt, error.limit.saturating_sub(1), error.to_string())));
+                    continue;
+                }
             };
             let capacity = lease.end();
             cache.tick();
@@ -863,7 +866,13 @@ fn schedule(
                 // Waits for the drain rule: a retirement or a release retries it.
                 match kv_waiter.defer_until_release(job, busy, cache.pool().release_epoch()) {
                     Ok(()) => break,
-                    Err(job) => { reject(&job, "prompt leaves no room for output in the GPU KV pool".into()); continue; }
+                    Err(job) => {
+                        let maximum = reserve.largest_prompt(&cache, &family, &lease, job.max_tokens,
+                            Reserve::limit(&cache, &family, engine.max_context));
+                        let _ = job.events.send(Err(NativeFailure::prompt_too_long(lease.prompt(), maximum,
+                            "prompt leaves no room for output in the GPU KV pool")));
+                        continue;
+                    }
                 }
             };
             drop(holding);

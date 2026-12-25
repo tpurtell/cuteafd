@@ -118,7 +118,8 @@ fn rejection(rejection: Rejection) -> GatewayError {
         status if status.is_client_error() => ErrorKind::InvalidRequest,
         _ => ErrorKind::Internal,
     };
-    GatewayError::new(kind, rejection.message)
+    GatewayError { retry_after: rejection.retry.then_some(1), too_long: rejection.too_long,
+        ..GatewayError::new(kind, rejection.message) }
 }
 
 fn image_url(source: &ImageSource) -> String {
@@ -550,12 +551,18 @@ impl Backend for Engine {
 /// Chat chunks -> turn events. Tool-call indexes are the chat path's; ends
 /// are emitted at the finish and sealed by the driver (`seal_tool_calls`).
 fn events(running: Running, names: ToolNames, stops: Vec<String>) -> TurnStream {
-    let Running { mut chunks, failure, recorded_health, tap, .. } = running;
+    let Running { mut chunks, failure, recorded_health, prompt_usage, tap, .. } = running;
     Box::pin(async_stream::stream! {
         // Dropping this stream drops `chunks`, which owns the engine event
         // receiver: the scheduler sees the closed channel and cancels the request.
         let mut started: Vec<usize> = Vec::new();
         let mut usage = Usage::default();
+        // Known at admission, so a front end can report it before the first token.
+        if let Some(prompt) = prompt_usage {
+            usage.input_tokens = u32::try_from(prompt.prompt_tokens).unwrap_or(u32::MAX);
+            usage.cached_input_tokens = u32::try_from(prompt.prompt_cache_hit_tokens).unwrap_or(u32::MAX);
+            yield Ok(TurnEvent::Usage { usage });
+        }
         while let Some(chunk) = chunks.next().await {
             let failed = failure.lock().unwrap().clone();
             if let Some(message) = failed {

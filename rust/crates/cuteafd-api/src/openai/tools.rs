@@ -999,7 +999,7 @@ mod tests {
                 }
             }
         }
-        let response = respond(Running { chunks: Box::pin(futures::stream::iter(validated)),
+        let response = respond(Running { prompt_usage: None, chunks: Box::pin(futures::stream::iter(validated)),
             failure: Default::default(), recorded_health: Default::default(), image_tokens: 0, audio_tokens: 0,
             prefix_cache_source: Default::default(), finish_detail: Default::default(), usage: None,
             tap: Default::default(), streaming: true, include_usage: false, id: "test".into(), model: MODEL.into(),

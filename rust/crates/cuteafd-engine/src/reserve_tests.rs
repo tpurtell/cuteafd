@@ -753,3 +753,21 @@ impl Rng {
     }
     fn range(&mut self, low: usize, high: usize) -> usize { low + (self.next() % (high - low + 1) as u64) as usize }
 }
+
+#[test]
+fn the_largest_prompt_of_an_idle_pool_fits_and_the_next_one_does_not() {
+    let mut p = policy(1024, 0, -1, 4096);
+    let limit = 200 * ROWS;
+    // 40 of the 200 pages are out of reach, so a prompt within `limit` is refused.
+    let room = Room::uniform(160);
+    let lease = p.lease(10_000, 2000, 8, limit).unwrap();
+    assert_eq!(p.admit(room, &[], &lease, None, false), None);
+    let largest = p.largest_prompt(room, &lease, 2000, limit, None);
+    // The drain rule guarantees the whole lifetime: 160 pages less output and one round.
+    assert_eq!(largest, 160 * ROWS - 2000 - 8);
+    for (prompt, fits) in [(largest, true), (largest + 1, false)] {
+        let lease = p.lease(prompt, 2000, 8, limit).unwrap();
+        assert_eq!(p.admit(room, &[], &lease, None, false).is_some(), fits);
+    }
+    assert_eq!(p.largest_prompt(Room::uniform(0), &lease, 2000, limit, None), 0);
+}

@@ -671,11 +671,10 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                         let (prompt, mut request_media, jobs) = match super::media::prepare(job, tokens, config,
                             engine.cfg.vocab_size, engine.cfg.hidden, engine.max_context) {
                             Ok(prepared) => prepared,
-                            Err(error) => { let _ = events.send(Err(NativeFailure::BadRequest(format!("{error:#}")))); continue; }
+                            Err(error) => { let _ = events.send(Err(NativeFailure::bad_request(error))); continue; }
                         };
                         if prompt.tokens.is_empty() || prompt.tokens.len() >= engine.max_context {
-                            let _ = events.send(Err(NativeFailure::BadRequest(format!("prompt of {} tokens is outside 1..{}",
-                                prompt.tokens.len(), engine.max_context))));
+                            let _ = events.send(Err(NativeFailure::prompt_outside(prompt.tokens.len(), engine.max_context)));
                             continue;
                         }
                         if let Err(error) = super::media::probe_features(&prompt, &mut request_media, &mut media.cache, snapshot) {
@@ -721,7 +720,10 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
             let lease = match reserve.lease(ready.job().tokens.len(), ready.job().job.max_tokens, engine.decode_budget(),
                 Reserve::limit(cache, family, engine.max_context)) {
                 Ok(lease) => lease,
-                Err(error) => { reject(&ready, format!("{error}")); continue; }
+                Err(error) => {
+                    let _ = ready.job().job.events.send(Err(NativeFailure::prompt_too_long(error.prompt, error.limit.saturating_sub(1), error.to_string())));
+                    continue;
+                }
             };
             let capacity = lease.end();
             cache.tick();
@@ -731,7 +733,13 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                 // Waits for the drain rule: a retirement or a release retries it.
                 match kv_waiter.defer_until_release(ready, busy, cache.pool().release_epoch()) {
                     Ok(()) => break,
-                    Err(ready) => { reject(&ready, "prompt leaves no room for output in the GPU KV pool".into()); continue; }
+                    Err(ready) => {
+                        let maximum = reserve.largest_prompt(cache, family, &lease, ready.job().job.max_tokens,
+                            Reserve::limit(cache, family, engine.max_context));
+                        let _ = ready.job().job.events.send(Err(NativeFailure::prompt_too_long(lease.prompt(), maximum,
+                            "prompt leaves no room for output in the GPU KV pool")));
+                        continue;
+                    }
                 }
             };
             drop(holding);

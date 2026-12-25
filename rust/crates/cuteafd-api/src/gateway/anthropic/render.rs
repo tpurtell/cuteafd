@@ -53,6 +53,10 @@ impl Renderer {
     pub fn done(&self) -> bool {
         self.stop.is_some()
     }
+    /// Cumulative usage so far.
+    pub fn usage(&mut self, usage: Usage) {
+        self.usage = usage;
+    }
     pub fn start(&self) -> Value {
         json!({"type":"message_start","message":self.message()})
     }
@@ -64,7 +68,7 @@ impl Renderer {
             Block::Fixed(value) => value.clone(),
         }).collect();
         let (stop_reason, stop_sequence) = stop(self.stop.as_ref());
-        json!({"id":self.id,"type":"message","role":"assistant","model":self.model,"content":content,"stop_reason":stop_reason,"stop_sequence":stop_sequence,"usage":usage(self.usage)})
+        json!({"id":self.id,"type":"message","role":"assistant","model":self.model,"content":content,"stop_reason":stop_reason,"stop_sequence":stop_sequence,"stop_details":stop_details(self.stop.as_ref()),"usage":usage(self.usage)})
     }
     fn add(&mut self, block: Block, start: Value, frames: &mut Vec<Value>) -> usize {
         let index = self.slots.len();
@@ -254,16 +258,17 @@ impl Renderer {
                 let i = self.add(Block::Fixed(value.clone()), value, &mut frames);
                 self.close(i, &mut frames)?;
             }
-            TurnEvent::Usage { usage } => self.usage = usage,
-            TurnEvent::Done { stop: mut reason } => {
-                if matches!(reason, StopReason::Cancelled)
-                    && self
-                        .slots
-                        .iter()
-                        .any(|slot| !slot.closed && matches!(slot.block, Block::Tool { .. }))
-                {
-                    reason = StopReason::MaxTokens;
-                }
+            TurnEvent::Usage { usage } => self.usage(usage),
+            TurnEvent::Done {
+                stop: StopReason::Cancelled,
+            } => {
+                // No stop reason says "cut off by the server": end_turn would
+                // pass a partial answer off as a finished one.
+                return Err(GatewayError::internal(
+                    "the engine aborted this response before it was finished",
+                ));
+            }
+            TurnEvent::Done { stop: reason } => {
                 self.close_active(&mut frames)?;
                 for index in 0..self.slots.len() {
                     self.close(index, &mut frames)?;
@@ -276,7 +281,7 @@ impl Renderer {
                     }
                 }
                 let (stop_reason, stop_sequence) = stop(Some(&reason));
-                frames.push(json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":stop_sequence},"usage":usage(self.usage)}));
+                frames.push(json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":stop_sequence,"stop_details":stop_details(Some(&reason))},"usage":usage(self.usage)}));
                 frames.push(json!({"type":"message_stop"}));
                 self.stop = Some(reason);
             }
@@ -290,7 +295,6 @@ fn truncated(reason: &StopReason) -> bool {
         StopReason::MaxTokens
             | StopReason::Refusal
             | StopReason::ContentFilter
-            | StopReason::Cancelled
     )
 }
 pub(super) fn tool_input(arguments: &str, partial: bool) -> Result<Value, GatewayError> {
@@ -346,8 +350,9 @@ fn wire_id(prefix: &str, id: &str) -> String {
 }
 fn stop(reason: Option<&StopReason>) -> (Option<&'static str>, Option<&str>) {
     match reason {
-        None => (None, None),
-        Some(StopReason::EndTurn | StopReason::Cancelled) => (Some("end_turn"), None),
+        // `push` reports a cancelled turn as an error, never as a message.
+        None | Some(StopReason::Cancelled) => (None, None),
+        Some(StopReason::EndTurn) => (Some("end_turn"), None),
         Some(StopReason::MaxTokens) => (Some("max_tokens"), None),
         Some(StopReason::ToolUse) => (Some("tool_use"), None),
         Some(StopReason::PauseTurn) => (Some("pause_turn"), None),
@@ -355,12 +360,24 @@ fn stop(reason: Option<&StopReason>) -> (Option<&'static str>, Option<&str>) {
         Some(StopReason::StopSequence { sequence }) => (Some("stop_sequence"), sequence.as_deref()),
     }
 }
+fn stop_details(reason: Option<&StopReason>) -> Value {
+    match reason {
+        Some(StopReason::Refusal | StopReason::ContentFilter) => {
+            json!({"type":"refusal","category":null,"explanation":null})
+        }
+        _ => Value::Null,
+    }
+}
+/// `cache_creation_input_tokens` is the backend's own report. The engine's
+/// prefix cache keeps prompts by itself and has no such count: its fresh tokens
+/// are all in `input_tokens`.
 fn usage(usage: Usage) -> Value {
     let uncached = usage
         .input_tokens
         .saturating_sub(usage.cached_input_tokens)
         .saturating_sub(usage.cache_creation_input_tokens);
     json!({"input_tokens":uncached,"output_tokens":usage.output_tokens,
+        "output_tokens_details":{"thinking_tokens":usage.reasoning_tokens},
         "cache_creation_input_tokens":usage.cache_creation_input_tokens,"cache_read_input_tokens":usage.cached_input_tokens,
         "server_tool_use":{"web_search_requests":usage.web_search_requests},"service_tier":"standard"})
 }

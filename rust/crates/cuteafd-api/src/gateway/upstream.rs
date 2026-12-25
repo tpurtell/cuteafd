@@ -152,9 +152,12 @@ impl Backend for Upstream {
             let status = response.status().as_u16();
             let mut recording = Exchange::new(turn.tape, this.config.flavor, request, status);
             if !response.status().is_success() {
+                let mut error = http_error(status);
+                error.retry_after = response.headers().get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()).and_then(|value| value.trim().parse().ok());
                 let body = bounded_body(response, 64 * 1024).await.unwrap_or_default();
                 recording.push(&body);
-                return Err(http_error(status));
+                return Err(error);
             }
             let mut stream = sse::events(response.bytes_stream(), this.config.flavor, recording).map(move |event| {
                 event.map(|event| match event {

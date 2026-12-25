@@ -1,4 +1,4 @@
-use super::{invalid, MediaSpan, PreparedImage, Result};
+use super::{invalid, too_long, MediaSpan, PreparedImage, Result};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SpanExpander {
@@ -99,7 +99,7 @@ impl SpanExpander {
                 expanded_len = expanded_len.checked_add(len - 1).ok_or_else(|| invalid("media prompt length overflow"))?;
             }
         }
-        if expanded_len > context_limit { return Err(invalid("expanded media prompt exceeds context limit")); }
+        if expanded_len > context_limit { return Err(too_long(expanded_len, context_limit, "expanded media prompt exceeds context limit")); }
         let mut expanded = Vec::with_capacity(expanded_len);
         let mut media = Vec::with_capacity(images.len() + audio.len());
         let mut positions = vec![0; descriptors.len()];
@@ -154,7 +154,7 @@ impl SpanExpander {
                 .ok_or_else(|| invalid("image prompt length overflow"))?;
         }
         if expanded_len > context_limit {
-            return Err(invalid("expanded image prompt exceeds context limit"));
+            return Err(too_long(expanded_len, context_limit, "expanded image prompt exceeds context limit"));
         }
         let mut expanded = Vec::with_capacity(expanded_len);
         let mut media = Vec::with_capacity(images.len());
@@ -229,7 +229,7 @@ impl MistralSpanExpander {
             expanded_len = expanded_len.checked_add(len - 1).ok_or_else(|| invalid("image prompt length overflow"))?;
         }
         if expanded_len > context_limit {
-            return Err(invalid("expanded image prompt exceeds context limit"));
+            return Err(too_long(expanded_len, context_limit, "expanded image prompt exceeds context limit"));
         }
         let mut expanded = Vec::with_capacity(expanded_len);
         let mut media = Vec::with_capacity(images.len());

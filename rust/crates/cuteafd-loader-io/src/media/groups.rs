@@ -1,7 +1,7 @@
 //! One source image can produce several independent encoder jobs and prompt
 //! spans. Keep crop keys separate: the existing shared media admission/cache
 //! already deduplicates jobs and attaches their leases without a feature copy.
-use super::{invalid, ExpandedMediaPrompt, ImageKey, MediaSpan, PreparedImage, Result};
+use super::{invalid, too_long, ExpandedMediaPrompt, ImageKey, MediaSpan, PreparedImage, Result};
 use std::sync::Arc;
 
 /// Native prompt markers resolved from the checkpoint tokenizer by the caller.
@@ -149,7 +149,7 @@ impl PreparedImageGroup {
                 .ok_or_else(|| invalid("grouped image prompt length overflow"))?;
         }
         if length > context {
-            return Err(invalid("grouped image prompt exceeds context limit"));
+            return Err(too_long(length, context, "grouped image prompt exceeds context limit"));
         }
         let mut expanded = Vec::with_capacity(length);
         let mut spans = Vec::new();

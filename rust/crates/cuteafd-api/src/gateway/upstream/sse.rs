@@ -172,6 +172,7 @@ impl State {
                 "content_block_stop" => { let index = block_index(&value)?; if self.calls.contains_key(&index) { events.extend(self.end_call(index)?); } }
                 "message_delta" => {
                     if let Some(n) = number(&value["usage"],"output_tokens") { self.usage.output_tokens = n; }
+                    if let Some(n) = number(&value["usage"]["output_tokens_details"],"thinking_tokens") { self.usage.reasoning_tokens = n; }
                     events.push(TurnEvent::Usage { usage: self.usage });
                     if let Some(reason) = value["delta"]["stop_reason"].as_str() {
                         self.stop = Some(stop(reason, value["delta"]["stop_sequence"].as_str().map(str::to_string))?);

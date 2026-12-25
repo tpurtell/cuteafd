@@ -49,6 +49,9 @@ use std::{path::Path, sync::Arc};
 pub enum MediaError {
     #[error("invalid image: {0}")]
     Invalid(String),
+    /// The expanded prompt exceeds the context.
+    #[error("invalid image: {0}")]
+    TooLong(cuteafd_core::PromptTooLong),
     #[error("image decoding failed: {0}")]
     Decode(String),
     #[error("image processor config: {0}")]
@@ -57,6 +60,9 @@ pub enum MediaError {
 type Result<T> = std::result::Result<T, MediaError>;
 fn invalid(message: impl Into<String>) -> MediaError {
     MediaError::Invalid(message.into())
+}
+fn too_long(tokens: usize, context_limit: usize, message: &str) -> MediaError {
+    MediaError::TooLong(cuteafd_core::PromptTooLong::new(tokens, context_limit, message))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

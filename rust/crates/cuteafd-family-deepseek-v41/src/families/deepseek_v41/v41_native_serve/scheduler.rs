@@ -1285,8 +1285,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             // The drain rule over every leased request (decoding, waiting on encodes, packed
             // into this wave) decides whether a new reservation is safe now.
             let Ok(new_lease) = reserve.lease(prepared.prompt.len(), prepared.job.max_tokens, verify_rows, limit) else {
-                let _ = prepared.job.events.send(Err(cuteafd_api::openai::NativeFailure::BadRequest(
-                    "prompt leaves no room for output in the GPU KV pool; shorten the prompt or increase the pool".into())));
+                let _ = prepared.job.events.send(Err(cuteafd_api::openai::NativeFailure::prompt_too_long(prepared.prompt.len(), limit.saturating_sub(1),
+                    "prompt leaves no room for output in the GPU KV pool; shorten the prompt or increase the pool")));
                 continue;
             };
             // Units of requests released inside this admission wave count as free too.
@@ -1310,8 +1310,9 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                         break;
                     }
                     None => {
-                        let _ = prepared.job.events.send(Err(cuteafd_api::openai::NativeFailure::BadRequest(
-                            "prompt leaves no room for output in the GPU KV pool; shorten the prompt or increase the pool".into())));
+                        let maximum = reserve.largest_prompt(prefixes.room(), &new_lease, prepared.job.max_tokens, limit, None);
+                        let _ = prepared.job.events.send(Err(cuteafd_api::openai::NativeFailure::prompt_too_long(new_lease.prompt(), maximum,
+                            "prompt leaves no room for output in the GPU KV pool; shorten the prompt or increase the pool")));
                         continue;
                     }
                 }
@@ -1374,8 +1375,10 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                             }
                             break;
                         }
-                        let _ = events.send(Err(cuteafd_api::openai::NativeFailure::BadRequest(
-                            "prompt leaves no room for output in the GPU KV pool; shorten the prompt or increase the pool".into())));
+                        // The reservation admitted it, so the longest prompt that fits is unknown:
+                        // any shorter one may.
+                        let _ = events.send(Err(cuteafd_api::openai::NativeFailure::prompt_too_long(new_lease.prompt(), limit.saturating_sub(1),
+                            "prompt leaves no room for output in the GPU KV pool; shorten the prompt or increase the pool")));
                     } else {
                         let failure = error.downcast_ref::<cuteafd_api::openai::NativeFailure>()
                             .cloned().unwrap_or_else(|| format!("{error:#}").into());

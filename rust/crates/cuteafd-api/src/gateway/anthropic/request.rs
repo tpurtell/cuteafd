@@ -18,7 +18,7 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
     if require_max && turn.max_output_tokens.is_none() {
         return Err(GatewayError::invalid("max_tokens is required"));
     }
-    if let Some(system) = value.get("system") {
+    if let Some(system) = field(value, "system") {
         turn.system = Some(
             parts(system)?
                 .into_iter()
@@ -42,6 +42,7 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
         .get("messages")
         .and_then(Value::as_array)
         .ok_or_else(|| GatewayError::invalid("messages must be an array"))?;
+    let mut changes = Vec::new();
     for message in messages {
         let role = match string(message, "role")?.as_str() {
             "user" => Role::User,
@@ -76,8 +77,7 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
                 }),
                 "tool_result" => Some(Item::ToolResult {
                     call_id: string(block, "tool_use_id")?,
-                    content: block
-                        .get("content")
+                    content: field(block, "content")
                         .map(parts)
                         .transpose()?
                         .unwrap_or_default(),
@@ -104,6 +104,10 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
                     name: "web_search".into(),
                     output: search_output(block.get("content").unwrap_or(&Value::Null)),
                 }),
+                "tool_addition" | "tool_removal" => {
+                    changes.push(block);
+                    None
+                }
                 _ => {
                     pending.extend(part(block)?);
                     None
@@ -126,72 +130,16 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
             });
         }
     }
-    if let Some(tools) = value.get("tools") {
+    if let Some(tools) = field(value, "tools") {
         for tool in tools
             .as_array()
             .ok_or_else(|| GatewayError::invalid("tools must be an array"))?
         {
-            let kind = optional_string(tool, "type")?.unwrap_or_else(|| "custom".into());
-            let kind = kind.as_str();
-            if kind.starts_with("web_search_") {
-                if turn.hosted.web_search.is_some() {
-                    return Err(GatewayError::invalid(
-                        "only one hosted web search tool is supported",
-                    ));
-                }
-                let allowed_domains = strings(tool, "allowed_domains")?;
-                let blocked_domains = strings(tool, "blocked_domains")?;
-                if !allowed_domains.is_empty() && !blocked_domains.is_empty() {
-                    return Err(GatewayError::invalid(
-                        "web search accepts allowed_domains or blocked_domains, not both",
-                    ));
-                }
-                turn.hosted.web_search = Some(WebSearchSpec {
-                    name: string(tool, "name")?,
-                    max_uses: number(tool, "max_uses")?,
-                    allowed_domains,
-                    blocked_domains,
-                    user_location: tool.get("user_location").cloned(),
-                });
-                continue;
-            }
-            let mut parameters = if kind == "custom" {
-                object(tool, "input_schema")?
-            } else {
-                client_schema(kind).ok_or_else(|| GatewayError::unsupported(format!("Input tag '{kind}': unsupported Anthropic tool type; supply a custom tool with input_schema")))?
-            };
-            let mut description = optional_string(tool, "description")?.or_else(|| (kind != "custom").then(|| format!("Anthropic client tool {kind}; execute the requested command on the client.")));
-            if kind.starts_with("computer_") {
-                let width = number(tool, "display_width_px")?
-                    .filter(|v| *v > 0)
-                    .ok_or_else(|| GatewayError::invalid("display_width_px must be positive"))?;
-                let height = number(tool, "display_height_px")?
-                    .filter(|v| *v > 0)
-                    .ok_or_else(|| GatewayError::invalid("display_height_px must be positive"))?;
-                let display = number(tool, "display_number")?;
-                let zoom = boolean(tool, "enable_zoom")?.unwrap_or(false);
-                if !zoom {
-                    if let Some(actions) = parameters["properties"]["action"]["enum"].as_array_mut()
-                    {
-                        actions.retain(|v| v != "zoom");
-                    }
-                    parameters["properties"]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove("region");
-                }
-                let details = format!("Display: {width}x{height} pixels; display_number={display:?}; enable_zoom={zoom}. Coordinates are [x,y] pixels.");
-                description = Some(format!("{} {details}", description.unwrap_or_default()));
-            }
-            turn.tools.push(ToolSpec {
-                name: string(tool, "name")?,
-                description,
-                parameters,
-                strict: boolean(tool, "strict")?.unwrap_or(false),
-            });
+            add_tool(&mut turn, tool)?;
         }
     }
-    if let Some(choice) = value.get("tool_choice") {
+    change_tools(&mut turn, &changes)?;
+    if let Some(choice) = field(value, "tool_choice") {
         turn.tool_choice = match string(choice, "type")?.as_str() {
             "auto" => ToolChoice::Auto,
             "none" => ToolChoice::None,
@@ -207,19 +155,9 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
     turn.sampling.temperature = float(value, "temperature")?;
     turn.sampling.top_p = float(value, "top_p")?;
     turn.sampling.top_k = number(value, "top_k")?;
-    turn.sampling.ignore_eos = match value.get("ignore_eos") {
-        None | Some(Value::Null) => false,
-        Some(v) => v.as_bool().ok_or_else(|| GatewayError::invalid("ignore_eos must be boolean"))?,
-    };
-    turn.sampling.min_tokens = match value.get("min_tokens") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| GatewayError::invalid("min_tokens must be a non-negative integer"))?,
-        ),
-    };
-    if let Some(thinking) = value.get("thinking") {
+    turn.sampling.ignore_eos = boolean(value, "ignore_eos")?.unwrap_or(false);
+    turn.sampling.min_tokens = number(value, "min_tokens")?;
+    if let Some(thinking) = field(value, "thinking") {
         turn.reasoning.enabled = Some(match string(thinking, "type")?.as_str() {
             "enabled" | "adaptive" => true,
             "disabled" | "between_tools" => false,
@@ -233,19 +171,142 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
         // field (Claude Code's title and quota calls) must not reason.
         turn.reasoning.enabled = Some(false);
     }
-    let output = value.get("output_config");
+    let output = field(value, "output_config");
     turn.reasoning.effort = output
         .map(|v| optional_string(v, "effort"))
         .transpose()?
         .flatten()
         .or(optional_string(value, "effort")?);
     turn.response_format = output
-        .and_then(|v| v.get("format"))
-        .cloned()
-        .or_else(|| value.get("output_format").cloned());
+        .and_then(|v| field(v, "format"))
+        .or_else(|| field(value, "output_format"))
+        .cloned();
     Ok((turn, boolean(value, "stream")?.unwrap_or(false)))
 }
 
+/// Add one entry of `tools` to what the model is offered.
+fn add_tool(turn: &mut TurnRequest, tool: &Value) -> Result<(), GatewayError> {
+    let kind = optional_string(tool, "type")?.unwrap_or_else(|| "custom".into());
+    let kind = kind.as_str();
+    if kind.starts_with("web_search_") {
+        if turn.hosted.web_search.is_some() {
+            return Err(GatewayError::invalid(
+                "only one hosted web search tool is supported",
+            ));
+        }
+        let allowed_domains = strings(tool, "allowed_domains")?;
+        let blocked_domains = strings(tool, "blocked_domains")?;
+        if !allowed_domains.is_empty() && !blocked_domains.is_empty() {
+            return Err(GatewayError::invalid(
+                "web search accepts allowed_domains or blocked_domains, not both",
+            ));
+        }
+        turn.hosted.web_search = Some(WebSearchSpec {
+            name: string(tool, "name")?,
+            max_uses: number(tool, "max_uses")?,
+            allowed_domains,
+            blocked_domains,
+            user_location: field(tool, "user_location").cloned(),
+        });
+        return Ok(());
+    }
+    let mut parameters = if kind == "custom" {
+        object(tool, "input_schema")?
+    } else {
+        client_schema(kind).ok_or_else(|| GatewayError::unsupported(format!("Input tag '{kind}': unsupported Anthropic tool type; supply a custom tool with input_schema")))?
+    };
+    let mut description = optional_string(tool, "description")?.or_else(|| (kind != "custom").then(|| format!("Anthropic client tool {kind}; execute the requested command on the client.")));
+    if kind.starts_with("computer_") {
+        let width = number(tool, "display_width_px")?
+            .filter(|v| *v > 0)
+            .ok_or_else(|| GatewayError::invalid("display_width_px must be positive"))?;
+        let height = number(tool, "display_height_px")?
+            .filter(|v| *v > 0)
+            .ok_or_else(|| GatewayError::invalid("display_height_px must be positive"))?;
+        let display = number(tool, "display_number")?;
+        let zoom = boolean(tool, "enable_zoom")?.unwrap_or(false);
+        if !zoom {
+            if let Some(actions) = parameters["properties"]["action"]["enum"].as_array_mut()
+            {
+                actions.retain(|v| v != "zoom");
+            }
+            parameters["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("region");
+        }
+        let details = format!("Display: {width}x{height} pixels; display_number={display:?}; enable_zoom={zoom}. Coordinates are [x,y] pixels.");
+        description = Some(format!("{} {details}", description.unwrap_or_default()));
+    }
+    turn.tools.push(ToolSpec {
+        name: string(tool, "name")?,
+        description,
+        parameters,
+        strict: boolean(tool, "strict")?.unwrap_or(false),
+    });
+    Ok(())
+}
+
+/// Apply the conversation's `tool_addition` and `tool_removal` blocks in order:
+/// the model is offered the tools as they stand at its end.
+fn change_tools(turn: &mut TurnRequest, changes: &[&Value]) -> Result<(), GatewayError> {
+    let mut withdrawn = std::collections::HashSet::new();
+    for change in changes {
+        let tool = object(change, "tool")?;
+        let add = change["type"] == "tool_addition";
+        let name = match string(&tool, "type")?.as_str() {
+            "tool_definition" if add => {
+                let definition = object(&tool, "definition")?;
+                let name = string(&definition, "name")?;
+                turn.hosted.web_search.take_if(|search| search.name == name);
+                let known = turn.tools.iter().position(|tool| tool.name == name);
+                let count = turn.tools.len();
+                add_tool(turn, &definition)?;
+                if let Some(known) = known {
+                    if turn.tools.len() > count {
+                        turn.tools.swap_remove(known);
+                    } else {
+                        turn.tools.remove(known);
+                    }
+                }
+                name
+            }
+            "tool_reference" => {
+                let name = string(&tool, "name")?;
+                let hosted = turn.hosted.web_search.as_ref();
+                if !turn.tools.iter().any(|tool| tool.name == name)
+                    && hosted.is_none_or(|search| search.name != name)
+                {
+                    return Err(GatewayError::invalid(format!(
+                        "tool reference '{name}' is not declared in tools"
+                    )));
+                }
+                name
+            }
+            kind => {
+                return Err(GatewayError::unsupported(format!(
+                    "{} of a {kind} is not supported",
+                    string(change, "type")?
+                )))
+            }
+        };
+        if add {
+            withdrawn.remove(&name);
+        } else {
+            withdrawn.insert(name);
+        }
+    }
+    turn.tools.retain(|tool| !withdrawn.contains(&tool.name));
+    turn.hosted
+        .web_search
+        .take_if(|search| withdrawn.contains(&search.name));
+    Ok(())
+}
+
+/// An optional field: JSON `null` is the same as leaving it out.
+fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.get(key).filter(|v| !v.is_null())
+}
 fn string(v: &Value, key: &str) -> Result<String, GatewayError> {
     v.get(key)
         .and_then(Value::as_str)
@@ -253,7 +314,7 @@ fn string(v: &Value, key: &str) -> Result<String, GatewayError> {
         .ok_or_else(|| GatewayError::invalid(format!("{key} must be a string")))
 }
 fn optional_string(v: &Value, key: &str) -> Result<Option<String>, GatewayError> {
-    v.get(key).map(|_| string(v, key)).transpose()
+    field(v, key).map(|_| string(v, key)).transpose()
 }
 fn object(v: &Value, key: &str) -> Result<Value, GatewayError> {
     v.get(key)
@@ -262,7 +323,7 @@ fn object(v: &Value, key: &str) -> Result<Value, GatewayError> {
         .ok_or_else(|| GatewayError::invalid(format!("{key} must be an object")))
 }
 fn number(v: &Value, key: &str) -> Result<Option<u32>, GatewayError> {
-    v.get(key)
+    field(v, key)
         .map(|n| {
             n.as_u64()
                 .and_then(|n| u32::try_from(n).ok())
@@ -273,7 +334,7 @@ fn number(v: &Value, key: &str) -> Result<Option<u32>, GatewayError> {
         .transpose()
 }
 fn boolean(v: &Value, key: &str) -> Result<Option<bool>, GatewayError> {
-    v.get(key)
+    field(v, key)
         .map(|n| {
             n.as_bool()
                 .ok_or_else(|| GatewayError::invalid(format!("{key} must be boolean")))
@@ -281,7 +342,7 @@ fn boolean(v: &Value, key: &str) -> Result<Option<bool>, GatewayError> {
         .transpose()
 }
 fn float(v: &Value, key: &str) -> Result<Option<f32>, GatewayError> {
-    v.get(key)
+    field(v, key)
         .map(|n| {
             n.as_f64()
                 .filter(|n| (0.0..=1.0).contains(n))
@@ -293,7 +354,7 @@ fn float(v: &Value, key: &str) -> Result<Option<f32>, GatewayError> {
         .transpose()
 }
 fn strings(v: &Value, key: &str) -> Result<Vec<String>, GatewayError> {
-    match v.get(key) {
+    match field(v, key) {
         None => Ok(Vec::new()),
         Some(v) => v
             .as_array()
@@ -366,16 +427,20 @@ fn part(block: &Value) -> Result<Vec<Part>, GatewayError> {
                         GatewayError::invalid("text document must be UTF-8")
                     })?));
                 }
-                "base64" => out.push(Part::File {
-                    name: optional_string(block, "title")?,
-                    media_type: optional_string(source, "media_type")?,
-                    data: string(source, "data")?,
-                }),
-                "url" => out.push(Part::File {
-                    name: optional_string(block, "title")?,
-                    media_type: None,
-                    data: string(source, "url")?,
-                }),
+                // No backend reads these. Refusing one would refuse every later
+                // turn of the conversation too, so the model is told instead.
+                kind @ ("base64" | "url") => {
+                    string(source, if kind == "url" { "url" } else { "data" })?;
+                    let title = optional_string(block, "title")?
+                        .map(|title| format!(" {title:?}"))
+                        .unwrap_or_default();
+                    let format = optional_string(source, "media_type")?
+                        .map(|format| format!(" ({format})"))
+                        .unwrap_or_default();
+                    out.push(Part::text(format!(
+                        "[Document{title}{format}: not readable. This server cannot read this kind of document, so none of its content is included here.]"
+                    )));
+                }
                 "file" => {
                     return Err(GatewayError::unsupported(
                         "document file_id requires a Files API store; use text or base64",

@@ -45,11 +45,10 @@ impl NativeLimits {
     }
 
     pub fn output_for_prompt(self, prompt_tokens: usize, requested: usize) -> Result<usize> {
-        ensure!(
-            prompt_tokens > 0 && prompt_tokens < self.context as usize,
-            "native prompt must contain 1..{} tokens to leave room for output",
-            self.context
-        );
+        let detail = || format!("native prompt must contain 1..{} tokens to leave room for output", self.context);
+        ensure!(prompt_tokens > 0, detail());
+        ensure!(prompt_tokens < self.context as usize,
+            cuteafd_core::PromptTooLong::new(prompt_tokens, self.context as usize - 1, detail()));
         ensure!(requested > 0, "max_tokens must be positive");
         Ok(requested
             .min(self.output() as usize)

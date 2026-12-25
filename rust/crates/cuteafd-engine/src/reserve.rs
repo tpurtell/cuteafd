@@ -389,21 +389,38 @@ impl KvReserve {
     /// `draft` is its drafter's credit before admission (origin at its restored frontier).
     pub fn admit(&mut self, room: Room, demands: &[Demand<'_>], lease: &Lease, draft: Option<DraftDemand>,
         stalled: bool) -> Option<usize> {
+        let fits = if stalled { None } else { self.admissible(room, demands, lease, draft) };
+        if fits.is_none() { self.stats.admission_waits += 1; }
+        fits
+    }
+
+    /// [`KvReserve::admit`] without the stall rule and the statistics.
+    fn admissible(&self, room: Room, demands: &[Demand<'_>], lease: &Lease, draft: Option<DraftDemand>) -> Option<usize> {
         let pages = self.admission_pages(lease);
         let fresh = Demand { lease: *lease, held: 0, pages: &[], committed: lease.prompt, produced: 0,
             decoding: false, draft };
         let (need, draft_need) = self.charge(&room, &fresh, pages);
-        let fits = !stalled && room.fits(need, draft_need) && {
+        let fits = room.fits(need, draft_need) && {
             let mut after = room;
             after.take(need, draft_need);
             let admitted = Demand { held: pages, draft: draft.map(|d| DraftDemand { held: self.draft_held(&d, pages), ..d }),
                 ..fresh };
             self.safe(after, demands.iter().copied().chain([admitted]))
         };
-        if fits { Some(pages) } else {
-            self.stats.admission_waits += 1;
-            None
+        fits.then_some(pages)
+    }
+
+    /// The longest prompt an idle pool with `room` admits instead of the refused `lease`, with
+    /// the same maximum output (0: none).
+    pub fn largest_prompt(&self, room: Room, lease: &Lease, output: usize, limit: usize, draft: Option<DraftDemand>) -> usize {
+        let (mut fits, mut refused) = (0, lease.prompt);
+        while refused - fits > 1 {
+            let prompt = fits + (refused - fits) / 2;
+            let admitted = self.lease(prompt, output, lease.step, limit)
+                .is_ok_and(|lease| self.admissible(room, &[], &lease, draft).is_some());
+            if admitted { fits = prompt } else { refused = prompt }
         }
+        fits
     }
 
     /// The grant for candidate `d` against `room` and the other requests: the next chunk, else

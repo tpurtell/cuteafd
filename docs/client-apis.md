@@ -86,6 +86,30 @@ own error envelopes. Only the failed request is retired; its peers keep running.
 Transport, GPU and unattributable packed-buffer extent faults still fail the
 round and reset its connections.
 
+**Prompts that do not fit.** A prompt longer than the context (after image and
+audio expansion) or than the KV pool can hold is refused with HTTP 400 before
+any output. Messages answers with that API's wording, `prompt is too long: N
+tokens > M maximum`, which makes Claude Code compact the conversation; Chat
+Completions and Responses keep the engine's own text. M is the longest prompt
+that would have been accepted. `cuteafd gateway` in front of another server
+reports only that server's status, without the numbers.
+
+**Messages details.**
+- `message_start` carries the prompt's tokens: `input_tokens` are the fresh ones
+  and `cache_read_input_tokens` those the prefix cache restored. That cache works
+  by itself (`cache_control` is accepted and ignored), so
+  `cache_creation_input_tokens` stays 0. A chat upstream behind `cuteafd gateway`
+  counts only at the end; there `message_start` has zeros and `message_delta` the
+  real counts.
+- `output_tokens_details.thinking_tokens` counts reasoning; `stop_details` is
+  `null` except for a refusal.
+- A response the engine aborts ends in an error, never in `end_turn`.
+- A PDF or another document the server cannot read becomes a short note to the
+  model that says so; the rest of the conversation runs.
+- `tool_addition` and `tool_removal` blocks take effect for the next response.
+  Changing the tools changes the start of the prompt, so that turn misses the
+  prefix cache.
+
 **Browser sockets.** A Responses or Realtime WebSocket opened from a web
 page of another origin is refused unless it carries the key or the origin is
 listed with `--gateway-allow-origin URL`; CLIs and SDKs send no Origin and

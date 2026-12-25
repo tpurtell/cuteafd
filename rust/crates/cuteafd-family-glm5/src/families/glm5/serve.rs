@@ -811,7 +811,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                             engine.cfg.vocab_size, engine.cfg.hidden, engine.max_context) {
                             Ok(prepared) => prepared,
                             Err(error) => {
-                                let _ = events.send(Err(NativeFailure::BadRequest(format!("{error:#}"))));
+                                let _ = events.send(Err(NativeFailure::bad_request(error)));
                                 continue;
                             }
                         };
@@ -853,12 +853,15 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
             };
             let cold = probe::cold(&job.probe);
             if tokens.is_empty() || tokens.len() >= engine.max_context {
-                reject(&job, format!("prompt of {} tokens is outside 1..{}", tokens.len(), engine.max_context));
+                let _ = job.events.send(Err(NativeFailure::prompt_outside(tokens.len(), engine.max_context)));
                 continue;
             }
             let lease = match reserve.lease(tokens.len(), job.max_tokens, engine.verify_rows, Reserve::limit(&cache, &family, engine.max_context)) {
                 Ok(lease) => lease,
-                Err(error) => { reject(&job, format!("{error}")); continue; }
+                Err(error) => {
+                    let _ = job.events.send(Err(NativeFailure::prompt_too_long(error.prompt, error.limit.saturating_sub(1), error.to_string())));
+                    continue;
+                }
             };
             let capacity = lease.end();
             cache.tick();
@@ -869,7 +872,13 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                 let admit = Admit { prompt: ml4_media::Prompt { job, tokens, keys }, media: request_media, constraint };
                 match kv_waiter.defer_until_release(admit, busy, cache.pool().release_epoch()) {
                     Ok(()) => break,
-                    Err(admit) => { reject(&admit.prompt.job, "prompt leaves no room for output in the GPU KV pool".into()); continue; }
+                    Err(admit) => {
+                        let maximum = reserve.largest_prompt(&cache, &family, &lease, admit.prompt.job.max_tokens,
+                            Reserve::limit(&cache, &family, engine.max_context));
+                        let _ = admit.prompt.job.events.send(Err(NativeFailure::prompt_too_long(lease.prompt(), maximum,
+                            "prompt leaves no room for output in the GPU KV pool")));
+                        continue;
+                    }
                 }
             };
             drop(holding);

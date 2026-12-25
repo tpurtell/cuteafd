@@ -165,13 +165,13 @@ async fn anthropic_sse_thinking_signature_cached_usage_and_pause() {
         "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":10,\"cache_creation_input_tokens\":7}}}\n\n",
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan\"}}\n\n",
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"},\"usage\":{\"output_tokens\":12}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"},\"usage\":{\"output_tokens\":12,\"output_tokens_details\":{\"thinking_tokens\":9}}}\n\n",
         "data: {\"type\":\"message_stop\"}\n\n");
     let events = parse(body,Flavor::Anthropic).await.unwrap();
     assert!(events.contains(&TurnEvent::ReasoningSignature { signature:"sig".into() }));
     assert_eq!(events.last(),Some(&TurnEvent::Done { stop:StopReason::PauseTurn }));
     let TurnEvent::Usage { usage } = events[events.len()-2] else { panic!("usage missing") };
-    assert_eq!((usage.input_tokens,usage.cached_input_tokens,usage.cache_creation_input_tokens),(22,10,7));
+    assert_eq!((usage.input_tokens,usage.cached_input_tokens,usage.cache_creation_input_tokens,usage.reasoning_tokens),(22,10,7,9));
 }
 #[test]
 fn errors_bound_and_do_not_echo_upstream_bodies() {
@@ -188,10 +188,11 @@ async fn server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 #[tokio::test]
 async fn http_status_is_reported_before_start_returns() {
-    let (url, task) = server(Router::new().route("/chat/completions",post(|| async { (axum::http::StatusCode::TOO_MANY_REQUESTS,"never expose this upstream body") }))).await;
+    let (url, task) = server(Router::new().route("/chat/completions",post(|| async { (axum::http::StatusCode::TOO_MANY_REQUESTS,[("retry-after","7")],"never expose this upstream body") }))).await;
     let upstream = Upstream::new(UpstreamConfig::new(url,Flavor::OpenaiChat,"test")).unwrap();
     let error = match upstream.start(turn()).await { Err(e) => e, Ok(_) => panic!("expected error") };
     assert_eq!(error.status(),429);
+    assert_eq!(error.retry_after,Some(7));
     assert!(!error.message.contains("expose"));
     task.abort();
 }
