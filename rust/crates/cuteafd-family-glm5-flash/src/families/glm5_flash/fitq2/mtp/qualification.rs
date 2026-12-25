@@ -63,6 +63,7 @@ fn nextn_cal_v5_plan() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn kit_args(extra: &[&str]) -> Result<EngineArgs> {
     let mut args = draft_cli_tests::parse(extra);
     args.native_lib = env::var("CUTEAFD_NATIVE_LIB")?.into();
@@ -249,6 +250,7 @@ fn nextn_cal_v5_routed_int8_device() -> Result<()> {
     run_device("exact", "rtx:int8")
 }
 
+#[cfg(test)]
 fn run_device(prefill: &str, decode: &str) -> Result<()> {
     let mut args = kit_args(&[
         "--split-device",
