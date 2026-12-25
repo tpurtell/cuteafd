@@ -301,6 +301,7 @@ fn shapes(narrows: bool) -> Vec<Shape> {
         shape(json!({"anyOf": [{"type": "string"}, {"anyOf": [{"const": true}, {"type": "integer"}]}]}), vec![], vec![json!(false)]),
         // Listed values that their own branch does not admit.
         shape(json!({"anyOf": [{"type": "string"}, {"type": "string", "enum": [true, false, "x"]}]}), vec![], if narrows { vec![json!(true), json!(false)] } else { vec![] }),
+        shape(json!({"anyOf": [{"type": "integer"}, {"anyOf": [{"type": "string", "const": true}]}]}), if narrows { vec![json!(42)] } else { vec![] }, if narrows { vec![json!(true)] } else { vec![] }),
         shape(json!({"type": "string", "minLength": 1}), vec![json!("a b")], vec![json!("")]),
         shape(json!({"type": "string", "pattern": "^a.*b$"}), vec![json!("a, b")], vec![json!("ba")]),
         shape(json!({"type": "string", "maxLength": 3}), vec![json!("a<b"), json!("")], vec![json!("abcd")]),
@@ -529,6 +530,9 @@ async fn qwen4_text_and_other_values_stay_apart() -> Result<()> {
             ("\"red\"", some(json!("red"))), ("\"false\"", some(json!("false"))), ("false", None), ("true", None)]),
         (json!({"anyOf": [{"type": "string"}, {"type": "string", "enum": [null, "x"]}]}), vec![("\"null\"", some(json!("null"))), ("null", None)]),
         (json!({"anyOf": [{"type": "string"}, {"type": "string", "const": true}]}), vec![("\"true\"", some(json!("true"))), ("true", None)]),
+        (json!({"anyOf": [{"type": "integer"}, {"anyOf": [{"type": "string", "const": true}]}]}), vec![("42", some(json!(42))), ("true", None)]),
+        // No possible value: the request still gets a grammar.
+        (json!({"anyOf": [{"anyOf": [{"type": "string", "const": true}]}]}), vec![("42", None)]),
         (json!({"anyOf": [{"type": "string"}, {"type": "boolean"}]}), vec![("red", some(json!("red"))), ("false", some(json!(false)))]),
         (json!({"anyOf": [{"enum": ["a", "b"]}, {"type": "null"}]}), vec![("a", some(json!("a"))), ("null", some(Value::Null)), ("c", None)]),
         (json!({"type": "string", "pattern": "^[A-Z]{2}\\d+$"}), vec![("AB12", some(json!("AB12"))), ("ab", None)]),

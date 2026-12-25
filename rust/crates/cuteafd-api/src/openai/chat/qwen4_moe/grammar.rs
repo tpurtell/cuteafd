@@ -32,20 +32,21 @@ fn listed(schema: &Value) -> Option<Vec<Value>> {
 
 /// `schema` with the lists of its branches cut to the values each branch
 /// admits: the JSON grammar does not look at the keywords beside a list.
-fn narrowed(schema: &Value) -> Value {
+/// Alternatives left without a value go; `None` if none is left.
+fn narrowed(schema: &Value) -> Option<Value> {
     let mut narrow = schema.clone();
     for key in ["anyOf", "oneOf"] {
         let Some(branches) = narrow.get_mut(key).and_then(Value::as_array_mut) else { continue };
-        for branch in branches.iter_mut() {
-            *branch = narrowed(branch);
+        *branches = branches.iter().filter_map(|branch| {
             let constant = branch.get("const").map(std::slice::from_ref);
-            let Some(values) = constant.or_else(|| branch.get("enum")?.as_array().map(Vec::as_slice)) else { continue };
-            let Ok(validator) = compile_schema(branch) else { continue };
-            *branch = json!({"enum": values.iter().filter(|value| validator.is_valid(value)).collect::<Vec<_>>()});
-        }
-        branches.retain(|branch| branch["enum"] != json!([]));
+            let Some(values) = constant.or_else(|| branch.get("enum")?.as_array().map(Vec::as_slice)) else { return narrowed(branch) };
+            let Ok(validator) = compile_schema(branch) else { return Some(branch.clone()) };
+            let values: Vec<_> = values.iter().filter(|value| validator.is_valid(value)).collect();
+            (!values.is_empty()).then(|| json!({"enum": values}))
+        }).collect();
+        if branches.is_empty() { return None; }
     }
-    narrow
+    Some(narrow)
 }
 
 /// Whether `schema` has only a type and keywords that say nothing about text.
@@ -58,7 +59,7 @@ fn plain(schema: &Value) -> bool {
 
 /// The content between a parameter's tags.
 fn value(schema: &Value) -> Value {
-    let as_json = json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":narrowed(schema)});
+    let as_json = json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":narrowed(schema).unwrap_or_else(|| schema.clone())});
     let kinds = schema_kinds(schema, schema, 0);
     let admits = |kind| kinds.as_ref().is_none_or(|kinds| kinds.contains(kind));
     if !admits("string") {
