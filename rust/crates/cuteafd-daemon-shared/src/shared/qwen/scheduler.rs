@@ -505,6 +505,32 @@ fn prefill_queue<'a, P, D>(share: DecodeShareArgs) -> Result<PrefillQueue<Prefil
     Ok(share.queue()?.shortest_first(Prefill::remaining))
 }
 
+/// Wait only for an actual planned capture in a live text prefill. This is a
+/// scheduling hint. Admission still selects and validates the deepest snapshot.
+fn shared_producer<P, D>(queue: &PrefillQueue<Prefill<'_, P, D>>, tokens: &[u32], point: usize,
+    resume: usize) -> Option<u64> {
+    if resume >= point || point < cuteafd_engine::prefix::SHARED_START_MIN_TOKENS { return None; }
+    let start = tokens.get(..point)?;
+    queue.iter().find(|p| p.done < point && p.job.probe.is_none() && p.keys.spans().is_empty()
+        && !p.job.events.is_closed() && p.plan.points.iter().any(|&(_, at)| at == point)
+        && p.tokens.starts_with(start)).map(|p| p.id)
+}
+
+/// Followers own no slots or KV. A failed or cancelled producer disappears
+/// from the queue. Crossing the point wakes followers even if capture failed.
+struct Follower<T> {
+    producer: u64,
+    point: usize,
+    ready: T,
+}
+
+fn wake_follower<P, D, T>(followers: &mut Vec<Follower<T>>, queue: &PrefillQueue<Prefill<'_, P, D>>)
+    -> Option<T> {
+    let index = followers.iter().position(|f| !queue.iter().any(|p| p.id == f.producer
+        && p.done < f.point && !p.job.events.is_closed()))?;
+    Some(followers.remove(index).ready)
+}
+
 impl<P: Placement, D> Prefill<'_, P, D> {
     fn commit_chunk(&mut self, end: usize, outcome: Result<()>) -> Result<()> {
         outcome?;
@@ -1309,6 +1335,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     // This family's only decode lane (`LaneSupport::One`), polled on this thread.
     let lanes = LaneSet::default();
     let neural = matches!(drafts, Drafts::Neural { .. });
+    let mut followers = Vec::<Follower<MediaReady<Prompt>>>::new();
     let mut kv_waiter = cuteafd_engine::prefix::DeferredAdmission::<MediaReady<Prompt>>::default();
     let mut gate = PublishGate::default();
     let offer = || turn.offer(|| engine.require_live());
@@ -1322,13 +1349,15 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         if let Some(reason) = cuteafd_transport::health::failure_reason() {
             anyhow::bail!("expert wire unavailable until restart: {reason}");
         }
+        followers.retain(|f| !f.ready.job().job.events.is_closed());
         while active.len() + stalled.len() + prefills.len() < max_sequences {
             let busy = !active.is_empty() || !stalled.is_empty() || !prefills.is_empty();
             let ready = match kv_waiter.poll(cache.pool().admission_free(), cache.pool().release_epoch(), busy,
                 |ready| ready.job().job.events.is_closed()) {
                 cuteafd_engine::prefix::AdmissionPoll::Blocked => break,
                 cuteafd_engine::prefix::AdmissionPoll::Ready(ready) => ready,
-                cuteafd_engine::prefix::AdmissionPoll::Empty => match media.poll(|prompt| prompt.job.events.is_closed()) {
+                cuteafd_engine::prefix::AdmissionPoll::Empty => match wake_follower(&mut followers, &prefills)
+                    .map(MediaPoll::Ready).unwrap_or_else(|| media.poll(|prompt| prompt.job.events.is_closed())) {
                     MediaPoll::Ready(ready) => ready,
                     MediaPoll::Failed(prompt, error) => {
                         let _ = prompt.job.events.send(Err(media_failure(error)));
@@ -1403,6 +1432,18 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 && !ready.job().job.probe.as_ref().is_some_and(|p| p.spec.feature_scoring()) {
                 let _ = ready.job().job.events.send(Err(NativeFailure::Unavailable("vision encoder unavailable".into())));
                 continue;
+            }
+            // Bound the extra host queue and keep admitting unrelated work.
+            // On wake, check again in case a sibling replaced a cancelled producer.
+            let prompt = ready.job();
+            if cache.enabled() && !prefills.is_empty() && followers.len() < max_sequences
+                && !ready.cold() && prompt.job.probe.is_none() && prompt.keys.spans().is_empty() {
+                if let Some((producer, point)) = prefix.shared_start(&prompt.tokens, &user_header)
+                    .and_then(|point| shared_producer(&prefills, &prompt.tokens, point, ready.resume())
+                        .map(|producer| (producer, point))) {
+                    followers.push(Follower { producer, point, ready });
+                    continue;
+                }
             }
             let reject = |ready: &MediaReady<Prompt>, message: String| {
                 let _ = ready.job().job.events.send(Err(NativeFailure::BadRequest(message)));
@@ -1823,7 +1864,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 &reserve, stalled.len());
         }
         console::gauges(|| console::Gauges::prefix_cache(&cache, active.len() + stalled.len(), prefills.len(),
-            receive.len() + kv_waiter.len()));
+            receive.len() + kv_waiter.len() + followers.len()));
         let elapsed = cycle.elapsed();
         if !console::is_sidecar_scope() {
             crate::shared::phase_stats::GLOBAL.record_decode_call(elapsed.as_nanos() as u64, prefill_waiting, members);
@@ -3156,6 +3197,42 @@ mod probed_decode_tests {
             output: Output::for_family("qwen4", dir.path()).unwrap(),
             generated: 0, started: Instant::now(), id: slot as u64,
             ticket: console::Ticket::new(slot as u64, 0, None), loop_abort, looped: false }, receive)
+    }
+
+    #[test]
+    fn shared_start_waits_only_until_capture_or_cancellation() -> Result<()> {
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let mut queue = prefill_queue::<Placed, Draft>(DecodeShareArgs { decode_share: 0.2 })?;
+        let (active, rx) = request(&dir, 0, None);
+        let point = cuteafd_engine::prefix::SHARED_START_MIN_TOKENS;
+        let tokens = active.history.repeat(point / 4 + 1);
+        let mut sibling = tokens.clone();
+        sibling[point] += 1;
+        let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+        let plan = cuteafd_engine::prefix::plan_shared_points(0, tokens.len(), 512, &[], Some(point),
+            0, 64, Default::default(), &[]);
+        queue.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 0, resume: 0,
+            plan, chunks: 0, failure: PrefillFailure::Local, placement: active.placement,
+            capacity: active.capacity, lease: active.lease, seq: Draft,
+            logits: None, first: None, prompt_row: None, started: Instant::now(), ahead: None,
+            busy: 0.0, phases: [0.0; 2], id: 7, ticket: active.ticket });
+        assert_eq!(shared_producer(&queue, &sibling, point, 0), Some(7));
+        assert_eq!(shared_producer(&queue, &sibling, point, point), None);
+        sibling[point - 1] += 1;
+        assert_eq!(shared_producer(&queue, &sibling, point, 0), None);
+        sibling[point - 1] -= 1;
+        let mut waiting = vec![Follower { producer: 7, point, ready: 1 },
+            Follower { producer: 8, point, ready: 2 }, Follower { producer: 7, point, ready: 3 }];
+        assert_eq!(wake_follower(&mut waiting, &queue), Some(2));
+        assert_eq!(wake_follower(&mut waiting, &queue), None);
+        queue.iter_mut().next().unwrap().done = point;
+        assert_eq!(wake_follower(&mut waiting, &queue), Some(1));
+        assert_eq!(shared_producer(&queue, &sibling, point, 0), None);
+        queue.iter_mut().next().unwrap().done = 0;
+        drop(rx);
+        assert_eq!(wake_follower(&mut waiting, &queue), Some(3));
+        assert_eq!(shared_producer(&queue, &sibling, point, 0), None);
+        Ok(())
     }
 
     #[test]

@@ -183,3 +183,29 @@ fn host_pressure_spares_the_other_live_conversations() {
     fake.forward(&mut live, &next).unwrap();
     cache.release(&fake, &live.pages).unwrap();
 }
+
+#[test]
+fn follower_forks_at_capture_while_producer_still_owns_the_partial_page() {
+    for host in [false, true] {
+        let fake = Fake::new(2400, 4, 2);
+        let mut cache = if host { cache(&fake, 16, 1 << 20) } else {
+            PrefixCache::new(fake.layout(), config(16, fake.slots), None).unwrap()
+        };
+        let (a, b) = (conversation(0), conversation(1));
+        let (_, _, mut producer) = admit_new(&mut cache, &fake, 0, &a);
+        assert_eq!(cache.peek_media(&b, &[], false), 0);
+        fake.forward(&mut producer, &a[..SYSTEM]).unwrap();
+        assert!(cache.capture(&fake, SnapshotKind::Prompt, &a[..SYSTEM], &producer, After::default()).unwrap());
+
+        // No settlement or producer retirement between capture and admission.
+        let (resume, _, mut follower) = admit_new(&mut cache, &fake, 1, &b);
+        assert_eq!(resume, SYSTEM);
+        fake.forward(&mut producer, &a).unwrap();
+        fake.forward(&mut follower, &b).unwrap();
+        // Recheck both histories after the two divergent writes.
+        fake.forward(&mut producer, &a).unwrap();
+        fake.forward(&mut follower, &b).unwrap();
+        cache.release(&fake, &producer.pages).unwrap();
+        cache.release(&fake, &follower.pages).unwrap();
+    }
+}
