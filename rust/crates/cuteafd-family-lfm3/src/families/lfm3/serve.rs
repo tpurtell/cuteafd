@@ -1651,6 +1651,7 @@ mod tests {
         let scheduler = turn.scheduler().unwrap();
         let clean_drops = Arc::new(AtomicUsize::new(0));
         std::thread::scope(|scope| {
+            let scheduler = scheduler;
             let handle = scope.spawn(|| {
                 assert!(retire_sidecar_backend(
                     std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&clean_drops))),
@@ -1660,7 +1661,12 @@ mod tests {
                     Some(&turn),
                 ));
             });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !turn.has_waiters() {
+                assert!(
+                    !handle.is_finished() && std::time::Instant::now() < deadline,
+                    "retire_sidecar_backend exited or timed out before requesting its teardown turn"
+                );
                 std::thread::yield_now();
             }
             assert_eq!(

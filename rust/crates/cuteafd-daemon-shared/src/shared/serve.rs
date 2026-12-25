@@ -213,7 +213,7 @@ mod retirement_tests {
         assert!(retained.contains("serve::retire_first(emitted, &self.job.events, &mut self.ticket, self.generated,"));
         assert!(!first.contains("self.job.events.send("));
         let schedule = schedule.split_once("\nasync fn decode_round").unwrap().0;
-        assert!(schedule.contains("if request.emit_first(|placement| retain_prompt(&mut cache, placement), &mut requests, &mut generated_total)"));
+        assert!(schedule.contains("if request.emit_first(|placement| retain_prompt(cache, placement), &mut requests, &mut generated_total)"));
         assert_eq!(schedule.matches("serve::retire(&mut request.ticket, request.generated,").count(), 2);
     }
 

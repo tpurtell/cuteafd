@@ -1840,6 +1840,7 @@ mod tests {
         prefix.prefix_cache_entries = 0;
 
         std::thread::scope(|scope| {
+            let proceed_tx = proceed_tx;
             let (library_ref, cfg_ref, layout_ref, snap_path, stats_ref, prefix_ref) =
                 (&library, &cfg, &layout, snap.path(), &stats, &prefix);
             let sched_handle = scope.spawn(move || -> Result<()> {
@@ -1884,7 +1885,12 @@ mod tests {
                 let _media = sidecar_turn.media();
                 sidecar_tx.send("acquired").unwrap();
             });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !turn.has_waiters() {
+                assert!(
+                    !sidecar_handle.is_finished() && std::time::Instant::now() < deadline,
+                    "sidecar never queued behind the Ergo SchedulerTurn"
+                );
                 std::thread::yield_now();
             }
             assert!(

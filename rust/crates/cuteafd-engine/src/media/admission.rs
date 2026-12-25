@@ -196,6 +196,14 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
+    /// Drain all queued waiters, cancelling any in-flight encoder tickets and
+    /// pruning reservations.
+    pub fn drain_pending(&mut self) -> Vec<T> {
+        let jobs = self.pending.drain(..).map(|waiter| waiter.job).collect();
+        self.cancel_unused();
+        self.cache.prune_reservations();
+        jobs
+    }
     pub fn enqueue(
         &mut self,
         mut waiter: MediaWaiter<T>,
@@ -1114,5 +1122,22 @@ mod tests {
             (partial.cache.bytes(), partial.cache.ephemeral_bytes(), partial.cache.ephemeral_len(), partial.cache.ephemeral_lease_len()),
             (0, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn drain_pending_cancels_in_flight_tickets_and_prunes_reservations() {
+        let mut encoder = FakeEncoder::default();
+        encoder.delay_polls = 10;
+        let mut queue = MediaAdmission::new(EmbeddingCache::new(64), encoder, 4);
+        queue.enqueue(waiter(1, &[1, 2], 0)).unwrap();
+        queue.enqueue(waiter(2, &[3], 0)).unwrap();
+        assert_eq!(queue.len(), 2);
+        assert!(queue.cache.bytes() > 0);
+        let drained = queue.drain_pending();
+        assert_eq!(drained, vec![1, 2]);
+        assert!(queue.is_empty());
+        assert_eq!(queue.flights.len(), 0);
+        assert_eq!(queue.cache.bytes(), 0);
+        assert_eq!(queue.encoder().cancelled, 3);
     }
 }
