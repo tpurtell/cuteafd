@@ -18,7 +18,7 @@ const CONFIG_SHA: &str = "5185e01ebcdc0133a8ae3ad96a0eb429a4db6dcc1e9d30a2c85a89
 const PROGRAMS_SHA: &str = "d07ecf3b3bdb743133b52bfd2635e00e336c072abef5e20ab4a6b14a023c6330";
 const MEASURED_TP2_FFN_SCRATCH_BYTES: u64 = 30_800_896;
 const PREFILL_ROWS: u64 = 4096;
-const DECODE_ROWS: usize = 64;
+const MEASURED_DECODE_ROWS: usize = 64;
 const CONTEXT: u64 = 262_144;
 
 /// Padded-graph working sets from the 32K and native-context RTX SM120 census.
@@ -123,7 +123,7 @@ fn shape_reason(launch: &Launch) -> Option<BucketReason> {
         || launch.formats != KvFormats::default()
         || launch.context != CONTEXT
         || launch.prefill_rows != PREFILL_ROWS
-        || launch.decode_rows != DECODE_ROWS
+        || launch.decode_rows != MEASURED_DECODE_ROWS
         || launch.pool_tokens.is_some_and(|tokens| tokens > 0 && tokens < CONTEXT)
         || launch.peer_host_hooks
     {
@@ -148,9 +148,14 @@ fn measured_programs(
     formats: KvFormats,
     by_geometry: bool,
 ) -> Result<(Option<BucketReason>, Vec<String>)> {
-    if manifest["capability"] != serde_json::json!([12, 0])
-        || programs::capacities(&manifest["families"]["lfm3"])? != (PREFILL_ROWS as usize, DECODE_ROWS)
-    {
+    if manifest["capability"] != serde_json::json!([12, 0]) {
+        return Ok((Some(BucketReason::UnsupportedShape), Vec::new()));
+    }
+    // shape_reason fixes the launch at 64 rows. LFM3 exports every program
+    // at max(prefill, decode), so a wider head limit in the same 4096-row
+    // bank does not change the captured geometry or its scratch contract.
+    let (rows, heads) = programs::capacities(&manifest["families"]["lfm3"])?;
+    if rows != PREFILL_ROWS as usize || heads < MEASURED_DECODE_ROWS {
         return Ok((Some(BucketReason::UnsupportedShape), Vec::new()));
     }
     let names = programs::RankPrograms::<String>::names(2, formats, PREFILL_ROWS as usize)?;
@@ -288,7 +293,7 @@ mod tests {
             formats: KvFormats::default(),
             context: CONTEXT,
             prefill_rows: PREFILL_ROWS,
-            decode_rows: DECODE_ROWS,
+            decode_rows: MEASURED_DECODE_ROWS,
             pool_tokens: None,
             peer_host_hooks: false,
         }
@@ -456,7 +461,7 @@ mod tests {
         let names = programs::RankPrograms::<String>::names(2, KvFormats::default(), PREFILL_ROWS as usize).unwrap();
         let exact: Vec<String> = names.fields().into_iter().cloned().collect();
         let mut base_manifest = programs::tests::with_live_twins(
-            programs::synthetic_fused_manifest(DECODE_ROWS, PREFILL_ROWS as usize),
+            programs::synthetic_fused_manifest(MEASURED_DECODE_ROWS, PREFILL_ROWS as usize),
         );
         for e in base_manifest["programs"].as_array_mut().unwrap() {
             e["object_sha256"] = serde_json::json!("0");
@@ -467,6 +472,14 @@ mod tests {
         assert_eq!(select(&base_manifest, false).unwrap(), (Some(BucketReason::UnmeasuredSelection), vec![]));
         let (reason, live) = select(&base_manifest, true).unwrap();
         assert_eq!((reason, live.len()), (None, exact.len() - 1));
+
+        // A wide bank can serve the measured launch, with the same object
+        // identity check in auto and the same contract checks in explicit mode.
+        base_manifest["families"]["lfm3"]["decode_rows"] = serde_json::json!(63);
+        assert_eq!(select(&base_manifest, true).unwrap().0, Some(BucketReason::UnsupportedShape));
+        base_manifest["families"]["lfm3"]["decode_rows"] = serde_json::json!(128);
+        assert_eq!(select(&base_manifest, false).unwrap().0, Some(BucketReason::UnmeasuredSelection));
+        assert_eq!(select(&base_manifest, true).unwrap(), (None, live));
 
         // Changing a geometry field on BOTH exact and live entries of a pair must still fail closed.
         let mut geom_drift = base_manifest.clone();
