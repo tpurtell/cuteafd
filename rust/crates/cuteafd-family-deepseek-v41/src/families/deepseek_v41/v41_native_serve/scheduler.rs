@@ -682,11 +682,13 @@ fn host_pending(media_full: bool, media_backlog: bool,
 /// alone (it restored a prefix or carried images).
 type PackMember<'p> = (&'p admission::Prepared, CacheLease, bool);
 
+#[allow(clippy::too_many_arguments)]
 fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
     lib: &'a NativeLibrary, runtime: &tokio::runtime::Runtime, requests: &mut Requests<'a>,
     prefill: &mut super::prefill_target::PrefillSlots<'a, P>, admitted: &[PackMember<'_>],
     args: &crate::cli::NativeServeArgs, mut draft: Option<&mut DraftRuntime<'w, 'a, P::Chain>>,
     prefixes: &mut PrefixCache<'a>,
+    turn: Option<&crate::shared::gpu_turn::SchedulerMedia<'_>>,
 ) -> Result<std::collections::BTreeMap<usize, Result<RetainedScores>>> {
     use crate::shared::prefill_packing;
     let mut out = std::collections::BTreeMap::new();
@@ -703,6 +705,7 @@ fn prefill_packed_admissions<'w, 'a, P: ServingTarget<'w, 'a>>(
     for range in prefill_packing::groups(eligible.len(), |range|
         packing_group_fits(&chunks[range], &limits, prefill.prompt_suffixes.len())) {
         if range.len() == 1 { continue; }
+        if let Some(turn) = turn { turn.offer(|| Ok(()))?; }
         let indices = &eligible[range.clone()];
         stall::tick();
         let segments = prefill_packing::plan(&chunks[range], &limits)?;
@@ -811,7 +814,7 @@ pub fn exercise_packed_prefill<'w, 'a: 'w>(
     }
     let members: Vec<PackMember<'_>> = admitted.iter().map(|(prepared, _, lease, ..)| (prepared, *lease, false)).collect();
     let mut packed = prefill_packed_admissions::<P>(lib, runtime, requests, prefill,
-        &members, args, draft.as_deref_mut(), &mut prefixes)?;
+        &members, args, draft.as_deref_mut(), &mut prefixes, None)?;
     drop(members);
     ensure!(packed.len() == prompts.len(), "hardware check did not actually pack every prompt");
     for (_, id, lease, _, _, _) in &admitted {
@@ -825,7 +828,7 @@ pub fn exercise_packed_prefill<'w, 'a: 'w>(
         let lease = requests.admit(slot, id)?;
         if let Some(draft) = draft.as_deref_mut() { draft.admit(id)?; }
         let alone = super::prefill(lib, runtime, requests, prefill, None, lease, &prepared.prompt,
-            super::PrefillShape::from_args(args), &prepared.job, draft.as_deref_mut(), &mut || Ok(()))?;
+            super::PrefillShape::from_args(args), &prepared.job, draft.as_deref_mut(), &mut || Ok(()), None)?;
         let packed = packed.remove(&member).context("missing packed hardware result")??;
         let (a, b) = (alone.logits()?, packed.logits()?);
         ensure!(a.iter().chain(&b).all(|x| x.is_finite()), "nonfinite packed comparison");
@@ -894,9 +897,15 @@ struct Round<'r, 'w, 'a, P: ServingTarget<'w, 'a>> {
     active: &'r mut [Option<Active<'a>>],
     /// `--decode-share 0`: whole prompts (`run_to_end`), never interleaved.
     whole: bool,
+    /// Shared paired-RTX turn offered between prefill chunks/units.
+    turn: &'r crate::shared::gpu_turn::SchedulerMedia<'r>,
 }
 
 impl<'w, 'a, P: ServingTarget<'w, 'a>> Round<'_, 'w, 'a, P> {
+    fn offer(&self) -> Result<()> {
+        self.turn.offer(|| Ok(()))
+    }
+
     /// Release a leaving prompt's KV lease and draft slot; a release error is
     /// logged, never fatal (RV3-5).
     fn release(&mut self, lease: CacheLease, id: u64) {
@@ -921,7 +930,7 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
             let prefixes = &mut *self.prefixes;
             super::score(self.lib, self.runtime, self.requests, (&mut *self.first, &mut *self.first_transport),
                 &mut *self.prefill, lease, prompt, from, hit_scores.take(), super::PrefillShape::from_args(self.args), job,
-                self.draft.as_deref_mut(), &mut || prefixes.prefill_hold())?;
+                self.draft.as_deref_mut(), &mut || prefixes.prefill_hold(), Some(self.turn))?;
         }
         for (_, transport) in self.prefill.slots.iter_mut() { P::begin_request(transport)?; }
         if *cached == prompt.len() {
@@ -934,13 +943,14 @@ impl<'w, 'a, P: ServingTarget<'w, 'a>> queue::Host<Waiting<'a>, super::prefill_t
             ensure!(first_call, "a whole prefill resumed mid-prompt");
             return super::prefill(self.lib, self.runtime, self.requests, &mut *self.prefill,
                 Some((&mut *self.first, &mut *self.first_transport)), lease, prompt,
-                super::PrefillShape::from_args(self.args), job, self.draft.as_deref_mut(), &mut hold).map(Some);
+                super::PrefillShape::from_args(self.args), job, self.draft.as_deref_mut(), &mut hold,
+                Some(self.turn)).map(Some);
         }
         let shape = super::PrefillShape::from_args(self.args);
         let mut step = super::prefill_target::V41PrefillStep { lib: self.lib, runtime: self.runtime,
             requests: &mut *self.requests, lease, tokens: prompt, chunk_rows: shape.rows, waves: shape.waves,
             prefill: &mut *self.prefill, job, draft: self.draft.as_deref_mut(), hold: &mut hold,
-            times: &mut *self.times, interleaved: true, last_inline_replay: None };
+            times: &mut *self.times, interleaved: true, last_inline_replay: None, turn: Some(self.turn) };
         queue::advance(&mut step, cursor, false)
     }
 
@@ -1041,7 +1051,8 @@ fn pack_waiting<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, runtim
     requests: &mut Requests<'a>, prefill: &mut super::prefill_target::PrefillSlots<'a, P>,
     waiting: &mut crate::shared::prefill_share::PrefillQueue<QueuedPrompt<'a, P::Suffix>>,
     args: &crate::cli::NativeServeArgs, draft: Option<&mut DraftRuntime<'w, 'a, P::Chain>>,
-    prefixes: &mut PrefixCache<'a>, whole: bool) -> Result<()> {
+    prefixes: &mut PrefixCache<'a>, whole: bool,
+    turn: &crate::shared::gpu_turn::SchedulerMedia<'_>) -> Result<()> {
     // The untouched prompts, in queue order (with share 0, the admission wave).
     let fresh = |entry: &QueuedPrompt<'a, P::Suffix>| entry.cursor.at_start()
         && entry.request().is_some_and(|w| w.packed.is_none());
@@ -1055,7 +1066,7 @@ fn pack_waiting<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, runtim
         let cancelled = requests.cancel_foreign_prefetch(members[0].1);
         super::prefill_target::PREFETCH_WAVES_CANCELLED.fetch_add(cancelled as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    let mut packed = prefill_packed_admissions::<P>(lib, runtime, requests, prefill, &members, args, draft, prefixes)?;
+    let mut packed = prefill_packed_admissions::<P>(lib, runtime, requests, prefill, &members, args, draft, prefixes, Some(turn))?;
     drop(members);
     for (member, entry) in waiting.iter_mut().filter(|entry| fresh(entry)).enumerate() {
         if let Some(scores) = packed.remove(&member) {
@@ -1072,7 +1083,7 @@ fn pack_waiting<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, runtim
 fn prepare_round<'w, 'a, P: ServingTarget<'w, 'a>>(round: &mut Round<'_, 'w, 'a, P>,
     waiting: &mut crate::shared::prefill_share::PrefillQueue<QueuedPrompt<'a, P::Suffix>>) -> Result<()> {
     pack_waiting::<P>(round.lib, round.runtime, round.requests, round.prefill, waiting,
-        round.args, round.draft.as_deref_mut(), round.prefixes, round.whole)?;
+        round.args, round.draft.as_deref_mut(), round.prefixes, round.whole, round.turn)?;
     queue::recover_packed(round, waiting.iter_mut())
 }
 
@@ -1473,11 +1484,32 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             stall::mark(stall::Phase::Admission, active.iter().flatten().count() + prefills.len());
             let mut round = Round { lib, args, runtime, first: &mut *first, first_transport: &mut *first_transport,
                 second_transport: second_transport.as_deref_mut(), requests: &mut *requests, prefill: &mut *prefill_slots,
-                draft: draft.as_deref_mut(), prefixes: &mut prefixes, times: &mut times, active: &mut active, whole };
-            // The packed pass runs inside the round's timed window: its time is owed too.
-            let finished = prefills.round_with(&mut round, prepare_round::<P>,
-                |round, entry| queue::chunk(round, entry))?;
-            for (_, result) in finished { result?; }
+                draft: draft.as_deref_mut(), prefixes: &mut prefixes, times: &mut times, active: &mut active, whole,
+                turn: &turn };
+            // The packed pass runs inside the round's timed window: its time is owed too,
+            // while any wait in `offer()` for a co-resident sidecar is excluded.
+            let finished = prefills.round_with(turn.prefill_excluded(), &mut round, prepare_round::<P>,
+                |round, entry| {
+                    round.offer()?;
+                    queue::chunk(round, entry)
+                })?;
+            let mut round_error: Option<anyhow::Error> = None;
+            for (entry, result) in finished {
+                if let Err(error) = result {
+                    if entry.request.is_some() {
+                        prefills.push(entry);
+                    }
+                    if round_error.is_none() {
+                        round_error = Some(error);
+                    }
+                }
+            }
+            if let Err(stall) = turn.check() {
+                return Err(round_error.unwrap_or_else(|| stall.into()));
+            }
+            if let Some(error) = round_error {
+                return Err(error);
+            }
             prefills.settle(active.iter().any(Option::is_some));
         }
         if active.iter().all(Option::is_none) {
@@ -1526,6 +1558,10 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                 continue;
             }
         }
+        // Offer any waiting co-resident GPU turn BEFORE starting census,
+        // decode-share, or decode elapsed timers so turn-wait time is never
+        // counted as decode work or decode-share debt.
+        offer()?;
         let census_started = crate::shared::decode_graph::census::enabled().then(|| {
             tracing::info!(target: "cuteafd::graph_capture", arm=crate::shared::decode_graph::census::arm(),
                 requests=members.iter().map(Vec::len).sum::<usize>(), "graph census decode step begin");
@@ -1536,7 +1572,6 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         let cycle = (!whole && !prefills.is_empty()).then(Instant::now);
         stall::mark(stall::Phase::Decode, active.iter().flatten().count() + prefills.len());
         let decode_started = cycle.unwrap_or_else(Instant::now);
-        offer()?;
         let result = room.and_then(|_| P::decode_round(lib, runtime, first, second.as_deref_mut(),
             requests, first_transport, second_transport.as_deref_mut(), &mut active, &members,
             draft.as_deref_mut(), &mut prefixes, receive,
@@ -3688,6 +3723,21 @@ mod sampling_tests {
         let idle = &code[start..start + code[start..].find("receive.blocking_recv()").expect("the idle wait")];
         assert!(idle.contains("stats.lock()") && idle.contains("serving_stats("),
             "going idle must publish the serving stats (prefill_queue.prefilling stays stale otherwise): {idle}");
+        // Finding 1 & 2 contracts: decode-round offer() runs before cycle/decode_started/census_started,
+        // and prefill rounds pass turn.prefill_excluded() and offer per chunk.
+        let serve = &code[code.find("pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>").unwrap()..];
+        let decode_block = &serve[serve.find("let room = requests.cache().check_append_capacity").unwrap()..
+            serve.find("P::decode_round(").unwrap()];
+        let decode_offer = decode_block.find("offer()?;").expect("decode round offers turn");
+        let census_at = decode_block.find("let census_started =").expect("census_started");
+        let cycle_at = decode_block.find("let cycle =").expect("cycle");
+        let decode_started_at = decode_block.find("let decode_started =").expect("decode_started");
+        assert!(decode_offer < census_at && decode_offer < cycle_at && decode_offer < decode_started_at,
+            "decode offer() must precede census_started, cycle, and decode_started");
+        let round_call = &serve[serve.find("prefills.round_with(").unwrap()..
+            serve.find("prefills.settle(").unwrap()];
+        assert!(round_call.contains("turn.prefill_excluded()"), "round_with must exclude turn wait");
+        assert!(round_call.contains("round.offer()?;"), "round_with must offer between chunk calls");
     }
 
     /// Every V4.1 lane round hands the draft trace the same times its console

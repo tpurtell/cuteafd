@@ -314,6 +314,11 @@ impl<'a> PrefixCopies<'a> {
 
 impl Drop for PrefixCopies<'_> {
     fn drop(&mut self) {
+        if self.library.is_quarantined_after_failed_drain() {
+            // Retain copy streams and ordering events on a quarantined library so
+            // teardown never synchronizes or destroys them on a shared CUDA context.
+            return;
+        }
         let previous = self.library.cuda_get_device();
         for rank in &self.ranks {
             let rank = rank.borrow();

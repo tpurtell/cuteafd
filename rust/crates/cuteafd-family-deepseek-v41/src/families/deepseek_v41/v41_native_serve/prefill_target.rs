@@ -22,7 +22,7 @@ pub fn exercise_prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
     let (events, _receive) = mpsc::unbounded_channel();
     let job = NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: Vec::new(), audio: Vec::new(), max_tokens: 16, sampling: Default::default(), stop_token_ids: Vec::new(), events, usage: None, probe: None };
     super::prefill(lib, runtime, requests, prefill, None, lease, tokens,
-        super::PrefillShape { rows: chunk_rows, waves }, &job, draft, &mut || Ok(()))?.select(None)
+        super::PrefillShape { rows: chunk_rows, waves }, &job, draft, &mut || Ok(()), None)?.select(None)
 }
 
 /// [`exercise_prefill`] whose client disconnects at the first unit's begin
@@ -40,7 +40,7 @@ pub fn exercise_cancelled_prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
     let mut receive = Some(receive);
     match super::prefill::<P, C>(lib, runtime, requests, prefill, None, lease, tokens,
         super::PrefillShape { rows: chunk_rows, waves }, &job, None,
-        &mut || { receive.take(); Ok(()) }) {
+        &mut || { receive.take(); Ok(()) }, None) {
         Ok(_) => anyhow::anyhow!("cancelled prefill unexpectedly finished"),
         Err(error) => error,
     }
@@ -243,6 +243,7 @@ trait V41Executor {
     fn run_encoder_stream(&mut self, ranges: &[Range<usize>], suffix: &mut Self::Suffix) -> Result<()>;
     fn run_decoder_replay(&mut self, suffix: &Self::Suffix) -> Result<Self::Output>;
     fn run_continuation(&mut self, range: &Range<usize>) -> Result<Self::Output>;
+    fn offer_turn(&mut self) -> Result<()> { Ok(()) }
     fn tick_inline_replay(&mut self) {}
     fn measure<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<(T, Duration)> {
         let started = Instant::now();
@@ -303,6 +304,7 @@ fn execute_v41_unit<E: V41Executor>(
             unreachable!();
         };
         if encoder_finalizes_inline(&unit.work, tokens) {
+            exec.offer_turn()?;
             exec.tick_inline_replay();
             let (scores, replay_took) = exec.measure(|exec| exec.run_decoder_replay(&suffix))?;
             return Ok((
@@ -436,6 +438,8 @@ pub struct V41PrefillStep<'s, 'w, 'a, P: PrefillTarget<'a>, C: DraftChain<'a>> {
     pub interleaved: bool,
     /// Split encoder/replay durations from the most recent inline-finalizing unit.
     pub(super) last_inline_replay: Option<InlineReplayTiming>,
+    /// Optional paired-RTX turn offered at drained chunk boundaries.
+    pub turn: Option<&'s crate::shared::gpu_turn::SchedulerMedia<'s>>,
 }
 
 /// Encoder prefetch waves cancelled because another prompt's call came next
@@ -640,13 +644,14 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep
         // take and the loop, and every error inside the loop lands in
         // `result`, so the link returns on every exit (D1).
         let mut link = P::take_link(&mut self.prefill.slots[0].1)?;
-        let (waves, job) = (self.waves, self.job);
+        let (waves, job, turn) = (self.waves, self.job, self.turn);
         // One step per call and window cycle: `waves` units of `chunk_rows` rows.
         // Between calls every unit of the last one landed its waves, committed
         // and drained: a drained boundary. A client that leaves inside a call is
         // not observed until the call completes, so a disconnect never drops a
         // wave unlanded (which would force a reset of every expert lane).
         let result = run_steps(&job.probe, || job.events.is_closed(), span.clone(), waves * self.chunk_rows, |call| {
+            if let Some(turn) = turn { turn.offer(|| Ok(()))?; }
             let (at, rows) = (call.start, call.len());
             ensure!(waves <= self.prefill.slots.len(), "{waves} prefill waves exceed the {} slots",
                 self.prefill.slots.len());
@@ -679,7 +684,14 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep
         let (pass, transport) = self.prefill.slot0();
         super::prefill_continuation(self.lib, self.runtime, pass, self.requests,
             transport, self.lease, &self.tokens[range.clone()], self.chunk_rows, self.job,
-            self.draft.as_deref_mut(), self.hold)
+            self.draft.as_deref_mut(), self.hold, self.turn)
+    }
+
+    fn offer_turn(&mut self) -> Result<()> {
+        if let Some(turn) = self.turn {
+            turn.offer(|| Ok(()))?;
+        }
+        Ok(())
     }
 
     fn tick_inline_replay(&mut self) {

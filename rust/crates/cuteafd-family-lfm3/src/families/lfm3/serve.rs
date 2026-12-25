@@ -875,22 +875,28 @@ impl Drop for RunningLfm3Sidecar {
 
 /// Retire the in-process LFM3 sidecar backend after `schedule_sidecar` exits.
 ///
-/// Any runtime error, panic, or failed graph drain quarantines the backend
+/// Any runtime error, panic, or failed graph drain quarantines both the backend
 /// (leaving its GPU buffers, streams, and graph banks leaked in `ManuallyDrop`)
-/// rather than calling `cudaFree` / `cudaStreamSynchronize` while the primary
-/// model is actively decoding on the shared CUDA context. Only a clean shutdown
-/// drops the backend, taking `GpuTurn::media()` first on 2-GPU TP2 primaries.
+/// AND the sidecar's [`NativeLibrary`] (so `NativeLibrary::drop` never frees
+/// H2D staging or `dlclose`s kernels) rather than invoking `cudaFree` /
+/// `cudaStreamSynchronize` while the primary model continues serving on the
+/// shared CUDA context. Only a clean shutdown drops the backend, taking
+/// `GpuTurn::media()` first on 2-GPU TP2 primaries.
 fn retire_sidecar_backend<T>(
     mut backend: std::mem::ManuallyDrop<T>,
+    library: Option<&NativeLibrary>,
     drain_faulted: bool,
     schedule_ok: bool,
     gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
 ) -> bool {
     if drain_faulted || !schedule_ok {
+        if let Some(lib) = library {
+            lib.quarantine_module_after_failed_drain();
+        }
         tracing::error!(
             drain_faulted,
             schedule_ok,
-            "quarantining LFM3 sidecar GPU storage after fault to protect shared CUDA context"
+            "quarantining LFM3 sidecar GPU storage and native library after fault to protect shared CUDA context"
         );
         return false;
     }
@@ -1162,15 +1168,26 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                 worker_health.record_failure("LFM3 sidecar scheduler panicked");
                 Err(anyhow::anyhow!("LFM3 sidecar scheduler panicked"))
             });
-            // Quarantine LFM3 GPU storage on ANY runtime fault, panic, or failed
-            // drain so destructors never invoke cudaFree/device syncs while the
-            // primary model continues serving on the shared CUDA context.
-            retire_sidecar_backend(
+            // Quarantine LFM3 GPU storage (and NativeLibrary staging/DSO) on ANY
+            // runtime fault, panic, or failed drain so destructors never invoke
+            // cudaFree/device syncs while the primary model continues serving on
+            // the shared CUDA context. On clean TP2 teardown, release both
+            // `backend` and `library` while holding `GpuTurn::media()`.
+            let retired = retire_sidecar_backend(
                 backend,
+                Some(&library),
                 worker_drain_faulted.load(std::sync::atomic::Ordering::Acquire),
                 schedule_result.is_ok(),
                 boot.gpu_turn.as_deref(),
             );
+            if retired {
+                let _library_turn = boot
+                    .gpu_turn
+                    .as_deref()
+                    .map(crate::shared::gpu_turn::GpuTurn::media);
+                drop(programs);
+                drop(library);
+            }
             schedule_result
         })();
         crate::shared::serve::forward_initialization(
@@ -1595,53 +1612,69 @@ mod tests {
             }
         }
 
-        // 1. Any schedule error quarantines storage even when drain_faulted is false.
+        // 1. Any schedule error quarantines storage AND NativeLibrary even when drain_faulted is false.
+        let err_fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let err_lib = err_fixture.load().unwrap();
         let err_drops = Arc::new(AtomicUsize::new(0));
         assert!(!retire_sidecar_backend(
             std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&err_drops))),
+            Some(&err_lib),
             false,
             false,
             None,
         ));
         assert_eq!(err_drops.load(Ordering::SeqCst), 0);
+        assert!(err_lib.is_quarantined_after_failed_drain());
+        drop(err_lib);
+        assert!(err_fixture.resident().unwrap(), "quarantined sidecar NativeLibrary must not dlclose");
 
-        // 2. Drain fault quarantines storage even when schedule_ok is true.
+        // 2. Drain fault quarantines storage AND NativeLibrary even when schedule_ok is true.
+        let drain_fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let drain_lib = drain_fixture.load().unwrap();
         let drain_drops = Arc::new(AtomicUsize::new(0));
         assert!(!retire_sidecar_backend(
             std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&drain_drops))),
+            Some(&drain_lib),
             true,
             true,
             None,
         ));
         assert_eq!(drain_drops.load(Ordering::SeqCst), 0);
+        assert!(drain_lib.is_quarantined_after_failed_drain());
+        drop(drain_lib);
+        assert!(drain_fixture.resident().unwrap(), "drain-faulted sidecar NativeLibrary must not dlclose");
 
         // 3. Clean exit without drain fault drops cleanly while respecting GpuTurn.
+        let clean_fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+        let clean_lib = clean_fixture.load().unwrap();
         let turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
         let scheduler = turn.scheduler().unwrap();
         let clean_drops = Arc::new(AtomicUsize::new(0));
-        let handle = {
-            let turn = Arc::clone(&turn);
-            let drops = Arc::clone(&clean_drops);
-            std::thread::spawn(move || {
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
                 assert!(retire_sidecar_backend(
-                    std::mem::ManuallyDrop::new(DropCounter(drops)),
+                    std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&clean_drops))),
+                    Some(&clean_lib),
                     false,
                     true,
                     Some(&turn),
                 ));
-            })
-        };
-        while !turn.has_waiters() {
-            std::thread::yield_now();
-        }
-        assert_eq!(
-            clean_drops.load(Ordering::SeqCst),
-            0,
-            "clean teardown must wait for paired primary SchedulerTurn::offer"
-        );
-        scheduler.offer().unwrap();
-        handle.join().unwrap();
+            });
+            while !turn.has_waiters() {
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                clean_drops.load(Ordering::SeqCst),
+                0,
+                "clean teardown must wait for paired primary SchedulerTurn::offer"
+            );
+            scheduler.offer().unwrap();
+            handle.join().unwrap();
+        });
         assert_eq!(clean_drops.load(Ordering::SeqCst), 1);
+        assert!(!clean_lib.is_quarantined_after_failed_drain());
+        drop(clean_lib);
+        assert!(!clean_fixture.resident().unwrap());
 
         // 4. Verify spawn_in_process_sidecar wires warm_eager_step and schedule_sidecar.
         let src = include_str!("serve.rs");

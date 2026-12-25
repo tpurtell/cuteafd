@@ -248,6 +248,12 @@ pub fn scope_engine_health(health: EngineHealth) -> EngineHealthGuard {
     EngineHealthGuard(prev)
 }
 
+/// True when the current thread has a scoped [`EngineHealth`] that has already
+/// recorded a terminal fault (e.g. a sidecar graph drain failure).
+pub fn scoped_engine_health_failed() -> bool {
+    SCOPED_ENGINE_HEALTH.with(|slot| slot.borrow().as_ref().is_some_and(|h| !h.is_healthy()))
+}
+
 /// Watch a sidecar scheduler worker task and mark ONLY `health` faulted on exit
 /// or panic — never touching the primary engine's global health state.
 pub async fn watch_sidecar_scheduler(

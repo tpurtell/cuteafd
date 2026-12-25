@@ -16,6 +16,11 @@ use tokio::sync::Notify;
 struct State {
     scheduler: bool,
     scheduler_owner: bool,
+    scheduler_waiting: bool,
+    /// Set when a `MediaTurn` finishes while the primary scheduler is waiting
+    /// (and no `joining()` drain is active) so back-to-back `media()` bursts
+    /// yield at least one turn back to the scheduler instead of starving it.
+    yield_to_scheduler: bool,
     media_waiting: usize,
     joining: usize,
     media_deadline: Option<Instant>,
@@ -48,6 +53,11 @@ impl std::fmt::Debug for GpuTurn {
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("a media owner held the GPU turn for more than {0:?}; the engine cannot continue")]
 pub struct MediaStalled(Duration);
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn media_stalled_for_test() -> MediaStalled {
+    MediaStalled(Duration::from_millis(1))
+}
 
 impl GpuTurn {
     pub fn new() -> Self {
@@ -111,26 +121,52 @@ impl GpuTurn {
     }
 
     fn take(&self) -> Result<(), MediaStalled> {
-        let mut state = self.lock();
+        let state = self.lock();
+        self.take_locked(state, false)
+    }
+
+    fn take_locked(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        offered_to_media: bool,
+    ) -> Result<(), MediaStalled> {
+        state.scheduler_waiting = true;
+        if offered_to_media {
+            state.yield_to_scheduler = false;
+            self.changed.notify_all();
+        }
         loop {
-            self.check(&mut state)?;
+            if let Err(err) = self.check(&mut state) {
+                state.scheduler_waiting = false;
+                state.yield_to_scheduler = false;
+                self.changed.notify_all();
+                return Err(err);
+            }
             state = if let Some(deadline) = state.media_deadline {
                 let left = deadline.saturating_duration_since(Instant::now());
                 self.changed
                     .wait_timeout(state, left)
                     .unwrap_or_else(|p| p.into_inner())
                     .0
-            } else if state.media_waiting != 0 || state.joining != 0 {
+            } else if state.joining != 0 {
+                self.changed.wait(state).unwrap_or_else(|p| p.into_inner())
+            } else if !state.yield_to_scheduler && state.media_waiting != 0 {
                 self.changed.wait(state).unwrap_or_else(|p| p.into_inner())
             } else {
                 state.scheduler = true;
+                state.scheduler_waiting = false;
+                state.yield_to_scheduler = false;
                 return Ok(());
             };
         }
     }
 
     fn release(&self) {
-        self.lock().scheduler = false;
+        {
+            let mut state = self.lock();
+            state.scheduler = false;
+            state.yield_to_scheduler = false;
+        }
         self.changed.notify_all();
     }
 
@@ -140,7 +176,13 @@ impl GpuTurn {
         let mut state = self.lock();
         state.media_waiting += 1;
         self.waiters.fetch_add(1, Ordering::Release);
-        while state.scheduler || state.media_deadline.is_some() {
+        while state.scheduler
+            || state.media_deadline.is_some()
+            || (state.yield_to_scheduler
+                && state.joining == 0
+                && !state.closed
+                && !state.stalled)
+        {
             state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
         }
         state.media_waiting -= 1;
@@ -158,6 +200,8 @@ impl GpuTurn {
         let mut state = self.lock();
         state.joining += 1;
         self.waiters.fetch_add(1, Ordering::Release);
+        state.yield_to_scheduler = false;
+        self.changed.notify_all();
         while state.scheduler {
             state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
         }
@@ -196,17 +240,14 @@ impl SchedulerTurn<'_> {
 
     /// Call only between complete submissions. If the owner is not waiting, retain the turn.
     pub fn offer(&self) -> Result<Duration, MediaStalled> {
-        {
-            let mut state = self.0.lock();
-            self.0.check(&mut state)?;
-            if state.media_waiting == 0 && state.joining == 0 {
-                return Ok(Duration::ZERO);
-            }
-            state.scheduler = false;
+        let mut state = self.0.lock();
+        self.0.check(&mut state)?;
+        if state.media_waiting == 0 && state.joining == 0 {
+            return Ok(Duration::ZERO);
         }
+        state.scheduler = false;
         let started = Instant::now();
-        self.0.changed.notify_all();
-        self.0.take()?;
+        self.0.take_locked(state, true)?;
         Ok(started.elapsed())
     }
 
@@ -230,6 +271,8 @@ impl Drop for SchedulerTurn<'_> {
             state.closed = true;
             state.scheduler = false;
             state.scheduler_owner = false;
+            state.scheduler_waiting = false;
+            state.yield_to_scheduler = false;
         }
         self.0.changed.notify_all();
     }
@@ -256,6 +299,9 @@ impl Drop for MediaTurn<'_> {
             let mut state = self.turn.lock();
             let _ = self.turn.check(&mut state);
             state.media_deadline = None;
+            if state.scheduler_waiting && state.joining == 0 && !state.stalled && !state.closed {
+                state.yield_to_scheduler = true;
+            }
         }
         self.turn.changed.notify_all();
         self.turn.idle_changed.notify_one();
@@ -565,5 +611,76 @@ mod tests {
         let turn = GpuTurn::new();
         let _primary = turn.scheduler().unwrap();
         let _duplicate = turn.scheduler();
+    }
+
+    /// Review #4739 Important 2: 60-burst back-to-back sidecar/media simulation.
+    /// Previously, immediate `media()` re-acquisition starved the waiting primary
+    /// scheduler to ~1 round across 60 × 16 ms (~1 s) of bursts. With fairness,
+    /// every released `MediaTurn` yields to a waiting scheduler so primary and
+    /// media alternate ~1:1, while an idle scheduler leaves back-to-back bursts
+    /// completely unthrottled.
+    #[test]
+    fn back_to_back_media_bursts_do_not_starve_waiting_scheduler_and_run_unthrottled_when_idle() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        const BURSTS: usize = 60;
+        let turn = Arc::new(GpuTurn::with_stall(TEST_WAIT));
+        let primary = turn.scheduler().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let media_runs = Arc::new(AtomicUsize::new(0));
+
+        let sidecar = {
+            let turn = Arc::clone(&turn);
+            let done = Arc::clone(&done);
+            let media_runs = Arc::clone(&media_runs);
+            thread::spawn(move || {
+                for _ in 0..BURSTS {
+                    let _guard = turn.media();
+                    media_runs.fetch_add(1, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(16));
+                }
+                done.store(true, Ordering::Release);
+            })
+        };
+
+        until_waiting(&turn);
+        let mut primary_rounds = 0usize;
+        while !done.load(Ordering::Acquire) {
+            primary.offer().unwrap();
+            primary_rounds += 1;
+            // Short simulated primary decode step.
+            thread::sleep(Duration::from_millis(1));
+        }
+        sidecar.join().unwrap();
+        assert_eq!(media_runs.load(Ordering::Relaxed), BURSTS);
+        assert!(
+            primary_rounds >= BURSTS - 2,
+            "primary scheduler was starved during {BURSTS} back-to-back 16ms media bursts: got only {primary_rounds} rounds"
+        );
+
+        // When the primary scheduler is idle, 60 back-to-back media bursts complete
+        // unthrottled without needing any offer().
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
+        let idle_sidecar = {
+            let turn = Arc::clone(&turn);
+            thread::spawn(move || {
+                let mut completed = 0usize;
+                for _ in 0..BURSTS {
+                    let guard = turn.media();
+                    assert!(!guard.closed);
+                    completed += 1;
+                }
+                tx.send(completed).unwrap();
+            })
+        };
+        let completed = runtime
+            .block_on(primary.idle(async { rx.await.unwrap() }))
+            .unwrap();
+        idle_sidecar.join().unwrap();
+        assert_eq!(completed, BURSTS);
     }
 }

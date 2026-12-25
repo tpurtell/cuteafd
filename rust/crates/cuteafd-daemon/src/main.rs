@@ -953,7 +953,27 @@ mod media_defaults_tests {
             "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so", "--rtx-gpus", "2",
         ])?.command;
         assert!(super::command_is_paired_rtx(&v41_2gpu));
-        for sub in ["serve-glmf", "serve-qwen4", "serve-hy4f", "serve-step5"] {
+        for sub in [
+            "serve-dsv4",
+            "serve-glm",
+            "serve-glmf",
+            "serve-glm54",
+            "serve-mimo",
+            "serve-qwen4",
+            "serve-qwen35",
+            "serve-kimi",
+            "serve-step5",
+            "serve-minimax",
+            "serve-muse-glimmer",
+            "serve-muse",
+            "serve-ergo",
+            "serve-ling3",
+            "serve-nemochonk",
+            "serve-ernie55f",
+            "serve-inkling2",
+            "serve-hy4f",
+            "serve-hy4",
+        ] {
             let single = super::cli::Cli::try_parse_from([
                 "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
             ])?.command;
@@ -963,7 +983,240 @@ mod media_defaults_tests {
             ])?.command;
             assert!(super::command_is_paired_rtx(&paired), "{sub} TP2 must enable GpuTurn");
         }
+
+        // Process-level CUDA_MODULE_LOADING=EAGER enforcement (Review #4739 Important 3):
+        // auto-enables EAGER when any sidecar flag/env is active, fails closed on explicit LAZY,
+        // leaves non-sidecar and --help invocations untouched.
+        let no_env = |_: &str| None;
+        let lazy_env = |k: &str| (k == "CUDA_MODULE_LOADING").then(|| "LAZY".to_owned());
+        let eager_env = |k: &str| (k == "CUDA_MODULE_LOADING").then(|| "EAGER".to_owned());
+        assert_eq!(
+            super::resolve_sidecar_cuda_module_loading(["cuteafd", "serve-glmf"], no_env)?,
+            super::SidecarCudaLoadingAction::NotApplicable
+        );
+        assert_eq!(
+            super::resolve_sidecar_cuda_module_loading(["cuteafd", "serve-glmf"], lazy_env)?,
+            super::SidecarCudaLoadingAction::NotApplicable
+        );
+        for argv in [
+            vec!["cuteafd", "serve-glmf", "--sidecar-lfm3-snapshot", "/lfm3"],
+            vec!["cuteafd", "serve-glmf", "--sidecar-lfm3-snapshot=/lfm3"],
+            vec!["cuteafd", "serve-glmf", "--sidecar-asr-snapshot", "/asr"],
+            vec!["cuteafd", "serve-glmf", "--sidecar-tts-snapshot=/tts"],
+            vec!["cuteafd", "serve-glmf", "--sidecar-lfm3", "/lfm3"],
+        ] {
+            assert_eq!(
+                super::resolve_sidecar_cuda_module_loading(&argv, no_env)?,
+                super::SidecarCudaLoadingAction::SetEager,
+                "{argv:?}"
+            );
+            assert_eq!(
+                super::resolve_sidecar_cuda_module_loading(&argv, eager_env)?,
+                super::SidecarCudaLoadingAction::AlreadyEager,
+                "{argv:?}"
+            );
+            let err = super::resolve_sidecar_cuda_module_loading(&argv, lazy_env)
+                .expect_err("explicit LAZY with sidecar must fail closed");
+            assert!(format!("{err:#}").contains("CUDA_MODULE_LOADING=LAZY"));
+        }
+        let env_sidecar_unset = |k: &str| {
+            (k == "CUTEAFD_SIDECAR_LFM3_SNAPSHOT").then(|| "/lfm3".to_owned())
+        };
+        let env_sidecar_lazy = |k: &str| match k {
+            "CUTEAFD_SIDECAR_LFM3_SNAPSHOT" => Some("/lfm3".to_owned()),
+            "CUDA_MODULE_LOADING" => Some("LAZY".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            super::resolve_sidecar_cuda_module_loading(["cuteafd", "serve-glmf"], env_sidecar_unset)?,
+            super::SidecarCudaLoadingAction::SetEager
+        );
+        assert!(super::resolve_sidecar_cuda_module_loading(["cuteafd", "serve-glmf"], env_sidecar_lazy).is_err());
+        assert_eq!(
+            super::resolve_sidecar_cuda_module_loading(
+                ["cuteafd", "serve-glmf", "--sidecar-lfm3-snapshot", "/lfm3", "--help"],
+                lazy_env
+            )?,
+            super::SidecarCudaLoadingAction::NotApplicable
+        );
+
+        // Source-contract audit (Review #4739 Blocker 1 & #4736 #5): every TP2 serving family
+        // in `command_is_paired_rtx` either wires `process_paired_turn` directly or delegates
+        // to the shared `qwen::scheduler::schedule` (which wires `process_paired_turn`).
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let custom_loops = [
+            "cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve/scheduler.rs",
+            "cuteafd-family-deepseek-v4/src/families/deepseek_v4/serve.rs",
+            "cuteafd-family-glm5/src/families/glm5/serve.rs",
+            "cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs",
+            "cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs",
+            "cuteafd-daemon-shared/src/shared/qwen/scheduler.rs",
+        ];
+        for rel in custom_loops {
+            let src = std::fs::read_to_string(crates.join(rel))?;
+            assert!(
+                src.contains("process_paired_turn") && src.contains("SchedulerMedia::new("),
+                "{rel} must wire process_paired_turn() via SchedulerMedia"
+            );
+        }
+        let shared_delegates = [
+            ("cuteafd-family-ergo/src/families/ergo/scheduler.rs", "common::schedule("),
+            ("cuteafd-family-ling3/src/families/ling3/scheduler.rs", "common::schedule("),
+            ("cuteafd-family-nemochonk/src/families/nemochonk/scheduler.rs", "common::schedule("),
+            ("cuteafd-family-glm54/src/families/glm54/serve.rs", "schedule(&backend,"),
+            ("cuteafd-family-qwen4/src/families/qwen4/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-qwen3-5/src/families/qwen3_5/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-kimi-k3/src/families/kimi_k3/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-step5/src/families/step5/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-minimax-m3/src/families/minimax_m3/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-muse-glimmer/src/families/muse_glimmer/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-muse-spark/src/families/muse_spark/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-ernie55-flash/src/families/ernie55_flash/executor/startup.rs", "scheduler::schedule("),
+            ("cuteafd-family-inkling2/src/families/inkling2/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-hy4/src/families/hy4/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-hy4/src/families/hy4_flash/serve.rs", "scheduler::schedule("),
+        ];
+        for (rel, needle) in shared_delegates {
+            let src = std::fs::read_to_string(crates.join(rel))?;
+            assert!(
+                src.contains(needle),
+                "{rel} must delegate to shared qwen::scheduler ({needle})"
+            );
+        }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidecarCudaLoadingAction {
+    NotApplicable,
+    AlreadyEager,
+    SetEager,
+}
+
+/// Detect whether CLI argv or process environment enables any in-process
+/// sidecar (LFM3 today; ASR/TTS and future `--sidecar-*` flags too), ignoring
+/// `--help` / `--version` invocations so help text never fails closed.
+fn sidecar_requested_in_args_or_env<I, S>(
+    args: I,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let argv: Vec<String> = args
+        .into_iter()
+        .map(|a| a.as_ref().to_string_lossy().into_owned())
+        .collect();
+    if argv
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version"))
+    {
+        return false;
+    }
+    let value_enabled = |val: &str| -> bool {
+        let trimmed = val.trim();
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("off")
+            && !trimmed.eq_ignore_ascii_case("none")
+            && !trimmed.eq_ignore_ascii_case("false")
+            && trimmed != "0"
+    };
+    let bare_flag_enables_sidecar =
+        |flag: &str| matches!(flag, "--sidecar-lfm3" | "--sidecar-asr" | "--sidecar-tts");
+    let flag_enables_sidecar = |flag: &str| -> bool {
+        if bare_flag_enables_sidecar(flag) {
+            return true;
+        }
+        if let Some(rest) = flag.strip_prefix("--sidecar-") {
+            return rest.ends_with("-snapshot") || rest.ends_with("-model");
+        }
+        false
+    };
+    let mut iter = argv.iter().skip(1).peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if flag_enables_sidecar(flag) && value_enabled(val) {
+                return true;
+            }
+        } else if flag_enables_sidecar(arg) {
+            match iter.peek() {
+                Some(next) if !next.starts_with('-') => {
+                    if value_enabled(next) {
+                        return true;
+                    }
+                }
+                // Support boolean-style `--sidecar-asr` / `--sidecar-tts` / `--sidecar-lfm3`.
+                _ if bare_flag_enables_sidecar(arg) => return true,
+                _ => {}
+            }
+        }
+    }
+    for key in [
+        "CUTEAFD_SIDECAR_LFM3_SNAPSHOT",
+        "CUTEAFD_SIDECAR_ASR_SNAPSHOT",
+        "CUTEAFD_SIDECAR_TTS_SNAPSHOT",
+        "CUTEAFD_SIDECAR_LFM3",
+        "CUTEAFD_SIDECAR_ASR",
+        "CUTEAFD_SIDECAR_TTS",
+    ] {
+        if env_lookup(key).as_deref().is_some_and(value_enabled) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_sidecar_cuda_module_loading<I, S>(
+    args: I,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<SidecarCudaLoadingAction>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    if !sidecar_requested_in_args_or_env(args, &env_lookup) {
+        return Ok(SidecarCudaLoadingAction::NotApplicable);
+    }
+    match env_lookup("CUDA_MODULE_LOADING") {
+        None => Ok(SidecarCudaLoadingAction::SetEager),
+        Some(raw) if raw.trim().is_empty() => Ok(SidecarCudaLoadingAction::SetEager),
+        Some(raw) if raw.trim().eq_ignore_ascii_case("EAGER") => {
+            Ok(SidecarCudaLoadingAction::AlreadyEager)
+        }
+        Some(raw) => anyhow::bail!(
+            "CUDA_MODULE_LOADING={} cannot be combined with an in-process sidecar \
+             (lazy CUDA module loading on a shared context can deadlock a live primary decode \
+             behind a stream wait); unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER",
+            raw.trim()
+        ),
+    }
+}
+
+/// Enforce `CUDA_MODULE_LOADING=EAGER` in-process before Tokio spawns worker
+/// threads and before any CUDA call whenever an in-process sidecar is enabled
+/// (covering direct `cuteafd` invocations as well as `run-family.sh`).
+fn configure_sidecar_cuda_module_loading() -> Result<Option<&'static str>> {
+    let action = resolve_sidecar_cuda_module_loading(std::env::args_os(), |key| {
+        std::env::var(key).ok()
+    })?;
+    match action {
+        SidecarCudaLoadingAction::NotApplicable => Ok(None),
+        SidecarCudaLoadingAction::AlreadyEager => {
+            Ok(Some("CUDA_MODULE_LOADING=EAGER (configured for in-process sidecar)"))
+        }
+        SidecarCudaLoadingAction::SetEager => {
+            // Executed at the very start of main() before Tokio or any worker
+            // thread is spawned and before any CUDA library loads.
+            std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
+            Ok(Some(
+                "CUDA_MODULE_LOADING=EAGER (auto-enabled for in-process sidecar; ~212 MiB eager module overhead on RTX)",
+            ))
+        }
     }
 }
 
@@ -977,6 +1230,9 @@ fn main() -> Result<()> {
     // Apply unconditionally: under the jemalloc build this still tunes glibc, which the
     // prebuilt native library (libcuteafd_native.so) uses.
     let malloc = shared::malloc_tune::apply_from_env().to_string();
+    // Before any thread or CUDA call: auto-enable CUDA_MODULE_LOADING=EAGER when
+    // an in-process sidecar is configured, and fail closed on explicit LAZY.
+    let sidecar_cuda_loading = configure_sidecar_cuda_module_loading()?;
     tracing_subscriber::fmt()
         .with_ansi(std::io::stderr().is_terminal())
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -984,6 +1240,9 @@ fn main() -> Result<()> {
         .init();
     tracing::info!("{host_isa}");
     tracing::info!("{malloc}");
+    if let Some(note) = sidecar_cuda_loading {
+        tracing::info!("{note}");
+    }
     // Opt-in only (CUTEAFD_DIAG_STACK_ON_TIMEOUT=1): its handler is installed before any worker thread.
     shared::stack_dump::install();
     shared::vision::worker::register_v41_vision_worker(families::deepseek_v41::v41_vision_encoder::start_worker);
@@ -1202,6 +1461,13 @@ async fn run() -> Result<()> {
         let sidecar = &api.sidecar;
         if sidecar.enabled() {
             api.validate_sidecar_cpu(false)?;
+            let loading = std::env::var("CUDA_MODULE_LOADING").unwrap_or_default();
+            anyhow::ensure!(
+                loading.trim().eq_ignore_ascii_case("EAGER"),
+                "in-process sidecar requires CUDA_MODULE_LOADING=EAGER (got {:?}); \
+                 unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER",
+                loading
+            );
             let sub_matches = matches.subcommand().map(|(_, sub)| sub);
             let native_lib = sub_matches
                 .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("native_lib").ok().flatten().cloned())
