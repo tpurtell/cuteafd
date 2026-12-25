@@ -97,6 +97,14 @@ impl Prefill {
             Ok(Some(SealList { staged, count, data }))
         };
         let [before, after] = plan.lists();
+        // For a full single-page wave, every query reads its own
+        // open page. Sealing it before attention would change those rows
+        // whenever the same prompt continues in this call. Keep the launch
+        // rows as the seal source; the next wave reads on the same stream.
+        if rows == KV_BMS_SEAL_ROWS && !before.is_empty() {
+            ensure!(before.len() == 1 && after.is_empty(), "Ling single-page wave has extra seals");
+            return Ok(Self { before: None, after: prepare(before)?, rows });
+        }
         Ok(Self { before: prepare(before)?, after: prepare(after)?, rows })
     }
 
@@ -257,6 +265,10 @@ mod tests {
             Ok(log.into_inner())
         };
         let attention = ("attention", vec![]);
+        // A call cut immediately after this wave changes the source,
+        // but must not change which records its attention sees.
+        assert_eq!(events(&plan(64..128, 256)?)?, [attention.clone(), ("launch", vec![0, 3])]);
+        assert_eq!(events(&plan(64..128, 128)?)?, [attention.clone(), ("staging", vec![2, 3])]);
         let resumed = plan(61..64, 256)?;
         let aligned = plan(64..256, 256)?;
         assert_eq!(events(&resumed)?, [("staging", vec![2, 7]), attention.clone()]);
@@ -265,6 +277,7 @@ mod tests {
         assert_eq!(events(&plan(128..197, 197)?)?, [("launch", vec![0, 5]), attention.clone()]);
         assert_eq!(events(&plan(192..197, 197)?)?, [attention]);
         assert!(plan(61..65, 65).is_err());
+        assert!(plan(61..125, 125).is_err()); // 64 rows straddling the resumed page
         assert!(plan(64..127, 192).is_err());
         assert!(Prefill::new(2, &[7, 7], 0..128, 128, 3, 8).is_err());
         assert!(Prefill::new(2, &[8], 0..1, 1, 3, 8).is_err());
