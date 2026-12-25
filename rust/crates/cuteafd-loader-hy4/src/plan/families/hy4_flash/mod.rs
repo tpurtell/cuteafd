@@ -529,6 +529,7 @@ impl Family for Hy4Flash {
         Catalog::read(view)?.components(view.fitq2().context("not a FITQ 2.0 package")?)
     }
     fn fitq2_family_layout(&self) -> bool { true }
+    fn fitq2_slots_only(&self) -> bool { true }
     /// The matrices that stay encoded. The card holds the others in BF16.
     fn fitq2_dense_slices(&self, view: &CheckpointView, ranks: usize, attention: AttentionPlacement)
         -> Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {

@@ -136,6 +136,7 @@ fn takes_the_wider_class(code: impl Fn(usize) -> &'static str, c6_decode: bool) 
             options.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
         }))?;
         assert!(report.fits && report.executable(), "{:?}", report.hints);
+        assert_eq!(serde_json::to_value(&report)?["fitq2"]["routed_abi"], "slots");
         let name = package_name(installed);
         assert_eq!(report.experts.as_ref().unwrap().package, name.replacen("exl3-hy4f-", "hy4f:exl3-", 1));
         let notes = &report.memory_layout.as_ref().unwrap().notes;
@@ -172,6 +173,7 @@ fn a_two_code_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
             ))?;
             assert!(report.fits && report.executable(), "{layout:?} {prefill}: {:?}", report.hints);
             assert_eq!(report.spark_ranks, layout[1], "{layout:?} {prefill}");
+            assert_eq!(serde_json::to_value(&report)?["fitq2"]["routed_abi"], "slots");
             let layout_report = report.memory_layout.as_ref().unwrap();
             let ws: u64 = layout_report.devices[layout[0]].items.iter()
                 .filter(|item| item.category == cuteafd_core::memory_layout::Category::Workspace)

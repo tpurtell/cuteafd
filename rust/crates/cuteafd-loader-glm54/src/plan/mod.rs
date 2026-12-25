@@ -99,6 +99,7 @@ impl Family for Glm54 {
         })
     }
     fn fitq2_family_layout(&self) -> bool { true }
+    fn fitq2_slots_only(&self) -> bool { true }
     fn fitq2_dense_slices(&self, view: &CheckpointView, ranks: usize, attention: AttentionPlacement)
         -> Result<Option<plan::fitq2::DenseSlices>> {
         Catalog::open(view)?.dense_slices(view, ranks, attention).map(Some)
