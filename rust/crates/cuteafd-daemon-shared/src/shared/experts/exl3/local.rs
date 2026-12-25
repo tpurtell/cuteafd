@@ -10,7 +10,7 @@
 mod shared_tp2_tests;
 use crate::shared::experts::exl3::{
     aot_layout_directory_for,
-    execution::{Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
+    execution::{plane_rows, Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
     Exl3Weights,
 };
 use crate::shared::experts::{layer::{ExpertLayer, ExpertWeights}, rtx::{exl3::short_prefill_index, ExpertInput}};
@@ -613,7 +613,7 @@ impl<'a> LocalExperts<'a> {
 
     /// Runs layer `layer`'s experts for `rows` decode/verify rows, chunking Native MXFP4
     /// batches above its canonical decode ceiling (`<= 80`) so `1..=128` never crosses onto
-    /// `m256`'s prefill/atomic reduction recipe. EXL3 already exports an invariant `m128`.
+    /// `m256`'s prefill/atomic reduction recipe. EXL3 picks its decode launches in [`Self::run_into`].
     ///
     /// # Safety
     /// Same contract as [`Self::run`].
@@ -679,33 +679,29 @@ impl<'a> LocalExperts<'a> {
                 (ids, layers, stages, states, reduction_plan),
             Backend::Exl3 { executions, row_policy, programs, reduction_plan, stages, layers } => {
                 let index = exl3_index(layers, *stages, layer)?;
-                let capacities = executions.iter().map(|e| e.capacity());
-                let selected = match short_prefill_index(capacities.clone(), phase, rows, *programs) {
-                    Some(index) => index,
-                    None => reduction_plan.execution_index(rows, programs.required_capacity(*row_policy, rows), capacities)?,
-                };
-                let execution = &mut executions[selected];
-                let buffer = |ptr: *mut c_void, bytes: usize| CuteafdDeviceBuffer {
-                    ptr, bytes, device_id: self.device, ..Default::default()
-                };
                 let h = cuteafd_core::expert_geometry().hidden as usize;
-                let hidden = match input {
-                    ExpertInput::Fp8K32(wire) => buffer(wire, rows * (h + h / 32)),
-                    ExpertInput::Bf16(_) => anyhow::bail!("local EXL3 experts take FP8 wire rows"),
-                };
-                let inputs = [
-                    hidden,
-                    buffer(ids, rows * self.topk * 4),
-                    buffer(weights, rows * self.topk * 4),
-                ];
-                // SAFETY: the caller's inputs are complete in stream order and
-                // live until it drains; the execution's arena is exclusive to
-                // this stream.
-                unsafe {
-                    let values = execution.launch_layer(index, inputs, rows, stream)?;
-                    return self.reducer.finish(values.ptr.cast(), shared.cast(), out.cast(),
-                        rows as u32, true, stream);
+                let ExpertInput::Fp8K32(wire) = input else { anyhow::bail!("local EXL3 experts take FP8 wire rows") };
+                for launch in programs.launches(phase == UsagePhase::Prefill, rows) {
+                    let count = launch.len();
+                    let capacities = executions.iter().map(|e| e.capacity());
+                    let selected = match short_prefill_index(capacities.clone(), phase, count, *programs) {
+                        Some(index) => index,
+                        None => reduction_plan.execution_index(count, programs.required_capacity(*row_policy, count), capacities)?,
+                    };
+                    let plane = |ptr: *mut c_void, row_bytes: usize| plane_rows(CuteafdDeviceBuffer {
+                        ptr, device_id: self.device, ..Default::default()
+                    }, &launch, row_bytes);
+                    let inputs = [plane(wire, h + h / 32), plane(ids, self.topk * 4), plane(weights, self.topk * 4)];
+                    // SAFETY: the caller's inputs are complete in stream order and
+                    // live until it drains; the execution's arena is exclusive to
+                    // this stream, on which each launch is reduced before the next.
+                    unsafe {
+                        let values = executions[selected].launch_layer(index, inputs, count, stream)?;
+                        self.reducer.finish(values.ptr.cast(), plane(shared, h * 2).ptr.cast(), plane(out, h * 2).ptr.cast(),
+                            count as u32, true, stream)?;
+                    }
                 }
+                return Ok(());
             }
         };
         let ExpertInput::Fp8K32(wire) = input else { anyhow::bail!("native local experts take FP8 wire rows") };

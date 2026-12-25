@@ -9053,7 +9053,7 @@ mod fitq2_native_tests {
             full_int8.opt_in()
         );
         assert!(recipe::check_fitq2_decode(full_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 64, 1).is_ok());
-        assert!(recipe::check_fitq2_decode(full_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 128, 0).is_err());
+        assert!(recipe::check_fitq2_decode(full_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 129, 0).is_err());
         assert!(recipe::check_fitq2_decode(full_int8, snap, &paired_backend, true, true, None, Some(A8Block::Default), 64, 0).is_err());
         assert!(recipe::check_fitq2_decode(full_int8, snap, &paired_backend, true, false, Some(SlotClass::L.menu()), Some(A8Block::Default), 64, 0).is_err());
         assert!(recipe::check_fitq2_decode(full_int8, snap, &fq5_backend, true, false, None, Some(A8Block::Default), 64, 0).is_err());
@@ -9063,7 +9063,8 @@ mod fitq2_native_tests {
             );
             let block = Some(A8Block::Block(128));
             assert_eq!(check(&paired_backend, block, 64, Some(&fitq_tiers)).unwrap(), request.opt_in());
-            assert!(check(&paired_backend, block, 65, None).is_err());
+            for rows in [65, 128] { assert_eq!(check(&paired_backend, block, rows, None).unwrap(), request.opt_in()); }
+            assert!(check(&paired_backend, block, 129, None).is_err());
             let missing = check(&paired_backend, None, 64, None).unwrap_err();
             assert!(missing.is::<fitq_decode::NoInt8>(), "{missing:#}");
             assert!(missing.to_string().contains("activation block contract"), "{missing:#}");
@@ -9091,7 +9092,7 @@ mod fitq2_native_tests {
             assert_eq!(exec.decode[0].compiled_capacity, 64);
             assert_eq!(exec.prefill.compiled_capacity, cover);
         }
-        assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 128, 0).is_err());
+        assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 129, 0).is_err());
         assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, true, true, None, Some(A8Block::Default), 64, 0).is_err());
         // Paired trunk + slot MTP drafter must be refused even when caller passes is_slot_package=false.
         let mtp_slot_err = recipe::check_fitq2_decode(
@@ -9834,7 +9835,7 @@ mod fitq2_native_tests {
         };
 
         // 3. End-to-end `verify_fitq2_program_bank` + `PlanInput::plan()` for `core:int8` (1x RTX,
-        //    2x RTX, 1x RTX + 2 Sparks, DECODE_ROWS=64 & 128) and `int8` (1x/2x RTX, 0 Sparks, 64).
+        //    2x RTX, 1x RTX + 2 Sparks, DECODE_ROWS=64 & 128) and `int8` (1x/2x RTX, 0 Sparks, 64 & 128).
         let snap_dir = tempfile::tempdir().unwrap();
         let cfg = write_fitq2(
             snap_dir.path(),
@@ -9906,6 +9907,8 @@ mod fitq2_native_tests {
             ("core:int8 1x RTX + 2 Sparks 128", 1, 2, 128, core_int8),
             ("int8 1x RTX 64", 1, 0, 64, full_int8),
             ("int8 2x RTX 64", 2, 0, 64, full_int8),
+            ("int8 1x RTX 128", 1, 0, 128, full_int8),
+            ("int8 2x RTX 128", 2, 0, 128, full_int8),
         ] {
             let onboard = if sparks == 0 { moe_layers } else { 0 };
             let report = verify_fitq2_program_bank(

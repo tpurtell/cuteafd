@@ -1472,7 +1472,7 @@ mod tests {
         use cuteafd_loader_placement::plan::fitq_decode::NoInt8;
         let package = |class, program| -> Result<tempfile::TempDir> {
             let dir = tempfile::tempdir()?;
-            write_rtx_slot_package(dir.path(), geometry, 1, class, order, [12, 0], "fp32", &[1, 80, 128], true, false)?;
+            write_rtx_slot_package(dir.path(), geometry, 1, class, order, [12, 0], "fp32", &[1, 80, 128, 256], true, false)?;
             write_slot_a8_decode(dir.path(), geometry, 1, [class, program], order, false)?;
             Ok(dir)
         };
@@ -1487,7 +1487,7 @@ mod tests {
             let (_dir, bank) = mount_native_mtp(codes, Fitq2RoutedAbi::Slots)?;
             assert_eq!(bank.abi(), Fitq2RoutedAbi::Slots);
             for package in runs {
-                for rows in [1, 16, 64] {
+                for rows in [1, 16, 64, 128] {
                     let [_, out] = bank.requests_for(package.path(), rows, Policy::Int8).with_context(|| format!("{codes:?}"))?;
                     assert_eq!(out, rows * 4096 * 4, "{codes:?}");
                 }

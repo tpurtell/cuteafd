@@ -120,7 +120,7 @@ impl<'a> DraftBank<'a> {
         let layout = &self.bank[0].layout;
         let order = ExpertTileOrder::InputMajor;
         let max_rows = if decode == Policy::Int8 {
-            fitq_decode::MAX_ROWS as usize
+            fitq_decode::STRIPED_MAX_ROWS
         } else {
             Exl3Prefill::DECODE_ROWS as usize
         };

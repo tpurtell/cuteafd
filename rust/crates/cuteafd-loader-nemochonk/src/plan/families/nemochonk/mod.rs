@@ -1255,7 +1255,7 @@ impl Family for NemoChonk {
                     fits: false,
                     hints: vec![Hint {
                         what: format!("NemoChonk FITQ 2.0 decode refused: {err}"),
-                        how: "Set EXL3_DECODE=core:int8 (dense core INT8, 1x/2x RTX with or without Sparks, DECODE_ROWS<=128), EXL3_DECODE=rtx:int8 (paired routed experts on RTX and Sparks, DECODE_ROWS<=64), EXL3_DECODE=int8 (both, paired, DECODE_ROWS<=64), or EXL3_DECODE=exact.".into(),
+                        how: "Set EXL3_DECODE=core:int8 (dense core INT8, 1x/2x RTX with or without Sparks, DECODE_ROWS<=128), EXL3_DECODE=rtx:int8 (paired routed experts on RTX and Sparks, DECODE_ROWS<=128), EXL3_DECODE=int8 (both, paired, DECODE_ROWS<=128), or EXL3_DECODE=exact.".into(),
                     }],
                     deployment: base_deployment(catalog.has_mtp),
                 }));

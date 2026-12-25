@@ -246,13 +246,13 @@ fn the_core_and_the_experts_decode_in_int8_where_each_has_the_programs() -> Resu
             assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{value}, {sparks} Sparks");
         }
         for (sparks, rows) in [(0, 65), (0, 128), (2, 65), (2, 128)] {
-            let error = why(plan(view, [1, sparks], |options, layout| {
+            let report = plan(view, [1, sparks], |options, layout| {
                 ask(value)(options, layout);
                 (options.decode_rows, layout.decode_rows) = (Some(rows), rows);
                 if sparks > 0 { layout.onboard = on_sparks; }
-            }));
-            assert!(error.contains(&format!("DECODE_ROWS is {rows} and the int8 decode programs of the routed experts stop at 64 rows")),
-                "{value}, {sparks} Sparks: {error}");
+            })?;
+            assert!(report.fits && report.executable(), "{value}, {sparks} Sparks, {rows} rows: {:?}", report.hints);
+            assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{value}, {sparks} Sparks, {rows} rows");
         }
     }
     use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
@@ -270,8 +270,9 @@ fn the_core_and_the_experts_decode_in_int8_where_each_has_the_programs() -> Resu
         assert!(report.executable() && decision.decode == decode && why.matches(says).count() == 1, "{} {why}", decision.decode);
     };
     runs(buckets("auto")?, Decode::EXACT, "DECODE_GRAPH_BUCKETS=on needs live-row decode programs");
-    // The core takes 128 rows in two launches, the experts stop at 64.
-    runs(plan(view, [1, 0], |options, layout| (options.decode_rows, layout.decode_rows) = (Some(128), 128))?, core, "DECODE_ROWS is 128");
+    // The core and the experts take 128 rows in two launches.
+    let wide = plan(view, [1, 0], |options, layout| (options.decode_rows, layout.decode_rows) = (Some(128), 128))?;
+    assert_eq!(wide.exl3_decode, Some(Decision { decode: Decode::INT8, why_exact: None }));
     let dir = tempfile::tempdir()?;
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&installed().programs)?)?;
     let dense = &mut manifest["families"]["dense_trellis_k6"];

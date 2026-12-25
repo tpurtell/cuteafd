@@ -1,9 +1,9 @@
 //! Int8 decode of FITQ 2.0 checkpoints (`EXL3_DECODE`, #1057): decode and verify steps run INT8 activations on the
 //! INT8 weight codes. It takes the form of [`EXL3_PREFILL`](super::fitq_prefill) and is independent of it. The dense
 //! core switches by phase: its decode slot binds an INT8 core of at most [`MAX_ROWS`] rows. The routed experts switch
-//! by row count, as they always did: the `m<capacity>-a8-decode` exports serve steps of up to [`MAX_ROWS`] rows and
-//! the prefill exports the wider ones. With 16-bit prefill a short prefill step runs a prefill export too
-//! ([`RoutedPrograms::short_prefill_capacity`]).
+//! by row count: the `m<capacity>-a8-decode` exports serve launches of up to [`MAX_ROWS`] rows and the prefill exports
+//! the wider ones. A wider decode step is two launches ([`RoutedPrograms::launches`]). With 16-bit prefill a short
+//! prefill step runs a prefill export too ([`RoutedPrograms::short_prefill_capacity`]).
 //!
 //! A launch asks for a [`Request`]; [`Request::resolve`] makes it the [`Decode`] that is priced and bound, once per
 //! launch. `auto` runs int8 where the launch can (#1128) and 16 bits elsewhere, `int8` is refused where it can't run,
@@ -13,14 +13,14 @@ pub use super::fitq_prefill::Policy;
 use anyhow::{ensure, Context, Result};
 use crate::formats::fitq2::Fitq2SlotsRecord;
 use cuteafd_loader_io::{formats::{exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5}, fitq2::slots::{code_kind, SlotKernel, C6_MAX_ROWS}}, Exl3Codebook};
-use std::{fmt, str::FromStr};
+use std::{fmt, ops::Range, str::FromStr};
 
 pub const ENV: &str = "CUTEAFD_EXL3_DECODE";
 pub const KEY: &str = "EXL3_DECODE";
 
 /// The row cap of the INT8 decode kernels, dense and routed.
 pub const MAX_ROWS: u32 = 64;
-/// Maximum dense decode/verify rows supported via 2-stripe (`64 + 64`) execution (Muse-Glimmer, GLM Flash and NemoChonk dense core).
+/// The most decode/verify rows, dense and routed: two launches of at most [`MAX_ROWS`].
 pub const STRIPED_MAX_ROWS: usize = (MAX_ROWS as usize) * 2;
 /// The routed INT8 decode exports, in place of the 16-bit ones up to [`ROUTED_DECODE_ROWS`].
 pub const ROUTED_CAPACITIES: [u32; 3] = [1, 16, MAX_ROWS];
@@ -146,16 +146,20 @@ impl Decode {
         if !self.int8() { return Ok(()); }
         ensure!((1..=MAX_ROWS as usize).contains(&decode_rows), NoInt8(format!("DECODE_ROWS is {decode_rows} and the \
             int8 decode kernels stop at {MAX_ROWS}")));
+        self.check_spark_layers(spark_layers)
+    }
+
+    /// The check of a family whose experts decode in INT8 on the cards only.
+    pub fn check_spark_layers(self, spark_layers: bool) -> Result<()> {
         ensure!(self.routed == Policy::Exact || !spark_layers,
             NoInt8("this launch has experts on Sparks, which have no int8 decode path".into()));
         Ok(())
     }
 
-    /// The check of the experts' rows in a launch whose dense core takes more ([`STRIPED_MAX_ROWS`]): the core runs a
-    /// wide step in two stripes, the experts' programs stop at [`MAX_ROWS`].
+    /// The check of the experts' rows, which run as [`RoutedPrograms::launches`].
     pub fn check_routed_rows(self, decode_rows: usize) -> Result<()> {
-        ensure!(self.routed == Policy::Exact || (1..=MAX_ROWS as usize).contains(&decode_rows), NoInt8(format!(
-            "DECODE_ROWS is {decode_rows} and the int8 decode programs of the routed experts stop at {MAX_ROWS} rows \
+        ensure!(self.routed == Policy::Exact || (1..=STRIPED_MAX_ROWS).contains(&decode_rows), NoInt8(format!(
+            "DECODE_ROWS is {decode_rows} and int8 decode of the routed experts stops at {STRIPED_MAX_ROWS} rows \
              (lower DECODE_ROWS, or keep the experts at 16 bits with {KEY}={})",
             Self { routed: Policy::Exact, ..self })));
         Ok(())
@@ -279,14 +283,14 @@ impl RoutedPrograms {
         Decode { core: Policy::Exact, routed: self.decode }.check_tiers(tiers)
     }
 
-    /// Spark workers bind a single shared ladder for all lanes. Never let a decode
-    /// lane cross onto a prefill program or price an old m80 owner for m64.
+    /// Spark workers bind a single shared ladder for all lanes. Never admit a decode
+    /// lane wider than its two launches or price an old m80 owner for m64.
     pub fn check_spark_executions(self, executions: &cuteafd_core::SparkExecutions) -> Result<()> {
         ensure!(!self.c6_decode, "the C6 slot kernel requires SM120");
         if self.decode == Policy::Int8 {
             executions.validate()?;
-            ensure!(executions.decode.iter().all(|lane| lane.capacity <= MAX_ROWS),
-                "Spark INT8 decode and verify lanes stop at {MAX_ROWS} rows");
+            ensure!(executions.decode.iter().all(|lane| lane.capacity as usize <= STRIPED_MAX_ROWS),
+                "Spark INT8 decode and verify lanes stop at {STRIPED_MAX_ROWS} rows");
             let exports = self.capacities(cuteafd_core::Exl3RowPolicy::Nearest, 4096)?;
             for extent in executions.owners() {
                 ensure!(exports.iter().find(|&&c| c >= extent.capacity) == Some(&extent.compiled),
@@ -332,6 +336,15 @@ impl RoutedPrograms {
             .then_some(ROUTED_DECODE_ROWS as usize + 1)
     }
 
+    /// The rows of each launch of a step, in order. A decode step of 65 to [`STRIPED_MAX_ROWS`] rows has no INT8 program
+    /// that holds it and runs as two; every other step is one launch. No row depends on another, so two launches write
+    /// the bits of one.
+    pub fn launches(self, prefill: bool, rows: usize) -> impl Iterator<Item = Range<usize>> + Clone {
+        let split = self.decode == Policy::Int8 && !prefill && rows <= STRIPED_MAX_ROWS;
+        let most = if split { MAX_ROWS as usize } else { rows.max(1) };
+        (0..rows).step_by(most).map(move |first| first..(first + most).min(rows))
+    }
+
     /// Decode binaries shared by decode lanes and the short steps of prefill lanes.
     pub fn int8_decode_capacities(rows: usize) -> &'static [u32] {
         let smaller = ROUTED_CAPACITIES.partition_point(|&cap| (cap as usize) < rows);
@@ -342,9 +355,9 @@ impl RoutedPrograms {
         format!("m{capacity}-a8-decode")
     }
 
-    /// The capacities an executor of `rows` rows binds, by ascending rows. With INT8 decode, steps above [`MAX_ROWS`]
-    /// rows run the prefill programs, so an executor of 65 to [`ROUTED_DECODE_ROWS`] rows (prefill units of 128)
-    /// binds the first of those, m256.
+    /// The capacities an executor of `rows` rows binds, by ascending rows. With INT8 decode, launches above [`MAX_ROWS`]
+    /// rows run the prefill programs, so an executor of 65 to [`ROUTED_DECODE_ROWS`] rows binds the first of those, m256.
+    /// One that only decodes never runs it and still pays for its scratch.
     pub fn capacities(self, ladder: cuteafd_core::Exl3RowPolicy, rows: usize) -> Result<Vec<u32>> {
         if self.decode == Policy::Exact { return Ok(ladder.capacities(rows)?); }
         if rows <= MAX_ROWS as usize {
@@ -597,12 +610,12 @@ mod tests {
             assert!(decode.check_shape(128, false).unwrap_err().to_string().contains("DECODE_ROWS is 128 and the int8 decode \
                 kernels stop at 64"));
             assert_eq!(decode.check_shape(64, true).is_err(), decode.routed == Policy::Int8, "Spark experts");
-            decode.check_routed_rows(64).unwrap();
-            let wide = decode.check_routed_rows(128);
+            for rows in [1, 64, 65, 128] { decode.check_routed_rows(rows).unwrap(); }
+            let wide = decode.check_routed_rows(129);
             assert_eq!(wide.is_err(), decode.routed == Policy::Int8);
             if let Err(error) = wide {
-                assert!(error.is::<NoInt8>() && error.to_string().contains("DECODE_ROWS is 128 and the int8 decode programs of \
-                    the routed experts stop at 64 rows"), "{error}");
+                assert!(error.is::<NoInt8>() && error.to_string().contains("DECODE_ROWS is 129 and int8 decode of the routed \
+                    experts stops at 128 rows"), "{error}");
                 let exact = Decode { routed: Policy::Exact, ..decode };
                 assert!(error.to_string().contains(&format!("EXL3_DECODE={exact})")), "{error}");
             }
@@ -613,6 +626,47 @@ mod tests {
         }
         Decode::EXACT.check_shape(128, true).unwrap();
         Decode::EXACT.check_tiers(&[4, 1035]).unwrap();
+    }
+
+    #[test]
+    fn a_wide_int8_decode_step_is_two_launches_of_decode_programs() {
+        for prefill in [Policy::Exact, Policy::Int8] {
+            for decode in [Policy::Exact, Policy::Int8] {
+                let programs = RoutedPrograms { prefill, decode, c6_decode: false };
+                for rows in 1..=300 {
+                    let of = |prefill| programs.launches(prefill, rows).collect::<Vec<_>>();
+                    let two = decode == Policy::Int8 && (65..=128).contains(&rows);
+                    assert_eq!(of(false), if two { vec![0..64, 64..rows] } else { vec![0..rows] }, "{rows} decode rows");
+                    assert_eq!(of(true), [0..rows], "{rows} prefill rows");
+                }
+                assert_eq!(programs.launches(false, 0).count(), 0);
+            }
+        }
+        let programs = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
+        for rows in 1..=128 {
+            // What the decode lane of a Spark or a card binds holds every launch without a prefill program.
+            let bound = programs.capacities(Exl3RowPolicy::Nearest, rows).unwrap();
+            for launch in programs.launches(false, rows) {
+                let capacity = *bound.iter().find(|&&capacity| capacity as usize >= launch.len()).unwrap();
+                assert!(programs.a8_decode(capacity), "{rows} rows: {launch:?} runs m{capacity}");
+            }
+        }
+    }
+
+    #[test]
+    fn spark_decode_lanes_take_two_launches_and_no_more() {
+        let programs = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
+        let lane = |capacity, compiled| {
+            let mut executions = cuteafd_core::SparkExecutions::admit(&[capacity], 256, 256, 1, &[compiled, 256]).unwrap();
+            executions.decode[0].compiled_capacity = compiled;
+            programs.check_spark_executions(&executions)
+        };
+        for (rows, compiled) in [(1, 1), (63, 64), (64, 64), (65, 256), (127, 256), (128, 256)] {
+            lane(rows, compiled).unwrap();
+            // The worker prices what it binds, so a lane that names another program is refused.
+            assert!(lane(rows, if compiled == 256 { 128 } else { 256 }).is_err(), "{rows} rows");
+        }
+        assert!(lane(129, 256).unwrap_err().to_string().contains("stop at 128 rows"));
     }
 
     #[test]

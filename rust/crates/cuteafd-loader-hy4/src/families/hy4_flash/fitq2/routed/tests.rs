@@ -241,14 +241,19 @@ fn experts_decode_in_int8_where_the_installed_programs_have_their_codes() -> Res
             assert_eq!((bank.programs.decode, exact.programs.decode), (Policy::Int8, Policy::Exact));
             assert_eq!([1, 16, 64, 256].map(|rows| bank.programs.slot_kernel(rows)),
                 [SlotKernel::A8Decode, SlotKernel::A8Decode, SlotKernel::A8Decode, SlotKernel::A8Prefill]);
-            // An INT8 launch binds neither m80 nor m128: steps above 64 rows run the prefill programs.
+            // An INT8 launch binds neither m80 nor m128: launches above 64 rows run the prefill programs.
             let [[int8, output], [exact, exact_output]] = [bank.card_workspace()?, exact.card_workspace()?];
             assert!(int8 < exact && output == exact_output, "{int8} {exact}");
         }
-        // Steps wider than 64 rows have no INT8 decode, on Sparks neither, and nothing falls back to 16 bits.
+        // 65 to 128 rows are two launches; wider steps have no INT8 decode, and nothing falls back to 16 bits.
         for (sparks, decode_rows) in [(0, 65), (0, 128), (2, 65), (2, 128)] {
+            let bank = RoutedBank::open(&package.view, &package.catalog,
+                &RoutedRequest { sparks, decode_rows, ..int8(&programs) })?;
+            assert_eq!(bank.programs.decode, Policy::Int8);
+        }
+        for (sparks, decode_rows) in [(0, 129), (2, 129)] {
             let error = refusal(package, RoutedRequest { sparks, decode_rows, ..int8(&programs) });
-            assert!(error.contains(&format!("DECODE_ROWS is {decode_rows}")) && error.contains("stop at 64 rows")
+            assert!(error.contains(&format!("DECODE_ROWS is {decode_rows}")) && error.contains("stops at 128 rows")
                 && error.contains("EXL3_DECODE=exact"), "{error}");
         }
         // A build whose class H packages hold class H's own program: as before #1193.

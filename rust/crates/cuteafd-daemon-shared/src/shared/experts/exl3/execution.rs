@@ -9,7 +9,7 @@ use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary, V41Exl3Kernel, V41Exl3Rout
 use serde::Deserialize;
 use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, ffi::c_void, path::{Path, PathBuf}, rc::Rc};
+use std::{collections::BTreeMap, ffi::c_void, ops::Range, path::{Path, PathBuf}, rc::Rc};
 
 pub use cuteafd_core::Exl3RowPolicy;
 
@@ -1744,6 +1744,11 @@ struct LayerBinding {
     local_experts: usize,
 }
 
+/// The `rows` of a plane that holds one record of `row_bytes` per row.
+pub(in crate::shared::experts) fn plane_rows(plane: CuteafdDeviceBuffer, rows: &Range<usize>, row_bytes: usize) -> CuteafdDeviceBuffer {
+    CuteafdDeviceBuffer { ptr: plane.ptr.wrapping_byte_add(rows.start * row_bytes), bytes: rows.len() * row_bytes, ..plane }
+}
+
 /// Element dtype of the core's rotated FC2 buffer consumed by a partial epilogue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartialFc2Dtype {
@@ -2725,6 +2730,8 @@ impl<'a> Exl3Execution<'a> {
         }
     }
 
+    /// The token sums of the shared workspace, as many rows as the capacity.
+    pub fn output(&self) -> Option<CuteafdDeviceBuffer> { self.output }
     pub fn output_element_bytes(&self) -> usize {
         self.output_element_bytes
     }

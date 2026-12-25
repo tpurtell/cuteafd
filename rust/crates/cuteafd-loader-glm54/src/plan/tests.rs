@@ -101,8 +101,19 @@ fn what_cannot_run_is_refused_by_name() {
     // The shared inspection of the package comes before the family's own check, and says it too.
     let error = try_plan("fq4", 2, 3, |_| {}).unwrap_err().to_string();
     assert!(error.contains("for 3 Sparks"), "{error}");
-    let error = refusal(&plan(1, 4, |options| options.decode_rows = Some(128)));
-    assert!(error.contains("DECODE_ROWS is 128") && error.contains("stop at 64"), "{error}");
+}
+
+/// The experts take 65 to 128 decode rows as two launches, on the cards and on the Sparks.
+#[test]
+fn a_plan_takes_128_decode_rows_in_int8() {
+    for (gpus, sparks) in [(1, 4), (2, 2)] {
+        for rows in [65, 128] {
+            let report = plan(gpus, sparks, |options| options.decode_rows = Some(rows));
+            assert!(report.fits && report.solver_placement.is_some(), "{gpus}+{sparks}, {rows} rows: {:?}", report.hints);
+            let decode = report.exl3_decode.unwrap();
+            assert_eq!((report.decode_rows, decode.decode.to_string().as_str(), decode.why_exact), (rows, "int8", None));
+        }
+    }
 }
 
 /// With every layer pinned to the cards the launch has no Sparks, so more of them are no help before the pin is gone.

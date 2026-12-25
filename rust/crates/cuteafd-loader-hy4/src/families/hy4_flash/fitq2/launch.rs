@@ -49,7 +49,7 @@ pub struct Launch {
 
 /// The dense part under `EXL3_DECODE`, and what that comes to: `auto` decodes the core in INT8 unless this launch has no
 /// programs for it. [`Launch::open`] decides on the experts, because the core also runs in INT8 where they can't: with
-/// more than 64 decode rows.
+/// codes that the installed programs don't decode in INT8.
 ///
 /// INT8 decode runs graphs of exactly the live rows, as Hy4-flash does by default: no build has its programs for the
 /// padded rows of a bucketed graph.
