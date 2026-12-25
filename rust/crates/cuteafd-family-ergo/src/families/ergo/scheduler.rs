@@ -970,8 +970,10 @@ pub fn model_profile(
     Ok((ModelProfile::new(model, encoding), eos))
 }
 
-/// Invoke the very same scheduler as the other hybrid families. It owns the
-/// LaneSet, output constraints, prefix store and joined first-request sample.
+/// Invoke the very same scheduler as the other hybrid families (`qwen::scheduler::schedule`).
+/// It owns the LaneSet, output constraints, prefix store, joined first-request sample, and on
+/// paired TP2 launches (`--split-device`) attaches to `gpu_turn::process_paired_turn()` via
+/// `SchedulerMedia` (offering at complete-submission boundaries and releasing while idle).
 #[allow(clippy::too_many_arguments)]
 pub fn schedule<'a, E: Execution<'a>>(
     adapter: &Adapter<'_, 'a, E>,
@@ -1756,5 +1758,160 @@ mod tests {
             assert_eq!(log.calls.borrow().last().map(String::as_str), Some("append_host 4"));
             Ok(())
         })
+    }
+
+    /// Finding 5 proof: `ergo::scheduler::schedule` delegates to `qwen::scheduler::schedule`,
+    /// which attaches to `gpu_turn::process_paired_turn()` as the primary `SchedulerTurn` owner,
+    /// holds the turn during startup/active steps (blocking a co-resident sidecar `GpuTurn::media()`),
+    /// releases the turn while idle in `turn.receive(...)`, and closes it on clean shutdown.
+    #[test]
+    fn ergo_tp2_schedule_attaches_process_paired_gpu_turn_and_yields_when_idle() -> Result<()> {
+        use crate::shared::gpu_turn::{GpuTurn, install_process_paired_turn};
+        use crate::shared::memory::device::{Device, Stream};
+        use cuteafd_loader_ergo::families::ergo::cache::{ErgoCacheLayout, ErgoKvFormats};
+        use std::sync::mpsc;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 16 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let cfg = ErgoConfig::from_hf(&cuteafd_loader_placement::plan::testing::ergo_config())?;
+        let layout = ErgoCacheLayout::with_formats(&cfg, 1, ErgoKvFormats::default().full, ErgoKvFormats::default().sliding)?;
+        let shape = Shape {
+            unit_rows: 128,
+            waves: 1,
+            context: 256,
+            slots: 2,
+            decode_rows: 4,
+            host_prefix_bytes: 0,
+        };
+        struct IdleExec<'a>(&'a NativeLibrary);
+        impl<'a> Execution<'a> for IdleExec<'a> {
+            type Ticket = ();
+            fn library(&self) -> &'a NativeLibrary { self.0 }
+            fn require_live(&self) -> Result<()> { Ok(()) }
+            fn shutdown(&mut self) -> Result<()> { Ok(()) }
+            fn cancel(&mut self, _: &Placement) -> Result<()> { Ok(()) }
+            fn selector_ready(&mut self, _: &mut TokenSelector<'a>) -> Result<()> { Ok(()) }
+            fn route(&self, _: usize) -> FfnRoute { FfnRoute::Local }
+            fn verify_bucket_rows(&self, rows: usize) -> usize { rows }
+            fn verify_explore_bucket(&self, _: usize) -> Option<usize> { None }
+            fn coverage(&self) -> Option<std::rc::Rc<crate::shared::decode_graph::census::LaunchCoverage>> { None }
+            fn begin_prefill_unit(&mut self, _: &Unit, _: &Placement, _: &[u32], _: usize) -> Result<()> { unreachable!() }
+            fn attention(&mut self, _: usize, _: &Unit) -> Result<()> { unreachable!() }
+            fn local_ffn(&mut self, _: usize, _: &Unit) -> Result<()> { unreachable!() }
+            fn send_experts(&mut self, _: usize, _: &Unit) -> Result<()> { unreachable!() }
+            fn land_experts(&mut self, _: usize, _: &Unit, _: ()) -> Result<()> { unreachable!() }
+            fn end_unit(&mut self, _: &Unit) -> Result<()> { unreachable!() }
+            fn head(&mut self, _: &Unit, _: Range<usize>) -> Result<DeviceLogits> { unreachable!() }
+            fn commit_unit(&mut self, _: &Unit) -> Result<()> { unreachable!() }
+            fn packed_limits(&self) -> Limits { Limits { rows: 128, chunk_rows: 128, max_context: 256, taps: None } }
+            fn prefill_packed(&mut self, _: &mut [common::PrefillSeq<'_, Placement, DraftState>], _: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> { unreachable!() }
+            fn verify(&mut self, _: &[(&mut Placement, &[u32])], _: VerifyMode) -> Result<DeviceLogits> { unreachable!() }
+            fn accept(&mut self, _: &[common::Verified<'_, Placement, DraftState, ()>]) -> Result<()> { unreachable!() }
+            fn complete(&mut self) -> Result<()> { Ok(()) }
+            fn draft_taps(&self, _: TapPlane) -> Result<Vec<HiddenTap>> { unreachable!() }
+            fn draft_input(&self, _: &[u32], _: cuteafd_ffi::CuteafdDeviceBuffer, _: *mut c_void) -> Result<()> { unreachable!() }
+            fn draft_head(&self, _: *const c_void, _: *mut f32, _: usize, _: *mut c_void) -> Result<()> { unreachable!() }
+        }
+
+        // Write a tiny valid byte tokenizer.json into a temp snapshot dir.
+        let snap = tempfile::tempdir()?;
+        let vocab: serde_json::Map<String, serde_json::Value> = (0..16)
+            .map(|i| (format!("t{i}"), serde_json::Value::from(i)))
+            .collect();
+        std::fs::write(
+            snap.path().join("tokenizer.json"),
+            serde_json::json!({
+                "version": "1.0",
+                "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "t0" }
+            }).to_string(),
+        )?;
+
+        let turn = Arc::new(GpuTurn::new());
+        let _guard = install_process_paired_turn(Arc::clone(&turn));
+        let (req_tx, mut req_rx) = tokio::sync::mpsc::channel(4);
+        let (init_tx, init_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let (sidecar_tx, sidecar_rx) = mpsc::channel();
+
+        let stats = Mutex::new(serde_json::Value::Null);
+        let mut prefix = PrefixArgs::sidecar_device_only(2);
+        prefix.prefix_cache_entries = 0;
+
+        std::thread::scope(|scope| {
+            let proceed_tx = proceed_tx;
+            let (library_ref, cfg_ref, layout_ref, snap_path, stats_ref, prefix_ref) =
+                (&library, &cfg, &layout, snap.path(), &stats, &prefix);
+            let sched_handle = scope.spawn(move || -> Result<()> {
+                let device = Device { library: library_ref, id: 0 };
+                let stream = Stream::new(device)?;
+                let rank_cache = RankCache::allocate(device, cfg_ref, layout_ref, 2, 4)?;
+                let caches = [rank_cache];
+                let readers = vec![vec![Reader { device: 0, stream: stream.raw }]];
+                let adapter = Adapter::new(
+                    cfg_ref,
+                    &caches,
+                    readers,
+                    IdleExec(library_ref),
+                    shape,
+                    PackingMode::Unrestricted,
+                    None,
+                )?;
+                schedule(
+                    &adapter,
+                    snap_path,
+                    &mut req_rx,
+                    stats_ref,
+                    2,
+                    vec![],
+                    prefix_ref,
+                    crate::shared::draft::length::DraftLength::default(),
+                    crate::shared::prefill_share::DecodeShareArgs { decode_share: 0.2 },
+                    crate::shared::loop_abort::LoopAbortConfig::default(),
+                    SelectPlacement::Host,
+                    || {
+                        init_tx.send(()).unwrap();
+                        proceed_rx.recv().unwrap();
+                        Ok(())
+                    },
+                )
+            });
+
+            // 1. Wait until Ergo reaches initialized(): it must already own SchedulerTurn.
+            init_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            let sidecar_turn = Arc::clone(&turn);
+            let sidecar_handle = scope.spawn(move || {
+                let _media = sidecar_turn.media();
+                sidecar_tx.send("acquired").unwrap();
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !turn.has_waiters() {
+                assert!(
+                    !sidecar_handle.is_finished() && std::time::Instant::now() < deadline,
+                    "sidecar never queued behind the Ergo SchedulerTurn"
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                sidecar_rx.try_recv().is_err(),
+                "Ergo TP2 scheduler must block co-resident GpuTurn::media() while holding SchedulerTurn"
+            );
+
+            // 2. Release initialized(): Ergo enters the loop, offers/idles, and sidecar acquires!
+            proceed_tx.send(()).unwrap();
+            assert_eq!(
+                sidecar_rx.recv_timeout(std::time::Duration::from_secs(10)),
+                Ok("acquired"),
+                "Ergo TP2 scheduler must yield GpuTurn while idle"
+            );
+            sidecar_handle.join().unwrap();
+
+            // 3. Close request channel: Ergo exits cleanly and closes GpuTurn.
+            drop(req_tx);
+            sched_handle.join().unwrap().unwrap();
+        });
+        assert!(turn.is_closed(), "Ergo TP2 scheduler drop must close the paired GpuTurn");
+        Ok(())
     }
 }

@@ -341,6 +341,71 @@ fn command_api_args(command: &Commands) -> Option<(&shared::api::ApiArgs, bool)>
     }
 }
 
+/// True when a serving command launches a 2-GPU paired TP2 coordinator so
+/// co-resident single-GPU owners (in-process sidecar + local media encoders)
+/// share a process-wide [`shared::gpu_turn::GpuTurn`]. Returns `false` on
+/// 1-GPU launches (zero overhead). Matches `Commands` exhaustively.
+fn command_is_paired_rtx(command: &Commands) -> bool {
+    match command {
+        Commands::ServeNative(args) => args.rtx_gpus > 1,
+        Commands::ServeDsv4(args) => args.engine.split_device.is_some(),
+        Commands::ServeGlm(args) => args.engine.split_device.is_some(),
+        Commands::ServeGlmf(args) => args.engine.split_device.is_some(),
+        Commands::ServeGlm54(args) => args.engine.split_device.is_some(),
+        Commands::ServeMimo(args) => args.engine.split_device.is_some(),
+        Commands::ServeQwen4(args) => args.engine.split_device.is_some(),
+        Commands::ServeQwen35(args) => args.split_device.is_some(),
+        Commands::ServeKimi(args) => args.split_device.is_some(),
+        Commands::ServeStep5(args) => args.split_device.is_some(),
+        Commands::ServeMinimax(args) => args.split_device.is_some(),
+        Commands::ServeMuseGlimmer(args) => args.split_device.is_some(),
+        Commands::ServeMuse(args) => args.split_device.is_some(),
+        Commands::ServeErgo(args) => args.split_device.is_some(),
+        Commands::ServeLing3(args) => args.engine.split_device.is_some(),
+        Commands::ServeNemoChonk(args) => args.engine.split_device.is_some(),
+        Commands::ServeErnie55f(args) => args.split_device.is_some(),
+        Commands::ServeInkling2(args) => args.split_device.is_some(),
+        Commands::ServeInkling2Mini(_) | Commands::ServeLfm3(_) => false,
+        Commands::ServeHy4f(args) => args.split_device.is_some(),
+        Commands::ServeHy4(args) => args.split_device.is_some(),
+        Commands::Gateway(_)
+        | Commands::Usage(_)
+        | Commands::Doctor(_)
+        | Commands::Plan(_)
+        | Commands::Fabric(_)
+        | Commands::ProgramsCheck(_)
+        | Commands::Serve(_)
+        | Commands::Golden(_)
+        | Commands::V41Golden(_)
+        | Commands::Dsv4Golden(_)
+        | Commands::GlmGolden(_)
+        | Commands::Lfm3Golden(_)
+        | Commands::MimoGolden(_)
+        | Commands::GlmfGolden(_)
+        | Commands::Glm54Golden(_)
+        | Commands::Qwen4Golden(_)
+        | Commands::Qwen35Golden(_)
+        | Commands::Step5Golden(_)
+        | Commands::KimiGolden(_)
+        | Commands::MinimaxGolden(_)
+        | Commands::Inkling2Golden(_)
+        | Commands::Inkling2MiniGolden(_)
+        | Commands::Hy4fGolden(_)
+        | Commands::Hy4Golden(_)
+        | Commands::ErgoGolden(_)
+        | Commands::Ling3Golden(_)
+        | Commands::NemoChonkGolden(_)
+        | Commands::MuseGlimmerGolden(_)
+        | Commands::MuseGolden(_)
+        | Commands::Expertd(_)
+        | Commands::Bench(_)
+        | Commands::BenchRdma(_)
+        | Commands::BenchRdmaRing(_)
+        | Commands::BenchRemoteArena(_)
+        | Commands::TransportCapabilities(_) => false,
+    }
+}
+
 fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader_plan::plan::MediaMode,
     audio: cuteafd_loader_plan::plan::MediaMode) -> Result<(cuteafd_loader_plan::plan::MediaMode, cuteafd_loader_plan::plan::MediaMode)> {
     use cuteafd_loader_plan::plan::MediaMode;
@@ -878,44 +943,252 @@ mod media_defaults_tests {
             api.validate_sidecar_cpu(is_lfm3).is_err(),
             "serve-lfm3 must refuse attaching an LFM3 sidecar"
         );
+
+        // Paired-RTX detection enables shared GpuTurn ONLY on 2-GPU primaries.
+        let v41_1gpu = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so", "--rtx-gpus", "1",
+        ])?.command;
+        assert!(!super::command_is_paired_rtx(&v41_1gpu));
+        let v41_2gpu = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so", "--rtx-gpus", "2",
+        ])?.command;
+        assert!(super::command_is_paired_rtx(&v41_2gpu));
+        for sub in [
+            "serve-dsv4",
+            "serve-glm",
+            "serve-glmf",
+            "serve-glm54",
+            "serve-mimo",
+            "serve-qwen4",
+            "serve-qwen35",
+            "serve-kimi",
+            "serve-step5",
+            "serve-minimax",
+            "serve-muse-glimmer",
+            "serve-muse",
+            "serve-ergo",
+            "serve-ling3",
+            "serve-nemochonk",
+            "serve-ernie55f",
+            "serve-inkling2",
+            "serve-hy4f",
+            "serve-hy4",
+        ] {
+            let single = super::cli::Cli::try_parse_from([
+                "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
+            ])?.command;
+            assert!(!super::command_is_paired_rtx(&single), "{sub} 1-GPU must not enable GpuTurn");
+            let paired = super::cli::Cli::try_parse_from([
+                "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so", "--split-device", "1",
+            ])?.command;
+            assert!(super::command_is_paired_rtx(&paired), "{sub} TP2 must enable GpuTurn");
+        }
+
+        // Process-level CUDA_MODULE_LOADING=EAGER enforcement (Review #4739 Important 3 &
+        // Review #4745): gated strictly on parsed serving commands with an enabled sidecar via
+        // `command_api_args(&command)`, so non-serving commands (`doctor`, `gateway`, `plan`,
+        // `usage`, goldens) are untouched even with inherited `CUTEAFD_SIDECAR_*` +
+        // `CUDA_MODULE_LOADING=LAZY`.
+        let no_env = |_: &str| None;
+        let lazy_env = |k: &str| (k == "CUDA_MODULE_LOADING").then(|| "LAZY".to_owned());
+        let eager_env = |k: &str| (k == "CUDA_MODULE_LOADING").then(|| "EAGER".to_owned());
+        let plain_serve = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-glmf", "--snapshot", "/model", "--native-lib", "/native.so",
+        ])?
+        .command;
+        assert_eq!(
+            super::resolve_sidecar_cuda_module_loading(&plain_serve, no_env)?,
+            super::SidecarCudaLoadingAction::NotApplicable
+        );
+        assert_eq!(
+            super::resolve_sidecar_cuda_module_loading(&plain_serve, lazy_env)?,
+            super::SidecarCudaLoadingAction::NotApplicable
+        );
+        for argv in [
+            vec![
+                "cuteafd", "serve-glmf", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--sidecar-lfm3-snapshot", "/lfm3",
+            ],
+            vec![
+                "cuteafd", "serve-glmf", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--sidecar-lfm3-snapshot=/lfm3",
+            ],
+        ] {
+            let cmd = super::cli::Cli::try_parse_from(&argv)?.command;
+            assert_eq!(
+                super::resolve_sidecar_cuda_module_loading(&cmd, no_env)?,
+                super::SidecarCudaLoadingAction::SetEager,
+                "{argv:?}"
+            );
+            assert_eq!(
+                super::resolve_sidecar_cuda_module_loading(&cmd, eager_env)?,
+                super::SidecarCudaLoadingAction::AlreadyEager,
+                "{argv:?}"
+            );
+            let err = super::resolve_sidecar_cuda_module_loading(&cmd, lazy_env)
+                .expect_err("explicit LAZY with sidecar must fail closed");
+            assert!(format!("{err:#}").contains("CUDA_MODULE_LOADING=LAZY"));
+        }
+        // Non-serving commands (`doctor`, `gateway`, `plan`) never trigger EAGER enforcement
+        // even when inherited env vars set `CUDA_MODULE_LOADING=LAZY` and `CUTEAFD_SIDECAR_*`.
+        let env_sidecar_lazy = |k: &str| match k {
+            "CUTEAFD_SIDECAR_LFM3_SNAPSHOT" => Some("/lfm3".to_owned()),
+            "CUDA_MODULE_LOADING" => Some("LAZY".to_owned()),
+            _ => None,
+        };
+        for non_serve in [
+            vec!["cuteafd", "doctor"],
+            vec![
+                "cuteafd",
+                "gateway",
+                "--model",
+                "m",
+                "--upstream-url",
+                "http://127.0.0.1:8000",
+            ],
+            vec!["cuteafd", "plan", "/model"],
+        ] {
+            let cmd = super::cli::Cli::try_parse_from(&non_serve)?.command;
+            assert!(super::command_api_args(&cmd).is_none(), "{non_serve:?}");
+            assert_eq!(
+                super::resolve_sidecar_cuda_module_loading(&cmd, env_sidecar_lazy)?,
+                super::SidecarCudaLoadingAction::NotApplicable,
+                "{non_serve:?} must not fail on inherited sidecar + LAZY env"
+            );
+        }
+        // `serve-lfm3` itself rejects attaching an LFM3 sidecar in `validate_sidecar_cpu(true)`.
+        assert_eq!(
+            super::resolve_sidecar_cuda_module_loading(&lfm3_cmd, lazy_env)?,
+            super::SidecarCudaLoadingAction::NotApplicable
+        );
+
+        // Source-contract audit (Review #4739 Blocker 1 & #4736 #5): every TP2 serving family
+        // in `command_is_paired_rtx` either wires `process_paired_turn` directly or delegates
+        // to the shared `qwen::scheduler::schedule` (which wires `process_paired_turn`).
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let custom_loops = [
+            "cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve/scheduler.rs",
+            "cuteafd-family-deepseek-v4/src/families/deepseek_v4/serve.rs",
+            "cuteafd-family-glm5/src/families/glm5/serve.rs",
+            "cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs",
+            "cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs",
+            "cuteafd-daemon-shared/src/shared/qwen/scheduler.rs",
+        ];
+        for rel in custom_loops {
+            let src = std::fs::read_to_string(crates.join(rel))?;
+            assert!(
+                src.contains("process_paired_turn") && src.contains("SchedulerMedia::new("),
+                "{rel} must wire process_paired_turn() via SchedulerMedia"
+            );
+        }
+        let shared_delegates = [
+            ("cuteafd-family-ergo/src/families/ergo/scheduler.rs", "common::schedule("),
+            ("cuteafd-family-ling3/src/families/ling3/scheduler.rs", "common::schedule("),
+            ("cuteafd-family-nemochonk/src/families/nemochonk/scheduler.rs", "common::schedule("),
+            ("cuteafd-family-glm54/src/families/glm54/serve.rs", "schedule(&backend,"),
+            ("cuteafd-family-qwen4/src/families/qwen4/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-qwen3-5/src/families/qwen3_5/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-kimi-k3/src/families/kimi_k3/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-step5/src/families/step5/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-minimax-m3/src/families/minimax_m3/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-muse-glimmer/src/families/muse_glimmer/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-muse-spark/src/families/muse_spark/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-ernie55-flash/src/families/ernie55_flash/executor/startup.rs", "scheduler::schedule("),
+            ("cuteafd-family-inkling2/src/families/inkling2/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-hy4/src/families/hy4/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-hy4/src/families/hy4_flash/serve.rs", "scheduler::schedule("),
+        ];
+        for (rel, needle) in shared_delegates {
+            let src = std::fs::read_to_string(crates.join(rel))?;
+            assert!(
+                src.contains(needle),
+                "{rel} must delegate to shared qwen::scheduler ({needle})"
+            );
+        }
         Ok(())
     }
 }
 
-fn main() -> Result<()> {
-    // Before any thread, tracing or CUDA: exec the AVX-512 build when this host
-    // has AVX-512 and the image carries it (cuteafd_ffi::host_isa).
-    let host_isa = cuteafd_ffi::host_isa::startup()?;
-    // Before any worker thread: pin glibc's mmap threshold so a request's multi-megabyte
-    // transients go back to the kernel on free instead of fragmenting the arenas
-    // (shared::malloc_tune; CUTEAFD_MALLOC_TUNE=off keeps glibc's dynamic threshold).
-    // Apply unconditionally: under the jemalloc build this still tunes glibc, which the
-    // prebuilt native library (libcuteafd_native.so) uses.
-    let malloc = shared::malloc_tune::apply_from_env().to_string();
-    tracing_subscriber::fmt()
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
-    tracing::info!("{host_isa}");
-    tracing::info!("{malloc}");
-    // Opt-in only (CUTEAFD_DIAG_STACK_ON_TIMEOUT=1): its handler is installed before any worker thread.
-    shared::stack_dump::install();
-    shared::vision::worker::register_v41_vision_worker(families::deepseek_v41::v41_vision_encoder::start_worker);
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let result = shared::memory_report::finish(runtime.block_on(run()));
-    shared::decode_graph::device::shutdown_traces();
-    shared::speculation_trace::shutdown();
-    cuteafd_ffi::memory_ledger::fault::shutdown();
-    // Blocking CUDA workers cannot be cancelled; a stuck peer must not hang exit.
-    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
-    result
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidecarCudaLoadingAction {
+    NotApplicable,
+    AlreadyEager,
+    SetEager,
 }
 
-async fn run() -> Result<()> {
+fn resolve_sidecar_cuda_module_loading(
+    command: &Commands,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<SidecarCudaLoadingAction> {
+    let enabled = matches!(command_api_args(command), Some((api, false)) if api.sidecar.enabled());
+    if !enabled {
+        return Ok(SidecarCudaLoadingAction::NotApplicable);
+    }
+    match env_lookup("CUDA_MODULE_LOADING") {
+        None => Ok(SidecarCudaLoadingAction::SetEager),
+        Some(raw) if raw.trim().is_empty() => Ok(SidecarCudaLoadingAction::SetEager),
+        Some(raw) if raw.trim().eq_ignore_ascii_case("EAGER") => {
+            Ok(SidecarCudaLoadingAction::AlreadyEager)
+        }
+        Some(raw) => anyhow::bail!(
+            "CUDA_MODULE_LOADING={} cannot be combined with an in-process sidecar \
+             (lazy CUDA module loading on a shared context can deadlock a live primary decode \
+             behind a stream wait); unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER",
+            raw.trim()
+        ),
+    }
+}
 
+/// Enforce `CUDA_MODULE_LOADING=EAGER` in-process before Tokio spawns worker
+/// threads and before any CUDA call whenever a serving command enables an
+/// in-process sidecar (`command_api_args(&command)`), leaving non-serving
+/// commands (`doctor`, `gateway`, `plan`, etc.) untouched.
+fn configure_sidecar_cuda_module_loading(command: &Commands) -> Result<Option<&'static str>> {
+    let action = resolve_sidecar_cuda_module_loading(command, |key| std::env::var(key).ok())?;
+    match action {
+        SidecarCudaLoadingAction::NotApplicable => Ok(None),
+        SidecarCudaLoadingAction::AlreadyEager => {
+            Ok(Some("CUDA_MODULE_LOADING=EAGER (configured for in-process sidecar)"))
+        }
+        SidecarCudaLoadingAction::SetEager => {
+            // Executed synchronously in main() after CLI parsing, before Tokio
+            // or any worker thread is spawned and before any CUDA library loads.
+            std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
+            Ok(Some(
+                "CUDA_MODULE_LOADING=EAGER (auto-enabled for in-process sidecar; ~212 MiB eager module overhead on RTX)",
+            ))
+        }
+    }
+}
+
+struct ParsedCli {
+    command: Commands,
+    matches: clap::ArgMatches,
+    selected_view: Option<cuteafd_loader_placement::plan::checkpoint::CheckpointView>,
+    initial_budget: cli::MemoryArgs,
+    family_budget: cli::MemoryArgs,
+    initial_vision: Option<cuteafd_loader_plan::plan::MediaMode>,
+    family_vision: Option<cuteafd_loader_plan::plan::MediaMode>,
+    initial_audio: Option<cuteafd_loader_plan::plan::MediaMode>,
+    family_audio: Option<cuteafd_loader_plan::plan::MediaMode>,
+    initial_image_cap: Option<u32>,
+    family_image_cap: Option<u32>,
+    initial_fetch: Option<cuteafd_api::openai::media::ImageUrlFetch>,
+    family_fetch: Option<cuteafd_api::openai::media::ImageUrlFetch>,
+    wait_policy: cuteafd_transport::wait_policy::WaitPolicy,
+    initial_reply: cuteafd_core::spark_reply::SparkReplyFormats,
+    family_reply: cuteafd_core::spark_reply::SparkReplyFormats,
+    initial_transform: Option<cuteafd_core::spark_reply::SparkReplyTransform>,
+    initial_weight_budget: Option<f64>,
+    family_weight_budget: Option<f64>,
+    initial_graph_floor: Option<String>,
+    family_graph_floor: Option<String>,
+    initial_graph_policy: (bool, bool, u64),
+    family_graph_policy: (bool, bool, u64),
+}
+
+fn parse_cli() -> Result<Option<ParsedCli>> {
     let parse = |matches: clap::ArgMatches| {
-
         match Cli::from_arg_matches(&matches) {
             Ok(mut cli) => {
                 if let Some(samples) = &cli.spark_memory_samples {
@@ -958,23 +1231,120 @@ async fn run() -> Result<()> {
     };
     let (command, matches, initial_budget, initial_vision, initial_audio, initial_image_cap, initial_fetch, initial_wait, initial_reply, initial_weight_budget, initial_graph_floor, initial_graph_policy) =
         parse(commands::family::command().get_matches());
-    let reply_transform = |matches: &clap::ArgMatches| matches
-        .try_get_one::<cuteafd_core::spark_reply::SparkReplyTransform>("spark_reply_transform").ok().flatten().copied();
-    let initial_transform = reply_transform(&matches);
+    let initial_transform = matches
+        .try_get_one::<cuteafd_core::spark_reply::SparkReplyTransform>("spark_reply_transform")
+        .ok()
+        .flatten()
+        .copied();
     let mut selected_view = None;
     // `serve` and `golden` pick the family and stand for its own command.
-    let (mut command, matches, family_budget, family_vision, family_audio, family_image_cap, family_fetch, wait_policy, family_reply, family_weight_budget, family_graph_floor, family_graph_policy) = match command {
+    let (command, matches, family_budget, family_vision, family_audio, family_image_cap, family_fetch, wait_policy, family_reply, family_weight_budget, family_graph_floor, family_graph_policy) = match command {
         Commands::Serve(args) => match commands::family::resolve(commands::family::Kind::Serve, args)? {
             Some(resolved) => { selected_view = resolved.view; parse(commands::family::command().get_matches_from(resolved.argv)) },
-            None => return Ok(()),
+            None => return Ok(None),
         },
         Commands::Golden(args) => match commands::family::resolve(commands::family::Kind::Golden, args)? {
             Some(resolved) => { selected_view = resolved.view; parse(commands::family::command().get_matches_from(resolved.argv)) },
-            None => return Ok(()),
+            None => return Ok(None),
         },
         command => (command, matches, initial_budget, initial_vision, initial_audio, initial_image_cap, initial_fetch,
             initial_wait, initial_reply, initial_weight_budget, initial_graph_floor.clone(), initial_graph_policy),
     };
+    Ok(Some(ParsedCli {
+        command,
+        matches,
+        selected_view,
+        initial_budget,
+        family_budget,
+        initial_vision,
+        family_vision,
+        initial_audio,
+        family_audio,
+        initial_image_cap,
+        family_image_cap,
+        initial_fetch,
+        family_fetch,
+        wait_policy,
+        initial_reply,
+        family_reply,
+        initial_transform,
+        initial_weight_budget,
+        family_weight_budget,
+        initial_graph_floor,
+        family_graph_floor,
+        initial_graph_policy,
+        family_graph_policy,
+    }))
+}
+
+fn main() -> Result<()> {
+    // Before any thread, tracing or CUDA: exec the AVX-512 build when this host
+    // has AVX-512 and the image carries it (cuteafd_ffi::host_isa).
+    let host_isa = cuteafd_ffi::host_isa::startup()?;
+    // Before any worker thread: pin glibc's mmap threshold so a request's multi-megabyte
+    // transients go back to the kernel on free instead of fragmenting the arenas
+    // (shared::malloc_tune; CUTEAFD_MALLOC_TUNE=off keeps glibc's dynamic threshold).
+    // Apply unconditionally: under the jemalloc build this still tunes glibc, which the
+    // prebuilt native library (libcuteafd_native.so) uses.
+    let malloc = shared::malloc_tune::apply_from_env().to_string();
+    tracing_subscriber::fmt()
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+    tracing::info!("{host_isa}");
+    tracing::info!("{malloc}");
+    // Parse and resolve the CLI synchronously while still single-threaded,
+    // BEFORE Tokio spawns worker threads or any CUDA call runs, so
+    // CUDA_MODULE_LOADING=EAGER is gated strictly on serving commands with an
+    // active in-process sidecar (`command_api_args(&parsed.command)`).
+    let Some(parsed) = parse_cli()? else {
+        return Ok(());
+    };
+    if let Some(note) = configure_sidecar_cuda_module_loading(&parsed.command)? {
+        tracing::info!("{note}");
+    }
+    // Opt-in only (CUTEAFD_DIAG_STACK_ON_TIMEOUT=1): its handler is installed before any worker thread.
+    shared::stack_dump::install();
+    shared::vision::worker::register_v41_vision_worker(families::deepseek_v41::v41_vision_encoder::start_worker);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = shared::memory_report::finish(runtime.block_on(run(parsed)));
+    shared::decode_graph::device::shutdown_traces();
+    shared::speculation_trace::shutdown();
+    cuteafd_ffi::memory_ledger::fault::shutdown();
+    // Blocking CUDA workers cannot be cancelled; a stuck peer must not hang exit.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
+}
+
+async fn run(parsed: ParsedCli) -> Result<()> {
+    let ParsedCli {
+        mut command,
+        matches,
+        selected_view,
+        initial_budget,
+        family_budget,
+        initial_vision,
+        family_vision,
+        initial_audio,
+        family_audio,
+        initial_image_cap,
+        family_image_cap,
+        initial_fetch,
+        family_fetch,
+        wait_policy,
+        initial_reply,
+        family_reply,
+        initial_transform,
+        initial_weight_budget,
+        family_weight_budget,
+        initial_graph_floor,
+        family_graph_floor,
+        initial_graph_policy,
+        family_graph_policy,
+    } = parsed;
+    let reply_transform = |matches: &clap::ArgMatches| matches
+        .try_get_one::<cuteafd_core::spark_reply::SparkReplyTransform>("spark_reply_transform").ok().flatten().copied();
     // Fail closed BEFORE decode-graph configuration or fault-spool preopening so rejected
     // `--host-cache-placement spark` or invalid sidecar invocations create zero process-level side effects.
     validate_command_host_cache_placement(&command)?;
@@ -1110,12 +1480,20 @@ async fn run() -> Result<()> {
     // Opt-in in-process LFM3 sidecar boots BEFORE the primary family loads so
     // both engines share one CUDA context and primary pre-weight admission sees
     // LFM3's exact resident VRAM footprint (off by default -> zero overhead).
+    let mut _sidecar_turn_guard = None;
     let mut _sidecar_runtime = None;
     let mut _sidecar_registration = None;
     if let Some((api, false)) = command_api_args(&command) {
         let sidecar = &api.sidecar;
         if sidecar.enabled() {
             api.validate_sidecar_cpu(false)?;
+            let loading = std::env::var("CUDA_MODULE_LOADING").unwrap_or_default();
+            anyhow::ensure!(
+                loading.trim().eq_ignore_ascii_case("EAGER"),
+                "in-process sidecar requires CUDA_MODULE_LOADING=EAGER (got {:?}); \
+                 unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER",
+                loading
+            );
             let sub_matches = matches.subcommand().map(|(_, sub)| sub);
             let native_lib = sub_matches
                 .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("native_lib").ok().flatten().cloned())
@@ -1126,12 +1504,18 @@ async fn run() -> Result<()> {
             let default_device = sub_matches
                 .and_then(|sub| sub.try_get_one::<i32>("device").ok().flatten().copied())
                 .unwrap_or(0);
+            let gpu_turn = command_is_paired_rtx(&command)
+                .then(|| std::sync::Arc::new(shared::gpu_turn::GpuTurn::new()));
+            _sidecar_turn_guard = gpu_turn
+                .as_ref()
+                .map(|turn| shared::gpu_turn::install_process_paired_turn(std::sync::Arc::clone(turn)));
             let spec = families::lfm3::serve::InProcessSidecarSpec::from_args(
                 sidecar,
                 native_lib,
                 manifest,
                 default_device,
-            )?;
+            )?
+            .with_gpu_turn(gpu_turn);
             let running = families::lfm3::serve::spawn_in_process_sidecar(spec).await?;
             let guard = shared::api::install_process_sidecars(vec![running.entry()])?;
             _sidecar_runtime = Some(running);

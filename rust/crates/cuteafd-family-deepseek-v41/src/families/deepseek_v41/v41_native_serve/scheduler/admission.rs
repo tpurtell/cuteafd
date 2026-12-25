@@ -246,10 +246,17 @@ pub(super) struct Wake<'p> {
     /// this instant, then stop at their next completed boundary for a prefill
     /// round. None with share 0 (no prompt waits across a decode round).
     pub prefill_due: Option<Instant>,
+    /// Shared paired-RTX GPU turn when a co-resident in-process sidecar is active.
+    pub gpu_turn: Option<&'p crate::shared::gpu_turn::GpuTurn>,
 }
 impl Wake<'_> {
     pub fn poll_media(self, completed_rounds: u64) -> bool {
         self.media_pending && completed_rounds > 0
+    }
+    /// Yield at a completed lane boundary when a co-resident sidecar waits on the paired GPU turn.
+    pub fn gpu_turn_waiting(self, completed_rounds: u64) -> bool {
+        completed_rounds > 0
+            && self.gpu_turn.is_some_and(crate::shared::gpu_turn::GpuTurn::has_waiters)
     }
     /// A completed lane round passed the decode share's debt (one round at least).
     pub fn prefill_due(self, completed_rounds: u64) -> bool {

@@ -85,7 +85,22 @@ pub fn run_unit<D: PrefillDriver>(driver: &mut D, cursor: &mut D::Cursor,
 
 /// Finish a prompt without imposing a time or row boundary on its units.
 pub fn run_to_end<D: PrefillDriver>(driver: &mut D, cursor: &mut D::Cursor) -> Result<D::Output> {
+    run_to_end_yielding(driver, cursor, || Ok(()))
+}
+
+/// Finish a prompt without imposing a time or row boundary on its units,
+/// calling `between_units` at each drained boundary between units.
+pub fn run_to_end_yielding<D: PrefillDriver>(
+    driver: &mut D,
+    cursor: &mut D::Cursor,
+    mut between_units: impl FnMut() -> Result<()>,
+) -> Result<D::Output> {
+    let mut first = true;
     loop {
+        if !first {
+            between_units()?;
+        }
+        first = false;
         if let Some(output) = run_unit(driver, cursor, ChunkBudget::WHOLE)? { return Ok(output); }
     }
 }
@@ -283,14 +298,17 @@ impl<P> PrefillQueue<P> {
 
     /// [`Self::round`] after `prepare` (e.g. a family's packed pass over the
     /// waiting prompts) inside the same timed window: its time counts toward
-    /// the round, so the running requests are owed their share of it too.
+    /// the round, so the running requests are owed their share of it too, while
+    /// `excluded` tracks time spent on non-prefill owners (e.g. a co-resident
+    /// media/sidecar `GpuTurn`) between chunks.
     /// `context` is lent to both steps in turn. A `prepare` error ends the
     /// round before any chunk runs.
-    pub fn round_with<C>(&mut self, context: &mut C, prepare: impl FnOnce(&mut C, &mut Self) -> Result<()>,
+    pub fn round_with<C>(&mut self, excluded: &Cell<Duration>, context: &mut C,
+        prepare: impl FnOnce(&mut C, &mut Self) -> Result<()>,
         mut chunk: impl FnMut(&mut C, &mut P) -> Result<Chunk>) -> Result<Vec<(P, Result<()>)>> {
         let started = Instant::now();
         prepare(context, self)?;
-        Ok(self.round_since(started, &Cell::default(), |prompt| chunk(context, prompt)))
+        Ok(self.round_since(started, excluded, |prompt| chunk(context, prompt)))
     }
 
     fn round_since(&mut self, started: Instant, excluded: &Cell<Duration>, mut chunk: impl FnMut(&mut P) -> Result<Chunk>) -> Vec<(P, Result<()>)> {
@@ -724,7 +742,7 @@ mod tests {
         let mut queue = PrefillQueue::new(0.5);
         queue.push(Prompt { id: 0, left: 2 });
         let mut log = Vec::new();
-        let finished = queue.round_with(&mut log, |log, queue| {
+        let finished = queue.round_with(&Cell::default(), &mut log, |log, queue| {
             std::thread::sleep(std::time::Duration::from_millis(20));
             log.push(queue.len());
             Ok(())
@@ -734,8 +752,46 @@ mod tests {
         queue.settle(true);
         // Share 0.5 owes the round's time, preparation included.
         assert!(queue.decode_seconds() >= 0.02, "{}", queue.decode_seconds());
-        let failed = queue.round_with(&mut log, |_, _| anyhow::bail!("prepare failed"), |_, _| panic!("no chunk"));
+        let failed = queue.round_with(&Cell::default(), &mut log, |_, _| anyhow::bail!("prepare failed"), |_, _| panic!("no chunk"));
         assert!(failed.is_err() && queue.len() == 1);
+    }
+
+    #[test]
+    fn prepared_round_excludes_turn_wait_and_whole_driver_yields_between_units() {
+        let mut queue = PrefillQueue::new(0.5);
+        queue.round_s = 0.02;
+        queue.push(Prompt { id: 0, left: 2 });
+        queue.push(Prompt { id: 1, left: 2 });
+        let excluded = Cell::new(Duration::ZERO);
+        let mut ran = Vec::new();
+        let finished = queue.round_with(&excluded, &mut ran, |_, _| Ok(()), |ran, p| {
+            let wait = Duration::from_millis(30);
+            std::thread::sleep(wait);
+            excluded.set(excluded.get() + wait);
+            ran.push(p.id);
+            p.left -= 1;
+            Ok(if p.left == 0 { Chunk::Done } else { Chunk::More })
+        }).unwrap();
+        assert!(finished.is_empty());
+        // Both prompts ran despite sleeping 30ms > round_s (20ms), because wait was excluded.
+        assert_eq!(ran, [0, 1]);
+        queue.settle(true);
+        assert!(queue.decode_seconds() < 0.02, "excluded wait leaked into decode_seconds: {}", queue.decode_seconds());
+
+        let mut driver = fake_driver();
+        let mut cursor = 7;
+        let mut yields = 0usize;
+        assert_eq!(run_to_end_yielding(&mut driver, &mut cursor, || { yields += 1; Ok(()) }).unwrap(), 42);
+        assert_eq!(cursor, 0);
+        // 7 tokens in chunks of 3 -> 3 units -> 2 drained boundaries between units.
+        assert_eq!(yields, 2);
+
+        let mut driver = fake_driver();
+        let mut cursor = 7;
+        let err = run_to_end_yielding(&mut driver, &mut cursor, || anyhow::bail!("turn stalled")).unwrap_err();
+        assert!(format!("{err:#}").contains("turn stalled"));
+        // Stopped after unit 1 before starting unit 2.
+        assert_eq!(cursor, 4);
     }
 
     #[test]

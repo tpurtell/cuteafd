@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -14,6 +15,12 @@ use tokio::sync::Notify;
 #[derive(Default)]
 struct State {
     scheduler: bool,
+    scheduler_owner: bool,
+    scheduler_waiting: bool,
+    /// Set when a `MediaTurn` finishes while the primary scheduler is waiting
+    /// (and no `joining()` drain is active) so back-to-back `media()` bursts
+    /// yield at least one turn back to the scheduler instead of starving it.
+    yield_to_scheduler: bool,
     media_waiting: usize,
     joining: usize,
     media_deadline: Option<Instant>,
@@ -24,13 +31,33 @@ struct State {
 pub struct GpuTurn {
     stall: Duration,
     state: Mutex<State>,
+    waiters: AtomicUsize,
     changed: Condvar,
     idle_changed: Notify,
+}
+
+impl std::fmt::Debug for GpuTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.lock();
+        f.debug_struct("GpuTurn")
+            .field("stall", &self.stall)
+            .field("scheduler", &state.scheduler)
+            .field("media_waiting", &state.media_waiting)
+            .field("joining", &state.joining)
+            .field("stalled", &state.stalled)
+            .field("closed", &state.closed)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("a media owner held the GPU turn for more than {0:?}; the engine cannot continue")]
 pub struct MediaStalled(Duration);
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn media_stalled_for_test() -> MediaStalled {
+    MediaStalled(Duration::from_millis(1))
+}
 
 impl GpuTurn {
     pub fn new() -> Self {
@@ -41,9 +68,22 @@ impl GpuTurn {
         Self {
             stall,
             state: Mutex::new(State::default()),
+            waiters: AtomicUsize::new(0),
             changed: Condvar::new(),
             idle_changed: Notify::new(),
         }
+    }
+
+    /// Lock-free check for multi-round paired lane loops to yield at a
+    /// completed boundary whenever a co-resident media or sidecar owner waits.
+    pub fn has_waiters(&self) -> bool {
+        self.waiters.load(Ordering::Acquire) != 0
+    }
+
+    /// True once the paired primary scheduler has closed or stalled this turn.
+    pub fn is_closed(&self) -> bool {
+        let state = self.lock();
+        state.closed || state.stalled
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -65,42 +105,88 @@ impl GpuTurn {
 
     /// Used by the single scheduler after startup, before serving requests.
     pub fn scheduler(&self) -> Result<SchedulerTurn<'_>, MediaStalled> {
-        self.take()?;
+        {
+            let mut state = self.lock();
+            assert!(
+                !state.scheduler_owner,
+                "at most one primary SchedulerTurn may attach to a GpuTurn; co-resident sidecars must use GpuTurn::media()"
+            );
+            state.scheduler_owner = true;
+        }
+        if let Err(err) = self.take() {
+            self.lock().scheduler_owner = false;
+            return Err(err);
+        }
         Ok(SchedulerTurn(self))
     }
 
     fn take(&self) -> Result<(), MediaStalled> {
-        let mut state = self.lock();
+        let state = self.lock();
+        self.take_locked(state, false)
+    }
+
+    fn take_locked(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        offered_to_media: bool,
+    ) -> Result<(), MediaStalled> {
+        state.scheduler_waiting = true;
+        if offered_to_media {
+            state.yield_to_scheduler = false;
+            self.changed.notify_all();
+        }
         loop {
-            self.check(&mut state)?;
+            if let Err(err) = self.check(&mut state) {
+                state.scheduler_waiting = false;
+                state.yield_to_scheduler = false;
+                self.changed.notify_all();
+                return Err(err);
+            }
             state = if let Some(deadline) = state.media_deadline {
                 let left = deadline.saturating_duration_since(Instant::now());
                 self.changed
                     .wait_timeout(state, left)
                     .unwrap_or_else(|p| p.into_inner())
                     .0
-            } else if state.media_waiting != 0 || state.joining != 0 {
+            } else if state.joining != 0 {
+                self.changed.wait(state).unwrap_or_else(|p| p.into_inner())
+            } else if !state.yield_to_scheduler && state.media_waiting != 0 {
                 self.changed.wait(state).unwrap_or_else(|p| p.into_inner())
             } else {
                 state.scheduler = true;
+                state.scheduler_waiting = false;
+                state.yield_to_scheduler = false;
                 return Ok(());
             };
         }
     }
 
     fn release(&self) {
-        self.lock().scheduler = false;
+        {
+            let mut state = self.lock();
+            state.scheduler = false;
+            state.yield_to_scheduler = false;
+        }
         self.changed.notify_all();
     }
 
-    /// Used by each local owner for both encoding and native teardown.
+    /// Used by each local owner (media encoders and in-process sidecars) for
+    /// bounded CUDA work and native teardown.
     pub fn media(&self) -> MediaTurn<'_> {
         let mut state = self.lock();
         state.media_waiting += 1;
-        while state.scheduler || state.media_deadline.is_some() {
+        self.waiters.fetch_add(1, Ordering::Release);
+        while state.scheduler
+            || state.media_deadline.is_some()
+            || (state.yield_to_scheduler
+                && state.joining == 0
+                && !state.closed
+                && !state.stalled)
+        {
             state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
         }
         state.media_waiting -= 1;
+        self.waiters.fetch_sub(1, Ordering::Release);
         state.media_deadline = Some(Instant::now() + self.stall);
         let closed = state.stalled || state.closed;
         self.changed.notify_all();
@@ -113,6 +199,9 @@ impl GpuTurn {
     pub fn joining(&self) -> JoinTurn<'_> {
         let mut state = self.lock();
         state.joining += 1;
+        self.waiters.fetch_add(1, Ordering::Release);
+        state.yield_to_scheduler = false;
+        self.changed.notify_all();
         while state.scheduler {
             state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
         }
@@ -151,17 +240,14 @@ impl SchedulerTurn<'_> {
 
     /// Call only between complete submissions. If the owner is not waiting, retain the turn.
     pub fn offer(&self) -> Result<Duration, MediaStalled> {
-        {
-            let mut state = self.0.lock();
-            self.0.check(&mut state)?;
-            if state.media_waiting == 0 && state.joining == 0 {
-                return Ok(Duration::ZERO);
-            }
-            state.scheduler = false;
+        let mut state = self.0.lock();
+        self.0.check(&mut state)?;
+        if state.media_waiting == 0 && state.joining == 0 {
+            return Ok(Duration::ZERO);
         }
+        state.scheduler = false;
         let started = Instant::now();
-        self.0.changed.notify_all();
-        self.0.take()?;
+        self.0.take_locked(state, true)?;
         Ok(started.elapsed())
     }
 
@@ -184,6 +270,9 @@ impl Drop for SchedulerTurn<'_> {
             let mut state = self.0.lock();
             state.closed = true;
             state.scheduler = false;
+            state.scheduler_owner = false;
+            state.scheduler_waiting = false;
+            state.yield_to_scheduler = false;
         }
         self.0.changed.notify_all();
     }
@@ -194,6 +283,7 @@ pub struct JoinTurn<'a>(&'a GpuTurn);
 impl Drop for JoinTurn<'_> {
     fn drop(&mut self) {
         self.0.lock().joining -= 1;
+        self.0.waiters.fetch_sub(1, Ordering::Release);
         self.0.changed.notify_all();
     }
 }
@@ -209,6 +299,9 @@ impl Drop for MediaTurn<'_> {
             let mut state = self.turn.lock();
             let _ = self.turn.check(&mut state);
             state.media_deadline = None;
+            if state.scheduler_waiting && state.joining == 0 && !state.stalled && !state.closed {
+                state.yield_to_scheduler = true;
+            }
         }
         self.turn.changed.notify_all();
         self.turn.idle_changed.notify_one();
@@ -252,6 +345,14 @@ impl<'a> SchedulerMedia<'a> {
         self.turn.as_ref().map_or(Ok(()), SchedulerTurn::check)
     }
 
+    pub fn is_active(&self) -> bool {
+        self.turn.is_some()
+    }
+
+    pub fn raw(&self) -> Option<&'a GpuTurn> {
+        self.turn.as_ref().map(|t| t.0)
+    }
+
     pub fn receive<T>(
         &self,
         runtime: &tokio::runtime::Runtime,
@@ -264,8 +365,61 @@ impl<'a> SchedulerMedia<'a> {
     }
 }
 
+static PROCESS_PAIRED_TURN: Mutex<Option<Arc<GpuTurn>>> = Mutex::new(None);
+
+/// RAII guard restoring the previous process-wide paired-RTX [`GpuTurn`] on drop.
+pub struct ProcessPairedTurnGuard(Option<Arc<GpuTurn>>);
+
+impl Drop for ProcessPairedTurnGuard {
+    fn drop(&mut self) {
+        let mut slot = PROCESS_PAIRED_TURN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = self.0.take();
+    }
+}
+
+/// Install a process-wide [`GpuTurn`] shared between a 2-GPU paired primary
+/// scheduler, any local media encoders, and any in-process sidecars.
+#[must_use = "the shared paired GpuTurn is removed when the guard drops"]
+pub fn install_process_paired_turn(turn: Arc<GpuTurn>) -> ProcessPairedTurnGuard {
+    let mut slot = PROCESS_PAIRED_TURN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prev = slot.replace(turn);
+    ProcessPairedTurnGuard(prev)
+}
+
+/// Return the process-wide paired-RTX [`GpuTurn`] when installed (e.g. a 2-GPU
+/// primary co-hosting an in-process sidecar). Returns `None` on 1-GPU launches
+/// and standalone runs (zero overhead).
+pub fn process_paired_turn() -> Option<Arc<GpuTurn>> {
+    PROCESS_PAIRED_TURN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Acquire a bounded co-resident GPU turn for an in-process sidecar step when
+/// sharing a 2-GPU paired primary process; returns `Ok(None)` with zero
+/// overhead on 1-GPU launches, and fails closed once the paired primary turn
+/// has closed or stalled.
+pub fn acquire_sidecar_turn(turn: Option<&GpuTurn>) -> anyhow::Result<Option<MediaTurn<'_>>> {
+    let Some(turn) = turn else {
+        return Ok(None);
+    };
+    let guard = turn.media();
+    if guard.closed {
+        anyhow::bail!("paired primary GPU turn closed; sidecar cannot submit CUDA work");
+    }
+    Ok(Some(guard))
+}
+
 pub fn paired_turn(paired: bool) -> Option<Arc<GpuTurn>> {
-    paired.then(|| Arc::new(GpuTurn::new()))
+    if !paired {
+        return None;
+    }
+    process_paired_turn().or_else(|| Some(Arc::new(GpuTurn::new())))
 }
 
 #[cfg(test)]
@@ -412,5 +566,121 @@ mod tests {
             "late completion must not hide a stall"
         );
         assert!(turn.media().closed, "a stalled turn stays terminal");
+    }
+
+    #[test]
+    fn process_paired_turn_shares_instance_with_local_media_and_sidecar_steps() {
+        assert!(acquire_sidecar_turn(None).unwrap().is_none());
+        let shared = Arc::new(GpuTurn::with_stall(TEST_WAIT));
+        {
+            let _guard = install_process_paired_turn(Arc::clone(&shared));
+            assert!(Arc::ptr_eq(&process_paired_turn().unwrap(), &shared));
+            assert!(Arc::ptr_eq(&paired_turn(true).unwrap(), &shared));
+            assert!(paired_turn(false).is_none());
+
+            let scheduler = shared.scheduler().unwrap();
+            assert!(!shared.has_waiters());
+            let (entered, seen) = mpsc::channel();
+            let sidecar = {
+                let turn = Arc::clone(&shared);
+                thread::spawn(move || {
+                    let _step = acquire_sidecar_turn(Some(&turn)).unwrap().unwrap();
+                    entered.send("step").unwrap();
+                })
+            };
+            until_waiting(&shared);
+            assert!(shared.has_waiters());
+            assert!(seen.try_recv().is_err());
+            scheduler.offer().unwrap();
+            assert_eq!(seen.recv_timeout(TEST_WAIT), Ok("step"));
+            sidecar.join().unwrap();
+            assert!(!shared.has_waiters());
+
+            // Dropping the primary SchedulerTurn closes the paired turn: future
+            // sidecar GPU steps fail closed without touching CUDA.
+            drop(scheduler);
+            assert!(shared.is_closed());
+            assert!(acquire_sidecar_turn(Some(&shared)).is_err());
+        }
+        assert!(process_paired_turn().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "at most one primary SchedulerTurn")]
+    fn second_scheduler_cannot_attach_to_same_gpu_turn() {
+        let turn = GpuTurn::new();
+        let _primary = turn.scheduler().unwrap();
+        let _duplicate = turn.scheduler();
+    }
+
+    /// Review #4739 Important 2: 60-burst back-to-back sidecar/media simulation.
+    /// Previously, immediate `media()` re-acquisition starved the waiting primary
+    /// scheduler to ~1 round across 60 × 16 ms (~1 s) of bursts. With fairness,
+    /// every released `MediaTurn` yields to a waiting scheduler so primary and
+    /// media alternate ~1:1, while an idle scheduler leaves back-to-back bursts
+    /// completely unthrottled.
+    #[test]
+    fn back_to_back_media_bursts_do_not_starve_waiting_scheduler_and_run_unthrottled_when_idle() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        const BURSTS: usize = 60;
+        let turn = Arc::new(GpuTurn::with_stall(TEST_WAIT));
+        let primary = turn.scheduler().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let media_runs = Arc::new(AtomicUsize::new(0));
+
+        let sidecar = {
+            let turn = Arc::clone(&turn);
+            let done = Arc::clone(&done);
+            let media_runs = Arc::clone(&media_runs);
+            thread::spawn(move || {
+                for _ in 0..BURSTS {
+                    let _guard = turn.media();
+                    media_runs.fetch_add(1, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(16));
+                }
+                done.store(true, Ordering::Release);
+            })
+        };
+
+        until_waiting(&turn);
+        let mut primary_rounds = 0usize;
+        while !done.load(Ordering::Acquire) {
+            primary.offer().unwrap();
+            primary_rounds += 1;
+            // Short simulated primary decode step.
+            thread::sleep(Duration::from_millis(1));
+        }
+        sidecar.join().unwrap();
+        assert_eq!(media_runs.load(Ordering::Relaxed), BURSTS);
+        assert!(
+            primary_rounds >= BURSTS - 2,
+            "primary scheduler was starved during {BURSTS} back-to-back 16ms media bursts: got only {primary_rounds} rounds"
+        );
+
+        // When the primary scheduler is idle, 60 back-to-back media bursts complete
+        // unthrottled without needing any offer().
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
+        let idle_sidecar = {
+            let turn = Arc::clone(&turn);
+            thread::spawn(move || {
+                let mut completed = 0usize;
+                for _ in 0..BURSTS {
+                    let guard = turn.media();
+                    assert!(!guard.closed);
+                    completed += 1;
+                }
+                tx.send(completed).unwrap();
+            })
+        };
+        let completed = runtime
+            .block_on(primary.idle(async { rx.await.unwrap() }))
+            .unwrap();
+        idle_sidecar.join().unwrap();
+        assert_eq!(completed, BURSTS);
     }
 }

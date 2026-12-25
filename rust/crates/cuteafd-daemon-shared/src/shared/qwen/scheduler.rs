@@ -850,8 +850,9 @@ mod readiness_tests {
     fn scheduler_cancels_every_request_release_and_failed_accept() {
         let source = include_str!("scheduler.rs").split_once("\npub fn schedule").unwrap().1;
         let source = source.split_once("\nfn media_failure").unwrap().0;
-        let releases = source.lines().filter(|line| line.contains("release(&family,")
-            || line.contains("release_failed(&family,") || line.contains("p.retire(&family,")).collect::<Vec<_>>();
+        let sched_body = source.split_once("\nasync fn decode_round").unwrap().0;
+        let releases = sched_body.lines().filter(|line| line.contains("release(family,")
+            || line.contains("release_failed(family,") || line.contains("p.retire(family,")).collect::<Vec<_>>();
         // Admission, scoring, binding and reconcile failures, early ends and finishes.
         assert_eq!(releases.len(), 9);
         let round = include_str!("scheduler.rs").split_once("\nasync fn decode_round").unwrap().1;
@@ -893,7 +894,7 @@ mod readiness_tests {
         let init = schedule.split_once("= initialize(|| {").unwrap().1
             .split_once("}, initialized)?;").unwrap().0;
         let create = init.find("TokenSelector::new(").unwrap();
-        let observe = init.find("engine.selector_ready(&mut selector)?;").unwrap();
+        let observe = init.find("engine.selector_ready(gpu_owners.selector_mut())?;").unwrap();
         assert!(create < observe);
         assert_eq!(schedule.matches("engine.selector_ready(").count(), 1);
         let hook = source.split_once("    fn selector_ready(").unwrap().1.split_once('\n').unwrap().0;
@@ -1263,6 +1264,208 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
         }).collect()
 }
 
+/// Owns every scheduler-local GPU/CUDA resource (`TokenSelector`, `PrefixCache`,
+/// and family `Prefix` / `PrefixCopies`) so in-process sidecars never drop GPU
+/// or pinned allocations outside `GpuTurn::media()` on clean exit, and NEVER
+/// invoke `cudaFree`/`cudaFreeHost`/`cudaStreamSynchronize`/`cudaEventDestroy`
+/// on ANY error, panic unwind, or failed drain while the primary engine keeps
+/// serving on the shared CUDA context.
+struct SchedulerGpuOwners<'a, P, M> {
+    library: &'a NativeLibrary,
+    sidecar: bool,
+    sidecar_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
+    clean_exit: bool,
+    selector: Option<std::mem::ManuallyDrop<TokenSelector<'a>>>,
+    cache: Option<std::mem::ManuallyDrop<PrefixCache<HostCopyEngine<'a>, M>>>,
+    family: Option<std::mem::ManuallyDrop<P>>,
+}
+
+impl<'a, P, M> SchedulerGpuOwners<'a, P, M> {
+    fn new(
+        library: &'a NativeLibrary,
+        sidecar: bool,
+        sidecar_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
+    ) -> Self {
+        Self {
+            library,
+            sidecar,
+            sidecar_turn,
+            clean_exit: false,
+            selector: None,
+            cache: None,
+            family: None,
+        }
+    }
+
+    fn set_prefix(&mut self, family: P, cache: PrefixCache<HostCopyEngine<'a>, M>) {
+        self.family = Some(std::mem::ManuallyDrop::new(family));
+        self.cache = Some(std::mem::ManuallyDrop::new(cache));
+    }
+
+    fn set_selector(&mut self, selector: TokenSelector<'a>) {
+        self.selector = Some(std::mem::ManuallyDrop::new(selector));
+    }
+
+    fn selector_mut(&mut self) -> &mut TokenSelector<'a> {
+        self.selector
+            .as_deref_mut()
+            .expect("scheduler token selector initialized")
+    }
+
+    fn cache_ref(&self) -> &PrefixCache<HostCopyEngine<'a>, M> {
+        self.cache
+            .as_deref()
+            .expect("scheduler prefix cache initialized")
+    }
+
+    fn parts_mut(
+        &mut self,
+    ) -> (
+        &P,
+        &mut PrefixCache<HostCopyEngine<'a>, M>,
+        &mut TokenSelector<'a>,
+    ) {
+        let family = self
+            .family
+            .as_deref()
+            .expect("scheduler prefix family initialized");
+        let cache = self
+            .cache
+            .as_deref_mut()
+            .expect("scheduler prefix cache initialized");
+        let selector = self
+            .selector
+            .as_deref_mut()
+            .expect("scheduler token selector initialized");
+        (family, cache, selector)
+    }
+
+    fn mark_clean_exit(&mut self) {
+        self.clean_exit = true;
+    }
+}
+
+impl<P, M> Drop for SchedulerGpuOwners<'_, P, M> {
+    fn drop(&mut self) {
+        let should_quarantine = self.sidecar
+            && (!self.clean_exit
+                || std::thread::panicking()
+                || self.library.is_quarantined_after_failed_drain()
+                || crate::shared::api::scoped_engine_health_failed());
+        if should_quarantine {
+            self.library.quarantine_module_after_failed_drain();
+            tracing::error!(
+                clean_exit = self.clean_exit,
+                panicking = std::thread::panicking(),
+                "quarantining sidecar scheduler GPU owners (selector/cache/family) to protect shared CUDA context"
+            );
+            return;
+        }
+        let _teardown_turn = self
+            .sidecar_turn
+            .as_deref()
+            .map(crate::shared::gpu_turn::GpuTurn::media);
+        // SAFETY: clean exit (or non-sidecar primary scheduler); drop each owner
+        // at most once in reverse dependency order while holding any paired turn.
+        if let Some(mut selector) = self.selector.take() {
+            unsafe { std::mem::ManuallyDrop::drop(&mut selector) };
+        }
+        if let Some(mut cache) = self.cache.take() {
+            unsafe { std::mem::ManuallyDrop::drop(&mut cache) };
+        }
+        if let Some(mut family) = self.family.take() {
+            unsafe { std::mem::ManuallyDrop::drop(&mut family) };
+        }
+    }
+}
+
+type EventSender = mpsc::UnboundedSender<std::result::Result<InferenceChunk, NativeFailure>>;
+
+/// Scheduler-level registry of live accepted request event senders.
+/// Owned outside [`crate::shared::api::run_scheduler`]'s `catch_unwind` closure
+/// so even when a panic unwinds and drops round-local collections (for example
+/// `PrefillQueue`'s popped group/pool/ran/out or a popped `job`/`ready` during
+/// `engine.prepare` or `bind_request`), the outer terminal fallback still holds
+/// every live sender and delivers `NativeFailure::Worker` instead of a bare EOF.
+#[derive(Default)]
+struct AcceptedEvents {
+    live: Vec<EventSender>,
+}
+
+impl AcceptedEvents {
+    fn track(&mut self, events: &EventSender) {
+        self.prune_closed();
+        if !events.is_closed()
+            && !self.live.iter().any(|existing| existing.same_channel(events))
+        {
+            self.live.push(events.clone());
+        }
+    }
+
+    fn retire(&mut self, events: &EventSender) {
+        if let Some(pos) = self.live.iter().position(|existing| existing.same_channel(events)) {
+            self.live.swap_remove(pos);
+        }
+    }
+
+    fn prune_closed(&mut self) {
+        self.live.retain(|events| !events.is_closed());
+    }
+
+    fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+
+    fn fail_all(&mut self, message: &str) {
+        for events in self.live.drain(..) {
+            let _ = events.send(Err(NativeFailure::Worker(message.to_owned())));
+        }
+    }
+}
+
+/// Close `receive`, drain all buffered requests, and drain all `media`-queued
+/// prompts, delivering `NativeFailure::Worker` to each so no accepted request
+/// observes a bare channel close on terminal scheduler exit.
+fn fail_queued_inputs<E: cuteafd_engine::media::EncoderClient>(
+    error: &anyhow::Error,
+    media: &mut MediaAdmission<Prompt, E>,
+    receive: &mut mpsc::Receiver<NativeRequest>,
+) {
+    let message = format!("{error:#}");
+    let notify = |events: &EventSender| {
+        let _ = events.send(Err(NativeFailure::Worker(message.clone())));
+    };
+    for prompt in media.drain_pending() {
+        notify(&prompt.job.events);
+    }
+    receive.close();
+    while let Ok(job) = receive.try_recv() {
+        notify(&job.events);
+    }
+}
+
+/// Publish a terminal scheduler failure and deliver `NativeFailure::Worker` once
+/// to every live accepted request in `accepted_events`, plus any prompts queued
+/// in `media` and any buffered jobs in `receive`, so no client ever observes a
+/// bare channel close (including after a panic unwinds round-local collections).
+fn fail_in_flight<E: cuteafd_engine::media::EncoderClient>(
+    error: &anyhow::Error,
+    accepted_events: &mut AcceptedEvents,
+    media: &mut MediaAdmission<Prompt, E>,
+    receive: &mut mpsc::Receiver<NativeRequest>,
+) {
+    crate::shared::api::publish_scheduler_failure(error);
+    let message = format!("{error:#}");
+    for prompt in media.drain_pending() {
+        accepted_events.track(&prompt.job.events);
+    }
+    receive.close();
+    while let Ok(job) = receive.try_recv() {
+        accepted_events.track(&job.events);
+    }
+    accepted_events.fail_all(&message);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>, max_sequences: usize,
@@ -1272,16 +1475,74 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>,
     initialized: impl FnOnce() -> Result<()>)
     -> Result<()> {
+    let result = schedule_inner(
+        engine, snapshot, receive, stats, max_sequences, drafts, length, eos,
+        decode_share, prefix, loop_abort, select, media, preparer, false, None, initialized,
+    );
+    if let Err(error) = &result {
+        fail_queued_inputs(error, media, receive);
+    }
+    result
+}
+
+/// Sidecar entry point sharing the primary 2-GPU paired [`crate::shared::gpu_turn::GpuTurn`]
+/// (or `None` on 1-GPU launches with zero overhead). Acquires `GpuTurn::media()`
+/// only around bounded CUDA steps so the sidecar never races a paired TP2
+/// primary peer push and never holds the turn while idle.
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_sidecar<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
+    receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>, max_sequences: usize,
+    drafts: Drafts, length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: &PrefixArgs,
+    loop_abort: LoopAbortConfig, select: SelectPlacement,
+    media: &mut MediaAdmission<Prompt, B::Encoder>,
+    preparer: Option<&cuteafd_api::openai::media::MediaPreparer>,
+    sidecar_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
+    initialized: impl FnOnce() -> Result<()>)
+    -> Result<()> {
+    let result = schedule_inner(
+        engine, snapshot, receive, stats, max_sequences, drafts, length, eos,
+        decode_share, prefix, loop_abort, select, media, preparer, true, sidecar_turn, initialized,
+    );
+    if let Err(error) = &result {
+        fail_queued_inputs(error, media, receive);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
+    receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>, max_sequences: usize,
+    drafts: Drafts, length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: &PrefixArgs,
+    loop_abort: LoopAbortConfig, select: SelectPlacement,
+    media: &mut MediaAdmission<Prompt, B::Encoder>,
+    preparer: Option<&cuteafd_api::openai::media::MediaPreparer>,
+    is_sidecar: bool,
+    sidecar_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
+    initialized: impl FnOnce() -> Result<()>)
+    -> Result<()> {
     let geometry = engine.geometry();
     let streamed_scoring = engine.streamed_prefill_scoring();
     anyhow::ensure!(geometry.decode_rows > 0 && max_sequences <= geometry.decode_rows
         && max_sequences <= geometry.slots, "scheduler lanes exceed target decode/state capacity");
     let width = match drafts { Drafts::Neural { depth, .. } => depth, Drafts::None => 0 };
+    let sidecar = is_sidecar || sidecar_turn.is_some() || console::is_sidecar_scope();
     // Publish readiness only after all fallible scheduler-owned startup work.
-    let gpu_turn = media.encoder().gpu_turn();
+    // Sidecars never take the paired primary SchedulerTurn: they coordinate as
+    // co-resident MediaTurn owners via `sidecar_turn`. Primary schedulers reuse
+    // any process-wide paired GpuTurn even when local media is off.
+    let gpu_turn = if sidecar {
+        None
+    } else {
+        media
+            .encoder()
+            .gpu_turn()
+            .or_else(crate::shared::gpu_turn::process_paired_turn)
+    };
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
-    let (family, mut cache, starts, mut grammars, tokenizer, mut selector, mut shared, mut trace, mut prefills, mut reserve, runtime) = initialize(|| {
+    let mut gpu_owners = SchedulerGpuOwners::new(engine.library(), sidecar, sidecar_turn.clone());
+    let (starts, mut grammars, tokenizer, mut shared, mut trace, mut prefills, mut reserve, runtime) = initialize(|| {
         let (family, cache) = engine.prefix_cache(prefix, max_sequences)?;
+        gpu_owners.set_prefix(family, cache);
         if streamed_scoring {
             if !console::is_sidecar_scope() {
                 cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
@@ -1290,10 +1551,10 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         let starts = crate::shared::prefix::MessageStarts::load(snapshot, engine.message_starts(), engine.user_header())?;
         let grammars = crate::shared::constraints::Compiler::with_vocab(
             engine.library(), snapshot.join("tokenizer.json"), geometry.vocab_size, eos);
-        let cache = cache;
         let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(snapshot)?;
-        let mut selector = TokenSelector::new(engine.library(), select, geometry.vocab_size, geometry.decode_rows)?;
-        engine.selector_ready(&mut selector)?;
+        let selector = TokenSelector::new(engine.library(), select, geometry.vocab_size, geometry.decode_rows)?;
+        gpu_owners.set_selector(selector);
+        engine.selector_ready(gpu_owners.selector_mut())?;
         let shared = if width > 0 {
             let (traced, scored) = crate::shared::draft::history::score_readback(length.control());
             engine.configure_draft_scores(traced, scored);
@@ -1301,9 +1562,12 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         } else { None };
         let trace = Trace::open()?;
         let prefills = prefill_queue::<B::Placement, B::Draft>(decode_share)?;
-        let reserve = Reserve::new(prefix.reserve.config(geometry.max_context)?, cache.pool().page_rows());
+        let reserve = Reserve::new(
+            prefix.reserve.config(geometry.max_context)?,
+            gpu_owners.cache_ref().pool().page_rows(),
+        );
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        Ok((family, cache, starts, grammars, tokenizer, selector, shared, trace, prefills, reserve, runtime))
+        Ok((starts, grammars, tokenizer, shared, trace, prefills, reserve, runtime))
     }, initialized)?;
     let mut free_slots: Vec<i32> = (0..geometry.slots as i32).rev().collect();
     let mut active: Vec<Active<'_, B::Placement, B::Draft>> = Vec::new();
@@ -1318,7 +1582,10 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     let mut kv_waiter = cuteafd_engine::prefix::DeferredAdmission::<MediaReady<Prompt>>::default();
     let mut gate = PublishGate::default();
     let offer = || turn.offer(|| engine.require_live());
-    crate::shared::api::run_scheduler(|| {
+    let mut accepted_events = AcceptedEvents::default();
+    let loop_result = {
+        let (family, cache, selector) = gpu_owners.parts_mut();
+        crate::shared::api::run_scheduler(|| {
     loop {
         engine.require_live()?;
         // A timed-out peer wait skipped itself: every paired engine of this
@@ -1331,20 +1598,29 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         while active.len() + stalled.len() + prefills.len() < max_sequences {
             let busy = !active.is_empty() || !stalled.is_empty() || !prefills.is_empty();
             let ready = match kv_waiter.poll(cache.pool().admission_free(), cache.pool().release_epoch(), busy,
-                |ready| ready.job().job.events.is_closed()) {
+                |ready| {
+                    let closed = ready.job().job.events.is_closed();
+                    if closed { accepted_events.retire(&ready.job().job.events); }
+                    closed
+                }) {
                 cuteafd_engine::prefix::AdmissionPoll::Blocked => break,
                 cuteafd_engine::prefix::AdmissionPoll::Ready(ready) => ready,
-                cuteafd_engine::prefix::AdmissionPoll::Empty => match media.poll(|prompt| prompt.job.events.is_closed()) {
+                cuteafd_engine::prefix::AdmissionPoll::Empty => match media.poll(|prompt| {
+                    let closed = prompt.job.events.is_closed();
+                    if closed { accepted_events.retire(&prompt.job.events); }
+                    closed
+                }) {
                     MediaPoll::Ready(ready) => ready,
                     MediaPoll::Failed(prompt, error) => {
                         let _ = prompt.job.events.send(Err(media_failure(error)));
+                        accepted_events.retire(&prompt.job.events);
                         continue;
                     }
                     MediaPoll::Pending | MediaPoll::Empty => {
                         cache.tick();
                         if gate.due(!busy, [requests, generated_total, active.len() as u64, prefills.len() as u64,
                             stalled.len() as u64], Instant::now()) {
-                            publish(stats, requests, generated_total, active.len(), prefills.len(), &cache, media, preparer, &lane.stats,
+                            publish(stats, requests, generated_total, active.len(), prefills.len(), cache, media, preparer, &lane.stats,
                                 &reserve, stalled.len());
                         }
                         let job = if !busy && media.is_empty() {
@@ -1364,31 +1640,43 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 Err(_) => break,
                             }
                         };
+                        accepted_events.track(&job.events);
                         if let Err(error) = probe::validate_scoring(&job.probe,
                             streamed_scoring) {
                             let _ = job.events.send(Err(NativeFailure::BadRequest(format!("scoring: {error:#}"))));
+                            accepted_events.retire(&job.events);
                             continue;
                         }
                         if !job.media.is_empty() && !media.encoder().available()
                             && !job.probe.as_ref().is_some_and(|p| p.spec.feature_scoring()) {
                             let _ = job.events.send(Err(NativeFailure::Unavailable("vision encoder unavailable".into())));
+                            accepted_events.retire(&job.events);
                             continue;
                         }
                         let Some(tokens) = crate::shared::api::admission_result(&job.events,
-                            probe::prompt_ids(&job.probe, || Ok(job.encode_prompt(&tokenizer)?))) else { continue; };
+                            probe::prompt_ids(&job.probe, || Ok(job.encode_prompt(&tokenizer)?))) else {
+                            accepted_events.retire(&job.events);
+                            continue;
+                        };
                         let events = job.events.clone();
                         let (prompt, mut request_media, jobs) = match engine.prepare(job, tokens) {
                             Ok(prepared) => prepared,
-                            Err(error) => { let _ = events.send(Err(NativeFailure::bad_request(error).within(Reserve::limit(&cache, &family, geometry.max_context)))); continue; }
+                            Err(error) => {
+                                let _ = events.send(Err(NativeFailure::bad_request(error).within(Reserve::limit(cache, family, geometry.max_context))));
+                                accepted_events.retire(&events);
+                                continue;
+                            }
                         };
                         if prompt.tokens.is_empty() || prompt.tokens.len() >= geometry.max_context {
                             let _ = events.send(Err(NativeFailure::prompt_outside(prompt.tokens.len(), geometry.max_context)
-                                .within(Reserve::limit(&cache, &family, geometry.max_context))));
+                                .within(Reserve::limit(cache, family, geometry.max_context))));
+                            accepted_events.retire(&events);
                             continue;
                         }
                         if let Err(error) = engine.probe_features(&prompt, &mut request_media, &mut media.cache, snapshot) {
                             if let Some(probe) = &prompt.job.probe { probe.fail(format!("reference features: {error:#}")); }
                             let _ = events.send(Err(NativeFailure::BadRequest(format!("reference features: {error:#}"))));
+                            accepted_events.retire(&events);
                             drop(request_media); media.cache.prune_reservations();
                             continue;
                         }
@@ -1400,62 +1688,71 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         let waiter = MediaWaiter::new(prompt, request_media, jobs, resume)?;
                         if let Err((_, error)) = media.enqueue(waiter) {
                             let _ = events.send(Err(media_failure(error)));
+                            accepted_events.retire(&events);
                         }
                         continue;
                     }
                 },
             };
+            accepted_events.track(&ready.job().job.events);
             if !ready.job().job.media.is_empty() && !media.encoder().available()
                 && !ready.job().job.probe.as_ref().is_some_and(|p| p.spec.feature_scoring()) {
                 let _ = ready.job().job.events.send(Err(NativeFailure::Unavailable("vision encoder unavailable".into())));
+                accepted_events.retire(&ready.job().job.events);
                 continue;
             }
-            let reject = |ready: &MediaReady<Prompt>, message: String| {
+            let reject = |accepted: &mut AcceptedEvents, ready: &MediaReady<Prompt>, message: String| {
                 let _ = ready.job().job.events.send(Err(NativeFailure::BadRequest(message)));
+                accepted.retire(&ready.job().job.events);
             };
             let Some(constraint) = crate::shared::api::admission_result(&ready.job().job.events,
-                ready.job().job.constraint.as_ref().map(|spec| grammars.matcher(spec)).transpose()) else { continue; };
+                ready.job().job.constraint.as_ref().map(|spec| grammars.matcher(spec)).transpose()) else {
+                accepted_events.retire(&ready.job().job.events);
+                continue;
+            };
             if let Some(probe) = &ready.job().job.probe {
                 if let Err(error) = probe.spec.validate_cold_steps(ready.job().tokens.len(), geometry.prefill_rows, geometry.decode_rows) {
                     probe.fail(format!("cold replay: {error:#}"));
-                    reject(&ready, format!("cold replay: {error:#}"));
+                    reject(&mut accepted_events, &ready, format!("cold replay: {error:#}"));
                     continue;
                 }
             }
             let rope = match engine.coordinates(&ready.job().tokens, &ready.job().job, ready.media()) {
                 Ok(rope) => rope,
-                Err(error) => { reject(&ready, format!("rotary positions: {error:#}")); continue; }
+                Err(error) => { reject(&mut accepted_events, &ready, format!("rotary positions: {error:#}")); continue; }
             };
             let cold = ready.cold() || probe::cold(&ready.job().job.probe);
             // Rows a verify may write past the last kept one come with every reservation.
             let lease = match reserve.lease(ready.job().tokens.len(), ready.job().job.max_tokens, geometry.decode_rows,
-                Reserve::limit(&cache, &family, geometry.max_context)) {
+                Reserve::limit(cache, family, geometry.max_context)) {
                 Ok(lease) => lease,
                 Err(error) => {
                     let _ = ready.job().job.events.send(Err(NativeFailure::prompt_too_long(error.prompt, error.limit.saturating_sub(1), error.to_string())));
+                    accepted_events.retire(&ready.job().job.events);
                     continue;
                 }
             };
             let capacity = lease.end();
             cache.tick();
             let holding: Vec<Holding<'_>> = prefills.iter().map(|p| Holding { lease: p.lease, pages: p.placement.units(), draft: family.draft_demand(&p.placement) }).collect();
-            let Some(extent) = reserve.admit(&cache, &family, &active, &stalled, &holding, &lease) else {
+            let Some(extent) = reserve.admit(cache, family, &active, &stalled, &holding, &lease) else {
                 drop(holding);
                 // Waits for the drain rule: a retirement or a release retries it.
                 match kv_waiter.defer_until_release(ready, busy, cache.pool().release_epoch()) {
                     Ok(()) => break,
                     Err(ready) => {
-                        let maximum = reserve.largest_prompt(&cache, &family, &lease, ready.job().job.max_tokens,
-                            Reserve::limit(&cache, &family, geometry.max_context));
+                        let maximum = reserve.largest_prompt(cache, family, &lease, ready.job().job.max_tokens,
+                            Reserve::limit(cache, family, geometry.max_context));
                         let _ = ready.job().job.events.send(Err(NativeFailure::prompt_too_long(lease.prompt(), maximum,
                             "prompt leaves no room for output in the GPU KV pool")));
+                        accepted_events.retire(&ready.job().job.events);
                         continue;
                     }
                 }
             };
             drop(holding);
             let Some(slot) = free_slots.pop() else {
-                reject(&ready, "state slots exhausted".into());
+                reject(&mut accepted_events, &ready, "state slots exhausted".into());
                 continue;
             };
             let admit_started = Instant::now();
@@ -1463,18 +1760,32 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             let build = |units| engine.placement(units, slot);
             let request_neural = effective_neural(neural, &ready.job().job.probe);
             let compatible = |saved: &B::Meta, frontier| engine.snapshot_compatible(saved, frontier, request_neural);
-            let admission = if cold { cache.admit_cold(&family, ready.job().tokens.len(), extent, build) }
-                else if engine.needs_snapshot_filter(request_neural) {
-                    cache.admit_native_compatible(&family, ready.job().keys.tokens(), ready.job().tokens.as_slice(),
-                        ready.job().keys.spans(), extent, true, Some(&compatible), build)
-                } else { cache.admit_media(&family, ready.job().keys.tokens(), ready.job().keys.spans(), extent, true, build) };
+            let admission = {
+                let _sidecar = match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        free_slots.push(slot);
+                        return Err(error);
+                    }
+                };
+                if ready.job().job.events.is_closed() {
+                    free_slots.push(slot);
+                    accepted_events.retire(&ready.job().job.events);
+                    continue;
+                }
+                if cold { cache.admit_cold(family, ready.job().tokens.len(), extent, build) }
+                    else if engine.needs_snapshot_filter(request_neural) {
+                        cache.admit_native_compatible(family, ready.job().keys.tokens(), ready.job().tokens.as_slice(),
+                            ready.job().keys.spans(), extent, true, Some(&compatible), build)
+                    } else { cache.admit_media(family, ready.job().keys.tokens(), ready.job().keys.spans(), extent, true, build) }
+            };
             let admitted = match admission {
                 Ok(admitted) => admitted,
                 Err(error) => {
                     free_slots.push(slot);
                     match kv_waiter.defer(ready, &error, busy, cache.pool().release_epoch()) {
                         Ok(()) => break,
-                        Err(ready) => reject(&ready, format!("{error:#}")),
+                        Err(ready) => reject(&mut accepted_events, &ready, format!("{error:#}")),
                     }
                     continue;
                 }
@@ -1483,10 +1794,11 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             let ready = match ready.reconcile(resume) {
                 Ok(ready) => ready,
                 Err(waiter) => {
-                    release(&family, &mut cache, &mut free_slots, &admitted.placement, geometry.family, || engine.cancel(&admitted.placement));
+                    release(family, cache, &mut free_slots, &admitted.placement, geometry.family, || engine.cancel(&admitted.placement));
                     let events = waiter.job.job.events.clone();
                     if let Err((_, error)) = media.enqueue(waiter) {
                         let _ = events.send(Err(media_failure(error)));
+                        accepted_events.retire(&events);
                     }
                     continue;
                 }
@@ -1500,11 +1812,14 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             let mut placement = admitted.placement;
             // Native ids and this request's grids rebuild positions on EVERY restore.
             let mut seq = B::Draft::default();
+            let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
             let bound = engine.bind_request(&mut placement, rope, request_media, &tokens, resume)
                 .and_then(|()| if request_neural { engine.restore_draft(&placement, resume, &tokens, &mut seq) }
                     else { Ok(()) });
+            drop(_sidecar);
             if !bound_before_ready(bound, || {
-                release(&family, &mut cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
+                release(family, cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
+                accepted_events.retire(&job.events);
             }, &job.events) { continue; }
             job.prefix_cache_source.set(resume, admitted.source.as_ref().is_some_and(|source| source.host));
             probe::admitted(&job.probe, geometry.family, &tokens, resume);
@@ -1519,6 +1834,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     streamed_scoring, engine.bms_pages(), &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
+                        let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
                         if streamed_scoring {
                             engine.prefill_scoring(placement, chunk, rows, position, &job.probe, cache.pool())
                         } else {
@@ -1528,19 +1844,19 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     // One piece: the scoring plan ends each decode step in its first row's page.
                     |placement, chunk| {
                         offer()?;
+                        let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
                         score_appended(engine, placement, chunk, cache.pool())?.context("scoring needs every layer")
                     });
-                if let Err(stall) = turn.check() {
-                    let error = anyhow::Error::from(stall);
-                    crate::shared::api::publish_scheduler_failure(&error);
-                    let _ = job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                    return Err(error);
+                turn.check()?;
+                if sidecar_turn.as_deref().is_some_and(crate::shared::gpu_turn::GpuTurn::is_closed) {
+                    anyhow::bail!("paired primary GPU turn closed; sidecar cannot submit CUDA work");
                 }
                 match scored {
                     Ok(_) => { let _ = job.events.send(Ok(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length })); }
                     Err(error) => { let _ = job.events.send(Err(NativeFailure::Worker(format!("scoring: {error:#}")))); }
                 }
-                release(&family, &mut cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
+                accepted_events.retire(&job.events);
+                release(family, cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
                 continue;
             }
             let ticket = console::admit(tokens.len(), resume, job.max_tokens, constraint.is_some(), job.media.len(),
@@ -1585,7 +1901,24 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 Err(anyhow::anyhow!(reason.clone()))
                             }).collect();
                         }
-                        return prefill_group(engine, &family, &mut cache, &mut selector, group, neural);
+                        let _sidecar = match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
+                            Ok(guard) => guard,
+                            Err(error) => {
+                                let reason = error.to_string();
+                                return group.iter_mut().map(|p| {
+                                    p.failure = PrefillFailure::FailedPass;
+                                    Err(anyhow::anyhow!(reason.clone()))
+                                }).collect();
+                            }
+                        };
+                        // Re-check client cancellation after waiting for the paired GPU turn.
+                        if group.iter().all(|p| p.job.events.is_closed()) {
+                            return group.iter_mut().map(|p| {
+                                p.failure = PrefillFailure::Cancelled;
+                                Err(anyhow::anyhow!("client went away"))
+                            }).collect();
+                        }
+                        return prefill_group(engine, family, cache, selector, group, neural);
                     }
                     group.iter_mut().map(|p| {
                 if p.job.events.is_closed() {
@@ -1594,6 +1927,14 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 }
                 if p.done == p.tokens.len() { return Ok(Chunk::Done); }
                 offer().inspect_err(|_| p.failure = PrefillFailure::FailedPass)?;
+                let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())
+                    .inspect_err(|_| p.failure = PrefillFailure::FailedPass)?;
+                // Re-check cancellation after acquiring the paired GPU turn so a
+                // request that disconnected while queued launches no CUDA work.
+                if p.job.events.is_closed() {
+                    p.failure = PrefillFailure::Cancelled;
+                    anyhow::bail!("client went away");
+                }
                 let timer = Instant::now();
                 if !console::is_sidecar_scope() {
                     crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
@@ -1655,22 +1996,25 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 p.commit_chunk(end, outcome)?;
                 probe::prefill_step(&p.job.probe, count);
                 p.ticket.prefill(count, p.chunks, p.plan.chunks.len(), timer);
-                finish_point(engine, &family, &mut cache, p, neural)?;
+                finish_point(engine, family, cache, p, neural)?;
                 Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
                     }).collect()
                 });
-            if let Err(stall) = turn.check() {
-                let error = anyhow::Error::from(stall);
-                crate::shared::api::publish_scheduler_failure(&error);
-                for (prompt, _) in &finished {
-                    let _ = prompt.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                }
-                return Err(error);
+            turn.check()?;
+            if sidecar_turn.as_deref().is_some_and(crate::shared::gpu_turn::GpuTurn::is_closed) {
+                anyhow::bail!("paired primary GPU turn closed; sidecar cannot submit CUDA work");
             }
-            for (mut p, prefilled) in finished {
+            let mut finished = finished.into_iter();
+            while let Some((mut p, prefilled)) = finished.next() {
                 let (placement, resume) = (p.placement.clone(), p.resume);
                 if let Err(error) = &prefilled {
-                    p.retire(&family, &mut cache, &mut free_slots, geometry.family, error, || engine.cancel(&placement));
+                    let _sidecar = if p.failure == PrefillFailure::Cancelled {
+                        crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?
+                    } else {
+                        None
+                    };
+                    p.retire(family, cache, &mut free_slots, geometry.family, error, || engine.cancel(&placement));
+                    accepted_events.retire(&p.job.events);
                     continue;
                 }
                 // A whole-prompt hit selects from its retained logits; a prefill selected already.
@@ -1691,7 +2035,8 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         // The client hears why (a non-finite retained row), never a bare EOF.
                         tracing::warn!("{error:#}");
                         let _ = p.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                        release(&family, &mut cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
+                        accepted_events.retire(&p.job.events);
+                        release(family, cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
                         continue;
                     }
                 };
@@ -1707,12 +2052,21 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let prompt = (resume < p.tokens.len() && !probe::cold(&p.job.probe)).then(|| p.keys.tokens().to_vec());
                 let spans = p.keys.spans().to_vec();
                 let session = p.ticket.session();
-                let retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'_>, B::Meta>, placement: &B::Placement| {
+                let mut turn_closed_error: Option<anyhow::Error> = None;
+                let mut retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'_>, B::Meta>, placement: &B::Placement| {
                     if let (Some(prompt), Some(logits)) = (&prompt, &logits) {
-                        cache.capture_session(session.clone());
-                        if let Err(error) = cache.capture_media(&family, SnapshotKind::Prompt, prompt, &spans, placement,
-                            After::from_logits(logits, true)) {
-                            tracing::warn!("prompt snapshot not retained: {error:#}");
+                        match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
+                            Ok(_sidecar) => {
+                                cache.capture_session(session.clone());
+                                if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, prompt, &spans, placement,
+                                    After::from_logits(logits, true)) {
+                                    tracing::warn!("prompt snapshot not retained: {error:#}");
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!("prompt snapshot skipped: {error:#}");
+                                turn_closed_error = Some(error);
+                            }
                         }
                     }
                 };
@@ -1738,8 +2092,11 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 })();
                 match admitted {
                     Ok(mut request) => {
-                        if request.emit_first(|placement| retain_prompt(&mut cache, placement), &mut requests, &mut generated_total) {
-                            release(&family, &mut cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+                        if request.emit_first(|placement| retain_prompt(cache, placement), &mut requests, &mut generated_total) {
+                            accepted_events.retire(&request.job.events);
+                            if turn_closed_error.is_none() {
+                                release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+                            }
                         } else {
                             active.push(request);
                             admitted_any = true;
@@ -1748,9 +2105,15 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     Err(error) => {
                         tracing::warn!("admission failed: {error:#}");
                         let _ = job_events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                        retain_prompt(&mut cache, &placement);
-                        release(&family, &mut cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
+                        accepted_events.retire(&job_events);
+                        retain_prompt(cache, &placement);
+                        if turn_closed_error.is_none() {
+                            release(family, cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
+                        }
                     }
+                }
+                if let Some(turn_error) = turn_closed_error {
+                    return Err(turn_error);
                 }
             }
             prefills.settle(!active.is_empty());
@@ -1759,11 +2122,12 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         // Ended requests (early termination, the deadlock break, closed stalls) release their
         // pages inside the round, before anything is granted.
         let stalled_ids: Vec<_> = stalled.iter().map(|a| a.id).collect();
-        reserve.round(&mut cache, &family, &mut active, &mut stalled, &holding, |cache, mut request| {
+        reserve.round(cache, family, &mut active, &mut stalled, &holding, |cache, mut request| {
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             if !request.job.events.is_closed() { let _ = request.finish(InferenceFinishReason::Length); }
+            accepted_events.retire(&request.job.events);
             crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
-            release(&family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+            release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
         })?;
         drop(holding);
         if active.is_empty() {
@@ -1774,20 +2138,31 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         offer()?;
         let members = active.len() as u64;
         let prefill_waiting = !prefills.is_empty();
-        let cycle = Instant::now();
-        let Some(finished) = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine, &geometry, drafts,
-            &mut lane, &mut active, &mut shared, &mut selector, &mut cache, &family, &mut free_slots, &mut trace,
-            cycle, admitted_any || resumed_from_stalled)))? else {
-            if !console::is_sidecar_scope() {
-                crate::shared::phase_stats::GLOBAL.record_decode_call(cycle.elapsed().as_nanos() as u64, prefill_waiting, members);
+        let (cycle, finished) = {
+            let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
+            let cycle = Instant::now();
+            // Re-check cancellation after waiting for the paired GPU turn so
+            // disconnected clients launch zero unnecessary decode work.
+            if active.iter().all(|a| a.job.events.is_closed()) {
+                (cycle, vec![true; active.len()])
+            } else {
+                let Some(finished) = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine, &geometry, drafts,
+                    &mut lane, &mut active, &mut shared, selector, cache, family, &mut free_slots, &mut trace,
+                    &mut accepted_events, cycle, admitted_any || resumed_from_stalled)))? else {
+                    if !console::is_sidecar_scope() {
+                        crate::shared::phase_stats::GLOBAL.record_decode_call(cycle.elapsed().as_nanos() as u64, prefill_waiting, members);
+                    }
+                    continue;
+                };
+                (cycle, finished)
             }
-            continue;
         };
         for index in (0..active.len()).rev() {
             if !finished[index] {
                 continue;
             }
             let mut request = active.remove(index);
+            accepted_events.retire(&request.job.events);
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
             let seconds = request.started.elapsed().as_secs_f64();
@@ -1803,8 +2178,9 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 // The conversation so far: every committed row (the last token is not in it).
                 let rows = &request.keyed_history[..request.placement.len()];
                 let spans = request.placement.spans();
+                let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
                 cache.capture_session(request.ticket.session());
-                if let Err(error) = cache.capture_media(&family, SnapshotKind::Turn, rows, spans, &request.placement,
+                if let Err(error) = cache.capture_media(family, SnapshotKind::Turn, rows, spans, &request.placement,
                     After::from_logits(row, true)) {
                     tracing::warn!("turn snapshot not retained: {error:#}");
                 }
@@ -1812,16 +2188,16 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     tracing::warn!("reply tokens not kept: {error:#}");
                 }
             }
-            release(&family, &mut cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
+            release(family, cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
         }
         cache.tick();
         let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty();
         if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],
             Instant::now()) {
-            publish(stats, requests, generated_total, active.len(), prefills.len(), &cache, media, preparer, &lane.stats,
+            publish(stats, requests, generated_total, active.len(), prefills.len(), cache, media, preparer, &lane.stats,
                 &reserve, stalled.len());
         }
-        console::gauges(|| console::Gauges::prefix_cache(&cache, active.len() + stalled.len(), prefills.len(),
+        console::gauges(|| console::Gauges::prefix_cache(cache, active.len() + stalled.len(), prefills.len(),
             receive.len() + kv_waiter.len()));
         let elapsed = cycle.elapsed();
         if !console::is_sidecar_scope() {
@@ -1829,7 +2205,20 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         }
         prefills.stepped(elapsed.as_secs_f64());
     }
-    })
+        })
+    };
+    if let Err(error) = &loop_result {
+        fail_in_flight(error, &mut accepted_events, media, receive);
+    } else {
+        accepted_events.prune_closed();
+        debug_assert!(
+            accepted_events.is_empty(),
+            "clean scheduler exit left {} unretired accepted request(s)",
+            accepted_events.live.len()
+        );
+        gpu_owners.mark_clean_exit();
+    }
+    loop_result
 }
 
 /// Lane-owned decode state: this scheduler's only lane (`LaneSupport::One`).
@@ -1943,7 +2332,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     lane: &mut DecodeLane, active: &mut Vec<Active<'_, B::Placement, B::Draft>>,
     shared: &mut Option<Policy>, selector: &mut TokenSelector<'_>,
     cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, family: &B::Prefix, free_slots: &mut Vec<i32>,
-    trace: &mut Option<Trace>, cycle: Instant, prefetch_new_anchors: bool) -> Result<Option<Vec<bool>>> {
+    trace: &mut Option<Trace>, accepted_events: &mut AcceptedEvents, cycle: Instant, prefetch_new_anchors: bool) -> Result<Option<Vec<bool>>> {
     // Boundary 1: reserve.round already filtered the live cohort. Submit
     // every surviving anchor before drafting, when a member joined/resumed.
     if prefetch_new_anchors {
@@ -2084,6 +2473,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             for request in active.drain(..) {
                 if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
                 let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
+                accepted_events.retire(&request.job.events);
                 if let Err(error) = release_failed(family, cache, free_slots, &request.placement, || engine.cancel(&request.placement)) {
                     tracing::error!(%error, family = geometry.family, slot = request.placement.slot(),
                         "failed step units and state slot quarantined");
@@ -2102,6 +2492,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         .map(|(index, ((request, rows), &start))| {
         if let Some(error) = poisoned[index].take() {
             let _ = request.job.events.send(Err(NativeFailure::Worker(error)));
+            accepted_events.retire(&request.job.events);
             outcomes[index] = history::outcome(request.ticket.id(), rows.len(), 1, true);
             kept.push(None);
             offset += rows.len();
@@ -2121,6 +2512,9 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
                 Ok((token, done)) => {
                     last = Some((j + 1, token));
                     finished = done;
+                    if done {
+                        accepted_events.retire(&request.job.events);
+                    }
                     if done && caching && !request.looped && !probe::cold(&request.job.probe) {
                         // A normal finish (the client took the last chunk): the row that
                         // produced the last token follows the turn snapshot. A loop abort
@@ -2133,6 +2527,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
                 }
                 Err(error) => {
                     let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
+                    accepted_events.retire(&request.job.events);
                     finished = true;
                     cancelled = true;
                     break;
@@ -3363,11 +3758,11 @@ mod probed_decode_tests {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
             stats: VerifyStats::new(geometry.decode_rows) };
-        let (mut free, mut trace) = (Vec::new(), None);
+        let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
         // The live schedule passes true only after reserve.round admits/resumes a member.
         let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
             Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
-            &mut cache, &family, &mut free, &mut trace, Instant::now(), true)))?
+            &mut cache, &family, &mut free, &mut trace, &mut accepted, Instant::now(), true)))?
             .context("fixture round failed")?;
         assert_eq!(finished, [false, false]);
         let events = engine.hint_events.take();
@@ -3421,10 +3816,10 @@ mod probed_decode_tests {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
             stats: VerifyStats::new(geometry.decode_rows) };
-        let (mut free, mut trace) = (Vec::new(), None);
+        let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
         let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
             Drafts::Neural { depth: 4 }, &mut lane, &mut active, &mut policy, &mut selector,
-            &mut cache, &family, &mut free, &mut trace, Instant::now(), true)))?
+            &mut cache, &family, &mut free, &mut trace, &mut accepted, Instant::now(), true)))?
             .context("fixture round failed")?;
         assert_eq!(finished, [false, false]);
         let events = engine.hint_events.take();
@@ -3510,11 +3905,11 @@ mod probed_decode_tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
             let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
-            let (mut policy, mut free, mut trace) = (None, Vec::new(), None);
+            let (mut policy, mut free, mut trace, mut accepted) = (None, Vec::new(), None, AcceptedEvents::default());
             for _ in 0..steps {
                 let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
                     Drafts::None, &mut lane, &mut active, &mut policy, &mut selector,
-                    &mut cache, &family, &mut free, &mut trace, Instant::now(), false)))?
+                    &mut cache, &family, &mut free, &mut trace, &mut accepted, Instant::now(), false)))?
                     .context("decode round failed")?;
                 assert!(finished.iter().all(|&done| !done));
             }
@@ -3572,11 +3967,11 @@ mod probed_decode_tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
             let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
-            let (mut free, mut trace) = (Vec::new(), None);
+            let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
             for _ in 0..100 {
                 let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
                     Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
-                    &mut cache, &family, &mut free, &mut trace, Instant::now(), false)))?
+                    &mut cache, &family, &mut free, &mut trace, &mut accepted, Instant::now(), false)))?
                     .context("an invalid proposal must not fail the round")?;
                 if finished[0] { break; }
             }
@@ -3632,7 +4027,7 @@ mod probed_decode_tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
             let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
-            let (mut free, mut trace) = (Vec::new(), None);
+            let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
             let mut rows: std::collections::BTreeMap<i32, Vec<usize>> = Default::default();
             let mut histories = std::collections::BTreeMap::new();
             for _ in 0..200 {
@@ -3640,7 +4035,7 @@ mod probed_decode_tests {
                 let slots: Vec<i32> = active.iter().map(|a| a.placement.slot).collect();
                 let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
                     Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
-                    &mut cache, &family, &mut free, &mut trace, Instant::now(), false)))?
+                    &mut cache, &family, &mut free, &mut trace, &mut accepted, Instant::now(), false)))?
                     .context("an invalid proposal must not fail the round")?;
                 let rounds = engine.rounds.take();
                 assert_eq!(rounds.len(), slots.len(), "one verify sequence per active request, in order");
@@ -3704,11 +4099,11 @@ mod probed_decode_tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
             let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
-            let (mut free, mut trace) = (Vec::new(), None);
+            let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
             for _ in 0..200 {
                 let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
                     Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
-                    &mut cache, &family, &mut free, &mut trace, Instant::now(), false)))?
+                    &mut cache, &family, &mut free, &mut trace, &mut accepted, Instant::now(), false)))?
                     .context("decode round failed")?;
                 if finished[0] { break; }
             }
@@ -3872,12 +4267,13 @@ mod probed_decode_tests {
                 timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows),
             };
-            let (mut free, mut trace) = (Vec::new(), None);
+            let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
             for _ in 0..64 {
                 let finished = runtime.block_on(lanes.run_one(|lease| {
                     decode_round(
                         lease, &engine, &geometry, drafts, &mut lane, &mut active, &mut policy,
-                        &mut selector, &mut cache, &family, &mut free, &mut trace, Instant::now(), false,
+                        &mut selector, &mut cache, &family, &mut free, &mut trace,
+                        &mut accepted, Instant::now(), false,
                     )
                 }))?
                 .context("decode_round failed")?;
@@ -4090,6 +4486,7 @@ mod probed_decode_tests {
                 stats: VerifyStats::new(geometry.decode_rows),
             };
             let mut free = Vec::new();
+            let mut accepted = AcceptedEvents::default();
             let mut trace = trace_path
                 .map(|p| Ok::<_, anyhow::Error>(Trace(crate::shared::speculation_trace::Trace::open_path_for_test(p)?)))
                 .transpose()?;
@@ -4102,7 +4499,8 @@ mod probed_decode_tests {
                 let finished = runtime.block_on(lanes.run_one(|lease| {
                     decode_round(
                         lease, &engine, &geometry, drafts, &mut lane, &mut active, &mut policy,
-                        &mut selector, &mut cache, &family, &mut free, &mut trace, Instant::now(), false,
+                        &mut selector, &mut cache, &family, &mut free, &mut trace,
+                        &mut accepted, Instant::now(), false,
                     )
                 }))?
                 .context("decode_round failed")?;
@@ -4201,6 +4599,774 @@ mod probed_decode_tests {
             assert!(saw_grammar_violation, "{label}: expected GrammarViolation truncation trace");
             assert!(saw_forced_unaccepted, "{label}: expected forced_unaccepted_tokens > 0");
         }
+        Ok(())
+    }
+
+    /// Minimal sidecar backend over `Fixture` driving the real `schedule_sidecar`
+    /// loop (including `TokenSelector` device+pinned allocations and `PrefixCopies`
+    /// stream ownership) for Findings 3 & 4 unit tests.
+    struct SidecarFixtureFamily<'a> {
+        _copies: crate::shared::prefix::PrefixCopies<'a>,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Drop for SidecarFixtureFamily<'_> {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl PrefixFamily for SidecarFixtureFamily<'_> {
+        type Placement = Placed;
+        fn layout(&self) -> FamilyLayout {
+            FamilyLayout {
+                open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                page_rows: 64,
+                pages: 8,
+                page_bytes: 64,
+                mark_bytes: 0,
+                draft_bytes: 0,
+                rule: ReuseRule::EXACT,
+                mark_store: MarkStore::Arena,
+                page_owners: PageOwners::Uniform,
+                draft_page_bytes: 0,
+            }
+        }
+        fn pages<'p>(&self, p: &'p Placed) -> &'p [u32] { &p.pages }
+        fn commit_point(&self, placement: &Placed) -> usize { placement.len }
+        fn capture(&self, _: MarkSlot, _: &Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+        fn restore(&self, _: Option<MarkSlot>, _: &mut Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+        fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+        fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+        fn page_segments(&self, _: u32) -> Vec<DeviceRange> { Vec::new() }
+        fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+    }
+
+    struct SidecarFixtureBackend<'a> {
+        library: &'a NativeLibrary,
+        head: CuteafdDeviceBuffer,
+        stream: *mut std::ffi::c_void,
+        profile: RefCell<[f64; 2]>,
+        family_drops: Arc<std::sync::atomic::AtomicUsize>,
+        on_prefill: Box<dyn Fn() -> Result<()>>,
+        on_decode: Box<dyn Fn() -> Result<()>>,
+    }
+
+    const SIDECAR_VOCAB: usize = 256;
+
+    impl<'a> SidecarFixtureBackend<'a> {
+        fn write_logits(&self, count: usize) -> Result<DeviceLogits> {
+            let bytes: Vec<u8> = (0..count)
+                .flat_map(|i| {
+                    let top = (65 + i) % SIDECAR_VOCAB;
+                    (0..SIDECAR_VOCAB).map(move |v| if v == top { 10.0f32 } else { 0.0f32 })
+                })
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            self.library.copy_h2d(self.head, &bytes)?;
+            Ok(DeviceLogits {
+                ptr: self.head.ptr,
+                rows: count,
+                vocab: SIDECAR_VOCAB,
+                stride: SIDECAR_VOCAB,
+                stream: self.stream,
+                greedy: None,
+            })
+        }
+    }
+
+    impl<'a> Backend<'a> for SidecarFixtureBackend<'a> {
+        type Placement = Placed;
+        type Draft = Draft;
+        type History = ();
+        type Coordinates = ();
+        type Encoder = crate::shared::qwen::Encoder;
+        type Meta = ();
+        type Prefix = SidecarFixtureFamily<'a>;
+        fn geometry(&self) -> Geometry {
+            Geometry { family: "qwen4", vocab_size: SIDECAR_VOCAB, max_context: 256, slots: 4, prefill_rows: 64, decode_rows: 4 }
+        }
+        fn library(&self) -> &'a NativeLibrary { self.library }
+        fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+        fn prefix_cache(&self, _: &PrefixArgs, _: usize)
+            -> Result<(SidecarFixtureFamily<'a>, PrefixCache<HostCopyEngine<'a>, ()>)> {
+            let copies = crate::shared::prefix::PrefixCopies::new(
+                self.library,
+                vec![vec![crate::shared::prefix::Reader { device: 0, stream: self.stream }]],
+            )?;
+            let family = SidecarFixtureFamily { _copies: copies, drops: Arc::clone(&self.family_drops) };
+            let cache = PrefixCache::<HostCopyEngine<'a>>::new(
+                family.layout(),
+                PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+                None,
+            )?;
+            Ok((family, cache))
+        }
+        fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+            let keys = MediaKeys::new(&tokens, SIDECAR_VOCAB as u32, &[])?;
+            let media = RequestMedia::new(Vec::new(), 8, tokens.len())?;
+            Ok((Prompt { job, tokens, keys }, media, Vec::new()))
+        }
+        fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut cuteafd_engine::media::EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+        fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<()> { Ok(()) }
+        fn placement(&self, pages: Vec<u32>, slot: i32) -> Placed { Placed { len: 0, slot, pages } }
+        fn bind_request(&self, _: &mut Placed, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
+        fn history(&self, _: &Placed) {}
+        fn require_live(&self) -> Result<()> { Ok(()) }
+        fn log_table_stats(&self, _: &str) {}
+        fn prefill_device(&self, p: &mut Placed, tokens: &[u32], _: usize, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+            (self.on_prefill)()?;
+            p.len += tokens.len();
+            Ok(Some(self.write_logits(1)?))
+        }
+        fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: bool, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+            (self.on_decode)()?;
+            let count = sequences.len();
+            for (p, tokens) in sequences.iter_mut() {
+                p.len += tokens.len();
+            }
+            Ok(Some(self.write_logits(count)?))
+        }
+        fn score_device(&self, sequences: &mut [(&mut Placed, &[u32])], pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+            self.verify_device(sequences, false, pool)
+        }
+        fn prefill_draft(&self, _: &Placed, _: usize, _: &[u32], _: Option<u32>, _: &mut Draft) -> Result<()> { Ok(()) }
+        fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+        fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
+            crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
+        }
+        fn draft(&self, _: &mut [DraftSeq<'_, Placed, Draft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+            unreachable!()
+        }
+        fn accept(&self, _: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> { Ok(()) }
+    }
+
+    fn make_native_request(prompt: &str, max_tokens: usize)
+        -> (NativeRequest, mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let req = NativeRequest {
+            ignore_eos: false,
+            min_tokens: 0,
+            prefill_timing: None,
+            image_groups: Vec::new(),
+            prefix_cache_source: Default::default(),
+            finish_detail: Default::default(),
+            literal_spans: Vec::new(),
+            prompt: prompt.to_owned(),
+            constraint: None,
+            images: Vec::new(),
+            media: Vec::new(),
+            audio: Vec::new(),
+            max_tokens,
+            sampling: Default::default(),
+            stop_token_ids: Vec::new(),
+            events,
+            usage: None,
+            probe: None,
+        };
+        (req, rx)
+    }
+
+    /// Finding 3: when the paired primary `GpuTurn` closes mid-flight, every
+    /// in-flight sidecar request (already active decoding AND newly arriving at
+    /// admission/bind) receives a terminal `NativeFailure::Worker` event instead
+    /// of a bare channel close, and the scoped sidecar `EngineHealth` fails.
+    #[test]
+    fn sidecar_turn_close_mid_flight_delivers_worker_failure_to_all_in_flight_requests() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/sidecar-head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        let turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        // Drop the primary SchedulerTurn right after req1 finishes prefill (so req1 is
+        // in `active` and req2 arrives at admission/bind right as the turn closes!).
+        let close_primary = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(8);
+        let (req1, mut ev1) = make_native_request("a", 8);
+        let (req2, mut ev2) = make_native_request("b", 8);
+        tx.blocking_send(req1)?;
+        let tx_holder = Arc::new(Mutex::new(Some(tx)));
+        let tx_for_hook = Arc::clone(&tx_holder);
+        let req2_cell = Mutex::new(Some(req2));
+        let close_for_hook = Arc::clone(&close_primary);
+
+        let family_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = SidecarFixtureBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            family_drops: Arc::clone(&family_drops),
+            on_prefill: Box::new(|| Ok(())),
+            on_decode: Box::new(move || {
+                // While req1 is active and executing decode step 1 (holding MediaTurn),
+                // queue req2 and signal the primary thread to close SchedulerTurn. On the
+                // next loop iteration req1 remains in `active` while req2 becomes `ready`
+                // and hits the admission `acquire_sidecar_turn` failure.
+                if let Some(r2) = req2_cell.lock().unwrap().take() {
+                    if let Some(tx) = tx_for_hook.lock().unwrap().as_ref() {
+                        let _ = tx.try_send(r2);
+                    }
+                }
+                close_for_hook.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }),
+        };
+        let stats = Mutex::new(serde_json::Value::Null);
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        let health = crate::shared::api::EngineHealth::new();
+        let _health_guard = crate::shared::api::scope_engine_health(health.clone());
+        let _console_guard = console::scope_sidecar(Arc::new(console::EngineTotals::new()));
+        // Drive the primary SchedulerTurn in a scoped thread: offer() grants req1's
+        // admission/bind/prefill turns; once on_decode sets `close_primary`, the
+        // very next offer() returns with scheduler=true and drops SchedulerTurn so
+        // the sidecar's next acquire_sidecar_turn deterministically observes closed=true!
+        struct CloseDriverOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CloseDriverOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let result = std::thread::scope(|scope| {
+            let primary = turn.scheduler().unwrap();
+            let close_for_driver = Arc::clone(&close_primary);
+            let timed_out_for_driver = Arc::clone(&timed_out);
+            let tx_for_driver = Arc::clone(&tx_holder);
+            let driver = scope.spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    if close_for_driver.load(std::sync::atomic::Ordering::Acquire) {
+                        drop(primary);
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        timed_out_for_driver.store(true, std::sync::atomic::Ordering::Release);
+                        drop(primary);
+                        drop(tx_for_driver.lock().unwrap_or_else(|e| e.into_inner()).take());
+                        break;
+                    }
+                    let _ = primary.offer();
+                    std::thread::yield_now();
+                }
+            });
+            let _stop_driver = CloseDriverOnDrop(Arc::clone(&close_primary));
+            let res = schedule_sidecar(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                DraftLength::default(),
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(4),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                Some(Arc::clone(&turn)),
+                || Ok(()),
+            );
+            drop(_stop_driver);
+            driver.join().unwrap();
+            res
+        });
+        assert!(!timed_out.load(std::sync::atomic::Ordering::Acquire), "primary turn driver timed out");
+        assert!(result.is_err(), "closed paired GpuTurn must fail schedule_sidecar");
+        assert!(!health.is_healthy(), "scoped sidecar EngineHealth must record terminal failure");
+
+        let saw_worker_err = |ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>| -> bool {
+            let mut got_err = false;
+            while let Ok(item) = ev.try_recv() {
+                if let Err(NativeFailure::Worker(msg)) = item {
+                    assert!(msg.contains("paired primary GPU turn closed"), "unexpected error: {msg}");
+                    got_err = true;
+                }
+            }
+            got_err
+        };
+        assert!(saw_worker_err(&mut ev1), "active request must receive NativeFailure::Worker, not bare EOF");
+        assert!(saw_worker_err(&mut ev2), "in-flight arriving request must receive NativeFailure::Worker, not bare EOF");
+        // Finding 4: on this fault exit, TokenSelector + PrefixCopies were quarantined!
+        assert_eq!(family_drops.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(library.is_quarantined_after_failed_drain());
+        assert!(fixture.resident()?, "quarantined TokenSelector allocations must remain resident");
+        Ok(())
+    }
+
+    /// Finding 4: `schedule_sidecar` quarantines its own GPU owners (`TokenSelector`
+    /// device/pinned allocations and `Prefix`/`PrefixCopies`) on BOTH error and panic
+    /// unwind (zero `free_device_buffer` / `free_host_buffer` calls), and on clean TP2
+    /// exit acquires `GpuTurn::media()` before dropping them cleanly.
+    #[test]
+    fn sidecar_scheduler_quarantines_local_gpu_owners_on_panic_and_takes_turn_on_clean_exit() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        // 1. Panic unwind inside backend: TokenSelector and PrefixCopies are quarantined
+        //    with ZERO device/host frees!
+        {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.configure_memory(&library, 0, 1 << 30)?;
+            fixture.immediate_copies(&library)?;
+            let device = Device { library: &library, id: 0 };
+            let stream = Stream::new(device)?;
+            let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/panic-head"))?;
+            let (tx, mut rx) = mpsc::channel(4);
+            let (req, _ev) = make_native_request("a", 4);
+            tx.blocking_send(req)?;
+            let family_drops = Arc::new(AtomicUsize::new(0));
+            let backend = SidecarFixtureBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                family_drops: Arc::clone(&family_drops),
+                on_prefill: Box::new(|| panic!("injected sidecar panic")),
+                on_decode: Box::new(|| Ok(())),
+            };
+            let stats = Mutex::new(serde_json::Value::Null);
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(0),
+                crate::shared::qwen::Encoder::Off,
+                4,
+            );
+            let health = crate::shared::api::EngineHealth::new();
+            let _health_guard = crate::shared::api::scope_engine_health(health.clone());
+            let _console_guard = console::scope_sidecar(Arc::new(console::EngineTotals::new()));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                schedule_sidecar(
+                    &backend,
+                    dir.path(),
+                    &mut rx,
+                    &stats,
+                    4,
+                    Drafts::None,
+                    DraftLength::default(),
+                    vec![],
+                    DecodeShareArgs { decode_share: 0.2 },
+                    &PrefixArgs::sidecar_device_only(4),
+                    LoopAbortConfig::default(),
+                    SelectPlacement::Host,
+                    &mut media,
+                    None,
+                    None,
+                    || Ok(()),
+                )
+            }));
+            // Either caught by run_scheduler (Err) or unwound (Err panic): either way quarantined!
+            let failed = match res {
+                Ok(inner) => inner.is_err(),
+                Err(_) => true,
+            };
+            assert!(failed);
+            assert_eq!(
+                family_drops.load(Ordering::SeqCst),
+                0,
+                "family/PrefixCopies must be quarantined on panic"
+            );
+            assert!(
+                library.is_quarantined_after_failed_drain(),
+                "library must be marked quarantined before TokenSelector drops"
+            );
+            let events = fixture.events()?;
+            assert!(
+                !events.contains('d') && !events.contains('h'),
+                "no device/host frees may run during sidecar fault/panic teardown: events={events:?}"
+            );
+        }
+
+        // 2. Clean exit on TP2: TokenSelector and PrefixCopies WAIT for primary
+        //    SchedulerTurn::offer() before dropping, then release cleanly.
+        {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.configure_memory(&library, 0, 1 << 30)?;
+            fixture.immediate_copies(&library)?;
+            let turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+            let primary = turn.scheduler().unwrap();
+            let family_drops = Arc::new(AtomicUsize::new(0));
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(4);
+            // Close channel immediately so schedule_sidecar initializes and exits cleanly.
+            drop(tx);
+            let dir_path = dir.path().to_path_buf();
+            let turn_for_sidecar = Arc::clone(&turn);
+            let drops_for_sidecar = Arc::clone(&family_drops);
+            std::thread::scope(|scope| {
+                let primary = primary;
+                let handle = scope.spawn(|| -> Result<()> {
+                    let device = Device { library: &library, id: 0 };
+                    let stream = Stream::new(device)?;
+                    let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/clean-head"))?;
+                    let backend = SidecarFixtureBackend {
+                        library: &library,
+                        head: head.buffer,
+                        stream: stream.raw,
+                        profile: RefCell::new([0.0; 2]),
+                        family_drops: drops_for_sidecar,
+                        on_prefill: Box::new(|| Ok(())),
+                        on_decode: Box::new(|| Ok(())),
+                    };
+                    let stats = Mutex::new(serde_json::Value::Null);
+                    let mut media = MediaAdmission::new(
+                        cuteafd_engine::media::EmbeddingCache::new(0),
+                        crate::shared::qwen::Encoder::Off,
+                        4,
+                    );
+                    let health = crate::shared::api::EngineHealth::new();
+                    let _health_guard = crate::shared::api::scope_engine_health(health);
+                    let _console_guard = console::scope_sidecar(Arc::new(console::EngineTotals::new()));
+                    schedule_sidecar(
+                        &backend,
+                        &dir_path,
+                        &mut rx,
+                        &stats,
+                        4,
+                        Drafts::None,
+                        DraftLength::default(),
+                        vec![],
+                        DecodeShareArgs { decode_share: 0.2 },
+                        &PrefixArgs::sidecar_device_only(4),
+                        LoopAbortConfig::default(),
+                        SelectPlacement::Host,
+                        &mut media,
+                        None,
+                        Some(turn_for_sidecar),
+                        || Ok(()),
+                    )
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !turn.has_waiters() {
+                    assert!(
+                        !handle.is_finished() && std::time::Instant::now() < deadline,
+                        "sidecar exited or timed out before requesting its teardown turn"
+                    );
+                    std::thread::yield_now();
+                }
+                assert_eq!(
+                    family_drops.load(Ordering::SeqCst),
+                    0,
+                    "clean sidecar teardown must wait for primary SchedulerTurn::offer() before dropping GPU owners"
+                );
+                primary.offer().unwrap();
+                handle.join().unwrap().unwrap();
+            });
+            assert_eq!(family_drops.load(Ordering::SeqCst), 1);
+            assert!(!library.is_quarantined_after_failed_drain());
+        }
+
+        Ok(())
+    }
+
+    /// Review #4744 Important 2: when the paired turn closes while lanes are full,
+    /// jobs still buffered in `receive` (never popped by the admission loop) AND
+    /// prompts queued in `media` both receive `NativeFailure::Worker` instead of a
+    /// bare channel close, and `receive` is closed cleanly.
+    #[test]
+    fn sidecar_turn_close_fails_buffered_receive_and_media_queued_requests() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/buffered-head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        let turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let close_primary = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(8);
+        let (req1, mut ev1) = make_native_request("a", 8);
+        let (req_buffered, mut ev_buffered) = make_native_request("b", 8);
+        tx.blocking_send(req1)?;
+        tx.blocking_send(req_buffered)?;
+        let tx_holder = Arc::new(Mutex::new(Some(tx)));
+
+        // Pre-enqueue a vision prompt waiting on a stalled/slow encode in `media`.
+        let mut fake = cuteafd_engine::media::FakeEncoder::default();
+        fake.delay_polls = 1000;
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(64),
+            crate::shared::qwen::Encoder::Fixture(
+                fake,
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ),
+            4,
+        );
+        let (req_media, mut ev_media) = make_native_request("m", 4);
+        let img_key = cuteafd_core::media::ImageKey([7; 32]);
+        let media_tokens = vec![10u32, 11u32];
+        let media_span = cuteafd_engine::media::MediaSpan { start: 0, len: 2, key: img_key.into() };
+        let media_keys = MediaKeys::new(&media_tokens, SIDECAR_VOCAB as u32, &[media_span])?;
+        let req_media_desc = RequestMedia::new(vec![media_span], 2, 2)?;
+        let media_job = EncodeJob::image(img_key, [1, 2, 2], Arc::from([7u8; 12]), 2, 2);
+        media
+            .enqueue(MediaWaiter::new(
+                Prompt { job: req_media, tokens: media_tokens, keys: media_keys },
+                req_media_desc,
+                vec![media_job],
+                0,
+            )?)
+            .map_err(|(_, e)| anyhow::anyhow!("media enqueue failed: {e:?}"))?;
+
+        let close_for_hook = Arc::clone(&close_primary);
+        let family_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = SidecarFixtureBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            family_drops: Arc::clone(&family_drops),
+            on_prefill: Box::new(|| Ok(())),
+            on_decode: Box::new(move || {
+                // `max_sequences == 1` keeps `req1` as the sole admitted request, so
+                // `req_buffered` stays untouched inside `receive` and `req_media`
+                // stays pending inside `media` when the paired turn closes.
+                close_for_hook.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }),
+        };
+        let stats = Mutex::new(serde_json::Value::Null);
+        let health = crate::shared::api::EngineHealth::new();
+        let _health_guard = crate::shared::api::scope_engine_health(health.clone());
+        let _console_guard = console::scope_sidecar(Arc::new(console::EngineTotals::new()));
+        struct CloseDriverOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for CloseDriverOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let result = std::thread::scope(|scope| {
+            let primary = turn.scheduler().unwrap();
+            let close_for_driver = Arc::clone(&close_primary);
+            let timed_out_for_driver = Arc::clone(&timed_out);
+            let tx_for_driver = Arc::clone(&tx_holder);
+            let driver = scope.spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    if close_for_driver.load(std::sync::atomic::Ordering::Acquire) {
+                        drop(primary);
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        timed_out_for_driver.store(true, std::sync::atomic::Ordering::Release);
+                        drop(primary);
+                        drop(tx_for_driver.lock().unwrap_or_else(|e| e.into_inner()).take());
+                        break;
+                    }
+                    let _ = primary.offer();
+                    std::thread::yield_now();
+                }
+            });
+            let _stop_driver = CloseDriverOnDrop(Arc::clone(&close_primary));
+            let res = schedule_sidecar(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                1,
+                Drafts::None,
+                DraftLength::default(),
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(4),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                Some(Arc::clone(&turn)),
+                || Ok(()),
+            );
+            drop(_stop_driver);
+            driver.join().unwrap();
+            res
+        });
+        assert!(!timed_out.load(std::sync::atomic::Ordering::Acquire), "primary turn driver timed out");
+        assert!(result.is_err(), "closed paired GpuTurn must fail schedule_sidecar");
+        assert!(!health.is_healthy(), "scoped sidecar EngineHealth must record terminal failure");
+        assert!(
+            tx_holder.lock().unwrap().as_ref().is_some_and(mpsc::Sender::is_closed),
+            "terminal scheduler exit must close receive"
+        );
+        assert!(media.is_empty(), "terminal scheduler exit must drain media waiters");
+
+        let assert_worker_err = |label: &str, ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>| {
+            let mut got_err = false;
+            while let Ok(item) = ev.try_recv() {
+                if let Err(NativeFailure::Worker(msg)) = item {
+                    assert!(msg.contains("paired primary GPU turn closed"), "{label}: unexpected error: {msg}");
+                    got_err = true;
+                }
+            }
+            assert!(got_err, "{label} must receive NativeFailure::Worker, not bare EOF");
+        };
+        assert_worker_err("active request", &mut ev1);
+        assert_worker_err("receive-buffered request", &mut ev_buffered);
+        assert_worker_err("media-queued request", &mut ev_media);
+        Ok(())
+    }
+
+    /// Review #4750 Important 1: when a panic unwinds inside a prefill chunk
+    /// closure after `PrefillQueue` has popped the prompt into its round-local
+    /// collection, the outer fallback still delivers `NativeFailure::Worker`
+    /// (never a bare EOF) to that popped request as well as buffered `receive`
+    /// and `media`-queued requests, without double-notifying an already-retired
+    /// request.
+    #[test]
+    fn sidecar_prefill_chunk_panic_delivers_worker_failure_to_popped_request() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/panic-prefill-head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let (req_done, mut ev_done) = make_native_request("a", 1);
+        let (req_popped, mut ev_popped) = make_native_request("b", 4);
+        let (req_buffered, mut ev_buffered) = make_native_request("c", 4);
+        tx.blocking_send(req_done)?;
+
+        // Pre-enqueue a vision prompt waiting in `media`.
+        let mut fake = cuteafd_engine::media::FakeEncoder::default();
+        fake.delay_polls = 1000;
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(64),
+            crate::shared::qwen::Encoder::Fixture(
+                fake,
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ),
+            4,
+        );
+        let (req_media, mut ev_media) = make_native_request("m", 4);
+        let img_key = cuteafd_core::media::ImageKey([9; 32]);
+        let media_tokens = vec![10u32, 11u32];
+        let media_span = cuteafd_engine::media::MediaSpan { start: 0, len: 2, key: img_key.into() };
+        let media_keys = MediaKeys::new(&media_tokens, SIDECAR_VOCAB as u32, &[media_span])?;
+        let req_media_desc = RequestMedia::new(vec![media_span], 2, 2)?;
+        let media_job = EncodeJob::image(img_key, [1, 2, 2], Arc::from([9u8; 12]), 2, 2);
+        media
+            .enqueue(MediaWaiter::new(
+                Prompt { job: req_media, tokens: media_tokens, keys: media_keys },
+                req_media_desc,
+                vec![media_job],
+                0,
+            )?)
+            .map_err(|(_, e)| anyhow::anyhow!("media enqueue failed: {e:?}"))?;
+
+        let prefill_calls = Arc::new(AtomicUsize::new(0));
+        let prefill_calls_for_hook = Arc::clone(&prefill_calls);
+        let tx_for_hook = tx.clone();
+        let next_requests = Mutex::new(Some((req_popped, req_buffered)));
+        let family_drops = Arc::new(AtomicUsize::new(0));
+        let backend = SidecarFixtureBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            family_drops: Arc::clone(&family_drops),
+            on_prefill: Box::new(move || {
+                let call = prefill_calls_for_hook.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    // Request 0 finishes on its first token (`max_tokens = 1`) and
+                    // retires cleanly; queue req_popped + req_buffered for the next
+                    // iteration so req_popped enters `PrefillQueue` alone while
+                    // req_buffered stays in `receive`.
+                    if let Some((popped, buffered)) = next_requests.lock().unwrap().take() {
+                        tx_for_hook.try_send(popped).unwrap();
+                        tx_for_hook.try_send(buffered).unwrap();
+                    }
+                    Ok(())
+                } else {
+                    panic!("injected prefill chunk panic");
+                }
+            }),
+            on_decode: Box::new(|| Ok(())),
+        };
+        let stats = Mutex::new(serde_json::Value::Null);
+        let health = crate::shared::api::EngineHealth::new();
+        let _health_guard = crate::shared::api::scope_engine_health(health.clone());
+        let _console_guard = console::scope_sidecar(Arc::new(console::EngineTotals::new()));
+        let result = schedule_sidecar(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            1,
+            Drafts::None,
+            DraftLength::default(),
+            vec![],
+            DecodeShareArgs { decode_share: 0.2 },
+            &PrefixArgs::sidecar_device_only(4),
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            None,
+            || Ok(()),
+        );
+        let err = result.expect_err("panic inside prefill chunk must fail schedule_sidecar");
+        assert!(err.to_string().contains("scheduler panicked"), "unexpected error: {err:#}");
+        assert_eq!(prefill_calls.load(Ordering::SeqCst), 2, "expected req_done + req_popped prefill calls");
+        assert!(!health.is_healthy(), "scoped sidecar EngineHealth must record terminal failure");
+        assert!(tx.is_closed(), "terminal scheduler exit must close receive");
+        assert!(media.is_empty(), "terminal scheduler exit must drain media waiters");
+        assert_eq!(family_drops.load(Ordering::SeqCst), 0, "GPU owners must be quarantined on panic");
+        assert!(library.is_quarantined_after_failed_drain());
+
+        // Already-retired req_done received Finish and ZERO spurious Worker errors.
+        let mut done_finished = false;
+        let mut done_errors = 0usize;
+        while let Ok(item) = ev_done.try_recv() {
+            match item {
+                Ok(InferenceChunk::Finish { .. }) => done_finished = true,
+                Err(_) => done_errors += 1,
+                Ok(_) => {}
+            }
+        }
+        assert!(done_finished, "already-completed request must have received Finish");
+        assert_eq!(done_errors, 0, "retired request must never receive a post-Finish Worker error");
+
+        let assert_single_panic_err = |label: &str, expect_ready: bool, ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>| {
+            let mut saw_ready = false;
+            let mut err_count = 0usize;
+            while let Ok(item) = ev.try_recv() {
+                match item {
+                    Ok(InferenceChunk::Ready { .. }) => saw_ready = true,
+                    Err(NativeFailure::Worker(msg)) => {
+                        assert!(msg.contains("scheduler panicked"), "{label}: unexpected error: {msg}");
+                        err_count += 1;
+                    }
+                    Err(other) => panic!("{label}: unexpected failure variant: {other:?}"),
+                    Ok(_) => {}
+                }
+            }
+            if expect_ready {
+                assert!(saw_ready, "{label} must have reached Ready before PrefillQueue popped it");
+            }
+            assert_eq!(err_count, 1, "{label} must receive exactly one NativeFailure::Worker, not bare EOF or duplicates");
+            assert!(
+                matches!(ev.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+                "{label} channel must be closed after terminal Worker error"
+            );
+        };
+        assert_single_panic_err("popped prefill request", true, &mut ev_popped);
+        assert_single_panic_err("receive-buffered request", false, &mut ev_buffered);
+        assert_single_panic_err("media-queued request", false, &mut ev_media);
         Ok(())
     }
 }

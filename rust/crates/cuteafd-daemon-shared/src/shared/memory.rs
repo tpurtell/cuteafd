@@ -453,6 +453,11 @@ impl<'a> BlockingWait<'a> {
 
 impl Drop for BlockingWait<'_> {
     fn drop(&mut self) {
+        if self.library.is_quarantined_after_failed_drain() {
+            // Retain CUDA events on a quarantined library so teardown never
+            // synchronizes or touches the shared CUDA context after a fault.
+            return;
+        }
         for &(device, event) in &self.events {
             let previous = self.library.cuda_get_device();
             let _ = self.library.cuda_set_device(device);

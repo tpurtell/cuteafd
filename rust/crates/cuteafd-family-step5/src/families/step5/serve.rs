@@ -93,7 +93,7 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 0)]
     device: i32,
     #[arg(long)]
-    split_device: Option<i32>,
+    pub split_device: Option<i32>,
     /// Spark expert ranks; empty serves every routed layer on the RTX GPUs.
     #[arg(long, value_delimiter = ',')]
     peers: Vec<SocketAddr>,

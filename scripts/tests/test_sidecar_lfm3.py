@@ -342,6 +342,20 @@ def test_default_off_emits_zero_sidecar_flags(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     argv = _extract_serve_argv(result, "serve-glmf")
     assert not any(arg.startswith("--sidecar-lfm3") for arg in argv), argv
+    assert not any(arg.startswith("CUDA_MODULE_LOADING=") for arg in argv), argv
+
+    # Explicit SIDECAR_LFM3=off + CUDA_MODULE_LOADING=LAZY remains allowed and unchanged.
+    res_lazy = _family_launch_result(
+        tmp_path / "off-lazy",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\nSIDECAR_LFM3=off\nCUDA_MODULE_LOADING=LAZY\n",
+        physical_gpus=(0,),
+    )
+    assert res_lazy.returncode == 0, res_lazy.stderr
+    argv_lazy = _extract_serve_argv(res_lazy, "serve-glmf")
+    assert not any(arg.startswith("--sidecar-lfm3") for arg in argv_lazy), argv_lazy
+    assert "CUDA_MODULE_LOADING=LAZY" in argv_lazy, argv_lazy
 
 
 def test_opt_in_sidecar_forwards_unthrottled_flags_and_optional_chunk(tmp_path: Path) -> None:
@@ -368,6 +382,7 @@ def test_opt_in_sidecar_forwards_unthrottled_flags_and_optional_chunk(tmp_path: 
     assert argv[argv.index("--sidecar-lfm3-alias") + 1] == "lfm3,claude-haiku-*"
     assert "--sidecar-lfm3-prefill-rows" not in argv
     assert f"{snap}:{snap}:ro" in argv
+    assert "CUDA_MODULE_LOADING=EAGER" in argv, argv
 
     # 2. Explicit SIDECAR_LFM3_PREFILL_CHUNK forwards --sidecar-lfm3-prefill-rows
     res_chunk = _family_launch_result(
@@ -419,6 +434,7 @@ def test_opt_in_sidecar_v41_forwards_flags_and_changes_fingerprint(tmp_path: Pat
     assert off_res.returncode == 0, off_res.stderr
     off_argv = _extract_serve_argv(off_res, "serve-native")
     assert not any(a.startswith("--sidecar-lfm3") for a in off_argv)
+    assert not any(a.startswith("CUDA_MODULE_LOADING=") for a in off_argv)
 
     on_res = _family_launch_result(
         tmp_path / "v41-on",
@@ -435,10 +451,91 @@ def test_opt_in_sidecar_v41_forwards_flags_and_changes_fingerprint(tmp_path: Pat
     assert on_argv[on_argv.index("--sidecar-lfm3-pool-tokens") + 1] == "131072"
     assert on_argv[on_argv.index("--sidecar-lfm3-alias") + 1] == "lfm3,claude-haiku-*"
     assert "--sidecar-lfm3-prefill-rows" not in on_argv
+    assert "CUDA_MODULE_LOADING=EAGER" in on_argv, on_argv
+    # Spark workers must never inherit coordinator CUDA_MODULE_LOADING=EAGER.
+    # The env var must appear only once in the entire launch transcript (on the
+    # coordinator `docker run -d` line), never in any Spark worker SSH command.
+    assert on_res.stderr.count("CUDA_MODULE_LOADING=") == 1, on_res.stderr
+    assert any("bash -s --" in line for line in on_res.stderr.splitlines()), on_res.stderr
     # Changing SIDECAR_LFM3 must change the V4.1 container fingerprint label.
     off_fp = next(a for a in off_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
     on_fp = next(a for a in on_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
     assert off_fp != on_fp
+
+
+def test_opt_in_sidecar_auto_eager_and_refuses_explicit_lazy_across_families(tmp_path: Path) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    # 1. Explicit CUDA_MODULE_LOADING=LAZY + active sidecar fails closed on GLM Flash.
+    glmf_lazy = _family_launch_result(
+        tmp_path / "glmf-lazy",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            f"SIDECAR_LFM3={snap}\nCUDA_MODULE_LOADING=LAZY\n"
+        ),
+        physical_gpus=(0,),
+    )
+    assert glmf_lazy.returncode == 2, glmf_lazy.stderr
+    assert "CUDA_MODULE_LOADING=LAZY cannot be combined with SIDECAR_LFM3" in glmf_lazy.stderr
+    assert "CUDA_MODULE_LOADING=EAGER" in glmf_lazy.stderr
+    assert "docker run -d" not in glmf_lazy.stderr
+
+    # 2. Explicit CUDA_MODULE_LOADING=EAGER + active sidecar succeeds cleanly on GLM Flash.
+    glmf_eager = _family_launch_result(
+        tmp_path / "glmf-eager",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            f"SIDECAR_LFM3={snap}\nCUDA_MODULE_LOADING=EAGER\n"
+        ),
+        physical_gpus=(0,),
+    )
+    assert glmf_eager.returncode == 0, glmf_eager.stderr
+    glmf_eager_argv = _extract_serve_argv(glmf_eager, "serve-glmf")
+    assert glmf_eager_argv.count("CUDA_MODULE_LOADING=EAGER") == 1, glmf_eager_argv
+
+    # 3. Explicit CUDA_MODULE_LOADING=LAZY + active sidecar fails closed on V4.1.
+    sparks = "SPARK_COUNT=4\n" + "".join(
+        f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
+    )
+    v41_lazy = _family_launch_result(
+        tmp_path / "v41-lazy",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        f"MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nAUDIO=off\n{sparks}SIDECAR_LFM3={snap}\nCUDA_MODULE_LOADING=LAZY\n",
+        physical_gpus=(0, 1),
+        extra_args=("--wip", "sidecar"),
+    )
+    assert v41_lazy.returncode == 2, v41_lazy.stderr
+    assert "CUDA_MODULE_LOADING=LAZY cannot be combined with SIDECAR_LFM3" in v41_lazy.stderr
+    assert "CUDA_MODULE_LOADING=EAGER" in v41_lazy.stderr
+    assert "docker run -d" not in v41_lazy.stderr
+
+    # 4. Families without the CUDA_MODULE_LOADING config key still auto-enable EAGER
+    #    on the coordinator when SIDECAR_LFM3 is active, and stay unset when off.
+    qwen_off = _family_launch_result(
+        tmp_path / "qwen-off",
+        SPLIT_CONFIGS["qwen4"],
+        "test/qwen4",
+        "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n",
+        physical_gpus=(0,),
+    )
+    assert qwen_off.returncode == 0, qwen_off.stderr
+    qwen_off_argv = _extract_serve_argv(qwen_off, "serve-qwen4")
+    assert not any(a.startswith("CUDA_MODULE_LOADING=") for a in qwen_off_argv), qwen_off_argv
+
+    qwen_on = _family_launch_result(
+        tmp_path / "qwen-on",
+        SPLIT_CONFIGS["qwen4"],
+        "test/qwen4",
+        f"SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\nSIDECAR_LFM3={snap}\n",
+        physical_gpus=(0,),
+    )
+    assert qwen_on.returncode == 0, qwen_on.stderr
+    qwen_on_argv = _extract_serve_argv(qwen_on, "serve-qwen4")
+    assert "CUDA_MODULE_LOADING=EAGER" in qwen_on_argv, qwen_on_argv
 
 
 def test_opt_in_sidecar_refuses_when_primary_vram_headroom_is_insufficient(tmp_path: Path) -> None:

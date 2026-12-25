@@ -1184,6 +1184,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
     job: &NativeRequest,
     draft: Option<&mut DraftRuntime<'_, 'a, C>>,
     hold: &mut dyn FnMut() -> Result<()>,
+    turn: Option<&crate::shared::gpu_turn::SchedulerMedia<'_>>,
 ) -> Result<RetainedScores> {
     use prefill_target::{V41Prefill, V41PrefillStep, V41PrefillTimes};
     let PrefillShape { rows: chunk_rows, waves, .. } = shape;
@@ -1194,14 +1195,19 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
         let mut scores = None;
         let mut draft = draft;
         for (index, cold_step) in probe.spec.cold_steps.iter().enumerate() {
+            if let Some(turn) = turn { turn.offer(|| Ok(()))?; }
             let chunk = &tokens[previous..cold_step.end];
             if index == 0 {
                 let mut times = V41PrefillTimes::default();
                 let mut step = V41PrefillStep { lib, runtime, requests, prefill: &mut *prefill_slots, lease,
                     tokens: chunk, chunk_rows, waves, job,
                     draft: draft.as_deref_mut(), hold, times: &mut times, interleaved: false,
-                    last_inline_replay: None };
-                scores = Some(crate::shared::prefill_share::run_to_end(&mut step, &mut V41Prefill::new())?);
+                    last_inline_replay: None, turn };
+                scores = Some(crate::shared::prefill_share::run_to_end_yielding(
+                    &mut step,
+                    &mut V41Prefill::new(),
+                    || turn.map_or(Ok(()), |t| t.offer(|| Ok(()))),
+                )?);
             } else if cold_step.decode {
                 let (pass, transport) = decode_lane.as_mut()
                     .context("V4.1 cold replay decode steps need a decode lane")?;
@@ -1225,7 +1231,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
                 }
                 let (pass, transport) = prefill_slots.slot0();
                 scores = Some(prefill_continuation(lib, runtime, pass, requests, transport, lease,
-                    chunk, chunk_rows, job, draft.as_deref_mut(), hold)?);
+                    chunk, chunk_rows, job, draft.as_deref_mut(), hold, turn)?);
             }
             previous = cold_step.end;
         }
@@ -1233,8 +1239,12 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
     }
     let mut times = V41PrefillTimes::default();
     let mut step = V41PrefillStep { lib, runtime, requests, prefill: prefill_slots, lease, tokens, chunk_rows, waves,
-        job, draft, hold, times: &mut times, interleaved: false, last_inline_replay: None };
-    crate::shared::prefill_share::run_to_end(&mut step, &mut V41Prefill::new())
+        job, draft, hold, times: &mut times, interleaved: false, last_inline_replay: None, turn };
+    crate::shared::prefill_share::run_to_end_yielding(
+        &mut step,
+        &mut V41Prefill::new(),
+        || turn.map_or(Ok(()), |t| t.offer(|| Ok(()))),
+    )
 }
 
 /// Rows of a decode lane's private owners: the compiled cover of the widest
@@ -1426,7 +1436,8 @@ fn score<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a NativeLibrary, ru
     prefill_slots: &mut prefill_target::PrefillSlots<'a, P>,
     lease: crate::families::deepseek_v41::v41_backbone_cache::CacheLease,
     tokens: &[u32], from: usize, retained: Option<RetainedScores>, shape: PrefillShape, job: &NativeRequest,
-    mut draft: Option<&mut DraftRuntime<'_, 'a, C>>, hold: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    mut draft: Option<&mut DraftRuntime<'_, 'a, C>>, hold: &mut dyn FnMut() -> Result<()>,
+    turn: Option<&crate::shared::gpu_turn::SchedulerMedia<'_>>) -> Result<()> {
     let probe = job.probe.as_ref().context("scoring without a probe")?;
     let plan = ScoringPlan::for_probe(&probe.spec, shape.rows, super::graph_policy::max_decode_rows() as usize)?;
     ensure!((1..tokens.len()).contains(&from), "scoring needs at least two tokens");
@@ -1435,7 +1446,7 @@ fn score<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a NativeLibrary, ru
     let first = match retained {
         Some(scores) => scores,
         None => prefill(lib, runtime, requests, prefill_slots, Some((&mut *decode_pass, &mut *decode_transport)),
-            lease, &tokens[..from], shape, job, draft.as_deref_mut(), hold)?,
+            lease, &tokens[..from], shape, job, draft.as_deref_mut(), hold, turn)?,
     };
     let (slot_pass, slot_transport) = prefill_slots.slot0();
     let (pass, transport) = match plan.path {
@@ -1445,6 +1456,7 @@ fn score<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a NativeLibrary, ru
     probe.row(from, &first.logits()?);
     for step in plan.steps(from, tokens.len()) {
         scheduler::stall::tick();
+        if let Some(turn) = turn { turn.offer(|| Ok(()))?; }
         // The previous step committed: a drained boundary.
         ensure!(!job.events.is_closed(), ClientGone);
         let chunk = &tokens[step.clone()];
@@ -1695,14 +1707,17 @@ mod scoring_tests {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prefill_continuation<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a NativeLibrary, runtime: &tokio::runtime::Runtime,
     pass: &mut P, requests: &mut Requests<'a>, transport: &mut P::Transport,
     lease: crate::families::deepseek_v41::v41_backbone_cache::CacheLease, tokens: &[u32], chunk_rows: usize,
-    job: &NativeRequest, mut draft: Option<&mut DraftRuntime<'_, 'a, C>>, hold: &mut dyn FnMut() -> Result<()>) -> Result<RetainedScores> {
+    job: &NativeRequest, mut draft: Option<&mut DraftRuntime<'_, 'a, C>>, hold: &mut dyn FnMut() -> Result<()>,
+    turn: Option<&crate::shared::gpu_turn::SchedulerMedia<'_>>) -> Result<RetainedScores> {
     ensure!(!tokens.is_empty(), "prefix continuation has no uncached rows");
     let mut anchor = None;
     let count = tokens.len().div_ceil(chunk_rows);
     prefill_target::run_steps(&job.probe, || job.events.is_closed(), 0..tokens.len(), chunk_rows, |range| {
+        if let Some(turn) = turn { turn.offer(|| Ok(()))?; }
         let (index, chunk) = (range.start / chunk_rows, &tokens[range]);
         prefill_hold(hold);
         let started = Instant::now();

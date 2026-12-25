@@ -759,6 +759,10 @@ impl<'a> Engine<'a> {
         self.sealer.is_some()
     }
 
+    pub fn graphs_enabled(&self) -> bool {
+        self.graphs.is_some()
+    }
+
     pub fn enable_graphs(
         &mut self,
         policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
@@ -766,6 +770,38 @@ impl<'a> Engine<'a> {
         let graphs = Graphs::new(&self.resources.ranks, policy)?;
         self.resources.graphs = graphs;
         Ok(())
+    }
+
+    /// Run one side-effect-free 1-token eager decode step (all slot indices `-1`)
+    /// and drain every rank so all native kernels, logit-widen paths, and
+    /// library workspaces settle before readiness — including when decode graphs
+    /// (`--sidecar-lfm3-decode-graphs=false`) or `GRAPH_PREWARM=off` skip graph
+    /// capture.
+    pub fn warm_eager_step(&self) -> Result<()> {
+        let warm_tables = Tables {
+            decode: true,
+            positions: vec![-1],
+            full_slots: vec![-1],
+            ring_slots: vec![-1],
+            state_slots: vec![-1],
+            first: vec![0],
+            step_slots: vec![-1],
+            pages: vec![0],
+            table_stride: 0,
+        };
+        let _ = self.verify_and_head_with(
+            &warm_tables,
+            &[0],
+            &[],
+            None,
+            false,
+            0..1,
+            1,
+            "decode",
+            1,
+            1,
+        )?;
+        self.drain()
     }
 
     /// Capture every decode graph serving can replay at startup when `GRAPH_PREWARM=on`:
@@ -797,20 +833,7 @@ impl<'a> Engine<'a> {
             table_stride: stride,
         };
         // Pass 0 runs once eagerly so modules and cuBLAS workspaces settle before capture.
-        let warm_tables = make_tables(1, 0);
-        let _ = self.verify_and_head_with(
-            &warm_tables,
-            &[0],
-            &[],
-            None,
-            false,
-            0..1,
-            1,
-            "decode",
-            1,
-            1,
-        )?;
-        self.drain()?;
+        self.warm_eager_step()?;
 
         let plan = prewarm_geometries(
             decode_rows,

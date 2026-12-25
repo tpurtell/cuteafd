@@ -935,6 +935,42 @@ shared_sidecar_args() {
   sidecar_summary="$sidecar_model_id on logical GPU $sidecar_device (pool=$pool_tokens, max_concurrent=$max_concurrent, ~${est_mib} MiB in-process, ~${rem_mib} MiB primary KV headroom left)"
 }
 
+# CUDA_MODULE_LOADING (LAZY or EAGER; unset: the CUDA default, LAZY), coordinator
+# only. A lazily loaded kernel's first launch waits for the device to idle, which
+# never happens behind a stream wait only the engine thread releases (a cold 5090
+# card hung in a first-shape cuBLAS draft GEMM). EAGER loads every library kernel
+# at startup instead: about 17 s and 212 MiB more on an RTX 5090.
+# When an in-process sidecar (`SIDECAR_LFM3`) is enabled, unset automatically
+# defaults to EAGER so CUDA modules load before primary KV sizing and never
+# deadlock a live primary decode behind a stream wait; explicit LAZY fails closed.
+coordinator_module_loading_args=()
+shared_module_loading_args() {
+  local mode sidecar_spec sidecar_active=0
+  mode="$(get CUDA_MODULE_LOADING "")"
+  sidecar_spec="$(get SIDECAR_LFM3 "")"
+  [[ -n "$sidecar_spec" && "$sidecar_spec" != off ]] && sidecar_active=1
+  coordinator_module_loading_args=()
+  case "$mode" in
+    "")
+      if ((sidecar_active)); then
+        coordinator_module_loading_args=(-e "CUDA_MODULE_LOADING=EAGER")
+      fi
+      ;;
+    LAZY)
+      if ((sidecar_active)); then
+        release_die "CUDA_MODULE_LOADING=LAZY cannot be combined with SIDECAR_LFM3=$sidecar_spec: in-process sidecars require CUDA_MODULE_LOADING=EAGER so CUDA modules load before primary KV sizing and never deadlock a live primary decode behind a stream wait; unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER"
+      fi
+      coordinator_module_loading_args=(-e "CUDA_MODULE_LOADING=LAZY")
+      ;;
+    EAGER)
+      coordinator_module_loading_args=(-e "CUDA_MODULE_LOADING=EAGER")
+      ;;
+    *)
+      release_die "CUDA_MODULE_LOADING must be LAZY or EAGER"
+      ;;
+  esac
+}
+
 shared_surface_unqualified_work_warnings() {
   local container="$1" logs="" lines=""
   logs="$(docker logs "$container" 2>&1)" || return 0
@@ -1019,17 +1055,10 @@ case "${V41_FP8_HEAD:-}" in
     v41_fp8_head_args=(-e "CUTEAFD_V41_FP8_HEAD=$V41_FP8_HEAD") ;;
   *) release_die "V41_FP8_HEAD must be auto, off, draft, all or packed" ;;
 esac
-# CUDA_MODULE_LOADING (LAZY or EAGER; unset: the CUDA default, LAZY), coordinator
-# only (V4.1 here; GLM Flash at its coordinator launch below). A lazily loaded kernel's first launch waits for the device to idle, which
-# never happens behind a stream wait only the engine thread releases (a cold 5090
-# card hung in a first-shape cuBLAS draft GEMM). EAGER loads every library kernel
-# at startup instead: about 17 s and 212 MiB more on an RTX 5090.
-v41_module_loading_args=()
-case "$(get CUDA_MODULE_LOADING)" in
-  "") ;;
-  LAZY|EAGER) v41_module_loading_args=(-e "CUDA_MODULE_LOADING=$(get CUDA_MODULE_LOADING)") ;;
-  *) release_die "CUDA_MODULE_LOADING must be LAZY or EAGER" ;;
-esac
+# CUDA_MODULE_LOADING (LAZY or EAGER; unset defaults to EAGER when SIDECAR_LFM3 is
+# active, else the CUDA default LAZY), coordinator only.
+shared_module_loading_args
+v41_module_loading_args=(${coordinator_module_loading_args[@]+"${coordinator_module_loading_args[@]}"})
 # L2_PREFETCH (off, auto = 3/4 of the L2, or MiB; unset: off): one-lane decode and
 # verify passes pull the next layer's weights into L2 while each layer's routed
 # experts are on the Sparks (serve-native --l2-prefetch).
@@ -4126,6 +4155,7 @@ audio_encoder_hash=""
     fi
   done
   release_reject_unused_keys "$family" $(_family_allowed_keys "$family" "$detected_family")
+  shared_module_loading_args
   deployment_args=()
   deployment_peers=()
   for ((rank = 0; rank < available_sparks; rank++)); do
@@ -4974,14 +5004,9 @@ release_serving_docker_args
 release_coordinator_device_args "${coordinator_uuids[@]}"
 # Automatic context passes unchanged through planner and serve admission.
 context_args=(--max-context-tokens "$(get MAX_CONTEXT_TOKENS auto)")
-# CUDA_MODULE_LOADING (GLM Flash; LAZY or EAGER, unset: the CUDA default) reaches the
-# coordinator only, as for V4.1 above (family-keys.sh refuses it for other families).
-coordinator_module_loading_args=()
-case "$(get CUDA_MODULE_LOADING "")" in
-  "") ;;
-  LAZY|EAGER) coordinator_module_loading_args=(-e "CUDA_MODULE_LOADING=$(get CUDA_MODULE_LOADING)") ;;
-  *) release_die "CUDA_MODULE_LOADING must be LAZY or EAGER" ;;
-esac
+# `coordinator_module_loading_args` was resolved and validated by
+# `shared_module_loading_args` above (before restart/dry-run): reaches the
+# coordinator container only, auto-enabling EAGER whenever SIDECAR_LFM3 is active.
 release_managed_docker_labels "$instance" "$addr" "$port" "$generic_gpu_csv"
 docker run -d --cidfile "$generic_coordinator_cidfile" "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator_name" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" ${RELEASE_MANAGED_LABELS[@]+"${RELEASE_MANAGED_LABELS[@]}"} --network host --ipc host \
   --security-opt "seccomp=$repo_root/docker/seccomp-code-bench.json" \

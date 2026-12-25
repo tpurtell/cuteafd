@@ -859,10 +859,14 @@ fn schedule(
         engine.on(rank, || crate::shared::inventory::startup_probe(&loaded.library,
             &[loaded.library.cuda_get_device()?], "v4/ready", Default::default()))?;
     }
+    let gpu_turn = crate::shared::gpu_turn::process_paired_turn();
+    let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
+    let offer = || turn.offer(|| engine.require_live());
     ready();
     crate::shared::api::run_scheduler(|| {
     loop {
         engine.require_live()?;
+        offer()?;
         if let Some(reason) = cuteafd_transport::health::failure_reason() {
             anyhow::bail!("expert wire unavailable until restart: {reason}");
         }
@@ -878,7 +882,7 @@ fn schedule(
                         cache.tick();
                         publish(engine, stats, requests, generated_total, 0, 0, &cache, &reserve, 0);
                         console::gauges_now(|| console::Gauges::prefix_cache(&cache, 0, 0, 0));
-                        match crate::shared::phase_stats::GLOBAL.time_idle_wait(|| receive.blocking_recv()) {
+                        match crate::shared::phase_stats::GLOBAL.time_idle_wait(|| turn.receive(runtime, receive))? {
                             Some(job) => job,
                             None => return Ok(()),
                         }
@@ -967,6 +971,7 @@ fn schedule(
                 let scored = probe::score(&loaded.library, &job.probe, &tokens, from, chunk_limit, engine.verify_rows, probe::verify_rows(&job.probe), true, false,
                     &mut (&mut placement, &mut *transports),
                     |(placement, transports), chunk, rows, position| {
+                        offer()?;
                         if prefix_score_path(placement.len, chunk.len()) == probe::ScorePath::Decode {
                             Ok(Some(probe::ScoreLogits::Device(engine.verify_device(
                                 &mut [(&mut **placement, chunk)], transports, runtime)?)))
@@ -979,8 +984,16 @@ fn schedule(
                                 .map(probe::ScoreLogits::Device))
                         }
                     },
-                    |(placement, transports), chunk| engine.verify_device(&mut [(&mut **placement, chunk)], transports,
-                        runtime));
+                    |(placement, transports), chunk| {
+                        offer()?;
+                        engine.verify_device(&mut [(&mut **placement, chunk)], transports, runtime)
+                    });
+                if let Err(stall) = turn.check() {
+                    let error = anyhow::Error::from(stall);
+                    crate::shared::api::publish_scheduler_failure(&error);
+                    let _ = job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
+                    return Err(error);
+                }
                 match scored {
                     Ok(_) => { let _ = job.events.send(Ok(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length })); }
                     Err(error) => { let _ = job.events.send(Err(NativeFailure::Worker(format!("scoring: {error:#}")))); }
@@ -1023,11 +1036,15 @@ fn schedule(
             let caching = cache.enabled();
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.packed_limits();
-            let finished = prefills.round_steps(limits.rows, engine.verify_rows, &Default::default(),
+            let finished = prefills.round_steps(limits.rows, engine.verify_rows, turn.prefill_excluded(),
                 |group, next| engine.packed_plan(&group.iter().chain([next])
                     .filter_map(packed_chunk).collect::<Vec<_>>()).is_ok(),
                 |group| {
                     if group.len() > 1 {
+                        if let Err(error) = offer() {
+                            let reason = error.to_string();
+                            return group.iter_mut().map(|_| Err(anyhow::anyhow!(reason.clone()))).collect();
+                        }
                         return prefill_group(engine, loaded, &family, &mut cache, selector, transports, eos, group);
                     }
                     group.iter_mut().map(|p| {
@@ -1038,6 +1055,7 @@ fn schedule(
                             p.cancelled = true;
                             anyhow::bail!("client went away");
                         }
+                        offer()?;
                         let timer = Instant::now();
                         crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
                         let end = p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len());
@@ -1077,6 +1095,14 @@ fn schedule(
                         Ok(if p.placement.len == p.tokens.len() { Chunk::Done } else { Chunk::More })
                     }).collect()
                 });
+            if let Err(stall) = turn.check() {
+                let error = anyhow::Error::from(stall);
+                crate::shared::api::publish_scheduler_failure(&error);
+                for (prompt, _) in &finished {
+                    let _ = prompt.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
+                }
+                return Err(error);
+            }
             for (mut p, prefilled) in finished {
                 let (placement, resume) = (p.placement.clone(), p.resume);
                 if let Err(error) = &prefilled {
@@ -1182,6 +1208,7 @@ fn schedule(
             }
             continue;
         }
+        offer()?;
         let members = active.len() as u64;
         let prefill_waiting = !prefills.is_empty();
         let cycle = Instant::now();

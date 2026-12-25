@@ -99,6 +99,14 @@ pub(in crate::families::deepseek_v41::v41_native_serve) fn chunk<T, C, H: Host<T
     // Watchdog progress: a chunk (a call, or a whole prompt) completed.
     super::stall::tick();
     if matches!(outcome, Ok(None)) { return Ok(Chunk::More); }
+    if let Err(error) = &outcome {
+        if error.downcast_ref::<crate::shared::gpu_turn::MediaStalled>().is_some() {
+            // Fatal turn stall at a drained boundary: keep entry.request owned so the
+            // scheduler pushes it back for uniform exit cleanup without resetting links.
+            let Err(error) = outcome else { unreachable!() };
+            return Err(error);
+        }
+    }
     let request = entry.request.take().expect("checked above");
     entry.cursor = host.rest();
     match outcome {
@@ -421,5 +429,107 @@ mod tests {
         assert_eq!(host.admitted, [(11, 1)]);
         assert_eq!(host.resets, 0);
         assert!(host.log.borrow().is_empty(), "packed members make no call of their own");
+    }
+
+    /// Finding 2: between prefill chunks (both `share > 0` across prompt chunks and
+    /// `share == 0` inside whole-prompt `run_to_end_yielding`), offering `SchedulerMedia`
+    /// lets a co-resident sidecar take `GpuTurn::media()`, excludes the wait time from
+    /// `decode_seconds()`, and propagates `MediaStalled` without resetting links.
+    #[test]
+    fn prefill_round_offers_gpu_turn_between_chunks_for_shared_and_whole_and_excludes_wait() {
+        use crate::shared::gpu_turn::{GpuTurn, SchedulerMedia};
+        use crate::shared::prefill_share::run_to_end_yielding;
+        use std::sync::{Arc, mpsc};
+
+        // 1. Positive decode share: 2 prompts queued; sidecar waits before prompt 1's chunk
+        //    and acquires GpuTurn::media() between prompt 0 and prompt 1 without inflating debt.
+        let turn = Arc::new(GpuTurn::new());
+        let media = SchedulerMedia::new(Some(&turn)).unwrap();
+        let mut fake = host(0.5, 2752, 3);
+        let closed = Rc::default();
+        let mut q = queue(&mut fake, 0.5, &[20000, 20000], &closed);
+        let (sidecar_done_tx, sidecar_done_rx) = mpsc::channel();
+        let mut sidecar_handle: Option<std::thread::JoinHandle<()>> = None;
+        let mut chunks_seen = 0usize;
+        let finished = q.round_with(media.prefill_excluded(), &mut fake, |_, _| Ok(()), |host, entry| {
+            media.offer(|| Ok(()))?;
+            if chunks_seen == 0 {
+                // Queue a sidecar waiter after chunk 0 starts so the offer before chunk 1 yields.
+                let sidecar_turn = Arc::clone(&turn);
+                let tx = sidecar_done_tx.clone();
+                sidecar_handle = Some(std::thread::spawn(move || {
+                    let _guard = sidecar_turn.media();
+                    std::thread::sleep(Duration::from_millis(25));
+                    tx.send("sidecar-ran").unwrap();
+                }));
+                while !turn.has_waiters() { std::thread::yield_now(); }
+            }
+            chunks_seen += 1;
+            chunk(host, entry)
+        }).unwrap();
+        assert!(finished.is_empty());
+        assert_eq!(sidecar_done_rx.recv_timeout(Duration::from_secs(5)), Ok("sidecar-ran"));
+        sidecar_handle.unwrap().join().unwrap();
+        q.settle(true);
+        assert!(
+            q.decode_seconds() < 0.02,
+            "25ms sidecar wait must be excluded from decode_seconds(), got {}",
+            q.decode_seconds()
+        );
+
+        // 2. Share 0 whole-prompt path: run_to_end_yielding yields between units of one prompt.
+        let (whole_tx, whole_rx) = mpsc::channel();
+        let mut whole_driver = Driver {
+            tokens: 20000, rows: 2752, waves: 3, id: 7,
+            log: Rc::default(), sleep: Duration::ZERO,
+        };
+        let mut whole_cursor = Cursor::default();
+        let mut unit_yields = 0usize;
+        let whole_turn = Arc::clone(&turn);
+        let mut whole_sidecar: Option<std::thread::JoinHandle<()>> = None;
+        let out = run_to_end_yielding(&mut whole_driver, &mut whole_cursor, || {
+            unit_yields += 1;
+            if unit_yields == 1 {
+                let turn = Arc::clone(&whole_turn);
+                let tx = whole_tx.clone();
+                whole_sidecar = Some(std::thread::spawn(move || {
+                    let _guard = turn.media();
+                    tx.send("whole-sidecar-ran").unwrap();
+                }));
+                while !whole_turn.has_waiters() { std::thread::yield_now(); }
+            }
+            media.offer(|| Ok(()))
+        }).unwrap();
+        assert_eq!(out, 7);
+        assert!(unit_yields >= 1, "whole-prompt path yielded between units");
+        assert_eq!(whole_rx.recv_timeout(Duration::from_secs(5)), Ok("whole-sidecar-ran"));
+        whole_sidecar.unwrap().join().unwrap();
+        drop(media);
+
+        // 3. MediaStalled inside Host::run propagates out of queue::chunk without resetting links
+        //    and leaves entry.request intact for exit cleanup.
+        struct StallingHost(FakeHost);
+        impl Host<Prompt, Cursor> for StallingHost {
+            type Output = usize;
+            fn run(&mut self, _: &mut Prompt, _: &mut Cursor) -> Result<Option<usize>> {
+                Err(crate::shared::gpu_turn::media_stalled_for_test().into())
+            }
+            fn admit(&mut self, slot: usize, req: Prompt, out: usize) -> Result<()> { self.0.admit(slot, req, out) }
+            fn fail(&mut self, req: Prompt, err: anyhow::Error) -> Result<()> { self.0.fail(req, err) }
+            fn reset_links(&mut self) -> Result<()> { self.0.reset_links() }
+            fn closed(&self, req: &Prompt) -> bool { self.0.closed(req) }
+            fn take_stored(&mut self, req: &mut Prompt) -> Option<Result<usize>> { self.0.take_stored(req) }
+            fn mark_recovered(&mut self, req: &mut Prompt) -> bool { self.0.mark_recovered(req) }
+            fn rest(&self) -> Cursor { self.0.rest() }
+        }
+        let mut stalling = StallingHost(host(0.2, 2752, 3));
+        let mut sq = queue(&mut stalling.0, 0.2, &[900], &closed);
+        let mut entry = sq.drain().next().unwrap();
+        let Err(err) = chunk(&mut stalling, &mut entry) else {
+            panic!("MediaStalled must propagate as Err out of queue::chunk");
+        };
+        assert!(err.downcast_ref::<crate::shared::gpu_turn::MediaStalled>().is_some());
+        assert_eq!(stalling.0.resets, 0, "MediaStalled at drained boundary must not reset links");
+        assert!(entry.request.is_some(), "entry.request must stay owned for exit cleanup");
     }
 }
