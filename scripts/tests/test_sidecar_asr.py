@@ -980,10 +980,67 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
     assert "refusing to stop PeerSwarm-leased container" in rm_leased.stderr, rm_leased.stderr
     assert "phase0-tcp-expertd" not in rm_leased.stderr
 
-    # 2e. R5 Finding #3 + R6 Finding #2: `release_rm_remote_container_and_auth` MUST fail closed
-    #     (never running `docker rm -f`) if lease-label `docker inspect -f` fails (including when
-    #     Docker daemon becomes unavailable so both inspect AND `docker ps -a` fail!) OR returns
-    #     unexpected format, and return 0 ONLY when absence is positively confirmed!
+    # 2e. R5 Finding #3 + R6 Finding #2 + R7 Review #4829: `release_rm_remote_container_and_auth`
+    #     MUST fail closed (never running `docker rm -f`) when Docker daemon is unavailable from
+    #     the initial `docker container inspect` (in BOTH unmanaged and managed modes), when
+    #     lease-label `docker inspect -f` fails, OR when labels have unexpected format; and return
+    #     0 ONLY when absence is positively confirmed!
+    for managed_val in ("0", "1"):
+        rm_marker = tmp_path / f"rm-called-initial-down-m{managed_val}"
+        (fake_bin / "docker").write_text(
+            "#!/usr/bin/env bash\n"
+            f"if [[ \"$1\" == rm ]]; then touch {shlex.quote(str(rm_marker))}; exit 0; fi\n"
+            "echo 'Cannot connect to Docker daemon' >&2\n"
+            "exit 1\n"
+        )
+        (fake_bin / "docker").chmod(0o755)
+        down_env = {**teardown_env, "RELEASE_MANAGED_LEASE": managed_val}
+        rm_down = subprocess.run(
+            [
+                "bash", "-lc",
+                f"source {shlex.quote(str(COMMON))} && release_rm_remote_container_and_auth h0 cuteafd-spark-expert-h0-9100",
+            ],
+            capture_output=True,
+            text=True,
+            env=down_env,
+            timeout=30,
+        )
+        assert rm_down.returncode != 0, f"managed={managed_val}: {rm_down.stdout}{rm_down.stderr}"
+        assert "failed to inspect container" in rm_down.stderr, f"managed={managed_val}: {rm_down.stderr}"
+        assert not rm_marker.exists(), f"managed={managed_val}: docker rm ran when daemon unavailable!"
+
+    for case_name, initial_body in [
+        (
+            "initial_no_such_object",
+            "if [[ \"$1\" == container && \"$2\" == inspect ]]; then echo 'Error: No such object: cuteafd-spark-expert-h0-9100' >&2; exit 1; fi\n",
+        ),
+        (
+            "initial_ps_omits",
+            "if [[ \"$1\" == container && \"$2\" == inspect ]]; then echo 'generic inspect error' >&2; exit 1; fi\n"
+            "if [[ \"$1\" == ps ]]; then printf 'other-container\\n'; exit 0; fi\n",
+        ),
+    ]:
+        rm_marker = tmp_path / f"rm-called-{case_name}"
+        (fake_bin / "docker").write_text(
+            "#!/usr/bin/env bash\n"
+            + initial_body
+            + f"if [[ \"$1\" == rm ]]; then touch {shlex.quote(str(rm_marker))}; exit 0; fi\n"
+            "exit 0\n"
+        )
+        (fake_bin / "docker").chmod(0o755)
+        rm_ok = subprocess.run(
+            [
+                "bash", "-lc",
+                f"source {shlex.quote(str(COMMON))} && release_rm_remote_container_and_auth h0 cuteafd-spark-expert-h0-9100",
+            ],
+            capture_output=True,
+            text=True,
+            env=teardown_env,
+            timeout=30,
+        )
+        assert rm_ok.returncode == 0, f"{case_name}: {rm_ok.stdout}{rm_ok.stderr}"
+        assert not rm_marker.exists(), f"{case_name}: docker rm ran on absent container!"
+
     for case_name, inspect_body, expected_err in [
         (
             "inspect_fail_still_listed",

@@ -2992,16 +2992,34 @@ set -euo pipefail
 host="$1"
 container="$2"
 managed="${3:-0}"
-if ! docker container inspect "$container" >/dev/null 2>&1; then
-  exit 0
+is_confirmed_absent() {
+  local err="$1"
+  if [[ "$err" == *"No such object"* || "$err" == *"No such container"* ]]; then
+    return 0
+  fi
+  local listed="" grep_rc=0
+  if listed="$(docker ps -a --format '{{.Names}}' 2>/dev/null)"; then
+    if grep -Fqx -- "$container" <<<"$listed"; then
+      return 1
+    else
+      grep_rc=$?
+      if ((grep_rc == 1)); then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+if ! inspect_out="$(docker container inspect "$container" 2>&1)"; then
+  if is_confirmed_absent "$inspect_out"; then
+    exit 0
+  fi
+  echo "  $host: refusing to remove $container: failed to inspect container${inspect_out:+ ($inspect_out)}" >&2
+  exit 1
 fi
 if ((!managed)); then
   if ! meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.peerswarm.spark_host"}}' "$container" 2>&1)"; then
-    # Return 0 ONLY when absence is positively confirmed (never when Docker is unavailable).
-    if [[ "$meta" == *"No such object"* || "$meta" == *"No such container"* ]]; then
-      exit 0
-    fi
-    if listed="$(docker ps -a --format '{{.Names}}' 2>/dev/null)" && ! grep -Fqx -- "$container" <<<"$listed"; then
+    if is_confirmed_absent "$meta"; then
       exit 0
     fi
     echo "  $host: refusing to remove $container: failed to inspect PeerSwarm lease labels${meta:+ ($meta)}" >&2
