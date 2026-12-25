@@ -187,13 +187,17 @@ class _Workspace:
         fused = self.fused[:count]
         torch.mm(chunk, self._gate_up.T, out=fused)
         gate, up = fused.chunk(2, dim=-1)
-        # The deployed order: SiLU first, then the limit on both factors.
+        self._limited(gate, up, limit)
+        torch.mul(gate, up, out=self.activated[:count])
+        return self.activated[:count]
+
+    @staticmethod
+    def _limited(gate, up, limit):
+        """SiLU of ``gate`` and the limit on both factors, in place. The deployed order: SiLU first."""
         F.silu(gate, inplace=True)
         if limit is not None:
             gate.clamp_(max=limit)
             up.clamp_(min=-limit, max=limit)
-        torch.mul(gate, up, out=self.activated[:count])
-        return self.activated[:count]
 
     def down(self, weights):
         if self._down is not weights["down_proj"]:
