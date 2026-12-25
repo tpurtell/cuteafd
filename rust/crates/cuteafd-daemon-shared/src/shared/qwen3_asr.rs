@@ -1003,6 +1003,7 @@ pub async fn spawn_in_process_asr_sidecar(
                 &packed.audio_weights,
                 MediaTags::new("sidecar/qwen3-asr"),
             )?;
+            let tied_lm_head = packed.tied_lm_head;
             let mut dec_rt = NativeQwen3AsrDecoder::load(
                 &boot.native_lib,
                 &packed.decoder_spec,
@@ -1010,6 +1011,9 @@ pub async fn spawn_in_process_asr_sidecar(
                 dec_req.total_bytes()?,
                 &packed.decoder_weights,
             )?;
+            // Release ~1.5 GiB packed host staging buffers immediately after GPU upload
+            // (critical on both RTX host RAM and unified-memory GB10 Sparks).
+            drop(packed);
 
             let audio_ledger = audio_rt.ledger()?;
             let dec_ledger = dec_rt.ledger()?;
@@ -1022,7 +1026,7 @@ pub async fn spawn_in_process_asr_sidecar(
             tracing::info!(
                 model = %boot.model_id,
                 device = boot.device,
-                tied_weights = packed.tied_lm_head,
+                tied_weights = tied_lm_head,
                 pool_tokens = accounting.pool_tokens,
                 weights_bytes = accounting.weights_bytes,
                 kv_bytes = accounting.kv_bytes,
