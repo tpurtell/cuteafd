@@ -51,6 +51,7 @@ impl GlmTokenIds {
 #[derive(Debug)]
 pub struct GlmEncoding {
     template: ChatTemplate,
+    pub(crate) tool_references: bool,
     tokens: GlmTokenIds,
     thinking_off: GlmThinkingOff,
     template_provenance: Option<GlmTemplateProvenance>,
@@ -69,8 +70,10 @@ pub struct GlmTemplateProvenance {
 
 impl GlmEncoding {
     pub fn new(template_source: impl Into<String>, tokens: GlmTokenIds) -> Result<Self> {
+        let template_source = template_source.into();
+        let tool_references = template_source.contains("macro tool_references_to_response(");
         let template = ChatTemplate::new(template_source).context("compile GLM chat template")?;
-        Ok(Self { template, tokens, thinking_off: GlmThinkingOff::default(), template_provenance: None })
+        Ok(Self { template, tool_references, tokens, thinking_off: GlmThinkingOff::default(), template_provenance: None })
     }
 
     /// Render requests that turn thinking off as `off` (default: Low effort).

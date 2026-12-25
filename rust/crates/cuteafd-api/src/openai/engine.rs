@@ -106,7 +106,7 @@ impl Engine {
 
     /// The Chat Completions body for `turn`, as `/v1/chat/completions` would receive it.
     pub fn chat_body(&self, turn: &TurnRequest) -> Result<Value, GatewayError> {
-        chat_body_with(turn, self.profile(), &ToolNames::new(turn), self.systems)
+        chat_body_with(turn, self.profile(), &ToolNames::new(turn), self.systems, false)
     }
 }
 
@@ -133,7 +133,7 @@ fn image_url(source: &ImageSource) -> String {
 /// else a part list, so each family's chat conversion joins parts by its own
 /// rule (DeepSeek's recipe joins text parts with a blank line) exactly as
 /// for a chat client sending the same parts.
-fn content(content: &[Part], role: &str, names: &ToolNames) -> Result<Value, GatewayError> {
+fn content(content: &[Part], role: &str, names: &ToolNames, late: bool) -> Result<Value, GatewayError> {
     match content {
         [] => return Ok(Value::String(String::new())),
         [Part::Text { text }] => return Ok(Value::String(text.clone())),
@@ -152,8 +152,13 @@ fn content(content: &[Part], role: &str, names: &ToolNames) -> Result<Value, Gat
                 let (format, data) = if format == "pcm16" { ("wav".to_owned(), pcm16_wav(data)?) } else { (format.clone(), data.clone()) };
                 json!({"type":"input_audio","input_audio":{"format":format,"data":data}})
             }
-            Part::ToolAdded { tool } => json!({"type":"text","text":
-                format!("Tool \"{}\" is now available. Its definition:\n{}\n", names.wire(&tool.name), function_tool(tool, names))}),
+            Part::ToolAdded { tool } => {
+                let definition = function_tool(tool, names);
+                let mut part = json!({"type":"text","text":
+                    format!("Tool \"{}\" is now available. Its definition:\n{}\n", names.wire(&tool.name), definition)});
+                if late { part["cuteafd_definition"] = definition; }
+                part
+            }
             Part::ToolRemoved { name } => json!({"type":"text","text":
                 format!("Tool \"{}\" is no longer available.\n", names.wire(name))}),
             Part::File { name, .. } => return Err(GatewayError::unsupported(format!(
@@ -307,10 +312,10 @@ fn head_tools(turn: &TurnRequest, names: &ToolNames) -> Option<Value> {
 
 /// Map `turn` onto a Chat Completions request body for `profile`.
 pub(crate) fn chat_body(turn: &TurnRequest, profile: &ModelProfile) -> Result<Value, GatewayError> {
-    chat_body_with(turn, profile, &ToolNames::new(turn), system_placement(profile))
+    chat_body_with(turn, profile, &ToolNames::new(turn), system_placement(profile), false)
 }
 
-fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames, systems: SystemPlacement) -> Result<Value, GatewayError> {
+fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames, systems: SystemPlacement, late: bool) -> Result<Value, GatewayError> {
     if turn.modalities.audio_out {
         return Err(GatewayError::unsupported("audio output needs a speech synthesizer; this server has none").with_param("modalities"));
     }
@@ -342,13 +347,13 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     for item in &turn.items {
         match item {
             Item::Message { role: Role::System, content: parts } => {
-                messages.push(json!({"role":"system","content":content(parts, "system", names)?}));
+                messages.push(json!({"role":"system","content":content(parts, "system", names, late)?}));
             }
             Item::Message { role: Role::User, content: parts } => {
-                messages.push(json!({"role":"user","content":content(parts, "user", names)?}));
+                messages.push(json!({"role":"user","content":content(parts, "user", names, false)?}));
             }
             Item::Message { role: Role::Assistant, content: parts } => {
-                let added = content(parts, "assistant", names)?;
+                let added = content(parts, "assistant", names, false)?;
                 let message = current(&mut messages);
                 // The chat path joins parts by the family's rule and decides
                 // whether the family can carry assistant media.
@@ -374,7 +379,7 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
                 server_calls.push((id.clone(), input.clone()));
             }
             Item::ToolResult { call_id, content: parts, is_error } => {
-                let mut body = content(parts, "tool", names)?;
+                let mut body = content(parts, "tool", names, late && !*is_error)?;
                 // Chat has no error flag on tool results; the text says so.
                 if *is_error {
                     match &mut body {
@@ -504,8 +509,10 @@ impl Engine {
     fn built(&self, turn: &TurnRequest, names: &ToolNames, receipt: Option<super::Receipt>) -> Result<super::Built, GatewayError> {
         // The native chat builder is the authority for supported formats,
         // schema validity, tool selection and per-request grammar construction.
-        let body = chat_body_with(turn, self.profile(), names, self.systems)?;
-        super::build_with_receipt(self.profile(), self.limits(), &HeaderMap::new(), body, head_tools(turn, names), receipt).map_err(rejection)
+        let late = turn.declared_names.is_some() && !matches!(turn.tool_choice, ToolChoice::Named { .. } | ToolChoice::None)
+            && late_tools::supported(&self.profile().encoding);
+        let body = chat_body_with(turn, self.profile(), names, self.systems, late)?;
+        super::build_with_receipt(self.profile(), self.limits(), &HeaderMap::new(), body, head_tools(turn, names), late, receipt).map_err(rejection)
     }
 }
 
@@ -663,3 +670,5 @@ pub(crate) fn backend(state: NativeState, snapshot: Option<std::path::PathBuf>) 
 
 #[cfg(test)]
 mod tests;
+
+pub(super) mod late_tools;

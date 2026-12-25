@@ -1108,7 +1108,7 @@ impl Built {
 /// free of side effects except claiming a benchmark probe.
 pub(crate) fn build(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, body: Value)
     -> Result<Built, Rejection> {
-    build_with_receipt(profile, limits, headers, body, None, None)
+    build_with_receipt(profile, limits, headers, body, None, false, None)
 }
 
 /// Where a request body holds the tools its prompt head defines, while they
@@ -1118,7 +1118,7 @@ const HEAD_TOOLS: &str = "cuteafd_head_tools";
 /// `head_tools`, when given, is what the head of the prompt defines in place of
 /// the body's `tools`; parsers and grammars follow `tools`.
 fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &axum::http::HeaderMap, mut body: Value,
-    head_tools: Option<Value>, receipt: Option<Receipt>) -> Result<Built, Rejection> {
+    head_tools: Option<Value>, late: bool, receipt: Option<Receipt>) -> Result<Built, Rejection> {
     if let Some(fields) = body.as_object_mut() {
         fields.remove(HEAD_TOOLS);
         fields.extend(head_tools.map(|tools| (HEAD_TOOLS.to_owned(), tools)));
@@ -1164,7 +1164,7 @@ fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &ax
     let v41_isolated = matches!(profile.encoding, ModelEncoding::DeepseekV41)
         && profile.v41_turns.isolates_control_tokens();
     let mut shield = literals::Shield::new(&body);
-    build_shielded(profile, limits, probe, body, v41_isolated, &mut shield, receipt).map_err(|mut err| {
+    build_shielded(profile, limits, probe, body, v41_isolated, late, &mut shield, receipt).map_err(|mut err| {
         err.message = shield.unescape(&err.message);
         err
     })
@@ -1184,6 +1184,7 @@ fn build_shielded(
     probe: Option<Arc<probe::Probe>>,
     mut body: Value,
     v41_isolated: bool,
+    late: bool,
     shield: &mut literals::Shield,
     receipt: Option<Receipt>,
 ) -> Result<Built, Rejection> {
@@ -1532,9 +1533,18 @@ fn build_shielded(
     };
     let prompt_tools_offered = !prompt_tools.is_empty()
         && converted.conversation.tool_choice != deepseek_recipe_core::tools::ToolChoice::None;
-    let prompt_tool_names: Vec<String> = prompt_tools.iter().map(|tool| {
+    let mut prompt_tool_names: Vec<String> = prompt_tools.iter().map(|tool| {
         if prompt_tools_shielded { shield.literal(&tool.name, &profile.literal_tokens) } else { tool.name.clone() }
     }).collect();
+    if let Some((_, raw, _)) = &mut glm_request {
+        if late {
+            engine::late_tools::apply(&profile.encoding, raw, &mut prompt_tool_names);
+        } else if matches!(&profile.encoding, ModelEncoding::Qwen(enc) if enc.message_tools) {
+            for message in raw["messages"].as_array_mut().into_iter().flatten() {
+                if let Some(fields) = message.as_object_mut() { fields.remove("cuteafd_message_tools"); }
+            }
+        }
+    }
     let prompt_selected_name = selection.name().map(|name| {
         if prompt_tools_shielded { shield.literal(name, &profile.literal_tokens) } else { name.to_owned() }
     });
@@ -2241,7 +2251,7 @@ async fn chat(ChatReceipt(receipt): ChatReceipt, State(state): State<NativeState
             usage.cache_session(key);
         }
     }
-    let built = match build_with_receipt(&state.profile, state.limits, &headers, body, None, receipt) {
+    let built = match build_with_receipt(&state.profile, state.limits, &headers, body, None, false, receipt) {
         Ok(built) => built,
         Err(rejection) => return rejection.into_response(),
     };

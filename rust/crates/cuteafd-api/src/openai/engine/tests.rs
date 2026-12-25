@@ -2558,9 +2558,29 @@ fn deferred_requests(mark: bool) -> [Value; 3] {
         weather, {"name":"unloaded","description":"Never loaded.","input_schema":{"type":"object"},"defer_loading":true}]}))
 }
 
+fn late_tool_profiles() -> Vec<ModelProfile> {
+    use crate::openai::chat::{lfm3, ling3};
+    let mut profiles = structured_profiles();
+    profiles.extend([
+        ModelProfile::new("test-ling3", ModelEncoding::Ling3(Arc::new(ling3::tests::encoding()))),
+        ModelProfile::new("test-mimo", ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::new(
+            include_str!("../fixtures/mimo_v26.jinja"), qwen4::QwenTokenIds::qwen38()).unwrap()))),
+        ModelProfile::new("test-lfm3", ModelEncoding::Lfm3(Arc::new(lfm3::Lfm3Encoding::new(
+            include_str!("../chat/lfm3/fixtures/chat_template.jinja"), lfm3::Lfm3TokenIds::lfm3(), Some("<|startoftext|>".into())).unwrap()))),
+    ]);
+    for (id, source) in [
+        ("test-glm53", include_str!("../chat/glm5/fixtures/glm53_zai.jinja")),
+        ("test-glm53flash", include_str!("../fixtures/glm53_flash.jinja")),
+        ("test-glm54", include_str!("../chat/glm5/fixtures/glm54_zai.jinja")),
+    ] {
+        profiles.push(ModelProfile::new(id, ModelEncoding::Glm(Arc::new(glm5::GlmEncoding::new(source, glm5::GlmTokenIds::glm5()).unwrap()))));
+    }
+    profiles
+}
+
 #[tokio::test]
 async fn a_loaded_tool_leaves_the_prompt_before_it_unchanged_for_every_family() {
-    for profile in structured_profiles() {
+    for profile in late_tool_profiles() {
         let id = profile.id.clone();
         let (app, worker) = serve(profile, None, vec![], false);
         let marked = deferred_requests(true);
@@ -2582,7 +2602,15 @@ async fn a_loaded_tool_leaves_the_prompt_before_it_unchanged_for_every_family() 
         assert!(loaded.starts_with(&searching[..head]), "{id}: {loaded}");
         assert_eq!(loaded.matches("City weather.").count(), 1, "{id}: {loaded}");
         let defined = loaded.find("City weather.").unwrap();
-        assert!(defined > loaded.rfind("is now available. Its definition:").unwrap_or(usize::MAX), "{id}: {loaded}");
+        let marker = match id.as_str() {
+            "test-kimi" => "## New Tools Available",
+            "test-mimo" => "<|im_start|>system\nYou are provided with the following tools:",
+            "test-hy4" => "<tool_response:opensource>Tool \"weather\" is now available. Its definition:\n",
+            "test-lfm3" => "<additional_tools>\n",
+            id if id.starts_with("test-glm") => "<tool_response><tools>\n",
+            _ => "is now available. Its definition:",
+        };
+        assert!(loaded[head..defined].contains(marker), "{id}: {loaded}");
         let end = loaded.find("Tool loaded.").expect("text after the result") + "Tool loaded.".len();
         assert!(called.starts_with(&loaded[..end]), "{id}: {called}");
         assert_eq!((loaded, called), (loaded_unmarked, called_unmarked), "{id}");
@@ -2605,7 +2633,7 @@ async fn a_loaded_tool_leaves_the_prompt_before_it_unchanged_for_every_family() 
 
 #[tokio::test]
 async fn a_removed_tool_stays_in_the_prompt_head_but_not_in_the_grammar() {
-    for profile in structured_profiles() {
+    for profile in late_tool_profiles() {
         let id = profile.id.clone();
         let (app, worker) = serve(profile, None, vec![], false);
         let change = |kind: &str| json!({"type":kind,"tool":{"type":"tool_reference","name":"weather"}});
@@ -2620,9 +2648,91 @@ async fn a_removed_tool_stays_in_the_prompt_head_but_not_in_the_grammar() {
         assert!(prompts[0].contains("City weather."), "{id}");
         for prompt in &prompts[1..] { assert!(prompt.starts_with(&prompts[0][..head]), "{id}: {prompt}"); }
         assert!(prompts[1].contains("Tool \"weather\" is no longer available."), "{id}: {}", prompts[1]);
-        assert!(prompts[2].contains("Tool \"weather\" is now available."), "{id}: {}", prompts[2]);
+        let addition = match id.as_str() {
+            "test-kimi" => "## New Tools Available",
+            "test-mimo" => "<|im_start|>system\nYou are provided with the following tools:",
+            _ => "Tool \"weather\" is now available.",
+        };
+        assert!(prompts[2][head..].contains(addition), "{id}: {}", prompts[2]);
         assert!(!constraints[1].as_ref().is_some_and(|c| c.0.contains("weather")), "{id}");
         assert_eq!(constraints[0], constraints[2], "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_loaded_tool_keeps_its_original_definition_after_removal_or_replacement() {
+    for profile in late_tool_profiles().into_iter().filter(|p| late_tools::supported(&p.encoding) || p.id == "test-hy4") {
+        let id = profile.id.clone();
+        let (app, worker) = serve(profile, None, vec![], false);
+        let mut request = deferred_requests(true)[1].clone();
+        let mut second_call = request["messages"][1].clone();
+        second_call["content"][0]["id"] = json!("second");
+        let mut second_result = request["messages"][2].clone();
+        second_result["content"][0]["tool_use_id"] = json!("second");
+        let remove = json!({"role":"system","content":[{"type":"tool_removal",
+            "tool":{"type":"tool_reference","name":"weather"}}]});
+        let replace = json!({"role":"system","content":[{"type":"tool_addition","tool":{
+            "type":"tool_definition","definition":{"name":"weather","description":"New forecast.","strict":true,
+            "input_schema":{"type":"object","properties":{},"additionalProperties":false},"defer_loading":true}}}]});
+        for extra in [vec![], vec![remove], vec![replace, second_call, second_result]] {
+            request["messages"].as_array_mut().unwrap().extend(extra);
+            let (status, text) = post(&app, "/v1/messages", request.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{id}: {text}");
+        }
+        let prompts = worker.prompts.lock().unwrap();
+        let end = prompts[0].find("Tool loaded.").unwrap() + "Tool loaded.".len();
+        for prompt in &prompts[1..] {
+            assert!(prompt.starts_with(&prompts[0][..end]), "{id}: {prompt}");
+            assert_eq!(prompt.matches("City weather.").count(), 1, "{id}: {prompt}");
+        }
+        let suffix = &prompts[2][end..];
+        assert_eq!(suffix.matches("New forecast.").count(), 1, "{id}: {suffix}");
+        assert_eq!(suffix.contains("is now available."), id.starts_with("test-glm") || matches!(id.as_str(), "test-lfm3" | "test-hy4"), "{id}: {suffix}");
+        let constraints = worker.constraints.lock().unwrap();
+        assert!(!constraints[1].as_ref().is_some_and(|c| c.0.contains("weather")), "{id}");
+        assert!(constraints[2].as_ref().is_some_and(|c| c.0.contains("weather")), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_loaded_tool_does_not_split_parallel_results_or_lose_text() {
+    for profile in late_tool_profiles().into_iter().filter(|p| late_tools::supported(&p.encoding) || p.id == "test-hy4") {
+        let id = profile.id.clone();
+        let (app, worker) = serve(profile, None, vec![], false);
+        let mut request = deferred_requests(true)[1].clone();
+        request["messages"][1]["content"].as_array_mut().unwrap().push(
+            json!({"type":"tool_use","id":"parallel","name":"find","input":{"query":"other"}}));
+        let results = request["messages"][2]["content"].as_array_mut().unwrap();
+        results[0]["content"].as_array_mut().unwrap().push(json!({"type":"text","text":"Found it."}));
+        results.insert(1, json!({"type":"tool_result","tool_use_id":"parallel","content":"No matches."}));
+        let glm = id.starts_with("test-glm");
+        let mut requests = vec![request.clone()];
+        if glm {
+            request["messages"][2]["content"].as_array_mut().unwrap().swap(0, 1);
+            requests.push(request.clone());
+            request["messages"].as_array_mut().unwrap().extend_from_slice(&deferred_requests(true)[2]["messages"].as_array().unwrap()[3..]);
+            requests.push(request);
+        }
+        for body in requests {
+            let (status, text) = post(&app, "/v1/messages", body).await;
+            assert_eq!(status, StatusCode::OK, "{id}: {text}");
+        }
+        let prompts = worker.prompts.lock().unwrap();
+        let prompt = &prompts[0];
+        if glm {
+            assert_eq!(prompt, &prompts[1], "{id}: reversed parallel results");
+            assert!(prompt.find("City weather.").unwrap() < prompt.find("Found it.").unwrap());
+            assert!(prompt.find("Found it.").unwrap() < prompt.find("No matches.").unwrap());
+            let end = prompt.find("Tool loaded.").unwrap() + "Tool loaded.".len();
+            assert!(prompts[2].starts_with(&prompt[..end]), "{id}: {}", prompts[2]);
+        }
+        for expected in ["Found it.", "No matches.", "City weather."] {
+            assert_eq!(prompt.matches(expected).count(), 1, "{id}: {prompt}");
+        }
+        assert_eq!(prompt.contains("is now available."), id == "test-hy4", "{id}: {prompt}");
+        if matches!(id.as_str(), "test-kimi" | "test-mimo") {
+            assert!(prompt.find("No matches.").unwrap() < prompt.find("City weather.").unwrap(), "{id}: {prompt}");
+        }
     }
 }
 
