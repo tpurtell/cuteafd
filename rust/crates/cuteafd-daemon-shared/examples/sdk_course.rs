@@ -30,19 +30,23 @@ async fn replay(job: NativeRequest, pair: Arc<Barrier>) {
     if !job.prompt.trim_end().ends_with("</think>") && !text("ok</think>") {
         return;
     }
+    let cut_tool = job.prompt.contains("course-cut-tool");
+    let wait_for_disconnect = || async {
+        // No Finish. The SDK must release the live request before reconnecting.
+        if tokio::time::timeout(Duration::from_secs(10), job.events.closed())
+            .await
+            .is_ok()
+        {
+            println!("cancelled");
+        }
+    };
     if job.prompt.contains("course-cancel") {
         if text("first") {
-            // Never finish normally. Only a propagated disconnect releases this request.
-            if tokio::time::timeout(Duration::from_secs(10), job.events.closed())
-                .await
-                .is_ok()
-            {
-                println!("cancelled");
-            }
+            wait_for_disconnect().await;
         }
         return;
     }
-    let reply = if job.prompt.contains("course-tool") {
+    let reply = if cut_tool || job.prompt.contains("course-tool") {
         CALL
     } else if job.prompt.contains("course-pair-blue") {
         "sky🌊"
@@ -59,6 +63,10 @@ async fn replay(job: NativeRequest, pair: Arc<Barrier>) {
             return;
         }
         if !text(&ch.to_string()) {
+            return;
+        }
+        if cut_tool && ch == '北' {
+            wait_for_disconnect().await;
             return;
         }
     }

@@ -156,7 +156,7 @@ def run(port, route, case, color="red", barrier=None):
     wire = Wire(port, case)
     root = f"http://127.0.0.1:{port}"
     tool = case in ("tool", "cut-tool")
-    scenario = {"tool": "tool", "cut-tool": "tool", "cancel": "cancel",
+    scenario = {"tool": "tool", "cut-tool": "cut-tool", "cancel": "cancel",
                 "interleave": f"pair-{color}", "text": color}
     prompt = "course-" + scenario[case]
     with http.Client(transport=wire, trust_env=False, timeout=6) as transport:
@@ -208,12 +208,15 @@ def exercise(server, port, route, case):
     if case == "interleave":
         barrier = Barrier(2)
         with ThreadPoolExecutor(2) as pool:
-            list(pool.map(lambda color: run(port, route, case, color, barrier), ["red", "blue"]))
+            clients = {color: pool.submit(run, port, route, case, color, barrier)
+                       for color in ("red", "blue")}
+            failures = [f"{color}: {error!r}" for color, task in clients.items()
+                        if (error := task.exception()) is not None]
+            check(not failures, "; ".join(failures))
         return
     run(port, route, case)
-    if case == "cancel":
-        check(line(server) == "cancelled", "engine still connected")
     if case in ("cancel", "cut-tool"):
+        check(line(server) == "cancelled", "engine still connected")
         run(port, route, "tool" if case == "cut-tool" else "text")
 
 
