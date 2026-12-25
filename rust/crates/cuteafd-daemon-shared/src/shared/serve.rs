@@ -43,8 +43,10 @@ pub fn retire_first(emitted: anyhow::Result<bool>, events: &UnboundedSender<Resu
     true
 }
 
-/// A host-side validation failure attributed to one request, before executing
-/// its round. Device/transport errors must never be wrapped in this type.
+/// A host-side validation or per-request constraint/mask failure attributed to
+/// one request before its round is committed (either before execution or during
+/// uncommitted CPU verification/mask fallback, so surviving members can retry
+/// cleanly). Device/transport errors must never be wrapped in this type.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("request {id}: {message}; retry the request")]
 pub struct RequestFailure {
