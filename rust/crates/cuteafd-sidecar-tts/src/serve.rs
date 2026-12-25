@@ -34,7 +34,7 @@ use cuteafd_daemon_shared::shared::{
         SidecarOwnerAccounting,
     },
 };
-use cuteafd_ffi::tts::{NativeTts, TtsError, TtsSamplingParams};
+use cuteafd_ffi::tts::{required_cpu, NativeTts, TtsError, TtsLedger, TtsSamplingParams};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
@@ -53,6 +53,7 @@ pub struct InProcessTtsSidecarSpec {
     pub model_id: String,
     pub aliases: Vec<String>,
     pub device: i32,
+    pub launcher_owner_bytes: Option<serde_json::Value>,
     pub default_voice: String,
     pub native_lib: PathBuf,
     pub gpu_turn: Option<Arc<GpuTurn>>,
@@ -88,6 +89,8 @@ impl InProcessTtsSidecarSpec {
             snapshot,
             model_id,
             aliases,
+            launcher_owner_bytes: args.tts_owner_bytes.as_deref()
+                .map(serde_json::from_str).transpose().context("invalid TTS admission JSON")?,
             device: args.tts_device.unwrap_or(default_device),
             default_voice: args.tts_default_voice.clone(),
             native_lib,
@@ -179,12 +182,40 @@ impl RunningTtsSidecar {
     }
 }
 
+// cuBLAS is a slice of workspace. Allocation and synthesis counters change during warm-up.
+fn owner_bytes(ledger: &TtsLedger) -> Result<serde_json::Value> {
+    ensure!(ledger.other_bytes == 0, "unclassified Qwen3-TTS bytes: {ledger:?}");
+    // Eager TTS publishes zero resident/evicted graph bytes and has no graph namespace.
+    ensure!(ledger.graphs_bytes == 0, "untracked Qwen3-TTS graph storage: {ledger:?}");
+    Ok(json!({
+        "weights": ledger.weights_bytes,
+        "kv": ledger.kv_bytes,
+        "workspace": ledger.workspace_bytes,
+        "graphs": ledger.graphs_bytes,
+    }))
+}
+
+fn check_owners(expected: &serde_json::Value, ledger: &TtsLedger, stage: &str) -> Result<()> {
+    let actual = owner_bytes(ledger)?;
+    ensure!(
+        *expected == actual,
+        "Qwen3-TTS {stage} owner mismatch: admitted {expected}, required {actual}"
+    );
+    Ok(())
+}
+
 /// Boot the in-process Qwen3-TTS-12Hz-0.6B-CustomVoice sidecar on its dedicated
 /// serialized CUDA worker thread BEFORE the primary family loads.
 pub async fn spawn_in_process_tts_sidecar(spec: InProcessTtsSidecarSpec) -> Result<RunningTtsSidecar> {
     let config = Arc::new(Qwen3TtsConfig::from_snapshot(&spec.snapshot)?);
     let tokenizer = Arc::new(Qwen3TtsTokenizer::from_snapshot(&spec.snapshot)?);
     let weight_plan = build_weight_plan(&spec.snapshot)?;
+
+    let plan = required_cpu(&weight_plan.spec)?;
+    if let Some(admission) = &spec.launcher_owner_bytes {
+        check_owners(admission, &plan, "launcher")?;
+    }
+    let admitted = owner_bytes(&plan)?;
 
     // Validate native library & GPU device compatibility (discrete CUDA GPU).
     // SAFETY: `spec.native_lib` is the validated CuteAFD native shared library path
@@ -198,11 +229,7 @@ pub async fn spawn_in_process_tts_sidecar(spec: InProcessTtsSidecarSpec) -> Resu
     );
 
     let required_ledger = NativeTts::required(&spec.native_lib, &weight_plan.spec)?;
-    ensure!(
-        required_ledger.other_bytes == 0,
-        "Qwen3-TTS required ledger reported forbidden nonzero other_bytes ({})",
-        required_ledger.other_bytes
-    );
+    check_owners(&admitted, &required_ledger, "native plan")?;
     let total_required = required_ledger.total_bytes()?;
 
     let health = EngineHealth::new();
@@ -271,6 +298,10 @@ pub async fn spawn_in_process_tts_sidecar(spec: InProcessTtsSidecarSpec) -> Resu
                 return Ok(());
             }
         };
+        if let Err(err) = check_owners(&admitted, &live_ledger, "after warm-up") {
+            let _ = ready_tx.send(Err(err));
+            return Ok(());
+        }
         let _ = ready_tx.send(Ok(live_ledger));
 
         while let Some(item) = rx.blocking_recv() {
@@ -761,6 +792,34 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+    #[test]
+    fn launcher_matches_cpu_plan_and_rejects_warm_owner_drift() {
+        let output = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import json,runpy; print(json.dumps(runpy.run_path('../../../scripts/lib/coordinator-gpus.py')['TTS_OWNER_BYTES']))",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let owners: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut ledger = required_cpu(&cuteafd_ffi::tts::TtsSpec {
+            weight_bytes: owners["weights"].as_u64().unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        ledger.utterances += 1;
+        check_owners(&owners, &ledger, "warm").unwrap();
+        ledger.workspace_bytes -= 256;
+        ledger.kv_bytes += 256;
+        assert!(check_owners(&owners, &ledger, "warm").is_err());
+        ledger.graphs_bytes += 256;
+        assert!(owner_bytes(&ledger).is_err());
+        ledger.graphs_bytes = 0;
+        ledger.other_bytes += 256;
+        assert!(owner_bytes(&ledger).is_err());
+    }
+
     fn write_byte_fallback_test_tokenizer(dir: &Path) {
         // Minimal byte-level BPE where ASCII chars + UTF-8 byte symbols map 1 byte -> 1 token,
         // so multi-byte UTF-8 chars expand to 3-4 tokens per char.
@@ -1167,6 +1226,7 @@ mod tests {
             model_id: crate::config::DEFAULT_TTS_MODEL_ID.into(),
             aliases: vec!["qwen3-tts".into(), "tts-1".into(), "tts-1-hd".into()],
             device,
+            launcher_owner_bytes: None,
             default_voice: crate::config::DEFAULT_TTS_VOICE.into(),
             native_lib,
             gpu_turn: None,

@@ -91,13 +91,12 @@ MIN_PRIMARY_KV_HEADROOM_BYTES = 512 * MIB
 # - 474,284,032 B (~452 MiB) Talker 28L BF16 KV (4096 pos) + CP 5L BF16 KV (16 pos) + Decoder SWA-72 F32 KV
 # - 102,811,648 B (98.05 MiB) serialized single-utterance workspace (full-piece F32 decoder + Talker/CP + 4 MiB cuBLAS)
 # - 0 B graphs in PR 1; 0 B other_bytes (hard invariant)
-TTS_SIDECAR_WEIGHTS_BYTES = 2_268_872_960
-TTS_SIDECAR_KV_BYTES = 474_284_032
-TTS_SIDECAR_WORKSPACE_BYTES = 102_811_648
-
-
-def estimate_tts_sidecar_bytes() -> int:
-    return TTS_SIDECAR_WEIGHTS_BYTES + TTS_SIDECAR_KV_BYTES + TTS_SIDECAR_WORKSPACE_BYTES
+TTS_OWNER_BYTES = {
+    "weights": 2_268_872_960,
+    "kv": 474_284_032,
+    "workspace": 102_811_648,  # Includes cuBLAS.
+    "graphs": 0,
+}
 
 
 def estimate_asr_sidecar_bytes(
@@ -515,7 +514,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         label = "Qwen3-TTS"
         spark_msg = "Qwen3-TTS sidecar runs on coordinator RTX GPUs only; use auto, rtx, rtx:0 or rtx:1"
         remediation = "disable SIDECAR_TTS or move to a GPU with more headroom"
-        sidecar_bytes = estimate_tts_sidecar_bytes()
+        sidecar_bytes = sum(TTS_OWNER_BYTES.values())
     else:
         gpu_key = "SIDECAR_LFM3_GPU"
         label = "LFM3"
@@ -633,6 +632,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         "gpu_index": gpu.index,
         "gpu_uuid": gpu.uuid,
         "estimated_bytes": sidecar_bytes,
+        **({"owner_bytes": TTS_OWNER_BYTES} if kind == "tts" else {}),
         "primary_kv_headroom_bytes": headroom,
         "remaining_primary_kv_bytes": remaining,
     }

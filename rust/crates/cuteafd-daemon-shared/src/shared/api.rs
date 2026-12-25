@@ -90,6 +90,9 @@ pub struct SidecarArgs {
     /// to the primary engine's device 0).
     #[arg(long = "sidecar-tts-device")]
     pub tts_device: Option<i32>,
+    /// Per-owner JSON from coordinator admission. Direct launches use the native plan.
+    #[arg(long = "sidecar-tts-owner-bytes", hide = true, requires = "tts_snapshot")]
+    pub tts_owner_bytes: Option<String>,
     /// Default built-in speaker or OpenAI voice alias for the in-process Qwen3-TTS sidecar.
     #[arg(long = "sidecar-tts-default-voice", default_value = "vivian")]
     pub tts_default_voice: String,
@@ -123,6 +126,7 @@ impl Default for SidecarArgs {
             tts_snapshot: None,
             tts_model_id: None,
             tts_device: None,
+            tts_owner_bytes: None,
             tts_default_voice: "vivian".into(),
             tts_aliases: Vec::new(),
         }

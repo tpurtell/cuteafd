@@ -1075,13 +1075,15 @@ shared_sidecar_args() {
       reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
       last_rem_mib="$asr_rem_mib"
     else
-      local tts_admit_json tts_est_bytes
+      local tts_admit_json tts_est_bytes tts_owner_bytes
       tts_admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
         --kind tts --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "$tts_gpu_sel" \
         ${reserved_args[@]+"${reserved_args[@]}"} \
         ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
       tts_device="$(jq -er '.logical_device' <<<"$tts_admit_json")" || release_die "invalid TTS sidecar admission JSON"
       tts_est_bytes="$(jq -er '.estimated_bytes' <<<"$tts_admit_json")"
+      tts_owner_bytes="$(jq -ce '.owner_bytes | select((add) == $total)' --argjson total "$tts_est_bytes" <<<"$tts_admit_json")" ||
+        release_die "TTS owner charges do not match admission"
       tts_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$tts_admit_json")"
       tts_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$tts_admit_json")"
       reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
@@ -1118,6 +1120,7 @@ shared_sidecar_args() {
       --sidecar-tts-snapshot "$tts_snapshot"
       --sidecar-tts-model-id "$tts_model_id"
       --sidecar-tts-device "$tts_device"
+      --sidecar-tts-owner-bytes "$tts_owner_bytes"
       --sidecar-tts-default-voice "$tts_default_voice"
     )
     [[ -z "$tts_aliases" ]] || sidecar_api_args+=(--sidecar-tts-alias "$tts_aliases")
