@@ -4851,11 +4851,11 @@ def test_servers_and_launcher_agree_where_the_shared_start_is_on_by_default() ->
 
     on = {path.parent.name for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/*.rs")
           if re.search(r"fn shared_start_by_default\(&self\) -> bool \{ true \}|MessageStarts::load\([^;]*, true\)\?;", path.read_text())}
-    assert on == {"hy4_flash", "qwen3_5", "glm5_flash", "glm5", "mimo_v2"}
+    assert on == {"hy4_flash", "qwen3_5", "glm5_flash", "glm5", "glm54", "mimo_v2"}
     points = subprocess.run(["bash", "-c", 'source "$1"; for family in "${@:2}"; do family_prefix_points "$family"; done', "_",
                              str(ROOT / "scripts/lib/family-keys.sh"), *sorted(on)], capture_output=True, text=True, check=True)
-    # Dense Qwen asks for one more point, which includes this one.
-    assert points.stdout.split() == ["auto", "auto", "auto", "auto", "1"]
+    # GLM-5.4 and dense Qwen ask for more points, which includes this one.
+    assert points.stdout.split() == ["auto", "2", "auto", "auto", "auto", "1"]
 
 
 # None is the server's own default, which takes the snapshot in front of the first user message.
