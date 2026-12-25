@@ -2831,3 +2831,13 @@ def test_p1b_remote_worker_sigpipe_removes_container_by_cid(tmp_path, family_mod
         toks = ln.split()
         cf = Path(toks[toks.index("--cidfile") + 1])
         assert not cf.exists() and not cf.parent.exists(), f"leaked cidfile dir: {cf}"
+
+
+def test_wip_distribution_can_reparse_cleanup_functions():
+    # WIP ships serialized definitions. Parsing release-common.sh alone misses
+    # Bash inserting a stray semicolon after a backgrounded heredoc.
+    definitions = subprocess.check_output(
+        ["bash", "-c", "source scripts/lib/release-common.sh && declare -f"],
+        cwd=ROOT,
+    )
+    subprocess.run(["bash", "-n"], input=definitions, check=True)
