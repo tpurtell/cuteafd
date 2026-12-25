@@ -1103,13 +1103,23 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                 .into_iter()
                 .find(|sample| sample.device == boot.device)
                 .map(|sample| (sample.level.unwrap_or(sample.charged), sample.charged));
-            let accounting = sidecar_owner_accounting(
+            let mut accounting = sidecar_owner_accounting(
                 &admitted.plan,
                 &graph_policy,
                 boot.device,
                 sidecar_graph_resident,
                 Some("sidecar/lfm3".into()),
             );
+            // Static in-process sidecar (`ELASTIC_VMM=off`) allocates its weights, KV, workspace,
+            // and prewarmed graphs BEFORE the primary engine samples `"sampled baseline"`.
+            // Record those already-resident bytes so `reconcile` moves them out of `"sampled baseline"`
+            // into explicit named sidecar owners instead of double-counting them.
+            let prewarm_graph_bytes = sidecar_graph_resident.map(|(level, _)| level).unwrap_or(0);
+            accounting.pre_primary_baseline_bytes = accounting
+                .weights_bytes
+                .saturating_add(accounting.kv_bytes)
+                .saturating_add(accounting.workspace_bytes)
+                .saturating_add(prewarm_graph_bytes);
             let total_mib = accounting.total_bytes() / (1 << 20);
             tracing::info!(
                 model = %model_id,

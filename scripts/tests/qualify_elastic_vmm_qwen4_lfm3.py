@@ -471,53 +471,111 @@ def query_completion(
     )
 
 
-def sample_thermal(base_url: str, api_key: str = "") -> dict[str, Any]:
-    status, data = http_json(f"{base_url.rstrip('/')}/v1/thermal", api_key=api_key, timeout_s=15.0)
+def sample_thermal(base_url: str, api_key: str = "", *, from_s: float | None = None) -> dict[str, Any]:
+    url = f"{base_url.rstrip('/')}/v1/thermal"
+    if from_s is not None:
+        url = f"{url}?from={from_s:.6f}"
+    status, data = http_json(url, api_key=api_key, timeout_s=15.0)
     return data if status == 200 else {}
+
+
+def parse_config_gpu_index(config_path: Path | None) -> int:
+    if config_path is None or not config_path.exists():
+        return 0
+    try:
+        for raw in config_path.read_text().splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == "COORDINATOR_GPUS":
+                first = v.strip().strip('"').strip("'").split(",")[0].strip()
+                if first.isdigit():
+                    return int(first)
+    except OSError:
+        pass
+    return 0
+
+
+def sample_gpu_vram_bytes(gpu_index: int) -> int | None:
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.used",
+                "--format=csv,noheader,nounits",
+                "-i",
+                str(gpu_index),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            line = proc.stdout.strip().splitlines()[0].strip()
+            return int(round(float(line) * (1 << 20)))
+    except Exception:
+        pass
+    return None
 
 
 def diff_thermal(before: dict[str, Any], after: dict[str, Any]) -> ThermalWindow:
     win = ThermalWindow()
     try:
-        # Handle both `/v1/thermal` nested `{"daemon": {"gpus": [{"reading": ..., "power_counters": ...}]}}`
-        # and flat `{"gpus": [...]}` schemas cleanly.
-        b_root = before.get("daemon") if isinstance(before.get("daemon"), dict) else before
-        a_root = after.get("daemon") if isinstance(after.get("daemon"), dict) else after
-        b_devs = b_root.get("gpus") or b_root.get("devices") or []
-        a_devs = a_root.get("gpus") or a_root.get("devices") or []
-        if b_devs and a_devs:
-            # Prefer the actively used GPU (highest mem_used_mib) when multiple GPUs appear.
-            def pick(devs: list[dict[str, Any]]) -> dict[str, Any]:
-                return max(
-                    devs,
-                    key=lambda g: float(((g.get("reading") or g).get("mem_used_mib")) or 0.0),
-                )
-            a0 = pick(a_devs)
-            a_idx = a0.get("index")
-            b0 = next((g for g in b_devs if g.get("index") == a_idx), b_devs[0])
-            b_read = b0.get("reading") or b0
-            a_read = a0.get("reading") or a0
-            b_pc = b0.get("power_counters") or {}
-            a_pc = a0.get("power_counters") or {}
-            b_thr = float(b0.get("throttle_seconds_total") or b_pc.get("cap_seconds") or 0.0)
-            a_thr = float(a0.get("throttle_seconds_total") or a_pc.get("cap_seconds") or 0.0)
-            win.throttle_seconds_delta = max(0.0, a_thr - b_thr)
-            t_c = a_read.get("temperature_c")
-            win.temp_c_max = int(round(float(t_c))) if t_c is not None else None
-            p_w = a_read.get("power_w")
-            win.power_w_max = float(p_w) if p_w is not None else None
-            clk_b = b_read.get("sm_clock_mhz")
-            clk_a = a_read.get("sm_clock_mhz")
-            clks = [int(round(float(c))) for c in (clk_b, clk_a) if c is not None]
+        # Preferred real cuteafd `/v1/thermal?from=<t0>` interval summary (`after["window"]["gpus"]`).
+        window_gpus = (after.get("window") or {}).get("gpus") if isinstance(after.get("window"), dict) else None
+        if isinstance(window_gpus, list) and window_gpus:
+            g0 = window_gpus[0]
+            busy = g0.get("busy") or {}
+            clk_obj = g0.get("sm_clock_mhz") or {}
+            c_min = busy.get("sm_clock_min_mhz") if busy.get("sm_clock_min_mhz") is not None else clk_obj.get("min")
+            c_mean = busy.get("sm_clock_mean_mhz") if busy.get("sm_clock_mean_mhz") is not None else clk_obj.get("mean")
+            clks = [int(round(float(c))) for c in (c_min, c_mean) if c is not None]
             if clks:
                 win.clock_mhz_min = min(clks)
                 win.clock_mhz_max = max(clks)
-            if a_read.get("power_capped") or int(a_read.get("throttle_mask") or 0) != 0:
-                win.confounded = True
-                win.reason = f"GPU active throttle_mask={a_read.get('throttle_mask')} power_capped={a_read.get('power_capped')}"
-            elif win.throttle_seconds_delta > 0.5:
+            t_max = (g0.get("temperature_c") or {}).get("max")
+            if t_max is not None:
+                win.temp_c_max = int(round(float(t_max)))
+            p_max = (g0.get("power_w") or {}).get("max")
+            if p_max is not None:
+                win.power_w_max = float(p_max)
+            interval_thr = (g0.get("interval") or {}).get("throttle_s")
+            win_thr = g0.get("throttle_s")
+            thr_any = 0.0
+            if isinstance(interval_thr, dict) and interval_thr.get("any") is not None:
+                thr_any = float(interval_thr["any"])
+            elif isinstance(win_thr, dict):
+                thr_any = max(
+                    (float(v) for v in win_thr.values() if v is not None),
+                    default=0.0,
+                )
+            win.throttle_seconds_delta = max(0.0, thr_any)
+            if win.throttle_seconds_delta > 0.5:
                 win.confounded = True
                 win.reason = f"GPU throttled {win.throttle_seconds_delta:.2f}s during measurement window"
+            return win
+
+        # Fallback: `/v1/thermal` `current.gpus` snapshots (`before` vs `after`).
+        b_root = before.get("current") if isinstance(before.get("current"), dict) else before
+        a_root = after.get("current") if isinstance(after.get("current"), dict) else after
+        b_devs = b_root.get("gpus") or b_root.get("devices") or []
+        a_devs = a_root.get("gpus") or a_root.get("devices") or []
+        if b_devs and a_devs:
+            a0 = a_devs[0]
+            b0 = next((g for g in b_devs if g.get("index") == a0.get("index")), b_devs[0])
+            t_c = a0.get("temperature_c")
+            win.temp_c_max = int(round(float(t_c))) if t_c is not None else None
+            p_w = a0.get("power_w")
+            win.power_w_max = float(p_w) if p_w is not None else None
+            clks = [int(round(float(c))) for c in (b0.get("sm_clock_mhz"), a0.get("sm_clock_mhz")) if c is not None]
+            if clks:
+                win.clock_mhz_min = min(clks)
+                win.clock_mhz_max = max(clks)
+            reasons = a0.get("throttling") or []
+            if reasons:
+                win.confounded = True
+                win.reason = f"GPU throttling active: {reasons}"
     except (TypeError, ValueError, KeyError):
         pass
     return win
@@ -668,6 +726,30 @@ def run_self_test() -> int:
         min_dwell_ms=5000, idle_evict_ms=60000,
     )
     assert "--set" in cmd and "ELASTIC_VMM=on" in cmd and "PREFILL_PACKING=exact" in cmd
+    # Thermal `/v1/thermal?from=<t0>` interval window parsing check.
+    tw_ok = diff_thermal(
+        {"now_s": 100.0},
+        {
+            "now_s": 110.0,
+            "window": {
+                "gpus": [{
+                    "index": 1,
+                    "sm_clock_mhz": {"min": 2700.0, "mean": 2820.0},
+                    "busy": {"sm_clock_min_mhz": 2805.0, "sm_clock_mean_mhz": 2850.0},
+                    "temperature_c": {"max": 64.0, "mean": 62.0},
+                    "power_w": {"max": 385.5, "mean": 340.0},
+                    "interval": {"throttle_s": {"any": 0.0}},
+                }]
+            },
+        },
+    )
+    assert not tw_ok.confounded and tw_ok.temp_c_max == 64 and tw_ok.clock_mhz_min == 2805
+    tw_thr = diff_thermal(
+        {"now_s": 100.0},
+        {"window": {"gpus": [{"interval": {"throttle_s": {"any": 1.2}}}]}},
+    )
+    assert tw_thr.confounded and tw_thr.throttle_seconds_delta == 1.2
+
     print("qualify_elastic_vmm_qwen4_lfm3.py --self-test PASSED")
     return 0
 
@@ -851,14 +933,7 @@ def main() -> int:
         lfm3_parity_failures = 0
         recaptures_before = None
         vram_after_wake1: int | None = None
-        def _active_gpu_vram_bytes(base_url: str, api_key: str) -> int | None:
-            th = sample_thermal(base_url, api_key)
-            root = th.get("daemon") if isinstance(th.get("daemon"), dict) else th
-            devs = root.get("gpus") or root.get("devices") or []
-            if not devs:
-                return None
-            used_mib = max(float(((g.get("reading") or g).get("mem_used_mib")) or 0.0) for g in devs)
-            return int(round(used_mib * (1 << 20)))
+        gpu_index = parse_config_gpu_index(args.config)
         def _sum_captures(cache_list: Any) -> int:
             total = 0
             for entry in (cache_list or []):
@@ -871,17 +946,19 @@ def main() -> int:
             wake_ms.append(tr_sidecar.latency_ms)
             if lfm3_golden_baseline is not None and not compare_traces_bitwise(lfm3_golden_baseline, tr_sidecar).matched:
                 lfm3_parity_failures += 1
+            # Primary step + wait for idle evict window to force real Cold->Waking->Resident->Cold cycles.
+            _ = query_completion(args.base_url, sched[0], api_key=args.api_key)
+            time.sleep(2.2)
             if cycle == 0:
+                # Sample AFTER cycle 0 completes (both LFM3 wake #1 and Qwen4 first-request lazy
+                # decode graph capture finished, and post-evict Cold state matches vram_end).
                 _, st1 = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=args.api_key)
                 recaptures_before = {
                     "primary": st1.get("graph_cache"),
                     "sidecars": st1.get("sidecars"),
                 }
-                vram_after_wake1 = _active_gpu_vram_bytes(args.base_url, args.api_key)
-            # Primary step + wait for idle evict window to force real Cold->Waking->Resident->Cold cycles.
-            _ = query_completion(args.base_url, sched[0], api_key=args.api_key)
-            time.sleep(2.2)
-        vram_end = _active_gpu_vram_bytes(args.base_url, args.api_key)
+                vram_after_wake1 = sample_gpu_vram_bytes(gpu_index)
+        vram_end = sample_gpu_vram_bytes(gpu_index)
         vram_drift_bytes = (
             abs(vram_end - vram_after_wake1)
             if (vram_end is not None and vram_after_wake1 is not None)
@@ -966,26 +1043,50 @@ def main() -> int:
             continue
         primary_id = detect_primary_model_id(args.base_url, args.api_key)
         base_sched = build_fixed_deterministic_schedule(primary_id, "lfm3")
-        # Use 128-token primary generations in Phase 3 so ITL/tok/s reflect steady decode
-        # without 60ms single-shot HTTP timing noise; warm BOTH primary and sidecar untimed.
+        # Use 256-token primary generations in Phase 3 so ITL/tok/s reflect steady decode
+        # without short-window HTTP jitter; warm BOTH short & long primary shapes + sidecar untimed
+        # using distinct warmup text so p0..p4 prefix-cache hit rates remain unpolluted.
         sched = [
             SchedulePrompt(
                 prompt_id=p.prompt_id,
                 role=p.role,
                 model=p.model,
                 messages=p.messages,
-                max_tokens=128 if p.model == primary_id else 48,
+                max_tokens=256 if p.model == primary_id else 48,
                 seed=p.seed,
                 top_logprobs=p.top_logprobs,
             )
             for p in base_sched
         ]
-        # Untimed warmup batch (warms both primary Qwen4 and resident LFM3 graphs).
-        _ = query_completion(args.base_url, sched[0], api_key=args.api_key)
+        warm_short = SchedulePrompt(
+            prompt_id="warm_short", role="warmup", model=primary_id,
+            messages=[{"role": "user", "content": "Warmup short sequence: list five distinct constellations briefly."}],
+            max_tokens=128, seed=101, top_logprobs=0,
+        )
+        warm_long = SchedulePrompt(
+            prompt_id="warm_long", role="warmup", model=primary_id,
+            messages=[{"role": "user", "content": ("Warmup long calibration paragraph with distinct tokens. " * 260) + "Summarize."}],
+            max_tokens=128, seed=102, top_logprobs=0,
+        )
+        # Untimed warmup batch (warms primary Qwen4 lazy decode/verify graphs across short+long + resident LFM3 graphs).
+        _ = query_completion(args.base_url, warm_short, api_key=args.api_key)
         _ = query_completion(args.base_url, sched[1], api_key=args.api_key)
+        _ = query_completion(args.base_url, warm_long, api_key=args.api_key)
+        _, st_ab0 = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=args.api_key)
         th0 = sample_thermal(args.base_url, args.api_key)
+        from_s = th0.get("now_s")
         traces = [query_completion(args.base_url, item, api_key=args.api_key) for item in sched]
-        th1 = sample_thermal(args.base_url, args.api_key)
+        th1 = sample_thermal(
+            args.base_url, args.api_key,
+            from_s=float(from_s) if from_s is not None else None,
+        )
+        _, st_ab1 = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=args.api_key)
+        def _sum_ab_captures(cache_list: Any) -> int:
+            total = 0
+            for entry in (cache_list or []):
+                for c in (entry.get("cycles") or {}).values():
+                    total += int(c.get("captures") or 0)
+            return total
         primary_traces = [t for t in traces if t.model == primary_id]
         gen_toks = sum(t.completion_tokens for t in primary_traces)
         primary_total_s = sum(t.latency_ms for t in primary_traces) / 1000.0
@@ -999,6 +1100,10 @@ def main() -> int:
             "itl_p99_ms": max(per_tok_ms) if per_tok_ms else 0.0,
             "prefix_hit_rate": cached_toks / max(1, prompt_toks),
             "recomputed_tokens": max(0, prompt_toks - cached_toks),
+            "primary_captures_before": _sum_ab_captures(st_ab0.get("graph_cache")),
+            "primary_captures_after": _sum_ab_captures(st_ab1.get("graph_cache")),
+            "sidecar_captures_before": _sum_ab_captures(((st_ab0.get("sidecars") or {}).get("lfm3") or {}).get("graph_cache")),
+            "sidecar_captures_after": _sum_ab_captures(((st_ab1.get("sidecars") or {}).get("lfm3") or {}).get("graph_cache")),
             "text_hashes": {t.prompt_id: hashlib.sha256(t.text.encode()).hexdigest() for t in traces},
             "non_empty_texts": all(len(t.text) > 0 for t in traces),
             "thermal": asdict(diff_thermal(th0, th1)),

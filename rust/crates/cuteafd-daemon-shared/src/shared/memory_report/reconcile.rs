@@ -52,6 +52,13 @@ pub struct SidecarOwnerAccounting {
     pub static_graph_and_const_bytes: u64,
     pub dummy_zero_slab_bytes: u64,
     pub host_weights_mirror_bytes: u64,
+    /// Static-mode (`elastic_vmm == false`) device bytes that this sidecar already allocated
+    /// on `device` BEFORE the primary engine took its `"sampled baseline"` CUDA memory sample
+    /// (`weights + kv + workspace + prewarmed graphs`). `fold_sidecar_owners_for_balance`
+    /// transfers these bytes out of `"sampled baseline"` into explicit named sidecar owners
+    /// so `reconcile` never double-counts pre-primary static sidecars. Always `0` for elastic VMM.
+    #[serde(default)]
+    pub pre_primary_baseline_bytes: u64,
 }
 
 impl SidecarOwnerAccounting {
@@ -530,6 +537,16 @@ fn fold_sidecar_owners_for_balance(
             }
             effective.workspace_bytes = effective.workspace_bytes.saturating_add(a.workspace_bytes);
             effective.other_bytes = effective.other_bytes.saturating_add(a.other_bytes);
+            if a.pre_primary_baseline_bytes > 0 {
+                let mut remaining = a.pre_primary_baseline_bytes;
+                for owner in effective.reserve.iter_mut() {
+                    if owner.name == "sampled baseline" && remaining > 0 {
+                        let take = owner.bytes.min(remaining);
+                        owner.bytes -= take;
+                        remaining -= take;
+                    }
+                }
+            }
             if a.graphs_bytes > 0 {
                 effective.reserve.push(cuteafd_core::memory_policy::ReserveComponent {
                     name: "graph reserve".into(),
@@ -4571,6 +4588,92 @@ mod tests {
             after_row["sidecar_owners"][0]["graphs_resident_bytes"],
             json!(sidecar_graph_resident)
         );
+        drop(guard);
+    }
+
+    #[test]
+    fn static_pre_primary_sidecar_deducts_already_sampled_bytes_from_sampled_baseline() {
+        let mib = 1u64 << 20;
+        let total = 96_000 * mib;
+        let cuda_ctx = 680 * mib;
+        let primary_weights = 40_000 * mib;
+        let primary_kv = 20_000 * mib;
+        let primary_ws = 1_000 * mib;
+        let primary_graph_reserve = 256 * mib;
+        let primary_graph_resident = 64 * mib;
+        let sidecar_weights = 1_745 * mib;
+        let sidecar_kv = 1_039 * mib;
+        let sidecar_ws = 297 * mib;
+        let sidecar_graph_reserve = 122 * mib;
+        let sidecar_graph_resident = 20 * mib;
+        let pre_primary_sidecar = sidecar_weights + sidecar_kv + sidecar_ws + sidecar_graph_resident;
+
+        // Static sidecar spawned BEFORE primary sampled `cuda_allocatable_memory_info`, so
+        // primary's `"sampled baseline"` contains both CUDA context and the static sidecar.
+        let primary_breakdown = cuteafd_core::memory_policy::DeviceBreakdown {
+            device: "rtx0".into(),
+            cap_bytes: total,
+            weights_bytes: primary_weights,
+            workspace_bytes: primary_ws,
+            reserve: vec![
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "sampled baseline".into(),
+                    bytes: cuda_ctx + pre_primary_sidecar,
+                },
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "graph reserve".into(),
+                    bytes: primary_graph_reserve,
+                },
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "release padding".into(),
+                    bytes: 100 * mib,
+                },
+            ],
+            reserve_overridden: false,
+            kv_bytes: primary_kv,
+            other_bytes: 0,
+        };
+        let inputs = json!({
+            "device.rtx0": primary_breakdown,
+            "memory_reconciliation_provenance": { "devices": [{"device": 43}] }
+        });
+        let used = cuda_ctx
+            + primary_weights
+            + primary_kv
+            + primary_ws
+            + primary_graph_resident
+            + pre_primary_sidecar;
+        let free = total - used;
+
+        let guard = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "lfm3".into(),
+            device: 43,
+            weights_bytes: sidecar_weights,
+            kv_bytes: sidecar_kv,
+            workspace_bytes: sidecar_ws,
+            graphs_bytes: sidecar_graph_reserve,
+            graphs_resident_bytes: Some((sidecar_graph_resident, sidecar_graph_resident)),
+            graph_namespace: None,
+            other_bytes: 0,
+            pool_tokens: 131_072,
+            served_context: 131_072,
+            pre_primary_baseline_bytes: pre_primary_sidecar,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let snap = capture_with(
+            "ready",
+            &inputs,
+            &BTreeMap::new(),
+            &|dev| Ok((dev == 43).then_some((free as usize, total as usize, 0))),
+            &|dev, _| (dev == 43).then_some((primary_graph_resident, primary_graph_resident)),
+        )
+        .unwrap();
+        let row = &snap["devices"][0];
+        assert_eq!(row["delta_vs_measured"].as_i64(), Some(0));
+        assert_eq!(row["beyond_half_padding"], json!(false));
+        assert_eq!(row["owners"]["other_bytes"], json!(0));
         drop(guard);
     }
 
