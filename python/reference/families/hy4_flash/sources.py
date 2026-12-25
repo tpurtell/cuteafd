@@ -2,6 +2,14 @@
 
 CHECKPOINT = "tencent/Hy4-flash"
 REVISION = "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959"
+# Every released checkpoint this reference scores, by revision: id, config.json and model.safetensors.index.json.
+CHECKPOINTS = {
+    REVISION: (CHECKPOINT, "a59ea10f98683e83c6515e340c85e24eb2e48c91d75af491ed3d6e88c3bc1b3c",
+               "0cd31d2ffceb989e4d465d0c80be5731f6941dbf434ad84506e30930fa02e192"),
+    "0db369642c550cab91645d0c4a6bc1739da2ac0c": (
+        "tencent/Hy4.1-flash", "ea28c5a4cd67012f4d5ba4a23f0fe6f7b7032eed2cc5c7cc700bbe721a3abb6f",
+        "e1d21bca48e9888666211021ab48d8b1de9d1bf2224e01da24b3218a4d66238a"),
+}
 TRANSFORMERS_REVISION = "c2ec850510a37978ea83df226589623d5f2be776"  # PR 50903
 TRANSFORMERS_FILES = {
     "models/hy_v4_flash/modeling_hy_v4_flash.py": "43341929e4bec215c224fc837b24b534b4de41954992673a0655a65060e38b9b",
@@ -36,6 +44,12 @@ SEMANTICS = {
 ROOT_ARITHMETIC = {
     "source": "Transformers PR 50903 pinned eager F32 text semantics, ported independently",
     "arithmetic": "BF16 checkpoint, IEEE F32 forward; per-vector Engram E4M3 QDQ; "
+                  "fixed-M128 projections and query tiles; vision, cache and DFly off.",
+}
+# Hy4.1-flash sets engram_fp8_embedding false: its BF16 table rows are used as stored.
+EXACT_ROWS_ARITHMETIC = {
+    **ROOT_ARITHMETIC,
+    "arithmetic": "BF16 checkpoint, IEEE F32 forward; exact BF16 Engram rows; "
                   "fixed-M128 projections and query tiles; vision, cache and DFly off.",
 }
 

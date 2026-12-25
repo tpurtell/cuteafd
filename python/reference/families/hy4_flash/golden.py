@@ -13,16 +13,15 @@ sys.path.insert(0, str(ROOT / "python/reference"))
 import layer_major
 from families.hy4_flash import model, sources
 
-CONFIG_SHA256 = "a59ea10f98683e83c6515e340c85e24eb2e48c91d75af491ed3d6e88c3bc1b3c"
-INDEX_SHA256 = "0cd31d2ffceb989e4d465d0c80be5731f6941dbf434ad84506e30930fa02e192"
 REL_LIMIT = 1e-4
 
 
-def expected_source_identity(_runtime=None):
-    return {"checkpoint": sources.CHECKPOINT, "revision": sources.REVISION,
+def expected_source_identity(_runtime=None, *, revision=sources.REVISION):
+    checkpoint, config_sha256, index_sha256 = sources.CHECKPOINTS[revision]
+    return {"checkpoint": checkpoint, "revision": revision,
             "transformers_revision": sources.TRANSFORMERS_REVISION,
             "transformers_files": sources.TRANSFORMERS_FILES,
-            "config_sha256": CONFIG_SHA256, "index_sha256": INDEX_SHA256,
+            "config_sha256": config_sha256, "index_sha256": index_sha256,
             "model_sha256": layer_major.digest(model.__file__), "golden_sha256": layer_major.digest(__file__),
             "sources_sha256": layer_major.digest(sources.__file__),
             "layer_major_sha256": layer_major.digest(layer_major.__file__)}
@@ -53,9 +52,10 @@ class Family:
 
     def __init__(self, snapshot, device):
         snapshot = Path(snapshot)
-        if (snapshot.name != sources.REVISION or layer_major.digest(snapshot / "config.json") != CONFIG_SHA256
-                or layer_major.digest(snapshot / "model.safetensors.index.json") != INDEX_SHA256):
+        found = tuple(layer_major.digest(snapshot / n) for n in ("config.json", "model.safetensors.index.json"))
+        if snapshot.name not in sources.CHECKPOINTS or found != sources.CHECKPOINTS[snapshot.name][1:]:
             raise ValueError("Hy4 oracle requires the pinned original BF16 snapshot")
+        self.revision = snapshot.name
         self.raw_config = json.loads((snapshot / "config.json").read_bytes())
         self.config = model.Config.parse(self.raw_config)
         self.layers = self.config.num_hidden_layers
@@ -76,8 +76,10 @@ class Family:
             self.rotary = hf.HYV4FlashRotaryEmbedding(c)
 
     configure = staticmethod(model.configure_f32)
-    provenance = staticmethod(expected_source_identity)
     observe = staticmethod(layer_major.no_observation)
+
+    def provenance(self):
+        return expected_source_identity(revision=self.revision)
 
     def tensors(self, index):
         return model.tensor_contract(self.config, index)
@@ -301,7 +303,8 @@ class Family:
         gates = {"gates": {"upstream_preflight": self.upstream_preflight}} if self is not None and self.upstream_preflight else {}
         return {**gates,"reference": "Independent Hy4-flash layer-major IEEE F32 text reference",
                 "source_identity_provider": "families.hy4_flash.golden",
-                "root_arithmetic": sources.ROOT_ARITHMETIC}
+                "root_arithmetic": sources.ROOT_ARITHMETIC if self is None or self.config.engram_fp8_embedding
+                else sources.EXACT_ROWS_ARITHMETIC}
 
 
 def rel_l2(actual, expected):
