@@ -502,6 +502,13 @@ pub fn plan_fitq2_spark_admissions(
         .resolved_prefill
         .spark_routed
         .context("Qwen4 FITQ 2.0 Spark topology missing resolved prefill policy")?;
+    // with_decode currently rules out routed INT8 with Spark layers. Pass the
+    // resolved modes together to both workspace paths and the worker seal.
+    let spark_programs = fitq_decode::RoutedPrograms {
+        prefill: spark_prefill,
+        decode: topology.decode.routed,
+        c6_decode: false,
+    };
     let part0 = topology.spark_partition(&catalog.geometry, 0)?;
     let ep_world = part0.ep_world;
     let tp_world = part0.tp_world;
@@ -580,7 +587,7 @@ pub fn plan_fitq2_spark_admissions(
                 catalog.routed,
                 &part,
                 &model.executions,
-                spark_prefill,
+                spark_programs,
             )?);
         }
     }
@@ -599,7 +606,7 @@ pub fn plan_fitq2_spark_admissions(
             &working,
             world,
             model,
-            spark_prefill,
+            spark_programs,
             &inputs,
         )
         .with_context(|| {
@@ -621,7 +628,7 @@ pub fn plan_fitq2_spark_admissions(
             &working,
             world,
             model,
-            spark_prefill,
+            spark_programs,
             &inputs,
         )
         .with_context(|| {

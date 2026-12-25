@@ -45,6 +45,14 @@ FITQ2_SLOT_TILE_ORDERS = ("input_major", "n64_major")
 FITQ2_SLOT_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
 
 
+def _check_export_target(props, output_dtype, a8_decode):
+    compute = props.major, props.minor
+    if compute not in ((12, 0), (12, 1)):
+        raise ValueError("V4.1 export requires native SM120 or SM121")
+    if a8_decode and (compute, output_dtype) not in FITQ_A8_DECODE_TARGETS.values():
+        raise ValueError("EXL3 INT8 decode requires SM120 FP32 or SM121 BF16 output")
+
+
 def mul1_a8_form(launch, buffers, layouts: dict, objects: list[dict]) -> str:
     """The form of a compiled MUL1 int8 prefill program, read from the program (#898).
 
@@ -826,10 +834,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     elif torch.cuda.is_initialized():
         # The opt-in target is already configured before native imports.
         raise RuntimeError("Ling EXL3 offline target has initialized CUDA")
-    if (props.major, props.minor) not in ((12, 0), (12, 1)):
-        raise ValueError("V4.1 export requires native SM120 or SM121")
-    if a8_decode and ((props.major, props.minor), output_dtype) not in FITQ_A8_DECODE_TARGETS.values():
-        raise ValueError("EXL3 INT8 decode requires SM120 FP32 or SM121 BF16 output")
+    _check_export_target(props, output_dtype, a8_decode)
     if fitq_q and activations == "a8" and not a8_decode and not shared_fc1_rotation and (props.major, props.minor) != (12, 0):
         raise ValueError("FITQ Q WS A8 with separate FC1 rows requires SM120")
     override = mul1_decode_override((props.major, props.minor), sm120=mul1_routed_decode,
@@ -1123,10 +1128,7 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     from b12x.moe.fused_moe._impl import _projection_mixed_tile_config
 
     props = torch.cuda.get_device_properties(0)
-    if (props.major, props.minor) not in ((12, 0), (12, 1)):
-        raise ValueError("V4.1 export requires native SM120 or SM121")
-    if path == "a8_decode" and ((props.major, props.minor), output_dtype) not in FITQ_A8_DECODE_TARGETS.values():
-        raise ValueError("EXL3 INT8 decode requires SM120 FP32 or SM121 BF16 output")
+    _check_export_target(props, output_dtype, path == "a8_decode")
     if slot_kernel == "c6" and (props.major, props.minor) != (12, 0):
         raise ValueError("FITQ 2.0 slot C6 decode exports are SM120 coordinator programs")
     workspace_sms = EXL3_AOT_MAX_SMS[(props.major, props.minor)]

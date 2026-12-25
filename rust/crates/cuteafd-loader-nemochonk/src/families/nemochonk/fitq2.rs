@@ -1590,7 +1590,7 @@ pub fn verify_fitq2_routed_manifest(
 }
 
 /// [`verify_fitq2_routed_manifest`] under an explicit `EXL3_DECODE` selection:
-/// when `fitq_decode.routed == Policy::Int8` on SM120 (`[12, 0]`), capacities `<= 64`
+/// when `fitq_decode.routed == Policy::Int8` on SM120 or SM121, capacities `<= 64`
 /// must carry the verified paired `a8_decode` contract (`m{1,16,64}-a8-decode`), while
 /// prefill capacities above 128 stay A16 (`a8_decode` absent, `activations != "a8"`).
 #[allow(clippy::too_many_arguments)]
@@ -1676,9 +1676,15 @@ pub fn verify_fitq2_routed_manifest_for(
     );
     if expect_a8_decode {
         ensure!(
-            expected_compute == Some([12, 0]),
-            "NemoChonk FITQ 2.0 routed int8 decode requires SM120 [12, 0] compute (got {expected_compute:?})"
+            matches!(expected_compute, Some([12, 0 | 1])),
+            "NemoChonk FITQ 2.0 routed int8 decode requires an explicit SM120 or SM121 target"
         );
+        if expected_compute == Some([12, 1]) {
+            ensure!(
+                manifest["sms"] == 48 && manifest.get("physical_sms").is_none_or(|sms| sms == 48),
+                "NemoChonk SM121 int8 decode requires a 48 SM Spark export"
+            );
+        }
         ensure!(
             Fitq2SlotsRecord::export_of(manifest)?.is_none(),
             "NemoChonk FITQ 2.0 routed int8 decode refuses slot-package programs (paired packages only)"
@@ -2052,18 +2058,13 @@ pub fn fitq2_spark_package_tile_order(
     package: &Path,
     geometry: cuteafd_core::ExpertGeometry,
     executions: &cuteafd_core::SparkExecutions,
-    policy: fitq_prefill::Policy,
+    programs: RoutedPrograms,
 ) -> Result<ExpertTileOrder> {
+    programs.check_spark_executions(executions)?;
     let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
-    let mut caps = BTreeSet::new();
-    for extent in executions.owners() {
-        for cap in row_policy.capacities(extent.capacity as usize)? {
-            caps.insert(cap);
-        }
-    }
     let mut resolved: Option<ExpertTileOrder> = None;
-    for cap in caps {
-        let path = package.join(policy.routed_export(cap)).join("v41_exl3.json");
+    for cap in programs.capacities(row_policy, executions.capacity() as usize)? {
+        let path = package.join(programs.export(cap)).join("v41_exl3.json");
         let doc: Value = read_json_file(&path).with_context(|| {
             format!(
                 "reading NemoChonk FITQ 2.0 Spark routed manifest {}",
@@ -2640,7 +2641,7 @@ pub fn verify_fitq2_program_bank(
         req.decode_rows,
         req.sparks,
     )?;
-    let rtx_programs = RoutedPrograms {
+    let programs = RoutedPrograms {
         prefill: policy,
         decode: decode.routed,
         c6_decode: false,
@@ -2889,8 +2890,8 @@ pub fn verify_fitq2_program_bank(
             .max(req.decode_rows);
         let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
         reject_fitq2_segments_directory(&layout_dir)?;
-        for cap in rtx_programs.capacities(row_policy, max_rows)? {
-            let export_dir = layout_dir.join(rtx_programs.export(cap));
+        for cap in programs.capacities(row_policy, max_rows)? {
+            let export_dir = layout_dir.join(programs.export(cap));
             let path = export_dir.join("v41_exl3.json");
             let doc: Value = read_json_file(&path).with_context(|| {
                 format!(
@@ -2927,8 +2928,8 @@ pub fn verify_fitq2_program_bank(
         let draft_pkg = Exl3Codebook::FitqF32.package_name(family, draft_tiers);
         let layout_dir = resolve_exl3_package_dir(root, &draft_pkg).join("rtx-tp1");
         reject_fitq2_segments_directory(&layout_dir)?;
-        for cap in rtx_programs.capacities(row_policy, req.decode_rows)? {
-            let export_dir = layout_dir.join(rtx_programs.export(cap));
+        for cap in programs.capacities(row_policy, req.decode_rows)? {
+            let export_dir = layout_dir.join(programs.export(cap));
             let path = export_dir.join("v41_exl3.json");
             let doc: Value = read_json_file(&path).with_context(|| {
                 format!(
@@ -2975,18 +2976,9 @@ pub fn verify_fitq2_program_bank(
             req.decode_rows as u64,
             req.prefill_rows,
             req.prefill_waves,
+            programs.decode,
         )?;
-        let mut caps = BTreeSet::new();
-        let _ = executions.workspace_bytes(|extent| {
-            for cap in row_policy.capacities(extent.capacity as usize)? {
-                caps.insert(cap);
-            }
-            Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes {
-                scratch: 0,
-                io: 0,
-                pinned_staging: 0,
-            })
-        })?;
+        let caps = programs.capacities(row_policy, executions.capacity() as usize)?;
         ensure!(
             trunk_pkg_dir.is_dir(),
             "missing NemoChonk FITQ 2.0 routed package directory {}",
@@ -2997,7 +2989,7 @@ pub fn verify_fitq2_program_bank(
                 let layout_dir = trunk_pkg_dir.join(format!("tp{}-rank{rank}", req.sparks));
                 reject_fitq2_segments_directory(&layout_dir)?;
                 for &cap in &caps {
-                    let export_dir = layout_dir.join(policy.routed_export(cap));
+                    let export_dir = layout_dir.join(programs.export(cap));
                     let path = export_dir.join("v41_exl3.json");
                     let doc: Value = read_json_file(&path).with_context(|| {
                         format!(
@@ -3005,7 +2997,7 @@ pub fn verify_fitq2_program_bank(
                             path.display()
                         )
                     })?;
-                    verify_fitq2_routed_manifest(
+                    verify_fitq2_routed_manifest_for(
                         &doc,
                         cfg,
                         trunk_tiers,
@@ -3013,6 +3005,8 @@ pub fn verify_fitq2_program_bank(
                         Some([12, 1]),
                         Some(catalog.a8_block),
                         req.fitq_prefill,
+                        decode,
+                        Some(cap),
                     )
                     .with_context(|| format!("verifying {}", path.display()))?;
                     let order = parse_fitq2_routed_layout(&doc)
@@ -3045,8 +3039,8 @@ pub fn verify_fitq2_program_bank(
                 .max(req.decode_rows);
             let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
             reject_fitq2_segments_directory(&layout_dir)?;
-            for cap in row_policy.capacities(max_rows)? {
-                let export_dir = layout_dir.join(policy.routed_export(cap));
+            for cap in programs.capacities(row_policy, max_rows)? {
+                let export_dir = layout_dir.join(programs.export(cap));
                 let path = export_dir.join("v41_exl3.json");
                 let doc: Value = read_json_file(&path).with_context(|| {
                     format!(
@@ -3054,7 +3048,7 @@ pub fn verify_fitq2_program_bank(
                         path.display()
                     )
                 })?;
-                verify_fitq2_routed_manifest(
+                verify_fitq2_routed_manifest_for(
                     &doc,
                     cfg,
                     trunk_tiers,
@@ -3062,6 +3056,8 @@ pub fn verify_fitq2_program_bank(
                     Some([12, 0]),
                     Some(catalog.a8_block),
                     req.fitq_prefill,
+                    decode,
+                    Some(cap),
                 )
                 .with_context(|| format!("verifying {}", path.display()))?;
                 let order = parse_fitq2_routed_layout(&doc)

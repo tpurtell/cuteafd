@@ -3011,7 +3011,7 @@ class PackageProfileTests(unittest.TestCase):
         for geometry, classes in (('qwen4moe', 'LMH-'), ('glmf', 'LMXX'), ('hy4f', 'LMXX'), ('nemochonk_nano', '----'),
                                   ('glm', 'LMH-')):
             self.assertEqual([package.fitq_slot_a8_decode(geometry, name) or '-' for name in 'LMHX'], list(classes))
-        # The Sparks can have it for the paired geometries too, but builds ship theirs for glm only (#1105).
+        # Spark builds have no class X decode (#1246).
         for geometry, classes in (('qwen4moe', 'LMH-'), ('glmf', 'LMH-'), ('nemochonk_nano', 'LMH-'), ('hy4f', '----'),
                                   ('glm', 'LMH-')):
             self.assertEqual([package.fitq_slot_a8_decode(geometry, name, role='spark') or '-' for name in 'LMHX'], list(classes))

@@ -332,15 +332,23 @@ impl RoutedPrograms {
             .then_some(ROUTED_DECODE_ROWS as usize + 1)
     }
 
+    /// Decode binaries shared by decode lanes and the short steps of prefill lanes.
+    pub fn int8_decode_capacities(rows: usize) -> &'static [u32] {
+        let smaller = ROUTED_CAPACITIES.partition_point(|&cap| (cap as usize) < rows);
+        &ROUTED_CAPACITIES[..(smaller + 1).min(ROUTED_CAPACITIES.len())]
+    }
+
+    pub fn int8_decode_export(capacity: u32) -> String {
+        format!("m{capacity}-a8-decode")
+    }
+
     /// The capacities an executor of `rows` rows binds, by ascending rows. With INT8 decode, steps above [`MAX_ROWS`]
     /// rows run the prefill programs, so an executor of 65 to [`ROUTED_DECODE_ROWS`] rows (prefill units of 128)
     /// binds the first of those, m256.
     pub fn capacities(self, ladder: cuteafd_core::Exl3RowPolicy, rows: usize) -> Result<Vec<u32>> {
         if self.decode == Policy::Exact { return Ok(ladder.capacities(rows)?); }
         if rows <= MAX_ROWS as usize {
-            let top = ROUTED_CAPACITIES.into_iter().find(|&capacity| capacity as usize >= rows)
-                .context("no int8 decode capacity")?;
-            return Ok(ROUTED_CAPACITIES.into_iter().filter(|&capacity| capacity <= top).collect());
+            return Ok(Self::int8_decode_capacities(rows).to_vec());
         }
         let prefill = ladder.capacities(rows.max(ROUTED_DECODE_ROWS as usize + 1))?;
         Ok(ROUTED_CAPACITIES.into_iter().chain(prefill.into_iter().filter(|&capacity| capacity > ROUTED_DECODE_ROWS)).collect())
@@ -356,7 +364,7 @@ impl RoutedPrograms {
 
     /// The export directory name of a capacity.
     pub fn export(self, capacity: u32) -> String {
-        if self.a8_decode(capacity) { format!("m{capacity}-a8-decode") }
+        if self.a8_decode(capacity) { Self::int8_decode_export(capacity) }
         else if self.c6(capacity) { format!("m{capacity}-c6") }
         else { self.prefill.routed_export(capacity) }
     }
