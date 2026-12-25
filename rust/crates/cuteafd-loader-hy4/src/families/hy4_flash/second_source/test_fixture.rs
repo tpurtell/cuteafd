@@ -138,6 +138,25 @@ pub fn unrounded(dir: &Path) -> Vec<Vec<u8>> {
     }).collect()
 }
 
+/// The rows the F32 reference looks up (`engram_rows` and the `index_select` of `python/reference/families/hy4_flash/
+/// model.py`) for [`reference_tokens`] at each layer of Hy4.1-flash at 0db369642c550cab91645d0c4a6bc1739da2ac0c:
+/// the [`f32_digest`] of each layer.
+pub const REFERENCE_ROWS: [(usize, &str); 4] = [
+    (1, "fe6c523de268a6b7d6ce9a819423314762f45aa9558b2e9ee29f37381f53ce46"),
+    (11, "2d0ef1ee7b3784b2e817b9109f321c80a9c7a001d63635bf74335ee271656145"),
+    (21, "8d46b1c42629ca6e9d3a4b08b646af06610dc9c80aa6d374d56ee2e300637251"),
+    (31, "e73eb43300cf25da240e3ab59c7bd1c60a3f82692145d21d5ede1215d82a143e"),
+];
+
+pub fn reference_tokens() -> Vec<u32> { (0..256).map(|i| (i * 7919 + 13) % 120_818).collect() }
+
+/// SHA-256 over BF16 values widened to F32.
+pub fn f32_digest(bf16: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = bf16.chunks_exact(2).fold(Sha256::new(), |hash, value| hash.chain_update([0, 0, value[0], value[1]]));
+    format!("{:x}", hash.finalize())
+}
+
 /// Name the original checkpoint of a package; [`package`] names the one [`source`] declares.
 pub fn encoded_from(dir: &Path, repo: &str, revision: &str) {
     let weights = json_file(&dir.join("fitq_manifest.json"))["meta"]["weights_sha256"].clone();

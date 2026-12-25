@@ -493,6 +493,13 @@ pub(super) fn table_name(layer: usize) -> String {
     format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight")
 }
 
+fn stats_name(layer: usize, rows: EngramRows) -> String {
+    format!("hy4_engram.{layer}.{}", match rows {
+        EngramRows::Fp8 => "fp8_strided",
+        EngramRows::Bf16 => "bf16",
+    })
+}
+
 /// The layer's own BF16 table, an ordinary tensor of the checkpoint.
 fn bf16_part(checkpoint: &Checkpoint, layer: usize, rows: u64) -> Result<TablePart> {
     let name = table_name(layer);
@@ -550,6 +557,7 @@ pub(crate) fn read_fp8_part_header(path: &Path, expected_tensor: &str, expected_
 
 impl Hy4EngramTable {
     pub fn layer(&self) -> usize { self.layer }
+    pub fn stats_name(&self) -> String { stats_name(self.layer, self.rows) }
     pub fn rows(&self) -> u64 { self.table.table().rows() }
     pub fn row_bytes(&self) -> usize { self.table.row_bytes() }
     pub fn mapped(&self) -> &MappedTable { self.table.table() }
@@ -722,10 +730,7 @@ impl Hy4EngramTable {
         // SAFETY: forwarded from caller.
         let mapped = unsafe { MappedTable::open(parts, rows.format()?)? };
         mapped.prepare_reads();
-        mapped.name_stats(format!("hy4_engram.{layer}.{}", match rows {
-            EngramRows::Fp8 => "fp8_strided",
-            EngramRows::Bf16 => "bf16",
-        }));
+        mapped.name_stats(stats_name(layer, rows));
         let table = match (thp_tag, thp_sys) {
             (Some(tag), Some(sys)) => TokenTable::new_with_thp_system(mapped, shares, ENGRAM_HEADS, tag, sys)?,
             (Some(tag), None) => TokenTable::new_with_thp(mapped, shares, ENGRAM_HEADS, tag)?,

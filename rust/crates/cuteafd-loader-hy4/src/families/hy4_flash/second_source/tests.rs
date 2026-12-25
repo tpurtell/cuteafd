@@ -364,34 +364,25 @@ fn missing_or_misshapen_bf16_tables_are_refused_by_name() {
         its own BF16 Engram tables, but the checkpoint lacks model.layers.21.engram_layer.multi_head_embedding.embedding.weight");
 }
 
-/// The rows the F32 reference looks up (`engram_rows` and the `index_select` of `python/reference/families/hy4_flash/
-/// model.py`) for 256 tokens at each layer of the downloaded Hy4.1-flash, as SHA-256 over their F32 bytes.
+/// Real rows of Hy4.1-flash, against the F32 reference's lookup and the file.
 #[test]
 #[ignore = "reads the downloaded Hy4.1-flash under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn real_bf16_rows_equal_the_references_bit_for_bit() {
-    use sha2::{Digest, Sha256};
-    const REFERENCE: [(usize, &str); 4] = [
-        (1, "fe6c523de268a6b7d6ce9a819423314762f45aa9558b2e9ee29f37381f53ce46"),
-        (11, "2d0ef1ee7b3784b2e817b9109f321c80a9c7a001d63635bf74335ee271656145"),
-        (21, "8d46b1c42629ca6e9d3a4b08b646af06610dc9c80aa6d374d56ee2e300637251"),
-        (31, "e73eb43300cf25da240e3ab59c7bd1c60a3f82692145d21d5ede1215d82a143e"),
-    ];
     let snapshot = Path::new(&std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").unwrap())
         .join("hub/models--tencent--Hy4.1-flash/snapshots/0db369642c550cab91645d0c4a6bc1739da2ac0c");
     let checkpoint = Checkpoint::open_view(&select(&snapshot)).unwrap();
     let cfg = Hy4FlashConfig::from_hf(&checkpoint.config).unwrap();
     assert_eq!(engram_placement(&checkpoint, &cfg).unwrap().table_bytes, 660_006_416 * 192);
-    let tokens: Vec<u32> = (0..256).map(|i| (i * 7919 + 13) % 120_818).collect();
-    let digest = |bf16: &[u8]| format!("{:x}", bf16.chunks_exact(2).fold(Sha256::new(), |hash, value| hash.chain_update([0, 0, value[0], value[1]])).finalize());
-    for (layer, reference) in REFERENCE {
+    let tokens = reference_tokens();
+    for (layer, reference) in REFERENCE_ROWS {
         let hasher = Hy4EngramHasher::new(&cfg, layer, read_lookup_table(&checkpoint, layer, 120_818).unwrap()).unwrap();
         let mut rows = Vec::new();
         hasher.hash(&mut hasher.start(), &tokens, &mut rows).unwrap();
         let table = open_table(&checkpoint, &cfg, layer);
-        assert_eq!(digest(&gather(&table, &rows)), reference, "layer {layer}");
+        assert_eq!(f32_digest(&gather(&table, &rows)), reference, "layer {layer}");
         // One row off in one of the 4,096 lookups.
         rows[4095] ^= 1;
-        assert_ne!(digest(&gather(&table, &rows)), reference, "layer {layer}");
+        assert_ne!(f32_digest(&gather(&table, &rows)), reference, "layer {layer}");
 
         let own = checkpoint.tensors.iter().find(|tensor| tensor.meta.name == super::table_name(layer)).unwrap();
         let file = File::open(snapshot.join(&own.shard)).unwrap();
