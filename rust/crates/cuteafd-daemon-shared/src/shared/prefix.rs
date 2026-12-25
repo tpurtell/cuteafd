@@ -390,6 +390,10 @@ impl MessageStarts {
         Ok(Self { any: marker_ids(snapshot, any)?,
             user: user.map(|header| header_ids(snapshot, header)).transpose()?.unwrap_or_default() })
     }
+
+    pub fn user(&self) -> &[u32] {
+        &self.user
+    }
 }
 
 /// Explicit added-token message boundaries from the checkpoint's native tokenizer.
