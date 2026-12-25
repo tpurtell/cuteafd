@@ -35,6 +35,7 @@ const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptionResponseFormat {
     Json,
+    VerboseJson,
     Text,
 }
 
@@ -432,11 +433,7 @@ pub fn parse_transcription_request(
                 match s.trim().to_ascii_lowercase().as_str() {
                     "" | "json" => response_format = TranscriptionResponseFormat::Json,
                     "text" => response_format = TranscriptionResponseFormat::Text,
-                    "verbose_json" => {
-                        return Err(GatewayError::invalid(
-                            "response_format 'verbose_json' is not supported in PR 1 (arrives in PR 3)",
-                        ));
-                    }
+                    "verbose_json" => response_format = TranscriptionResponseFormat::VerboseJson,
                     "srt" | "vtt" => {
                         return Err(GatewayError::invalid(format!(
                             "response_format '{}' requires timestamps, which are not supported yet (planned for PR 4)",
@@ -445,7 +442,7 @@ pub fn parse_transcription_request(
                     }
                     other => {
                         return Err(GatewayError::invalid(format!(
-                            "unsupported response_format {other:?}; expected 'json' or 'text'"
+                            "unsupported response_format {other:?}; expected 'json', 'verbose_json' or 'text'"
                         )));
                     }
                 }
@@ -526,16 +523,17 @@ pub async fn execute_transcription(
                 usage.tokens(out.prompt_tokens, 0, out.output_tokens, 0);
             }
             let mut response = match format {
-                TranscriptionResponseFormat::Json => {
-                    let body = if out.truncated {
-                        json!({
-                            "text": out.text,
-                            "truncated": true,
-                            "finish_reason": out.finish_reason,
-                        })
-                    } else {
-                        json!({ "text": out.text })
-                    };
+                TranscriptionResponseFormat::Json | TranscriptionResponseFormat::VerboseJson => {
+                    let mut body = json!({ "text": out.text });
+                    if format == TranscriptionResponseFormat::VerboseJson {
+                        body["task"] = json!("transcribe");
+                        body["language"] = json!(out.language);
+                        body["duration"] = json!(out.duration_seconds);
+                    }
+                    if out.truncated {
+                        body["truncated"] = json!(true);
+                        body["finish_reason"] = json!(out.finish_reason);
+                    }
                     (StatusCode::OK, Json(body)).into_response()
                 }
                 TranscriptionResponseFormat::Text => (
@@ -718,11 +716,10 @@ mod tests {
             ErrorKind::InvalidRequest
         );
 
-        // srt / vtt / verbose_json / stream=true -> 400
+        // srt / vtt / stream=true -> 400
         for (field, val) in [
             ("response_format", b"srt".as_slice()),
             ("response_format", b"vtt".as_slice()),
-            ("response_format", b"verbose_json".as_slice()),
             ("stream", b"true".as_slice()),
         ] {
             let b = build_multipart(

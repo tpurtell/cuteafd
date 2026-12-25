@@ -2550,7 +2550,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK, "model={model}");
             assert_eq!(resp.headers().get("x-cuteafd-truncated").unwrap(), "false");
             let body = json_body(resp).await;
-            assert_eq!(body["text"], "transcribed:en:domain");
+            assert_eq!(body, json!({"text": "transcribed:en:domain"}));
         }
         assert_eq!(asr_calls.load(Ordering::SeqCst), 3);
 
@@ -2574,6 +2574,36 @@ mod tests {
         let trunc_body = json_body(trunc_resp).await;
         assert_eq!(trunc_body["truncated"], true);
         assert_eq!(trunc_body["finish_reason"], "length");
+
+        // Verbose output uses the backend's detected language and decoded duration.
+        for truncated in [true, false] {
+            asr_truncate.store(truncated, Ordering::SeqCst);
+            let resp = app
+                .clone()
+                .oneshot(post_multipart(
+                    "/v1/audio/transcriptions",
+                    "B1",
+                    &[
+                        ("model", None, None, b"qwen3-asr"),
+                        ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                        ("response_format", None, None, b"verbose_json"),
+                    ],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut expected = json!({
+                "task": "transcribe",
+                "language": "English",
+                "duration": 1.5,
+                "text": "transcribed:English:",
+            });
+            if truncated {
+                expected["truncated"] = json!(true);
+                expected["finish_reason"] = json!("length");
+            }
+            assert_eq!(json_body(resp).await, expected);
+        }
         asr_truncate.store(false, Ordering::SeqCst);
 
         // 4. Plain text response_format returns text/plain.
