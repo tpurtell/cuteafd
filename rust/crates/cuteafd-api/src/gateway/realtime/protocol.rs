@@ -346,24 +346,10 @@ pub fn updated(
     };
     if let Some(mods) = result.get(modality_key) {
         let Some(arr) = mods.as_array() else {
-            return Err(if has_synthesizer {
-                invalid(modality_key, "modalities must be a non-empty array")
-            } else {
-                GatewayError::unsupported(
-                    "audio output is unavailable: no Synthesizer configured; request [\"text\"]",
-                )
-                .with_param(modality_key)
-            });
+            return Err(invalid(modality_key, "modalities must be a non-empty array"));
         };
         if arr.is_empty() {
-            return Err(if has_synthesizer {
-                invalid(modality_key, "modalities cannot be empty")
-            } else {
-                GatewayError::unsupported(
-                    "audio output is unavailable: no Synthesizer configured; request [\"text\"]",
-                )
-                .with_param(modality_key)
-            });
+            return Err(invalid(modality_key, "modalities cannot be empty"));
         }
         let mut seen_text = false;
         let mut seen_audio = false;
@@ -381,6 +367,24 @@ pub fn updated(
                     ));
                 }
             }
+        }
+        // OpenAI Realtime wire protocol contracts:
+        // - GA (`output_modalities`) is mutually exclusive: `["text"]` or `["audio"]`
+        //   (`["audio"]` streams both `output_audio` and `output_audio_transcript`).
+        // - Beta (`realtime=v1`, `modalities`) permits `["text"]` or `["text", "audio"]`
+        //   (order-independent), where `["text", "audio"]` denotes audio + `audio_transcript`
+        //   and `["audio"]` alone is invalid.
+        if !beta && seen_text && seen_audio {
+            return Err(invalid(
+                modality_key,
+                "GA output_modalities must be [\"text\"] or [\"audio\"]; audio output already includes transcripts",
+            ));
+        }
+        if beta && seen_audio && !seen_text {
+            return Err(invalid(
+                modality_key,
+                "beta modalities must be [\"text\"] or [\"text\", \"audio\"]",
+            ));
         }
         if seen_audio && !has_synthesizer {
             return Err(GatewayError::unsupported(

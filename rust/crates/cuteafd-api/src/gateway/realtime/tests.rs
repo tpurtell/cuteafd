@@ -1718,7 +1718,8 @@ async fn asr_cancellation_on_delete_response_cancel_disconnect_and_audio_in_pass
     .await
     .unwrap();
 
-    // 2) Cancellation via response.cancel on queued PendingResponse
+    // 2) Cancellation via response.cancel on queued PendingResponse cancels ONLY the
+    // response wait; the stored item's transcription keeps running until socket disconnect.
     emit(
         &mut c,
         json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(vec![0u8; 4800])}),
@@ -1742,15 +1743,14 @@ async fn asr_cancellation_on_delete_response_cancel_disconnect_and_audio_in_pass
         cancel_events.last().unwrap()["response"]["status"],
         "cancelled"
     );
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while dropped.load(std::sync::atomic::Ordering::SeqCst) < 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(
+        dropped.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "response.cancel must not abort stored item's ongoing transcription"
+    );
 
-    // 3) Cancellation via socket disconnect
+    // 3) Cancellation via socket disconnect cleans up all surviving transcriptions (items 2 and 3)
     emit(
         &mut c,
         json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(vec![0u8; 4800])}),
@@ -2659,7 +2659,7 @@ async fn tts_sidecar_fault_and_eviction_emits_sidecar_unavailable_without_breaki
 
     emit(
         &mut c,
-        json!({"type":"session.update","session":{"output_modalities":["text","audio"],"audio":{"input":{"turn_detection":null}}}}),
+        json!({"type":"session.update","session":{"output_modalities":["audio"],"audio":{"input":{"turn_detection":null}}}}),
     )
     .await;
     assert_eq!(recv(&mut c).await["type"], "session.updated");
@@ -2716,4 +2716,1023 @@ async fn tts_sidecar_fault_and_eviction_emits_sidecar_unavailable_without_breaki
         ok2.last().unwrap()["response"]["output"][0]["content"][0]["text"],
         "text fallback 2"
     );
+}
+
+#[tokio::test]
+async fn cancelling_queued_response_preserves_item_transcription_for_reuse() {
+    struct GatedSeqTranscriber {
+        gates: Arc<std::sync::Mutex<Vec<(tokio::sync::oneshot::Receiver<()>, String)>>>,
+    }
+    impl audio::Transcriber for GatedSeqTranscriber {
+        fn transcribe_stream(
+            &self,
+            _req: audio::TranscriptionRequest,
+        ) -> BoxFuture<'static, Result<audio::TranscriptStream, GatewayError>> {
+            let (gate, text) = self.gates.lock().unwrap().remove(0);
+            Box::pin(async move {
+                let s = async_stream::try_stream! {
+                    let _ = gate.await;
+                    yield audio::TranscriptEvent::Completed {
+                        text,
+                        language: Some("en".into()),
+                        truncated: false,
+                    };
+                };
+                Ok(Box::pin(s) as audio::TranscriptStream)
+            })
+        }
+    }
+
+    let (g1_tx, g1_rx) = tokio::sync::oneshot::channel();
+    let (g2_tx, g2_rx) = tokio::sync::oneshot::channel();
+    let transcriber = Arc::new(GatedSeqTranscriber {
+        gates: Arc::new(std::sync::Mutex::new(vec![
+            (g1_rx, "preserved first clip".into()),
+            (g2_rx, "preserved second clip".into()),
+        ])),
+    });
+    let backend = Scripted::new(vec![
+        vec![
+            TurnEvent::TextDelta {
+                text: "reply 1".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+        vec![
+            TurnEvent::TextDelta {
+                text: "reply 2".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+        vec![
+            TurnEvent::TextDelta {
+                text: "reply 3".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+    ]);
+    let s = server_with_audio(Arc::new(backend.clone()), Some(transcriber), None).await;
+    let mut c = connect(&s, false).await;
+    emit(
+        &mut c,
+        json!({"type":"session.update","session":{"audio":{"input":{"turn_detection":null,"transcription":{"model":"qwen3-asr"}}}}}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "session.updated");
+
+    // 1) Commit audio clip 1, queue response.create, cancel it -> transcription stays alive.
+    emit(
+        &mut c,
+        json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(vec![0x11u8; 4800])}),
+    )
+    .await;
+    emit(&mut c, json!({"type":"input_audio_buffer.commit"})).await;
+    let committed1 = recv(&mut c).await;
+    let item1_id = committed1["item_id"].as_str().unwrap().to_owned();
+    assert_eq!(recv(&mut c).await["type"], "conversation.item.added");
+    assert_eq!(recv(&mut c).await["type"], "conversation.item.done");
+
+    emit(&mut c, json!({"type":"response.create"})).await;
+    emit(&mut c, json!({"type":"response.cancel"})).await;
+    let cancelled = until(&mut c, "response.done").await;
+    assert_eq!(cancelled.last().unwrap()["response"]["status"], "cancelled");
+    assert!(!cancelled
+        .iter()
+        .any(|e| e["type"] == "conversation.item.input_audio_transcription.failed"));
+
+    // Release clip 1 ASR -> item completes cleanly and updates stored transcript.
+    g1_tx.send(()).unwrap();
+    let comp1 = recv(&mut c).await;
+    assert_eq!(
+        comp1["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    assert_eq!(comp1["item_id"], item1_id);
+    assert_eq!(comp1["transcript"], "preserved first clip");
+
+    // Subsequent implicit response.create reuses clip 1's transcript.
+    emit(&mut c, json!({"type":"response.create"})).await;
+    let r1 = until(&mut c, "response.done").await;
+    assert_eq!(r1.last().unwrap()["response"]["status"], "completed");
+    assert_eq!(
+        backend.turns()[0].items,
+        vec![Item::Message {
+            role: Role::User,
+            content: vec![Part::text("preserved first clip")],
+        }]
+    );
+
+    // Explicit item_reference also reuses clip 1 cleanly.
+    emit(
+        &mut c,
+        json!({"type":"response.create","response":{"conversation":"none","input":[{"type":"item_reference","id":item1_id}]}}),
+    )
+    .await;
+    let r2 = until(&mut c, "response.done").await;
+    assert_eq!(r2.last().unwrap()["response"]["status"], "completed");
+    assert_eq!(
+        backend.turns()[1].items,
+        vec![Item::Message {
+            role: Role::User,
+            content: vec![Part::text("preserved first clip")],
+        }]
+    );
+
+    // 2) Cancel queued response, then queue a NEW response BEFORE ASR finishes -> launches on completion.
+    emit(
+        &mut c,
+        json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(vec![0x22u8; 4800])}),
+    )
+    .await;
+    emit(&mut c, json!({"type":"input_audio_buffer.commit"})).await;
+    let committed2 = recv(&mut c).await;
+    let item2_id = committed2["item_id"].as_str().unwrap().to_owned();
+    assert_eq!(recv(&mut c).await["type"], "conversation.item.added");
+    assert_eq!(recv(&mut c).await["type"], "conversation.item.done");
+
+    emit(&mut c, json!({"type":"response.create"})).await;
+    emit(&mut c, json!({"type":"response.cancel"})).await;
+    let cancelled2 = until(&mut c, "response.done").await;
+    assert_eq!(cancelled2.last().unwrap()["response"]["status"], "cancelled");
+
+    emit(&mut c, json!({"type":"response.create"})).await;
+    // Retrieve acts as TCP fence ensuring the second response.create is queued.
+    emit(
+        &mut c,
+        json!({"type":"conversation.item.retrieve","item_id":item2_id}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "conversation.item.retrieved");
+
+    g2_tx.send(()).unwrap();
+    let comp2 = recv(&mut c).await;
+    assert_eq!(
+        comp2["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    assert_eq!(comp2["item_id"], item2_id);
+    assert_eq!(comp2["transcript"], "preserved second clip");
+
+    let r3 = until(&mut c, "response.done").await;
+    assert_eq!(r3.last().unwrap()["response"]["status"], "completed");
+    assert_eq!(
+        backend.turns()[2].items.last().unwrap(),
+        &Item::Message {
+            role: Role::User,
+            content: vec![Part::text("preserved second clip")],
+        }
+    );
+}
+
+#[tokio::test]
+async fn streaming_audio_materializes_base64_lazily_without_quadratic_reencoding() {
+    // 1) Direct Response unit test proving 0 full-buffer base64 encodes per chunk during
+    // streaming, 1 on explicit snapshot, and 1 on finalization (never O(N^2)).
+    let make_resp = || response::Response {
+        id: "resp_lazy".into(),
+        generation_id: 1,
+        conversation_id: Some("conv_lazy".into()),
+        metadata: Value::Null,
+        output: vec![],
+        usage: Default::default(),
+        stream: Box::pin(futures::stream::empty()),
+        llm_done: None,
+        tts: None,
+        audio_out: true,
+        audio_format: "pcm16".into(),
+        beta: false,
+        previous_item_id: None,
+        config: protocol::defaults("served-model", false, false),
+    };
+
+    let mut expected_raw = Vec::new();
+    let mut r_direct = make_resp();
+    r_direct.event_turn(TurnEvent::TextDelta {
+        text: "chunked audio".into(),
+    });
+    for i in 0..64u8 {
+        let bytes = vec![i.wrapping_mul(3).wrapping_add(1); 480];
+        expected_raw.extend_from_slice(&bytes);
+        r_direct.event_audio(audio::AudioChunk {
+            generation_id: 1,
+            seq: i as u64,
+            bytes,
+            duration_ms: 10,
+        });
+    }
+    assert_eq!(
+        r_direct.output[0]
+            .full_audio_encodes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "streaming 64 chunks must perform zero full-buffer base64 encodes"
+    );
+    assert_eq!(r_direct.output[0].audio_bytes, expected_raw);
+    let done_events = r_direct.finish_turn(Some(StopReason::EndTurn), None);
+    assert_eq!(
+        r_direct.output[0]
+            .full_audio_encodes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "finalization must full-encode accumulated audio bytes exactly once"
+    );
+    assert!(
+        r_direct.output[0].audio_bytes.is_empty(),
+        "raw audio buffer must be released after finalization"
+    );
+    let done_b64 = done_events.last().unwrap()["response"]["output"][0]["content"][0]["audio"]
+        .as_str()
+        .unwrap();
+    assert_eq!(done_b64, STANDARD.encode(&expected_raw));
+
+    // With one explicit live snapshot (conversation.item.retrieve) mid-stream:
+    let mut r_snap = make_resp();
+    for i in 0..32u8 {
+        r_snap.event_audio(audio::AudioChunk {
+            generation_id: 1,
+            seq: i as u64,
+            bytes: vec![i; 480],
+            duration_ms: 10,
+        });
+    }
+    assert_eq!(
+        r_snap.output[0]
+            .full_audio_encodes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let snap = r_snap.output[0].snapshot_item();
+    assert_eq!(
+        r_snap.output[0]
+            .full_audio_encodes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let Item::Message { content, .. } = snap else {
+        panic!("expected message");
+    };
+    let Part::Audio { data, .. } = &content[0] else {
+        panic!("expected audio");
+    };
+    assert_eq!(STANDARD.decode(data).unwrap().len(), 32 * 480);
+    r_snap.finish_turn(Some(StopReason::EndTurn), None);
+    assert_eq!(
+        r_snap.output[0]
+            .full_audio_encodes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+
+    // 2) End-to-end WebSocket multi-chunk streaming + live truncation check.
+    struct MultiChunkSynth {
+        gate: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl audio::Synthesizer for MultiChunkSynth {
+        fn synthesize_stream(
+            &self,
+            req: audio::SynthesisRequest,
+            mut text_rx: tokio::sync::mpsc::Receiver<String>,
+            mut cancel: tokio::sync::watch::Receiver<bool>,
+        ) -> BoxFuture<'static, Result<audio::AudioChunkStream, GatewayError>> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut gate = if call == 1 {
+                self.gate.lock().unwrap().take()
+            } else {
+                None
+            };
+            Box::pin(async move {
+                let s = async_stream::try_stream! {
+                    while text_rx.recv().await.is_some() {}
+                    for i in 0..20u8 {
+                        if call == 1 && i == 10 {
+                            if let Some(rx) = gate.take() {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_cancelled(&mut cancel) => return,
+                                    _ = rx => {}
+                                }
+                            }
+                            break;
+                        }
+                        yield audio::AudioChunk {
+                            generation_id: req.generation_id,
+                            seq: i as u64,
+                            bytes: vec![i.wrapping_add(10); 480],
+                            duration_ms: 10,
+                        };
+                    }
+                };
+                Ok(Box::pin(s) as audio::AudioChunkStream)
+            })
+        }
+    }
+
+    let (_trunc_gate_tx, trunc_gate_rx) = tokio::sync::oneshot::channel();
+    let synth = Arc::new(MultiChunkSynth {
+        gate: Arc::new(std::sync::Mutex::new(Some(trunc_gate_rx))),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let backend = Scripted::new(vec![
+        vec![
+            TurnEvent::TextDelta {
+                text: "twenty chunks".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+        vec![
+            TurnEvent::TextDelta {
+                text: "0123456789".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+    ]);
+    let s = server_with_audio(Arc::new(backend), None, Some(synth)).await;
+    let mut c = connect(&s, false).await;
+    emit(
+        &mut c,
+        json!({"type":"session.update","session":{"output_modalities":["audio"],"audio":{"input":{"turn_detection":null}}}}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "session.updated");
+
+    // Full 20-chunk stream: concatenated deltas == response.done audio == retrieved audio.
+    emit(&mut c, json!({"type":"response.create"})).await;
+    let evs = until(&mut c, "response.done").await;
+    let mut streamed = Vec::new();
+    for ev in &evs {
+        if ev["type"] == "response.output_audio.delta" {
+            streamed.extend(STANDARD.decode(ev["delta"].as_str().unwrap()).unwrap());
+        }
+    }
+    let expected_20: Vec<u8> = (0..20u8).flat_map(|i| vec![i + 10; 480]).collect();
+    assert_eq!(streamed, expected_20);
+    let item1 = &evs.last().unwrap()["response"]["output"][0];
+    let item1_id = item1["id"].as_str().unwrap();
+    assert_eq!(
+        STANDARD
+            .decode(item1["content"][0]["audio"].as_str().unwrap())
+            .unwrap(),
+        expected_20
+    );
+    emit(
+        &mut c,
+        json!({"type":"conversation.item.retrieve","item_id":item1_id}),
+    )
+    .await;
+    let ret1 = recv(&mut c).await;
+    assert_eq!(
+        STANDARD
+            .decode(ret1["item"]["content"][0]["audio"].as_str().unwrap())
+            .unwrap(),
+        expected_20
+    );
+
+    // Live truncation after 10 chunks (100 ms = 4800 B) down to 50 ms (2400 B).
+    emit(&mut c, json!({"type":"response.create"})).await;
+    let mut seen_chunks = 0usize;
+    let mut item2_id = String::new();
+    while seen_chunks < 10 {
+        let ev = recv(&mut c).await;
+        if ev["type"] == "response.output_audio.delta" {
+            seen_chunks += 1;
+            item2_id = ev["item_id"].as_str().unwrap().to_owned();
+        }
+    }
+    emit(
+        &mut c,
+        json!({"type":"conversation.item.truncate","item_id":item2_id,"content_index":0,"audio_end_ms":50}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "conversation.item.truncated");
+    let done2 = until(&mut c, "response.done").await;
+    assert_eq!(done2.last().unwrap()["response"]["status"], "cancelled");
+    let expected_trunc: Vec<u8> = (0..5u8).flat_map(|i| vec![i + 10; 480]).collect();
+    assert_eq!(
+        STANDARD
+            .decode(
+                done2.last().unwrap()["response"]["output"][0]["content"][0]["audio"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap(),
+        expected_trunc
+    );
+    emit(
+        &mut c,
+        json!({"type":"conversation.item.retrieve","item_id":item2_id}),
+    )
+    .await;
+    let ret2 = recv(&mut c).await;
+    assert_eq!(
+        STANDARD
+            .decode(ret2["item"]["content"][0]["audio"].as_str().unwrap())
+            .unwrap(),
+        expected_trunc
+    );
+}
+
+#[tokio::test]
+async fn modalities_validation_matches_ga_and_beta_wire_contracts() {
+    struct NoopSynth;
+    impl audio::Synthesizer for NoopSynth {
+        fn synthesize_stream(
+            &self,
+            req: audio::SynthesisRequest,
+            mut text_rx: tokio::sync::mpsc::Receiver<String>,
+            _cancel: tokio::sync::watch::Receiver<bool>,
+        ) -> BoxFuture<'static, Result<audio::AudioChunkStream, GatewayError>> {
+            Box::pin(async move {
+                let s = async_stream::try_stream! {
+                    while text_rx.recv().await.is_some() {}
+                    yield audio::AudioChunk {
+                        generation_id: req.generation_id,
+                        seq: 0,
+                        bytes: vec![0x42u8; 480],
+                        duration_ms: 10,
+                    };
+                };
+                Ok(Box::pin(s) as audio::AudioChunkStream)
+            })
+        }
+    }
+
+    let backend = Scripted::new(vec![
+        vec![
+            TurnEvent::TextDelta { text: "ga".into() },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+        vec![
+            TurnEvent::TextDelta {
+                text: "beta".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+    ]);
+    let s = server_with_audio(Arc::new(backend), None, Some(Arc::new(NoopSynth))).await;
+
+    // GA rejects combined ["text","audio"] and ["audio","text"] even with a Synthesizer.
+    let mut ga = connect(&s, false).await;
+    for (ev_id, mods) in [
+        ("ga_both_1", json!(["text", "audio"])),
+        ("ga_both_2", json!(["audio", "text"])),
+    ] {
+        emit(
+            &mut ga,
+            json!({"type":"session.update","event_id":ev_id,"session":{"output_modalities":mods}}),
+        )
+        .await;
+        let err = recv(&mut ga).await;
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["error"]["event_id"], ev_id);
+        assert_eq!(err["error"]["type"], "invalid_request_error");
+        assert_eq!(err["error"]["param"], "output_modalities");
+    }
+    emit(
+        &mut ga,
+        json!({"type":"response.create","event_id":"ga_resp_both","response":{"output_modalities":["text","audio"]}}),
+    )
+    .await;
+    let err = recv(&mut ga).await;
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["error"]["event_id"], "ga_resp_both");
+    assert_eq!(err["error"]["param"], "output_modalities");
+
+    // GA accepts ["audio"] and emits output_audio + output_audio_transcript.
+    emit(
+        &mut ga,
+        json!({"type":"session.update","session":{"output_modalities":["audio"],"audio":{"input":{"turn_detection":null}}}}),
+    )
+    .await;
+    assert_eq!(recv(&mut ga).await["type"], "session.updated");
+    emit(&mut ga, json!({"type":"response.create"})).await;
+    let ga_events = until(&mut ga, "response.done").await;
+    assert!(ga_events
+        .iter()
+        .any(|e| e["type"] == "response.output_audio.delta"));
+    assert!(ga_events
+        .iter()
+        .any(|e| e["type"] == "response.output_audio_transcript.delta"));
+
+    // Beta rejects ["audio"] alone and accepts ["audio","text"] (audio + audio_transcript).
+    let mut beta = connect(&s, true).await;
+    emit(
+        &mut beta,
+        json!({"type":"session.update","event_id":"beta_audio_only","session":{"modalities":["audio"]}}),
+    )
+    .await;
+    let err = recv(&mut beta).await;
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["error"]["event_id"], "beta_audio_only");
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    assert_eq!(err["error"]["param"], "modalities");
+
+    emit(
+        &mut beta,
+        json!({"type":"response.create","event_id":"beta_resp_audio_only","response":{"modalities":["audio"]}}),
+    )
+    .await;
+    let err = recv(&mut beta).await;
+    assert_eq!(err["type"], "error");
+    assert_eq!(err["error"]["event_id"], "beta_resp_audio_only");
+    assert_eq!(err["error"]["param"], "modalities");
+
+    emit(
+        &mut beta,
+        json!({"type":"session.update","session":{"modalities":["audio","text"],"turn_detection":null}}),
+    )
+    .await;
+    assert_eq!(recv(&mut beta).await["type"], "session.updated");
+    emit(&mut beta, json!({"type":"response.create"})).await;
+    let beta_events = until(&mut beta, "response.done").await;
+    assert!(beta_events
+        .iter()
+        .any(|e| e["type"] == "response.audio.delta"));
+    assert!(beta_events
+        .iter()
+        .any(|e| e["type"] == "response.audio_transcript.delta"));
+
+    // Without a Synthesizer: invalid combinations still return invalid_request_error,
+    // while valid audio requests return unsupported_value.
+    let s_no_tts = server(Arc::new(Scripted::default())).await;
+    let mut ga_no_tts = connect(&s_no_tts, false).await;
+    emit(
+        &mut ga_no_tts,
+        json!({"type":"session.update","event_id":"no_tts_both","session":{"output_modalities":["text","audio"]}}),
+    )
+    .await;
+    let err = recv(&mut ga_no_tts).await;
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    assert_eq!(err["error"]["param"], "output_modalities");
+    emit(
+        &mut ga_no_tts,
+        json!({"type":"session.update","event_id":"no_tts_audio","session":{"output_modalities":["audio"]}}),
+    )
+    .await;
+    let err = recv(&mut ga_no_tts).await;
+    assert_eq!(err["error"]["code"], "unsupported_value");
+    assert_eq!(err["error"]["param"], "output_modalities");
+
+    let mut beta_no_tts = connect(&s_no_tts, true).await;
+    emit(
+        &mut beta_no_tts,
+        json!({"type":"session.update","event_id":"beta_no_tts_audio_only","session":{"modalities":["audio"]}}),
+    )
+    .await;
+    let err = recv(&mut beta_no_tts).await;
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    emit(
+        &mut beta_no_tts,
+        json!({"type":"session.update","event_id":"beta_no_tts_both","session":{"modalities":["text","audio"]}}),
+    )
+    .await;
+    let err = recv(&mut beta_no_tts).await;
+    assert_eq!(err["error"]["code"], "unsupported_value");
+    assert_eq!(err["error"]["param"], "modalities");
+}
+
+#[tokio::test]
+async fn tts_init_runs_concurrently_without_deadlock_and_supports_cancel_while_pending() {
+    struct InitDropGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for InitDropGuard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct ConcurrentInitSynth {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        pending_init_entered: Arc<tokio::sync::Notify>,
+        pending_init_dropped: Arc<std::sync::atomic::AtomicUsize>,
+        pending_cancel_rx: Arc<std::sync::Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
+    }
+    impl audio::Synthesizer for ConcurrentInitSynth {
+        fn synthesize_stream(
+            &self,
+            req: audio::SynthesisRequest,
+            mut text_rx: tokio::sync::mpsc::Receiver<String>,
+            cancel: tokio::sync::watch::Receiver<bool>,
+        ) -> BoxFuture<'static, Result<audio::AudioChunkStream, GatewayError>> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let entered = self.pending_init_entered.clone();
+            let dropped = self.pending_init_dropped.clone();
+            let cancel_slot = self.pending_cancel_rx.clone();
+            Box::pin(async move {
+                if call == 0 {
+                    // Blocks awaiting the FIRST text chunk BEFORE returning an AudioChunkStream!
+                    // Synchronously awaiting synthesize_stream inside start_accounted would deadlock.
+                    let first = text_rx
+                        .recv()
+                        .await
+                        .expect("LLM must feed text_rx while synthesize_stream is initializing");
+                    let s = async_stream::try_stream! {
+                        let mut full = first;
+                        while let Some(part) = text_rx.recv().await {
+                            full.push_str(&part);
+                        }
+                        let mut bytes = full.into_bytes();
+                        if bytes.len() % 2 != 0 {
+                            bytes.push(b'!');
+                        }
+                        yield audio::AudioChunk {
+                            generation_id: req.generation_id,
+                            seq: 0,
+                            bytes,
+                            duration_ms: 10,
+                        };
+                    };
+                    Ok(Box::pin(s) as audio::AudioChunkStream)
+                } else {
+                    // Hang inside synthesize_stream init until cancelled/dropped.
+                    *cancel_slot.lock().unwrap() = Some(cancel);
+                    let _guard = InitDropGuard(dropped);
+                    entered.notify_one();
+                    std::future::pending::<Result<audio::AudioChunkStream, GatewayError>>().await
+                }
+            })
+        }
+    }
+
+    struct StallingSecondTurnBackend {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Backend for StallingSecondTurnBackend {
+        fn name(&self) -> &str {
+            "stalling"
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            Default::default()
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![]
+        }
+        fn count_tokens(
+            &self,
+            _: super::super::TurnRequest,
+        ) -> BoxFuture<'static, Result<u32, GatewayError>> {
+            Box::pin(async { Ok(0) })
+        }
+        fn start(
+            &self,
+            _: super::super::TurnRequest,
+        ) -> BoxFuture<'static, Result<TurnStream, GatewayError>> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                let s = async_stream::try_stream! {
+                    if call == 0 {
+                        yield TurnEvent::TextDelta { text: "hello ".into() };
+                        yield TurnEvent::TextDelta { text: "concurrent tts".into() };
+                        yield TurnEvent::Done { stop: StopReason::EndTurn };
+                    } else {
+                        yield TurnEvent::TextDelta { text: "pending ".into() };
+                        std::future::pending::<()>().await;
+                    }
+                };
+                Ok(Box::pin(s) as TurnStream)
+            })
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancel_slot = Arc::new(std::sync::Mutex::new(None));
+    let synth = Arc::new(ConcurrentInitSynth {
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        pending_init_entered: entered.clone(),
+        pending_init_dropped: dropped.clone(),
+        pending_cancel_rx: cancel_slot.clone(),
+    });
+    let backend = Arc::new(StallingSecondTurnBackend {
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let s = server_with_audio(backend, None, Some(synth)).await;
+    let mut c = connect(&s, false).await;
+    emit(
+        &mut c,
+        json!({"type":"session.update","session":{"output_modalities":["audio"],"audio":{"input":{"turn_detection":null}}}}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "session.updated");
+
+    // 1) Provider awaiting first text chunk during init completes with zero deadlock.
+    emit(&mut c, json!({"type":"response.create"})).await;
+    let ev1 = tokio::time::timeout(std::time::Duration::from_secs(5), until(&mut c, "response.done"))
+        .await
+        .expect("must not deadlock when synthesizer init awaits first text delta");
+    assert_eq!(ev1.last().unwrap()["response"]["status"], "completed");
+    let audio_bytes = STANDARD
+        .decode(
+            ev1.last().unwrap()["response"]["output"][0]["content"][0]["audio"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(audio_bytes, b"hello concurrent tts");
+    assert_eq!(
+        ev1.last().unwrap()["response"]["output"][0]["content"][0]["transcript"],
+        "hello concurrent tts"
+    );
+
+    // 2) response.cancel works immediately while synthesize_stream init is still pending!
+    emit(&mut c, json!({"type":"response.create"})).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    emit(&mut c, json!({"type":"response.cancel"})).await;
+    let ev2 = tokio::time::timeout(std::time::Duration::from_secs(2), until(&mut c, "response.done"))
+        .await
+        .expect("response.cancel must not block on pending synthesizer init");
+    assert_eq!(ev2.last().unwrap()["response"]["status"], "cancelled");
+    assert_eq!(
+        dropped.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "pending synthesize_stream init future must be dropped on cancel"
+    );
+    let cancel_rx = cancel_slot.lock().unwrap().take().unwrap();
+    assert!(
+        *cancel_rx.borrow(),
+        "cancel watch must flip to true when aborting pending synthesizer init"
+    );
+}
+
+#[tokio::test]
+async fn multi_audio_part_item_transcribes_and_projects_each_clip_independently() {
+    struct PerClipTranscriber {
+        clip2_gate: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        delete_started: Arc<std::sync::atomic::AtomicUsize>,
+        delete_dropped: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    struct AsrDropGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for AsrDropGuard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl audio::Transcriber for PerClipTranscriber {
+        fn transcribe_stream(
+            &self,
+            req: audio::TranscriptionRequest,
+        ) -> BoxFuture<'static, Result<audio::TranscriptStream, GatewayError>> {
+            let tag = req.audio.first().copied().unwrap_or(0);
+            let gate = if tag == 0x22 {
+                self.clip2_gate.lock().unwrap().take()
+            } else {
+                None
+            };
+            let delete_started = self.delete_started.clone();
+            let delete_dropped = self.delete_dropped.clone();
+            Box::pin(async move {
+                let s = async_stream::try_stream! {
+                    match tag {
+                        0x11 => {
+                            yield audio::TranscriptEvent::Delta("alpha ".into());
+                            yield audio::TranscriptEvent::Completed {
+                                text: "alpha clip".into(),
+                                language: Some("en".into()),
+                                truncated: false,
+                            };
+                        }
+                        0x22 => {
+                            if let Some(rx) = gate {
+                                let _ = rx.await;
+                            }
+                            yield audio::TranscriptEvent::Completed {
+                                text: "beta clip".into(),
+                                language: Some("en".into()),
+                                truncated: false,
+                            };
+                        }
+                        0x33 => {
+                            Err(GatewayError::new(ErrorKind::Overloaded, "clip failed")
+                                .with_code("sidecar_unavailable"))?;
+                        }
+                        0x44 | 0x55 => {
+                            let _guard = AsrDropGuard(delete_dropped);
+                            delete_started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            std::future::pending::<()>().await;
+                        }
+                        other => panic!("unexpected audio tag {other:#x}"),
+                    }
+                };
+                Ok(Box::pin(s) as audio::TranscriptStream)
+            })
+        }
+    }
+
+    let (clip2_tx, clip2_rx) = tokio::sync::oneshot::channel();
+    let delete_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let delete_dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transcriber = Arc::new(PerClipTranscriber {
+        clip2_gate: Arc::new(std::sync::Mutex::new(Some(clip2_rx))),
+        delete_started: delete_started.clone(),
+        delete_dropped: delete_dropped.clone(),
+    });
+    let backend = Scripted::new(vec![
+        vec![
+            TurnEvent::TextDelta {
+                text: "heard both".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+        vec![
+            TurnEvent::TextDelta {
+                text: "partial ok".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+    ]);
+    let s = server_with_audio(Arc::new(backend.clone()), Some(transcriber), None).await;
+    let mut c = connect(&s, false).await;
+    emit(
+        &mut c,
+        json!({"type":"session.update","session":{"audio":{"input":{"turn_detection":null,"transcription":{"model":"qwen3-asr"}}}}}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "session.updated");
+
+    // 1) Item with two distinct audio parts separated by text: [audio(0x11), text(" plus "), audio(0x22)]
+    create(
+        &mut c,
+        json!({
+            "type": "message",
+            "id": "multi_ok",
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "audio": STANDARD.encode(vec![0x11u8; 4800])},
+                {"type": "input_text", "text": " plus "},
+                {"type": "input_audio", "audio": STANDARD.encode(vec![0x22u8; 4800])}
+            ]
+        }),
+        Value::Null,
+        false,
+    )
+    .await;
+
+    // Queue response.create while clip 2 (content_index 2) is still gated.
+    emit(&mut c, json!({"type":"response.create"})).await;
+    let comp0 = until(&mut c, "conversation.item.input_audio_transcription.completed").await;
+    let comp0 = comp0.last().unwrap();
+    assert_eq!(comp0["item_id"], "multi_ok");
+    assert_eq!(comp0["content_index"], 0);
+    assert_eq!(comp0["transcript"], "alpha clip");
+
+    // Response must still be waiting for content_index 2 (not launched with repeated clip 0!).
+    emit(
+        &mut c,
+        json!({"type":"conversation.item.retrieve","item_id":"multi_ok"}),
+    )
+    .await;
+    let mid = recv(&mut c).await;
+    assert_eq!(mid["type"], "conversation.item.retrieved");
+    assert_eq!(mid["item"]["content"][0]["transcript"], "alpha clip");
+    assert!(mid["item"]["content"][2]["transcript"].is_null());
+
+    // Release clip 2 -> completes content_index 2 and launches the gated response.
+    clip2_tx.send(()).unwrap();
+    let comp2 = recv(&mut c).await;
+    assert_eq!(
+        comp2["type"],
+        "conversation.item.input_audio_transcription.completed"
+    );
+    assert_eq!(comp2["item_id"], "multi_ok");
+    assert_eq!(comp2["content_index"], 2);
+    assert_eq!(comp2["transcript"], "beta clip");
+
+    let evs = until(&mut c, "response.done").await;
+    assert_eq!(evs.last().unwrap()["response"]["status"], "completed");
+    assert_eq!(
+        backend.turns()[0].items,
+        vec![Item::Message {
+            role: Role::User,
+            content: vec![
+                Part::text("alpha clip"),
+                Part::text(" plus "),
+                Part::text("beta clip"),
+            ],
+        }]
+    );
+
+    // Retrieve shows both distinct transcripts populated at their exact indices.
+    emit(
+        &mut c,
+        json!({"type":"conversation.item.retrieve","item_id":"multi_ok"}),
+    )
+    .await;
+    let after = recv(&mut c).await;
+    assert_eq!(after["item"]["content"][0]["transcript"], "alpha clip");
+    assert_eq!(after["item"]["content"][1]["text"], " plus ");
+    assert_eq!(after["item"]["content"][2]["transcript"], "beta clip");
+
+    // 2) Partial failure across two audio parts: part 0 succeeds, part 1 fails.
+    create(
+        &mut c,
+        json!({
+            "type": "message",
+            "id": "multi_partial_fail",
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "audio": STANDARD.encode(vec![0x11u8; 4800])},
+                {"type": "input_audio", "audio": STANDARD.encode(vec![0x33u8; 4800])}
+            ]
+        }),
+        Value::Null,
+        false,
+    )
+    .await;
+    let mut saw_part0_ok = false;
+    let mut saw_part1_fail = false;
+    while !(saw_part0_ok && saw_part1_fail) {
+        let ev = recv(&mut c).await;
+        if ev["type"] == "conversation.item.input_audio_transcription.completed"
+            && ev["item_id"] == "multi_partial_fail"
+            && ev["content_index"] == 0
+        {
+            saw_part0_ok = true;
+        }
+        if ev["type"] == "conversation.item.input_audio_transcription.failed"
+            && ev["item_id"] == "multi_partial_fail"
+            && ev["content_index"] == 1
+        {
+            assert_eq!(ev["error"]["code"], "sidecar_unavailable");
+            saw_part1_fail = true;
+        }
+    }
+    // Explicit reference to the partially failed item fails with sidecar_unavailable.
+    emit(
+        &mut c,
+        json!({"type":"response.create","response":{"conversation":"none","input":[{"type":"item_reference","id":"multi_partial_fail"}]}}),
+    )
+    .await;
+    let ref_fail = until(&mut c, "response.done").await;
+    assert_eq!(ref_fail.last().unwrap()["response"]["status"], "failed");
+    assert_eq!(
+        ref_fail.last().unwrap()["response"]["status_details"]["error"]["code"],
+        "sidecar_unavailable"
+    );
+    // Implicit history replay keeps healthy part 0 ("alpha clip") and isolates failed part 1.
+    emit(&mut c, json!({"type":"response.create"})).await;
+    let implicit_ok = until(&mut c, "response.done").await;
+    assert_eq!(implicit_ok.last().unwrap()["response"]["status"], "completed");
+    assert_eq!(
+        backend.turns()[1].items.last().unwrap(),
+        &Item::Message {
+            role: Role::User,
+            content: vec![Part::text("alpha clip")],
+        }
+    );
+
+    // 3) Deleting a multi-audio-part item cancels ALL of its in-flight transcription tasks.
+    create(
+        &mut c,
+        json!({
+            "type": "message",
+            "id": "multi_del",
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "audio": STANDARD.encode(vec![0x44u8; 4800])},
+                {"type": "input_audio", "audio": STANDARD.encode(vec![0x55u8; 4800])}
+            ]
+        }),
+        Value::Null,
+        false,
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while delete_started.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    emit(
+        &mut c,
+        json!({"type":"conversation.item.delete","item_id":"multi_del"}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "conversation.item.deleted");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while delete_dropped.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

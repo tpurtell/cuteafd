@@ -107,6 +107,8 @@ async fn upgrade(
         .into_response()
 }
 
+type TranscriptionKey = (String, usize);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TranscriptionState {
     Pending,
@@ -115,7 +117,6 @@ enum TranscriptionState {
 }
 
 struct ActiveTranscription {
-    content_index: usize,
     rx: tokio::sync::mpsc::Receiver<Result<audio::TranscriptEvent, GatewayError>>,
     cancel: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -131,7 +132,7 @@ impl Drop for ActiveTranscription {
 struct PendingResponse {
     id: String,
     overrides: Value,
-    required_items: Vec<String>,
+    required_transcriptions: Vec<TranscriptionKey>,
     explicit_input: bool,
     from_vad: bool,
 }
@@ -151,8 +152,8 @@ struct Connection {
     usage: Option<crate::usage::UsageHandle>,
     turn_usage: Option<crate::usage::UsageHandle>,
     next_generation_id: u64,
-    transcriptions: BTreeMap<String, ActiveTranscription>,
-    transcription_states: HashMap<String, TranscriptionState>,
+    transcriptions: BTreeMap<TranscriptionKey, ActiveTranscription>,
+    transcription_states: HashMap<TranscriptionKey, TranscriptionState>,
     pending_response: Option<PendingResponse>,
     poll_cursor: usize,
 }
@@ -169,9 +170,12 @@ async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
 }
 
 async fn next_transcription(
-    transcriptions: &mut BTreeMap<String, ActiveTranscription>,
+    transcriptions: &mut BTreeMap<TranscriptionKey, ActiveTranscription>,
     cursor: &mut usize,
-) -> (String, Option<Result<audio::TranscriptEvent, GatewayError>>) {
+) -> (
+    TranscriptionKey,
+    Option<Result<audio::TranscriptEvent, GatewayError>>,
+) {
     if transcriptions.is_empty() {
         return std::future::pending().await;
     }
@@ -180,10 +184,10 @@ async fn next_transcription(
         let start = if len == 0 { 0 } else { *cursor % len };
         for offset in 0..len {
             let idx = (start + offset) % len;
-            if let Some((item_id, active)) = transcriptions.iter_mut().nth(idx) {
+            if let Some((key, active)) = transcriptions.iter_mut().nth(idx) {
                 if let std::task::Poll::Ready(item) = active.rx.poll_recv(cx) {
                     *cursor = (idx + 1) % len.max(1);
-                    return std::task::Poll::Ready((item_id.clone(), item));
+                    return std::task::Poll::Ready((key.clone(), item));
                 }
             }
         }
@@ -298,6 +302,7 @@ async fn serve(
     enum Next {
         Socket(Option<Result<Message, axum::Error>>),
         Turn(Option<Result<TurnEvent, GatewayError>>),
+        TtsInit(Result<audio::AudioChunkStream, GatewayError>),
         Audio(Option<Result<audio::AudioChunk, GatewayError>>),
         TtsPermit(
             Result<
@@ -305,7 +310,10 @@ async fn serve(
                 tokio::sync::mpsc::error::SendError<()>,
             >,
         ),
-        Transcription(String, Option<Result<audio::TranscriptEvent, GatewayError>>),
+        Transcription(
+            TranscriptionKey,
+            Option<Result<audio::TranscriptEvent, GatewayError>>,
+        ),
         Cancel,
         Idle,
         Expire,
@@ -337,15 +345,16 @@ async fn serve(
         let poll_cancel = c.cancel.is_some();
         let idle_deadline = if stopping { None } else { c.idle };
 
-        let (turn_stream, audio_rx, tts_reserve) = match c.active.as_mut() {
+        let (turn_stream, tts_init, audio_rx, tts_reserve) = match c.active.as_mut() {
             Some(active) => {
                 let turn_stream = if poll_turn {
                     Some(&mut active.stream)
                 } else {
                     None
                 };
-                let (audio_rx, tts_reserve) = match active.tts.as_mut() {
+                let (tts_init, audio_rx, tts_reserve) = match active.tts.as_mut() {
                     Some(tts) => (
+                        tts.init.as_mut(),
                         tts.rx.as_mut(),
                         if poll_tts_permit {
                             tts.reserve.as_mut()
@@ -353,11 +362,11 @@ async fn serve(
                             None
                         },
                     ),
-                    None => (None, None),
+                    None => (None, None, None),
                 };
-                (turn_stream, audio_rx, tts_reserve)
+                (turn_stream, tts_init, audio_rx, tts_reserve)
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
 
         let next = tokio::select! {
@@ -365,8 +374,9 @@ async fn serve(
             _ = async { match &drain { Some(drain) => drain.monitor_stopped().await, None => std::future::pending().await } }, if !stopping => Next::Shutdown,
             message = socket.next(), if !stopping => Next::Socket(message),
             _ = async { if let Some(cancel) = c.cancel.as_mut() { let _ = cancel.changed().await; } else { std::future::pending::<()>().await; } }, if poll_cancel => Next::Cancel,
+            res = async { if let Some(fut) = tts_init { fut.as_mut().await } else { std::future::pending().await } } => Next::TtsInit(res),
             chunk = async { if let Some(rx) = audio_rx { rx.next().await } else { std::future::pending().await } } => Next::Audio(chunk),
-            (item_id, event) = next_transcription(&mut c.transcriptions, &mut c.poll_cursor), if poll_transcriptions => Next::Transcription(item_id, event),
+            (key, event) = next_transcription(&mut c.transcriptions, &mut c.poll_cursor), if poll_transcriptions => Next::Transcription(key, event),
             permit = async { if let Some(fut) = tts_reserve { fut.as_mut().await } else { std::future::pending().await } } => Next::TtsPermit(permit),
             event = async { if let Some(stream) = turn_stream { stream.next().await } else { std::future::pending().await } } => Next::Turn(event),
             _ = async { if let Some(deadline) = idle_deadline { tokio::time::sleep_until(deadline).await } else { std::future::pending().await } } => Next::Idle,
@@ -431,6 +441,25 @@ async fn serve(
                 break;
             }
             Next::Socket(_) | Next::Expire => break,
+            Next::TtsInit(Ok(audio_stream)) => {
+                if let Some(tts) = c.active.as_mut().and_then(|a| a.tts.as_mut()) {
+                    tts.init = None;
+                    if !tts.audio_done {
+                        tts.rx = Some(audio_stream);
+                    }
+                }
+                vec![]
+            }
+            Next::TtsInit(Err(err)) => {
+                let err = normalize_tts_error(err);
+                if let Some(tts) = c.active.as_mut().and_then(|a| a.tts.as_mut()) {
+                    tts.abort();
+                }
+                c.bump_generation();
+                let mut events = vec![protocol::error(err.clone(), None, err.code.as_deref())];
+                events.extend(c.finish(None, Some(err)).await);
+                events
+            }
             Next::TtsPermit(res) => {
                 if let Some(tts) = c.active.as_mut().and_then(|a| a.tts.as_mut()) {
                     tts.reserve = None;
@@ -521,7 +550,7 @@ async fn serve(
                 )
                 .await
             }
-            Next::Transcription(item_id, event) => c.handle_transcription(item_id, event).await,
+            Next::Transcription(key, event) => c.handle_transcription(key, event).await,
             Next::Cancel => c.finish(Some(StopReason::Cancelled), None).await,
             Next::Idle => {
                 c.idle = None;
@@ -658,12 +687,12 @@ impl Connection {
                     }
                 }
             });
+            let key = (item_id.to_owned(), content_index);
             self.transcription_states
-                .insert(item_id.to_owned(), TranscriptionState::Pending);
+                .insert(key.clone(), TranscriptionState::Pending);
             self.transcriptions.insert(
-                item_id.to_owned(),
+                key,
                 ActiveTranscription {
-                    content_index,
                     rx,
                     cancel: cancel_tx,
                     task,
@@ -688,12 +717,13 @@ impl Connection {
 
     async fn handle_transcription(
         &mut self,
-        item_id: String,
+        key: TranscriptionKey,
         event: Option<Result<audio::TranscriptEvent, GatewayError>>,
     ) -> Vec<Value> {
-        let Some(content_index) = self.transcriptions.get(&item_id).map(|t| t.content_index) else {
+        if !self.transcriptions.contains_key(&key) {
             return vec![];
-        };
+        }
+        let (item_id, content_index) = key.clone();
         match event {
             Some(Ok(audio::TranscriptEvent::Delta(delta))) => {
                 vec![json!({
@@ -708,13 +738,13 @@ impl Connection {
                 language,
                 truncated,
             })) => {
-                self.transcriptions.remove(&item_id);
+                self.transcriptions.remove(&key);
                 self.transcription_states.insert(
-                    item_id.clone(),
+                    key.clone(),
                     TranscriptionState::Completed { text: text.clone() },
                 );
                 if truncated {
-                    tracing::warn!(item_id = %item_id, ?language, "realtime transcription truncated at max output tokens");
+                    tracing::warn!(item_id = %item_id, content_index, ?language, "realtime transcription truncated at max output tokens");
                 }
                 // Populate transcript on the stored session item so wire_item / retrieve see it.
                 {
@@ -736,8 +766,8 @@ impl Connection {
                     "transcript": text,
                 })];
                 let ready = if let Some(pending) = self.pending_response.as_mut() {
-                    pending.required_items.retain(|id| id != &item_id);
-                    pending.required_items.is_empty()
+                    pending.required_transcriptions.retain(|k| k != &key);
+                    pending.required_transcriptions.is_empty()
                 } else {
                     false
                 };
@@ -750,35 +780,32 @@ impl Connection {
                 }
                 events
             }
-            Some(Err(err)) => self.fail_transcription(item_id, content_index, err).await,
+            Some(Err(err)) => self.fail_transcription(key, err).await,
             None => {
                 let err = GatewayError::upstream("transcription stream ended without completion")
                     .with_code("transcription_failed");
-                self.fail_transcription(item_id, content_index, err).await
+                self.fail_transcription(key, err).await
             }
         }
     }
 
     async fn fail_transcription(
         &mut self,
-        item_id: String,
-        content_index: usize,
+        key: TranscriptionKey,
         err: GatewayError,
     ) -> Vec<Value> {
-        self.transcriptions.remove(&item_id);
-        let code = err
-            .code
-            .clone()
-            .unwrap_or_else(|| {
-                if err.kind == ErrorKind::Overloaded {
-                    "sidecar_unavailable".into()
-                } else {
-                    "transcription_failed".into()
-                }
-            });
+        let (item_id, content_index) = key.clone();
+        self.transcriptions.remove(&key);
+        let code = err.code.clone().unwrap_or_else(|| {
+            if err.kind == ErrorKind::Overloaded {
+                "sidecar_unavailable".into()
+            } else {
+                "transcription_failed".into()
+            }
+        });
         let message = err.message.clone();
         self.transcription_states.insert(
-            item_id.clone(),
+            key.clone(),
             TranscriptionState::Failed {
                 code: code.clone(),
                 message: message.clone(),
@@ -797,12 +824,12 @@ impl Connection {
         let depends = self
             .pending_response
             .as_ref()
-            .is_some_and(|p| p.required_items.iter().any(|id| id == &item_id));
+            .is_some_and(|p| p.required_transcriptions.iter().any(|k| k == &key));
         if depends {
             let pending = self.pending_response.take().unwrap();
             let dep_err = GatewayError::new(
                 err.kind,
-                format!("input audio transcription failed for item '{item_id}': {message}"),
+                format!("input audio transcription failed for item '{item_id}' part {content_index}: {message}"),
             )
             .with_code(code);
             events.extend(self.fail_pending_response(pending, dep_err).await);
@@ -986,14 +1013,17 @@ impl Connection {
                     content,
                 } = &item
                 {
-                    if let Some((content_index, format, data)) =
-                        content.iter().enumerate().find_map(|(idx, p)| match p {
+                    let audio_parts: Vec<(usize, String, String)> = content
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, p)| match p {
                             Part::Audio { format, data, .. } => {
                                 Some((idx, format.clone(), data.clone()))
                             }
                             _ => None,
                         })
-                    {
+                        .collect();
+                    for (content_index, format, data) in audio_parts {
                         let bytes = audio::decode(&data, &format)?;
                         events.extend(self.maybe_spawn_transcription(
                             &item_id,
@@ -1029,25 +1059,36 @@ impl Connection {
                 self.session.lock().await.apply(SessionOp::Delete {
                     item_id: item_id.into(),
                 })?;
-                // Cancel any active transcription for this item immediately.
-                self.transcriptions.remove(item_id);
-                self.transcription_states.remove(item_id);
+                // Cancel all active transcriptions belonging to this deleted item immediately.
+                self.transcriptions.retain(|(id, _), _| id != item_id);
+                self.transcription_states.retain(|(id, _), _| id != item_id);
                 let mut events = vec![
                     json!({"type":"conversation.item.deleted","item_id":item_id}),
                 ];
                 // Update or fail/cancel a queued PendingResponse waiting on the deleted item.
                 let pending_action = if let Some(pending) = self.pending_response.as_mut() {
-                    if pending.required_items.iter().any(|id| id == item_id) {
+                    if pending
+                        .required_transcriptions
+                        .iter()
+                        .any(|(id, _)| id == item_id)
+                    {
                         if pending.explicit_input {
                             Some(Err(GatewayError::not_found(format!(
                                 "referenced item '{item_id}' was deleted"
                             ))
                             .with_param("item_id")))
-                        } else if pending.from_vad && pending.required_items.len() == 1 {
+                        } else if pending.from_vad
+                            && pending
+                                .required_transcriptions
+                                .iter()
+                                .all(|(id, _)| id == item_id)
+                        {
                             Some(Ok(true)) // cancel
                         } else {
-                            pending.required_items.retain(|id| id != item_id);
-                            if pending.required_items.is_empty() {
+                            pending
+                                .required_transcriptions
+                                .retain(|(id, _)| id != item_id);
+                            if pending.required_transcriptions.is_empty() {
                                 Some(Ok(false)) // ready to start
                             } else {
                                 None
@@ -1178,18 +1219,8 @@ impl Connection {
                         }
                     }
                     let pending = self.pending_response.take().unwrap();
-                    // Cancel active transcription tokens owned by this pending response.
-                    for req_id in &pending.required_items {
-                        if self.transcriptions.remove(req_id).is_some() {
-                            self.transcription_states.insert(
-                                req_id.clone(),
-                                TranscriptionState::Failed {
-                                    code: "transcription_cancelled".into(),
-                                    message: "transcription cancelled by response.cancel".into(),
-                                },
-                            );
-                        }
-                    }
+                    // Cancel only this queued response's wait; leave item-level
+                    // transcriptions running so subsequent responses can reuse them.
                     Ok(self.cancel_pending_response(pending).await)
                 } else {
                     Err(invalid("response_id", "no response is in progress"))
@@ -1268,14 +1299,9 @@ impl Connection {
                 }
                 let output = &mut active.output[k];
                 output.audio_bytes.truncate(keep);
-                let encoded = STANDARD.encode(&output.audio_bytes);
                 if let Item::Message { content, .. } = &mut output.item {
-                    if let Some(Part::Audio {
-                        data, transcript, ..
-                    }) = content.get_mut(content_index)
-                    {
+                    if let Some(Part::Audio { transcript, .. }) = content.get_mut(content_index) {
                         truncate_transcript(transcript, end, total_bytes, bytes_per_ms);
-                        *data = encoded;
                     }
                 }
             }
@@ -1383,6 +1409,32 @@ impl Connection {
         Ok(events)
     }
 
+    fn pending_transcriptions_for_item(
+        &self,
+        item_id: &str,
+        item: &Item,
+    ) -> Vec<TranscriptionKey> {
+        let mut keys = Vec::new();
+        if let Item::Message {
+            role: Role::User,
+            content,
+        } = item
+        {
+            for (content_index, part) in content.iter().enumerate() {
+                if matches!(part, Part::Audio { .. }) {
+                    let key = (item_id.to_owned(), content_index);
+                    if matches!(
+                        self.transcription_states.get(&key),
+                        Some(TranscriptionState::Pending)
+                    ) {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        keys
+    }
+
     async fn start_or_queue_response(
         &mut self,
         overrides: &Value,
@@ -1403,7 +1455,7 @@ impl Connection {
             self.gateway.synthesizer.is_some(),
         )?;
         let caps = self.gateway.backend.capabilities();
-        let mut pending_ids = Vec::new();
+        let mut pending_keys = Vec::new();
         if let Some(input) = overrides.get("input") {
             let arr = input
                 .as_array()
@@ -1413,14 +1465,15 @@ impl Connection {
             for item in arr {
                 if item["type"] == "item_reference" {
                     let ref_id = string(item, "id")?;
-                    let _ = session.index_of(ref_id)?;
-                    if !caps.audio_in
-                        && matches!(
-                            self.transcription_states.get(ref_id),
-                            Some(TranscriptionState::Pending)
-                        )
-                    {
-                        pending_ids.push(ref_id.to_owned());
+                    let idx = session.index_of(ref_id)?;
+                    if !caps.audio_in {
+                        for key in
+                            self.pending_transcriptions_for_item(ref_id, &session.items[idx].item)
+                        {
+                            if !pending_keys.contains(&key) {
+                                pending_keys.push(key);
+                            }
+                        }
                     }
                 } else {
                     let _ = protocol::parse_item(item, &format)?;
@@ -1429,20 +1482,19 @@ impl Connection {
         } else if !caps.audio_in {
             let session = self.session.lock().await;
             for stored in &session.items {
-                if matches!(
-                    self.transcription_states.get(&stored.id),
-                    Some(TranscriptionState::Pending)
-                ) {
-                    pending_ids.push(stored.id.clone());
+                for key in self.pending_transcriptions_for_item(&stored.id, &stored.item) {
+                    if !pending_keys.contains(&key) {
+                        pending_keys.push(key);
+                    }
                 }
             }
         }
-        if !caps.audio_in && !pending_ids.is_empty() {
+        if !caps.audio_in && !pending_keys.is_empty() {
             self.idle = None;
             self.pending_response = Some(PendingResponse {
                 id: id("resp"),
                 overrides: overrides.clone(),
-                required_items: pending_ids,
+                required_transcriptions: pending_keys,
                 explicit_input: overrides.get("input").is_some(),
                 from_vad,
             });
@@ -1504,33 +1556,38 @@ impl Connection {
                 }))
             }
             Role::User if !audio_in => {
-                let state = item_id.and_then(|id| self.transcription_states.get(id));
                 let mut projected = Vec::with_capacity(content.len());
-                for part in content {
+                for (content_index, part) in content.iter().enumerate() {
                     match part {
-                        Part::Audio { transcript, .. } => match state {
-                            Some(TranscriptionState::Completed { text }) => {
-                                projected.push(Part::Text { text: text.clone() });
-                            }
-                            Some(TranscriptionState::Failed { code, message }) => {
-                                if explicit_ref {
-                                    let ref_id = item_id.unwrap_or("<unknown>");
-                                    return Err(GatewayError::invalid(format!(
-                                        "referenced audio item '{ref_id}' failed transcription: {message}"
-                                    ))
-                                    .with_code(code.clone()));
+                        Part::Audio { transcript, .. } => {
+                            let state = item_id.and_then(|id| {
+                                self.transcription_states
+                                    .get(&(id.to_owned(), content_index))
+                            });
+                            match state {
+                                Some(TranscriptionState::Completed { text }) => {
+                                    projected.push(Part::Text { text: text.clone() });
                                 }
-                                // Implicit history replay: isolate failed audio items so
-                                // healthy follow-up turns in the same session succeed.
-                            }
-                            _ => {
-                                if let Some(t) = transcript {
-                                    projected.push(Part::Text { text: t.clone() });
-                                } else {
-                                    projected.push(part.clone());
+                                Some(TranscriptionState::Failed { code, message }) => {
+                                    if explicit_ref {
+                                        let ref_id = item_id.unwrap_or("<unknown>");
+                                        return Err(GatewayError::invalid(format!(
+                                            "referenced audio item '{ref_id}' part {content_index} failed transcription: {message}"
+                                        ))
+                                        .with_code(code.clone()));
+                                    }
+                                    // Implicit history replay: isolate failed audio parts so
+                                    // healthy parts/turns in the same session succeed.
+                                }
+                                _ => {
+                                    if let Some(t) = transcript {
+                                        projected.push(Part::Text { text: t.clone() });
+                                    } else {
+                                        projected.push(part.clone());
+                                    }
                                 }
                             }
-                        },
+                        }
                         other => projected.push(other.clone()),
                     }
                 }
@@ -1658,22 +1715,19 @@ impl Connection {
                         language: None,
                         format: audio_settings.output_format.clone(),
                     };
-                    match synthesizer.synthesize_stream(req, text_rx, cancel_rx).await {
-                        Ok(audio_stream) => {
-                            active_tts = Some(response::ActiveTts {
-                                tx: Some(tts_tx),
-                                permit: None,
-                                reserve: None,
-                                rx: Some(audio_stream),
-                                cancel: cancel_tx,
-                                audio_done: false,
-                            });
-                        }
-                        Err(e) => {
-                            tts_init_error = Some(normalize_tts_error(e));
-                            self.bump_generation();
-                        }
-                    }
+                    // Poll synthesizer stream initialization concurrently in `serve()`
+                    // so providers awaiting the first text chunk cannot deadlock and
+                    // cancellation/barge-in/disconnect/expiry remain immediately responsive.
+                    let init = synthesizer.synthesize_stream(req, text_rx, cancel_rx);
+                    active_tts = Some(response::ActiveTts {
+                        tx: Some(tts_tx),
+                        permit: None,
+                        reserve: None,
+                        init: Some(init),
+                        rx: None,
+                        cancel: cancel_tx,
+                        audio_done: false,
+                    });
                 } else {
                     tts_init_error = Some(GatewayError::unsupported(
                         "audio output is unavailable: no Synthesizer configured; request [\"text\"]",
@@ -1757,6 +1811,13 @@ impl Connection {
         if active.conversation_id.is_none() {
             return;
         }
+        if !active
+            .output
+            .iter()
+            .any(|o| !o.synced_final && (!o.published || o.finished))
+        {
+            return;
+        }
         let mut session = self.session.lock().await;
         for output in &mut active.output {
             if output.synced_final || (output.published && !output.finished) {
@@ -1767,7 +1828,11 @@ impl Connection {
             if output.published && !exists {
                 continue;
             }
-            let item = output.snapshot_item();
+            // Keep raw audio bytes solely on `Output::audio_bytes` while live;
+            // initial publish registers the item shell without base64-encoding
+            // audio per chunk, and `Response::finish` materializes the final
+            // base64 payload into `output.item` once before final sync.
+            let item = output.item.clone();
             let op = if exists {
                 SessionOp::Edit {
                     item_id: output.id.clone(),

@@ -18,10 +18,16 @@ pub type ReserveFuture = std::pin::Pin<
     >,
 >;
 
+pub type SynthInitFuture = futures::future::BoxFuture<
+    'static,
+    Result<audio::AudioChunkStream, super::super::GatewayError>,
+>;
+
 pub struct ActiveTts {
     pub tx: Option<tokio::sync::mpsc::Sender<String>>,
     pub permit: Option<tokio::sync::mpsc::OwnedPermit<String>>,
     pub reserve: Option<ReserveFuture>,
+    pub init: Option<SynthInitFuture>,
     pub rx: Option<audio::AudioChunkStream>,
     pub cancel: tokio::sync::watch::Sender<bool>,
     pub audio_done: bool,
@@ -37,10 +43,12 @@ impl ActiveTts {
         self.tx = None;
     }
 
-    /// Cooperatively cancel and drop all TTS input/output handles.
+    /// Cooperatively cancel and drop all TTS input/output handles, including
+    /// any pending stream initialization future.
     pub fn abort(&mut self) {
         let _ = self.cancel.send(true);
         self.close_input();
+        self.init = None;
         self.rx = None;
         self.audio_done = true;
     }
@@ -66,8 +74,10 @@ pub struct Output {
     pub id: String,
     pub item: Item,
     /// Accumulated raw bytes for assistant `Part::Audio` items (materialized to
-    /// base64 lazily on retrieve, truncate, or finish).
+    /// base64 lazily on retrieve, truncation, or finalization).
     pub audio_bytes: Vec<u8>,
+    #[cfg(test)]
+    pub full_audio_encodes: std::sync::atomic::AtomicUsize,
     pub finished: bool,
     pub tool_index: Option<usize>,
     pub published: bool,
@@ -77,12 +87,21 @@ pub struct Output {
 }
 
 impl Output {
+    fn encode_full_audio(&self, raw: &[u8]) -> String {
+        #[cfg(test)]
+        self.full_audio_encodes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        STANDARD.encode(raw)
+    }
+
+    /// Materialize a snapshot of this item for explicit retrieval or response
+    /// serialization without mutating the live byte buffer.
     pub fn snapshot_item(&self) -> Item {
         let mut item = self.item.clone();
         if let Item::Message { content, .. } = &mut item {
             if let Some(Part::Audio { data, .. }) = content.get_mut(0) {
                 if !self.finished && !self.audio_bytes.is_empty() {
-                    *data = STANDARD.encode(&self.audio_bytes);
+                    *data = self.encode_full_audio(&self.audio_bytes);
                 }
             }
         }
@@ -148,6 +167,8 @@ impl Response {
             id: id("item"),
             item,
             audio_bytes: Vec::new(),
+            #[cfg(test)]
+            full_audio_encodes: std::sync::atomic::AtomicUsize::new(0),
             finished: false,
             tool_index,
             published: false,
@@ -210,15 +231,17 @@ impl Response {
             return vec![];
         }
         // Materialize accumulated raw audio bytes into Part::Audio.data once.
-        let audio_b64 = if matches!(
+        let is_audio = matches!(
             &self.output[index].item,
             Item::Message { content, .. } if matches!(content.first(), Some(Part::Audio { .. }))
-        ) {
-            Some(STANDARD.encode(&self.output[index].audio_bytes))
-        } else {
-            None
-        };
-        if let Some(encoded) = audio_b64 {
+        );
+        if is_audio {
+            let raw = std::mem::take(&mut self.output[index].audio_bytes);
+            let encoded = if raw.is_empty() {
+                String::new()
+            } else {
+                self.output[index].encode_full_audio(&raw)
+            };
             if let Item::Message { content, .. } = &mut self.output[index].item {
                 if let Some(Part::Audio { data, .. }) = content.get_mut(0) {
                     *data = encoded;
@@ -317,6 +340,10 @@ impl Response {
         let mut events = vec![];
         match event {
             TurnEvent::TextDelta { text } => {
+                // Validated by `protocol::updated`: `audio_out` is enabled only for
+                // GA `output_modalities: ["audio"]` and Beta `modalities: ["text", "audio"]`,
+                // both of which stream audio + audio_transcript events (never separate
+                // `text` content parts).
                 if self.audio_out {
                     if let Some(tts) = self.tts.as_mut() {
                         if let Some(permit) = tts.permit.take() {
