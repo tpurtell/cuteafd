@@ -220,7 +220,7 @@ impl LoadedTokenizer {
         let mut ids = Vec::new();
         match &self.pieces {
             Some(pieces) if text.len() >= pieces::LONG_TEXT =>
-                pieces.encode(&self.kept, text, false, |piece| self.encode_whole(piece), &mut ids)?,
+                pieces.encode(&self.kept, text, None, |piece| self.encode_whole(piece), &mut ids)?,
             _ => ids = self.encode_whole(text)?,
         }
         Ok(ids)
@@ -235,21 +235,24 @@ impl LoadedTokenizer {
             .to_vec())
     }
 
-    /// Keep the tokens the model wrote after `tokens[..prompt]`. A model may split a text
-    /// differently than the tokenizer does (Hy4 often writes `.` and a paragraph break as two
-    /// tokens, the tokenizer as one), and [`Self::encode_prompt`] has to repeat the model's
-    /// split for the next turn to match the cached rows.
-    pub fn keep_reply(&self, tokens: &[u32], prompt: usize) -> Result<()> {
+    /// Keep the tokens the model wrote after `prompt` (as [`Self::encode_prompt`] returned it)
+    /// where it split a text differently than the tokenizer does: Hy4 often writes `.` and a
+    /// paragraph break as two tokens, the tokenizer as one. [`Self::encode_prompt`] repeats the
+    /// model's split, so that the next turn matches the cached rows.
+    pub fn keep_reply(&self, prompt: &[u32], reply: &[u32]) -> Result<()> {
         // Only a byte-level decoder returns the exact text of a few tokens.
         let (Some(pieces), Some(tokenizers::DecoderWrapper::ByteLevel(_))) = (&self.pieces, self.tokenizer.get_decoder())
             else { return Ok(()) };
         // The reply's first piece may start in the prompt.
-        let mut start = tokens[..prompt].iter().rposition(|&id| pieces.splits(id)).map_or(0, |at| at + 1);
+        let mut start = prompt.iter().rposition(|&id| pieces.splits(id)).map_or(0, |at| at + 1);
+        let tokens = [prompt, reply].concat();
+        let mut before = pieces::Before::default();
         for piece in tokens[start..].split(|&id| pieces.splits(id)) {
-            if !piece.is_empty() {
-                let text = self.tokenizer.decode(piece, false)
-                    .map_err(|error| anyhow::anyhow!("decoding a reply: {error}"))?;
-                self.kept.keep_reply(&tokens[..start], &text, piece);
+            let text = self.tokenizer.decode(piece, false)
+                .map_err(|error| anyhow::anyhow!("decoding a reply: {error}"))?;
+            // A replacement character may stand for bytes of a character the reply never finished.
+            if !text.contains(char::REPLACEMENT_CHARACTER) && self.encode_whole(&text)? != piece {
+                self.kept.keep_reply(&mut before, &tokens[..start], &text, piece);
             }
             start += piece.len() + 1;
         }
@@ -299,9 +302,10 @@ impl LoadedTokenizer {
     /// conversation keeps the model's own tokens ([`Self::keep_reply`]).
     pub fn encode_prompt(&self, text: &str, literals: &[std::ops::Range<usize>]) -> Result<Vec<u32>> {
         let mut ids = Vec::new();
-        let rendered = |text: &str, ids: &mut Vec<u32>| {
+        let mut before = pieces::Before::default();
+        let rendered = |text: &str, before: &mut pieces::Before, ids: &mut Vec<u32>| {
             match &self.pieces {
-                Some(pieces) => pieces.encode(&self.kept, text, true, |piece| self.encode_whole(piece), ids),
+                Some(pieces) => pieces.encode(&self.kept, text, Some(before), |piece| self.encode_whole(piece), ids),
                 None => { ids.extend(self.encode_whole(text)?); Ok(()) }
             }
         };
@@ -309,12 +313,12 @@ impl LoadedTokenizer {
         for span in literals {
             anyhow::ensure!(span.start >= end && span.end >= span.start && text.get(span.clone()).is_some(),
                 "invalid literal prompt span");
-            rendered(&text[end..span.start], &mut ids)?;
+            rendered(&text[end..span.start], &mut before, &mut ids)?;
             let literal = &text[span.clone()];
-            if !self.kept.reply(literal, &mut ids) { self.encode_literal_into(literal, &mut ids)?; }
+            if !self.kept.reply(&mut before, literal, &mut ids) { self.encode_literal_into(literal, &mut ids)?; }
             end = span.end;
         }
-        rendered(&text[end..], &mut ids)?;
+        rendered(&text[end..], &mut before, &mut ids)?;
         Ok(ids)
     }
 

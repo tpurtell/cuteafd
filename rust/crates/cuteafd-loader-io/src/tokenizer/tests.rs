@@ -321,7 +321,7 @@ fn the_next_prompt_repeats_the_tokens_the_model_wrote() {
     let history = format!("{question}{thought}</think>{answer}<|user|>the 123<|assistant|><think>\n");
     let reference = tokenizer.encode_ids(&history).unwrap();
     assert!(!reference.starts_with(&turn), "the tokenizer splits this reply its own way");
-    tokenizer.keep_reply(&turn, prompt).unwrap();
+    tokenizer.keep_reply(&turn[..prompt], &turn[prompt..]).unwrap();
     let next = tokenizer.encode_prompt(&history, &[]).unwrap();
     assert!(next.starts_with(&turn));
     // Only the reply: what the user wrote, and the same text elsewhere, stay the tokenizer's.
@@ -332,6 +332,48 @@ fn the_next_prompt_repeats_the_tokens_the_model_wrote() {
     // A literal run, where a renderer isolates each message, keeps them too.
     let at = question.len();
     assert!(tokenizer.encode_prompt(&history, &[at - 1..at + thought.len()]).unwrap().starts_with(&turn));
+}
+
+#[test]
+fn a_reply_is_repeated_only_after_the_same_whole_conversation() {
+    let dir = bpe_tokenizer(false);
+    let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    // Two conversations that differ only before their last 64 tokens, one split for each.
+    let shared = "code ".repeat(40);
+    let prompts = ["45", "the"].map(|start| format!("[gMASK]<|user|>{start}{shared}<|assistant|>"));
+    let splits: [Vec<u32>; 2] = [b"the 123".map(u32::from).to_vec(),
+        [tokenizer.encode_ids("the").unwrap(), b" 123".map(u32::from).to_vec()].concat()];
+    let turns = [0, 1].map(|i| (tokenizer.encode_prompt(&prompts[i], &[]).unwrap(), &splits[i]));
+    assert_eq!(turns[0].0[turns[0].0.len() - 64..], turns[1].0[turns[1].0.len() - 64..]);
+    for (prompt, reply) in &turns { tokenizer.keep_reply(prompt, reply).unwrap(); }
+    for (text, (prompt, reply)) in prompts.iter().zip(&turns) {
+        let next = tokenizer.encode_prompt(&format!("{text}the 123<|user|>"), &[]).unwrap();
+        assert!(next.starts_with(&[&prompt[..], &reply[..]].concat()), "{text}");
+    }
+    let other = format!("[gMASK]<|user|>amber{shared}<|assistant|>the 123");
+    assert_eq!(tokenizer.encode_prompt(&other, &[]).unwrap(), tokenizer.encode_ids(&other).unwrap());
+}
+
+#[test]
+fn only_a_whole_reply_the_tokenizer_splits_differently_is_kept() {
+    let dir = bpe_tokenizer(false);
+    let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    let prompt = tokenizer.encode_prompt("<|user|>code<|assistant|>", &[]).unwrap();
+    // The tokenizer's own split, then a reply cut inside a character.
+    tokenizer.keep_reply(&prompt, &tokenizer.encode_ids("the 123").unwrap()).unwrap();
+    tokenizer.keep_reply(&prompt, &[u32::from(b'a'), 0xe5, 0x8f]).unwrap();
+    assert_eq!(tokenizer.kept.len(), 0);
+    let next = "<|user|>code<|assistant|>a\u{fffd}<|user|>";
+    assert_eq!(tokenizer.encode_prompt(next, &[]).unwrap(), tokenizer.encode_ids(next).unwrap());
+}
+
+#[test]
+fn many_small_replies_stay_within_the_limit_and_the_oldest_go() {
+    let cache = pieces::PieceCache::limited(64 << 10);
+    for id in 0..1000 { cache.keep_reply(&mut Default::default(), &[id], "a", &[id]); }
+    let kept = |id: u32| cache.reply(&mut Default::default(), "a", &mut vec![id]);
+    assert!(cache.len() <= 256, "{} entries in 64 KiB", cache.len());
+    assert!(!kept(0) && kept(999));
 }
 
 #[test]

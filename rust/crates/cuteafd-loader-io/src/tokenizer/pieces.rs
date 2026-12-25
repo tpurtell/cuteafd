@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub(super) const LONG_TEXT: usize = 64 << 10;
 /// Pieces at least this long keep their ids.
 pub(super) const KEPT_PIECE: usize = 4 << 10;
-/// Kept pieces' bytes (text and ids) before the least recently used goes.
+/// Kept pieces' bytes before the least recently used goes.
 const KEPT_BYTES: usize = 256 << 20;
-/// A reply's piece is found by its text and this many token ids before it.
-const REPLY_CONTEXT: usize = 64;
+/// What one kept piece takes beside its text and ids: both maps' entries and the allocations.
+const ENTRY_BYTES: usize = 256;
 
 /// Distinguishes pieces encoded with the tokenizer's added vocabulary from
 /// literal runs encoded with no added vocabulary so identical text containing
@@ -72,20 +72,26 @@ impl PieceCache {
         Ok(())
     }
 
-    /// Keep `ids`, the tokens the model wrote for `piece` after `before`.
-    pub(super) fn keep_reply(&self, before: &[u32], piece: &str, ids: &[u32]) {
-        self.kept().insert(reply_key(before, piece), piece, ids.into());
+    /// Keep `ids`, the tokens the model wrote for `piece` after `prefix`.
+    pub(super) fn keep_reply(&self, before: &mut Before, prefix: &[u32], piece: &str, ids: &[u32]) {
+        self.kept().insert(before.key(prefix, piece), piece, ids.into());
     }
 
     /// Append the tokens the model wrote for `piece` after `ids`, if it did write it there.
-    pub(super) fn reply(&self, piece: &str, ids: &mut Vec<u32>) -> bool {
-        let Some(kept) = self.kept().get(reply_key(ids, piece), piece) else { return false };
+    pub(super) fn reply(&self, before: &mut Before, piece: &str, ids: &mut Vec<u32>) -> bool {
+        if piece.is_empty() { return false; }
+        let Some(kept) = self.kept().get(before.key(ids, piece), piece) else { return false };
         ids.extend_from_slice(&kept);
         true
     }
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(super) fn limited(limit: usize) -> Self {
+        Self { kept: Mutex::new(Kept { limit, ..Default::default() }) }
     }
 
     #[cfg(test)]
@@ -129,17 +135,17 @@ impl Pieces {
     }
 
     /// Append `text`'s ids: each added token's id, and each piece's ids, kept or from `whole`.
-    /// With `replies`, a piece the model wrote here keeps the model's own tokens.
+    /// With `replies`, a piece the model wrote after the same ids keeps the model's own tokens.
     pub(super) fn encode(
         &self,
         cache: &PieceCache,
         text: &str,
-        replies: bool,
+        mut replies: Option<&mut Before>,
         whole: impl Fn(&str) -> Result<Vec<u32>>,
         ids: &mut Vec<u32>,
     ) -> Result<()> {
-        let piece = |piece: &str, ids: &mut Vec<u32>| {
-            if replies && !piece.is_empty() && cache.reply(piece, ids) { return Ok(()); }
+        let mut piece = |piece: &str, ids: &mut Vec<u32>| {
+            if replies.as_mut().is_some_and(|before| cache.reply(before, piece, ids)) { return Ok(()); }
             cache.encode_piece(PieceKind::Normal, piece, &whole, ids)
         };
         let mut start = 0;
@@ -152,11 +158,22 @@ impl Pieces {
     }
 }
 
-fn reply_key(before: &[u32], piece: &str) -> CacheKey {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    before[before.len().saturating_sub(REPLY_CONTEXT)..].hash(&mut hasher);
-    piece.hash(&mut hasher);
-    CacheKey { kind: PieceKind::Reply, hash: hasher.finish() }
+/// A running hash of all ids before a piece. A reply's split helps only where everything before
+/// it is the same, so its key holds the whole prefix; each id is hashed once per prompt.
+#[derive(Default)]
+pub(super) struct Before {
+    hasher: std::collections::hash_map::DefaultHasher,
+    hashed: usize,
+}
+
+impl Before {
+    fn key(&mut self, prefix: &[u32], piece: &str) -> CacheKey {
+        for &id in &prefix[self.hashed..] { self.hasher.write_u32(id); }
+        self.hashed = prefix.len();
+        let mut hasher = self.hasher.clone();
+        piece.hash(&mut hasher);
+        CacheKey { kind: PieceKind::Reply, hash: hasher.finish() }
+    }
 }
 
 fn key(piece: &str) -> u64 {
@@ -167,12 +184,18 @@ fn key(piece: &str) -> u64 {
 
 /// Kept pieces by key: the text (a hit compares it whole), the ids and the last use, with the
 /// uses in order for least-recently-used eviction.
-#[derive(Default)]
 struct Kept {
     pieces: HashMap<CacheKey, (Box<str>, Arc<[u32]>, u64)>,
     uses: BTreeMap<u64, CacheKey>,
     bytes: usize,
+    limit: usize,
     clock: u64,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self { pieces: HashMap::new(), uses: BTreeMap::new(), bytes: 0, limit: KEPT_BYTES, clock: 0 }
+    }
 }
 
 impl Kept {
@@ -190,7 +213,7 @@ impl Kept {
 
     fn insert(&mut self, key: CacheKey, piece: &str, ids: Arc<[u32]>) {
         let size = size(piece, &ids);
-        if size > KEPT_BYTES {
+        if size > self.limit {
             return;
         }
         // A colliding key, or the same piece kept meanwhile: the newest stays.
@@ -199,7 +222,7 @@ impl Kept {
         self.pieces.insert(key, (piece.into(), ids, self.clock));
         self.uses.insert(self.clock, key);
         self.bytes += size;
-        while self.bytes > KEPT_BYTES {
+        while self.bytes > self.limit {
             let Some((_, &oldest)) = self.uses.first_key_value() else { break };
             self.remove(oldest);
         }
@@ -214,5 +237,5 @@ impl Kept {
 }
 
 fn size(text: &str, ids: &[u32]) -> usize {
-    text.len() + std::mem::size_of_val(ids)
+    ENTRY_BYTES + text.len() + std::mem::size_of_val(ids)
 }

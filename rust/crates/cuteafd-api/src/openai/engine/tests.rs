@@ -1886,7 +1886,7 @@ async fn the_next_prompt_repeats_the_tokens_hy4_wrote() {
     assert_eq!(status, StatusCode::OK, "{text}");
     let tokenizer = cuteafd_loader_io::cached_tokenizer(&snapshot).unwrap();
     let mut turn = worker.token_ids.lock().unwrap()[0].clone();
-    let prompt = turn.len();
+    let prompt = turn.clone();
     for text in ["First.", "\n\n", "Then.", "</think:opensource>", "One.", "\n\n", "Two.",
         "<tool_calls:opensource><tool_call:opensource>list</tool_call:opensource></tool_calls:opensource><｜hy_end:opensource｜>"] {
         turn.extend(tokenizer.encode_ids(text).unwrap());
@@ -1896,7 +1896,7 @@ async fn the_next_prompt_repeats_the_tokens_hy4_wrote() {
             "tool_calls":[{"id":"a","type":"function","function":{"name":"list","arguments":"{}"}}]}),
         json!({"role":"tool","tool_call_id":"a","content":"Next"})]);
     for kept in [false, true] {
-        if kept { tokenizer.keep_reply(&turn, prompt).unwrap(); }
+        if kept { tokenizer.keep_reply(&prompt, &turn[prompt.len()..]).unwrap(); }
         let (status, text) = post(&app, "/v1/chat/completions", request.clone()).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(worker.token_ids.lock().unwrap().last().unwrap().starts_with(&turn), kept);

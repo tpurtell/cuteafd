@@ -1802,7 +1802,11 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     After::from_logits(row, true)) {
                     tracing::warn!("turn snapshot not retained: {error:#}");
                 }
-                if let Err(error) = tokenizer.keep_reply(&request.history, request.history.len() - request.generated) {
+                let (prompt, reply) = request.history.split_at(request.history.len() - request.generated);
+                // The history holds expanded media; the next prompt is encoded before its expansion.
+                let kept = if request.placement.spans().is_empty() { tokenizer.keep_reply(prompt, reply) }
+                    else { request.job.encode_prompt(&tokenizer).and_then(|prompt| tokenizer.keep_reply(&prompt, reply)) };
+                if let Err(error) = kept {
                     tracing::warn!("reply tokens not kept: {error:#}");
                 }
             }
