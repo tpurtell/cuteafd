@@ -132,8 +132,9 @@ fn is_orphan_closing_only(text: &str) -> bool {
 /// (`/v1/realtime` `Synthesizer`).
 ///
 /// Emits complete sentences immediately on sentence terminators while:
-/// - deferring a trailing `.` after an ASCII digit (`"3."`) until the next
-///   delta arrives (or [`Self::finish`]) so decimals (`"3.14"`) never split
+/// - deferring a trailing `.` after an ASCII letter or digit (`"3."`, `"api."`)
+///   until the next delta arrives (or [`Self::finish`]) so decimals (`"3.14"`),
+///   versions (`"v2.0"`), and hostnames (`"api.example.com"`) never split
 ///   across token boundaries;
 /// - preserving internal periods (`"api.example.com"`, `"v2.0"`) and numeric
 ///   thousands commas (`"1,000"`);
@@ -228,7 +229,7 @@ impl StreamingSentenceSplitter {
                     {
                         continue;
                     }
-                    if i + 1 == chars.len() && i > 0 && chars[i - 1].1.is_ascii_digit() {
+                    if i + 1 == chars.len() && i > 0 && chars[i - 1].1.is_ascii_alphanumeric() {
                         defer_trailing_decimal = true;
                         break;
                     }
@@ -572,10 +573,34 @@ mod tests {
         assert!(s.push("14").is_empty(), "3.14 must stay intact");
         assert_eq!(s.push("!"), vec!["Pi is 3.14!"]);
         assert!(s.push(" Second").is_empty());
-        assert_eq!(s.push(" sentence."), vec!["Second sentence."]);
-        assert!(s.push("\"").is_empty());
         assert!(
-            s.finish().is_empty(),
+            s.push(" sentence.").is_empty(),
+            "ambiguous ASCII letter period waits one char or EOF for disambiguation"
+        );
+        assert_eq!(s.push("\""), vec!["Second sentence.\""]);
+        assert!(s.finish().is_empty());
+
+        // 1b. Hostname split across deltas at a period ("api." + "example.com") stays intact,
+        // while a period followed by whitespace flushes immediately.
+        let mut host = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+        assert!(
+            host.push("Visit api.").is_empty(),
+            "must defer trailing period after ASCII letter"
+        );
+        assert_eq!(
+            host.push("example.com now?"),
+            vec!["Visit api.example.com now?"]
+        );
+        assert!(host.push("Done.").is_empty());
+        assert_eq!(host.push(" Next"), vec!["Done."]);
+        assert_eq!(host.finish(), vec!["Next"]);
+
+        // 1c. Orphan closing quote after an already-emitted exclamation is skipped.
+        let mut orphan = StreamingSentenceSplitter::new(MAX_PIECE_CHARS);
+        assert_eq!(orphan.push("He shouted \"hi!"), vec!["He shouted \"hi!"]);
+        assert!(orphan.push("\"").is_empty());
+        assert!(
+            orphan.finish().is_empty(),
             "orphan closing quote after emitted sentence must be skipped"
         );
 

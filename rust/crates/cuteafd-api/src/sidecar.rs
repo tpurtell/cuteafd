@@ -515,8 +515,8 @@ impl SidecarRouter {
     pub fn tts_synthesizer(&self) -> Option<Arc<dyn crate::gateway::Synthesizer>> {
         self.entries
             .iter()
-            .find(|e| e.role == SidecarRole::SidecarTts)
-            .and_then(|e| e.tts_synthesizer.clone())
+            .filter(|e| e.role == SidecarRole::SidecarTts)
+            .find_map(|e| e.tts_synthesizer.clone())
     }
 
     /// Return the shared Responses [`SessionStore`] when all LLM sidecars share one
@@ -3499,15 +3499,22 @@ mod tests {
                     tokio::spawn(async move {
                         let mut seq = 0u64;
                         let mut buf = String::new();
+                        let mut watch_open = true;
                         loop {
                             let next = tokio::select! {
                                 biased;
-                                _ = cancel.changed(), if !*cancel.borrow() => {
-                                    if *cancel.borrow() {
-                                        barge_cancelled.store(true, Ordering::SeqCst);
-                                        return;
+                                res = cancel.changed(), if watch_open && !*cancel.borrow() => {
+                                    match res {
+                                        Ok(()) if *cancel.borrow() => {
+                                            barge_cancelled.store(true, Ordering::SeqCst);
+                                            return;
+                                        }
+                                        Ok(()) => continue,
+                                        Err(_) => {
+                                            watch_open = false;
+                                            continue;
+                                        }
                                     }
-                                    continue;
                                 }
                                 item = text_rx.recv() => item,
                             };
@@ -3557,6 +3564,15 @@ mod tests {
             barge_cancelled: barge_cancelled.clone(),
         });
 
+        let tts_entry_speech_only = SidecarEntry::from_tts_engine(
+            "Qwen/Qwen3-TTS-SpeechOnly".into(),
+            vec!["tts-speech-only".into()],
+            HealthWitness(Arc::new(|| None)),
+            vec!["vivian".into()],
+            vec!["english".into()],
+            stub.clone(),
+            None,
+        );
         let tts_entry = SidecarEntry::from_tts_engine(
             TTS_ID.into(),
             vec!["qwen3-tts".into()],
@@ -3567,7 +3583,9 @@ mod tests {
             None,
         )
         .with_tts_synthesizer(stub);
-        let sidecars = Arc::new(SidecarRouter::new(vec![tts_entry]).unwrap());
+        // Verify SidecarRouter::tts_synthesizer() finds the synthesizer on a later
+        // TTS entry even when an earlier TTS entry serves only /v1/audio/speech.
+        let sidecars = Arc::new(SidecarRouter::new(vec![tts_entry_speech_only, tts_entry]).unwrap());
         assert!(sidecars.tts_synthesizer().is_some());
 
         // Primary worker emitting a two-sentence reply (turn 1) and a long stalled turn (turn 2 for barge-in).
@@ -3646,15 +3664,16 @@ mod tests {
         .unwrap();
         assert_eq!(f0.as_ref(), &crate::speech::encode_raw_pcm16_le(&[1, 2]));
         gate_tx.send(()).unwrap();
-        let f1 = {
+        let f1 = tokio::time::timeout(Duration::from_secs(5), async {
             use http_body::Body as _;
-            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
-                .await
-                .unwrap()
-                .unwrap()
-                .into_data()
-                .unwrap()
-        };
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+        })
+        .await
+        .expect("chunk 1 must stream promptly after gate release")
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
         assert_eq!(f1.as_ref(), &crate::speech::encode_raw_pcm16_le(&[3, 4]));
 
         // 2. Real `/v1/realtime` WebSocket session synthesizes audio deltas via auto-wired sidecar Synthesizer!
@@ -3665,10 +3684,22 @@ mod tests {
         });
 
         let url = format!("ws://{addr}/v1/realtime?model={PRIMARY_ID}");
-        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let (mut ws, _) =
+            tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(&url))
+                .await
+                .expect("realtime websocket connect timed out")
+                .unwrap();
         // session.created
-        let created: Value =
-            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        let created: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("session.created timed out")
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(created["type"], "session.created");
 
         // Enable GA audio output modality with OpenAI voice alias.
@@ -3687,8 +3718,16 @@ mod tests {
         ))
         .await
         .unwrap();
-        let updated: Value =
-            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        let updated: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("session.updated timed out")
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(updated["type"], "session.updated");
 
         ws.send(WsMsg::Text(
@@ -3706,7 +3745,11 @@ mod tests {
         .unwrap();
         // Wait for conversation.item.added + conversation.item.done
         for _ in 0..2 {
-            let _ = ws.next().await.unwrap().unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("conversation.item event timed out")
+                .unwrap()
+                .unwrap();
         }
 
         ws.send(WsMsg::Text(json!({"type": "response.create"}).to_string()))
@@ -3806,11 +3849,18 @@ mod tests {
         let server_off = tokio::spawn(async move {
             let _ = axum::serve(listener_off, app_off).await;
         });
-        let (mut ws_off, _) =
-            tokio_tungstenite::connect_async(&format!("ws://{addr_off}/v1/realtime?model={PRIMARY_ID}"))
-                .await
-                .unwrap();
-        let _ = ws_off.next().await.unwrap().unwrap();
+        let (mut ws_off, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::connect_async(&format!("ws://{addr_off}/v1/realtime?model={PRIMARY_ID}")),
+        )
+        .await
+        .expect("off-mode realtime connect timed out")
+        .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), ws_off.next())
+            .await
+            .expect("off-mode session.created timed out")
+            .unwrap()
+            .unwrap();
         ws_off
             .send(WsMsg::Text(
                 json!({
@@ -3821,9 +3871,16 @@ mod tests {
             ))
             .await
             .unwrap();
-        let err_ev: Value =
-            serde_json::from_str(&ws_off.next().await.unwrap().unwrap().into_text().unwrap())
-                .unwrap();
+        let err_ev: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(5), ws_off.next())
+                .await
+                .expect("off-mode error event timed out")
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(err_ev["type"], "error");
         assert!(err_ev["error"]["message"]
             .as_str()

@@ -571,9 +571,13 @@ async fn handle_speech(
             };
             let health = state.health.clone();
             let usage_handle = usage.map(|axum::Extension(u)| u);
+            // Construct the guard and record chunk 0 BEFORE building the stream
+            // so dropping the response body before its first poll still records
+            // chunk 0's token/frame counts and the `cancelled` stop reason.
+            let mut guard = StreamUsageGuard::new(usage_handle);
+            guard.record_chunk(&first);
             let body_stream = async_stream::stream! {
-                let mut guard = StreamUsageGuard::new(usage_handle);
-                guard.record_chunk(&first);
+                let mut guard = guard;
                 yield Ok::<Bytes, std::io::Error>(Bytes::from(encode_raw_pcm16_le(&first.pcm_i16)));
                 while let Some(item) = rx.recv().await {
                     match item {
@@ -1055,5 +1059,100 @@ mod tests {
             next_body_frame(&mut body_mid).await.unwrap().is_err(),
             "mid-stream error must abort HTTP chunked transfer with an error frame"
         );
+    }
+
+    #[tokio::test]
+    async fn pcm_response_dropped_before_first_poll_records_first_chunk_and_cancelled_usage() {
+        use crate::usage::{self, Counters, Middleware as UsageMiddleware, Record, UsageSink};
+        use axum::http::Request;
+        use std::sync::{atomic::Ordering, Mutex};
+        use tower::ServiceExt;
+
+        #[derive(Default)]
+        struct CaptureSink {
+            records: Mutex<Vec<Record>>,
+            counters: Counters,
+        }
+        impl UsageSink for CaptureSink {
+            fn record(&self, record: Record) {
+                self.counters.recorded.fetch_add(1, Ordering::Relaxed);
+                self.records.lock().unwrap().push(record);
+            }
+            fn counters(&self) -> &Counters {
+                &self.counters
+            }
+        }
+
+        struct TwoChunkBackend;
+        impl SpeechBackend for TwoChunkBackend {
+            fn synthesize(&self, _req: ValidatedSpeechRequest) -> SpeechFuture {
+                Box::pin(async {
+                    Ok(SpeechOutput {
+                        pcm_i16: vec![1, 2],
+                        sample_rate: SPEECH_SAMPLE_RATE,
+                        text_tokens: 7,
+                        codec_frames: 3,
+                        hit_max_frames: false,
+                    })
+                })
+            }
+
+            fn synthesize_stream(&self, _req: ValidatedSpeechRequest) -> SpeechStreamFuture {
+                Box::pin(async {
+                    let (tx, rx) = tokio::sync::mpsc::channel(4);
+                    let _ = tx
+                        .send(Ok(SpeechChunk {
+                            pcm_i16: vec![1, 2],
+                            sample_rate: SPEECH_SAMPLE_RATE,
+                            text_tokens: 7,
+                            codec_frames: 3,
+                            hit_max_frames: false,
+                        }))
+                        .await;
+                    // Keep sender alive briefly so stream does not hit EOF before drop.
+                    tokio::spawn(async move {
+                        tx.closed().await;
+                    });
+                    Ok(rx)
+                })
+            }
+        }
+
+        let sink = Arc::new(CaptureSink::default());
+        let app = router(
+            "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice".into(),
+            Arc::new(TwoChunkBackend),
+            HealthWitness(Arc::new(|| None)),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            UsageMiddleware::new(sink.clone()),
+            usage::track,
+        ));
+
+        let resp = app
+            .oneshot(
+                Request::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({
+                            "model": "qwen3-tts",
+                            "input": "Hello world.",
+                            "response_format": "pcm",
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Drop the response body WITHOUT polling a single frame!
+        drop(resp);
+
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].tokens_in, Some(7));
+        assert_eq!(records[0].tokens_out, Some(3));
+        assert_eq!(records[0].stop_reason.as_deref(), Some("cancelled"));
     }
 }

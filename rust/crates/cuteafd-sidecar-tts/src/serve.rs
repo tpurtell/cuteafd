@@ -370,7 +370,9 @@ impl TtsEngineClient {
         if let Some(reason) = self.0.health.reason() {
             return Err(SpeechError::Unavailable(reason));
         }
-        let (chunk_tx, chunk_rx) = mpsc::channel(channel_cap.max(1));
+        // Reserve 1 extra slot strictly for terminal error/panic delivery so a
+        // full PCM data buffer can never drop an error and mimic clean EOF.
+        let (chunk_tx, chunk_rx) = mpsc::channel(channel_cap.max(1).saturating_add(1));
         self.0.queue.push(TtsPieceTask {
             prompts,
             speaker: resolved.speaker.clone(),
@@ -823,18 +825,27 @@ impl RunningTtsSidecar {
     /// the dedicated TTS worker thread (synchronizing & freeing healthy CUDA
     /// storage, or preserving fault quarantine via `ManuallyDrop`), and ONLY
     /// THEN retire sidecar memory accounting owners.
+    ///
+    /// Moving `memory_guard` into the same `spawn_blocking` closure as the join
+    /// guarantees that even dropping/aborting the `shutdown()` future while
+    /// pending cannot retire memory owners before the worker finishes and exits.
     pub async fn shutdown(mut self) {
         self.client.0.queue.close_and_drain();
         let handle = self.worker_handle.take();
         let gpu_turn = self.gpu_turn.take();
+        let memory_guard = self.memory_guard.take();
         if let Some(handle) = handle {
             let _ = tokio::task::spawn_blocking(move || {
-                let _join_turn = gpu_turn.as_deref().map(GpuTurn::joining);
-                let _ = handle.join();
+                {
+                    let _join_turn = gpu_turn.as_deref().map(GpuTurn::joining);
+                    let _ = handle.join();
+                }
+                drop(memory_guard);
             })
             .await;
+        } else {
+            drop(memory_guard);
         }
-        drop(self.memory_guard.take());
     }
 }
 
@@ -846,6 +857,31 @@ impl Drop for RunningTtsSidecar {
             let _ = handle.join();
         }
         drop(self.memory_guard.take());
+    }
+}
+
+/// Ensures cancelling/dropping the startup future after spawning the worker
+/// thread (including after `ready_tx.send(Ok(...))` succeeds) still closes the
+/// queue, joins the worker thread, and drops GPU storage cleanly.
+struct StartupWorkerGuard {
+    queue: Arc<TtsWorkQueue>,
+    gpu_turn: Option<Arc<GpuTurn>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StartupWorkerGuard {
+    fn disarm(mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.handle.take()
+    }
+}
+
+impl Drop for StartupWorkerGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.queue.close_and_drain();
+            let _join_turn = self.gpu_turn.as_deref().map(GpuTurn::joining);
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1066,7 +1102,7 @@ where
                     let reason = "qwen3-tts sidecar worker panicked during synthesis".to_owned();
                     tracing::error!(%reason);
                     worker_health.record_failure(reason.clone());
-                    let _ = task.chunk_tx.try_send(Err(SpeechError::Unavailable(reason)));
+                    send_terminal_error(&task.chunk_tx, SpeechError::Unavailable(reason));
                 }
             }
 
@@ -1085,17 +1121,21 @@ where
         })
         .context("spawning dedicated qwen3-tts worker thread")?;
 
+    let startup_guard = StartupWorkerGuard {
+        queue: queue.clone(),
+        gpu_turn: spec.gpu_turn.clone(),
+        handle: Some(worker_handle),
+    };
+
     let ready = match ready_rx.await {
         Ok(Ok(info)) => info,
         Ok(Err(err)) => {
-            let _ = tokio::task::spawn_blocking(move || worker_handle.join()).await;
+            let _ = tokio::task::spawn_blocking(move || drop(startup_guard)).await;
             return Err(err).context("initializing in-process Qwen3-TTS sidecar");
         }
         Err(_) => {
-            let join_res = tokio::task::spawn_blocking(move || worker_handle.join()).await;
-            anyhow::bail!(
-                "in-process Qwen3-TTS sidecar worker exited during startup: {join_res:?}"
-            );
+            let _ = tokio::task::spawn_blocking(move || drop(startup_guard)).await;
+            anyhow::bail!("in-process Qwen3-TTS sidecar worker exited during startup");
         }
     };
 
@@ -1105,13 +1145,7 @@ where
     let memory_guard = match record_sidecar_owners(ready.accounting) {
         Ok(guard) => guard,
         Err(err) => {
-            queue.close_and_drain();
-            let gpu_turn = spec.gpu_turn.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _join_turn = gpu_turn.as_deref().map(GpuTurn::joining);
-                let _ = worker_handle.join();
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || drop(startup_guard)).await;
             return Err(err);
         }
     };
@@ -1166,11 +1200,12 @@ where
     )
     .with_tts_synthesizer(realtime_synthesizer);
 
+    let worker_handle = startup_guard.disarm();
     Ok(RunningTtsSidecar {
         entry,
         client,
         gpu_turn: spec.gpu_turn,
-        worker_handle: Some(worker_handle),
+        worker_handle,
         memory_guard: Some(memory_guard),
     })
 }
@@ -1306,9 +1341,10 @@ fn build_fitting_prompts(
     Ok(prompts)
 }
 
-/// Send one chunk onto a bounded `mpsc::Sender` from the blocking worker thread
-/// without holding `GpuTurn`, waking immediately on receiver drop, barge-in
-/// cancellation, or shutdown.
+/// Send one PCM data chunk onto a bounded `mpsc::Sender` from the blocking
+/// worker thread without holding `GpuTurn`, keeping at least 1 channel slot
+/// strictly reserved for terminal error/panic delivery and waking immediately
+/// on receiver drop, barge-in cancellation, or shutdown.
 fn send_chunk_cancellable(
     tx: &mpsc::Sender<Result<SpeechChunk, SpeechError>>,
     mut item: Result<SpeechChunk, SpeechError>,
@@ -1318,6 +1354,14 @@ fn send_chunk_cancellable(
         if is_cancelled() {
             return false;
         }
+        // Preserve 1 dedicated terminal slot for guaranteed error delivery.
+        if tx.capacity() <= 1 {
+            if tx.is_closed() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
         match tx.try_send(item) {
             Ok(()) => return true,
             Err(mpsc::error::TrySendError::Closed(_)) => return false,
@@ -1325,6 +1369,17 @@ fn send_chunk_cancellable(
                 item = returned;
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+    }
+}
+
+/// Deliver a terminal error on `tx` using the reserved terminal slot so a full
+/// PCM buffer can never silently drop an error and look like a clean EOF.
+fn send_terminal_error(tx: &mpsc::Sender<Result<SpeechChunk, SpeechError>>, err: SpeechError) {
+    match tx.try_send(Err(err)) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Err(mpsc::error::TrySendError::Full(returned)) => {
+            let _ = tx.blocking_send(returned);
         }
     }
 }
@@ -1358,14 +1413,15 @@ fn run_piece_task_with_runner(
 
     if base_cancelled() {
         if shutting_down.load(Ordering::Acquire) && !task.chunk_tx.is_closed() {
-            let _ = task.chunk_tx.try_send(Err(SpeechError::Unavailable(
-                "qwen3-tts sidecar shutting down".into(),
-            )));
+            send_terminal_error(
+                &task.chunk_tx,
+                SpeechError::Unavailable("qwen3-tts sidecar shutting down".into()),
+            );
         }
         return true;
     }
     if let Some(reason) = health.reason() {
-        let _ = task.chunk_tx.try_send(Err(SpeechError::Unavailable(reason)));
+        send_terminal_error(&task.chunk_tx, SpeechError::Unavailable(reason));
         return false;
     }
 
@@ -1510,14 +1566,15 @@ fn run_piece_task_with_runner(
     drop(guard);
 
     if let Some(err) = task_err {
-        let _ = task.chunk_tx.try_send(Err(err));
+        send_terminal_error(&task.chunk_tx, err);
         return false;
     }
     if cancelled {
         if shutting_down.load(Ordering::Acquire) && !task.chunk_tx.is_closed() {
-            let _ = task.chunk_tx.try_send(Err(SpeechError::Unavailable(
-                "qwen3-tts sidecar shutting down".into(),
-            )));
+            send_terminal_error(
+                &task.chunk_tx,
+                SpeechError::Unavailable("qwen3-tts sidecar shutting down".into()),
+            );
         }
         return true;
     }
@@ -2243,7 +2300,7 @@ mod tests {
             .await
             .unwrap();
 
-        text_tx.send("First sentence.".into()).await.unwrap();
+        text_tx.send("First sentence. ".into()).await.unwrap();
         // Chunk 0 MUST arrive while `text_tx` is still open (before LLM EOS!).
         let c0 = tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream))
             .await
@@ -2255,7 +2312,7 @@ mod tests {
         assert_eq!(c0.duration_ms, 20);
         assert_eq!(c0.bytes, encode_raw_pcm16_le(&vec![10i16; 480]));
 
-        text_tx.send(" Second sentence!".into()).await.unwrap();
+        text_tx.send("Second sentence!".into()).await.unwrap();
         let c1 = tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream))
             .await
             .unwrap()
@@ -2327,7 +2384,7 @@ mod tests {
             )
             .await
             .unwrap();
-        text_tx2.send("Barge sentence one.".into()).await.unwrap();
+        text_tx2.send("Barge sentence one! ".into()).await.unwrap();
         let b0 = tokio::time::timeout(Duration::from_secs(5), next_audio_chunk(&mut stream2))
             .await
             .unwrap()
@@ -2744,7 +2801,7 @@ mod tests {
             .await
             .unwrap();
 
-        text_tx.send("Blocked behind primary decode.".into()).await.unwrap();
+        text_tx.send("Blocked behind primary decode! ".into()).await.unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while turn.media_waiting() == 0 {
@@ -2775,6 +2832,311 @@ mod tests {
         drop(sched);
         running.shutdown().await;
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    /// Review #4783 #7: aborting the `shutdown()` future while a piece is blocked
+    /// MUST NOT drop `SidecarMemoryTelemetryGuard` early — memory owners must stay
+    /// registered until the blocking join finishes and the healthy engine drops.
+    #[tokio::test]
+    async fn aborting_shutdown_future_while_piece_blocked_keeps_memory_owners_until_worker_joins() {
+        let owner_name = "qwen3-tts-test-abort-shutdown";
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(Mutex::new(Some(release_rx)));
+
+        let running = spawn_mock_sidecar(owner_name, None, dropped.clone(), move |_, _| {
+            if let Some(tx) = entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            Ok((vec![1i16; 16], 1, false))
+        })
+        .await;
+
+        let backend = running.backend();
+        let _inflight = backend
+            .synthesize_stream(ValidatedSpeechRequest {
+                model: "qwen3-tts".into(),
+                input: "One. Two.".into(),
+                voice: Some("vivian".into()),
+                response_format: SpeechFormat::Pcm,
+                language: None,
+            })
+            .await
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let shutdown_task = tokio::spawn(async move {
+            running.shutdown().await;
+        });
+
+        // Wait until shutdown has quiesced the queue and spawned the blocking join.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            backend
+                .synthesize(ValidatedSpeechRequest {
+                    model: "qwen3-tts".into(),
+                    input: "Quiesced?".into(),
+                    voice: Some("vivian".into()),
+                    response_format: SpeechFormat::Wav,
+                    language: None,
+                })
+                .await,
+            Err(SpeechError::Unavailable(_))
+        ) {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Allow `shutdown()` to reach its `.await` on `spawn_blocking`, then
+        // abort the shutdown future while the worker is STILL blocked in piece 0!
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shutdown_task.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), shutdown_task)
+            .await
+            .expect("aborting pending shutdown future must not hang");
+
+        // Memory owners MUST STILL be registered and engine MUST NOT be dropped yet!
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "engine cannot be dropped while piece 0 is still blocked"
+        );
+        assert!(
+            sidecar_owners_snapshot(owner_name).is_object(),
+            "aborting shutdown future must NOT retire memory owners before worker joins"
+        );
+
+        // Release piece 0 -> blocking join finishes, drops engine, and retires owners!
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sidecar_owners_snapshot(owner_name) != json!([]) {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    /// Review #4783 #8: when preceding PCM pieces fill the bounded data channel
+    /// completely before the consumer reads a single chunk, a failure OR panic on
+    /// the next piece MUST STILL deliver its terminal error (never clean EOF or
+    /// truncated WAV).
+    #[tokio::test]
+    async fn full_pcm_channel_still_delivers_terminal_error_and_panic_without_truncated_eof() {
+        for panic_case in [false, true] {
+            let owner_name = if panic_case {
+                "qwen3-tts-test-full-chan-panic"
+            } else {
+                "qwen3-tts-test-full-chan-err"
+            };
+            let dropped = Arc::new(AtomicBool::new(false));
+            let piece_counter = Arc::new(AtomicUsize::new(0));
+            let piece_counter_c = piece_counter.clone();
+            let (terminal_done_tx, terminal_done_rx) = std::sync::mpsc::channel::<()>();
+            let terminal_done = Arc::new(Mutex::new(Some(terminal_done_tx)));
+
+            let running = spawn_mock_sidecar(owner_name, None, dropped.clone(), move |_, _| {
+                let idx = piece_counter_c.fetch_add(1, Ordering::SeqCst);
+                if idx < 2 {
+                    Ok((vec![(idx as i16 + 1) * 11; 32], 1, false))
+                } else {
+                    if let Some(tx) = terminal_done.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if panic_case {
+                        panic!("simulated panic with full PCM channel");
+                    } else {
+                        Err(TtsError::Native(-7))
+                    }
+                }
+            })
+            .await;
+
+            // Enqueue a 3-piece task with data channel capacity = 2 (mpsc cap = 3,
+            // 1 reserved terminal slot) and DO NOT read `rx` until piece 2 fails/panics!
+            let req = ValidatedSpeechRequest {
+                model: "qwen3-tts".into(),
+                input: "One. Two. Three.".into(),
+                voice: Some("vivian".into()),
+                response_format: SpeechFormat::Pcm,
+                language: Some("english".into()),
+            };
+            let (resolved, prompts) = running.client.prepare_http_pieces(&req, true).unwrap();
+            assert_eq!(prompts.len(), 3);
+            let mut rx = running
+                .client
+                .enqueue_prompts(
+                    prompts,
+                    &resolved,
+                    99,
+                    0,
+                    Arc::new(AtomicBool::new(false)),
+                    true,
+                    2, // exactly filled by pieces 0 & 1!
+                )
+                .await
+                .unwrap();
+
+            // Wait until piece 2 has definitely executed while consumer has NOT drained rx.
+            terminal_done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker must reach failing/panicking piece 2 with full data buffer");
+
+            // Drain pieces 0 & 1, then MUST observe terminal Err(Unavailable), never None!
+            let c0 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(c0.pcm_i16, vec![11i16; 32]);
+            let c1 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(c1.pcm_i16, vec![22i16; 32]);
+            let terminal = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .expect("terminal error must not be dropped when PCM channel is full");
+            assert!(
+                matches!(terminal, Err(SpeechError::Unavailable(_))),
+                "expected Err(Unavailable), got {terminal:?}"
+            );
+            assert!(rx.recv().await.is_none());
+
+            // Engine faulted/panicked -> quarantined on shutdown.
+            running.shutdown().await;
+            assert!(!dropped.load(Ordering::Acquire));
+        }
+
+        // Also verify buffered SpeechBackend::synthesize with > HTTP_STREAM_CHUNK_CAP
+        // pieces returns Err(Unavailable) rather than a truncated WAV when piece 16 fails.
+        let owner_wav = "qwen3-tts-test-full-wav-err";
+        let dropped_wav = Arc::new(AtomicBool::new(false));
+        let wav_calls = Arc::new(AtomicUsize::new(0));
+        let wav_calls_c = wav_calls.clone();
+        let running_wav = spawn_mock_sidecar(owner_wav, None, dropped_wav.clone(), move |_, _| {
+            let n = wav_calls_c.fetch_add(1, Ordering::SeqCst);
+            if n < HTTP_STREAM_CHUNK_CAP {
+                Ok((vec![5i16; 16], 1, false))
+            } else {
+                Err(TtsError::Native(-9))
+            }
+        })
+        .await;
+        let long_wav_input = (0..=HTTP_STREAM_CHUNK_CAP)
+            .map(|i| format!("Sentence number {i} is long enough to exceed piece coalescing limits reliably {}.", "word ".repeat(30)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wav_res = running_wav
+            .backend()
+            .synthesize(ValidatedSpeechRequest {
+                model: "qwen3-tts".into(),
+                input: long_wav_input,
+                voice: Some("vivian".into()),
+                response_format: SpeechFormat::Wav,
+                language: Some("english".into()),
+            })
+            .await;
+        assert!(
+            matches!(wav_res, Err(SpeechError::Unavailable(_))),
+            "buffered WAV must fail instead of returning truncated audio: {wav_res:?}"
+        );
+        running_wav.shutdown().await;
+        assert!(!dropped_wav.load(Ordering::Acquire));
+    }
+
+    /// Review #4783 #9: dropping the startup future AFTER the worker has already
+    /// sent readiness (`ready_tx.send(Ok(...))` succeeded and worker entered
+    /// `pop_blocking()`) must close the queue, join the worker thread, and drop
+    /// GPU storage cleanly instead of leaking a detached idle worker.
+    #[tokio::test]
+    async fn dropping_startup_future_after_worker_ready_closes_queue_joins_and_drops_engine() {
+        let owner_name = "qwen3-tts-test-startup-drop";
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (booted_tx, booted_rx) = std::sync::mpsc::channel::<()>();
+
+        let dir = tempfile::tempdir().unwrap();
+        write_byte_fallback_test_tokenizer(dir.path());
+        let tok = Arc::new(Qwen3TtsTokenizer::from_snapshot(dir.path()).unwrap());
+        let cfg = Arc::new(Qwen3TtsConfig::custom_voice_0b6_default());
+        let spec = InProcessTtsSidecarSpec {
+            snapshot: dir.path().to_path_buf(),
+            model_id: crate::config::DEFAULT_TTS_MODEL_ID.into(),
+            aliases: vec!["qwen3-tts".into()],
+            device: 0,
+            default_voice: crate::config::DEFAULT_TTS_VOICE.into(),
+            native_lib: PathBuf::from("/nonexistent"),
+            gpu_turn: None,
+        };
+        let dropped_c = dropped.clone();
+        let owner_for_acct = owner_name.to_owned();
+        let mut fut = Box::pin(spawn_tts_sidecar_with_engine(
+            spec,
+            cfg,
+            tok,
+            owner_name.to_owned(),
+            move || {
+                let _ = booted_tx.send(());
+                Ok(WorkerBootOutput {
+                    engine: MockPieceEngine {
+                        max_prefill: 512,
+                        max_pos: 4096,
+                        dropped: dropped_c,
+                        handler: |_: &NonStreamingPrompt, _: &TtsSamplingParams| {
+                            Ok((vec![1i16; 16], 1, false))
+                        },
+                    },
+                    accounting: SidecarOwnerAccounting {
+                        sidecar: owner_for_acct,
+                        device: 0,
+                        weights_bytes: 1024,
+                        kv_bytes: 512,
+                        workspace_bytes: 256,
+                        graphs_bytes: 0,
+                        graphs_resident_bytes: Some((0, 0)),
+                        graph_namespace: None,
+                        other_bytes: 0,
+                        pool_tokens: 4096,
+                        served_context: 4096,
+                        ..Default::default()
+                    },
+                    omitted_encoder_tensors: 0,
+                    omitted_encoder_mib: 0,
+                })
+            },
+        ));
+
+        // Poll startup future ONCE so it spawns the worker thread and parks on `ready_rx.await`.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "first poll should park awaiting worker readiness"
+        );
+
+        // Wait until worker has returned from `boot_engine`, sent readiness on
+        // `ready_tx` (succeeding because `ready_rx` is still held inside `fut`),
+        // and entered `pop_blocking()`.
+        booted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "engine must still be alive while worker waits in pop_blocking"
+        );
+
+        // Drop startup future WITHOUT polling it again -> StartupWorkerGuard must
+        // close the queue, wake & join the worker thread, and drop the engine!
+        drop(fut);
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "dropping startup future after ready_tx.send must wake worker, join, and drop engine"
+        );
+        assert_eq!(sidecar_owners_snapshot(owner_name), json!([]));
     }
 
     #[tokio::test]

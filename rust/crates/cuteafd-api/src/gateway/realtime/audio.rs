@@ -77,7 +77,7 @@ pub trait Synthesizer: Send + Sync {
 
 /// Wrap a bounded `mpsc::Receiver` of [`AudioChunk`] items into an
 /// [`AudioChunkStream`], invoking `on_drop` synchronously if the stream is
-/// dropped (for example on barge-in, cancellation, or client disconnect).
+/// dropped (including before its first poll, e.g. on barge-in or disconnect).
 pub fn audio_chunk_stream_from_receiver(
     mut rx: tokio::sync::mpsc::Receiver<Result<AudioChunk, GatewayError>>,
     on_drop: impl FnOnce() + Send + 'static,
@@ -90,8 +90,9 @@ pub fn audio_chunk_stream_from_receiver(
             }
         }
     }
+    let hook = DropHook(Some(on_drop));
     let stream = async_stream::stream! {
-        let _hook = DropHook(Some(on_drop));
+        let _hook = hook;
         while let Some(item) = rx.recv().await {
             yield item;
         }
@@ -873,5 +874,28 @@ mod tests {
             let err = decode(&STANDARD.encode(&oversized), format).unwrap_err();
             assert_eq!(err.code.as_deref(), Some(AUDIO_BUFFER_LIMIT_EXCEEDED));
         }
+    }
+
+    #[test]
+    fn audio_chunk_stream_drop_hook_runs_when_dropped_before_first_poll() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_c = dropped.clone();
+        let stream = audio_chunk_stream_from_receiver(rx, move || {
+            dropped_c.store(true, Ordering::SeqCst);
+        });
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(!tx.is_closed());
+        // Drop without ever polling the stream!
+        drop(stream);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "on_drop callback must fire even when AudioChunkStream is dropped before its first poll"
+        );
+        assert!(tx.is_closed());
     }
 }
