@@ -55,8 +55,11 @@ impl crate::NativeLibrary {
     pub fn v41_selector(&self) -> Result<&Module> {
         self.selector
             .get_or_init(|| {
-                let path = self.artifact_root().join("libselection_bound.so");
-                // SAFETY: private kits supply this trusted ABI alongside the native DSO.
+                // golden-run mounts additional read-only files at their host paths.
+                let path = std::env::var_os("CUTEAFD_V41_SELECTION_TEST_LIB")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| self.artifact_root().join("libselection_bound.so"));
+                // SAFETY: private kits supply this trusted ABI after digest verification.
                 unsafe { Module::load(&path) }.map_err(|e| format!("{}: {e:#}", path.display()))
             })
             .as_ref()
