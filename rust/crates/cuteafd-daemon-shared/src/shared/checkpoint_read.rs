@@ -27,7 +27,6 @@ fn read_into(checkpoint: &Checkpoint, tensor: &CheckpointTensor, path: &Path, ds
     let name = tensor.meta.name.as_str();
     ensure!(tensor.meta.byte_length == dst.len() as u64,
         "tensor {name:?} has {} bytes, expected {}", tensor.meta.byte_length, dst.len());
-    cuteafd_ffi::memory_ledger::tensor(name);
     std::fs::File::open(path)?.read_exact_at(dst, tensor.meta.byte_offset)
         .with_context(|| format!("reading coordinator tensor {name}"))?;
     if let Some(checksums) = checkpoint.dense_block_checksums(name)? {
@@ -41,6 +40,8 @@ pub fn read_tensor(checkpoint: &Checkpoint, name: &str) -> Result<LoadedTensor> 
     let metadata = &tensor.meta;
     let bytes = usize::try_from(metadata.byte_length).context("tensor extent exceeds host address space")?;
     let source_path = checkpoint.snapshot.join(&tensor.shard);
+    // Only the allocating path owns a new tensor. Arena reads retain their caller’s label.
+    cuteafd_ffi::memory_ledger::tensor(name);
     let mut bytes = vec![0; bytes];
     let started = std::time::Instant::now();
     read_into(checkpoint, tensor, &source_path, &mut bytes)?;
