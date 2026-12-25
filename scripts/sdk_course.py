@@ -11,7 +11,7 @@ Use uv run --offline after caching dependencies. Pass --route messages --case
 cut-tool to repeat a single case. Each JSONL row includes a Python repro for
 the same SDK stream and fault injection, runnable from the checkout root with
 the pinned dependencies installed. Unsupported Messages returns a distinct
-status. Any regression exits nonzero.
+status. Any failure or unsupported route exits nonzero.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -250,7 +250,7 @@ def main():
                 one(args.server, route, case)
             except Exception as exc:
                 unsupported = isinstance(exc, anthropic.NotFoundError) and route == "messages"
-                failed |= not unsupported
+                failed = True
                 row.update(status="unsupported" if unsupported else "fail",
                            error=f"{type(exc).__name__}: {exc}")
             print(json.dumps(row, ensure_ascii=False), flush=True)
