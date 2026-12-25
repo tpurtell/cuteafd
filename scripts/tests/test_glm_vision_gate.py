@@ -260,8 +260,9 @@ def test_glmf_blas_owners_follow_resolved_head_not_checkpoint_dtype():
 
 def test_glm_text_cold_replay_uses_serving_decode_not_eager_scoring():
     source = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs").read_text()
-    replay = source.split("let logits = if cold_replay_decode(", 1)[1].split(
-        "if end == p.tokens.len()", 1)[0]
+    assert "let decode = cold_replay_decode(&p.job.probe, p.chunks);" in source
+    replay = source.split("let decode = cold_replay_decode(&p.job.probe, p.chunks);", 1)[1].split(
+        "let logits = if decode {", 1)[1].split("if end == p.tokens.len()", 1)[0]
     text, media = replay.split("if p.media.spans().is_empty()", 1)[1].split("} else {", 1)
     assert "engine.verify_device(" in text and "chunk, false)?" in text
     assert "verify_media_device" not in text

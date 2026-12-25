@@ -170,7 +170,7 @@ fn fold(events: &[Value]) -> Value {
 
 #[tokio::test]
 async fn omitted_thinking_keeps_signatures_and_usage_in_json_and_sse() {
-    for kind in ["enabled", "adaptive", "between_tools", "disabled"] {
+    for kind in ["enabled", "adaptive"] {
         let script = vec![
             TurnEvent::ReasoningDelta { text: "private plan".into() },
             TurnEvent::ReasoningDelta { text: "private details".into() },

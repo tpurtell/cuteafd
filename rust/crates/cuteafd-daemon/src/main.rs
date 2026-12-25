@@ -1163,7 +1163,7 @@ mod media_defaults_tests {
 
     #[test]
     fn sidecar_asr_refuses_two_card_tp2_across_all_multi_rtx_serve_commands() -> anyhow::Result<()> {
-        use clap::FromArgMatches;
+        use clap::{FromArgMatches, Parser};
         let multi_rtx_cases: Vec<(&str, Vec<&str>)> = vec![
             ("serve-native", vec!["--rtx-gpus", "2"]),
             ("serve-dsv4", vec!["--split-device", "1"]),

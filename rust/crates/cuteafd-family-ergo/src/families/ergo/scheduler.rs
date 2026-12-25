@@ -1872,6 +1872,7 @@ mod tests {
                     crate::shared::prefill_share::DecodeShareArgs { decode_share: 0.2 },
                     crate::shared::loop_abort::LoopAbortConfig::default(),
                     SelectPlacement::Host,
+                    crate::shared::gpu_turn::primary_process_gpu_turn(true),
                     || {
                         init_tx.send(()).unwrap();
                         proceed_rx.recv().unwrap();

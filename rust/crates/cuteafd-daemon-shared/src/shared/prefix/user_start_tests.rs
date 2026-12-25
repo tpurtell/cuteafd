@@ -48,7 +48,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         };
         let mut profile = ModelProfile::new(repo, encoding).with_tokenizer(&snapshot)?;
         profile.gateway = Some(Arc::new(GatewayMount { models: ModelMap::official_names(profile.id.clone()),
-            snapshot: Some(snapshot.clone()), search: None, gate: None, origins: Default::default() }));
+            snapshot: Some(snapshot.clone()), search: None, transcriber: None, synthesizer: None, gate: None, origins: Default::default() }));
         let tokenizer = cuteafd_loader_io::cached_tokenizer(&snapshot)?;
         let ids = header_ids(&snapshot, header)?;
         let spelled = format!("{}{}", header.0, header.1);

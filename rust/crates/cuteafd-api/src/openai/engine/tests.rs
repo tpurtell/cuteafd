@@ -1911,6 +1911,11 @@ async fn omitted_between_tools_thinking_is_empty_on_replay() {
     request["thinking"] = json!({"type":"between_tools","display":"omitted"});
     request["stream"] = json!(false);
     let (status, text) = post(&app, "/v1/messages", request.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.contains("thinking.display is not allowed with thinking.type between_tools"), "{text}");
+
+    request["thinking"] = json!({"type":"adaptive","display":"omitted"});
+    let (status, text) = post(&app, "/v1/messages", request.clone()).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let content = serde_json::from_str::<Value>(&text).unwrap()["content"].clone();
     assert_eq!(content[0]["thinking"], "");

@@ -2475,6 +2475,8 @@ mod tests {
             models: ModelMap::single(PRIMARY_ID),
             snapshot: None,
             search: None,
+            transcriber: None,
+            synthesizer: None,
             gate: None,
             origins: Default::default(),
         }));
@@ -2681,6 +2683,8 @@ mod tests {
             models: ModelMap::single(PRIMARY_ID),
             snapshot: None,
             search: None,
+            transcriber: None,
+            synthesizer: None,
             gate: None,
             origins: Default::default(),
         }));
@@ -2781,6 +2785,8 @@ mod tests {
             models: ModelMap::single(PRIMARY_ID),
             snapshot: None,
             search: None,
+            transcriber: None,
+            synthesizer: None,
             gate: None,
             origins: Default::default(),
         }));

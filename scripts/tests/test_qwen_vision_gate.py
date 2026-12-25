@@ -414,7 +414,7 @@ def test_qwen_verify_histogram_uses_existing_timer_and_executed_rows():
     timer = serve[serve.index("    let elapsed = timer.elapsed().as_secs_f64();"):]
     assert timer.index("lane.stats.record(tokens.len(), engine.verify_bucket_rows(tokens.len(), spec)") < timer.index("policy.observe_timed(&outcomes,")
     assert '"verify": verify.snapshot()' in serve
-    assert serve.count("&cache, media, preparer, &lane.stats,\n") == 2
+    assert serve.count("cache, media, preparer, &lane.stats,\n") == 2
     engine = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/engine.rs").read_text()
     assert "self.engine.last_verify_rows(rows, speculative)" in family
     assert "fn verify_explore_bucket(" not in family
@@ -465,7 +465,7 @@ def test_qwen_graph_cache_precedes_ready_and_diagnostics_bypass_capture():
     assert "scheduler::schedule(&Qwen4Backend" in startup
     assert startup.index("engine.warm_decode_graphs(") < startup.index("ready.send(Ok(")
     assert startup.index("engine.check_decode_graphs(") < startup.index("ready.send(Ok(")
-    scoring = serve[serve.index("|placement, chunk|"):serve.index("|placement, chunk|") + 160]
+    scoring = serve[serve.index("|placement, chunk|"):].split("});", 1)[0]
     assert "score_appended(engine, placement, chunk, cache.pool())" in scoring
     # Probed decode is served by the same graphed step as unprobed decode (#2898).
     round_ = serve[serve.index("async fn decode_round"):]

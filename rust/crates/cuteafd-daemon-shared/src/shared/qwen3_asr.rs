@@ -780,6 +780,7 @@ pub fn asr_sidecar_owner_accounting(
         other_bytes: 0,
         pool_tokens: u64::from(pool_tokens),
         served_context: pool_tokens as usize,
+        ..Default::default()
     }
 }
 
@@ -1685,7 +1686,7 @@ mod tests {
         let audio_ledger = expected_audio_ledger(&audio_spec, 4 << 20);
         let dec_ledger = expected_decoder_ledger(&dec_spec);
 
-        let acct = asr_sidecar_owner_accounting(&audio_ledger, &dec_ledger, 0, 8192);
+        let acct = asr_sidecar_owner_accounting(&audio_ledger, &dec_ledger, 45, 8192);
         assert_eq!(acct.sidecar, "qwen3-asr");
         assert_eq!(acct.other_bytes, 0);
         assert_eq!(acct.graphs_bytes, 0);

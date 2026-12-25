@@ -344,6 +344,7 @@ pub async fn spawn_in_process_tts_sidecar(spec: InProcessTtsSidecarSpec) -> Resu
         other_bytes: live_ledger.other_bytes,
         pool_tokens: u64::from(max_talker_positions),
         served_context: max_talker_positions as usize,
+        ..Default::default()
     };
     let memory_guard = record_sidecar_owners(accounting)?;
 
