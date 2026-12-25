@@ -1,5 +1,8 @@
 //! Private Ling vision qualification. Public startup and the LM adapter
 //! remain text-only until feature injection and device admission are qualified.
+mod video;
+pub use video::SampledClip;
+
 use crate::shared::{
     probe,
     qwen::scheduler::Prompt,

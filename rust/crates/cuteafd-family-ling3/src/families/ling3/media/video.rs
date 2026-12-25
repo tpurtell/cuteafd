@@ -1,0 +1,153 @@
+//! Private V1 file video qualification for Ling e3042e5f.
+use super::{DecodedClip, VideoSampling};
+use anyhow::{Context, Result, ensure};
+use cuteafd_api::openai::media::{MediaLimits, video::VideoReader};
+use cuteafd_loader_io::media::resize_video_cubic;
+use std::time::Instant;
+
+/// Owned unpadded frames for StillProcessor::encode_video.
+pub struct SampledClip {
+    sample: VideoSampling,
+    rgb: Vec<u8>,
+    hw: [usize; 2],
+}
+
+// v1_fetch_video uses the total pixel budget per temporal pair. Its
+// floating-point maximum and minimum one-cell rounding differ from stills.
+fn canvas([width, height]: [u32; 2], frames: usize) -> Result<[u32; 2]> {
+    let w = f64::from(width);
+    let h = f64::from(height);
+    ensure!(
+        w.max(h) / w.min(h) <= 200.0,
+        "invalid Ling video aspect ratio"
+    );
+    let min = 43_008.0;
+    // The 32-frame ceiling keeps this above int(min_pixels * 1.05).
+    let max = 4_718_592.0 / frames as f64 * 2.0;
+    let rounded = [w, h].map(|n| (n / 32.).round_ties_even().max(1.) * 32.);
+    let pixels = rounded[0] * rounded[1];
+    let shape = if pixels > max {
+        let beta = (w * h / max).sqrt();
+        [w, h].map(|n| (n / beta / 32.).floor() * 32.)
+    } else if pixels < min {
+        let beta = (min / (w * h)).sqrt();
+        [w, h].map(|n| (n * beta / 32.).ceil() * 32.)
+    } else {
+        rounded
+    };
+    ensure!(shape[0] > 0. && shape[1] > 0., "empty Ling video canvas");
+    Ok(shape.map(|n| n as u32))
+}
+
+impl SampledClip {
+    /// Use the stream's measured average FPS. Don't substitute a playback
+    /// default, since it would change both sample indices and timestamps.
+    pub fn decode(bytes: Vec<u8>, limits: &MediaLimits, deadline: Instant) -> Result<Self> {
+        let reader = VideoReader::open(bytes, limits, deadline)?;
+        let sample = VideoSampling::new(
+            reader.frames(),
+            reader.fps().context("Ling video requires a frame rate")?,
+        )?;
+        let frames = sample.indices().len();
+        let [w, h] = canvas(reader.dimensions(), frames)?;
+        let extent = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(frames * 3))
+            .filter(|&n| n <= limits.decoded_bytes)
+            .context("Ling clip exceeds decode budget")?;
+        let rgb = reader.decode(sample.indices(), |next| {
+            let mut rgb = Vec::with_capacity(extent);
+            for _ in sample.indices() {
+                let frame = next()?;
+                rgb.extend_from_slice(&resize_video_cubic(&frame, w, h)?.data);
+                ensure!(Instant::now() < deadline, "video preparation timed out");
+            }
+            Ok(rgb)
+        })?;
+        Ok(Self {
+            sample,
+            rgb,
+            hw: [h as usize, w as usize],
+        })
+    }
+
+    pub fn clip(&self) -> Result<DecodedClip<'_>> {
+        self.sample.clip(&self.rgb, self.hw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::{path::Path, process::Command, time::Duration};
+
+    #[test]
+    #[ignore = "dev-tier: FFmpeg 6.1.1 and pinned Transformers COCO photos"]
+    fn ling_file_clip_matches_v1() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../third_party/transformers/tests/fixtures/tests_samples/COCO");
+        // qualify-glimmer-video.py COCO pans. Reference: independently
+        // decode all RGB24 frames, index in V1 order, resize with OpenCV
+        // 5.1 IPP INTER_CUBIC, hash THWC before temporal padding.
+        for (name, count, indices, digest) in [
+            (
+                "000000004016.png",
+                "8",
+                &[0, 2, 4, 7][..],
+                "c542ea758661130c66e9e326a02803ea875967ad65370a80ec1057a88886ca8d",
+            ),
+            (
+                "000000039769.png",
+                "3",
+                &[0][..],
+                "72f1a794a521aa9ee79f5000360eb53f49d2687decbcd91e1b751aa4f7026994",
+            ),
+            (
+                "apple.jpg",
+                "6",
+                &[0, 2, 5][..],
+                "9625ad2f3600cd9c99748b4ffd2dd705a1b41665dcb6d9f63ead572909234f45",
+            ),
+        ] {
+            let file = tempfile::NamedTempFile::new()?;
+            let status = Command::new("ffmpeg")
+                .args(["-y", "-v", "error", "-loop", "1", "-framerate", "4", "-i"])
+                .arg(root.join(name))
+                .args([
+                    "-vf",
+                    "scale=168:84,crop=112:84:6*n:0",
+                    "-frames:v",
+                    count,
+                    "-c:v",
+                    "mpeg4",
+                    "-f",
+                    "mp4",
+                ])
+                .arg(file.path())
+                .status()?;
+            ensure!(status.success(), "COCO pan generation failed");
+            let bytes = std::fs::read(file.path())?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut limits = MediaLimits::default();
+            let extent = indices.len() * 192 * 256 * 3;
+            // MPEG4 scratch also obeys -max_pixels. A singleton RGB
+            // budget is smaller than that scratch on FFmpeg 6.1.1.
+            if indices.len() > 1 {
+                limits.decoded_bytes = extent;
+            }
+            let sampled = SampledClip::decode(bytes.clone(), &limits, deadline)?;
+            assert_eq!(sampled.sample.indices(), indices);
+            let clip = sampled.clip()?;
+            assert_eq!(clip.frames_hw, [indices.len(), 192, 256]);
+            assert_eq!(clip.timestamps, &[0., 0.5, 1., 1.5][..indices.len()]);
+            assert_eq!(format!("{:x}", Sha256::digest(clip.rgb)), digest, "{name}");
+            limits.decoded_bytes = extent - 1;
+            let refused = SampledClip::decode(bytes, &limits, deadline)
+                .err()
+                .context("over-budget clip accepted")?;
+            assert!(refused.to_string().contains("clip exceeds decode budget"));
+        }
+        Ok(())
+    }
+}
