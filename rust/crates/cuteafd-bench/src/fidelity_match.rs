@@ -28,7 +28,7 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: "meta-models/Muse-Spark-Open-816B-A42B", siblings: &["meta-models/Muse-Spark-Open-816B-A42B"], revision: dataset::MUSE_SPARK_REVISION, config: dataset::MUSE_SPARK_CONFIG },
     // Official native NVFP4/MXFP8 release; MiniMax publishes no BF16 master.
     Publication { root: "MiniMaxAI/MiniMax-M3.1-Flash", siblings: &["MiniMaxAI/MiniMax-M3.1-Flash"], revision: dataset::MINIMAX_M3_REVISION, config: dataset::MINIMAX_M3_CONFIG },
-    Publication { root: "tencent/Hy4-flash", siblings: &["tencent/Hy4-flash"], revision: dataset::HY4_REVISION, config: dataset::HY4_CONFIG },
+    Publication { root: dataset::HY4_ROOT, siblings: &[dataset::HY4_ROOT], revision: dataset::HY4_REVISION, config: dataset::HY4_CONFIG },
     Publication { root: "tencent/Hy4", siblings: &["tencent/Hy4", "tencent/Hy4-FP8"], revision: dataset::HY4_FULL_REVISION, config: dataset::HY4_FULL_CONFIG },
     Publication { root: dataset::ERNIE55_FLASH_ROOT, siblings: &[dataset::ERNIE55_FLASH_ROOT, "baidu/ERNIE-5.5-Flash-Preview-FP8", "baidu/ERNIE-5.5-Flash-Preview"], revision: dataset::ERNIE55_FLASH_REVISION, config: dataset::ERNIE55_FLASH_CONFIG },
     Publication { root: dataset::ERGO_ROOT, siblings: &[dataset::ERGO_ROOT, "Amazon-FMR/Ergo"], revision: dataset::ERGO_REVISION, config: dataset::ERGO_CONFIG },
@@ -63,7 +63,8 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     ("mistralai/Mistral-Large-4-1T-A52B", &["mistralai/Mistral-Large-4-1T-A52B"]),
     ("MiniMaxAI/MiniMax-M3.1-Flash", &["MiniMaxAI/MiniMax-M3.1-Flash"]),
     ("moonshotai/Kimi-K3.1-Pro", &["moonshotai/Kimi-K3.1-Pro"]),
-    ("tencent/Hy4-flash", &["tencent/Hy4-flash"]),
+    (dataset::HY4_ROOT, &[dataset::HY4_ROOT]),
+    (dataset::HY41_FLASH_ROOT, &[dataset::HY41_FLASH_ROOT]),
     ("tencent/Hy4", &["tencent/Hy4", "tencent/Hy4-FP8"]),
     (dataset::ERNIE55_FLASH_ROOT, &[dataset::ERNIE55_FLASH_ROOT, "baidu/ERNIE-5.5-Flash-Preview-FP8", "baidu/ERNIE-5.5-Flash-Preview"]),
     (dataset::ERGO_ROOT, &[dataset::ERGO_ROOT, "Amazon-FMR/Ergo"]),
@@ -576,6 +577,28 @@ mod tests {
                 (root, dataset::HY4_REVISION, dataset::HY4_CONFIG));
         }
         assert!(resolve_in("someone/Hy4-flash-unverified", None, tmp.path()).is_err());
+    }
+
+    #[test]
+    fn hy41_flash_never_inherits_the_hy4_flash_reference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path();
+        let root = dataset::HY41_FLASH_ROOT;
+        assert_eq!(official_root(root), Some(root));
+        assert!(!dataset::same_base_checkpoint(dataset::HY4_ROOT, root));
+        // Even a card naming the previous release must stop at the official root.
+        let snapshot = add(hub, root, "base_model: tencent/Hy4-flash");
+        let quant = add(hub, "test/hy41-quant", "base_model: tencent/Hy4.1-flash\nbase_model_relation: quantized");
+        for (model, path) in [(root, snapshot), ("test/hy41-quant", quant)] {
+            let result = resolve_in(model, Some(&path), hub);
+            if official(root).is_some() {
+                let resolved = result.unwrap();
+                assert_eq!(resolved.reference_root, root);
+                assert_ne!(resolved.config, dataset::HY4_CONFIG);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("no published fidelity dataset"));
+            }
+        }
     }
 
     #[test]

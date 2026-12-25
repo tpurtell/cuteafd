@@ -949,8 +949,16 @@ fn inkling_mini_reference_sources(provenance: &Value, manifest: &Value) -> bool 
         && snapshot["model.safetensors.index.json"] == "c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838"
 }
 
-const HY4_ROOT: &str = "tencent/Hy4-flash";
+pub(crate) const HY4_ROOT: &str = "tencent/Hy4-flash";
 const HY4_ROOT_REVISION: &str = "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959";
+pub(crate) const HY41_FLASH_ROOT: &str = "tencent/Hy4.1-flash";
+const HY41_FLASH_ROOT_REVISION: &str = "0db369642c550cab91645d0c4a6bc1739da2ac0c";
+// Mirror families.hy4_flash.sources. The family and Transformers files are shared,
+// but the checkpoint pins and Engram arithmetic are specific to each release.
+const HY4_CONFIG_SHA256: &str = "a59ea10f98683e83c6515e340c85e24eb2e48c91d75af491ed3d6e88c3bc1b3c";
+const HY4_INDEX_SHA256: &str = "0cd31d2ffceb989e4d465d0c80be5731f6941dbf434ad84506e30930fa02e192";
+const HY4_ARITHMETIC: &str = "BF16 checkpoint, IEEE F32 forward; per-vector Engram E4M3 QDQ; fixed-M128 projections and query tiles; vision, cache and DFly off.";
+const HY41_FLASH_ARITHMETIC: &str = "BF16 checkpoint, IEEE F32 forward; exact BF16 Engram rows; fixed-M128 projections and query tiles; vision, cache and DFly off.";
 const HY4_UPSTREAM: &str = "c2ec850510a37978ea83df226589623d5f2be776";
 const HY4_SOURCE_FILES: [(&str, &str); 3] = [
     ("models/hy_v4_flash/modeling_hy_v4_flash.py", "43341929e4bec215c224fc837b24b534b4de41954992673a0655a65060e38b9b"),
@@ -966,14 +974,23 @@ fn hy4_reference_sources(provenance: &Value, manifest: &Value) -> bool {
         values.len() == 3 && values.iter().all(numeric_check));
     let sha256 = |value: &Value| value.as_str().is_some_and(|s| s.len() == 64 &&
         s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-    manifest["root_checkpoint"]["id"] == HY4_ROOT
-        && manifest["root_checkpoint"]["revision"] == HY4_ROOT_REVISION
+    let root = &manifest["root_checkpoint"];
+    let (revision, config, index, arithmetic) = match root["id"].as_str() {
+        Some(HY4_ROOT) => (HY4_ROOT_REVISION, HY4_CONFIG_SHA256, HY4_INDEX_SHA256, HY4_ARITHMETIC),
+        Some(HY41_FLASH_ROOT) => (HY41_FLASH_ROOT_REVISION,
+            "ea28c5a4cd67012f4d5ba4a23f0fe6f7b7032eed2cc5c7cc700bbe721a3abb6f",
+            "e1d21bca48e9888666211021ab48d8b1de9d1bf2224e01da24b3218a4d66238a", HY41_FLASH_ARITHMETIC),
+        _ => return false,
+    };
+    root["revision"] == revision
+        && provenance["root_arithmetic"]["arithmetic"] == arithmetic
+        && source["config_sha256"] == config && source["index_sha256"] == index
         && manifest["vocab"] == 120832
         && provenance["source_identity_provider"] == "families.hy4_flash.golden"
-        && source["checkpoint"] == HY4_ROOT && source["revision"] == HY4_ROOT_REVISION
+        && source["checkpoint"] == root["id"] && source["revision"] == revision
         && source["transformers_revision"] == HY4_UPSTREAM
         && source["config_sha256"] == provenance["snapshot_identity"]["config_sha256"]
-        && ["config_sha256", "index_sha256", "model_sha256", "golden_sha256", "sources_sha256", "layer_major_sha256"]
+        && ["model_sha256", "golden_sha256", "sources_sha256", "layer_major_sha256"]
             .iter().all(|key| sha256(&source[*key]))
         && HY4_SOURCE_FILES.iter().all(|(path, digest)| source["transformers_files"][*path] == *digest)
         && evidence["passed"] == true && evidence["source_pin"] == *source
@@ -3505,15 +3522,17 @@ mod tests {
         manifest["vocab"] = json!(120832);
         manifest["root_checkpoint"] = json!({"id": HY4_ROOT, "revision": HY4_ROOT_REVISION});
         for path in ["reference_provenance", "prefix_qualification"] {
+            qualification[path]["snapshot_identity"]["config_sha256"] = json!(HY4_CONFIG_SHA256);
             qualification[path]["snapshot_identity"]["checkpoint"] = json!(HY4_ROOT);
             qualification[path]["snapshot_identity"]["snapshot_revision"] = json!(HY4_ROOT_REVISION);
         }
         qualification["prefix_qualification"]["vocab"] = json!(120832);
         let provenance = &mut qualification["reference_provenance"];
         provenance["source_identity_provider"] = json!("families.hy4_flash.golden");
-        let mut source = json!({"checkpoint": HY4_ROOT, "revision": HY4_ROOT_REVISION,
+        provenance["root_arithmetic"] = json!({"arithmetic": HY4_ARITHMETIC});
+        let mut source = json!({"index_sha256": HY4_INDEX_SHA256, "checkpoint": HY4_ROOT, "revision": HY4_ROOT_REVISION,
             "transformers_revision": HY4_UPSTREAM});
-        for key in ["index_sha256", "model_sha256", "golden_sha256", "sources_sha256", "layer_major_sha256"] {
+        for key in ["model_sha256", "golden_sha256", "sources_sha256", "layer_major_sha256"] {
             source[key] = json!("d".repeat(64));
         }
         source["config_sha256"] = provenance["snapshot_identity"]["config_sha256"].clone();
@@ -3525,6 +3544,12 @@ mod tests {
             "truncated_logit_relative_l2": [1e-6, 1e-6, 1e-6], "full_logit_relative_l2": [1e-5, 1e-5, 1e-5],
             "layers": layers}});
         assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        let mut wrong_root = manifest.clone();
+        wrong_root["root_checkpoint"] = json!({"id": HY41_FLASH_ROOT, "revision": HY41_FLASH_ROOT_REVISION});
+        assert!(!hy4_reference_sources(&qualification["reference_provenance"], &wrong_root));
+        qualification["reference_provenance"]["root_arithmetic"]["arithmetic"] = json!(HY41_FLASH_ARITHMETIC);
+        assert!(qualification_label(&qualification, &manifest).is_err());
+        qualification["reference_provenance"]["root_arithmetic"]["arithmetic"] = json!(HY4_ARITHMETIC);
         qualification["reference_provenance"]["gates"]["upstream_preflight"]["layers"][41]["same_input_relative_l2"][2] = json!(0.001);
         assert!(qualification_label(&qualification, &manifest).is_err());
     }
