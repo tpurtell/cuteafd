@@ -467,11 +467,33 @@ def long_context_mode(recipe, adapter_class):
     return recipe.long_context
 
 
+def _panel_v5_records(corpus, recipe):
+    """Panel v5's rows and what a package records of them. Its one split is the calibration's: the probe and the records
+    carried beside a pass read its rows as well."""
+    from . import naming, panel_corpus
+    if recipe.long_context != "full":
+        raise ValueError("Panel v5 holds whole documents: it needs long_context = \"full\"")
+    source, digest = _source(recipe), panel_corpus.sha256_file(corpus / "manifest.json")
+    records = panel_corpus.load_v5_token_records(corpus, checkpoint=source.repo, revision=source.revision,
+                                                 manifest_sha256=digest)
+    components = {}
+    for row in records:
+        entry = components.setdefault(row["component"], dict(count=0, tokens=0))
+        entry["count"] += 1
+        entry["tokens"] += len(row["input_ids"])
+    return records, dict(components=components, dataset=dict(
+        repo_id=naming.PANEL_V5_DATASET, revision=naming.PANEL_V5_REVISION,
+        sha256sums_sha256=naming.PANEL_V5_SHA256SUMS, manifest_sha256=digest))
+
+
 def _records(root, recipe, split):
     """A prepared panel split, in corpus order, pinned to the recipe's panel revision."""
     from . import adapters
-    from . import panel_corpus
+    from . import naming, panel_corpus
     corpus = Path(root) / "corpus"
+    if recipe.panel_revision == naming.PANEL_V5_REVISION:
+        long_context_mode(recipe, adapters.load(recipe.adapter))
+        return _panel_v5_records(corpus, recipe)
     manifest = json.loads((corpus / "manifest.json").read_text())
     pin = panel_corpus.panel_pin(recipe.panel_revision)
     if manifest["dataset"].get("revision") != pin.revision or manifest["dataset"].get("repo_id") != pin.repo_id:
@@ -613,8 +635,16 @@ def _identity(recipe, root, source, adapter, **scope):
 def corpus(recipe, root, panel):
     """Render the pinned panel with the checkpoint's own tokenizer into ``root/corpus``."""
     from . import adapters
-    from . import panel_corpus
+    from . import naming, panel_corpus
     adapter, source = adapters.load(recipe.adapter), _source(recipe)
+    if recipe.panel_revision == naming.PANEL_V5_REVISION:
+        from . import panel_v5
+        long_context_mode(recipe, adapter)
+        if getattr(adapter, "tokenizer", None) is not None:
+            raise ValueError(f"{recipe.adapter} has its own tokenizer loader, which Panel v5's rendering does not know")
+        panel_v5.prepare_panel_v5(source.snapshot, Path(panel) / "calibration.jsonl", Path(root) / "corpus",
+                                  source_repo=source.repo)
+        return _panel_v5_records(Path(root) / "corpus", recipe)[1]
     # A family whose checkpoint has no fast tokenizer names its own loader and the files it reads, and, without any
     # tokenizer.json, the encoder of the raw-text rows.
     native, raw = getattr(adapter, "tokenizer", None), getattr(adapter, "standard_encoder", None)
