@@ -1,6 +1,7 @@
 #include "xgrammar_minimax_tools.h"
 #include "regex_converter.h"
 #include "xgrammar_regular.h"
+#include "xgrammar_template_tools.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -231,15 +232,7 @@ std::string MiniMaxToolCallingConverter::GenerateObject(const ObjectSpec& spec, 
   ++level_;
   auto result = JSONSchemaConverter::GenerateObject(declared, name, false);
   --level_;
-  // The base converter admits whitespace for an empty object. In recursive
-  // XML that whitespace would instead be a scalar and would not round-trip.
-  const auto whitespace = GetWhitespacePattern();
-  size_t at = 0;
-  while ((at = result.find(whitespace, at)) != std::string::npos) {
-    result.replace(at, whitespace.size(), Literal(""));
-    at += 2;
-  }
-  return result;
+  return CloseEmptyAlternative(result, Literal(""));
 }
 std::string MiniMaxToolCallingConverter::GenerateArray(const ArraySpec& spec, const std::string& name) {
   ++level_;

@@ -65,8 +65,8 @@ def value_text(value):
     return str(value)
 
 
-def parameter(name, value): return f'<atem:parameter name="{esc_attr(name)}">{value_text(value)}</atem:parameter>'
-def arguments(values): return '\n'.join(parameter(k, v) for k, v in values.items())
+def parameter(name, value): return f'<atem:parameter name="{esc_attr(name)}">{value_text(value)}</atem:parameter>\n'
+def arguments(values): return ''.join(parameter(k, v) for k, v in values.items())
 def obj(properties, required=None, extra=False):
     return dict(type='object', properties=properties, required=list(properties) if required is None else required,
                 additionalProperties=extra)
@@ -84,7 +84,7 @@ for golden in goldens:
                        r'<atem:invoke name="([^"]+)">\n(.*?)</atem:invoke>', golden['expected'], re.S)
     for index, (tool, body) in enumerate(calls):
         schema = tools[tool].get('parameters') or {'type': 'object', 'properties': {}}
-        case(f'golden-{golden["name"]}-{index}', schema, [body.rstrip('\n')], [], strict=False)
+        case(f'golden-{golden["name"]}-{index}', schema, [body], [], strict=False)
 
 weather = obj({'city': {'type': 'string'}, 'days': {'type': 'integer', 'minimum': 1, 'maximum': 7},
                'units': {'type': 'string', 'enum': ['c', 'f']}}, required=['city'])
@@ -93,8 +93,8 @@ case('typed-values', weather,
       arguments({'city': 'a "quoted" <b> city\nline two'})],
      ['', arguments({'days': 3}), arguments({'city': 'Oslo', 'days': 9}), arguments({'city': 'Oslo', 'days': 'three'}),
       arguments({'city': 'Oslo', 'units': 'k'}), arguments({'city': 'Oslo', 'other': 1}),
-      parameter('city', 'a') + '\n' + parameter('city', 'b'),
-      '<atem:parameter name="city">Oslo', '<atem:parameter name=city>Oslo</atem:parameter>'])
+      parameter('city', 'a') + parameter('city', 'b'),
+      '<atem:parameter name="city">Oslo', '<atem:parameter name=city>Oslo</atem:parameter>\n'])
 case('json-values', obj({'flag': {'type': 'boolean'}, 'n': {'type': 'number'}, 'nil': {'type': 'null'},
                           'tags': {'type': 'array', 'items': {'type': 'string'}},
                           'mode': obj({'append': {'type': 'boolean'}})}),
@@ -104,37 +104,38 @@ case('json-values', obj({'flag': {'type': 'boolean'}, 'n': {'type': 'number'}, '
       arguments({'flag': True, 'n': 1.5, 'nil': None, 'tags': ['x'], 'mode': {'append': 'no'}})])
 case('string-with-tags', obj({'text': {'type': 'string'}}),
      [arguments({'text': 'x <atem:invoke> y </atem:function_calls> z'})],
-     [parameter('text', 'a') + '</atem:parameter>', '<atem:parameter name="text">a</atem:parameter>b</atem:parameter>'])
+     [parameter('text', 'a') + '</atem:parameter>\n', '<atem:parameter name="text">a</atem:parameter>b</atem:parameter>\n'])
 case('const-and-enum', obj({'k': {'const': 'yes'}, 'n': {'enum': [1, 2]}}),
      [arguments({'k': 'yes', 'n': 2})], [arguments({'k': 'no', 'n': 2}), arguments({'k': 'yes', 'n': 3})])
 case('optional-and-additional', obj({'a': {'type': 'integer'}}, required=[], extra={'type': 'string'}),
      ['', arguments({'a': 2}), arguments({'a': 2, 'note': 'hi'}), arguments({'note': 'hi'})],
-     [arguments({'a': 'x'}), parameter('a', 1) + '\n' + parameter('a', 2)])
+     [arguments({'a': 'x'}), parameter('a', 1) + parameter('a', 2)])
 case('escaped-names', obj({'a b"c<d>': {'type': 'integer'}}), [arguments({'a b"c<d>': 1})],
-     ['<atem:parameter name="a b"c<d>">1</atem:parameter>'])
+     ['<atem:parameter name="a b"c<d>">1</atem:parameter>\n'])
 case('pattern-string', obj({'id': {'type': 'string', 'pattern': '^[A-Z]{2}[0-9]$'}}),
      [arguments({'id': 'AB2'})], [arguments({'id': 'ab2'}), arguments({'id': ' AB2'})])
 case('no-parameters', {'type': 'object', 'properties': {}, 'additionalProperties': False}, [''],
      [arguments({'x': 1})])
 case('non-strict-any', {'type': 'object'}, ['', arguments({'anything': 'goes', 'n': 1})], [], strict=False)
 # Every raw-string branch (plain, length, pattern) excludes the closing tag and special tokens.
-END = '</atem:parameter>'
+END = '</atem:parameter>'  # refused texts end with it and the line break
 for label, prop in [('raw', {'type': 'string'}), ('length', {'type': 'string', 'minLength': 1, 'maxLength': 64}),
                     ('pattern', {'type': 'string', 'pattern': '^[^\\n]*$'})]:
     case(f'raw-{label}-excludes-structure', obj({'s': prop}), [arguments({'s': 'a < b | c'})],
-         [f'<atem:parameter name="s">x{END}y</atem:parameter>',
-          f'<atem:parameter name="s">x<|eom|>y</atem:parameter>',
-          f'<atem:parameter name="s">x<|start|>assistant</atem:parameter>',
-          f'<atem:parameter name="s">x<|eot|></atem:parameter>'])
-# JSON values: strings inside them never carry a raw '<' (the \u003c escape stays).
-case('json-strings-without-raw-lt', obj({'cfg': {'type': 'object', 'additionalProperties': {'type': 'string'}},
+         [f'<atem:parameter name="s">x{END}y</atem:parameter>\n',
+          f'<atem:parameter name="s">x<|eom|>y</atem:parameter>\n',
+          f'<atem:parameter name="s">x<|start|>assistant</atem:parameter>\n',
+          f'<atem:parameter name="s">x<|eot|></atem:parameter>\n'])
+# JSON values: strings inside them carry a plain '<', but no closing tag or special token (the \u003c escape stays).
+case('json-strings-without-markup', obj({'cfg': {'type': 'object', 'additionalProperties': {'type': 'string'}},
                                         'tags': {'type': 'array', 'items': {'type': 'string', 'maxLength': 8}}}),
-     ['<atem:parameter name="cfg">{"k": "a \\u003c b"}</atem:parameter>\n' + parameter('tags', ['x'])],
-     ['<atem:parameter name="cfg">{"k": "a <|eom|> b"}</atem:parameter>\n' + parameter('tags', ['x']),
-      parameter('cfg', {'k': 'v'}) + '\n<atem:parameter name="tags">["</atem:parameter>"]</atem:parameter>'])
+     [arguments({'cfg': {'k': 'a < b <</atem> <b>c</b>'}, 'tags': ['x']}),
+      '<atem:parameter name="cfg">{"k": "a \\u003c/atem:parameter>"}</atem:parameter>\n' + parameter('tags', ['x'])],
+     [arguments({'cfg': {'k': 'a <|eom|> b'}, 'tags': ['x']}), arguments({'cfg': {'k': 'a <</atem:parameter> b'}, 'tags': ['x']}),
+      parameter('cfg', {'k': 'v'}) + '<atem:parameter name="tags">["</atem:parameter>"]</atem:parameter>\n'])
 # Names render through the template's esc pre-pass: a special token in a name is broken apart.
 case('escaped-special-names', obj({'a<|b': {'type': 'integer'}}),
-     ['<atem:parameter name="a&lt; |b">1</atem:parameter>'], ['<atem:parameter name="a&lt;|b">1</atem:parameter>'])
+     ['<atem:parameter name="a&lt; |b">1</atem:parameter>\n'], ['<atem:parameter name="a&lt;|b">1</atem:parameter>\n'])
 
 compiler = P(); stop = (c.c_int32 * 2)(200001, 200008)
 invoke('compiler_create', str(a.tokenizer).encode(), VOCAB, stop, 2, c.byref(compiler))
