@@ -12,6 +12,7 @@ answer keeps the effort: "off" would contradict that reasoning, and the Hy4 temp
 from __future__ import annotations
 
 import argparse
+import hashlib
 from collections import Counter
 import json
 from pathlib import Path
@@ -64,6 +65,13 @@ def render_record(record, tokenizer, family: Family) -> tuple[list[int], str | N
     return off_ids, family.off
 
 
+def rendering(model_type: str, manifest: dict[str, Any]) -> dict[str, Any]:
+    """The template options behind a prepared directory, as a package records them: no generation prompt, and the reasoning
+    effort by how many conversations have it."""
+    return dict(FAMILIES[model_type].chat, tokenize=True, add_generation_prompt=False,
+                **({"reasoning_effort": manifest["reasoning_effort_rows"]} if "reasoning_effort_rows" in manifest else {}))
+
+
 def prepare_panel_v5(source: Path | str, panel: Path | str, output: Path | str, *, source_repo: str,
                      tokenizer_subfolder: str = "", panel_sha256: str = CALIBRATION_SHA256) -> dict[str, Any]:
     """Write ``calibration.safetensors`` and ``manifest.json`` to a fresh directory; return the manifest."""
@@ -109,10 +117,10 @@ def prepare_panel_v5(source: Path | str, panel: Path | str, output: Path | str, 
             tokens=len(flat), sha256=pc.sha256_file(path), records=records, status="passed")
         if family.off is not None:
             manifest["reasoning_effort_rows"] = {k: n for k, n in rows.items() if k is not None}
-        (stage / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                                             encoding="utf-8")
-        pc.load_v5_token_records(stage, checkpoint=source_repo, revision=source.name,
-                                 manifest_sha256=pc.sha256_file(stage / "manifest.json"))
+        content = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()
+        (stage / "manifest.json").write_bytes(content)
+        digest = hashlib.sha256(content).hexdigest()
+        pc.load_v5_token_records(stage, checkpoint=source_repo, revision=source.name, manifest_sha256=digest)
         stage.chmod(0o755)
         stage.rename(output)
         pc.fsync_directory(output.parent)
@@ -121,7 +129,7 @@ def prepare_panel_v5(source: Path | str, panel: Path | str, output: Path | str, 
             shutil.rmtree(stage)
     for effort, count in rows.most_common():
         print(f"{'raw text' if effort is None else 'effort ' + effort}: {count} rows, {tokens[effort]} tokens")
-    return manifest
+    return dict(manifest, manifest_sha256=digest)
 
 
 def main() -> None:

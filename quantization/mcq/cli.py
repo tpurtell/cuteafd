@@ -40,6 +40,7 @@ from dataclasses import dataclass, fields
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import sys
@@ -69,8 +70,10 @@ RECIPE_KEYS = ("adapter", "source", "codebooks", "expert_bits", "core_widths", "
 # ``expert_widths = [[2.5, 3.5], [3.5, 4.5], [3.5]]`` with ``expert_target = [3, 4, 3.5]``: -FITQ2-3bpw, -FITQ2-4bpw and
 # -FITQ2-K3.5. Each mix is chosen in every layer at exactly its target (``allocate.Ladder``); each (matrix, code) and the
 # core are encoded once for every package that takes them; every finished package runs ``verify-fitq2``.
+# And ``panel_manifest_sha256`` with Panel v5 as the ``panel_revision``: the SHA-256 of the rendered corpus's manifest, which
+# ``corpus`` prints after it checked the panel file. Every other command refuses a corpus with another manifest.
 OPTIONAL_KEYS = ("refit_scales", "long_context", "rotation", "expert_widths", "expert_target", "core_code",
-                 "width_map", "package_name")
+                 "width_map", "package_name", "panel_manifest_sha256")
 LONG_CONTEXT = ("full", "windowed")
 
 
@@ -93,6 +96,7 @@ class Recipe:
     width_map_sha256: str | None = None
     width_map_canonical_sha256: str | None = None
     package_name: str | None = None
+    panel_manifest_sha256: str | None = None
 
     @property
     def is_fitq2(self) -> bool:
@@ -111,6 +115,11 @@ class Recipe:
         core_code = explicit_core_code
         raw_wm = document.pop("width_map", None)
         package_name = document.pop("package_name", None)
+        panel_manifest = document.pop("panel_manifest_sha256", None)
+        if panel_manifest is not None and (document.get("panel_revision") != naming.PANEL_V5_REVISION
+                                           or not isinstance(panel_manifest, str)
+                                           or not re.fullmatch("[0-9a-f]{64}", panel_manifest)):
+            raise ValueError("panel_manifest_sha256 is the lowercase SHA-256 of a Panel v5 corpus manifest")
         if raw_wm is not None:
             if not isinstance(raw_wm, str) or not raw_wm:
                 raise ValueError("width_map must be a non-empty file path string")
@@ -199,7 +208,7 @@ class Recipe:
                        tuple(codebooks), None, tuple(widths),
                        document["panel_revision"], dict(numerics), Path(document["output"]),
                        refit, long_context, None, None, None,
-                       wm_path, wm_sha, wm_canon_sha, package_name)
+                       wm_path, wm_sha, wm_canon_sha, package_name, panel_manifest)
 
         core_code = _core_code([name for name, _ in variants], core_code, widths, refit,
                                dense=dense, bits=bits)
@@ -245,7 +254,7 @@ class Recipe:
                    tuple(entry if isinstance(entry, str) else dict(entry) for entry in codebooks), bits, tuple(widths),
                    document["panel_revision"], dict(numerics), Path(document["output"]),
                    refit, long_context, mix, target, core_code,
-                   None, None, None, package_name)
+                   None, None, None, package_name, panel_manifest)
 
     def contract(self):
         from .calibrate import NumericContract
@@ -264,6 +273,7 @@ class Recipe:
                     core_widths=list(self.core_widths), panel_revision=self.panel_revision, activations=ACTIVATIONS,
                     long_context=self.long_context,
                     **({"refit_scales": self.refit_scales} if self.refit_scales else {}),
+                    **({"panel_manifest_sha256": self.panel_manifest_sha256} if self.panel_manifest_sha256 else {}),
                     **({"core_code": self.core_code} if self.core_code else {}),
                     **({"width_map_canonical_sha256": self.width_map_canonical_sha256}
                        if self.width_map is not None else {}),
@@ -467,23 +477,27 @@ def long_context_mode(recipe, adapter_class):
     return recipe.long_context
 
 
-def _panel_v5_records(corpus, recipe):
+def _panel_v5_records(corpus, recipe, manifest_sha256):
     """Panel v5's rows and what a package records of them. Its one split is the calibration's: the probe and the records
-    carried beside a pass read its rows as well."""
-    from . import naming, panel_corpus
+    carried beside a pass read its rows as well. ``manifest_sha256`` never comes from the corpus itself."""
+    from . import naming, panel_corpus, panel_v5
     if recipe.long_context != "full":
         raise ValueError("Panel v5 holds whole documents: it needs long_context = \"full\"")
-    source, digest = _source(recipe), panel_corpus.sha256_file(corpus / "manifest.json")
+    if manifest_sha256 is None:
+        raise ValueError("Panel v5 needs panel_manifest_sha256 in the recipe: `mcq corpus` prints it")
+    source = _source(recipe)
     records = panel_corpus.load_v5_token_records(corpus, checkpoint=source.repo, revision=source.revision,
-                                                 manifest_sha256=digest)
+                                                 manifest_sha256=manifest_sha256)
     components = {}
     for row in records:
         entry = components.setdefault(row["component"], dict(count=0, tokens=0))
         entry["count"] += 1
         entry["tokens"] += len(row["input_ids"])
-    return records, dict(components=components, dataset=dict(
+    model_type = json.loads((source.snapshot / "config.json").read_text())["model_type"]
+    manifest = json.loads((corpus / "manifest.json").read_text())
+    return records, dict(components=components, chat=panel_v5.rendering(model_type, manifest), dataset=dict(
         repo_id=naming.PANEL_V5_DATASET, revision=naming.PANEL_V5_REVISION,
-        sha256sums_sha256=naming.PANEL_V5_SHA256SUMS, manifest_sha256=digest))
+        sha256sums_sha256=naming.PANEL_V5_SHA256SUMS, manifest_sha256=manifest_sha256))
 
 
 def _records(root, recipe, split):
@@ -493,7 +507,7 @@ def _records(root, recipe, split):
     corpus = Path(root) / "corpus"
     if recipe.panel_revision == naming.PANEL_V5_REVISION:
         long_context_mode(recipe, adapters.load(recipe.adapter))
-        return _panel_v5_records(corpus, recipe)
+        return _panel_v5_records(corpus, recipe, recipe.panel_manifest_sha256)
     manifest = json.loads((corpus / "manifest.json").read_text())
     pin = panel_corpus.panel_pin(recipe.panel_revision)
     if manifest["dataset"].get("revision") != pin.revision or manifest["dataset"].get("repo_id") != pin.repo_id:
@@ -642,9 +656,13 @@ def corpus(recipe, root, panel):
         long_context_mode(recipe, adapter)
         if getattr(adapter, "tokenizer", None) is not None:
             raise ValueError(f"{recipe.adapter} has its own tokenizer loader, which Panel v5's rendering does not know")
-        panel_v5.prepare_panel_v5(source.snapshot, Path(panel) / "calibration.jsonl", Path(root) / "corpus",
-                                  source_repo=source.repo)
-        return _panel_v5_records(Path(root) / "corpus", recipe)[1]
+        output = Path(root) / "corpus"
+        # The panel file is checked against its pinned hash, and the manifest's bytes come from its rendering.
+        digest = panel_v5.prepare_panel_v5(source.snapshot, Path(panel) / "calibration.jsonl", output,
+                                           source_repo=source.repo)["manifest_sha256"]
+        if recipe.panel_manifest_sha256 not in (None, digest):
+            raise ValueError(f"the rendered manifest has SHA-256 {digest}, not the recipe's panel_manifest_sha256")
+        return dict(_panel_v5_records(output, recipe, digest)[1], panel_manifest_sha256=digest)
     # A family whose checkpoint has no fast tokenizer names its own loader and the files it reads, and, without any
     # tokenizer.json, the encoder of the raw-text rows.
     native, raw = getattr(adapter, "tokenizer", None), getattr(adapter, "standard_encoder", None)
@@ -1056,7 +1074,7 @@ def _run(recipe, root, device, layers, workers, witness, budgets, hooks, gpu_mem
                       recipe=recipe.identity(), contract=identity["contract"], dataset=manifest["dataset"],
                       components=manifest["components"], corpus_manifest_xxh3_128=identity["corpus"],
                       activations=calibrate.ACTIVATIONS, tool=tool_commit(),
-                      **({"chat": dict(adapter.chat)} if getattr(adapter, "chat", None) else {}),
+                      **({"chat": dict(manifest.get("chat") or adapter.chat)} if getattr(adapter, "chat", None) else {}),
                       **({"width_map": resolved.summary()} if resolved is not None else {}),
                       **({} if gpu_memory is None else {"gpu_memory": gpu_memory}))
     has_routed = bool(reply_ref.routed_layers(adapter))
