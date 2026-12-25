@@ -1280,13 +1280,11 @@ impl SidecarRpcClient {
         .await
     }
 
-    async fn connect_and_auth_until(
+    async fn connect_until(
         &self,
-        op: u16,
-        payload_len: usize,
         deadline: tokio::time::Instant,
     ) -> std::result::Result<TcpStream, SidecarRpcClientError> {
-        let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(self.addr))
+        let stream = tokio::time::timeout_at(deadline, TcpStream::connect(self.addr))
             .await
             .map_err(|_| {
                 SidecarRpcClientError::Transport(format!(
@@ -1301,7 +1299,18 @@ impl SidecarRpcClient {
                 ))
             })?;
         let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
 
+    async fn authenticate_stream_until<
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    >(
+        &self,
+        stream: &mut S,
+        op: u16,
+        payload_len: usize,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<(), SidecarRpcClientError> {
         let mut greeting = [0u8; SERVER_GREETING_LEN];
         tokio::time::timeout_at(deadline, stream.read_exact(&mut greeting))
             .await
@@ -1338,6 +1347,18 @@ impl SidecarRpcClient {
                     "failed writing CAFDSC03 auth header: {e}"
                 ))
             })?;
+        Ok(())
+    }
+
+    async fn connect_and_auth_until(
+        &self,
+        op: u16,
+        payload_len: usize,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<TcpStream, SidecarRpcClientError> {
+        let mut stream = self.connect_until(deadline).await?;
+        self.authenticate_stream_until(&mut stream, op, payload_len, deadline)
+            .await?;
         Ok(stream)
     }
 
@@ -1455,7 +1476,19 @@ impl SidecarRpcClient {
         timeout: Duration,
     ) -> std::result::Result<SidecarProbeResponse, SidecarRpcClientError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut stream = self.connect_and_auth_until(OP_PROBE, 0, deadline).await?;
+        let stream = self.connect_until(deadline).await?;
+        self.probe_over_stream_with_timeout(stream, deadline).await
+    }
+
+    async fn probe_over_stream_with_timeout<
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    >(
+        &self,
+        mut stream: S,
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<SidecarProbeResponse, SidecarRpcClientError> {
+        self.authenticate_stream_until(&mut stream, OP_PROBE, 0, deadline)
+            .await?;
         tokio::time::timeout_at(deadline, stream.flush())
             .await
             .map_err(|_| {
@@ -2532,6 +2565,63 @@ mod tests {
             let (status, body) = read_task.await??;
             assert_eq!(status, STATUS_QUEUE_FULL);
             assert_eq!(body, b"rejected");
+        }
+
+        // 3. Caller-level production `probe_over_stream_with_timeout` flow (called directly by
+        //    `probe_with_timeout`): slow auth (50 ms) + slow header (90 ms, t = 140 ms) MUST keep
+        //    the ORIGINAL 220 ms deadline across auth, flush, header, and body — NEVER resetting
+        //    the budget after auth or falling back to `read_response`!
+        {
+            let (secret, plan_hash, _plan_hex) = test_secret_and_hash();
+            let client =
+                SidecarRpcClient::new("127.0.0.1:1".parse()?, secret.clone(), plan_hash);
+            let (client_io, mut server_io) = tokio::io::duplex(256);
+            let start = tokio::time::Instant::now();
+            let deadline = start + Duration::from_millis(220);
+            let mut probe_task = tokio::spawn(async move {
+                client
+                    .probe_over_stream_with_timeout(client_io, deadline)
+                    .await
+            });
+
+            // Deliver greeting at t = 50 ms and consume the authenticated client header.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut greeting = [0u8; SERVER_GREETING_LEN];
+            greeting[0..8].copy_from_slice(SIDECAR_RPC_MAGIC);
+            greeting[8..40].copy_from_slice(&[0x33; 32]);
+            server_io.write_all(&greeting).await?;
+            let mut client_hdr = [0u8; CLIENT_HEADER_LEN];
+            server_io.read_exact(&mut client_hdr).await?;
+            assert_eq!(
+                &client_hdr[0..32],
+                &compute_auth_mac(&secret, &plan_hash, &[0x33; 32])
+            );
+
+            // Deliver 6-byte PROBE response header at t = 140 ms (90 ms after auth), then stall body.
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let mut resp_hdr = [0u8; RESPONSE_HEADER_LEN];
+            resp_hdr[0..2].copy_from_slice(&STATUS_OK.to_le_bytes());
+            resp_hdr[2..6].copy_from_slice(&64u32.to_le_bytes());
+            server_io.write_all(&resp_hdr).await?;
+            tokio::task::yield_now().await;
+            assert!(
+                !probe_task.is_finished(),
+                "probe_over_stream_with_timeout must still be parked on body at t=140ms"
+            );
+
+            // Auto-advance expires the body read at the EXACT original t = 220 ms deadline.
+            let err = (&mut probe_task).await?.unwrap_err();
+            let elapsed = tokio::time::Instant::now().duration_since(start);
+            assert!(
+                matches!(err, SidecarRpcClientError::Transport(ref m) if m.contains("response body timeout")),
+                "expected response body timeout from production probe flow, got {err:?}"
+            );
+            assert_eq!(
+                elapsed,
+                Duration::from_millis(220),
+                "probe_over_stream_with_timeout must enforce the original 220 ms deadline across auth+header+body"
+            );
+            drop(server_io);
         }
         Ok(())
     }

@@ -904,9 +904,11 @@ shared_sidecar_prepare_auth_file() {
   local launch_id
   launch_id="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   [[ "$launch_id" =~ ^[0-9a-f]{32}$ ]] || release_die "failed generating private sidecar auth launch id"
-  sidecar_spark_asr_auth_dir="$auth_root/cuteafd-sidecar-auth-${launch_id}"
-  (umask 077 && mkdir -m 0700 "$sidecar_spark_asr_auth_dir") ||
-    release_die "failed creating private sidecar auth directory $sidecar_spark_asr_auth_dir"
+  local candidate_local_dir="$auth_root/cuteafd-sidecar-auth-${launch_id}"
+  (umask 077 && mkdir -m 0700 "$candidate_local_dir") ||
+    release_die "failed creating private sidecar auth directory $candidate_local_dir"
+  # Record local auth dir only AFTER `mkdir` succeeds so traps never remove pre-existing paths.
+  sidecar_spark_asr_auth_dir="$candidate_local_dir"
   sidecar_spark_asr_auth_file="$sidecar_spark_asr_auth_dir/auth.key"
   (
     umask 077
@@ -915,12 +917,11 @@ shared_sidecar_prepare_auth_file() {
   )
   sidecar_auth_mount_args=(-v "$sidecar_spark_asr_auth_file:/run/cuteafd/sidecar/auth.key:ro")
   local remote_dir="/tmp/cuteafd-sidecar-auth-${launch_id}"
-  # Record remote_dir before SSH staging so failure/INT/TERM traps always clean up partial state.
-  sidecar_spark_asr_remote_auth_dir="$remote_dir"
-  sidecar_spark_asr_remote_auth_file="$remote_dir/auth.key"
+  local remote_file="$remote_dir/auth.key"
   # Stage the 32-byte secret into a private per-launch 0700 directory over SSH stdin
-  # (never in remote argv or logs, and atomic `mkdir` refuses pre-existing paths/symlinks).
-  local stage_cmd="umask 077 && mkdir -m 0700 '$remote_dir' && install -m 0600 /dev/stdin '$sidecar_spark_asr_remote_auth_file'"
+  # (never in remote argv or logs, atomic `mkdir` refuses pre-existing paths/symlinks,
+  # and only a directory created by this launch is cleaned up on install error or trap).
+  local stage_cmd="umask 077 && mkdir -m 0700 '$remote_dir' && { install -m 0600 /dev/stdin '$remote_file' || { rm -rf -- '$remote_dir'; exit 1; }; }"
   if declare -F release_ssh >/dev/null 2>&1; then
     release_ssh "$host" "$stage_cmd" <"$sidecar_spark_asr_auth_file" ||
       release_die "$host: failed staging 0600 CAFDSC03 sidecar auth secret"
@@ -928,6 +929,8 @@ shared_sidecar_prepare_auth_file() {
     ssh "$host" "$stage_cmd" <"$sidecar_spark_asr_auth_file" ||
       release_die "$host: failed staging 0600 CAFDSC03 sidecar auth secret"
   fi
+  sidecar_spark_asr_remote_auth_dir="$remote_dir"
+  sidecar_spark_asr_remote_auth_file="$remote_file"
 }
 
 shared_sidecar_args() {

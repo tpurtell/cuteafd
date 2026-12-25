@@ -2996,14 +2996,22 @@ if ! docker container inspect "$container" >/dev/null 2>&1; then
   exit 0
 fi
 if ((!managed)); then
-  meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.peerswarm.spark_host"}}' "$container" 2>/dev/null || true)"
-  tseq="" cgpus="" cspark=""
-  if [[ "$meta" == *'|'*'|'* ]]; then
-    IFS='|' read -r tseq cgpus cspark <<<"$meta"
-    [[ "$tseq" != "<no value>" ]] || tseq=""
-    [[ "$cgpus" != "<no value>" ]] || cgpus=""
-    [[ "$cspark" != "<no value>" ]] || cspark=""
+  if ! meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.peerswarm.spark_host"}}' "$container" 2>/dev/null)"; then
+    if ! docker container inspect "$container" >/dev/null 2>&1; then
+      exit 0
+    fi
+    echo "  $host: refusing to remove $container: failed to inspect PeerSwarm lease labels" >&2
+    exit 1
   fi
+  if [[ "$meta" != *'|'*'|'* ]]; then
+    echo "  $host: refusing to remove $container: unexpected PeerSwarm lease label format: $meta" >&2
+    exit 1
+  fi
+  tseq="" cgpus="" cspark=""
+  IFS='|' read -r tseq cgpus cspark <<<"$meta"
+  [[ "$tseq" != "<no value>" ]] || tseq=""
+  [[ "$cgpus" != "<no value>" ]] || cgpus=""
+  [[ "$cspark" != "<no value>" ]] || cspark=""
   if [[ -n "$tseq$cgpus$cspark" ]]; then
     desc="$(printf '%s' "${tseq:+ticket=$tseq}" "${cgpus:+ gpus=$cgpus}" "${cspark:+ spark=$cspark}" | sed 's/^ //; s/ /,/g')"
     echo "  $host: refusing to stop PeerSwarm-leased container $container ($desc) from an unmanaged shell; stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)" >&2

@@ -788,7 +788,7 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
     preflight_indices = [i for i, l in enumerate(lines1) if "ss -ltn" in l]
     assert preflight_indices and stage_idx > max(preflight_indices), "auth staged before port preflight"
     # Successful readiness MUST NOT delete the host-side bind-mount directory immediately!
-    cleanup_after_ok = [l for l in lines1 if f"rm -rf -- '{remote_dir_1}'" in l]
+    cleanup_after_ok = [l for l in lines1[stage_idx + 1:] if f"rm -rf -- '{remote_dir_1}'" in l]
     assert not cleanup_after_ok, f"successful launch prematurely deleted auth dir: {cleanup_after_ok}"
 
     # Verify the local host-side auth key bind mount still exists on disk right after launch
@@ -979,6 +979,43 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
     assert rm_leased.returncode != 0, rm_leased.stdout + rm_leased.stderr
     assert "refusing to stop PeerSwarm-leased container" in rm_leased.stderr, rm_leased.stderr
     assert "phase0-tcp-expertd" not in rm_leased.stderr
+
+    # 2e. R5 Finding #3: `release_rm_remote_container_and_auth` MUST fail closed (never running
+    #     `docker rm -f`) if lease-label `docker inspect -f` fails OR returns unexpected format!
+    for case_name, inspect_body, expected_err in [
+        (
+            "inspect_fail",
+            "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then exit 1; fi\n",
+            "failed to inspect PeerSwarm lease labels",
+        ),
+        (
+            "bad_format",
+            "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then printf 'corrupt\\n'; exit 0; fi\n",
+            "unexpected PeerSwarm lease label format",
+        ),
+    ]:
+        rm_marker = tmp_path / f"rm-called-{case_name}"
+        (fake_bin / "docker").write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$1\" == container && \"$2\" == inspect ]]; then exit 0; fi\n"
+            + inspect_body
+            + f"if [[ \"$1\" == rm ]]; then touch {shlex.quote(str(rm_marker))}; exit 0; fi\n"
+            "exit 0\n"
+        )
+        (fake_bin / "docker").chmod(0o755)
+        rm_bad = subprocess.run(
+            [
+                "bash", "-lc",
+                f"source {shlex.quote(str(COMMON))} && release_rm_remote_container_and_auth h0 cuteafd-spark-expert-h0-9100",
+            ],
+            capture_output=True,
+            text=True,
+            env=teardown_env,
+            timeout=30,
+        )
+        assert rm_bad.returncode != 0, f"{case_name}: {rm_bad.stdout}{rm_bad.stderr}"
+        assert expected_err in rm_bad.stderr, f"{case_name}: {rm_bad.stderr}"
+        assert not rm_marker.exists(), f"{case_name}: docker rm ran despite lease-inspect failure!"
     # Restore working stub docker for remote teardown test below.
     (fake_bin / "docker").write_text(
         "#!/usr/bin/env bash\n"
@@ -1051,7 +1088,13 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
     assert fail_res.returncode != 0, fail_res.stderr
     m_fail = pat.search(fail_res.stderr)
     assert m_fail is not None, fail_res.stderr
-    assert f"rm -rf -- '{m_fail.group(0)}'" in fail_res.stderr, (
+    fail_lines = fail_res.stderr.splitlines()
+    fail_stage_idx = next(
+        i for i, l in enumerate(fail_lines) if f"mkdir -m 0700 '{m_fail.group(0)}'" in l
+    )
+    assert any(
+        f"rm -rf -- '{m_fail.group(0)}'" in l for l in fail_lines[fail_stage_idx + 1:]
+    ), (
         f"failed startup trap did not clean up remote auth dir {m_fail.group(0)}: {fail_res.stderr}"
     )
     assert not list((fail_dir / "launch-tmp").glob("cuteafd-sidecar-auth-*")), (
