@@ -1,7 +1,7 @@
 use super::super::super::{native::allocate_native_scratch, weights::plain_parts};
 use crate::families::hy4_common::StepPhase;
 use super::*;
-use crate::shared::fitq2_staging::{stage_dense_projections, HostArenaSink};
+use crate::shared::{fitq2_staging::{stage_dense_projections, HostArenaSink}, token_io::EmbedSource};
 use cuteafd_ffi::dense_trellis::{fitq_a8_decode_core_scratch_bytes, fitq_a8_decode_scratch_bytes, package_a8_stack};
 use cuteafd_loader_placement::plan::fitq_prefill::Policy;
 use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer, NativeLibrary};
@@ -206,7 +206,7 @@ fn holds_and_launches(codes: Codes) -> Result<()> {
                 native.write_on_launch(&library, index(&manifest, "dense_trellis_k6_trellis_output_n3072_bf16"), 2,
                     transposed_bytes(1536, 3072))?;
                 native.record_program_launches(&library)?;
-                let (core, embedding) = source.finish(device, rank, &arena, &programs)?;
+                let (core, embedding) = source.finish(device, rank, &arena, &programs, None)?;
                 assert!(embedding.is_none());
 
                 // Loading launched the 16-bit programs of the two decoded matrices only, one row per input.
@@ -353,7 +353,7 @@ fn int8_decode_converts_a_shared_input_once() -> Result<()> {
                 let device = Device { library: &library, id: 0 };
                 let layout = WeightArenaLayout::new("test", dense.cards[0].staging.native.iter().flat_map(|plan| plan.arena_regions()).collect::<Vec<_>>())?;
                 let arena = DeviceWeightArena::new(device, layout, ArenaTag::weights("hy4_flash/target"))?;
-                let (core, _) = package.source(&dense).finish(device, 0, &arena, &programs)?;
+                let (core, _) = package.source(&dense).finish(device, 0, &arena, &programs, None)?;
                 assert_eq!(core.int8_decode.is_some(), int8);
                 for (stem, linear) in &core.linears {
                     let Hy4NativeLinear::Trellis { projection, .. } = linear else { panic!("{stem}") };
@@ -465,7 +465,7 @@ fn the_wide_pair_needs_the_planned_scratch() -> Result<()> {
         let device = Device { library: &library, id: 0 };
         let layout = WeightArenaLayout::new("test", card.staging.native.iter().flat_map(|plan| plan.arena_regions()).collect::<Vec<_>>())?;
         let arena = DeviceWeightArena::new(device, layout, ArenaTag::weights("hy4_flash/target"))?;
-        let (core, _) = package.source(&dense).finish(device, 0, &arena, &programs)?;
+        let (core, _) = package.source(&dense).finish(device, 0, &arena, &programs, None)?;
         assert_eq!(core.scratch_layout(2048)?, card.scratch);
     }
     Ok(())
@@ -511,7 +511,7 @@ fn a_pair_of_another_row_capacity_converts_the_rows_again() -> Result<()> {
             let device = Device { library: &library, id: 0 };
             let layout = WeightArenaLayout::new("test", dense.cards[0].staging.native.iter().flat_map(|plan| plan.arena_regions()).collect::<Vec<_>>())?;
             let arena = DeviceWeightArena::new(device, layout, ArenaTag::weights("hy4_flash/target"))?;
-            let (core, _) = package.source(&dense).finish(device, 0, &arena, &programs)?;
+            let (core, _) = package.source(&dense).finish(device, 0, &arena, &programs, None)?;
             let layout = core.scratch_layout(2048)?.unwrap();
             assert_eq!(Some(&layout), dense.cards[0].scratch.as_ref());
             let scratch = allocate_native_scratch(device, Some(&layout), None)?;
@@ -589,7 +589,7 @@ fn head_and_embedding_are_the_decoded_rows() -> Result<()> {
             let mut views = vec![("lm_head.weight".to_owned(), 256 / gpus * 256)];
             if rank == 0 { views.push((EMBEDDING.to_owned(), 24)); }
             let arena = DeviceWeightArena::new(device, WeightArenaLayout::new("test", views)?, ArenaTag::weights("hy4_flash/target"))?;
-            let (_, embedding) = source.finish(device, rank, &arena, &programs)?;
+            let (_, embedding) = source.finish(device, rank, &arena, &programs, None)?;
             let rows = if gpus == 1 { 0..256 } else { 128 * rank..128 * rank + 128 };
             let want: Vec<u8> = rows.flat_map(head_row).collect();
             assert_eq!(read(&library, arena.view("lm_head.weight", want.len())?.buffer), want, "{gpus} cards, card {rank}");
@@ -604,6 +604,47 @@ fn head_and_embedding_are_the_decoded_rows() -> Result<()> {
             assert_eq!((embedding.vocab(), embedding.hidden(), embedding.verify_resident()?), (4, 3, 24));
         }
     }
+    Ok(())
+}
+
+/// A package can store the embedding as BF16. The plain loader fills it, and finishing the package keeps it.
+#[test]
+fn a_bf16_embedding_stays_loaded() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let table: Vec<u8> = (0..12u16).flat_map(|i| (0x3f80 + i).to_le_bytes()).collect();
+    write_package(dir.path(), json!({}), vec![(EMBEDDING, -1, (json!({"kind":"exact","role":"native","dtype":"BF16","shape":[4,3]}),
+        vec![PartSpec("data", "BF16", vec![4, 3], table.clone())]))], |_| {});
+    let manifest = open_package(dir.path(), EVERY_FORM)?;
+    let part = &manifest.records[EMBEDDING].parts["data"];
+    let shard = dir.path().join(&manifest.records[EMBEDDING].shard);
+    let cfg = Hy4FlashConfig::from_hf(&fixture::config())?;
+    let entries = fixture::programs(|_| {});
+    let (_native, library) = installed(&entries);
+    let programs = library.programs()?.with_manifest_value(entries.clone())?;
+    let card = DenseCard { staging: Default::default(), scratch: None, load_bytes: 0, pairs: Vec::new() };
+    let dense = DensePrograms { core: BTreeMap::new(), host_rows: BTreeSet::new(), cards: vec![card; 2], rows: ROWS,
+        modes: DenseModes { prefill: Policy::Int8, decode: Policy::Exact }, programs: BTreeSet::new() };
+    let source = DenseSource { snapshot: dir.path(), manifest: &manifest, cfg: &cfg, dense: &dense };
+    let cards = [0, 1].map(|id| Device { library: &library, id });
+    let arena = |rank: usize, name: &str| DeviceWeightArena::new(cards[rank], WeightArenaLayout::new("test", vec![(name.to_owned(), 24)])?,
+        ArenaTag::weights("hy4_flash/target"));
+
+    let first = arena(0, EMBEDDING)?;
+    let owner = first.view(EMBEDDING, 24)?;
+    cards[0].run(|| library.copy_h2d(owner.buffer, &table))?;
+    let loaded = TokenEmbedding::resident_shard(EmbedSource { path: shard, offset: part.byte_offset, vocab: 4, hidden: 3,
+        snapshot: Some(dir.path().to_owned()), tensor_name: EMBEDDING.to_owned() }, owner)?;
+    let (_, embedding) = source.finish(cards[0], 0, &first, &programs, Some(loaded))?;
+    let embedding = embedding.expect("the loaded embedding was dropped");
+    assert_eq!(read(&library, first.view(EMBEDDING, 24)?.buffer), table);
+    assert_eq!(embedding.host_rows(&[3, 0])?, [&table[18..], &table[..6]].concat());
+    assert_eq!((embedding.vocab(), embedding.hidden()), (4, 3));
+
+    // Without it the first card has nothing to embed tokens with. The second card has no place for one.
+    let error = source.finish(cards[0], 0, &first, &programs, None).err().unwrap().to_string();
+    assert!(error.contains("card 0: model.embed_tokens.weight was neither loaded as BF16 nor decoded"), "{error}");
+    let second = arena(1, "other")?;
+    assert!(source.finish(cards[1], 1, &second, &programs, None)?.1.is_none());
     Ok(())
 }
 
@@ -707,7 +748,7 @@ fn loaded_programs_must_need_the_resolved_scratch() -> Result<()> {
     let layout = WeightArenaLayout::new("test", dense.cards[0].staging.native[0].arena_regions())?;
     let device = Device { library: &library, id: 0 };
     let arena = DeviceWeightArena::new(device, layout, ArenaTag::weights("hy4_flash/target"))?;
-    let error = package.source(&dense).finish(device, 0, &arena, &programs).err().unwrap();
+    let error = package.source(&dense).finish(device, 0, &arena, &programs, None).err().unwrap();
     assert!(format!("{error:#}").contains("need other scratch than was resolved"), "{error:#}");
     Ok(())
 }
