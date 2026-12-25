@@ -353,7 +353,7 @@ int cuteafd_rdma_rc_endpoint_try_poll(void *handle, uint32_t sends,
     return 0;
 }
 
-static uint32_t expert_hidden = 5120;
+static uint32_t expert_hidden = 0;
 int cuteafd_set_expert_hidden(uint32_t hidden) { expert_hidden = hidden; return 0; }
 uint32_t cuteafd_expert_hidden(void) { return expert_hidden; }
 int cuteafd_cuda_enable_peer(int peer) { (void)peer; return 0; }

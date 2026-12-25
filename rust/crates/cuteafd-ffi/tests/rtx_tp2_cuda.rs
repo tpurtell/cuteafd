@@ -192,7 +192,12 @@ fn from_bf16(value: u16) -> f32 {
 #[ignore = "requires two RTX GPUs and TP2 RTX combine/ordered route-sum symbols"]
 fn rtx_combine_and_geometry_route_sums_match_exact_formula() -> Result<()> {
     use cuteafd_ffi::RtxPartialDtype;
-    let lib = library()?;
+    let lib = unsafe {
+        NativeLibrary::load_for_experts(
+            std::env::var("CUTEAFD_NATIVE_LIB")?,
+            ExpertGeometry::DEEPSEEK_V41,
+        )?
+    };
     let combine = lib.rtx_tp2_combine()?;
     for dtype in [RtxPartialDtype::Bf16, RtxPartialDtype::F32] {
         for count in [1usize, 3, 255, 257, 1025] {

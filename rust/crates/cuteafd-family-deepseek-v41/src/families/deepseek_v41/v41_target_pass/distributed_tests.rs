@@ -36,7 +36,7 @@ fn real_target_prefill_commit_and_decode() -> Result<()> {
         .collect::<std::result::Result<Vec<_>, _>>()?
         .try_into()
         .map_err(|_| anyhow::anyhow!("four test peers required"))?;
-    let lib = unsafe { NativeLibrary::load(path)? };
+    let lib = unsafe { NativeLibrary::load_for_experts(path, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)? };
     let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&model),
     )?;
     let start = Instant::now();

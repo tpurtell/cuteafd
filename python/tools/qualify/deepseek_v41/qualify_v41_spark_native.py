@@ -27,6 +27,9 @@ def main():
     torch.manual_seed(410916)
     h, n, active = 5120, 576, 8
     lib = library(str(args.native_lib))
+    rc = lib.cuteafd_set_expert_hidden(h)
+    if rc != 0:
+        raise RuntimeError(f"cuteafd_set_expert_hidden({h}) failed: {rc}")
     sizes_fn = lib.cuteafd_expert_packed_sizes
     sizes_fn.argtypes = [C.c_uint32, C.POINTER(C.c_uint64)]
     sizes_fn.restype = C.c_int32

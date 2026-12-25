@@ -37,6 +37,10 @@ def main():
     a = p.parse_args()
     torch.manual_seed(413264 + a.rank)
     libs = {'baseline': library(str(a.baseline_lib)), 'candidate': library(str(a.candidate_lib))}
+    for lib in libs.values():
+        rc = lib.cuteafd_set_expert_hidden(5120)
+        if rc != 0:
+            raise RuntimeError(f"cuteafd_set_expert_hidden(5120) failed: {rc}")
     token_cast = libs['candidate'].cuteafd_compact_tokens_bf16_async
     token_cast.argtypes = [P, P, U, P]
     token_cast.restype = I

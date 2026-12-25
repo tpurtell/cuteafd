@@ -83,6 +83,8 @@ int main() {
     return 77;
   }
   check_cuda(cudaSetDevice(0), "cudaSetDevice");
+  require(cuteafd_set_expert_hidden(kHidden) == cudaSuccess,
+          "set expert hidden");
 
   void* raw[8] = {};
   void* shared_raw = nullptr;

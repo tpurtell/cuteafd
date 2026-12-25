@@ -846,6 +846,11 @@ if(CUTEAFD_ENABLE_CUDA)
   target_link_libraries(cuteafd_v41_peer_copy_selftest PRIVATE cuteafd_native CUDA::cudart)
   add_test(NAME cuteafd_v41_peer_copy_selftest COMMAND cuteafd_v41_peer_copy_selftest)
   set_tests_properties(cuteafd_v41_peer_copy_selftest PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(cuteafd_expert_width_unset_selftest
+    tests/expert_width_unset_selftest.cc)
+  target_link_libraries(cuteafd_expert_width_unset_selftest PRIVATE cuteafd_native CUDA::cudart)
+  add_test(NAME cuteafd_expert_width_unset_selftest
+    COMMAND cuteafd_expert_width_unset_selftest)
   add_executable(cuteafd_v41_route_reduce_planes_selftest
     tests/v41_route_reduce_planes_selftest.cc)
   target_link_libraries(cuteafd_v41_route_reduce_planes_selftest PRIVATE cuteafd_native CUDA::cudart)

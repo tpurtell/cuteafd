@@ -621,8 +621,12 @@ mod tests {
     #[test]
     #[ignore = "requires combined TP2 CUTEAFD_NATIVE_LIB, CUTEAFD_SNAPSHOT, two GPUs"]
     fn real_tp2_ffn_broadcast_and_combine_independent_lanes() -> Result<()> {
-        let lib =
-            unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+        let lib = unsafe {
+            cuteafd_ffi::NativeLibrary::load_for_experts(
+                std::env::var("CUTEAFD_NATIVE_LIB")?,
+                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            )?
+        };
         let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?),
         )?;
         lib.cuda_set_device(0)?;
@@ -1045,7 +1049,13 @@ mod shared_storage_tests {
     use super::*;
     use crate::shared::memory::{chain::StageChain,row_window::RowWindow};
     fn run(guarded:bool)->Result<()> {
-        let lib=unsafe {cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)?};lib.cuda_set_device(0)?;
+        let lib = unsafe {
+            cuteafd_ffi::NativeLibrary::load_for_experts(
+                std::env::var("CUTEAFD_NATIVE_LIB")?,
+                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            )?
+        };
+        lib.cuda_set_device(0)?;
         let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let devices=[Device {library:&lib,id:0},Device {library:&lib,id:1}];
         let routed=load_routed_weights(devices,&catalog,1,16,[4_000_000_000;2])?;
@@ -1132,7 +1142,13 @@ mod shared_storage_tests {
     #[test]
     #[ignore = "requires actual TP2 routed/shared kernels, snapshot and two GPUs"]
     fn one_routed_load_builds_slot_storage_and_decode_lanes_at_every_k()->Result<()> {
-        let lib=unsafe {cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)?};lib.cuda_set_device(0)?;
+        let lib = unsafe {
+            cuteafd_ffi::NativeLibrary::load_for_experts(
+                std::env::var("CUTEAFD_NATIVE_LIB")?,
+                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            )?
+        };
+        lib.cuda_set_device(0)?;
         let catalog=cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
         let devices=[Device {library:&lib,id:0},Device {library:&lib,id:1}];
         let decode=crate::families::deepseek_v41::v41_native_serve::DECODE_LANE_ROWS;

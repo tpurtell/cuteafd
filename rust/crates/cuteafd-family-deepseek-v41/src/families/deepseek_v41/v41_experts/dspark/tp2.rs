@@ -227,7 +227,12 @@ mod tests {
     #[test]
     #[ignore = "requires native draft TP2 AOT and two CUDA GPUs"]
     fn cuda_dspark_tp2_interfaces_and_ordered_reduction()->Result<()> {
-        let library=unsafe {NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)?};
+        let library = unsafe {
+            NativeLibrary::load_for_experts(
+                std::env::var("CUTEAFD_NATIVE_LIB")?,
+                cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            )?
+        };
         let mut comparisons=0;
         let mut rounding_distinguished=false;
         for id in [0,1] {

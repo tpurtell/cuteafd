@@ -5,9 +5,14 @@ extern "C" {
 #endif
 
 #define CUTEAFD_V41_EXPERT_POINTERS 44
-/* Process-wide routed-expert hidden size for the pack and route-reduce helpers.
- * Defaults to 5120 (DeepSeek V4.1). Set it once, before any launch; sizes
- * without a compiled instantiation return cudaErrorInvalidValue. */
+/* Dedicated non-CUDA error returned by native expert helpers when called before
+ * `cuteafd_set_expert_hidden` has configured the process expert width. Negative
+ * so it never collides with any `cudaError_t` value (>= 0). */
+#define CUTEAFD_EXPERT_HIDDEN_NOT_SET (-1001)
+/* Process-wide routed-expert hidden size for the pack, wire and route-reduce
+ * helpers. Starts unset (0); helpers that depend on it refuse with
+ * CUTEAFD_EXPERT_HIDDEN_NOT_SET until set. Set it once before any launch;
+ * zero or sizes without a compiled instantiation return cudaErrorInvalidValue. */
 int32_t cuteafd_set_expert_hidden(uint32_t hidden);
 uint32_t cuteafd_expert_hidden(void);
 /* Per-expert prepared sizes in bytes: W13, W13 scales, W2, W2 scales.

@@ -32,13 +32,22 @@ __global__ void decode_wire(const uint8_t* input, __nv_bfloat16* output, uint64_
 }
 
 extern "C" int32_t cuteafd_exl3_wire_initialize(void** out) {
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
   if (!out) return cudaErrorInvalidValue;
   *out = nullptr;
   auto* context = new(std::nothrow) Context;
   if (!context) return cudaErrorMemoryAllocation;
   auto status = cudaGetDevice(&context->device);
   cudaFuncAttributes attributes{};
-  if (status == cudaSuccess) status = cudaFuncGetAttributes(&attributes, decode_wire<5120>);
+  if (status == cudaSuccess) {
+    auto query_attributes = [&](uint32_t width) -> int32_t {
+      CUTEAFD_WITH_HIDDEN(width, return cudaFuncGetAttributes(&attributes, decode_wire<kHidden>));
+      return cudaErrorInvalidValue;
+    };
+    status = static_cast<cudaError_t>(query_attributes(hidden));
+  }
   if (status != cudaSuccess) { delete context; return status; }
   *out = context; return cudaSuccess;
 }
@@ -47,8 +56,11 @@ extern "C" void cuteafd_exl3_wire_destroy(void* handle) {
 }
 static int32_t decode(void* handle, const uint8_t* input,
     uint64_t input_bytes, uint16_t* output, uint64_t output_bytes, uint32_t rows, const uint32_t* live, void* stream) {
+  uint32_t hidden_u32 = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden_u32);
+      hidden_status != cudaSuccess) return hidden_status;
   if (!handle || !input || !output || rows < 1 || rows > 4096) return cudaErrorInvalidValue;
-  const uint64_t hidden = cuteafd_expert_hidden();
+  const uint64_t hidden = hidden_u32;
   const uint64_t in_size = uint64_t(rows) * (hidden + hidden / 32), out_size = uint64_t(rows) * hidden * 2;
   const auto in = reinterpret_cast<uintptr_t>(input), out = reinterpret_cast<uintptr_t>(output);
   if (in % 16 || out % 16 || input_bytes < in_size || output_bytes < out_size ||
@@ -83,6 +95,9 @@ extern "C" int32_t cuteafd_exl3_wire_decode(void* handle, const uint8_t* input,
 extern "C" int32_t cuteafd_exl3_wire_decode_live(void* handle, const uint8_t* input,
     uint64_t input_bytes, uint16_t* output, uint64_t output_bytes, uint32_t bucket,
     const uint32_t* live, void* stream) {
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
   if (!live) return cudaErrorInvalidValue;
   return decode(handle, input, input_bytes, output, output_bytes, bucket, live, stream);
 }

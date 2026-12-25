@@ -11,7 +11,12 @@ fn distributed_dspark_tp2_chain_matches_full_experts() -> Result<()> { check_cha
 #[ignore = "requires native checkpoint, TP2 draft kernels and two CUDA GPUs"]
 fn distributed_dspark_tp2_chain_independent_lanes() -> Result<()> { check_chain(true,false) }
 fn check_chain(tp2:bool,full_reference:bool) -> Result<()> {
-    let lib = unsafe { cuteafd_ffi::NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+    let lib = unsafe {
+        cuteafd_ffi::NativeLibrary::load_for_experts(
+            std::env::var("CUTEAFD_NATIVE_LIB")?,
+            cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+        )?
+    };
     let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;
     lib.cuda_set_device(0)?;
     let devices = [Device { library: &lib, id: 0 }, Device { library: &lib, id: 1 }];

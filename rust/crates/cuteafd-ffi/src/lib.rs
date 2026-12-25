@@ -640,12 +640,29 @@ pub const CUTEAFD_STATUS_INTERNAL_ERROR: CuteafdStatus = 6;
 pub const CUTEAFD_STATUS_RDMA_UNAVAILABLE: CuteafdStatus = 7;
 pub const CUTEAFD_STATUS_NCCL_UNAVAILABLE: CuteafdStatus = 8;
 pub const CUTEAFD_STATUS_CAPTURE_REQUIRES_PREPARE: CuteafdStatus = 9;
+/// Distinct native status returned by expert helpers (`native/shared/include/cuteafd_experts.h`)
+/// when called before the native library's expert width has been set.
+pub const CUTEAFD_EXPERT_HIDDEN_NOT_SET: c_int = -1001;
 
-/// The result of a native launch that returns a raw `cudaError_t`. Those numbers are not
-/// [`CuteafdStatus`] values (CUDA's 2 is out of memory; 4 and 9 mean other things here), and such
+/// A native expert helper refused to run because the native library's expert
+/// hidden width has not been set yet (`CUTEAFD_EXPERT_HIDDEN_NOT_SET`).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{context} refused: native expert width is not set; call cuteafd_core::set_expert_geometry before NativeLibrary::load, or load with NativeLibrary::load_for_experts")]
+pub struct ExpertHiddenNotSetError {
+    pub context: String,
+}
+
+/// The result of a native launch that returns a raw `cudaError_t` (or
+/// [`CUTEAFD_EXPERT_HIDDEN_NOT_SET`]). Raw CUDA numbers are not [`CuteafdStatus`]
+/// values (CUDA's 2 is out of memory; 4 and 9 mean other things here), and such
 /// launches leave no text for `cuteafd_last_error`, so the CUDA code is kept in `detail`.
 pub fn cuda_status_to_result(context: &str, cuda_status: c_int) -> Result<()> {
     const CUDA_ERROR_MEMORY_ALLOCATION: c_int = 2;
+    if cuda_status == CUTEAFD_EXPERT_HIDDEN_NOT_SET {
+        return Err(anyhow::Error::new(ExpertHiddenNotSetError {
+            context: context.to_string(),
+        }));
+    }
     let status = match cuda_status {
         0 => return Ok(()),
         CUDA_ERROR_MEMORY_ALLOCATION => CUTEAFD_STATUS_ALLOCATION_FAILED,
@@ -2607,16 +2624,13 @@ fn sync_expert_hidden(lib: &Library, hidden: u32) -> Result<()> {
 }
 
 impl NativeLibrary {
-    /// The hidden size the native expert helpers and reply reducers work in: one setting for the whole
-    /// process, 5120 unless a load set another one.
-    pub fn expert_hidden(&self) -> Result<u32> {
-        // SAFETY: the export takes no arguments and reads one integer.
-        Ok(unsafe { self.lib.get::<unsafe extern "C" fn() -> u32>(b"cuteafd_expert_hidden")?() })
-    }
-
     pub unsafe fn load(path: impl AsRef<Path>) -> Result<Self> {
+        // Only hand a width to the native expert helpers when the process
+        // explicitly selected an expert geometry; callers that only inspect
+        // programs or run dense/non-expert paths can still load without one.
+        let hidden = cuteafd_core::selected_expert_geometry().map(|geometry| geometry.hidden);
         // SAFETY: the caller supplies a trusted native artifact.
-        unsafe { Self::load_with_hidden(path, cuteafd_core::expert_geometry().hidden) }
+        unsafe { Self::load_with_hidden(path, hidden) }
     }
 
     /// Load a family artifact with its explicitly selected expert geometry.
@@ -2626,10 +2640,18 @@ impl NativeLibrary {
         cuteafd_core::set_expert_geometry(geometry).map_err(|configured|
             anyhow::anyhow!("native expert geometry already {configured:?}, requested {geometry:?}"))?;
         // SAFETY: the caller supplies a trusted native artifact for this geometry.
-        unsafe { Self::load_with_hidden(path, geometry.hidden) }
+        unsafe { Self::load_with_hidden(path, Some(geometry.hidden)) }
     }
 
-    unsafe fn load_with_hidden(path: impl AsRef<Path>, hidden: u32) -> Result<Self> {
+    /// Currently configured native expert hidden width (`0` when not yet set).
+    pub fn expert_hidden(&self) -> Result<u32> {
+        type ExpertHiddenFn = unsafe extern "C" fn() -> u32;
+        // SAFETY: `cuteafd_expert_hidden` is a lock-free host query taking no arguments.
+        let query = unsafe { self.lib.get::<ExpertHiddenFn>(b"cuteafd_expert_hidden")? };
+        Ok(unsafe { query() })
+    }
+
+    unsafe fn load_with_hidden(path: impl AsRef<Path>, hidden: Option<u32>) -> Result<Self> {
         let requested_path = path.as_ref().to_path_buf();
         let artifact_root = requested_path.parent().context("native library has no parent")?.to_owned();
         // The host-ISA variant beside `path` when one is installed (host_isa.rs).
@@ -2645,7 +2667,9 @@ impl NativeLibrary {
             .with_context(|| format!("loading native library {}", path.display()))?);
         let rdma_rc_endpoint_try_poll_fn =
             unsafe { *lib.get::<RdmaRcEndpointTryPollFn>(b"cuteafd_rdma_rc_endpoint_try_poll")? };
-        sync_expert_hidden(&lib, hidden)?;
+        if let Some(hidden) = hidden {
+            sync_expert_hidden(&lib, hidden)?;
+        }
         memory_ledger::fault::install(&lib);
         Ok(Self {
             artifact_root,

@@ -23,7 +23,7 @@ fn cuda_dspark_tp2_planner_matches_serving_inventory() -> Result<()> {
     use cuteafd_loader_deepseek::{placement::families::deepseek_v41::owners, placement::families::deepseek_v41::resident};
     let path = std::path::PathBuf::from(std::env::var("CUTEAFD_NATIVE_LIB")?);
     // SAFETY: the explicitly supplied WIP native library is trusted.
-    let lib = unsafe { NativeLibrary::load(&path)? };
+    let lib = unsafe { NativeLibrary::load_for_experts(&path, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)? };
     let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(
         &std::env::var("CUTEAFD_SNAPSHOT")?))?;
     let config = serde_json::from_slice(&std::fs::read(catalog.snapshot().join("config.json"))?)?;
@@ -69,7 +69,12 @@ fn cuda_dspark_tp2_planner_matches_serving_inventory() -> Result<()> {
 #[test]
 #[ignore = "requires checkpoint, both RTX GPUs and about 7 GiB free on RTX1"]
 fn cuda_dspark_tp2_checkpoint_experts_and_graph() -> Result<()> {
-    let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+    let lib = unsafe {
+        NativeLibrary::load_for_experts(
+            std::env::var("CUTEAFD_NATIVE_LIB")?,
+            cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+        )?
+    };
     let devices = [
         Device {
             library: &lib,
@@ -219,7 +224,12 @@ fn cuda_exl3_dspark_whole_split_and_replay_agree() -> Result<()> {
     use super::{whole::Whole, Exl3Experts, LAYOUT};
     use crate::shared::memory::device::Allocation;
     // SAFETY: operator-selected trusted native library, retained through all owners.
-    let lib = unsafe { NativeLibrary::load(std::env::var("CUTEAFD_NATIVE_LIB")?)? };
+    let lib = unsafe {
+        NativeLibrary::load_for_experts(
+            std::env::var("CUTEAFD_NATIVE_LIB")?,
+            cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+        )?
+    };
     let devices = [0, 1].map(|id| Device { library: &lib, id });
     let owner = devices[1];
     let catalog = cuteafd_loader_placement::read_official_v41_catalog(std::path::Path::new(&std::env::var("CUTEAFD_SNAPSHOT")?))?;

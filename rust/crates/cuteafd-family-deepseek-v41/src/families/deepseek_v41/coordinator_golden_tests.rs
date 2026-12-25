@@ -52,7 +52,7 @@ pub fn snapshot() -> Option<std::path::PathBuf> {
 pub fn library() -> Result<NativeLibrary> {
     let path = std::env::var("CUTEAFD_NATIVE_LIB").context("set CUTEAFD_NATIVE_LIB")?;
     // SAFETY: the slot's native library, loaded once for this test process.
-    unsafe { NativeLibrary::load(path) }
+    unsafe { NativeLibrary::load_for_experts(path, cuteafd_core::ExpertGeometry::DEEPSEEK_V41) }
 }
 
 /// Full checkpoint admission without CUDA allocations or weight payload reads.

@@ -1,4 +1,5 @@
 #include "cuteafd_experts.h"
+#include "expert_hidden.cuh"
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <algorithm>
@@ -79,6 +80,19 @@ bool overlaps(const void* a, uint64_t an, const void* b, uint64_t bn) {
   const auto av = reinterpret_cast<uintptr_t>(a), bv = reinterpret_cast<uintptr_t>(b);
   return av <= bv ? bv - av < an : av - bv < bn;
 }
+
+int32_t expert_packed_sizes_for(uint64_t hidden, uint32_t intermediate,
+    uint64_t bytes[4]) {
+  if (!bytes || !intermediate || intermediate % 32 != 0 || intermediate > 8192)
+    return cudaErrorInvalidValue;
+  const uint64_t padded = cuteafd_mxfp4_stored_width(hidden, intermediate);
+  if (!padded) return cudaErrorInvalidValue;
+  bytes[0] = padded * hidden;
+  bytes[1] = padded * hidden / 16;
+  bytes[2] = hidden * padded / 2;
+  bytes[3] = hidden * padded / 32;
+  return cudaSuccess;
+}
 }
 
 extern "C" int32_t cuteafd_v41_pack_scale_codes_async(
@@ -115,16 +129,10 @@ extern "C" int32_t cuteafd_v41_pack_scale_codes_async(
 extern "C" int32_t cuteafd_expert_packed_sizes(uint32_t intermediate,
     uint64_t bytes[4]) {
   // Storage and exported kernels use the same measured geometry contract.
-  const uint64_t hidden = cuteafd_expert_hidden();
-  if (!bytes || !intermediate || intermediate % 32 != 0 || intermediate > 8192)
-    return cudaErrorInvalidValue;
-  const uint64_t padded = cuteafd_mxfp4_stored_width(hidden, intermediate);
-  if (!padded) return cudaErrorInvalidValue;
-  bytes[0] = padded * hidden;
-  bytes[1] = padded * hidden / 16;
-  bytes[2] = hidden * padded / 2;
-  bytes[3] = hidden * padded / 32;
-  return cudaSuccess;
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
+  return expert_packed_sizes_for(hidden, intermediate, bytes);
 }
 
 // Coalesced omitted row tails; never touch the delivered prefix of a row.
@@ -146,10 +154,13 @@ extern "C" int32_t cuteafd_zero_pitched_async(void* destination,
 extern "C" int32_t cuteafd_pack_expert_plane_async(
     const uint8_t* source, uint64_t source_bytes, uint8_t* destination,
     uint64_t destination_bytes, uint32_t intermediate, uint32_t plane, void* stream) {
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
   uint64_t sizes[4];
   if (plane >= 4 || !source || !destination ||
-      cuteafd_expert_packed_sizes(intermediate, sizes)) return cudaErrorInvalidValue;
-  const auto hidden = cuteafd_expert_hidden();
+      expert_packed_sizes_for(hidden, intermediate, sizes) != cudaSuccess)
+    return cudaErrorInvalidValue;
   const auto padded = cuteafd_mxfp4_stored_width(hidden, intermediate);
   const bool compact = padded == intermediate && intermediate % 128;
   const bool gated = plane < 2, scales = plane % 2;
@@ -188,11 +199,13 @@ extern "C" int32_t cuteafd_pack_expert_window_async(
     const uint8_t* source, uint64_t source_bytes, uint8_t* destination,
     uint64_t destination_bytes, uint32_t intermediate, uint32_t projection,
     uint32_t first, uint32_t rows, void* stream) {
-  const auto hidden = cuteafd_expert_hidden();
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
   const auto stored = cuteafd_mxfp4_stored_width(hidden, intermediate);
   cuteafd_expert_pack_window window;
   uint64_t sizes[4];
-  if (!source || !destination || cuteafd_expert_packed_sizes(intermediate, sizes) ||
+  if (!source || !destination || expert_packed_sizes_for(hidden, intermediate, sizes) != cudaSuccess ||
       !cuteafd_expert_pack_window_geometry(hidden, intermediate, stored,
           projection, first, rows, &window)) return cudaErrorInvalidValue;
   const uint64_t required = uint64_t(rows) * window.k / 2;
@@ -219,10 +232,12 @@ extern "C" int32_t cuteafd_pack_expert_window_async(
 extern "C" int32_t cuteafd_pack_expert_weights_async(
     const uint8_t* const sources[3], uint8_t* const destinations[2],
     uint32_t intermediate, void* stream) {
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
   uint64_t sizes[4];
-  if (!sources || !destinations || cuteafd_expert_packed_sizes(intermediate, sizes))
+  if (!sources || !destinations || expert_packed_sizes_for(hidden, intermediate, sizes) != cudaSuccess)
     return cudaErrorInvalidValue;
-  const auto hidden = cuteafd_expert_hidden();
   const uint64_t source_bytes = uint64_t(intermediate) * hidden / 2;
   for (int i = 0; i < 3; ++i)
     if (!sources[i] || reinterpret_cast<uintptr_t>(sources[i]) % 4)
@@ -258,10 +273,12 @@ extern "C" int32_t cuteafd_pack_expert_weights_async(
 
 extern "C" int32_t cuteafd_pack_expert_async(const uint8_t* const sources[6],
     uint8_t* const destinations[4], uint32_t intermediate, void* stream) {
+  uint32_t hidden = 0;
+  if (const int32_t hidden_status = cuteafd_require_expert_hidden(&hidden);
+      hidden_status != cudaSuccess) return hidden_status;
   uint64_t sizes[4];
-  if (!sources || !destinations || cuteafd_expert_packed_sizes(intermediate, sizes))
+  if (!sources || !destinations || expert_packed_sizes_for(hidden, intermediate, sizes) != cudaSuccess)
     return cudaErrorInvalidValue;
-  const uint32_t hidden = cuteafd_expert_hidden();
   const uint64_t weight_bytes = uint64_t(intermediate) * hidden / 2;
   const uint64_t source_sizes[] = {weight_bytes, weight_bytes, weight_bytes,
     weight_bytes / 16, weight_bytes / 16, weight_bytes / 16};

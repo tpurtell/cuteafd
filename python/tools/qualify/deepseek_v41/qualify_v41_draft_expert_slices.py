@@ -57,6 +57,9 @@ def main():
          script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
          device=torch.cuda.get_device_name(), scope=__doc__)
     lib = library(str(opt.native_lib))
+    rc = lib.cuteafd_set_expert_hidden(h)
+    if rc != 0:
+        raise RuntimeError(f"cuteafd_set_expert_hidden({h}) failed: {rc}")
     for name, types in {
         'cuteafd_v41_expert_input_quant_initialize': [C.POINTER(P)],
         'cuteafd_v41_expert_input_quantize_async': [P, P, P, U, P],
@@ -94,7 +97,11 @@ def main():
     native = Native(lib, capacity, weights, x, ids, routing, coordinator=True)
     candidate = None
     if opt.candidate_lib:
-        candidate = Native(library(str(opt.candidate_lib)), capacity, weights, x, ids, routing, coordinator=True)
+        candidate_lib = library(str(opt.candidate_lib))
+        rc = candidate_lib.cuteafd_set_expert_hidden(h)
+        if rc != 0:
+            raise RuntimeError(f"cuteafd_set_expert_hidden({h}) failed: {rc}")
+        candidate = Native(candidate_lib, capacity, weights, x, ids, routing, coordinator=True)
         emit('candidate_source', width=opt.candidate_width, native_sha256=hashlib.sha256(opt.candidate_lib.read_bytes()).hexdigest())
     routes = capacity * topk
     meta = torch.empty(routes, 19, dtype=torch.int32, device='cuda')

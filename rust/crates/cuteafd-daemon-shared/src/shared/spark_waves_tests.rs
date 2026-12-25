@@ -1034,12 +1034,13 @@ fn gpu_exchange_queues_a_step_ahead_and_lands_byte_exact() -> Result<()> {
     use crate::shared::memory::DeviceAllocation;
     let path = std::env::var_os("CUTEAFD_PLANE_UPLOAD_LIBRARY").context("set CUTEAFD_PLANE_UPLOAD_LIBRARY")?;
     // SAFETY: the opt-in path names the built native library for this GPU.
-    let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&path)? });
+    let library = std::sync::Arc::new(unsafe {
+        NativeLibrary::load_for_experts(&path, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?
+    });
     crate::shared::inventory::preload_native_modules(&library)?;
     cuteafd_transport::set_verbs_host_native_library_path(std::path::PathBuf::from(&path))?;
-    // The compact reducer sums rows of the process-wide expert hidden size
-    // (5120 unless a family sets another; this test process never does), so
-    // the planes are V4.1-shaped. Top-6 also takes the byte path of the
+    // The compact reducer sums rows of the explicitly selected expert hidden size
+    // (V4.1 5120 here), so the planes are V4.1-shaped. Top-6 also takes the byte path of the
     // staging copy (24-byte route rows are not 16-byte multiples).
     let (hidden, topk) = (5120usize, 6usize);
     let row_bytes = hidden * 2;
@@ -1191,7 +1192,9 @@ fn gpu_decode_reduction_captured_before_first_wave_reads_replay_format() -> Resu
         .map_err(anyhow::Error::msg)?;
     let path = library_path()?;
     // SAFETY: the opt-in path names the matching built native library.
-    let library = Arc::new(unsafe { NativeLibrary::load(&path)? });
+    let library = Arc::new(unsafe {
+        NativeLibrary::load_for_experts(&path, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?
+    });
     crate::shared::inventory::preload_native_modules(&library)?;
     let (hidden, rows, ranks) = (5120usize, 8usize, 2usize);
     let row_bytes = hidden * 2;
@@ -1246,7 +1249,9 @@ fn terminal_close_with_codec(compressed: bool) -> Result<()> {
     use crate::shared::memory::DeviceAllocation;
     let path = std::env::var_os("CUTEAFD_PLANE_UPLOAD_LIBRARY").context("set CUTEAFD_PLANE_UPLOAD_LIBRARY")?;
     // SAFETY: the opt-in path names the built native library for this GPU.
-    let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&path)? });
+    let library = std::sync::Arc::new(unsafe {
+        NativeLibrary::load_for_experts(&path, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?
+    });
     crate::shared::inventory::preload_native_modules(&library)?;
     cuteafd_transport::set_verbs_host_native_library_path(std::path::PathBuf::from(&path))?;
     let (hidden, topk, ranks, rows, waves, layers) = (5120usize, 6usize, 3usize,
@@ -1732,7 +1737,9 @@ fn gpu_pinned_pull_waits_for_its_rank_and_the_control_clobbers() -> Result<()> {
     ensure!(std::env::var("CUDA_MODULE_LOADING").as_deref() == Ok("EAGER"), "run with CUDA_MODULE_LOADING=EAGER");
     let path = library_path()?;
     // SAFETY: the opt-in path names the built native library for this GPU.
-    let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&path)? });
+    let library = std::sync::Arc::new(unsafe {
+        NativeLibrary::load_for_experts(&path, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?
+    });
     crate::shared::inventory::preload_native_modules(&library)?;
     cuteafd_transport::set_verbs_host_native_library_path(std::path::PathBuf::from(&path))?;
     let (hidden, topk, ranks, rows) = (5120usize, 6usize, 2usize, 64usize);
