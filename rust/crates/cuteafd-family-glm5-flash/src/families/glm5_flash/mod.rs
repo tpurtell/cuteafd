@@ -98,7 +98,7 @@ use std::time::Instant;
 #[derive(Debug, Clone, clap::Args)]
 pub struct EngineArgs {
     #[arg(skip)]
-    nextn_replay: Option<fitq2::mtp::kv::MlaBytes>,
+    nextn: Option<(fitq2::mtp::kv::MlaBytes, fitq2::mtp::qualification::Inputs)>,
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
@@ -4338,9 +4338,10 @@ impl Opened {
         }
         engine.bind_expert_homes(placement, &spark_layers, args.skip_experts)?;
         engine.log_input_rotations()?;
-        if args.nextn_replay.is_some() {
+        if args.nextn.is_some() {
             engine.nextn_hidden = Some(crate::shared::memory::device::Allocation::new(devices[0],
-                self.cfg.hidden * 3 * 2, crate::shared::memory::Tag::drafter_workspace("glmf/nextn/hidden"))?);
+                fitq2::mtp::qualification::verify_bytes(self.cfg.hidden),
+                crate::shared::memory::Tag::drafter_workspace("glmf/nextn/hidden"))?);
             engine.nextn = Some(fitq2::mount_nextn(devices[0], &self.view)?);
         }
         finish_loading(&self.library, &mut engine, |engine| {

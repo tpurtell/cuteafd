@@ -4728,7 +4728,7 @@ impl<'a> GlmfEngine<'a> {
         ensure!(logit_rows <= units::logits_capacity(w.logits.buffer.bytes, self.cfg.vocab_size)?,
             "head logits exceed admitted storage");
         let h = self.cfg.hidden;
-        if let Some(hidden) = self.nextn_hidden.as_ref().filter(|_| decode && t <= 3) {
+        if let Some(hidden) = self.nextn_hidden.as_ref().filter(|_| decode && t <= super::fitq2::mtp::qualification::MAX_SHIFTED) {
             // Flash NextN pairs model.norm(mean(streams))[p] with token[p + 1].
             // Keep all verified rows until acceptance selects the committed prefix.
             // SAFETY: the head just produced t BF16 rows in x. Both rank-zero

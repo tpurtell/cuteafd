@@ -268,6 +268,19 @@ fn console_layout(args: &ServeArgs, model: &str, max_sequences: usize, speculato
 
 type VisionReady = Option<(Arc<cuteafd_api::openai::media::MediaPreparer>, Option<Arc<std::sync::atomic::AtomicBool>>)>;
 
+fn nextn_enabled(private_target: bool) -> bool {
+    cfg!(feature = "dev-glmf-fitq2") && private_target
+}
+
+#[test]
+fn nextn_requires_private_build_and_target() {
+    assert!(!nextn_enabled(false));
+    assert_eq!(nextn_enabled(true), cfg!(feature = "dev-glmf-fitq2"));
+    if nextn_enabled(true) {
+        assert!(cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::PRIVATE_SERVER);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: tokio::sync::oneshot::Sender<Result<(usize, VisionReady, Arc<cuteafd_api::openai::ConsoleHub>)>>, stats: Arc<Mutex<serde_json::Value>>, max_sequences: usize,
@@ -287,22 +300,29 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     let private_target = cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::PRIVATE_SERVER
         && args.local_experts && args.peers.is_none() && !args.tp2_dflash
         && args.expert_window.is_none() && remote.is_none();
-    let opened = match super::open_selected(&args, private_target) {
+    let requested = std::env::var("CUTEAFD_GLMF_NEXTN").as_deref() == Ok("1");
+    if requested && !nextn_enabled(private_target) {
+        tracing::warn!("CUTEAFD_GLMF_NEXTN ignored, requires dev-glmf-fitq2 and a private local target");
+    }
+    let opened = match super::open_selected(&args, private_target).and_then(|opened| {
+        #[cfg(feature = "dev-glmf-fitq2")]
+        if requested && nextn_enabled(private_target) {
+            use super::fitq2::mtp::qualification::{Inputs, owners};
+            anyhow::ensure!(max_sequences == 1 && args.draft.is_none()
+                && args.device == 0 && args.split_device == Some(1)
+                && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::Off,
+                "NextN qualification requires standalone TP2 C1 with decode graph buckets off");
+            let sms = crate::shared::peer_split::on_device(&opened.library, args.device, || opened.library.sm_count())?;
+            args.nextn = Some((owners(&opened.view, &opened.cfg, &args, sms.try_into()?)?, Inputs::Serving));
+        }
+        Ok(opened)
+    }) {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));
             return Ok(());
         }
     };
-    if private_target && std::env::var("CUTEAFD_GLMF_NEXTN").as_deref() == Ok("1") {
-        anyhow::ensure!(max_sequences == 1 && args.draft.is_none()
-            && args.device == 0 && args.split_device == Some(1)
-            && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::Off,
-            "NextN qualification requires standalone TP2 C1 with decode graph buckets off");
-        let sms = crate::shared::peer_split::on_device(&opened.library, args.device, || opened.library.sm_count())?;
-        args.nextn_replay = Some(super::fitq2::mtp::qualification::owners(
-            &opened.view, &opened.cfg, &args, sms.try_into()?)?);
-    }
     // Either KV admission reserves the mark arena `prefix_cache` will allocate (none: marks in pool units),
     // counted once the engine's layout is known (`with_engine`).
     args.mark_arena = match args.prefix_marks {
@@ -907,7 +927,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, args: &super::EngineArgs, 
         Some(selector) => selector,
         None => TokenSelector::new(&opened.library, select, engine.cfg.vocab_size, engine.decode_rows)?,
     };
-    let mut nextn = args.nextn_replay.map(|bytes|
+    let mut nextn = args.nextn.map(|(bytes, _)|
         super::fitq2::mtp::qualification::Serving::bind(engine, args, bytes)).transpose()?;
     let markers = crate::shared::prefix::marker_ids(snapshot, &MESSAGE_STARTS)?;
     let mut free_kda: Vec<i32> = (0..engine.slots as i32).rev().collect();

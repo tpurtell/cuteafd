@@ -125,11 +125,8 @@ pub(crate) fn owners(
         input.layout.bytes(),
         expert_requests(kit, request)?.1,
     )?;
-    eprintln!(
-        "NextN rank 0 sms={sms} precision={} draft={} execution={bytes:?}",
-        launch.launch().precision,
-        draft.layout().bytes()
-    );
+    tracing::info!(sms, precision = %launch.launch().precision,
+        draft_bytes = draft.layout().bytes(), execution = ?bytes, "NextN rank 0 planned");
     Ok(bytes)
 }
 
@@ -177,15 +174,99 @@ fn expert_requests(
     Ok((owners, requests))
 }
 
+// The shifted suffix contains the anchor and up to two accepted proposals.
+// The tap stores one BF16 vector per verified row, including the anchor.
+pub(crate) const MAX_SHIFTED: usize = 3;
+pub(crate) fn verify_bytes(hidden: usize) -> usize {
+    MAX_SHIFTED * hidden * size_of::<u16>()
+}
+const TOKEN_BYTES: usize = 64 * size_of::<u32>();
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Inputs {
+    Serving,
+    #[cfg(test)]
+    Replay,
+}
+
+use cuteafd_core::memory_layout::Category;
+use cuteafd_loader_placement::placement::planner::Location;
+
+impl Inputs {
+    fn charge(
+        self,
+        hidden: usize,
+        mut add: impl FnMut(&str, Location, usize, Category) -> Result<()>,
+    ) -> Result<()> {
+        let device = Location::coordinator(0);
+        add(
+            "verify_hidden",
+            device,
+            verify_bytes(hidden),
+            Category::Workspace,
+        )?;
+        // Serving reuses the device tap. The replay oracle uploads the 32-row
+        // baseline plus a separate token for its provisional feedback step.
+        let uploads: &[_] = match self {
+            Self::Serving => &[("tokens", TOKEN_BYTES)],
+            #[cfg(test)]
+            Self::Replay => &[
+                ("hidden", 32 * hidden * 2),
+                ("tokens", 32 * 4),
+                ("feedback", 4),
+            ],
+        };
+        for &(name, bytes) in uploads {
+            add(name, device, bytes, Category::Workspace)?;
+            add(
+                &format!("upload_{name}"),
+                Location::PINNED,
+                bytes,
+                Category::Staging,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn nextn_serving_input_owners() -> Result<()> {
+    let device = Location::coordinator(0);
+    let mut entries = Vec::new();
+    Inputs::Serving.charge(4096, |name, location, bytes, category| {
+        entries.push((name.to_owned(), location, bytes, category));
+        Ok(())
+    })?;
+    assert_eq!(
+        entries,
+        [
+            (
+                "verify_hidden".to_owned(),
+                device,
+                3 * 4096 * 2,
+                Category::Workspace
+            ),
+            ("tokens".to_owned(), device, 256, Category::Workspace),
+            (
+                "upload_tokens".to_owned(),
+                Location::PINNED,
+                256,
+                Category::Staging
+            ),
+        ]
+    );
+    Ok(())
+}
+
 pub(in crate::families::glm5_flash::fitq2) fn charge(
     kit: &std::path::Path,
     process: &mut ProcessOwners,
     cfg: &GlmNextConfig,
     bytes: kv::MlaBytes,
     request: Request,
+    inputs: Inputs,
 ) -> Result<()> {
     use crate::families::glm5_flash::engine::SPARSE_TOPK;
-    use cuteafd_core::memory_layout::Category;
     use cuteafd_loader_placement::placement::planner as p;
     let device = p::Location::coordinator(0);
     let mut add = |name: &str, location, n: usize, category| -> Result<()> {
@@ -215,30 +296,7 @@ pub(in crate::families::glm5_flash::fitq2) fn charge(
     for (name, n) in owners {
         add(&format!("expert.{name}"), device, n, Category::Drafter)?;
     }
-    // The verify tap remains resident during both serving and replay.
-    add(
-        "verify_hidden",
-        device,
-        3 * cfg.hidden * 2,
-        Category::Workspace,
-    )?;
-    #[cfg(test)]
-    let inputs = [
-        ("hidden", 32 * cfg.hidden * 2),
-        ("tokens", 32 * 4),
-        ("feedback", 4),
-    ];
-    #[cfg(not(test))]
-    let inputs = [("tokens", 64 * 4)];
-    for (name, n) in inputs {
-        add(name, device, n, Category::Workspace)?;
-        add(
-            &format!("upload_{name}"),
-            p::Location::PINNED,
-            n,
-            Category::Staging,
-        )?;
-    }
+    inputs.charge(cfg.hidden, &mut add)?;
     for (name, n) in [
         ("slots", 64 * 8),
         ("indices", 64 * SPARSE_TOPK * 4),
@@ -290,7 +348,7 @@ fn run_device(prefill: &str, decode: &str) -> Result<()> {
         opened.library.sm_count()
     })?;
     let bytes = owners(&opened.view, cfg, &args, sms.try_into()?)?;
-    args.nextn_replay = Some(bytes);
+    args.nextn = Some((bytes, Inputs::Replay));
     opened.with_engine(&args, |engine| replay(engine, kit, bytes, request, prompt))
 }
 
@@ -557,7 +615,7 @@ impl<'w, 'a> Serving<'w, 'a> {
         let lane = projection.bind(bytes, stream)?;
         let ids = Allocation::new(
             stream.device,
-            64 * 4,
+            TOKEN_BYTES,
             crate::shared::memory::Tag::drafter_workspace("glmf/nextn/ids"),
         )?;
         // Reserve a full prompt tile even if the first upload is shorter.
@@ -675,7 +733,7 @@ impl<'w, 'a> Serving<'w, 'a> {
             return Ok(Vec::new());
         }
         let n = self.shifted.len();
-        ensure!((1..=3).contains(&n));
+        ensure!((1..=MAX_SHIFTED).contains(&n));
         let depth = proposal_depth(self.keep, n, limit);
         if depth == 0 {
             return Ok(Vec::new());
