@@ -169,8 +169,8 @@ fn minimax_schema_supported(schema: &Value) -> bool {
     true
 }
 
-/// JSON kinds a schema admits (`None`: any), for ERNIE's raw/JSON parameters.
-fn ernie_kinds(schema: &Value, root: &Value, depth: usize) -> Option<std::collections::BTreeSet<&'static str>> {
+/// JSON kinds a schema admits (`None`: any), for parameters written raw or as JSON.
+pub(crate) fn schema_kinds(schema: &Value, root: &Value, depth: usize) -> Option<std::collections::BTreeSet<&'static str>> {
     let kind = |value: &Value| match value {
         Value::Null => "null", Value::Bool(_) => "boolean", Value::Number(_) => "number",
         Value::String(_) => "string", Value::Array(_) => "array", Value::Object(_) => "object",
@@ -181,7 +181,7 @@ fn ernie_kinds(schema: &Value, root: &Value, depth: usize) -> Option<std::collec
         _ => return None,
     };
     if let Some(target) = object.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix('#')).and_then(|r| root.pointer(r)) {
-        return ernie_kinds(target, root, depth + 1);
+        return schema_kinds(target, root, depth + 1);
     }
     if let Some(value) = object.get("const") { return Some([kind(value)].into()); }
     if let Some(values) = object.get("enum").and_then(Value::as_array) { return Some(values.iter().map(kind).collect()); }
@@ -193,12 +193,12 @@ fn ernie_kinds(schema: &Value, root: &Value, depth: usize) -> Option<std::collec
     for key in ["anyOf", "oneOf"] {
         if let Some(branches) = object.get(key).and_then(Value::as_array) {
             let mut kinds = std::collections::BTreeSet::new();
-            for branch in branches { kinds.extend(ernie_kinds(branch, root, depth + 1)?); }
+            for branch in branches { kinds.extend(schema_kinds(branch, root, depth + 1)?); }
             return Some(kinds);
         }
     }
     if let Some(branches) = object.get("allOf").and_then(Value::as_array) {
-        return branches.iter().filter_map(|branch| ernie_kinds(branch, root, depth + 1))
+        return branches.iter().filter_map(|branch| schema_kinds(branch, root, depth + 1))
             .reduce(|kinds, other| kinds.intersection(&other).copied().collect());
     }
     None
@@ -215,7 +215,7 @@ fn name_kind(name: &str) -> &'static str {
 /// declared parameter that admits a string beside another kind (or anything).
 fn ernie_unresolvable(parameters: &Value) -> Option<String> {
     let properties = parameters.get("properties").and_then(Value::as_object)?;
-    properties.iter().find(|(_, property)| ernie_kinds(property, parameters, 0)
+    properties.iter().find(|(_, property)| schema_kinds(property, parameters, 0)
         .is_none_or(|kinds| kinds.contains("string") && kinds.len() > 1)).map(|(name, _)| name.clone())
 }
 
@@ -258,6 +258,31 @@ fn sorted_properties(schema: &Value, nested: bool) -> Value {
         })).collect()),
         Value::Array(values) => values.iter().map(|value| sorted_properties(value, nested)).collect(),
         other => other.clone(),
+    }
+}
+
+/// Hy4's arguments: declared names with values of their type for a strict tool, any others where the schema has room.
+fn hy4_arguments(tokens: &super::chat::hy4_flash::Hy4ToolTokens, strict: bool, parameters: &Value) -> Value {
+    use super::chat::hy4_flash::{ARG_KEY_CLOSE, ARG_KEY_OPEN, ARG_VALUE_CLOSE, ARG_VALUE_OPEN, TOOL_CALLS_CLOSE, TOOL_CALL_CLOSE};
+    let part = |[begin, end]: [u32; 2], content: Value| json!({"type":"tag", "begin":{"type":"token", "token":begin},
+        "content":content, "end":{"type":"token", "token":end}});
+    // The markers are single tokens; a value must not spell one in pieces.
+    let text = json!({"type":"any_text", "excludes":[ARG_KEY_OPEN, ARG_KEY_CLOSE, ARG_VALUE_OPEN, ARG_VALUE_CLOSE,
+        TOOL_CALL_CLOSE, TOOL_CALLS_CLOSE]});
+    let pair = |key: Value, value: Value| json!({"type":"sequence", "elements":[part(tokens.arg_key, key), part(tokens.arg_value, value)]});
+    let declared = parameters.get("properties").and_then(Value::as_object).filter(|_| strict);
+    let mut pairs: Vec<Value> = declared.into_iter().flatten().map(|(name, schema)| {
+        let text_value = schema_kinds(schema, parameters, 0).is_none_or(|kinds| kinds.contains("string"))
+            || schema.to_string().contains("\"$ref\"");
+        pair(json!({"type":"const_string", "value":name}), if text_value { text.clone() }
+            else { json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":schema}) })
+    }).collect();
+    if declared.is_none() || parameters.get("additionalProperties") != Some(&json!(false)) {
+        pairs.push(pair(json!({"type":"regex", "pattern":"[^<\\s]+"}), text.clone()));
+    }
+    match pairs.len() {
+        0 => json!({"type":"const_string", "value":""}),
+        _ => json!({"type":"star", "content":{"type":"or", "elements":pairs}}),
     }
 }
 
@@ -354,12 +379,13 @@ impl ToolConstraints {
                 ToolSyntax::ErnieXml => json!({"type":"tag", "begin":format!("<invoke name=\"{}\">", tool.name),
                     "content":{"type":"template_tool_schema", "style":"ernie", "strict":true, "json_schema":schema},
                     "end":"</invoke>"}),
-                ToolSyntax::Hy4Xml(_) => {
-                    // Hy4 uses a token-delimited tag regex rather than a JSON-schema argument grammar.
+                ToolSyntax::Hy4Xml(tokens) => {
+                    // The grammar knows each argument's form, not which ones a call needs.
                     if constrained {
                         outcome = ToolGrammarOutcome::Fallback;
                     }
-                    json!({"type":"const_string", "value":tool.name})
+                    json!({"type":"sequence", "elements":[{"type":"const_string", "value":tool.name},
+                        hy4_arguments(&tokens, strict, &tool.parameters)]})
                 }
                 // The JSON object closes the call: the next call, or the end of the turn, follows it.
                 ToolSyntax::MistralCalls => json!({"type":"tag", "begin":format!("[TOOL_CALLS]{}[ARGS]", tool.name),
@@ -443,27 +469,9 @@ impl ToolConstraints {
             ),
             ToolSyntax::Hy4Xml(tokens) => {
                 use super::chat::hy4_flash::{TOOL_CALLS_OPEN, TOOL_CALL_OPEN};
-                let names = if tags.len() == 1 {
-                    tags.into_iter().next().expect("non-empty tools")
-                } else {
-                    json!({"type":"or", "elements":tags})
-                };
-                let arg_pair = json!({"type":"sequence", "elements":[
-                    {"type":"tag",
-                        "begin":{"type":"token", "token":tokens.arg_key[0]},
-                        "content":{"type":"regex", "pattern":"[^<]+"},
-                        "end":{"type":"token", "token":tokens.arg_key[1]}},
-                    {"type":"tag",
-                        "begin":{"type":"token", "token":tokens.arg_value[0]},
-                        "content":{"type":"regex", "pattern":"[^<]*"},
-                        "end":{"type":"token", "token":tokens.arg_value[1]}},
-                ]});
                 let call = json!({"type":"tag",
                     "begin":{"type":"token", "token":tokens.tool_call[0]},
-                    "content":{"type":"sequence", "elements":[
-                        names,
-                        {"type":"star", "content":arg_pair},
-                    ]},
+                    "content":{"type":"or", "elements":tags},
                     "end":{"type":"token", "token":tokens.tool_call[1]}});
                 let calls_content = if parallel {
                     json!({"type":"plus", "content":call})
@@ -1038,7 +1046,8 @@ mod tests {
 
     #[test]
     fn hy4_xml_constraints_emit_resolved_token_ids_never_raw_xml_strings() {
-        use super::super::chat::hy4_flash::Hy4ToolTokens;
+        use super::super::chat::hy4_flash::{Hy4ToolTokens, ARG_KEY_CLOSE, ARG_KEY_OPEN, ARG_VALUE_CLOSE, ARG_VALUE_OPEN,
+            TOOL_CALLS_CLOSE, TOOL_CALL_CLOSE};
 
         let custom = Hy4ToolTokens {
             tool_calls: [300_035, 300_036],
@@ -1076,8 +1085,10 @@ mod tests {
             let format = tc.format.as_ref().expect("required format");
             let triggered = tc.triggered.as_ref().expect("triggered format");
 
-            // No raw Hy4 XML tag strings anywhere in the serialized calls grammar.
-            let serialized = format.to_string();
+            // Raw Hy4 XML tag strings only where a text value must not spell them.
+            let excluded = format!("\"excludes\":{}", json!([ARG_KEY_OPEN, ARG_KEY_CLOSE, ARG_VALUE_OPEN, ARG_VALUE_CLOSE,
+                TOOL_CALL_CLOSE, TOOL_CALLS_CLOSE]));
+            let serialized = format.to_string().replace(&excluded, "");
             for raw in [
                 "<tool_calls:opensource>",
                 "</tool_calls:opensource>",
@@ -1110,29 +1121,23 @@ mod tests {
             assert_eq!(call["begin"], json!({"type":"token","token":custom.tool_call[0]}));
             assert_eq!(call["end"], json!({"type":"token","token":custom.tool_call[1]}));
 
+            // One branch per tool: its name, then its <arg_key>/<arg_value> pairs, also by token IDs.
             let elements = call["content"]["elements"].as_array().unwrap();
-            assert_eq!(elements.len(), 2);
-            if tools.len() == 1 {
-                assert_eq!(elements[0], json!({"type":"const_string","value":"get_weather"}));
-            } else {
-                assert_eq!(
-                    elements[0],
-                    json!({"type":"or","elements":[
-                        {"type":"const_string","value":"get_weather"},
-                        {"type":"const_string","value":"get_time"},
-                    ]})
-                );
+            assert_eq!(elements.len(), tools.len());
+            for (branch, tool) in elements.iter().zip(&tools) {
+                assert_eq!(branch["elements"][0], json!({"type":"const_string","value":tool.name}));
+                assert_eq!(branch["elements"][1]["type"], "star");
             }
-
-            // Inner <arg_key>/<arg_value> pairs also use token IDs.
-            let arg_pair = &elements[1]["content"]["elements"];
-            assert_eq!(elements[1]["type"], "star");
-            assert_eq!(arg_pair[0]["begin"], json!({"type":"token","token":custom.arg_key[0]}));
-            assert_eq!(arg_pair[0]["content"], json!({"type":"regex","pattern":"[^<]+"}));
-            assert_eq!(arg_pair[0]["end"], json!({"type":"token","token":custom.arg_key[1]}));
-            assert_eq!(arg_pair[1]["begin"], json!({"type":"token","token":custom.arg_value[0]}));
-            assert_eq!(arg_pair[1]["content"], json!({"type":"regex","pattern":"[^<]*"}));
-            assert_eq!(arg_pair[1]["end"], json!({"type":"token","token":custom.arg_value[1]}));
+            let pairs = &elements[0]["elements"][1]["content"]["elements"];
+            for (pair, key) in [(&pairs[0], json!({"type":"const_string","value":"city"})), (&pairs[1], json!({"type":"regex","pattern":"[^<\\s]+"}))] {
+                let [name, value] = pair["elements"].as_array().unwrap().as_slice() else { panic!("{pair}") };
+                assert_eq!(name["begin"], json!({"type":"token","token":custom.arg_key[0]}));
+                assert_eq!(name["content"], key);
+                assert_eq!(name["end"], json!({"type":"token","token":custom.arg_key[1]}));
+                assert_eq!(value["begin"], json!({"type":"token","token":custom.arg_value[0]}));
+                assert_eq!(value["content"]["type"], "any_text");
+                assert_eq!(value["end"], json!({"type":"token","token":custom.arg_value[1]}));
+            }
 
             // Optional auto branch pairs `any_text` excluding both XML openers with
             // `optional(calls)` so spelled openers are refused while canonical

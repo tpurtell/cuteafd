@@ -2188,6 +2188,7 @@ mod tests {
                 let mut emitted_ids: Vec<u32> = Vec::new();
                 let mut prev: Option<u32> = None;
                 let mut in_calls = false;
+                let mut in_value = false;
                 let mut spelled_escapes: Vec<String> = Vec::new();
                 let mut expected_wire = String::new();
                 let mut step_masks: Vec<Option<Vec<u32>>> = Vec::new();
@@ -2202,7 +2203,8 @@ mod tests {
                                 if let Some(ref m) = mask {
                                     assert!(is_allowed(m, tok), "{ctx}: text token {tok} ({text:?}) masked out");
                                 }
-                                if in_calls {
+                                // A value is free text: it may hold a '<', only no whole marker.
+                                if in_calls && !in_value {
                                     if let Some(ref m) = mask {
                                         assert!(!is_allowed(m, 27), "{ctx}: raw '<'(27) allowed inside calls");
                                         assert!(!is_allowed(m, 358), "{ctx}: raw '</'(358) allowed inside calls");
@@ -2337,7 +2339,7 @@ mod tests {
                                     }
                                 }
                             }
-                            if in_calls {
+                            if in_calls && !in_value {
                                 if let Some(ref m) = mask {
                                     assert!(!is_allowed(m, 27), "{ctx}: raw '<'(27) allowed inside calls before {text}");
                                     assert!(!is_allowed(m, 358), "{ctx}: raw '</'(358) allowed inside calls before {text}");
@@ -2352,6 +2354,7 @@ mod tests {
                             if canonical == t.tool_calls[0] {
                                 in_calls = true;
                             }
+                            in_value = canonical == t.arg_value[0];
                             // Right after <tool_call:opensource>, verify an undeclared tool name is refused.
                             if canonical == t.tool_call[0] {
                                 let undeclared = tokenizer.encode_ids("delete_all").unwrap();
