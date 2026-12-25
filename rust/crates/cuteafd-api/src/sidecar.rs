@@ -418,6 +418,10 @@ impl SidecarRouter {
         &self.entries
     }
 
+    pub fn has_tts(&self) -> bool {
+        self.entries.iter().any(|e| e.role == SidecarRole::SidecarTts)
+    }
+
     /// Return the shared Responses [`SessionStore`] when all LLM sidecars share one
     /// (always true for a single LLM sidecar, even when co-resident with a TTS sidecar),
     /// allowing the primary gateway to bind the exact same store so Responses IDs resolve
@@ -703,7 +707,7 @@ pub(crate) async fn route_middleware(
             return handle_model_one(&state.router, raw_id, request, next).await;
         }
     }
-    if method == Method::POST && path == "/v1/audio/speech" {
+    if method == Method::POST && path == "/v1/audio/speech" && state.router.has_tts() {
         return handle_audio_speech_post(&state, request).await;
     }
     if method == Method::POST && is_model_post_route(&path) {
@@ -2519,5 +2523,176 @@ mod tests {
             .contains("failed to read request body"));
         assert_eq!(tts_calls.load(Ordering::SeqCst), 0);
         assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tts_route_survives_downstream_router_merges() {
+        // Reproduces live server `api.app()` mounting (`cuteafd_usage::http::mount_with_live`
+        // + `console_gate::Gate::mount` + `/bench`) which merges sub-routers with their own
+        // default fallbacks onto `router_for_model`. `/v1/audio/speech` MUST remain a matched
+        // route wrapped by `sidecar::route_middleware` when TTS is enabled, and MUST return
+        // HTTP 404 when TTS is NOT enabled (both with no sidecars and with LLM-only sidecars).
+        const TTS_ID: &str = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice";
+        let merge_downstream = |base: Router| {
+            let layered_usage = Router::new()
+                .route("/console/usage/summary", axum::routing::get(|| async { StatusCode::OK }))
+                .layer(axum::middleware::from_fn(|_req: Request, _next: Next| async {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }));
+            let plain_gate = Router::new()
+                .route("/console/unlock", axum::routing::get(|| async { StatusCode::OK }));
+            base.route("/bench", axum::routing::get(|| async { StatusCode::OK }))
+                .merge(layered_usage)
+                .merge(plain_gate)
+        };
+
+        // 1. With TTS enabled: POST /v1/audio/speech survives downstream merges (wav + pcm).
+        let (p_tx, mut p_rx) = mpsc::channel(8);
+        tokio::spawn(async move { while p_rx.recv().await.is_some() {} });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tts_entry = SidecarEntry::from_tts_engine(
+            TTS_ID.into(),
+            vec!["qwen3-tts".into(), "tts-1".into()],
+            HealthWitness(Arc::new(|| None)),
+            vec!["vivian".into(), "ryan".into()],
+            vec!["english".into()],
+            Arc::new(StubSpeechBackend {
+                calls: calls.clone(),
+            }),
+            None,
+        );
+        let sidecars = Arc::new(SidecarRouter::new(vec![tts_entry]).unwrap());
+        assert!(sidecars.has_tts());
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecars);
+        let app = merge_downstream(router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        ));
+
+        let wav_resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "qwen3-tts", "input": "Hello after merge.", "voice": "ryan"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wav_resp.status(), StatusCode::OK);
+        assert_eq!(wav_resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/wav");
+        let wav_bytes = to_bytes(wav_resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+        assert_eq!(wav_bytes.len(), 44 + 8);
+
+        let pcm_resp = app
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({
+                    "model": "qwen3-tts",
+                    "input": "PCM after merge.",
+                    "voice": "ryan",
+                    "response_format": "pcm",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(pcm_resp.status(), StatusCode::OK);
+        assert_eq!(pcm_resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/pcm");
+        let pcm_bytes = to_bytes(pcm_resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(pcm_bytes.len(), 8);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 2. Without sidecars at all: POST /v1/audio/speech returns 404.
+        let (p_tx_no_sidecar, mut p_rx_no_sidecar) = mpsc::channel(8);
+        tokio::spawn(async move { while p_rx_no_sidecar.recv().await.is_some() {} });
+        let mut no_sidecar_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        no_sidecar_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        let app_no_sidecar = merge_downstream(router_for_model(
+            p_tx_no_sidecar,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            no_sidecar_profile,
+        ));
+        let resp_no_sidecar = app_no_sidecar
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "qwen3-tts", "input": "No TTS configured."}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_no_sidecar.status(), StatusCode::NOT_FOUND);
+
+        // 3. With LLM-only sidecar (no TTS): POST /v1/audio/speech returns 404 both
+        // before and after downstream merges.
+        let (p_tx_llm, mut p_rx_llm) = mpsc::channel(8);
+        tokio::spawn(async move { while p_rx_llm.recv().await.is_some() {} });
+        let (s_tx_llm, mut s_rx_llm) = mpsc::channel(8);
+        tokio::spawn(async move { while s_rx_llm.recv().await.is_some() {} });
+        let lfm3_entry = SidecarEntry::from_native_engine(
+            s_tx_llm,
+            NativeLimits::new(65_536, 16_384).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ModelProfile::new(LFM3_ID, lfm3_encoding()),
+            vec!["lfm3".into()],
+            None,
+            None,
+        );
+        let llm_only_sidecars = Arc::new(SidecarRouter::new(vec![lfm3_entry]).unwrap());
+        assert!(!llm_only_sidecars.has_tts());
+        let mut llm_only_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        llm_only_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        llm_only_profile = llm_only_profile.with_sidecars(llm_only_sidecars);
+        let base_llm_only = router_for_model(
+            p_tx_llm,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            llm_only_profile,
+        );
+        let resp_llm_only_bare = base_llm_only
+            .clone()
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "qwen3-tts", "input": "No TTS sidecar."}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_llm_only_bare.status(), StatusCode::NOT_FOUND);
+        let resp_llm_only_merged = merge_downstream(base_llm_only)
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "qwen3-tts", "input": "No TTS sidecar."}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_llm_only_merged.status(), StatusCode::NOT_FOUND);
     }
 }
