@@ -782,13 +782,34 @@ def card_layout(card, overrides=None):
     if overrides:
         values = {**values, **overrides}
     try:
-        gpus = [int(x) for x in str(values.get('COORDINATOR_GPUS', '')).split(',') if x]
+        explicit_gpus = [int(x) for x in str(values.get('COORDINATOR_GPUS', '')).split(',') if x]
     except ValueError:
         raise ValueError('invalid coordinator GPUs') from None
-    gpus = gpus or list(card.get('gpus', [0]))
+    if explicit_gpus:
+        gpus = explicit_gpus
+    else:
+        gpus = list(card.get('gpus', [0]))
+        leased_gpus = hwlock.leased_gpu_devices()
+        if leased_gpus and len(gpus) == 1 and gpus[0] not in leased_gpus:
+            valid_leased = [g for g in leased_gpus if g in (0, 1)]
+            if valid_leased:
+                gpus = [valid_leased[0]]
     if not 1 <= len(gpus) <= 2 or len(set(gpus)) != len(gpus) or not set(gpus) <= {0, 1}:
         raise ValueError('invalid coordinator GPUs')
     hosts = list(card.get('sparks', []))
+    explicit_spark_hosts = str(values.get('SPARK_HOSTS', '')).strip()
+    if explicit_spark_hosts:
+        parsed_hosts = [h.strip() for h in explicit_spark_hosts.split(',') if h.strip()]
+        if not parsed_hosts or len(set(parsed_hosts)) != len(parsed_hosts) or not set(parsed_hosts) <= set(HOSTS):
+            raise ValueError('invalid Spark inventory')
+        if 'SPARK_COUNT' in values and str(values['SPARK_COUNT']).strip() != '':
+            try:
+                count = int(values['SPARK_COUNT'])
+            except ValueError:
+                raise ValueError('invalid Spark count') from None
+            if count != len(parsed_hosts):
+                raise ValueError('invalid Spark count')
+        return gpus, parsed_hosts
     try:
         count = int(values.get('SPARK_COUNT', len(hosts)))
     except ValueError:
@@ -1189,7 +1210,7 @@ def layout_locks(layouts):
         if set(hosts) & set(HOSTS[:4]):
             names.add('sparks')
         names.update(f'gpu{gpu}' for gpu in gpus)
-        names.update(set(hosts) & {'rhea', 'moa'})
+        names.update(set(hosts) & {'rhea', 'moa', *SEED_HOSTS})
     return hwlock.canonical(names)
 
 
@@ -1463,8 +1484,24 @@ def expected_job_seconds(items, cards):
 
 
 def held_by_ancestor(env=None):
-    """Locks an enclosing hwlock hold already has for this process (`CUTEAFD_HW_LOCKS_HELD`)."""
-    return hwlock.canonical(filter(None, (os.environ if env is None else env).get('CUTEAFD_HW_LOCKS_HELD', '').split(',')))
+    """Locks an enclosing PeerSwarm/hwlock hold already has (`PEERSWARM_LOCKS_HELD` / `CUTEAFD_HW_LOCKS_HELD`)."""
+    return hwlock.held_locks(env)
+
+
+def serving_turn_missing(jobs, held):
+    """Return concrete locks/hosts needed by `jobs` that are not covered by `held`."""
+    gpus = []
+    sparks = []
+    for job in jobs:
+        entry = job['entry']
+        entry_gpus = [0] if entry.get('gpus') is None else entry.get('gpus')
+        for g in entry_gpus:
+            if g not in gpus:
+                gpus.append(g)
+        for h in (entry.get('sparks') or []):
+            if h not in sparks:
+                sparks.append(h)
+    return hwlock.locks_cover_layout(held, gpus=gpus, spark_hosts=sparks)
 
 
 @contextlib.contextmanager
@@ -1478,29 +1515,43 @@ def serving_turn(jobs, env, wait, budget):
     and enforces, and which lets it backfill ahead of an older
     ticket it cannot delay.
 
-    Under an enclosing hwlock hold (`CUTEAFD_HW_LOCKS_HELD`), the turn's set
-    must already be covered: an inner ticket for a lock the outer hold does not
-    cover queues behind tickets waiting on the outer hold itself and cannot be
-    granted (#2364). Fail at once instead.
+    Under an enclosing PeerSwarm/hwlock hold (`PEERSWARM_LOCKS_HELD` /
+    `CUTEAFD_HW_LOCKS_HELD`), the turn's layout must already be covered (either
+    by legacy `sparks` or by concrete Spark/GPU locks covering every requested
+    host/GPU; never inferring full 4-Spark ownership from a partial grant): an
+    inner ticket for a lock the outer hold does not cover queues behind tickets
+    waiting on the outer hold itself and cannot be granted (#2364). Fail at once instead.
     """
     parent = held_by_ancestor(env)
     locks = serving_locks(jobs)
     if parent:
-        missing = [name for name in locks if name not in parent]
+        missing = serving_turn_missing(jobs, parent)
         if missing:
             raise ValueError(
                 f'serving turn needs {",".join(locks)}, but the enclosing hwlock holds {",".join(parent)}: '
                 f'an inner ticket for {",".join(missing)} cannot be granted while the outer hold waits. '
                 f'Rerun under: hwlock.py --locks {",".join(locks)}')
-    wanted = [name for name in locks if name not in parent]
+        wanted = []
+    else:
+        wanted = list(locks)
     with contextlib.ExitStack() as stack:
+        grant = None
         if wanted:
-            stack.enter_context(hwlock.hold(wanted, wait, 'wip-cards arms/repeats',
-                                            cancelled=lambda: STOP['signal'] is not None,
-                                            max_run=budget['max_run_s']))
+            grant = stack.enter_context(hwlock.hold(wanted, wait, 'wip-cards arms/repeats',
+                                                    cancelled=lambda: STOP['signal'] is not None,
+                                                    max_run=budget['max_run_s']))
         elif locks and budget['override'] is not None:
             raise ValueError('--max-run cannot change an enclosing lease; set it on the outer resource hold')
-        env['CUTEAFD_HW_LOCKS_HELD'] = ','.join(hwlock.canonical([*parent, *locks]))
+        if isinstance(grant, dict):
+            env.update(hwlock.extract_grant_env(grant, env))
+        elif parent:
+            merged = ','.join(hwlock.canonical(parent)) if all(t in hwlock.ORDER for t in parent) else ','.join(parent)
+            env['CUTEAFD_HW_LOCKS_HELD'] = merged
+            env['PEERSWARM_LOCKS_HELD'] = merged
+        else:
+            merged = ','.join(hwlock.canonical([*parent, *locks]))
+            env['CUTEAFD_HW_LOCKS_HELD'] = merged
+            env['PEERSWARM_LOCKS_HELD'] = merged
         yield
 
 

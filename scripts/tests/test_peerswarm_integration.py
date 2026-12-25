@@ -47,8 +47,99 @@ def test_canonical_lock_order():
     assert ps.canonical(['kakapo-gpu', 'maxq', 'kakapo']) == ['kakapo', 'kakapo-gpu', 'maxq']
     assert ps.canonical(['cpu-gate', 'build', 'maxq-build', 'maxq']) == ['maxq', 'maxq-build', 'build', 'cpu-gate']
     assert ps.canonical(['cpu-gate', 'export-mem', 'build', 'maxq-build']) == ['maxq-build', 'build', 'export-mem', 'cpu-gate']
-    with pytest.raises(ValueError, match='unknown hardware locks'):
-        ps.canonical(['nonexistent'])
+    # Phase 1 (#1285): concrete Spark names and counted pool specs.
+    assert ps.canonical(['kiwi', 'ostrich', 'gpu0', 'dodo', 'emu']) == ['ostrich', 'dodo', 'emu', 'kiwi', 'gpu0']
+    assert ps.canonical(['gpu:1', 'sparks:2', 'ostrich']) == ['ostrich', 'sparks:2', 'gpu:1']
+    assert ps.canonical(['gpu:2', 'sparks:8']) == ['sparks:8', 'gpu:2']
+    for bad in (['nonexistent'], ['gpu'], ['gpu:0'], ['gpu:3'], ['gpu:01'], ['sparks:0'], ['sparks:9'], ['sparks:1', 'sparks:2'], ['gpu:1', 'gpu:1']):
+        with pytest.raises(ValueError):
+            ps.canonical(bad)
+
+
+def test_hold_ready_file_env_propagation_and_restore(tmp_path, monkeypatch):
+    """#1285: hold() reads concrete members strictly from --ready-file JSON,
+    propagates all lease env vars, and restores original env on exit & exception."""
+    ps = _load_ps_resource()
+    fake_bin = tmp_path / 'fake-peerswarm'
+    fake_bin.write_text(
+        '#!/usr/bin/env python3\n'
+        'import json, os, pathlib, signal, sys, time\n'
+        'args = sys.argv[1:]\n'
+        'ready = pathlib.Path(args[args.index("--ready-file") + 1])\n'
+        'payload = json.loads(os.environ["FAKE_GRANT_JSON"])\n'
+        'tmp = ready.with_suffix(".tmp")\n'
+        'tmp.write_text(json.dumps(payload))\n'
+        'tmp.replace(ready)\n'
+        'signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n'
+        'while True: time.sleep(0.05)\n'
+    )
+    fake_bin.chmod(0o755)
+    monkeypatch.setenv('PEERSWARM_BIN', str(fake_bin))
+
+    # Start with clean env (and one pre-existing sentinel value to verify restoration).
+    for k in ps.PROPAGATED_ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+
+    # 1. v30 counted-pool grant (granted_locks + pool_grants); request uses pool tokens!
+    v30_grant = {
+        'ticket_seq': 77,
+        'granted_locks': ['gpu1', 'emu', 'kiwi'],
+        'pool_grants': {'gpu': ['gpu1'], 'sparks': ['emu', 'kiwi']},
+    }
+    monkeypatch.setenv('FAKE_GRANT_JSON', json.dumps(v30_grant))
+    with ps.hold(['gpu:1', 'sparks:2'], wait=5, owner='test-v30') as g:
+        assert g == v30_grant
+        assert os.environ['PEERSWARM_LOCKS_HELD'] == 'emu,kiwi,gpu1'
+        assert os.environ['CUTEAFD_HW_LOCKS_HELD'] == 'emu,kiwi,gpu1'
+        assert os.environ['PEERSWARM_RESOURCE_TICKET'] == '77'
+        assert os.environ['PEERSWARM_SPARK_HOSTS'] == 'emu,kiwi'
+        assert os.environ['PEERSWARM_GPU_DEVICES'] == '1'
+        assert os.environ['PEERSWARM_GPU_LOCKS'] == 'gpu1'
+    for k in ps.PROPAGATED_ENV_KEYS:
+        assert k not in os.environ
+
+    # 2. GPU-only grant explicitly exports empty PEERSWARM_SPARK_HOSTS="" and restores on exception!
+    gpu_only_grant = {'ticket_seq': 78, 'resources': ['gpu0']}
+    monkeypatch.setenv('FAKE_GRANT_JSON', json.dumps(gpu_only_grant))
+    monkeypatch.setenv('PEERSWARM_LOCKS_HELD', 'build')
+    with pytest.raises(RuntimeError, match='boom'):
+        with ps.hold(['gpu:1'], wait=5, owner='test-exc'):
+            assert os.environ['PEERSWARM_SPARK_HOSTS'] == ''
+            assert os.environ['PEERSWARM_GPU_DEVICES'] == '0'
+            assert os.environ['PEERSWARM_GPU_LOCKS'] == 'gpu0'
+            assert os.environ['PEERSWARM_LOCKS_HELD'] == 'gpu0,build'
+            raise RuntimeError('boom')
+    assert os.environ.get('PEERSWARM_LOCKS_HELD') == 'build'
+    assert 'PEERSWARM_SPARK_HOSTS' not in os.environ
+    assert 'PEERSWARM_GPU_DEVICES' not in os.environ
+    assert 'PEERSWARM_GPU_LOCKS' not in os.environ
+
+    # 3. Pre-v30 legacy ready-file (`locks` fallback with legacy bare `sparks`).
+    legacy_grant = {'ticket_seq': 79, 'locks': ['sparks', 'gpu0']}
+    monkeypatch.setenv('FAKE_GRANT_JSON', json.dumps(legacy_grant))
+    monkeypatch.delenv('PEERSWARM_LOCKS_HELD', raising=False)
+    with ps.hold(['sparks', 'gpu0'], wait=5, owner='test-legacy'):
+        assert os.environ['PEERSWARM_LOCKS_HELD'] == 'sparks,gpu0'
+        assert os.environ['PEERSWARM_SPARK_HOSTS'] == 'ostrich,dodo,emu,kiwi'
+        assert os.environ['PEERSWARM_GPU_DEVICES'] == '0'
+        assert os.environ['PEERSWARM_GPU_LOCKS'] == 'gpu0'
+    for k in ps.PROPAGATED_ENV_KEYS:
+        assert k not in os.environ
+
+    # 4. Cancellation before ready-file leaves env untouched.
+    fake_slow = tmp_path / 'fake-slow-peerswarm'
+    fake_slow.write_text('#!/usr/bin/env python3\nimport signal, sys, time\nsignal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\nwhile True: time.sleep(0.05)\n')
+    fake_slow.chmod(0o755)
+    monkeypatch.setenv('PEERSWARM_BIN', str(fake_slow))
+    ticks = [0]
+    def _cancel_after_one():
+        ticks[0] += 1
+        return ticks[0] > 1
+    with pytest.raises(ps.Cancelled):
+        with ps.hold(['gpu:1'], wait=5, owner='test-cancel', cancelled=_cancel_after_one):
+            pass
+    for k in ps.PROPAGATED_ENV_KEYS:
+        assert k not in os.environ
 
 
 def _isolated_workspace(tmp_path: Path, monkeypatch, ps, state_name: str) -> tuple[Path, Path]:
@@ -137,7 +228,11 @@ def test_seed_gpu_locks_match_peerswarm_toml():
     import tomllib
     ps = _load_ps_resource()
     config = tomllib.loads((REPO / 'peerswarm.toml').read_text())['resources']
-    assert tuple(config['order']) == ps.ORDER
+    toml_order = list(config['order'])
+    assert set(toml_order).issubset(set(ps.ORDER))
+    assert [name for name in ps.ORDER if name in toml_order] == toml_order
+    for host in ps.LEGACY_SPARK_HOSTS:
+        assert host in ps.ORDER
     for seed in ps.LAN_SEEDS:
         assert config['definitions'][seed]['capacity'] == 3
         gpu = config['definitions'][f'{seed}-gpu']

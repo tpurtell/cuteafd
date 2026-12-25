@@ -145,7 +145,7 @@ LEASE_MAX_RUN_MARGIN_SECS = 300
 PRESSURE_CHECK_WAIT_SECS = 8
 BUILD_CACHE_BLOCKING_RESOURCES = frozenset({
     'build', 'maxq-build', 'cpu-gate', 'export-mem',
-    'kakapo', 'cassowary', 'rhea', 'moa', 'sparks',
+    'kakapo', 'cassowary', 'ostrich', 'dodo', 'emu', 'kiwi', 'rhea', 'moa', 'sparks',
 })
 
 _REMOTE_BOOTSTRAP = (
@@ -1029,10 +1029,20 @@ def load_cluster_inventory(config_path: Path) -> ClusterInventory:
     for hname in host_order:
         resource_hosts.setdefault(hname, [hname])
 
-    # Serving capacity=1 locks (sparks, rhea, moa) are acquired with exclusive=0 in production;
-    # treat them as zero-SSH host guards just like exclusive=1 tickets.
+    sparks_pool_cfg = pools_cfg.get('sparks') if isinstance(pools_cfg.get('sparks'), dict) else {}
+    legacy_bare = [
+        _validate_hostname(str(m))
+        for m in (sparks_pool_cfg.get('legacy_bare_members') or ())
+        if str(m).strip()
+    ]
+    if 'sparks' not in resource_hosts:
+        resource_hosts['sparks'] = legacy_bare or list(sparks)
+
+    # Serving capacity=1 locks (sparks, concrete ostrich..kiwi, rhea, moa) are
+    # acquired with exclusive=0 in production; treat them as zero-SSH host guards
+    # just like exclusive=1 tickets.
     spark_set = set(sparks)
-    serving_exclusive_resources: set[str] = set()
+    serving_exclusive_resources: set[str] = {'sparks', *spark_set}
     for rname, cap in resource_capacities.items():
         if cap != 1:
             continue
@@ -1817,6 +1827,26 @@ def load_peerswarm_liveness(
 
         resolved_peerswarm_bin = _resolve_peerswarm_bin(inventory.repo_root, peerswarm_bin)
 
+        def normalize_pool_resources(raw_list: list[str]) -> list[str]:
+            normalized: list[str] = []
+            for res in raw_list:
+                if res.startswith('sparks:') and res.split(':', 1)[1].isdigit():
+                    candidates = list(inventory.sparks) if inventory.sparks else ['sparks']
+                    for cand in candidates:
+                        if cand not in normalized:
+                            normalized.append(cand)
+                elif res.startswith('gpu:') and res.split(':', 1)[1].isdigit():
+                    gpu_members = [
+                        r for r in ('gpu0', 'gpu1')
+                        if r in inventory.resource_hosts
+                    ] or [res]
+                    for g in gpu_members:
+                        if g not in normalized:
+                            normalized.append(g)
+                elif res not in normalized:
+                    normalized.append(res)
+            return normalized
+
         def map_resources_to_hosts(res_list: list[str]) -> list[str]:
             mapped: list[str] = []
             for res in res_list:
@@ -1827,6 +1857,13 @@ def load_peerswarm_liveness(
                             mapped.append(h)
                 elif res in inventory.hosts and res not in mapped:
                     mapped.append(res)
+                elif res.startswith('sparks:') and res.split(':', 1)[1].isdigit():
+                    for h in inventory.sparks:
+                        if h not in mapped:
+                            mapped.append(h)
+                elif res.startswith('gpu:') and res.split(':', 1)[1].isdigit():
+                    if inventory.coordinator_host not in mapped:
+                        mapped.append(inventory.coordinator_host)
             return mapped
 
         def add_ref(hosts: list[str], ref: dict):
@@ -2187,7 +2224,7 @@ def load_peerswarm_liveness(
 
         # 2. Active resource tickets (held AND queued).
         t_cols = ['seq', 'resources_json', 'exclusive', 'state', 'owner', 'command']
-        opt_t_cols = ['task', 'branch', 'job_id', 'fenced_job_id', 'item_id', 'pid']
+        opt_t_cols = ['task', 'branch', 'job_id', 'fenced_job_id', 'item_id', 'pid', 'granted_resources_json']
         present_opt = [c for c in opt_t_cols if c in ticket_cols]
         query_cols = t_cols + present_opt
         try:
@@ -2246,6 +2283,17 @@ def load_peerswarm_liveness(
                 raise LivenessError(f'malformed resources_json on ticket #{seq}: {error}') from error
             exclusive = bool(rec['exclusive'])
             state = str(rec['state'] or '')
+            raw_granted = rec.get('granted_resources_json')
+            if state == 'held' and raw_granted is not None and str(raw_granted).strip():
+                try:
+                    granted_list = json.loads(str(raw_granted))
+                    if not isinstance(granted_list, list) or not all(isinstance(x, str) for x in granted_list):
+                        raise ValueError('granted_resources_json must be a JSON array of strings')
+                except ValueError as error:
+                    raise LivenessError(f'malformed granted_resources_json on ticket #{seq}: {error}') from error
+                if granted_list:
+                    res_list = granted_list
+            res_list = normalize_pool_resources(res_list)
             owner = str(rec['owner'] or '')
             command = str(rec['command'] or '')
             task = str(rec.get('task') or '')
@@ -5180,7 +5228,7 @@ def run_multihost_gc(
             res_list = ticket.get('resources') or []
             blocking = [
                 r for r in res_list
-                if (r in BUILD_CACHE_BLOCKING_RESOURCES or r.endswith('-build'))
+                if (r in BUILD_CACHE_BLOCKING_RESOURCES or r in inventory.serving_exclusive_resources or r.endswith('-build'))
                 and spec.name in inventory.resource_hosts.get(r, [])
             ]
             if blocking:

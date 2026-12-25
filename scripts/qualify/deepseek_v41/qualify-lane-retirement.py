@@ -10,13 +10,26 @@ import threading
 import time
 
 
+def _default_base_url(fallback: str = 'http://127.0.0.1:8000') -> str:
+    import sys
+    hw_dir = next((p / 'hw' for p in Path(__file__).resolve().parents if (p / 'hw' / 'peerswarm_resource.py').is_file()), None)
+    if hw_dir is not None:
+        if str(hw_dir) not in sys.path:
+            sys.path.insert(0, str(hw_dir))
+        import peerswarm_resource
+        return peerswarm_resource.resolve_managed_base_url(default=fallback)
+    return fallback
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--base-url', default='http://127.0.0.1:8000')
+    parser.add_argument('--base-url', default=None)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--trace-log', type=Path, help='Verify saved lane_schedule debug logs after the request phase')
     parser.add_argument('--require-queued-snapshot', action='store_true', help='Require queued snapshot publication before retirement')
     args = parser.parse_args()
+    if args.base_url is None:
+        args.base_url = _default_base_url()
     if args.trace_log:
         report = json.loads(args.output.read_text())
         assert report['responses_passed']

@@ -373,6 +373,7 @@ struct Launch {
     launcher: Child,
     config: PathBuf,
     log: PathBuf,
+    lease_env: Option<LeaseEnv>,
 }
 
 /// What a cancellation must undo, shared by the scheduler and entry threads:
@@ -422,13 +423,13 @@ impl Inflight {
     /// Starts `command` as entry `name`'s launcher, in its own process group
     /// so a cancellation can stop it and everything it started. Refused once
     /// cancelled: a launch never begins after the cancellation's snapshot.
-    fn launch(&self, name: &str, command: &mut Command, config: &Path, log: &Path) -> Result<()> {
+    fn launch(&self, name: &str, command: &mut Command, config: &Path, log: &Path, lease_env: Option<LeaseEnv>) -> Result<()> {
         let mut launches = self.launches.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(signal) = self.cancelled() {
             return Err(Cancelled(signal).into());
         }
         let launcher = command.process_group(0).spawn().context("starting ./run.sh")?;
-        launches.insert(name.into(), Launch { launcher, config: config.into(), log: log.into() });
+        launches.insert(name.into(), Launch { launcher, config: config.into(), log: log.into(), lease_env });
         Ok(())
     }
 
@@ -473,8 +474,8 @@ impl Inflight {
         self.drained.store(true, Ordering::SeqCst);
         let hooks: Vec<(u32, Option<Vec<String>>)> = self.hooks.lock().unwrap_or_else(|e| e.into_inner())
             .iter().map(|(pid, cleanup)| (*pid, cleanup.clone())).collect();
-        let names: Vec<(String, PathBuf, PathBuf)> = self.launches.lock().unwrap_or_else(|e| e.into_inner())
-            .iter().map(|(name, launch)| (name.clone(), launch.config.clone(), launch.log.clone())).collect();
+        let names: Vec<(String, PathBuf, PathBuf, Option<LeaseEnv>)> = self.launches.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().map(|(name, launch)| (name.clone(), launch.config.clone(), launch.log.clone(), launch.lease_env.clone())).collect();
         std::thread::scope(|scope| {
             for (pid, cleanup) in &hooks {
                 scope.spawn(move || {
@@ -482,7 +483,7 @@ impl Inflight {
                     hook_cleanup(cleanup);
                 });
             }
-            for (name, config, log) in &names {
+            for (name, config, log, lease_env) in &names {
                 scope.spawn(move || {
                     self.stop_launcher(name);
                     let mut log = match File::options().create(true).append(true).open(log) {
@@ -491,7 +492,7 @@ impl Inflight {
                     };
                     let _ = writeln!(log, "cancelled: tearing down {name}");
                     match read_config(config) {
-                        Ok(config) => match teardown_until(name, &config, &mut log, &self.tools, Some(deadline)) {
+                        Ok(config) => match teardown_until_with_lease(name, &config, &mut log, &self.tools, Some(deadline), lease_env.as_ref()) {
                             Ok(()) => self.finished(name),
                             Err(error) => {
                                 let _ = writeln!(log, "cancel teardown: {error:#}");
@@ -504,7 +505,7 @@ impl Inflight {
             }
         });
         let remaining = self.launches.lock().unwrap_or_else(|e| e.into_inner());
-        names.into_iter().map(|(name, _, _)| name).filter(|name| !remaining.contains_key(name)).collect()
+        names.into_iter().map(|(name, _, _, _)| name).filter(|name| !remaining.contains_key(name)).collect()
     }
 }
 
@@ -847,7 +848,7 @@ fn locks_for(entry: &Entry) -> Vec<&'static str> {
             locks.push(lock);
         }
     }
-    for (host, lock) in [("rhea", "rhea.lock"), ("moa", "moa.lock")] {
+    for (host, lock) in [("rhea", "rhea.lock"), ("moa", "moa.lock"), ("kakapo", "kakapo.lock"), ("cassowary", "cassowary.lock")] {
         if hosts.iter().any(|h| h == host) {
             locks.push(lock);
         }
@@ -856,7 +857,228 @@ fn locks_for(entry: &Entry) -> Vec<&'static str> {
 }
 
 /// Canonical order of the serving locks a run takes (`locks_for`'s order).
-const SERVING_LOCK_ORDER: [&str; 5] = ["sparks.lock", "gpu0.lock", "gpu1.lock", "rhea.lock", "moa.lock"];
+const SERVING_LOCK_ORDER: [&str; 7] = [
+    "sparks.lock", "gpu0.lock", "gpu1.lock", "rhea.lock", "moa.lock", "kakapo.lock", "cassowary.lock",
+];
+const LEGACY_SPARK_HOSTS: [&str; 4] = ["ostrich", "dodo", "emu", "kiwi"];
+const FABRIC_SPARK_HOSTS: [&str; 6] = ["ostrich", "dodo", "emu", "kiwi", "rhea", "moa"];
+
+fn concrete_spark_lock(host: &str) -> Option<&'static str> {
+    match host {
+        "ostrich" => Some("ostrich.lock"),
+        "dodo" => Some("dodo.lock"),
+        "emu" => Some("emu.lock"),
+        "kiwi" => Some("kiwi.lock"),
+        "rhea" => Some("rhea.lock"),
+        "moa" => Some("moa.lock"),
+        "kakapo" => Some("kakapo.lock"),
+        "cassowary" => Some("cassowary.lock"),
+        _ => None,
+    }
+}
+
+fn is_fabric_spark(host: &str) -> bool {
+    FABRIC_SPARK_HOSTS.contains(&host)
+}
+
+/// Active serving lease metadata (either inherited from an enclosing PeerSwarm
+/// lease or acquired directly by `Locks::take_for_entry` via `--ready-file`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LeaseEnv {
+    ticket: Option<u64>,
+    locks_held: Vec<String>,
+    spark_hosts: Vec<String>,
+    gpu_devices: Vec<u32>,
+}
+
+impl LeaseEnv {
+    fn from_env() -> Option<Self> {
+        let ticket_raw = std::env::var("PEERSWARM_RESOURCE_TICKET").ok().unwrap_or_default();
+        let ticket_str = ticket_raw.trim();
+        let locks_raw = std::env::var("PEERSWARM_LOCKS_HELD").ok().unwrap_or_default();
+        let locks_str = locks_raw.trim();
+        let spark_env = std::env::var("PEERSWARM_SPARK_HOSTS").ok();
+        let gpu_dev_env = std::env::var("PEERSWARM_GPU_DEVICES").ok();
+        let gpu_lock_env = std::env::var("PEERSWARM_GPU_LOCKS").ok();
+        let has_serving_lock = locks_str.split(',').map(str::trim).any(|tok| {
+            tok == "sparks"
+                || is_fabric_spark(tok)
+                || tok.strip_prefix("gpu").is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+        });
+        if !has_serving_lock && spark_env.is_none() && gpu_dev_env.is_none() && gpu_lock_env.is_none() {
+            return None;
+        }
+        let ticket = ticket_str.parse::<u64>().ok().filter(|&v| v > 0);
+        let locks_held: Vec<String> = locks_str.split(',').map(str::trim).filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches(".lock").to_string()).collect();
+        let mut gpu_devices: Vec<u32> = Vec::new();
+        if let Some(raw) = gpu_dev_env {
+            for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(g) = tok.parse::<u32>() {
+                    if !gpu_devices.contains(&g) { gpu_devices.push(g); }
+                }
+            }
+        } else if let Some(raw) = gpu_lock_env {
+            for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(rest) = tok.strip_prefix("gpu") {
+                    if let Ok(g) = rest.parse::<u32>() {
+                        if !gpu_devices.contains(&g) { gpu_devices.push(g); }
+                    }
+                }
+            }
+        } else {
+            for tok in &locks_held {
+                if let Some(rest) = tok.strip_prefix("gpu") {
+                    if let Ok(g) = rest.parse::<u32>() {
+                        if !gpu_devices.contains(&g) { gpu_devices.push(g); }
+                    }
+                }
+            }
+        }
+        let mut spark_hosts: Vec<String> = Vec::new();
+        if let Some(raw) = spark_env {
+            for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !spark_hosts.iter().any(|s| s == tok) { spark_hosts.push(tok.to_string()); }
+            }
+        } else {
+            for tok in &locks_held {
+                if tok == "sparks" {
+                    for h in LEGACY_SPARK_HOSTS {
+                        if !spark_hosts.iter().any(|s| s == h) { spark_hosts.push(h.to_string()); }
+                    }
+                } else if is_fabric_spark(tok) && !spark_hosts.iter().any(|s| s == tok) {
+                    spark_hosts.push(tok.clone());
+                }
+            }
+        }
+        Some(Self { ticket, locks_held, spark_hosts, gpu_devices })
+    }
+
+    fn from_ready_json(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let ticket = obj.get("ticket_seq").and_then(Value::as_u64).filter(|&v| v > 0);
+        let raw_granted = obj.get("granted_locks")
+            .or_else(|| obj.get("resources"))
+            .or_else(|| obj.get("locks"))
+            .and_then(Value::as_array)?;
+        let granted: Vec<String> = raw_granted.iter().filter_map(Value::as_str)
+            .map(|s| s.trim().trim_end_matches(".lock").to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let env_map = obj.get("env").and_then(Value::as_object);
+        let locks_held: Vec<String> = if let Some(arr) = obj.get("locks_held").and_then(Value::as_array) {
+            arr.iter().filter_map(Value::as_str).map(|s| s.trim().trim_end_matches(".lock").to_string())
+                .filter(|s| !s.is_empty()).collect()
+        } else if let Some(csv) = env_map.and_then(|e| e.get("PEERSWARM_LOCKS_HELD")).and_then(Value::as_str) {
+            csv.split(',').map(str::trim).filter(|s| !s.is_empty())
+                .map(|s| s.trim_end_matches(".lock").to_string()).collect()
+        } else {
+            granted.clone()
+        };
+        let mut spark_hosts: Vec<String> = Vec::new();
+        if let Some(csv) = env_map.and_then(|e| e.get("PEERSWARM_SPARK_HOSTS")).and_then(Value::as_str) {
+            for h in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !spark_hosts.iter().any(|s| s == h) { spark_hosts.push(h.to_string()); }
+            }
+        } else {
+            if let Some(pool) = obj.get("pool_grants").and_then(|p| p.get("sparks")) {
+                let members = pool.as_array()
+                    .or_else(|| pool.get("members").and_then(Value::as_array))
+                    .or_else(|| pool.get("hosts").and_then(Value::as_array));
+                if let Some(arr) = members {
+                    for h in arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        if !spark_hosts.iter().any(|s| s == h) { spark_hosts.push(h.to_string()); }
+                    }
+                }
+            }
+            for tok in granted.iter().chain(locks_held.iter()) {
+                if tok == "sparks" {
+                    for h in LEGACY_SPARK_HOSTS {
+                        if !spark_hosts.iter().any(|s| s == h) { spark_hosts.push(h.to_string()); }
+                    }
+                } else if is_fabric_spark(tok) && !spark_hosts.iter().any(|s| s == tok) {
+                    spark_hosts.push(tok.clone());
+                }
+            }
+        }
+        let mut gpu_devices: Vec<u32> = Vec::new();
+        let mut push_gpu = |tok: &str| {
+            let trimmed = tok.trim();
+            let parsed = trimmed.strip_prefix("gpu").unwrap_or(trimmed).parse::<u32>().ok();
+            if let Some(g) = parsed {
+                if !gpu_devices.contains(&g) { gpu_devices.push(g); }
+            }
+        };
+        if let Some(csv) = env_map.and_then(|e| e.get("PEERSWARM_GPU_DEVICES")).and_then(Value::as_str) {
+            for t in csv.split(',') { push_gpu(t); }
+        } else if let Some(csv) = env_map.and_then(|e| e.get("PEERSWARM_GPU_LOCKS")).and_then(Value::as_str) {
+            for t in csv.split(',') { push_gpu(t); }
+        } else {
+            if let Some(pool) = obj.get("pool_grants").and_then(|p| p.get("gpu")) {
+                let members = pool.as_array()
+                    .or_else(|| pool.get("members").and_then(Value::as_array))
+                    .or_else(|| pool.get("devices").and_then(Value::as_array));
+                if let Some(arr) = members {
+                    for t in arr.iter().filter_map(Value::as_str) { push_gpu(t); }
+                }
+            }
+            for tok in granted.iter().chain(locks_held.iter()) {
+                if tok.strip_prefix("gpu").is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())) {
+                    push_gpu(tok);
+                }
+            }
+        }
+        Some(Self { ticket, locks_held, spark_hosts, gpu_devices })
+    }
+
+    fn launch_defaults(&self) -> (String, u16, u16) {
+        let (instance, slot) = if let Some(ticket) = self.ticket {
+            (format!("ps-t{ticket}"), (ticket % 200) as u16)
+        } else {
+            let mut gpus = self.gpu_devices.clone();
+            let mut sparks = self.spark_hosts.clone();
+            gpus.sort_unstable();
+            gpus.dedup();
+            sparks.sort();
+            sparks.dedup();
+            let spec = format!(
+                "g={};s={}",
+                gpus.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
+                sparks.join(",")
+            );
+            let digest = {
+                use sha2::Digest;
+                sha2::Sha256::digest(spec.as_bytes())
+            };
+            let h8 = format!("{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]);
+            let h_int = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+            let slot = match gpus.as_slice() {
+                [0] => (h_int % 64) as u16,
+                [1] => (64 + (h_int % 64)) as u16,
+                s if s.len() >= 2 => (128 + (h_int % 32)) as u16,
+                _ => (160 + (h_int % 40)) as u16,
+            };
+            (format!("ps-{h8}"), slot)
+        };
+        (instance, 18000 + slot, 20000 + slot * 200)
+    }
+
+    fn apply_to_command(&self, command: &mut Command) {
+        if let Some(t) = self.ticket {
+            command.env("PEERSWARM_RESOURCE_TICKET", t.to_string());
+        }
+        if !self.locks_held.is_empty() {
+            let csv = self.locks_held.join(",");
+            command.env("PEERSWARM_LOCKS_HELD", &csv);
+            command.env("CUTEAFD_HW_LOCKS_HELD", &csv);
+        }
+        command.env("PEERSWARM_SPARK_HOSTS", self.spark_hosts.join(","));
+        let gpu_devs: Vec<String> = self.gpu_devices.iter().map(u32::to_string).collect();
+        let gpu_locks: Vec<String> = self.gpu_devices.iter().map(|g| format!("gpu{g}")).collect();
+        command.env("PEERSWARM_GPU_DEVICES", gpu_devs.join(","));
+        command.env("PEERSWARM_GPU_LOCKS", gpu_locks.join(","));
+    }
+}
 
 /// The union of every entry's locks, in canonical order.
 fn run_locks(entries: &[Entry]) -> Vec<&'static str> {
@@ -869,9 +1091,84 @@ fn print_locks_line(entries: &[Entry]) -> String {
     run_locks(entries).iter().map(|lock| lock.trim_end_matches(".lock")).collect::<Vec<_>>().join(",")
 }
 
-/// Locks `entries` need beyond an enclosing hwlock hold.
+/// Locks `entries` need beyond an enclosing PeerSwarm/hwlock hold.
+///
+/// Accepts concrete Spark locks (`ostrich.lock`, `dodo.lock`, `emu.lock`,
+/// `kiwi.lock`, ...) matching every requested Spark host as well as legacy
+/// `sparks.lock` covering `ostrich..kiwi`. Never infers full 4-Spark ownership
+/// from a partial concrete grant.
 fn uncovered_locks(entries: &[Entry], held: &[String]) -> Vec<&'static str> {
-    run_locks(entries).into_iter().filter(|lock| !held.iter().any(|h| h == lock)).collect()
+    let has = |lock: &str| held.iter().any(|h| h == lock);
+    let mut missing: Vec<&'static str> = Vec::new();
+    let mut push_unique = |lock: &'static str| {
+        if !missing.contains(&lock) {
+            missing.push(lock);
+        }
+    };
+
+    let mut pool_hosts: Vec<&'static str> = Vec::new();
+    let mut gpus: Vec<u32> = Vec::new();
+    let mut dedicated_hosts: Vec<&'static str> = Vec::new();
+    let held_gpus: Vec<u32> = [0u32, 1u32].into_iter()
+        .filter(|g| has(&format!("gpu{g}.lock")))
+        .collect();
+    for entry in entries {
+        let entry_gpus: Vec<u32> = match entry.gpus.as_deref() {
+            Some([0]) if !entry.set.contains_key("COORDINATOR_GPUS") && held_gpus.len() == 1 => {
+                // Adopt the single leased GPU (e.g. `gpu:1` granting `gpu1`) when
+                // the entry did not explicitly pin COORDINATOR_GPUS.
+                vec![held_gpus[0]]
+            }
+            Some(list) => list.to_vec(),
+            None if !entry.set.contains_key("COORDINATOR_GPUS") && held_gpus.len() == 1 => {
+                vec![held_gpus[0]]
+            }
+            None => vec![0],
+        };
+        for gpu in entry_gpus {
+            if !gpus.contains(&gpu) {
+                gpus.push(gpu);
+            }
+        }
+        for host in entry.sparks.as_deref().unwrap_or(&[]) {
+            if let Some(&canonical) = LEGACY_SPARK_HOSTS.iter().find(|&&h| h == host.as_str()) {
+                if !pool_hosts.contains(&canonical) {
+                    pool_hosts.push(canonical);
+                }
+            } else if let Some(lock) = concrete_spark_lock(host) {
+                if !dedicated_hosts.contains(&lock) {
+                    dedicated_hosts.push(lock);
+                }
+            }
+        }
+    }
+
+    if !pool_hosts.is_empty() && !has("sparks.lock") {
+        let missing_concrete: Vec<&'static str> = pool_hosts.iter()
+            .filter_map(|h| concrete_spark_lock(h))
+            .filter(|lock| !has(lock))
+            .collect();
+        if !missing_concrete.is_empty() {
+            if missing_concrete.len() == pool_hosts.len() {
+                push_unique("sparks.lock");
+            } else {
+                for lock in missing_concrete {
+                    push_unique(lock);
+                }
+            }
+        }
+    }
+    for (gpu, lock) in [(0, "gpu0.lock"), (1, "gpu1.lock")] {
+        if gpus.contains(&gpu) && !has(lock) {
+            push_unique(lock);
+        }
+    }
+    for lock in dedicated_hosts {
+        if !has(lock) {
+            push_unique(lock);
+        }
+    }
+    missing
 }
 
 /// A nested `hwlock.py` hold names its locks in CUTEAFD_HW_LOCKS_HELD. An inner
@@ -951,6 +1248,7 @@ struct PsLease {
     child: Child,
     _ready_dir: tempfile::TempDir,
     refs: HashMap<&'static str, usize>,
+    grant: Option<LeaseEnv>,
 }
 
 impl PsLease {
@@ -1030,8 +1328,68 @@ impl Locks {
         }
     }
 
+    /// Takes locks for `entry`, honoring concrete Spark locks in an enclosing
+    /// PeerSwarm lease without requiring literal `"sparks"`.
+    fn take_for_entry(&mut self, entry: &Entry, wait: bool, cancelled: &dyn Fn() -> Option<i32>) -> Result<bool> {
+        let wait_secs = ["CUTEAFD_SMOKE_LOCK_WAIT_S", "CUTEAFD_HW_LOCK_WAIT_S"].iter()
+            .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse().ok())).unwrap_or(21600u64);
+        let ps = self.ps.clone();
+        self.take_for_entry_in(entry, wait, wait_secs, cancelled, ps.as_ref(),
+            &flock_dir(), &parent_locks())
+    }
+
+    /// Resolve the active serving `LeaseEnv` covering `entry`, preferring an
+    /// enclosing PeerSwarm lease env and falling back to the `PsLease` acquired
+    /// directly by `smoke`.
+    fn lease_env_for(&self, entry: &Entry) -> Option<LeaseEnv> {
+        if let Some(parent_env) = LeaseEnv::from_env() {
+            return Some(parent_env);
+        }
+        let names = locks_for(entry);
+        let matching: Vec<&LeaseEnv> = self.ps_leases.iter()
+            .filter(|lease| names.iter().any(|n| lease.refs.contains_key(n)))
+            .filter_map(|lease| lease.grant.as_ref())
+            .collect();
+        if matching.is_empty() {
+            return None;
+        }
+        let mut merged = LeaseEnv { ticket: matching[0].ticket, ..LeaseEnv::default() };
+        for g in matching {
+            if merged.ticket.is_none() { merged.ticket = g.ticket; }
+            for l in &g.locks_held {
+                if !merged.locks_held.contains(l) { merged.locks_held.push(l.clone()); }
+            }
+            for h in &g.spark_hosts {
+                if !merged.spark_hosts.contains(h) { merged.spark_hosts.push(h.clone()); }
+            }
+            for d in &g.gpu_devices {
+                if !merged.gpu_devices.contains(d) { merged.gpu_devices.push(*d); }
+            }
+        }
+        Some(merged)
+    }
+
+    fn take_for_entry_in(
+        &mut self, entry: &Entry, wait: bool, wait_secs: u64,
+        cancelled: &dyn Fn() -> Option<i32>, ps: Option<&(PathBuf, PathBuf)>,
+        dir: &Path, parent: &[String],
+    ) -> Result<bool> {
+        let names = locks_for(entry);
+        if !parent.is_empty() {
+            self.check_alive()?;
+            let missing = uncovered_locks(std::slice::from_ref(entry), parent);
+            if !missing.is_empty() {
+                bail!("nested resource lock: enclosing hold does not cover {missing:?}");
+            }
+            self.acquire_refs(&names);
+            return Ok(true);
+        }
+        self.take_in(&names, wait, wait_secs, cancelled, ps, dir, parent)
+    }
+
     /// Takes names through PeerSwarm whenever configured, even with an entry
     /// already running. A zero-wait request still goes through the FIFO queue.
+    #[cfg(test)]
     fn take(&mut self, names: &[&'static str], wait: bool, cancelled: &dyn Fn() -> Option<i32>) -> Result<bool> {
         let wait_secs = ["CUTEAFD_SMOKE_LOCK_WAIT_S", "CUTEAFD_HW_LOCK_WAIT_S"].iter()
             .find_map(|k| std::env::var(k).ok().and_then(|s| s.parse().ok())).unwrap_or(21600u64);
@@ -1077,7 +1435,7 @@ impl Locks {
                 .arg(&ready_file).process_group(0).stderr(Stdio::from(stderr)).spawn()
                 .with_context(|| format!("spawning {} resource hold", ps_bin.display()))?;
             let mut lease = PsLease { child, _ready_dir: ready_dir,
-                refs: wanted.iter().map(|&name| (name, 0)).collect() };
+                refs: wanted.iter().map(|&name| (name, 0)).collect(), grant: None };
             let deadline = Instant::now() + Duration::from_secs(wait_secs.saturating_add(5));
             loop {
                 if let Some(sig) = cancelled() {
@@ -1092,6 +1450,11 @@ impl Locks {
                     bail!("peerswarm resource hold for {lock_csv} exited early ({status}){}", lease.stderr_detail());
                 }
                 if ready_file.is_file() {
+                    if let Ok(raw) = std::fs::read_to_string(&ready_file) {
+                        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                            lease.grant = LeaseEnv::from_ready_json(&val);
+                        }
+                    }
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -1437,7 +1800,8 @@ pub fn run(args: SmokeArgs) -> Result<()> {
                 if running.is_empty() {
                     eprintln!("{}: waiting in line for {needed:?}", entry.name);
                 }
-                if locks.take(&needed, running.is_empty(), &|| inflight.cancelled())? {
+                if locks.take_for_entry(&entry, running.is_empty(), &|| inflight.cancelled())? {
+                    let lease_env = locks.lease_env_for(&entry);
                     queue.remove(index);
                     running.push(entry.clone());
                     started_one = true;
@@ -1448,7 +1812,7 @@ pub fn run(args: SmokeArgs) -> Result<()> {
                     let inflight = inflight.clone();
                     std::thread::spawn(move || {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-                            run_entry(&entry, &repo, &out_root, &configs, &logs, &profile, &build, parallel, &inflight)))
+                            run_entry(&entry, &repo, &out_root, &configs, &logs, &profile, &build, parallel, &inflight, lease_env.as_ref())))
                         {
                             Ok(outcome) => { let _ = tx.send((entry.name.clone(), outcome)); }
                             Err(_) => {
@@ -1611,15 +1975,124 @@ fn ensure_key_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A config for the entry: the base file plus the entry's keys (later lines win).
-fn write_config(entry: &Entry, repo: &Path, configs: &Path, parallel: bool) -> Result<PathBuf> {
+#[cfg(test)]
+fn managed_launch_defaults_from_env() -> Option<(String, u16, u16)> {
+    LeaseEnv::from_env().map(|env| env.launch_defaults())
+}
+
+fn managed_parallel_instance(derived_instance: &str, entry_name: &str) -> String {
+    let clean: String = entry_name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .collect();
+    let candidate = format!("{derived_instance}-{clean}");
+    if candidate.len() <= 41 {
+        return candidate;
+    }
+    let digest = {
+        use sha2::Digest;
+        sha2::Sha256::digest(entry_name.as_bytes())
+    };
+    let suffix = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
+    let prefix_max = 41usize.saturating_sub(derived_instance.len() + 2 + suffix.len());
+    if prefix_max > 0 {
+        let prefix: String = clean.chars().take(prefix_max).collect();
+        let trimmed = prefix.trim_end_matches(['-', '_', '.']);
+        if !trimmed.is_empty() {
+            return format!("{derived_instance}-{trimmed}-{suffix}");
+        }
+    }
+    format!("{derived_instance}-{suffix}")
+}
+
+fn parallel_entry_subslot(entry: &Entry) -> u16 {
+    match entry.gpus.as_deref() {
+        Some([gpu, ..]) if *gpu > 0 => (*gpu).min(7) as u16,
+        _ => 0,
+    }
+}
+
+fn write_config_with_lease(
+    entry: &Entry,
+    repo: &Path,
+    configs: &Path,
+    parallel: bool,
+    lease_env: Option<&LeaseEnv>,
+) -> Result<PathBuf> {
+    let managed_defaults = lease_env.map(LeaseEnv::launch_defaults);
+    let leased_gpus = lease_env.map(|l| l.gpu_devices.as_slice());
+    write_config_inner(entry, repo, configs, parallel, managed_defaults, leased_gpus)
+}
+
+#[cfg(test)]
+fn write_config_with_defaults(
+    entry: &Entry,
+    repo: &Path,
+    configs: &Path,
+    parallel: bool,
+    managed_defaults: Option<(String, u16, u16)>,
+) -> Result<PathBuf> {
+    write_config_inner(entry, repo, configs, parallel, managed_defaults, None)
+}
+
+fn write_config_inner(
+    entry: &Entry,
+    repo: &Path,
+    configs: &Path,
+    parallel: bool,
+    managed_defaults: Option<(String, u16, u16)>,
+    leased_gpus: Option<&[u32]>,
+) -> Result<PathBuf> {
     let base = entry.config.as_ref().map(|c| repo.join(c)).unwrap_or_else(|| repo.join("cuteafd.config"));
     let mut text = std::fs::read_to_string(&base).with_context(|| format!("{}", base.display()))?;
+    let base_map = read_config(&base).unwrap_or_default();
     text.push_str(&format!("\n# bench smoke entry {}\n", entry.name));
     let mut set = entry.set.clone();
     // Smoke drives the run through /v1/bench, which the launcher serves only on request.
     set.insert("ENABLE_BENCH".into(), "on".into());
-    if parallel && entry.family.as_deref() != Some("deepseek_v41") {
+    // Decide operator-pinned INSTANCE strictly from base config and entry.set,
+    // before any auto-inserted parallel container name.
+    let operator_pinned_instance = base_map.get("INSTANCE").is_some_and(|v| !v.is_empty())
+        || entry.set.get("INSTANCE").is_some_and(|v| !v.is_empty());
+    if let Some((derived_instance, derived_api_port, derived_expert_port)) = managed_defaults {
+        if !operator_pinned_instance {
+            if parallel && entry.family.as_deref() != Some("deepseek_v41") {
+                set.insert("INSTANCE".into(), managed_parallel_instance(&derived_instance, &entry.name));
+            } else {
+                set.insert("INSTANCE".into(), derived_instance);
+            }
+        }
+        let sub = if parallel { parallel_entry_subslot(entry) } else { 0 };
+        let api_port = if sub == 0 { derived_api_port } else { derived_api_port + 200 };
+        let expert_port = if sub == 0 { derived_expert_port } else { derived_expert_port + 20 };
+        // Always separate default ports (:8000 / 19441) under managed leases even when INSTANCE is explicit.
+        let base_addr = base_map.get("ADDR").map(String::as_str).unwrap_or("");
+        let base_addr_default = base_addr.is_empty() || base_addr.ends_with(":8000");
+        if !entry.set.contains_key("ADDR") && base_addr_default {
+            let default_host = if entry.family.as_deref() == Some("ergo") { "127.0.0.1" } else { "0.0.0.0" };
+            let host = base_addr.rsplit_once(':').map(|(h, _)| h).filter(|h| !h.is_empty()).unwrap_or(default_host);
+            set.insert("ADDR".into(), format!("{host}:{api_port}"));
+        }
+        let base_ep = base_map.get("EXPERT_PORT").map(String::as_str).unwrap_or("");
+        let base_ep_default = base_ep.is_empty() || base_ep == "19441";
+        if !entry.set.contains_key("EXPERT_PORT") && base_ep_default {
+            set.insert("EXPERT_PORT".into(), expert_port.to_string());
+        }
+        // Adopt leased GPU(s) (e.g. `gpu:1` granting `gpu1`) when neither base config
+        // nor entry.set explicitly pinned COORDINATOR_GPUS.
+        let base_has_coord = base_map.get("COORDINATOR_GPUS").is_some_and(|v| !v.is_empty());
+        if !base_has_coord && !entry.set.contains_key("COORDINATOR_GPUS") {
+            if let Some(gpus) = leased_gpus.filter(|g| !g.is_empty()) {
+                let chosen: Vec<String> = match entry.gpus.as_deref() {
+                    Some(eg) if !eg.is_empty() && eg.iter().all(|g| gpus.contains(g)) => {
+                        eg.iter().map(u32::to_string).collect()
+                    }
+                    Some(eg) if eg.len() > 1 => gpus.iter().take(eg.len()).map(u32::to_string).collect(),
+                    _ => vec![gpus[0].to_string()],
+                };
+                set.insert("COORDINATOR_GPUS".into(), chosen.join(","));
+            }
+        }
+    } else if parallel && entry.family.as_deref() != Some("deepseek_v41") {
         // Distinct coordinator containers for launches side by side.
         set.entry("INSTANCE".into()).or_insert_with(|| entry.name.clone());
     }
@@ -1632,6 +2105,13 @@ fn write_config(entry: &Entry, repo: &Path, configs: &Path, parallel: bool) -> R
     let path = configs.join(format!("{}.config", entry.name));
     std::fs::write(&path, text)?;
     Ok(path)
+}
+
+/// A config for the entry: the base file plus the entry's keys (later lines win).
+#[cfg(test)]
+fn write_config(entry: &Entry, repo: &Path, configs: &Path, parallel: bool) -> Result<PathBuf> {
+    let env = LeaseEnv::from_env();
+    write_config_with_lease(entry, repo, configs, parallel, env.as_ref())
 }
 
 /// The path of an open log file (Linux: through /proc).
@@ -1666,16 +2146,55 @@ fn teardown_tool(program: &Path, args: &[&str], seconds: u64, deadline: Option<I
     command
 }
 
-fn worker_hosts(config: &HashMap<String, String>) -> impl Iterator<Item = &String> {
-    let count: usize = config.get("SPARK_COUNT").and_then(|v| v.parse().ok()).unwrap_or(0);
-    (0..count).filter_map(|rank| config.get(&format!("SPARK_{rank}_HOST")))
+fn leased_sparks_from_env() -> Option<Vec<String>> {
+    LeaseEnv::from_env().map(|env| env.spark_hosts)
+}
+
+fn worker_hosts_with_lease(config: &HashMap<String, String>, leased: Option<&[String]>) -> Vec<String> {
+    let count: Option<usize> = config.get("SPARK_COUNT").and_then(|v| v.parse().ok());
+    let raw_hosts: Vec<String> = if let Some(csv) = config.get("SPARK_HOSTS").filter(|v| !v.trim().is_empty()) {
+        let mut hosts: Vec<String> = csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        if let Some(c) = count {
+            hosts.truncate(c);
+        }
+        hosts
+    } else {
+        let n = count.unwrap_or(0);
+        (0..n).filter_map(|rank| config.get(&format!("SPARK_{rank}_HOST")).cloned()).collect()
+    };
+    let Some(leased_hosts) = leased else {
+        return raw_hosts;
+    };
+    if leased_hosts.is_empty() || count == Some(0) || config.get("EXPERT_BACKEND").map(String::as_str) == Some("local") {
+        return Vec::new();
+    }
+    if config.get("SPARK_HOSTS").is_some_and(|v| !v.trim().is_empty()) {
+        return raw_hosts.into_iter().filter(|h| leased_hosts.iter().any(|l| l == h)).collect();
+    }
+    let want_n = count.unwrap_or_else(|| {
+        let has_any_cfg_host = (0..8).any(|r| config.get(&format!("SPARK_{r}_HOST")).is_some_and(|v| !v.is_empty()));
+        if has_any_cfg_host { leased_hosts.len() } else { 0 }
+    }).min(leased_hosts.len());
+    let all_cfg_leased = want_n > 0 && raw_hosts.len() >= want_n
+        && raw_hosts[..want_n].iter().all(|h| leased_hosts.iter().any(|l| l == h));
+    if all_cfg_leased {
+        raw_hosts[..want_n].to_vec()
+    } else {
+        leased_hosts[..want_n].to_vec()
+    }
+}
+
+#[cfg(test)]
+fn worker_hosts(config: &HashMap<String, String>) -> Vec<String> {
+    let leased = leased_sparks_from_env();
+    worker_hosts_with_lease(config, leased.as_deref())
 }
 
 /// Rotate before launch, never during teardown: a cancellation can repeat teardown
 /// and the second attempt must not erase a complete log from the first one.
-fn rotate_worker_logs(base: &Path, config: &HashMap<String, String>) -> Result<()> {
+fn rotate_worker_logs_with_lease(base: &Path, config: &HashMap<String, String>, leased: Option<&[String]>) -> Result<()> {
     let generation = uuid::Uuid::new_v4().simple();
-    for host in worker_hosts(config) {
+    for host in worker_hosts_with_lease(config, leased) {
         let path = base.with_extension(format!("{host}.log"));
         // Archive even when the preceding run produced no complete log.
         for suffix in ["previous", "partial-1", "partial-2"] {
@@ -1692,6 +2211,12 @@ fn rotate_worker_logs(base: &Path, config: &HashMap<String, String>) -> Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn rotate_worker_logs(base: &Path, config: &HashMap<String, String>) -> Result<()> {
+    let leased = leased_sparks_from_env();
+    rotate_worker_logs_with_lease(base, config, leased.as_deref())
 }
 
 /// A transient SSH failure or an empty Docker response is recoverable only
@@ -1735,13 +2260,93 @@ fn collect_worker_log(path: &Path, deadline: Option<Instant>, logs: impl Fn() ->
 /// Removes the entry's coordinator and expert containers; the Spark workers in
 /// parallel with the coordinator. `cancelled` bounds every step (see
 /// [`CANCEL_TEARDOWN_S`]), including a graceful stop's own timeout.
-fn teardown(name: &str, config: &HashMap<String, String>, log: &mut File, tools: &Tools, cancelled: bool) -> Result<()> {
-    teardown_until(name, config, log, tools,
-        cancelled.then(|| Instant::now() + Duration::from_secs(CANCEL_TEARDOWN_S)))
+fn teardown_with_lease(
+    name: &str,
+    config: &HashMap<String, String>,
+    log: &mut File,
+    tools: &Tools,
+    cancelled: bool,
+    lease_env: Option<&LeaseEnv>,
+) -> Result<()> {
+    teardown_until_with_lease(
+        name,
+        config,
+        log,
+        tools,
+        cancelled.then(|| Instant::now() + Duration::from_secs(CANCEL_TEARDOWN_S)),
+        lease_env,
+    )
 }
 
+#[cfg(test)]
+fn teardown(name: &str, config: &HashMap<String, String>, log: &mut File, tools: &Tools, cancelled: bool) -> Result<()> {
+    teardown_with_lease(name, config, log, tools, cancelled, None)
+}
+
+#[cfg(test)]
 fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, tools: &Tools,
     deadline: Option<Instant>) -> Result<()> {
+    teardown_until_with_lease(name, config, log, tools, deadline, None)
+}
+
+/// Under a managed lease, refuse to stop/remove a local coordinator container
+/// whose `io.peerswarm.ticket_seq` / `io.peerswarm.gpu_devices` labels prove it
+/// belongs to another lease outside our exclusively leased GPUs.
+fn coordinator_owned_by_lease(
+    coordinator: &str,
+    lease: &LeaseEnv,
+    tools: &Tools,
+    deadline: Option<Instant>,
+) -> bool {
+    let out = teardown_tool(
+        &tools.docker,
+        &[
+            "inspect", "-f",
+            "{{index .Config.Labels \"io.peerswarm.ticket_seq\"}}|{{index .Config.Labels \"io.peerswarm.gpu_devices\"}}",
+            coordinator,
+        ],
+        INSPECT_S,
+        deadline,
+    ).stderr(Stdio::null()).output();
+    let Ok(output) = out else { return true; };
+    if !output.status.success() {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let trimmed = text.trim();
+    let Some((raw_ticket, raw_gpus)) = trimmed.split_once('|') else {
+        return true;
+    };
+    fn clean(s: &str) -> &str {
+        let t = s.trim();
+        if t.is_empty() || t == "<no value>" { "" } else { t }
+    }
+    let label_ticket = clean(raw_ticket);
+    let label_gpus = clean(raw_gpus);
+    if !label_ticket.is_empty() && lease.ticket.is_some_and(|t| label_ticket == t.to_string()) {
+        return true;
+    }
+    if !label_gpus.is_empty() {
+        let mut parsed_any = false;
+        let mut all_leased = true;
+        for tok in label_gpus.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Ok(g) = tok.parse::<u32>() else { all_leased = false; break; };
+            parsed_any = true;
+            if !lease.gpu_devices.contains(&g) {
+                all_leased = false;
+                break;
+            }
+        }
+        return parsed_any && all_leased;
+    }
+    if !label_ticket.is_empty() {
+        return false;
+    }
+    true
+}
+
+fn teardown_until_with_lease(name: &str, config: &HashMap<String, String>, log: &mut File, tools: &Tools,
+    deadline: Option<Instant>, lease_env: Option<&LeaseEnv>) -> Result<()> {
     let stop_timeout = deadline.map(|_| STOP_S);
     let instance = config.get("INSTANCE").filter(|v| !v.is_empty());
     let coordinator = match instance {
@@ -1760,11 +2365,15 @@ fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, 
     let seen = marker_generation(&marker);
     let failures = Mutex::new(Vec::<Value>::new());
     let log_warnings = Mutex::new(Vec::new());
+    let env_lease = if lease_env.is_none() { LeaseEnv::from_env() } else { None };
+    let active_lease = lease_env.or(env_lease.as_ref());
+    let effective_leased = active_lease.map(|l| l.spark_hosts.as_slice());
     std::thread::scope(|scope| {
-        for host in worker_hosts(config) {
+        for host in worker_hosts_with_lease(config, effective_leased) {
             let log_warnings = &log_warnings;
             let (base, port, ssh, failures) = (&base, &port, &ssh, &failures);
             scope.spawn(move || {
+                let host = host.as_str();
                 let worker = format!("cuteafd-spark-expert-{host}-{port}");
                 let capture = base.as_ref().context("entry log path unavailable").and_then(|p| {
                     collect_worker_log(&p.with_extension(format!("{host}.log")), deadline,
@@ -1782,6 +2391,16 @@ fn teardown_until(name: &str, config: &HashMap<String, String>, log: &mut File, 
                         "error": format!("removal unconfirmed: {removed:?}; verification: {absent:?}")}));
                 }
             });
+        }
+        // Under a managed lease, never remove a coordinator owned by another lease (B1).
+        if let Some(lease) = active_lease {
+            if !coordinator_owned_by_lease(&coordinator, lease, tools, deadline) {
+                log_warnings.lock().unwrap().push(format!(
+                    "refusing to remove foreign-lease coordinator {coordinator} (lease ticket {:?}, gpus {:?})",
+                    lease.ticket, lease.gpu_devices
+                ));
+                return;
+            }
         }
         // A launcher that labels its coordinator cuteafd.graceful-stop=1 (a process
         // that writes output at exit, e.g. under a profiler) gets `docker stop`, with
@@ -1949,7 +2568,13 @@ fn prune_marker(marker: &Path, absent: &BTreeSet<(String, String)>, probed: Opti
 /// Spark it may select, a superset of the planner's pick. The same rule as
 /// run-family.sh's marker_launch_hosts (dense Qwen and LFM3 are RTX-only);
 /// SPARK_COUNT and SPARK_HOSTS from the environment win, as in the launcher.
-fn launch_hosts(config: &HashMap<String, String>, family: Option<&str>) -> BTreeSet<String> {
+/// Under a managed serving lease, applies the same lease host substitution as
+/// the launcher while keeping `raptor` and superset semantics.
+fn launch_hosts_with_lease(
+    config: &HashMap<String, String>,
+    family: Option<&str>,
+    leased: Option<&[String]>,
+) -> BTreeSet<String> {
     let get = |key: &str| {
         matches!(key, "SPARK_COUNT" | "SPARK_HOSTS").then(|| std::env::var(key).ok()).flatten()
             .or_else(|| config.get(key).cloned()).filter(|value| !value.is_empty())
@@ -1958,15 +2583,46 @@ fn launch_hosts(config: &HashMap<String, String>, family: Option<&str>) -> BTree
     if get("EXPERT_BACKEND").as_deref() == Some("local") || matches!(family, Some("qwen3_5" | "lfm3")) {
         return hosts;
     }
-    let mut listed: Vec<String> = match get("SPARK_HOSTS") {
+    let explicit_spark_hosts = get("SPARK_HOSTS");
+    let count: Option<usize> = get("SPARK_COUNT")
+        .filter(|c| c.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|c| c.parse().ok());
+    let mut listed: Vec<String> = match &explicit_spark_hosts {
         Some(csv) => csv.split(',').filter(|host| !host.is_empty()).map(String::from).collect(),
         None => (0..8).map_while(|rank| get(&format!("SPARK_{rank}_HOST"))).collect(),
     };
-    if let Some(count) = get("SPARK_COUNT").filter(|c| c.bytes().all(|b| b.is_ascii_digit())).and_then(|c| c.parse().ok()) {
-        listed.truncate(count);
+    if let Some(c) = count {
+        listed.truncate(c);
     }
-    hosts.extend(listed);
+    let Some(leased_hosts) = leased else {
+        hosts.extend(listed);
+        return hosts;
+    };
+    if leased_hosts.is_empty() || count == Some(0) {
+        return hosts;
+    }
+    if explicit_spark_hosts.is_some() {
+        hosts.extend(listed.into_iter().filter(|h| leased_hosts.iter().any(|l| l == h)));
+        return hosts;
+    }
+    let want_n = count.unwrap_or_else(|| {
+        if listed.is_empty() { 0 } else { leased_hosts.len() }
+    }).min(leased_hosts.len());
+    let all_cfg_leased = want_n > 0
+        && listed.len() >= want_n
+        && listed[..want_n].iter().all(|h| leased_hosts.iter().any(|l| l == h));
+    if all_cfg_leased {
+        hosts.extend(listed.into_iter().take(want_n));
+    } else {
+        hosts.extend(leased_hosts.iter().take(want_n).cloned());
+    }
     hosts
+}
+
+#[cfg(test)]
+fn launch_hosts(config: &HashMap<String, String>, family: Option<&str>) -> BTreeSet<String> {
+    let leased = leased_sparks_from_env();
+    launch_hosts_with_lease(config, family, leased.as_deref())
 }
 
 /// Launch preflight over every instance's unconfirmed-teardown marker. Each
@@ -2041,7 +2697,7 @@ fn worker_teardown_script(worker: &str, stop_timeout: Option<u64>) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: &Path, profile: &str, build: &str,
-    parallel: bool, inflight: &Arc<Inflight>) -> Outcome {
+    parallel: bool, inflight: &Arc<Inflight>, lease_env: Option<&LeaseEnv>) -> Outcome {
     let started = Instant::now();
     let mut outcome = Outcome { key: entry.key(), build: build.to_string(), status: "failed".into(),
         finished: String::new(), ..Outcome::default() };
@@ -2075,15 +2731,23 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
             None => Ok(()),
         }
     };
+    let mut written_coord_name = coordinator_name(entry, parallel);
     let result = (|| -> Result<Option<Report>> {
-        let config_path = write_config(entry, repo, configs, parallel)?;
+        let config_path = write_config_with_lease(entry, repo, configs, parallel, lease_env)?;
         let config = read_config(&config_path)?;
-        check_cleanup_markers(&inflight.tools, &launch_hosts(&config, entry.family.as_deref()))?;
-        rotate_worker_logs(&log_path, &config)?;
+        if let Some(inst) = config.get("INSTANCE").filter(|v| !v.is_empty()) {
+            written_coord_name = format!("cuteafd-coordinator-{inst}");
+        }
+        let effective_leased = lease_env.map(|l| l.spark_hosts.clone()).or_else(leased_sparks_from_env);
+        check_cleanup_markers(&inflight.tools, &launch_hosts_with_lease(&config, entry.family.as_deref(), effective_leased.as_deref()))?;
+        rotate_worker_logs_with_lease(&log_path, &config, effective_leased.as_deref())?;
         let port = entry.port(&config);
         let mut command = Command::new(repo.join("run.sh"));
         command.arg("--config").arg(&config_path).arg("--restart").args(entry.run_args.clone().unwrap_or_default())
             .current_dir(repo).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
+        if let Some(lease) = lease_env {
+            lease.apply_to_command(&mut command);
+        }
         let url = format!("http://127.0.0.1:{port}");
         if let Some(hook) = &entry.prelaunch {
             let checked = (|| -> Result<()> {
@@ -2105,7 +2769,7 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
             }
         }
         // Registered before it starts: a cancellation tears down what it launches.
-        inflight.launch(&entry.name, &mut command, &config_path, &log_path)?;
+        inflight.launch(&entry.name, &mut command, &config_path, &log_path, lease_env.cloned())?;
         launcher_started = true;
         let timeout = Duration::from_secs(entry.timeout_s.unwrap_or(900));
         // run.sh waits for readiness itself; poll /health too in case it returns early.
@@ -2262,7 +2926,7 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
     // A window still open (its close failed, or the sweep stopped between the
     // two) gets one more close while the server is still up.
     if launcher_started && window_open.get() {
-        if let Ok(config_path) = write_config(entry, repo, configs, parallel) {
+        if let Ok(config_path) = write_config_with_lease(entry, repo, configs, parallel, lease_env) {
             let url = format!("http://127.0.0.1:{}", read_config(&config_path).map(|c| entry.port(&c)).unwrap_or(8000));
             if let Err(error) = close_window(&url, &config_path) {
                 let _ = writeln!(log, "warning: window close before teardown failed: {error:#}");
@@ -2293,7 +2957,7 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
         Ok(None) => {
             outcome.status = if outcome.error.is_some() { "failed" } else { "done" }.into();
             outcome.code_tok_s = outcome.sweep.as_ref().and_then(|s| s.rate(1, "levels"));
-            let running = tool(&inflight.tools.docker, &["inspect", "-f", "{{.State.Running}}", &coordinator_name(entry, parallel)], Some(INSPECT_S))
+            let running = tool(&inflight.tools.docker, &["inspect", "-f", "{{.State.Running}}", &written_coord_name], Some(INSPECT_S))
                 .output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true");
             if running == Some(false) {
                 outcome.error = Some("the server exited during or after the run (see its coordinator log)".into());
@@ -2323,7 +2987,7 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
             outcome.build = build.to_string();
             let _ = writeln!(log, "server build {}", report.server.build.label());
             // A server that died after finishing the run still fails the entry's serving check.
-            let running = tool(&inflight.tools.docker, &["inspect", "-f", "{{.State.Running}}", &coordinator_name(entry, parallel)], Some(INSPECT_S))
+            let running = tool(&inflight.tools.docker, &["inspect", "-f", "{{.State.Running}}", &written_coord_name], Some(INSPECT_S))
                 .output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true");
             if running == Some(false) {
                 outcome.error = Some("the server exited during or after the run (see its coordinator log)".into());
@@ -2336,7 +3000,7 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
             // Only collect serving diagnostics after this entry launched containers
             // (not on a cancellation: the bounded teardown collects the logs).
             if launcher_started && inflight.cancelled().is_none() {
-                let tail = tool(&inflight.tools.docker, &["logs", "--tail", "40", &coordinator_name(entry, parallel)], Some(LOGS_S)).output();
+                let tail = tool(&inflight.tools.docker, &["logs", "--tail", "40", &written_coord_name], Some(LOGS_S)).output();
                 if let Ok(tail) = tail {
                     let _ = log.write_all(&tail.stdout);
                     let _ = log.write_all(&tail.stderr);
@@ -2356,7 +3020,7 @@ fn run_entry(entry: &Entry, repo: &Path, out_root: &Path, configs: &Path, logs: 
     if launcher_started && inflight.cancelled().is_none() {
         inflight.stop_launcher(&entry.name);
         let cleaned = read_config(&configs.join(format!("{}.config", entry.name)))
-            .and_then(|config| teardown(&entry.name, &config, &mut log, &inflight.tools, true));
+            .and_then(|config| teardown_with_lease(&entry.name, &config, &mut log, &inflight.tools, true, lease_env));
         match cleaned {
             Ok(()) => inflight.finished(&entry.name),
             Err(error) => {
@@ -3021,7 +3685,7 @@ while True:
         inflight.register(&[signal_hook::consts::SIGUSR2]).unwrap();
         let worker = {
             let (entry, repo, configs, logs, inflight) = (entry.clone(), root.path().to_path_buf(), configs.clone(), logs.clone(), inflight.clone());
-            std::thread::spawn(move || run_entry(&entry, &repo, &repo, &configs, &logs, "smoke", "test", false, &inflight))
+            std::thread::spawn(move || run_entry(&entry, &repo, &repo, &configs, &logs, "smoke", "test", false, &inflight, None))
         };
         wait_until("launcher registered", || launcher_pid.exists() && inflight.launches.lock().unwrap().contains_key("cancel"));
         // A real signal through the installed handler, as systemd's stop sends one
@@ -3046,7 +3710,7 @@ while True:
         assert!(std::fs::read_to_string(logs.join("cancel.log")).unwrap().contains("teardown cancel (cuteafd-coordinator-cancel-test)"));
         // A cancelled registry refuses new launches and hooks.
         let mut command = Command::new("true");
-        assert!(inflight.launch("late", &mut command, &configs, &logs).unwrap_err().downcast_ref::<Cancelled>().is_some());
+        assert!(inflight.launch("late", &mut command, &configs, &logs, None).unwrap_err().downcast_ref::<Cancelled>().is_some());
         let hook = Hook { argv: vec!["true".into()], timeout_s: 2, required: false, cleanup: None, finish_timeout_s: None };
         assert!(HookChild::spawn(&hook, "http://127.0.0.1", &logs.join("x.log"), &logs.join("x.log"), "precheck", &inflight).is_err());
     }
@@ -3077,7 +3741,7 @@ while True:
             precheck: Some(Hook { argv: vec!["false".into()], timeout_s: 2, required: true,
                 cleanup: None, finish_timeout_s: None }), ..Entry::default() };
         let inflight = Arc::new(Inflight { tools: fake_tools(root.path(), &calls), ..Inflight::default() });
-        let outcome = run_entry(&entry, root.path(), root.path(), &configs, &logs, "smoke", "test", false, &inflight);
+        let outcome = run_entry(&entry, root.path(), root.path(), &configs, &logs, "smoke", "test", false, &inflight, None);
         ready.join().unwrap();
         // The scheduler releases an entry's locks only after run_entry returns.
         writeln!(File::options().append(true).open(&calls).unwrap(), "release").unwrap();
@@ -3110,7 +3774,7 @@ while True:
         let result = (|| -> Result<()> {
             let _locks = Release(calls.clone());
             let _cleanup = ServingCleanup(inflight.clone());
-            inflight.launch("error", &mut Command::new("sleep").arg("30"), &config, &log)?;
+            inflight.launch("error", &mut Command::new("sleep").arg("30"), &config, &log, None)?;
             bail!("scheduler failed");
         })();
         assert!(result.is_err());
@@ -3133,7 +3797,7 @@ while True:
         let inflight = Arc::new(Inflight { tools, ..Inflight::default() });
         let log_path = root.path().join("entry.log");
         let mut log = File::create(&log_path).unwrap();
-        inflight.launch("failed", &mut Command::new("true"), &config_path, &log_path).unwrap();
+        inflight.launch("failed", &mut Command::new("true"), &config_path, &log_path, None).unwrap();
         let error = teardown("failed", &config, &mut log, &inflight.tools, true).unwrap_err().to_string();
         assert!(error.contains("kiwi") && error.contains("cuteafd-spark-expert-kiwi-19441"), "{error}");
         let marker = cleanup_marker(&config, &inflight.tools.instances);
@@ -3509,7 +4173,7 @@ while True:
         // No run.sh exists: the hook failure must precede any spawn attempt. Fake tools keep
         // the cleanup-marker check off the host's real instances directory.
         let inflight = Arc::new(Inflight { tools: fake_tools(root.path(), &root.path().join("calls.log")), ..Inflight::default() });
-        let outcome = run_entry(&e, root.path(), root.path(), &configs, &logs, "smoke", "test", false, &inflight);
+        let outcome = run_entry(&e, root.path(), root.path(), &configs, &logs, "smoke", "test", false, &inflight, None);
         assert_eq!(outcome.status, "failed");
         assert!(outcome.error.unwrap().contains("prelaunch hook failed before launcher"));
         assert!(outcome.launch_s.is_none());
@@ -3639,6 +4303,233 @@ while True:
         let max = vec![entry("max", &[0, 1], &["ostrich", "rhea", "moa"], 8001)];
         assert_eq!(uncovered_locks(&max, &held(&["sparks", "gpu0"])).len(), 3);
         assert!(uncovered_locks(&max, &held(&["sparks", "gpu0", "gpu1", "rhea", "moa"])).is_empty());
+        // Concrete Spark locks matching requested hosts are accepted without literal "sparks".
+        assert!(uncovered_locks(&entries, &held(&["ostrich", "dodo", "emu", "gpu0"])).is_empty());
+        assert!(uncovered_locks(&max, &held(&["ostrich", "rhea", "moa", "gpu0", "gpu1"])).is_empty());
+        // Insufficient partial concrete grants MUST fail closed (never infer full 4-Spark ownership).
+        assert_eq!(uncovered_locks(&entries, &held(&["ostrich", "dodo", "gpu0"])), vec!["emu.lock"]);
+        let four = vec![entry("four", &[0], &["ostrich", "dodo", "emu", "kiwi"], 8002)];
+        assert_eq!(uncovered_locks(&four, &held(&["ostrich", "dodo", "emu", "gpu0"])), vec!["kiwi.lock"]);
+        assert!(uncovered_locks(&four, &held(&["ostrich", "dodo", "emu", "kiwi", "gpu0"])).is_empty());
+        // Locks::take_for_entry_in honors concrete parent grants and rejects partial grants without spawning peerswarm.
+        let dir = tempfile::tempdir().unwrap();
+        let mut locks = Locks::default();
+        assert!(locks.take_for_entry_in(&entries[0], false, 0, &|| None, None, dir.path(),
+            &held(&["ostrich", "dodo", "emu", "gpu0"])).unwrap());
+        let err = locks.take_for_entry_in(&entries[0], false, 0, &|| None, None, dir.path(),
+            &held(&["ostrich", "dodo", "gpu0"])).unwrap_err();
+        assert!(err.to_string().contains("emu.lock"), "{err:#}");
+        // worker_hosts honors SPARK_HOSTS alongside indexed SPARK_i_HOST keys and respects managed lease isolation.
+        let sh_cfg = HashMap::from([("SPARK_HOSTS".into(), "emu,kiwi".into()), ("SPARK_COUNT".into(), "2".into())]);
+        assert_eq!(worker_hosts_with_lease(&sh_cfg, None), vec!["emu".to_string(), "kiwi".to_string()]);
+        let default_cfg = HashMap::from([
+            ("SPARK_COUNT".into(), "2".into()),
+            ("SPARK_0_HOST".into(), "ostrich".into()),
+            ("SPARK_1_HOST".into(), "dodo".into()),
+        ]);
+        // GPU-only managed lease -> ZERO remote Spark hosts even if config names SPARK_0..1_HOST.
+        assert!(worker_hosts_with_lease(&default_cfg, Some(&[])).is_empty());
+        // Split-Spark managed lease (emu,kiwi) -> tears down ONLY emu,kiwi (never unleased ostrich,dodo!).
+        assert_eq!(
+            worker_hosts_with_lease(&default_cfg, Some(&["emu".into(), "kiwi".into()])),
+            vec!["emu".to_string(), "kiwi".to_string()]
+        );
+        // launch_hosts_with_lease mirrors launcher lease substitution while keeping raptor & superset semantics.
+        assert_eq!(
+            launch_hosts_with_lease(&default_cfg, Some("glm5_flash"), Some(&["emu".into(), "kiwi".into()])),
+            BTreeSet::from(["raptor".to_string(), "emu".to_string(), "kiwi".to_string()])
+        );
+        assert_eq!(
+            launch_hosts_with_lease(&default_cfg, Some("glm5_flash"), Some(&[])),
+            BTreeSet::from(["raptor".to_string()])
+        );
+        // locks_for / run_locks include kakapo and cassowary in canonical SERVING_LOCK_ORDER.
+        let seed_entry = entry("seed", &[0], &["kakapo", "cassowary"], 8004);
+        assert_eq!(locks_for(&seed_entry), vec!["gpu0.lock", "kakapo.lock", "cassowary.lock"]);
+        assert_eq!(run_locks(std::slice::from_ref(&seed_entry)), vec!["gpu0.lock", "kakapo.lock", "cassowary.lock"]);
+    }
+
+    #[test]
+    fn write_config_managed_parallel_and_ergo_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let configs = dir.path().join("configs");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&configs).unwrap();
+        std::fs::write(repo.join("stock.config"), "ADDR=0.0.0.0:8000\nEXPERT_PORT=19441\n").unwrap();
+        std::fs::write(repo.join("ergo.config"), "MODEL_ID=org/ergo\n").unwrap();
+
+        // 1. Two separate leases running the same parallel matrix entry get disjoint INSTANCE and ports.
+        let e0 = Entry {
+            name: "very-long-matrix-entry-name-that-exceeds-forty-one-chars".into(),
+            config: Some("stock.config".into()),
+            gpus: Some(vec![0]),
+            ..Entry::default()
+        };
+        let p_a = write_config_with_defaults(&e0, &repo, &configs, true, Some(("ps-t101".into(), 18101, 40200))).unwrap();
+        let m_a = read_config(&p_a).unwrap();
+        let p_b = write_config_with_defaults(&e0, &repo, &configs, true, Some(("ps-t102".into(), 18102, 40400))).unwrap();
+        let m_b = read_config(&p_b).unwrap();
+        assert!(m_a["INSTANCE"].starts_with("ps-t101-") && m_a["INSTANCE"].len() <= 41);
+        assert!(m_b["INSTANCE"].starts_with("ps-t102-") && m_b["INSTANCE"].len() <= 41);
+        assert_ne!(m_a["INSTANCE"], m_b["INSTANCE"]);
+        assert_eq!(m_a["ADDR"], "0.0.0.0:18101");
+        assert_eq!(m_b["ADDR"], "0.0.0.0:18102");
+        assert_eq!(m_a["EXPERT_PORT"], "40200");
+        assert_eq!(m_b["EXPERT_PORT"], "40400");
+
+        // 2. Two parallel entries (gpu0 vs gpu1) within ONE lease get distinct ports and instances.
+        let e1 = Entry {
+            name: "second-entry".into(),
+            config: Some("stock.config".into()),
+            gpus: Some(vec![1]),
+            ..Entry::default()
+        };
+        let p_a1 = write_config_with_defaults(&e1, &repo, &configs, true, Some(("ps-t101".into(), 18101, 40200))).unwrap();
+        let m_a1 = read_config(&p_a1).unwrap();
+        assert_eq!(m_a1["INSTANCE"], "ps-t101-second-entry");
+        assert_eq!(m_a1["ADDR"], "0.0.0.0:18301");
+        assert_eq!(m_a1["EXPERT_PORT"], "40220");
+
+        // 3. Ergo config with no ADDR defaults fallback host to 127.0.0.1 (never 0.0.0.0).
+        let e_ergo = Entry {
+            name: "ergo-card".into(),
+            family: Some("ergo".into()),
+            config: Some("ergo.config".into()),
+            gpus: Some(vec![0]),
+            ..Entry::default()
+        };
+        let p_ergo = write_config_with_defaults(&e_ergo, &repo, &configs, false, Some(("ps-t105".into(), 18105, 41000))).unwrap();
+        let m_ergo = read_config(&p_ergo).unwrap();
+        assert_eq!(m_ergo["ADDR"], "127.0.0.1:18105");
+        assert_eq!(m_ergo["EXPERT_PORT"], "41000");
+
+        // 4. Explicit INSTANCE still separates default :8000 / 19441 under managed leases (I2)
+        // and adopts leased gpu1 when COORDINATOR_GPUS is unset (I6).
+        std::fs::write(repo.join("named.config"), "INSTANCE=team-custom\nADDR=0.0.0.0:8000\nEXPERT_PORT=19441\n").unwrap();
+        let e_named = Entry {
+            name: "named-card".into(),
+            config: Some("named.config".into()),
+            gpus: Some(vec![0]),
+            ..Entry::default()
+        };
+        let lease_gpu1 = LeaseEnv {
+            ticket: Some(207),
+            locks_held: vec!["gpu1".into(), "kakapo".into()],
+            spark_hosts: vec![],
+            gpu_devices: vec![1],
+        };
+        let p_named = write_config_with_lease(&e_named, &repo, &configs, false, Some(&lease_gpu1)).unwrap();
+        let m_named = read_config(&p_named).unwrap();
+        assert_eq!(m_named["INSTANCE"], "team-custom");
+        assert_eq!(m_named["ADDR"], "0.0.0.0:18007");
+        assert_eq!(m_named["EXPERT_PORT"], "21400");
+        assert_eq!(m_named["COORDINATOR_GPUS"], "1");
+
+        // 5. Parallel entry with gpus=[1] under a 2-GPU lease preserves card 1 (does not clobber with 0).
+        let lease_both = LeaseEnv {
+            ticket: Some(208),
+            locks_held: vec!["gpu0".into(), "gpu1".into()],
+            spark_hosts: vec![],
+            gpu_devices: vec![0, 1],
+        };
+        let p_card1 = write_config_with_lease(&e1, &repo, &configs, true, Some(&lease_both)).unwrap();
+        let m_card1 = read_config(&p_card1).unwrap();
+        assert_eq!(m_card1["COORDINATOR_GPUS"], "1");
+
+        // 6. Explicit COORDINATOR_GPUS in entry.set is never silently overwritten.
+        let mut e_pinned = e_named.clone();
+        e_pinned.set.insert("COORDINATOR_GPUS".into(), "0".into());
+        let p_pinned = write_config_with_lease(&e_pinned, &repo, &configs, false, Some(&lease_gpu1)).unwrap();
+        assert_eq!(read_config(&p_pinned).unwrap()["COORDINATOR_GPUS"], "0");
+    }
+
+    #[test]
+    fn lease_env_ready_json_ignores_build_seed_and_propagates_to_run_entry() {
+        // B2 + B5 + I6: from_ready_json parses ticket_seq, pool_grants, gpu1, ignores kakapo build seed.
+        let ready = serde_json::json!({
+            "ticket_seq": 312,
+            "granted_locks": ["gpu1", "kakapo"],
+            "pool_grants": {"gpu": ["gpu1"]},
+        });
+        let lease = LeaseEnv::from_ready_json(&ready).unwrap();
+        assert_eq!(lease.ticket, Some(312));
+        assert_eq!(lease.gpu_devices, vec![1]);
+        assert!(lease.spark_hosts.is_empty(), "kakapo build slot must not become a serving Spark: {:?}", lease.spark_hosts);
+
+        // Explicit pool_grants.sparks includes concrete granted fabric Sparks.
+        let ready_sparks = serde_json::json!({
+            "ticket_seq": 313,
+            "granted_locks": ["gpu1", "emu", "kiwi"],
+            "pool_grants": {"gpu": ["gpu1"], "sparks": ["emu", "kiwi"]},
+        });
+        let lease_sparks = LeaseEnv::from_ready_json(&ready_sparks).unwrap();
+        assert_eq!(lease_sparks.spark_hosts, vec!["emu", "kiwi"]);
+        assert_eq!(lease_sparks.gpu_devices, vec![1]);
+
+        // uncovered_locks adopts single leased gpu1 for default single-GPU entry (I6),
+        // while rejecting explicit COORDINATOR_GPUS=0.
+        let held_gpu1 = vec!["gpu1.lock".to_string()];
+        let default_e = entry("single", &[0], &[], 8000);
+        assert!(uncovered_locks(std::slice::from_ref(&default_e), &held_gpu1).is_empty());
+        let mut pinned_e = default_e.clone();
+        pinned_e.set.insert("COORDINATOR_GPUS".into(), "0".into());
+        assert_eq!(uncovered_locks(std::slice::from_ref(&pinned_e), &held_gpu1), vec!["gpu0.lock"]);
+
+        // run_entry propagates acquired LeaseEnv into run.sh child env AND writes managed config (B5).
+        let root = tempfile::tempdir().unwrap();
+        let (configs, logs) = (root.path().join("configs"), root.path().join("logs"));
+        std::fs::create_dir_all(&configs).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let env_dump = root.path().join("child.env");
+        let calls = root.path().join("calls.log");
+        std::fs::write(root.path().join("run.sh"), format!(
+            "#!/bin/sh\nenv | sort > '{}'\nexit 1\n",
+            env_dump.display(),
+        )).unwrap();
+        std::fs::set_permissions(root.path().join("run.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(root.path().join("base.config"), "ADDR=0.0.0.0:8000\nEXPERT_PORT=19441\nSPARK_COUNT=0\n").unwrap();
+        let e = Entry { name: "prop".into(), config: Some("base.config".into()), gpus: Some(vec![0]), ..Entry::default() };
+        let inflight = Arc::new(Inflight { tools: fake_tools(root.path(), &calls), ..Inflight::default() });
+        let outcome = run_entry(&e, root.path(), root.path(), &configs, &logs, "smoke", "test", false, &inflight, Some(&lease));
+        assert_eq!(outcome.status, "failed");
+        let child_env = std::fs::read_to_string(&env_dump).unwrap();
+        assert!(child_env.contains("PEERSWARM_RESOURCE_TICKET=312\n"), "{child_env}");
+        assert!(child_env.contains("PEERSWARM_GPU_DEVICES=1\n"), "{child_env}");
+        assert!(child_env.contains("PEERSWARM_GPU_LOCKS=gpu1\n"), "{child_env}");
+        assert!(child_env.contains("PEERSWARM_SPARK_HOSTS=\n"), "{child_env}");
+        let written = read_config(&configs.join("prop.config")).unwrap();
+        assert_eq!(written["INSTANCE"], "ps-t312");
+        assert_eq!(written["ADDR"], "0.0.0.0:18112");
+        assert_eq!(written["COORDINATOR_GPUS"], "1");
+
+        // B1: teardown_with_lease refuses to delete a foreign-lease coordinator sharing explicit INSTANCE.
+        let foreign_calls = root.path().join("foreign-calls.log");
+        let foreign_tools = fake_tools(root.path(), &foreign_calls);
+        std::fs::write(&foreign_tools.docker, format!(
+            "#!/bin/sh\necho \"docker $*\" >> '{}'\n\
+             if [ \"$1\" = \"inspect\" ] && [ \"$2\" = \"-f\" ]; then\n\
+               case \"$3\" in *ticket_seq*) echo '101|0'; exit 0 ;; esac\n\
+             fi\nexit 0\n",
+            foreign_calls.display(),
+        )).unwrap();
+        std::fs::set_permissions(&foreign_tools.docker, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let foreign_cfg = HashMap::from([("INSTANCE".into(), "shared-inst".into()), ("SPARK_COUNT".into(), "0".into())]);
+        let mut foreign_log = File::create(root.path().join("foreign.log")).unwrap();
+        teardown_with_lease("foreign", &foreign_cfg, &mut foreign_log, &foreign_tools, true, Some(&lease)).unwrap();
+        let fcalls = std::fs::read_to_string(&foreign_calls).unwrap();
+        assert!(!fcalls.contains("rm -f cuteafd-coordinator-shared-inst"), "foreign coordinator must not be removed: {fcalls}");
+        // Previous crashed ticket on our OWN leased GPU (gpu1) IS cleaned up (B3).
+        std::fs::write(&foreign_tools.docker, format!(
+            "#!/bin/sh\necho \"docker $*\" >> '{}'\n\
+             if [ \"$1\" = \"inspect\" ] && [ \"$2\" = \"-f\" ]; then\n\
+               case \"$3\" in *ticket_seq*) echo '101|1'; exit 0 ;; esac\n\
+             fi\nexit 0\n",
+            foreign_calls.display(),
+        )).unwrap();
+        teardown_with_lease("owned", &foreign_cfg, &mut foreign_log, &foreign_tools, true, Some(&lease)).unwrap();
+        let ocalls = std::fs::read_to_string(&foreign_calls).unwrap();
+        assert!(ocalls.contains("rm -f cuteafd-coordinator-shared-inst"), "crashed earlier ticket on our own leased GPU should be cleaned: {ocalls}");
     }
 
     #[test]

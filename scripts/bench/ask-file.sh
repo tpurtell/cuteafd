@@ -9,6 +9,16 @@ SUFFIX=${2:?Usage: ask-file.sh FILE SUFFIX [MAX_TOKENS]}
 # tests.
 MAX_TOKENS=${3:-256}
 MODEL=${MODEL:-deepseek-ai/DeepSeek-V4.1-Flash}
+if [[ -n "${BASE_URL:-}" ]]; then
+  BASE_URL="${BASE_URL%/}"
+else
+  _ps_helper="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd)/scripts/hw/peerswarm_resource.py"
+  if [[ -f "$_ps_helper" ]] && command -v python3 >/dev/null 2>&1; then
+    BASE_URL="$(python3 "$_ps_helper" resolve-base-url)"
+  else
+    BASE_URL="http://localhost:8000"
+  fi
+fi
 
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || {
   echo "MAX_TOKENS must be a positive integer" >&2
@@ -27,7 +37,7 @@ MODEL=${MODEL:-deepseek-ai/DeepSeek-V4.1-Flash}
     stream: true,
     max_tokens: $max_tokens
   }' |
-curl -sN http://localhost:8000/v1/chat/completions \
+curl -sN "$BASE_URL/v1/chat/completions" \
   -H 'Content-Type: application/json' \
   --data-binary @- |
 while IFS= read -r line; do

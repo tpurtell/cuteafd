@@ -1309,7 +1309,7 @@ release_spark_host_rows() {
   [[ "$csv" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(,[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]] ||
     release_die "SPARK_HOSTS must be a comma-separated Spark pool host list"
   IFS=, read -r -a hosts <<<"$csv"
-  if [[ "$mode" == launch ]]; then
+  if [[ "$mode" != stop ]]; then
     [[ "$count" =~ ^[0-8]$ && "${#hosts[@]}" == "$count" ]] ||
       release_die "SPARK_HOSTS must name exactly SPARK_COUNT=$count hosts"
   fi
@@ -1584,8 +1584,8 @@ release_load_config() {
   local config="$1"
   local mode="${2:-launch}"
   case "$mode" in
-    launch|stop) ;;
-    *) release_die "unknown release_load_config mode: $mode (expected launch or stop)" ;;
+    launch|serve|dry-run|stop) ;;
+    *) release_die "unknown release_load_config mode: $mode (expected launch, serve, dry-run or stop)" ;;
   esac
   [[ -f "$config" ]] || release_die "configuration file not found: $config"
 
@@ -1665,7 +1665,13 @@ release_load_config() {
   # constant at the top of this file plus INSTANCE at the end of the function,
   # so a second load in one process must not suffix an already-suffixed name.
   RELEASE_COORDINATOR_CONTAINER_NAME=cuteafd-coordinator
+  RELEASE_COORDINATOR_GPUS_EXPLICIT=0
+  RELEASE_INSTANCE_EXPLICIT=0
+  RELEASE_STOP_HOSTS=()
+  RELEASE_STOP_HOSTS_SELECTED=0
   INSTANCE=
+  local instance_in_file=0 addr_in_file=0 expert_port_in_file=0
+  local explicit_spark_count_raw="" explicit_spark_hosts_raw=""
   local wip_env="${WIP_INSTANCE-}" wip_root_env="${WIP_ROOT-}"
   WIP_ROOT=
   WIP_INSTANCE=
@@ -1696,6 +1702,12 @@ release_load_config() {
     if [[ ( "$key" == SPARK_COUNT || "$key" == SPARK_HOSTS ) && -n "$value" ]]; then
       RELEASE_SPARK_COUNT_EXPLICIT=1
     fi
+    [[ "$key" != SPARK_COUNT ]] || explicit_spark_count_raw="$value"
+    [[ "$key" != SPARK_HOSTS ]] || explicit_spark_hosts_raw="$value"
+    [[ "$key" != INSTANCE || -z "$value" ]] || instance_in_file=1
+    [[ "$key" != ADDR || -z "$value" ]] || addr_in_file=1
+    [[ "$key" != EXPERT_PORT || -z "$value" ]] || expert_port_in_file=1
+    [[ "$key" != COORDINATOR_GPUS || -z "$value" ]] || RELEASE_COORDINATOR_GPUS_EXPLICIT=1
     [[ "$key" != MODEL_ID ]] || model_id_explicit=1
     [[ "$key" != MODEL_REVISION ]] || model_revision_explicit=1
   done <"$config"
@@ -1705,8 +1717,8 @@ release_load_config() {
   release_validate_wip_root
   release_validate_wip_instance
 
-  [[ -z "$count_env" ]] || SPARK_COUNT="$count_env"
-  [[ -z "$hosts_env" ]] || SPARK_HOSTS="$hosts_env"
+  [[ -z "$count_env" ]] || { SPARK_COUNT="$count_env"; explicit_spark_count_raw="$count_env"; }
+  [[ -z "$hosts_env" ]] || { SPARK_HOSTS="$hosts_env"; explicit_spark_hosts_raw="$hosts_env"; }
   [[ -z "$SPARK_COUNT$SPARK_HOSTS" ]] || RELEASE_SPARK_COUNT_EXPLICIT=1
   release_validate_host_value WIP_BUILD_SEED "$WIP_BUILD_SEED"
   release_validate_host_value SPARK_HOSTS "$SPARK_HOSTS"
@@ -1714,6 +1726,144 @@ release_load_config() {
     local host_key="SPARK_${release_i}_HOST"
     release_validate_host_value "$host_key" "${!host_key:-}"
   done
+
+  # Non-serving config reads (`mode=launch`, used by build.sh, wip.sh,
+  # cuteafd-dev.sh, build-dev-images.sh, release-digests.sh, etc.) must work
+  # under CPU-only leases such as `--locks build` / `cpu-gate` without
+  # requiring a GPU or blanking configured SPARK_*_HOST inventory. Managed-lease
+  # GPU/Spark enforcement and port rewriting apply strictly to serving (`serve`)
+  # and teardown (`stop`).
+  if [[ "$mode" == serve || "$mode" == dry-run || "$mode" == stop ]]; then
+    release_resolve_managed_lease
+  else
+    RELEASE_MANAGED_LEASE=0
+  fi
+  if ((RELEASE_MANAGED_LEASE)) && [[ "$mode" == dry-run ]] && ((${#RELEASE_LEASE_GPUS[@]} == 0)); then
+    # Allow --dry-run under non-GPU leases (e.g. --locks build / cpu-gate).
+    RELEASE_MANAGED_LEASE=0
+  fi
+  local explicit_overrides="${_RELEASE_EXPLICIT_OVERRIDE_KEYS:-}"
+  if ((instance_in_file)) || [[ ",$explicit_overrides," == *,INSTANCE,* ]]; then
+    RELEASE_INSTANCE_EXPLICIT=1
+  fi
+  if ((RELEASE_MANAGED_LEASE)); then
+    release_validate_spark_hosts_against_lease "$SPARK_HOSTS"
+    release_validate_coordinator_gpu_selectors_against_lease "$COORDINATOR_GPUS"
+
+    if [[ "$mode" == stop ]]; then
+      local persisted_addr_loaded=0 persisted_port_loaded=0
+      if [[ ",$explicit_overrides," != *,INSTANCE,* ]] && release_load_launch_identity; then
+        if ((!instance_in_file)); then
+          [[ -z "${RELEASE_PERSISTED_INSTANCE:-}" ]] || INSTANCE="$RELEASE_PERSISTED_INSTANCE"
+        fi
+        if ((!instance_in_file)) || [[ -z "${RELEASE_PERSISTED_INSTANCE:-}" || "${RELEASE_PERSISTED_INSTANCE}" == "$INSTANCE" ]]; then
+          if [[ ",$explicit_overrides," != *,ADDR,* ]] && { ((!addr_in_file)) || [[ "${ADDR##*:}" == 8000 ]]; }; then
+            if [[ -n "${RELEASE_PERSISTED_ADDR:-}" ]]; then
+              ADDR="$RELEASE_PERSISTED_ADDR"
+              persisted_addr_loaded=1
+            fi
+          fi
+          if [[ ",$explicit_overrides," != *,EXPERT_PORT,* ]] && { ((!expert_port_in_file)) || [[ "$EXPERT_PORT" == 19441 ]]; }; then
+            if [[ -n "${RELEASE_PERSISTED_EXPERT_PORT:-}" ]]; then
+              EXPERT_PORT="$RELEASE_PERSISTED_EXPERT_PORT"
+              persisted_port_loaded=1
+            fi
+          fi
+        fi
+      fi
+      if [[ -z "$INSTANCE" ]]; then
+        INSTANCE="$RELEASE_LEASE_INSTANCE"
+      fi
+      if ((!persisted_addr_loaded)) && [[ ",$explicit_overrides," != *,ADDR,* ]] && { ((!addr_in_file)) || [[ "${ADDR##*:}" == 8000 ]]; }; then
+        ADDR="${ADDR%:*}:$RELEASE_LEASE_API_PORT"
+      fi
+      if ((!persisted_port_loaded)) && [[ ",$explicit_overrides," != *,EXPERT_PORT,* ]] && { ((!expert_port_in_file)) || [[ "$EXPERT_PORT" == 19441 ]]; }; then
+        EXPERT_PORT="$RELEASE_LEASE_EXPERT_PORT"
+      fi
+    elif [[ "$mode" == serve || "$mode" == dry-run ]]; then
+      # Managed launch: inherit COORDINATOR_GPUS & SPARK_HOSTS from lease when unset;
+      # empty leased Spark set -> 0 Sparks, never widening to SPARK_0..7_HOST.
+      if ((${#RELEASE_LEASE_GPUS[@]} == 0)); then
+        release_die "managed PeerSwarm lease grants no coordinator GPU (PEERSWARM_LOCKS_HELD=${PEERSWARM_LOCKS_HELD:-})"
+      fi
+      if [[ -z "$COORDINATOR_GPUS" ]]; then
+        if [[ "$RTX_GPUS" == 2 ]] && ((${#RELEASE_LEASE_GPUS[@]} < 2)); then
+          release_die "RTX_GPUS=2 requires 2 coordinator GPUs, but managed lease only grants GPU(s): $(IFS=,; echo "${RELEASE_LEASE_GPUS[*]}")"
+        fi
+        if [[ "$RTX_GPUS" == 1 ]]; then
+          COORDINATOR_GPUS="${RELEASE_LEASE_GPUS[0]}"
+        else
+          COORDINATOR_GPUS="$(IFS=,; echo "${RELEASE_LEASE_GPUS[*]}")"
+        fi
+      fi
+
+      if [[ -z "$explicit_spark_hosts_raw" ]]; then
+        if ((${#RELEASE_LEASE_SPARKS[@]} == 0)); then
+          if [[ -n "$explicit_spark_count_raw" ]]; then
+            [[ "$explicit_spark_count_raw" =~ ^[0-9]+$ ]] || release_die "SPARK_COUNT must be a non-negative integer"
+            ((explicit_spark_count_raw == 0)) ||
+              release_die "SPARK_COUNT=$explicit_spark_count_raw requires Spark hosts, but managed lease grants no Sparks"
+          fi
+          SPARK_COUNT=0
+          SPARK_HOSTS=""
+          for release_i in {0..7}; do
+            printf -v "SPARK_${release_i}_HOST" '%s' ""
+            printf -v "SPARK_${release_i}_LANE_A" '%s' ""
+            printf -v "SPARK_${release_i}_LANE_B" '%s' ""
+          done
+        else
+          if [[ -n "$explicit_spark_count_raw" && "$explicit_spark_count_raw" =~ ^[0-9]+$ && "$explicit_spark_count_raw" == 0 ]]; then
+            SPARK_COUNT=0
+            SPARK_HOSTS=""
+            for release_i in {0..7}; do
+              printf -v "SPARK_${release_i}_HOST" '%s' ""
+              printf -v "SPARK_${release_i}_LANE_A" '%s' ""
+              printf -v "SPARK_${release_i}_LANE_B" '%s' ""
+            done
+          else
+            local want_n="${#RELEASE_LEASE_SPARKS[@]}"
+            if [[ -n "$explicit_spark_count_raw" ]]; then
+              [[ "$explicit_spark_count_raw" =~ ^[0-9]+$ ]] || release_die "SPARK_COUNT must be a non-negative integer"
+              ((explicit_spark_count_raw <= ${#RELEASE_LEASE_SPARKS[@]})) ||
+                release_die "SPARK_COUNT=$explicit_spark_count_raw exceeds leased Spark count ${#RELEASE_LEASE_SPARKS[@]} ($(IFS=,; echo "${RELEASE_LEASE_SPARKS[*]}"))"
+              want_n="$explicit_spark_count_raw"
+            fi
+            local all_cfg_leased=1 cfg_h
+            for ((release_i = 0; release_i < want_n; release_i++)); do
+              local host_key="SPARK_${release_i}_HOST"
+              cfg_h="${!host_key:-}"
+              if [[ -z "$cfg_h" ]] || ! release_host_in_leased_sparks "$cfg_h"; then
+                all_cfg_leased=0
+                break
+              fi
+            done
+            if ((!all_cfg_leased)); then
+              SPARK_HOSTS="$(IFS=,; echo "${RELEASE_LEASE_SPARKS[*]:0:want_n}")"
+              SPARK_COUNT="$want_n"
+            else
+              SPARK_COUNT="$want_n"
+              for ((release_i = want_n; release_i < 8; release_i++)); do
+                printf -v "SPARK_${release_i}_HOST" '%s' ""
+                printf -v "SPARK_${release_i}_LANE_A" '%s' ""
+                printf -v "SPARK_${release_i}_LANE_B" '%s' ""
+              done
+            fi
+          fi
+        fi
+      fi
+
+      if [[ -z "$INSTANCE" ]]; then
+        INSTANCE="$RELEASE_LEASE_INSTANCE"
+      fi
+      if [[ ",$explicit_overrides," != *,ADDR,* ]] && { ((!addr_in_file)) || [[ "${ADDR##*:}" == 8000 ]]; }; then
+        ADDR="${ADDR%:*}:$RELEASE_LEASE_API_PORT"
+      fi
+      if [[ ",$explicit_overrides," != *,EXPERT_PORT,* ]] && { ((!expert_port_in_file)) || [[ "$EXPERT_PORT" == 19441 ]]; }; then
+        EXPERT_PORT="$RELEASE_LEASE_EXPERT_PORT"
+      fi
+    fi
+  fi
+
   RELEASE_AVAILABLE_SPARKS=0
   for release_i in {0..7}; do
     local host_key="SPARK_${release_i}_HOST"
@@ -1739,6 +1889,14 @@ release_load_config() {
         printf -v "SPARK_${rank}_LANE_A" '%s' "$lane_a"
         printf -v "SPARK_${rank}_LANE_B" '%s' "$lane_b"
       done <<<"$host_rows"
+      if ((RELEASE_MANAGED_LEASE)); then
+        for ((rank = SPARK_COUNT; rank < 8; rank++)); do
+          printf -v "SPARK_${rank}_HOST" '%s' ""
+          printf -v "SPARK_${rank}_LANE_A" '%s' ""
+          printf -v "SPARK_${rank}_LANE_B" '%s' ""
+        done
+        RELEASE_AVAILABLE_SPARKS="$SPARK_COUNT"
+      fi
     fi
   fi
 
@@ -1769,7 +1927,7 @@ release_load_config() {
   [[ "$PREFIX_CACHE_ENTRIES" == auto || "$PREFIX_CACHE_ENTRIES" =~ ^[0-9]+$ ]] ||
     release_die "PREFIX_CACHE_ENTRIES must be auto or non-negative"
   [[ "$PREFILL_BATCH_TOKENS" =~ ^[0-9]+$ ]] || release_die "PREFILL_BATCH_TOKENS must be non-negative"
-  if [[ "$mode" == launch ]]; then
+  if [[ "$mode" != stop ]]; then
     ((PREFILL_BATCH_TOKENS >= 80 && PREFILL_BATCH_TOKENS <= 4096)) ||
       release_die "PREFILL_BATCH_TOKENS must be in 80..4096"
   fi
@@ -1794,7 +1952,7 @@ release_load_config() {
   [[ -z "$KV_EARLY_TERMINATION_MIN_OUTPUT_TOKENS" || "$KV_EARLY_TERMINATION_MIN_OUTPUT_TOKENS" =~ ^(-1|[0-9]+)$ ]] ||
     release_die "KV_EARLY_TERMINATION_MIN_OUTPUT_TOKENS must be -1 or a non-negative integer"
   MAX_CONTEXT_TOKENS="${MAX_CONTEXT_TOKENS:-auto}"
-  if [[ "$mode" == launch ]]; then
+  if [[ "$mode" != stop ]]; then
     [[ "$MAX_CONTEXT_TOKENS" == auto ]] || { [[ "$MAX_CONTEXT_TOKENS" =~ ^[1-9][0-9]{0,6}$ ]] && ((MAX_CONTEXT_TOKENS <= 1048576)); } ||
       release_die "MAX_CONTEXT_TOKENS must be auto or in 1..1048576"
   fi
@@ -1810,7 +1968,7 @@ release_load_config() {
     release_die "MODEL_REVISION must be empty or a 40..64 lowercase hex revision"
 
   release_validate_tp2_options
-  if [[ "$mode" == launch ]]; then
+  if [[ "$mode" != stop ]]; then
     release_validate_spark_count
 
     local missing_b=0 present_b=0 spark_required="$SPARK_COUNT"
@@ -1905,6 +2063,7 @@ release_resolve_coordinator_gpus() {
   ((${#RELEASE_COORDINATOR_GPU_UUIDS[@]})) || release_die "nvidia-smi reported no coordinator GPU"
   RELEASE_COORDINATOR_GPU_UUID="${RELEASE_COORDINATOR_GPU_UUIDS[0]}"
   RELEASE_COORDINATOR_GPU_HOST_INDEX="${RELEASE_COORDINATOR_GPU_INDICES[0]}"
+  release_validate_resolved_coordinator_gpus
 }
 
 # release_admit_coordinator_gpus UUID_CSV DEPLOYMENT_JSON [--reclaim-pid PID]...:
@@ -2040,6 +2199,563 @@ release_expert_hosts_csv() {
 }
 
 # ---------------------------------------------------------------------------
+# Managed PeerSwarm lease resolution, port/instance derivation & persistence.
+#
+# Under managed PeerSwarm execution (PEERSWARM_RESOURCE_TICKET /
+# PEERSWARM_LOCKS_HELD / PEERSWARM_SPARK_HOSTS / PEERSWARM_GPU_DEVICES /
+# PEERSWARM_GPU_LOCKS set):
+# - Leased Sparks come from PEERSWARM_SPARK_HOSTS when set (including explicit
+#   empty ""), else derived from PEERSWARM_LOCKS_HELD (`sparks` ->
+#   ostrich,dodo,emu,kiwi; concrete Spark names verbatim; no Spark locks ->
+#   empty leased Spark set).
+# - Leased GPUs come from PEERSWARM_GPU_DEVICES when set, else
+#   PEERSWARM_GPU_LOCKS, else `gpu<N>` entries in PEERSWARM_LOCKS_HELD.
+# - Missing/invalid PEERSWARM_LOCKS_HELD when PEERSWARM_RESOURCE_TICKET is set,
+#   or explicit SPARK_HOSTS / COORDINATOR_GPUS outside the lease, fail closed.
+# - Unset/default INSTANCE, ADDR, and EXPERT_PORT derive deterministically from
+#   the ticket/lease (EXPERT_PORT spaced >= 200 to clear V4.1's +100 encoder).
+# ---------------------------------------------------------------------------
+RELEASE_MANAGED_LEASE=0
+RELEASE_LEASE_TICKET=""
+RELEASE_LEASE_KEY=""
+RELEASE_LEASE_LOCKS=()
+RELEASE_LEASE_SPARKS=()
+RELEASE_LEASE_SEED_LOCKS=()
+RELEASE_LEASE_GPUS=()
+RELEASE_LEASE_INSTANCE=""
+RELEASE_LEASE_API_PORT=""
+RELEASE_LEASE_EXPERT_PORT=""
+RELEASE_STOP_HOSTS_SELECTED=0
+RELEASE_MANAGED_LABELS=()
+RELEASE_PERSISTED_INSTANCE=""
+RELEASE_PERSISTED_ADDR=""
+RELEASE_PERSISTED_EXPERT_PORT=""
+
+_release_valid_lock_token() {
+  case "$1" in
+    sparks|ostrich|dodo|emu|kiwi|rhea|moa|kakapo|cassowary|kakapo-gpu|cassowary-gpu|maxq|maxq-build|build|export-mem|cpu-gate)
+      return 0 ;;
+    *)
+      [[ "$1" =~ ^gpu[0-9]+$ ]]
+      ;;
+  esac
+}
+
+RELEASE_STOP_SKIPPED_FOREIGN=()
+
+_release_append_unique() {
+  local -n _arr="$1"
+  local item="$2" existing
+  for existing in ${_arr[@]+"${_arr[@]}"}; do
+    [[ "$existing" != "$item" ]] || return 0
+  done
+  _arr+=("$item")
+}
+
+release_host_in_leased_sparks() {
+  local target="$1" item
+  for item in ${RELEASE_LEASE_SPARKS[@]+"${RELEASE_LEASE_SPARKS[@]}"}; do
+    [[ "$item" != "$target" ]] || return 0
+  done
+  return 1
+}
+
+release_host_in_leased_seed_locks() {
+  local target="$1" item
+  for item in ${RELEASE_LEASE_SEED_LOCKS[@]+"${RELEASE_LEASE_SEED_LOCKS[@]}"}; do
+    [[ "$item" != "$target" ]] || return 0
+  done
+  return 1
+}
+
+release_host_allowed_by_lease() {
+  release_host_in_leased_sparks "$1" || release_host_in_leased_seed_locks "$1"
+}
+
+release_gpu_in_leased_gpus() {
+  local target="$1" item
+  for item in ${RELEASE_LEASE_GPUS[@]+"${RELEASE_LEASE_GPUS[@]}"}; do
+    [[ "$item" != "$target" ]] || return 0
+  done
+  return 1
+}
+
+release_resolve_managed_lease() {
+  RELEASE_MANAGED_LEASE=0
+  RELEASE_LEASE_TICKET=""
+  RELEASE_LEASE_KEY=""
+  RELEASE_LEASE_LOCKS=()
+  RELEASE_LEASE_SPARKS=()
+  RELEASE_LEASE_SEED_LOCKS=()
+  RELEASE_LEASE_GPUS=()
+  RELEASE_LEASE_INSTANCE=""
+  RELEASE_LEASE_API_PORT=""
+  RELEASE_LEASE_EXPERT_PORT=""
+
+  local ticket="${PEERSWARM_RESOURCE_TICKET:-}"
+  local locks_raw="${PEERSWARM_LOCKS_HELD:-}"
+  local has_spark_env=0 has_gpu_dev_env=0 has_gpu_lock_env=0
+  [[ ! -v PEERSWARM_SPARK_HOSTS ]] || has_spark_env=1
+  [[ ! -v PEERSWARM_GPU_DEVICES ]] || has_gpu_dev_env=1
+  [[ ! -v PEERSWARM_GPU_LOCKS ]] || has_gpu_lock_env=1
+
+  if [[ -z "$ticket" && -z "$locks_raw" && "$has_spark_env" == 0 && "$has_gpu_dev_env" == 0 && "$has_gpu_lock_env" == 0 ]]; then
+    return 0
+  fi
+
+  RELEASE_MANAGED_LEASE=1
+  if [[ -n "$ticket" ]]; then
+    [[ "$ticket" =~ ^[1-9][0-9]*$ ]] ||
+      release_die "invalid PEERSWARM_RESOURCE_TICKET: $ticket (expected positive integer)"
+    [[ -n "$locks_raw" ]] ||
+      release_die "PEERSWARM_RESOURCE_TICKET=$ticket is set without PEERSWARM_LOCKS_HELD; refusing unmanaged fallback"
+    RELEASE_LEASE_TICKET="$ticket"
+  fi
+
+  local -a derived_sparks=() derived_gpus=()
+  if [[ -n "$locks_raw" ]]; then
+    [[ "$locks_raw" != ,* && "$locks_raw" != *, && "$locks_raw" != *,,* && "$locks_raw" != *[[:space:]]* ]] ||
+      release_die "invalid PEERSWARM_LOCKS_HELD: $locks_raw"
+    local -a raw_tokens=()
+    local tok
+    IFS=, read -r -a raw_tokens <<<"$locks_raw"
+    for tok in "${raw_tokens[@]}"; do
+      _release_valid_lock_token "$tok" ||
+        release_die "invalid lock token '$tok' in PEERSWARM_LOCKS_HELD=$locks_raw"
+      _release_append_unique RELEASE_LEASE_LOCKS "$tok"
+      case "$tok" in
+        sparks)
+          _release_append_unique derived_sparks ostrich
+          _release_append_unique derived_sparks dodo
+          _release_append_unique derived_sparks emu
+          _release_append_unique derived_sparks kiwi
+          ;;
+        ostrich|dodo|emu|kiwi|rhea|moa)
+          _release_append_unique derived_sparks "$tok"
+          ;;
+        kakapo|cassowary)
+          # Dual-use build seeds (capacity=3) are NOT implicitly owned serving
+          # Sparks unless PeerSwarm grants them in PEERSWARM_SPARK_HOSTS or the
+          # config explicitly names them in SPARK_HOSTS.
+          _release_append_unique RELEASE_LEASE_SEED_LOCKS "$tok"
+          ;;
+        gpu[0-9]*)
+          _release_append_unique derived_gpus "${tok#gpu}"
+          ;;
+      esac
+    done
+  fi
+
+  if ((has_spark_env)); then
+    local sh_raw="${PEERSWARM_SPARK_HOSTS}"
+    if [[ -n "$sh_raw" ]]; then
+      [[ "$sh_raw" != ,* && "$sh_raw" != *, && "$sh_raw" != *,,* && "$sh_raw" != *[[:space:]]* ]] ||
+        release_die "invalid PEERSWARM_SPARK_HOSTS: $sh_raw"
+      local -a env_sparks=()
+      local h d seen_h=","
+      IFS=, read -r -a env_sparks <<<"$sh_raw"
+      for h in "${env_sparks[@]}"; do
+        [[ "$h" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] ||
+          release_die "invalid host '$h' in PEERSWARM_SPARK_HOSTS=$sh_raw"
+        [[ "$seen_h" != *",$h,"* ]] ||
+          release_die "duplicate host '$h' in PEERSWARM_SPARK_HOSTS=$sh_raw"
+        seen_h+="$h,"
+        if [[ -n "$locks_raw" ]]; then
+          local covered=0
+          for d in ${derived_sparks[@]+"${derived_sparks[@]}"} ${RELEASE_LEASE_SEED_LOCKS[@]+"${RELEASE_LEASE_SEED_LOCKS[@]}"}; do
+            [[ "$d" != "$h" ]] || { covered=1; break; }
+          done
+          ((covered)) ||
+            release_die "PEERSWARM_SPARK_HOSTS=$sh_raw names host '$h' outside PEERSWARM_LOCKS_HELD=$locks_raw"
+        fi
+        RELEASE_LEASE_SPARKS+=("$h")
+      done
+    fi
+  else
+    RELEASE_LEASE_SPARKS=(${derived_sparks[@]+"${derived_sparks[@]}"})
+  fi
+
+  if ((has_gpu_dev_env)); then
+    local gd_raw="${PEERSWARM_GPU_DEVICES}"
+    if [[ -n "$gd_raw" ]]; then
+      [[ "$gd_raw" =~ ^[0-9]+(,[0-9]+)*$ ]] ||
+        release_die "invalid PEERSWARM_GPU_DEVICES: $gd_raw"
+      local -a env_gpus=()
+      local g dg seen_g=","
+      IFS=, read -r -a env_gpus <<<"$gd_raw"
+      for g in "${env_gpus[@]}"; do
+        [[ "$seen_g" != *",$g,"* ]] ||
+          release_die "duplicate GPU '$g' in PEERSWARM_GPU_DEVICES=$gd_raw"
+        seen_g+="$g,"
+        if [[ -n "$locks_raw" ]]; then
+          local gcov=0
+          for dg in ${derived_gpus[@]+"${derived_gpus[@]}"}; do
+            [[ "$dg" != "$g" ]] || { gcov=1; break; }
+          done
+          ((gcov)) ||
+            release_die "PEERSWARM_GPU_DEVICES=$gd_raw names GPU '$g' outside PEERSWARM_LOCKS_HELD=$locks_raw"
+        fi
+        RELEASE_LEASE_GPUS+=("$g")
+      done
+    fi
+  elif ((has_gpu_lock_env)); then
+    local gl_raw="${PEERSWARM_GPU_LOCKS}"
+    if [[ -n "$gl_raw" ]]; then
+      [[ "$gl_raw" =~ ^gpu[0-9]+(,gpu[0-9]+)*$ ]] ||
+        release_die "invalid PEERSWARM_GPU_LOCKS: $gl_raw"
+      local -a env_glocks=()
+      local gl g dg seen_g=","
+      IFS=, read -r -a env_glocks <<<"$gl_raw"
+      for gl in "${env_glocks[@]}"; do
+        g="${gl#gpu}"
+        [[ "$seen_g" != *",$g,"* ]] ||
+          release_die "duplicate GPU lock '$gl' in PEERSWARM_GPU_LOCKS=$gl_raw"
+        seen_g+="$g,"
+        if [[ -n "$locks_raw" ]]; then
+          local gcov=0
+          for dg in ${derived_gpus[@]+"${derived_gpus[@]}"}; do
+            [[ "$dg" != "$g" ]] || { gcov=1; break; }
+          done
+          ((gcov)) ||
+            release_die "PEERSWARM_GPU_LOCKS=$gl_raw names '$gl' outside PEERSWARM_LOCKS_HELD=$locks_raw"
+        fi
+        RELEASE_LEASE_GPUS+=("$g")
+      done
+    fi
+  else
+    RELEASE_LEASE_GPUS=(${derived_gpus[@]+"${derived_gpus[@]}"})
+  fi
+
+  local slot=0
+  if [[ -n "$RELEASE_LEASE_TICKET" ]]; then
+    RELEASE_LEASE_KEY="t${RELEASE_LEASE_TICKET}"
+    RELEASE_LEASE_INSTANCE="ps-t${RELEASE_LEASE_TICKET}"
+    slot=$((10#$RELEASE_LEASE_TICKET % 200))
+  else
+    local -a sorted_gpus=() sorted_sparks=()
+    if ((${#RELEASE_LEASE_GPUS[@]})); then
+      mapfile -t sorted_gpus < <(printf '%s\n' "${RELEASE_LEASE_GPUS[@]}" | sort -n)
+    fi
+    if ((${#RELEASE_LEASE_SPARKS[@]})); then
+      mapfile -t sorted_sparks < <(printf '%s\n' "${RELEASE_LEASE_SPARKS[@]}" | LC_ALL=C sort)
+    fi
+    local spec="g=$(IFS=,; printf '%s' "${sorted_gpus[*]}");s=$(IFS=,; printf '%s' "${sorted_sparks[*]}")"
+    local h8 h_int
+    h8="$(printf '%s' "$spec" | sha256sum | cut -c1-8)"
+    h_int=$((16#$h8))
+    RELEASE_LEASE_KEY="l-${h8}"
+    RELEASE_LEASE_INSTANCE="ps-${h8}"
+    if ((${#sorted_gpus[@]} == 1)) && [[ "${sorted_gpus[0]}" == 0 ]]; then
+      slot=$((h_int % 64))
+    elif ((${#sorted_gpus[@]} == 1)) && [[ "${sorted_gpus[0]}" == 1 ]]; then
+      slot=$((64 + (h_int % 64)))
+    elif ((${#sorted_gpus[@]} >= 2)); then
+      slot=$((128 + (h_int % 32)))
+    else
+      slot=$((160 + (h_int % 40)))
+    fi
+  fi
+  RELEASE_LEASE_API_PORT=$((18000 + slot))
+  RELEASE_LEASE_EXPERT_PORT=$((20000 + slot * 200))
+}
+
+release_validate_spark_hosts_against_lease() {
+  local csv="${1:-}"
+  ((RELEASE_MANAGED_LEASE)) || return 0
+  [[ -n "$csv" ]] || return 0
+  local -a requested=()
+  local host
+  IFS=, read -r -a requested <<<"$csv"
+  for host in "${requested[@]}"; do
+    [[ -n "$host" ]] || continue
+    if ! release_host_allowed_by_lease "$host"; then
+      local leased_desc="<none>"
+      ((${#RELEASE_LEASE_SPARKS[@]} == 0)) || leased_desc="$(IFS=,; echo "${RELEASE_LEASE_SPARKS[*]}")"
+      release_die "SPARK_HOSTS=$csv requests Spark host '$host' outside managed lease Spark set ($leased_desc)"
+    fi
+  done
+}
+
+release_validate_coordinator_gpu_selectors_against_lease() {
+  local selectors="${1:-}"
+  ((RELEASE_MANAGED_LEASE)) || return 0
+  [[ -n "$selectors" ]] || return 0
+  local -a entries=()
+  local entry
+  IFS=, read -r -a entries <<<"$selectors"
+  for entry in "${entries[@]}"; do
+    entry="$(release_trim "$entry")"
+    [[ "$entry" =~ ^[0-9]+$ ]] || continue
+    if ! release_gpu_in_leased_gpus "$entry"; then
+      local leased_desc="<none>"
+      ((${#RELEASE_LEASE_GPUS[@]} == 0)) || leased_desc="$(IFS=,; echo "${RELEASE_LEASE_GPUS[*]}")"
+      release_die "COORDINATOR_GPUS=$selectors requests GPU $entry outside managed lease GPU set ($leased_desc)"
+    fi
+  done
+}
+
+release_validate_resolved_coordinator_gpus() {
+  ((${RELEASE_MANAGED_LEASE:-0})) || return 0
+  local idx
+  for idx in ${RELEASE_COORDINATOR_GPU_INDICES[@]+"${RELEASE_COORDINATOR_GPU_INDICES[@]}"}; do
+    if ! release_gpu_in_leased_gpus "$idx"; then
+      local leased_desc="<none>"
+      ((${#RELEASE_LEASE_GPUS[@]} == 0)) || leased_desc="$(IFS=,; echo "${RELEASE_LEASE_GPUS[*]}")"
+      release_die "selected coordinator GPU $idx is outside managed lease GPU set ($leased_desc)"
+    fi
+  done
+}
+
+release_managed_docker_labels() {
+  local inst="$1" addr="$2" expert_port="$3" gpu_csv="${4:-}" spark_host="${5:-}"
+  RELEASE_MANAGED_LABELS=()
+  ((${RELEASE_MANAGED_LEASE:-0})) || return 0
+  RELEASE_MANAGED_LABELS=(
+    --label "io.cuteafd.serving.instance=${inst:-default}"
+    --label "io.cuteafd.serving.addr=$addr"
+    --label "io.cuteafd.serving.expert_port=$expert_port"
+  )
+  [[ -z "${RELEASE_LEASE_TICKET:-}" ]] ||
+    RELEASE_MANAGED_LABELS+=(--label "io.peerswarm.ticket_seq=$RELEASE_LEASE_TICKET")
+  [[ -z "$gpu_csv" ]] ||
+    RELEASE_MANAGED_LABELS+=(--label "io.peerswarm.gpu_devices=$gpu_csv")
+  [[ -z "$spark_host" ]] ||
+    RELEASE_MANAGED_LABELS+=(--label "io.peerswarm.spark_host=$spark_host")
+}
+
+# Verify whether a local coordinator container belongs to the current managed
+# PeerSwarm lease (same ticket_seq OR all its labeled GPU devices are held
+# exclusively by this lease). Returns 0 when owned, 1 when owned by another
+# lease or unverifiable under a partial GPU lease.
+release_local_container_owned_by_lease() {
+  local container="$1"
+  ((${RELEASE_MANAGED_LEASE:-0})) || return 0
+  local meta="" c_ticket="" c_gpus=""
+  meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}' "$container" 2>/dev/null || true)"
+  IFS='|' read -r c_ticket c_gpus <<<"$meta"
+  [[ "$c_ticket" != "<no value>" ]] || c_ticket=""
+  [[ "$c_gpus" != "<no value>" ]] || c_gpus=""
+  if [[ -n "$c_ticket" && -n "${RELEASE_LEASE_TICKET:-}" && "$c_ticket" == "$RELEASE_LEASE_TICKET" ]]; then
+    return 0
+  fi
+  if [[ -n "$c_gpus" ]]; then
+    local -a cg_arr=()
+    local g
+    IFS=, read -r -a cg_arr <<<"$c_gpus"
+    ((${#cg_arr[@]} > 0)) || return 1
+    for g in "${cg_arr[@]}"; do
+      [[ -n "$g" ]] || continue
+      if ! release_gpu_in_leased_gpus "$g"; then
+        return 1
+      fi
+    done
+    return 0
+  fi
+  if [[ -n "$c_ticket" ]]; then
+    return 1
+  fi
+  # Unlabeled container: safe only if this lease owns all coordinator GPUs or
+  # the container carries our own ticket-derived unique name.
+  if ((${#RELEASE_LEASE_GPUS[@]} >= 2)) || [[ -n "${RELEASE_LEASE_INSTANCE:-}" && "$container" == "cuteafd-coordinator-${RELEASE_LEASE_INSTANCE}" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# Describe any PeerSwarm lease labels (`io.peerswarm.ticket_seq`,
+# `io.peerswarm.gpu_devices`, `io.peerswarm.spark_host`) carried by a local
+# container. Prints empty string when unlabeled or unreadable.
+release_container_peerswarm_lease_desc() {
+  local container="$1" meta="" c_ticket="" c_gpus="" c_spark=""
+  meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.peerswarm.spark_host"}}' "$container" 2>/dev/null || true)"
+  [[ "$meta" == *'|'*'|'* ]] || return 0
+  IFS='|' read -r c_ticket c_gpus c_spark <<<"$meta"
+  [[ "$c_ticket" != "<no value>" ]] || c_ticket=""
+  [[ "$c_gpus" != "<no value>" ]] || c_gpus=""
+  [[ "$c_spark" != "<no value>" ]] || c_spark=""
+  local -a parts=()
+  [[ -z "$c_ticket" ]] || parts+=("ticket=$c_ticket")
+  [[ -z "$c_gpus" ]] || parts+=("gpus=$c_gpus")
+  [[ -z "$c_spark" ]] || parts+=("spark=$c_spark")
+  ((${#parts[@]} == 0)) || printf '%s\n' "$(IFS=,; echo "${parts[*]}")"
+}
+
+# Clean any leftover local serving coordinator containers whose labeled GPUs
+# lie exclusively inside the allowed GPU set (`target_gpu_csv` when scoped to a
+# specific launch's GPUs, otherwise the whole managed lease `RELEASE_LEASE_GPUS`).
+# When `own_instance` is non-empty (launch `--restart`), containers carrying our
+# own `io.peerswarm.ticket_seq` and a DIFFERENT `io.cuteafd.serving.instance`
+# are spared so two servers can share a card inside one lease.
+release_stop_leased_coordinator_leftovers() {
+  local skip_container="${1:-}" target_gpu_csv="${2:-}" own_instance="${3:-}"
+  ((${RELEASE_MANAGED_LEASE:-0})) || return 0
+  ((${#RELEASE_LEASE_GPUS[@]} > 0)) || return 0
+  local -a allowed_gpus=()
+  if [[ -n "$target_gpu_csv" ]]; then
+    local tg
+    IFS=, read -r -a allowed_gpus <<<"$target_gpu_csv"
+    local -a filtered_gpus=()
+    for tg in "${allowed_gpus[@]}"; do
+      [[ -n "$tg" ]] || continue
+      if release_gpu_in_leased_gpus "$tg"; then
+        filtered_gpus+=("$tg")
+      fi
+    done
+    allowed_gpus=("${filtered_gpus[@]}")
+  else
+    allowed_gpus=("${RELEASE_LEASE_GPUS[@]}")
+  fi
+  ((${#allowed_gpus[@]} > 0)) || return 0
+  local -a candidates=()
+  mapfile -t candidates < <(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-coordinator' 2>/dev/null || true)
+  local cname meta c_ticket c_gpus c_inst failed=0 g ag in_scope all_leased
+  for cname in ${candidates[@]+"${candidates[@]}"}; do
+    [[ -n "$cname" && "$cname" != "$skip_container" ]] || continue
+    [[ "$cname" != cuteafd-coordinator-wip && "$cname" != cuteafd-coordinator-wip-* ]] || continue
+    meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.cuteafd.serving.instance"}}' "$cname" 2>/dev/null || true)"
+    [[ "$meta" == *'|'*'|'* ]] || continue
+    IFS='|' read -r c_ticket c_gpus c_inst <<<"$meta"
+    [[ "$c_ticket" != "<no value>" ]] || c_ticket=""
+    [[ "$c_gpus" != "<no value>" ]] || c_gpus=""
+    [[ "$c_inst" != "<no value>" ]] || c_inst=""
+    [[ -n "$c_gpus" ]] || continue
+    all_leased=1
+    local -a cg_arr=()
+    IFS=, read -r -a cg_arr <<<"$c_gpus"
+    for g in "${cg_arr[@]}"; do
+      [[ -n "$g" ]] || continue
+      in_scope=0
+      for ag in "${allowed_gpus[@]}"; do
+        if [[ "$ag" == "$g" ]]; then
+          in_scope=1
+          break
+        fi
+      done
+      if ((!in_scope)); then
+        all_leased=0
+        break
+      fi
+    done
+    if ((all_leased)); then
+      if [[ -n "$own_instance" && -n "${RELEASE_LEASE_TICKET:-}" && "$c_ticket" == "$RELEASE_LEASE_TICKET" && -n "$c_inst" && "$c_inst" != "$own_instance" ]]; then
+        echo "  coordinator: sparing same-lease sibling container $cname (ticket=$RELEASE_LEASE_TICKET, instance=$c_inst)"
+        continue
+      fi
+      echo "  coordinator: cleaning leftover leased container $cname (ticket=${c_ticket:-none}, gpus=$c_gpus)"
+      release_stop_local_container "$cname" || failed=1
+      if [[ -n "$c_ticket" && "$c_ticket" =~ ^[1-9][0-9]*$ && "$c_ticket" != "${RELEASE_LEASE_TICKET:-}" ]]; then
+        rm -f "$(release_launch_identity_dir)/t${c_ticket}.json" 2>/dev/null || true
+      fi
+    fi
+  done
+  ((failed == 0))
+}
+
+release_launch_identity_dir() {
+  if [[ -n "${CUTEAFD_LAUNCH_IDENTITY_DIR:-}" ]]; then
+    printf '%s\n' "$CUTEAFD_LAUNCH_IDENTITY_DIR"
+  else
+    printf '%s/launch-identities\n' "$(cuteafd_cache_root)"
+  fi
+}
+
+release_save_launch_identity() {
+  local instance="$1" addr="$2" expert_port="$3" spark_csv="$4" gpu_csv="$5" family="${6:-}" config_path="${7:-}"
+  ((${RELEASE_MANAGED_LEASE:-0})) || return 0
+  [[ -n "${RELEASE_LEASE_KEY:-}" ]] || return 0
+  local dir probe_url
+  dir="$(release_launch_identity_dir)"
+  probe_url="$(release_probe_url "$addr")"
+  mkdir -p "$dir"
+  python3 - "$dir/${RELEASE_LEASE_KEY}.json" "$RELEASE_LEASE_KEY" "${RELEASE_LEASE_TICKET:-}" \
+    "$instance" "cuteafd-coordinator${instance:+-$instance}" "$addr" "$probe_url" \
+    "$expert_port" "$spark_csv" "$gpu_csv" "$family" "$config_path" <<'PYIDENT'
+import json, os, pathlib, sys, tempfile
+
+path = pathlib.Path(sys.argv[1])
+ticket_raw = sys.argv[3].strip()
+payload = {
+    "schema": 1,
+    "lease_key": sys.argv[2],
+    "ticket_seq": int(ticket_raw) if ticket_raw.isdigit() else None,
+    "instance": sys.argv[4],
+    "coordinator": sys.argv[5],
+    "addr": sys.argv[6],
+    "probe_url": sys.argv[7],
+    "expert_port": int(sys.argv[8]),
+    "spark_hosts": [h for h in sys.argv[9].split(",") if h],
+    "coordinator_gpus": [int(g) for g in sys.argv[10].split(",") if g.isdigit()],
+    "family": sys.argv[11],
+    "config": sys.argv[12],
+}
+path.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=".launch-id-", dir=path.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PYIDENT
+}
+
+release_load_launch_identity() {
+  RELEASE_PERSISTED_INSTANCE=""
+  RELEASE_PERSISTED_ADDR=""
+  RELEASE_PERSISTED_EXPERT_PORT=""
+  ((${RELEASE_MANAGED_LEASE:-0})) || return 1
+  [[ -n "${RELEASE_LEASE_KEY:-}" ]] || return 1
+  local path
+  path="$(release_launch_identity_dir)/${RELEASE_LEASE_KEY}.json"
+  [[ -f "$path" ]] || return 1
+  local parsed
+  parsed="$(python3 - "$path" "$RELEASE_LEASE_KEY" <<'PYLOAD' 2>/dev/null || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except (OSError, ValueError):
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("lease_key") != sys.argv[2]:
+    sys.exit(1)
+inst = str(data.get("instance") or "")
+addr = str(data.get("addr") or "")
+port = str(data.get("expert_port") or "")
+if any("\t" in v or "\n" in v for v in (inst, addr, port)):
+    sys.exit(1)
+print(f"{inst}\t{addr}\t{port}")
+PYLOAD
+)"
+  [[ -n "$parsed" ]] || return 1
+  IFS=$'\t' read -r RELEASE_PERSISTED_INSTANCE RELEASE_PERSISTED_ADDR RELEASE_PERSISTED_EXPERT_PORT <<<"$parsed"
+  return 0
+}
+
+release_clear_launch_identity() {
+  local expected_instance="${1:-}"
+  ((${RELEASE_MANAGED_LEASE:-0})) || return 0
+  [[ -n "${RELEASE_LEASE_KEY:-}" ]] || return 0
+  local path
+  path="$(release_launch_identity_dir)/${RELEASE_LEASE_KEY}.json"
+  [[ -f "$path" ]] || return 0
+  python3 - "$path" "$RELEASE_LEASE_KEY" "$expected_instance" <<'PYCLR' 2>/dev/null || true
+import json, os, sys
+path, key, expected = sys.argv[1:4]
+try:
+    data = json.load(open(path, encoding="utf-8"))
+except (OSError, ValueError):
+    sys.exit(0)
+if isinstance(data, dict) and data.get("lease_key") == key:
+    if not expected or str(data.get("instance") or "") == expected:
+        os.unlink(path)
+PYCLR
+}
+
+# ---------------------------------------------------------------------------
 # Stop-side Spark host scope.
 #
 # Launch and topology helpers (release_spark_values) enumerate exactly the
@@ -2051,10 +2767,42 @@ release_expert_hosts_csv() {
 # calling any stop helper. Duplicate names collapse to one host so a repeated
 # name is not contacted twice. Launch/restart callers leave RELEASE_STOP_HOSTS
 # unset and keep cleaning only the active ranks.
+#
+# Under managed PeerSwarm execution, cleanup scope is strictly bounded to the
+# leased Spark set (empty leased Spark set = ZERO remote Spark actions; never
+# widens to unleased SPARK_0..7_HOST ranks). Without an explicit INSTANCE
+# (unscoped lease teardown), always stop on ALL leased Sparks even if
+# SPARK_HOSTS names a narrower subset.
 release_select_stop_hosts() {
   local name host seen_host index
   local -a indices=() seen=()
   RELEASE_STOP_HOSTS=()
+  RELEASE_STOP_HOSTS_SELECTED=1
+  release_resolve_managed_lease
+  if ((RELEASE_MANAGED_LEASE)); then
+    release_validate_spark_hosts_against_lease "${SPARK_HOSTS:-}"
+    if ((!${RELEASE_INSTANCE_EXPLICIT:-0})); then
+      for host in ${RELEASE_LEASE_SPARKS[@]+"${RELEASE_LEASE_SPARKS[@]}"}; do
+        [[ -n "$host" ]] || continue
+        _release_append_unique RELEASE_STOP_HOSTS "$host"
+      done
+    fi
+    if [[ -n "${SPARK_HOSTS:-}" ]]; then
+      local -a explicit_hosts=()
+      IFS=, read -r -a explicit_hosts <<<"$SPARK_HOSTS"
+      for host in "${explicit_hosts[@]}"; do
+        [[ -n "$host" ]] || continue
+        _release_append_unique RELEASE_STOP_HOSTS "$host"
+      done
+    elif ((${#RELEASE_LEASE_SPARKS[@]} > 0)); then
+      for host in "${RELEASE_LEASE_SPARKS[@]}"; do
+        [[ -n "$host" ]] || continue
+        _release_append_unique RELEASE_STOP_HOSTS "$host"
+      done
+    fi
+    return 0
+  fi
+
   if [[ -n "${SPARK_HOSTS:-}" ]]; then
     local -a explicit_hosts=()
     IFS=, read -r -a explicit_hosts <<<"$SPARK_HOSTS"
@@ -2093,7 +2841,18 @@ release_select_stop_hosts() {
 # Emit the cleanup host set: every configured host once release_select_stop_hosts
 # has run, otherwise the active ranks for launch/restart callers.
 release_stop_hosts() {
-  if [[ -n "${RELEASE_STOP_HOSTS+x}" && "${#RELEASE_STOP_HOSTS[@]}" -gt 0 ]]; then
+  if ((${RELEASE_STOP_HOSTS_SELECTED:-0})); then
+    ((${#RELEASE_STOP_HOSTS[@]} == 0)) || printf '%s\n' "${RELEASE_STOP_HOSTS[@]}"
+  elif ((${RELEASE_MANAGED_LEASE:-0})); then
+    ((${#RELEASE_LEASE_SPARKS[@]} > 0 || ${#RELEASE_LEASE_SEED_LOCKS[@]} > 0)) || return 0
+    local host
+    while IFS= read -r host; do
+      [[ -n "$host" ]] || continue
+      if release_host_allowed_by_lease "$host"; then
+        printf '%s\n' "$host"
+      fi
+    done < <(release_spark_values HOST)
+  elif [[ -n "${RELEASE_STOP_HOSTS+x}" && "${#RELEASE_STOP_HOSTS[@]}" -gt 0 ]]; then
     printf '%s\n' "${RELEASE_STOP_HOSTS[@]}"
   else
     release_spark_values HOST
@@ -2103,7 +2862,27 @@ release_stop_hosts() {
 release_stop_local_container() {
   local container="$1"
   if ! docker container inspect "$container" >/dev/null 2>&1; then
-    return
+    return 0
+  fi
+  if ((!${RELEASE_MANAGED_LEASE:-0})); then
+    local lease_desc=""
+    lease_desc="$(release_container_peerswarm_lease_desc "$container")"
+    if [[ -n "$lease_desc" ]]; then
+      if ((${RELEASE_UNMANAGED_ALL:-0})); then
+        echo "  coordinator: skipping PeerSwarm-leased container $container ($lease_desc)"
+        _release_append_unique RELEASE_STOP_SKIPPED_FOREIGN "$container($lease_desc)"
+        return 0
+      fi
+      echo "  coordinator: refusing to stop PeerSwarm-leased container $container ($lease_desc) from an unmanaged shell; stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)" >&2
+      return 1
+    fi
+  fi
+  if ((${RELEASE_MANAGED_LEASE:-0})) && ! release_local_container_owned_by_lease "$container"; then
+    local meta="" c_ticket="" c_gpus=""
+    meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}' "$container" 2>/dev/null || true)"
+    IFS='|' read -r c_ticket c_gpus <<<"$meta"
+    echo "  coordinator: refusing to stop $container (owned by ticket=${c_ticket:-none}, gpus=${c_gpus:-unknown}, outside current managed lease)" >&2
+    return 1
   fi
   if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
     echo "  coordinator: stopping $container"
@@ -2119,8 +2898,80 @@ release_stop_local_container() {
   docker rm -f "$container" >/dev/null
 }
 
+# Identify the running Docker container owning host PID, if any. Prints the
+# container name (without leading '/') or empty string.
+release_pid_container_owner() {
+  local pid="$1" cid="" cname="" cpid="" line top_pid
+  if [[ -r "/proc/$pid/cgroup" ]]; then
+    cid="$(sed -nE 's/.*docker-([0-9a-f]{64})\.scope.*/\1/p; s#.*/docker/([0-9a-f]{64}).*#\1#p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1 || true)"
+  fi
+  local -a running_ids=()
+  mapfile -t running_ids < <(docker ps -q 2>/dev/null || true)
+  ((${#running_ids[@]})) || return 0
+  local inspected
+  inspected="$(docker inspect -f '{{.Name}}|{{.Id}}|{{.State.Pid}}' "${running_ids[@]}" 2>/dev/null || true)"
+  while IFS='|' read -r cname cfull cpid; do
+    cname="${cname#/}"
+    [[ -n "$cname" ]] || continue
+    if [[ -n "$cid" && "$cfull" == "$cid"* ]]; then
+      printf '%s\n' "$cname"
+      return 0
+    fi
+    if [[ "$cpid" == "$pid" ]]; then
+      printf '%s\n' "$cname"
+      return 0
+    fi
+  done <<<"$inspected"
+  while IFS='|' read -r cname _ _; do
+    cname="${cname#/}"
+    [[ -n "$cname" ]] || continue
+    while IFS= read -r top_pid; do
+      top_pid="$(release_trim "$top_pid")"
+      if [[ "$top_pid" == "$pid" ]]; then
+        printf '%s\n' "$cname"
+        return 0
+      fi
+    done < <(docker top "$cname" -eo pid 2>/dev/null | tail -n +2 || true)
+  done <<<"$inspected"
+  return 0
+}
+
+# Check whether a non-container host PID positively belongs to this instance /
+# ticket (returns 0), belongs to another instance / ticket (returns 1), or is
+# unverified (returns 2).
+release_host_pid_ownership() {
+  local pid="$1" expected_container="$2" command="$3"
+  local expected_inst="${INSTANCE:-}" expected_ticket="${RELEASE_LEASE_TICKET:-}"
+  local env_ticket="" env_inst=""
+  if [[ -r "/proc/$pid/environ" ]]; then
+    env_ticket="$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^PEERSWARM_RESOURCE_TICKET=//p' | head -n 1 || true)"
+    env_inst="$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^INSTANCE=//p' | head -n 1 || true)"
+  fi
+  if [[ -n "$expected_ticket" ]]; then
+    if [[ -n "$env_ticket" ]]; then
+      [[ "$env_ticket" == "$expected_ticket" ]] && return 0 || return 1
+    fi
+  elif [[ -n "$env_ticket" ]]; then
+    return 1
+  fi
+  if [[ -n "$expected_inst" ]]; then
+    if [[ -n "$env_inst" ]]; then
+      [[ "$env_inst" == "$expected_inst" ]] && return 0 || return 1
+    fi
+    if [[ "$command" == *"$expected_container"* || "$command" == *"--instance $expected_inst"* || "$command" == *"--instance=$expected_inst"* ]]; then
+      return 0
+    fi
+    return 2
+  fi
+  if [[ -n "$env_inst" ]]; then
+    return 1
+  fi
+  return 2
+}
+
 release_stop_host_api() {
   local addr="$1"
+  local expected_container="${2:-${RELEASE_COORDINATOR_CONTAINER_NAME:-cuteafd-coordinator}}"
   local port="${addr##*:}"
   local pids
   pids="$(
@@ -2129,19 +2980,65 @@ release_stop_host_api() {
       sort -u
   )"
   [[ -n "$pids" ]] || return 0
-  local pid command
+  local pid command owner_container ownership stopped_any=0 skipped_foreign=0 unverified_failed=0
+  local -a stopped_pids=()
   for pid in $pids; do
+    owner_container="$(release_pid_container_owner "$pid")"
+    if [[ -n "$owner_container" && "$owner_container" != "$expected_container" ]]; then
+      echo "  coordinator: leaving port $port untouched (owned by container $owner_container, not $expected_container)"
+      _release_append_unique RELEASE_STOP_SKIPPED_FOREIGN "$owner_container(port=$port)"
+      skipped_foreign=1
+      continue
+    fi
     command="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-    [[ "$command" == *cuteafd*coordinator* ]] ||
+    if [[ -z "$command" ]] && ! kill -0 "$pid" 2>/dev/null; then
+      continue
+    fi
+    if [[ "$command" != *cuteafd* ]]; then
       release_die "port $port is owned by a non-CUTEAFD process: pid=$pid $command"
+    fi
+    if [[ -z "$owner_container" ]]; then
+      ownership=0
+      release_host_pid_ownership "$pid" "$expected_container" "$command" || ownership=$?
+      if ((ownership == 1)); then
+        echo "  coordinator: leaving port $port untouched (pid=$pid belongs to another instance or ticket)"
+        _release_append_unique RELEASE_STOP_SKIPPED_FOREIGN "host-pid=$pid(port=$port)"
+        skipped_foreign=1
+        continue
+      fi
+      if ((${RELEASE_MANAGED_LEASE:-0})) && ((ownership != 0)); then
+        echo "  coordinator: refusing to stop unverified host process pid=$pid on port $port (cannot verify ownership by $expected_container)" >&2
+        unverified_failed=1
+        continue
+      fi
+      if [[ "$command" != *cuteafd*coordinator* ]] && ((ownership != 0)); then
+        echo "  coordinator: refusing to stop unverified CUTEAFD process pid=$pid on port $port ($command)" >&2
+        unverified_failed=1
+        continue
+      fi
+    fi
     echo "  coordinator: stopping host API pid=$pid"
     kill -TERM "$pid"
+    stopped_any=1
+    stopped_pids+=("$pid")
   done
-  for _ in $(seq 1 300); do
-    ss -ltn "sport = :$port" 2>/dev/null | tail -n +2 | grep -q . || return 0
-    sleep 0.1
-  done
-  release_die "host API did not exit within 30 seconds"
+  if ((stopped_any)); then
+    local waited=0 sp still_alive
+    for _ in $(seq 1 300); do
+      if ((!skipped_foreign && !unverified_failed)); then
+        ss -ltn "sport = :$port" 2>/dev/null | tail -n +2 | grep -q . || { waited=1; break; }
+      else
+        still_alive=0
+        for sp in "${stopped_pids[@]}"; do
+          kill -0 "$sp" 2>/dev/null && { still_alive=1; break; }
+        done
+        ((still_alive)) || { waited=1; break; }
+      fi
+      sleep 0.1
+    done
+    ((waited)) || release_die "host API did not exit within 30 seconds"
+  fi
+  ((unverified_failed == 0)) || return 1
 }
 
 release_stop_remote_containers() {
@@ -2149,13 +3046,37 @@ release_stop_remote_containers() {
   local release_container="$2"
   local legacy_container="$3"
   release_ssh "$host" bash -s -- \
-    "$host" "$release_container" "$legacy_container" <<'REMOTE'
+    "$host" "$release_container" "$legacy_container" "${RELEASE_MANAGED_LEASE:-0}" "${RELEASE_UNMANAGED_ALL:-0}" <<'REMOTE'
 set -euo pipefail
 host="$1"
-shift
-for container in "$@"; do
+release_c="$2"
+legacy_c="$3"
+managed="${4:-0}"
+unmanaged_all="${5:-0}"
+refused=0
+for container in "$release_c" "$legacy_c"; do
   if ! docker container inspect "$container" >/dev/null 2>&1; then
     continue
+  fi
+  if ((!managed)); then
+    meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.peerswarm.spark_host"}}' "$container" 2>/dev/null || true)"
+    tseq="" cgpus="" cspark=""
+    if [[ "$meta" == *'|'*'|'* ]]; then
+      IFS='|' read -r tseq cgpus cspark <<<"$meta"
+      [[ "$tseq" != "<no value>" ]] || tseq=""
+      [[ "$cgpus" != "<no value>" ]] || cgpus=""
+      [[ "$cspark" != "<no value>" ]] || cspark=""
+    fi
+    if [[ -n "$tseq$cgpus$cspark" ]]; then
+      desc="$(printf '%s' "${tseq:+ticket=$tseq}" "${cgpus:+ gpus=$cgpus}" "${cspark:+ spark=$cspark}" | sed 's/^ //; s/ /,/g')"
+      if ((unmanaged_all)); then
+        echo "  $host: skipping PeerSwarm-leased container $container ($desc)"
+        continue
+      fi
+      echo "  $host: refusing to stop PeerSwarm-leased container $container ($desc) from an unmanaged shell; stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)" >&2
+      refused=1
+      continue
+    fi
   fi
   if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
     echo "  $host: stopping $container"
@@ -2170,16 +3091,135 @@ for container in "$@"; do
   fi
   docker rm -f "$container" >/dev/null
 done
+((refused == 0))
+REMOTE
+}
+
+release_stop_remote_leased_workers() {
+  local host="$1" own_instance="${2:-}"
+  release_ssh "$host" bash -s -- "$host" "${RELEASE_LEASE_TICKET:-}" "$own_instance" <<'REMOTE'
+set -euo pipefail
+host="$1"
+my_ticket="${2:-}"
+own_instance="${3:-}"
+ids="$(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-(spark-expert|phase0-tcp-expertd)-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true)"
+[[ -n "$ids" ]] || exit 0
+for container in $ids; do
+  if [[ -n "$my_ticket" && -n "$own_instance" ]]; then
+    meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.cuteafd.serving.instance"}}' "$container" 2>/dev/null || true)"
+    c_ticket="" c_inst=""
+    if [[ "$meta" == *'|'* ]]; then
+      IFS='|' read -r c_ticket c_inst <<<"$meta"
+      [[ "$c_ticket" != "<no value>" ]] || c_ticket=""
+      [[ "$c_inst" != "<no value>" ]] || c_inst=""
+    fi
+    if [[ "$c_ticket" == "$my_ticket" && -n "$c_inst" && "$c_inst" != "$own_instance" ]]; then
+      echo "  $host: sparing same-lease sibling worker $container (ticket=$my_ticket, instance=$c_inst)"
+      continue
+    fi
+  fi
+  if [[ "$(docker inspect -f '{{.State.Running}}' "$container" 2>/dev/null || true)" == true ]]; then
+    echo "  $host: stopping $container"
+    if [[ "$(docker inspect -f '{{index .Config.Labels "cuteafd.graceful-stop"}}' "$container" 2>/dev/null || true)" == 1 ]]; then
+      docker stop "$container" >/dev/null
+    else
+      docker stop -t 30 "$container" >/dev/null
+    fi
+  else
+    echo "  $host: removing stopped $container"
+  fi
+  docker rm -f "$container" >/dev/null
+done
+REMOTE
+}
+
+# List serving worker containers on `host` that would conflict with a managed
+# non-`--restart` launch: any serving worker from a DIFFERENT ticket (or
+# unlabeled), matching our own instance, or colliding with our target port
+# container name. Sibling servers carrying our own `io.peerswarm.ticket_seq`
+# with a distinct `io.cuteafd.serving.instance` are spared and reported on
+# stderr.
+release_remote_foreign_serving_workers() {
+  local host="$1" own_instance="${2:-}" own_port="${3:-}"
+  release_ssh "$host" bash -s -- "$host" "${RELEASE_LEASE_TICKET:-}" "$own_instance" "$own_port" <<'REMOTE'
+set -euo pipefail
+host="$1"
+my_ticket="${2:-}"
+own_instance="${3:-}"
+own_port="${4:-}"
+ids="$(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-(spark-expert|phase0-tcp-expertd)-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true)"
+[[ -n "$ids" ]] || exit 0
+for container in $ids; do
+  if [[ -n "$my_ticket" && -n "$own_instance" ]]; then
+    if [[ -z "$own_port" || ( "$container" != "cuteafd-spark-expert-$host-$own_port" && "$container" != "cuteafd-phase0-tcp-expertd-$host-$own_port" ) ]]; then
+      meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.cuteafd.serving.instance"}}' "$container" 2>/dev/null || true)"
+      c_ticket="" c_inst=""
+      if [[ "$meta" == *'|'* ]]; then
+        IFS='|' read -r c_ticket c_inst <<<"$meta"
+        [[ "$c_ticket" != "<no value>" ]] || c_ticket=""
+        [[ "$c_inst" != "<no value>" ]] || c_inst=""
+      fi
+      if [[ "$c_ticket" == "$my_ticket" && -n "$c_inst" && "$c_inst" != "$own_instance" ]]; then
+        echo "  $host: sparing same-lease sibling worker $container (ticket=$my_ticket, instance=$c_inst)" >&2
+        continue
+      fi
+    fi
+  fi
+  printf '%s\n' "$container"
+done
 REMOTE
 }
 
 # Explicit --all cleanup only: never sweep worker ports during normal restart.
+# Under unmanaged execution (no PeerSwarm lease), skip and list containers
+# carrying `io.peerswarm.ticket_seq` so manual `--all` never kills active jobs.
 release_stop_all_worker_containers() {
-  local host failed=0
+  local host failed=0 managed="${RELEASE_MANAGED_LEASE:-0}"
   local -a pids=()
   while IFS= read -r host; do
     [[ -n "$host" ]] || continue
-    release_ssh "$host" 'ids=$(docker ps -a --format "{{.Names}}" --filter "name=^cuteafd-spark-expert-.+-[0-9]+$" | grep -vE "^cuteafd-spark-expert-wip($|-)"); [ -z "$ids" ] || docker rm -f $ids >/dev/null' &
+    if ((managed)); then
+      if release_is_lan_seed "$host"; then
+        release_ssh "$host" bash -s -- "$host" "${RELEASE_LEASE_TICKET:-}" <<'REMOTE' &
+set -euo pipefail
+host="$1"; my_ticket="$2"
+ids="$(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-spark-expert-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true)"
+for c in $ids; do
+  tseq="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}' "$c" 2>/dev/null || true)"
+  [[ "$tseq" != "<no value>" ]] || tseq=""
+  if [[ -n "$my_ticket" && "$tseq" == "$my_ticket" ]]; then
+    docker rm -f "$c" >/dev/null
+  else
+    echo "  $host: skipping shared-seed container $c (ticket=${tseq:-none})"
+  fi
+done
+REMOTE
+      else
+        release_ssh "$host" 'ids=$(docker ps -a --format "{{.Names}}" --filter "name=^cuteafd-spark-expert-.+-[0-9]+$" | grep -vE "^cuteafd-spark-expert-wip($|-)"); [ -z "$ids" ] || docker rm -f $ids >/dev/null' &
+      fi
+    else
+      release_ssh "$host" bash -s -- "$host" <<'REMOTE' &
+set -euo pipefail
+host="$1"
+ids="$(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-spark-expert-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true)"
+for c in $ids; do
+  meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.peerswarm.spark_host"}}' "$c" 2>/dev/null || true)"
+  tseq="" cgpus="" cspark=""
+  if [[ "$meta" == *'|'*'|'* ]]; then
+    IFS='|' read -r tseq cgpus cspark <<<"$meta"
+    [[ "$tseq" != "<no value>" ]] || tseq=""
+    [[ "$cgpus" != "<no value>" ]] || cgpus=""
+    [[ "$cspark" != "<no value>" ]] || cspark=""
+  fi
+  if [[ -n "$tseq$cgpus$cspark" ]]; then
+    desc="$(printf '%s' "${tseq:+ticket=$tseq}" "${cgpus:+ gpus=$cgpus}" "${cspark:+ spark=$cspark}" | sed 's/^ //; s/ /,/g')"
+    echo "  $host: skipping PeerSwarm-leased container $c ($desc)"
+  else
+    docker rm -f "$c" >/dev/null
+  fi
+done
+REMOTE
+    fi
     pids+=("$!")
   done < <(release_stop_hosts)
   local pid
@@ -2190,21 +3230,38 @@ release_stop_all_worker_containers() {
 release_stop_services() {
   local coordinator_container="$1"
   local spark_container_prefix="$2"
-  release_stop_local_container "$coordinator_container"
-  release_stop_host_api "$ADDR"
+  local target_gpu_csv="${3:-}"
+  local own_instance="${4:-}"
+  local failed=0
+  local sweep_leased_leftovers=0
+  if ((${RELEASE_MANAGED_LEASE:-0})) && { [[ -n "$target_gpu_csv" ]] || ((!${RELEASE_INSTANCE_EXPLICIT:-0})); }; then
+    sweep_leased_leftovers=1
+  fi
+  release_stop_local_container "$coordinator_container" || failed=1
+  if ((sweep_leased_leftovers)); then
+    release_stop_leased_coordinator_leftovers "$coordinator_container" "$target_gpu_csv" "$own_instance" || failed=1
+  fi
+  release_stop_host_api "$ADDR" "$coordinator_container" || failed=1
 
   local host release_container legacy_container
-  local failed=0
   local -a stop_hosts=()
   local -a stop_pids=()
   local -a active_hosts=()
   mapfile -t active_hosts < <(release_stop_hosts)
   for host in "${active_hosts[@]}"; do
     [[ -n "$host" ]] || continue
-    release_container="${spark_container_prefix}-${host}-${EXPERT_PORT}"
-    legacy_container="cuteafd-phase0-tcp-expertd-${host}-${EXPERT_PORT}"
-    release_stop_remote_containers \
-      "$host" "$release_container" "$legacy_container" &
+    if ((sweep_leased_leftovers)) && ! release_is_lan_seed "$host"; then
+      # Exclusively leased fabric Spark (capacity=1): remove serving worker
+      # containers on this host when sweeping the whole lease (no explicit
+      # INSTANCE) or restarting THIS launch's Sparks (sparing same-ticket
+      # sibling servers on a distinct INSTANCE).
+      release_stop_remote_leased_workers "$host" "$own_instance" &
+    else
+      release_container="${spark_container_prefix}-${host}-${EXPERT_PORT}"
+      legacy_container="cuteafd-phase0-tcp-expertd-${host}-${EXPERT_PORT}"
+      release_stop_remote_containers \
+        "$host" "$release_container" "$legacy_container" &
+    fi
     stop_hosts+=("$host")
     stop_pids+=("$!")
   done
@@ -2255,7 +3312,31 @@ release_stop_wip_containers() {
   local spark_container="${2:-$(release_wip_container spark-expert)}"
   local failed=0
 
-  release_stop_persistent_local_container "$coordinator_container" || failed=1
+  # Under a partial managed GPU lease with no explicit WIP_INSTANCE, leave the
+  # shared unnamed coordinator WIP container running so sibling leases survive;
+  # our own port-scoped WIP process was already stopped by release_stop_wip_services.
+  if ((${RELEASE_MANAGED_LEASE:-0})) && [[ -z "${WIP_INSTANCE:-}" ]] && ((${#RELEASE_LEASE_GPUS[@]} < 2)); then
+    echo "  coordinator: leaving shared persistent $coordinator_container untouched under partial managed GPU lease"
+  elif ((!${RELEASE_MANAGED_LEASE:-0})); then
+    local -a active_leased=()
+    local c_name c_desc
+    while IFS= read -r c_name; do
+      [[ -n "$c_name" && "$c_name" != cuteafd-coordinator-wip && "$c_name" != cuteafd-coordinator-wip-* ]] || continue
+      c_desc="$(release_container_peerswarm_lease_desc "$c_name")"
+      [[ -z "$c_desc" ]] || active_leased+=("$c_name($c_desc)")
+    done < <(docker ps --format '{{.Names}}' --filter 'name=^cuteafd-coordinator' 2>/dev/null || true)
+    if ((${#active_leased[@]})); then
+      echo "  coordinator: skipping shared persistent $coordinator_container while PeerSwarm-leased coordinator(s) run: ${active_leased[*]}"
+      local _al
+      for _al in "${active_leased[@]}"; do
+        _release_append_unique RELEASE_STOP_SKIPPED_FOREIGN "$_al"
+      done
+    else
+      release_stop_persistent_local_container "$coordinator_container" || failed=1
+    fi
+  else
+    release_stop_persistent_local_container "$coordinator_container" || failed=1
+  fi
 
   local host
   local -a hosts=() pids=()
@@ -2263,7 +3344,47 @@ release_stop_wip_containers() {
   mapfile -t active_hosts < <(release_stop_hosts)
   for host in "${active_hosts[@]}"; do
     [[ -n "$host" ]] || continue
-    release_stop_persistent_remote_container "$host" "$spark_container" &
+    if ((${RELEASE_MANAGED_LEASE:-0})) && release_is_lan_seed "$host"; then
+      echo "  $host: leaving shared build-seed WIP container $spark_container untouched"
+      continue
+    fi
+    if ((!${RELEASE_MANAGED_LEASE:-0})); then
+      release_ssh "$host" bash -s -- "$host" "$spark_container" <<'REMOTE' &
+set -euo pipefail
+host="$1"
+container="$2"
+active=""
+for c in $(docker ps --format '{{.Names}}' --filter 'name=^cuteafd-spark-expert-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true); do
+  meta="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}|{{index .Config.Labels "io.peerswarm.gpu_devices"}}|{{index .Config.Labels "io.peerswarm.spark_host"}}' "$c" 2>/dev/null || true)"
+  tseq="" cgpus="" cspark=""
+  if [[ "$meta" == *'|'*'|'* ]]; then
+    IFS='|' read -r tseq cgpus cspark <<<"$meta"
+    [[ "$tseq" != "<no value>" ]] || tseq=""
+    [[ "$cgpus" != "<no value>" ]] || cgpus=""
+    [[ "$cspark" != "<no value>" ]] || cspark=""
+  fi
+  if [[ -n "$tseq$cgpus$cspark" ]]; then
+    desc="$(printf '%s' "${tseq:+ticket=$tseq}" "${cgpus:+ gpus=$cgpus}" "${cspark:+ spark=$cspark}" | sed 's/^ //; s/ /,/g')"
+    active+="${active:+ }$c($desc)"
+  fi
+done
+if [[ -n "$active" ]]; then
+  echo "  $host: skipping shared persistent $container while PeerSwarm-leased worker(s) run: $active"
+  exit 0
+fi
+if ! docker container inspect "$container" >/dev/null 2>&1; then
+  exit 0
+fi
+if [[ "$(docker inspect -f '{{.State.Running}}' "$container")" == true ]]; then
+  echo "  $host: stopping persistent $container"
+  docker stop -t 30 "$container" >/dev/null
+else
+  echo "  $host: persistent $container is already stopped"
+fi
+REMOTE
+    else
+      release_stop_persistent_remote_container "$host" "$spark_container" &
+    fi
     hosts+=("$host")
     pids+=("$!")
   done

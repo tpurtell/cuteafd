@@ -55,6 +55,12 @@
       "gpus": [1],
       "sparks": ["rhea", "moa"],
       "locks": ["gpu1.lock", "rhea.lock", "moa.lock"]
+    },
+    {
+      "name": "gpu0-lan-seeds-kakapo-cassowary",
+      "gpus": [0],
+      "sparks": ["kakapo", "cassowary"],
+      "locks": ["gpu0.lock", "kakapo.lock", "cassowary.lock"]
     }
   ]
 }

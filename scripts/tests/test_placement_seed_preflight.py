@@ -992,8 +992,18 @@ def test_gc_agent_rolling_upgrade(fleet, monkeypatch):
     policy, reports = fleet
     host = reports[0]['host']
     old = next(iter(reports[0]['checkouts'].values()))
-    for agent in (gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA):
+    # Cross-pairs mixing the #1285 multihost collector with pre-1285 agents are rejected.
+    for agent in (gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA, gate.PRE_1138_GC_AGENT_SHA):
         old[gate.GC_AGENT] = agent
+        with pytest.raises(ValueError, match='unprotected GC'):
+            gate.verify(policy, ATTEMPT, reports)
+    # Deployed pre-#1285 baselines keep PRE_1285_GC_MULTIHOST_SHA paired with their agents.
+    old[gate.GC_MULTIHOST] = gate.PRE_1285_GC_MULTIHOST_SHA
+    for agent in (gate.GC_FILES[gate.GC_AGENT], gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA):
+        old[gate.GC_AGENT] = agent
+        gate.verify(policy, ATTEMPT, reports)
+    old[gate.GC_AGENT] = gate.PRE_1138_GC_AGENT_SHA
+    with pytest.raises(ValueError, match='unprotected GC'):
         gate.verify(policy, ATTEMPT, reports)
     old[gate.GC_MULTIHOST] = gate.PRE_1138_GC_MULTIHOST_SHA
     for agent in (gate.GC_FILES[gate.GC_AGENT], gate.POST_1182_GC_AGENT_SHA, gate.PREVIOUS_GC_AGENT_SHA):

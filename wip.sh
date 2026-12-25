@@ -695,9 +695,21 @@ if ((dry_run)); then
 fi
 
 # The seed Spark's lock: rhea, moa and the LAN-only build seeds have their own;
-# a pool Spark is under sparks.
+# a pool Spark uses its concrete lock once peerswarm.toml defines it, else sparks.
 wip_seed_lock() {
-  case "$1" in rhea|moa) printf '%s\n' "$1" ;; *) release_is_lan_seed "$1" && printf '%s\n' "$1" || printf 'sparks\n' ;; esac
+  case "$1" in
+    rhea|moa) printf '%s\n' "$1" ;;
+    *)
+      if release_is_lan_seed "$1"; then
+        printf '%s\n' "$1"
+      elif [[ -n "${repo_root:-}" && -f "$repo_root/scripts/lib/wip_export_memory.py" ]] &&
+           python3 "$repo_root/scripts/lib/wip_export_memory.py" has-resource "$(peerswarm_repo_root)" "$1" 2>/dev/null; then
+        printf '%s\n' "$1"
+      else
+        printf 'sparks\n'
+      fi
+      ;;
+  esac
 }
 
 # The requested seed is only a placement preference until a grant is published.
@@ -891,8 +903,11 @@ if pool == "1":
         raise SystemExit("invalid Spark pool grant")
     print(resources[0])
 else:
-    expected_hosts = (None, "sparks") if lock == "sparks" else (requested,)
-    if resources != [lock] or host not in expected_hosts:
+    expected_hosts = (None, "sparks", requested) if lock == "sparks" else (requested,)
+    legacy_concrete = lock == "sparks" and isinstance(resources, list) and (
+        requested in resources or {"ostrich", "dodo", "emu", "kiwi"}.issubset(set(resources))
+    )
+    if (resources != [lock] and not legacy_concrete) or host not in expected_hosts:
         raise SystemExit("invalid explicit Spark grant")
     print(requested)
 PYGRANT
@@ -2960,7 +2975,7 @@ wip_write_distribute_job() (
     declare -f
     for name in $(compgen -v); do
       case "$name" in
-        BASH*|COPROC*|COMP_*|EPOCH*|CUTEAFD_HW_LOCKS_HELD|DIRSTACK|EUID|FUNCNAME|GROUPS|HISTCMD|LINENO|OLDPWD|OPTARG|OPTIND|PIPESTATUS|PPID|PWD|RANDOM|SECONDS|SHELLOPTS|SHLVL|SRANDOM|UID|_) continue ;;
+        BASH*|COPROC*|COMP_*|EPOCH*|CUTEAFD_HW_LOCKS_HELD|PEERSWARM_LOCKS_HELD|PEERSWARM_SPARK_HOSTS|PEERSWARM_GPU_DEVICES|PEERSWARM_GPU_LOCKS|PEERSWARM_RESOURCE_TICKET|DIRSTACK|EUID|FUNCNAME|GROUPS|HISTCMD|LINENO|OLDPWD|OPTARG|OPTIND|PIPESTATUS|PPID|PWD|RANDOM|SECONDS|SHELLOPTS|SHLVL|SRANDOM|UID|_) continue ;;
       esac
       attrs="${!name@a}"
       [[ "$attrs" != *r* ]] || continue
@@ -3062,13 +3077,33 @@ distribute_expert_slot_from_nest() {
   done
 }
 
+wip_host_lock_covered() {
+  local host="$1" held_csv=",${PEERSWARM_LOCKS_HELD:-},${CUTEAFD_HW_LOCKS_HELD:-},"
+  [[ "$held_csv" == *",$host,"* ]] && return 0
+  case "$host" in
+    ostrich|dodo|emu|kiwi) [[ "$held_csv" == *",sparks,"* ]] && return 0 ;;
+  esac
+  return 1
+}
+
 wip_run_distribute_under_locks() (
   local cmd="$1" bytes="${2:-}" label="${3:-WIP Spark distribution}"
-  local locks lock missing=""
-  locks="$(wip_distribute_locks)"
-  for lock in ${locks//,/ }; do
-    [[ ",${CUTEAFD_HW_LOCKS_HELD:-}," == *",$lock,"* ]] || missing+="${missing:+,}$lock"
+  local locks lock host missing=""
+  local -a req_hosts=() missing_locks=()
+  mapfile -t req_hosts < <(wip_distribute_target_hosts)
+  if (( ${wip_nest_staged:-0} == 0 )) && release_is_lan_seed "$seed_host"; then
+    req_hosts+=("$seed_host")
+  fi
+  for host in ${req_hosts[@]+"${req_hosts[@]}"}; do
+    [[ -n "$host" ]] || continue
+    if ! wip_host_lock_covered "$host"; then
+      missing_locks+=("$(wip_seed_lock "$host")")
+    fi
   done
+  if ((${#missing_locks[@]})); then
+    missing="$(printf '%s\n' "${missing_locks[@]}" | sort -u | paste -sd, -)"
+  fi
+  locks="$(wip_distribute_locks)"
   if [[ -z "$missing" ]]; then
     "$cmd"
     return

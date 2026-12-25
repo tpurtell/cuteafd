@@ -1346,7 +1346,8 @@ def main(argv=None):
     p.add_argument("--media-fixtures", type=pathlib.Path, help="legacy fixture directory, or destination for --vision-manifest copies")
     p.add_argument("--vision-manifest", type=pathlib.Path, help="SHA-pinned real images with optional FILE@GHxGW resize cases")
     p.add_argument("--file-list", type=pathlib.Path, help="JSON array of first-party repo-relative paths")
-    p.add_argument("--base-url", default="http://127.0.0.1:8000")
+    p.add_argument("--base-url", default=None,
+                   help="probe server base URL (default: persisted/derived managed lease ADDR when under PeerSwarm, else http://127.0.0.1:8000)")
     p.add_argument("--backend", choices=("probe", "api", "hf", "engine"), default="probe",
                    help="engine: greedy text from our engine on the official checkpoint, prompts rendered locally")
     p.add_argument("--engine-base", help="engine server base URL for --backend engine")
@@ -1386,6 +1387,12 @@ def main(argv=None):
                    help="own-text recipe; v2 continues tool turns in-window and wraps trailing context")
     p.add_argument("--out", type=pathlib.Path)
     a = p.parse_args(argv)
+    if a.base_url is None:
+        hw_dir = str(ROOT / "scripts" / "hw")
+        if hw_dir not in sys.path:
+            sys.path.insert(0, hw_dir)
+        import peerswarm_resource as _ps_res
+        a.base_url = _ps_res.resolve_managed_base_url(None)
     qwen4_moe_args = (a.qwen4_moe_lfs_lock, a.qwen4_moe_lfs_sha, a.qwen4_moe_runtime_lock,
                       a.qwen4_moe_runtime_sha, a.qwen4_moe_generation_identity, a.qwen4_moe_generation_identity_sha,
                       a.qwen4_moe_legacy_sha, a.qwen4_moe_device, a.qwen4_moe_generation_dtype)

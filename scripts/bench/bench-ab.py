@@ -38,15 +38,16 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 
 
-def _load_rtx_power_lock():
-    spec = importlib.util.spec_from_file_location("rtx_power_lock", REPO / "scripts/hw/rtx_power_lock.py")
+def _load_hw_module(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(name, REPO / rel)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-rtx_power_lock = _load_rtx_power_lock()
+rtx_power_lock = _load_hw_module("rtx_power_lock", "scripts/hw/rtx_power_lock.py")
+peerswarm_resource = _load_hw_module("peerswarm_resource", "scripts/hw/peerswarm_resource.py")
 TOKENIZER_DEFAULT = (
     "/mnt/sparknest/hf-home/hub/models--deepseek-ai--DeepSeek-V4.1-Flash/snapshots/"
     "dba1be0a40aa45a94ad051997016db3960a90277/tokenizer.json"
@@ -66,22 +67,43 @@ def stop_all(arms: dict[str, Path], log: Path) -> None:
         subprocess.run(["./stop.sh"], cwd=path, stdout=open(log, "a"), stderr=subprocess.STDOUT)
 
 
+def _bind_addr_for_url(base_url: str, ident: dict[str, object] | None) -> str:
+    if ident is not None and str(ident.get("probe_url") or "") == base_url and ident.get("addr"):
+        return str(ident["addr"])
+    import urllib.parse
+    parsed = urllib.parse.urlsplit(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return f"{host}:{port}"
+
+
 def session(arm: str, path: Path, arms: dict[str, Path], rtx: int, out: Path, args) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     log = out / "session.log"
     stop_all(arms, log)
     started = time.monotonic()
+    ident = peerswarm_resource.managed_lease_identity()
+    base_url = peerswarm_resource.resolve_managed_base_url(args.base_url)
     extra = [*args.run_arg, *[w for a in args.arm_arg if a.split("=", 1)[0] == arm for w in shlex.split(a.split("=", 1)[1])]]
-    run([*shlex.split(args.launch.format(rtx=rtx)), *extra], cwd=path, log=log, timeout=1800)
+    launch_argv = [*shlex.split(args.launch.format(rtx=rtx)), *extra]
+    # Pass one explicit ADDR to both arms under managed leases (or explicit --base-url)
+    # so older checkouts without lease-port derivation bind the same port we probe.
+    has_addr_arg = any(
+        tok.startswith("ADDR=") or tok == "ADDR" for tok in launch_argv
+    )
+    if not has_addr_arg and (ident is not None or args.base_url is not None):
+        bind_addr = _bind_addr_for_url(base_url, ident)
+        launch_argv.extend(["--set", f"ADDR={bind_addr}"])
+    run(launch_argv, cwd=path, log=log, timeout=1800)
     ready_s = time.monotonic() - started
     py = str(REPO / ".venv/bin/python")
     if args.battery == "agentic":
-        return agentic_session(arm, rtx, ready_s, out, log, py, args)
-    decode = [py, str(REPO / "scripts/bench/deepseek_v41/bench-release-decode.py"), "--base-url", args.base_url,
+        return agentic_session(arm, rtx, ready_s, out, log, py, args, base_url=base_url)
+    decode = [py, str(REPO / "scripts/bench/deepseek_v41/bench-release-decode.py"), "--base-url", base_url,
               "--tokenizer", args.tokenizer, "--nonce-seed", str(args.nonce_seed)]
     run([*decode, "--label", f"{arm}-warmup", "--output", str(out / "warmup.json")], log=log)
     run([*decode, "--label", arm, "--repeats", str(args.repeats), "--output", str(out / "decode.json")], log=log)
-    run([py, str(REPO / "scripts/bench/deepseek_v41/bench-concurrent-api.py"), "--base-url", args.base_url,
+    run([py, str(REPO / "scripts/bench/deepseek_v41/bench-concurrent-api.py"), "--base-url", base_url,
          "--case", "code", "--concurrency", *map(str, args.concurrency), "--repeats", "1",
          "--nonce", f"ab-{args.nonce_seed}", "--prompt-label", "ab", "--label", arm,
          *([] if args.identical_prompts else ["--distinct-prompts"]),
@@ -101,10 +123,11 @@ AGENTIC_KEYS = ("ttft_first_s", "ttft_later_s", "hit_ratio_later", "prefill_tps_
                 "full_turn_reused", "prompt_reused", "tool_call_validity", "session_wall_s")
 
 
-def agentic_session(arm: str, rtx: int, ready_s: float, out: Path, log: Path, py: str, args) -> dict:
+def agentic_session(arm: str, rtx: int, ready_s: float, out: Path, log: Path, py: str, args, *, base_url: str | None = None) -> dict:
     """Replay the recording (warm-up pass discarded, then --repeats measured passes)."""
+    effective_base_url = peerswarm_resource.resolve_managed_base_url(base_url if base_url is not None else args.base_url)
     bench = [py, str(REPO / "scripts/bench/bench-agentic-session.py"), "replay", "--recording", str(args.agentic_recording),
-             "--base-url", args.base_url, "--concurrency", *map(str, args.concurrency), *args.agentic_arg]
+             "--base-url", effective_base_url, "--concurrency", *map(str, args.concurrency), *args.agentic_arg]
     # The warm-up only warms the path (connections, workspaces): 64 tokens per turn.
     run([*bench, "--label", f"ab-{args.nonce_seed}-warmup", "--concurrency", "1", "--repeats", "1",
          "--max-tokens", "64", "--output", str(out / "agentic-warmup.json")], log=log, timeout=6 * 3600)
@@ -146,7 +169,8 @@ def main() -> None:
     parser.add_argument("--identical-prompts", action="store_true",
                         help="decode battery only: opt out of distinct per-request nonces in the concurrency sweep")
     parser.add_argument("--nonce-seed", type=int, default=20260929)
-    parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--base-url", default=None,
+                        help="API base URL (default: persisted/derived managed lease ADDR when under PeerSwarm, else http://127.0.0.1:8000)")
     parser.add_argument("--tokenizer", default=TOKENIZER_DEFAULT)
     parser.add_argument("--run-arg", action="append", default=[], help="extra run.sh argument (repeatable)")
     parser.add_argument("--arm-arg", action="append", default=[],

@@ -12,7 +12,18 @@
 # tool arguments and the strict-schema 400 rejection are all still enforced.
 set -euo pipefail
 
-url="${1:-${URL:-http://127.0.0.1:8000}}"
+if [[ -n "${1:-}" ]]; then
+  url="$1"
+elif [[ -n "${URL:-}" ]]; then
+  url="$URL"
+else
+  _ps_helper="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd)/scripts/hw/peerswarm_resource.py"
+  if [[ -f "$_ps_helper" ]] && command -v python3 >/dev/null 2>&1; then
+    url="$(python3 "$_ps_helper" resolve-base-url)"
+  else
+    url="http://127.0.0.1:8000"
+  fi
+fi
 model="${2:-${MODEL:-deepseek-ai/DeepSeek-V4.1-Flash}}"
 
 need() {

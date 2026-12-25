@@ -9,19 +9,52 @@ delegated to the Rust `peerswarm resource` binary.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+LEGACY_SPARK_HOSTS = ('ostrich', 'dodo', 'emu', 'kiwi')
+FABRIC_SPARK_HOSTS = (*LEGACY_SPARK_HOSTS, 'rhea', 'moa')
 LAN_SEEDS = ('kakapo', 'cassowary')
+DEDICATED_SPARK_HOSTS = ('rhea', 'moa', *LAN_SEEDS)
+ALL_SPARK_HOSTS = (*FABRIC_SPARK_HOSTS, *LAN_SEEDS)
 SEED_GPUS = tuple(f'{seed}-gpu' for seed in LAN_SEEDS)  # one slot each; the seed locks count builds
-ORDER = ('sparks', 'gpu0', 'gpu1', 'rhea', 'moa', *LAN_SEEDS, *SEED_GPUS, 'maxq', 'maxq-build', 'build', 'export-mem', 'cpu-gate')
+GPU_LOCKS = ('gpu0', 'gpu1')
+POOL_LIMITS = {'sparks': 8, 'gpu': 2}
+POOL_ORDER = ('sparks', 'gpu')
+ORDER = (
+    'sparks',
+    *LEGACY_SPARK_HOSTS,
+    *GPU_LOCKS,
+    'rhea',
+    'moa',
+    *LAN_SEEDS,
+    *SEED_GPUS,
+    'maxq',
+    'maxq-build',
+    'build',
+    'export-mem',
+    'cpu-gate',
+)
+_POOL_SPEC_RE = re.compile(r'^([a-z][a-z0-9_-]*):([0-9]+)$')
+_GPU_LOCK_RE = re.compile(r'^gpu([0-9]+)$')
+PROPAGATED_ENV_KEYS = (
+    'CUTEAFD_HW_LOCKS_HELD',
+    'PEERSWARM_LOCKS_HELD',
+    'PEERSWARM_RESOURCE_TICKET',
+    'PEERSWARM_SPARK_HOSTS',
+    'PEERSWARM_GPU_DEVICES',
+    'PEERSWARM_GPU_LOCKS',
+)
 STOP_GRACE_S = 80.0
 HARD_STOP_S = STOP_GRACE_S + 5.0
 NESTED_EXIT = 77
@@ -79,12 +112,415 @@ def _base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def parse_pool_spec(token: str) -> tuple[str, int] | None:
+    """Parse a `<pool>:<N>` request token, failing closed on invalid pool/count."""
+    if ':' not in token:
+        return None
+    match = _POOL_SPEC_RE.fullmatch(token)
+    if match is None:
+        raise ValueError(f'invalid pool lock spec: {token!r}')
+    pool, raw_count = match.group(1), match.group(2)
+    if pool not in POOL_LIMITS:
+        raise ValueError(f'unknown resource pool in lock spec: {token!r}')
+    if raw_count.startswith('0'):
+        raise ValueError(f'invalid pool count in lock spec {token!r}: must be 1..{POOL_LIMITS[pool]}')
+    count = int(raw_count)
+    if not 1 <= count <= POOL_LIMITS[pool]:
+        raise ValueError(f'pool count out of range in {token!r}: must be 1..{POOL_LIMITS[pool]}')
+    return pool, count
+
+
 def canonical(names) -> list[str]:
     cleaned = [str(n).strip().removesuffix('.lock') for n in names if str(n).strip()]
-    unknown = sorted(set(cleaned) - set(ORDER))
+    concrete: set[str] = set()
+    pools: dict[str, str] = {}
+    unknown: list[str] = []
+    for item in cleaned:
+        if item in ORDER:
+            concrete.add(item)
+        elif ':' in item:
+            pool, _ = parse_pool_spec(item)  # raises ValueError on invalid pool/count
+            if pool in pools:
+                raise ValueError(f'duplicate pool lock spec for {pool!r}: {pools[pool]!r} and {item!r}')
+            pools[pool] = item
+        else:
+            unknown.append(item)
     if unknown:
-        raise ValueError(f'unknown hardware locks: {unknown}')
-    return [n for n in ORDER if n in cleaned]
+        raise ValueError(f'unknown hardware locks: {sorted(set(unknown))}')
+    result = [n for n in ORDER if n in concrete]
+    for pool in POOL_ORDER:
+        if pool in pools:
+            result.append(pools[pool])
+    return result
+
+
+def held_locks(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return concrete locks currently held by enclosing PeerSwarm/hwlock env."""
+    source = os.environ if env is None else env
+    tokens: list[str] = []
+    for key in ('PEERSWARM_LOCKS_HELD', 'CUTEAFD_HW_LOCKS_HELD'):
+        raw = (source.get(key) or '').strip()
+        if not raw:
+            continue
+        for part in raw.split(','):
+            clean = part.strip().removesuffix('.lock')
+            if clean and clean not in tokens:
+                tokens.append(clean)
+    if not tokens:
+        return []
+    if all(t in ORDER for t in tokens):
+        return [n for n in ORDER if n in tokens]
+    return tokens
+
+
+def leased_spark_hosts(env: Mapping[str, str] | None = None) -> list[str] | None:
+    """Resolve leased Spark hostnames under managed PeerSwarm execution, else None."""
+    source = os.environ if env is None else env
+    managed = any(
+        (key in source and (key in ('PEERSWARM_SPARK_HOSTS', 'PEERSWARM_GPU_DEVICES', 'PEERSWARM_GPU_LOCKS') or bool((source.get(key) or '').strip())))
+        for key in ('PEERSWARM_RESOURCE_TICKET', 'PEERSWARM_LOCKS_HELD', 'CUTEAFD_HW_LOCKS_HELD',
+                    'PEERSWARM_SPARK_HOSTS', 'PEERSWARM_GPU_DEVICES', 'PEERSWARM_GPU_LOCKS')
+    )
+    if not managed:
+        return None
+    if 'PEERSWARM_SPARK_HOSTS' in source:
+        raw = source['PEERSWARM_SPARK_HOSTS'].strip()
+        return [h.strip() for h in raw.split(',') if h.strip()] if raw else []
+    hosts: list[str] = []
+    for tok in held_locks(source):
+        if tok == 'sparks':
+            for h in LEGACY_SPARK_HOSTS:
+                if h not in hosts:
+                    hosts.append(h)
+        elif tok in FABRIC_SPARK_HOSTS and tok not in hosts:
+            hosts.append(tok)
+    return hosts
+
+
+def leased_gpu_devices(env: Mapping[str, str] | None = None) -> list[int] | None:
+    """Resolve leased GPU device indices under managed PeerSwarm execution, else None."""
+    source = os.environ if env is None else env
+    managed = any(
+        (key in source and (key in ('PEERSWARM_SPARK_HOSTS', 'PEERSWARM_GPU_DEVICES', 'PEERSWARM_GPU_LOCKS') or bool((source.get(key) or '').strip())))
+        for key in ('PEERSWARM_RESOURCE_TICKET', 'PEERSWARM_LOCKS_HELD', 'CUTEAFD_HW_LOCKS_HELD',
+                    'PEERSWARM_SPARK_HOSTS', 'PEERSWARM_GPU_DEVICES', 'PEERSWARM_GPU_LOCKS')
+    )
+    if not managed:
+        return None
+    if 'PEERSWARM_GPU_DEVICES' in source:
+        raw = source['PEERSWARM_GPU_DEVICES'].strip()
+        return [int(g.strip()) for g in raw.split(',') if g.strip()] if raw else []
+    if 'PEERSWARM_GPU_LOCKS' in source:
+        raw = source['PEERSWARM_GPU_LOCKS'].strip()
+        out: list[int] = []
+        for tok in (t.strip() for t in raw.split(',') if t.strip()):
+            m = _GPU_LOCK_RE.fullmatch(tok)
+            if m is None:
+                raise ValueError(f'invalid PEERSWARM_GPU_LOCKS token: {tok!r}')
+            idx = int(m.group(1))
+            if idx not in out:
+                out.append(idx)
+        return out
+    out = []
+    for tok in held_locks(source):
+        m = _GPU_LOCK_RE.fullmatch(tok)
+        if m is not None:
+            idx = int(m.group(1))
+            if idx not in out:
+                out.append(idx)
+    return out
+
+
+def locks_cover_layout(
+    held: Iterable[str],
+    *,
+    gpus: Iterable[int] = (),
+    spark_hosts: Iterable[str] = (),
+    extra_locks: Iterable[str] = (),
+) -> list[str]:
+    """Return missing lock/host names not covered by `held`.
+
+    Accepts concrete Spark locks (`ostrich..cassowary`) matching the requested
+    Spark hosts as well as legacy `sparks` covering `ostrich,dodo,emu,kiwi`.
+    Never infers full 4-Spark ownership from a partial concrete grant.
+    """
+    held_set = {str(h).strip().removesuffix('.lock') for h in held if str(h).strip()}
+    missing: list[str] = []
+
+    def _add(name: str) -> None:
+        if name not in missing:
+            missing.append(name)
+
+    for host in spark_hosts:
+        h = str(host).strip()
+        if not h:
+            continue
+        if h in held_set:
+            continue
+        # Legacy `sparks` covers the 4-Spark legacy pool and generic non-dedicated
+        # Spark hostnames, never dedicated hosts (rhea, moa, kakapo, cassowary).
+        if h not in DEDICATED_SPARK_HOSTS and 'sparks' in held_set:
+            continue
+        _add(h)
+
+    for gpu in gpus:
+        lock = f'gpu{int(gpu)}'
+        if lock not in held_set:
+            _add(lock)
+
+    for lock in extra_locks:
+        clean = str(lock).strip().removesuffix('.lock')
+        if not clean:
+            continue
+        if clean in held_set:
+            continue
+        if clean == 'sparks' and set(LEGACY_SPARK_HOSTS) <= held_set:
+            continue
+        if clean in LEGACY_SPARK_HOSTS and 'sparks' in held_set:
+            continue
+        _add(clean)
+
+    return missing
+
+
+def _extract_pool_members(pool_entry: object) -> list[str]:
+    if isinstance(pool_entry, list):
+        return [str(x).strip() for x in pool_entry if str(x).strip()]
+    if isinstance(pool_entry, Mapping):
+        for key in ('members', 'locks', 'hosts', 'resources'):
+            val = pool_entry.get(key)
+            if isinstance(val, list):
+                return [str(x).strip() for x in val if str(x).strip()]
+    return []
+
+
+def extract_grant_env(
+    grant_data: Mapping[str, object],
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build propagated PeerSwarm lease env vars strictly from `--ready-file` JSON.
+
+    Supports both v30 (`granted_locks` / `pool_grants` / `locks_held` / `env`)
+    and pre-v30 (`resources` / `locks`) ready-file formats without ever
+    reconstructing granted members from request arguments.
+    """
+    if not isinstance(grant_data, Mapping):
+        raise ValueError(f'ready-file payload must be a JSON object, got {type(grant_data).__name__}')
+    source = os.environ if base_env is None else base_env
+
+    raw_granted = None
+    for field in ('granted_locks', 'resources', 'locks'):
+        candidate = grant_data.get(field)
+        if candidate is not None:
+            raw_granted = candidate
+            break
+    if not isinstance(raw_granted, list) or not all(isinstance(x, str) and x.strip() for x in raw_granted):
+        raise ValueError(f'ready-file missing valid granted locks list: {raw_granted!r}')
+    granted_locks = [x.strip().removesuffix('.lock') for x in raw_granted]
+    if any(':' in tok for tok in granted_locks):
+        raise ValueError(f'ready-file granted locks must be concrete, got: {granted_locks!r}')
+
+    env_map = grant_data.get('env') if isinstance(grant_data.get('env'), Mapping) else {}
+    pool_grants = grant_data.get('pool_grants') if isinstance(grant_data.get('pool_grants'), Mapping) else {}
+
+    # 0. PEERSWARM_RESOURCE_TICKET
+    ticket_val: str | None = None
+    for key in ('ticket_seq', 'ticket', 'seq'):
+        cand = grant_data.get(key)
+        if cand is not None:
+            raw_t = str(cand).strip()
+            if raw_t.isdigit() and int(raw_t) > 0:
+                ticket_val = str(int(raw_t))
+                break
+    if ticket_val is None:
+        raw_env_t = str(env_map.get('PEERSWARM_RESOURCE_TICKET') or source.get('PEERSWARM_RESOURCE_TICKET') or '').strip()
+        if raw_env_t.isdigit() and int(raw_env_t) > 0:
+            ticket_val = raw_env_t
+
+    # 1. PEERSWARM_LOCKS_HELD / CUTEAFD_HW_LOCKS_HELD
+    raw_locks_held = grant_data.get('locks_held')
+    if isinstance(raw_locks_held, list) and all(isinstance(x, str) and x.strip() for x in raw_locks_held):
+        new_locks = [x.strip().removesuffix('.lock') for x in raw_locks_held]
+    elif isinstance(env_map.get('PEERSWARM_LOCKS_HELD'), str) and env_map['PEERSWARM_LOCKS_HELD'].strip():
+        new_locks = [t.strip().removesuffix('.lock') for t in env_map['PEERSWARM_LOCKS_HELD'].split(',') if t.strip()]
+    else:
+        new_locks = list(granted_locks)
+
+    parent_locks = held_locks(source)
+    merged_lock_list = list(dict.fromkeys([*parent_locks, *new_locks]))
+    merged_locks = ','.join(canonical(merged_lock_list)) if all(t in ORDER for t in merged_lock_list) else ','.join(merged_lock_list)
+
+    # 2. PEERSWARM_SPARK_HOSTS
+    spark_hosts: list[str] = []
+    for h in (leased_spark_hosts(source) or ()):
+        if h and h not in spark_hosts:
+            spark_hosts.append(h)
+
+    if isinstance(env_map.get('PEERSWARM_SPARK_HOSTS'), str):
+        for h in env_map['PEERSWARM_SPARK_HOSTS'].split(','):
+            h = h.strip()
+            if h and h not in spark_hosts:
+                spark_hosts.append(h)
+    else:
+        for h in _extract_pool_members(pool_grants.get('sparks')):
+            if h not in spark_hosts:
+                spark_hosts.append(h)
+        for tok in [*granted_locks, *new_locks]:
+            if tok == 'sparks':
+                for h in LEGACY_SPARK_HOSTS:
+                    if h not in spark_hosts:
+                        spark_hosts.append(h)
+            elif tok in FABRIC_SPARK_HOSTS and tok not in spark_hosts:
+                spark_hosts.append(tok)
+
+    # 3. PEERSWARM_GPU_LOCKS & PEERSWARM_GPU_DEVICES
+    gpu_locks: list[str] = []
+    gpu_devices: list[str] = []
+
+    def _add_gpu(token: str) -> None:
+        t = token.strip()
+        if not t:
+            return
+        m = _GPU_LOCK_RE.fullmatch(t)
+        if m is not None:
+            lock_name, dev_id = t, m.group(1)
+        elif t.isdigit():
+            lock_name, dev_id = f'gpu{t}', t
+        else:
+            return
+        if lock_name not in gpu_locks:
+            gpu_locks.append(lock_name)
+        if dev_id not in gpu_devices:
+            gpu_devices.append(dev_id)
+
+    for g in (leased_gpu_devices(source) or ()):
+        _add_gpu(str(g))
+
+    if isinstance(env_map.get('PEERSWARM_GPU_LOCKS'), str) or isinstance(env_map.get('PEERSWARM_GPU_DEVICES'), str):
+        for tok in str(env_map.get('PEERSWARM_GPU_LOCKS') or '').split(','):
+            _add_gpu(tok)
+        for tok in str(env_map.get('PEERSWARM_GPU_DEVICES') or '').split(','):
+            _add_gpu(tok)
+    else:
+        gpu_pool = pool_grants.get('gpu')
+        for tok in _extract_pool_members(gpu_pool):
+            _add_gpu(tok)
+        if isinstance(gpu_pool, Mapping) and isinstance(gpu_pool.get('devices'), list):
+            for tok in gpu_pool['devices']:
+                _add_gpu(str(tok))
+        for tok in [*granted_locks, *new_locks]:
+            if _GPU_LOCK_RE.fullmatch(tok):
+                _add_gpu(tok)
+
+    result = {
+        'CUTEAFD_HW_LOCKS_HELD': merged_locks,
+        'PEERSWARM_LOCKS_HELD': merged_locks,
+        'PEERSWARM_SPARK_HOSTS': ','.join(spark_hosts),
+        'PEERSWARM_GPU_DEVICES': ','.join(gpu_devices),
+        'PEERSWARM_GPU_LOCKS': ','.join(gpu_locks),
+    }
+    if ticket_val is not None:
+        result['PEERSWARM_RESOURCE_TICKET'] = ticket_val
+    return result
+
+
+def _launch_identity_dir(env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    explicit = (source.get('CUTEAFD_LAUNCH_IDENTITY_DIR') or '').strip()
+    if explicit:
+        return Path(explicit)
+    import importlib.util
+    paths_file = Path(__file__).resolve().parents[1] / 'lib' / 'cuteafd_paths.py'
+    spec = importlib.util.spec_from_file_location('_peerswarm_cuteafd_paths', paths_file)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.cache_root(env=dict(source)) / 'launch-identities'
+
+
+def managed_lease_identity(env: Mapping[str, str] | None = None) -> dict[str, object] | None:
+    """Compute the deterministic managed launch identity (matching release-common.sh).
+
+    Returns None for unmanaged shells. When a persisted launch-identity JSON
+    exists for this lease, its `addr`, `probe_url`, `instance`, and
+    `expert_port` take precedence.
+    """
+    source = os.environ if env is None else env
+    sparks = leased_spark_hosts(source)
+    if sparks is None:
+        return None
+    gpus = leased_gpu_devices(source) or []
+    ticket_raw = (source.get('PEERSWARM_RESOURCE_TICKET') or '').strip()
+    if ticket_raw:
+        if not re.fullmatch(r'[1-9][0-9]*', ticket_raw):
+            raise ValueError(f'invalid PEERSWARM_RESOURCE_TICKET: {ticket_raw!r}')
+        ticket = int(ticket_raw)
+        lease_key = f't{ticket}'
+        instance = f'ps-t{ticket}'
+        slot = ticket % 200
+    else:
+        ticket = None
+        sorted_gpus = sorted(set(gpus))
+        sorted_sparks = sorted(set(sparks))
+        spec = f"g={','.join(map(str, sorted_gpus))};s={','.join(sorted_sparks)}"
+        h8 = hashlib.sha256(spec.encode('utf-8')).hexdigest()[:8]
+        h_int = int(h8, 16)
+        lease_key = f'l-{h8}'
+        instance = f'ps-{h8}'
+        if sorted_gpus == [0]:
+            slot = h_int % 64
+        elif sorted_gpus == [1]:
+            slot = 64 + (h_int % 64)
+        elif len(sorted_gpus) >= 2:
+            slot = 128 + (h_int % 32)
+        else:
+            slot = 160 + (h_int % 40)
+
+    api_port = 18000 + slot
+    expert_port = 20000 + slot * 200
+    result: dict[str, object] = {
+        'lease_key': lease_key,
+        'ticket_seq': ticket,
+        'instance': instance,
+        'addr': f'0.0.0.0:{api_port}',
+        'probe_url': f'http://127.0.0.1:{api_port}',
+        'api_port': api_port,
+        'expert_port': expert_port,
+        'spark_hosts': list(sparks),
+        'coordinator_gpus': list(gpus),
+        'persisted': False,
+    }
+    ident_path = _launch_identity_dir(source) / f'{lease_key}.json'
+    if ident_path.is_file():
+        try:
+            saved = json.loads(ident_path.read_text(encoding='utf-8'))
+            if isinstance(saved, dict) and saved.get('lease_key') == lease_key:
+                for k in ('instance', 'addr', 'probe_url', 'expert_port'):
+                    if saved.get(k):
+                        result[k] = saved[k]
+                if isinstance(result.get('addr'), str) and ':' in str(result['addr']):
+                    p_str = str(result['addr']).rsplit(':', 1)[-1]
+                    if p_str.isdigit():
+                        result['api_port'] = int(p_str)
+                result['persisted'] = True
+        except (OSError, ValueError):
+            pass
+    return result
+
+
+def resolve_managed_base_url(
+    explicit_url: str | None = None,
+    *,
+    default: str = 'http://127.0.0.1:8000',
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Honor an explicit base URL, else managed persisted/derived ADDR, else default."""
+    if explicit_url is not None and str(explicit_url).strip():
+        return str(explicit_url).strip()
+    ident = managed_lease_identity(env)
+    if ident is not None:
+        return str(ident['probe_url'])
+    return default
 
 
 def check_preflight(command: str, timeout: float = 300.0) -> None:
@@ -146,7 +582,7 @@ def exec_argv(
 
 
 def is_free(locks) -> bool:
-    """Return True iff every named resource currently has zero held slots in PeerSwarm."""
+    """Return True iff every named resource (or pool count) is currently free in PeerSwarm."""
     ordered = canonical(locks)
     res = subprocess.run(
         [peerswarm_bin(), '--root', str(repo_root()), '--json', 'resource', 'status'],
@@ -157,7 +593,45 @@ def is_free(locks) -> bool:
     )
     data = json.loads(res.stdout)
     by_name = {entry['name']: entry for entry in data.get('resources', [])}
-    return all(by_name.get(name, {}).get('held_slots', 0) == 0 for name in ordered)
+
+    def _entry_is_free(entry: Mapping[str, object]) -> bool:
+        return (
+            entry.get('held_slots', 0) == 0
+            and not entry.get('drained', False)
+            and entry.get('status') not in ('draining', 'drained')
+        )
+
+    pinned_concrete: set[str] = set()
+    pool_specs: list[tuple[str, int]] = []
+    for name in ordered:
+        spec = parse_pool_spec(name)
+        if spec is None:
+            pinned_concrete.add(name)
+            if name in by_name:
+                if not _entry_is_free(by_name[name]):
+                    return False
+            elif name in LEGACY_SPARK_HOSTS and 'sparks' in by_name:
+                if not _entry_is_free(by_name['sparks']):
+                    return False
+            else:
+                return False
+        else:
+            pool_specs.append(spec)
+
+    pools_data = data.get('pools') if isinstance(data.get('pools'), Mapping) else {}
+    for pool, needed in pool_specs:
+        pool_members = _extract_pool_members(pools_data.get(pool))
+        members = tuple(pool_members) if pool_members else (GPU_LOCKS if pool == 'gpu' else FABRIC_SPARK_HOSTS)
+        excluded = set(pinned_concrete)
+        if 'sparks' in pinned_concrete:
+            excluded.update(LEGACY_SPARK_HOSTS)
+        free_members = sum(
+            1 for m in members
+            if m not in excluded and m in by_name and _entry_is_free(by_name[m])
+        )
+        if free_members < needed:
+            return False
+    return True
 
 
 def pick(pool: str, *, prefer: str | None = None, fallback: list[str] | None = None, probe_ssh: bool = False) -> str:
@@ -289,35 +763,29 @@ def hold(
                 time.sleep(0.1)
 
             grant_data = json.loads(ready.read_text())
-
-            if preflight:
-                check_preflight(preflight, preflight_timeout)
-
-            if max_run is not None:
-                def _on_overrun():
-                    OVERRAN[0] = True
-                    os.kill(os.getpid(), signal.SIGTERM)
-
-                watchdog = threading.Timer(float(max_run), _on_overrun)
-                watchdog.daemon = True
-                watchdog.start()
-
-            prev_held = os.environ.get('CUTEAFD_HW_LOCKS_HELD')
-            prev_ps = os.environ.get('PEERSWARM_LOCKS_HELD')
-            merged = ','.join(canonical([*(prev_held.split(',') if prev_held else []), *ordered]))
-            os.environ['CUTEAFD_HW_LOCKS_HELD'] = merged
-            os.environ['PEERSWARM_LOCKS_HELD'] = merged
+            propagated = extract_grant_env(grant_data, os.environ)
+            prev_env = {key: os.environ.get(key) for key in PROPAGATED_ENV_KEYS}
+            os.environ.update(propagated)
             try:
+                if preflight:
+                    check_preflight(preflight, preflight_timeout)
+
+                if max_run is not None:
+                    def _on_overrun():
+                        OVERRAN[0] = True
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                    watchdog = threading.Timer(float(max_run), _on_overrun)
+                    watchdog.daemon = True
+                    watchdog.start()
+
                 yield grant_data
             finally:
-                if prev_held is None:
-                    os.environ.pop('CUTEAFD_HW_LOCKS_HELD', None)
-                else:
-                    os.environ['CUTEAFD_HW_LOCKS_HELD'] = prev_held
-                if prev_ps is None:
-                    os.environ.pop('PEERSWARM_LOCKS_HELD', None)
-                else:
-                    os.environ['PEERSWARM_LOCKS_HELD'] = prev_ps
+                for key, prev_val in prev_env.items():
+                    if prev_val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = prev_val
         finally:
             with spawn_lock:
                 cancel_spawn = True
@@ -326,3 +794,12 @@ def hold(
                 watchdog.cancel()
             if proc_to_stop is not None:
                 _stop_proc(proc_to_stop, timeout=15.0)
+
+
+if __name__ == '__main__':
+    import sys
+    if len(sys.argv) >= 2 and sys.argv[1] == 'resolve-base-url':
+        explicit = sys.argv[2] if len(sys.argv) >= 3 else None
+        print(resolve_managed_base_url(explicit))
+        raise SystemExit(0)
+    raise SystemExit('usage: peerswarm_resource.py resolve-base-url [EXPLICIT_URL]')
