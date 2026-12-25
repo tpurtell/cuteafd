@@ -51,6 +51,28 @@ fn scan_prefix_underscores(text: &str, max_extra: &mut Option<usize>) {
     }
 }
 
+/// A client replay carries text, without the generated token IDs. Allow only
+/// assistant output grammar (including unfinished calls returned as prose)
+/// and grounding in assistant text. Role, turn, settings, tool-result and
+/// media boundaries belong to the renderer, even when quoted by the model.
+fn assistant_output_marker(token: &str) -> bool {
+    matches!(token,
+        "<think>" | "</think>" | "<mm:think>" | "</mm:think>"
+        | "<tool_call>" | "</tool_call>" | "<tool_calls>" | "</tool_calls>"
+        | "<arg_key>" | "</arg_key>" | "<arg_value>" | "</arg_value>"
+        | "<function=" | "</function>" | "<parameter=" | "</parameter>"
+        | "<|tool_call_start|>" | "<|tool_call_end|>" | "｜DSML｜" | "]<]minimax[>["
+        | "[THINK]" | "[/THINK]" | "[TOOL_CALLS]" | "[ARGS]" | "[CALL_ID]"
+        | "<think:opensource>" | "</think:opensource>" | "<tool_calls:opensource>"
+        | "</tool_calls:opensource>" | "<tool_call:opensource>" | "</tool_call:opensource>"
+        | "<arg_key:opensource>" | "</arg_key:opensource>" | "<arg_value:opensource>"
+        | "</arg_value:opensource>" | "<|content_thinking|>" | "<|content_text|>"
+        | "<|content_invoke_tool_json|>" | "<|content_invoke_tool_text|>"
+        | "<|begin_of_box|>" | "<|end_of_box|>" | "<|object_ref_start|>" | "<|object_ref_end|>"
+        | "<|box_start|>" | "<|box_end|>" | "<|quad_start|>" | "<|quad_end|>"
+    ) || super::chat::deepseek::v41_turns::GROUNDING_TOKENS.contains(&token)
+}
+
 /// Each request chooses a marker absent from its whole JSON input. ASCII keeps
 /// the marker intact through JSON tool-argument and template serialization.
 pub(super) struct Shield {
@@ -98,10 +120,13 @@ impl Shield {
         marker
     }
 
-    fn text(&mut self, text: &mut String, tokens: &LiteralTokens, media_only: bool) -> bool {
+    fn text(&mut self, text: &mut String, tokens: &LiteralTokens, assistant: bool) -> bool {
         let mut start = 0;
         let mut out = String::new();
-        for span in tokens.spans(text, media_only) {
+        for span in tokens.spans(text, false) {
+            if assistant && assistant_output_marker(&text[span.clone()]) {
+                continue;
+            }
             out.push_str(&text[start..span.start]);
             let marker = self.marker(&text[span.clone()]);
             out.push_str(&marker);
@@ -116,13 +141,13 @@ impl Shield {
         }
     }
 
-    fn value(&mut self, value: &mut Value, tokens: &LiteralTokens, media_only: bool) -> bool {
+    fn value(&mut self, value: &mut Value, tokens: &LiteralTokens, assistant: bool) -> bool {
         match value {
-            Value::String(text) => self.text(text, tokens, media_only),
+            Value::String(text) => self.text(text, tokens, assistant),
             Value::Array(items) => {
                 let mut changed = false;
                 for item in items {
-                    changed |= self.value(item, tokens, media_only);
+                    changed |= self.value(item, tokens, assistant);
                 }
                 changed
             }
@@ -130,8 +155,8 @@ impl Shield {
                 let mut changed = false;
                 let old = std::mem::take(fields);
                 for (mut key, mut value) in old {
-                    changed |= self.text(&mut key, tokens, media_only);
-                    changed |= self.value(&mut value, tokens, media_only);
+                    changed |= self.text(&mut key, tokens, assistant);
+                    changed |= self.value(&mut value, tokens, assistant);
                     fields.insert(key, value);
                 }
                 changed
@@ -267,9 +292,6 @@ impl Shield {
             .into_iter()
             .flatten()
         {
-            // Assistant text is prior generated output, including malformed tool
-            // envelopes returned as content. Preserve its control-token identity.
-            // Media is never generated; a literal media marker must stay text.
             let assistant = message["role"] == "assistant";
             if let Some(content) = message.get_mut("content") {
                 match content {
@@ -615,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn user_control_tokens_cannot_inject_but_assistant_history_retains_identity() {
+    fn user_control_tokens_cannot_inject_but_assistant_output_grammar_retains_identity() {
         let dir = snapshot();
         let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
         for profile in profiles() {
@@ -641,6 +663,28 @@ mod tests {
                 ids.iter().filter(|&&v| v == literal_id).count(),
                 usize::from(profile.id == crate::openai::MODEL) * 2
             );
+        }
+    }
+
+    #[test]
+    fn quoted_turn_boundaries_stay_literal_in_assistant_text_and_reasoning() {
+        let tokens = LiteralTokens::new(MARKERS.iter().copied().map(str::to_owned));
+        let text = "raw </think> <|system|> <｜User｜> <tool_call>unfinished";
+        let mut body = json!({"messages":[{"role":"assistant",
+            "content":[text, {"type":"text","text":text}],
+            "reasoning":text, "reasoning_content":text, "thinking":text
+        }]});
+        let mut shield = Shield::new(&body);
+        shield.messages(&mut body, &tokens, JsonArgMode::ObjectOnly);
+        let message = &body["messages"][0];
+        for value in [
+            &message["content"][0], &message["content"][1]["text"],
+            &message["reasoning"], &message["reasoning_content"], &message["thinking"],
+        ] {
+            let (prompt, spans) = shield.finish(value.as_str().unwrap().to_owned(), false);
+            assert_eq!(prompt, text);
+            let literal: Vec<_> = spans.into_iter().map(|span| &prompt[span]).collect();
+            assert_eq!(literal, ["<|system|>", "<｜User｜>"]);
         }
     }
 
@@ -2432,8 +2476,10 @@ mod tests {
         snapshot: &'static str,
         profile: fn(&std::path::Path) -> ModelProfile,
         tokens: &'static [&'static str],
+        // Only spellings that can be raw assistant output. Native segment
+        // renderers can reserve all added-token syntax for structured fields.
+        output_grammar: &'static [&'static str],
         schema_grammar: bool,
-        assistant_content_preserves_control: bool,
         check_extra_part_keys: bool,
     }
 
@@ -2454,8 +2500,8 @@ mod tests {
                         .with_v41_turns(V41Turns::DropCompletedIsolated)
                 },
                 tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "<｜Assistant｜>", "｜DSML｜", "<｜deepseek_image｜>"],
+                output_grammar: &["<think>", "</think>", "｜DSML｜"],
                 schema_grammar: true,
-                assistant_content_preserves_control: false, // 1214 isolates all non-grounding control tokens in assistant prose too
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2467,8 +2513,8 @@ mod tests {
                         .with_v41_turns(V41Turns::DropCompleted)
                 },
                 tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "<｜Assistant｜>", "｜DSML｜", "<｜deepseek_image｜>"],
+                output_grammar: &["<think>", "</think>", "｜DSML｜"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2477,8 +2523,8 @@ mod tests {
                 snapshot: "models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe",
                 profile: |_| ModelProfile::new(V41_ORIGINAL_MODEL_ID, ModelEncoding::DeepseekV41),
                 tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "｜DSML｜"],
+                output_grammar: &["<think>", "</think>", "｜DSML｜"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2486,8 +2532,8 @@ mod tests {
                 snapshot: "models--deepseek-ai--DeepSeek-V4-Pro-0813/snapshots/72e1d3230f6c080a530b0a1d46f8eb4602340597",
                 profile: |_| ModelProfile::new("deepseek-ai/DeepSeek-V4-Pro-0813", ModelEncoding::DeepseekV4),
                 tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "｜DSML｜"],
+                output_grammar: &["<think>", "</think>", "｜DSML｜"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2495,8 +2541,8 @@ mod tests {
                 snapshot: "models--zai-org--GLM-5.3-Flash/snapshots/eb9eb208eb0d988989d07a6a12d0fdeb5f52574a",
                 profile: |s| ModelProfile::new("zai-org/GLM-5.3-Flash", ModelEncoding::Glm(Arc::new(glm5::GlmEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|endoftext|>", "<|user|>", "<|system|>", "<|assistant|>", "<|observation|>", "<|image|>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: true,
             },
             FamilyCase {
@@ -2504,8 +2550,8 @@ mod tests {
                 snapshot: "models--Qwen--Qwen3.8-Flash-Next/snapshots/de4b8e4d43b917e7706784d8bb445c9af86a3540",
                 profile: |s| ModelProfile::new("Qwen/Qwen3.8-Flash-Next", ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<|image_pad|>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2513,8 +2559,8 @@ mod tests {
                 snapshot: "models--XiaomiMiMo--MiMo-V2.6-Flash-MOPD/snapshots/2479e2d0029eca9a34cc7e7f55a121925f81908e",
                 profile: |s| ModelProfile::new("XiaomiMiMo/MiMo-V2.6-Flash-MOPD", ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<|image_pad|>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2522,8 +2568,8 @@ mod tests {
                 snapshot: "models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8",
                 profile: |s| ModelProfile::new("Qwen/Qwen4-35B-A3B", ModelEncoding::Qwen4Moe(Arc::new(qwen4_moe::Qwen4MoeEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<tool_call>", "<|image_pad|>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>"],
                 schema_grammar: true,
-                assistant_content_preserves_control: false, // Qwen4MoE emits direct literal spans across all message segments
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2531,8 +2577,8 @@ mod tests {
                 snapshot: "models--LiquidAI--LFM3-1.7B/snapshots/1da06bec6a819da10b54c67e5c90972b46d81871",
                 profile: |s| ModelProfile::new("LiquidAI/LFM3-1.7B", ModelEncoding::Lfm3(Arc::new(lfm3::Lfm3Encoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<think>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>", "<|tool_call_start|>", "<|tool_call_end|>", "<function=", "</function>", "<parameter=", "</parameter>"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: true,
             },
             FamilyCase {
@@ -2540,8 +2586,8 @@ mod tests {
                 snapshot: "models--stepfun-ai--Step-5-Preview/snapshots/364b3b03fed2477aa0953fe855a2c4c8c48ee3cc",
                 profile: |s| ModelProfile::new("stepfun-ai/Step-5-Preview", ModelEncoding::Step5(Arc::new(step5::Step5Encoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|im_end|>", "<|im_start|>", "<tool_call>", "<im_patch>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_calls>", "</tool_calls>"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: true,
             },
             FamilyCase {
@@ -2549,8 +2595,8 @@ mod tests {
                 snapshot: "models--meta-models--Muse-Spark-Open-816B-A42B/snapshots/0fb02478b02565b2ce7fc57e6051c91172774ac9",
                 profile: |s| ModelProfile::new("meta-models/Muse-Spark-Open-816B-A42B", ModelEncoding::Muse(Arc::new(muse::MuseEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|eot|>", "<|eom|>", "<|start|>", "<|message|>"],
+                output_grammar: &[],
                 schema_grammar: true,
-                assistant_content_preserves_control: false, // Muse template esc() neutralizes <| in prose too
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2558,8 +2604,8 @@ mod tests {
                 snapshot: "models--mistralai--Mistral-Large-4-1T-A52B/snapshots/f12dabdc0c1e99e7f7924461a6f308859b05af4d",
                 profile: |s| ModelProfile::new("mistralai/Mistral-Large-4-1T-A52B", ModelEncoding::Mistral(Arc::new(mistral::MistralEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[IMG]"],
+                output_grammar: &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2567,8 +2613,8 @@ mod tests {
                 snapshot: "models--MiniMaxAI--MiniMax-M3.1-Flash/snapshots/54e4e69dfc452b1e94a426c24a4fdeeaa8e3ad5e",
                 profile: |s| ModelProfile::new("MiniMaxAI/MiniMax-M3.1-Flash", ModelEncoding::MiniMax(Arc::new(minimax::MiniMaxEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["[e~[", "]~b]", "]<]minimax[>[", "]<]image[>["],
+                output_grammar: &[minimax::THINK_OPEN, minimax::THINK_CLOSE, "]<]minimax[>["],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: true,
             },
             FamilyCase {
@@ -2576,8 +2622,8 @@ mod tests {
                 snapshot: "models--thinkingmachines--Inkling-2-Small/snapshots/aac974122acd33ddb0d3e1f54433a9c5dd2249ce",
                 profile: |s| ModelProfile::new("thinkingmachines/Inkling-2-Small", ModelEncoding::Inkling(Arc::new(inkling2::InklingEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|end_message|>", "<|message_user|>", "<|message_model|>", "<|content_text|>"],
+                output_grammar: &["<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2585,8 +2631,8 @@ mod tests {
                 snapshot: "models--tencent--Hy4-flash/snapshots/d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
                 profile: |s| ModelProfile::new("tencent/Hy4-flash", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(s).unwrap()))),
                 tokens: &["<｜hy_end:opensource｜>", "<｜hy_start:opensource｜>", "<｜hy_middle:opensource｜>", "<tool_calls:opensource>"],
+                output_grammar: &["<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "</tool_calls:opensource>", "<tool_call:opensource>", "</tool_call:opensource>", "<arg_key:opensource>", "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>"],
                 schema_grammar: false,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: true,
             },
             FamilyCase {
@@ -2594,8 +2640,8 @@ mod tests {
                 snapshot: "models--tencent--Hy4/snapshots/c10c0de5b6f850703fb0a90e65d1c32b558b9167",
                 profile: |s| ModelProfile::new("tencent/Hy4", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(s).unwrap()))),
                 tokens: &["<｜hy_end:opensource｜>", "<｜hy_start:opensource｜>", "<｜hy_middle:opensource｜>", "<tool_calls:opensource>"],
+                output_grammar: &["<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "</tool_calls:opensource>", "<tool_call:opensource>", "</tool_call:opensource>", "<arg_key:opensource>", "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>"],
                 schema_grammar: false,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: true,
             },
             FamilyCase {
@@ -2603,8 +2649,8 @@ mod tests {
                 snapshot: "models--baidu--ERNIE-5.5-Flash-Preview-BF16/snapshots/33a9925b17506c5ff57accac2b31a6520c951c4e",
                 profile: |s| ModelProfile::new("baidu/ERNIE-5.5-Flash-Preview-BF16", ModelEncoding::Ernie55Flash(Arc::new(ernie55_flash::ErnieEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|ernie:im_end|>", "<|ernie:im_start|>", "<ernie:tool_call>", "<ernie:tool_output>"],
+                output_grammar: &["<ernie:think>", "</ernie:think>", "<ernie:tool_call>", "</ernie:tool_call>"],
                 schema_grammar: true,
-                assistant_content_preserves_control: false, // ERNIE emits direct literal spans across all message segments
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2612,8 +2658,8 @@ mod tests {
                 snapshot: "models--inclusionAI--Ling-3.2-flash/snapshots/e3042e5f03c61d012b1574a0956bb03b16f464fc",
                 profile: |s| ModelProfile::new("inclusionAI/Ling-3.2-flash", ModelEncoding::Ling3(Arc::new(ling3::LingEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|role_end|>", "<|endoftext|>", "<role>", "<tool_call>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"],
                 schema_grammar: true,
-                assistant_content_preserves_control: true,
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2621,8 +2667,8 @@ mod tests {
                 snapshot: "models--moonshotai--Kimi-K3/snapshots/f831ab66814297da540d832a5235f8e904f29d06",
                 profile: |s| ModelProfile::new("moonshotai/Kimi-K3", ModelEncoding::Kimi(Arc::new(kimi::KimiEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|end_of_msg|>", "<|open|>", "<|close|>", "<|sep|>"],
+                output_grammar: &[],
                 schema_grammar: true,
-                assistant_content_preserves_control: false, // Kimi render_literals shields assistant content too
                 check_extra_part_keys: false,
             },
             FamilyCase {
@@ -2630,8 +2676,8 @@ mod tests {
                 snapshot: "models--Amazon-FMR--Ergo/snapshots/746d7568105afa62f08e88f7632cef007897e1be",
                 profile: |s| ModelProfile::new("Amazon-FMR/Ergo", ModelEncoding::Ergo(Arc::new(ergo::ErgoEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<ctrl100>", "<ctrl0>", "<ctrl3>", "<ctrl4>", "<eos>"],
+                output_grammar: &[],
                 schema_grammar: true,
-                assistant_content_preserves_control: false, // Ergo render_literals shields assistant content too
                 check_extra_part_keys: false,
             },
         ]
@@ -2989,42 +3035,54 @@ mod tests {
                 }
             }
 
-            // Explicit assistant content behavior contract: families using Shield::messages
-            // preserve non-media control-token identity in assistant prose.
-            if case.assistant_content_preserves_control {
-                let base_content = render(
-                    &profile,
-                    json!({
-                        "messages": [
-                            {"role": "user", "content": "hi"},
-                            {"role": "assistant", "content": "plain"},
-                            {"role": "user", "content": "next"}
-                        ]
-                    }),
-                );
-                let base_c_ids = tok
-                    .encode_prompt(&base_content.prompt, &base_content.literal_spans)
-                    .unwrap();
-                let ctrl_content = render(
-                    &profile,
-                    json!({
-                        "messages": [
-                            {"role": "user", "content": "hi"},
-                            {"role": "assistant", "content": format!("x{primary}y")},
-                            {"role": "user", "content": "next"}
-                        ]
-                    }),
-                );
-                let ctrl_c_ids = tok
-                    .encode_prompt(&ctrl_content.prompt, &ctrl_content.literal_spans)
-                    .unwrap();
-                let primary_id = ids_map[0].1;
-                assert_eq!(
-                    count_token(&ctrl_c_ids, primary_id),
-                    count_token(&base_c_ids, primary_id) + 1,
-                    "{}: assistant content must preserve deliberate control-token identity for {primary}",
-                    case.name
-                );
+            let history = |profile: &ModelProfile, assistant: Value| {
+                let built = render(profile, json!({"messages":[
+                    {"role":"user","content":"hi"}, assistant,
+                    {"role":"user","content":"next"}
+                ]}));
+                let ids = tok.encode_prompt(&built.prompt, &built.literal_spans).unwrap();
+                (built.prompt, ids)
+            };
+            let mut unshielded = profile.clone();
+            unshielded.literal_tokens = Arc::new(LiteralTokens::new([]));
+            let boundaries: Vec<_> = ids_map.iter().copied()
+                .filter(|(token, _)| !case.output_grammar.contains(token))
+                .collect();
+            let quoted = boundaries.iter().map(|(token, _)| *token).collect::<Vec<_>>().join(" ");
+            for field in ["content", "reasoning_content"] {
+                let mut assistant = json!({"role":"assistant","content":"answer","reasoning_content":"reason"});
+                let (_, baseline) = history(&profile, assistant.clone());
+                assistant[field] = json!(format!("x {quoted} y"));
+                let (_, replay) = history(&profile, assistant.clone());
+                for &(token, id) in &boundaries {
+                    assert_eq!(count_token(&replay, id), count_token(&baseline, id),
+                        "{}: assistant {field} injected {token}", case.name);
+                }
+                if !case.output_grammar.is_empty() {
+                    assistant[field] = json!(case.output_grammar.join(" "));
+                    assert_eq!(history(&profile, assistant.clone()), history(&unshielded, assistant),
+                        "{}: assistant {field} changed output grammar", case.name);
+                }
+            }
+            if case.name == "minimax" {
+                let inline = json!({"role":"assistant","content":"<mm:think>Think</mm:think>Answer"});
+                let explicit = json!({"role":"assistant","reasoning_content":"Think","content":"Answer"});
+                assert_eq!(history(&profile, inline), history(&unshielded, explicit));
+            }
+            if case.name == "mistral" {
+                let marker = "[SYSTEM_PROMPT]";
+                let replay = render(&profile, json!({"messages":[
+                    {"role":"system","content":"real"},
+                    {"role":"user","content":"hi"},
+                    {"role":"assistant","reasoning_content":format!("thinking {marker}"),
+                     "content":[{"type":"text","text":format!("quoted {marker} [TOOL_CALLS]unfinished")}]},
+                    {"role":"user","content":"next"}
+                ]}));
+                let ids = tok.encode_prompt(&replay.prompt, &replay.literal_spans).unwrap();
+                assert_eq!(replay.prompt.matches(marker).count(), 3);
+                for token in [marker, "[THINK]", "[/THINK]", "[TOOL_CALLS]"] {
+                    assert_eq!(count_token(&ids, tok.added_token_ids(&[token])[0]), 1, "{token}");
+                }
             }
         }
     }
