@@ -2282,10 +2282,16 @@ mod tests {
     /// Through the constructor that every family's link uses, on the CPU stand-in for the native library.
     #[test]
     fn a_link_of_another_width_is_not_built() -> Result<()> {
+        // Select V4.1 explicitly when this test runs alone; under a shared test binary,
+        // use whichever geometry the process already locked in.
+        let geometry = match cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::DEEPSEEK_V41) {
+            Ok(()) => cuteafd_core::ExpertGeometry::DEEPSEEK_V41,
+            Err(existing) => existing,
+        };
         let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        let own = cuteafd_core::expert_geometry().reply_row_bytes().unwrap();
-        assert_eq!(library.expert_hidden()?, cuteafd_core::expert_geometry().hidden);
+        let own = geometry.reply_row_bytes().unwrap();
+        assert_eq!(library.expert_hidden()?, geometry.hidden);
         let build = |row_bytes: usize, waves: Option<usize>| -> String {
             let world = cuteafd_transport::expert::SparkWorld::canonical(2).unwrap();
             let peers = ["127.0.0.1:9".parse().unwrap(), "127.0.0.2:9".parse().unwrap()];

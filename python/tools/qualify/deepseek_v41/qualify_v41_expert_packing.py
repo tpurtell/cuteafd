@@ -23,7 +23,9 @@ def main():
     ptr = C.c_void_p
     lib.cuteafd_set_expert_hidden.argtypes = [C.c_uint32]
     lib.cuteafd_set_expert_hidden.restype = C.c_int32
-    assert lib.cuteafd_set_expert_hidden(5120) == 0
+    rc = lib.cuteafd_set_expert_hidden(5120)
+    if rc != 0:
+        raise RuntimeError(f"cuteafd_set_expert_hidden(5120) failed: {rc}")
     lib.cuteafd_expert_packed_sizes.argtypes = [C.c_uint32, C.POINTER(C.c_uint64)]
     lib.cuteafd_pack_expert_async.argtypes = [C.POINTER(ptr), C.POINTER(ptr), C.c_uint32, ptr]
     results = []

@@ -109,7 +109,9 @@ def main():
     if args.native_lib:
         from _v41_expert_native import Native, Info, library, P, U, check
         lib = library(str(args.native_lib), tp2=n == 1152)
-        check(lib.cuteafd_set_expert_hidden(h))
+        rc = lib.cuteafd_set_expert_hidden(h)
+        if rc != 0:
+            raise RuntimeError(f"cuteafd_set_expert_hidden({h}) failed: {rc}")
         for name, types in {
             'cuteafd_v41_expert_input_quant_initialize': [C.POINTER(P)],
             'cuteafd_v41_expert_input_quantize_async': [P, P, P, U, P],
@@ -146,7 +148,9 @@ def main():
         report['native_library'] = {'path': str(args.native_lib), 'sha256': hashlib.sha256(args.native_lib.read_bytes()).hexdigest(), 'output': 'Native local FP32 routes summed and rounded once to BF16; excludes cross-device TP reduction', 'role': 'rtx_tp2' if n == 1152 else 'spark'}
     if args.candidate_native_lib:
         candidate_lib = library(str(args.candidate_native_lib), tp2=n == 1152)
-        check(candidate_lib.cuteafd_set_expert_hidden(h))
+        rc = candidate_lib.cuteafd_set_expert_hidden(h)
+        if rc != 0:
+            raise RuntimeError(f"cuteafd_set_expert_hidden({h}) failed: {rc}")
         report['candidate_native_library'] = {'path': str(args.candidate_native_lib), 'sha256': hashlib.sha256(args.candidate_native_lib.read_bytes()).hexdigest()}
     report['fork_dirty']=subprocess.check_output(['git','-c',f'safe.directory={args.b12x_root}','-C',str(args.b12x_root),'status','--porcelain'],text=True)
     report['fork_source_sha256']={name:hashlib.sha256((args.b12x_root/name).read_bytes()).hexdigest() for name in ['b12x/moe/_shared/kernels/tiny_decode.py','b12x/moe/fused_moe/_impl.py','b12x/moe/fused_moe/_preparation.py','b12x/moe/_shared/kernels/reference.py','b12x/moe/_shared/kernels/w4a8_compact_micro.py','b12x/moe/_shared/kernels/w4a8_compact_projection.py','b12x/moe/_shared/kernels/w4a8_compact_activation.py','b12x/moe/_shared/kernels/w4a8_phase2.py']}

@@ -22,7 +22,9 @@ def main():
     lib = C.CDLL(str(args.native_lib.resolve()))
     set_hidden = lib.cuteafd_set_expert_hidden
     set_hidden.argtypes, set_hidden.restype = [C.c_uint32], C.c_int32
-    assert set_hidden(5120) == 0
+    rc = set_hidden(5120)
+    if rc != 0:
+        raise RuntimeError(f"cuteafd_set_expert_hidden(5120) failed: {rc}")
     pack = lib.cuteafd_compact_routes_bf16_async
     pack.argtypes = [C.c_void_p, C.c_void_p, C.c_uint32, C.c_void_p]
     pack.restype = C.c_int32

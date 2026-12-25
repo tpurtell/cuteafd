@@ -11,7 +11,9 @@ args = parser.parse_args()
 lib = C.CDLL(args.native_lib)
 lib.cuteafd_set_expert_hidden.argtypes = [C.c_uint32]
 lib.cuteafd_set_expert_hidden.restype = C.c_int32
-assert lib.cuteafd_set_expert_hidden(5120) == 0
+rc = lib.cuteafd_set_expert_hidden(5120)
+if rc != 0:
+    raise RuntimeError(f"cuteafd_set_expert_hidden(5120) failed: {rc}")
 finish = lib.cuteafd_finish_local_experts_async
 finish.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p, C.c_uint32, C.c_uint32, C.c_void_p]
 finish.restype = C.c_int32
