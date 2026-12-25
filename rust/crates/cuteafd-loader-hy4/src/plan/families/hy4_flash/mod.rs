@@ -1,7 +1,7 @@
 //! Hy4-flash (`HYV4FlashForConditionalGeneration`, `hy_v4_flash`):
 //! 42-layer hybrid MLA (12 compressed-indexer DSA + 30 SWA-512) with 4-stream
-//! identity hyper-connections (iHC), 4-layer host-mapped FP8 Engram
-//! (`engram-fp8-layer-*-part-*.safetensors`), LatentMoE (41 routed layers ×
+//! identity hyper-connections (iHC), 4-layer host-mapped Engram (FP8 shards or the
+//! checkpoint's own BF16 tensors, by `engram_fp8_embedding`), LatentMoE (41 routed layers ×
 //! 512 EXL3 K4 MUL1 experts, top-16, 1536 latent width, 1 shared expert,
 //! SwiGLU limit 10.0), optional 5-layer DFly2 drafter and 27-layer ViT (#2478).
 //!
@@ -15,7 +15,7 @@ use anyhow::{ensure, Context, Result};
 use crate::families::hy4_flash::fitq2::{routed, Catalog, Role};
 use cuteafd_loader_plan::plan::fitq2::code_name;
 use crate::{families::hy4_flash::weight_layout::core_contract, families::hy4_flash::weight_layout::HEAD_STEM};
-use crate::{families::hy4_flash::draft, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::Hy4FlashConfig, families::hy4_flash::Hy4VisionConfig};
+use crate::{families::hy4_flash::draft, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::EngramRows, families::hy4_flash::Hy4FlashConfig, families::hy4_flash::Hy4VisionConfig};
 use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -35,8 +35,8 @@ pub enum Storage {
     Bf16,
     F32,
     I32,
-    /// Host-mapped Engram table (`engram-fp8-layer-*-part-*.safetensors`
-    /// declared in `cuteafd-mc.json`, 100-byte strided E4M3 + F32 scale rows).
+    /// Host-mapped Engram table: BF16 here, or FP8 in `engram-fp8-layer-*-part-*.safetensors`,
+    /// which are in no index.
     MappedEngram,
 }
 
@@ -217,7 +217,7 @@ impl Model {
             core_contract,
         )?;
 
-        let fp8_tables = checkpoint.view.as_ref().is_some_and(|view| view.engram_fp8().is_some());
+        let fp8_tables = cfg.engram_fp8_embedding && checkpoint.view.as_ref().is_some_and(|view| view.engram_fp8().is_some());
         // Structural presence check on every target contract member.
         for (stem, contract) in &contracts {
             // `engram_placement` checks the FP8 tables; they are in no index.
@@ -255,7 +255,7 @@ impl Model {
         })
     }
 
-    /// The catalog has checked every record; the tables come from a second checkpoint.
+    /// The catalog has checked every record; FP8 tables may come from a second checkpoint.
     fn open_fitq2(checkpoint: &Checkpoint, view: &CheckpointView) -> Result<Self> {
         let catalog = Catalog::open(view)?;
         let manifest = view.fitq2().context("not a FITQ 2.0 package")?;
@@ -373,10 +373,14 @@ fn build_spec(
             expert_storage
         ),
         format!(
-            "Engram: 4 host-mapped FP8 tables at layers {:?} ({} heads x {} dims, {} total rows); \
-             storage: engram_fp8 strided shards (61.5 GiB, bitwise-exact to BF16 roundtrip)",
+            "Engram: 4 host-mapped {} tables at layers {:?} ({} heads x {} dims, {} total rows); storage: {}",
+            cfg.engram_table_rows().label(),
             cfg.engram_layers, cfg.engram_total_heads(), cfg.engram_head_width(),
             cfg.engram_layers.iter().filter_map(|&l| cfg.engram_rows(l)).sum::<u64>(),
+            match cfg.engram_table_rows() {
+                EngramRows::Fp8 => "engram_fp8 strided shards (61.5 GiB, bitwise-exact to BF16 roundtrip)",
+                EngramRows::Bf16 => "the checkpoint's own tensors (118.0 GiB), not rounded",
+            },
         ),
     ];
     if let Some(d) = dfly {
@@ -542,7 +546,7 @@ impl Family for Hy4Flash {
             Component::Indexer => "Export Hy4-flash 16-head compressed indexer (4-token gated pooling + intra_group_ape + top-511 group recall + current group -> 2048 candidate slots); see #2478.",
             Component::HyperConnection => "Export 4-stream iHC pre/post kernels and MhcHeadKernel(H=3072) in sparkinfer-glmrt; see #2478.",
             Component::RoutedExpert => "Wire hy4f EXL3 K4 MUL1 routed expert package (H1536, I1536, E512, K16, swiglu_limit=10.0) on the MUL1 branches (#415 / #2538); see #2478.",
-            Component::MappedTable | Component::TableProjection => "Wire FP8-only Hy4EngramTable + shared look-ahead and 4-stream GPU Engram gate kernel; see #2478.",
+            Component::MappedTable | Component::TableProjection => "Wire Hy4EngramTable + shared look-ahead and 4-stream GPU Engram gate kernel; see #2478.",
             Component::Speculator => "Bundled DFly2 requires the validated Hy4-flash draft headers and matching coordinator programs; use SPECULATOR=off for target-only serving.",
             _ => "Implement Hy4-flash text forward, golden parity, and serve-hy4f over the shared scheduler; see #2478.",
         };

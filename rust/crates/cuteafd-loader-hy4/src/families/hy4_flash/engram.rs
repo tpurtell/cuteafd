@@ -1,7 +1,8 @@
-//! Hy4-flash Engram n-gram hashing, FP8-only mapped-table reader
-//! (`engram-fp8-layer-*-part-*.safetensors`, `fp8_e4m3_f32scale_row_interleaved_v1`,
-//! 100-byte rows), shared `TokenTable` row cache, and multi-layer look-ahead over
-//! `formats::mapped_table::lookahead`.
+//! Hy4-flash Engram n-gram hashing, mapped-table reader, shared `TokenTable` row cache, and
+//! multi-layer look-ahead over `formats::mapped_table::lookahead`. The tables are read as the
+//! model was trained ([`EngramRows`]): FP8 (`engram-fp8-layer-*-part-*.safetensors`,
+//! `fp8_e4m3_f32scale_row_interleaved_v1`, 100-byte rows) or the checkpoint's own BF16 tensors
+//! (192-byte rows).
 //!
 //! Matches `python/reference/families/hy4_flash/model.py` (`engram_rows`) and
 //! the Hy4-flash quant pipeline's `quantization/hy4_flash/engram.py` (`decode_rows` /
@@ -33,13 +34,43 @@ pub const ENGRAM_EMBED_WIDTH: usize = 96;
 pub const ENGRAM_HEADS: usize = 16;
 /// Bytes per row in the FP8 shards (`96` E4M3 codes + little-endian `F32` scale).
 pub const ENGRAM_FP8_ROW_BYTES: usize = 100;
+/// Bytes per BF16 row, stored or decoded.
+pub const ENGRAM_BF16_ROW_BYTES: usize = ENGRAM_EMBED_WIDTH * 2;
 /// Decoded BF16 payload bytes per token across all 16 heads (`16 * 96 * 2`).
-pub const ENGRAM_DECODED_TOKEN_BYTES: usize = ENGRAM_HEADS * ENGRAM_EMBED_WIDTH * 2;
+pub const ENGRAM_DECODED_TOKEN_BYTES: usize = ENGRAM_HEADS * ENGRAM_BF16_ROW_BYTES;
 /// Default decode lane count for Hy4-flash Spark Remote Engram scratch sizing
 /// (`Family::decode_lanes = LaneSupport::One`).
 pub const HY4_ENGRAM_DECODE_LANES: usize = 1;
 
-/// Host-memory sizing for Hy4-flash's 4 FP8 Engram tables, bounded row caches,
+/// The table rows the model looks up: `engram_fp8_embedding` says whether it was trained on rows
+/// rounded to FP8 or on the BF16 ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngramRows { Fp8, Bf16 }
+
+impl EngramRows {
+    pub const fn bytes(self) -> usize {
+        match self { Self::Fp8 => ENGRAM_FP8_ROW_BYTES, Self::Bf16 => ENGRAM_BF16_ROW_BYTES }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self { Self::Fp8 => "FP8", Self::Bf16 => "BF16" }
+    }
+
+    fn format(self) -> Result<RowFormat> {
+        Ok(match self {
+            Self::Fp8 => RowFormat::of(DType::U8, ENGRAM_FP8_ROW_BYTES)?,
+            Self::Bf16 => RowFormat::of(DType::Bf16, ENGRAM_EMBED_WIDTH)?,
+        })
+    }
+}
+
+impl Hy4FlashConfig {
+    pub fn engram_table_rows(&self) -> EngramRows {
+        if self.engram_fp8_embedding { EngramRows::Fp8 } else { EngramRows::Bf16 }
+    }
+}
+
+/// Host-memory sizing for Hy4-flash's 4 Engram tables, bounded row caches,
 /// and pinned prefill/decode staging pools. Shared by planner admission and runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hy4EngramShape {
@@ -47,10 +78,11 @@ pub struct Hy4EngramShape {
     pub waves: usize,
     pub decode_rows: usize,
     pub layers: usize,
+    pub rows: EngramRows,
 }
 
 impl Hy4EngramShape {
-    pub fn new(unit_rows: usize, waves: usize, decode_rows: usize, layers: usize) -> Result<Self> {
+    pub fn new(unit_rows: usize, waves: usize, decode_rows: usize, layers: usize, rows: EngramRows) -> Result<Self> {
         ensure!(
             (1..=4096).contains(&unit_rows)
                 && (1..=4).contains(&waves)
@@ -58,7 +90,7 @@ impl Hy4EngramShape {
                 && (1..=8).contains(&layers),
             "invalid Hy4 Engram shape: unit_rows={unit_rows} waves={waves} decode_rows={decode_rows} layers={layers}"
         );
-        Ok(Self { unit_rows, waves, decode_rows, layers })
+        Ok(Self { unit_rows, waves, decode_rows, layers, rows })
     }
 
     /// Per-layer `(prefill, decode)` `RowCache` slot counts matching the shared
@@ -67,19 +99,19 @@ impl Hy4EngramShape {
         TokenTable::shares(self.unit_rows, self.waves, self.decode_rows, ENGRAM_HEADS)
     }
 
-    /// Total host bytes of all per-layer `RowCache`s (100-byte FP8 rows + index).
+    /// Total host bytes of all per-layer `RowCache`s (stored rows + index).
     pub fn cache_bytes(self) -> usize {
-        self.layers * TokenTable::cache_bytes(ENGRAM_FP8_ROW_BYTES, self.cache_shares())
+        self.layers * TokenTable::cache_bytes(self.rows.bytes(), self.cache_shares())
     }
 
     /// Total host bytes of all per-layer 2 MiB THP-backed `RowCache`s (each of the
     /// `self.layers` tables owns an independently 2 MiB THP-rounded data slab + index).
     pub fn cache_bytes_thp(self) -> usize {
-        self.layers * TokenTable::cache_bytes_thp(ENGRAM_FP8_ROW_BYTES, self.cache_shares())
+        self.layers * TokenTable::cache_bytes_thp(self.rows.bytes(), self.cache_shares())
     }
 
     /// Exact per-layer `(scratch_lanes, scratch_slot_bytes)` for Hy4-flash Spark Remote Engram
-    /// (`(1 + decode_lanes)` slots × `max(unit_rows, decode_rows) * 16 * 100 B`).
+    /// (`(1 + decode_lanes)` slots × `max(unit_rows, decode_rows) * 16 * row bytes`).
     pub fn spark_scratch_geometry(self, decode_lanes: usize) -> Result<(usize, usize)> {
         ensure!(
             decode_lanes > 0,
@@ -88,7 +120,7 @@ impl Hy4EngramShape {
         let rows = self.unit_rows.max(self.decode_rows);
         let slot_bytes = rows
             .checked_mul(ENGRAM_HEADS)
-            .and_then(|n| n.checked_mul(ENGRAM_FP8_ROW_BYTES))
+            .and_then(|n| n.checked_mul(self.rows.bytes()))
             .context("Hy4 Engram Spark scratch slot bytes overflow")?;
         let lanes = decode_lanes
             .checked_add(1)
@@ -97,7 +129,7 @@ impl Hy4EngramShape {
     }
 
     /// Total registered host scratch bytes across all `self.layers` independent
-    /// `RegisteredScratchPool`s (`layers × (1 + decode_lanes) × max(unit_rows, decode_rows) × 16 × 100 B`).
+    /// `RegisteredScratchPool`s (`layers × (1 + decode_lanes) × max(unit_rows, decode_rows) × 16 × row bytes`).
     pub fn spark_scratch_total_bytes(self, decode_lanes: usize) -> Result<usize> {
         let (lanes, slot_bytes) = self.spark_scratch_geometry(decode_lanes)?;
         self.layers
@@ -446,14 +478,30 @@ pub fn decode_fp8_rows_to_bf16_bytes(raw_fp8: &[u8], out_bf16_bytes: &mut [u8]) 
 }
 
 // ---------------------------------------------------------------------------
-// FP8-only mapped-table reader & multi-layer look-ahead over shared TokenTable
+// Mapped-table reader & multi-layer look-ahead over shared TokenTable
 // ---------------------------------------------------------------------------
 
-/// One Hy4-flash FP8 Engram embedding table backed by the shared [`TokenTable`]
+/// One Hy4-flash Engram embedding table backed by the shared [`TokenTable`]
 /// (`MappedTable` + bounded [`RowCache`] + shared read reactor).
 pub struct Hy4EngramTable {
     layer: usize,
+    rows: EngramRows,
     table: Arc<TokenTable>,
+}
+
+pub(super) fn table_name(layer: usize) -> String {
+    format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight")
+}
+
+/// The layer's own BF16 table, an ordinary tensor of the checkpoint.
+fn bf16_part(checkpoint: &Checkpoint, layer: usize, rows: u64) -> Result<TablePart> {
+    let name = table_name(layer);
+    let tensor = checkpoint.tensors.iter().find(|tensor| tensor.meta.name == name).with_context(|| format!(
+        "engram_fp8_embedding is false, so the model reads its own BF16 Engram tables, but the checkpoint lacks {name}"))?;
+    ensure!(tensor.meta.dtype == DType::Bf16 && tensor.meta.shape == [usize::try_from(rows)?, ENGRAM_EMBED_WIDTH]
+        && rows.checked_mul(ENGRAM_BF16_ROW_BYTES as u64) == Some(tensor.meta.byte_length),
+        "{name} must be BF16 [{rows}, {ENGRAM_EMBED_WIDTH}], found {:?} {:?}", tensor.meta.dtype, tensor.meta.shape);
+    Ok(TablePart { path: checkpoint.snapshot.join(&tensor.shard), offset: tensor.meta.byte_offset, rows })
 }
 
 pub(crate) fn read_fp8_part_header(path: &Path, expected_tensor: &str, expected_row_start: u64, expected_rows: u64) -> Result<u64> {
@@ -517,8 +565,8 @@ impl Hy4EngramTable {
         self.table.fail_and_drain_spark_reader(reason);
     }
 
-    /// Open a Hy4-flash FP8 Engram layer from `checkpoint` using `shares` for its `RowCache`.
-    /// Refuses checkpoints without `engram_fp8` (`engram-fp8-layer-*-part-*.safetensors`) by name.
+    /// Open a Hy4-flash Engram layer from `checkpoint` using `shares` for its `RowCache`.
+    /// Refuses a checkpoint without the rows its config asks for by name.
     ///
     /// # Safety
     /// Checkpoint shard files must remain immutable while this table is mapped.
@@ -527,7 +575,7 @@ impl Hy4EngramTable {
         unsafe { Self::open_with_thp(checkpoint, cfg, layer, shares, None) }
     }
 
-    /// Open a Hy4-flash FP8 Engram layer from `checkpoint`, optionally backed by a 2 MiB THP
+    /// Open a Hy4-flash Engram layer from `checkpoint`, optionally backed by a 2 MiB THP
     /// [`RowCache`] when `thp_tag` is `Some` (for Spark RemoteArena RDMA landings).
     ///
     /// # Safety
@@ -543,7 +591,7 @@ impl Hy4EngramTable {
         unsafe { Self::open_with_thp_inner(checkpoint, cfg, layer, shares, thp_tag, None) }
     }
 
-    /// Open a Hy4-flash FP8 Engram layer backed by a 2 MiB THP [`RowCache`] using an injectable
+    /// Open a Hy4-flash Engram layer backed by a 2 MiB THP [`RowCache`] using an injectable
     /// [`ThpSystem`] probe for deterministic CPU tests (mirroring `TokenTable::new_with_thp_system`).
     ///
     /// # Safety
@@ -575,6 +623,11 @@ impl Hy4EngramTable {
         );
         let expected_rows = cfg.engram_rows(layer)
             .with_context(|| format!("Hy4-flash layer {layer} is not an Engram layer"))?;
+        if cfg.engram_table_rows() == EngramRows::Bf16 {
+            let part = bf16_part(checkpoint, layer, expected_rows)?;
+            // SAFETY: forwarded from caller.
+            return unsafe { Self::open_parts(&[part], EngramRows::Bf16, layer, shares, thp_tag, thp_sys) };
+        }
         let view = checkpoint.view.as_ref();
         let engram_fp8 = view
             .and_then(|v| v.engram_fp8())
@@ -658,30 +711,39 @@ impl Hy4EngramTable {
             row_start = row_start.checked_add(part.rows).context("FP8 Engram row_start overflow")?;
         }
         // SAFETY: forwarded from caller.
-        let mapped = unsafe { MappedTable::open(&parts, RowFormat::of(DType::U8, ENGRAM_FP8_ROW_BYTES)?)? };
+        unsafe { Self::open_parts(&parts, EngramRows::Fp8, layer, shares, thp_tag, thp_sys) }
+    }
+
+    /// # Safety
+    /// The parts' files must remain immutable while mapped.
+    unsafe fn open_parts(parts: &[TablePart], rows: EngramRows, layer: usize, shares: [usize; 2],
+        thp_tag: Option<cuteafd_ffi::memory_ledger::Tag>, thp_sys: Option<&dyn cuteafd_ffi::thp_arena::ThpSystem>)
+        -> Result<Self> {
+        // SAFETY: forwarded from caller.
+        let mapped = unsafe { MappedTable::open(parts, rows.format()?)? };
         mapped.prepare_reads();
-        mapped.name_stats(format!("hy4_engram.{layer}.fp8_strided"));
+        mapped.name_stats(format!("hy4_engram.{layer}.{}", match rows {
+            EngramRows::Fp8 => "fp8_strided",
+            EngramRows::Bf16 => "bf16",
+        }));
         let table = match (thp_tag, thp_sys) {
             (Some(tag), Some(sys)) => TokenTable::new_with_thp_system(mapped, shares, ENGRAM_HEADS, tag, sys)?,
             (Some(tag), None) => TokenTable::new_with_thp(mapped, shares, ENGRAM_HEADS, tag)?,
             (None, _) => TokenTable::new(mapped, shares, ENGRAM_HEADS)?,
         };
-        Ok(Self { layer, table })
+        Ok(Self { layer, rows, table })
     }
 
-    /// Gather raw 100-byte FP8 rows through the shared [`RowCache`] (joining in-flight
+    /// Gather stored rows through the shared [`RowCache`] (joining in-flight
     /// look-ahead reads and falling back synchronously on cache misses).
-    pub fn gather_raw(&self, rows: &[u64], priority: ReadPriority, first_layer: bool) -> Result<Vec<u8>> {
-        let mut out = vec![0u8; rows.len() * ENGRAM_FP8_ROW_BYTES];
-        if rows.is_empty() {
-            return Ok(out);
-        }
-        let prio = if first_layer { priority.first() } else { priority };
-        self.table.gather_at_priority(rows, &mut out, prio)?;
-        Ok(out)
+    fn gather_raw_into(&self, rows: &[u64], priority: ReadPriority, first_layer: bool, out: &mut [u8]) -> Result<()> {
+        if rows.is_empty() { return Ok(()); }
+        let priority = if first_layer { priority.first() } else { priority };
+        Ok(self.table.gather_at_priority(rows, out, priority)?)
     }
 
-    /// Gather `rows` through [`RowCache`] and decode into little-endian BF16 bytes (`rows.len() * 192`).
+    /// Gather `rows` through [`RowCache`] as little-endian BF16 bytes (`rows.len() * 192`): FP8
+    /// rows decoded, BF16 rows as they are.
     pub fn gather_decoded_bf16_into(
         &self,
         rows: &[u64],
@@ -689,21 +751,16 @@ impl Hy4EngramTable {
         first_layer: bool,
         out_bf16_bytes: &mut [u8],
     ) -> Result<()> {
-        let raw = self.gather_raw(rows, priority, first_layer)?;
-        decode_fp8_rows_to_bf16_bytes(&raw, out_bf16_bytes)
-    }
-
-    /// Gather `rows` through [`RowCache`] and decode into `Vec<u16>` (`rows.len() * 96` BF16 values).
-    pub fn gather_decoded_bf16(&self, rows: &[u64], priority: ReadPriority, first_layer: bool) -> Result<Vec<u16>> {
-        let raw = self.gather_raw(rows, priority, first_layer)?;
-        let mut out = vec![0u16; rows.len() * ENGRAM_EMBED_WIDTH];
-        for (i, chunk) in raw.chunks_exact(ENGRAM_FP8_ROW_BYTES).enumerate() {
-            let src: &[u8; ENGRAM_FP8_ROW_BYTES] = chunk.try_into().unwrap();
-            let dst: &mut [u16; ENGRAM_EMBED_WIDTH] =
-                (&mut out[i * ENGRAM_EMBED_WIDTH..(i + 1) * ENGRAM_EMBED_WIDTH]).try_into().unwrap();
-            decode_fp8_row(src, dst);
+        ensure!(out_bf16_bytes.len() == rows.len() * ENGRAM_BF16_ROW_BYTES,
+            "Hy4 Engram BF16 destination holds {} bytes for {} rows", out_bf16_bytes.len(), rows.len());
+        match self.rows {
+            EngramRows::Bf16 => self.gather_raw_into(rows, priority, first_layer, out_bf16_bytes),
+            EngramRows::Fp8 => {
+                let mut raw = vec![0u8; rows.len() * ENGRAM_FP8_ROW_BYTES];
+                self.gather_raw_into(rows, priority, first_layer, &mut raw)?;
+                decode_fp8_rows_to_bf16_bytes(&raw, out_bf16_bytes)
+            }
         }
-        Ok(out)
     }
 }
 
@@ -814,40 +871,47 @@ pub fn read_lookup_table(checkpoint: &Checkpoint, layer: usize, expected_len: us
     Ok(bytes.chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
 }
 
-/// Hy4 reads interleaved FP8 rows through mapped tables. Their file size is
-/// inventory only, even when the host could hold every table.
-/// Refuses checkpoints without `engram_fp8` (`engram-fp8-layer-*-part-*.safetensors`) by name,
-/// and cross-checks `cuteafd-mc.json`'s `engram_fp8.total_bytes()` (fail-closed).
+/// Hy4 reads rows through mapped tables. Their file size is inventory only, even when the host
+/// could hold every table. Refuses a checkpoint without the rows its config asks for by name, and
+/// cross-checks the declared bytes of FP8 tables.
 pub fn engram_placement(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig) -> Result<MappedPlacement> {
-    let engram_fp8 = checkpoint
-        .view
-        .as_ref()
-        .and_then(|v| v.engram_fp8())
-        .context("Hy4-flash requires FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json")?;
+    let stored = cfg.engram_table_rows();
+    let fp8 = match stored {
+        EngramRows::Bf16 => None,
+        EngramRows::Fp8 => Some(checkpoint.view.as_ref().and_then(|v| v.engram_fp8())
+            .context("Hy4-flash requires FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json")?),
+    };
     let mut total = 0u64;
     for &layer in &cfg.engram_layers {
         let rows = cfg.engram_rows(layer).context("missing engram rows")?;
-        let entry = engram_fp8.layer(layer).with_context(|| {
-            format!("engram_fp8 lacks layer {layer} (expected engram-fp8-layer-{layer:02}-part-*.safetensors)")
-        })?;
-        ensure!(
-            entry.total_rows()? == rows,
-            "engram_fp8 layer {layer} rows differ from config ({rows})"
-        );
-        let bytes = rows.checked_mul(ENGRAM_FP8_ROW_BYTES as u64).context("engram bytes overflow")?;
+        if let Some(fp8) = fp8 {
+            let entry = fp8.layer(layer).with_context(|| {
+                format!("engram_fp8 lacks layer {layer} (expected engram-fp8-layer-{layer:02}-part-*.safetensors)")
+            })?;
+            ensure!(
+                entry.total_rows()? == rows,
+                "engram_fp8 layer {layer} rows differ from config ({rows})"
+            );
+        } else {
+            bf16_part(checkpoint, layer, rows)?;
+        }
+        let bytes = rows.checked_mul(stored.bytes() as u64).context("engram bytes overflow")?;
         total = total.checked_add(bytes).context("total engram bytes overflow")?;
     }
-    let declared = engram_fp8.total_bytes().context("invalid engram_fp8 byte total")?;
-    ensure!(
-        declared == total,
-        "engram_fp8 total bytes ({declared}) differs from config rows * {ENGRAM_FP8_ROW_BYTES} ({total})"
-    );
+    if let Some(fp8) = fp8 {
+        let declared = fp8.total_bytes().context("invalid engram_fp8 byte total")?;
+        ensure!(
+            declared == total,
+            "engram_fp8 total bytes ({declared}) differs from config rows * {ENGRAM_FP8_ROW_BYTES} ({total})"
+        );
+    }
+    let label = stored.label();
     Ok(MappedPlacement {
         mapped: cfg.engram_layers.len(),
         table_bytes: total,
         reason: match checkpoint.view.as_ref().and_then(|v| v.companion()) {
-            Some(source) => format!("Hy4-flash FP8 Engram is mmap-only, from {}", source.label()),
-            None => "Hy4-flash FP8 Engram is mmap-only".into(),
+            Some(source) => format!("Hy4-flash {label} Engram is mmap-only, from {}", source.label()),
+            None => format!("Hy4-flash {label} Engram is mmap-only"),
         },
         ..Default::default()
     })
@@ -863,7 +927,7 @@ mod tests {
 
     #[test]
     fn hy4_engram_shape_charges_four_independent_thp_row_caches_and_four_scratch_pools() -> Result<()> {
-        let shape = Hy4EngramShape::new(2048, 1, 64, 4)?;
+        let shape = Hy4EngramShape::new(2048, 1, 64, 4, EngramRows::Fp8)?;
         let shares = shape.cache_shares();
         let local_cache = shape.cache_bytes();
         let thp_cache = shape.cache_bytes_thp();
@@ -886,8 +950,13 @@ mod tests {
             shape.spark_scratch_total_bytes(HY4_ENGRAM_DECODE_LANES)?
         );
 
+        // BF16 rows take 192 bytes in the caches; the staging holds decoded rows either way.
+        let bf16 = Hy4EngramShape::new(2048, 1, 64, 4, EngramRows::Bf16)?;
+        assert_eq!(bf16.cache_bytes(), 4 * TokenTable::cache_bytes(192, shares));
+        assert_eq!(bf16.staging_bytes(), shape.staging_bytes());
+
         // When decode_rows > unit_rows, slot_bytes uses max(unit_rows, decode_rows).
-        let tiny_prefill = Hy4EngramShape::new(32, 1, 128, 4)?;
+        let tiny_prefill = Hy4EngramShape::new(32, 1, 128, 4, EngramRows::Fp8)?;
         let (lanes_t, slot_t) = tiny_prefill.spark_scratch_geometry(HY4_ENGRAM_DECODE_LANES)?;
         assert_eq!(lanes_t, 2);
         assert_eq!(slot_t, 128 * ENGRAM_HEADS * ENGRAM_FP8_ROW_BYTES);

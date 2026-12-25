@@ -181,7 +181,7 @@ pub struct Hy4Inputs {
     pub code: Vec<u64>,
     pub graph_reserve: Vec<u64>,
     pub host_prefix: serving::HostPrefixOwners,
-    /// Mapped FP8 Engram inventory determines the shared table-read workspace.
+    /// Mapped Engram inventory determines the shared table-read workspace.
     pub engram_mapped: cuteafd_loader_io::formats::mapped_preload::MappedPlacement,
     /// Measured per-layer `RowCache` host bytes (`Hy4EngramShape::cache_bytes_for_placement()`).
     pub engram_row_cache_bytes: u64,
@@ -344,6 +344,7 @@ impl Hy4Inputs {
             usize::try_from(self.prefill.waves).map_err(|_| Refusal::Overflow("Hy4 prefill waves"))?,
             self.decode_rows as usize,
             self.cfg.engram_layers.len(),
+            self.cfg.engram_table_rows(),
         )
         .map_err(refusal)?;
         let mut updated = self.clone();

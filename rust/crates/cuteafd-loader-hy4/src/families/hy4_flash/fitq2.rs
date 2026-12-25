@@ -296,7 +296,8 @@ impl Catalog {
             catalog.roles.insert(name.clone(), role);
         }
         for (name, expected) in &target {
-            let elsewhere = supplied(name) || fp8_tables && expected.storage == Storage::MappedEngram;
+            let elsewhere = supplied(name)
+                || fp8_tables && catalog.cfg.engram_fp8_embedding && expected.storage == Storage::MappedEngram;
             ensure!(catalog.roles.contains_key(name) || elsewhere, "the package lacks {name}");
         }
         for name in drafter.keys() {
@@ -422,7 +423,7 @@ impl Catalog {
             // The signs of unused matrices are unused records of their own, under any name.
             Role::Unused if record.kind == Kind::Unused => Ok(Component::Vision),
             _ => component(name),
-        }, |component| component == Component::MappedTable, refused)
+        }, |component| component == Component::MappedTable && self.cfg.engram_fp8_embedding, refused)
     }
 
     /// What one card stages of the encoded dense matrices, for the same `modes` as

@@ -4158,7 +4158,7 @@ impl<'a> Hy4Engine<'a> {
         let cu_singleton: Vec<u8> = (0..=graph_rows).flat_map(|i| (i as i32).to_le_bytes()).collect();
         let header_bytes: &[u8] = step_header.as_ref().map_or(&[], |header| &header.as_bytes()[..]);
 
-        // Issue background FP8 Engram gather + BF16 decode across all Engram layers in this unit
+        // Issue background Engram gather (with FP8 rows decoded to BF16) across all Engram layers in this unit
         // BEFORE launching embed/layer 0 so host I/O overlaps with GPU execution.
         let engram_wave = self.engram.begin_wave(&unit.layers, &engram_members, priority)?;
 

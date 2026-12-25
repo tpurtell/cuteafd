@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::remote_arena::{
-    ENGRAM_HY4_FLASH_FP8_ROW_BYTES, EngramPlacementDecision, EngramPlacementMode,
+    EngramPlacementDecision, EngramPlacementMode,
     RemoteArenaDecision, RemoteArenaOwner, ResolvedEngramPlacement, SparkRemoteArenaPlan,
 };
 use cuteafd_core::unqualified_work::UnqualifiedWorkWarning;
@@ -266,7 +266,7 @@ pub(super) fn resolve_runtime_engram_plan_with(
             engram_peers: validated.engram_peers,
             engram_sessions,
             table_only: validated.table_only,
-            row_bytes: ENGRAM_HY4_FLASH_FP8_ROW_BYTES,
+            row_bytes: cfg.engram_table_rows().bytes(),
         });
     }
 
@@ -288,7 +288,7 @@ pub(super) fn resolve_runtime_engram_plan_with(
             engram_peers: validated.engram_peers,
             engram_sessions,
             table_only: validated.table_only,
-            row_bytes: ENGRAM_HY4_FLASH_FP8_ROW_BYTES,
+            row_bytes: cfg.engram_table_rows().bytes(),
         });
     }
 
@@ -313,7 +313,7 @@ pub(super) fn resolve_runtime_engram_plan_with(
                 engram_peers: validated.engram_peers,
                 engram_sessions,
                 table_only: validated.table_only,
-                row_bytes: ENGRAM_HY4_FLASH_FP8_ROW_BYTES,
+                row_bytes: cfg.engram_table_rows().bytes(),
             });
         }
     };
@@ -626,6 +626,7 @@ mod tests {
             prefill.waves as usize,
             decode_rows as usize,
             cfg.engram_layers.len(),
+            cfg.engram_table_rows(),
         )?;
         let backings: Vec<Vec<LocalBacking>> = (0..=routed.len())
             .map(|count| {
@@ -877,7 +878,7 @@ mod tests {
             .clone();
         assert_eq!(column_map.num_layers(), 4);
         assert_eq!(column_map.all_columns().count(), 64);
-        assert_eq!(column_map.row_bytes(), ENGRAM_HY4_FLASH_FP8_ROW_BYTES);
+        assert_eq!(column_map.row_bytes(), cuteafd_core::remote_arena::ENGRAM_HY4_FLASH_FP8_ROW_BYTES);
         let rank_bytes = column_map.per_rank_arena_bytes() as usize;
         let width = column_map.row_bytes();
 
@@ -906,7 +907,7 @@ mod tests {
         let prefill = PrefillShape { rows: TEST_PREFILL_ROWS, waves: 1 };
         let decode_rows = 64u32;
         let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
-        let shape = Hy4EngramShape::new(TEST_PREFILL_ROWS as usize, 1, decode_rows as usize, 4)?;
+        let shape = Hy4EngramShape::new(TEST_PREFILL_ROWS as usize, 1, decode_rows as usize, 4, cfg.engram_table_rows())?;
         let expected_local_cache = shape.cache_bytes() as u64;
         let expected_thp_cache = shape.cache_bytes_thp() as u64;
         assert!(

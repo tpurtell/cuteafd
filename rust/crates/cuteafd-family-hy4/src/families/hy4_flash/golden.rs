@@ -2,7 +2,7 @@
 //!
 //! Compares against the published Hy4-flash fidelity set (`0b1a914773`,
 //! `hy4-flash-v1_20261118_own-text-bf16-f32`, agg. NLL `1.283684105386`) and
-//! `python/reference/families/hy4_flash`, reading FP8 Engram shards only and
+//! `python/reference/families/hy4_flash`, reading the Engram rows its config names and
 //! verifying unit `N=1` vs chunked byte-exactness and exact prefix restore.
 use crate::families::hy4_common::golden::{
     check_target_logits, digest_f32, exact_rows, load_published_reference, read_u32_bin, score_window_direct_tail, target_diff,
@@ -68,7 +68,7 @@ pub struct GoldenArgs {
     /// Spark worker peer endpoints (`host:port,...`) for routed experts.
     #[arg(long, value_delimiter = ',')]
     pub peers: Vec<SocketAddr>,
-    /// Validate checkpoint headers, MC views, Engram FP8 shards, and target arenas without CUDA.
+    /// Validate checkpoint headers, MC views, Engram tables, and target arenas without CUDA.
     #[arg(long)]
     pub check_headers: bool,
     /// Compute NLL/KL/top-1 against reference tokens and optional logits.
@@ -1362,7 +1362,7 @@ mod tests {
                 "--engram-bf16",
             ])
             .is_err(),
-            "--engram-bf16 must be rejected (FP8 Engram only)"
+            "--engram-bf16 must be rejected: the config decides the Engram rows"
         );
     }
 

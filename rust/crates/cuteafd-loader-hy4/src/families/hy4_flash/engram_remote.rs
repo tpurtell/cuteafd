@@ -41,6 +41,7 @@ pub struct Hy4FlashEngramLayout {
 /// Builds the 4-layer × 16-head (64-column) [`EngramColumnMap`] for Hy4-flash directly from
 /// `cfg.engram_vocab_sizes` (`100 B/row`), validating every layer's head count and total row count.
 pub fn build_hy4_flash_column_map(cfg: &Hy4FlashConfig, world: usize) -> Result<EngramColumnMap> {
+    super::second_source::require_fp8_for_spark(cfg)?;
     const _: () = assert!(ENGRAM_HY4_FLASH_FP8_ROW_BYTES == ENGRAM_FP8_ROW_BYTES);
     ensure!(
         cfg.engram_head_width() == ENGRAM_EMBED_WIDTH,
@@ -205,7 +206,7 @@ pub fn prepare_hy4_flash_engram(
     cfg: &Hy4FlashConfig,
     world: usize,
 ) -> Result<Hy4FlashEngramLayout> {
-    super::second_source::require_spark_readable(checkpoint)?;
+    super::second_source::require_spark_readable(checkpoint, cfg)?;
     let engram_fp8 = checkpoint
         .view
         .as_ref()
@@ -252,6 +253,7 @@ pub fn prepare_hy4_flash_engram_from_snapshot(
 ) -> Result<(EngramColumnMap, Vec<EngramLayerSource>)> {
     let view = select_mc_view_for_engram(snapshot)?;
     let cfg = Hy4FlashConfig::from_hf(&view.config()?)?;
+    super::second_source::require_fp8_for_spark(&cfg)?;
     let engram_fp8 = view
         .engram_fp8()
         .context("Hy4-flash requires FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json")?;
@@ -297,7 +299,7 @@ pub fn hy4_flash_column_map_for_plan(
     cfg: &Hy4FlashConfig,
     world: usize,
 ) -> Result<EngramColumnMap> {
-    super::second_source::require_spark_readable(checkpoint)?;
+    super::second_source::require_spark_readable(checkpoint, cfg)?;
     let _ = engram_placement(checkpoint, cfg)?;
     build_hy4_flash_column_map(cfg, world)
 }

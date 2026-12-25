@@ -1876,6 +1876,7 @@ fn hy4_flash_planner_engram_placement_and_warm_matrix() -> anyhow::Result<()> {
             rt.prefill_waves.unwrap() as usize,
             rt.decode_rows as usize,
             4,
+            crate::families::hy4_flash::EngramRows::Fp8,
         )?;
         let cache_bytes: u64 = host
             .items

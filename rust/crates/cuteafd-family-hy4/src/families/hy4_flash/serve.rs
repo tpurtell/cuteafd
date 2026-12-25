@@ -74,11 +74,11 @@ pub struct ServeArgs {
     /// identically equal in order to `--peers` (hybrid Sparks).
     #[arg(long, value_delimiter = ',', hide = true)]
     pub engram_peers: Vec<SocketAddr>,
-    /// Where to place the 4 FP8 Engram tables: auto (Spark RemoteArena when Sparks fit), local
+    /// Where to place the 4 Engram tables (BF16 ones stay local): auto (Spark RemoteArena when Sparks fit), local
     /// (coordinator mmap), or spark (require Spark RemoteArena).
     #[arg(long, value_enum, default_value_t = crate::shared::cli::EngramPlacementArg::Auto)]
     pub engram_placement: crate::shared::cli::EngramPlacementArg,
-    /// Warm mapped local FP8 Engram tables into host page cache in the background after readiness.
+    /// Warm mapped local Engram tables into host page cache in the background after readiness.
     #[arg(long, default_value_t = false)]
     pub engram_warm: bool,
     #[arg(long)]

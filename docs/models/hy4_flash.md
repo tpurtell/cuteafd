@@ -7,7 +7,7 @@ cards and starting configs use automatic KV sizing and `CORE_VIEW=k6-compact`
 support, `VISION=auto` admits the tower whenever the KV pool still meets
 `KV_MIN_TOKENS`.
 
-A FITQ 2.0 package stores its Engram tables in BF16 and may store its vision tower encoded; the
+A FITQ 2.0 package of Hy4-flash stores its Engram tables in BF16 and may store its vision tower encoded; the
 engine runs neither. A package that also carries [FP8 tables](../mc-checkpoints.md#fp8-engram-tables-in-a-fitq-20-package)
 needs no other checkpoint; if its tower is encoded, it serves text only. For a package without them,
 both come from a second checkpoint, by default the one above
@@ -137,8 +137,10 @@ their config, never by their name. What differs:
 
 - **Drafter (DFly2.1):** seven draft tokens a step instead of five. Each token's logits are corrected with the token
   drafted before it. `DRAFT_LENGTH` can shorten the draft.
-- **Engram tables:** other contents in the same shapes. The package carries its own FP8 tables and an unencoded vision
-  tower, so it needs no second checkpoint. Tables of Hy4-flash are refused.
+- **Engram tables:** other contents in the same shapes, and the model was trained without rounding them to FP8
+  (`engram_fp8_embedding` is false). The engine reads the package's own BF16 tables unrounded, so it needs no second
+  checkpoint. They are 118.0 GiB of mapped files that stay on the coordinator: only the rows a prompt needs are read, and
+  the page cache keeps as many of them as host memory allows. Keep the package on a fast local disk.
 - **Reasoning effort:** the chat template knows `no_think` and `high`, not `max`.
 
 `wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw` is not published yet, and its speed and quality are not measured yet. Build
