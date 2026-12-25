@@ -382,6 +382,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         ready::selector_ready(selector, &self.memory.devices, &planned)
     }
     fn message_starts(&self) -> &[&str] { &GLM_MESSAGE_STARTS }
+    fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::GLM_USER) }
     fn library(&self) -> &'a NativeLibrary { self.engine.lead().stream.device.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
 
