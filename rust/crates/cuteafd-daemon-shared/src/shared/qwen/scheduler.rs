@@ -5774,9 +5774,12 @@ mod probed_decode_tests {
         Ok(())
     }
 
-    /// Finding #3 (Review #4830): exercise the REAL production `schedule_sidecar` idle-wait path
-    /// with the HTTP request sender (`_tx`) held open throughout and deterministic handshakes
-    /// (zero sleeps!) proving:
+    /// Finding #3 (Review #4830) & Finding #1 (Review #4836): exercise the REAL production
+    /// `schedule_sidecar` idle-wait path with the HTTP request sender (`tx`) held open throughout
+    /// and deterministic handshakes (zero sleeps!). Each scenario owns `tx` inside an RAII guard
+    /// scoped inside `std::thread::scope` and enforces a bounded timeout on `done_rx` so a lost
+    /// stop signal drops `tx` before joining the worker thread and FAILS promptly rather than
+    /// hanging `std::thread::scope`:
     /// 1. Concurrent shutdown triggered AFTER `tokio::select!` has polled `Poll::Pending` wakes
     ///    the registered `stop_notify` waiter and exits `schedule_sidecar` cleanly (`Ok(())`).
     /// 2. Shutdown racing right after `notified.as_mut().enable()` before `stop_flag.load` exits
@@ -5787,17 +5790,49 @@ mod probed_decode_tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let dir = super::loop_abort_tests::byte_tokenizer();
 
-        // Scenario 1: Concurrent shutdown AFTER production idle-wait `tokio::select!` is genuinely
-        // pending (synchronized via `await_with_pending_handshake`, zero `sleep`), with `_tx` open!
-        {
+        /// Ensures any panic or timeout unwind inside `std::thread::scope` closes `tx` AND fires
+        /// `stop_flag`/`stop_notify` BEFORE `std::thread::scope` joins the worker thread, so a
+        /// regression fails the test promptly instead of hanging forever.
+        struct UnblockWorkerOnDrop {
+            tx: Option<mpsc::Sender<NativeRequest>>,
+            stop_flag: Arc<AtomicBool>,
+            stop_notify: Arc<tokio::sync::Notify>,
+        }
+        impl Drop for UnblockWorkerOnDrop {
+            fn drop(&mut self) {
+                self.stop_flag.store(true, Ordering::Release);
+                self.stop_notify.notify_waiters();
+                drop(self.tx.take());
+            }
+        }
+
+        let run_bounded_scenario = |label: &'static str,
+                                    tag_name: &'static str,
+                                    make_hooks: Box<
+                                        dyn FnOnce(
+                                                Arc<AtomicBool>,
+                                                Arc<tokio::sync::Notify>,
+                                            )
+                                                -> (
+                                                    Option<TestStopWaitHooks>,
+                                                    Option<Box<dyn Fn() -> Result<()>>>,
+                                                ) + Send,
+                                    >,
+                                    trigger: Box<
+                                        dyn FnOnce(
+                                            &UnblockWorkerOnDrop,
+                                            &Arc<AtomicBool>,
+                                            &Arc<tokio::sync::Notify>,
+                                        ),
+                                    >|
+         -> Result<()> {
             let fixture = Fixture::build_for_tests()?;
             let library = fixture.load()?;
             fixture.configure_memory(&library, 0, 1 << 30)?;
             fixture.immediate_copies(&library)?;
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop_notify = Arc::new(tokio::sync::Notify::new());
-            let (_tx, mut rx) = mpsc::channel::<NativeRequest>(4);
-            let (pending_tx, pending_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (tx, mut rx) = mpsc::channel::<NativeRequest>(4);
             let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
             let dir_path = dir.path().to_path_buf();
             let sf_worker = Arc::clone(&stop_flag);
@@ -5807,14 +5842,17 @@ mod probed_decode_tests {
 
             let lib_ref = &library;
             std::thread::scope(|scope| {
+                // Owned INSIDE `thread::scope`: drops before `scope` joins `handle` on any panic!
+                let mut tx_guard = UnblockWorkerOnDrop {
+                    tx: Some(tx),
+                    stop_flag: Arc::clone(&stop_flag),
+                    stop_notify: Arc::clone(&stop_notify),
+                };
                 let handle = scope.spawn(move || {
+                    let (hooks, on_poll_idle) =
+                        make_hooks(Arc::clone(&sf_worker), Arc::clone(&sn_worker));
                     TEST_STOP_WAIT_HOOKS.with(|cell| {
-                        *cell.borrow_mut() = Some(TestStopWaitHooks {
-                            on_enabled: None,
-                            on_pending: Some(Box::new(move || {
-                                let _ = pending_tx.send(());
-                            })),
-                        });
+                        *cell.borrow_mut() = hooks;
                     });
                     let res = (|| -> Result<()> {
                         let device = Device { library: lib_ref, id: 0 };
@@ -5822,7 +5860,7 @@ mod probed_decode_tests {
                         let head = Allocation::new(
                             device,
                             4 * SIDECAR_VOCAB * 4,
-                            Tag::workspace("test/stop-pending-head"),
+                            Tag::workspace(tag_name),
                         )?;
                         let backend = SidecarFixtureBackend {
                             library: lib_ref,
@@ -5832,7 +5870,7 @@ mod probed_decode_tests {
                             family_drops: drops_worker,
                             on_prefill: Box::new(|| Ok(())),
                             on_decode: Box::new(|| Ok(())),
-                            on_poll_idle: None,
+                            on_poll_idle,
                             stop_signal: Some((sf_worker, sn_worker)),
                         };
                         let stats = Mutex::new(serde_json::Value::Null);
@@ -5870,169 +5908,99 @@ mod probed_decode_tests {
                     let _ = done_tx.send(res);
                 });
 
-                // Wait deterministically until the real production `tokio::select!` has polled Pending!
-                pending_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("production schedule_sidecar must reach pending idle select");
-                assert!(
-                    !_tx.is_closed(),
-                    "request sender must remain open while idle-wait is pending"
-                );
-                // Now trigger shutdown from outside the scheduler thread while `_tx` stays open!
-                stop_flag.store(true, Ordering::Release);
-                stop_notify.notify_waiters();
+                trigger(&tx_guard, &stop_flag, &stop_notify);
 
-                let res = done_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("production schedule_sidecar must exit promptly on stop_notify with sender open");
-                res.expect("schedule_sidecar must return Ok(()) on clean elastic stop");
+                let res = match done_rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        // Drop sender BEFORE panicking/joining so worker unblocks cleanly.
+                        drop(tx_guard);
+                        panic!("{label}: production schedule_sidecar timed out with sender open ({err})");
+                    }
+                };
+                assert!(
+                    tx_guard.tx.as_ref().is_some(),
+                    "{label}: request sender must still be held open until schedule_sidecar exits"
+                );
+                res.unwrap_or_else(|e| panic!("{label}: schedule_sidecar failed: {e:#}"));
+                // Drop `tx` ONLY AFTER schedule_sidecar has already exited cleanly!
+                drop(tx_guard.tx.take());
                 handle.join().unwrap();
             });
-            assert_eq!(family_drops.load(Ordering::SeqCst), 1);
-            assert!(!library.is_quarantined_after_failed_drain());
-            // `_tx` is dropped only AFTER schedule_sidecar has already exited cleanly!
-            drop(_tx);
+            assert_eq!(family_drops.load(Ordering::SeqCst), 1, "{label}");
+            assert!(!library.is_quarantined_after_failed_drain(), "{label}");
+            Ok(())
+        };
+
+        // Scenario 1: Concurrent shutdown AFTER production idle-wait `tokio::select!` is genuinely
+        // pending (synchronized via `await_with_pending_handshake`, zero `sleep`), with `tx` open!
+        {
+            let (pending_tx, pending_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            run_bounded_scenario(
+                "concurrent-stop-after-pending",
+                "test/stop-pending-head",
+                Box::new(move |_, _| {
+                    (
+                        Some(TestStopWaitHooks {
+                            on_enabled: None,
+                            on_pending: Some(Box::new(move || {
+                                let _ = pending_tx.send(());
+                            })),
+                        }),
+                        None,
+                    )
+                }),
+                Box::new(move |tx_guard, stop_flag, stop_notify| {
+                    pending_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("production schedule_sidecar must reach pending idle select");
+                    assert!(
+                        !tx_guard.tx.as_ref().unwrap().is_closed(),
+                        "request sender must remain open while idle-wait is pending"
+                    );
+                    stop_flag.store(true, Ordering::Release);
+                    stop_notify.notify_waiters();
+                }),
+            )?;
         }
 
         // Scenario 2: Shutdown fires AFTER `notified.as_mut().enable()` and BEFORE `stop_flag.load`
-        // (zero lost wakeups) with `_tx` held open!
-        {
-            let fixture = Fixture::build_for_tests()?;
-            let library = fixture.load()?;
-            fixture.configure_memory(&library, 0, 1 << 30)?;
-            fixture.immediate_copies(&library)?;
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let stop_notify = Arc::new(tokio::sync::Notify::new());
-            let (_tx, mut rx) = mpsc::channel::<NativeRequest>(4);
-            let sf_hook = Arc::clone(&stop_flag);
-            let sn_hook = Arc::clone(&stop_notify);
-            TEST_STOP_WAIT_HOOKS.with(|cell| {
-                *cell.borrow_mut() = Some(TestStopWaitHooks {
-                    on_enabled: Some(Box::new(move || {
-                        sf_hook.store(true, Ordering::Release);
-                        sn_hook.notify_waiters();
-                    })),
-                    on_pending: None,
-                });
-            });
-            let device = Device { library: &library, id: 0 };
-            let stream = Stream::new(device)?;
-            let head = Allocation::new(
-                device,
-                4 * SIDECAR_VOCAB * 4,
-                Tag::workspace("test/stop-enabled-head"),
-            )?;
-            let family_drops = Arc::new(AtomicUsize::new(0));
-            let backend = SidecarFixtureBackend {
-                library: &library,
-                head: head.buffer,
-                stream: stream.raw,
-                profile: RefCell::new([0.0; 2]),
-                family_drops: Arc::clone(&family_drops),
-                on_prefill: Box::new(|| Ok(())),
-                on_decode: Box::new(|| Ok(())),
-                on_poll_idle: None,
-                stop_signal: Some((Arc::clone(&stop_flag), Arc::clone(&stop_notify))),
-            };
-            let stats = Mutex::new(serde_json::Value::Null);
-            let mut media = MediaAdmission::new(
-                cuteafd_engine::media::EmbeddingCache::new(0),
-                crate::shared::qwen::Encoder::Off,
-                4,
-            );
-            let health = crate::shared::api::EngineHealth::new();
-            let _health_guard = crate::shared::api::scope_engine_health(health);
-            let _console_guard = console::scope_sidecar(Arc::new(console::EngineTotals::new()));
-            let res = schedule_sidecar(
-                &backend,
-                dir.path(),
-                &mut rx,
-                &stats,
-                4,
-                Drafts::None,
-                DraftLength::default(),
-                vec![],
-                DecodeShareArgs { decode_share: 0.2 },
-                &PrefixArgs::sidecar_device_only(4),
-                LoopAbortConfig::default(),
-                SelectPlacement::Host,
-                &mut media,
-                None,
-                None,
-                || Ok(()),
-            );
-            TEST_STOP_WAIT_HOOKS.with(|cell| {
-                *cell.borrow_mut() = None;
-            });
-            res?;
-            assert_eq!(family_drops.load(Ordering::SeqCst), 1);
-            drop(_tx);
-        }
+        // (zero lost wakeups) with `tx` held open and bounded completion deadline!
+        run_bounded_scenario(
+            "stop-after-enable-before-flag-load",
+            "test/stop-enabled-head",
+            Box::new(|sf_hook, sn_hook| {
+                (
+                    Some(TestStopWaitHooks {
+                        on_enabled: Some(Box::new(move || {
+                            sf_hook.store(true, Ordering::Release);
+                            sn_hook.notify_waiters();
+                        })),
+                        on_pending: None,
+                    }),
+                    None,
+                )
+            }),
+            Box::new(|_, _, _| {}),
+        )?;
 
-        // Scenario 3: Shutdown fires in `poll_idle()` right before entering the idle wait, with `_tx` open!
-        {
-            let fixture = Fixture::build_for_tests()?;
-            let library = fixture.load()?;
-            fixture.configure_memory(&library, 0, 1 << 30)?;
-            fixture.immediate_copies(&library)?;
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let stop_notify = Arc::new(tokio::sync::Notify::new());
-            let (_tx, mut rx) = mpsc::channel::<NativeRequest>(4);
-            let sf_idle = Arc::clone(&stop_flag);
-            let sn_idle = Arc::clone(&stop_notify);
-            let device = Device { library: &library, id: 0 };
-            let stream = Stream::new(device)?;
-            let head = Allocation::new(
-                device,
-                4 * SIDECAR_VOCAB * 4,
-                Tag::workspace("test/stop-pre-idle-head"),
-            )?;
-            let family_drops = Arc::new(AtomicUsize::new(0));
-            let backend = SidecarFixtureBackend {
-                library: &library,
-                head: head.buffer,
-                stream: stream.raw,
-                profile: RefCell::new([0.0; 2]),
-                family_drops: Arc::clone(&family_drops),
-                on_prefill: Box::new(|| Ok(())),
-                on_decode: Box::new(|| Ok(())),
-                on_poll_idle: Some(Box::new(move || {
-                    sf_idle.store(true, Ordering::Release);
-                    sn_idle.notify_waiters();
-                    Ok(())
-                })),
-                stop_signal: Some((Arc::clone(&stop_flag), Arc::clone(&stop_notify))),
-            };
-            let stats = Mutex::new(serde_json::Value::Null);
-            let mut media = MediaAdmission::new(
-                cuteafd_engine::media::EmbeddingCache::new(0),
-                crate::shared::qwen::Encoder::Off,
-                4,
-            );
-            let health = crate::shared::api::EngineHealth::new();
-            let _health_guard = crate::shared::api::scope_engine_health(health);
-            let _console_guard = console::scope_sidecar(Arc::new(console::EngineTotals::new()));
-            schedule_sidecar(
-                &backend,
-                dir.path(),
-                &mut rx,
-                &stats,
-                4,
-                Drafts::None,
-                DraftLength::default(),
-                vec![],
-                DecodeShareArgs { decode_share: 0.2 },
-                &PrefixArgs::sidecar_device_only(4),
-                LoopAbortConfig::default(),
-                SelectPlacement::Host,
-                &mut media,
-                None,
-                None,
-                || Ok(()),
-            )?;
-            assert_eq!(family_drops.load(Ordering::SeqCst), 1);
-            drop(_tx);
-        }
+        // Scenario 3: Shutdown fires in `poll_idle()` right before entering the idle wait,
+        // with `tx` held open and bounded completion deadline!
+        run_bounded_scenario(
+            "stop-in-poll-idle-before-wait",
+            "test/stop-pre-idle-head",
+            Box::new(|sf_idle, sn_idle| {
+                (
+                    None,
+                    Some(Box::new(move || {
+                        sf_idle.store(true, Ordering::Release);
+                        sn_idle.notify_waiters();
+                        Ok(())
+                    })),
+                )
+            }),
+            Box::new(|_, _, _| {}),
+        )?;
 
         Ok(())
     }

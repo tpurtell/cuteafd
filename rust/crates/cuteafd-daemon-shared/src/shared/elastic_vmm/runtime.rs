@@ -180,11 +180,26 @@ fn fence_slot_with<O: CudaEventFenceOps>(
     let events: Vec<*mut c_void> = {
         // Bound per-slot mutex acquisition by the same fence deadline so a coordinator reclaim
         // racing a stalled worker retirement drain returns `TimedOut` (quarantining slabs cleanly)
-        // instead of blocking indefinitely outside the fence timeout.
+        // instead of blocking indefinitely outside the fence timeout. Recheck `deadline` both
+        // BEFORE each `try_lock` AND IMMEDIATELY AFTER acquiring the lock so a descheduled retry
+        // never submits CUDA events or returns `Completed` after expiry.
         let guard = loop {
+            if Instant::now() >= deadline {
+                return BoundedFenceResult::TimedOut;
+            }
             match slot_lock.try_lock() {
-                Ok(g) => break g,
-                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Ok(g) => {
+                    if Instant::now() >= deadline {
+                        return BoundedFenceResult::TimedOut;
+                    }
+                    break g;
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    if Instant::now() >= deadline {
+                        return BoundedFenceResult::TimedOut;
+                    }
+                    break e.into_inner();
+                }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return BoundedFenceResult::TimedOut;
@@ -254,26 +269,38 @@ fn fence_slot_with<O: CudaEventFenceOps>(
 
     let mut pending: Vec<bool> = vec![true; events.len()];
     let mut outcome = BoundedFenceResult::Completed;
-    loop {
+    'poll: loop {
         let mut any_pending = false;
         for (idx, &ev) in events.iter().enumerate() {
             if !pending[idx] {
                 continue;
             }
+            if Instant::now() >= deadline {
+                outcome = BoundedFenceResult::TimedOut;
+                break 'poll;
+            }
             // SAFETY: `ev` was recorded on a live stream of `device_id` before releasing the lock.
             match unsafe { ops.event_query(ev) } {
-                Ok(true) => pending[idx] = false,
+                Ok(true) => {
+                    if Instant::now() >= deadline {
+                        outcome = BoundedFenceResult::TimedOut;
+                        break 'poll;
+                    }
+                    pending[idx] = false;
+                }
                 Ok(false) => any_pending = true,
                 Err(err) => {
                     outcome = BoundedFenceResult::Error(format!(
                         "cudaEventQuery failed for sidecar {slot_id}: {err:#}"
                     ));
-                    any_pending = false;
-                    break;
+                    break 'poll;
                 }
             }
         }
         if !any_pending {
+            if Instant::now() >= deadline {
+                outcome = BoundedFenceResult::TimedOut;
+            }
             break;
         }
         if Instant::now() >= deadline {
@@ -496,6 +523,7 @@ mod tests {
         /// Per event-index (0-based creation order): Ok(true)=ready, Ok(false)=pending, Err=query error.
         query_results: Vec<Result<bool, &'static str>>,
         fail_record_on_stream: Option<usize>,
+        sleep_on_query: Option<Duration>,
         ev_to_idx: BTreeMap<usize, usize>,
     }
 
@@ -510,6 +538,7 @@ mod tests {
                 destroyed_streams: BTreeSet::new(),
                 query_results,
                 fail_record_on_stream: None,
+                sleep_on_query: None,
                 ev_to_idx: BTreeMap::new(),
             }
         }
@@ -550,6 +579,9 @@ mod tests {
         unsafe fn event_query(&mut self, event: *mut c_void) -> anyhow::Result<bool> {
             let id = event as usize;
             assert!(self.live_events.contains(&id));
+            if let Some(delay) = self.sleep_on_query {
+                std::thread::sleep(delay);
+            }
             let idx = self.ev_to_idx[&id];
             match self.query_results.get(idx).copied().unwrap_or(Ok(true)) {
                 Ok(ready) => Ok(ready),
@@ -966,5 +998,49 @@ mod tests {
         );
         releaser.join().unwrap();
         h2.join().unwrap();
+
+        // 4. Expired fence deadline BEFORE lock acquisition (zero timeout on unlocked active
+        //    and RetiredDrained slots) MUST return TimedOut without recording events or returning Completed!
+        let reg3 = SidecarStreamRegistry::new();
+        reg3.register_streams(2, &[0xDEAD_0003usize as *mut c_void]);
+        let mut drv3 = FakeEventFenceDriver::new(vec![Ok(true)]);
+        assert_eq!(
+            fence_slot_with(&mut drv3, &reg3, 0, 2, Duration::ZERO),
+            BoundedFenceResult::TimedOut
+        );
+        assert!(
+            drv3.recorded_streams.is_empty(),
+            "expired fence must not record events after deadline"
+        );
+        assert!(drv3.live_events.is_empty());
+
+        reg3.retire_drained(2, || Ok(())).unwrap();
+        assert_eq!(
+            fence_slot_with(&mut drv3, &reg3, 0, 2, Duration::ZERO),
+            BoundedFenceResult::TimedOut
+        );
+
+        // 5. Late `Ok(true)` from `event_query` AFTER deadline expires MUST still return TimedOut,
+        //    destroy ALL created events unconditionally, and restore the previous CUDA device!
+        let reg4 = SidecarStreamRegistry::new();
+        reg4.register_streams(
+            3,
+            &[
+                0xDEAD_0004usize as *mut c_void,
+                0xDEAD_0005usize as *mut c_void,
+            ],
+        );
+        let mut late_drv = FakeEventFenceDriver::new(vec![Ok(true), Ok(true)]);
+        late_drv.sleep_on_query = Some(Duration::from_millis(25));
+        assert_eq!(
+            fence_slot_with(&mut late_drv, &reg4, 0, 3, Duration::from_millis(5)),
+            BoundedFenceResult::TimedOut
+        );
+        assert!(
+            late_drv.live_events.is_empty(),
+            "all created events must be destroyed when late readiness expires past deadline"
+        );
+        assert_eq!(late_drv.destroyed_events.len(), 2);
+        assert_eq!(late_drv.device, 2, "previous CUDA device must be restored");
     }
 }
