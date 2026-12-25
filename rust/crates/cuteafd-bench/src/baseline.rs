@@ -1046,6 +1046,7 @@ struct RoundTrip {
 
 /// The token limit explains a difference only where the reply ends: its last tokens may merge differently, and
 /// the template closes or drops what was open. Where this many tokens in a row come back later, the reply goes on.
+/// Of the prompt, only the opening of the new answer may differ: fewer than this many tokens at its end.
 const GOES_ON: usize = 8;
 
 impl RoundTrip {
@@ -1058,7 +1059,7 @@ impl RoundTrip {
         let prompt_same = common(prompt, &next.prompt_ids);
         let reply_same = common(reply, &next.prompt_ids[prompt_same..]);
         let needed = if cut { reply.len() } else { reply.len().saturating_sub(1) };
-        let ended = |wrote: &[u32], rendered: &[u32]| cut
+        let ended = |wrote: &[u32], rendered: &[u32]| cut && prompt.len() - prompt_same < GOES_ON
             && !wrote.windows(GOES_ON).any(|run| rendered.windows(GOES_ON).any(|other| run == other));
         // All of the reasoning may be missing, and the markers around it, but nothing of the visible answer.
         let turn = [prompt, reply].concat();
@@ -2187,6 +2188,33 @@ mod tests {
                 let parts = parts(&reply, "w7 w8 w9", &answer).unwrap();
                 assert_eq!(judge(&reply, &[before, back, end], Some(Ok(parts))), returned, "{before:?}, {back:?}");
             }
+        }
+    }
+
+    #[test]
+    fn template_excuses_no_early_prompt_change_by_a_cut() {
+        use Returned::{Changed, Cut};
+        // The prompt ends with the opening of the new answer, 302 303; its third token comes back differently.
+        let prompt: Vec<u32> = (1..=20).chain(OPEN).collect();
+        let early = [&prompt[..2], &[90], &prompt[3..]].concat();
+        let (long, short) = ((30..60).collect::<Vec<u32>>(), vec![30, 31, 32]);
+        let judge = |reply: &[u32], next: &[&[u32]], parts: Option<Result<Parts>>| {
+            let first = ProbeRecord { prompt_ids: prompt.clone(), generated: reply.into(), ..ProbeRecord::default() };
+            RoundTrip::judge(&first, &ProbeRecord { prompt_ids: next.concat(), ..ProbeRecord::default() }, true, true, parts).returned
+        };
+        for reply in [&long, &short] {
+            // The reply comes back in full, without its last token, or not at all.
+            for back in [&reply[..], &reply[..reply.len() - 1], &[]] {
+                assert_eq!(judge(reply, &[&early, back, &[END, 5]], None), Changed, "{back:?}");
+            }
+            // Only the opening is left out, with the unfinished reasoning.
+            assert_eq!(judge(reply, &[&prompt[..20], &[END, 5]], None), Cut);
+        }
+        // Most of the prompt is gone, not only the reasoning (7) before a cut answer.
+        let reply = [7, 303, 30, 31, 32];
+        for (kept, returned) in [(2, Changed), (20, Cut)] {
+            let parts = parts(&reply, "w7", "w30 w31 w32");
+            assert_eq!(judge(&reply, &[&prompt[..kept], &[303, 30, 31, END, 5]], Some(parts)), returned, "{kept}");
         }
     }
 
