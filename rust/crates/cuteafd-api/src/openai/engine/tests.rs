@@ -2583,7 +2583,7 @@ async fn a_loaded_tool_leaves_the_prompt_before_it_unchanged_for_every_family() 
         let marker = match id.as_str() {
             "test-kimi" => "## New Tools Available",
             "test-mimo" => "<|im_start|>system\nYou are provided with the following tools:",
-            "test-hy4" => "<tools>\n",
+            "test-hy4" => "<tool_response:opensource>Tool \"weather\" is now available. Its definition:\n",
             "test-lfm3" => "<additional_tools>\n",
             id if id.starts_with("test-glm") => "<tool_response><tools>\n",
             _ => "is now available. Its definition:",
@@ -2639,7 +2639,7 @@ async fn a_removed_tool_stays_in_the_prompt_head_but_not_in_the_grammar() {
 
 #[tokio::test]
 async fn a_loaded_tool_keeps_its_original_definition_after_removal_or_replacement() {
-    for profile in late_tool_profiles().into_iter().filter(|p| late_tools::supported(&p.encoding)) {
+    for profile in late_tool_profiles().into_iter().filter(|p| late_tools::supported(&p.encoding) || p.id == "test-hy4") {
         let id = profile.id.clone();
         let (app, worker) = serve(profile, None, vec![], false);
         let mut request = deferred_requests(true)[1].clone();
@@ -2665,7 +2665,7 @@ async fn a_loaded_tool_keeps_its_original_definition_after_removal_or_replacemen
         }
         let suffix = &prompts[2][end..];
         assert_eq!(suffix.matches("New forecast.").count(), 1, "{id}: {suffix}");
-        assert_eq!(suffix.contains("is now available."), id.starts_with("test-glm") || id == "test-lfm3", "{id}: {suffix}");
+        assert_eq!(suffix.contains("is now available."), id.starts_with("test-glm") || matches!(id.as_str(), "test-lfm3" | "test-hy4"), "{id}: {suffix}");
         let constraints = worker.constraints.lock().unwrap();
         assert!(!constraints[1].as_ref().is_some_and(|c| c.0.contains("weather")), "{id}");
         assert!(constraints[2].as_ref().is_some_and(|c| c.0.contains("weather")), "{id}");
@@ -2674,7 +2674,7 @@ async fn a_loaded_tool_keeps_its_original_definition_after_removal_or_replacemen
 
 #[tokio::test]
 async fn a_loaded_tool_does_not_split_parallel_results_or_lose_text() {
-    for profile in late_tool_profiles().into_iter().filter(|p| late_tools::supported(&p.encoding)) {
+    for profile in late_tool_profiles().into_iter().filter(|p| late_tools::supported(&p.encoding) || p.id == "test-hy4") {
         let id = profile.id.clone();
         let (app, worker) = serve(profile, None, vec![], false);
         let mut request = deferred_requests(true)[1].clone();
@@ -2690,7 +2690,7 @@ async fn a_loaded_tool_does_not_split_parallel_results_or_lose_text() {
         for expected in ["Found it.", "No matches.", "City weather."] {
             assert_eq!(prompt.matches(expected).count(), 1, "{id}: {prompt}");
         }
-        assert!(!prompt.contains("is now available."), "{id}: {prompt}");
+        assert_eq!(prompt.contains("is now available."), id == "test-hy4", "{id}: {prompt}");
         if matches!(id.as_str(), "test-kimi" | "test-mimo") {
             assert!(prompt.find("No matches.").unwrap() < prompt.find("City weather.").unwrap(), "{id}: {prompt}");
         }

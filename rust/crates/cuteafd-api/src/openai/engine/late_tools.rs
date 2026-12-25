@@ -7,7 +7,10 @@ use super::{json, ModelEncoding, Value};
 pub(super) fn supported(encoding: &ModelEncoding) -> bool {
     match encoding {
         ModelEncoding::Qwen(enc) => enc.message_tools,
-        ModelEncoding::Kimi(_) | ModelEncoding::Hy4Flash(_) | ModelEncoding::Lfm3(_) => true,
+        ModelEncoding::Kimi(_) | ModelEncoding::Lfm3(_) => true,
+        // Hy4 accepts tool_search_output, but repeated ToolSearch more often
+        // without the explicit availability text in the Messages comparison.
+        ModelEncoding::Hy4Flash(_) => false,
         ModelEncoding::Glm(enc) => enc.tool_references,
         _ => false,
     }
@@ -21,17 +24,6 @@ pub(in crate::openai) fn apply(encoding: &ModelEncoding, raw: &mut Value, names:
         system_declarations(messages, matches!(encoding, ModelEncoding::Kimi(_)));
         return;
     }
-    if matches!(encoding, ModelEncoding::Hy4Flash(_)) {
-        for message in messages.iter_mut().filter(|m| m["role"] == "tool") {
-            for part in message["content"].as_array_mut().into_iter().flatten() {
-                if let Some(tool) = part.get_mut("cuteafd_definition") {
-                    *part = json!({"type":"tool_search_output","tools":[tool.take()]});
-                }
-            }
-        }
-        return;
-    }
-
     let glm = matches!(encoding, ModelEncoding::Glm(_));
     let mut tools = raw["tools"].as_array().cloned().unwrap_or_default();
     let head = tools.len();
