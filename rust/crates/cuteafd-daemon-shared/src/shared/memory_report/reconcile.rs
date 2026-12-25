@@ -52,6 +52,20 @@ pub struct SidecarOwnerAccounting {
     pub static_graph_and_const_bytes: u64,
     pub dummy_zero_slab_bytes: u64,
     pub host_weights_mirror_bytes: u64,
+    /// Static-mode (`elastic_vmm == false`) device bytes that this sidecar already allocated
+    /// on `device` BEFORE the primary engine took its `"sampled baseline"` CUDA memory sample
+    /// (`weights + kv + workspace + prewarmed graphs`). `fold_sidecar_owners_for_balance`
+    /// transfers these bytes out of `"sampled baseline"` into explicit named sidecar owners
+    /// so `reconcile` never double-counts pre-primary static sidecars. Always `0` for elastic VMM.
+    #[serde(default)]
+    pub pre_primary_baseline_bytes: u64,
+    /// Whether this pre-primary static sidecar already initialized cuBLAS/cuBLASLt on `device`
+    /// before the primary engine sampled `"sampled baseline"` (e.g. Qwen3-ASR / Qwen3-TTS).
+    /// When `true`, any SM120 `CUDA_MODULE_LOADING=EAGER` cuBLAS module residency is already
+    /// contained inside `"sampled baseline"`; pure-CuTe static sidecars (e.g. LFM3) leave this
+    /// `false` so the primary engine budgets and reconciles the EAGER cuBLAS delta once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_primary_cublas_initialized: bool,
 }
 
 impl SidecarOwnerAccounting {
@@ -194,6 +208,156 @@ pub fn record_sidecar_owners(accounting: SidecarOwnerAccounting) -> Result<Sidec
         .unwrap_or_else(|e| e.into_inner())
         .insert((device, sidecar.clone()), RegisteredSidecarOwners { accounting, token });
     Ok(SidecarMemoryTelemetryGuard { device, sidecar, token })
+}
+
+/// Update live named device owners in place under an existing [`SidecarMemoryTelemetryGuard`]
+/// (e.g. across elastic VMM `Cold <-> Waking <-> Resident <-> Faulted` transitions) with zero
+/// drop/re-register gap. Enforces the exact same `other_bytes == 0` and checked-sum contracts.
+pub fn update_sidecar_owners(
+    guard: &SidecarMemoryTelemetryGuard,
+    accounting: SidecarOwnerAccounting,
+) -> Result<()> {
+    ensure!(
+        accounting.device == guard.device && accounting.sidecar == guard.sidecar,
+        "sidecar accounting update identity ({}, {}) differs from guard ({}, {})",
+        accounting.device,
+        accounting.sidecar,
+        guard.device,
+        guard.sidecar
+    );
+    ensure!(
+        accounting.other_bytes == 0,
+        "sidecar {} carries forbidden nonzero other_bytes ({})",
+        accounting.sidecar,
+        accounting.other_bytes
+    );
+    if accounting.elastic_vmm {
+        ensure!(
+            accounting.weights_bytes == 0
+                && accounting.kv_bytes == 0
+                && accounting.workspace_bytes == 0,
+            "elastic VMM sidecar {} must report borrowed_* buckets rather than static weights/kv/workspace",
+            accounting.sidecar
+        );
+        ensure!(
+            accounting.borrowed_plus_quarantined_bytes().is_some(),
+            "elastic VMM sidecar {} borrowed + quarantined byte sum overflowed u64",
+            accounting.sidecar
+        );
+        ensure!(
+            accounting.static_graph_and_const_bytes >= accounting.graphs_bytes,
+            "elastic VMM sidecar {} static_graph_and_const_bytes ({}) < graphs_bytes ({})",
+            accounting.sidecar,
+            accounting.static_graph_and_const_bytes,
+            accounting.graphs_bytes
+        );
+    }
+    let mut map = sidecar_owners().lock().unwrap_or_else(|e| e.into_inner());
+    let key = (guard.device, guard.sidecar.clone());
+    if let Some(entry) = map.get_mut(&key) {
+        if entry.token == guard.token {
+            entry.accounting = accounting;
+        }
+    }
+    Ok(())
+}
+
+/// Adjust the published `device.rtx{device_index}.kv_bytes` breakdown in `memory_ledger::fault`
+/// inputs by `delta_bytes` when elastic VMM trims primary KV planes down to a slab multiple,
+/// preserving exact 0-byte reconciliation against measured `cudaMemGetInfo` VRAM.
+pub fn adjust_elastic_primary_kv_bytes(device_index: usize, delta_bytes: i64) {
+    if delta_bytes == 0 {
+        return;
+    }
+    let mut inputs = memory_ledger::fault::inputs();
+    let Some(obj) = inputs.as_object_mut() else {
+        return;
+    };
+    let key = format!("device.rtx{device_index}");
+    let Some(dev) = obj.get_mut(&key).and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(current) = dev.get("kv_bytes").and_then(Value::as_u64) else {
+        return;
+    };
+    let adjusted = if delta_bytes >= 0 {
+        current.saturating_add(delta_bytes as u64)
+    } else {
+        current.saturating_sub(delta_bytes.unsigned_abs())
+    };
+    dev.insert("kv_bytes".into(), json!(adjusted));
+    memory_ledger::fault::set_inputs(inputs);
+}
+
+/// Named SM120 `CUDA_MODULE_LOADING=EAGER` cuBLAS/cuBLASLt device initialization reserve label.
+pub const EAGER_BLAS_INIT_RESERVE_NAME: &str = "BLAS device initialization (CUDA_MODULE_LOADING=EAGER)";
+
+/// Returns `true` when `device.rtx{device_index}` priced SM120 `LAZY` `"BLAS device initialization"`,
+/// has not yet recorded [`EAGER_BLAS_INIT_RESERVE_NAME`], and no pre-primary static sidecar on
+/// `cuda_device_id` already initialized cuBLAS/cuBLASLt before the primary engine sampled
+/// `"sampled baseline"`.
+pub fn device_needs_eager_blas_reserve(device_index: usize, cuda_device_id: i32) -> bool {
+    let inputs = memory_ledger::fault::inputs();
+    inputs_need_eager_blas_reserve(&inputs, device_index, cuda_device_id)
+}
+
+fn inputs_need_eager_blas_reserve(inputs: &Value, device_index: usize, cuda_device_id: i32) -> bool {
+    let key = format!("device.rtx{device_index}");
+    let Some(reserve) = inputs
+        .get(&key)
+        .and_then(|dev| dev.get("reserve"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut has_lazy_blas_init = false;
+    for entry in reserve {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name == EAGER_BLAS_INIT_RESERVE_NAME || name.contains("CUDA_MODULE_LOADING=EAGER") {
+            return false;
+        }
+        if name.starts_with("BLAS device initialization")
+            && entry.get("bytes").and_then(Value::as_u64).unwrap_or(0) > 0
+        {
+            has_lazy_blas_init = true;
+        }
+    }
+    if !has_lazy_blas_init {
+        return false;
+    }
+    let map = sidecar_owners().lock().unwrap_or_else(|e| e.into_inner());
+    let cublas_already_in_baseline = map.values().any(|entry| {
+        let a = &entry.accounting;
+        a.device == cuda_device_id
+            && !a.elastic_vmm
+            && a.pre_primary_baseline_bytes > 0
+            && a.pre_primary_cublas_initialized
+    });
+    !cublas_already_in_baseline
+}
+
+/// Record a named SM120 `CUDA_MODULE_LOADING=EAGER` BLAS device initialization reserve
+/// delta on `device.rtx{device_index}.reserve` when the process runs with EAGER module
+/// loading (leaving `LAZY` launches and `other_bytes == 0` untouched).
+pub fn add_elastic_named_reserve(device_index: usize, name: &str, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let mut inputs = memory_ledger::fault::inputs();
+    let Some(obj) = inputs.as_object_mut() else {
+        return;
+    };
+    let key = format!("device.rtx{device_index}");
+    let Some(dev) = obj.get_mut(&key).and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(reserve) = dev.get_mut("reserve").and_then(Value::as_array_mut) else {
+        return;
+    };
+    reserve.push(json!({"name": name, "bytes": bytes}));
+    memory_ledger::fault::set_inputs(inputs);
 }
 
 /// Snapshot of registered pinned host weight mirrors (`sidecar/<id>/host-weights`) for
@@ -429,6 +593,16 @@ fn fold_sidecar_owners_for_balance(
             }
             effective.workspace_bytes = effective.workspace_bytes.saturating_add(a.workspace_bytes);
             effective.other_bytes = effective.other_bytes.saturating_add(a.other_bytes);
+            if a.pre_primary_baseline_bytes > 0 {
+                let mut remaining = a.pre_primary_baseline_bytes;
+                for owner in effective.reserve.iter_mut() {
+                    if owner.name == "sampled baseline" && remaining > 0 {
+                        let take = owner.bytes.min(remaining);
+                        owner.bytes -= take;
+                        remaining -= take;
+                    }
+                }
+            }
             if a.graphs_bytes > 0 {
                 effective.reserve.push(cuteafd_core::memory_policy::ReserveComponent {
                     name: "graph reserve".into(),
@@ -4474,6 +4648,226 @@ mod tests {
     }
 
     #[test]
+    fn static_pre_primary_sidecar_deducts_already_sampled_bytes_from_sampled_baseline() {
+        let mib = 1u64 << 20;
+        let total = 96_000 * mib;
+        let cuda_ctx = 680 * mib;
+        let primary_weights = 40_000 * mib;
+        let primary_kv = 20_000 * mib;
+        let primary_ws = 1_000 * mib;
+        let primary_graph_reserve = 256 * mib;
+        let primary_graph_resident = 64 * mib;
+        let sidecar_weights = 1_745 * mib;
+        let sidecar_kv = 1_039 * mib;
+        let sidecar_ws = 297 * mib;
+        let sidecar_graph_reserve = 122 * mib;
+        let sidecar_graph_resident = 20 * mib;
+        let pre_primary_sidecar = sidecar_weights + sidecar_kv + sidecar_ws + sidecar_graph_resident;
+
+        // Static sidecar spawned BEFORE primary sampled `cuda_allocatable_memory_info`, so
+        // primary's `"sampled baseline"` contains both CUDA context and the static sidecar.
+        let primary_breakdown = cuteafd_core::memory_policy::DeviceBreakdown {
+            device: "rtx0".into(),
+            cap_bytes: total,
+            weights_bytes: primary_weights,
+            workspace_bytes: primary_ws,
+            reserve: vec![
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "sampled baseline".into(),
+                    bytes: cuda_ctx + pre_primary_sidecar,
+                },
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "graph reserve".into(),
+                    bytes: primary_graph_reserve,
+                },
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "release padding".into(),
+                    bytes: 100 * mib,
+                },
+            ],
+            reserve_overridden: false,
+            kv_bytes: primary_kv,
+            other_bytes: 0,
+        };
+        let inputs = json!({
+            "device.rtx0": primary_breakdown,
+            "memory_reconciliation_provenance": { "devices": [{"device": 43}] }
+        });
+        let used = cuda_ctx
+            + primary_weights
+            + primary_kv
+            + primary_ws
+            + primary_graph_resident
+            + pre_primary_sidecar;
+        let free = total - used;
+
+        let guard = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "lfm3".into(),
+            device: 43,
+            weights_bytes: sidecar_weights,
+            kv_bytes: sidecar_kv,
+            workspace_bytes: sidecar_ws,
+            graphs_bytes: sidecar_graph_reserve,
+            graphs_resident_bytes: Some((sidecar_graph_resident, sidecar_graph_resident)),
+            graph_namespace: None,
+            other_bytes: 0,
+            pool_tokens: 131_072,
+            served_context: 131_072,
+            pre_primary_baseline_bytes: pre_primary_sidecar,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let snap = capture_with(
+            "ready",
+            &inputs,
+            &BTreeMap::new(),
+            &|dev| Ok((dev == 43).then_some((free as usize, total as usize, 0))),
+            &|dev, _| (dev == 43).then_some((primary_graph_resident, primary_graph_resident)),
+        )
+        .unwrap();
+        let row = &snap["devices"][0];
+        assert_eq!(row["delta_vs_measured"].as_i64(), Some(0));
+        assert_eq!(row["beyond_half_padding"], json!(false));
+        assert_eq!(row["owners"]["other_bytes"], json!(0));
+        drop(guard);
+    }
+
+    #[test]
+    fn static_pre_primary_all_three_sidecars_deduct_sampled_baseline_without_double_count() {
+        let mib = 1u64 << 20;
+        let total = 96_000 * mib;
+        let cuda_ctx = 680 * mib;
+        let primary_weights = 40_000 * mib;
+        let primary_kv = 20_000 * mib;
+        let primary_ws = 1_000 * mib;
+        let primary_graph_reserve = 256 * mib;
+        let primary_graph_resident = 64 * mib;
+
+        // LFM3 static sidecar (weights + kv + ws + prewarmed graphs)
+        let lfm3_w = 1_745 * mib;
+        let lfm3_kv = 1_039 * mib;
+        let lfm3_ws = 297 * mib;
+        let lfm3_gr_res = 122 * mib;
+        let lfm3_gr_live = 20 * mib;
+        let lfm3_pre = lfm3_w + lfm3_kv + lfm3_ws + lfm3_gr_live;
+
+        // Qwen3-ASR static sidecar (eager PR 1: weights + kv + ws, 0 graphs)
+        let asr_w = 1_516 * mib;
+        let asr_kv = 896 * mib;
+        let asr_ws = 115 * mib;
+        let asr_pre = asr_w + asr_kv + asr_ws;
+
+        // Qwen3-TTS static sidecar (eager PR 1: weights + kv + ws, 0 graphs)
+        let tts_w = 2_164 * mib;
+        let tts_kv = 452 * mib;
+        let tts_ws = 98 * mib;
+        let tts_pre = tts_w + tts_kv + tts_ws;
+
+        let all_pre = lfm3_pre + asr_pre + tts_pre;
+        let primary_breakdown = cuteafd_core::memory_policy::DeviceBreakdown {
+            device: "rtx0".into(),
+            cap_bytes: total,
+            weights_bytes: primary_weights,
+            workspace_bytes: primary_ws,
+            reserve: vec![
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "sampled baseline".into(),
+                    bytes: cuda_ctx + all_pre,
+                },
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "graph reserve".into(),
+                    bytes: primary_graph_reserve,
+                },
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "release padding".into(),
+                    bytes: 100 * mib,
+                },
+            ],
+            reserve_overridden: false,
+            kv_bytes: primary_kv,
+            other_bytes: 0,
+        };
+        let inputs = json!({
+            "device.rtx0": primary_breakdown,
+            "memory_reconciliation_provenance": { "devices": [{"device": 47}] }
+        });
+        let used = cuda_ctx
+            + primary_weights
+            + primary_kv
+            + primary_ws
+            + primary_graph_resident
+            + all_pre;
+        let free = total - used;
+
+        let g_lfm3 = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "lfm3".into(),
+            device: 47,
+            weights_bytes: lfm3_w,
+            kv_bytes: lfm3_kv,
+            workspace_bytes: lfm3_ws,
+            graphs_bytes: lfm3_gr_res,
+            graphs_resident_bytes: Some((lfm3_gr_live, lfm3_gr_live)),
+            graph_namespace: None,
+            other_bytes: 0,
+            pool_tokens: 131_072,
+            served_context: 131_072,
+            pre_primary_baseline_bytes: lfm3_pre,
+            ..Default::default()
+        })
+        .unwrap();
+        let g_asr = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "qwen3-asr".into(),
+            device: 47,
+            weights_bytes: asr_w,
+            kv_bytes: asr_kv,
+            workspace_bytes: asr_ws,
+            graphs_bytes: 0,
+            graphs_resident_bytes: Some((0, 0)),
+            graph_namespace: None,
+            other_bytes: 0,
+            pool_tokens: 8_192,
+            served_context: 8_192,
+            pre_primary_baseline_bytes: asr_pre,
+            ..Default::default()
+        })
+        .unwrap();
+        let g_tts = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "qwen3-tts".into(),
+            device: 47,
+            weights_bytes: tts_w,
+            kv_bytes: tts_kv,
+            workspace_bytes: tts_ws,
+            graphs_bytes: 0,
+            graphs_resident_bytes: Some((0, 0)),
+            graph_namespace: None,
+            other_bytes: 0,
+            pool_tokens: 4_096,
+            served_context: 4_096,
+            pre_primary_baseline_bytes: tts_pre,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let snap = capture_with(
+            "ready",
+            &inputs,
+            &BTreeMap::new(),
+            &|dev| Ok((dev == 47).then_some((free as usize, total as usize, 0))),
+            &|dev, _| (dev == 47).then_some((primary_graph_resident, primary_graph_resident)),
+        )
+        .unwrap();
+        let row = &snap["devices"][0];
+        assert_eq!(row["delta_vs_measured"].as_i64(), Some(0));
+        assert_eq!(row["beyond_half_padding"], json!(false));
+        assert_eq!(row["owners"]["other_bytes"], json!(0));
+        assert_eq!(row["sidecar_owners"].as_array().map(Vec::len), Some(3));
+        drop(g_tts);
+        drop(g_asr);
+        drop(g_lfm3);
+    }
+
+    #[test]
     fn sidecar_reconcile_preserves_live_primary_graph_arena_when_primary_graph_reserve_is_zero() {
         let mib = 1u64 << 20;
         let total = 96_000 * mib;
@@ -4831,6 +5225,66 @@ mod tests {
             Some(pre[1] - sc_total - vis_total)
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn device_needs_eager_blas_reserve_handles_static_lfm3_vs_asr_tts_and_mc() -> Result<()> {
+        let dev = 94i32;
+        let fp8_inputs = json!({
+            "device.rtx0": {
+                "reserve": [
+                    {"name": "BLAS device initialization", "bytes": 2u64 << 20},
+                    {"name": "sampled baseline", "bytes": 680u64 << 20}
+                ]
+            }
+        });
+        let mc_inputs = json!({
+            "device.rtx0": {
+                "reserve": [
+                    {"name": "sampled baseline", "bytes": 680u64 << 20}
+                ]
+            }
+        });
+        let already_recorded_inputs = json!({
+            "device.rtx0": {
+                "reserve": [
+                    {"name": "BLAS device initialization", "bytes": 2u64 << 20},
+                    {"name": EAGER_BLAS_INIT_RESERVE_NAME, "bytes": 244u64 << 20}
+                ]
+            }
+        });
+
+        // MC checkpoint with 0 B BLAS reserve never receives EAGER BLAS reserve.
+        assert!(!inputs_need_eager_blas_reserve(&mc_inputs, 0, dev));
+        // Already-recorded reserve is idempotent.
+        assert!(!inputs_need_eager_blas_reserve(&already_recorded_inputs, 0, dev));
+        // FP8 primary with pure-CuTe static LFM3 (`pre_primary_cublas_initialized=false`) needs it!
+        let _g_lfm3 = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "lfm3".into(),
+            device: dev,
+            weights_bytes: 1800 << 20,
+            kv_bytes: 512 << 20,
+            workspace_bytes: 256 << 20,
+            pre_primary_baseline_bytes: (1800 + 512 + 256) << 20,
+            pre_primary_cublas_initialized: false,
+            ..Default::default()
+        })?;
+        assert!(inputs_need_eager_blas_reserve(&fp8_inputs, 0, dev));
+
+        // Co-resident pre-primary Qwen3-ASR (`pre_primary_cublas_initialized=true`) already paid
+        // EAGER cuBLAS init inside `"sampled baseline"`, so primary must not double-charge.
+        let _g_asr = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "qwen3-asr".into(),
+            device: dev,
+            weights_bytes: 1200 << 20,
+            kv_bytes: 128 << 20,
+            workspace_bytes: 128 << 20,
+            pre_primary_baseline_bytes: (1200 + 128 + 128) << 20,
+            pre_primary_cublas_initialized: true,
+            ..Default::default()
+        })?;
+        assert!(!inputs_need_eager_blas_reserve(&fp8_inputs, 0, dev));
         Ok(())
     }
 }

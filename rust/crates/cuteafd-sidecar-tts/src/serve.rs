@@ -76,6 +76,37 @@ const REALTIME_AUDIO_OUT_CAP: usize = 8;
 /// preserving back-to-back hostname/decimal deltas (`"api."` + `"example.com"`).
 const REALTIME_TRAILING_PERIOD_IDLE_FLUSH: Duration = Duration::from_millis(150);
 
+/// Exact `SidecarOwnerAccounting` for the static in-process Qwen3-TTS sidecar
+/// (`other_bytes == 0`, `graphs_bytes == 0` in eager PR 1), recording pre-primary
+/// resident bytes so `reconcile` transfers them out of `"sampled baseline"` into
+/// explicit named sidecar owners instead of double-counting (Audit #4774 #4).
+pub fn tts_sidecar_owner_accounting(
+    live_ledger: &cuteafd_ffi::tts::TtsLedger,
+    device: i32,
+    max_talker_positions: u32,
+) -> SidecarOwnerAccounting {
+    let pre_primary_baseline_bytes = live_ledger
+        .weights_bytes
+        .saturating_add(live_ledger.kv_bytes)
+        .saturating_add(live_ledger.workspace_bytes);
+    SidecarOwnerAccounting {
+        sidecar: "qwen3-tts".into(),
+        device,
+        weights_bytes: live_ledger.weights_bytes,
+        kv_bytes: live_ledger.kv_bytes,
+        workspace_bytes: live_ledger.workspace_bytes,
+        graphs_bytes: live_ledger.graphs_bytes,
+        graphs_resident_bytes: Some((0, 0)),
+        graph_namespace: None,
+        other_bytes: live_ledger.other_bytes,
+        pool_tokens: u64::from(max_talker_positions),
+        served_context: max_talker_positions as usize,
+        pre_primary_baseline_bytes,
+        pre_primary_cublas_initialized: true,
+        ..Default::default()
+    }
+}
+
 #[derive(Clone)]
 pub struct InProcessTtsSidecarSpec {
     pub snapshot: PathBuf,
@@ -1093,20 +1124,11 @@ pub async fn spawn_in_process_tts_sidecar(
 
             let live_ledger = tts.ledger().map_err(anyhow::Error::from)?;
             check_owners(&admitted, &live_ledger, "after warm-up")?;
-            let accounting = SidecarOwnerAccounting {
-                sidecar: "qwen3-tts".into(),
-                device: boot_spec.device,
-                weights_bytes: live_ledger.weights_bytes,
-                kv_bytes: live_ledger.kv_bytes,
-                workspace_bytes: live_ledger.workspace_bytes,
-                graphs_bytes: live_ledger.graphs_bytes,
-                graphs_resident_bytes: Some((0, 0)),
-                graph_namespace: None,
-                other_bytes: live_ledger.other_bytes,
-                pool_tokens: u64::from(max_talker_positions),
-                served_context: max_talker_positions as usize,
-                ..Default::default()
-            };
+            let accounting = tts_sidecar_owner_accounting(
+                &live_ledger,
+                boot_spec.device,
+                max_talker_positions,
+            );
             Ok(WorkerBootOutput {
                 engine: tts,
                 accounting,
@@ -3600,5 +3622,32 @@ mod tests {
             "sidecar must remain healthy after synthesis"
         );
         running.shutdown().await;
+    }
+
+    #[test]
+    fn tts_sidecar_owner_accounting_sets_pre_primary_baseline_bytes() {
+        let ledger = cuteafd_ffi::tts::TtsLedger {
+            weights_bytes: 2_268_872_960,
+            kv_bytes: 474_284_032,
+            workspace_bytes: 102_811_648,
+            graphs_bytes: 0,
+            other_bytes: 0,
+            ..Default::default()
+        };
+        let acct = tts_sidecar_owner_accounting(&ledger, 46, 4096);
+        assert_eq!(acct.sidecar, "qwen3-tts");
+        assert_eq!(acct.other_bytes, 0);
+        assert_eq!(acct.graphs_bytes, 0);
+        assert_eq!(
+            acct.pre_primary_baseline_bytes,
+            ledger.weights_bytes + ledger.kv_bytes + ledger.workspace_bytes
+        );
+        let guard = record_sidecar_owners(acct.clone()).unwrap();
+        let snap = sidecar_owners_snapshot("qwen3-tts");
+        assert_eq!(snap["other_bytes"], 0);
+        assert_eq!(snap["weights_bytes"], ledger.weights_bytes);
+        assert_eq!(snap["kv_bytes"], ledger.kv_bytes);
+        assert_eq!(snap["workspace_bytes"], ledger.workspace_bytes);
+        drop(guard);
     }
 }

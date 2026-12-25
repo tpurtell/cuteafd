@@ -2939,3 +2939,143 @@ fn paged_partial_prefix_matching_whole_prompt_never_serves_longer_snapshots_afte
     cache.clear(&fake).unwrap();
     assert_eq!((cache.pool().free(), cache.arena().in_use()), (64, 0));
 }
+
+#[test]
+fn elastic_cold_prefix_eviction_enforces_post_eviction_retention_floor_with_shared_and_mark_pages() {
+    // 1. Disjoint entries: 101 retained pages with floor 100.
+    //    Oldest LRU entry holds 4 exclusive pages (evicting it would drop to 97 < 100) -> MUST be skipped!
+    //    Newer entry holds 1 exclusive page (evicting it leaves exactly 100 >= 100) -> MUST be selected!
+    let fake = Fake::new(128, 8, 8);
+    let mut c = cache(&fake, 8, 0);
+
+    let capture_seq = |c: &mut PrefixCache<Shared>, tokens: &[u32], ring: usize| {
+        let mut p = c
+            .admit(&fake, tokens, tokens.len(), false, |pages| Placement {
+                pages,
+                ring,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let logits = fake.forward(&mut p, tokens).unwrap();
+        assert!(c
+            .capture(
+                &fake,
+                SnapshotKind::Prompt,
+                tokens,
+                &p,
+                After::from_logits(&logits, false)
+            )
+            .unwrap());
+        c.release(&fake, &p.pages).unwrap();
+    };
+
+    // Oldest entry: 4 exclusive pages (16 tokens).
+    let four_page = seq(1_000, 4 * ROWS);
+    capture_seq(&mut c, &four_page, 0);
+    // Middle entry: 96 exclusive pages (384 tokens) to bring total to 100.
+    let bulk = seq(2_000, 96 * ROWS);
+    capture_seq(&mut c, &bulk, 1);
+    // Newest entry: 1 exclusive page (4 tokens) -> total retained == 101.
+    let one_page = seq(3_000, ROWS);
+    capture_seq(&mut c, &one_page, 2);
+    assert_eq!(c.stats().pages_retained, 101);
+
+    // Evict with floor 100: skips 4-page oldest victim and evicts 1-page victim -> 100 retained.
+    assert!(c.evict_one_cold_prefix_for_elastic(&fake, 100).unwrap());
+    assert_eq!(c.stats().pages_retained, 100);
+    assert!(c.peek(&four_page, false) > 0, "4-page entry must be preserved above floor");
+    assert_eq!(c.peek(&one_page, false), 0, "1-page eligible victim must have been evicted");
+
+    // Further eviction at floor 100 must return Ok(false) without breaching floor.
+    assert!(!c.evict_one_cold_prefix_for_elastic(&fake, 100).unwrap());
+    assert_eq!(c.stats().pages_retained, 100);
+    c.clear(&fake).unwrap();
+
+    // 2. Shared pages excluded from drop count:
+    //    Under `ReuseRule::paged(ROWS)`, entry_b forks entry_a's first 3 physical pages so
+    //    entry_a has 4 total pages (3 shared + 1 exclusive) and entry_b has 5 total pages
+    //    (3 shared + 2 exclusive) -> total distinct retained = 3 + 1 + 2 = 6.
+    //    At floor 5 (max_drop = 1), entry_a's exclusive drop is 1 <= 1 so entry_a IS eligible!
+    let mut paged_fake = Fake::new(64, 8, 8);
+    paged_fake.rule = ReuseRule::paged(ROWS);
+    let mut pc_shared = cache(&paged_fake, 8, 0);
+    let capture_paged = |c: &mut PrefixCache<Shared>, tokens: &[u32], ring: usize| {
+        let mut p = c
+            .admit(&paged_fake, tokens, tokens.len(), false, |pages| Placement {
+                pages,
+                ring,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let logits = paged_fake.forward(&mut p, tokens).unwrap();
+        assert!(c
+            .capture(
+                &paged_fake,
+                SnapshotKind::Prompt,
+                tokens,
+                &p,
+                After::from_logits(&logits, false)
+            )
+            .unwrap());
+        c.release(&paged_fake, &p.pages).unwrap();
+    };
+    let shared_prefix = seq(5_000, 3 * ROWS);
+    let mut entry_a = shared_prefix.clone();
+    entry_a.extend(seq(6_000, ROWS)); // 3 shared + 1 exclusive = 4 pages
+    let mut entry_b = shared_prefix.clone();
+    entry_b.extend(seq(7_000, 2 * ROWS)); // 3 shared + 2 exclusive = 5 pages
+    capture_paged(&mut pc_shared, &entry_a, 0);
+    capture_paged(&mut pc_shared, &entry_b, 1);
+    assert_eq!(pc_shared.stats().pages_retained, 6);
+    assert!(pc_shared.evict_one_cold_prefix_for_elastic(&paged_fake, 5).unwrap());
+    assert_eq!(pc_shared.stats().pages_retained, 5);
+    assert_eq!(
+        pc_shared.peek(&entry_a, false),
+        3 * ROWS,
+        "entry_a exclusive tail evicted, shared prefix still retained via entry_b"
+    );
+    assert_eq!(pc_shared.peek(&entry_b, false), entry_b.len());
+    pc_shared.clear(&paged_fake).unwrap();
+
+    // 3. Pool-page marks (`Mark::Pages`) count toward both retained total and post-eviction drop!
+    let pooled_fake = Fake::pooled(64, 4);
+    let mut pc = cache(&pooled_fake, 4, 0);
+    let capture_pooled = |pc: &mut PrefixCache<Shared>, tokens: &[u32], ring: usize| {
+        let mut p = pc
+            .admit(&pooled_fake, tokens, tokens.len(), false, |pages| Placement {
+                pages,
+                ring,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let logits = pooled_fake.forward(&mut p, tokens).unwrap();
+        assert!(pc
+            .capture(
+                &pooled_fake,
+                SnapshotKind::Prompt,
+                tokens,
+                &p,
+                After::from_logits(&logits, false)
+            )
+            .unwrap());
+        pc.release(&pooled_fake, &p.pages).unwrap();
+    };
+    // Each pooled entry holds KV pages + MARK_PAGES (2) exclusive mark pages.
+    let p_big = seq(8_000, 3 * ROWS); // 3 KV + 2 mark = 5 exclusive pages
+    let p_small = seq(9_000, ROWS);   // 1 KV + 2 mark = 3 exclusive pages
+    capture_pooled(&mut pc, &p_big, 0);
+    capture_pooled(&mut pc, &p_small, 1);
+    assert_eq!(pc.stats().pages_retained, 5 + 3);
+    // Floor = 5 (max_drop = 3): p_big drops 5 (breaches floor -> 3 < 5), p_small drops 3 (leaves 5 >= 5).
+    assert!(pc.evict_one_cold_prefix_for_elastic(&pooled_fake, 5).unwrap());
+    assert_eq!(pc.stats().pages_retained, 5);
+    assert!(pc.peek(&p_big, false) > 0, "entry whose KV+mark pages breach floor must be skipped");
+    assert_eq!(pc.peek(&p_small, false), 0, "smaller KV+mark entry must be selected");
+    pc.clear(&pooled_fake).unwrap();
+}

@@ -452,6 +452,11 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.reclaimer.as_deref()
     }
 
+    /// True while any asynchronous prefix capture copy is still pending completion.
+    pub fn has_pending_captures(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Execute `f` with simultaneous mutable access to the page pool and the installed
     /// [`SlabReclaimer`] (for primary scheduler thread lend/reclaim/quarantine operations).
     pub fn with_pool_and_reclaimer<R>(
@@ -462,6 +467,95 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let out = f(&mut self.pool, reclaimer.as_deref_mut());
         self.reclaimer = reclaimer;
         out
+    }
+
+    /// Evict one cold retained prefix snapshot (host-mirrored entries first, then LRU device-only)
+    /// to help free contiguous elastic VMM slab groups during a sidecar wake, while respecting
+    /// `min_retained_pages` (`SIDECAR_PREFIX_FLOOR`). Returns `Ok(true)` if an entry was evicted.
+    pub fn evict_one_cold_prefix_for_elastic<F: PrefixFamily<M>>(
+        &mut self,
+        family: &F,
+        min_retained_pages: usize,
+    ) -> Result<bool, PrefixError> {
+        let mut retained_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for entry in self.entries.values() {
+            let mut seen = std::collections::BTreeSet::new();
+            for &page in entry.pages.iter().chain(entry.mark_pages()) {
+                if seen.insert(page) {
+                    *retained_counts.entry(page).or_default() += 1;
+                }
+            }
+        }
+        let total_retained = retained_counts.len();
+        if total_retained <= min_retained_pages {
+            return Ok(false);
+        }
+        let max_drop = total_retained - min_retained_pages;
+        let frees = family.eviction() == Eviction::FreesPages;
+        let freeable: Option<std::collections::BTreeSet<u32>> =
+            frees.then(|| self.snapshot_only_pages().collect());
+
+        let exclusive_retained_pages = |entry: &Entry<M>| -> usize {
+            let mut seen = std::collections::BTreeSet::new();
+            entry
+                .pages
+                .iter()
+                .chain(entry.mark_pages())
+                .filter(|&&page| {
+                    seen.insert(page) && retained_counts.get(&page).copied().unwrap_or(0) == 1
+                })
+                .count()
+        };
+
+        let pick = |host_mirrored_only: bool| -> Option<EntryId> {
+            victim(
+                self.entries
+                    .iter()
+                    .filter(|(_, entry)| {
+                        (!host_mirrored_only || self.entry_is_host_mirrored(entry))
+                            && freeable.as_ref().is_none_or(|set| {
+                                entry
+                                    .pages
+                                    .iter()
+                                    .chain(entry.mark_pages())
+                                    .any(|p| set.contains(p))
+                            })
+                            && exclusive_retained_pages(entry) <= max_drop
+                    })
+                    .map(|(&id, entry)| (id, entry.kind, entry.last_use)),
+            )
+        };
+
+        let victim_id = pick(true).or_else(|| pick(false));
+        let Some(id) = victim_id else {
+            return Ok(false);
+        };
+        self.evict(family, id)?;
+        Ok(true)
+    }
+
+    /// Release an evicted sidecar request's pages back to the CPU page pool without touching GPU.
+    pub fn pool_mut_release_evicted(&mut self, pages: &[u32]) {
+        self.pool.release(pages);
+    }
+
+    /// Reset all device-only retained entries on CPU after an elastic sidecar's KV backing has
+    /// been evicted (`Cold`), without issuing any GPU calls or touching unmapped device memory.
+    pub fn clear_for_evicted_sidecar(&mut self) {
+        let ids: Vec<EntryId> = self.entries.keys().copied().collect();
+        for id in ids {
+            if let Some(entry) = self.entries.remove(&id) {
+                self.retained.bank_mut(entry.kind).remove_exact(&entry.tokens);
+                self.pool.release(&entry.pages);
+                if let Some(Mark::Slot(slot)) = entry.mark {
+                    self.arena.give_back(slot);
+                } else if let Some(Mark::Pages(pages)) = entry.mark {
+                    self.pool.release(&pages);
+                }
+            }
+        }
+        self.pending.clear();
+        self.dirty = false;
     }
 
     /// The session the last admission restored from, if it restored.

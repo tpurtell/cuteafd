@@ -552,3 +552,487 @@ def test_opt_in_sidecar_refuses_when_primary_vram_headroom_is_insufficient(tmp_p
     assert result.returncode == 2, result.stderr
     assert "insufficient VRAM headroom for in-process LFM3 sidecar" in result.stderr
     assert "docker run -d" not in result.stderr
+
+
+# --- ELASTIC_VMM* (#1290 Track 5 PR 5b) --------------------------------------
+
+
+def test_elastic_vmm_keys_recognized_validated_and_accepted_by_stop_mode(tmp_path: Path) -> None:
+    cfg = tmp_path / "elastic.config"
+    cfg.write_text(
+        "MODEL_ID=Qwen/Qwen4-35B-A3B-FP8\n"
+        "SIDECAR_LFM3=on\n"
+        "ELASTIC_VMM=on\n"
+        "ELASTIC_VMM_SLAB_MIB=32\n"
+        "SIDECAR_PREFIX_FLOOR=0.30\n"
+        "SIDECAR_STAGE_TIMEOUT_MS=2500\n"
+        "ELASTIC_VMM_MIN_DWELL_MS=6000\n"
+        "ELASTIC_VMM_IDLE_EVICT_MS=45000\n"
+    )
+    script = f'''set -euo pipefail
+source "{COMMON}"
+source "{FAMILY_KEYS}"
+for k in ELASTIC_VMM ELASTIC_VMM_SLAB_MIB SIDECAR_PREFIX_FLOOR SIDECAR_STAGE_TIMEOUT_MS ELASTIC_VMM_MIN_DWELL_MS ELASTIC_VMM_IDLE_EVICT_MS; do
+  release_known_key "$k"
+done
+release_load_config "{cfg}" stop
+printf 'OK:%s:%s:%s:%s:%s:%s' "$ELASTIC_VMM" "$ELASTIC_VMM_SLAB_MIB" "$SIDECAR_PREFIX_FLOOR" "$SIDECAR_STAGE_TIMEOUT_MS" "$ELASTIC_VMM_MIN_DWELL_MS" "$ELASTIC_VMM_IDLE_EVICT_MS"
+'''
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "OK:on:32:0.30:2500:6000:45000"
+
+
+@pytest.mark.parametrize("bad_line,expected_err", [
+    ("ELASTIC_VMM=maybe", "ELASTIC_VMM must be off or on"),
+    ("ELASTIC_VMM_SLAB_MIB=2", "multiple of 16 MiB"),
+    ("ELASTIC_VMM_SLAB_MIB=8", "multiple of 16 MiB"),
+    ("ELASTIC_VMM_SLAB_MIB=24", "multiple of 16 MiB"),
+    ("ELASTIC_VMM_SLAB_MIB=18446744073709551632", "multiple of 16 MiB"),
+    ("SIDECAR_PREFIX_FLOOR=0.04", "0.05..0.80"),
+    ("SIDECAR_PREFIX_FLOOR=0.81", "0.05..0.80"),
+    ("SIDECAR_PREFIX_FLOOR=1.0", "0.05..0.80"),
+    ("SIDECAR_PREFIX_FLOOR=nan", "0.05..0.80"),
+    ("SIDECAR_STAGE_TIMEOUT_MS=10", "50..30000"),
+    ("SIDECAR_STAGE_TIMEOUT_MS=60000", "50..30000"),
+    ("SIDECAR_STAGE_TIMEOUT_MS=18446744073709551680", "50..30000"),
+    ("ELASTIC_VMM_MIN_DWELL_MS=100", "500..300000"),
+    ("ELASTIC_VMM_MIN_DWELL_MS=999999", "500..300000"),
+    ("ELASTIC_VMM_IDLE_EVICT_MS=500", "0 (hold) or >= 1000"),
+])
+def test_release_load_config_rejects_invalid_elastic_vmm_keys(
+    tmp_path: Path, bad_line: str, expected_err: str
+) -> None:
+    cfg = tmp_path / "bad_elastic.config"
+    cfg.write_text(f"MODEL_ID=Qwen/Qwen4-35B-A3B-FP8\n{bad_line}\n")
+    script = f'set -euo pipefail; source "{COMMON}"; release_load_config "{cfg}"'
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert res.returncode != 0, f"expected failure for {bad_line}"
+    assert expected_err in res.stderr, res.stderr
+
+
+def test_sidecar_admit_elastic_vmm_admits_rtx_pro_6000_and_refuses_5090_tp2_and_tight_kv(
+    tmp_path: Path,
+) -> None:
+    plan_ok = _write_deployment(tmp_path / "ok.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 24 * GIB},
+            {"category": "kv", "bytes": 60 * GIB},
+        ]},
+    ])
+    res_ok = _selector(
+        tmp_path / "ok",
+        "sidecar-admit",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(plan_ok),
+        "--gpu", "auto",
+        "--pool-tokens", "131072",
+        "--max-concurrent", "8",
+        "--elastic-vmm",
+        "--elastic-vmm-slab-mib", "16",
+        "--sidecar-prefix-floor", "0.25",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert res_ok.returncode == 0, res_ok.stderr
+    data = json.loads(res_ok.stdout)
+    assert data["elastic_vmm"] is True
+    assert data["logical_device"] == 0
+    # Static reserve is ONLY graph reserve (122 MiB) + 16 MiB dummy slab (~138 MiB),
+    # while the full ~2.7 GiB sidecar slot is lent elastically from primary KV!
+    assert data["static_reserve_bytes"] == (122 + 16) * MIB
+    assert data["elastic_slot_bytes"] % (16 * MIB) == 0
+    assert data["lendable_kv_bytes"] >= data["elastic_slot_bytes"]
+
+    # Refuse NVIDIA RTX 5090 explicitly.
+    gpus_5090 = fake_gpus(1, total_mib=32 << 10, free_mib=31 << 10)
+    gpus_5090[0]["name"] = "NVIDIA GeForce RTX 5090"
+    res_5090 = _selector(
+        tmp_path / "rtx5090",
+        "sidecar-admit",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(plan_ok),
+        "--elastic-vmm",
+        gpus=gpus_5090,
+    )
+    assert res_5090.returncode == 2
+    assert "RTX 5090" in res_5090.stderr
+
+    # Refuse 2-GPU TP2 (`PageOwners::Parity`).
+    plan_tp2 = _write_deployment(tmp_path / "tp2.json", [
+        {"kind": "rtx", "index": 0, "items": [{"category": "weights", "bytes": 24 * GIB}, {"category": "kv", "bytes": 40 * GIB}]},
+        {"kind": "rtx", "index": 1, "items": [{"category": "weights", "bytes": 24 * GIB}, {"category": "kv", "bytes": 40 * GIB}]},
+    ])
+    res_tp2 = _selector(
+        tmp_path / "tp2",
+        "sidecar-admit",
+        "--uuids", f"{FAKE_GPU_UUIDS[0]},{FAKE_GPU_UUIDS[1]}",
+        "--deployment", str(plan_tp2),
+        "--elastic-vmm",
+        gpus=fake_gpus(2, free_mib=96 << 10),
+    )
+    assert res_tp2.returncode == 2
+    assert "single RTX PRO 6000" in res_tp2.stderr
+
+    # Refuse insufficient lendable primary KV above prefix_floor.
+    plan_tight = _write_deployment(tmp_path / "tight.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 92 * GIB},
+            {"category": "kv", "bytes": 2 * GIB},
+        ]},
+    ])
+    res_tight = _selector(
+        tmp_path / "tight",
+        "sidecar-admit",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(plan_tight),
+        "--elastic-vmm",
+        "--sidecar-prefix-floor", "0.25",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert res_tight.returncode == 2
+    assert "insufficient lendable primary KV" in res_tight.stderr
+
+    # Refuse < 16 MiB slab size.
+    res_small = _selector(
+        tmp_path / "small",
+        "sidecar-admit",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(plan_ok),
+        "--elastic-vmm",
+        "--elastic-vmm-slab-mib", "2",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert res_small.returncode == 2
+    assert "multiple of 16 MiB" in res_small.stderr
+
+
+def test_run_family_elastic_vmm_default_off_zero_flags_and_qwen4_on_forwarding(
+    tmp_path: Path,
+) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    qwen4_base = "SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+
+    # 1. Default ELASTIC_VMM=off emits ZERO --elastic-vmm* flags on qwen4
+    #    (while SIDECAR_LFM3 still auto-enables a single CUDA_MODULE_LOADING=EAGER).
+    res_off = _family_launch_result(
+        tmp_path / "qwen4-off",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        qwen4_base + f"SIDECAR_LFM3={snap}\n",
+        physical_gpus=(0,),
+    )
+    assert res_off.returncode == 0, res_off.stderr
+    argv_off = _extract_serve_argv(res_off, "serve-qwen4")
+    assert argv_off is not None
+    assert not any(arg.startswith("--elastic-vmm") for arg in argv_off), argv_off
+    assert "--sidecar-prefix-floor" not in argv_off
+    assert argv_off.count("CUDA_MODULE_LOADING=EAGER") == 1, argv_off
+
+    # 2. ELASTIC_VMM=on on qwen4 forwards all 6 flags cleanly and enables
+    #    CUDA_MODULE_LOADING=EAGER exactly once (never duplicated).
+    res_on = _family_launch_result(
+        tmp_path / "qwen4-on",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        qwen4_base
+        + f"SIDECAR_LFM3={snap}\n"
+        + "ELASTIC_VMM=on\n"
+        + "ELASTIC_VMM_SLAB_MIB=32\n"
+        + "SIDECAR_PREFIX_FLOOR=0.30\n"
+        + "SIDECAR_STAGE_TIMEOUT_MS=2500\n"
+        + "ELASTIC_VMM_MIN_DWELL_MS=6000\n"
+        + "ELASTIC_VMM_IDLE_EVICT_MS=45000\n",
+        physical_gpus=(0,),
+    )
+    assert res_on.returncode == 0, res_on.stderr
+    argv_on = _extract_serve_argv(res_on, "serve-qwen4")
+    assert argv_on.count("CUDA_MODULE_LOADING=EAGER") == 1, argv_on
+    assert argv_on[argv_on.index("--elastic-vmm") + 1] == "on"
+    assert argv_on[argv_on.index("--elastic-vmm-slab-mib") + 1] == "32"
+    assert argv_on[argv_on.index("--sidecar-prefix-floor") + 1] == "0.30"
+    assert argv_on[argv_on.index("--sidecar-stage-timeout-ms") + 1] == "2500"
+    assert argv_on[argv_on.index("--elastic-vmm-min-dwell-ms") + 1] == "6000"
+    assert argv_on[argv_on.index("--elastic-vmm-idle-evict-ms") + 1] == "45000"
+
+    # 3. ELASTIC_VMM=on alone (no sidecar) still sets CUDA_MODULE_LOADING=EAGER once.
+    res_elastic_only = _family_launch_result(
+        tmp_path / "qwen4-elastic-only",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        qwen4_base + "ELASTIC_VMM=on\n",
+        physical_gpus=(0,),
+    )
+    assert res_elastic_only.returncode == 0, res_elastic_only.stderr
+    argv_only = _extract_serve_argv(res_elastic_only, "serve-qwen4")
+    assert argv_only.count("CUDA_MODULE_LOADING=EAGER") == 1, argv_only
+    assert argv_only[argv_only.index("--elastic-vmm") + 1] == "on"
+
+
+@pytest.mark.parametrize("family_key,cfg,model_id", [
+    ("glm5_flash", SPLIT_CONFIGS["glm5_flash"], "test/glmf"),
+    ("mimo_pro", SPLIT_CONFIGS["mimo_pro"], "test/mimo"),
+    ("lfm3", LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4"),
+])
+def test_run_family_elastic_vmm_refuses_non_qwen4_families_before_containers(
+    tmp_path: Path, family_key: str, cfg: dict, model_id: str
+) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    res = _family_launch_result(
+        tmp_path / family_key,
+        cfg,
+        model_id,
+        f"SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\nSIDECAR_LFM3={snap}\nELASTIC_VMM=on\n",
+        physical_gpus=(0,),
+    )
+    assert res.returncode == 2, res.stderr
+    assert "admitted only for qwen4/qwen4_moe" in res.stderr, res.stderr
+    assert "docker run -d" not in res.stderr
+
+
+def test_run_family_elastic_vmm_refuses_wsl_spark_host_cache_and_tp2_on_qwen4(
+    tmp_path: Path,
+) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    base = f"SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\nSIDECAR_LFM3={snap}\nELASTIC_VMM=on\n"
+
+    # 1. WSL refusal via CUTEAFD_TEST_PROC_VERSION
+    res_wsl = _family_launch_result(
+        tmp_path / "wsl",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        base,
+        physical_gpus=(0,),
+        extra_env={"CUTEAFD_TEST_PROC_VERSION": "Linux version 5.15.153.1-microsoft-standard-WSL2"},
+    )
+    assert res_wsl.returncode == 2, res_wsl.stderr
+    assert "unsupported on WSL" in res_wsl.stderr
+    assert "docker run -d" not in res_wsl.stderr
+
+    # 2. HOST_CACHE_PLACEMENT=spark refusal
+    res_spark = _family_launch_result(
+        tmp_path / "spark-hc",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        base + "HOST_CACHE_PLACEMENT=spark\n",
+        physical_gpus=(0,),
+    )
+    assert res_spark.returncode == 2, res_spark.stderr
+    assert "HOST_CACHE_PLACEMENT=spark" in res_spark.stderr
+    assert "docker run -d" not in res_spark.stderr
+
+    # 3. 2-GPU TP2 refusal
+    res_tp2 = _family_launch_result(
+        tmp_path / "tp2",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        f"SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=heads\nRTX_GPUS=2\nSIDECAR_LFM3={snap}\nELASTIC_VMM=on\n",
+        physical_gpus=(0, 1),
+    )
+    assert res_tp2.returncode == 2, res_tp2.stderr
+    assert "TP2" in res_tp2.stderr
+    assert "docker run -d" not in res_tp2.stderr
+
+
+def test_run_family_elastic_vmm_rechecks_lfm3_after_coresident_asr_and_tts_without_double_count(
+    tmp_path: Path,
+) -> None:
+    """When ASR or TTS is admitted AFTER elastic LFM3 on the same GPU, `run-family.sh`
+    must recheck LFM3's lendable KV against final co-resident reservations — refusing a
+    post-ASR/TTS lendable-KV breach while NOT double-counting LFM3's own static reserve."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("coordinator_gpus", SELECTOR)
+    assert spec and spec.loader
+    cg = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = cg
+    try:
+        spec.loader.exec_module(cg)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    asr_snap = tmp_path / "asr-snap"
+    asr_snap.mkdir(parents=True, exist_ok=True)
+    (asr_snap / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}))
+    tts_snap = tmp_path / "tts-snap"
+    tts_snap.mkdir(parents=True, exist_ok=True)
+    (tts_snap / "config.json").write_text(json.dumps({"model_type": "qwen3_tts"}))
+
+    # Fake RTX PRO 6000 has 96 GiB free (`fake_gpus` default 96 << 10 MiB).
+    # Compute exact elastic LFM3 + ASR static footprints from coordinator-gpus.py.
+    slab_bytes = 16 * MIB
+    lfm3_static = cg.LFM3_SIDECAR_TP1_GRAPHS_BYTES + slab_bytes
+    lfm3_slot = ((cg.estimate_lfm3_sidecar_bytes(131_072, 8, decode_graphs=False) + slab_bytes - 1) // slab_bytes) * slab_bytes
+    asr_bytes = cg.planned_asr_sidecar_bytes(
+        {"asr_sizing": {"pool_tokens": 8_192, "native_ledger_bytes": 2_608_364_288}},
+        8_192,
+    )
+    tts_bytes = sum(cg.TTS_OWNER_BYTES.values())
+    # With prefix_floor=0.25, need slab_aligned_kv where (kv - ceil(kv * 0.25)) >= lfm3_slot.
+    min_kv_needed = lfm3_slot
+    while True:
+        floor_b = (min_kv_needed * 25 + 99) // 100
+        if min_kv_needed - floor_b >= lfm3_slot and min_kv_needed - slab_bytes >= lfm3_slot:
+            break
+        min_kv_needed += slab_bytes
+
+    gpu_free = 97_000 * MIB  # matches `_family_launch_result` default `gpu_free_mib=97000`
+    # 1. Elastic LFM3 alone fits cleanly with 5 GiB free after primary fixed weights,
+    #    but adding co-resident ASR (~2.45 GiB) OR TTS (~2.5 GiB) afterward shrinks lendable KV
+    #    below lfm3_slot -> MUST fail closed at startup (rc=2, zero docker run)!
+    tight_primary = gpu_free - (min_kv_needed + lfm3_static + 512 * MIB)
+    base_cfg = (
+        "SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+        f"SIDECAR_LFM3={lfm3_snap}\nELASTIC_VMM=on\n"
+        "ELASTIC_VMM_SLAB_MIB=16\nSIDECAR_PREFIX_FLOOR=0.25\n"
+    )
+    res_lfm3_only = _family_launch_result(
+        tmp_path / "lfm3-only",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        base_cfg,
+        physical_gpus=(0,),
+        plan_rtx_bytes=tight_primary,
+    )
+    assert res_lfm3_only.returncode == 0, res_lfm3_only.stderr
+
+    res_lfm3_plus_asr = _family_launch_result(
+        tmp_path / "lfm3-asr-breach",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        base_cfg + f"SIDECAR_ASR={asr_snap}\n",
+        physical_gpus=(0,),
+        plan_rtx_bytes=tight_primary,
+    )
+    assert res_lfm3_plus_asr.returncode == 2, res_lfm3_plus_asr.stderr
+    assert "insufficient lendable primary KV" in res_lfm3_plus_asr.stderr, res_lfm3_plus_asr.stderr
+    assert "docker run -d" not in res_lfm3_plus_asr.stderr
+
+    res_lfm3_plus_tts = _family_launch_result(
+        tmp_path / "lfm3-tts-breach",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        base_cfg + f"SIDECAR_TTS={tts_snap}\n",
+        physical_gpus=(0,),
+        plan_rtx_bytes=tight_primary,
+    )
+    assert res_lfm3_plus_tts.returncode == 2, res_lfm3_plus_tts.stderr
+    assert "insufficient lendable primary KV" in res_lfm3_plus_tts.stderr, res_lfm3_plus_tts.stderr
+    assert "docker run -d" not in res_lfm3_plus_tts.stderr
+
+    # 2. Exact no-double-count boundary: leave room for primary + ASR + LFM3 static reserve ONCE
+    #    + min_kv_needed + 16 MiB slack (< lfm3_static extra). If LFM3's own static reserve (138 MiB)
+    #    were double-counted during recheck, this launch would falsely fail!
+    assert tts_bytes > 0 and lfm3_static > 32 * MIB
+    exact_boundary_primary = gpu_free - (asr_bytes + lfm3_static + min_kv_needed + 16 * MIB)
+    res_no_double_count = _family_launch_result(
+        tmp_path / "lfm3-asr-exact-boundary",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        base_cfg + f"SIDECAR_ASR={asr_snap}\n",
+        physical_gpus=(0,),
+        plan_rtx_bytes=exact_boundary_primary,
+    )
+    assert res_no_double_count.returncode == 0, (
+        "elastic LFM3 recheck must not double-count LFM3's own static reserve: "
+        + res_no_double_count.stderr
+    )
+
+
+def test_run_family_sidecar_headroom_summary_is_per_device_and_elastic_recheck_does_not_clobber_asr(
+    tmp_path: Path,
+) -> None:
+    """Finding #7: `run-family.sh` tracks remaining primary KV headroom per logical GPU
+    (`rem_mib_by_device`), keeping the elastic LFM3 recheck in `lfm3_rem_mib` without
+    clobbering `asr_device`'s reported headroom when sidecars occupy different GPUs."""
+    run_family_path = ROOT / "scripts/launch/run-family.sh"
+    run_family_text = run_family_path.read_text()
+    assert "last_rem_mib" not in run_family_text, (
+        "run-family.sh must track remaining KV headroom per logical device, not via shared last_rem_mib"
+    )
+    assert 'rem_mib_by_device["$lfm3_device"]="$lfm3_rem_mib"' in run_family_text
+    assert 'rem_mib_by_device["$asr_device"]="$asr_rem_mib"' in run_family_text
+
+    # Extract the real `shared_sidecar_args()` function verbatim from `run-family.sh`
+    # and drive it against a stub `coordinator-gpus.py` where elastic LFM3 lands on
+    # logical GPU 0 (recheck remaining = 12,288 MiB) while ASR lands on logical GPU 1
+    # (remaining = 43,008 MiB): ASR's summary MUST report GPU 1's 43,008 MiB headroom
+    # rather than being overwritten with GPU 0's 12,288 MiB from the elastic LFM3 recheck!
+    fn_start = run_family_text.index("shared_sidecar_args() {")
+    fn_end = run_family_text.index("\n# CUDA_MODULE_LOADING", fn_start)
+    shared_sidecar_fn = run_family_text[fn_start:fn_end]
+
+    fake_repo = tmp_path / "fake-repo"
+    (fake_repo / "scripts/lib").mkdir(parents=True, exist_ok=True)
+    stub_selector = fake_repo / "scripts/lib/coordinator-gpus.py"
+    stub_selector.write_text(
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "kind = args[args.index('--kind') + 1]\n"
+        "if kind == 'lfm3':\n"
+        "    # Initial admit vs elastic recheck on logical GPU 0 (12 GiB remaining)\n"
+        "    print(json.dumps({\n"
+        "        'logical_device': 0,\n"
+        "        'estimated_bytes': 138 * (1 << 20),\n"
+        "        'remaining_primary_kv_bytes': 12 * (1 << 30),\n"
+        "        'elastic_slot_bytes': 2800 * (1 << 20),\n"
+        "        'lendable_kv_bytes': 9 * (1 << 30),\n"
+        "    }))\n"
+        "elif kind == 'asr':\n"
+        "    # ASR admitted on a different GPU (logical GPU 1, 42 GiB remaining)\n"
+        "    print(json.dumps({\n"
+        "        'logical_device': 1,\n"
+        "        'estimated_bytes': 2450 * (1 << 20),\n"
+        "        'remaining_primary_kv_bytes': 42 * (1 << 30),\n"
+        "    }))\n"
+        "else:\n"
+        "    raise SystemExit(f'unexpected kind: {kind}')\n"
+    )
+    lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    asr_snap = tmp_path / "asr-snap"
+    asr_snap.mkdir(parents=True, exist_ok=True)
+    (asr_snap / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}))
+
+    harness = tmp_path / "run_shared_sidecar.sh"
+    harness.write_text(
+        f'#!/usr/bin/env bash\n'
+        f'set -euo pipefail\n'
+        f'source "{COMMON}"\n'
+        f'repo_root="{fake_repo}"\n'
+        f'hf_home="{tmp_path}"\n'
+        f'declare -A cfg=(\n'
+        f'  [ELASTIC_VMM]=on\n'
+        f'  [SIDECAR_LFM3]="{lfm3_snap}"\n'
+        f'  [SIDECAR_ASR]="{asr_snap}"\n'
+        f')\n'
+        f'get() {{ printf "%s" "${{cfg[$1]:-${{2:-}}}}"; }}\n'
+        f'shared_module_loading_args() {{ :; }}\n'
+        f'{shared_sidecar_fn}\n'
+        f'shared_sidecar_args qwen4 "{{}}" "{FAKE_GPU_UUIDS[0]}"\n'
+        f'printf "SUMMARY=%s\\n" "$sidecar_summary"\n'
+    )
+    res = subprocess.run(["bash", str(harness)], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "on logical GPU 0 via ELASTIC_VMM" in res.stdout, res.stdout
+    assert "on logical GPU 1" in res.stdout and "~43008 MiB primary KV headroom left" in res.stdout, (
+        f"ASR summary on logical GPU 1 must preserve GPU 1 headroom (43008 MiB) instead of LFM3 GPU 0 recheck (12288 MiB): {res.stdout}"
+    )
+    assert "~12288 MiB" not in res.stdout, res.stdout
+
+    # Also verify full end-to-end 1xRTX Qwen4 elastic LFM3 + ASR launch forwards both sidecar flags cleanly.
+    res_e2e = _family_launch_result(
+        tmp_path / "elastic-lfm3-plus-asr",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        (
+            "SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            f"SIDECAR_LFM3={lfm3_snap}\nELASTIC_VMM=on\n"
+            f"SIDECAR_ASR={asr_snap}\n"
+        ),
+        physical_gpus=(0,),
+    )
+    assert res_e2e.returncode == 0, res_e2e.stderr
+    e2e_argv = _extract_serve_argv(res_e2e, "serve-qwen4")
+    assert e2e_argv[e2e_argv.index("--elastic-vmm") + 1] == "on"
+    assert e2e_argv[e2e_argv.index("--sidecar-lfm3-device") + 1] == "0"
+    assert e2e_argv[e2e_argv.index("--sidecar-asr-device") + 1] == "0"

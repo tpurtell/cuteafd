@@ -379,13 +379,21 @@ pub enum NativeFailure {
     /// keeps its numbers for protocols that report them.
     PromptTooLong(cuteafd_core::PromptTooLong),
     Unavailable(String),
+    /// Elastic VMM sidecar wake timeout, preemption, or eviction unavailability:
+    /// maps to HTTP 503 + `Retry-After: 1` across all protocols (including
+    /// Anthropic `/v1/messages`) without altering ordinary 529 overload responses.
+    ElasticUnavailable(String),
     Retry(String),
     Worker(String),
 }
 impl std::fmt::Display for NativeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BadRequest(message) | Self::Unavailable(message) | Self::Retry(message) | Self::Worker(message) => f.write_str(message),
+            Self::BadRequest(message)
+            | Self::Unavailable(message)
+            | Self::ElasticUnavailable(message)
+            | Self::Retry(message)
+            | Self::Worker(message) => f.write_str(message),
             Self::PromptTooLong(error) => error.fmt(f),
         }
     }
@@ -397,6 +405,7 @@ impl NativeFailure {
             Self::BadRequest(message) => Rejection::bad(message),
             Self::PromptTooLong(error) => Rejection { too_long: Some((error.tokens, error.maximum)), ..Rejection::bad(error) },
             Self::Unavailable(message) => Rejection::unavailable(message).retry(),
+            Self::ElasticUnavailable(message) => Rejection::elastic_unavailable(message),
             Self::Retry(message) => Rejection::new(StatusCode::TOO_MANY_REQUESTS, message).retry(),
             Self::Worker(message) => Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, message),
         }
@@ -1053,13 +1062,15 @@ pub(crate) struct Rejection {
     pub retry: bool,
     /// An oversized prompt's tokens and the longest prompt accepted.
     pub too_long: Option<(usize, usize)>,
+    /// Preserve HTTP 503 on Anthropic `/v1/messages` (elastic sidecar wake/preemption).
+    pub preserve_503: bool,
     /// The OpenAI strict-schema rejection keeps its own response shape.
     response: Option<Response>,
 }
 
 impl Rejection {
     fn new(status: StatusCode, message: impl ToString) -> Self {
-        Self { status, message: message.to_string(), retry: false, too_long: None, response: None }
+        Self { status, message: message.to_string(), retry: false, too_long: None, preserve_503: false, response: None }
     }
     fn retry(mut self) -> Self { self.retry = true; self }
     fn bad(message: impl ToString) -> Self { Self::new(StatusCode::BAD_REQUEST, message) }
@@ -1070,6 +1081,9 @@ impl Rejection {
         }
     }
     fn unavailable(message: impl ToString) -> Self { Self::new(StatusCode::SERVICE_UNAVAILABLE, message) }
+    fn elastic_unavailable(message: impl ToString) -> Self {
+        Self { retry: true, preserve_503: true, ..Self::new(StatusCode::SERVICE_UNAVAILABLE, message) }
+    }
     /// Structured terminal-engine `503 Service Unavailable` matching `health::require_ready`
     /// (`{"status":"unavailable","reason":"..."}`) for chat while exposing `SERVICE_UNAVAILABLE`
     /// + bounded reason to the gateway backend.
@@ -1080,6 +1094,7 @@ impl Rejection {
             message: reason.clone(),
             retry: false,
             too_long: None,
+            preserve_503: false,
             response: Some(health::unavailable(reason)),
         }
     }
@@ -1167,7 +1182,7 @@ fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &ax
     }
     if matches!(profile.encoding, ModelEncoding::MiniMax(_)) {
         minimax::vision::validate_policy(&body).map_err(|message| Rejection {
-            status:StatusCode::BAD_REQUEST,message:message.clone(),retry:false,too_long:None,
+            status:StatusCode::BAD_REQUEST,message:message.clone(),retry:false,too_long:None,preserve_503:false,
             response:Some((StatusCode::BAD_REQUEST,Json(json!({"error":{
                 "message":message,"type":"invalid_request_error","param":"max_pixels"}}))).into_response()),
         })?;
@@ -1330,7 +1345,7 @@ fn build_shielded(
                             "response_format.json_schema.schema",
                         ) {
                             let message = rejection.message.clone();
-                            return Err(Rejection { status: rejection.status, message, retry: false, too_long: None, response: Some(rejection.into_response()) });
+                            return Err(Rejection { status: rejection.status, message, retry: false, too_long: None, preserve_503: false, response: Some(rejection.into_response()) });
                         }
                     }
                 }

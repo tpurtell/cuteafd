@@ -1288,11 +1288,20 @@ fn active_requests_set_during_waking_survive_promotion_and_prevent_idle_eviction
         Some(SidecarSlotState::Resident { .. })
     ));
 
-    // Once active_requests drops to 0 and idle_evict_ms elapses, idle eviction reclaims cleanly.
+    // Once active_requests drops to 0, repeated quiescent polls (`set_active_requests(1, 0, t_poll)`)
+    // MUST NOT reset `last_active_at`, so idle eviction fires once `idle_evict_ms` elapses.
     coord.set_active_requests(1, 0, t_later).unwrap();
-    let outcomes = coord
-        .poll_idle_evicts(&mut pool, t_later + Duration::from_secs(2))
-        .unwrap();
+    for step_ms in [250u64, 500, 750] {
+        let t_poll = t_later + Duration::from_millis(step_ms);
+        coord.set_active_requests(1, 0, t_poll).unwrap();
+        assert!(
+            coord.poll_idle_evicts(&mut pool, t_poll).unwrap().is_empty(),
+            "should not evict before idle_evict_ms at +{step_ms}ms"
+        );
+    }
+    let t_evict = t_later + Duration::from_millis(1_100);
+    coord.set_active_requests(1, 0, t_evict).unwrap();
+    let outcomes = coord.poll_idle_evicts(&mut pool, t_evict).unwrap();
     assert_eq!(outcomes.len(), 1);
     assert_eq!(coord.sidecar_state(1), Some(&SidecarSlotState::Cold));
 }
@@ -1616,5 +1625,161 @@ fn shutdown_skips_pool_destroy_when_any_slot_pre_faulted_or_primary_fail_stopped
         );
         assert!(abandoned_flag.load(Ordering::SeqCst));
     }
+}
+
+#[test]
+fn cli_cpu_guard_admits_only_qwen4_and_qwen4_moe_and_refuses_wsl_spark_and_small_slabs() {
+    use super::guards::{validate_elastic_vmm_cli_cpu, StartupGuardError};
+
+    let cfg_off = ElasticVmmConfig::default();
+    for fam in ["qwen4", "qwen4_moe", "mimo_v2", "glm5", "glm5_flash", "hy4_flash", "deepseek_v41", "lfm3"] {
+        assert!(
+            validate_elastic_vmm_cli_cpu(&cfg_off, fam, HostCachePlacementMode::Spark, "Linux microsoft-WSL2").is_ok(),
+            "ELASTIC_VMM=off must impose zero restrictions on {fam}"
+        );
+    }
+
+    let cfg_on = ElasticVmmConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let linux = "Linux version 6.8.0-generic";
+    assert!(validate_elastic_vmm_cli_cpu(&cfg_on, "qwen4", HostCachePlacementMode::Auto, linux).is_ok());
+    assert!(validate_elastic_vmm_cli_cpu(&cfg_on, "qwen4_moe", HostCachePlacementMode::Local, linux).is_ok());
+
+    for disallowed in ["mimo_v2", "glm5", "glm5_flash", "hy4_flash", "deepseek_v41", "deepseek_v4", "lfm3", "kimi_k3"] {
+        let err = validate_elastic_vmm_cli_cpu(&cfg_on, disallowed, HostCachePlacementMode::Auto, linux).unwrap_err();
+        assert!(
+            matches!(err, StartupGuardError::FamilyNotAllowlisted { .. }),
+            "expected FamilyNotAllowlisted for {disallowed}, got {err:?}"
+        );
+    }
+
+    let empty_err = validate_elastic_vmm_cli_cpu(
+        &cfg_on,
+        "qwen4",
+        HostCachePlacementMode::Auto,
+        "  \n\t ",
+    )
+    .unwrap_err();
+    assert!(matches!(empty_err, StartupGuardError::UnverifiableHostKernel));
+
+    let wsl_err = validate_elastic_vmm_cli_cpu(
+        &cfg_on,
+        "qwen4",
+        HostCachePlacementMode::Auto,
+        "Linux version 5.15.153.1-microsoft-standard-WSL2",
+    )
+    .unwrap_err();
+    assert!(matches!(wsl_err, StartupGuardError::WslUnsupported { .. }));
+
+    let spark_err = validate_elastic_vmm_cli_cpu(
+        &cfg_on,
+        "qwen4_moe",
+        HostCachePlacementMode::Spark,
+        linux,
+    )
+    .unwrap_err();
+    assert!(matches!(spark_err, StartupGuardError::SparkRdmaUnsupported));
+
+    let small_slab = ElasticVmmConfig {
+        enabled: true,
+        slab_mib: 2,
+        ..Default::default()
+    };
+    let slab_err = validate_elastic_vmm_cli_cpu(&small_slab, "qwen4", HostCachePlacementMode::Auto, linux).unwrap_err();
+    assert!(matches!(slab_err, StartupGuardError::Config(_)));
+}
+
+#[test]
+fn live_sidecar_owner_updates_preserve_exact_zero_residual_conservation_across_cold_resident_cold() {
+    use crate::shared::memory_report::reconcile::{
+        capture_and_qualify_with, record_sidecar_owners, update_sidecar_owners,
+        SidecarOwnerAccounting,
+    };
+    use cuteafd_core::memory_policy::DeviceBreakdown;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let device = 97i32;
+    let mib = 1u64 << 20;
+    let primary_weights = 22_000 * mib;
+    let primary_kv_slabs = 16_384 * mib; // 1024 * 16 MiB
+    let dummy = 16 * mib;
+    let sidecar_graph_reserve = 122 * mib;
+    let total = 96_000 * mib;
+
+    let owners = DeviceBreakdown {
+        device: "rtx0".into(),
+        cap_bytes: total,
+        weights_bytes: primary_weights,
+        workspace_bytes: 0,
+        reserve: vec![],
+        reserve_overridden: false,
+        kv_bytes: primary_kv_slabs,
+        other_bytes: 0,
+    };
+    let inputs = json!({
+        "device.rtx0": owners,
+        "memory_reconciliation_provenance": { "devices": [{ "device": device }] }
+    });
+
+    // Cold -> Resident -> Cold updates in place without dropping the guard.
+    // Keep host_weights_mirror_bytes=0 here so parallel tests querying global
+    // `sidecar_host_mirrors_snapshot()` observe deterministic totals.
+    let cold = SidecarOwnerAccounting {
+        sidecar: "lfm3-live-update-test".into(),
+        device,
+        graphs_bytes: sidecar_graph_reserve,
+        graphs_resident_bytes: Some((0, 0)),
+        graph_namespace: None,
+        other_bytes: 0,
+        pool_tokens: 131_072,
+        served_context: 131_072,
+        elastic_vmm: true,
+        static_graph_and_const_bytes: sidecar_graph_reserve,
+        dummy_zero_slab_bytes: dummy,
+        host_weights_mirror_bytes: 0,
+        ..Default::default()
+    };
+    let guard = record_sidecar_owners(cold.clone()).unwrap();
+
+    // Physical VRAM used is IDENTICAL in Cold and Resident (borrowed slabs come from primary_kv_slabs)!
+    let physical_used = primary_weights + primary_kv_slabs + dummy;
+    let check_reconcile = |expected_borrowed: u64| {
+        let mut snap = json!({"schema_version": 1, "ready": null, "first_request": null, "qualification": null});
+        let _ = capture_and_qualify_with(
+            &mut snap,
+            "ready",
+            &inputs,
+            &BTreeMap::new(),
+            &|d| Ok((d == device).then_some(((total - physical_used) as usize, total as usize, 0))),
+            &|_, _| None,
+        );
+        let row = &snap["ready"]["devices"][0];
+        assert_eq!(row["delta_vs_measured"].as_i64(), Some(0));
+        assert_eq!(row["owners"]["other_bytes"].as_u64(), Some(0));
+        assert_eq!(row["elastic_vmm_conservation"]["conserved"], json!(true));
+        assert_eq!(
+            row["elastic_vmm_conservation"]["primary_active_kv_bytes"].as_u64(),
+            Some(primary_kv_slabs - expected_borrowed)
+        );
+    };
+
+    check_reconcile(0);
+
+    let resident = SidecarOwnerAccounting {
+        borrowed_weights_bytes: 1_745 * mib,
+        borrowed_kv_bytes: 792 * mib,
+        borrowed_workspace_bytes: 180 * mib,
+        slab_rounding_slack_bytes: 3 * mib,
+        ..cold.clone()
+    };
+    update_sidecar_owners(&guard, resident).unwrap();
+    check_reconcile(2_720 * mib);
+
+    update_sidecar_owners(&guard, cold).unwrap();
+    check_reconcile(0);
+    drop(guard);
 }
 

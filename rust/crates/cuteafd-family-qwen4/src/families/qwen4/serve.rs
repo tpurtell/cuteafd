@@ -160,6 +160,8 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let mut engine_args = args.engine.clone();
     engine_args.requested_vision_off = requested_vision_off(args.vision, args.requested_vision)?;
     engine_args.slots = cuteafd_core::concurrency::state_slots(args.max_sequences as u64) as usize;
+    engine_args.elastic_vmm_config = args.api.sidecar.elastic_vmm_config();
+    engine_args.elastic_host_cache_placement = args.prefix.host_cache_placement.into_mode();
     let decode_rows = engine_args.resolved_decode_rows_for(family, args.max_sequences as u64)?;
     cuteafd_bench::context::set_resolved("slots", &engine_args.slots.to_string());
     cuteafd_bench::context::set_resolved("decode-rows", &decode_rows.to_string());
@@ -394,6 +396,20 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
             engine.check_decode_graphs(&tokens)?;
         }
         let scheduler = observe_startup(observe, "fitq2/scheduler");
+        let _elastic_sidecar_guard = if let Some(elastic) = engine.elastic_vmm() {
+            // Spawn independent-thread elastic sidecars AFTER Qwen4 finishes all device
+            // allocations and decode-graph prewarm so each sidecar's `DeviceCache` seeds its
+            // attach baseline at 0 B rather than attributing Qwen4's post-KV allocations.
+            elastic.spawn_sidecars()?;
+            let entries = elastic.sidecar_entries();
+            if !entries.is_empty() {
+                Some(crate::shared::api::append_process_sidecars(entries)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         scheduler::schedule(&Qwen4Backend { engine, opened: &opened }, &args.snapshot, &mut receive, &stats, max_sequences, draft, length, eos,
             decode_share, &prefix, loop_abort, args.token_io.token_select, &mut media, preparer.as_deref(),
             crate::shared::gpu_turn::primary_process_gpu_turn(args.split_device.is_some()), || {
@@ -427,7 +443,10 @@ fn prefix_cache<'e, 'a>(engine: &'e Qwen4Engine<'a>, args: &PrefixArgs, lanes: u
     let layout = family.layout();
     let config = PrefixConfig { entries, mark_slots: family.slots(), keep_logits: true,
         min_tokens: args.prefix_cache_min_tokens };
-    let cache = PrefixCache::new(layout, config, host)?;
+    let mut cache = PrefixCache::new(layout, config, host)?;
+    if let Some(elastic) = engine.elastic_vmm() {
+        cache.set_reclaimer(Some(elastic.reclaimer_box()));
+    }
     tracing::info!(family = engine.cfg.family_id(), entries, mark_slots = family.slots(), mark_bytes = family.mark_bytes(), page_bytes = layout.page_bytes,
         pages = layout.pages, page_rows = layout.page_rows, kv_format = %engine.kv_format, host_bytes, points = ?args.points(),
         "{label} prefix cache");
@@ -596,6 +615,32 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     }
     fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
         self.engine.bms_sealer()
+    }
+    fn elastic_vmm_wakeup(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        self.engine.elastic_vmm().map(|e| e.wakeup_notify())
+    }
+    fn elastic_vmm_idle_poll_interval(&self) -> Option<Duration> {
+        self.engine.elastic_vmm().map(|e| e.idle_poll_interval())
+    }
+    fn poll_elastic_vmm(
+        &self,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+        family: &Self::Prefix,
+    ) -> Result<()> {
+        if let Some(elastic) = self.engine.elastic_vmm() {
+            elastic.poll_events(cache, family)?;
+        }
+        Ok(())
+    }
+    fn shutdown_elastic_vmm(
+        &self,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+        family: &Self::Prefix,
+    ) -> Result<()> {
+        if let Some(elastic) = self.engine.elastic_vmm() {
+            elastic.shutdown(cache, family)?;
+        }
+        Ok(())
     }
 }
 

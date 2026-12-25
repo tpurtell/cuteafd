@@ -432,6 +432,83 @@ impl<'a> Cache<'a> {
         })
     }
 
+    /// Construct LFM3 cache views over fixed external slices inside `sidecar_va["lfm3"]`
+    /// with zero GPU allocations and zero GPU touches while `Cold`.
+    pub fn from_external_backings(
+        layout: CacheLayout,
+        paged: Rc<Allocation<'a>>,
+        live: Rc<Allocation<'a>>,
+        marks: Option<Rc<Allocation<'a>>>,
+        mark_slots: usize,
+    ) -> Result<Self> {
+        ensure!(
+            layout.bms.is_none(),
+            "LFM3 elastic VMM sidecar requires non-BMS cache layout"
+        );
+        let expected_paged = cuteafd_loader_lfm3::placement::families::lfm3::full_kv_backing(
+            layout.page_bytes,
+            layout.pages,
+        )?;
+        ensure!(
+            paged.buffer.bytes >= expected_paged,
+            "LFM3 elastic paged backing ({} B) < expected ({expected_paged} B)",
+            paged.buffer.bytes
+        );
+        ensure!(
+            live.buffer.bytes >= layout.active,
+            "LFM3 elastic conv/SWA backing ({} B) < expected ({} B)",
+            live.buffer.bytes,
+            layout.active
+        );
+        if mark_slots > 0 {
+            let expected_marks = size(mark_slots, layout.mark_bytes)?;
+            let m = marks
+                .as_ref()
+                .context("LFM3 elastic marks backing missing for mark_slots > 0")?;
+            ensure!(
+                m.buffer.bytes >= expected_marks,
+                "LFM3 elastic marks backing ({} B) < expected ({expected_marks} B)",
+                m.buffer.bytes
+            );
+        }
+        Ok(Self {
+            layout,
+            paged,
+            live,
+            marks,
+            mark_slots,
+            bms: None,
+        })
+    }
+
+    /// Zero sidecar KV, conv/SWA, and prefix-mark buffers asynchronously on `stream`
+    /// (called under `LaunchGate` during every elastic `Waking -> Resident` transition).
+    pub fn zero_buffers_async(&self, stream: &Stream<'a>) -> Result<()> {
+        stream.device.run(|| {
+            // SAFETY: caller holds `LaunchGate(Waking)` and `sidecar_va` is backed RW.
+            unsafe {
+                stream.device.library.cuda_zero_bytes_async(
+                    self.paged.buffer,
+                    self.paged.buffer.bytes,
+                    stream.raw,
+                )?;
+                stream.device.library.cuda_zero_bytes_async(
+                    self.live.buffer,
+                    self.live.buffer.bytes,
+                    stream.raw,
+                )?;
+                if let Some(marks) = &self.marks {
+                    stream.device.library.cuda_zero_bytes_async(
+                        marks.buffer,
+                        marks.buffer.bytes,
+                        stream.raw,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn seal_bank_views(&self) -> Result<[Buffer; 2]> {
         let plan = self.layout.bms.as_ref().context("LFM3 has no BMS cache plan")?;
         let bms = self.bms.as_ref().context("LFM3 has no BMS allocations")?;

@@ -129,6 +129,25 @@ pub struct SidecarArgs {
     /// Human-readable placement decision reason logged at startup and surfaced under `/v1/stats`.
     #[arg(long = "sidecar-asr-placement-reason")]
     pub asr_placement_reason: Option<String>,
+    /// Opt-in CUDA Driver VMM elastic KV-backed sidecar residency (`ELASTIC_VMM=off|on`).
+    /// Default `off`: zero overhead, Track 1 static carveout unchanged.
+    #[arg(long = "elastic-vmm", env = "CUTEAFD_ELASTIC_VMM", default_value = "off", value_parser = ["off", "on"])]
+    pub elastic_vmm: String,
+    /// Physical elastic VMM slab and dummy-handle size in MiB (`ELASTIC_VMM_SLAB_MIB`, default 16; refuses < 16).
+    #[arg(long = "elastic-vmm-slab-mib", default_value_t = crate::shared::elastic_vmm::config::DEFAULT_ELASTIC_VMM_SLAB_MIB)]
+    pub elastic_vmm_slab_mib: usize,
+    /// Minimum primary KV pool fraction protected from cold prefix eviction during sidecar wake (`SIDECAR_PREFIX_FLOOR`).
+    #[arg(long = "sidecar-prefix-floor", default_value_t = crate::shared::elastic_vmm::config::DEFAULT_SIDECAR_PREFIX_FLOOR)]
+    pub sidecar_prefix_floor: f64,
+    /// Bounded wait in ms for cold sidecar wake before fail-closed HTTP 503 (`SIDECAR_STAGE_TIMEOUT_MS`).
+    #[arg(long = "sidecar-stage-timeout-ms", default_value_t = crate::shared::elastic_vmm::config::DEFAULT_SIDECAR_STAGE_TIMEOUT_MS)]
+    pub sidecar_stage_timeout_ms: u64,
+    /// Minimum dwell time in ms before idle/LRU sidecar eviction (`ELASTIC_VMM_MIN_DWELL_MS`).
+    #[arg(long = "elastic-vmm-min-dwell-ms", default_value_t = crate::shared::elastic_vmm::config::DEFAULT_ELASTIC_VMM_MIN_DWELL_MS)]
+    pub elastic_vmm_min_dwell_ms: u64,
+    /// Idle timeout in ms before proactively returning sidecar slabs to primary KV (`ELASTIC_VMM_IDLE_EVICT_MS`; 0 = hold).
+    #[arg(long = "elastic-vmm-idle-evict-ms", default_value_t = crate::shared::elastic_vmm::config::DEFAULT_ELASTIC_VMM_IDLE_EVICT_MS)]
+    pub elastic_vmm_idle_evict_ms: u64,
 }
 
 impl Default for SidecarArgs {
@@ -166,6 +185,12 @@ impl Default for SidecarArgs {
             asr_blas_bytes: None,
             asr_dedicated: false,
             asr_placement_reason: None,
+            elastic_vmm: "off".into(),
+            elastic_vmm_slab_mib: crate::shared::elastic_vmm::config::DEFAULT_ELASTIC_VMM_SLAB_MIB,
+            sidecar_prefix_floor: crate::shared::elastic_vmm::config::DEFAULT_SIDECAR_PREFIX_FLOOR,
+            sidecar_stage_timeout_ms: crate::shared::elastic_vmm::config::DEFAULT_SIDECAR_STAGE_TIMEOUT_MS,
+            elastic_vmm_min_dwell_ms: crate::shared::elastic_vmm::config::DEFAULT_ELASTIC_VMM_MIN_DWELL_MS,
+            elastic_vmm_idle_evict_ms: crate::shared::elastic_vmm::config::DEFAULT_ELASTIC_VMM_IDLE_EVICT_MS,
         }
     }
 }
@@ -199,6 +224,21 @@ impl SidecarArgs {
         self.tts_snapshot.is_some()
     }
 
+    pub fn elastic_vmm_enabled(&self) -> bool {
+        self.elastic_vmm == "on"
+    }
+
+    pub fn elastic_vmm_config(&self) -> crate::shared::elastic_vmm::ElasticVmmConfig {
+        crate::shared::elastic_vmm::ElasticVmmConfig {
+            enabled: self.elastic_vmm_enabled(),
+            slab_mib: self.elastic_vmm_slab_mib,
+            prefix_floor: self.sidecar_prefix_floor,
+            stage_timeout_ms: self.sidecar_stage_timeout_ms,
+            voice_stage_timeout_ms: crate::shared::elastic_vmm::config::DEFAULT_VOICE_STAGE_TIMEOUT_MS,
+            min_dwell_ms: self.elastic_vmm_min_dwell_ms,
+            idle_evict_ms: self.elastic_vmm_idle_evict_ms,
+        }
+    }
     /// Parse configured extra aliases plus the default short alias `"lfm3"`.
     /// Accepts either `PATTERN` or `PATTERN=TARGET` (where `TARGET` is `"lfm3"`
     /// or matches `canonical_model_id`).
@@ -323,6 +363,9 @@ impl SidecarArgs {
 
     /// CPU-only startup validation before touching any GPU or worker state.
     pub fn validate_cpu(&self, primary_is_lfm3: bool) -> anyhow::Result<()> {
+        if self.elastic_vmm_enabled() {
+            self.elastic_vmm_config().validate()?;
+        }
         let mut lfm3_tokens: Option<(String, Vec<String>)> = None;
         let mut asr_tokens: Option<(String, Vec<String>)> = None;
         if let Some(snapshot) = &self.lfm3_snapshot {
@@ -505,6 +548,26 @@ impl SidecarArgs {
         }
         Ok(())
     }
+
+    /// CPU-only startup validation enforcing both sidecar flags and `ELASTIC_VMM=on`
+    /// family allowlist / WSL / `HOST_CACHE_PLACEMENT=spark` fail-closed guards.
+    pub fn validate_cpu_for_family(
+        &self,
+        family: &str,
+        host_cache_placement: cuteafd_core::remote_arena::HostCachePlacementMode,
+        proc_version: &str,
+    ) -> anyhow::Result<()> {
+        self.validate_cpu(family == "lfm3")?;
+        if self.elastic_vmm_enabled() {
+            crate::shared::elastic_vmm::validate_elastic_vmm_cli_cpu(
+                &self.elastic_vmm_config(),
+                family,
+                host_cache_placement,
+                proc_version,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Per-engine terminal health handle so an in-process sidecar failure marks
@@ -597,13 +660,19 @@ pub async fn watch_sidecar_scheduler(
 static PROCESS_SIDECARS: std::sync::OnceLock<std::sync::Mutex<Vec<cuteafd_api::sidecar::SidecarEntry>>> =
     std::sync::OnceLock::new();
 
-/// RAII guard clearing process-registered in-process sidecars on drop.
-pub struct ProcessSidecarGuard;
+/// RAII guard clearing or restoring process-registered in-process sidecars on drop.
+pub struct ProcessSidecarGuard {
+    restore_len: Option<usize>,
+}
 
 impl Drop for ProcessSidecarGuard {
     fn drop(&mut self) {
         if let Some(cell) = PROCESS_SIDECARS.get() {
-            cell.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+            match self.restore_len {
+                Some(len) => guard.truncate(len),
+                None => guard.clear(),
+            }
         }
     }
 }
@@ -619,7 +688,27 @@ pub fn install_process_sidecars(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     *guard = entries;
-    Ok(ProcessSidecarGuard)
+    Ok(ProcessSidecarGuard { restore_len: None })
+}
+
+/// Append additional in-process sidecar entries (e.g. deferred elastic VMM
+/// sidecars spawned after primary KV sizing) without displacing earlier static
+/// sidecar entries registered at process startup.
+pub fn append_process_sidecars(
+    entries: Vec<cuteafd_api::sidecar::SidecarEntry>,
+) -> anyhow::Result<ProcessSidecarGuard> {
+    let mut guard = PROCESS_SIDECARS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_len = guard.len();
+    let mut combined = guard.clone();
+    combined.extend(entries);
+    let _ = cuteafd_api::sidecar::SidecarRouter::new(combined.clone())?;
+    *guard = combined;
+    Ok(ProcessSidecarGuard {
+        restore_len: Some(prev_len),
+    })
 }
 
 fn registered_process_sidecars() -> Vec<cuteafd_api::sidecar::SidecarEntry> {
@@ -709,6 +798,24 @@ impl ApiArgs {
                 "in-process sidecars require --gateway on (Anthropic Messages and OpenAI Responses routes must be mounted)"
             );
         }
+        Ok(())
+    }
+
+    /// Validate sidecar + elastic VMM flags together with `--gateway`, family allowlist,
+    /// WSL refusal, and `HOST_CACHE_PLACEMENT=spark` refusal before any GPU initialization starts.
+    pub fn validate_sidecar_cpu_for_family(
+        &self,
+        family: &str,
+        host_cache_placement: cuteafd_core::remote_arena::HostCachePlacementMode,
+    ) -> anyhow::Result<()> {
+        self.validate_sidecar_cpu(family == "lfm3")?;
+        if !self.sidecar.elastic_vmm_enabled() {
+            return Ok(());
+        }
+        let proc_version = crate::shared::elastic_vmm::read_proc_version()
+            .map_err(|_| crate::shared::elastic_vmm::StartupGuardError::UnverifiableHostKernel)?;
+        self.sidecar
+            .validate_cpu_for_family(family, host_cache_placement, &proc_version)?;
         Ok(())
     }
 
@@ -858,6 +965,9 @@ impl ApiPolicy {
 fn collect_stats(stats: &mut serde_json::Value) {
     crate::shared::probe::graph_capture_stats(stats);
     stats["drafter"] = serde_json::json!(cuteafd_bench::context::drafter());
+    if let Some(elastic) = crate::shared::elastic_vmm::elastic_vmm_stats_snapshot() {
+        stats["elastic_vmm"] = elastic;
+    }
 }
 
 /// The bench page's include/skip switch for benchmark requests in usage history.

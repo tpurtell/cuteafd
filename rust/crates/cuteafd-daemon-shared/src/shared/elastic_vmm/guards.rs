@@ -12,9 +12,10 @@ use cuteafd_ffi::elastic_vmm::ElasticVmmProbe;
 use cuteafd_ffi::{c_char_array_to_string, CuteafdCudaDeviceInfo};
 use thiserror::Error;
 
-/// Explicit startup family allowlist (PR 5a/5b: `qwen4` ONLY; other uniform-page-size families
+/// Explicit startup family allowlist (PR 5a/5b: `Qwen4` ONLY — both `qwen4` FlashNext and
+/// `qwen4_moe` Qwen4-35B-A3B served through `serve-qwen4`; other uniform-page-size families
 /// such as MiMo or GLM Flash are refused at startup until explicitly qualified in PR 5c).
-pub const ELASTIC_VMM_ALLOWED_FAMILIES: &[&str] = &["qwen4"];
+pub const ELASTIC_VMM_ALLOWED_FAMILIES: &[&str] = &["qwen4", "qwen4_moe"];
 
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum StartupGuardError {
@@ -118,6 +119,42 @@ pub fn is_qualified_rtx_pro_6000(info: &CuteafdCudaDeviceInfo) -> bool {
         && info.compute_capability_minor == 0
         && lower.contains("rtx pro 6000")
         && !is_rtx_5090_name(&name)
+}
+
+/// Pure-CPU startup guard enforced immediately after CLI parsing (before any GPU or worker init):
+/// validates config ranges, refuses WSL, enforces the explicit family allowlist (`qwen4`/`qwen4_moe`),
+/// and refuses `HOST_CACHE_PLACEMENT=spark`.
+pub fn validate_elastic_vmm_cli_cpu(
+    config: &ElasticVmmConfig,
+    family: &str,
+    host_cache_placement: HostCachePlacementMode,
+    proc_version: &str,
+) -> Result<(), StartupGuardError> {
+    if !config.enabled {
+        return Ok(());
+    }
+    config.validate()?;
+    if proc_version.trim().is_empty() {
+        return Err(StartupGuardError::UnverifiableHostKernel);
+    }
+    if is_wsl_proc_version(proc_version) {
+        return Err(StartupGuardError::WslUnsupported {
+            proc_version: proc_version.trim().to_string(),
+        });
+    }
+    if !ELASTIC_VMM_ALLOWED_FAMILIES
+        .iter()
+        .any(|&allowed| allowed == family)
+    {
+        return Err(StartupGuardError::FamilyNotAllowlisted {
+            family: family.to_string(),
+            allowed: ELASTIC_VMM_ALLOWED_FAMILIES,
+        });
+    }
+    if host_cache_placement == HostCachePlacementMode::Spark {
+        return Err(StartupGuardError::SparkRdmaUnsupported);
+    }
+    Ok(())
 }
 
 /// Fail-closed startup guard enforcing every RFC §4 platform, GPU, family allowlist, topology,

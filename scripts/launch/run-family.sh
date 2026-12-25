@@ -579,6 +579,16 @@ fi
 shared_bench_nonce_args() {
 bench_nonce_env_args=()
 [[ -z "${CUTEAFD_BENCH_NONCE_SEED:-}" ]] || bench_nonce_env_args+=(-e "CUTEAFD_BENCH_NONCE_SEED=$CUTEAFD_BENCH_NONCE_SEED")
+# Elastic VMM qualification/test hooks: forwarded only when explicitly set in the
+# launching environment (unset leaves launch argv completely unchanged).
+local elastic_hook
+for elastic_hook in \
+  CUTEAFD_ELASTIC_VMM_ASSERT_PAGE_TABLE \
+  CUTEAFD_ELASTIC_VMM_TEST_DUMMY_FILL \
+  CUTEAFD_ELASTIC_VMM_TEST_UNMAPPED_LENT_TRAP \
+  CUTEAFD_ELASTIC_VMM_TEST_STRAY_READ_MODE; do
+  [[ -z "${!elastic_hook:-}" ]] || bench_nonce_env_args+=(-e "$elastic_hook=${!elastic_hook}")
+done
 # Private diagnostics: every CUTEAFD_DIAG_* variable in the launching
 # environment reaches the coordinator unchanged (an env-gated hook reads its
 # own name). Nothing else passes this way; unset, the argv is unchanged.
@@ -988,6 +998,41 @@ shared_sidecar_args() {
   local -a extra=() reserved_args=() summary_parts=()
   ((${dry_run_total_capacity:-0} == 0)) || extra=(--total-capacity)
 
+  local elastic_vmm elastic_slab_mib elastic_prefix_floor elastic_stage_timeout_ms elastic_min_dwell_ms elastic_idle_evict_ms
+  elastic_vmm="$(get ELASTIC_VMM off)"
+  elastic_slab_mib="$(get ELASTIC_VMM_SLAB_MIB "")"
+  elastic_prefix_floor="$(get SIDECAR_PREFIX_FLOOR "")"
+  elastic_stage_timeout_ms="$(get SIDECAR_STAGE_TIMEOUT_MS "")"
+  elastic_min_dwell_ms="$(get ELASTIC_VMM_MIN_DWELL_MS "")"
+  elastic_idle_evict_ms="$(get ELASTIC_VMM_IDLE_EVICT_MS "")"
+  release_validate_elastic_vmm_values \
+    "$elastic_vmm" "$elastic_slab_mib" "$elastic_prefix_floor" \
+    "$elastic_stage_timeout_ms" "$elastic_min_dwell_ms" "$elastic_idle_evict_ms"
+  elastic_slab_mib="${elastic_slab_mib:-16}"
+  elastic_prefix_floor="${elastic_prefix_floor:-0.25}"
+  elastic_stage_timeout_ms="${elastic_stage_timeout_ms:-2000}"
+  elastic_min_dwell_ms="${elastic_min_dwell_ms:-5000}"
+  elastic_idle_evict_ms="${elastic_idle_evict_ms:-60000}"
+
+  if [[ "$elastic_vmm" == on ]]; then
+    if [[ "$primary_family" != qwen4 && "$primary_family" != qwen4_moe ]]; then
+      release_die "ELASTIC_VMM=on is currently admitted only for qwen4/qwen4_moe (got $primary_family); set ELASTIC_VMM=off"
+    fi
+    local proc_ver="${CUTEAFD_TEST_PROC_VERSION:-}"
+    if [[ -z "$proc_ver" && -r /proc/version ]]; then
+      proc_ver="$(cat /proc/version 2>/dev/null || true)"
+    fi
+    if [[ "${proc_ver,,}" == *microsoft* || "${proc_ver,,}" == *wsl* ]]; then
+      release_die "ELASTIC_VMM=on is unsupported on WSL; set ELASTIC_VMM=off"
+    fi
+    if [[ "$(get HOST_CACHE_PLACEMENT auto)" == spark ]]; then
+      release_die "ELASTIC_VMM=on is incompatible with HOST_CACHE_PLACEMENT=spark; use auto or local"
+    fi
+    if [[ "$gpu_uuids_csv" == *,* ]]; then
+      release_die "ELASTIC_VMM=on is unsupported on multi-GPU TP2 layouts (PageOwners::Parity); use 1 RTX PRO 6000 or set ELASTIC_VMM=off"
+    fi
+  fi
+
   # --- Phase 1: Parse, validate & resolve snapshots for all enabled sidecars ---
   local lfm3_enabled=0 lfm3_pinned=0
   local lfm3_pool="" lfm3_max_concurrent="" lfm3_prefill_chunk="" lfm3_gpu_sel="" lfm3_rev="" lfm3_aliases=""
@@ -1143,6 +1188,17 @@ shared_sidecar_args() {
   fi
 
   if ((!lfm3_enabled && !asr_enabled && !tts_enabled)); then
+    if [[ "$elastic_vmm" == on ]]; then
+      sidecar_api_args=(
+        --elastic-vmm on
+        --elastic-vmm-slab-mib "$elastic_slab_mib"
+        --sidecar-prefix-floor "$elastic_prefix_floor"
+        --sidecar-stage-timeout-ms "$elastic_stage_timeout_ms"
+        --elastic-vmm-min-dwell-ms "$elastic_min_dwell_ms"
+        --elastic-vmm-idle-evict-ms "$elastic_idle_evict_ms"
+      )
+      sidecar_summary="elastic VMM primary KV enabled (slab=${elastic_slab_mib} MiB, prefix_floor=${elastic_prefix_floor}, no sidecar configured)"
+    fi
     return 0
   fi
 
@@ -1159,28 +1215,38 @@ shared_sidecar_args() {
   if ((asr_enabled)) && [[ "$asr_gpu" != spark* && "$asr_gpu" != rtx:* ]]; then admit_order+=(asr); fi
   ((tts_enabled && !tts_pinned)) && admit_order+=(tts)
 
-  local lfm3_device="" lfm3_est_mib="" lfm3_rem_mib=""
+  local lfm3_device="" lfm3_est_mib="" lfm3_rem_mib="" lfm3_slot_mib="" lfm3_lend_mib=""
   local asr_placement="" asr_device="" asr_est_mib="" asr_rem_mib=""
   local asr_admit_json=""
   local tts_device="" tts_est_mib="" tts_rem_mib=""
-  local last_rem_mib=""
+  local -A rem_mib_by_device=()
+  local -a non_lfm3_reserved_args=()
   local kind
   for kind in "${admit_order[@]}"; do
     if [[ "$kind" == lfm3 ]]; then
       local admit_json est_bytes
+      local -a lfm3_extra=()
+      if [[ "$elastic_vmm" == on ]]; then
+        lfm3_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor")
+      fi
       admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
         --kind lfm3 --uuids "$gpu_uuids_csv" --deployment /dev/stdin \
         --sidecar-device "$sidecar_device" --gpu "$lfm3_gpu_sel" \
         --configured-sparks "$configured_sparks" \
         --pool-tokens "$lfm3_pool" --max-concurrent "$lfm3_max_concurrent" \
         ${reserved_args[@]+"${reserved_args[@]}"} \
-        ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+        ${extra[@]+"${extra[@]}"} ${lfm3_extra[@]+"${lfm3_extra[@]}"} \
+        ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
       lfm3_device="$(jq -er '.logical_device' <<<"$admit_json")" || release_die "invalid sidecar admission JSON"
       est_bytes="$(jq -er '.estimated_bytes' <<<"$admit_json")"
       lfm3_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$admit_json")"
       lfm3_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$admit_json")"
+      if [[ "$elastic_vmm" == on ]]; then
+        lfm3_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$admit_json")"
+        lfm3_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$admit_json")"
+      fi
       reserved_args+=(--reserved-bytes "${lfm3_device}:${est_bytes}")
-      last_rem_mib="$lfm3_rem_mib"
+      rem_mib_by_device["$lfm3_device"]="$lfm3_rem_mib"
     elif [[ "$kind" == asr ]]; then
       local -a spark_sample_args=()
       if ((${dry_run_total_capacity:-0} == 0 && configured_sparks > 0)) && [[ "$asr_gpu" != rtx* && "$sidecar_device" != rtx ]]; then
@@ -1212,7 +1278,8 @@ shared_sidecar_args() {
         asr_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$asr_admit_json")"
         asr_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$asr_admit_json")"
         reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
-        last_rem_mib="$asr_rem_mib"
+        non_lfm3_reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
+        rem_mib_by_device["$asr_device"]="$asr_rem_mib"
       fi
     else
       local tts_admit_json tts_est_bytes tts_owner_bytes
@@ -1228,9 +1295,30 @@ shared_sidecar_args() {
       tts_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$tts_admit_json")"
       tts_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$tts_admit_json")"
       reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
-      last_rem_mib="$tts_rem_mib"
+      non_lfm3_reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
+      rem_mib_by_device["$tts_device"]="$tts_rem_mib"
     fi
   done
+
+  # Recheck elastic LFM3 lendable KV against the final co-resident reservations
+  # (ASR/TTS admitted on the same GPU after LFM3), passing ONLY non-LFM3
+  # reservations so LFM3's own static reserve is never double-counted.
+  # Keep the recheck headroom scoped strictly to `lfm3_device` so an ASR
+  # summary on a different GPU is never overwritten by `lfm3_device` headroom.
+  if ((lfm3_enabled)) && [[ "$elastic_vmm" == on ]] && ((${#non_lfm3_reserved_args[@]} > 0)); then
+    local recheck_json
+    local -a lfm3_recheck_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor")
+    recheck_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
+      --kind lfm3 --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "rtx:${lfm3_device}" \
+      --pool-tokens "$lfm3_pool" --max-concurrent "$lfm3_max_concurrent" \
+      "${non_lfm3_reserved_args[@]}" \
+      ${extra[@]+"${extra[@]}"} "${lfm3_recheck_extra[@]}" \
+      ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+    lfm3_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$recheck_json")"
+    lfm3_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$recheck_json")"
+    lfm3_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$recheck_json")"
+    rem_mib_by_device["$lfm3_device"]="$lfm3_rem_mib"
+  fi
 
   # --- Phase 3: Enforce in-process RTX constraints & emit deterministic sidecar flags ---
   # PR 1 restricts IN-PROCESS coordinator RTX Qwen3-ASR to single-GPU (1xRTX) primary launches
@@ -1339,20 +1427,37 @@ shared_sidecar_args() {
     sidecar_tts_summary="$tts_model_id on logical GPU $tts_device (default_voice=$tts_default_voice, ~${tts_est_mib} MiB in-process, ~${tts_rem_mib} MiB primary KV headroom left)"
   fi
 
-  if ((lfm3_enabled && asr_enabled)) && [[ "$asr_placement" != spark && "$lfm3_device" == "$asr_device" ]]; then
+  if [[ "$elastic_vmm" == on ]]; then
+    sidecar_api_args+=(
+      --elastic-vmm on
+      --elastic-vmm-slab-mib "$elastic_slab_mib"
+      --sidecar-prefix-floor "$elastic_prefix_floor"
+      --sidecar-stage-timeout-ms "$elastic_stage_timeout_ms"
+      --elastic-vmm-min-dwell-ms "$elastic_min_dwell_ms"
+      --elastic-vmm-idle-evict-ms "$elastic_idle_evict_ms"
+    )
+  fi
+
+  if ((lfm3_enabled && asr_enabled)) && [[ "$asr_placement" != spark && "$lfm3_device" == "$asr_device" && "$elastic_vmm" != on ]]; then
+    local asr_dev_rem_mib="${rem_mib_by_device["$asr_device"]:-$asr_rem_mib}"
     summary_parts+=(
       "$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, ~${lfm3_est_mib} MiB in-process)"
-      "$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process; ~${last_rem_mib} MiB cumulative primary KV headroom left on logical GPU $asr_device)"
+      "$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process; ~${asr_dev_rem_mib} MiB cumulative primary KV headroom left on logical GPU $asr_device)"
     )
   else
     if ((lfm3_enabled)); then
-      summary_parts+=("$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, ~${lfm3_est_mib} MiB in-process, ~${lfm3_rem_mib} MiB primary KV headroom left)")
+      if [[ "$elastic_vmm" == on ]]; then
+        summary_parts+=("$lfm3_model_id on logical GPU $lfm3_device via ELASTIC_VMM (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, static reserve ~${lfm3_est_mib} MiB, elastic slot ${lfm3_slot_mib} MiB from ${lfm3_lend_mib} MiB lendable primary KV, slab=${elastic_slab_mib} MiB)")
+      else
+        summary_parts+=("$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, ~${lfm3_est_mib} MiB in-process, ~${lfm3_rem_mib} MiB primary KV headroom left)")
+      fi
     fi
     if ((asr_enabled)); then
       if [[ "$asr_placement" == spark ]]; then
         summary_parts+=("$asr_spark_summary")
       else
-        summary_parts+=("$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process, ~${asr_rem_mib} MiB primary KV headroom left)")
+        local asr_dev_rem_mib="${rem_mib_by_device["$asr_device"]:-$asr_rem_mib}"
+        summary_parts+=("$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process, ~${asr_dev_rem_mib} MiB primary KV headroom left)")
       fi
     fi
   fi
@@ -1375,18 +1480,19 @@ shared_sidecar_args() {
 # card hung in a first-shape cuBLAS draft GEMM). EAGER loads every library kernel
 # at startup instead: about 17 s and 212 MiB more on an RTX 5090.
 # When any in-process coordinator sidecar (`SIDECAR_LFM3`, RTX `SIDECAR_ASR`, or
-# `SIDECAR_TTS`) is enabled, unset automatically defaults to EAGER so CUDA modules
-# load before primary KV sizing and never deadlock a live primary decode behind a
-# stream wait; explicit LAZY fails closed. Remote Spark ASR (`sidecar_spark_asr_rank`)
-# does not force coordinator EAGER.
+# `SIDECAR_TTS`) or `ELASTIC_VMM=on` is enabled, unset automatically defaults to EAGER
+# so CUDA modules load before primary KV sizing and never deadlock a live primary
+# decode behind a stream wait; explicit LAZY fails closed. Remote Spark ASR
+# (`sidecar_spark_asr_rank`) does not force coordinator EAGER.
 coordinator_module_loading_args=()
 shared_module_loading_args() {
   local phase="${1:-early}"
-  local mode lfm3_spec asr_spec tts_spec sidecar_active=0
+  local mode lfm3_spec asr_spec tts_spec elastic_vmm sidecar_active=0
   mode="$(get CUDA_MODULE_LOADING "")"
   lfm3_spec="$(get SIDECAR_LFM3 "")"
   asr_spec="$(get SIDECAR_ASR "")"
   tts_spec="$(get SIDECAR_TTS "")"
+  elastic_vmm="$(get ELASTIC_VMM off)"
   [[ -n "$lfm3_spec" && "$lfm3_spec" != off ]] && sidecar_active=1
   if [[ -n "$asr_spec" && "$asr_spec" != off ]]; then
     if [[ "$phase" == resolved ]]; then
@@ -1404,6 +1510,7 @@ shared_module_loading_args() {
     fi
   fi
   [[ -n "$tts_spec" && "$tts_spec" != off ]] && sidecar_active=1
+  [[ "$elastic_vmm" == on ]] && sidecar_active=1
   coordinator_module_loading_args=()
   case "$mode" in
     "")
@@ -1415,6 +1522,8 @@ shared_module_loading_args() {
       if ((sidecar_active)); then
         if [[ -n "$lfm3_spec" && "$lfm3_spec" != off && ( -z "$asr_spec" || "$asr_spec" == off ) && ( -z "$tts_spec" || "$tts_spec" == off ) ]]; then
           release_die "CUDA_MODULE_LOADING=LAZY cannot be combined with SIDECAR_LFM3=$lfm3_spec: in-process sidecars require CUDA_MODULE_LOADING=EAGER so CUDA modules load before primary KV sizing and never deadlock a live primary decode behind a stream wait; unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER"
+        elif [[ "$elastic_vmm" == on && ( -z "$lfm3_spec" || "$lfm3_spec" == off ) && ( -z "$asr_spec" || "$asr_spec" == off ) && ( -z "$tts_spec" || "$tts_spec" == off ) ]]; then
+          release_die "CUDA_MODULE_LOADING=LAZY cannot be combined with ELASTIC_VMM=on: elastic VMM requires CUDA_MODULE_LOADING=EAGER; unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER"
         else
           release_die "CUDA_MODULE_LOADING=LAZY cannot be combined with in-process sidecars; unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER"
         fi
@@ -5614,7 +5723,8 @@ context_args=(--max-context-tokens "$(get MAX_CONTEXT_TOKENS auto)")
 # `coordinator_module_loading_args` was resolved and validated by
 # `shared_module_loading_args` above (before restart/dry-run): reaches the
 # coordinator container only, auto-enabling EAGER whenever any in-process
-# sidecar (`SIDECAR_LFM3`, `SIDECAR_ASR`, or `SIDECAR_TTS`) is active.
+# sidecar (`SIDECAR_LFM3`, `SIDECAR_ASR`, or `SIDECAR_TTS`) or `ELASTIC_VMM=on`
+# is active.
 release_managed_docker_labels "$instance" "$addr" "$port" "$generic_gpu_csv"
 docker run -d --cidfile "$generic_coordinator_cidfile" "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator_name" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" ${RELEASE_MANAGED_LABELS[@]+"${RELEASE_MANAGED_LABELS[@]}"} --network host --ipc host \
   --security-opt "seccomp=$repo_root/docker/seccomp-code-bench.json" \

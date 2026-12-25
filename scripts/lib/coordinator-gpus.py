@@ -262,6 +262,10 @@ def parse_args() -> argparse.Namespace:
     sidecar.add_argument("--reserved-bytes", action="append", default=[],
                          help="already-admitted co-resident sidecar bytes per logical rank as RANK:BYTES (repeatable)")
     sidecar.add_argument("--min-primary-kv-bytes", type=int, default=MIN_PRIMARY_KV_HEADROOM_BYTES)
+    sidecar.add_argument("--elastic-vmm", action="store_true",
+                         help="ELASTIC_VMM=on: require RTX PRO 6000 (1 GPU) and verify lendable KV >= elastic slot")
+    sidecar.add_argument("--elastic-vmm-slab-mib", type=int, default=16)
+    sidecar.add_argument("--sidecar-prefix-floor", type=float, default=0.25)
     sidecar.add_argument("--reclaim-pid", action="append", type=int, default=[])
     sidecar.add_argument("--total-capacity", action="store_true",
                          help="check total GPU capacity only; do not read live free memory")
@@ -540,6 +544,17 @@ def admit(args: argparse.Namespace) -> None:
                              + "; free it or name other GPUs with COORDINATOR_GPUS")
 
 
+def gpu_names(tool: str) -> dict[str, str]:
+    raw = run([tool, "--query-gpu=uuid,name", "--format=csv,noheader"])
+    names: dict[str, str] = {}
+    for line in raw.splitlines():
+        if "," not in line:
+            continue
+        uuid, name = line.split(",", 1)
+        names[uuid.strip()] = name.strip()
+    return names
+
+
 def sidecar_admit(args: argparse.Namespace) -> dict:
     """Resolve Spark-first or coordinator RTX placement for an opt-in sidecar
     (LFM3, Qwen3-ASR, or Qwen3-TTS) following the locked deterministic rules
@@ -776,6 +791,22 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         r_idx, r_bytes = int(match.group(1)), int(match.group(2))
         reserved_by_rank[r_idx] = reserved_by_rank.get(r_idx, 0) + r_bytes
 
+    elastic_vmm = bool(getattr(args, "elastic_vmm", False))
+    slab_mib = int(getattr(args, "elastic_vmm_slab_mib", 16))
+    prefix_floor = float(getattr(args, "sidecar_prefix_floor", 0.25))
+    if elastic_vmm:
+        if kind != "lfm3":
+            raise SelectionError(
+                f"ELASTIC_VMM=on is currently admitted only for SIDECAR_LFM3 (got kind={kind})"
+            )
+        if slab_mib < 16 or slab_mib % 16 != 0:
+            raise SelectionError(
+                f"ELASTIC_VMM_SLAB_MIB={slab_mib} refused: must be a multiple of 16 MiB (>= 16)"
+            )
+        if not math.isfinite(prefix_floor) or not (0.05 <= prefix_floor <= 0.80):
+            raise SelectionError(
+                f"SIDECAR_PREFIX_FLOOR={prefix_floor} refused: must be within 0.05..0.80"
+            )
     gpus = inventory(args.nvidia_smi, set(args.reclaim_pid), total_capacity=args.total_capacity)
     selected = []
     for uuid in (uuid for uuid in args.uuids.split(",") if uuid):
@@ -785,11 +816,28 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         selected.append(found[0])
     if not selected:
         raise SelectionError("no coordinator RTX GPUs selected for sidecar admission")
+    if elastic_vmm and len(selected) != 1:
+        raise SelectionError(
+            f"ELASTIC_VMM=on requires a single RTX PRO 6000 GPU (got {len(selected)} GPUs; TP2 PageOwners::Parity is refused)"
+        )
     if pinned_rtx_rank is not None and pinned_rtx_rank >= len(selected):
         raise SelectionError(
             f"{gpu_key}={placement} requests logical GPU {pinned_rtx_rank}, "
             f"but only {len(selected)} coordinator RTX GPU(s) are selected"
         )
+    if elastic_vmm:
+        names = gpu_names(args.nvidia_smi)
+        for gpu in selected:
+            product = names.get(gpu.uuid, "")
+            upper = product.upper()
+            if "RTX 5090" in upper:
+                raise SelectionError(
+                    f"ELASTIC_VMM=on is refused on NVIDIA RTX 5090 ({product}); requires discrete RTX PRO 6000"
+                )
+            if "RTX PRO 6000" not in upper:
+                raise SelectionError(
+                    f"ELASTIC_VMM=on requires discrete NVIDIA RTX PRO 6000 (got {product or 'unknown GPU'})"
+                )
 
     try:
         flexible = {"kv"} | ({"experts"} if deployment.get("spark_expert_world") else set())
@@ -817,6 +865,61 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
     min_kv = max(0, int(args.min_primary_kv_bytes))
     evaluated = []
     reasons = []
+    if elastic_vmm:
+        slab_bytes = slab_mib * MIB
+        graphs_bytes = 0 if args.no_decode_graphs else LFM3_SIDECAR_TP1_GRAPHS_BYTES
+        static_reserve_bytes = graphs_bytes + slab_bytes
+        raw_elastic_slot = estimate_lfm3_sidecar_bytes(
+            pool_tokens,
+            args.max_concurrent,
+            decode_graphs=False,
+        )
+        elastic_slot_bytes = math.ceil(raw_elastic_slot / slab_bytes) * slab_bytes
+        for logical in candidate_ranks:
+            gpu = selected[logical]
+            reserved = reserved_by_rank.get(logical, 0)
+            fixed = fixed_per_rank[logical] + reserved
+            planned_kv = kv_per_rank[logical]
+            free_bytes = gpu.effective_free_mib * MIB
+            after_fixed = free_bytes - fixed
+            after_static = after_fixed - static_reserve_bytes
+            available_kv = min(after_static, planned_kv) if planned_kv > 0 else after_static
+            slab_aligned_kv = max(0, (available_kv // slab_bytes) * slab_bytes)
+            floor_bytes = math.ceil(slab_aligned_kv * prefix_floor)
+            max_above_slab0 = max(0, slab_aligned_kv - slab_bytes)
+            lendable_kv = min(max(0, slab_aligned_kv - floor_bytes), max_above_slab0)
+            if available_kv >= min_kv and lendable_kv >= elastic_slot_bytes:
+                evaluated.append((lendable_kv, logical, gpu, after_fixed, available_kv))
+            else:
+                reasons.append(
+                    f"logical GPU {logical} (host GPU {gpu.index}, {gpu.uuid}) has "
+                    f"{available_kv // MIB} MiB elastic KV pool ({lendable_kv // MIB} MiB lendable "
+                    f"above slab 0 and {int(round(prefix_floor * 100))}% prefix floor), "
+                    f"which cannot hold {elastic_slot_bytes // MIB} MiB elastic LFM3 sidecar slot "
+                    f"(slab={slab_mib} MiB, static reserve={math.ceil(static_reserve_bytes / MIB)} MiB)"
+                )
+        if not evaluated:
+            raise SelectionError(
+                "insufficient lendable primary KV for ELASTIC_VMM=on LFM3 sidecar: "
+                + "; ".join(reasons)
+                + "; lower SIDECAR_LFM3_POOL_TOKENS, lower SIDECAR_PREFIX_FLOOR, or set ELASTIC_VMM=off"
+            )
+        evaluated.sort(key=lambda item: (-item[0], item[1]))
+        lendable_kv, logical, gpu, headroom, available_kv = evaluated[0]
+        return {
+            "kind": kind,
+            "logical_device": logical,
+            "gpu_index": gpu.index,
+            "gpu_uuid": gpu.uuid,
+            "elastic_vmm": True,
+            "estimated_bytes": static_reserve_bytes,
+            "static_reserve_bytes": static_reserve_bytes,
+            "elastic_slot_bytes": elastic_slot_bytes,
+            "lendable_kv_bytes": lendable_kv,
+            "primary_kv_headroom_bytes": headroom,
+            "remaining_primary_kv_bytes": available_kv,
+        }
+
     for logical in candidate_ranks:
         gpu = selected[logical]
         reserved = reserved_by_rank.get(logical, 0)

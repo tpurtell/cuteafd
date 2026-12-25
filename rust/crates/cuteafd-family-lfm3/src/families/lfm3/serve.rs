@@ -908,6 +908,60 @@ fn retire_sidecar_backend<T>(
     true
 }
 
+/// Bounded stream drain timeout for clean elastic LFM3 sidecar worker retirement (well within
+/// the primary coordinator's 5 s deterministic shutdown thread-join budget).
+const ELASTIC_RETIRE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Retire an elastic LFM3 sidecar worker after `schedule_sidecar` exits:
+/// - On clean exit without a prior graph drain fault, runs a deadline-bounded stream drain under
+///   `SidecarStreamRegistry::retire_drained`. If that drain times out or fails, `retire_drained`
+///   marks the slot `Faulted`, `worker_health` records the failure, and `retire_sidecar_backend`
+///   retains/quarantines `backend` (in `ManuallyDrop`) + `library` instead of destroying live CUDA
+///   resources still referenced by pending work.
+/// - On scheduler error, panic, or prior graph drain fault, marks the slot `Faulted` and
+///   quarantines `backend` + `library` immediately.
+#[allow(clippy::too_many_arguments)]
+fn retire_elastic_sidecar_worker<T, F>(
+    stream_registry: &crate::shared::elastic_vmm::SidecarStreamRegistry,
+    slot_id: u32,
+    backend: std::mem::ManuallyDrop<T>,
+    library: Option<&NativeLibrary>,
+    worker_health: &api::EngineHealth,
+    schedule_result: &Result<()>,
+    mut drain_faulted: bool,
+    drain_bounded: F,
+) -> bool
+where
+    F: FnOnce(&T) -> Result<()>,
+{
+    if schedule_result.is_ok() && !drain_faulted {
+        if let Err(err) = stream_registry.retire_drained(slot_id, || drain_bounded(&*backend)) {
+            drain_faulted = true;
+            worker_health.record_failure(format!(
+                "elastic LFM3 sidecar retirement stream drain failed: {err:#}"
+            ));
+            tracing::error!(
+                slot_id,
+                %err,
+                "elastic LFM3 sidecar failed to drain streams during retirement; marking slot faulted and retaining backend"
+            );
+        }
+    } else {
+        let reason = match schedule_result {
+            Err(err) => format!("elastic LFM3 sidecar stopped with error: {err:#}"),
+            Ok(()) => "elastic LFM3 sidecar graph drain faulted".into(),
+        };
+        stream_registry.mark_faulted(slot_id, reason);
+    }
+    retire_sidecar_backend(
+        backend,
+        library,
+        drain_faulted,
+        schedule_result.is_ok(),
+        None,
+    )
+}
+
 /// Boot an in-process LFM3 sidecar engine BEFORE the primary model loads so
 /// both share one CUDA context and the primary model's pre-weight VRAM sample
 /// automatically reflects LFM3's exact admitted footprint.
@@ -1103,13 +1157,23 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                 .into_iter()
                 .find(|sample| sample.device == boot.device)
                 .map(|sample| (sample.level.unwrap_or(sample.charged), sample.charged));
-            let accounting = sidecar_owner_accounting(
+            let mut accounting = sidecar_owner_accounting(
                 &admitted.plan,
                 &graph_policy,
                 boot.device,
                 sidecar_graph_resident,
                 Some("sidecar/lfm3".into()),
             );
+            // Static in-process sidecar (`ELASTIC_VMM=off`) allocates its weights, KV, workspace,
+            // and prewarmed graphs BEFORE the primary engine samples `"sampled baseline"`.
+            // Record those already-resident bytes so `reconcile` moves them out of `"sampled baseline"`
+            // into explicit named sidecar owners instead of double-counting them.
+            let prewarm_graph_bytes = sidecar_graph_resident.map(|(level, _)| level).unwrap_or(0);
+            accounting.pre_primary_baseline_bytes = accounting
+                .weights_bytes
+                .saturating_add(accounting.kv_bytes)
+                .saturating_add(accounting.workspace_bytes)
+                .saturating_add(prewarm_graph_bytes);
             let total_mib = accounting.total_bytes() / (1 << 20);
             tracing::info!(
                 model = %model_id,
@@ -1240,6 +1304,403 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
         health,
         _telemetry: telemetry_guard,
         watcher,
+    })
+}
+
+/// Prepare an elastic VMM in-process LFM3 sidecar plan purely on CPU (0 B physical GPU VRAM
+/// allocated!). Computes exact `sidecar_va["lfm3"]` fixed-offset slices, pinned host weight
+/// mirror bytes, and `SidecarSlotSpec`, returning an [`ElasticSidecarPlan`] that `serve-qwen4`
+/// binds to `NativeElasticVmmPool::reserve_sidecar` and spawns on its own independent OS thread.
+pub fn prepare_elastic_sidecar_plan(
+    spec: InProcessSidecarSpec,
+    elastic_cfg: crate::shared::elastic_vmm::ElasticVmmConfig,
+) -> Result<crate::shared::elastic_vmm::ElasticSidecarPlan> {
+    use crate::shared::elastic_vmm::{
+        BoundedSidecarThread, ElasticSidecarBinding, ElasticSidecarHandle, ElasticSidecarPlan,
+        SidecarPriority, SidecarSlotSpec,
+    };
+    use cuteafd_loader_lfm3::serving_capacity::lfm3_graphs;
+    use cuteafd_loader_placement::serving_capacity::peer_graph_host_hooks;
+
+    elastic_cfg.validate()?;
+    let (formats, prefill, decode_rows, max_context) = spec.validate_cpu()?;
+    ensure!(
+        formats.full.bms_layout().is_none(),
+        "ELASTIC_VMM=on LFM3 sidecar requires non-BMS full KV format (use fp8, bf16, i8, i8:i4, or i4)"
+    );
+    let unit_rows = usize::try_from(prefill.unit_rows)?;
+    let lanes = spec.max_sequences;
+    let pages = usize::try_from(spec.pool_tokens / 64)?;
+    let checkpoint = Checkpoint::open(&spec.snapshot)?;
+    let cfg = cuteafd_loader_lfm3::families::lfm3::Config::parse(&checkpoint)?;
+    let manifest = programs::manifest(&spec.manifest)?;
+    let inv = programs::inventory(&manifest, 1, formats)?;
+    let scratch = inv.scratch_bytes;
+    let weights_layout = super::weights::PinnedWeightMirror::plan_layout(&checkpoint, 0, 1)?;
+    let cache_layout = super::storage::CacheLayout::new(&cfg, formats, 1, unit_rows, pages, lanes)?;
+    let prefix_args = PrefixArgs::sidecar_device_only(lanes);
+    let mark_slots = prefix_args
+        .mark_rule_with_host(lanes, false)
+        .slots(cache_layout.mark_bytes);
+    let kv_paged_bytes = cuteafd_loader_lfm3::placement::families::lfm3::full_kv_backing(
+        cache_layout.page_bytes,
+        cache_layout.pages,
+    )?;
+    let kv_live_bytes = cache_layout.active;
+    let kv_marks_bytes = mark_slots
+        .checked_mul(cache_layout.mark_bytes)
+        .context("LFM3 elastic mark bytes overflow")?;
+    let ws_layout = cuteafd_loader_lfm3::families::lfm3::workspace::workspace_layout(
+        0,
+        1,
+        unit_rows,
+        max_context,
+        decode_rows,
+        formats,
+        scratch,
+    )?;
+    let logits_bytes = decode_rows
+        .checked_mul(128_000)
+        .and_then(|n| n.checked_mul(4))
+        .context("LFM3 elastic logits bytes overflow")?;
+    let slices = super::engine::ElasticArenaSlices::compute(
+        weights_layout.bytes(),
+        kv_paged_bytes,
+        kv_live_bytes,
+        kv_marks_bytes,
+        ws_layout.bytes(),
+        logits_bytes,
+        elastic_cfg.slab_bytes(),
+    )?;
+
+    let ceiling = crate::shared::context::checkpoint_context(
+        &spec.snapshot,
+        &spec.manifest,
+        "lfm3",
+        max_context,
+    )?;
+    let context = ContextLimit::resolve(ceiling as u64, Some(max_context as u64));
+    let launch = lfm3_graphs::Launch {
+        requested: crate::shared::decode_graph::DecodeGraphBuckets::Off.into(),
+        decode_graphs: spec.decode_graphs,
+        ranks: 1,
+        formats,
+        context: context.maximum,
+        prefill_rows: prefill.unit_rows,
+        decode_rows,
+        pool_tokens: Some(spec.pool_tokens),
+        peer_host_hooks: peer_graph_host_hooks(),
+    };
+    let selection = lfm3_graphs::select(&launch, &checkpoint.snapshot, &manifest)?;
+    let graph_policy = selection.reserves.clone();
+    let graphs_bytes: u64 = graph_policy.iter().map(|r| r.bytes).sum();
+    let host_mirror_bytes = weights_layout.bytes() as u64;
+
+    let slot_spec = SidecarSlotSpec {
+        slot_id: 0,
+        sidecar_id: "lfm3".into(),
+        priority: SidecarPriority::ActiveLlm,
+        slot_bytes: slices.slot_bytes,
+        active_weights_bytes: slices.active_weights_bytes,
+        active_kv_bytes: slices.active_kv_bytes,
+        active_workspace_bytes: slices.active_workspace_bytes,
+        static_graph_and_const_bytes: graphs_bytes,
+        graphs_bytes,
+        graphs_resident_bytes: None,
+        graph_namespace: Some("sidecar/lfm3".into()),
+        host_weights_mirror_bytes: host_mirror_bytes,
+        pool_tokens: spec.pool_tokens,
+        served_context: max_context,
+    };
+    let host_mirror = crate::shared::prefix::budget::SidecarHostMirror {
+        sidecar_id: "lfm3".into(),
+        bytes: host_mirror_bytes,
+    };
+    let device = spec.device;
+
+    let spawn = Box::new(move |binding: ElasticSidecarBinding| -> Result<ElasticSidecarHandle> {
+        let snapshot = spec.snapshot.clone();
+        let encoding = Arc::new(Lfm3Encoding::from_snapshot(&snapshot)?);
+        let eos = encoding.tokens().eos.clone();
+        let model_id = spec
+            .model_id
+            .clone()
+            .or_else(|| cuteafd_api::openai::snapshot_model_id(&snapshot))
+            .context("LFM3 sidecar snapshot without HF identity requires --sidecar-lfm3-model-id")?;
+        let mut profile = ModelProfile::new(model_id.clone(), ModelEncoding::Lfm3(encoding));
+        profile = profile.with_tokenizer(&snapshot)?;
+        let health = api::EngineHealth::new();
+        profile.engine_health = Some(health.witness());
+
+        let (queue, mut receiver) = tokio::sync::mpsc::channel::<NativeRequest>(
+            cuteafd_core::concurrency::queue_depth(lanes as u64) as usize,
+        );
+        let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+        let worker_stats = Arc::clone(&stats);
+        let totals = Arc::new(console::EngineTotals::new());
+        let worker_totals = Arc::clone(&totals);
+        let worker_health = health.clone();
+        let drain_faulted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_drain_faulted = Arc::clone(&drain_faulted);
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
+        let worker_stop_flag = Arc::clone(&stop_flag);
+        let worker_stop_notify = Arc::clone(&stop_notify);
+        let stop_flag_cb = Arc::clone(&stop_flag);
+        let stop_notify_cb = Arc::clone(&stop_notify);
+        let active_requests_handle = Arc::clone(&binding.active_requests);
+        let activity_seq_handle = Arc::clone(&binding.activity_seq);
+        let slot_id = binding.slot_id;
+        let sidecar_va_addr = binding.sidecar_va.ptr as usize;
+        let sidecar_va_bytes = binding.sidecar_va.bytes;
+        let sidecar_va_device_id = binding.sidecar_va.device_id;
+        let sidecar_va_flags = binding.sidecar_va.flags;
+        let binding_launch_gate = Arc::clone(&binding.launch_gate);
+        let binding_wake_tx = binding.wake_tx.clone();
+        let binding_stream_registry = binding.stream_registry.clone();
+        let binding_config = binding.config;
+        let binding_active_requests = Arc::clone(&binding.active_requests);
+        let binding_activity_seq = Arc::clone(&binding.activity_seq);
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        let boot = spec.clone();
+        let slices_worker = slices.clone();
+        let weights_layout_worker = weights_layout.clone();
+        let graph_policy_worker = graph_policy.clone();
+        let prefix_args_worker = prefix_args.clone();
+
+        let thread = BoundedSidecarThread::spawn(
+            slot_id,
+            move || {
+                stop_flag_cb.store(true, std::sync::atomic::Ordering::Release);
+                stop_notify_cb.notify_waiters();
+            },
+            move || {
+                // SAFETY: `sidecar_va` is an invariant CUDA virtual address reservation owned by
+                // the process's primary CUDA context on `sidecar_va_device_id`; passing its
+                // numeric address to this worker thread sharing that context is sound.
+                let sidecar_va = cuteafd_ffi::CuteafdDeviceBuffer {
+                    ptr: sidecar_va_addr as *mut std::ffi::c_void,
+                    bytes: sidecar_va_bytes,
+                    device_id: sidecar_va_device_id,
+                    flags: sidecar_va_flags,
+                };
+                let _console_guard = console::scope_sidecar(worker_totals);
+                let _health_guard = api::scope_engine_health(worker_health.clone());
+                let fault_health = worker_health.clone();
+                let fault_flag = worker_drain_faulted.clone();
+                let _drain_guard = crate::shared::decode_graph::scope_fatal_drain_policy(
+                    crate::shared::decode_graph::FatalDrainPolicy::FaultEngine(Arc::new(
+                        move |site, error| {
+                            fault_flag.store(true, std::sync::atomic::Ordering::Release);
+                            fault_health.record_failure(format!(
+                                "sidecar lfm3 elastic graph drain failed at {site}: {error:#}"
+                            ));
+                        },
+                    )),
+                );
+                let _graph_ns_guard =
+                    crate::shared::decode_graph::device::scope_device_namespace("sidecar/lfm3");
+
+                let mut ready = Some(ready_tx);
+                let result = (|| -> Result<()> {
+                    let checkpoint = Checkpoint::open(&boot.snapshot)?;
+                    let cfg = cuteafd_loader_lfm3::families::lfm3::Config::parse(&checkpoint)?;
+                    // SAFETY: library survives every engine, copy owner, mirror and stream on this thread.
+                    let library = Arc::new(unsafe { NativeLibrary::load(&boot.native_lib)? });
+                    library.cuda_set_device(boot.device)?;
+                    let manifest = programs::manifest(&boot.manifest)?;
+                    let programs = library.programs()?.with_manifest_value(manifest)?;
+
+                    // 1. Load LFM3 packed weights ONCE into pinned host RAM (`sidecar/lfm3/host-weights`).
+                    let mirror =
+                        super::weights::PinnedWeightMirror::load(&library, &checkpoint, 0, 1)?;
+                    tracing::info!(
+                        model = %model_id,
+                        device = boot.device,
+                        mirror_mib = mirror.bytes() / (1 << 20),
+                        slot_mib = slices_worker.slot_bytes / (1 << 20),
+                        "elastic LFM3 sidecar pinned host weight mirror loaded (0 B physical VRAM while Cold)"
+                    );
+
+                    // 2. Open elastic LFM3 engine bound to permanently invariant `sidecar_va["lfm3"]`
+                    // with ZERO GPU touches while Cold!
+                    let cap = super::engine::Capacity {
+                        pages,
+                        sequences: lanes,
+                        marks: mark_slots,
+                        rows: unit_rows,
+                        head_rows: decode_rows,
+                        context: max_context,
+                    };
+                    let mut engine = Engine::open_elastic_cold(
+                        &programs,
+                        &checkpoint,
+                        boot.device,
+                        formats,
+                        &cap,
+                        sidecar_va,
+                        &slices_worker,
+                        weights_layout_worker,
+                    )?;
+                    engine.enable_graphs(&graph_policy_worker)?;
+
+                    // 3. Dedicated H2D stream + register BOTH compute and H2D streams for bounded fence!
+                    let dev = crate::shared::memory::device::Device {
+                        library: &library,
+                        id: boot.device,
+                    };
+                    let h2d_stream = std::rc::Rc::new(
+                        crate::shared::memory::device::Stream::new(dev)?,
+                    );
+                    binding_stream_registry.register_streams(
+                        slot_id,
+                        &[engine.ranks[0].stream.raw, h2d_stream.raw],
+                    );
+
+                    let weights_va = cuteafd_ffi::CuteafdDeviceBuffer {
+                        ptr: (sidecar_va.ptr as usize + slices_worker.weights.start)
+                            as *mut std::ffi::c_void,
+                        bytes: slices_worker.weights.len(),
+                        ..sidecar_va
+                    };
+                    let controller = super::backend::ElasticLfm3Controller::new(
+                        slot_id,
+                        binding_launch_gate,
+                        binding_wake_tx,
+                        binding_config,
+                        binding_active_requests,
+                        binding_activity_seq,
+                        mirror,
+                        weights_va,
+                        h2d_stream,
+                        cfg,
+                        decode_rows,
+                        boot.decode_graphs,
+                        worker_stop_flag,
+                        worker_stop_notify,
+                    )?;
+
+                    let backend = std::mem::ManuallyDrop::new(
+                        Runtime::new(
+                            engine,
+                            decode_rows,
+                            max_context,
+                            None,
+                            crate::shared::prefill_packing::PackingMode::Unrestricted,
+                        )?
+                        .with_elastic_controller(controller),
+                    );
+
+                    let mut media =
+                        MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, lanes);
+                    let length = DraftLength::default();
+                    let schedule_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        scheduler::schedule_sidecar(
+                            &*backend,
+                            &boot.snapshot,
+                            &mut receiver,
+                            &worker_stats,
+                            lanes,
+                            scheduler::Drafts::None,
+                            length,
+                            eos,
+                            DecodeShareArgs { decode_share: 0.2 },
+                            &prefix_args_worker,
+                            LoopAbortArgs::default().config(),
+                            SelectPlacement::Device,
+                            &mut media,
+                            None,
+                            None,
+                            || {
+                                if let Some(tx) = ready.take() {
+                                    let _ = tx.send(Ok(()));
+                                }
+                                Ok(())
+                            },
+                        )
+                    }))
+                    .unwrap_or_else(|_| {
+                        worker_health.record_failure("elastic LFM3 sidecar scheduler panicked");
+                        Err(anyhow::anyhow!("elastic LFM3 sidecar scheduler panicked"))
+                    });
+                    let drain_faulted =
+                        worker_drain_faulted.load(std::sync::atomic::Ordering::Acquire);
+                    let retired = retire_elastic_sidecar_worker(
+                        &binding_stream_registry,
+                        slot_id,
+                        backend,
+                        Some(&library),
+                        &worker_health,
+                        &schedule_result,
+                        drain_faulted,
+                        |rt| rt.drain_elastic_streams_bounded(ELASTIC_RETIRE_DRAIN_TIMEOUT),
+                    );
+                    if retired {
+                        drop(programs);
+                        drop(library);
+                    }
+                    schedule_result
+                })();
+
+                if let Err(err) = result {
+                    if let Some(tx) = ready.take() {
+                        let _ = tx.send(Err(err));
+                    } else {
+                        let reason = format!("elastic LFM3 sidecar worker stopped: {err:#}");
+                        tracing::error!(%reason);
+                        worker_health.record_failure(reason);
+                    }
+                }
+            },
+        );
+
+        ready_rx
+            .recv()
+            .context("elastic LFM3 sidecar worker exited before readiness")??;
+
+        let limits = cuteafd_api::openai::NativeLimits::new(
+            u32::try_from(max_context).context("LFM3 sidecar context exceeds u32")?,
+            cuteafd_api::openai::DEFAULT_MAX_OUTPUT_TOKENS,
+        )?;
+        let totals_for_stats = Arc::clone(&totals);
+        let stats_extra: Arc<dyn Fn() -> serde_json::Value + Send + Sync> = Arc::new(move || {
+            serde_json::json!({
+                "totals": totals_for_stats.snapshot(),
+                "memory": crate::shared::memory_report::reconcile::sidecar_owners_snapshot("lfm3"),
+                "graph_cache": crate::shared::decode_graph::device::snapshots_for_namespace("sidecar/lfm3"),
+            })
+        });
+        let entry = cuteafd_api::sidecar::SidecarEntry::from_native_engine(
+            queue,
+            limits,
+            stats,
+            Duration::from_secs(25),
+            profile,
+            spec.aliases,
+            Some(snapshot),
+            Some(stats_extra),
+        );
+
+        Ok(ElasticSidecarHandle {
+            slot_id,
+            sidecar_id: "lfm3".into(),
+            entry,
+            health,
+            active_requests: active_requests_handle,
+            activity_seq: activity_seq_handle,
+            thread,
+        })
+    });
+
+    Ok(ElasticSidecarPlan {
+        slot_id: 0,
+        sidecar_id: "lfm3".into(),
+        priority: SidecarPriority::ActiveLlm,
+        device,
+        spec: slot_spec,
+        host_mirror,
+        spawn,
     })
 }
 
@@ -1696,5 +2157,103 @@ mod tests {
         assert!(spawn.contains("engine.warm_eager_step()?"));
         assert!(spawn.contains("scheduler::schedule_sidecar("));
         assert!(spawn.contains("retire_sidecar_backend("));
+
+        // 5. Verify elastic worker uses deadline-bounded retirement via `retire_elastic_sidecar_worker`
+        //    (draining streams before `retire_sidecar_backend` destroys them, never unbounded sync).
+        let elastic_spawn = src
+            .split_once("pub fn prepare_elastic_sidecar_plan")
+            .unwrap()
+            .1
+            .split_once("#[cfg(test)]")
+            .unwrap()
+            .0;
+        assert!(
+            elastic_spawn.contains("retire_elastic_sidecar_worker("),
+            "elastic worker must retire through deadline-bounded retire_elastic_sidecar_worker"
+        );
+        assert!(
+            elastic_spawn.contains("drain_elastic_streams_bounded(ELASTIC_RETIRE_DRAIN_TIMEOUT)"),
+            "elastic worker retirement drain must be deadline-bounded"
+        );
+        assert!(
+            !elastic_spawn.contains("drain_elastic_streams()"),
+            "elastic worker must not use unbounded stream synchronization on retirement"
+        );
+
+        // 6. Behavioral proof: retirement drain timeout marks slot Faulted, retains backend
+        //    (0 drops) and quarantines NativeLibrary rather than destroying live CUDA resources;
+        //    clean bounded drain retires cleanly and drops backend once.
+        {
+            use crate::shared::elastic_vmm::{
+                BoundedFenceResult, RealSidecarStreamFence, SidecarStreamFence, SidecarStreamRegistry,
+            };
+
+            // 6a. Retirement timeout -> slot Faulted, backend retained (0 drops), library quarantined.
+            let to_fixture =
+                cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+            let to_lib = Arc::new(to_fixture.load().unwrap());
+            let reg = SidecarStreamRegistry::new();
+            reg.register_streams(0, &[0x1234usize as *mut std::ffi::c_void]);
+            let health = api::EngineHealth::new();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let retired = retire_elastic_sidecar_worker(
+                &reg,
+                0,
+                std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&drops))),
+                Some(to_lib.as_ref()),
+                &health,
+                &Ok(()),
+                false,
+                |_| anyhow::bail!("LFM3 elastic retirement drain timed out after 500 ms"),
+            );
+            assert!(!retired, "retirement timeout must retain/leak-guard backend");
+            assert_eq!(drops.load(Ordering::SeqCst), 0, "backend must NOT be dropped on drain timeout");
+            assert!(to_lib.is_quarantined_after_failed_drain());
+            assert!(!health.is_healthy(), "worker health must record retirement drain timeout");
+            // Subsequent coordinator fence on the slot MUST fail closed (Faulted -> Error -> quarantine slabs)!
+            let mut fence = RealSidecarStreamFence::new(Arc::clone(&to_lib), 0, reg.clone());
+            let fence_res = fence.fence_sidecar(0, Duration::from_millis(50));
+            assert!(
+                matches!(fence_res, BoundedFenceResult::Error(ref msg) if msg.contains("faulted")),
+                "expected Faulted fence error after retirement timeout, got {fence_res:?}"
+            );
+            drop(fence);
+            drop(to_lib);
+            assert!(
+                to_fixture.resident().unwrap(),
+                "quarantined NativeLibrary must remain resident after retirement timeout"
+            );
+
+            // 6b. Clean bounded drain -> slot RetiredDrained, backend dropped cleanly, fence completes.
+            let ok_fixture =
+                cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests().unwrap();
+            let ok_lib = Arc::new(ok_fixture.load().unwrap());
+            let ok_reg = SidecarStreamRegistry::new();
+            ok_reg.register_streams(0, &[0x5678usize as *mut std::ffi::c_void]);
+            let ok_health = api::EngineHealth::new();
+            let ok_drops = Arc::new(AtomicUsize::new(0));
+            let retired_ok = retire_elastic_sidecar_worker(
+                &ok_reg,
+                0,
+                std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&ok_drops))),
+                Some(ok_lib.as_ref()),
+                &ok_health,
+                &Ok(()),
+                false,
+                |_| Ok(()),
+            );
+            assert!(retired_ok);
+            assert_eq!(ok_drops.load(Ordering::SeqCst), 1);
+            assert!(!ok_lib.is_quarantined_after_failed_drain());
+            assert!(ok_health.is_healthy());
+            let mut ok_fence = RealSidecarStreamFence::new(Arc::clone(&ok_lib), 0, ok_reg);
+            assert_eq!(
+                ok_fence.fence_sidecar(0, Duration::from_millis(50)),
+                BoundedFenceResult::Completed
+            );
+            drop(ok_fence);
+            drop(ok_lib);
+            assert!(!ok_fixture.resident().unwrap());
+        }
     }
 }

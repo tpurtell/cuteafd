@@ -1826,6 +1826,8 @@ pub struct Qwen4Engine<'a> {
     tap_spans: RefCell<Option<Vec<(usize, usize, usize)>>>,
     /// An MC compact view's trellis core (#610), bound after admission.
     compact: Option<compact::CompactCore<'a>>,
+    /// Opt-in elastic VMM KV plane pool & coordinator (`None` when `ELASTIC_VMM=off`).
+    elastic_vmm: Option<super::elastic::Qwen4ElasticVmmState<'a>>,
 }
 
 /// What a graph holds of its segment's layer. Only the head split cuts a layer into parts.
@@ -2021,10 +2023,19 @@ impl<'a> Qwen4Engine<'a> {
         ple: Option<super::ple::PleTable<'a>>, stream: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize,
         prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize, kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
+        Self::new_with_decode_rows_elastic(library, programs, cfg, weights, ple, stream, max_context, prefill_rows, prefill_shape, pages, slots, decode_rows, kv_format, embedding, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_decode_rows_elastic(library: &'a NativeLibrary, programs: &'a Programs<'a>, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
+        ple: Option<super::ple::PleTable<'a>>, stream: Rc<crate::shared::memory::device::Stream<'a>>, max_context: usize, prefill_rows: usize,
+        prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
+        pages: usize, slots: usize, decode_rows: usize, kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>,
+        elastic: Option<super::elastic::Qwen4ElasticSetup>) -> Result<Self> {
         let device = Device { library, id: library.cuda_get_device()? };
         let owners = vec![0; weights.layers.len()];
-        Self::new_placed_with_decode_rows(library, cfg, weights, ple, &owners, &[(device, programs, stream)],
-            max_context, prefill_rows, prefill_shape, pages, slots, decode_rows, kv_format, embedding)
+        Self::new_placed_with_decode_rows_elastic(library, cfg, weights, ple, &owners, &[(device, programs, stream)],
+            max_context, prefill_rows, prefill_shape, pages, slots, decode_rows, kv_format, embedding, elastic)
     }
 
     /// Whole-width attention owners; head, embedding and MTP remain on rank zero.
@@ -2035,8 +2046,8 @@ impl<'a> Qwen4Engine<'a> {
         ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
         prefill_rows: usize, pages: usize, slots: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
-        Self::new_placed_with_decode_rows(library, cfg, weights, ple, owners, ranks, max_context, prefill_rows,
-            None, pages, slots, DECODE_ROWS, kv_format, embedding)
+        Self::new_placed_with_decode_rows_elastic(library, cfg, weights, ple, owners, ranks, max_context, prefill_rows,
+            None, pages, slots, DECODE_ROWS, kv_format, embedding, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2046,13 +2057,27 @@ impl<'a> Qwen4Engine<'a> {
         prefill_rows: usize, prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
+        Self::new_placed_with_decode_rows_elastic(
+            library, cfg, weights, ple, owners, ranks, max_context, prefill_rows, prefill_shape,
+            pages, slots, decode_rows, kv_format, embedding, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_placed_with_decode_rows_elastic(library: &'a NativeLibrary, cfg: Qwen4Config, weights: Qwen4Weights<'a>,
+        ple: Option<super::ple::PleTable<'a>>, owners: &[usize],
+        ranks: &[(Device<'a>, &'a Programs<'a>, Rc<crate::shared::memory::device::Stream<'a>>)], max_context: usize,
+        prefill_rows: usize, prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
+        pages: usize, slots: usize, decode_rows: usize,
+        kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>,
+        elastic: Option<super::elastic::Qwen4ElasticSetup>) -> Result<Self> {
         let allow_rotated_i4mr = cfg.architecture == Qwen4Architecture::Moe
             && cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
                 ranks.len(), 0, kv_format,
             );
         Self::new_placed_with_decode_rows_inner(
             library, cfg, weights, ple, owners, ranks, max_context, prefill_rows, prefill_shape,
-            pages, slots, decode_rows, kv_format, embedding, allow_rotated_i4mr,
+            pages, slots, decode_rows, kv_format, embedding, allow_rotated_i4mr, elastic,
         )
     }
 
@@ -2070,7 +2095,7 @@ impl<'a> Qwen4Engine<'a> {
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>) -> Result<Self> {
         Self::new_placed_with_decode_rows_inner(
             library, cfg, weights, ple, owners, ranks, max_context, prefill_rows, prefill_shape,
-            pages, slots, decode_rows, kv_format, embedding, true,
+            pages, slots, decode_rows, kv_format, embedding, true, None,
         )
     }
 
@@ -2081,7 +2106,7 @@ impl<'a> Qwen4Engine<'a> {
         prefill_rows: usize, prefill_shape: Option<cuteafd_loader_placement::serving_capacity::PrefillShape>,
         pages: usize, slots: usize, decode_rows: usize,
         kv_format: cuteafd_core::GqaRowServingLayout, embedding: TokenEmbedding<'a>,
-        allow_rotated_i4mr: bool) -> Result<Self> {
+        allow_rotated_i4mr: bool, elastic: Option<super::elastic::Qwen4ElasticSetup>) -> Result<Self> {
         let rotated_i4mr = allow_rotated_i4mr && kv_format == cuteafd_core::GqaRowServingLayout::I4mr;
         if kv_format.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) && !rotated_i4mr {
             cuteafd_core::require_p3d_row_serving(cfg.family_id(), kv_format, None)?;
@@ -2149,8 +2174,172 @@ impl<'a> Qwen4Engine<'a> {
             Ok(allocation)
         };
         // Whole allocation units: four record pages and one pool page each.
-        let pages = pages.max(1).next_multiple_of(UNIT_PAGES);
-        let pool_pages = pages / UNIT_PAGES;
+        let mut pages = pages.max(1).next_multiple_of(UNIT_PAGES);
+        let mut pool_pages = pages / UNIT_PAGES;
+        let mut max_context = max_context;
+        let mut elastic_vmm: Option<super::elastic::Qwen4ElasticVmmState<'a>> = None;
+        let mut elastic_kv_iter: Option<std::vec::IntoIter<cuteafd_ffi::CuteafdDeviceBuffer>> = None;
+        let mut elastic_device_id: Option<i32> = None;
+        if let Some(setup) = elastic.as_ref().filter(|s| s.config.enabled) {
+            ensure!(
+                half.is_none(),
+                "ELASTIC_VMM=on refuses head-split TP2 on Qwen4; use 1x RTX or whole-layer placement"
+            );
+            let elastic_owner = 0usize;
+            let elastic_dev = ranks[elastic_owner].0;
+            let n_elastic_planes = weights
+                .layers
+                .iter()
+                .enumerate()
+                .filter(|(global, layer)| {
+                    owners[*global] == elastic_owner
+                        && !layer.half
+                        && layer.attention == Qwen4Attention::Full
+                })
+                .count();
+            let orig_pages = pages;
+            let orig_pool_pages = pool_pages;
+            let static_sidecar_reserve =
+                usize::try_from(crate::shared::elastic_vmm::registered_static_sidecar_reserve_bytes())
+                    .context("elastic static sidecar reserve overflow")?;
+            let eager_blas_extra = if crate::shared::memory_report::reconcile::device_needs_eager_blas_reserve(
+                elastic_owner,
+                elastic_dev.id,
+            ) {
+                super::elastic::elastic_eager_blas_extra_bytes()
+            } else {
+                0
+            };
+            let geom = super::elastic::align_elastic_plane_geometry(
+                pages,
+                kv_width.page,
+                n_elastic_planes,
+                setup.config.slab_bytes(),
+                static_sidecar_reserve.saturating_add(eager_blas_extra),
+            )?;
+            pages = geom.effective_pages;
+            pool_pages = geom.effective_pool_pages;
+            max_context = max_context.min(pages * PAGE_ROWS);
+            // Keep memory reconciliation exact to the byte after trimming planes to slab_bytes
+            // (+ sidecar static graph reserve + EAGER BLAS reserve when CUDA_MODULE_LOADING=EAGER).
+            let (orig_rec, orig_pool) = record_arena_bytes(orig_pages, orig_pool_pages, kv_width.page)?;
+            let (_, aligned_pool) = record_arena_bytes(pages, pool_pages, kv_width.page)?;
+            let mut orig_total = n_elastic_planes * (orig_rec + orig_pool);
+            let mut aligned_total = n_elastic_planes * (geom.plane_bytes + aligned_pool);
+            if weights.mtp.is_some() {
+                let (omr, omp) = record_arena_bytes(orig_pages, orig_pool_pages, mtp_kv_width.page)?;
+                let (amr, amp) = record_arena_bytes(pages, pool_pages, mtp_kv_width.page)?;
+                orig_total += omr + omp;
+                aligned_total += amr + amp;
+            }
+            let kv_delta = (aligned_total as i64) - (orig_total as i64);
+            crate::shared::memory_report::reconcile::adjust_elastic_primary_kv_bytes(
+                elastic_owner,
+                kv_delta,
+            );
+            if eager_blas_extra > 0 {
+                crate::shared::memory_report::reconcile::add_elastic_named_reserve(
+                    elastic_owner,
+                    crate::shared::memory_report::reconcile::EAGER_BLAS_INIT_RESERVE_NAME,
+                    eager_blas_extra as u64,
+                );
+            }
+            let primary_fence_streams = vec![ranks[elastic_owner].2.raw];
+            let (state, kv_bufs) = super::elastic::Qwen4ElasticVmmState::new(
+                setup,
+                elastic_dev,
+                cfg.family_id(),
+                n_elastic_planes,
+                geom,
+                primary_fence_streams,
+            )?;
+            elastic_vmm = Some(state);
+            elastic_kv_iter = Some(kv_bufs.into_iter());
+            elastic_device_id = Some(elastic_dev.id);
+        } else {
+            // Static in-process sidecars (e.g. `SIDECAR_LFM3=... ELASTIC_VMM=off`) also run the
+            // coordinator under `CUDA_MODULE_LOADING=EAGER`. Pure-CuTe sidecars like LFM3 do not
+            // initialize cuBLAS before primary baseline sampling, so primary Qwen4 pays the ~244 MiB
+            // SM120 EAGER cuBLAS/cuBLASLt module delta above the 2 MiB LAZY allowance. Trim primary
+            // KV cleanly and record the exact named reserve so `memory_reconciliation` stays exact.
+            let raw_eager_blas_extra = super::elastic::elastic_eager_blas_extra_bytes();
+            if raw_eager_blas_extra > 0 {
+                let need_ranks: Vec<usize> = ranks
+                    .iter()
+                    .enumerate()
+                    .filter(|(owner, (dev, _, _))| {
+                        crate::shared::memory_report::reconcile::device_needs_eager_blas_reserve(
+                            *owner,
+                            dev.id,
+                        )
+                    })
+                    .map(|(owner, _)| owner)
+                    .collect();
+                if !need_ranks.is_empty() {
+                    let rank_planes: Vec<(usize, usize, bool)> = (0..ranks.len())
+                        .map(|owner| {
+                            let n_full = weights
+                                .layers
+                                .iter()
+                                .enumerate()
+                                .map(|(global, layer)| (owners[global], layer))
+                                .chain(weights.peer_layers.iter().map(|layer| (1usize, layer)))
+                                .filter(|(layer_owner, layer)| {
+                                    *layer_owner == owner && layer.attention == Qwen4Attention::Full
+                                })
+                                .count();
+                            let has_mtp = owner == 0 && weights.mtp.is_some();
+                            (owner, n_full, has_mtp)
+                        })
+                        .collect();
+                    let orig_pages = pages;
+                    let orig_pool_pages = pool_pages;
+                    let trimmed_pages = super::elastic::trim_static_eager_blas_pages(
+                        pages,
+                        kv_width.page,
+                        mtp_kv_width.page,
+                        PAGE_ROWS * INDEX_DIM_BYTES,
+                        &rank_planes,
+                        &need_ranks,
+                        raw_eager_blas_extra,
+                    )?;
+                    if trimmed_pages < orig_pages {
+                        pages = trimmed_pages;
+                        pool_pages = pages / UNIT_PAGES;
+                        max_context = max_context.min(pages * PAGE_ROWS);
+                        let (orig_rec, orig_pool) =
+                            record_arena_bytes(orig_pages, orig_pool_pages, kv_width.page)?;
+                        let (new_rec, new_pool) =
+                            record_arena_bytes(pages, pool_pages, kv_width.page)?;
+                        let (orig_mtp_rec, orig_mtp_pool) =
+                            record_arena_bytes(orig_pages, orig_pool_pages, mtp_kv_width.page)?;
+                        let (new_mtp_rec, new_mtp_pool) =
+                            record_arena_bytes(pages, pool_pages, mtp_kv_width.page)?;
+                        for &(owner, n_full, has_mtp) in &rank_planes {
+                            let mut orig_total = n_full * (orig_rec + orig_pool);
+                            let mut new_total = n_full * (new_rec + new_pool);
+                            if has_mtp {
+                                orig_total += orig_mtp_rec + orig_mtp_pool;
+                                new_total += new_mtp_rec + new_mtp_pool;
+                            }
+                            let kv_delta = (new_total as i64) - (orig_total as i64);
+                            crate::shared::memory_report::reconcile::adjust_elastic_primary_kv_bytes(
+                                owner,
+                                kv_delta,
+                            );
+                        }
+                    }
+                    for owner in need_ranks {
+                        crate::shared::memory_report::reconcile::add_elastic_named_reserve(
+                            owner,
+                            crate::shared::memory_report::reconcile::EAGER_BLAS_INIT_RESERVE_NAME,
+                            raw_eager_blas_extra as u64,
+                        );
+                    }
+                }
+            }
+        }
+
         let (mut kv, mut index) = (Vec::new(), Vec::new());
         let mut full_layers = vec![0usize; ranks.len()];
         for (global, owner, layer) in weights.layers.iter().enumerate().map(|(global, layer)| (global, owners[global], layer))
@@ -2161,9 +2350,35 @@ impl<'a> Qwen4Engine<'a> {
             match layer.attention {
                 Qwen4Attention::Full => {
                     let (records, pooled) = record_arena_bytes(pages, pool_pages, kv_width.page)?;
-                    let arena = zeroed(records + pooled, Tag::kv("qwen4/kv-arena"))?;
-                    kv.push(Some(Rc::new(Allocation::view(&arena, 0, records)?)));
-                    index.push(Some((Rc::new(Allocation::view(&arena, records, pooled)?), full_layers[owner])));
+                    if elastic_device_id == Some(device.id) && owner == 0 && !layer.half {
+                        // ELASTIC_VMM=on: uniform full-attention KV record planes backed by
+                        // 16 MiB-aligned NativeElasticVmmPool planes; small static pooled keys
+                        // stay in their own separate non-elastic allocation.
+                        let vmm_buf = elastic_kv_iter
+                            .as_mut()
+                            .and_then(Iterator::next)
+                            .context("Qwen4 elastic VMM plane count mismatch")?;
+                        ensure!(
+                            vmm_buf.bytes >= records,
+                            "Qwen4 elastic VMM plane ({} B) smaller than required records ({records} B)",
+                            vmm_buf.bytes
+                        );
+                        // Expose an exact `records`-byte view over the 16 MiB-aligned VMM backing so
+                        // BMS formats (`i4m`, `i4mr`) see exact `pages * kv_width.page` pool bytes.
+                        // SAFETY: `Qwen4Engine` declares `kv` before `elastic_vmm`, so every `vmm_alloc`
+                        // view drops before `Qwen4ElasticVmmState` / `NativeElasticVmmPool` is destroyed;
+                        // primary KV VAs remain mapped at all times (either to physical KV slabs or to
+                        // `dummy_zero_handle`) and live page tables never reference withheld/lent slabs.
+                        let vmm_alloc = Rc::new(unsafe { Allocation::borrowed_external(device, vmm_buf)? });
+                        kv.push(Some(Rc::new(Allocation::view(&vmm_alloc, 0, records)?)));
+                        let pooled_alloc = zeroed(pooled, Tag::kv("qwen4/kv-pooled-keys"))?;
+                        index.push(Some((pooled_alloc, full_layers[owner])));
+                    } else {
+                        // ELASTIC_VMM=off (default): zero change!
+                        let arena = zeroed(records + pooled, Tag::kv("qwen4/kv-arena"))?;
+                        kv.push(Some(Rc::new(Allocation::view(&arena, 0, records)?)));
+                        index.push(Some((Rc::new(Allocation::view(&arena, records, pooled)?), full_layers[owner])));
+                    }
                     full_layers[owner] += 1;
                 }
                 Qwen4Attention::Gdn => {
@@ -2252,6 +2467,7 @@ impl<'a> Qwen4Engine<'a> {
             decode_rows,
             mtp_drafts,
             dflash: std::cell::OnceCell::new(), tap_spans: RefCell::new(None), compact: None,
+            elastic_vmm,
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)? })
     }
 
@@ -2626,13 +2842,42 @@ impl<'a> Qwen4Engine<'a> {
     /// Admit all still-lazy host consumers, including a frozen serving cache quota.
     pub(super) fn admit_host_memory(&mut self, args: &super::EngineArgs) -> Result<()> {
         ensure!(!self.host_memory_admitted, "Qwen host memory was already admitted");
+        let sidecar_mirrors = if self.elastic_vmm.is_some() {
+            crate::shared::elastic_vmm::registered_sidecar_host_mirrors()
+        } else {
+            Vec::new()
+        };
         let (config, scoring, headroom) = match &args.planner_host_prefix {
             Some((prefix, lanes)) => {
                 let prefix = prefix.with_scoring(self.decode_rows,
                     self.prefill_rows, self.cfg.vocab_size)?;
                 let layout = super::prefix::Qwen4Prefix::geometry(self)?;
-                (prefix.resolve_host_config(layout, self.max_context, *lanes)?, prefix.scoring_host_bytes,
-                    prefix.host_cache_headroom_bytes)
+                let mut cfg = prefix.resolve_host_config(layout, self.max_context, *lanes)?;
+                if !sidecar_mirrors.is_empty() {
+                    let mem = crate::shared::prefix::budget::host_memory()?;
+                    let chunk = cfg.as_ref().map_or(256u64 << 20, |c| c.chunk_bytes);
+                    let explicit = match prefix.host_cache_bytes {
+                        crate::shared::prefix::HostBudget::Bytes(b) => Some(b),
+                        crate::shared::prefix::HostBudget::Auto => None,
+                    };
+                    let (admitted_prefix, _) = crate::shared::prefix::budget::resolve_bytes_with_sidecar_mirrors(
+                        layout,
+                        explicit,
+                        *lanes,
+                        self.max_context,
+                        chunk,
+                        mem,
+                        &sidecar_mirrors,
+                        prefix.host_cache_headroom_bytes,
+                    )?;
+                    if let Some(c) = &mut cfg {
+                        c.bytes = c.bytes.min(admitted_prefix);
+                        if c.bytes == 0 {
+                            cfg = None;
+                        }
+                    }
+                }
+                (cfg, prefix.scoring_host_bytes, prefix.host_cache_headroom_bytes)
             }
             None => (None, cuteafd_core::memory_layout::host_logits_bytes(
                 self.decode_rows as u64,
@@ -2651,11 +2896,30 @@ impl<'a> Qwen4Engine<'a> {
         match &self.admitted_host {
             // The recipe charged every host owner against one host sample before
             // allocation; check the actual owners fit what it admitted.
-            Some(host) => self.validate_admitted_host(host, &tables, config.as_ref().map_or(0, |c| c.bytes))?,
+            Some(host) => {
+                self.validate_admitted_host(host, &tables, config.as_ref().map_or(0, |c| c.bytes))?;
+                if !sidecar_mirrors.is_empty() {
+                    let _ = crate::shared::prefix::budget::admit_with_sidecar_mirrors(
+                        config.as_ref().map_or(0, |c| c.bytes),
+                        &sidecar_mirrors,
+                        scoring,
+                        headroom,
+                    )?;
+                }
+            }
             None => {
-                let views: Vec<_> = tables.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect();
-                crate::shared::memory::budget::admit_host_memory(config.as_ref().map_or(0, |c| c.bytes),
-                    &views, scoring, headroom)?;
+                if !sidecar_mirrors.is_empty() {
+                    let _ = crate::shared::prefix::budget::admit_with_sidecar_mirrors(
+                        config.as_ref().map_or(0, |c| c.bytes),
+                        &sidecar_mirrors,
+                        scoring,
+                        headroom,
+                    )?;
+                } else {
+                    let views: Vec<_> = tables.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect();
+                    crate::shared::memory::budget::admit_host_memory(config.as_ref().map_or(0, |c| c.bytes),
+                        &views, scoring, headroom)?;
+                }
             }
         }
         self.host_prefix_config = config;
@@ -3035,6 +3299,22 @@ impl<'a> Qwen4Engine<'a> {
     pub fn state_stream(&self, device: i32) -> Result<*mut c_void> {
         self.gdn_banks.iter().find(|bank| bank.device.id == device)
             .map(|bank| bank.stream).context("Qwen snapshot device without an execution stream")
+    }
+
+    pub fn elastic_vmm(&self) -> Option<&super::elastic::Qwen4ElasticVmmState<'a>> {
+        self.elastic_vmm.as_ref()
+    }
+
+    fn check_elastic_page_tables(
+        &self,
+        page_table: &[i32],
+        pool_table: &[i32],
+        is_decode: bool,
+    ) -> Result<Option<(Vec<i32>, Vec<i32>)>> {
+        match &self.elastic_vmm {
+            Some(state) => state.check_launch_page_tables(page_table, pool_table, is_decode),
+            None => Ok(None),
+        }
     }
 
     pub fn require_live(&self) -> Result<()> {
@@ -4005,6 +4285,10 @@ impl<'a> Qwen4Engine<'a> {
                 pages.extend_from_slice(&s.placement.pages);
                 pools.extend_from_slice(&s.placement.pool_pages);
             }
+            if let Some((patched_pages, patched_pools)) = self.check_elastic_page_tables(&pages, &pools, false)? {
+                pages = patched_pages;
+                pools = patched_pools;
+            }
             // Only the borrowed owners stage the page IDs. If the previous
             // sources have not retired, fail this pack before touching state,
             // PLE or Spark. A first successful upload can still be in flight.
@@ -4424,8 +4708,13 @@ impl<'a> Qwen4Engine<'a> {
         self.stage_table(w, &w.seq_first, &tables.seq_first)?;
         self.stage_table(w, &w.pool_slots, &tables.pool_slots)?;
         if !decode { self.stage_table(w, &w.index_metadata, &tables.cache_lengths)?; }
-        self.stage_table(w, &w.page_table, &tables.page_table)?;
-        self.stage_table(w, &w.pool_table, &tables.pool_table)?;
+        let patched_tables = self.check_elastic_page_tables(&tables.page_table, &tables.pool_table, decode)?;
+        let (page_table_slice, pool_table_slice) = match &patched_tables {
+            Some((p, q)) => (p.as_slice(), q.as_slice()),
+            None => (tables.page_table.as_slice(), tables.pool_table.as_slice()),
+        };
+        self.stage_table(w, &w.page_table, page_table_slice)?;
+        self.stage_table(w, &w.pool_table, pool_table_slice)?;
         self.stage_bms_slots(self.active_owner.get(), &tables, None)?;
         self.stage_table(w, &w.hidden_rows, &hidden_rows)?;
         match tokens {
@@ -4724,8 +5013,13 @@ impl<'a> Qwen4Engine<'a> {
         } else if !tables.decode {
             planes.push((w.index_metadata.buffer, bytes_of(&tables.cache_lengths)));
         }
-        planes.push((w.page_table.buffer, bytes_of(&tables.page_table)));
-        planes.push((w.pool_table.buffer, bytes_of(&tables.pool_table)));
+        let patched_tables = self.check_elastic_page_tables(&tables.page_table, &tables.pool_table, tables.decode)?;
+        let (page_table_slice, pool_table_slice) = match &patched_tables {
+            Some((p, q)) => (p.as_slice(), q.as_slice()),
+            None => (tables.page_table.as_slice(), tables.pool_table.as_slice()),
+        };
+        planes.push((w.page_table.buffer, bytes_of(page_table_slice)));
+        planes.push((w.pool_table.buffer, bytes_of(pool_table_slice)));
         if self.ple.as_ref().map(|p| p.mapped()).is_none() {
             planes.push((w.ple_ids.buffer, bytes_of(&tables.ple_ids)));
         }

@@ -1269,7 +1269,7 @@ release_known_key() {
     SPECULATOR|SPECULATOR_MODEL_ID|SPECULATOR_MODEL_REVISION|SPECULATOR_DEPTH|DRAFT_LENGTH|SPECULATOR_FP8|SPECULATION_TRACE|TP2_DFLASH) return 0 ;;
     DRAFT_POLICY) return 0 ;;
     CUDA_MODULE_LOADING) return 0 ;; # V4.1 and GLM Flash coordinator CUDA module loading (LAZY or EAGER).
-    MAPPED_SCALE_PRELOAD_GIB|ENGRAM_WARM|ENGRAM_PLACEMENT|ENGRAM_MODEL_ID|ENGRAM_MODEL_REVISION|PREFIX_CACHE_MARK_MIB|PREFIX_POINT_BOUNDARIES|API_KEY_FILE|ENABLE_BENCH|CONSOLE_ASSETS|USAGE|EXPERT_USAGE|GATEWAY|SIDECAR_DEVICE|SIDECAR_LFM3|SIDECAR_LFM3_REVISION|SIDECAR_LFM3_POOL_TOKENS|SIDECAR_LFM3_MAX_CONCURRENT|SIDECAR_LFM3_PREFILL_CHUNK|SIDECAR_LFM3_GPU|SIDECAR_LFM3_ALIAS|SIDECAR_ASR|SIDECAR_ASR_REVISION|SIDECAR_ASR_POOL_TOKENS|SIDECAR_ASR_MAX_NEW_TOKENS|SIDECAR_ASR_GPU|SIDECAR_ASR_ALIAS|SIDECAR_TTS|SIDECAR_TTS_REVISION|SIDECAR_TTS_GPU|SIDECAR_TTS_DEFAULT_VOICE|SIDECAR_TTS_ALIAS) return 0 ;;
+    MAPPED_SCALE_PRELOAD_GIB|ENGRAM_WARM|ENGRAM_PLACEMENT|ENGRAM_MODEL_ID|ENGRAM_MODEL_REVISION|PREFIX_CACHE_MARK_MIB|PREFIX_POINT_BOUNDARIES|API_KEY_FILE|ENABLE_BENCH|CONSOLE_ASSETS|USAGE|EXPERT_USAGE|GATEWAY|SIDECAR_DEVICE|SIDECAR_LFM3|SIDECAR_LFM3_REVISION|SIDECAR_LFM3_POOL_TOKENS|SIDECAR_LFM3_MAX_CONCURRENT|SIDECAR_LFM3_PREFILL_CHUNK|SIDECAR_LFM3_GPU|SIDECAR_LFM3_ALIAS|SIDECAR_ASR|SIDECAR_ASR_REVISION|SIDECAR_ASR_POOL_TOKENS|SIDECAR_ASR_MAX_NEW_TOKENS|SIDECAR_ASR_GPU|SIDECAR_ASR_ALIAS|SIDECAR_TTS|SIDECAR_TTS_REVISION|SIDECAR_TTS_GPU|SIDECAR_TTS_DEFAULT_VOICE|SIDECAR_TTS_ALIAS|ELASTIC_VMM|ELASTIC_VMM_SLAB_MIB|SIDECAR_PREFIX_FLOOR|SIDECAR_STAGE_TIMEOUT_MS|ELASTIC_VMM_MIN_DWELL_MS|ELASTIC_VMM_IDLE_EVICT_MS) return 0 ;;
     GLM5_FLASH_KDA_FP8|GLM5_FLASH_FP8_HEAD|GLM5_FLASH_KDA_SPLIT|GLM5_FLASH_PREFILL_LANES|GLM5_FLASH_PREFILL_LANE_ROWS|GLM5_FLASH_EXL3_WORKER_PATH|GLM5_FLASH_EXL3_ROUTE_DUMP|GLM5_FLASH_EXL3_ROUTE_DUMP_CALLS|GLM5_FLASH_INDEX_CACHE) return 0 ;;
     MIMO_PREFIX_DRAFT|MIMO_PREFILL_CHUNK_S|MIMO_SNAPSHOT_WAIT|QWEN4_MOE_PREFIX_DRAFT) return 0 ;;
     MIMO_WEIGHT_POLICY|MIMO_FP8_HEAD|MIMO_FP8_O_PROJ|QWEN_FP8_DECODE|QWEN_FP8_HEAD|POOL_TOKENS|PREFIX_PARTIAL|MLA_KV_CACHE|GQA_KV_CACHE|SWA_KV_CACHE|DECODE_GRAPHS|DECODE_GRAPH_BUCKETS|EXPERT_INPUT|DECODE_SHARE|L2_PREFETCH|FP8_SCALES|DRAFT_CONTEXT_WINDOW|DRAFT_CONTEXT_SLOTS|DRAFT_SEQUENCES|DRAFT_KV_CACHE|SERVED_MODEL_ID|COORDINATOR_GPUS|COORDINATOR_SPLIT|INSTANCE|WIP_INSTANCE|WIP_ROOT|FP8_PREFILL|SPARK_INTAKE|CONSOLE_TEXT|THERMAL|EXPERT_BACKEND) return 0 ;;
@@ -1652,6 +1652,32 @@ release_validate_sidecar_tts_values() {
     release_die "SIDECAR_TTS_ALIAS must not contain whitespace"
 }
 
+# Shared bounded numeric & syntax validation for ELASTIC_VMM* keys (#1290 Track 5).
+# Caps decimal digit counts BEFORE Bash arithmetic so oversized values cannot
+# wrap mod 2^64 into an accepted range.
+release_validate_elastic_vmm_values() {
+  local enabled="$1" slab_mib="$2" prefix_floor="$3" stage_timeout_ms="$4" min_dwell_ms="$5" idle_evict_ms="$6"
+  [[ -z "$enabled" || "$enabled" == off || "$enabled" == on ]] ||
+    release_die "ELASTIC_VMM must be off or on"
+  [[ -z "$slab_mib" || ( "$slab_mib" =~ ^[1-9][0-9]{0,5}$ && slab_mib -ge 16 && $((slab_mib % 16)) -eq 0 ) ]] ||
+    release_die "ELASTIC_VMM_SLAB_MIB must be a multiple of 16 MiB (>= 16)"
+  if [[ -n "$prefix_floor" ]]; then
+    [[ "$prefix_floor" =~ ^0\.[0-9]{1,6}$ ]] ||
+      release_die "SIDECAR_PREFIX_FLOOR must be a decimal fraction in 0.05..0.80"
+    local frac="${prefix_floor#0.}"
+    while ((${#frac} < 6)); do frac="${frac}0"; done
+    local scaled=$((10#$frac))
+    ((scaled >= 50000 && scaled <= 800000)) ||
+      release_die "SIDECAR_PREFIX_FLOOR must be a decimal fraction in 0.05..0.80"
+  fi
+  [[ -z "$stage_timeout_ms" || ( "$stage_timeout_ms" =~ ^[1-9][0-9]{0,5}$ && stage_timeout_ms -ge 50 && stage_timeout_ms -le 30000 ) ]] ||
+    release_die "SIDECAR_STAGE_TIMEOUT_MS must be in 50..30000 ms"
+  [[ -z "$min_dwell_ms" || ( "$min_dwell_ms" =~ ^[1-9][0-9]{0,6}$ && min_dwell_ms -ge 500 && min_dwell_ms -le 300000 ) ]] ||
+    release_die "ELASTIC_VMM_MIN_DWELL_MS must be in 500..300000 ms"
+  [[ -z "$idle_evict_ms" || "$idle_evict_ms" == 0 || ( "$idle_evict_ms" =~ ^[1-9][0-9]{0,11}$ && idle_evict_ms -ge 1000 ) ]] ||
+    release_die "ELASTIC_VMM_IDLE_EVICT_MS must be 0 (hold) or >= 1000 ms"
+}
+
 release_load_config() {
   local config="$1"
   local mode="${2:-launch}"
@@ -1704,6 +1730,12 @@ release_load_config() {
   SIDECAR_TTS_GPU=
   SIDECAR_TTS_DEFAULT_VOICE=
   SIDECAR_TTS_ALIAS=
+  ELASTIC_VMM=
+  ELASTIC_VMM_SLAB_MIB=
+  SIDECAR_PREFIX_FLOOR=
+  SIDECAR_STAGE_TIMEOUT_MS=
+  ELASTIC_VMM_MIN_DWELL_MS=
+  ELASTIC_VMM_IDLE_EVICT_MS=
   MAX_CONTEXT_TOKENS=auto
   MAX_OUTPUT_TOKENS=131072
   KV_DECODE_RESERVE_CHUNK=
@@ -2011,6 +2043,9 @@ release_load_config() {
   release_validate_sidecar_tts_values \
     "$SIDECAR_TTS_REVISION" "$SIDECAR_TTS_GPU" \
     "$SIDECAR_TTS_DEFAULT_VOICE" "$SIDECAR_TTS_ALIAS"
+  release_validate_elastic_vmm_values \
+    "$ELASTIC_VMM" "$ELASTIC_VMM_SLAB_MIB" "$SIDECAR_PREFIX_FLOOR" \
+    "$SIDECAR_STAGE_TIMEOUT_MS" "$ELASTIC_VMM_MIN_DWELL_MS" "$ELASTIC_VMM_IDLE_EVICT_MS"
   [[ -z "$DRAFT_LENGTH" || "$DRAFT_LENGTH" =~ ^[1-9][0-9]*$ ]] ||
     release_die "DRAFT_LENGTH must be a positive integer"
   if [[ "$mode" == stop ]]; then

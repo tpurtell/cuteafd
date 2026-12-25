@@ -55,6 +55,9 @@ pub struct Chat {
     pub probe: Option<ProbeRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raw_choices: Vec<Value>,
+    /// Canonical served model ID reported by the SSE response stream, when present.
+    #[serde(skip)]
+    pub(crate) served_model: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -466,6 +469,9 @@ impl Client {
             let event: Value = serde_json::from_str(data).with_context(|| format!("event {data}"))?;
             if let Some(error) = event.get("error") {
                 bail!("stream error: {error}");
+            }
+            if let Some(served) = event["model"].as_str().filter(|s| !s.is_empty()) {
+                chat.served_model = Some(served.to_owned());
             }
             if let Some(usage) = event.get("usage").filter(|u| !u.is_null()) {
                 // The final usage chunk has the same ID as the streamed tokens,

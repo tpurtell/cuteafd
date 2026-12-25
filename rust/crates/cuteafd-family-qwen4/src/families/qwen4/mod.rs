@@ -11,6 +11,7 @@ mod host_embedding_qualification;
 #[cfg(test)]
 mod fitq2_mtp_qualification;
 mod graph_spanning;
+pub mod elastic;
 pub mod engine;
 mod admission;
 mod engram;
@@ -215,6 +216,12 @@ pub struct EngineArgs {
     pub draft_kv_cache: cuteafd_core::GqaPlaneKvLayout,
     #[command(flatten)]
     pub token_io: crate::shared::token_io::TokenIoArgs,
+    /// Opt-in elastic VMM config propagated from `ServeArgs.api.sidecar` (`ELASTIC_VMM=off` default).
+    #[arg(skip)]
+    pub elastic_vmm_config: crate::shared::elastic_vmm::ElasticVmmConfig,
+    /// Host cache placement propagated from `ServeArgs.prefix` for elastic VMM startup guards.
+    #[arg(skip)]
+    pub elastic_host_cache_placement: cuteafd_core::remote_arena::HostCachePlacementMode,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -2025,8 +2032,13 @@ impl Opened {
         };
         let max_context = crate::shared::context::pool_context(self.cfg.family_id(), cuteafd_loader_placement::placement::planner::Context::resolve(args.max_context as u64, requested_context), pool_tokens)?;
         let pages = pool_tokens.div_ceil(engine::PAGE_ROWS);
-        let mut engine = engine::Qwen4Engine::new_with_decode_rows(&self.library, &programs, self.cfg.clone(), model, ple, std::rc::Rc::clone(&stream_owner),
-            max_context, args.prefill_rows, prefill_shape, pages, args.slots, decode_rows, args.kv_format, embedding)?;
+        let elastic_setup = args.elastic_vmm_config.enabled.then(|| elastic::Qwen4ElasticSetup {
+            library: std::sync::Arc::clone(&self.library),
+            config: args.elastic_vmm_config,
+            host_cache_placement: args.elastic_host_cache_placement,
+        });
+        let mut engine = engine::Qwen4Engine::new_with_decode_rows_elastic(&self.library, &programs, self.cfg.clone(), model, ple, std::rc::Rc::clone(&stream_owner),
+            max_context, args.prefill_rows, prefill_shape, pages, args.slots, decode_rows, args.kv_format, embedding, elastic_setup)?;
         engine.use_graphs = args.decode_graphs;
         engine.configure_buckets(args.decode_graph_buckets, live, None)?;
         engine.attention_plan = attention_plan;
@@ -2744,22 +2756,47 @@ impl Opened {
                 .map(|((device, prog), stream)| (device, prog, std::rc::Rc::clone(stream)))
                 .collect();
             let prefill_shape = args.prefill_shape_for(Qwen4Architecture::Moe)?;
-            engine::Qwen4Engine::new_placed_with_decode_rows(
-                &self.library,
-                self.cfg.clone(),
-                model_weights,
-                ple,
-                &exec.owners,
-                &engine_ranks,
-                max_context,
-                args.prefill_rows,
-                prefill_shape,
-                pool.div_ceil(engine::PAGE_ROWS),
-                args.slots,
-                plan.decode_rows,
-                args.kv_format,
-                embedding,
-            )?
+            if args.elastic_vmm_config.enabled {
+                let elastic_setup = elastic::Qwen4ElasticSetup {
+                    library: std::sync::Arc::clone(&self.library),
+                    config: args.elastic_vmm_config,
+                    host_cache_placement: args.elastic_host_cache_placement,
+                };
+                engine::Qwen4Engine::new_placed_with_decode_rows_elastic(
+                    &self.library,
+                    self.cfg.clone(),
+                    model_weights,
+                    ple,
+                    &exec.owners,
+                    &engine_ranks,
+                    max_context,
+                    args.prefill_rows,
+                    prefill_shape,
+                    pool.div_ceil(engine::PAGE_ROWS),
+                    args.slots,
+                    plan.decode_rows,
+                    args.kv_format,
+                    embedding,
+                    Some(elastic_setup),
+                )?
+            } else {
+                engine::Qwen4Engine::new_placed_with_decode_rows(
+                    &self.library,
+                    self.cfg.clone(),
+                    model_weights,
+                    ple,
+                    &exec.owners,
+                    &engine_ranks,
+                    max_context,
+                    args.prefill_rows,
+                    prefill_shape,
+                    pool.div_ceil(engine::PAGE_ROWS),
+                    args.slots,
+                    plan.decode_rows,
+                    args.kv_format,
+                    embedding,
+                )?
+            }
         };
         engine.use_graphs = args.decode_graphs;
         engine.moe_graph_reserves = Some(exec.graph_reserves);
@@ -3746,7 +3783,12 @@ impl Opened {
                 .map(|((device, prog), stream)| (device, prog, std::rc::Rc::clone(stream)))
                 .collect();
             let prefill_shape = args.prefill_shape_for(Qwen4Architecture::Moe)?;
-            engine::Qwen4Engine::new_placed_with_decode_rows(
+            let elastic_setup = args.elastic_vmm_config.enabled.then(|| elastic::Qwen4ElasticSetup {
+                library: std::sync::Arc::clone(&self.library),
+                config: args.elastic_vmm_config,
+                host_cache_placement: args.elastic_host_cache_placement,
+            });
+            engine::Qwen4Engine::new_placed_with_decode_rows_elastic(
                 &self.library,
                 self.cfg.clone(),
                 mounted.model_weights,
@@ -3761,6 +3803,7 @@ impl Opened {
                 live_fitq2.topology.decode_rows,
                 args.kv_format,
                 mounted.embedding,
+                elastic_setup,
             )?
         };
         engine.use_graphs = args.decode_graphs;
