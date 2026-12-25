@@ -16,6 +16,277 @@ pub fn admission_result<T>(events: &tokio::sync::mpsc::UnboundedSender<
     }
 }
 
+/// Opt-in in-process sidecar configuration flattened into every `serve-*`
+/// command's [`ApiArgs`]. Off by default (`lfm3_snapshot == None`: zero overhead).
+#[derive(Debug, Clone, clap::Args)]
+pub struct SidecarArgs {
+    /// Local snapshot path for the opt-in in-process LFM3 sidecar (`SIDECAR_LFM3`).
+    #[arg(long = "sidecar-lfm3-snapshot", env = "CUTEAFD_SIDECAR_LFM3_SNAPSHOT")]
+    pub lfm3_snapshot: Option<PathBuf>,
+    /// Public model ID advertised for the in-process LFM3 sidecar (defaults to
+    /// the HF repo ID derived from `--sidecar-lfm3-snapshot`).
+    #[arg(long = "sidecar-lfm3-model-id")]
+    pub lfm3_model_id: Option<String>,
+    /// Logical RTX CUDA device ordinal for the in-process LFM3 sidecar (defaults
+    /// to the primary engine's device 0).
+    #[arg(long = "sidecar-lfm3-device")]
+    pub lfm3_device: Option<i32>,
+    /// Pinned KV pool token capacity for the in-process LFM3 sidecar (default 131072:
+    /// ~792 MiB FP8 KV, ~2.83 GiB total in-process on the shared CUDA context).
+    #[arg(long = "sidecar-lfm3-pool-tokens", default_value_t = 131_072)]
+    pub lfm3_pool_tokens: u64,
+    /// Maximum concurrent sequences admitted by the in-process LFM3 sidecar.
+    #[arg(long = "sidecar-lfm3-max-sequences", default_value_t = 8)]
+    pub lfm3_max_sequences: usize,
+    /// Optional prefill unit rows for LFM3 (unset = full unthrottled 4096 rows).
+    #[arg(long = "sidecar-lfm3-prefill-rows")]
+    pub lfm3_prefill_rows: Option<usize>,
+    /// Optional served context cap for LFM3 (defaults to `min(pool_tokens, 262144)`).
+    #[arg(long = "sidecar-lfm3-max-context-tokens")]
+    pub lfm3_max_context_tokens: Option<usize>,
+    /// Full-attention GQA KV cache format for the in-process LFM3 sidecar.
+    #[arg(long = "sidecar-lfm3-gqa-kv-cache", default_value = "fp8")]
+    pub lfm3_gqa_kv_cache: cuteafd_core::GqaKvFormat,
+    /// Sliding-window KV cache format for the in-process LFM3 sidecar.
+    #[arg(long = "sidecar-lfm3-swa-kv-cache", default_value = "fp8")]
+    pub lfm3_swa_kv_cache: cuteafd_core::KvPrecision,
+    /// Enable TP1 decode CUDA graphs for the in-process LFM3 sidecar (default true).
+    #[arg(long = "sidecar-lfm3-decode-graphs", default_value_t = true, action = clap::ArgAction::Set)]
+    pub lfm3_decode_graphs: bool,
+    /// Extra model aliases or trailing-`*` patterns routed to LFM3 (repeatable,
+    /// e.g. `--sidecar-lfm3-alias claude-haiku-*`; `lfm3` is always registered).
+    #[arg(long = "sidecar-lfm3-alias", value_delimiter = ',')]
+    pub lfm3_aliases: Vec<String>,
+}
+
+impl Default for SidecarArgs {
+    fn default() -> Self {
+        Self {
+            lfm3_snapshot: None,
+            lfm3_model_id: None,
+            lfm3_device: None,
+            lfm3_pool_tokens: 131_072,
+            lfm3_max_sequences: 8,
+            lfm3_prefill_rows: None,
+            lfm3_max_context_tokens: None,
+            lfm3_gqa_kv_cache: cuteafd_core::GqaKvFormat::uniform(cuteafd_core::KvPrecision::Fp8),
+            lfm3_swa_kv_cache: cuteafd_core::KvPrecision::Fp8,
+            lfm3_decode_graphs: true,
+            lfm3_aliases: Vec::new(),
+        }
+    }
+}
+
+impl SidecarArgs {
+    pub fn enabled(&self) -> bool {
+        self.lfm3_snapshot.is_some()
+    }
+
+    /// Parse configured extra aliases plus the default short alias `"lfm3"`.
+    /// Accepts either `PATTERN` or `PATTERN=TARGET` (where `TARGET` is `"lfm3"`
+    /// or matches `canonical_model_id`).
+    pub fn resolved_aliases(&self, canonical_model_id: &str) -> anyhow::Result<Vec<String>> {
+        let mut out = vec!["lfm3".to_owned()];
+        for raw in &self.lfm3_aliases {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pattern = match trimmed.split_once('=') {
+                Some((lhs, rhs)) => {
+                    anyhow::ensure!(
+                        rhs == "lfm3" || rhs == canonical_model_id,
+                        "--sidecar-lfm3-alias {trimmed:?} targets unknown model {rhs:?} (expected 'lfm3' or {canonical_model_id:?})"
+                    );
+                    lhs
+                }
+                None => trimmed,
+            };
+            anyhow::ensure!(
+                !pattern.is_empty() && !pattern.chars().any(char::is_whitespace),
+                "invalid --sidecar-lfm3-alias pattern {pattern:?}"
+            );
+            if let Some(prefix) = pattern.strip_suffix('*') {
+                anyhow::ensure!(
+                    !prefix.is_empty() && !prefix.contains('*'),
+                    "invalid wildcard --sidecar-lfm3-alias pattern {pattern:?}"
+                );
+            } else {
+                anyhow::ensure!(
+                    !pattern.contains('*'),
+                    "invalid wildcard --sidecar-lfm3-alias pattern {pattern:?}"
+                );
+            }
+            if pattern != canonical_model_id && !out.iter().any(|existing| existing == pattern) {
+                out.push(pattern.to_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    /// CPU-only startup validation before touching any GPU or worker state.
+    pub fn validate_cpu(&self, primary_is_lfm3: bool) -> anyhow::Result<()> {
+        let Some(snapshot) = &self.lfm3_snapshot else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            !primary_is_lfm3,
+            "--sidecar-lfm3-snapshot cannot be enabled when the primary model is already serve-lfm3"
+        );
+        anyhow::ensure!(
+            !snapshot.as_os_str().is_empty(),
+            "--sidecar-lfm3-snapshot must not be empty"
+        );
+        if let Some(dev) = self.lfm3_device {
+            anyhow::ensure!(dev >= 0, "--sidecar-lfm3-device must be non-negative (got {dev})");
+        }
+        anyhow::ensure!(
+            self.lfm3_pool_tokens >= 64 && self.lfm3_pool_tokens % 64 == 0,
+            "--sidecar-lfm3-pool-tokens must be a positive multiple of 64 (got {})",
+            self.lfm3_pool_tokens
+        );
+        anyhow::ensure!(
+            (1..=64).contains(&self.lfm3_max_sequences),
+            "--sidecar-lfm3-max-sequences must be in 1..=64 (got {})",
+            self.lfm3_max_sequences
+        );
+        if let Some(rows) = self.lfm3_prefill_rows {
+            anyhow::ensure!(
+                (64..=4096).contains(&rows),
+                "--sidecar-lfm3-prefill-rows must be in 64..=4096 (got {rows})"
+            );
+        }
+        if let Some(ctx) = self.lfm3_max_context_tokens {
+            anyhow::ensure!(
+                ctx >= 64 && ctx as u64 <= self.lfm3_pool_tokens && ctx <= 262_144,
+                "--sidecar-lfm3-max-context-tokens ({ctx}) must be in 64..=min(pool_tokens, 262144)"
+            );
+        }
+        let canonical = self
+            .lfm3_model_id
+            .as_deref()
+            .unwrap_or("LiquidAI/LFM3-1.7B-NVFP4");
+        let _ = self.resolved_aliases(canonical)?;
+        Ok(())
+    }
+}
+
+/// Per-engine terminal health handle so an in-process sidecar failure marks
+/// ONLY that sidecar unhealthy (`503` on sidecar routes) without touching the
+/// primary process's `/health`.
+#[derive(Clone, Default)]
+pub struct EngineHealth {
+    faulted: Arc<std::sync::atomic::AtomicBool>,
+    reason: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl EngineHealth {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        !self.faulted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn reason(&self) -> Option<String> {
+        if self.is_healthy() {
+            return None;
+        }
+        self.reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| Some("sidecar engine faulted".into()))
+    }
+
+    pub fn record_failure(&self, reason: impl Into<String>) {
+        let mut guard = self.reason.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(reason.into());
+        }
+        self.faulted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn witness(&self) -> HealthWitness {
+        let handle = self.clone();
+        HealthWitness(Arc::new(move || handle.reason()))
+    }
+}
+
+thread_local! {
+    static SCOPED_ENGINE_HEALTH: std::cell::RefCell<Option<EngineHealth>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the thread's previous [`EngineHealth`] scope on drop.
+pub struct EngineHealthGuard(Option<EngineHealth>);
+
+impl Drop for EngineHealthGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        SCOPED_ENGINE_HEALTH.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+/// Route `publish_scheduler_failure` calls on this thread into `health` instead
+/// of the process-global primary `cuteafd_transport::health`.
+#[must_use = "the engine health scope ends when the guard drops"]
+pub fn scope_engine_health(health: EngineHealth) -> EngineHealthGuard {
+    let prev = SCOPED_ENGINE_HEALTH.with(|slot| slot.borrow_mut().replace(health));
+    EngineHealthGuard(prev)
+}
+
+/// Watch a sidecar scheduler worker task and mark ONLY `health` faulted on exit
+/// or panic — never touching the primary engine's global health state.
+pub async fn watch_sidecar_scheduler(
+    worker: tokio::task::JoinHandle<anyhow::Result<()>>,
+    health: EngineHealth,
+) {
+    let reason = match worker.await {
+        Ok(Ok(())) => "sidecar scheduler stopped".into(),
+        Ok(Err(error)) => format!("sidecar scheduler stopped: {error:#}"),
+        Err(error) => format!("sidecar scheduler panicked: {error}"),
+    };
+    tracing::error!(%reason);
+    health.record_failure(reason);
+}
+
+static PROCESS_SIDECARS: std::sync::OnceLock<std::sync::Mutex<Vec<cuteafd_api::sidecar::SidecarEntry>>> =
+    std::sync::OnceLock::new();
+
+/// RAII guard clearing process-registered in-process sidecars on drop.
+pub struct ProcessSidecarGuard;
+
+impl Drop for ProcessSidecarGuard {
+    fn drop(&mut self) {
+        if let Some(cell) = PROCESS_SIDECARS.get() {
+            cell.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
+/// Register booted in-process sidecar entries for the primary `ApiPolicy::serve`
+/// call in this daemon process.
+pub fn install_process_sidecars(
+    entries: Vec<cuteafd_api::sidecar::SidecarEntry>,
+) -> anyhow::Result<ProcessSidecarGuard> {
+    let _ = cuteafd_api::sidecar::SidecarRouter::new(entries.clone())?;
+    let mut guard = PROCESS_SIDECARS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = entries;
+    Ok(ProcessSidecarGuard)
+}
+
+fn registered_process_sidecars() -> Vec<cuteafd_api::sidecar::SidecarEntry> {
+    PROCESS_SIDECARS
+        .get()
+        .map(|cell| cell.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub struct ApiArgs {
     /// Require a bearer key from this file on /v1/* (health stays open).
@@ -55,12 +326,15 @@ pub struct ApiArgs {
     /// keyed requests and clients that send no Origin are always allowed.
     #[arg(long = "gateway-allow-origin")]
     pub gateway_allow_origins: Vec<String>,
+    #[command(flatten)]
+    pub sidecar: SidecarArgs,
 }
 impl Default for ApiArgs {
     fn default() -> Self {
         Self { api_key_file: None, enable_bench: false, usage_dir: None, usage: Some("on".into()), console_secret_file: None,
             console_cookie_secure: false, gateway: "on".into(), official_model_names: "on".into(),
-            official_model_names_file: None, gateway_search: "none".into(), gateway_allow_origins: Vec::new() }
+            official_model_names_file: None, gateway_search: "none".into(), gateway_allow_origins: Vec::new(),
+            sidecar: SidecarArgs::default() }
     }
 }
 pub struct ApiPolicy {
@@ -140,6 +414,12 @@ impl ApiPolicy {
                 search: policy.search.clone(),
                 gate: self.bench.then(|| cuteafd_bench::http::gate(cuteafd_bench::Bench::global())),
                 origins: cuteafd_api::gateway::OriginPolicy { key: self.key.clone(), allowed: policy.allowed_origins.clone() } }));
+        }
+        let sidecars = registered_process_sidecars();
+        if !sidecars.is_empty() {
+            let router = Arc::new(cuteafd_api::sidecar::SidecarRouter::new(sidecars)?);
+            router.validate_primary_id(&profile.id)?;
+            profile = profile.with_sidecars(router);
         }
         Ok(profile)
     }
@@ -227,7 +507,13 @@ pub fn catch_scheduler_panic(work: impl FnOnce() -> anyhow::Result<()>) -> anyho
 /// Borrow scheduler request owners from outside `work`, so fatal diagnostics precede channel closure.
 /// Publish while the caller still owns the in-flight reply channels.
 pub fn publish_scheduler_failure(error: &anyhow::Error) {
-    cuteafd_transport::health::record_failure(format!("scheduler stopped: {error:#}"));
+    let reason = format!("scheduler stopped: {error:#}");
+    let scoped = SCOPED_ENGINE_HEALTH.with(|slot| slot.borrow().clone());
+    if let Some(health) = scoped {
+        health.record_failure(reason);
+        return;
+    }
+    cuteafd_transport::health::record_failure(reason);
 }
 
 pub fn run_scheduler(work: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -721,5 +1007,64 @@ mod tests {
     #[test]
     fn benchmark_controls_need_no_api_key() {
         assert!(ApiArgs { enable_bench: true, api_key_file: None, ..Default::default() }.load().is_ok());
+    }
+
+    #[tokio::test]
+    async fn sidecar_engine_health_fault_never_poisons_primary_health() {
+        let sidecar = EngineHealth::new();
+        assert!(sidecar.is_healthy());
+        assert!(sidecar.reason().is_none());
+        let primary_before = cuteafd_transport::health::failure_reason();
+        {
+            let _guard = scope_engine_health(sidecar.clone());
+            publish_scheduler_failure(&anyhow::anyhow!("sidecar cuda fault"));
+        }
+        assert!(!sidecar.is_healthy());
+        assert!(sidecar.reason().unwrap().contains("sidecar cuda fault"));
+        assert_eq!(
+            cuteafd_transport::health::failure_reason(),
+            primary_before,
+            "sidecar health fault must not affect process-global primary health"
+        );
+
+        let panic_health = EngineHealth::new();
+        let handle = tokio::spawn(async move {
+            panic!("boom");
+        });
+        watch_sidecar_scheduler(handle, panic_health.clone()).await;
+        assert!(!panic_health.is_healthy());
+        assert!(panic_health.reason().unwrap().contains("sidecar scheduler panicked"));
+        assert_eq!(cuteafd_transport::health::failure_reason(), primary_before);
+    }
+
+    #[test]
+    fn sidecar_args_cpu_validation_and_alias_resolution() {
+        let default = SidecarArgs::default();
+        assert!(!default.enabled());
+        default.validate_cpu(false).unwrap();
+        default.validate_cpu(true).unwrap();
+
+        let valid = SidecarArgs {
+            lfm3_snapshot: Some(PathBuf::from("/fixture/lfm3")),
+            lfm3_pool_tokens: 131_072,
+            lfm3_max_sequences: 8,
+            lfm3_aliases: vec!["claude-haiku-*=lfm3".into(), "fast".into()],
+            ..Default::default()
+        };
+        valid.validate_cpu(false).unwrap();
+        assert!(valid.validate_cpu(true).is_err(), "lfm3 primary cannot attach lfm3 sidecar");
+        let aliases = valid.resolved_aliases("LiquidAI/LFM3-1.7B-NVFP4").unwrap();
+        assert_eq!(aliases, vec!["lfm3", "claude-haiku-*", "fast"]);
+
+        let bad_pool = SidecarArgs { lfm3_pool_tokens: 100, ..valid.clone() };
+        assert!(bad_pool.validate_cpu(false).is_err());
+        let bad_conc = SidecarArgs { lfm3_max_sequences: 0, ..valid.clone() };
+        assert!(bad_conc.validate_cpu(false).is_err());
+        let bad_prefill = SidecarArgs { lfm3_prefill_rows: Some(8192), ..valid.clone() };
+        assert!(bad_prefill.validate_cpu(false).is_err());
+        let bad_alias = SidecarArgs { lfm3_aliases: vec!["*".into()], ..valid.clone() };
+        assert!(bad_alias.validate_cpu(false).is_err());
+        let bad_target = SidecarArgs { lfm3_aliases: vec!["x=other".into()], ..valid };
+        assert!(bad_target.validate_cpu(false).is_err());
     }
 }

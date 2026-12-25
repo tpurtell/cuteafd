@@ -722,9 +722,11 @@ impl<'a> Engine<'a> {
         crate::shared::experts::rtx::pair::submit(
             || self.require_live(),
             || {
-                // Without a quarantine owner, abort the process rather than
-                // allowing error/unwind to release unproved queued storage.
-                decode_graph::fatal_drain(self.shutdown(), "LFM3 submission shutdown");
+                // Primary uses AbortProcess; in-process sidecar uses FaultEngine
+                // (faulting only this sidecar without aborting the process).
+                if !decode_graph::fatal_drain_checked(self.shutdown(), "LFM3 submission shutdown") {
+                    anyhow::bail!("LFM3 sidecar submission shutdown drain failed");
+                }
                 Ok(())
             },
             work,
@@ -1524,8 +1526,9 @@ impl Drop for Engine<'_> {
     fn drop(&mut self) {
         // Runs before Graphs Drop (which synchronizes and clears its banks),
         // including after a panic/partial submission. A successful retirement
-        // is idempotent; unproved drainage must never reach field drop.
-        decode_graph::fatal_drain(self.shutdown(), "LFM3 engine teardown");
+        // is idempotent; primary aborts on unproved drain while sidecar faults
+        // via FatalDrainPolicy::FaultEngine and quarantines unproved storage.
+        let _ = decode_graph::fatal_drain_checked(self.shutdown(), "LFM3 engine teardown");
     }
 }
 

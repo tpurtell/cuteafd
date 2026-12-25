@@ -231,12 +231,74 @@ pub unsafe fn upload(library: &cuteafd_ffi::NativeLibrary,
     unsafe { library.cuda_graph_upload(graph, stream) }
 }
 
-pub fn fatal_drain(result: anyhow::Result<()>, site: &str) {
-    if let Err(error) = result {
-        tracing::error!(%error, site, "graph storage drain failed; aborting before storage release");
-        // A failed drain cannot prove captured pointers are no longer in use.
-        std::process::abort();
+/// Policy governing failed GPU graph storage drains (`fatal_drain`).
+///
+/// Primary serving engines use `AbortProcess` (default): an unproved drain
+/// cannot prove captured GPU pointers are idle, so releasing storage is unsafe.
+/// In-process sidecar engines use `FaultEngine`: a failed drain transitions
+/// ONLY that sidecar into a terminal faulted state (`503` on sidecar routes)
+/// without aborting the primary serving process, while the sidecar worker
+/// quarantines (retains/leaks) unproved device allocations rather than freeing
+/// them while kernels may still reference them.
+#[derive(Clone, Default)]
+pub enum FatalDrainPolicy {
+    #[default]
+    AbortProcess,
+    FaultEngine(std::sync::Arc<dyn Fn(&str, &anyhow::Error) + Send + Sync>),
+}
+
+thread_local! {
+    static FATAL_DRAIN_POLICY: std::cell::RefCell<FatalDrainPolicy> = const { std::cell::RefCell::new(FatalDrainPolicy::AbortProcess) };
+}
+
+/// Restores the thread's previous [`FatalDrainPolicy`] on drop.
+pub struct FatalDrainPolicyGuard(FatalDrainPolicy);
+
+impl Drop for FatalDrainPolicyGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::replace(&mut self.0, FatalDrainPolicy::AbortProcess);
+        FATAL_DRAIN_POLICY.with(|slot| *slot.borrow_mut() = prev);
     }
+}
+
+/// Install a thread-local [`FatalDrainPolicy`] for the lifetime of the guard.
+#[must_use = "the fatal drain policy ends when the guard drops"]
+pub fn scope_fatal_drain_policy(policy: FatalDrainPolicy) -> FatalDrainPolicyGuard {
+    let prev = FATAL_DRAIN_POLICY.with(|slot| slot.replace(policy));
+    FatalDrainPolicyGuard(prev)
+}
+
+/// Apply `policy` to a storage-drain `result`. Returns `true` when `result`
+/// succeeded, `false` when `FaultEngine` recorded a fault without aborting,
+/// and aborts the process on `Err` under `AbortProcess`.
+pub fn fatal_drain_with(policy: &FatalDrainPolicy, result: anyhow::Result<()>, site: &str) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => match policy {
+            FatalDrainPolicy::AbortProcess => {
+                tracing::error!(%error, site, "graph storage drain failed; aborting before storage release");
+                // A failed drain cannot prove captured pointers are no longer in use.
+                std::process::abort();
+            }
+            FatalDrainPolicy::FaultEngine(on_fault) => {
+                tracing::error!(%error, site, "sidecar graph storage drain failed; faulting sidecar without aborting primary process");
+                on_fault(site, &error);
+                false
+            }
+        },
+    }
+}
+
+/// Checked variant of [`fatal_drain`] using the thread-local policy.
+/// Returns `true` if drain succeeded, `false` if a sidecar fault was recorded
+/// (callers should quarantine unproved GPU storage rather than freeing it).
+pub fn fatal_drain_checked(result: anyhow::Result<()>, site: &str) -> bool {
+    let policy = FATAL_DRAIN_POLICY.with(|slot| slot.borrow().clone());
+    fatal_drain_with(&policy, result, site)
+}
+
+pub fn fatal_drain(result: anyhow::Result<()>, site: &str) {
+    let _ = fatal_drain_checked(result, site);
 }
 
 pub const ROW_BUCKETS: [usize; 4] = [1, 4, 16, 64];
@@ -1159,5 +1221,27 @@ mod tests {
         let no_gate = LiveTailEvidence { requirements: &ok_req, bitwise_gate_ref: "  " };
         let err = BucketedTailCapturePolicy::LiveInsideGraph.validate("taps", Some(&no_gate)).unwrap_err();
         assert!(err.to_string().contains("spec == decode"), "{err:#}");
+    }
+
+    #[test]
+    fn fault_engine_fatal_drain_policy_records_fault_without_aborting_process() {
+        use std::sync::{Arc, Mutex};
+        let recorded: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = recorded.clone();
+        let policy = super::FatalDrainPolicy::FaultEngine(Arc::new(move |site, error| {
+            sink.lock().unwrap().push((site.to_owned(), format!("{error:#}")));
+        }));
+        {
+            let _guard = super::scope_fatal_drain_policy(policy);
+            assert!(super::fatal_drain_checked(Ok(()), "sidecar ok"));
+            assert!(!super::fatal_drain_checked(
+                Err(anyhow::anyhow!("simulated cuda stream drain failure")),
+                "sidecar lfm3 teardown"
+            ));
+        }
+        let entries = recorded.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "sidecar lfm3 teardown");
+        assert!(entries[0].1.contains("simulated cuda stream drain failure"));
     }
 }

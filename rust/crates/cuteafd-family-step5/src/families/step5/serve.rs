@@ -143,7 +143,7 @@ pub struct ServeArgs {
     #[command(flatten)]
     token_io: TokenIoArgs,
     #[command(flatten)]
-    api: crate::shared::api::ApiArgs,
+    pub api: crate::shared::api::ApiArgs,
 }
 
 fn opens_expert_sessions(working: &SparkWorkingSet) -> bool {

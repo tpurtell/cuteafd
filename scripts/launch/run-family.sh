@@ -743,6 +743,111 @@ esac
 # GATEWAY=off drops the Messages/Responses/Realtime routes; unset keeps the binary default (on).
 gateway="$(get GATEWAY "")"
 case "$gateway" in on|off) api_args+=(--gateway "$gateway") ;; "") ;; *) echo "GATEWAY must be on or off" >&2; exit 2 ;; esac
+if ((${#sidecar_api_args[@]})); then
+  api_args+=("${sidecar_api_args[@]}")
+fi
+if ((${#sidecar_mount_args[@]})); then
+  api_mount_args+=("${sidecar_mount_args[@]}")
+fi
+}
+
+# Opt-in in-process LFM3 sidecar (`SIDECAR_LFM3`, default off -> zero args, zero overhead).
+# Resolves snapshot & aliases, refuses unsupported Spark placement or self-sidecar on lfm3,
+# and verifies coordinator VRAM headroom alongside the primary deployment plan before any
+# container starts (including --dry-run).
+sidecar_api_args=()
+sidecar_mount_args=()
+sidecar_summary=""
+shared_sidecar_args() {
+  local primary_family="$1" deployment_json="$2" gpu_uuids_csv="$3"
+  sidecar_api_args=()
+  sidecar_mount_args=()
+  sidecar_summary=""
+  local spec
+  spec="$(get SIDECAR_LFM3 "")"
+  [[ -n "$spec" && "$spec" != off ]] || return 0
+  [[ "$primary_family" != lfm3 ]] ||
+    release_die "SIDECAR_LFM3 is unsupported when the primary family is already lfm3; set SIDECAR_LFM3=off"
+
+  local pool_tokens max_concurrent prefill_chunk gpu_sel rev aliases
+  pool_tokens="$(get SIDECAR_LFM3_POOL_TOKENS 131072)"
+  max_concurrent="$(get SIDECAR_LFM3_MAX_CONCURRENT 8)"
+  prefill_chunk="$(get SIDECAR_LFM3_PREFILL_CHUNK "")"
+  gpu_sel="$(get SIDECAR_LFM3_GPU auto)"
+  rev="$(get SIDECAR_LFM3_REVISION "")"
+  aliases="$(get SIDECAR_LFM3_ALIAS "")"
+
+  [[ "$pool_tokens" =~ ^[1-9][0-9]*$ && $((pool_tokens % 64)) -eq 0 ]] ||
+    release_die "SIDECAR_LFM3_POOL_TOKENS must be a positive multiple of 64"
+  [[ "$max_concurrent" =~ ^[1-9][0-9]*$ && max_concurrent -le 64 ]] ||
+    release_die "SIDECAR_LFM3_MAX_CONCURRENT must be in 1..64"
+  [[ -z "$prefill_chunk" || ( "$prefill_chunk" =~ ^[1-9][0-9]*$ && prefill_chunk -ge 64 && prefill_chunk -le 4096 ) ]] ||
+    release_die "SIDECAR_LFM3_PREFILL_CHUNK must be in 64..4096"
+  if [[ "$gpu_sel" == spark* ]]; then
+    release_die "SIDECAR_LFM3_GPU=$gpu_sel is unsupported: LFM3 has no SM121 Spark kernels yet; use auto, rtx, rtx:0 or rtx:1"
+  fi
+  [[ "$gpu_sel" =~ ^(auto|rtx(:[01])?)$ ]] ||
+    release_die "SIDECAR_LFM3_GPU must be auto, rtx, rtx:0 or rtx:1"
+  [[ -z "$rev" || "$rev" =~ ^[0-9a-f]{40,64}$ ]] ||
+    release_die "SIDECAR_LFM3_REVISION must be empty or a 40..64 lowercase hex revision"
+  [[ -z "$aliases" || "$aliases" != *[[:space:]]* ]] ||
+    release_die "SIDECAR_LFM3_ALIAS must not contain whitespace"
+
+  local sidecar_model_id="" sidecar_snapshot=""
+  local default_lfm3_id="LiquidAI/LFM3-1.7B-NVFP4"
+  local default_lfm3_rev="cfe4b5eabe33e828256f760f72c0af600ceff0ad"
+  if [[ "$spec" == on ]]; then
+    sidecar_model_id="$default_lfm3_id"
+    [[ -n "$rev" ]] || rev="$default_lfm3_rev"
+  elif [[ "$spec" == /* ]]; then
+    sidecar_snapshot="$(release_resolve_bounded "$spec")" || exit 2
+    [[ -d "$sidecar_snapshot" ]] || release_die "SIDECAR_LFM3 local snapshot directory not found: $spec"
+    sidecar_model_id="$default_lfm3_id"
+    sidecar_mount_args+=(-v "$sidecar_snapshot:$sidecar_snapshot:ro")
+  elif [[ "$spec" == */* && "$spec" != *[[:space:]]* ]]; then
+    sidecar_model_id="$spec"
+    if [[ -z "$rev" && "$sidecar_model_id" == "$default_lfm3_id" ]]; then
+      rev="$default_lfm3_rev"
+    fi
+  else
+    release_die "SIDECAR_LFM3 must be off, on, a Hugging Face repo ID (ORG/MODEL), or an absolute snapshot directory path"
+  fi
+
+  if [[ -z "$sidecar_snapshot" ]]; then
+    if [[ -z "$rev" ]]; then
+      rev="$(release_resolve_model_revision "$sidecar_model_id" "" "$hf_home")" ||
+        release_die "SIDECAR_LFM3_REVISION is empty and the revision of $sidecar_model_id could not be resolved"
+    fi
+    [[ "$rev" =~ ^[0-9a-f]{40,64}$ ]] ||
+      release_die "resolved SIDECAR_LFM3_REVISION is not 40..64 lowercase hex: $rev"
+    local rel="hub/models--${sidecar_model_id//\//--}/snapshots/$rev"
+    sidecar_snapshot="$(release_resolve_bounded "$hf_home/$rel")" || exit 2
+    [[ -d "$sidecar_snapshot" ]] ||
+      release_die "SIDECAR_LFM3 snapshot is missing: $sidecar_model_id@$rev ($hf_home/$rel)"
+  fi
+
+  local -a extra=()
+  ((${dry_run_total_capacity:-0} == 0)) || extra=(--total-capacity)
+  local admit_json
+  admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
+    --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "$gpu_sel" \
+    --pool-tokens "$pool_tokens" --max-concurrent "$max_concurrent" \
+    ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+  local sidecar_device est_mib rem_mib
+  sidecar_device="$(jq -er '.logical_device' <<<"$admit_json")" || release_die "invalid sidecar admission JSON"
+  est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$admit_json")"
+  rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$admit_json")"
+
+  sidecar_api_args=(
+    --sidecar-lfm3-snapshot "$sidecar_snapshot"
+    --sidecar-lfm3-model-id "$sidecar_model_id"
+    --sidecar-lfm3-device "$sidecar_device"
+    --sidecar-lfm3-pool-tokens "$pool_tokens"
+    --sidecar-lfm3-max-sequences "$max_concurrent"
+  )
+  [[ -z "$prefill_chunk" ]] || sidecar_api_args+=(--sidecar-lfm3-prefill-rows "$prefill_chunk")
+  [[ -z "$aliases" ]] || sidecar_api_args+=(--sidecar-lfm3-alias "$aliases")
+  sidecar_summary="$sidecar_model_id on logical GPU $sidecar_device (pool=$pool_tokens, max_concurrent=$max_concurrent, ~${est_mib} MiB in-process, ~${rem_mib} MiB primary KV headroom left)"
 }
 
 shared_surface_unqualified_work_warnings() {
@@ -1321,7 +1426,6 @@ assert hashlib.sha256((root / "lib/libcuteafd_native.so").read_bytes()).hexdiges
 fi
 
 peers="$(jq -er '.peers | join(",")' <<<"$count_plan")"
-fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 spark_prefix="$RELEASE_SPARK_CONTAINER_PREFIX"
 # Launch features shared with every family, validated before a dry run returns
 # and before any service is stopped.
@@ -1332,6 +1436,8 @@ shared_probe_args
 shared_profile_args "$count_plan" "$COORDINATOR_DOCKER_INFERENCE"
 shared_graph_census_args
 shared_thermal_args
+shared_sidecar_args deepseek_v41 "$count_plan" "$gpu_uuid_csv"
+fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 
 if ((dry_run)); then
   echo "Dry-run checks passed for native V4.1; no services changed."
@@ -1349,6 +1455,7 @@ if ((dry_run)); then
   echo "  memory policy: ${memory_policy_args[*]:-defaults (full GPU cap, family reserves, 2M KV target)}"
   echo "  host cache placement: $v41_host_cache_placement; engram placement: $v41_engram_placement"
   ((${#engram_args[@]} == 0)) || echo "  Engram tables: $engram_model@$engram_revision"
+  [[ -z "$sidecar_summary" ]] || echo "  in-process LFM3 sidecar: $sidecar_summary"
   echo "  prefill batch tokens: $PREFILL_BATCH_TOKENS; expert capacity: $expert_capacity"
   echo "  dSpark draft: ${draft_length:+fixed }${draft_length:-$(get DRAFT_POLICY history) (native block 7)}"
   [[ -z "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" ]] || echo "  RDMA device map: $CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP"
@@ -3899,6 +4006,7 @@ audio_encoder_hash=""
   ((restart == 0)) || release_coordinator_reclaim_args "$coordinator_name"
   release_admit_coordinator_gpus "$(IFS=,; printf '%s' "${coordinator_uuids[*]}")" "$plan_json" \
     ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"}
+  shared_sidecar_args "$family" "$plan_json" "$(IFS=,; printf '%s' "${coordinator_uuids[*]}")"
   selected_ranks="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["spark_ranks"])' <<<"$plan_json")"
   if ((count_explicit)) || [[ "$backend" == local ]]; then
     ((selected_ranks <= ranks)) || release_die "planner requested more Spark ranks than configured: $selected_ranks > $ranks"

@@ -132,11 +132,35 @@ impl MarkRule {
 }
 
 impl PrefixArgs {
+    /// Device-only prefix cache configuration for an in-process sidecar (zero
+    /// pinned host-RAM cache so it never competes with the primary model's host tier).
+    pub fn sidecar_device_only(lanes: usize) -> Self {
+        Self {
+            mimo_prefix_draft: false,
+            scoring_host_bytes: 0,
+            prefix_cache_entries: cuteafd_core::concurrency::prefix_entries(lanes as u64) as usize,
+            prefix_cache_mark_mib: 2048,
+            prefix_cache_min_tokens: 64,
+            host_cache_bytes: HostBudget::Bytes(0),
+            host_cache_placement: HostCachePlacementArg::Local,
+            host_cache_evict_tokens: cuteafd_core::prefix::DEFAULT_HOST_CACHE_EVICT_TOKENS,
+            host_cache_headroom_bytes: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR,
+            host_cache_min_tokens: cuteafd_core::prefix::DEFAULT_HOST_CACHE_MIN_TOKENS,
+            prefix_point_gap: 0,
+            prefix_point_boundaries: 0,
+            prefix_points_per_request: 4,
+            prefix_partial: Toggle::Off,
+            reserve: crate::shared::kv_reserve::ReserveArgs::default(),
+        }
+    }
+
     pub fn resolve_entries(&mut self, concurrency: usize) {
         if self.prefix_cache_entries == cuteafd_core::concurrency::AUTO_ENTRIES {
             self.prefix_cache_entries = cuteafd_core::concurrency::prefix_entries(concurrency as u64) as usize;
         }
-        cuteafd_bench::context::set_resolved("prefix-cache-entries", &self.prefix_cache_entries.to_string());
+        if !crate::shared::console::is_sidecar_scope() {
+            cuteafd_bench::context::set_resolved("prefix-cache-entries", &self.prefix_cache_entries.to_string());
+        }
     }
 
     pub fn with_scoring(&self, rows: usize, lane_rows: usize, vocab: usize) -> Result<Self> {

@@ -192,6 +192,9 @@ pub struct ModelProfile {
     /// The serving snapshot whose tokenizer `with_tokenizer` loaded: the exact
     /// chat count (`BENCH_COUNT_PATH`) encodes with it, gateway on or off.
     pub tokenizer_snapshot: Option<std::path::PathBuf>,
+    /// Optional in-process multi-model sidecar router mounted ahead of all
+    /// `/v1/*` inference and `/v1/models` routes (`None` when off: zero overhead).
+    pub sidecars: Option<Arc<crate::sidecar::SidecarRouter>>,
 }
 
 /// How the serving router mounts the gateway front ends over its engine.
@@ -220,7 +223,7 @@ impl ModelProfile {
         let eos_token_ids = encoding.eos_token_ids();
         let capabilities = MediaCapabilities { vision: matches!(encoding, ModelEncoding::DeepseekV41), audio: false, vision_refusal: None };
         Self { trace_prefill: false, stats_diagnostics: None, expert_usage: Default::default(), id: id.into(), encoding, eos_token_ids, capabilities, engine_health: None, media_preparer: None, probe_media_preparer: None, grouped_images: false, glimmer_video: false, vision_health: None,
-            audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None,
+            audio_preparer: None, audio_health: None, gateway: None, v41_turns: V41Turns::default(), tokenizer_snapshot: None, sidecars: None,
             literal_tokens: Arc::new(cuteafd_loader_io::LiteralTokens::new([
                 "<｜deepseek_image｜>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
                 "<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<think>", "</think>", "｜DSML｜",
@@ -240,6 +243,12 @@ impl ModelProfile {
     /// Select the V4.1 history rule from the checkpoint's own lineage.
     pub fn with_v41_turns(mut self, turns: V41Turns) -> Self {
         self.v41_turns = turns;
+        self
+    }
+
+    /// Attach an in-process multi-model sidecar router ahead of `/v1/*` routes.
+    pub fn with_sidecars(mut self, sidecars: Arc<crate::sidecar::SidecarRouter>) -> Self {
+        self.sidecars = Some(sidecars);
         self
     }
 
@@ -586,8 +595,10 @@ pub fn router_for_model(queue: mpsc::Sender<NativeRequest>, limits: NativeLimits
         .route("/assets/cuteafd-logo.svg", get(console::logo))
         .route("/assets/cuteafd-mark.svg", get(console::mark))
         .with_state(console);
-    let body_limit = axum::extract::DefaultBodyLimit::max(if profile.media_preparer.is_some() || profile.probe_media_preparer.is_some() || profile.audio_preparer.is_some() { 256 << 20 } else { images::BODY_BYTES });
+    let max_body_bytes = if profile.media_preparer.is_some() || profile.probe_media_preparer.is_some() || profile.audio_preparer.is_some() { 256 << 20 } else { images::BODY_BYTES };
+    let body_limit = axum::extract::DefaultBodyLimit::max(max_body_bytes);
     let mount = profile.gateway.clone();
+    let sidecars = profile.sidecars.clone();
     let state = NativeState { queue, limits, images, stats, tables, admission, recorded_health: recorded_health.clone(), profile: Arc::new(profile) };
     let mut routes = Router::new()
         .route("/health", get(health))
@@ -614,25 +625,36 @@ pub fn router_for_model(queue: mpsc::Sender<NativeRequest>, limits: NativeLimits
         gateway.origins = mount.origins.clone();
         router = router.merge(crate::gateway::router(Arc::new(gateway)).layer(body_limit));
     }
-    router.layer(axum::middleware::from_fn_with_state(recorded_health, health::require_ready))
+    let router = router.layer(axum::middleware::from_fn_with_state(recorded_health, health::require_ready));
+    if let Some(sidecars) = sidecars {
+        let middleware = crate::sidecar::SidecarMiddlewareState::new(sidecars, max_body_bytes);
+        router.layer(axum::middleware::from_fn_with_state(middleware, crate::sidecar::route_middleware))
+    } else {
+        router
+    }
 }
 
-/// The chat route's `/v1/models` record for the served model.
-pub(crate) fn model_record(state: &NativeState) -> Value {
-    let owner = state.profile.id.split_once('/').map_or("cuteafd", |(owner, _)| owner);
-    let mut model = json!({"id":state.profile.id,"object":"model","owned_by":owner,
-        "supports_thinking_off":state.profile.encoding.supports_thinking_off(),
-        "supports_tools":state.profile.encoding.supports_tools(),
-        "capabilities":state.profile.capabilities,"max_context_tokens":state.limits.context(),"max_output_tokens":state.limits.output()});
-    let structured = json!(state.profile.encoding.supports_structured_outputs());
+/// The chat route's `/v1/models` record for `profile` and `limits`.
+pub fn model_record_for(profile: &ModelProfile, limits: NativeLimits) -> Value {
+    let owner = profile.id.split_once('/').map_or("cuteafd", |(owner, _)| owner);
+    let mut model = json!({"id":profile.id,"object":"model","owned_by":owner,
+        "supports_thinking_off":profile.encoding.supports_thinking_off(),
+        "supports_tools":profile.encoding.supports_tools(),
+        "capabilities":profile.capabilities,"max_context_tokens":limits.context(),"max_output_tokens":limits.output()});
+    let structured = json!(profile.encoding.supports_structured_outputs());
     model["capabilities"]["json_schema"] = structured.clone();
     model["capabilities"]["strict_tools"] = structured;
-    if let ModelEncoding::Glm(encoding) = &state.profile.encoding {
+    if let ModelEncoding::Glm(encoding) = &profile.encoding {
         if let Some(provenance) = encoding.template_provenance() {
             model["chat_template"] = json!(provenance);
         }
     }
     model
+}
+
+/// The chat route's `/v1/models` record for the served model.
+pub(crate) fn model_record(state: &NativeState) -> Value {
+    model_record_for(&state.profile, state.limits)
 }
 // The daemon's background reporter publishes here; HTTP never probes or locks
 // the allocator, and no family scheduler needs to carry these process stats.
@@ -664,6 +686,9 @@ fn collect_stats(state: &NativeState) -> Json<Value> {
     if !thermal.is_null() { object.insert("thermal".into(), thermal); }
     let push = cuteafd_core::push_outcome::current();
     if !push.is_null() { object.insert("weight_push".into(), push); }
+    if let Some(sidecars) = &state.profile.sidecars {
+        object.insert("sidecars".into(), sidecars.stats_snapshot());
+    }
     Json(value)
 }
 /// GPU throttle report over `[from, to]` seconds on the report clock (`now_s` in the reply).

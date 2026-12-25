@@ -15,6 +15,145 @@ struct CommittedSparkRemoteArena {
 }
 
 static REMOTE_ARENA_TELEMETRY_TOKEN: AtomicU64 = AtomicU64::new(1);
+static SIDECAR_TELEMETRY_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Named device owner accounting for an in-process sidecar (e.g. `sidecar/lfm3`).
+/// Every byte is accounted under an explicit owner (`other_bytes` is always 0).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SidecarOwnerAccounting {
+    pub sidecar: String,
+    pub device: i32,
+    pub weights_bytes: u64,
+    pub kv_bytes: u64,
+    pub workspace_bytes: u64,
+    pub graphs_bytes: u64,
+    pub other_bytes: u64,
+    pub pool_tokens: u64,
+    pub served_context: usize,
+}
+
+impl SidecarOwnerAccounting {
+    pub fn total_bytes(&self) -> u64 {
+        self.weights_bytes
+            .saturating_add(self.kv_bytes)
+            .saturating_add(self.workspace_bytes)
+            .saturating_add(self.graphs_bytes)
+            .saturating_add(self.other_bytes)
+    }
+
+    pub fn owner_rows(&self) -> Vec<Value> {
+        let prefix = format!("sidecar/{}", self.sidecar);
+        let mut rows = Vec::new();
+        for (suffix, bytes) in [
+            ("weights", self.weights_bytes),
+            ("kv", self.kv_bytes),
+            ("workspace", self.workspace_bytes),
+            ("graphs", self.graphs_bytes),
+        ] {
+            if bytes > 0 {
+                rows.push(json!({"owner": format!("{prefix}/{suffix}"), "bytes": bytes}));
+            }
+        }
+        rows
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RegisteredSidecarOwners {
+    accounting: SidecarOwnerAccounting,
+    token: u64,
+}
+
+fn sidecar_owners() -> &'static Mutex<BTreeMap<(i32, String), RegisteredSidecarOwners>> {
+    static SIDECARS: OnceLock<Mutex<BTreeMap<(i32, String), RegisteredSidecarOwners>>> = OnceLock::new();
+    SIDECARS.get_or_init(Default::default)
+}
+
+/// RAII handle keeping an in-process sidecar's admitted owners visible in
+/// `memory_reconciliation` and `/v1/stats` until the sidecar stops/drops.
+#[derive(Debug)]
+pub struct SidecarMemoryTelemetryGuard {
+    device: i32,
+    sidecar: String,
+    token: u64,
+}
+
+impl Drop for SidecarMemoryTelemetryGuard {
+    fn drop(&mut self) {
+        let mut map = sidecar_owners().lock().unwrap_or_else(|e| e.into_inner());
+        let key = (self.device, self.sidecar.clone());
+        if map.get(&key).is_some_and(|entry| entry.token == self.token) {
+            map.remove(&key);
+        }
+    }
+}
+
+/// Register named device owners for an in-process sidecar (`other_bytes` MUST be 0).
+pub fn record_sidecar_owners(accounting: SidecarOwnerAccounting) -> Result<SidecarMemoryTelemetryGuard> {
+    ensure!(
+        accounting.other_bytes == 0,
+        "sidecar {} carries forbidden nonzero other_bytes ({})",
+        accounting.sidecar,
+        accounting.other_bytes
+    );
+    let token = SIDECAR_TELEMETRY_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let device = accounting.device;
+    let sidecar = accounting.sidecar.clone();
+    sidecar_owners()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((device, sidecar.clone()), RegisteredSidecarOwners { accounting, token });
+    Ok(SidecarMemoryTelemetryGuard { device, sidecar, token })
+}
+
+/// Snapshot of registered in-process sidecar owners for `/v1/stats`.
+pub fn sidecar_owners_snapshot(sidecar: &str) -> Value {
+    let map = sidecar_owners().lock().unwrap_or_else(|e| e.into_inner());
+    let entries: Vec<Value> = map
+        .values()
+        .filter(|entry| entry.accounting.sidecar == sidecar)
+        .map(|entry| {
+            let a = &entry.accounting;
+            json!({
+                "device": a.device,
+                "weights_bytes": a.weights_bytes,
+                "kv_bytes": a.kv_bytes,
+                "workspace_bytes": a.workspace_bytes,
+                "graphs_bytes": a.graphs_bytes,
+                "other_bytes": a.other_bytes,
+                "total_bytes": a.total_bytes(),
+                "pool_tokens": a.pool_tokens,
+                "served_context": a.served_context,
+                "owners": a.owner_rows(),
+            })
+        })
+        .collect();
+    if entries.len() == 1 {
+        entries.into_iter().next().unwrap()
+    } else {
+        Value::Array(entries)
+    }
+}
+
+fn sidecar_owners_for_device(device: i32) -> Vec<Value> {
+    let map = sidecar_owners().lock().unwrap_or_else(|e| e.into_inner());
+    map.values()
+        .filter(|entry| entry.accounting.device == device)
+        .map(|entry| {
+            let a = &entry.accounting;
+            json!({
+                "sidecar": a.sidecar,
+                "weights_bytes": a.weights_bytes,
+                "kv_bytes": a.kv_bytes,
+                "workspace_bytes": a.workspace_bytes,
+                "graphs_bytes": a.graphs_bytes,
+                "other_bytes": a.other_bytes,
+                "total_bytes": a.total_bytes(),
+                "owners": a.owner_rows(),
+            })
+        })
+        .collect()
+}
 
 fn records() -> &'static Mutex<Value> {
     static RECORDS: OnceLock<Mutex<Value>> = OnceLock::new();
@@ -819,8 +958,15 @@ fn capture_with_remote_arenas(
             identity["device_sample"] = devices.get(index).cloned().unwrap_or(Value::Null);
             let graph_arena = physical.and_then(|device| i32::try_from(device).ok())
                 .and_then(|device| graph_charge(device, sample));
-            rows.push(observed_row(id, sample, &owners, graph_arena, identity,
-                sample_error.as_deref().or_else(|| sample.is_none().then_some("no active CUDA primary context sample"))));
+            let mut record = observed_row(id, sample, &owners, graph_arena, identity,
+                sample_error.as_deref().or_else(|| sample.is_none().then_some("no active CUDA primary context sample")));
+            if let Some(dev) = physical.and_then(|d| i32::try_from(d).ok()) {
+                let sidecars = sidecar_owners_for_device(dev);
+                if !sidecars.is_empty() {
+                    record["sidecar_owners"] = Value::Array(sidecars);
+                }
+            }
+            rows.push(record);
         } else if let Some(rank) = id.strip_prefix("spark").and_then(|n| n.trim_start_matches('.').parse::<u32>().ok()) {
             let mut record = spark_row(
                 id,
@@ -3585,5 +3731,41 @@ mod tests {
         drop(final_engram);
         let cleared = snapshot();
         assert!(extract_remote_scopes(&cleared["ready"], "spark70").is_empty());
+    }
+
+    #[test]
+    fn sidecar_owner_accounting_enforces_zero_other_bytes_and_cleans_up_on_drop() {
+        let bad = SidecarOwnerAccounting {
+            sidecar: "lfm3-bad".into(),
+            device: 0,
+            weights_bytes: 1745 << 20,
+            kv_bytes: 792 << 20,
+            workspace_bytes: 180 << 20,
+            graphs_bytes: 122 << 20,
+            other_bytes: 1,
+            pool_tokens: 131_072,
+            served_context: 131_072,
+        };
+        assert!(record_sidecar_owners(bad).is_err(), "nonzero other_bytes must fail closed");
+
+        let guard = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "lfm3-test".into(),
+            device: 7,
+            weights_bytes: 1745 << 20,
+            kv_bytes: 792 << 20,
+            workspace_bytes: 180 << 20,
+            graphs_bytes: 122 << 20,
+            other_bytes: 0,
+            pool_tokens: 131_072,
+            served_context: 131_072,
+        })
+        .unwrap();
+        let snap = sidecar_owners_snapshot("lfm3-test");
+        assert_eq!(snap["other_bytes"], 0);
+        assert_eq!(snap["pool_tokens"], 131_072);
+        assert_eq!(snap["owners"].as_array().unwrap().len(), 4);
+        assert_eq!(sidecar_owners_for_device(7).len(), 1);
+        drop(guard);
+        assert!(sidecar_owners_for_device(7).is_empty());
     }
 }

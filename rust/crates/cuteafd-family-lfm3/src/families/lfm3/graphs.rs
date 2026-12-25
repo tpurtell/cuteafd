@@ -660,7 +660,7 @@ impl Drop for Graphs<'_> {
             }
             Ok(())
         })();
-        decode_graph::fatal_drain(drain_all, "LFM3 decode graph owner teardown");
+        let _ = decode_graph::fatal_drain_checked(drain_all, "LFM3 decode graph owner teardown");
     }
 }
 
