@@ -20,6 +20,8 @@ pub const ELASTIC_VMM_ALLOWED_FAMILIES: &[&str] = &["qwen4"];
 pub enum StartupGuardError {
     #[error(transparent)]
     Config(#[from] ElasticVmmConfigError),
+    #[error("ELASTIC_VMM=on refused: /proc/version is empty or unreadable (cannot verify native non-WSL Linux host)")]
+    UnverifiableHostKernel,
     #[error("ELASTIC_VMM=on refused on WSL ({proc_version}): only native Linux SM120 hosts are qualified")]
     WslUnsupported { proc_version: String },
     #[error("ELASTIC_VMM=on refused on integrated/UMA GPU ({name}): GB10 Spark uses static spark-attic carveout")]
@@ -82,9 +84,17 @@ pub struct StartupGuardInputs {
     pub sidecar_host_mirrors: Vec<SidecarHostMirror>,
 }
 
-/// Read `/proc/version` on Linux (empty string if unreadable; callers check WSL explicitly).
-pub fn read_proc_version() -> String {
-    std::fs::read_to_string("/proc/version").unwrap_or_default()
+/// Read `/proc/version` on Linux; fails closed if unreadable or empty so WSL detection can
+/// never silently admit an unrecognized host.
+pub fn read_proc_version() -> std::io::Result<String> {
+    let text = std::fs::read_to_string("/proc/version")?;
+    if text.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "/proc/version is empty",
+        ));
+    }
+    Ok(text)
 }
 
 /// True when `/proc/version` indicates Windows Subsystem for Linux (WSL / WSL2).
@@ -118,7 +128,10 @@ pub fn validate_elastic_vmm_startup(inputs: &StartupGuardInputs) -> Result<(), S
     }
     inputs.config.validate()?;
 
-    // 1. Refuse WSL.
+    // 1. Refuse unreadable/empty /proc/version (fail closed) and WSL kernels.
+    if inputs.proc_version.trim().is_empty() {
+        return Err(StartupGuardError::UnverifiableHostKernel);
+    }
     if is_wsl_proc_version(&inputs.proc_version) {
         return Err(StartupGuardError::WslUnsupported {
             proc_version: inputs.proc_version.trim().to_string(),

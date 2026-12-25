@@ -293,6 +293,9 @@ fn check_native_status(
     if status == crate::CUTEAFD_STATUS_CUDA_UNAVAILABLE {
         return Err(ElasticVmmError::CudaUnavailable(detail));
     }
+    if status == crate::CUTEAFD_STATUS_INVALID_ARGUMENT {
+        return Err(ElasticVmmError::InvalidArgument(detail));
+    }
     Err(ElasticVmmError::Native { status, detail })
 }
 
@@ -373,6 +376,9 @@ pub trait ElasticVmmDriver {
         flags: ElasticVmmFlags,
     ) -> std::result::Result<(), ElasticVmmError>;
     fn slab_state(&self, id: SlabId) -> std::result::Result<SlabState, ElasticVmmError>;
+    fn is_slot_faulted(&self, _slot_id: u32) -> bool {
+        false
+    }
     fn destroy_pool(&mut self) -> std::result::Result<(), ElasticVmmError>;
 }
 
@@ -388,6 +394,8 @@ pub struct NativeElasticVmmPool<'a> {
     slab_bytes: usize,
     kv_bufs: Vec<CuteafdDeviceBuffer>,
     slabs_per_plane: Vec<usize>,
+    slot_lent_slabs: BTreeMap<u32, Vec<SlabId>>,
+    faulted_slots: BTreeSet<u32>,
     dummy_va: u64,
     destroyed: bool,
 }
@@ -426,6 +434,38 @@ impl<'a> NativeElasticVmmPool<'a> {
                     detail: format!("missing cuteafd_elastic_vmm_dummy_va: {e}"),
                 })?
         };
+        let destroy_fn = unsafe {
+            *library
+                .lib
+                .get::<DestroyFn>(b"cuteafd_elastic_vmm_destroy")
+                .map_err(|e| ElasticVmmError::Native {
+                    status: crate::CUTEAFD_STATUS_INTERNAL_ERROR,
+                    detail: format!("missing cuteafd_elastic_vmm_destroy: {e}"),
+                })?
+        };
+
+        struct RawPoolGuard {
+            raw: *mut CuteafdElasticVmmPoolOpaque,
+            destroy_fn: DestroyFn,
+        }
+        impl RawPoolGuard {
+            fn into_raw(mut self) -> *mut CuteafdElasticVmmPoolOpaque {
+                let ptr = self.raw;
+                self.raw = std::ptr::null_mut();
+                ptr
+            }
+        }
+        impl Drop for RawPoolGuard {
+            fn drop(&mut self) {
+                if !self.raw.is_null() {
+                    // SAFETY: `self.raw` was allocated by `cuteafd_elastic_vmm_create` and has not
+                    // been transferred into a live `NativeElasticVmmPool`.
+                    unsafe {
+                        let _ = (self.destroy_fn)(self.raw);
+                    }
+                }
+            }
+        }
 
         let mut raw: *mut CuteafdElasticVmmPoolOpaque = std::ptr::null_mut();
         let mut kv_bufs = vec![CuteafdDeviceBuffer::default(); plane_bytes.len()];
@@ -441,8 +481,10 @@ impl<'a> NativeElasticVmmPool<'a> {
                 kv_bufs.as_mut_ptr(),
             )
         };
+        // Guard immediately so no early-error path can leak the native pool or its VAs.
+        let raw_guard = RawPoolGuard { raw, destroy_fn };
         check_native_status(library, "cuteafd_elastic_vmm_create", status)?;
-        if raw.is_null()
+        if raw_guard.raw.is_null()
             || kv_bufs
                 .iter()
                 .any(|b| b.ptr.is_null() || (b.flags & DEVICE_BUFFER_FLAG_VMM_ELASTIC) == 0)
@@ -454,8 +496,8 @@ impl<'a> NativeElasticVmmPool<'a> {
         }
 
         let mut dummy_va = 0u64;
-        // SAFETY: `raw` is a valid newly created pool.
-        let dva_status = unsafe { dummy_va_fn(raw, &mut dummy_va) };
+        // SAFETY: `raw_guard.raw` is a valid newly created pool.
+        let dva_status = unsafe { dummy_va_fn(raw_guard.raw, &mut dummy_va) };
         check_native_status(library, "cuteafd_elastic_vmm_dummy_va", dva_status)?;
 
         for buf in &kv_bufs {
@@ -480,11 +522,13 @@ impl<'a> NativeElasticVmmPool<'a> {
         let slabs_per_plane = plane_bytes.iter().map(|&b| b / slab_bytes).collect();
         Ok(Self {
             library,
-            raw,
+            raw: raw_guard.into_raw(),
             device_id: device,
             slab_bytes,
             kv_bufs,
             slabs_per_plane,
+            slot_lent_slabs: BTreeMap::new(),
+            faulted_slots: BTreeSet::new(),
             dummy_va,
             destroyed: false,
         })
@@ -623,7 +667,42 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
                 flags.0,
             )
         };
-        check_native_status(self.library, "cuteafd_elastic_vmm_lend", status)
+        match check_native_status(self.library, "cuteafd_elastic_vmm_lend", status) {
+            Ok(()) => {
+                self.slot_lent_slabs.insert(slot_id, slabs.to_vec());
+                Ok(())
+            }
+            Err(err) => {
+                if err.is_fail_stop() {
+                    self.faulted_slots.insert(slot_id);
+                    return Err(err);
+                }
+                if let ElasticVmmError::InvalidArgument(ref detail) = err {
+                    if detail.contains("permanently faulted") {
+                        self.faulted_slots.insert(slot_id);
+                    }
+                    return Err(err);
+                }
+                if matches!(err, ElasticVmmError::CudaUnavailable(_)) {
+                    return Err(err);
+                }
+                let quarantined_slabs: Vec<SlabId> = slabs
+                    .iter()
+                    .copied()
+                    // An unreadable or non-KvRw state is treated as quarantined (fail closed).
+                    .filter(|&id| !matches!(self.slab_state(id), Ok(SlabState::KvRw)))
+                    .collect();
+                if !quarantined_slabs.is_empty() {
+                    self.faulted_slots.insert(slot_id);
+                }
+                Err(ElasticVmmError::StepFailed {
+                    // The C ABI does not report the exact failing step.
+                    step: VmmStep::Fence,
+                    detail: err.to_string(),
+                    quarantined_slabs,
+                })
+            }
+        }
     }
 
     fn reclaim(
@@ -653,7 +732,56 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
                 flags.0,
             )
         };
-        check_native_status(self.library, "cuteafd_elastic_vmm_reclaim", status)
+        match check_native_status(self.library, "cuteafd_elastic_vmm_reclaim", status) {
+            Ok(()) => {
+                self.slot_lent_slabs.remove(&slot_id);
+                Ok(())
+            }
+            Err(err) => {
+                if err.is_fail_stop() {
+                    self.slot_lent_slabs.remove(&slot_id);
+                    self.faulted_slots.insert(slot_id);
+                    return Err(err);
+                }
+                if matches!(
+                    err,
+                    ElasticVmmError::InvalidArgument(_) | ElasticVmmError::CudaUnavailable(_)
+                ) {
+                    return Err(err);
+                }
+                let slabs = self
+                    .slot_lent_slabs
+                    .get(&slot_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let all_still_lent = !slabs.is_empty()
+                    && slabs
+                        .iter()
+                        .all(|&id| matches!(self.slab_state(id), Ok(SlabState::SidecarRw)));
+                let quarantined_slabs = if all_still_lent {
+                    // Pre-op fence failure before any VMM unmap; slot still owns its lent slabs.
+                    Vec::new()
+                } else {
+                    self.slot_lent_slabs.remove(&slot_id);
+                    let q: Vec<SlabId> = slabs
+                        .iter()
+                        .copied()
+                        // An unreadable or non-KvRw state is treated as quarantined (fail closed).
+                        .filter(|&id| !matches!(self.slab_state(id), Ok(SlabState::KvRw)))
+                        .collect();
+                    if !q.is_empty() {
+                        self.faulted_slots.insert(slot_id);
+                    }
+                    q
+                };
+                Err(ElasticVmmError::StepFailed {
+                    // The C ABI does not report the exact failing step.
+                    step: VmmStep::Fence,
+                    detail: err.to_string(),
+                    quarantined_slabs,
+                })
+            }
+        }
     }
 
     fn verify_no_kv_va_holes(
@@ -696,6 +824,10 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
             status: crate::CUTEAFD_STATUS_INTERNAL_ERROR,
             detail: e.to_string(),
         })
+    }
+
+    fn is_slot_faulted(&self, slot_id: u32) -> bool {
+        self.faulted_slots.contains(&slot_id)
     }
 
     fn destroy_pool(&mut self) -> std::result::Result<(), ElasticVmmError> {
@@ -792,6 +924,11 @@ pub trait VmmBackend {
         stream: *mut c_void,
     ) -> std::result::Result<(), String>;
     fn zero_scrub_sync(&mut self, stream: *mut c_void) -> std::result::Result<(), String>;
+    /// Best-effort drain of queued async memsets on `stream` before unmapping VAs on an error path
+    /// (mirrors C++ `(void)cudaStreamSynchronize(scrub_stream)` prior to `cuMemUnmap`).
+    fn drain_zero_scrub_best_effort(&mut self, stream: *mut c_void) {
+        let _ = self.zero_scrub_sync(stream);
+    }
     fn destroy_backend(&mut self) -> std::result::Result<(), String>;
 }
 
@@ -845,6 +982,7 @@ impl<B: VmmBackend> SteppedElasticVmmPool<B> {
         }
         // Zero all initial primary KV slabs at creation and sync zero_init_stream (claude #4679).
         let mut planes = Vec::with_capacity(plane_slabs.len());
+        let mut enqueued_any = false;
         for (r, &count) in plane_slabs.iter().enumerate() {
             let mut recs = Vec::with_capacity(count);
             for s in 0..count {
@@ -852,13 +990,17 @@ impl<B: VmmBackend> SteppedElasticVmmPool<B> {
                     plane: r as u32,
                     slab: s as u32,
                 };
-                backend
-                    .zero_scrub_enqueue(id, zero_init_stream)
-                    .map_err(|detail| ElasticVmmError::ZeroScrubFailed {
+                if let Err(detail) = backend.zero_scrub_enqueue(id, zero_init_stream) {
+                    if enqueued_any {
+                        backend.drain_zero_scrub_best_effort(zero_init_stream);
+                    }
+                    return Err(ElasticVmmError::ZeroScrubFailed {
                         step: VmmStep::ZeroScrubEnqueue,
                         detail,
                         quarantined_slabs: Vec::new(),
-                    })?;
+                    });
+                }
+                enqueued_any = true;
                 recs.push(SteppedSlabRecord {
                     state: SlabState::KvDirtyRw,
                     kv_mapped: true,
@@ -869,13 +1011,16 @@ impl<B: VmmBackend> SteppedElasticVmmPool<B> {
             }
             planes.push(recs);
         }
-        backend
-            .zero_scrub_sync(zero_init_stream)
-            .map_err(|detail| ElasticVmmError::ZeroScrubFailed {
+        if let Err(detail) = backend.zero_scrub_sync(zero_init_stream) {
+            if enqueued_any {
+                backend.drain_zero_scrub_best_effort(zero_init_stream);
+            }
+            return Err(ElasticVmmError::ZeroScrubFailed {
                 step: VmmStep::ZeroScrubSync,
                 detail,
                 quarantined_slabs: Vec::new(),
-            })?;
+            });
+        }
         for plane in &mut planes {
             for rec in plane {
                 rec.state = SlabState::KvRw;
@@ -1041,11 +1186,13 @@ impl<B: VmmBackend> SteppedElasticVmmPool<B> {
         // rollback (codex #4680).
         if !restored_to_scrub.is_empty() {
             let mut scrub_ok = true;
+            let mut enqueued_any = false;
             for &id in &restored_to_scrub {
                 if self.backend.zero_scrub_enqueue(id, zero_scrub_stream).is_err() {
                     scrub_ok = false;
                     break;
                 }
+                enqueued_any = true;
             }
             if scrub_ok && self.backend.zero_scrub_sync(zero_scrub_stream).is_err() {
                 scrub_ok = false;
@@ -1055,6 +1202,10 @@ impl<B: VmmBackend> SteppedElasticVmmPool<B> {
                     self.rec_mut(id).state = SlabState::KvRw;
                 }
             } else {
+                // Drain queued memsets BEFORE unmapping/remapping to PROT_READ dummy backing.
+                if enqueued_any {
+                    self.backend.drain_zero_scrub_best_effort(zero_scrub_stream);
+                }
                 // NEVER expose dirty RW slabs: remap every un-scrubbed slab to DummyRo.
                 for &id in &restored_to_scrub {
                     self.quarantine_to_dummy_ro(id);
@@ -1453,9 +1604,13 @@ impl<B: VmmBackend> ElasticVmmDriver for SteppedElasticVmmPool<B> {
         }
 
         // Step 5: Mandatory zero-scrub enqueue + stream synchronize BEFORE returning OK
-        // (claude #4679 B1, codex #4680 I1).
+        // (claude #4679 B1, codex #4680 I1). Drain queued memsets BEFORE any unmap/quarantine!
+        let mut enqueued_any = false;
         for &id in &slabs {
             if let Err(detail) = self.backend.zero_scrub_enqueue(id, zero_scrub_stream) {
+                if enqueued_any {
+                    self.backend.drain_zero_scrub_best_effort(zero_scrub_stream);
+                }
                 return Err(self.quarantine_failed_reclaim(
                     slot_id,
                     &slabs,
@@ -1465,8 +1620,12 @@ impl<B: VmmBackend> ElasticVmmDriver for SteppedElasticVmmPool<B> {
                     detail,
                 ));
             }
+            enqueued_any = true;
         }
         if let Err(detail) = self.backend.zero_scrub_sync(zero_scrub_stream) {
+            if enqueued_any {
+                self.backend.drain_zero_scrub_best_effort(zero_scrub_stream);
+            }
             return Err(self.quarantine_failed_reclaim(
                 slot_id,
                 &slabs,
@@ -1537,6 +1696,10 @@ impl<B: VmmBackend> ElasticVmmDriver for SteppedElasticVmmPool<B> {
             .and_then(|p| p.get(id.slab as usize))
             .map(|r| r.state)
             .ok_or_else(|| ElasticVmmError::InvalidArgument(format!("slab {id:?} out of range")))
+    }
+
+    fn is_slot_faulted(&self, slot_id: u32) -> bool {
+        self.sidecars.get(&slot_id).is_some_and(|s| s.faulted)
     }
 
     fn destroy_pool(&mut self) -> std::result::Result<(), ElasticVmmError> {
@@ -1752,6 +1915,10 @@ impl VmmBackend for MockVmmBackend {
     }
 
     fn unmap_kv(&mut self, slab: SlabId) -> std::result::Result<(), String> {
+        assert!(
+            !self.pending_zero_scrubs.contains(&slab),
+            "MMU fault hazard: unmap_kv({slab:?}) called while async zero-scrub is still in flight"
+        );
         self.check_step(VmmStep::UnmapKv, Some(slab))?;
         self.kv_mappings.insert(slab, MockKvMapping::Unmapped);
         Ok(())
@@ -1863,6 +2030,12 @@ impl VmmBackend for MockVmmBackend {
             self.phys_data.insert(slab, [0x00; 64]);
         }
         Ok(())
+    }
+
+    fn drain_zero_scrub_best_effort(&mut self, _stream: *mut c_void) {
+        for slab in self.pending_zero_scrubs.drain(..) {
+            self.phys_data.insert(slab, [0x00; 64]);
+        }
     }
 
     fn destroy_backend(&mut self) -> std::result::Result<(), String> {
@@ -2044,7 +2217,11 @@ mod tests {
     #[test]
     fn lend_rollback_zero_scrub_failure_quarantines_to_dummy_ro_never_exposing_dirty_rw() {
         let slabs = [SlabId { plane: 0, slab: 1 }, SlabId { plane: 0, slab: 2 }];
-        for scrub_step in [VmmStep::ZeroScrubEnqueue, VmmStep::ZeroScrubSync] {
+        for (scrub_step, nth) in [
+            (VmmStep::ZeroScrubEnqueue, 1),
+            (VmmStep::ZeroScrubEnqueue, 2),
+            (VmmStep::ZeroScrubSync, 1),
+        ] {
             let mut pool = make_pool(&[3]);
             pool.reserve_sidecar(0, 2 * MIN_ELASTIC_SLAB_BYTES).unwrap();
             for &id in &slabs {
@@ -2053,19 +2230,101 @@ mod tests {
             pool.backend_mut().clear_faults_and_counts();
             // Fail AccessSidecar to force rollback, AND fail rollback's zero-scrub!
             pool.backend_mut().inject_fault(VmmStep::AccessSidecar, 1);
-            pool.backend_mut().inject_fault(scrub_step, 1);
+            pool.backend_mut().inject_fault(scrub_step, nth);
 
             let err = pool
                 .lend(0, &slabs, &[], std::ptr::null_mut(), ElasticVmmFlags::NONE)
                 .unwrap_err();
             assert!(!err.is_fail_stop(), "dummy fallback succeeded: {err:?}");
             assert_eq!(err.quarantined_slabs().len(), 2);
+            assert!(
+                pool.backend().pending_zero_scrubs.is_empty(),
+                "queued scrubs must be drained before unmapping/quarantining ({scrub_step:?} nth={nth})"
+            );
             pool.verify_no_kv_va_holes(ElasticVmmFlags::NONE).unwrap();
             for &id in &slabs {
                 assert_eq!(pool.slab_state(id).unwrap(), SlabState::QuarantinedDummyRo);
                 assert_eq!(pool.backend().kv_mappings[&id], MockKvMapping::DummyRo);
                 assert_eq!(pool.backend().read_kv_va(id).unwrap(), [0x00; 64]);
             }
+        }
+    }
+
+    #[test]
+    fn creation_zero_scrub_failure_drains_queued_memsets_before_returning() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct SharedMock(Rc<RefCell<MockVmmBackend>>);
+        impl VmmBackend for SharedMock {
+            fn reserve_sidecar_va(&mut self, slot_id: u32, slot_bytes: usize) -> std::result::Result<u64, String> {
+                self.0.borrow_mut().reserve_sidecar_va(slot_id, slot_bytes)
+            }
+            fn fence(&mut self, streams: &[*mut c_void]) -> std::result::Result<(), String> {
+                self.0.borrow_mut().fence(streams)
+            }
+            fn unmap_kv(&mut self, slab: SlabId) -> std::result::Result<(), String> {
+                self.0.borrow_mut().unmap_kv(slab)
+            }
+            fn map_dummy(&mut self, slab: SlabId) -> std::result::Result<(), String> {
+                self.0.borrow_mut().map_dummy(slab)
+            }
+            fn access_dummy(&mut self, slab: SlabId) -> std::result::Result<(), String> {
+                self.0.borrow_mut().access_dummy(slab)
+            }
+            fn map_sidecar(&mut self, slot_id: u32, slot_slab_idx: usize, slab: SlabId) -> std::result::Result<(), String> {
+                self.0.borrow_mut().map_sidecar(slot_id, slot_slab_idx, slab)
+            }
+            fn access_sidecar(&mut self, slot_id: u32) -> std::result::Result<(), String> {
+                self.0.borrow_mut().access_sidecar(slot_id)
+            }
+            fn unmap_sidecar_range(&mut self, slot_id: u32, slab_count: usize) -> std::result::Result<(), String> {
+                self.0.borrow_mut().unmap_sidecar_range(slot_id, slab_count)
+            }
+            fn unmap_sidecar_slab(&mut self, slot_id: u32, slot_slab_idx: usize) -> std::result::Result<(), String> {
+                self.0.borrow_mut().unmap_sidecar_slab(slot_id, slot_slab_idx)
+            }
+            fn unmap_dummy(&mut self, slab: SlabId) -> std::result::Result<(), String> {
+                self.0.borrow_mut().unmap_dummy(slab)
+            }
+            fn map_kv(&mut self, slab: SlabId) -> std::result::Result<(), String> {
+                self.0.borrow_mut().map_kv(slab)
+            }
+            fn access_kv(&mut self, slab: SlabId) -> std::result::Result<(), String> {
+                self.0.borrow_mut().access_kv(slab)
+            }
+            fn zero_scrub_enqueue(&mut self, slab: SlabId, stream: *mut c_void) -> std::result::Result<(), String> {
+                self.0.borrow_mut().zero_scrub_enqueue(slab, stream)
+            }
+            fn zero_scrub_sync(&mut self, stream: *mut c_void) -> std::result::Result<(), String> {
+                self.0.borrow_mut().zero_scrub_sync(stream)
+            }
+            fn drain_zero_scrub_best_effort(&mut self, stream: *mut c_void) {
+                self.0.borrow_mut().drain_zero_scrub_best_effort(stream);
+            }
+            fn destroy_backend(&mut self) -> std::result::Result<(), String> {
+                self.0.borrow_mut().destroy_backend()
+            }
+        }
+
+        for (step, nth) in [(VmmStep::ZeroScrubEnqueue, 2), (VmmStep::ZeroScrubSync, 1)] {
+            let shared = Rc::new(RefCell::new(MockVmmBackend::new(&[2, 2], MIN_ELASTIC_SLAB_BYTES)));
+            shared.borrow_mut().inject_fault(step, nth);
+            let res = SteppedElasticVmmPool::new(
+                SharedMock(Rc::clone(&shared)),
+                0,
+                &[2, 2],
+                MIN_ELASTIC_SLAB_BYTES,
+                std::ptr::null_mut(),
+            );
+            assert!(
+                matches!(res, Err(ElasticVmmError::ZeroScrubFailed { step: s, .. }) if s == step),
+                "expected ZeroScrubFailed({step:?})"
+            );
+            assert!(
+                shared.borrow().pending_zero_scrubs.is_empty(),
+                "create failure at {step:?} nth={nth} must drain earlier queued memsets"
+            );
         }
     }
 
@@ -2133,6 +2392,10 @@ mod tests {
             }
             pool.verify_no_kv_va_holes(ElasticVmmFlags::NONE).unwrap();
             pool.backend().assert_no_physical_aliasing();
+            assert!(
+                pool.backend().pending_zero_scrubs.is_empty(),
+                "reclaim failure at {step:?} must never leave pending zero-scrubs in flight"
+            );
         }
     }
 
@@ -2157,6 +2420,7 @@ mod tests {
                 matches!(err, ElasticVmmError::VaHoleFailStop { ref unbacked_slabs, .. } if unbacked_slabs.contains(&slabs[0])),
                 "expected VaHoleFailStop, got {err:?}"
             );
+            assert!(pool.backend().pending_zero_scrubs.is_empty());
             assert!(pool
                 .verify_no_kv_va_holes(ElasticVmmFlags::NONE)
                 .unwrap_err()
@@ -2220,5 +2484,293 @@ mod tests {
         .unwrap();
         pool.verify_no_kv_va_holes(ElasticVmmFlags::NONE).unwrap();
         assert_eq!(pool.backend().read_kv_va(slab).unwrap(), [0u8; 64]);
+    }
+
+    fn load_native_gpu_test_library() -> Result<NativeLibrary> {
+        let path = match std::env::var_os("CUTEAFD_NATIVE_LIB") {
+            Some(explicit) => std::path::PathBuf::from(explicit),
+            None => cuteafd_core::paths::try_repo_root()
+                .map_err(anyhow::Error::msg)?
+                .join("native/build/libcuteafd_native.so"),
+        };
+        anyhow::ensure!(
+            path.is_file(),
+            "native elastic VMM GPU test requires libcuteafd_native.so at {} (or set CUTEAFD_NATIVE_LIB)",
+            path.display()
+        );
+        // SAFETY: caller explicitly invoked the CUDA GPU-gated ignored test with a built native library.
+        unsafe { NativeLibrary::load(path) }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU"]
+    fn native_gpu_lend_reclaim_cycle_and_default_stream_fence() -> Result<()> {
+        let _ledger = crate::memory_ledger::test_guard();
+        let library = load_native_gpu_test_library()?;
+        let probe = probe_elastic_vmm(&library, 0, MIN_ELASTIC_SLAB_BYTES)?;
+        anyhow::ensure!(
+            probe.vmm_supported && probe.slab_aligned && probe.prot_read_supported,
+            "device 0 does not support elastic VMM requirements: {probe:?}"
+        );
+
+        let mut pool = NativeElasticVmmPool::create(
+            &library,
+            0,
+            &[4 * MIN_ELASTIC_SLAB_BYTES],
+            MIN_ELASTIC_SLAB_BYTES,
+            std::ptr::null_mut(),
+            memory_ledger::Tag::kv("test/elastic-vmm-kv"),
+            memory_ledger::Tag::kv("test/elastic-vmm-dummy"),
+        )?;
+        let sidecar_buf = pool.reserve_sidecar(0, 2 * MIN_ELASTIC_SLAB_BYTES)?;
+        assert_eq!(sidecar_buf.flags, DEVICE_BUFFER_FLAG_VMM_ELASTIC);
+
+        // Slab 0 is permanently pinned non-lendable.
+        let slab0_err = pool
+            .lend(
+                0,
+                &[SlabId { plane: 0, slab: 0 }, SlabId { plane: 0, slab: 1 }],
+                &[],
+                std::ptr::null_mut(),
+                ElasticVmmFlags::NONE,
+            )
+            .unwrap_err();
+        assert!(matches!(slab0_err, ElasticVmmError::InvalidArgument(_)));
+
+        // Synchronizing a nullptr entry exercises the default stream (never skipped).
+        let slabs = [SlabId { plane: 0, slab: 1 }, SlabId { plane: 0, slab: 2 }];
+        let default_stream = [std::ptr::null_mut()];
+        pool.lend(
+            0,
+            &slabs,
+            &default_stream,
+            std::ptr::null_mut(),
+            ElasticVmmFlags::NONE,
+        )?;
+        for &id in &slabs {
+            assert_eq!(pool.slab_state(id)?, SlabState::SidecarRw);
+        }
+        pool.verify_no_kv_va_holes(ElasticVmmFlags::NONE)?;
+
+        pool.reclaim(
+            0,
+            &default_stream,
+            std::ptr::null_mut(),
+            ElasticVmmFlags::NONE,
+        )?;
+        for &id in &slabs {
+            assert_eq!(pool.slab_state(id)?, SlabState::KvRw);
+        }
+        pool.verify_no_kv_va_holes(ElasticVmmFlags::NONE)?;
+        pool.destroy_pool()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU"]
+    fn native_gpu_fault_inject_lend_clean_rollback_and_quarantine() -> Result<()> {
+        let _ledger = crate::memory_ledger::test_guard();
+        let library = load_native_gpu_test_library()?;
+        let slabs = [SlabId { plane: 0, slab: 1 }, SlabId { plane: 0, slab: 2 }];
+
+        // 1. Clean Fence failure and clean MapSidecar rollback leave all slabs KvRw with empty
+        // quarantined_slabs so the slot remains retryable.
+        {
+            let mut pool = NativeElasticVmmPool::create(
+                &library,
+                0,
+                &[4 * MIN_ELASTIC_SLAB_BYTES],
+                MIN_ELASTIC_SLAB_BYTES,
+                std::ptr::null_mut(),
+                memory_ledger::Tag::kv("test/elastic-vmm-kv"),
+                memory_ledger::Tag::kv("test/elastic-vmm-dummy"),
+            )?;
+            pool.reserve_sidecar(0, 2 * MIN_ELASTIC_SLAB_BYTES)?;
+
+            for (step, nth) in [(VmmStep::Fence, 1), (VmmStep::MapSidecar, 2)] {
+                pool.set_fault_inject_for_test(Some(step), nth, None, 0)?;
+                let err = pool
+                    .lend(
+                        0,
+                        &slabs,
+                        &[std::ptr::null_mut()],
+                        std::ptr::null_mut(),
+                        ElasticVmmFlags::TEST_FAULT_INJECT,
+                    )
+                    .unwrap_err();
+                assert!(!err.is_fail_stop(), "expected recoverable error at {step:?}, got {err:?}");
+                assert!(
+                    err.quarantined_slabs().is_empty(),
+                    "clean rollback at {step:?} must report 0 quarantined slabs: {err:?}"
+                );
+                assert!(!pool.is_slot_faulted(0));
+                for &id in &slabs {
+                    assert_eq!(pool.slab_state(id)?, SlabState::KvRw);
+                }
+                pool.verify_no_kv_va_holes(ElasticVmmFlags::NONE)?;
+            }
+
+            // Clearing fault injection allows subsequent lend + reclaim to succeed cleanly.
+            pool.set_fault_inject_for_test(None, 0, None, 0)?;
+            pool.lend(0, &slabs, &[], std::ptr::null_mut(), ElasticVmmFlags::NONE)?;
+            pool.reclaim(0, &[], std::ptr::null_mut(), ElasticVmmFlags::NONE)?;
+            pool.destroy_pool()?;
+        }
+
+        // 2. Rollback failures (ZeroScrubEnqueue nth=2, ZeroScrubSync nth=1, UnmapSidecar nth=1)
+        // drain queued scrubs before unmapping, quarantine affected slabs to DummyRo, and surface
+        // every non-KvRw slab in `err.quarantined_slabs()`.
+        for (rb_step, rb_nth) in [
+            (VmmStep::ZeroScrubEnqueue, 2),
+            (VmmStep::ZeroScrubSync, 1),
+            (VmmStep::UnmapSidecar, 1),
+        ] {
+            let mut pool = NativeElasticVmmPool::create(
+                &library,
+                0,
+                &[4 * MIN_ELASTIC_SLAB_BYTES],
+                MIN_ELASTIC_SLAB_BYTES,
+                std::ptr::null_mut(),
+                memory_ledger::Tag::kv("test/elastic-vmm-kv"),
+                memory_ledger::Tag::kv("test/elastic-vmm-dummy"),
+            )?;
+            pool.reserve_sidecar(0, 2 * MIN_ELASTIC_SLAB_BYTES)?;
+            pool.set_fault_inject_for_test(
+                Some(VmmStep::AccessSidecar),
+                1,
+                Some(rb_step),
+                rb_nth,
+            )?;
+            let err = pool
+                .lend(
+                    0,
+                    &slabs,
+                    &[],
+                    std::ptr::null_mut(),
+                    ElasticVmmFlags::TEST_FAULT_INJECT,
+                )
+                .unwrap_err();
+            assert!(!err.is_fail_stop(), "dummy quarantine should prevent fail-stop: {err:?}");
+            assert!(
+                !err.quarantined_slabs().is_empty(),
+                "rollback failure at {rb_step:?} must surface quarantined slabs in typed error"
+            );
+            assert!(pool.is_slot_faulted(0));
+            for &qid in err.quarantined_slabs() {
+                assert_eq!(pool.slab_state(qid)?, SlabState::QuarantinedDummyRo);
+            }
+            pool.verify_no_kv_va_holes(ElasticVmmFlags::NONE)?;
+            pool.destroy_pool()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU"]
+    fn native_gpu_fault_inject_reclaim_scrub_and_quarantine() -> Result<()> {
+        let _ledger = crate::memory_ledger::test_guard();
+        let library = load_native_gpu_test_library()?;
+        let slabs = [SlabId { plane: 0, slab: 1 }, SlabId { plane: 0, slab: 2 }];
+
+        // 1. Pre-op reclaim Fence failure leaves slabs in SidecarRw with empty quarantined_slabs.
+        {
+            let mut pool = NativeElasticVmmPool::create(
+                &library,
+                0,
+                &[4 * MIN_ELASTIC_SLAB_BYTES],
+                MIN_ELASTIC_SLAB_BYTES,
+                std::ptr::null_mut(),
+                memory_ledger::Tag::kv("test/elastic-vmm-kv"),
+                memory_ledger::Tag::kv("test/elastic-vmm-dummy"),
+            )?;
+            pool.reserve_sidecar(0, 2 * MIN_ELASTIC_SLAB_BYTES)?;
+            pool.lend(0, &slabs, &[], std::ptr::null_mut(), ElasticVmmFlags::NONE)?;
+
+            pool.set_fault_inject_for_test(Some(VmmStep::Fence), 1, None, 0)?;
+            let err = pool
+                .reclaim(
+                    0,
+                    &[],
+                    std::ptr::null_mut(),
+                    ElasticVmmFlags::TEST_FAULT_INJECT,
+                )
+                .unwrap_err();
+            assert!(!err.is_fail_stop());
+            assert!(err.quarantined_slabs().is_empty());
+            for &id in &slabs {
+                assert_eq!(pool.slab_state(id)?, SlabState::SidecarRw);
+            }
+
+            pool.set_fault_inject_for_test(None, 0, None, 0)?;
+            pool.reclaim(0, &[], std::ptr::null_mut(), ElasticVmmFlags::NONE)?;
+            pool.destroy_pool()?;
+        }
+
+        // 2. Reclaim ZeroScrubEnqueue (nth=2) and ZeroScrubSync (nth=1) drain queued memsets
+        // before unmapping and quarantine all slabs to DummyRo.
+        for (step, nth) in [(VmmStep::ZeroScrubEnqueue, 2), (VmmStep::ZeroScrubSync, 1)] {
+            let mut pool = NativeElasticVmmPool::create(
+                &library,
+                0,
+                &[4 * MIN_ELASTIC_SLAB_BYTES],
+                MIN_ELASTIC_SLAB_BYTES,
+                std::ptr::null_mut(),
+                memory_ledger::Tag::kv("test/elastic-vmm-kv"),
+                memory_ledger::Tag::kv("test/elastic-vmm-dummy"),
+            )?;
+            pool.reserve_sidecar(0, 2 * MIN_ELASTIC_SLAB_BYTES)?;
+            pool.lend(0, &slabs, &[], std::ptr::null_mut(), ElasticVmmFlags::NONE)?;
+            pool.set_fault_inject_for_test(Some(step), nth, None, 0)?;
+
+            let err = pool
+                .reclaim(
+                    0,
+                    &[],
+                    std::ptr::null_mut(),
+                    ElasticVmmFlags::TEST_FAULT_INJECT,
+                )
+                .unwrap_err();
+            assert!(!err.is_fail_stop());
+            assert_eq!(err.quarantined_slabs(), &slabs);
+            for &id in &slabs {
+                assert_eq!(pool.slab_state(id)?, SlabState::QuarantinedDummyRo);
+            }
+            pool.verify_no_kv_va_holes(ElasticVmmFlags::NONE)?;
+            pool.destroy_pool()?;
+        }
+
+        // 3. Reclaim scrub failure + fallback MapDummy failure triggers VaHoleFailStop.
+        {
+            let mut pool = NativeElasticVmmPool::create(
+                &library,
+                0,
+                &[4 * MIN_ELASTIC_SLAB_BYTES],
+                MIN_ELASTIC_SLAB_BYTES,
+                std::ptr::null_mut(),
+                memory_ledger::Tag::kv("test/elastic-vmm-kv"),
+                memory_ledger::Tag::kv("test/elastic-vmm-dummy"),
+            )?;
+            pool.reserve_sidecar(0, 2 * MIN_ELASTIC_SLAB_BYTES)?;
+            pool.lend(0, &slabs, &[], std::ptr::null_mut(), ElasticVmmFlags::NONE)?;
+            pool.set_fault_inject_for_test(
+                Some(VmmStep::ZeroScrubSync),
+                1,
+                Some(VmmStep::MapDummy),
+                1,
+            )?;
+
+            let err = pool
+                .reclaim(
+                    0,
+                    &[],
+                    std::ptr::null_mut(),
+                    ElasticVmmFlags::TEST_FAULT_INJECT,
+                )
+                .unwrap_err();
+            assert!(err.is_fail_stop(), "expected VaHoleFailStop, got {err:?}");
+            assert!(pool.verify_no_kv_va_holes(ElasticVmmFlags::NONE).unwrap_err().is_fail_stop());
+            pool.destroy_pool()?;
+        }
+        Ok(())
     }
 }

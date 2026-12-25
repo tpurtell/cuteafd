@@ -105,7 +105,21 @@ fn startup_fail_closed_guards_enforce_every_compatibility_rule() {
     off.family = "mimo_v2".into();
     validate_elastic_vmm_startup(&off).unwrap();
 
-    // 1. WSL refusal (both Microsoft and WSL markers).
+    // 1. Empty / unreadable /proc/version (fail closed) and WSL refusal.
+    for empty in ["", "   \n\t "] {
+        let mut inp = valid_startup_inputs();
+        inp.proc_version = empty.into();
+        assert!(
+            matches!(
+                validate_elastic_vmm_startup(&inp),
+                Err(StartupGuardError::UnverifiableHostKernel)
+            ),
+            "empty /proc/version must fail closed"
+        );
+    }
+    let host_proc_version = read_proc_version().expect("Linux /proc/version must be readable and non-empty");
+    assert!(!host_proc_version.trim().is_empty());
+
     for kernel in [
         "Linux version 5.15.153.1-microsoft-standard-WSL2",
         "Linux version 6.6.36-Microsoft-custom",
@@ -199,7 +213,7 @@ fn startup_fail_closed_guards_enforce_every_compatibility_rule() {
         ));
     }
 
-    // 7. ELASTIC_VMM_SLAB_MIB < 16 refused.
+    // 7. ELASTIC_VMM_SLAB_MIB < 16 and distinct stage/voice timeout errors refused.
     for bad_mib in [0, 2, 4, 8, 12, 24] {
         let mut inp = valid_startup_inputs();
         inp.config.slab_mib = bad_mib;
@@ -210,6 +224,26 @@ fn startup_fail_closed_guards_enforce_every_compatibility_rule() {
             ),
             "slab_mib={bad_mib} must be refused"
         );
+    }
+    {
+        let mut inp = valid_startup_inputs();
+        inp.config.stage_timeout_ms = 10;
+        let err = validate_elastic_vmm_startup(&inp).unwrap_err();
+        assert!(matches!(
+            err,
+            StartupGuardError::Config(ElasticVmmConfigError::InvalidStageTimeoutMs(10))
+        ));
+        assert!(err.to_string().contains("SIDECAR_STAGE_TIMEOUT_MS"));
+    }
+    {
+        let mut inp = valid_startup_inputs();
+        inp.config.voice_stage_timeout_ms = 10;
+        let err = validate_elastic_vmm_startup(&inp).unwrap_err();
+        assert!(matches!(
+            err,
+            StartupGuardError::Config(ElasticVmmConfigError::InvalidVoiceStageTimeoutMs(10))
+        ));
+        assert!(err.to_string().contains("SIDECAR_VOICE_STAGE_TIMEOUT_MS"));
     }
 
     // 8. Driver probe failures (VMM unsupported, PROT_READ unsupported, single-range unmap unsupported).
@@ -1123,5 +1157,379 @@ fn end_to_end_coordinator_prefix_cache_priority_reclaim_multi_sidecar_conservati
         "expected PrefixError::ElasticVmmFailStop, got {err:?}"
     );
     assert!(coord.borrow().is_primary_fail_stopped());
+}
+
+#[test]
+fn retryable_lend_failure_leaves_slot_cold_and_subsequent_wake_succeeds() {
+    let cfg = ElasticVmmConfig {
+        enabled: true,
+        prefix_floor: 0.10,
+        ..Default::default()
+    };
+    let (mut coord, mut pool) = make_coordinator(2, 6, 65_536, cfg);
+    let cap_before = pool.capacity();
+    let gate = coord.register_sidecar(lfm3_slot_spec(1, "lfm3", 2)).unwrap();
+    let t0 = Instant::now();
+
+    // 1. Pre-op FenceFailed and clean mid-lend rollback (MapSidecar nth=2) both quarantine 0 slabs
+    // and leave the driver slot unfaulted -> slot MUST stay Cold with gate unfaulted!
+    for (step, nth) in [(VmmStep::Fence, 1), (VmmStep::MapSidecar, 2)] {
+        coord.driver_mut().backend_mut().clear_faults_and_counts();
+        coord.driver_mut().backend_mut().inject_fault(step, nth);
+        let err = coord.begin_wake(1, &mut pool, t0).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CoordinatorError::Wake(SidecarWakeError::TransientLendFailed { slot_id: 1, .. })
+            ),
+            "step={step:?} should return retryable TransientLendFailed, got {err:?}"
+        );
+        assert_eq!(coord.sidecar_state(1), Some(&SidecarSlotState::Cold));
+        assert_eq!(gate.phase(), GatePhase::Closed);
+        assert_eq!(pool.capacity(), cap_before);
+        assert_eq!(coord.quarantined_pages_halves(), [0, 0]);
+    }
+
+    // 2. Subsequent wake without faults succeeds cleanly!
+    coord.driver_mut().backend_mut().clear_faults_and_counts();
+    let gen = coord.begin_wake(1, &mut pool, t0).unwrap();
+    let disp = coord.complete_wake(1, gen, Ok(()), &mut pool, t0).unwrap();
+    assert_eq!(
+        disp,
+        WakeCompletionDisposition::PromotedResident { generation: gen }
+    );
+    assert_eq!(gate.phase(), GatePhase::Resident);
+    coord.evict_sidecar(1, &mut pool, true, t0).unwrap();
+    assert_eq!(coord.sidecar_state(1), Some(&SidecarSlotState::Cold));
+
+    // 3. Rollback failure that faults the driver slot & quarantines slabs (UnmapSidecar failure
+    // during AccessSidecar rollback) MUST permanently fault the slot and gate!
+    coord.driver_mut().backend_mut().clear_faults_and_counts();
+    coord
+        .driver_mut()
+        .backend_mut()
+        .inject_fault(VmmStep::AccessSidecar, 1);
+    coord
+        .driver_mut()
+        .backend_mut()
+        .inject_fault(VmmStep::UnmapSidecar, 1);
+    let err = coord.begin_wake(1, &mut pool, t0).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CoordinatorError::Wake(SidecarWakeError::Faulted { slot_id: 1, .. })
+        ),
+        "rollback unmap failure must permanently fault slot, got {err:?}"
+    );
+    assert!(matches!(
+        coord.sidecar_state(1),
+        Some(SidecarSlotState::Faulted { .. })
+    ));
+    assert_eq!(gate.phase(), GatePhase::Faulted);
+    assert!(pool.capacity() < cap_before);
+    assert!(coord.quarantined_pages_halves()[0] > 0);
+}
+
+#[test]
+fn active_requests_set_during_waking_survive_promotion_and_prevent_idle_eviction() {
+    let cfg = ElasticVmmConfig {
+        enabled: true,
+        prefix_floor: 0.10,
+        min_dwell_ms: 500,
+        idle_evict_ms: 1_000,
+        ..Default::default()
+    };
+    let (mut coord, mut pool) = make_coordinator(2, 6, 65_536, cfg);
+    coord.register_sidecar(lfm3_slot_spec(1, "lfm3", 2)).unwrap();
+    let t0 = Instant::now();
+
+    let gen = coord.begin_wake(1, &mut pool, t0).unwrap();
+    // Queue 2 active requests while the sidecar is still Waking.
+    coord.set_active_requests(1, 2, t0).unwrap();
+    coord.complete_wake(1, gen, Ok(()), &mut pool, t0).unwrap();
+
+    match coord.sidecar_state(1) {
+        Some(SidecarSlotState::Resident {
+            active_requests, ..
+        }) => assert_eq!(*active_requests, 2),
+        other => panic!("expected Resident with active_requests=2, got {other:?}"),
+    }
+
+    // Must NOT be evicted as idle even past idle_evict_ms or by reclaim_idle_for!
+    let t_later = t0 + Duration::from_secs(5);
+    assert!(coord.poll_idle_evicts(&mut pool, t_later).unwrap().is_empty());
+    let need = cuteafd_engine::prefix::Need([pool.capacity(), 0]);
+    assert_eq!(coord.reclaim_idle_for(&mut pool, need).unwrap(), 0);
+    assert!(matches!(
+        coord.sidecar_state(1),
+        Some(SidecarSlotState::Resident { .. })
+    ));
+
+    // Once active_requests drops to 0 and idle_evict_ms elapses, idle eviction reclaims cleanly.
+    coord.set_active_requests(1, 0, t_later).unwrap();
+    let outcomes = coord
+        .poll_idle_evicts(&mut pool, t_later + Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(coord.sidecar_state(1), Some(&SidecarSlotState::Cold));
+}
+
+#[test]
+fn reconcile_mixed_static_and_elastic_sidecars_preserves_static_kv_and_conserves_exact_bytes() {
+    let _lock = reconcile::test_remote_arena_lock();
+    let dev = 93i32;
+    let total = 96_000 * MIB;
+    let primary_weights = 40_000 * MIB;
+    let primary_kv_slabs = 30_000 * MIB;
+    let primary_ws = 1_000 * MIB;
+    let primary_graph_reserve = 2_000 * MIB;
+    let primary_graph_resident = 1_000 * MIB;
+    let padding = 100 * MIB;
+    let dummy_zero = 16 * MIB;
+
+    // Track 1 static LFM3 sidecar sharing the device alongside an elastic VMM sidecar!
+    let static_weights = 1_745 * MIB;
+    let static_kv = 792 * MIB;
+    let static_ws = 180 * MIB;
+    let static_graph_reserve = 256 * MIB;
+    let static_graph_resident = 122 * MIB;
+
+    let elastic_static_total = 128 * MIB;
+    let elastic_graph_reserve = 122 * MIB;
+    let elastic_graph_resident = 122 * MIB;
+
+    let physical_used = primary_weights
+        + primary_ws
+        + primary_graph_resident
+        + primary_kv_slabs
+        + dummy_zero
+        + elastic_static_total
+        + static_weights
+        + static_kv
+        + static_ws
+        + static_graph_resident;
+    let physical_free = total - physical_used;
+
+    let primary_breakdown = DeviceBreakdown {
+        device: "rtx0".into(),
+        cap_bytes: total,
+        weights_bytes: primary_weights,
+        workspace_bytes: primary_ws,
+        reserve: vec![
+            ReserveComponent {
+                name: "graph reserve".into(),
+                bytes: primary_graph_reserve,
+            },
+            ReserveComponent {
+                name: "release padding".into(),
+                bytes: padding,
+            },
+        ],
+        reserve_overridden: false,
+        kv_bytes: primary_kv_slabs,
+        other_bytes: 0,
+    };
+    let inputs = json!({
+        "device.rtx0": primary_breakdown,
+        "memory_reconciliation_provenance": { "devices": [{"device": dev}] }
+    });
+    let expect = QualificationExpectation {
+        rtx_ranks: 1,
+        spark_ranks: 0,
+        media_spark_ranks: BTreeSet::new(),
+        expected_spark_sessions: None,
+        malformed_provenance: Vec::new(),
+        require_first_request: false,
+        spark_interval_bound_bytes: None,
+        enforce_spark_delta_vs_measured: false,
+    };
+
+    let _static_guard = record_sidecar_owners(SidecarOwnerAccounting {
+        sidecar: "lfm3-static".into(),
+        device: dev,
+        weights_bytes: static_weights,
+        kv_bytes: static_kv,
+        workspace_bytes: static_ws,
+        graphs_bytes: static_graph_reserve,
+        graphs_resident_bytes: Some((static_graph_resident, static_graph_resident)),
+        other_bytes: 0,
+        pool_tokens: 131_072,
+        served_context: 131_072,
+        elastic_vmm: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    for (label, bw, bkv, bws, slack, quar) in [
+        ("Cold", 0, 0, 0, 0, 0),
+        ("Resident", 1_024 * MIB, 512 * MIB, 256 * MIB, 256 * MIB, 0),
+        ("Quarantined", 0, 0, 0, 0, 2_048 * MIB),
+    ] {
+        let _elastic_guard = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "asr-elastic".into(),
+            device: dev,
+            graphs_bytes: elastic_graph_reserve,
+            graphs_resident_bytes: Some((elastic_graph_resident, elastic_graph_resident)),
+            other_bytes: 0,
+            elastic_vmm: true,
+            borrowed_weights_bytes: bw,
+            borrowed_kv_bytes: bkv,
+            borrowed_workspace_bytes: bws,
+            slab_rounding_slack_bytes: slack,
+            quarantined_slab_bytes: quar,
+            static_graph_and_const_bytes: elastic_static_total,
+            dummy_zero_slab_bytes: dummy_zero,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut snap = json!({
+            "schema_version": 1,
+            "ready": null,
+            "first_request": null,
+            "qualification": null
+        });
+        let _ = reconcile::capture_and_qualify_with(
+            &mut snap,
+            "ready",
+            &inputs,
+            &BTreeMap::new(),
+            &|d| Ok((d == dev).then_some((physical_free as usize, total as usize, 0))),
+            &|d, _| (d == dev).then_some((primary_graph_resident, primary_graph_resident)),
+        );
+        let report = reconcile::qualify_snapshot(&snap, &expect).unwrap();
+        assert!(
+            report.passed,
+            "mixed static + elastic state={label} failed qualification: {:?}",
+            report.violations
+        );
+        let row = &snap["ready"]["devices"][0];
+        assert_eq!(row["delta_vs_measured"].as_i64(), Some(0), "state={label}");
+        assert_eq!(row["elastic_vmm_conservation"]["conserved"], json!(true), "state={label}");
+        let expected_effective_kv =
+            (primary_kv_slabs - bw - bws) + dummy_zero + static_kv;
+        assert_eq!(
+            row["owners"]["kv_bytes"].as_u64(),
+            Some(expected_effective_kv),
+            "static sidecar KV bytes must be preserved alongside elastic KV accounting (state={label})"
+        );
+    }
+}
+
+#[test]
+fn shutdown_skips_pool_destroy_when_any_slot_pre_faulted_or_primary_fail_stopped() {
+    let cfg = ElasticVmmConfig {
+        enabled: true,
+        prefix_floor: 0.10,
+        ..Default::default()
+    };
+
+    // Case A: Pre-shutdown Faulted slot (with a cleanly joined worker thread!) MUST skip
+    // destroy_pool() so shutdown never hangs in cudaDeviceSynchronize() or unmaps quarantined slabs.
+    {
+        let (mut coord, mut pool) = make_coordinator(2, 6, 65_536, cfg);
+        coord.register_sidecar(lfm3_slot_spec(1, "lfm3", 2)).unwrap();
+        let t0 = Instant::now();
+        let gen = coord.begin_wake(1, &mut pool, t0).unwrap();
+        coord.complete_wake(1, gen, Ok(()), &mut pool, t0).unwrap();
+        // Fault the slot BEFORE shutdown via bounded fence timeout (unmapped NOTHING).
+        coord.fence_mut().result = BoundedFenceResult::TimedOut;
+        let evict = coord.evict_sidecar(1, &mut pool, true, t0).unwrap();
+        assert!(matches!(evict, EvictOutcome::FaultedAndQuarantined { .. }));
+
+        // Worker thread exits cleanly and joins during shutdown!
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_tx = Arc::clone(&stop);
+        let worker = BoundedSidecarThread::spawn(
+            1,
+            move || stop_tx.store(true, Ordering::SeqCst),
+            move || {
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            },
+        );
+
+        let report = deterministic_bounded_shutdown(
+            &mut coord,
+            &mut pool,
+            vec![worker],
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            || Ok(()),
+        );
+        assert_eq!(report.joined_sidecars, vec![1]);
+        assert!(report.unjoined_sidecars.is_empty());
+        assert!(!report.primary_fail_stopped);
+        assert!(
+            !report.pool_destroyed,
+            "pre-shutdown Faulted slot must skip destroy_pool() even when worker thread joined"
+        );
+        assert!(!coord.driver().backend().destroyed);
+    }
+
+    // Case B: primary_fail_stopped == true MUST skip destroy_pool() even with joined threads!
+    {
+        let (mut coord, mut pool) = make_coordinator(2, 6, 65_536, cfg);
+        coord.register_sidecar(lfm3_slot_spec(1, "lfm3", 2)).unwrap();
+        let t0 = Instant::now();
+        let gen = coord.begin_wake(1, &mut pool, t0).unwrap();
+        coord.complete_wake(1, gen, Ok(()), &mut pool, t0).unwrap();
+        // Trigger PrimaryFailStop on reclaim before shutdown.
+        coord.driver_mut().backend_mut().clear_faults_and_counts();
+        coord
+            .driver_mut()
+            .backend_mut()
+            .inject_fault(VmmStep::ZeroScrubSync, 1);
+        coord
+            .driver_mut()
+            .backend_mut()
+            .inject_fault(VmmStep::MapDummy, 1);
+        let err = coord.evict_sidecar(1, &mut pool, true, t0).unwrap_err();
+        assert!(matches!(err, CoordinatorError::PrimaryFailStop(_)));
+        assert!(coord.is_primary_fail_stopped());
+
+        let report = deterministic_bounded_shutdown(
+            &mut coord,
+            &mut pool,
+            vec![],
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            || Ok(()),
+        );
+        assert!(report.unjoined_sidecars.is_empty());
+        assert!(report.primary_fail_stopped);
+        assert!(
+            !report.pool_destroyed,
+            "primary_fail_stopped must skip destroy_pool()"
+        );
+        assert!(!coord.driver().backend().destroyed);
+    }
+
+    // Case C: Slot faulting during shutdown Step 4 (fence timeout on a joined sidecar) skips destroy.
+    {
+        let (mut coord, mut pool) = make_coordinator(2, 6, 65_536, cfg);
+        coord.register_sidecar(lfm3_slot_spec(1, "lfm3", 2)).unwrap();
+        let t0 = Instant::now();
+        let gen = coord.begin_wake(1, &mut pool, t0).unwrap();
+        coord.complete_wake(1, gen, Ok(()), &mut pool, t0).unwrap();
+        coord.fence_mut().result = BoundedFenceResult::TimedOut;
+
+        let report = deterministic_bounded_shutdown(
+            &mut coord,
+            &mut pool,
+            vec![],
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            || Ok(()),
+        );
+        assert!(report.unjoined_sidecars.is_empty());
+        assert_eq!(report.quarantined_slabs, 2);
+        assert!(
+            !report.pool_destroyed,
+            "quarantined slabs during shutdown must skip destroy_pool()"
+        );
+        assert!(!coord.driver().backend().destroyed);
+    }
 }
 

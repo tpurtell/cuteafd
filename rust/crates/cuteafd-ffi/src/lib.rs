@@ -633,6 +633,7 @@ pub struct NativeStatusError {
 }
 
 pub const CUTEAFD_STATUS_OK: CuteafdStatus = 0;
+pub const CUTEAFD_STATUS_INVALID_ARGUMENT: CuteafdStatus = 1;
 pub const CUTEAFD_STATUS_BUFFER_TOO_SMALL: CuteafdStatus = 2;
 pub const CUTEAFD_STATUS_ALLOCATION_FAILED: CuteafdStatus = 4;
 pub const CUTEAFD_STATUS_CUDA_UNAVAILABLE: CuteafdStatus = 3;

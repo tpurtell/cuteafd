@@ -151,21 +151,24 @@ impl LaunchGate {
     }
 
     /// Open gate for `Waking` H2D upload chunks and `reinit_persistent_state()` at `gen`.
-    /// Requires the gate to currently be `Closed` with `0` active guards.
+    /// Requires the gate to currently be `Closed`.
+    ///
+    /// Note: rejected stale-generation `try_enter` probes on a `Closed` gate briefly bump
+    /// `active` before decrementing without ever issuing a `LaunchGuard`, so `phase == Closed`
+    /// plus an atomic CAS is sufficient and safe.
     pub fn open_for_waking(&self, gen: u64) -> Result<(), LaunchGateError> {
         let cur = self.state.load(Ordering::SeqCst);
         let (cur_gen, phase) = unpack(cur);
-        let active = self.active.load(Ordering::SeqCst);
         if phase == GatePhase::Faulted {
             return Err(LaunchGateError::Faulted {
                 generation: cur_gen,
             });
         }
-        if phase != GatePhase::Closed || active != 0 {
+        if phase != GatePhase::Closed {
             return Err(LaunchGateError::InvalidTransition {
                 phase,
                 current_gen: cur_gen,
-                active,
+                active: self.active.load(Ordering::SeqCst),
             });
         }
         self.state
@@ -178,10 +181,14 @@ impl LaunchGate {
             .map(|_| ())
             .map_err(|observed| {
                 let (g, p) = unpack(observed);
-                LaunchGateError::InvalidTransition {
-                    phase: p,
-                    current_gen: g,
-                    active: self.active.load(Ordering::SeqCst),
+                if p == GatePhase::Faulted {
+                    LaunchGateError::Faulted { generation: g }
+                } else {
+                    LaunchGateError::InvalidTransition {
+                        phase: p,
+                        current_gen: g,
+                        active: self.active.load(Ordering::SeqCst),
+                    }
                 }
             })
     }
@@ -281,13 +288,18 @@ impl LaunchGate {
                         continue;
                     }
                     // Rare transitional race where a rejected try_enter hasn't decremented yet.
-                    let _ = self.state.compare_exchange(
-                        cur,
-                        pack(cur_gen, GatePhase::Closing),
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    );
-                    break cur_gen;
+                    if self
+                        .state
+                        .compare_exchange(
+                            cur,
+                            pack(cur_gen, GatePhase::Closing),
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        )
+                        .is_ok()
+                    {
+                        break cur_gen;
+                    }
                 }
                 GatePhase::Waking | GatePhase::Resident | GatePhase::Closing => {
                     if self
@@ -310,18 +322,34 @@ impl LaunchGate {
         let deadline = Instant::now() + timeout;
         let mut guard = self.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            let (obs_gen, obs_phase) = unpack(self.state.load(Ordering::SeqCst));
+            if obs_phase == GatePhase::Faulted {
+                return Err(LaunchGateError::Faulted {
+                    generation: obs_gen,
+                });
+            }
             let active = self.active.load(Ordering::SeqCst);
             if active == 0 {
                 let next_gen = gen.wrapping_add(1);
                 self.state
-                    .store(pack(next_gen, GatePhase::Closed), Ordering::SeqCst);
+                    .compare_exchange(
+                        pack(gen, GatePhase::Closing),
+                        pack(next_gen, GatePhase::Closed),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .map_err(|observed| LaunchGateError::Faulted {
+                        generation: unpack(observed).0,
+                    })?;
                 return Ok(next_gen);
             }
             let now = Instant::now();
             if now >= deadline {
                 // Bounded timeout exceeded while launches are still active: fault permanently!
-                self.state
-                    .store(pack(gen, GatePhase::Faulted), Ordering::SeqCst);
+                // Note: `guard` already holds `self.drain_mu`; update state atomically and notify
+                // directly without re-entering `mark_faulted()` (which acquires `drain_mu`).
+                self.fault_state_atomic();
+                self.drain_cv.notify_all();
                 return Err(LaunchGateError::DrainTimeout {
                     active,
                     generation: gen,
@@ -336,11 +364,28 @@ impl LaunchGate {
         }
     }
 
+    fn fault_state_atomic(&self) {
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            let (gen, phase) = unpack(cur);
+            if phase == GatePhase::Faulted {
+                break;
+            }
+            match self.state.compare_exchange_weak(
+                cur,
+                pack(gen, GatePhase::Faulted),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
     /// Permanently fault the gate (e.g. after a bounded stream fence timeout or unjoined thread).
     pub fn mark_faulted(&self) {
-        let (gen, _) = unpack(self.state.load(Ordering::SeqCst));
-        self.state
-            .store(pack(gen, GatePhase::Faulted), Ordering::SeqCst);
+        self.fault_state_atomic();
         let _guard = self.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_cv.notify_all();
     }

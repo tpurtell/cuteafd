@@ -255,13 +255,15 @@ cuteafd_status_t fence_streams_locked(
     void* const* fence_streams,
     size_t n_streams,
     uint64_t flags) {
+  if (fence_streams == nullptr && n_streams > 0) {
+    return fail(CUTEAFD_STATUS_INVALID_ARGUMENT,
+                "elastic VMM fence_streams is null with n_streams > 0");
+  }
   if (should_inject_fault(pool, flags, CUTEAFD_ELASTIC_STEP_FENCE, false)) {
     return fail(CUTEAFD_STATUS_INTERNAL_ERROR, "injected fault at VMM fence step");
   }
   for (size_t i = 0; i < n_streams; ++i) {
-    if (fence_streams[i] == nullptr) {
-      continue;
-    }
+    // Note: nullptr is the CUDA default stream and MUST be synchronized, never skipped.
     const cudaError_t err =
         cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(fence_streams[i]));
     if (err != cudaSuccess) {
@@ -392,6 +394,7 @@ cuteafd_status_t rollback_failed_lend_locked(
   if (!restored_to_scrub.empty()) {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(zero_scrub_stream);
     bool scrub_ok = true;
+    bool enqueued_any = false;
     for (const auto& id : restored_to_scrub) {
       if (should_inject_fault(pool, flags, CUTEAFD_ELASTIC_STEP_ZERO_SCRUB_ENQUEUE, true)) {
         scrub_ok = false;
@@ -403,12 +406,21 @@ cuteafd_status_t rollback_failed_lend_locked(
         scrub_ok = false;
         break;
       }
+      enqueued_any = true;
     }
     if (scrub_ok) {
-      if (should_inject_fault(pool, flags, CUTEAFD_ELASTIC_STEP_ZERO_SCRUB_SYNC, true) ||
-          cudaStreamSynchronize(stream) != cudaSuccess) {
+      if (should_inject_fault(pool, flags, CUTEAFD_ELASTIC_STEP_ZERO_SCRUB_SYNC, true)) {
+        // Drain queued memsets before unmapping/remapping to PROT_READ dummy backing.
+        if (enqueued_any) {
+          (void)cudaStreamSynchronize(stream);
+        }
+        scrub_ok = false;
+      } else if (cudaStreamSynchronize(stream) != cudaSuccess) {
         scrub_ok = false;
       }
+    } else if (enqueued_any) {
+      // Drain already-queued memsets from earlier slabs before unmapping/remapping to DummyRo.
+      (void)cudaStreamSynchronize(stream);
     }
     if (scrub_ok) {
       for (const auto& id : restored_to_scrub) {
@@ -676,7 +688,15 @@ extern "C" cuteafd_status_t cuteafd_elastic_vmm_create(
   pool->slab_bytes = slab_bytes;
   pool->planes.resize(n_planes);
 
+  cudaStream_t init_stream = reinterpret_cast<cudaStream_t>(zero_init_stream);
+  bool init_memsets_pending = false;
+
   auto cleanup = [&]() {
+    if (init_memsets_pending) {
+      // Drain any queued initial zero-scrubs before unmapping KV/dummy VAs.
+      (void)cudaStreamSynchronize(init_stream);
+      init_memsets_pending = false;
+    }
     for (auto& plane : pool->planes) {
       if (plane.kv_va != 0) {
         for (size_t s = 0; s < plane.slabs.size(); ++s) {
@@ -701,7 +721,6 @@ extern "C" cuteafd_status_t cuteafd_elastic_vmm_create(
     }
   };
 
-  cudaStream_t init_stream = reinterpret_cast<cudaStream_t>(zero_init_stream);
   const CUmemAccessDesc rw = make_access(device, CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
   const CUmemAccessDesc ro = make_access(device, CU_MEM_ACCESS_FLAGS_PROT_READ);
 
@@ -731,7 +750,9 @@ extern "C" cuteafd_status_t cuteafd_elastic_vmm_create(
     cleanup();
     return fail_cuda("cudaMemsetAsync(dummy_zero_handle)", cerr);
   }
+  init_memsets_pending = true;
   cerr = cudaStreamSynchronize(init_stream);
+  init_memsets_pending = false;
   if (cerr != cudaSuccess) {
     cleanup();
     return fail_cuda("cudaStreamSynchronize(dummy_zero_handle)", cerr);
@@ -785,9 +806,11 @@ extern "C" cuteafd_status_t cuteafd_elastic_vmm_create(
       cleanup();
       return fail_cuda("cudaMemsetAsync(kv_va init)", cerr);
     }
+    init_memsets_pending = true;
   }
 
   cerr = cudaStreamSynchronize(init_stream);
+  init_memsets_pending = false;
   if (cerr != cudaSuccess) {
     cleanup();
     return fail_cuda("cudaStreamSynchronize(kv_va zero init)", cerr);
@@ -908,7 +931,7 @@ extern "C" cuteafd_status_t cuteafd_elastic_vmm_lend(
     size_t n_streams,
     void* zero_scrub_stream,
     uint64_t flags) {
-  if (!pool || !slabs_in || count == 0) {
+  if (!pool || !slabs_in || count == 0 || (fence_streams == nullptr && n_streams > 0)) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "elastic_vmm_lend invalid arguments");
   }
 #if !CUTEAFD_NATIVE_ENABLE_CUDA
@@ -1096,8 +1119,8 @@ extern "C" cuteafd_status_t cuteafd_elastic_vmm_reclaim(
     size_t n_streams,
     void* zero_scrub_stream,
     uint64_t flags) {
-  if (!pool) {
-    return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "elastic_vmm_reclaim pool is null");
+  if (!pool || (fence_streams == nullptr && n_streams > 0)) {
+    return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "elastic_vmm_reclaim invalid arguments");
   }
 #if !CUTEAFD_NATIVE_ENABLE_CUDA
   (void)slot_id;
@@ -1223,23 +1246,36 @@ extern "C" cuteafd_status_t cuteafd_elastic_vmm_reclaim(
   }
 
   // Step 5: Mandatory synchronized zero-scrub on every returning slab BEFORE returning OK
-  // (claude #4679 B1, codex #4680 I1). If enqueue or sync fails, remap to confirmed DummyRo +
-  // Quarantined (or return VMM_VA_HOLE_FAIL_STOP if DummyRo fails) so dirty RW is NEVER exposed!
+  // (claude #4679 B1, codex #4680 I1). If enqueue or sync fails, drain any already-queued
+  // memsets BEFORE unmapping/remapping to confirmed DummyRo + Quarantined (or returning
+  // VMM_VA_HOLE_FAIL_STOP if DummyRo fails) so dirty RW is NEVER exposed and in-flight
+  // memsets NEVER write into unmapped or PROT_READ VAs!
   cudaStream_t scrub_stream = reinterpret_cast<cudaStream_t>(zero_scrub_stream);
+  bool enqueued_any = false;
   for (const auto& id : slabs) {
     if (should_inject_fault(pool, flags, CUTEAFD_ELASTIC_STEP_ZERO_SCRUB_ENQUEUE, false)) {
+      if (enqueued_any) {
+        (void)cudaStreamSynchronize(scrub_stream);
+      }
       return quarantine_failed_reclaim_locked(pool, slot, slabs, flags, CUTEAFD_STATUS_INTERNAL_ERROR,
                                               "injected fault at cudaMemsetAsync(zero_scrub)");
     }
     const cudaError_t err = cudaMemsetAsync(
         reinterpret_cast<void*>(slab_kv_va(pool, id)), 0, pool->slab_bytes, scrub_stream);
     if (err != cudaSuccess) {
+      if (enqueued_any) {
+        (void)cudaStreamSynchronize(scrub_stream);
+      }
       return quarantine_failed_reclaim_locked(
           pool, slot, slabs, flags, CUTEAFD_STATUS_INTERNAL_ERROR,
           std::string("cudaMemsetAsync(zero_scrub) failed: ") + cudaGetErrorString(err));
     }
+    enqueued_any = true;
   }
   if (should_inject_fault(pool, flags, CUTEAFD_ELASTIC_STEP_ZERO_SCRUB_SYNC, false)) {
+    if (enqueued_any) {
+      (void)cudaStreamSynchronize(scrub_stream);
+    }
     return quarantine_failed_reclaim_locked(pool, slot, slabs, flags, CUTEAFD_STATUS_INTERNAL_ERROR,
                                             "injected fault at cudaStreamSynchronize(zero_scrub)");
   }

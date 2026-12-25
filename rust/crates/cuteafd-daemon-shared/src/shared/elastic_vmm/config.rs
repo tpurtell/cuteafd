@@ -29,6 +29,8 @@ pub enum ElasticVmmConfigError {
     InvalidPrefixFloor(f64),
     #[error("SIDECAR_STAGE_TIMEOUT_MS={0} must be within 50..=30000 ms")]
     InvalidStageTimeoutMs(u64),
+    #[error("SIDECAR_VOICE_STAGE_TIMEOUT_MS={0} must be within 50..=30000 ms")]
+    InvalidVoiceStageTimeoutMs(u64),
     #[error("ELASTIC_VMM_MIN_DWELL_MS={0} must be within 500..=300000 ms")]
     InvalidMinDwellMs(u64),
     #[error("ELASTIC_VMM_IDLE_EVICT_MS={0} must be 0 (hold) or >= 1000 ms")]
@@ -96,7 +98,7 @@ impl ElasticVmmConfig {
         if !(MIN_SIDECAR_STAGE_TIMEOUT_MS..=MAX_SIDECAR_STAGE_TIMEOUT_MS)
             .contains(&self.voice_stage_timeout_ms)
         {
-            return Err(ElasticVmmConfigError::InvalidStageTimeoutMs(
+            return Err(ElasticVmmConfigError::InvalidVoiceStageTimeoutMs(
                 self.voice_stage_timeout_ms,
             ));
         }

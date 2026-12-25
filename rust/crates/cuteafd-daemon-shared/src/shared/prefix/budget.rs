@@ -154,6 +154,10 @@ pub fn resolve_bytes_with_sidecar_mirrors(
         );
     } else if chunk > 0 && prefix_bytes > max_fit {
         prefix_bytes = (max_fit / chunk) * chunk;
+        match layout.host_geometry().min_bytes(chunk) {
+            Some(min) if prefix_bytes >= min => {}
+            _ => prefix_bytes = 0,
+        }
     }
     Ok((prefix_bytes, total_mirrors))
 }
@@ -383,6 +387,58 @@ mod tests {
         assert_eq!(resolve_bytes(layout, None, 1, 65, 1024, memory)?, 7 * 1024);
         assert_eq!(resolve_bytes(layout, None, 16, 4096, 1024, memory)?, 8 * 1024);
         assert!(retained_bytes(layout, usize::MAX, usize::MAX, 1024).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_mirror_tight_ram_clamp_disables_host_prefix_when_below_geometry_minimum() -> Result<()> {
+        let chunk = 256u64 << 20; // 256 MiB
+        // Geometry needs both a page chunk and a mark chunk, so min_bytes(chunk) == 2 * chunk (512 MiB).
+        let layout = FamilyLayout {
+            open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+            page_rows: 64,
+            pages: 4096,
+            page_bytes: 1 << 20,
+            mark_bytes: 1 << 20,
+            draft_bytes: 0,
+            rule: cuteafd_core::prefix::ReuseRule::EXACT,
+            mark_store: Default::default(),
+            page_owners: Default::default(),
+            draft_page_bytes: 0,
+        };
+        assert_eq!(layout.host_geometry().min_bytes(chunk), Some(2 * chunk));
+        assert!(layout.host_geometry().validate_quota(chunk, chunk).is_err());
+
+        let mirrors = vec![SidecarHostMirror {
+            sidecar_id: "lfm3".into(),
+            bytes: 6 * GIB,
+        }];
+        let total = 64 * GIB;
+        let reserve = cuteafd_loader_placement::placement::reserve::host(total, 0);
+        // Leave exactly 1 chunk + 128 MiB above mirrors + reserve: clamped value would be 1 chunk
+        // (< min_bytes = 2 chunks), so auto mode MUST disable cleanly by returning 0!
+        let available = 6 * GIB + reserve + chunk + (128 << 20);
+        let memory = HostMemory { total, available };
+        let (prefix_bytes, total_mirrors) = resolve_bytes_with_sidecar_mirrors(
+            layout, None, 8, 65_536, chunk, memory, &mirrors, 0,
+        )?;
+        assert_eq!(total_mirrors, 6 * GIB);
+        assert_eq!(
+            prefix_bytes, 0,
+            "clamped sub-minimum auto quota must disable host prefix tier cleanly instead of returning an unusable 1-chunk quota"
+        );
+        layout.host_geometry().validate_quota(prefix_bytes, chunk)?;
+
+        // With >= 2 chunks available above mirrors + reserve, auto mode retains >= min_bytes!
+        let memory_ok = HostMemory {
+            total,
+            available: 6 * GIB + reserve + 2 * chunk,
+        };
+        let (prefix_ok, _) = resolve_bytes_with_sidecar_mirrors(
+            layout, None, 8, 65_536, chunk, memory_ok, &mirrors, 0,
+        )?;
+        assert_eq!(prefix_ok, 2 * chunk);
+        layout.host_geometry().validate_quota(prefix_ok, chunk)?;
         Ok(())
     }
 }

@@ -8,8 +8,10 @@
 //!    rather than being unmapped live underneath the running thread!
 //! 3. Synchronize all primary and joined-sidecar compute/copy/H2D streams.
 //! 4. Reclaim all reclaimable lent slabs back to primary KV (zero-scrubbed + verified 0 VA holes).
-//! 5. Destroy `ElasticVmmPool` ONLY when all sidecar threads joined cleanly (avoiding UAF under
-//!    any unjoined wedged thread).
+//! 5. Destroy `ElasticVmmPool` ONLY when all sidecar threads joined cleanly, primary streams
+//!    synced cleanly, zero slots are `Faulted`, zero slabs are quarantined, and the primary engine
+//!    has not fail-stopped (leaving pool cleanup to process exit otherwise so bounded shutdown
+//!    never hangs in `cudaDeviceSynchronize()` and quarantined slabs stay intact).
 
 use super::coordinator::{CoordinatorError, ElasticVmmCoordinator, EvictOutcome, SidecarStreamFence};
 use cuteafd_engine::prefix::RefPagePool;
@@ -200,8 +202,24 @@ where
         primary_fail_stopped = true;
     }
 
-    // Step 5: Destroy ElasticVmmPool ONLY when zero wedged threads remain live on sidecar_va!
-    let pool_destroyed = if unjoined_sidecars.is_empty() && primary_synced {
+    // Step 5: Destroy ElasticVmmPool ONLY when zero wedged threads remain live, primary streams
+    // synced cleanly, zero slots are Faulted, zero slabs are quarantined, and primary has not
+    // fail-stopped (otherwise leave pool cleanup to process exit so bounded shutdown never hangs
+    // in cudaDeviceSynchronize() and quarantined slabs stay untouched).
+    let any_faulted = coordinator.slot_ids().into_iter().any(|id| {
+        matches!(
+            coordinator.sidecar_state(id),
+            Some(super::coordinator::SidecarSlotState::Faulted { .. })
+        )
+    });
+    let any_pre_quarantined = coordinator.slab_map().quarantined_pages_halves() != [0, 0];
+    let pool_destroyed = if unjoined_sidecars.is_empty()
+        && primary_synced
+        && !any_faulted
+        && quarantined_slabs == 0
+        && !any_pre_quarantined
+        && !primary_fail_stopped
+    {
         coordinator.driver_mut().destroy_pool().is_ok()
     } else {
         false

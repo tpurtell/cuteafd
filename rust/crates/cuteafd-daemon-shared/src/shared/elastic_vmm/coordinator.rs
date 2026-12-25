@@ -166,6 +166,8 @@ struct ManagedSidecar {
     spec: SidecarSlotSpec,
     gate: Arc<LaunchGate>,
     residency_generation: u64,
+    active_requests: usize,
+    last_active_at: Option<Instant>,
     state: SidecarSlotState,
 }
 
@@ -282,6 +284,8 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
                 spec,
                 gate: Arc::clone(&gate),
                 residency_generation: 0,
+                active_requests: 0,
+                last_active_at: None,
                 state: SidecarSlotState::Cold,
             },
         );
@@ -309,6 +313,8 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
             .sidecars
             .get_mut(&slot_id)
             .ok_or(CoordinatorError::UnknownSlot(slot_id))?;
+        slot.active_requests = count;
+        slot.last_active_at = Some(now);
         if let SidecarSlotState::Resident {
             active_requests,
             last_active_at,
@@ -426,6 +432,15 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
                     return Err(CoordinatorError::PrimaryFailStop(err.to_string()));
                 }
                 let reason = err.to_string();
+                let driver_slot_faulted = self.driver.is_slot_faulted(slot_id);
+                if q_pairs.is_empty() && !driver_slot_faulted {
+                    // Clean pre-op fence failure or clean rollback with zero quarantined slabs
+                    // and an unfaulted driver slot: leave slot Cold and gate unfaulted so a
+                    // subsequent wake can retry cleanly.
+                    return Err(CoordinatorError::Wake(
+                        SidecarWakeError::TransientLendFailed { slot_id, reason },
+                    ));
+                }
                 let slot = self.sidecars.get_mut(&slot_id).unwrap();
                 slot.residency_generation = slot.residency_generation.wrapping_add(1);
                 slot.gate.mark_faulted();
@@ -485,11 +500,13 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
                         got: generation,
                     });
                 }
+                let last_active_at = slot.last_active_at.map_or(now, |t| t.max(now));
+                slot.last_active_at = Some(last_active_at);
                 slot.state = SidecarSlotState::Resident {
                     generation,
                     resident_since: now,
-                    last_active_at: now,
-                    active_requests: 0,
+                    last_active_at,
+                    active_requests: slot.active_requests,
                     slabs,
                 };
                 Ok(WakeCompletionDisposition::PromotedResident { generation })

@@ -415,7 +415,18 @@ fn fold_sidecar_owners_for_balance(
             effective.other_bytes = effective.other_bytes.saturating_add(a.other_bytes);
         } else {
             effective.weights_bytes = effective.weights_bytes.saturating_add(a.weights_bytes);
-            effective.kv_bytes = effective.kv_bytes.saturating_add(a.kv_bytes);
+            match effective.kv_bytes.checked_add(a.kv_bytes) {
+                Some(next) => effective.kv_bytes = next,
+                None => {
+                    effective.kv_bytes = u64::MAX;
+                    elastic_violation.get_or_insert_with(|| {
+                        format!(
+                            "static sidecar {} kv_bytes overflow on device {device}",
+                            a.sidecar
+                        )
+                    });
+                }
+            }
             effective.workspace_bytes = effective.workspace_bytes.saturating_add(a.workspace_bytes);
             effective.other_bytes = effective.other_bytes.saturating_add(a.other_bytes);
             if a.graphs_bytes > 0 {
@@ -491,6 +502,9 @@ fn fold_sidecar_owners_for_balance(
             } else {
                 // Re-attribute borrowed physical KV slabs into their exact named device categories
                 // using checked arithmetic (total device charge is strictly conserved!).
+                // `effective.kv_bytes` still holds primary + static-sidecar KV here; preserve any
+                // static sidecar KV contribution (e.g. Track 1 LFM3 sharing the device).
+                let static_sidecar_kv = effective.kv_bytes - primary_owners.kv_bytes;
                 match (
                     effective.weights_bytes.checked_add(sum_borrowed_weights),
                     effective.workspace_bytes.checked_add(sum_borrowed_workspace),
@@ -498,7 +512,8 @@ fn fold_sidecar_owners_for_balance(
                         .checked_add(sum_borrowed_kv)
                         .and_then(|v| v.checked_add(sum_slab_rounding_slack))
                         .and_then(|v| v.checked_add(sum_quarantined_slabs))
-                        .and_then(|v| v.checked_add(dummy_zero)),
+                        .and_then(|v| v.checked_add(dummy_zero))
+                        .and_then(|v| v.checked_add(static_sidecar_kv)),
                 ) {
                     (Some(w), Some(ws), Some(kv)) => {
                         effective.weights_bytes = w;

@@ -17,6 +17,8 @@ use tokio::sync::{mpsc, oneshot, Notify};
 pub enum SidecarWakeError {
     #[error("sidecar {slot_id} is faulted ({reason}); returning fail-closed 503")]
     Faulted { slot_id: u32, reason: String },
+    #[error("sidecar {slot_id} transient lend failure ({reason}); slot remains Cold and retryable")]
+    TransientLendFailed { slot_id: u32, reason: String },
     #[error("sidecar {slot_id} stage wake timed out after {timeout_ms} ms")]
     StageTimeout { slot_id: u32, timeout_ms: u64 },
     #[error("insufficient elastic KV room to wake sidecar {slot_id}")]

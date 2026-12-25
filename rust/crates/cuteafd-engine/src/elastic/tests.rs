@@ -991,3 +991,69 @@ fn launch_gate_register_then_check_concurrency_covers_waking_and_inference_and_t
     assert_eq!(wedged_gate.phase(), GatePhase::Faulted);
     assert!(wedged_gate.open_for_waking(8).is_err());
 }
+
+#[test]
+fn launch_gate_open_for_waking_tolerates_concurrent_stale_try_enter_probes() {
+    let gate = Arc::new(LaunchGate::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut probers = Vec::new();
+    for _ in 0..4 {
+        let g = Arc::clone(&gate);
+        let s = Arc::clone(&stop);
+        probers.push(thread::spawn(move || {
+            // Hammer stale generation 0 probes on Closed / Waking / Resident gates so
+            // `active` is continually bumped transiently during `open_for_waking`.
+            while !s.load(Ordering::Relaxed) {
+                assert!(g.try_enter(0, LaunchKind::Waking).is_err());
+                assert!(g.try_enter(0, LaunchKind::Inference).is_err());
+            }
+        }));
+    }
+
+    let mut next_gen = 1u64;
+    for _ in 0..200 {
+        gate.open_for_waking(next_gen)
+            .expect("transient stale try_enter probes must never fail open_for_waking");
+        assert_eq!(gate.phase(), GatePhase::Waking);
+        gate.promote_to_resident(next_gen).unwrap();
+        let closed_gen = gate.close_and_drain(Duration::from_secs(1)).unwrap();
+        assert_eq!(closed_gen, next_gen + 1);
+        next_gen = closed_gen + 1;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for h in probers {
+        h.join().unwrap();
+    }
+    assert_eq!(gate.phase(), GatePhase::Closed);
+    assert_eq!(gate.active_count(), 0);
+}
+
+#[test]
+fn launch_gate_close_and_drain_never_overwrites_concurrent_mark_faulted() {
+    let gate = Arc::new(LaunchGate::new());
+    gate.open_for_waking(3).unwrap();
+    let held_guard = gate.try_enter(3, LaunchKind::Waking).unwrap();
+
+    let gate_bg = Arc::clone(&gate);
+    let drain_handle = thread::spawn(move || gate_bg.close_and_drain(Duration::from_secs(2)));
+
+    // Wait until `close_and_drain` has moved the gate into `Closing` and is waiting for active==0.
+    while gate.phase() != GatePhase::Closing {
+        thread::yield_now();
+    }
+
+    // Concurrently fault the gate BEFORE releasing the active guard; `close_and_drain` MUST
+    // return `Faulted` and MUST NOT overwrite `GatePhase::Faulted` back to `Closed`!
+    gate.mark_faulted();
+    assert_eq!(gate.phase(), GatePhase::Faulted);
+    drop(held_guard);
+
+    let err = drain_handle.join().unwrap().unwrap_err();
+    assert!(
+        matches!(err, LaunchGateError::Faulted { generation: 3 }),
+        "expected Faulted(3), got {err:?}"
+    );
+    assert_eq!(gate.phase(), GatePhase::Faulted);
+    assert_eq!(gate.active_count(), 0);
+}
