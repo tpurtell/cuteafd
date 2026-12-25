@@ -1248,6 +1248,12 @@ fn run_single_transcription(
         decode_asr_16k(&req.audio_bytes, req.format, AudioDecodeLimits::default())
     })) {
         Ok(Ok(pcm)) => pcm,
+        Ok(Err(AudioError::DecoderUnavailable)) => {
+            return Err(AsrRunError::Client(GatewayError::new(
+                ErrorKind::Overloaded,
+                "ASR container decoder unavailable",
+            )));
+        }
         Ok(Err(AudioError::TooLong)) => {
             return Err(AsrRunError::Client(GatewayError::invalid(
                 "audio clip exceeds 300 second unsplit ASR limit",

@@ -6,11 +6,12 @@ use sha2::{Digest, Sha256};
 use std::{io::Cursor, sync::Arc};
 
 pub const SAMPLE_RATE: u32 = 24_000;
-pub const MAX_CLIP_SAMPLES: usize = 300 * SAMPLE_RATE as usize;
+const MAX_CLIP_SECONDS: usize = 300;
+pub const MAX_CLIP_SAMPLES: usize = MAX_CLIP_SECONDS * SAMPLE_RATE as usize;
 pub const MAX_REQUEST_SAMPLES: usize = 600 * SAMPLE_RATE as usize;
 pub const MAX_CLIPS: usize = 4;
 pub const ASR_SAMPLE_RATE: u32 = 16_000;
-pub const ASR_MAX_CLIP_SAMPLES: usize = 300 * ASR_SAMPLE_RATE as usize;
+pub const ASR_MAX_CLIP_SAMPLES: usize = MAX_CLIP_SECONDS * ASR_SAMPLE_RATE as usize;
 pub const ASR_MIN_CLIP_SAMPLES: usize = 160;
 pub const ASR_MAX_ENCODED_BYTES: usize = 32 << 20;
 const FFT: usize = 960;
@@ -19,6 +20,8 @@ const SEGMENT: usize = 6000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
+    #[error("ASR container decoder unavailable")]
+    DecoderUnavailable,
     #[error("invalid audio: {0}")]
     Invalid(String),
     #[error("audio decoding failed: {0}")]
@@ -41,6 +44,10 @@ pub enum AudioFormat {
     Wav,
     Mp3,
     Flac,
+    // ASR uploads only. Keep the chat input_audio format allowlist unchanged.
+    Mp4,
+    Ogg,
+    WebM,
 }
 impl std::str::FromStr for AudioFormat {
     type Err = AudioError;
@@ -209,7 +216,7 @@ impl Pcm {
                 "sample rate must be 8000..192000 Hz and channels 1..8",
             ));
         }
-        let duration_frames = u64::from(rate) * 300;
+        let duration_frames = u64::from(rate) * MAX_CLIP_SECONDS as u64;
         if declared_frames.is_some_and(|n| n > duration_frames) {
             return Err(AudioError::TooLong);
         }
@@ -233,9 +240,12 @@ impl Pcm {
             return Err(invalid("nonfinite PCM"));
         }
         if self.samples.len() == self.max_samples {
-            return Err(invalid(
-                "audio exceeds duration or decoded source PCM byte limit",
-            ));
+            // Unknown-length streams reach this check on the first excess sample.
+            // Match the declared-frame check when both limits coincide.
+            if self.max_samples == self.rate as usize * MAX_CLIP_SECONDS * self.channels {
+                return Err(AudioError::TooLong);
+            }
+            return Err(invalid("decoded source PCM exceeds byte limit"));
         }
         if self.samples.len() == self.samples.capacity() {
             let count = (16_384).min(self.max_samples - self.samples.len());
@@ -280,7 +290,9 @@ pub fn decode_at_rate(
     decode_pcm_at_rate(encoded, format, limits, target_rate)
 }
 
-/// Decode WAV/FLAC/MP3 for Qwen3-ASR: bounded <= 32 MiB encoded, 16 kHz mono f32,
+mod containers;
+
+/// Decode uploaded audio for Qwen3-ASR: bounded <= 32 MiB encoded, 16 kHz mono f32,
 /// 10 ms..=300 s unsplit, with peak > 1.0 range normalization matching official utils.py.
 pub fn decode_asr_16k(
     encoded: &[u8],
@@ -291,7 +303,12 @@ pub fn decode_asr_16k(
         encoded_bytes: limits.encoded_bytes.min(ASR_MAX_ENCODED_BYTES),
         source_pcm_bytes: limits.source_pcm_bytes,
     };
-    let mut pcm = decode_pcm_at_rate(encoded, format, capped, ASR_SAMPLE_RATE)?;
+    let mut pcm = match format {
+        AudioFormat::Mp4 | AudioFormat::Ogg | AudioFormat::WebM => {
+            containers::decode(encoded, format, capped)?.finish_at_rate(ASR_SAMPLE_RATE)?
+        }
+        _ => decode_pcm_at_rate(encoded, format, capped, ASR_SAMPLE_RATE)?,
+    };
     if pcm.len() > ASR_MAX_CLIP_SAMPLES {
         return Err(AudioError::TooLong);
     }
@@ -344,6 +361,9 @@ fn decode_pcm_at_rate(
         return Err(invalid("encoded audio is empty or exceeds byte limit"));
     }
     let pcm = match format {
+        AudioFormat::Mp4 | AudioFormat::Ogg | AudioFormat::WebM => {
+            return Err(invalid("container supported only for ASR uploads"));
+        }
         AudioFormat::Wav => {
             let mut wav = hound::WavReader::new(Cursor::new(encoded)).map_err(decode_error)?;
             let spec = wav.spec();
@@ -604,10 +624,10 @@ fn resample_to_rate(
         ));
     }
     let frames = interleaved.len() / channels;
-    if frames > rate as usize * 300 {
+    if frames > rate as usize * MAX_CLIP_SECONDS {
         return Err(AudioError::TooLong);
     }
-    let max_output_samples = 300 * target_rate as usize;
+    let max_output_samples = MAX_CLIP_SECONDS * target_rate as usize;
     let count = (frames * target_rate as usize).div_ceil(rate as usize);
     if count == 0 { return Err(invalid("empty PCM")); }
     if count > max_output_samples { return Err(AudioError::TooLong); }
@@ -835,9 +855,26 @@ mod tests {
         for _ in 0..481 {
             pcm.push(0.0).unwrap();
         }
-        assert!(pcm.push(0.0).is_err());
+        assert!(matches!(pcm.push(0.0), Err(AudioError::Invalid(message))
+            if message == "decoded source PCM exceeds byte limit"));
         assert_eq!(pcm.finish().unwrap().len(), 481);
         assert!(resample_mono(&vec![0.0; 7_200_001], 24000, 1).is_err());
+    }
+
+    #[test]
+    fn unknown_length_stereo_at_duration_limit_accepts_last_sample_only() {
+        let samples = 8_000 * 300 * 2;
+        for source_pcm_bytes in [samples * 4, AudioDecodeLimits::default().source_pcm_bytes] {
+            let limits = AudioDecodeLimits {
+                source_pcm_bytes,
+                ..AudioDecodeLimits::default()
+            };
+            let mut pcm = Pcm::new(8_000, 2, None, limits).unwrap();
+            pcm.samples.resize(samples - 1, 0.25);
+            pcm.push(-0.25).unwrap();
+            assert!(matches!(pcm.push(0.25), Err(AudioError::TooLong)));
+            assert_eq!(pcm.samples.len(), samples);
+        }
     }
 
     #[test]

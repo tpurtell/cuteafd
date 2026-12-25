@@ -9,6 +9,7 @@ repository.workspace = true
 test-support = []
 
 [dependencies]
+tempfile.workspace = true
 anyhow.workspace = true
 base64 = "=0.22.1"
 claxon = "=0.4.3"
@@ -31,4 +32,3 @@ turbojpeg.workspace = true
 
 [dev-dependencies]
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
-tempfile.workspace = true

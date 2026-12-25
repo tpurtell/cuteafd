@@ -285,59 +285,23 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPar
     Ok(parts)
 }
 
-fn unsupported_container_error(container: &str) -> GatewayError {
-    GatewayError::invalid(format!(
-        "unsupported audio container '{container}': offline PR 1 supports wav, flac, and mp3 (m4a/mp4/ogg/webm decoding arrives in PR 3)"
-    ))
-}
-
-/// Detect audio container format from magic bytes, filename extension, and MIME type.
-/// Explicitly rejects `m4a`/`mp4`/`ogg`/`webm` with HTTP 400 in PR 1 (claude #4669 nit).
+/// Require container signatures before invoking an external demuxer.
+/// Filename and MIME hints only select the native WAV/FLAC/MP3 decoders.
 pub fn detect_audio_format(
     bytes: &[u8],
     filename: Option<&str>,
     content_type: Option<&str>,
 ) -> Result<AudioFormat, GatewayError> {
-    // 1. Check unsupported container magic bytes first so mislabeled files fail cleanly.
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        return Err(unsupported_container_error("mp4/m4a"));
+        return Ok(AudioFormat::Mp4);
     }
     if bytes.starts_with(b"OggS") {
-        return Err(unsupported_container_error("ogg"));
+        return Ok(AudioFormat::Ogg);
     }
     if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return Err(unsupported_container_error("webm"));
+        return Ok(AudioFormat::WebM);
     }
 
-    // 2. Check filename extension & MIME type for explicit unsupported containers.
-    let ext = filename
-        .and_then(|f| f.rsplit('.').next())
-        .map(str::to_ascii_lowercase);
-    if let Some(ext) = ext.as_deref() {
-        if matches!(ext, "m4a" | "mp4" | "mp4a" | "ogg" | "oga" | "opus" | "webm") {
-            return Err(unsupported_container_error(ext));
-        }
-    }
-    let mime = content_type
-        .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
-    if let Some(m) = mime.as_deref() {
-        if matches!(
-            m,
-            "audio/mp4"
-                | "audio/m4a"
-                | "audio/x-m4a"
-                | "video/mp4"
-                | "audio/ogg"
-                | "application/ogg"
-                | "audio/opus"
-                | "audio/webm"
-                | "video/webm"
-        ) {
-            return Err(unsupported_container_error(m));
-        }
-    }
-
-    // 3. Supported container magic bytes.
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         return Ok(AudioFormat::Wav);
     }
@@ -356,7 +320,11 @@ pub fn detect_audio_format(
         return Ok(AudioFormat::Mp3);
     }
 
-    // 4. Fallback to declared extension / MIME type for valid wav/flac/mp3.
+    let ext = filename
+        .and_then(|f| f.rsplit('.').next())
+        .map(str::to_ascii_lowercase);
+    let mime = content_type
+        .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
     match ext.as_deref() {
         Some("wav") => return Ok(AudioFormat::Wav),
         Some("flac") => return Ok(AudioFormat::Flac),
@@ -373,7 +341,7 @@ pub fn detect_audio_format(
     }
 
     Err(GatewayError::invalid(
-        "unrecognized audio container: upload wav, flac, or mp3",
+        "unrecognized audio container: upload wav, flac, mp3, m4a, mp4, ogg, or webm",
     ))
 }
 
@@ -634,6 +602,73 @@ mod tests {
         out
     }
 
+    #[test]
+    fn container_magic_overrides_filename_and_mime() {
+        for (bytes, format) in [
+            (b"\0\0\0\x18ftypM4A ".as_slice(), AudioFormat::Mp4),
+            (b"\0\0\0\x18ftypisom", AudioFormat::Mp4),
+            (b"OggS", AudioFormat::Ogg),
+            (&[0x1a, 0x45, 0xdf, 0xa3], AudioFormat::WebM),
+        ] {
+            assert_eq!(
+                detect_audio_format(bytes, Some("a.wav"), Some("audio/mpeg")).unwrap(),
+                format
+            );
+        }
+        assert!(detect_audio_format(b"#EXTM3U", Some("a.m4a"), Some("audio/mp4")).is_err());
+    }
+
+    #[test]
+    #[ignore = "dev-tier: requires FFmpeg with AAC and libopus encoders"]
+    fn phone_and_browser_multipart_audio() {
+        use cuteafd_loader_io::media::audio::{decode_asr_16k, AudioDecodeLimits, AudioError};
+        use std::process::Command;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=asrtest"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        for (name, codec) in [
+            ("phone.m4a", "aac"),
+            ("phone.mp4", "aac"),
+            ("browser.ogg", "libopus"),
+            ("browser.webm", "libopus"),
+        ] {
+            let path = dir.path().join(name);
+            assert!(Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "sine=r=48000:d=0.4",
+                       "-ac", "2", "-c:a", codec])
+                .arg(&path)
+                .status().unwrap().success());
+            let bytes = std::fs::read(path).unwrap();
+            let body = build_multipart("asrtest", &[
+                ("model", None, None, b"qwen3-asr"),
+                ("file", Some(name), None, &bytes),
+            ]);
+            let req = parse_transcription_request(&headers, &body).unwrap();
+            let mut limits = AudioDecodeLimits::default();
+            let pcm = decode_asr_16k(&req.audio_bytes, req.format, limits).unwrap();
+            assert!((6300..6900).contains(&pcm.len()), "{name}: {}", pcm.len());
+            assert!(pcm.iter().all(|s| s.abs() <= 1.0));
+            assert!(pcm.iter().any(|s| s.abs() > 0.01));
+            assert!(matches!(
+                decode_asr_16k(&bytes[..12], req.format, limits),
+                Err(AudioError::Invalid(message)) if message == "audio container decoding failed or timed out"
+            ));
+            // Mono 16 kHz would fit, but the source is stereo 48 kHz.
+            limits.source_pcm_bytes = 32768;
+            assert!(matches!(
+                decode_asr_16k(&bytes, req.format, limits),
+                Err(AudioError::Invalid(message)) if message == "decoded source PCM exceeds byte limit"
+            ));
+            limits = AudioDecodeLimits::default();
+            limits.encoded_bytes = bytes.len() - 1;
+            assert!(decode_asr_16k(&bytes, req.format, limits).is_err());
+        }
+    }
+
     fn wav_header_bytes() -> Vec<u8> {
         let mut b = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
         b.extend_from_slice(&[0u8; 32]);
@@ -668,25 +703,6 @@ mod tests {
         assert_eq!(req.language.as_deref(), Some("en"));
         assert_eq!(req.prompt.as_deref(), Some("CuteAFD"));
         assert_eq!(req.response_format, TranscriptionResponseFormat::Text);
-
-        // Unsupported containers in PR 1 (m4a, mp4, ogg, webm) -> 400 InvalidRequest
-        for (fname, ct, magic) in [
-            ("clip.m4a", "audio/mp4", b"\x00\x00\x00\x18ftypM4A ".as_slice()),
-            ("clip.mp4", "video/mp4", b"\x00\x00\x00\x18ftypisom".as_slice()),
-            ("clip.ogg", "audio/ogg", b"OggS\x00\x02\x00\x00".as_slice()),
-            ("clip.webm", "audio/webm", &[0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0]),
-        ] {
-            let b = build_multipart(
-                boundary,
-                &[
-                    ("model", None, None, b"qwen3-asr"),
-                    ("file", Some(fname), Some(ct), magic),
-                ],
-            );
-            let err = parse_transcription_request(&headers, &b).unwrap_err();
-            assert_eq!(err.kind, ErrorKind::InvalidRequest, "fname={fname}");
-            assert!(err.message.contains("unsupported audio container"), "{}", err.message);
-        }
 
         // timestamp_granularities[] -> 400
         let ts_body = build_multipart(

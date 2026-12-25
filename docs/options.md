@@ -2312,6 +2312,11 @@ Benchmark cards report the resolved drafter placement, process CUDA owner and le
 | `PROBE_DUMP_ROOT` | unset | existing absolute dir | Remote bench probe dump root. |
 | `COORDINATOR_DOCKER_INFERENCE`, `COORDINATOR_DOCKER_DEV`, `SPARK_EXPERT_DOCKER_*` | release/dev image names | image ref | Image selection. |
 
+In addition to WAV, FLAC and MP3, `SIDECAR_ASR` accepts M4A, MP4, Ogg and WebM uploads
+with the same 32 MiB and 300 s limits. The server decodes the first audio track with
+FFmpeg under `timeout` and `prlimit`. These containers require a recognizable file
+signature, even when the filename or MIME type identifies the format.
+
 ## Profiling
 
 | Key | Default | Values | Notes |
