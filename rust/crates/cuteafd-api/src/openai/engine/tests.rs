@@ -2683,10 +2683,27 @@ async fn a_loaded_tool_does_not_split_parallel_results_or_lose_text() {
         let results = request["messages"][2]["content"].as_array_mut().unwrap();
         results[0]["content"].as_array_mut().unwrap().push(json!({"type":"text","text":"Found it."}));
         results.insert(1, json!({"type":"tool_result","tool_use_id":"parallel","content":"No matches."}));
-        let (status, text) = post(&app, "/v1/messages", request).await;
-        assert_eq!(status, StatusCode::OK, "{id}: {text}");
+        let glm = id.starts_with("test-glm");
+        let mut requests = vec![request.clone()];
+        if glm {
+            request["messages"][2]["content"].as_array_mut().unwrap().swap(0, 1);
+            requests.push(request.clone());
+            request["messages"].as_array_mut().unwrap().extend_from_slice(&deferred_requests(true)[2]["messages"].as_array().unwrap()[3..]);
+            requests.push(request);
+        }
+        for body in requests {
+            let (status, text) = post(&app, "/v1/messages", body).await;
+            assert_eq!(status, StatusCode::OK, "{id}: {text}");
+        }
         let prompts = worker.prompts.lock().unwrap();
         let prompt = &prompts[0];
+        if glm {
+            assert_eq!(prompt, &prompts[1], "{id}: reversed parallel results");
+            assert!(prompt.find("City weather.").unwrap() < prompt.find("Found it.").unwrap());
+            assert!(prompt.find("Found it.").unwrap() < prompt.find("No matches.").unwrap());
+            let end = prompt.find("Tool loaded.").unwrap() + "Tool loaded.".len();
+            assert!(prompts[2].starts_with(&prompt[..end]), "{id}: {}", prompts[2]);
+        }
         for expected in ["Found it.", "No matches.", "City weather."] {
             assert_eq!(prompt.matches(expected).count(), 1, "{id}: {prompt}");
         }

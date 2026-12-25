@@ -29,7 +29,8 @@ pub(in crate::openai) fn apply(encoding: &ModelEncoding, raw: &mut Value, names:
     let head = tools.len();
     // GLM defines its reference macro inside the head's tools conditional.
     if glm && head == 0 { return; }
-    for message in raw["messages"].as_array_mut().unwrap().iter_mut().filter(|m| m["role"] == "tool") {
+    let messages = raw["messages"].as_array_mut().unwrap();
+    for message in messages.iter_mut().filter(|m| m["role"] == "tool") {
         let Some(parts) = message["content"].as_array_mut() else { continue };
         for part in parts.iter_mut() {
             let Some(mut tool) = part.as_object_mut().and_then(|p| p.remove("cuteafd_definition")) else { continue };
@@ -55,7 +56,33 @@ pub(in crate::openai) fn apply(encoding: &ModelEncoding, raw: &mut Value, names:
             *parts = outputs;
         }
     }
+    if glm {
+        for block in messages.chunk_by_mut(|_, next| next["role"] == "tool") {
+            let (assistant, results) = block.split_first_mut().unwrap();
+            if results.len() > 1 && results.iter().any(|m| m["content"][0].get("output").is_some()) {
+                order_glm_results(assistant, results);
+            }
+        }
+    }
     if tools.len() != head { raw["tools"] = Value::Array(tools); }
+}
+
+// Split outputs have no individual call ids, so GLM cannot sort this block.
+// Order whole results as the template would, retaining input order for
+// missing, unknown or duplicate ids. Keep the definition lookup order intact.
+fn order_glm_results(assistant: &Value, results: &mut [Value]) {
+    let Some(calls) = assistant["tool_calls"].as_array() else { return };
+    let mut order = std::collections::HashMap::new();
+    for (index, call) in calls.iter().enumerate() {
+        let Some(id) = call["id"].as_str() else { return };
+        if id.is_empty() || order.insert(id, index).is_some() { return; }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for result in results.iter() {
+        let Some(id) = result["tool_call_id"].as_str() else { return };
+        if !order.contains_key(id) || !seen.insert(id) { return; }
+    }
+    results.sort_by_key(|m| order[m["tool_call_id"].as_str().unwrap()]);
 }
 
 // Keep a complete run of parallel results together so Kimi can still match
