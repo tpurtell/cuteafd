@@ -429,13 +429,28 @@ def test_qwen_verify_histogram_uses_existing_timer_and_executed_rows():
 def test_shared_copy_extensions_precede_grammar_and_exact_verify_width():
     serve = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
     engine = (ROOT / "rust/crates/cuteafd-family-qwen4/src/families/qwen4/engine.rs").read_text()
-    trim = serve[serve.index("    let sequences: Vec<Vec<u32>>"):serve.index("    let starts: Vec<usize>")]
-    assert trim.index("state.truncate_proposal") < trim.index("let spec = sequences.iter().any")
     assert "Drafts::Copy" not in serve
-    copy = serve.index("policy.shape_with_padding(&mut shaped, geometry.decode_rows")
-    assert copy < serve.index("let sequences: Vec<Vec<u32>>")
+    # #1289 Phase 1: grammar truncation runs inside `policy.shape_with_padding`
+    # (and `ShapedRound::truncate_without_policy` when no policy is active)
+    # after `copy::continuation` and BEFORE budget settlement, sequence build,
+    # exact verify-width clamping, and `spec` detection.
+    shaped = serve[serve.index("    let shaped_round = match shared.as_mut()"):serve.index("    let starts: Vec<usize>")]
+    assert "constraint: a.constraint.as_ref()" in shaped
+    assert "ShapedRound::truncate_without_policy(" in shaped
+    assert (
+        shaped.index("policy.shape_with_padding(&mut shaped, geometry.decode_rows")
+        < shaped.index("let mut sequences: Vec<Vec<u32>>")
+        < shaped.index("trim_copy_rows(&mut sequences, shape_rows)")
+        < shaped.index("let spec = sequences.iter().any")
+    )
     policy = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/draft/history.rs").read_text()
-    assert policy.index("copy::continuation(") < policy.index("self.history.settle_with_padding(&ids, rows, bucket)")
+    shape_fn = policy[policy.index("pub fn shape_with_padding("):]
+    assert (
+        shape_fn.index("copy::continuation(")
+        < shape_fn.index("state.truncate_drafts(proposal.tokens)")
+        < shape_fn.index("self.history.trim_grammar_truncated(")
+        < shape_fn.index("self.history.settle_with_padding(&ids, rows, bucket)")
+    )
     assert "copy_verify_row_limit" not in engine and "copy_row_limit" not in engine
     gate = engine[engine.index("pub fn check_decode_graphs("):engine.index("pub fn verify_attention_trace(")]
     assert "self.verify_device_ungraphed" in gate and "self.verify_device(" in gate
