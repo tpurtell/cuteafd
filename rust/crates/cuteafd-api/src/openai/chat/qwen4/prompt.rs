@@ -39,6 +39,11 @@ pub fn template_context(body: &Value, options: &QwenPromptOptions) -> Result<Val
     let raw = body.get("messages").and_then(Value::as_array).ok_or("messages must be an array")?;
     let mut messages = raw.iter().enumerate().map(|(index, message)| template_message(message, index))
         .collect::<Result<Vec<_>, _>>()?;
+    for (message, original) in messages.iter_mut().zip(raw) {
+        if let Some(tools) = original.get("cuteafd_message_tools") {
+            message["tools"] = tools.clone();
+        }
+    }
     let mut instructions = Vec::new();
     if let Some(instruction) = options.response_format.as_ref().and_then(response_format_instruction) {
         instructions.push(instruction);

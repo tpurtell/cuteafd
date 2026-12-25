@@ -44,13 +44,17 @@ impl QwenTokenIds {
 #[derive(Debug)]
 pub struct QwenEncoding {
     template: ChatTemplate,
+    pub(crate) message_tools: bool,
     tokens: QwenTokenIds,
 }
 
 impl QwenEncoding {
     pub fn new(template_source: impl Into<String>, tokens: QwenTokenIds) -> Result<Self> {
+        let template_source = template_source.into();
+        // MiMo shares this encoding with Qwen, whose template ignores message.tools.
+        let message_tools = template_source.contains("render_tools(message.tools)");
         let template = ChatTemplate::new(template_source).context("compile Qwen chat template")?;
-        Ok(Self { template, tokens })
+        Ok(Self { template, tokens, message_tools })
     }
 
     /// Load `chat_template.jinja` (or `tokenizer_config.json`'s
