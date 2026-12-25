@@ -187,6 +187,34 @@ def make_draft_round_line(
     )
 
 
+def make_cycle_line(
+    entries: list[tuple[int, list[int], list[int], int]],
+    *,
+    cycle_ms: float = 8.0,
+    verify_ms: float = 6.5,
+    draft_ms: float = 1.3,
+) -> str:
+    """Build a CuteAFD `<no-type>` cycle trace record aligned with `constrained_round`."""
+    ids = [e[0] for e in entries]
+    neural_tokens = [e[1] for e in entries]
+    committed_tokens = [e[2] for e in entries]
+    verified_lens = [e[3] for e in entries]
+    return json.dumps(
+        {
+            "rows": sum(1 + v for v in verified_lens),
+            "seqs": len(entries),
+            "ids": ids,
+            "verify_ms": verify_ms,
+            "draft_ms": draft_ms,
+            "cycle_ms": cycle_ms,
+            "neural_tokens": neural_tokens,
+            "committed_tokens": committed_tokens,
+            "neural_lengths": verified_lens,
+            "copy_windows": [{"start": None, "matched_suffix": 0, "tokens": []} for _ in entries],
+        }
+    )
+
+
 def make_run_report(
     *,
     suite: str = "strict_json_schema",
@@ -564,20 +592,34 @@ def test_phase2b_never_credits_copy_or_later_indices_or_non_violation_reasons():
 
 
 def test_phase2b_splits_reasoning_and_answer_and_honest_ub():
-    lines = [
+    # With only 4 answer uncut rounds (< min_uncut_rounds=10), uncut-mean math still computes
+    # cleanly while the uncut-sample guard returns UNDECIDED instead of GO.
+    sparse_lines = [
         *[make_round_line([make_member(req_id=1, in_reasoning=True, phase="reasoning", raw_draft_len=5, verified_draft_len=5, accepted_drafts=1)]) for _ in range(20)],
         *[make_round_line([make_member(req_id=1, in_reasoning=True, phase="reasoning", raw_draft_len=5, verified_draft_len=0, accepted_drafts=0, truncation_reason="grammar_violation", grammar_truncated_at=0, grammar_truncated_source="neural")]) for _ in range(2)],
         *[make_round_line([make_member(req_id=1, in_reasoning=False, phase="answer", raw_draft_len=6, verified_draft_len=6, accepted_drafts=4)]) for _ in range(4)],
         *[make_round_line([make_member(req_id=1, in_reasoning=False, phase="answer", raw_draft_len=6, verified_draft_len=0, accepted_drafts=0, truncation_reason="grammar_violation", grammar_truncated_at=0, grammar_truncated_source="neural", remaining_capacity=100)]) for _ in range(2)],
     ]
-    res = p0.analyze_trace_slice("reasoning_answer_split", p0.parse_trace_lines(lines), min_rounds_per_suite=1)
-    assert res["phases"]["reasoning"]["emitted_tokens"] == 42
-    assert res["phases"]["answer"]["emitted_tokens"] == 22
-    p2b = res["phase2b"]
+    res_sparse = p0.analyze_trace_slice("reasoning_answer_split", p0.parse_trace_lines(sparse_lines), min_rounds_per_suite=1)
+    assert res_sparse["phases"]["reasoning"]["emitted_tokens"] == 42
+    assert res_sparse["phases"]["answer"]["emitted_tokens"] == 22
+    p2b = res_sparse["phase2b"]
     assert p2b["answer_phase"]["comparator"]["workload_uncut_mean_accepted"] == pytest.approx(4.0)
     assert p2b["estimated_gain_pct"] == pytest.approx(100.0 * 8.0 / 64.0)
     assert p2b["raw_draft_len_upper_bound_pct"] == pytest.approx(100.0 * 12.0 / 64.0)
-    assert p2b["verdict"] == "GO"
+    assert p2b["uncut_mean_verdict"] == "UNDECIDED"
+    assert p2b["verdict"] == "UNDECIDED"
+
+    # With >= 10 answer uncut rounds spread across 2 cases, uncut-mean fallback is allowed to emit GO.
+    spread_lines = [
+        *[make_round_line([make_member(req_id=rid, in_reasoning=True, phase="reasoning", raw_draft_len=5, verified_draft_len=5, accepted_drafts=1)]) for rid in (1, 2) for _ in range(10)],
+        *[make_round_line([make_member(req_id=rid, in_reasoning=False, phase="answer", raw_draft_len=6, verified_draft_len=6, accepted_drafts=4)]) for rid in (1, 2) for _ in range(6)],
+        *[make_round_line([make_member(req_id=rid, in_reasoning=False, phase="answer", raw_draft_len=6, verified_draft_len=0, accepted_drafts=0, truncation_reason="grammar_violation", grammar_truncated_at=0, grammar_truncated_source="neural", remaining_capacity=100)]) for rid in (1, 2) for _ in range(2)],
+    ]
+    res_spread = p0.analyze_trace_slice("reasoning_answer_spread", p0.parse_trace_lines(spread_lines), min_rounds_per_suite=1)
+    assert res_spread["phase2b"]["answer_phase"]["comparator"]["uncut_sample_sufficient"] is True
+    assert res_spread["phase2b"]["uncut_mean_verdict"] == "GO"
+    assert res_spread["phase2b"]["verdict"] == "GO"
 
 
 def test_phase2b_bounds_credit_by_remaining_capacity_and_mask_overhead():
@@ -602,15 +644,253 @@ def test_phase2b_bounds_credit_by_remaining_capacity_and_mask_overhead():
 
 
 def test_phase2a_go_vs_nogo_flip():
-    def build(forced_total: int) -> dict[str, Any]:
-        lines = [
-            make_round_line([make_member(req_id=1, accepted_drafts=4, forced_unaccepted_tokens=(forced_total if i == 0 else 0))])
-            for i in range(20)
-        ]
-        return p0.analyze_trace_slice(f"f{forced_total}", p0.parse_trace_lines(lines), min_rounds_per_suite=1)
+    # Raw 5/100 = 5.0% forced tokens inside 5-token rounds (e_r = 1 + 4 = 5) saves only
+    # 1 / (5 + 1) = 1/6 of a round per forced round -> 5 * (1/6) / 20 = 4.17% < 5% -> NO-GO!
+    lines_raw5_nogo = [
+        make_round_line([make_member(req_id=1, accepted_drafts=4, forced_unaccepted_tokens=(1 if i < 5 else 0))])
+        for i in range(20)
+    ]
+    res_nogo = p0.analyze_trace_slice("raw5_honest_nogo", p0.parse_trace_lines(lines_raw5_nogo), min_rounds_per_suite=1)
+    assert res_nogo["phase2a"]["whole_request_forced_unaccepted_rate"] == pytest.approx(0.05)
+    assert res_nogo["phase2a"]["estimated_saving"] == pytest.approx(5.0 / 6.0 / 20.0)
+    assert res_nogo["phase2a"]["verdict"] == "NO-GO"
 
-    assert build(4)["phase2a"]["verdict"] == "NO-GO"
-    assert build(5)["phase2a"]["verdict"] == "GO"
+    # 7 forced rounds out of 20 (each e_r=5 -> 1/6 round saved) => 7 * (1/6) / 20 = 5.83% -> GO!
+    lines_honest_go = [
+        make_round_line([make_member(req_id=1, accepted_drafts=4, forced_unaccepted_tokens=(1 if i < 7 else 0))])
+        for i in range(20)
+    ]
+    res_go = p0.analyze_trace_slice("honest_go", p0.parse_trace_lines(lines_honest_go), min_rounds_per_suite=1)
+    assert res_go["phase2a"]["estimated_saving"] == pytest.approx(7.0 / 6.0 / 20.0)
+    assert res_go["phase2a"]["verdict"] == "GO"
+
+
+def test_review4743_important1_uncut_sample_guard_sparse_and_concentrated_gives_undecided():
+    """[Review #4743 IMPORTANT 1] < 10 uncut rounds OR concentrated in 1 case MUST return UNDECIDED, never GO."""
+    # Case A: 9 uncut rounds spread over 3 cases (< 10) -> UNDECIDED!
+    lines_sparse = []
+    for rid in (1, 2, 3):
+        for _ in range(3):
+            lines_sparse.append(make_round_line([make_member(req_id=rid, raw_draft_len=7, verified_draft_len=7, accepted_drafts=7)]))
+        for _ in range(4):
+            lines_sparse.append(
+                make_round_line(
+                    [make_member(req_id=rid, raw_draft_len=7, verified_draft_len=0, accepted_drafts=0, truncation_reason="grammar_violation", grammar_truncated_at=0, grammar_truncated_source="neural")]
+                )
+            )
+    res_sparse = p0.analyze_trace_slice("sparse_9", p0.parse_trace_lines(lines_sparse), min_rounds_per_suite=1)
+    assert res_sparse["phase2b"]["answer_phase"]["comparator"]["uncut_active_rounds"] == 9
+    assert res_sparse["phase2b"]["answer_phase"]["comparator"]["uncut_sample_sufficient"] is False
+    assert res_sparse["phase2b"]["uncut_mean_verdict"] == "UNDECIDED"
+    assert res_sparse["phase2b"]["verdict"] == "UNDECIDED"
+
+    # Case B: Exact tool_call_required failure mode (13 uncut rounds total >= 10, BUT [1, 1, 10, 1] across 4 cases!)
+    lines_conc = []
+    for rid, n_uncut in ((1, 1), (2, 1), (3, 10), (4, 1)):
+        for _ in range(n_uncut):
+            lines_conc.append(make_round_line([make_member(req_id=rid, raw_draft_len=7, verified_draft_len=7, accepted_drafts=7)]))
+        for _ in range(6):
+            lines_conc.append(
+                make_round_line(
+                    [make_member(req_id=rid, raw_draft_len=7, verified_draft_len=0, accepted_drafts=0, truncation_reason="grammar_violation", grammar_truncated_at=0, grammar_truncated_source="neural")]
+                )
+            )
+    res_conc = p0.analyze_trace_slice("concentrated_13", p0.parse_trace_lines(lines_conc), min_rounds_per_suite=1)
+    comp = res_conc["phase2b"]["answer_phase"]["comparator"]
+    assert comp["uncut_active_rounds"] == 13
+    assert comp["cases_with_min_uncut"] == 1
+    assert comp["max_single_case_uncut_share"] == pytest.approx(10.0 / 13.0)
+    assert comp["uncut_sample_sufficient"] is False
+    assert res_conc["phase2b"]["uncut_mean_verdict"] == "UNDECIDED"
+    assert res_conc["phase2b"]["verdict"] == "UNDECIDED"
+
+    # Case C: 12 uncut rounds evenly spread across 4 cases ([3, 3, 3, 3]) -> guard passes!
+    lines_ok = []
+    for rid in (1, 2, 3, 4):
+        for _ in range(3):
+            lines_ok.append(make_round_line([make_member(req_id=rid, raw_draft_len=7, verified_draft_len=7, accepted_drafts=6)]))
+        for _ in range(2):
+            lines_ok.append(
+                make_round_line(
+                    [make_member(req_id=rid, raw_draft_len=7, verified_draft_len=0, accepted_drafts=0, truncation_reason="grammar_violation", grammar_truncated_at=0, grammar_truncated_source="neural")]
+                )
+            )
+    res_ok = p0.analyze_trace_slice("spread_12", p0.parse_trace_lines(lines_ok), min_rounds_per_suite=1)
+    assert res_ok["phase2b"]["answer_phase"]["comparator"]["uncut_sample_sufficient"] is True
+    assert res_ok["phase2b"]["uncut_mean_verdict"] == "GO"
+
+
+def test_review4743_important1_direct_trace_replay_time_gain_drives_phase2b_verdict():
+    """[Review #4743 IMPORTANT 1] Direct step-0 trace replay (tokens + verify-row cost) drives Phase 2b verdict."""
+    # Scenario 1: Inflated uncut-mean (7/7 on 1 uncut round per case), BUT kept raw drafts after pos 0
+    # mostly miss subsequent tokens while extra verified rows cost 0.34 ms/row on 7.1 ms base -> NO-GO!
+    base_ms = 7.1
+    slope = 0.34
+    miss_raw: list[str] = []
+    go_raw: list[str] = []
+    for tail_flag, dest in ((False, miss_raw), (True, go_raw)):
+        ridx = 0
+        for rid, hid in ((1, "req-a"), (2, "req-b")):
+            t_uncut = base_ms + slope * 7
+            dest.append(make_draft_round_line([(rid, hid, 7, 7)], round_idx=ridx, round_us=int(t_uncut * 1000)))
+            dest.append(make_round_line([make_member(req_id=rid, raw_draft_len=7, verified_draft_len=7, accepted_drafts=7)]))
+            dest.append(make_cycle_line([(rid, [10, 11, 12, 13, 14, 15, 16], [10, 11, 12, 13, 14, 15, 16, 17], 7)], cycle_ms=t_uncut, verify_ms=t_uncut - 1.3))
+            ridx += 1
+            for blk in range(3):
+                b = 100 + blk * 20
+                nt = [999, b + 1, b + 2, b + 3, 888, 887, 886] if tail_flag else [999, 998, 997, 996, 995, 994, 993]
+                dest.append(make_draft_round_line([(rid, hid, 7, 0)], round_idx=ridx, round_us=int(base_ms * 1000)))
+                dest.append(make_round_line([make_member(req_id=rid, raw_draft_len=7, verified_draft_len=0, accepted_drafts=0, truncation_reason="grammar_violation", grammar_truncated_at=0, grammar_truncated_source="neural")]))
+                dest.append(make_cycle_line([(rid, nt, [b], 0)], cycle_ms=base_ms, verify_ms=base_ms - 1.3))
+                ridx += 1
+                for step in (1, 2, 3):
+                    dest.append(make_draft_round_line([(rid, hid, 2, 0)], round_idx=ridx, round_us=int(base_ms * 1000)))
+                    dest.append(make_round_line([make_member(req_id=rid, raw_draft_len=2, verified_draft_len=0, accepted_drafts=0, truncation_reason="grammar_violation", grammar_truncated_at=0, grammar_truncated_source="copy")]))
+                    dest.append(make_cycle_line([(rid, [777, 776], [b + step], 0)], cycle_ms=base_ms, verify_ms=base_ms - 1.3))
+                    ridx += 1
+                t_m = base_ms + slope * 2
+                dest.append(make_draft_round_line([(rid, hid, 2, 2)], round_idx=ridx, round_us=int(t_m * 1000)))
+                dest.append(make_round_line([make_member(req_id=rid, raw_draft_len=2, verified_draft_len=2, accepted_drafts=2, truncation_reason="grammar_violation", grammar_truncated_at=2, grammar_truncated_source="neural")]))
+                dest.append(make_cycle_line([(rid, [b + 4, b + 5], [b + 4, b + 5, b + 6], 2)], cycle_ms=t_m, verify_ms=t_m - 1.3))
+                ridx += 1
+            for j in range(25):
+                t_m = base_ms + slope * 3
+                dest.append(make_draft_round_line([(rid, hid, 3, 2)], round_idx=ridx, round_us=int(t_m * 1000)))
+                dest.append(make_round_line([make_member(req_id=rid, raw_draft_len=3, verified_draft_len=3, accepted_drafts=2, truncation_reason="grammar_violation", grammar_truncated_at=3, grammar_truncated_source="neural")]))
+                dest.append(make_cycle_line([(rid, [500 + j, 501 + j, 502 + j], [500 + j, 501 + j, 502 + j], 3)], cycle_ms=t_m, verify_ms=t_m - 1.3))
+                ridx += 1
+
+    res_miss = p0.analyze_trace_slice("replay_nogo", p0.parse_trace_lines(miss_raw), min_rounds_per_suite=1)
+    rep_miss = res_miss["phase2b"]["replay"]
+    assert rep_miss["available"] is True
+    assert rep_miss["per_row_slope_ms"] == pytest.approx(slope, abs=1e-3)
+    assert rep_miss["baseline_rounds"] == 82
+    assert rep_miss["replay_rounds"] == 76  # 6 at0 rounds each skip 1 subsequent 1-token round
+    assert rep_miss["extra_verified_rows"] == 42  # 6 * 7 extra verified rows
+    assert rep_miss["tokens_per_round_gain"] == pytest.approx(82.0 / 76.0 - 1.0)
+    # Time gain is penalized by 42 * 0.34ms = 14.28ms + 76 * 0.05ms = 3.8ms -> < 5% -> NO-GO!
+    assert rep_miss["time_gain"] < 0.05
+    assert res_miss["phase2b"]["verdict_basis"] == "direct_trace_replay_time_gain"
+    assert res_miss["phase2b"]["verdict"] == "NO-GO"
+    assert res_miss["phase2b"]["uncut_mean_verdict"] == "UNDECIDED"  # only 2 uncut rounds total!
+    assert "strict lower bound" in rep_miss["caveat"]
+
+    # Match case: kept raw drafts match 3 subsequent tokens each -> skips 18 rounds -> > +20% time gain -> GO!
+    res_go = p0.analyze_trace_slice("replay_go", p0.parse_trace_lines(go_raw), min_rounds_per_suite=1)
+    rep_go = res_go["phase2b"]["replay"]
+    assert rep_go["available"] is True
+    assert rep_go["baseline_rounds"] == 82
+    assert rep_go["replay_rounds"] == 64  # 6 at0 rounds each skip 3 subsequent 1-token rounds!
+    assert rep_go["time_gain"] > 0.15
+    assert res_go["phase2b"]["verdict"] == "GO"
+
+    # Markdown renders BOTH replay gain (tok/rnd & time %) and guarded uncut-mean status side by side.
+    report = p0.evaluate_phase0_report(
+        {"replay_nogo": p0.parse_trace_lines(miss_raw)},
+        min_rounds_per_suite=1,
+        slice_is_constrained={"replay_nogo": True},
+    )
+    md = p0.render_markdown_report(report)
+    assert "Replay Tok/Rnd Gain" in md
+    assert "Replay Time Gain" in md
+    assert "UNDECIDED" in md
+    assert "NOT a strict lower bound" in md
+    assert report["decision"]["phase2b"] == "NO-GO"
+
+
+def test_review4743_nit1_phase2a_honest_per_token_and_replay_savings():
+    """[Review #4743 NIT 1] Forced token saves ~1 token in its round (not a whole step); raw 5.7% -> ~3.1% NO-GO."""
+    # Construct 20 rounds emitting 60 tokens (3 tokens/round) with 4 forced tokens (raw = 4/60 = 6.67% > 5%).
+    # Every forced round precedes a 3-token round, so splicing +1 token lands mid-round (0 whole rounds eliminated,
+    # while costing +0.34 ms extra verify row!) -> honest replay saving < 5% -> NO-GO!
+    lines: list[str] = []
+    base_ms = 7.1
+    slope = 0.34
+    for i in range(20):
+        ver = 2
+        t_ms = base_ms + slope * ver
+        forced = 1 if i in (0, 5, 10, 15) else 0
+        lines.append(make_draft_round_line([(1, "req-2a", 2, 2)], round_idx=i, round_us=int(t_ms * 1000)))
+        lines.append(make_round_line([make_member(req_id=1, raw_draft_len=2, verified_draft_len=ver, accepted_drafts=2, forced_unaccepted_tokens=forced)]))
+        lines.append(make_cycle_line([(1, [10 + i, 20 + i], [10 + i, 20 + i, 30 + i], ver)], cycle_ms=t_ms, verify_ms=t_ms - 1.3))
+    # Add 1 extra round with ver=7 so OLS slope is exact (0.34 ms/row).
+    t7 = base_ms + slope * 7
+    lines.append(make_draft_round_line([(1, "req-2a", 7, 2)], round_idx=20, round_us=int(t7 * 1000)))
+    lines.append(make_round_line([make_member(req_id=1, raw_draft_len=7, verified_draft_len=7, accepted_drafts=2, forced_unaccepted_tokens=0)]))
+    lines.append(make_cycle_line([(1, [1, 2, 3, 4, 5, 6, 7], [1, 2, 3], 7)], cycle_ms=t7, verify_ms=t7 - 1.3))
+
+    res = p0.analyze_trace_slice("nit1_2a", p0.parse_trace_lines(lines), min_rounds_per_suite=1)
+    p2a = res["phase2a"]
+    # Raw rate is 4/63 = 6.35% (> 5%), yet honest analytical saving is < 5% and replay saving is <= 0% -> NO-GO!
+    assert p2a["whole_request_forced_unaccepted_rate"] > 0.05
+    assert p2a["analytical_round_saving"] < 0.05
+    assert p2a["estimated_saving"] < 0.05
+    assert p2a["verdict"] == "NO-GO"
+
+
+def test_review4743_nit2_token_ids_checked_and_rough_speed_disclaimer(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """[Review #4743 NIT 2] Explicitly report token_ids_checked=0/N (text-parity-only) & rough non-matched speed disclaimer."""
+    off_rep = make_run_report(request_id="req-off", cycles=12, proposed=0, accepted=0)
+    on_rep = make_run_report(request_id="req-on", cycles=12, proposed=48, accepted=24)
+    # Engine responses omit token_ids -> 0/1 checked (text-parity-only).
+    off_rep["cases"][0]["token_ids"] = None
+    on_rep["cases"][0]["token_ids"] = None
+    off_rep["overall_delivered_tok_s"] = 162.3
+    on_rep["overall_delivered_tok_s"] = 301.8
+    off_rep["gpu_power_limits_w"] = {"GPU-1": {"min_w": 425.0, "max_w": 425.0, "mean_w": 425.0}}
+    on_rep["gpu_power_limits_w"] = {"GPU-1": {"min_w": 425.0, "max_w": 525.0, "mean_w": 469.2}}
+
+    trace_lines = []
+    for i in range(12):
+        trace_lines.append(make_draft_round_line([(1, "req-on", 4, 2)], round_idx=i, round_us=8000))
+        trace_lines.append(make_round_line([make_member(req_id=1, raw_draft_len=4, verified_draft_len=4, accepted_drafts=2)]))
+        trace_lines.append(make_cycle_line([(1, [1, 2, 3, 4], [1, 2, 3], 4)], cycle_ms=8.0))
+    trace_path = tmp_path / "nit2.jsonl"
+    trace_path.write_text("\n".join(trace_lines) + "\n", encoding="utf-8")
+    off_path = tmp_path / "off.json"
+    on_path = tmp_path / "on.json"
+    off_path.write_text(json.dumps(off_rep), encoding="utf-8")
+    on_path.write_text(json.dumps(on_rep), encoding="utf-8")
+
+    # 1. compare-lossless stdout + JSON
+    rc_cmp = p0.main(["compare-lossless", str(off_path), str(on_path), "--candidate-trace", str(trace_path)])
+    assert rc_cmp == 0
+    out_cmp = capsys.readouterr().out
+    assert "token_ids_checked=0/1 (text-parity-only)" in out_cmp
+    assert "ON traced @ 425-525W (301.8 tok/s) vs OFF untraced @ 425W (162.3 tok/s)" in out_cmp
+    assert "rough figure only, not a matched speed A/B" in out_cmp
+
+    # 2. analyze Markdown + JSON
+    md_path = tmp_path / "nit2.md"
+    json_path = tmp_path / "nit2.json"
+    rc_an = p0.main(
+        [
+            "analyze",
+            "--run-report",
+            str(on_path),
+            "--trace-file",
+            str(trace_path),
+            "--reference-report",
+            str(off_path),
+            "--output-json",
+            str(json_path),
+            "--output-md",
+            str(md_path),
+        ]
+    )
+    assert rc_an == 0
+    md = md_path.read_text(encoding="utf-8")
+    rep = json.loads(json_path.read_text(encoding="utf-8"))
+    assert rep["lossless"]["parity_scope"] == "text_parity_only"
+    assert rep["lossless"]["token_ids_checked_cases"] == 0
+    assert rep["rough_speed_comparison"]["is_matched_speed_ab"] is False
+    assert rep["rough_speed_comparison"]["power_limits_differ"] is True
+    assert rep["rough_speed_comparison"]["trace_state_differs"] is True
+    assert "token_ids_checked=0/1" in md
+    assert "text-parity-only" in md
+    assert "425-525W" in md
+    assert "425W" in md
+    assert "rough figure only, not a matched speed A/B" in md
 
 
 # ---------------------------------------------------------------------------
@@ -848,15 +1128,20 @@ class _MockCuteAfdServer:
                                 parent._stats_verified_drafts += 23
                                 parent._stats_accepted_drafts += total_acc
                                 if parent.trace_file is not None:
+                                    # Emit realistic 3-record triplets (draft_round, constrained_round, cycle)
+                                    # with 1 reasoning + 4 answer rounds (3 uncut + 1 at0_neural violation).
+                                    # Across 4 cases this yields 12 uncut answer rounds spread evenly (3 each).
+                                    # On the at0_neural round, kept raw drafts [999, 201, 202, 203, 204, 205] match
+                                    # subsequent tokens to exercise real direct trace replay.
                                     r_specs = [
-                                        (not thinking_disabled, "answer" if thinking_disabled else "reasoning", 5, 5, acc_reas, "none", None, "none", 0),
-                                        (False, "answer", 6, 6, acc_ans, "none", None, "none", 2 if "compact" in prompt else 0),
-                                        (False, "answer", 6, 6, acc_ans, "none", None, "none", 1 if "compact" in prompt else 0),
-                                        (False, "answer", 6, 0, 0, "grammar_violation", 0, "neural", 1 if "compact" in prompt else 0),
+                                        (not thinking_disabled, "answer" if thinking_disabled else "reasoning", 5, 5, acc_reas, "none", None, "none", 0, [10, 11, 12, 13, 14], [10 + k for k in range(1 + acc_reas)], 8.8),
+                                        (False, "answer", 6, 0, 0, "grammar_violation", 0, "neural", 0, [999, 201, 202, 203, 204, 205], [200], 7.1),
+                                        (False, "answer", 6, 6, acc_ans, "none", None, "none", 1 if "compact" in prompt else 0, [201, 202, 203, 204, 205, 206], [201 + k for k in range(1 + acc_ans)], 9.14),
+                                        (False, "answer", 6, 6, acc_ans, "none", None, "none", 1 if "compact" in prompt else 0, [301, 302, 303, 304, 305, 306], [301 + k for k in range(1 + acc_ans)], 9.14),
                                     ]
-                                    for r_idx, (in_r, ph, raw_l, ver_l, acc_l, tr_r, tr_at, tr_src, f_tok) in enumerate(r_specs):
+                                    for r_idx, (in_r, ph, raw_l, ver_l, acc_l, tr_r, tr_at, tr_src, f_tok, nt, ct, cyc_ms) in enumerate(r_specs):
                                         parent._trace_buffer.append(
-                                            make_draft_round_line([(req_id, http_rid, raw_l, acc_l)], round_idx=req_id * 10 + r_idx, round_us=12000)
+                                            make_draft_round_line([(req_id, http_rid, raw_l, acc_l)], round_idx=req_id * 10 + r_idx, round_us=int(cyc_ms * 1000))
                                         )
                                         parent._trace_buffer.append(
                                             make_round_line(
@@ -877,6 +1162,9 @@ class _MockCuteAfdServer:
                                                 ]
                                             )
                                         )
+                                        parent._trace_buffer.append(
+                                            make_cycle_line([(req_id, nt, ct, ver_l)], cycle_ms=cyc_ms, verify_ms=cyc_ms - 1.3)
+                                        )
                             else:
                                 # Unconstrained control: 2 rounds per request (8 cases = 16 rounds >= 10), cycles == 2!
                                 usage_spec = {"request_id": http_rid, "proposed": 12, "accepted": 8, "cycles": 2}
@@ -886,10 +1174,13 @@ class _MockCuteAfdServer:
                                 if parent.trace_file is not None:
                                     for r_idx in range(2):
                                         parent._trace_buffer.append(
-                                            make_draft_round_line([(req_id, http_rid, 6, 4)], round_idx=req_id * 10 + r_idx, round_us=12000)
+                                            make_draft_round_line([(req_id, http_rid, 6, 4)], round_idx=req_id * 10 + r_idx, round_us=9140)
                                         )
                                         parent._trace_buffer.append(
                                             make_round_line([make_member(req_id=req_id, grammar_kind="none", raw_draft_len=6, verified_draft_len=6, accepted_drafts=4)])
+                                        )
+                                        parent._trace_buffer.append(
+                                            make_cycle_line([(req_id, [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5], 6)], cycle_ms=9.14, verify_ms=7.84)
                                         )
                         else:
                             # Realistic DRAFT_POLICY=off with loaded drafter: rounds > 0, proposed == 0, accepted == 0!
@@ -1045,8 +1336,13 @@ def test_end_to_end_post_shutdown_trace_join_and_realistic_off_arm(tmp_path: Pat
     assert report["lossless"]["activity_checks"]["on_constrained_trace_accepted"] > 0
     assert report["slices"]["strict_json_schema_c1"]["phases"]["answer"]["rounds"] == 12
     assert report["slices"]["unconstrained_control_c1"]["unconstrained"]["rounds"] == 16
-    assert report["decision"]["phase2a"] == "GO"
+    assert report["decision"]["phase2b_verdict_basis"] == "direct_trace_replay_time_gain"
+    assert report["slices"]["strict_json_schema_c1"]["phase2b"]["replay"]["available"] is True
     assert report["decision"]["phase2b"] == "GO"
+    assert report["decision"]["phase2a"] == "NO-GO"  # Honest Phase 2a saving on mock compact rounds < 5%!
+    md_text = summary_md.read_text(encoding="utf-8")
+    assert "Direct Step-0 Replay" in md_text
+    assert "rough figure only, not a matched speed A/B" in md_text
 
 
 def test_review4723_blocker1_off_arm_accepts_nonzero_rounds_rejects_nonzero_proposed(tmp_path: Path):

@@ -56,13 +56,16 @@ from pathlib import Path
 from typing import Any
 
 # Locked thresholds from `rfc-1289-constrained-spec-r2.md` §3.2.
-PHASE2A_FORCED_UNACCEPTED_THRESHOLD = 0.05  # >= 5.0% of whole-request emitted tokens
-PHASE2B_NET_ESTIMATED_GAIN_THRESHOLD = 0.05  # >= +5.0% net whole-request gain after mask overhead
+PHASE2A_FORCED_UNACCEPTED_THRESHOLD = 0.05  # >= 5.0% honest estimated whole-request saving
+PHASE2B_NET_ESTIMATED_GAIN_THRESHOLD = 0.05  # >= +5.0% net whole-request time gain after verify rows + mask overhead
 DEFAULT_MASK_OVERHEAD_US_PER_REQ = 50.0  # ~50 us at C1, up to ~0.8 ms at C16 (RFC §3.2)
 DEFAULT_NONCE_SEED = 20261225
 DEFAULT_SEED = 12345
 DEFAULT_MAX_TOKENS = 2048
 DEFAULT_MIN_ROUNDS_PER_SUITE = 10
+DEFAULT_MIN_UNCUT_ROUNDS = 10
+DEFAULT_MIN_UNCUT_PER_CASE = 2
+DEFAULT_MAX_SINGLE_CASE_UNCUT_SHARE = 0.75
 
 VALID_TRUNCATION_REASONS = ("none", "stop_token", "grammar_violation", "terminated", "shadow_error")
 VALID_TRUNCATED_SOURCES = ("none", "neural", "copy")
@@ -881,6 +884,12 @@ class ConstrainedMemberRecord:
     forced_unaccepted_tokens: int
     batch_constrained_seqs: int = 1
     batch_total_seqs: int = 1
+    neural_tokens: tuple[int, ...] | None = None
+    committed_tokens: tuple[int, ...] | None = None
+    round_cycle_ms: float | None = None
+    round_verify_ms: float | None = None
+    round_rows: int | None = None
+    round_seqs: int | None = None
 
     @property
     def request_id(self) -> int:
@@ -958,6 +967,8 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
     """Strictly parse post-shutdown CuteAFD `SPECULATION_TRACE` JSONL lines."""
     raw_members: list[ConstrainedMemberRecord] = []
     raw_timings: list[dict[str, Any]] = []
+    cycle_by_eid: dict[int, list[dict[str, Any]]] = collections.defaultdict(list)
+    draft_timing_by_eid: dict[int, list[tuple[float, float | None, int | None]]] = collections.defaultdict(list)
     constrained_round_records = 0
     draft_round_records = 0
     families_seen: set[str] = set()
@@ -1079,12 +1090,17 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
             if _is_strict_number(round_us) and round_us > 0:
                 draft_us = obj.get("draft_us")
                 verify_us = obj.get("verify_us")
+                round_ms_f = float(round_us) / 1000.0
+                verify_ms_f = float(verify_us) / 1000.0 if _is_strict_number(verify_us) else None
+                seqs_i = len(reqs) if isinstance(reqs, list) else None
+                for eid in eids:
+                    draft_timing_by_eid[eid].append((round_ms_f, verify_ms_f, seqs_i))
                 raw_timings.append(
                     {
-                        "round_ms": float(round_us) / 1000.0,
+                        "round_ms": round_ms_f,
                         "draft_ms": float(draft_us) / 1000.0 if _is_strict_number(draft_us) else None,
-                        "verify_ms": float(verify_us) / 1000.0 if _is_strict_number(verify_us) else None,
-                        "seqs": len(reqs) if isinstance(reqs, list) else None,
+                        "verify_ms": verify_ms_f,
+                        "seqs": seqs_i,
                         "rows": None,
                         "engine_request_ids": tuple(eids),
                         "http_request_ids": tuple(hids),
@@ -1095,22 +1111,73 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
             ids_raw = obj.get("ids") or obj.get("request_ids") or []
             eids = [int(i) for i in ids_raw if _is_strict_int(i) and i >= 0]
             hids = [str(i).strip() for i in ids_raw if isinstance(i, str) and i.strip()]
+            cyc_ms = float(obj["cycle_ms"])
+            ver_ms = float(obj["verify_ms"]) if _is_strict_number(obj.get("verify_ms")) else None
+            drf_ms = float(obj["draft_ms"]) if _is_strict_number(obj.get("draft_ms")) else None
+            seqs_val = int(obj["seqs"]) if _is_strict_int(obj.get("seqs")) else None
+            rows_val = int(obj["rows"]) if _is_strict_int(obj.get("rows")) else None
             raw_timings.append(
                 {
-                    "round_ms": float(obj["cycle_ms"]),
-                    "draft_ms": float(obj["draft_ms"]) if _is_strict_number(obj.get("draft_ms")) else None,
-                    "verify_ms": float(obj["verify_ms"]) if _is_strict_number(obj.get("verify_ms")) else None,
-                    "seqs": int(obj["seqs"]) if _is_strict_int(obj.get("seqs")) else None,
-                    "rows": int(obj["rows"]) if _is_strict_int(obj.get("rows")) else None,
+                    "round_ms": cyc_ms,
+                    "draft_ms": drf_ms,
+                    "verify_ms": ver_ms,
+                    "seqs": seqs_val,
+                    "rows": rows_val,
                     "engine_request_ids": tuple(eids),
                     "http_request_ids": tuple(hids),
                 }
             )
+            neural_raw = obj.get("neural_tokens")
+            committed_raw = obj.get("committed_tokens")
+            if eids and isinstance(ids_raw, list) and len(eids) == len(ids_raw):
+                has_nt = isinstance(neural_raw, list) and len(neural_raw) == len(eids)
+                has_ct = isinstance(committed_raw, list) and len(committed_raw) == len(eids)
+                for idx_e, eid in enumerate(eids):
+                    nt_tuple: tuple[int, ...] | None = None
+                    ct_tuple: tuple[int, ...] | None = None
+                    if has_nt and isinstance(neural_raw[idx_e], list) and all(_is_strict_int(t) for t in neural_raw[idx_e]):
+                        nt_tuple = tuple(int(t) for t in neural_raw[idx_e])
+                    if has_ct and isinstance(committed_raw[idx_e], list) and all(_is_strict_int(t) for t in committed_raw[idx_e]):
+                        ct_tuple = tuple(int(t) for t in committed_raw[idx_e])
+                    cycle_by_eid[eid].append(
+                        {
+                            "neural_tokens": nt_tuple,
+                            "committed_tokens": ct_tuple,
+                            "round_cycle_ms": cyc_ms,
+                            "round_verify_ms": ver_ms,
+                            "round_rows": rows_val,
+                            "round_seqs": seqs_val,
+                        }
+                    )
 
-    members = [
-        m if m.http_request_id is not None else dataclasses.replace(m, http_request_id=engine_to_http_id.get(m.engine_request_id))
-        for m in raw_members
-    ]
+    member_count_by_eid: dict[int, int] = collections.Counter(m.engine_request_id for m in raw_members)
+    cycle_cursor_by_eid: dict[int, int] = collections.defaultdict(int)
+    draft_cursor_by_eid: dict[int, int] = collections.defaultdict(int)
+    members: list[ConstrainedMemberRecord] = []
+    for m in raw_members:
+        eid = m.engine_request_id
+        updates: dict[str, Any] = {}
+        if m.http_request_id is None:
+            mapped_hid = engine_to_http_id.get(eid)
+            if mapped_hid is not None:
+                updates["http_request_id"] = mapped_hid
+
+        cyc_list = cycle_by_eid.get(eid)
+        if cyc_list is not None and len(cyc_list) == member_count_by_eid[eid]:
+            c_idx = cycle_cursor_by_eid[eid]
+            cycle_cursor_by_eid[eid] = c_idx + 1
+            updates.update(cyc_list[c_idx])
+        else:
+            dr_list = draft_timing_by_eid.get(eid)
+            if dr_list is not None and len(dr_list) == member_count_by_eid[eid]:
+                d_idx = draft_cursor_by_eid[eid]
+                draft_cursor_by_eid[eid] = d_idx + 1
+                r_ms, v_ms, s_i = dr_list[d_idx]
+                updates["round_cycle_ms"] = r_ms
+                updates["round_verify_ms"] = v_ms
+                updates["round_seqs"] = s_i
+
+        members.append(dataclasses.replace(m, **updates) if updates else m)
 
     timings: list[RoundTimingSample] = []
     for t in raw_timings:
@@ -1366,13 +1433,108 @@ def _request_key(r: ConstrainedMemberRecord) -> str:
     return f"http:{r.http_request_id}" if r.http_request_id else f"eng:{r.family}:{r.engine_request_id}"
 
 
-def _compute_phase_credit(phase_name: str, phase_recs: list[ConstrainedMemberRecord]) -> dict[str, Any]:
+def _estimate_per_row_slope_ms(timings: list[RoundTimingSample]) -> dict[str, Any]:
+    """Estimate marginal per-verified-row round/verify time slope (ms/row) via within-`seqs` OLS."""
+    by_seqs: dict[int, list[tuple[int, float, float | None]]] = collections.defaultdict(list)
+    for t in timings:
+        if t.rows is not None and t.rows > 0 and t.round_ms > 0:
+            s = int(t.seqs) if t.seqs is not None and t.seqs > 0 else 1
+            v = t.verify_ms if t.verify_ms is not None and t.verify_ms > 0 else None
+            by_seqs[s].append((int(t.rows), float(t.round_ms), v))
+
+    if not by_seqs:
+        return {
+            "available": False,
+            "samples": 0,
+            "seqs_used": None,
+            "cycle_slope_ms_per_row": None,
+            "verify_slope_ms_per_row": None,
+            "cycle_intercept_ms": None,
+            "rows1_cycle_ms": None,
+        }
+
+    # Prefer C1 (`seqs == 1`) when it has >= 2 distinct row counts; else pool demeaned across seqs groups.
+    c1_pts = by_seqs.get(1, [])
+    if len({r for r, _, _ in c1_pts}) >= 2:
+        groups = {1: c1_pts}
+        seqs_used: Any = 1
+    else:
+        groups = {s: pts for s, pts in by_seqs.items() if len({r for r, _, _ in pts}) >= 2}
+        seqs_used = sorted(groups.keys()) if groups else None
+
+    if not groups:
+        return {
+            "available": False,
+            "samples": sum(len(pts) for pts in by_seqs.values()),
+            "seqs_used": None,
+            "cycle_slope_ms_per_row": None,
+            "verify_slope_ms_per_row": None,
+            "cycle_intercept_ms": None,
+            "rows1_cycle_ms": None,
+        }
+
+    num_c = den_c = 0.0
+    num_v = den_v = 0.0
+    total_n = 0
+    for pts in groups.values():
+        n = len(pts)
+        total_n += n
+        mr = sum(r for r, _, _ in pts) / n
+        mc = sum(c for _, c, _ in pts) / n
+        for r, c, _ in pts:
+            dr = r - mr
+            num_c += dr * (c - mc)
+            den_c += dr * dr
+        v_pts = [(r, v) for r, _, v in pts if v is not None]
+        if len({r for r, _ in v_pts}) >= 2:
+            mv_r = sum(r for r, _ in v_pts) / len(v_pts)
+            mv_y = sum(v for _, v in v_pts) / len(v_pts)
+            for r, v in v_pts:
+                dr = r - mv_r
+                num_v += dr * (v - mv_y)
+                den_v += dr * dr
+
+    cycle_slope = max(0.0, num_c / den_c) if den_c > 0.0 else 0.0
+    verify_slope = max(0.0, num_v / den_v) if den_v > 0.0 else None
+    cycle_intercept: float | None = None
+    rows1_cycle_ms: float | None = None
+    if 1 in groups:
+        pts1 = groups[1]
+        mr1 = sum(r for r, _, _ in pts1) / len(pts1)
+        mc1 = sum(c for _, c, _ in pts1) / len(pts1)
+        cycle_intercept = mc1 - cycle_slope * mr1
+        r1_samples = [c for r, c, _ in pts1 if r == 1]
+        rows1_cycle_ms = (sum(r1_samples) / len(r1_samples)) if r1_samples else (cycle_intercept + cycle_slope)
+
+    return {
+        "available": True,
+        "samples": total_n,
+        "seqs_used": seqs_used,
+        "cycle_slope_ms_per_row": cycle_slope,
+        "verify_slope_ms_per_row": verify_slope,
+        "cycle_intercept_ms": cycle_intercept,
+        "rows1_cycle_ms": rows1_cycle_ms,
+    }
+
+
+def _compute_phase_credit(
+    phase_name: str,
+    phase_recs: list[ConstrainedMemberRecord],
+    *,
+    min_uncut_rounds: int = DEFAULT_MIN_UNCUT_ROUNDS,
+    min_uncut_per_case: int = DEFAULT_MIN_UNCUT_PER_CASE,
+    max_single_case_uncut_share: float = DEFAULT_MAX_SINGLE_CASE_UNCUT_SHARE,
+) -> dict[str, Any]:
     """Compute Phase 2b uncut-mean model estimate AND true `raw_draft_len` upper bound.
 
     Credits ONLY rounds with `truncation_reason == "grammar_violation"`,
     `grammar_truncated_at == 0`, AND `grammar_truncated_source == "neural"`.
     Bounds every credited round by `max(0, remaining_capacity - 1)` and `raw_draft_len`.
+    Guards the uncut-mean comparator against sparse or single-case-concentrated uncut rounds.
     """
+    all_req_keys = {_request_key(r) for r in phase_recs}
+    total_requests = len(all_req_keys)
+
     uncut = [
         r for r in phase_recs
         if r.truncation_reason == "none" and r.grammar_truncated_at is None and r.verified_draft_len > 0
@@ -1384,8 +1546,39 @@ def _compute_phase_credit(phase_name: str, phase_recs: list[ConstrainedMemberRec
     per_req_uncut: dict[str, list[int]] = collections.defaultdict(list)
     for r in uncut:
         per_req_uncut[_request_key(r)].append(r.accepted_drafts)
-    req_comparator = {rk: (sum(vals) / len(vals)) for rk, vals in per_req_uncut.items()}
+    # Require >= min_uncut_per_case uncut rounds in a request before using its request-local mean
+    # (prevents a single lucky 7/7 uncut round from extrapolating across every violation in that case).
+    req_comparator = {
+        rk: (sum(vals) / len(vals))
+        for rk, vals in per_req_uncut.items()
+        if len(vals) >= min_uncut_per_case
+    }
     workload_comparator = (sum(r.accepted_drafts for r in uncut) / len(uncut)) if uncut else None
+
+    uncut_count = len(uncut)
+    cases_with_any_uncut = len(per_req_uncut)
+    cases_with_min_uncut = sum(1 for vals in per_req_uncut.values() if len(vals) >= min_uncut_per_case)
+    max_case_uncut = max((len(vals) for vals in per_req_uncut.values()), default=0)
+    max_case_uncut_share = (max_case_uncut / uncut_count) if uncut_count > 0 else 1.0
+    min_required_cases = min(2, total_requests) if total_requests >= 2 else 1
+
+    uncut_guard_reasons: list[str] = []
+    if uncut_count < min_uncut_rounds:
+        uncut_guard_reasons.append(
+            f"only {uncut_count} uncut {phase_name} rounds (< min_uncut_rounds={min_uncut_rounds})"
+        )
+    if total_requests >= 2:
+        if cases_with_min_uncut < min_required_cases:
+            uncut_guard_reasons.append(
+                f"only {cases_with_min_uncut}/{total_requests} cases have >= {min_uncut_per_case} uncut rounds "
+                f"(need >= {min_required_cases} cases for spread)"
+            )
+        if uncut_count > 0 and max_case_uncut_share > max_single_case_uncut_share:
+            uncut_guard_reasons.append(
+                f"single case holds {max_case_uncut}/{uncut_count} ({100.0 * max_case_uncut_share:.1f}%) "
+                f"of uncut rounds (> {100.0 * max_single_case_uncut_share:.0f}% spread limit)"
+            )
+    uncut_sample_sufficient = len(uncut_guard_reasons) == 0
 
     violations = [r for r in phase_recs if r.truncation_reason == "grammar_violation"]
     eligible = [
@@ -1445,6 +1638,8 @@ def _compute_phase_credit(phase_name: str, phase_recs: list[ConstrainedMemberRec
 
     if not eligible:
         comp_status = "no_eligible_misses"
+    elif not uncut_sample_sufficient:
+        comp_status = "insufficient_uncut_samples_undecided"
     elif used_fallback > 0:
         comp_status = "missing_comparator_raw_draft_len_fallback"
     elif used_wk > 0 and used_req == 0:
@@ -1470,16 +1665,26 @@ def _compute_phase_credit(phase_name: str, phase_recs: list[ConstrainedMemberRec
         },
         "comparator": {
             "status": comp_status,
-            "uncut_active_rounds": len(uncut),
+            "uncut_active_rounds": uncut_count,
             "uncut_zero_draft_rounds": len(uncut_zero_draft),
+            "total_requests": total_requests,
+            "cases_with_any_uncut": cases_with_any_uncut,
+            "cases_with_min_uncut": cases_with_min_uncut,
+            "min_uncut_rounds_required": min_uncut_rounds,
+            "min_uncut_per_case_required": min_uncut_per_case,
+            "max_single_case_uncut_rounds": max_case_uncut,
+            "max_single_case_uncut_share": max_case_uncut_share if uncut_count > 0 else None,
+            "uncut_sample_sufficient": uncut_sample_sufficient,
+            "uncut_sample_guard_reasons": uncut_guard_reasons,
             "workload_uncut_mean_accepted": workload_comparator,
             "eligible_using_request_comparator": used_req,
             "eligible_using_workload_comparator": used_wk,
             "eligible_using_missing_fallback": used_fallback,
             "note": (
                 "Uncut mean acceptance is an uncut-mean model estimate, NOT a mathematical "
-                "upper bound; the true upper bound is reported alongside it from "
-                "min(raw_draft_len, max(0, remaining_capacity - 1))."
+                "upper bound; requires >= min_uncut_rounds spread across cases to avoid "
+                "extrapolating from a few easy rounds (otherwise UNDECIDED). The true upper "
+                "bound is reported alongside from min(raw_draft_len, max(0, remaining_capacity - 1))."
             ),
         },
         "capacity_clamped_rounds": cap_clamped,
@@ -1489,6 +1694,342 @@ def _compute_phase_credit(phase_name: str, phase_recs: list[ConstrainedMemberRec
         "raw_draft_len_upper_bound_credit_tokens": raw_ub,
         "phase_only_estimated_token_gain": (bounded_est / phase_emitted) if phase_emitted else 0.0,
         "phase_only_raw_draft_len_upper_bound_gain": (raw_ub / phase_emitted) if phase_emitted else 0.0,
+    }
+
+
+def _compute_phase2b_trace_replay(
+    constrained_recs: list[ConstrainedMemberRecord],
+    *,
+    effective_round_ms: float | None,
+    round_ms_override: float | None,
+    per_row_slope_ms: float | None,
+    mask_overhead_us_per_req: float,
+    concurrency_override: float | None,
+) -> dict[str, Any]:
+    """Direct step-0 sequential trace-replay estimator for Phase 2b.
+
+    For each answer-phase `grammar_violation` at `grammar_truncated_at == 0` with
+    `grammar_truncated_source == "neural"`:
+      - Simulates correcting ONLY position 0 to the actual emitted token at that offset.
+      - Keeps the remaining raw neural draft tokens `neural_tokens[1:use_len]` unchanged
+        and compares them sequentially against the actual subsequent emitted tokens of the
+        same request.
+      - Advances the request's token cursor, skipping subsequent trace rounds whose entire
+        emitted span was already consumed.
+      - Accounts for the verify-time cost of the extra verified rows (`added_rows *
+        per_row_slope_ms`) plus per-round GPU mask overhead (`mask_overhead_us_per_req`).
+
+    Caveat: NOT a strict lower bound, because re-drafting after position-0 correction
+    could accept more tokens than keeping the uncorrected raw draft tail.
+    """
+    caveat = (
+        "Direct step-0 trace replay corrects only position 0, keeps the remaining raw drafts "
+        "against actual subsequent emitted tokens, and charges extra verified rows plus GPU "
+        "mask overhead. It is NOT a strict lower bound because re-drafting after position-0 "
+        "correction could do better."
+    )
+    if not constrained_recs:
+        return {"available": False, "reason": "no constrained rounds", "caveat": caveat}
+
+    missing_committed = sum(1 for r in constrained_recs if r.committed_tokens is None)
+    elig_recs = [
+        r for r in constrained_recs
+        if r.phase == "answer"
+        and r.truncation_reason == "grammar_violation"
+        and r.grammar_truncated_at == 0
+        and r.grammar_truncated_source == "neural"
+    ]
+    missing_neural = sum(1 for r in elig_recs if r.neural_tokens is None)
+    if missing_committed > 0 or missing_neural > 0:
+        return {
+            "available": False,
+            "reason": (
+                f"cycle token arrays unavailable (missing committed_tokens on {missing_committed} rounds, "
+                f"neural_tokens on {missing_neural} eligible k=0 rounds)"
+            ),
+            "caveat": caveat,
+        }
+
+    by_req: dict[str, list[ConstrainedMemberRecord]] = collections.defaultdict(list)
+    for r in constrained_recs:
+        by_req[_request_key(r)].append(r)
+
+    timing_available = (
+        (round_ms_override is not None and round_ms_override > 0.0)
+        or any(r.round_cycle_ms is not None and r.round_cycle_ms > 0.0 for r in constrained_recs)
+        or (effective_round_ms is not None and effective_round_ms > 0.0)
+    )
+    slope_ms = float(per_row_slope_ms) if (timing_available and per_row_slope_ms is not None and per_row_slope_ms >= 0.0) else 0.0
+
+    def _base_ms(rec: ConstrainedMemberRecord) -> float:
+        if round_ms_override is not None and round_ms_override > 0.0:
+            return float(round_ms_override)
+        if rec.round_cycle_ms is not None and rec.round_cycle_ms > 0.0:
+            return float(rec.round_cycle_ms)
+        if effective_round_ms is not None and effective_round_ms > 0.0:
+            return float(effective_round_ms)
+        return 1.0
+
+    def _mask_ovh_ms(rec: ConstrainedMemberRecord) -> float:
+        if not timing_available:
+            return 0.0
+        conc = float(concurrency_override) if concurrency_override is not None else float(max(1, rec.batch_constrained_seqs))
+        return (mask_overhead_us_per_req * conc) / 1000.0
+
+    baseline_rounds = 0
+    replay_rounds = 0
+    baseline_emitted = 0
+    eligible_total = 0
+    replayed_eligible = 0
+    skipped_rounds = 0
+    extra_accepted_replayed = 0
+    extra_verified_rows = 0
+    baseline_total_ms = 0.0
+    replay_total_ms = 0.0
+    extra_verify_total_ms = 0.0
+    mask_overhead_total_ms = 0.0
+
+    for rounds in by_req.values():
+        full_stream: list[int] = []
+        round_offsets: list[int] = []
+        for r in rounds:
+            ct = r.committed_tokens or ()
+            round_offsets.append(len(full_stream))
+            full_stream.extend(ct)
+            baseline_rounds += 1
+            baseline_total_ms += _base_ms(r)
+        baseline_emitted += len(full_stream)
+
+        cursor = 0
+        for idx, r in enumerate(rounds):
+            ct = r.committed_tokens or ()
+            off = round_offsets[idx]
+            end = off + len(ct)
+            is_elig = (
+                r.phase == "answer"
+                and r.truncation_reason == "grammar_violation"
+                and r.grammar_truncated_at == 0
+                and r.grammar_truncated_source == "neural"
+            )
+            if is_elig:
+                eligible_total += 1
+            if end <= cursor:
+                skipped_rounds += 1
+                continue
+            b_ms = _base_ms(r)
+            ovh_ms = _mask_ovh_ms(r)
+            if off < cursor:
+                replay_rounds += 1
+                replay_total_ms += b_ms + ovh_ms
+                mask_overhead_total_ms += ovh_ms
+                cursor = end
+                continue
+
+            if is_elig:
+                cap = max(0, r.remaining_capacity - 1)
+                use_len = min(r.raw_draft_len, cap)
+                if use_len > 0:
+                    replayed_eligible += 1
+                    nt = r.neural_tokens or ()
+                    tail_matches = 0
+                    for k in range(1, min(use_len, len(nt))):
+                        if off + k < len(full_stream) and nt[k] == full_stream[off + k]:
+                            tail_matches += 1
+                        else:
+                            break
+                    accepted_here = min(use_len, 1 + tail_matches)
+                    emitted_here = min(len(full_stream) - off, 1 + accepted_here)
+                    extra_accepted_replayed += max(0, emitted_here - len(ct))
+                    added_rows = max(0, use_len - r.verified_draft_len)
+                    extra_verified_rows += added_rows
+                    v_ms = added_rows * slope_ms
+                    extra_verify_total_ms += v_ms
+                    mask_overhead_total_ms += ovh_ms
+                    replay_rounds += 1
+                    replay_total_ms += b_ms + v_ms + ovh_ms
+                    cursor = off + emitted_here
+                    continue
+
+            replay_rounds += 1
+            replay_total_ms += b_ms + ovh_ms
+            mask_overhead_total_ms += ovh_ms
+            cursor = end
+
+    base_tpr = (baseline_emitted / baseline_rounds) if baseline_rounds else 0.0
+    rep_tpr = (baseline_emitted / replay_rounds) if replay_rounds else 0.0
+    tpr_gain = ((rep_tpr / base_tpr) - 1.0) if base_tpr > 0.0 else 0.0
+    time_gain = ((baseline_total_ms / replay_total_ms) - 1.0) if replay_total_ms > 0.0 else 0.0
+    time_saved = (1.0 - (replay_total_ms / baseline_total_ms)) if baseline_total_ms > 0.0 else 0.0
+
+    return {
+        "available": True,
+        "timing_available": timing_available,
+        "per_row_slope_ms": slope_ms if timing_available else None,
+        "baseline_rounds": baseline_rounds,
+        "replay_rounds": replay_rounds,
+        "rounds_saved": baseline_rounds - replay_rounds,
+        "skipped_rounds": skipped_rounds,
+        "baseline_emitted_tokens": baseline_emitted,
+        "eligible_at0_neural_rounds": eligible_total,
+        "replayed_at0_neural_rounds": replayed_eligible,
+        "extra_accepted_tokens_replayed": extra_accepted_replayed,
+        "extra_verified_rows": extra_verified_rows,
+        "baseline_tokens_per_round": base_tpr,
+        "replay_tokens_per_round": rep_tpr,
+        "tokens_per_round_gain": tpr_gain,
+        "tokens_per_round_gain_pct": 100.0 * tpr_gain,
+        "baseline_total_ms": baseline_total_ms if timing_available else None,
+        "replay_total_ms": replay_total_ms if timing_available else None,
+        "extra_verify_total_ms": extra_verify_total_ms if timing_available else None,
+        "mask_overhead_total_ms": mask_overhead_total_ms if timing_available else None,
+        "time_gain": time_gain,
+        "time_gain_pct": 100.0 * time_gain,
+        "time_saved": time_saved,
+        "time_saved_pct": 100.0 * time_saved,
+        "caveat": caveat,
+    }
+
+
+def _compute_phase2a_savings(
+    constrained_recs: list[ConstrainedMemberRecord],
+    *,
+    effective_round_ms: float | None,
+    round_ms_override: float | None,
+    per_row_slope_ms: float | None,
+) -> dict[str, Any]:
+    """Compute honest Phase 2a (`popcount == 1` forced-token splicing) savings.
+
+    A forced token saves ~1 token inside its round (not a whole decode step), and
+    splicing it before verification costs an extra verified row. Reports:
+      - `analytical_round_saving`: round-normalized saving `sum(f / (e + f)) / N`.
+      - `analytical_time_saving`: round-normalized saving adjusted for extra verify-row slope.
+      - `replay`: direct sequential trace replay (when cycle `committed_tokens` are present),
+        accounting for cursor advancement into subsequent rounds and extra verified rows.
+      - `estimated_saving`: primary honest saving used for the Phase 2a Go/No-Go verdict
+        (`replay.time_gain` when replay is available, else `analytical_time_saving`).
+    """
+    n_rounds = len(constrained_recs)
+    if n_rounds == 0:
+        return {
+            "basis": "analytical_round_normalized_saving",
+            "estimated_saving": 0.0,
+            "estimated_saving_pct": 0.0,
+            "analytical_round_saving": 0.0,
+            "analytical_time_saving": 0.0,
+            "replay": {"available": False, "reason": "no constrained rounds"},
+        }
+
+    timing_available = (
+        (round_ms_override is not None and round_ms_override > 0.0)
+        or any(r.round_cycle_ms is not None and r.round_cycle_ms > 0.0 for r in constrained_recs)
+        or (effective_round_ms is not None and effective_round_ms > 0.0)
+    )
+    slope_ms = float(per_row_slope_ms) if (timing_available and per_row_slope_ms is not None and per_row_slope_ms >= 0.0) else 0.0
+
+    def _base_ms(rec: ConstrainedMemberRecord) -> float:
+        if round_ms_override is not None and round_ms_override > 0.0:
+            return float(round_ms_override)
+        if rec.round_cycle_ms is not None and rec.round_cycle_ms > 0.0:
+            return float(rec.round_cycle_ms)
+        if effective_round_ms is not None and effective_round_ms > 0.0:
+            return float(effective_round_ms)
+        return 1.0
+
+    round_frac_sum = 0.0
+    total_base_ms = 0.0
+    saved_ms_sum = 0.0
+    for r in constrained_recs:
+        e_r = 1 + r.accepted_drafts
+        f_r = r.forced_unaccepted_tokens
+        b_ms = _base_ms(r)
+        total_base_ms += b_ms
+        if f_r > 0:
+            round_frac_sum += f_r / (e_r + f_r)
+            saved_ms_sum += (f_r * b_ms - e_r * f_r * slope_ms) / (e_r + f_r)
+
+    analytical_round_saving = round_frac_sum / n_rounds
+    analytical_time_saving = (saved_ms_sum / total_base_ms) if (timing_available and total_base_ms > 0.0) else analytical_round_saving
+
+    missing_committed = sum(1 for r in constrained_recs if r.committed_tokens is None)
+    if missing_committed > 0:
+        replay: dict[str, Any] = {
+            "available": False,
+            "reason": f"committed_tokens unavailable on {missing_committed} rounds",
+        }
+        return {
+            "basis": "analytical_round_normalized_saving",
+            "estimated_saving": analytical_time_saving,
+            "estimated_saving_pct": 100.0 * analytical_time_saving,
+            "analytical_round_saving": analytical_round_saving,
+            "analytical_time_saving": analytical_time_saving,
+            "replay": replay,
+        }
+
+    by_req: dict[str, list[ConstrainedMemberRecord]] = collections.defaultdict(list)
+    for r in constrained_recs:
+        by_req[_request_key(r)].append(r)
+
+    baseline_rounds = replay_rounds = extra_rows = 0
+    baseline_total_ms = replay_total_ms = 0.0
+
+    for rounds in by_req.values():
+        full_stream: list[int] = []
+        round_offsets: list[int] = []
+        for r in rounds:
+            ct = r.committed_tokens or ()
+            round_offsets.append(len(full_stream))
+            full_stream.extend(ct)
+            baseline_rounds += 1
+            baseline_total_ms += _base_ms(r)
+
+        cursor = 0
+        for idx, r in enumerate(rounds):
+            ct = r.committed_tokens or ()
+            off = round_offsets[idx]
+            end = off + len(ct)
+            if end <= cursor:
+                continue
+            b_ms = _base_ms(r)
+            if off < cursor:
+                replay_rounds += 1
+                replay_total_ms += b_ms
+                cursor = end
+                continue
+            f_r = r.forced_unaccepted_tokens
+            if f_r > 0:
+                emitted_here = min(len(full_stream) - off, len(ct) + f_r)
+                added = max(0, emitted_here - len(ct))
+                extra_rows += added
+                replay_rounds += 1
+                replay_total_ms += b_ms + added * slope_ms
+                cursor = off + emitted_here
+            else:
+                replay_rounds += 1
+                replay_total_ms += b_ms
+                cursor = end
+
+    replay_time_gain = ((baseline_total_ms / replay_total_ms) - 1.0) if replay_total_ms > 0.0 else 0.0
+    replay_time_saved = (1.0 - (replay_total_ms / baseline_total_ms)) if baseline_total_ms > 0.0 else 0.0
+    replay = {
+        "available": True,
+        "timing_available": timing_available,
+        "per_row_slope_ms": slope_ms if timing_available else None,
+        "baseline_rounds": baseline_rounds,
+        "replay_rounds": replay_rounds,
+        "rounds_saved": baseline_rounds - replay_rounds,
+        "extra_verified_rows": extra_rows,
+        "time_gain": replay_time_gain,
+        "time_gain_pct": 100.0 * replay_time_gain,
+        "time_saved": replay_time_saved,
+        "time_saved_pct": 100.0 * replay_time_saved,
+    }
+    return {
+        "basis": "direct_trace_replay_time_gain",
+        "estimated_saving": replay_time_gain,
+        "estimated_saving_pct": 100.0 * replay_time_gain,
+        "analytical_round_saving": analytical_round_saving,
+        "analytical_time_saving": analytical_time_saving,
+        "replay": replay,
     }
 
 
@@ -1502,11 +2043,17 @@ def analyze_trace_slice(
     round_ms_override: float | None = None,
     concurrency_override: float | None = None,
     min_rounds_per_suite: int = DEFAULT_MIN_ROUNDS_PER_SUITE,
+    min_uncut_rounds: int = DEFAULT_MIN_UNCUT_ROUNDS,
+    min_uncut_per_case: int = DEFAULT_MIN_UNCUT_PER_CASE,
+    max_single_case_uncut_share: float = DEFAULT_MAX_SINGLE_CASE_UNCUT_SHARE,
+    row_slope_ms_override: float | None = None,
     expect_constrained: bool | None = None,
 ) -> dict[str, Any]:
-    """Compute Phase 0 metrics and Phase 2a / Phase 2b verdicts (including `NO_DATA`) for one slice."""
+    """Compute Phase 0 metrics and Phase 2a / Phase 2b verdicts (including `NO_DATA` / `UNDECIDED`) for one slice."""
     if min_rounds_per_suite < 1:
         raise ValueError(f"min_rounds_per_suite must be >= 1, got {min_rounds_per_suite}")
+    if min_uncut_rounds < 1:
+        raise ValueError(f"min_uncut_rounds must be >= 1, got {min_uncut_rounds}")
 
     all_recs = parsed.members
     constrained_recs = [r for r in all_recs if r.grammar_kind != "none"]
@@ -1520,8 +2067,20 @@ def analyze_trace_slice(
     reasoning_summary = _summarize_records(reasoning_recs)
     answer_summary = _summarize_records(answer_recs)
 
-    answer_credit = _compute_phase_credit("answer", answer_recs)
-    reasoning_credit = _compute_phase_credit("reasoning", reasoning_recs)
+    answer_credit = _compute_phase_credit(
+        "answer",
+        answer_recs,
+        min_uncut_rounds=min_uncut_rounds,
+        min_uncut_per_case=min_uncut_per_case,
+        max_single_case_uncut_share=max_single_case_uncut_share,
+    )
+    reasoning_credit = _compute_phase_credit(
+        "reasoning",
+        reasoning_recs,
+        min_uncut_rounds=min_uncut_rounds,
+        min_uncut_per_case=min_uncut_per_case,
+        max_single_case_uncut_share=max_single_case_uncut_share,
+    )
     whole_req_emitted = constrained_summary["emitted_tokens"]
 
     gross_est = (
@@ -1549,6 +2108,12 @@ def analyze_trace_slice(
         (sum(t.round_ms for t in parsed.timings) / len(parsed.timings)) if parsed.timings else None
     )
     effective_round_ms = round_ms_override if round_ms_override is not None else measured_round_ms
+    slope_info = _estimate_per_row_slope_ms(parsed.timings)
+    effective_row_slope_ms = (
+        float(row_slope_ms_override)
+        if row_slope_ms_override is not None
+        else slope_info["cycle_slope_ms_per_row"]
+    )
     if concurrency_override is not None:
         effective_concurrency = float(concurrency_override)
     elif constrained_recs:
@@ -1567,6 +2132,21 @@ def analyze_trace_slice(
         overhead_ratio = None
         net_est = gross_est
         net_ub = gross_ub
+
+    phase2b_replay = _compute_phase2b_trace_replay(
+        constrained_recs,
+        effective_round_ms=effective_round_ms,
+        round_ms_override=round_ms_override,
+        per_row_slope_ms=effective_row_slope_ms,
+        mask_overhead_us_per_req=mask_overhead_us_per_req,
+        concurrency_override=concurrency_override,
+    )
+    phase2a_savings = _compute_phase2a_savings(
+        constrained_recs,
+        effective_round_ms=effective_round_ms,
+        round_ms_override=round_ms_override,
+        per_row_slope_ms=effective_row_slope_ms,
+    )
 
     slice_no_data_reasons: list[str] = []
     is_constrained_slice = (
@@ -1593,16 +2173,36 @@ def analyze_trace_slice(
         if whole_req_emitted <= 0 or answer_summary["emitted_tokens"] <= 0:
             slice_no_data_reasons.append(f"constrained slice {name!r} has 0 answer emitted tokens")
 
-    phase2a_rate = constrained_summary["forced_unaccepted_rate"]
+    phase2a_raw_rate = constrained_summary["forced_unaccepted_rate"]
+    phase2a_est_saving = float(phase2a_savings["estimated_saving"])
+    uncut_sufficient = bool(answer_credit["comparator"]["uncut_sample_sufficient"])
+    eligible_k0 = int(answer_credit["eligible_at0_neural_rounds"])
+
     if slice_no_data_reasons:
         phase2a_verdict = "NO_DATA"
+        uncut_mean_verdict = "NO_DATA"
         phase2b_verdict = "NO_DATA"
+        phase2b_verdict_basis = "no_data"
     elif not is_constrained_slice:
         phase2a_verdict = "N/A_CONTROL"
+        uncut_mean_verdict = "N/A_CONTROL"
         phase2b_verdict = "N/A_CONTROL"
+        phase2b_verdict_basis = "unconstrained_control"
     else:
-        phase2a_verdict = "GO" if phase2a_rate >= phase2a_threshold else "NO-GO"
-        phase2b_verdict = "GO" if net_est >= phase2b_threshold else "NO-GO"
+        phase2a_verdict = "GO" if phase2a_est_saving >= phase2a_threshold else "NO-GO"
+        if eligible_k0 == 0:
+            uncut_mean_verdict = "NO-GO"
+        elif not uncut_sufficient:
+            uncut_mean_verdict = "UNDECIDED"
+        else:
+            uncut_mean_verdict = "GO" if net_est >= phase2b_threshold else "NO-GO"
+
+        if phase2b_replay["available"]:
+            phase2b_verdict = "GO" if float(phase2b_replay["time_gain"]) >= phase2b_threshold else "NO-GO"
+            phase2b_verdict_basis = "direct_trace_replay_time_gain"
+        else:
+            phase2b_verdict = uncut_mean_verdict
+            phase2b_verdict_basis = "uncut_mean_estimate_fallback_no_cycle_tokens"
 
     return {
         "slice": name,
@@ -1620,6 +2220,8 @@ def analyze_trace_slice(
             "samples": len(parsed.timings),
             "measured_mean_round_ms": measured_round_ms,
             "effective_round_ms": effective_round_ms,
+            "per_row_slope_ms": effective_row_slope_ms,
+            "per_row_slope_detail": slope_info,
             "effective_constrained_concurrency": effective_concurrency,
             "mask_overhead_us_per_req": mask_overhead_us_per_req,
             "estimated_mask_overhead_ms": estimated_mask_overhead_ms,
@@ -1629,9 +2231,15 @@ def analyze_trace_slice(
         "phase2a": {
             "verdict": phase2a_verdict,
             "threshold": phase2a_threshold,
+            "saving_basis": phase2a_savings["basis"],
+            "estimated_saving": phase2a_est_saving,
+            "estimated_saving_pct": 100.0 * phase2a_est_saving,
+            "analytical_round_saving": phase2a_savings["analytical_round_saving"],
+            "analytical_time_saving": phase2a_savings["analytical_time_saving"],
+            "replay": phase2a_savings["replay"],
             "whole_request_forced_unaccepted_tokens": constrained_summary["forced_unaccepted_tokens"],
             "whole_request_emitted_tokens": whole_req_emitted,
-            "whole_request_forced_unaccepted_rate": phase2a_rate,
+            "whole_request_forced_unaccepted_rate": phase2a_raw_rate,
             "reasoning_forced_unaccepted_tokens": reasoning_summary["forced_unaccepted_tokens"],
             "reasoning_forced_unaccepted_rate": reasoning_summary["forced_unaccepted_rate"],
             "answer_forced_unaccepted_tokens": answer_summary["forced_unaccepted_tokens"],
@@ -1640,15 +2248,18 @@ def analyze_trace_slice(
         },
         "phase2b": {
             "verdict": phase2b_verdict,
+            "verdict_basis": phase2b_verdict_basis,
+            "uncut_mean_verdict": uncut_mean_verdict,
             "threshold": phase2b_threshold,
             "credit_rule": (
-                "Credit ONLY answer-phase (post-reasoning) grammar_violation rounds with "
-                "grammar_truncated_at == 0 and grammar_truncated_source == 'neural', "
-                "over whole-request emitted tokens. Reports BOTH the uncut-mean model "
-                "estimate (`estimated_gain_pct`) and the true `raw_draft_len` upper bound "
-                "(`raw_draft_len_upper_bound_pct`), each bounded by max(0, remaining_capacity - 1)."
+                "Verdict is driven by direct step-0 trace replay time gain (correcting only "
+                "position 0, matching kept raw drafts against subsequent emitted tokens, and "
+                "charging extra verified rows + mask overhead) whenever cycle token arrays are "
+                "present. Reports the guarded uncut-mean estimate (`UNDECIDED` unless >= 10 "
+                "uncut rounds spread across cases) and true `raw_draft_len` upper bound alongside."
             ),
             "whole_request_emitted_tokens": whole_req_emitted,
+            "replay": phase2b_replay,
             "gross_estimated_gain": gross_est,
             "gross_estimated_gain_pct": 100.0 * gross_est,
             "unbounded_estimated_gain": unbounded_est,
@@ -1667,6 +2278,87 @@ def analyze_trace_slice(
     }
 
 
+def _format_power_limits_brief(plims: dict[str, dict[str, float]] | None) -> str:
+    if not plims:
+        return "unknown W"
+    parts: list[str] = []
+    for _, v in sorted(plims.items()):
+        lo = float(v["min_w"])
+        hi = float(v["max_w"])
+        if abs(hi - lo) < 0.5:
+            parts.append(f"{lo:.0f}W")
+        else:
+            parts.append(f"{lo:.0f}-{hi:.0f}W")
+    return "/".join(parts)
+
+
+def build_rough_speed_comparison(
+    reference_meta: dict[str, Any] | None,
+    candidate_meta: dict[str, Any] | None,
+    *,
+    candidate_traced: bool = True,
+    reference_traced: bool = False,
+) -> dict[str, Any] | None:
+    """Build an explicit non-matched ON vs OFF throughput/power-limit context block."""
+    if not isinstance(reference_meta, dict) or not isinstance(candidate_meta, dict):
+        return None
+    on_tps = candidate_meta.get("overall_delivered_tok_s")
+    off_tps = reference_meta.get("overall_delivered_tok_s")
+    on_plims = candidate_meta.get("gpu_power_limits_w") or {}
+    off_plims = reference_meta.get("gpu_power_limits_w") or {}
+    if not _is_strict_number(on_tps) and not _is_strict_number(off_tps) and not on_plims and not off_plims:
+        return None
+
+    on_tps_f = float(on_tps) if _is_strict_number(on_tps) else None
+    off_tps_f = float(off_tps) if _is_strict_number(off_tps) else None
+    ratio = (on_tps_f / off_tps_f) if (on_tps_f is not None and off_tps_f is not None and off_tps_f > 0.0) else None
+
+    on_p_str = _format_power_limits_brief(on_plims)
+    off_p_str = _format_power_limits_brief(off_plims)
+    power_varies_or_differs = False
+    if on_plims or off_plims:
+        if on_p_str != off_p_str:
+            power_varies_or_differs = True
+        for pl in (on_plims, off_plims):
+            for v in pl.values():
+                if abs(float(v["max_w"]) - float(v["min_w"])) >= 0.5:
+                    power_varies_or_differs = True
+
+    trace_differs = bool(candidate_traced) != bool(reference_traced)
+    on_label = "traced" if candidate_traced else "untraced"
+    off_label = "traced" if reference_traced else "untraced"
+    on_tps_s = f" ({on_tps_f:.1f} tok/s)" if on_tps_f is not None else ""
+    off_tps_s = f" ({off_tps_f:.1f} tok/s)" if off_tps_f is not None else ""
+    ratio_s = f" [{ratio:.2f}x]" if ratio is not None else ""
+
+    reasons: list[str] = []
+    if trace_differs:
+        reasons.append("trace state differs")
+    if power_varies_or_differs:
+        reasons.append("GPU power limit differs/varies")
+    reason_clause = f" ({'; '.join(reasons)})" if reasons else ""
+    summary = (
+        f"ON {on_label} @ {on_p_str}{on_tps_s} vs OFF {off_label} @ {off_p_str}{off_tps_s}{ratio_s} "
+        f"— rough figure only, not a matched speed A/B{reason_clause}"
+    )
+
+    return {
+        "on_delivered_tok_s": on_tps_f,
+        "off_delivered_tok_s": off_tps_f,
+        "ratio": ratio,
+        "on_traced": bool(candidate_traced),
+        "off_traced": bool(reference_traced),
+        "on_power_limits_w": on_plims,
+        "off_power_limits_w": off_plims,
+        "on_power_summary": on_p_str,
+        "off_power_summary": off_p_str,
+        "trace_state_differs": trace_differs,
+        "power_limits_differ": power_varies_or_differs,
+        "is_matched_speed_ab": False,
+        "summary": summary,
+    }
+
+
 def build_no_data_report(
     reasons: list[str],
     *,
@@ -1674,8 +2366,10 @@ def build_no_data_report(
     phase2b_threshold: float = PHASE2B_NET_ESTIMATED_GAIN_THRESHOLD,
     mask_overhead_us_per_req: float = DEFAULT_MASK_OVERHEAD_US_PER_REQ,
     min_rounds_per_suite: int = DEFAULT_MIN_ROUNDS_PER_SUITE,
+    min_uncut_rounds: int = DEFAULT_MIN_UNCUT_ROUNDS,
     lossless_report: dict[str, Any] | None = None,
     run_metadata: dict[str, Any] | None = None,
+    reference_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Emit a structured `NO_DATA` report (NEVER misrepresenting missing data as `NO-GO`)."""
     empty = ParsedTrace([], [], 0, 0, [], {})
@@ -1686,17 +2380,20 @@ def build_no_data_report(
         phase2b_threshold=phase2b_threshold,
         mask_overhead_us_per_req=mask_overhead_us_per_req,
         min_rounds_per_suite=min_rounds_per_suite,
+        min_uncut_rounds=min_uncut_rounds,
         expect_constrained=True,
     )
     lossless_status = "NOT_RUN" if lossless_report is None else ("PASS" if lossless_report.get("passed") else "FAIL")
+    rough_speed = build_rough_speed_comparison(reference_metadata, run_metadata, candidate_traced=True, reference_traced=False)
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "rfc": "rfc-1289-constrained-spec-r2.md",
         "thresholds": {
             "phase2a_forced_unaccepted_rate": phase2a_threshold,
             "phase2b_net_estimated_gain": phase2b_threshold,
             "mask_overhead_us_per_req": mask_overhead_us_per_req,
             "min_rounds_per_suite": min_rounds_per_suite,
+            "min_uncut_rounds": min_uncut_rounds,
         },
         "decision": {
             "status": "NO_DATA",
@@ -1704,10 +2401,19 @@ def build_no_data_report(
             "phase2a": "NO_DATA",
             "phase2a_qualifying_slices": [],
             "phase2a_best_slice": None,
+            "phase2a_best_estimated_saving": None,
+            "phase2a_best_estimated_saving_pct": None,
+            "phase2a_best_raw_forced_rate": None,
             "phase2a_best_rate": None,
             "phase2b": "NO_DATA",
+            "phase2b_verdict_basis": "no_data",
             "phase2b_qualifying_slices": [],
+            "phase2b_undecided_slices": [],
             "phase2b_best_slice": None,
+            "phase2b_best_replay_time_gain": None,
+            "phase2b_best_replay_time_gain_pct": None,
+            "phase2b_best_replay_tokens_per_round_gain": None,
+            "phase2b_best_replay_tokens_per_round_gain_pct": None,
             "phase2b_best_estimated_gain": None,
             "phase2b_best_estimated_gain_pct": None,
             "phase2b_best_raw_draft_len_upper_bound": None,
@@ -1718,6 +2424,7 @@ def build_no_data_report(
         "aggregate": aggregate,
         "slices": {},
         "lossless": lossless_report,
+        "rough_speed_comparison": rough_speed,
         "run_metadata": run_metadata,
     }
 
@@ -1731,12 +2438,15 @@ def evaluate_phase0_report(
     round_ms_override: float | None = None,
     concurrency_override: float | None = None,
     min_rounds_per_suite: int = DEFAULT_MIN_ROUNDS_PER_SUITE,
+    min_uncut_rounds: int = DEFAULT_MIN_UNCUT_ROUNDS,
     slice_is_constrained: dict[str, bool] | None = None,
     extra_no_data_reasons: list[str] | None = None,
     lossless_report: dict[str, Any] | None = None,
     run_metadata: dict[str, Any] | None = None,
+    reference_metadata: dict[str, Any] | None = None,
+    global_timings: list[RoundTimingSample] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate all slices plus an aggregate view and render the overall Go/No-Go/NO_DATA decision."""
+    """Evaluate all slices plus an aggregate view and render the overall Go/No-Go/UNDECIDED/NO_DATA decision."""
     no_data_reasons: list[str] = list(extra_no_data_reasons or [])
     if not slices:
         no_data_reasons.append("no trace slices provided")
@@ -1746,9 +2456,17 @@ def evaluate_phase0_report(
             phase2b_threshold=phase2b_threshold,
             mask_overhead_us_per_req=mask_overhead_us_per_req,
             min_rounds_per_suite=min_rounds_per_suite,
+            min_uncut_rounds=min_uncut_rounds,
             lossless_report=lossless_report,
             run_metadata=run_metadata,
+            reference_metadata=reference_metadata,
         )
+
+    pooled_timings = list(global_timings) if global_timings is not None else [
+        t for parsed in slices.values() for t in parsed.timings
+    ]
+    global_slope_info = _estimate_per_row_slope_ms(pooled_timings)
+    shared_row_slope = global_slope_info["cycle_slope_ms_per_row"] if global_slope_info["available"] else None
 
     per_slice: dict[str, dict[str, Any]] = {}
     all_members: list[ConstrainedMemberRecord] = []
@@ -1768,6 +2486,8 @@ def evaluate_phase0_report(
             round_ms_override=round_ms_override,
             concurrency_override=concurrency_override,
             min_rounds_per_suite=min_rounds_per_suite,
+            min_uncut_rounds=min_uncut_rounds,
+            row_slope_ms_override=shared_row_slope,
             expect_constrained=expect_constrained,
         )
         per_slice[name] = evaluated
@@ -1797,6 +2517,8 @@ def evaluate_phase0_report(
         round_ms_override=round_ms_override,
         concurrency_override=concurrency_override,
         min_rounds_per_suite=min_rounds_per_suite,
+        min_uncut_rounds=min_uncut_rounds,
+        row_slope_ms_override=shared_row_slope,
         expect_constrained=True,
     )
 
@@ -1808,42 +2530,69 @@ def evaluate_phase0_report(
         s for s in constrained_slices if not s["no_data_reasons"] and s["constrained"]["emitted_tokens"] > 0
     ]
 
-    best_2b_slice = best_2b_est = best_2b_ub = None
+    any_replay = any(s["phase2b"]["replay"]["available"] for s in valid_constrained)
+    best_2b_slice = best_2b_primary = None
+    best_2b_replay_time = best_2b_replay_tpr = best_2b_est = best_2b_ub = None
+    best_2b_uncut_verdict: str | None = None
     for s in valid_constrained:
-        val = s["phase2b"]["net_estimated_gain"]
-        if best_2b_est is None or val > best_2b_est:
-            best_2b_est = val
-            best_2b_ub = s["phase2b"]["net_raw_draft_len_upper_bound"]
+        p2b = s["phase2b"]
+        rep = p2b["replay"]
+        primary = float(rep["time_gain"]) if rep["available"] else float(p2b["net_estimated_gain"])
+        if best_2b_primary is None or primary > best_2b_primary:
+            best_2b_primary = primary
             best_2b_slice = s["slice"]
+            best_2b_replay_time = float(rep["time_gain"]) if rep["available"] else None
+            best_2b_replay_tpr = float(rep["tokens_per_round_gain"]) if rep["available"] else None
+            best_2b_est = float(p2b["net_estimated_gain"])
+            best_2b_ub = float(p2b["net_raw_draft_len_upper_bound"])
+            best_2b_uncut_verdict = str(p2b["uncut_mean_verdict"])
 
-    best_2a_slice = best_2a_rate = None
+    best_2a_slice = best_2a_saving = best_2a_raw_rate = None
     for s in valid_constrained:
-        val = s["phase2a"]["whole_request_forced_unaccepted_rate"]
-        if best_2a_rate is None or val > best_2a_rate:
-            best_2a_rate = val
+        val = float(s["phase2a"]["estimated_saving"])
+        if best_2a_saving is None or val > best_2a_saving:
+            best_2a_saving = val
+            best_2a_raw_rate = float(s["phase2a"]["whole_request_forced_unaccepted_rate"])
             best_2a_slice = s["slice"]
 
     lossless_status = "NOT_RUN" if lossless_report is None else ("PASS" if lossless_report.get("passed") else "FAIL")
+    rough_speed = build_rough_speed_comparison(
+        reference_metadata, run_metadata, candidate_traced=True, reference_traced=False
+    )
 
     if no_data_reasons:
         overall_status = overall_2a = overall_2b = "NO_DATA"
         phase2a_go_slices: list[str] = []
         phase2b_go_slices: list[str] = []
+        phase2b_undecided_slices: list[str] = []
+        phase2b_basis = "no_data"
     else:
         overall_status = "OK"
         phase2a_go_slices = [s["slice"] for s in valid_constrained if s["phase2a"]["verdict"] == "GO"]
         phase2b_go_slices = [s["slice"] for s in valid_constrained if s["phase2b"]["verdict"] == "GO"]
+        phase2b_undecided_slices = [s["slice"] for s in valid_constrained if s["phase2b"]["verdict"] == "UNDECIDED"]
         overall_2a = "GO" if phase2a_go_slices else "NO-GO"
-        overall_2b = "GO" if phase2b_go_slices else "NO-GO"
+        if phase2b_go_slices:
+            overall_2b = "GO"
+        elif phase2b_undecided_slices:
+            overall_2b = "UNDECIDED"
+        else:
+            overall_2b = "NO-GO"
+        phase2b_basis = (
+            "direct_trace_replay_time_gain"
+            if any_replay
+            else "uncut_mean_estimate_fallback_no_cycle_tokens"
+        )
 
     return {
-        "schema_version": 3,
+        "schema_version": 4,
         "rfc": "rfc-1289-constrained-spec-r2.md",
         "thresholds": {
             "phase2a_forced_unaccepted_rate": phase2a_threshold,
             "phase2b_net_estimated_gain": phase2b_threshold,
             "mask_overhead_us_per_req": mask_overhead_us_per_req,
             "min_rounds_per_suite": min_rounds_per_suite,
+            "min_uncut_rounds": min_uncut_rounds,
         },
         "decision": {
             "status": overall_status,
@@ -1851,20 +2600,34 @@ def evaluate_phase0_report(
             "phase2a": overall_2a,
             "phase2a_qualifying_slices": phase2a_go_slices,
             "phase2a_best_slice": best_2a_slice,
-            "phase2a_best_rate": best_2a_rate,
+            "phase2a_best_estimated_saving": best_2a_saving,
+            "phase2a_best_estimated_saving_pct": (100.0 * best_2a_saving) if best_2a_saving is not None else None,
+            "phase2a_best_raw_forced_rate": best_2a_raw_rate,
+            "phase2a_best_rate": best_2a_saving,
             "phase2b": overall_2b,
+            "phase2b_verdict_basis": phase2b_basis,
             "phase2b_qualifying_slices": phase2b_go_slices,
+            "phase2b_undecided_slices": phase2b_undecided_slices,
             "phase2b_best_slice": best_2b_slice,
+            "phase2b_best_replay_time_gain": best_2b_replay_time,
+            "phase2b_best_replay_time_gain_pct": (100.0 * best_2b_replay_time) if best_2b_replay_time is not None else None,
+            "phase2b_best_replay_tokens_per_round_gain": best_2b_replay_tpr,
+            "phase2b_best_replay_tokens_per_round_gain_pct": (
+                (100.0 * best_2b_replay_tpr) if best_2b_replay_tpr is not None else None
+            ),
             "phase2b_best_estimated_gain": best_2b_est,
             "phase2b_best_estimated_gain_pct": (100.0 * best_2b_est) if best_2b_est is not None else None,
+            "phase2b_best_uncut_mean_verdict": best_2b_uncut_verdict,
             "phase2b_best_raw_draft_len_upper_bound": best_2b_ub,
             "phase2b_best_raw_draft_len_upper_bound_pct": (100.0 * best_2b_ub) if best_2b_ub is not None else None,
             "real_grammar_lossless_gate": lossless_status,
             "claude_42660_hardware_check_required": lossless_status != "PASS",
         },
+        "global_row_timing_model": global_slope_info,
         "aggregate": aggregate,
         "slices": per_slice,
         "lossless": lossless_report,
+        "rough_speed_comparison": rough_speed,
         "run_metadata": run_metadata,
     }
 
@@ -1878,12 +2641,16 @@ def _pct(value: float | None) -> str:
     return "n/a" if value is None else f"{100.0 * value:.2f}%"
 
 
+def _spct(value: float | None) -> str:
+    return "n/a" if value is None else f"{100.0 * value:+.2f}%"
+
+
 def _fmt(value: float | None, digits: int = 2) -> str:
     return "n/a" if value is None else f"{value:.{digits}f}"
 
 
 def render_markdown_report(report: dict[str, Any]) -> str:
-    """Render a concise, auditable Markdown Phase 0 Go/No-Go/NO_DATA report."""
+    """Render a concise, auditable Markdown Phase 0 Go/No-Go/UNDECIDED/NO_DATA report."""
     dec = report["decision"]
     thr = report["thresholds"]
     lines: list[str] = [
@@ -1895,28 +2662,76 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     ]
     for reason in dec.get("no_data_reasons") or ():
         lines.append(f"  - `NO_DATA`: {reason}")
-    lines.extend([
-        f"- **Phase 2a (`popcount == 1` forced-token splicing, bar >= {_pct(thr['phase2a_forced_unaccepted_rate'])} whole-request):** "
-        f"**{dec['phase2a']}** (best: `{dec['phase2a_best_slice']}` @ {_pct(dec['phase2a_best_rate'])})",
-        f"- **Phase 2b (step-0 GPU mask, bar >= +{_pct(thr['phase2b_net_estimated_gain'])} net whole-request):** "
-        f"**{dec['phase2b']}** "
-        f"(best: `{dec['phase2b_best_slice']}` | "
-        f"Estimated Phase 2b Gain (uncut-mean model) = {_pct(dec['phase2b_best_estimated_gain'])}, "
-        f"True `raw_draft_len` Upper Bound = {_pct(dec['phase2b_best_raw_draft_len_upper_bound'])})",
-        f"- **Real-grammar `spec == decode` lossless check (`claude #42660` #4):** **{dec['real_grammar_lossless_gate']}**",
-    ])
+
+    lines.append(
+        f"- **Phase 2a (`popcount == 1` forced-token splicing, bar >= {_pct(thr['phase2a_forced_unaccepted_rate'])} estimated saving):** "
+        f"**{dec['phase2a']}** "
+        f"(best: `{dec['phase2a_best_slice']}` | Honest Est. Saving = {_spct(dec.get('phase2a_best_estimated_saving'))}, "
+        f"Raw Forced-Token Rate = {_pct(dec.get('phase2a_best_raw_forced_rate'))})"
+    )
+
+    p2b_summary_parts: list[str] = [f"basis: `{dec.get('phase2b_verdict_basis')}`", f"best: `{dec['phase2b_best_slice']}`"]
+    if dec.get("phase2b_best_replay_time_gain") is not None:
+        p2b_summary_parts.append(
+            f"Direct Step-0 Replay = {_spct(dec.get('phase2b_best_replay_tokens_per_round_gain'))} tok/rnd, "
+            f"{_spct(dec.get('phase2b_best_replay_time_gain'))} in time"
+        )
+    uncut_tag = (
+        f" [{dec['phase2b_best_uncut_mean_verdict']}]"
+        if dec.get("phase2b_best_uncut_mean_verdict")
+        else ""
+    )
+    p2b_summary_parts.append(
+        f"Uncut-Mean Estimate = {_pct(dec['phase2b_best_estimated_gain'])}{uncut_tag}, "
+        f"True `raw_draft_len` Upper Bound = {_pct(dec['phase2b_best_raw_draft_len_upper_bound'])}"
+    )
+    lines.append(
+        f"- **Phase 2b (step-0 GPU mask, bar >= +{_pct(thr['phase2b_net_estimated_gain'])} net time gain):** "
+        f"**{dec['phase2b']}** ({' | '.join(p2b_summary_parts)})"
+    )
+    row_model = report.get("global_row_timing_model") or {}
+    if row_model.get("available"):
+        lines.append(
+            f"  - *Replay caveat: step-0 trace replay corrects only position 0, keeps remaining raw drafts against actual "
+            f"subsequent emitted tokens, and charges extra verified rows "
+            f"({_fmt(row_model.get('cycle_slope_ms_per_row'), 3)} ms/row on {_fmt(row_model.get('rows1_cycle_ms'), 2)} ms base) "
+            f"+ GPU mask overhead; it is NOT a strict lower bound because re-drafting after position-0 correction could do better.*"
+        )
+
+    ll_top = report.get("lossless")
+    if isinstance(ll_top, dict):
+        tchk = int(ll_top.get("token_ids_checked_cases", 0))
+        ttot = int(ll_top.get("total_cases", 0))
+        scope_note = (
+            f"text-parity-only; `token_ids_checked={tchk}/{ttot}` — engine responses did not include `token_ids`"
+            if tchk == 0
+            else f"`token_ids_checked={tchk}/{ttot}`"
+        )
+        lines.append(
+            f"- **Real-grammar `spec == decode` lossless check (`claude #42660` #4):** "
+            f"**{dec['real_grammar_lossless_gate']}** ({ll_top['exact_matches']}/{ttot} exact; {scope_note})"
+        )
+    else:
+        lines.append(
+            f"- **Real-grammar `spec == decode` lossless check (`claude #42660` #4):** **{dec['real_grammar_lossless_gate']}**"
+        )
     if dec["claude_42660_hardware_check_required"]:
         lines.append(
             "  - *Reminder (`claude #42660` #4): Run `compare-lossless` against a `DRAFT_POLICY=off` reference run with the post-shutdown `SPECULATION_TRACE` before locking Phase 0 conclusions.*"
         )
-    run_meta = report.get("run_metadata") or {}
-    plims = run_meta.get("gpu_power_limits_w") or {}
-    if plims:
-        plim_str = ", ".join(
-            f"`{g}`={v['min_w']:.0f}-{v['max_w']:.0f}W (mean {v['mean_w']:.1f}W)"
-            for g, v in sorted(plims.items())
-        )
-        lines.append(f"- **Recorded GPU Power Limits (`/v1/thermal`):** {plim_str}")
+
+    rough = report.get("rough_speed_comparison")
+    if isinstance(rough, dict) and rough.get("summary"):
+        lines.append(f"- **ON vs OFF Rough Throughput & Power Context:** {rough['summary']}")
+    else:
+        run_meta = report.get("run_metadata") or {}
+        plims = run_meta.get("gpu_power_limits_w") or {}
+        if plims:
+            plim_str = ", ".join(
+                f"`{g}`={v['min_w']:.0f}-{v['max_w']:.0f}W (mean {v['mean_w']:.1f}W)"
+                for g, v in sorted(plims.items())
+            )
+            lines.append(f"- **Recorded GPU Power Limits (`/v1/thermal`, traced spec-ON run):** {plim_str}")
     lines.append("")
 
     ordered_slices = list(report["slices"].values())
@@ -1956,64 +2771,103 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 
         lines.extend([
             "",
-            "## Phase 2b Audit: Estimated Phase 2b Gain (uncut-mean model) vs. True `raw_draft_len` Upper Bound",
+            "## Phase 2b Audit: Direct Step-0 Trace Replay vs. Guarded Uncut-Mean Estimate & `raw_draft_len` Upper Bound",
             "",
-            "| Slice | Ans Viol | Eligible k=0 Neural | Excl k=0 Copy | Excl k>0 | Comparator (Status / Mean) | Cap-Clamped | Est. Credit Tok | Gross Est. Gain | Net Est. Gain | Raw-Draft UB (Gross / Net) | Mask Ovh | Verdict |",
-            "|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|",
+            "| Slice | Ans Viol | Eligible k=0 Neural | Replay Rnds | Replay Tok/Rnd Gain | Replay Time Gain | Uncut Rnds (Spread) | Uncut-Mean Est. (Status) | Raw-Draft UB (Net) | Extra Verify / Mask Ovh | Verdict |",
+            "|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---|",
         ])
+        undecided_notes: list[str] = []
         for s in ordered_slices:
             p2b = s["phase2b"]
             ans = p2b["answer_phase"]
-            excl = ans["excluded_violations"]
-            excl_later = excl["later_index_neural"] + excl["later_index_copy"] + excl["later_index_other"]
             comp = ans["comparator"]
+            rep = p2b["replay"]
             t = s["timing"]
-            ovh_desc = (
-                f"{_fmt(t['estimated_mask_overhead_ms'], 3)}ms / {_fmt(t['effective_round_ms'], 2)}ms"
-                if t["overhead_applied"]
-                else "unapplied (no round_ms)"
+            if rep.get("available"):
+                rep_rnds = f"{rep['baseline_rounds']}->{rep['replay_rounds']}"
+                rep_tpr = _spct(rep["tokens_per_round_gain"])
+                rep_time = _spct(rep["time_gain"])
+                ovh_desc = (
+                    f"+{rep['extra_verified_rows']} rows ({_fmt(rep['extra_verify_total_ms'], 1)}ms) + {_fmt(t['estimated_mask_overhead_ms'], 3)}ms/rnd"
+                    if rep.get("timing_available")
+                    else f"+{rep['extra_verified_rows']} rows (no timing)"
+                )
+            else:
+                rep_rnds = "n/a"
+                rep_tpr = "n/a"
+                rep_time = "n/a"
+                ovh_desc = (
+                    f"{_fmt(t['estimated_mask_overhead_ms'], 3)}ms / {_fmt(t['effective_round_ms'], 2)}ms"
+                    if t["overhead_applied"]
+                    else "unapplied (no round_ms)"
+                )
+            share_s = _pct(comp.get("max_single_case_uncut_share")) if comp.get("max_single_case_uncut_share") is not None else "n/a"
+            uncut_spread = (
+                f"{comp['uncut_active_rounds']} ({comp['cases_with_min_uncut']}/{comp['total_requests']} >=2, max {share_s})"
+                if comp["total_requests"] > 0
+                else "0"
             )
-            ub_desc = f"{_pct(p2b['gross_raw_draft_len_upper_bound'])} / {_pct(p2b['net_raw_draft_len_upper_bound'])}"
+            uncut_cell = f"{_pct(p2b['net_estimated_gain'])} ({p2b['uncut_mean_verdict']})"
+            if p2b["uncut_mean_verdict"] == "UNDECIDED" and comp.get("uncut_sample_guard_reasons"):
+                undecided_notes.append(f"`{s['slice']}`: {'; '.join(comp['uncut_sample_guard_reasons'])}")
             lines.append(
                 f"| `{s['slice']}` | {ans['total_grammar_violations']} | {ans['eligible_at0_neural_rounds']} | "
-                f"{excl['at0_copy']} | {excl_later} | {comp['status']} ({_fmt(comp['workload_uncut_mean_accepted'])}) | "
-                f"{ans['capacity_clamped_rounds']} | {_fmt(ans['capacity_bounded_estimated_credit_tokens'])} | "
-                f"{_pct(p2b['gross_estimated_gain'])} | {_pct(p2b['net_estimated_gain'])} | {ub_desc} | {ovh_desc} | **{p2b['verdict']}** |"
+                f"{rep_rnds} | {rep_tpr} | **{rep_time}** | {uncut_spread} | {uncut_cell} | "
+                f"{_pct(p2b['net_raw_draft_len_upper_bound'])} | {ovh_desc} | **{p2b['verdict']}** |"
             )
+        if undecided_notes:
+            lines.append("")
+            lines.append("*Uncut-mean guard (`UNDECIDED` instead of `GO`):*")
+            for note in undecided_notes:
+                lines.append(f"- {note}")
 
         lines.extend([
             "",
             "## Phase 2a Forced-Token Density Audit (`popcount == 1` Unaccepted)",
             "",
-            "| Slice | Forced Unacc Tok | Whole-Req Emitted | Whole-Req Rate | Answer Rate | Viol-Forced Overlap | Verdict |",
-            "|---|---:|---:|---:|---:|---:|---|",
+            "| Slice | Forced Unacc Tok | Whole-Req Emitted | Raw Forced Rate | Analytical Round-Norm Saving | Replay Time Gain (Rnds) | Honest Est. Saving | Viol-Forced Overlap | Verdict |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---|",
         ])
         for s in ordered_slices:
             p2a = s["phase2a"]
+            p2a_rep = p2a.get("replay") or {}
+            if p2a_rep.get("available"):
+                rep_cell = f"{_spct(p2a_rep['time_gain'])} ({p2a_rep['baseline_rounds']}->{p2a_rep['replay_rounds']})"
+            else:
+                rep_cell = "n/a"
             lines.append(
                 f"| `{s['slice']}` | {p2a['whole_request_forced_unaccepted_tokens']} | "
                 f"{p2a['whole_request_emitted_tokens']} | {_pct(p2a['whole_request_forced_unaccepted_rate'])} | "
-                f"{_pct(p2a['answer_forced_unaccepted_rate'])} | {_pct(p2a['forced_on_violation_rate'])} | "
-                f"**{p2a['verdict']}** |"
+                f"{_pct(p2a['analytical_time_saving'])} | {rep_cell} | **{_spct(p2a['estimated_saving'])}** | "
+                f"{_pct(p2a['forced_on_violation_rate'])} | **{p2a['verdict']}** |"
             )
         lines.append("")
 
     if report.get("lossless") is not None:
         ll = report["lossless"]
         act = ll.get("activity_checks") or {}
+        tchk = int(ll.get("token_ids_checked_cases", 0))
+        ttot = int(ll.get("total_cases", 0))
+        tchk_note = (
+            f"token_ids_checked={tchk}/{ttot} (text-parity-only: engine responses omitted token_ids)"
+            if tchk == 0
+            else f"token_ids_checked={tchk}/{ttot}"
+        )
         lines.extend([
             "## Real-Grammar Bitwise `spec == decode` Check",
             "",
             f"- **Verdict:** **{'PASS' if ll['passed'] else 'FAIL'}** "
-            f"({ll['exact_matches']}/{ll['total_cases']} exact matches, "
-            f"{ll['mismatches']} mismatches, {ll['missing']} missing, "
-            f"token_ids checked on {ll['token_ids_checked_cases']}/{ll['total_cases']} cases)",
+            f"({ll['exact_matches']}/{ttot} exact matches, "
+            f"{ll['mismatches']} mismatches, {ll['missing']} missing; {tchk_note})",
             f"- **Per-Request Draft & Grammar Activity:** "
             f"ON usage_accepted={act.get('on_accepted_drafts')} (constrained usage={act.get('on_constrained_usage_accepted')}, "
             f"constrained trace={act.get('on_constrained_trace_accepted')}), "
             f"OFF proposed={act.get('off_proposed_drafts')} accepted={act.get('off_accepted_drafts')}, "
             f"schema_valid={act.get('schema_valid_all')}, grammar_kind_verified={act.get('grammar_kind_verified')}",
         ])
+        ll_rough = ll.get("rough_speed_comparison") or report.get("rough_speed_comparison")
+        if isinstance(ll_rough, dict) and ll_rough.get("summary"):
+            lines.append(f"- **Rough ON vs OFF Throughput Context:** {ll_rough['summary']}")
         for fail in (ll.get("failures") or [])[:15]:
             lines.append(f"  - `{fail['suite']}` C={fail['concurrency']} `{fail['case_id']}` ({fail['kind']}): {fail['detail']}")
         lines.append("")
@@ -2810,6 +3664,18 @@ def compare_lossless_reports(
         and len(failures) == 0
     )
 
+    parity_scope = (
+        "token_ids_and_text"
+        if (len(all_keys) > 0 and token_ids_checked_cases == len(all_keys))
+        else ("partial_token_ids_and_text" if token_ids_checked_cases > 0 else "text_parity_only")
+    )
+    rough_speed = build_rough_speed_comparison(
+        reference,
+        candidate,
+        candidate_traced=(candidate_trace is not None),
+        reference_traced=False,
+    )
+
     return {
         "passed": passed,
         "total_cases": len(all_keys),
@@ -2817,6 +3683,8 @@ def compare_lossless_reports(
         "mismatches": mismatches,
         "missing": missing,
         "token_ids_checked_cases": token_ids_checked_cases,
+        "parity_scope": parity_scope,
+        "rough_speed_comparison": rough_speed,
         "activity_checks": {
             "grammar_kind_verified": grammar_kind_verified,
             "schema_valid_all": schema_valid_all,
@@ -2970,12 +3838,14 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             phase2b_threshold=args.phase2b_threshold,
             mask_overhead_us_per_req=args.mask_overhead_us_per_req,
             min_rounds_per_suite=args.min_rounds_per_suite,
+            min_uncut_rounds=args.min_uncut_rounds,
             run_metadata=run_meta,
         )
         _write_outputs(report, json_out, md_out)
         print(f"NO_DATA: {exc}", file=sys.stderr)
         return 1
 
+    ref_meta: dict[str, Any] | None = None
     if args.reference_report:
         ref_raw = json.loads(Path(args.reference_report).read_text(encoding="utf-8"))
         ref_meta = ref_raw.get("run_metadata") or ref_raw
@@ -2989,10 +3859,13 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         round_ms_override=args.round_ms,
         concurrency_override=args.concurrency_override,
         min_rounds_per_suite=args.min_rounds_per_suite,
+        min_uncut_rounds=args.min_uncut_rounds,
         slice_is_constrained=slice_is_constrained,
         extra_no_data_reasons=extra_no_data_reasons,
         lossless_report=lossless_report,
         run_metadata=run_meta,
+        reference_metadata=ref_meta,
+        global_timings=parsed_main_trace.timings,
     )
     _write_outputs(report, json_out, md_out)
 
@@ -3029,16 +3902,26 @@ def cmd_compare_lossless(args: argparse.Namespace) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     act = result["activity_checks"]
+    tchk = int(result["token_ids_checked_cases"])
+    ttot = int(result["total_cases"])
+    tchk_desc = (
+        f"token_ids_checked={tchk}/{ttot} (text-parity-only)"
+        if tchk == 0
+        else f"token_ids_checked={tchk}/{ttot}"
+    )
     print(
         f"lossless: {'PASS' if result['passed'] else 'FAIL'} "
-        f"({result['exact_matches']}/{result['total_cases']} exact, "
+        f"({result['exact_matches']}/{ttot} exact, "
         f"mismatches={result['mismatches']}, missing={result['missing']}, "
-        f"token_ids_checked={result['token_ids_checked_cases']}) | "
+        f"{tchk_desc}) | "
         f"ON_acc={act['on_accepted_drafts']} (constrained usage={act['on_constrained_usage_accepted']}, "
         f"trace={act['on_constrained_trace_accepted']}) "
         f"OFF_prop={act['off_proposed_drafts']} OFF_acc={act['off_accepted_drafts']} "
         f"schema_ok={act['schema_valid_all']} grammar_ok={act['grammar_kind_verified']}"
     )
+    rough = result.get("rough_speed_comparison")
+    if isinstance(rough, dict) and rough.get("summary"):
+        print(f"speed context: {rough['summary']}")
     for fail in result["failures"]:
         print(f"  [{fail['kind'].upper()}] {fail['suite']} c{fail['concurrency']} {fail['case_id']}: {fail['detail']}")
     return 0 if result["passed"] else 1
@@ -3149,13 +4032,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MIN_ROUNDS_PER_SUITE,
         help="minimum rounds per slice and minimum answer-phase rounds per constrained slice (otherwise NO_DATA + exit 1)",
     )
+    a.add_argument(
+        "--min-uncut-rounds",
+        type=int,
+        default=DEFAULT_MIN_UNCUT_ROUNDS,
+        help="minimum answer-phase uncut rounds spread across cases before uncut-mean estimate may emit GO (else UNDECIDED)",
+    )
     a.add_argument("--phase2a-threshold", type=float, default=PHASE2A_FORCED_UNACCEPTED_THRESHOLD)
     a.add_argument("--phase2b-threshold", type=float, default=PHASE2B_NET_ESTIMATED_GAIN_THRESHOLD)
     a.add_argument("--mask-overhead-us-per-req", type=float, default=DEFAULT_MASK_OVERHEAD_US_PER_REQ)
     a.add_argument("--round-ms", type=float, default=None)
     a.add_argument("--concurrency-override", type=float, default=None)
-    a.add_argument("--json-out", default=None)
-    a.add_argument("--markdown-out", default=None)
+    a.add_argument("--json-out", "--output-json", dest="json_out", default=None)
+    a.add_argument("--markdown-out", "--output-md", dest="markdown_out", default=None)
     a.set_defaults(fn=cmd_analyze)
 
     c = sub.add_parser(
