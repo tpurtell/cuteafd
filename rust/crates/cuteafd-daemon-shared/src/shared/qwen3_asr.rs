@@ -766,20 +766,31 @@ pub fn asr_sidecar_owner_accounting(
     device: i32,
     pool_tokens: u32,
 ) -> SidecarOwnerAccounting {
+    let weights_bytes = audio_ledger.weights.saturating_add(decoder_ledger.weights);
+    let kv_bytes = decoder_ledger.kv;
+    let workspace_bytes = audio_ledger
+        .workspace_total
+        .saturating_add(decoder_ledger.workspace_total);
+    // Static in-process Qwen3-ASR allocates its weights, KV, and workspaces BEFORE the
+    // primary engine samples `"sampled baseline"`. Record those already-resident bytes so
+    // `reconcile` transfers them out of `"sampled baseline"` into explicit named sidecar
+    // owners instead of double-counting them (Audit #4774 #4).
+    let pre_primary_baseline_bytes = weights_bytes
+        .saturating_add(kv_bytes)
+        .saturating_add(workspace_bytes);
     SidecarOwnerAccounting {
         sidecar: "qwen3-asr".into(),
         device,
-        weights_bytes: audio_ledger.weights.saturating_add(decoder_ledger.weights),
-        kv_bytes: decoder_ledger.kv,
-        workspace_bytes: audio_ledger
-            .workspace_total
-            .saturating_add(decoder_ledger.workspace_total),
+        weights_bytes,
+        kv_bytes,
+        workspace_bytes,
         graphs_bytes: 0,
         graphs_resident_bytes: Some((0, 0)),
         graph_namespace: None,
         other_bytes: 0,
         pool_tokens: u64::from(pool_tokens),
         served_context: pool_tokens as usize,
+        pre_primary_baseline_bytes,
         ..Default::default()
     }
 }
@@ -1698,6 +1709,10 @@ mod tests {
         );
         assert_eq!(
             acct.total_bytes(),
+            acct.weights_bytes + acct.kv_bytes + acct.workspace_bytes
+        );
+        assert_eq!(
+            acct.pre_primary_baseline_bytes,
             acct.weights_bytes + acct.kv_bytes + acct.workspace_bytes
         );
 

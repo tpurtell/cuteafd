@@ -4678,6 +4678,140 @@ mod tests {
     }
 
     #[test]
+    fn static_pre_primary_all_three_sidecars_deduct_sampled_baseline_without_double_count() {
+        let mib = 1u64 << 20;
+        let total = 96_000 * mib;
+        let cuda_ctx = 680 * mib;
+        let primary_weights = 40_000 * mib;
+        let primary_kv = 20_000 * mib;
+        let primary_ws = 1_000 * mib;
+        let primary_graph_reserve = 256 * mib;
+        let primary_graph_resident = 64 * mib;
+
+        // LFM3 static sidecar (weights + kv + ws + prewarmed graphs)
+        let lfm3_w = 1_745 * mib;
+        let lfm3_kv = 1_039 * mib;
+        let lfm3_ws = 297 * mib;
+        let lfm3_gr_res = 122 * mib;
+        let lfm3_gr_live = 20 * mib;
+        let lfm3_pre = lfm3_w + lfm3_kv + lfm3_ws + lfm3_gr_live;
+
+        // Qwen3-ASR static sidecar (eager PR 1: weights + kv + ws, 0 graphs)
+        let asr_w = 1_516 * mib;
+        let asr_kv = 896 * mib;
+        let asr_ws = 115 * mib;
+        let asr_pre = asr_w + asr_kv + asr_ws;
+
+        // Qwen3-TTS static sidecar (eager PR 1: weights + kv + ws, 0 graphs)
+        let tts_w = 2_164 * mib;
+        let tts_kv = 452 * mib;
+        let tts_ws = 98 * mib;
+        let tts_pre = tts_w + tts_kv + tts_ws;
+
+        let all_pre = lfm3_pre + asr_pre + tts_pre;
+        let primary_breakdown = cuteafd_core::memory_policy::DeviceBreakdown {
+            device: "rtx0".into(),
+            cap_bytes: total,
+            weights_bytes: primary_weights,
+            workspace_bytes: primary_ws,
+            reserve: vec![
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "sampled baseline".into(),
+                    bytes: cuda_ctx + all_pre,
+                },
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "graph reserve".into(),
+                    bytes: primary_graph_reserve,
+                },
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: "release padding".into(),
+                    bytes: 100 * mib,
+                },
+            ],
+            reserve_overridden: false,
+            kv_bytes: primary_kv,
+            other_bytes: 0,
+        };
+        let inputs = json!({
+            "device.rtx0": primary_breakdown,
+            "memory_reconciliation_provenance": { "devices": [{"device": 47}] }
+        });
+        let used = cuda_ctx
+            + primary_weights
+            + primary_kv
+            + primary_ws
+            + primary_graph_resident
+            + all_pre;
+        let free = total - used;
+
+        let g_lfm3 = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "lfm3".into(),
+            device: 47,
+            weights_bytes: lfm3_w,
+            kv_bytes: lfm3_kv,
+            workspace_bytes: lfm3_ws,
+            graphs_bytes: lfm3_gr_res,
+            graphs_resident_bytes: Some((lfm3_gr_live, lfm3_gr_live)),
+            graph_namespace: None,
+            other_bytes: 0,
+            pool_tokens: 131_072,
+            served_context: 131_072,
+            pre_primary_baseline_bytes: lfm3_pre,
+            ..Default::default()
+        })
+        .unwrap();
+        let g_asr = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "qwen3-asr".into(),
+            device: 47,
+            weights_bytes: asr_w,
+            kv_bytes: asr_kv,
+            workspace_bytes: asr_ws,
+            graphs_bytes: 0,
+            graphs_resident_bytes: Some((0, 0)),
+            graph_namespace: None,
+            other_bytes: 0,
+            pool_tokens: 8_192,
+            served_context: 8_192,
+            pre_primary_baseline_bytes: asr_pre,
+            ..Default::default()
+        })
+        .unwrap();
+        let g_tts = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "qwen3-tts".into(),
+            device: 47,
+            weights_bytes: tts_w,
+            kv_bytes: tts_kv,
+            workspace_bytes: tts_ws,
+            graphs_bytes: 0,
+            graphs_resident_bytes: Some((0, 0)),
+            graph_namespace: None,
+            other_bytes: 0,
+            pool_tokens: 4_096,
+            served_context: 4_096,
+            pre_primary_baseline_bytes: tts_pre,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let snap = capture_with(
+            "ready",
+            &inputs,
+            &BTreeMap::new(),
+            &|dev| Ok((dev == 47).then_some((free as usize, total as usize, 0))),
+            &|dev, _| (dev == 47).then_some((primary_graph_resident, primary_graph_resident)),
+        )
+        .unwrap();
+        let row = &snap["devices"][0];
+        assert_eq!(row["delta_vs_measured"].as_i64(), Some(0));
+        assert_eq!(row["beyond_half_padding"], json!(false));
+        assert_eq!(row["owners"]["other_bytes"], json!(0));
+        assert_eq!(row["sidecar_owners"].as_array().map(Vec::len), Some(3));
+        drop(g_tts);
+        drop(g_asr);
+        drop(g_lfm3);
+    }
+
+    #[test]
     fn sidecar_reconcile_preserves_live_primary_graph_arena_when_primary_graph_reserve_is_zero() {
         let mib = 1u64 << 20;
         let total = 96_000 * mib;
