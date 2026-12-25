@@ -199,6 +199,46 @@ def _slaney_mel_filterbank_f64() -> np.ndarray:
     return fb
 
 
+def _cosine_f64(a: np.ndarray, b: np.ndarray) -> float:
+    """Compute cosine similarity strictly in float64 to avoid float32 dot/norm rounding noise."""
+    a64 = np.ascontiguousarray(a, dtype=np.float64).ravel()
+    b64 = np.ascontiguousarray(b, dtype=np.float64).ravel()
+    denom = float(np.linalg.norm(a64) * np.linalg.norm(b64))
+    if denom == 0.0:
+        return 1.0 if float(np.max(np.abs(a64 - b64))) == 0.0 else 0.0
+    return float(np.dot(a64, b64) / denom)
+
+
+def _format_top_mismatches(native: np.ndarray, oracle: np.ndarray, axis_names: tuple[str, str], k: int = 3) -> str:
+    diff = np.abs(native.astype(np.float64) - oracle.astype(np.float64))
+    flat_idx = np.argsort(diff.ravel())[::-1][:k]
+    parts = []
+    for fi in flat_idx:
+        coord = np.unravel_index(int(fi), diff.shape)
+        parts.append(
+            f"({axis_names[0]}={coord[0]},{axis_names[1]}={coord[1]}: "
+            f"nat={float(native[coord]):.6g} ref={float(oracle[coord]):.6g} diff={float(diff[coord]):.3e})"
+        )
+    return "; ".join(parts)
+
+
+def _load_id_to_token(snapshot: Path) -> dict[int, str]:
+    """Pure-stdlib token ID -> display string map from vocab.json + tokenizer_config.json."""
+    id_to_tok: dict[int, str] = {}
+    vocab_path = snapshot / "vocab.json"
+    if vocab_path.is_file():
+        vocab = json.loads(vocab_path.read_text(encoding="utf-8"))
+        for tok, idx in vocab.items():
+            id_to_tok[int(idx)] = tok
+    cfg_path = snapshot / "tokenizer_config.json"
+    if cfg_path.is_file():
+        tcfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for idx_str, meta in tcfg.get("added_tokens_decoder", {}).items():
+            if isinstance(meta, dict) and "content" in meta:
+                id_to_tok[int(idx_str)] = str(meta["content"])
+    return id_to_tok
+
+
 def _whisper_log_mel_oracle(pcm_16k: np.ndarray, hf_fe: Any | None = None) -> np.ndarray:
     """Compute WhisperFeatureExtractor 128-bin log-mel [128, T] using HF if available,
     otherwise an independent PyTorch torch.stft + Slaney filterbank oracle."""
@@ -1038,6 +1078,7 @@ def run_oracle_verification(
         except ImportError:
             print("[ORACLE] Using StandaloneTorchQwen3AsrOracle (104-tok block-diagonal window attention)")
 
+        failures: list[str] = []
         for t_frames in (1, 99, 100, 101, 799, 800, 801, 3000, 30000):
             n_samples = max(240, t_frames * 160) if t_frames == 1 else t_frames * 160
             pcm = np.ascontiguousarray(real_speech_300s[:n_samples], dtype=np.float32)
@@ -1064,18 +1105,19 @@ def run_oracle_verification(
             )
             assert rc == 0, f"audio_encode failed at T={t_frames}: {rc}"
 
-            # 1. Verify Mel vs WhisperFeatureExtractor / standalone torch.stft Slaney oracle
+            # 1. Verify Mel vs WhisperFeatureExtractor / standalone torch.stft Slaney oracle (float64 cos)
             hf_mel = _whisper_log_mel_oracle(pcm, hf_fe=fe)
-            native_mel = captured_mel["mel"].T  # [128, T]
-            mel_max_abs = float(np.max(np.abs(native_mel - hf_mel)))
-            mel_cos = float(np.dot(native_mel.ravel(), hf_mel.ravel()) / (
-                np.linalg.norm(native_mel) * np.linalg.norm(hf_mel) + 1e-12
-            ))
-            assert mel_max_abs <= 1e-4 and mel_cos >= 0.999999, (
-                f"Mel mismatch at T={t_frames}: max_abs={mel_max_abs:.3e}, cos={mel_cos:.8f}"
-            )
+            native_mel = np.ascontiguousarray(captured_mel["mel"].T)  # [128, T]
+            mel_max_abs = float(np.max(np.abs(native_mel.astype(np.float64) - hf_mel.astype(np.float64))))
+            mel_cos = _cosine_f64(native_mel, hf_mel)
+            mel_ok = mel_max_abs <= 1e-4 and mel_cos >= 0.999999
+            if not mel_ok:
+                top3 = _format_top_mismatches(native_mel, hf_mel, ("bin", "frame"))
+                msg = f"Mel mismatch at T={t_frames}: max_abs={mel_max_abs:.3e}, cos={mel_cos:.9f} | top3: {top3}"
+                print(f"[FAIL] {msg}")
+                failures.append(msg)
 
-            # 2. Verify AuT [T_out, 1024] vs patched PyTorch window-104 oracle
+            # 2. Verify AuT [T_out, 1024] vs patched PyTorch window-104 oracle (float64 cos)
             if t_frames <= 3000:
                 with torch.no_grad():
                     feat_t = torch.from_numpy(hf_mel).to(device=f"cuda:{device}", dtype=torch.bfloat16)
@@ -1086,22 +1128,25 @@ def run_oracle_verification(
                         ref_aut = standalone_oracle.encode_aut(feat_t)
                     ref_f32 = ref_aut.float().cpu().numpy()
                 nat_f32 = torch.from_numpy(host_out).view(torch.bfloat16).float().numpy()
-                aut_max_abs = float(np.max(np.abs(nat_f32 - ref_f32)))
-                aut_cos = float(np.dot(nat_f32.ravel(), ref_f32.ravel()) / (
-                    np.linalg.norm(nat_f32) * np.linalg.norm(ref_f32) + 1e-12
-                ))
+                aut_max_abs = float(np.max(np.abs(nat_f32.astype(np.float64) - ref_f32.astype(np.float64))))
+                aut_cos = _cosine_f64(nat_f32, ref_f32)
+                aut_ok = aut_cos >= 0.9995 and aut_max_abs <= 2e-2
+                tag = "PASS" if (mel_ok and aut_ok) else "FAIL"
                 print(
-                    f"[ORACLE] T={t_frames:5d} T_out={t_out:4d}: "
-                    f"mel_max={mel_max_abs:.2e} mel_cos={mel_cos:.7f} "
+                    f"[ORACLE {tag}] T={t_frames:5d} T_out={t_out:4d}: "
+                    f"mel_max={mel_max_abs:.2e} mel_cos={mel_cos:.9f} "
                     f"aut_max={aut_max_abs:.2e} aut_cos={aut_cos:.6f}"
                 )
-                assert aut_cos >= 0.9995 and aut_max_abs <= 2e-2, (
-                    f"AuT mismatch at T={t_frames}: cos={aut_cos:.6f}, max_abs={aut_max_abs:.3e}"
-                )
+                if not aut_ok:
+                    top3 = _format_top_mismatches(nat_f32, ref_f32, ("tok", "dim"))
+                    msg = f"AuT mismatch at T={t_frames}: cos={aut_cos:.6f}, max_abs={aut_max_abs:.3e} | top3: {top3}"
+                    print(f"[FAIL] {msg}")
+                    failures.append(msg)
             else:
+                tag = "PASS" if mel_ok else "FAIL"
                 print(
-                    f"[ORACLE] T={t_frames:5d} T_out={t_out:4d}: "
-                    f"mel_max={mel_max_abs:.2e} mel_cos={mel_cos:.7f} (300 s unsplit encode PASS)"
+                    f"[ORACLE {tag}] T={t_frames:5d} T_out={t_out:4d}: "
+                    f"mel_max={mel_max_abs:.2e} mel_cos={mel_cos:.9f} (300 s unsplit encode)"
                 )
 
         # 3. Verify end-to-end AuT + Qwen3-0.6B decoder greedy logits & tokens vs Torch oracle on real speech
@@ -1137,11 +1182,48 @@ def run_oracle_verification(
             ref_aut_eval = standalone_oracle.encode_aut(hf_mel_eval.to(device=f"cuda:{device}", dtype=torch.bfloat16))
             ref_logits = standalone_oracle.decode_logits(speech_prompt, audio_embeds=ref_aut_eval).cpu().numpy()
         ref_tok0 = int(np.argmax(ref_logits))
-        logit_cos = float(np.dot(nat_logits, ref_logits) / (np.linalg.norm(nat_logits) * np.linalg.norm(ref_logits) + 1e-12))
-        print(f"[ORACLE DECODER] prompt_len={len(speech_prompt)} nat_tok0={nat_tok0.value} ref_tok0={ref_tok0} logit_cos={logit_cos:.6f}")
-        assert nat_tok0.value == ref_tok0 and logit_cos >= 0.9995, (
-            f"Decoder prefill mismatch: nat_tok0={nat_tok0.value} vs ref_tok0={ref_tok0}, logit_cos={logit_cos:.6f}"
+        logit_cos = _cosine_f64(nat_logits, ref_logits)
+        logit_max_abs = float(np.max(np.abs(nat_logits.astype(np.float64) - ref_logits.astype(np.float64))))
+        # Roll out 16 greedy decode steps on native & Torch oracle to verify multi-step token parity!
+        nat_gen = [int(nat_tok0.value)]
+        cur_tok = int(nat_tok0.value)
+        for step in range(15):
+            if cur_tok in (151643, 151645):
+                break
+            in_t = np.array([cur_tok], dtype=np.uint32)
+            in_p = np.array([len(speech_prompt) + step], dtype=np.int32)
+            out_t = np.zeros(1, dtype=np.uint32)
+            assert lib.cuteafd_qwen3_asr_decoder_decode_batch(
+                d_owner, in_t.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                in_p.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                pt_speech.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                1, len(pt_speech), out_t.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), None,
+            ) == 0
+            cur_tok = int(out_t[0])
+            nat_gen.append(cur_tok)
+        ref_gen = [ref_tok0]
+        with torch.no_grad():
+            seq_ids = speech_prompt.tolist() + [ref_tok0]
+            for _ in range(len(nat_gen) - 1):
+                if ref_gen[-1] in (151643, 151645):
+                    break
+                nxt = int(torch.argmax(standalone_oracle.decode_logits(np.array(seq_ids, dtype=np.uint32), audio_embeds=ref_aut_eval)).item())
+                ref_gen.append(nxt)
+                seq_ids.append(nxt)
+        id_to_tok = _load_id_to_token(snapshot)
+        preview = "".join(id_to_tok.get(t, f"<{t}>") for t in nat_gen).replace("Ġ", " ")
+        dec_ok = (nat_tok0.value == ref_tok0 and logit_cos >= 0.9995 and nat_gen == ref_gen)
+        print(
+            f"[ORACLE DECODER {'PASS' if dec_ok else 'FAIL'}] prompt_len={len(speech_prompt)} "
+            f"nat_tok0={nat_tok0.value} ref_tok0={ref_tok0} logit_cos={logit_cos:.6f} "
+            f"logit_max={logit_max_abs:.2e} steps={len(nat_gen)} exact_match={nat_gen == ref_gen}"
         )
+        print(f"[ORACLE DECODER TOKENS] nat={nat_gen} ref={ref_gen} preview={preview!r}")
+        if not dec_ok:
+            failures.append(
+                f"Decoder mismatch: nat_tok0={nat_tok0.value} vs ref_tok0={ref_tok0}, "
+                f"logit_cos={logit_cos:.6f}, nat_gen={nat_gen} vs ref_gen={ref_gen}"
+            )
 
         # 4. Verify bitwise decode_batch_1 == decode_batch_4 on the decoder owner
         pt_single = np.arange(4, dtype=np.int32)
@@ -1169,7 +1251,6 @@ def run_oracle_verification(
         ) == 0
 
         # Run 4-row decode where all 4 rows read the same KV prefix on distinct tail pages
-        # (re-prefill first so KV slot len(prompt) starts clean, then compare row 0 bit-for-bit)
         in_tok4 = np.array([tok1.value, 100, 200, 300], dtype=np.uint32)
         in_pos4 = np.array([len(prompt), len(prompt), len(prompt), len(prompt)], dtype=np.int32)
         pt4 = np.vstack([
@@ -1189,11 +1270,12 @@ def run_oracle_verification(
             out_tok4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
             logits4.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         ) == 0
-        assert out_tok1[0] == out_tok4[0], f"batch invariance token diff: {out_tok1[0]} vs {out_tok4[0]}"
-        assert np.array_equal(logits1.view(np.uint32), logits4[0].view(np.uint32)), (
-            "decode_batch_1 != decode_batch_4 bitwise on logits!"
-        )
-        print("[PASS] decode_batch_1 == decode_batch_4 bitwise exact on tokens & FP32 logits")
+        batch_ok = (out_tok1[0] == out_tok4[0]) and np.array_equal(logits1.view(np.uint32), logits4[0].view(np.uint32))
+        print(f"[{'PASS' if batch_ok else 'FAIL'}] decode_batch_1 == decode_batch_4 bitwise exact on tokens & FP32 logits")
+        if not batch_ok:
+            failures.append(f"decode_batch_1 != decode_batch_4: tok {out_tok1[0]} vs {out_tok4[0]}")
+
+        assert not failures, "Oracle verification failures:\n  - " + "\n  - ".join(failures)
     finally:
         lib.cuteafd_qwen3_asr_audio_destroy(a_owner)
         lib.cuteafd_qwen3_asr_decoder_destroy(d_owner)
