@@ -1327,6 +1327,8 @@ impl<'a> State<'a> {
 mod reasoning;
 #[cfg(test)]
 mod fragmented;
+#[cfg(test)]
+mod forced_calls;
 
 #[cfg(test)]
 mod tests {
