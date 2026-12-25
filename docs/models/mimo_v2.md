@@ -65,7 +65,14 @@ placeholder Spark hosts and addresses): V2.6 Flash MOPD [min](../../examples/con
   first family where splitting attention across two GPUs measured as a
   clear win, since its o_proj and attention weights are unusually large
   next to the dense path.
-- Prefix cache: merged for both V2 Flash and V2.6 Pro.
+- Prefix cache: merged for both V2 Flash and V2.6 Pro. Snapshots are taken in
+  front of the first user message (tools and system prompt of 1,024 tokens or
+  more), at prompt end and at turn end.
+  The one in front of the first user message was measured on V2.6 Flash with
+  one RTX and two Sparks (2026-12-26): a second conversation behind the same
+  9.3K-token system prompt started in 25% of the cold time, with the same
+  results as a cold run. V2.6 Pro and two RTX take the same path but haven't
+  been measured. `PREFIX_POINT_BOUNDARIES=0` turns it off.
 
 ## Flash MOPD qualification (2026-10-05)
 

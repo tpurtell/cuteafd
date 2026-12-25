@@ -587,7 +587,8 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
             drafter.set_selector_readback(traced && trace.is_some(), scored); }
     }
     let (family, cache, selector) = owners.parts();
-    let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::qwen::scheduler::MESSAGE_STARTS, None)?;
+    let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::qwen::scheduler::MESSAGE_STARTS,
+        Some(crate::shared::prefix::CHATML_USER))?;
     let mut free_rings: Vec<i32> = (0..engine.rings as i32).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, snapshot.join("tokenizer.json"), engine.cfg.vocab_size, QwenEncoding::from_snapshot(snapshot)?.tokens().eos.clone());
@@ -1862,7 +1863,7 @@ fn prefill_one(engine: &MimoEngine<'_>, family: &MimoPrefix<'_, '_>,
 
 fn complete_prefill_chunk(family: &MimoPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
     p: &mut Prefill<'_>) -> Result<Chunk> {
-    // Intermediate snapshot points this chunk reaches (off unless configured).
+    // Intermediate snapshot points this chunk reaches.
     for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
         cache.capture_session(p.ticket.session());
         if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, &p.keys.tokens()[..point], p.keys.spans(), &p.placement,
