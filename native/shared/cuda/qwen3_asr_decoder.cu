@@ -124,9 +124,9 @@ __global__ void qwen3_qknorm_neox_rope_kv_store_bf16_kernel(
   __syncthreads();
   const float inv_rms = s_sq[0];
 
-  // Match PyTorch Qwen3ASRTextRMSNorm: weight * hidden_states.to(bf16)
-  const float n0 = bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(x0 * inv_rms)) * bf16_to_f32(norm_w[pair])));
-  const float n1 = bf16_to_f32(f32_to_bf16(bf16_to_f32(f32_to_bf16(x1 * inv_rms)) * bf16_to_f32(norm_w[pair + half])));
+  // Keep FP32 precision across per-head RMSNorm + 1D NeoX RoPE, rounding once to BF16.
+  const float n0 = (x0 * inv_rms) * bf16_to_f32(norm_w[pair]);
+  const float n1 = (x1 * inv_rms) * bf16_to_f32(norm_w[pair + half]);
 
   // 1D NeoX half-split rotate_half: d paired with d + head_dim/2
   const double inv_freq = 1.0 / pow(static_cast<double>(rope_theta),
@@ -134,8 +134,8 @@ __global__ void qwen3_qknorm_neox_rope_kv_store_bf16_kernel(
   const double angle = static_cast<double>(pos) * inv_freq;
   double s_d = 0.0, c_d = 0.0;
   sincos(angle, &s_d, &c_d);
-  const float c = bf16_to_f32(f32_to_bf16(static_cast<float>(c_d)));
-  const float s = bf16_to_f32(f32_to_bf16(static_cast<float>(s_d)));
+  const float c = static_cast<float>(c_d);
+  const float s = static_cast<float>(s_d);
 
   const uint16_t r0 = f32_to_bf16(n0 * c - n1 * s);
   const uint16_t r1 = f32_to_bf16(n1 * c + n0 * s);
@@ -391,8 +391,7 @@ __global__ void rmsnorm_qwen3_bf16_kernel(
   }
   const float inv_rms = rsqrtf(s_sq[0] / static_cast<float>(hidden) + eps);
   for (int32_t i = tid; i < hidden; i += 256) {
-    const float scaled = bf16_to_f32(f32_to_bf16(bf16_to_f32(rx[i]) * inv_rms));
-    ro[i] = f32_to_bf16(scaled * bf16_to_f32(w[i]));
+    ro[i] = f32_to_bf16((bf16_to_f32(rx[i]) * inv_rms) * bf16_to_f32(w[i]));
   }
 }
 

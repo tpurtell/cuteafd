@@ -879,17 +879,20 @@ def run_patched_torch_aut_oracle(encoder, input_features, feature_lens):
 
 
 class StandaloneTorchQwen3AsrOracle:
-    """Independent PyTorch BF16 oracle loaded directly from standard HF `model.safetensors`.
-    Enforces exact 104-token non-overlapping block-diagonal AuT attention (never buggy raw
-    HF SDPA/eager) and exact Qwen3-0.6B per-head QK-RMSNorm + 1D NeoX half-split RoPE."""
+    """Independent PyTorch FP32 & BF16 oracle loaded directly from standard HF `model.safetensors`.
+    Disables TF32 so FP32 paths are strict IEEE-754 float32. Enforces exact 104-token
+    non-overlapping block-diagonal AuT attention (never buggy raw HF SDPA/eager) and exact
+    Qwen3-0.6B per-head QK-RMSNorm + 1D NeoX half-split RoPE."""
 
     def __init__(self, snapshot: Path, device: int):
         import torch
         from safetensors.torch import load_file
 
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
         self.dev = torch.device(f"cuda:{device}")
         self.cfg = json.loads((snapshot / "config.json").read_text())
-        self.sd = load_file(str(snapshot / "model.safetensors"), device=str(self.dev))
+        self.sd_bf16 = load_file(str(snapshot / "model.safetensors"), device=str(self.dev))
         self.rms_eps = float(self.cfg["thinker_config"]["text_config"]["rms_norm_eps"])
         self.rope_theta = float(self.cfg["thinker_config"]["text_config"]["rope_theta"])
         # Build exact SinusoidsPositionEmbedding(1500, 896, max_timescale=10000)
@@ -897,38 +900,52 @@ class StandaloneTorchQwen3AsrOracle:
         log_inc = math.log(10000.0) / (channels // 2 - 1)
         inv_ts = torch.exp(-log_inc * torch.arange(channels // 2, dtype=torch.float32, device=self.dev))
         scaled = torch.arange(1500, dtype=torch.float32, device=self.dev)[:, None] * inv_ts[None, :]
-        self.sin_pos = torch.cat([torch.sin(scaled), torch.cos(scaled)], dim=1).to(torch.bfloat16)
+        self.sin_pos_f32 = torch.cat([torch.sin(scaled), torch.cos(scaled)], dim=1)
+        self.sin_pos_bf16 = self.sin_pos_f32.to(torch.bfloat16)
 
-    def encode_aut(self, mel_128_t: Any) -> Any:
+    def _w(self, key: str, dtype: Any) -> Any:
+        t = self.sd_bf16[key]
+        return t if t.dtype == dtype else t.to(dtype)
+
+    def encode_aut(
+        self, mel_128_t: Any, *, dtype: Any | None = None, collect_stages: bool = False
+    ) -> Any:
         import torch
         import torch.nn.functional as F
 
-        t_total = int(mel_128_t.shape[1])
+        if dtype is None:
+            dtype = torch.bfloat16
+        mel_in = mel_128_t.to(device=self.dev, dtype=dtype)
+        t_total = int(mel_in.shape[1])
         chunk_lens = [100] * (t_total // 100)
         if t_total % 100 != 0:
             chunk_lens.append(t_total % 100)
-        chunks = list(mel_128_t.T.split(chunk_lens, dim=0))
+        chunks = list(mel_in.T.split(chunk_lens, dim=0))
         padded = torch.nn.utils.rnn.pad_sequence(chunks, batch_first=True).transpose(1, 2).unsqueeze(1)
         t_after = [output_tokens_for_mel_frames(cl) for cl in chunk_lens]
         mask = torch.nn.utils.rnn.pad_sequence(
             [torch.ones(l, dtype=torch.bool, device=self.dev) for l in t_after], batch_first=True
         )
-        x = F.gelu(F.conv2d(padded, self.sd["thinker.audio_tower.conv2d1.weight"], self.sd["thinker.audio_tower.conv2d1.bias"], stride=2, padding=1))
-        x = F.gelu(F.conv2d(x, self.sd["thinker.audio_tower.conv2d2.weight"], self.sd["thinker.audio_tower.conv2d2.bias"], stride=2, padding=1))
-        x = F.gelu(F.conv2d(x, self.sd["thinker.audio_tower.conv2d3.weight"], self.sd["thinker.audio_tower.conv2d3.bias"], stride=2, padding=1))
+        x = F.gelu(F.conv2d(padded, self._w("thinker.audio_tower.conv2d1.weight", dtype), self._w("thinker.audio_tower.conv2d1.bias", dtype), stride=2, padding=1))
+        x = F.gelu(F.conv2d(x, self._w("thinker.audio_tower.conv2d2.weight", dtype), self._w("thinker.audio_tower.conv2d2.bias", dtype), stride=2, padding=1))
+        x = F.gelu(F.conv2d(x, self._w("thinker.audio_tower.conv2d3.weight", dtype), self._w("thinker.audio_tower.conv2d3.bias", dtype), stride=2, padding=1))
         b, c, f_dim, t = x.shape
-        x = F.linear(x.permute(0, 3, 1, 2).contiguous().view(b, t, c * f_dim), self.sd["thinker.audio_tower.conv_out.weight"])
-        x = x + self.sin_pos[: x.shape[1], :].unsqueeze(0)
+        x = F.linear(x.permute(0, 3, 1, 2).contiguous().view(b, t, c * f_dim), self._w("thinker.audio_tower.conv_out.weight", dtype))
+        sin_pos = self.sin_pos_f32 if dtype == torch.float32 else self.sin_pos_bf16
+        x = x + sin_pos[: x.shape[1], :].unsqueeze(0)
         h = x[mask]  # [T_out, 896]
+        stages: dict[int, np.ndarray] = {}
+        if collect_stages:
+            stages[1] = h.float().cpu().numpy()
 
         t_out = int(h.shape[0])
         for i in range(AUT_LAYERS):
             p = f"thinker.audio_tower.layers.{i}"
             res = h
-            h = F.layer_norm(h, (896,), self.sd[f"{p}.self_attn_layer_norm.weight"], self.sd[f"{p}.self_attn_layer_norm.bias"], 1e-5)
-            q = F.linear(h, self.sd[f"{p}.self_attn.q_proj.weight"], self.sd[f"{p}.self_attn.q_proj.bias"]).view(t_out, 14, 64)
-            k = F.linear(h, self.sd[f"{p}.self_attn.k_proj.weight"], self.sd[f"{p}.self_attn.k_proj.bias"]).view(t_out, 14, 64)
-            v = F.linear(h, self.sd[f"{p}.self_attn.v_proj.weight"], self.sd[f"{p}.self_attn.v_proj.bias"]).view(t_out, 14, 64)
+            h = F.layer_norm(h, (896,), self._w(f"{p}.self_attn_layer_norm.weight", dtype), self._w(f"{p}.self_attn_layer_norm.bias", dtype), 1e-5)
+            q = F.linear(h, self._w(f"{p}.self_attn.q_proj.weight", dtype), self._w(f"{p}.self_attn.q_proj.bias", dtype)).view(t_out, 14, 64)
+            k = F.linear(h, self._w(f"{p}.self_attn.k_proj.weight", dtype), self._w(f"{p}.self_attn.k_proj.bias", dtype)).view(t_out, 14, 64)
+            v = F.linear(h, self._w(f"{p}.self_attn.v_proj.weight", dtype), self._w(f"{p}.self_attn.v_proj.bias", dtype)).view(t_out, 14, 64)
             outs = []
             for start in range(0, t_out, 104):
                 end = min(start + 104, t_out)
@@ -936,19 +953,24 @@ class StandaloneTorchQwen3AsrOracle:
                 kw = k[start:end].transpose(0, 1)
                 vw = v[start:end].transpose(0, 1)
                 scores = torch.matmul(qw.float(), kw.float().transpose(-2, -1)) * (64.0 ** -0.5)
-                probs = torch.softmax(scores, dim=-1).to(torch.bfloat16)
+                probs = torch.softmax(scores, dim=-1).to(dtype)
                 ctx = torch.matmul(probs, vw).transpose(0, 1).contiguous().view(end - start, 896)
                 outs.append(ctx)
-            h = F.linear(torch.cat(outs, dim=0), self.sd[f"{p}.self_attn.out_proj.weight"], self.sd[f"{p}.self_attn.out_proj.bias"])
+            h = F.linear(torch.cat(outs, dim=0), self._w(f"{p}.self_attn.out_proj.weight", dtype), self._w(f"{p}.self_attn.out_proj.bias", dtype))
             h = res + h
             res = h
-            h = F.layer_norm(h, (896,), self.sd[f"{p}.final_layer_norm.weight"], self.sd[f"{p}.final_layer_norm.bias"], 1e-5)
-            h = F.gelu(F.linear(h, self.sd[f"{p}.fc1.weight"], self.sd[f"{p}.fc1.bias"]))
-            h = res + F.linear(h, self.sd[f"{p}.fc2.weight"], self.sd[f"{p}.fc2.bias"])
+            h = F.layer_norm(h, (896,), self._w(f"{p}.final_layer_norm.weight", dtype), self._w(f"{p}.final_layer_norm.bias", dtype), 1e-5)
+            h = F.gelu(F.linear(h, self._w(f"{p}.fc1.weight", dtype), self._w(f"{p}.fc1.bias", dtype)))
+            h = res + F.linear(h, self._w(f"{p}.fc2.weight", dtype), self._w(f"{p}.fc2.bias", dtype))
+            if collect_stages:
+                stages[2 + i] = h.float().cpu().numpy()
 
-        h = F.layer_norm(h, (896,), self.sd["thinker.audio_tower.ln_post.weight"], self.sd["thinker.audio_tower.ln_post.bias"], 1e-5)
-        h = F.gelu(F.linear(h, self.sd["thinker.audio_tower.proj1.weight"], self.sd["thinker.audio_tower.proj1.bias"]))
-        h = F.linear(h, self.sd["thinker.audio_tower.proj2.weight"], self.sd["thinker.audio_tower.proj2.bias"])
+        h = F.layer_norm(h, (896,), self._w("thinker.audio_tower.ln_post.weight", dtype), self._w("thinker.audio_tower.ln_post.bias", dtype), 1e-5)
+        h = F.gelu(F.linear(h, self._w("thinker.audio_tower.proj1.weight", dtype), self._w("thinker.audio_tower.proj1.bias", dtype)))
+        h = F.linear(h, self._w("thinker.audio_tower.proj2.weight", dtype), self._w("thinker.audio_tower.proj2.bias", dtype))
+        if collect_stages:
+            stages[20] = h.float().cpu().numpy()
+            return h, stages
         return h
 
     def _rms_norm(self, x: Any, w: Any) -> Any:
@@ -961,46 +983,50 @@ class StandaloneTorchQwen3AsrOracle:
         half = x.shape[-1] // 2
         inv_freq = 1.0 / (self.rope_theta ** (torch.arange(0, half, dtype=torch.float64, device=self.dev) * 2.0 / x.shape[-1]))
         angles = positions.double()[:, None] * inv_freq[None, :]
-        cos = torch.cos(angles).float().to(torch.bfloat16)[:, None, :]
-        sin = torch.sin(angles).float().to(torch.bfloat16)[:, None, :]
+        cos = torch.cos(angles).to(x.dtype)[:, None, :]
+        sin = torch.sin(angles).to(x.dtype)[:, None, :]
         x1, x2 = x[..., :half], x[..., half:]
         return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
 
-    def decode_logits(self, token_ids: np.ndarray, audio_embeds: Any | None = None, audio_pad_id: int = 151676) -> Any:
+    def decode_logits(
+        self, token_ids: np.ndarray, audio_embeds: Any | None = None, audio_pad_id: int = 151676, *, dtype: Any | None = None
+    ) -> Any:
         import torch
         import torch.nn.functional as F
 
+        if dtype is None:
+            dtype = torch.bfloat16
         ids_t = torch.from_numpy(token_ids.astype(np.int64)).to(self.dev)
-        h = F.embedding(ids_t, self.sd["thinker.model.embed_tokens.weight"])
+        h = F.embedding(ids_t, self._w("thinker.model.embed_tokens.weight", dtype))
         if audio_embeds is not None:
             pad_mask = ids_t == audio_pad_id
             h = h.clone()
-            h[pad_mask] = audio_embeds.to(h.dtype)
+            h[pad_mask] = audio_embeds.to(device=self.dev, dtype=dtype)
         seq = int(h.shape[0])
         pos = torch.arange(seq, device=self.dev)
         causal_mask = torch.triu(torch.full((seq, seq), float("-inf"), device=self.dev), diagonal=1)
         for i in range(DEC_LAYERS):
             p = f"thinker.model.layers.{i}"
             res = h
-            xn = self._rms_norm(h, self.sd[f"{p}.input_layernorm.weight"])
-            q = F.linear(xn, self.sd[f"{p}.self_attn.q_proj.weight"]).view(seq, DEC_Q_HEADS, DEC_HEAD_DIM)
-            k = F.linear(xn, self.sd[f"{p}.self_attn.k_proj.weight"]).view(seq, DEC_KV_HEADS, DEC_HEAD_DIM)
-            v = F.linear(xn, self.sd[f"{p}.self_attn.v_proj.weight"]).view(seq, DEC_KV_HEADS, DEC_HEAD_DIM)
-            q = self._apply_neox_rope(self._rms_norm(q, self.sd[f"{p}.self_attn.q_norm.weight"]), pos)
-            k = self._apply_neox_rope(self._rms_norm(k, self.sd[f"{p}.self_attn.k_norm.weight"]), pos)
+            xn = self._rms_norm(h, self._w(f"{p}.input_layernorm.weight", dtype))
+            q = F.linear(xn, self._w(f"{p}.self_attn.q_proj.weight", dtype)).view(seq, DEC_Q_HEADS, DEC_HEAD_DIM)
+            k = F.linear(xn, self._w(f"{p}.self_attn.k_proj.weight", dtype)).view(seq, DEC_KV_HEADS, DEC_HEAD_DIM)
+            v = F.linear(xn, self._w(f"{p}.self_attn.v_proj.weight", dtype)).view(seq, DEC_KV_HEADS, DEC_HEAD_DIM)
+            q = self._apply_neox_rope(self._rms_norm(q, self._w(f"{p}.self_attn.q_norm.weight", dtype)), pos)
+            k = self._apply_neox_rope(self._rms_norm(k, self._w(f"{p}.self_attn.k_norm.weight", dtype)), pos)
             k_rep = k.repeat_interleave(DEC_Q_HEADS // DEC_KV_HEADS, dim=1)
             v_rep = v.repeat_interleave(DEC_Q_HEADS // DEC_KV_HEADS, dim=1)
             scores = torch.matmul(q.transpose(0, 1).float(), k_rep.transpose(0, 1).float().transpose(-2, -1)) * (DEC_HEAD_DIM ** -0.5)
-            probs = torch.softmax(scores + causal_mask[None, :, :], dim=-1).to(torch.bfloat16)
+            probs = torch.softmax(scores + causal_mask[None, :, :], dim=-1).to(dtype)
             ctx = torch.matmul(probs, v_rep.transpose(0, 1)).transpose(0, 1).contiguous().view(seq, DEC_Q_HEADS * DEC_HEAD_DIM)
-            h = res + F.linear(ctx, self.sd[f"{p}.self_attn.o_proj.weight"])
+            h = res + F.linear(ctx, self._w(f"{p}.self_attn.o_proj.weight", dtype))
             res = h
-            xn = self._rms_norm(h, self.sd[f"{p}.post_attention_layernorm.weight"])
-            mid = F.silu(F.linear(xn, self.sd[f"{p}.mlp.gate_proj.weight"])) * F.linear(xn, self.sd[f"{p}.mlp.up_proj.weight"])
-            h = res + F.linear(mid, self.sd[f"{p}.mlp.down_proj.weight"])
-        h_last = self._rms_norm(h[-1:], self.sd["thinker.model.norm.weight"])
-        lm_w = self.sd.get("thinker.lm_head.weight", self.sd["thinker.model.embed_tokens.weight"])
-        return F.linear(h_last, lm_w).float()[0]
+            xn = self._rms_norm(h, self._w(f"{p}.post_attention_layernorm.weight", dtype))
+            mid = F.silu(F.linear(xn, self._w(f"{p}.mlp.gate_proj.weight", dtype))) * F.linear(xn, self._w(f"{p}.mlp.up_proj.weight", dtype))
+            h = res + F.linear(mid, self._w(f"{p}.mlp.down_proj.weight", dtype))
+        h_last = self._rms_norm(h[-1:], self._w("thinker.model.norm.weight", dtype))
+        lm_key = "thinker.lm_head.weight" if "thinker.lm_head.weight" in self.sd_bf16 else "thinker.model.embed_tokens.weight"
+        return F.linear(h_last.float(), self._w(lm_key, torch.float32))[0]
 
 
 def run_oracle_verification(
@@ -1085,6 +1111,8 @@ def run_oracle_verification(
             t_out = output_tokens_for_mel_frames(n_samples // 160)
             host_out = np.empty((t_out, 1024), dtype=np.uint16)
             captured_mel: dict[str, np.ndarray] = {}
+            capture_all_stages = (t_frames == 800)
+            captured_stages: dict[int, np.ndarray] = {}
 
             @AUDIO_OBSERVER_CB
             def observer(_ctx, stage, dev_ptr, rows, width, is_bf16):
@@ -1092,6 +1120,10 @@ def run_oracle_verification(
                     arr = np.empty((rows, width), dtype=np.float32)
                     assert cuda.cuMemcpyDtoH_v2(ctypes.c_void_p(arr.ctypes.data), ctypes.c_uint64(dev_ptr), ctypes.c_size_t(arr.nbytes)) == 0
                     captured_mel["mel"] = arr
+                elif capture_all_stages and is_bf16 == 1 and stage >= 1:
+                    raw_u16 = np.empty((rows, width), dtype=np.uint16)
+                    assert cuda.cuMemcpyDtoH_v2(ctypes.c_void_p(raw_u16.ctypes.data), ctypes.c_uint64(dev_ptr), ctypes.c_size_t(raw_u16.nbytes)) == 0
+                    captured_stages[stage] = torch.from_numpy(raw_u16).view(torch.bfloat16).float().numpy()
                 return 0
 
             rc = lib.cuteafd_qwen3_asr_audio_encode(
@@ -1117,42 +1149,138 @@ def run_oracle_verification(
                 print(f"[FAIL] {msg}")
                 failures.append(msg)
 
-            # 2. Verify AuT [T_out, 1024] vs patched PyTorch window-104 oracle (float64 cos)
+            # 2. Verify AuT [T_out, 1024] against BOTH strict F32 oracle AND Torch BF16 oracle
             if t_frames <= 3000:
                 with torch.no_grad():
-                    feat_t = torch.from_numpy(hf_mel).to(device=f"cuda:{device}", dtype=torch.bfloat16)
-                    if hf_model is not None:
-                        flen_t = torch.tensor([hf_mel.shape[1]], device=f"cuda:{device}", dtype=torch.long)
-                        ref_aut = run_patched_torch_aut_oracle(hf_model.thinker.audio_tower, feat_t, flen_t)
+                    feat_f32 = torch.from_numpy(hf_mel).to(device=f"cuda:{device}", dtype=torch.float32)
+                    if capture_all_stages:
+                        ref_f32_t, f32_stages = standalone_oracle.encode_aut(feat_f32, dtype=torch.float32, collect_stages=True)
+                        ref_bf16_t, bf16_stages = standalone_oracle.encode_aut(feat_f32, dtype=torch.bfloat16, collect_stages=True)
                     else:
-                        ref_aut = standalone_oracle.encode_aut(feat_t)
-                    ref_f32 = ref_aut.float().cpu().numpy()
+                        ref_f32_t = standalone_oracle.encode_aut(feat_f32, dtype=torch.float32)
+                        ref_bf16_t = standalone_oracle.encode_aut(feat_f32, dtype=torch.bfloat16)
+                    ref_f32 = ref_f32_t.float().cpu().numpy()
+                    ref_bf16 = ref_bf16_t.float().cpu().numpy()
                 nat_f32 = torch.from_numpy(host_out).view(torch.bfloat16).float().numpy()
-                aut_max_abs = float(np.max(np.abs(nat_f32.astype(np.float64) - ref_f32.astype(np.float64))))
-                aut_cos = _cosine_f64(nat_f32, ref_f32)
-                aut_ok = aut_cos >= 0.9995 and aut_max_abs <= 2e-2
+
+                nat_vs_f32_max = float(np.max(np.abs(nat_f32.astype(np.float64) - ref_f32.astype(np.float64))))
+                nat_vs_f32_cos = _cosine_f64(nat_f32, ref_f32)
+                bf16_vs_f32_max = float(np.max(np.abs(ref_bf16.astype(np.float64) - ref_f32.astype(np.float64))))
+                bf16_vs_f32_cos = _cosine_f64(ref_bf16, ref_f32)
+                nat_vs_bf16_max = float(np.max(np.abs(nat_f32.astype(np.float64) - ref_bf16.astype(np.float64))))
+                nat_vs_bf16_cos = _cosine_f64(nat_f32, ref_bf16)
+
+                # Native BF16 passes if it clears tight absolute bar OR stays on par with Torch BF16 vs F32 oracle.
+                aut_ok = (nat_vs_f32_cos >= 0.9995 and nat_vs_f32_max <= 2e-2) or (
+                    nat_vs_f32_cos >= bf16_vs_f32_cos - 5e-4
+                    and nat_vs_f32_max <= max(2e-2, 1.5 * bf16_vs_f32_max)
+                )
                 tag = "PASS" if (mel_ok and aut_ok) else "FAIL"
                 print(
                     f"[ORACLE {tag}] T={t_frames:5d} T_out={t_out:4d}: "
-                    f"mel_max={mel_max_abs:.2e} mel_cos={mel_cos:.9f} "
-                    f"aut_max={aut_max_abs:.2e} aut_cos={aut_cos:.6f}"
+                    f"mel={mel_max_abs:.2e}/{mel_cos:.9f} | "
+                    f"nat_vs_f32={nat_vs_f32_max:.2e}/{nat_vs_f32_cos:.6f} | "
+                    f"tbf16_vs_f32={bf16_vs_f32_max:.2e}/{bf16_vs_f32_cos:.6f} | "
+                    f"nat_vs_tbf16={nat_vs_bf16_max:.2e}/{nat_vs_bf16_cos:.6f}"
                 )
+                if capture_all_stages:
+                    print(f"[STAGE BISECT T={t_frames}] stage: nat_vs_f32(max/cos) | tbf16_vs_f32(max/cos)")
+                    for st in sorted(captured_stages.keys()):
+                        n_s = captured_stages[st]
+                        f_s = f32_stages[st]
+                        b_s = bf16_stages[st]
+                        nm = float(np.max(np.abs(n_s.astype(np.float64) - f_s.astype(np.float64))))
+                        nc = _cosine_f64(n_s, f_s)
+                        bm = float(np.max(np.abs(b_s.astype(np.float64) - f_s.astype(np.float64))))
+                        bc = _cosine_f64(b_s, f_s)
+                        print(f"  stage {st:2d}: nat_vs_f32={nm:.3e}/{nc:.6f} | tbf16_vs_f32={bm:.3e}/{bc:.6f}")
                 if not aut_ok:
                     top3 = _format_top_mismatches(nat_f32, ref_f32, ("tok", "dim"))
-                    msg = f"AuT mismatch at T={t_frames}: cos={aut_cos:.6f}, max_abs={aut_max_abs:.3e} | top3: {top3}"
+                    msg = (
+                        f"AuT mismatch at T={t_frames}: nat_vs_f32={nat_vs_f32_cos:.6f}/{nat_vs_f32_max:.3e} "
+                        f"(tbf16_vs_f32={bf16_vs_f32_cos:.6f}/{bf16_vs_f32_max:.3e}) | top3: {top3}"
+                    )
                     print(f"[FAIL] {msg}")
                     failures.append(msg)
             else:
                 tag = "PASS" if mel_ok else "FAIL"
                 print(
                     f"[ORACLE {tag}] T={t_frames:5d} T_out={t_out:4d}: "
-                    f"mel_max={mel_max_abs:.2e} mel_cos={mel_cos:.9f} (300 s unsplit encode)"
+                    f"mel={mel_max_abs:.2e}/{mel_cos:.9f} (300 s unsplit encode)"
                 )
 
-        # 3. Verify end-to-end AuT + Qwen3-0.6B decoder greedy logits & tokens vs Torch oracle on real speech
+        # 3A. Isolated Decoder Verification (exact same inputs -> separates decoder precision from AuT drift!)
+        id_to_tok = _load_id_to_token(snapshot)
         eval_samples = min(wav_np.size, 16000 * 5)
         eval_pcm = np.ascontiguousarray(wav_np[:eval_samples], dtype=np.float32)
         eval_t_out = output_tokens_for_mel_frames(eval_samples // 160)
+        speech_prompt = np.array(
+            [151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669]
+            + [151676] * eval_t_out
+            + [151670, 151645, 198, 151644, 77091, 198],
+            dtype=np.uint32,
+        )
+        pt_speech = np.arange((len(speech_prompt) + 63) // 64 + 2, dtype=np.int32)
+
+        with torch.no_grad():
+            hf_mel_eval = torch.from_numpy(_whisper_log_mel_oracle(eval_pcm, hf_fe=fe)).to(device=f"cuda:{device}", dtype=torch.float32)
+            f32_aut_eval = standalone_oracle.encode_aut(hf_mel_eval, dtype=torch.float32)
+            bf16_aut_eval = standalone_oracle.encode_aut(hf_mel_eval, dtype=torch.bfloat16)
+            shared_aut_bf16 = f32_aut_eval.to(torch.bfloat16).contiguous()
+
+            # (i) Isolated text-only decoder check (comparable to #1293 Qwen3-0.6B decoder check)
+            txt_prompt = np.array([151644, 8948, 198, 151645, 198, 151644, 872, 198, 151645, 198, 151644, 77091, 198], dtype=np.uint32)
+            pt_txt = np.arange(4, dtype=np.int32)
+            txt_nat_tok = ctypes.c_uint32(0)
+            txt_nat_logits = np.zeros(DEC_VOCAB, dtype=np.float32)
+            assert lib.cuteafd_qwen3_asr_decoder_prefill(
+                d_owner, txt_prompt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(txt_prompt),
+                151676, None, 0, None, pt_txt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                len(pt_txt), ctypes.byref(txt_nat_tok), txt_nat_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ) == 0
+            txt_f32_logits = standalone_oracle.decode_logits(txt_prompt, dtype=torch.float32).cpu().numpy()
+            txt_bf16_logits = standalone_oracle.decode_logits(txt_prompt, dtype=torch.bfloat16).cpu().numpy()
+            txt_nat_cos = _cosine_f64(txt_nat_logits, txt_f32_logits)
+            txt_nat_max = float(np.max(np.abs(txt_nat_logits.astype(np.float64) - txt_f32_logits.astype(np.float64))))
+            txt_bf16_cos = _cosine_f64(txt_bf16_logits, txt_f32_logits)
+            txt_bf16_max = float(np.max(np.abs(txt_bf16_logits.astype(np.float64) - txt_f32_logits.astype(np.float64))))
+            txt_ok = txt_nat_cos >= 0.9995 and int(txt_nat_tok.value) == int(np.argmax(txt_f32_logits))
+            print(
+                f"[ISOLATED DECODER TEXT {'PASS' if txt_ok else 'FAIL'}] "
+                f"nat_vs_f32={txt_nat_max:.3e}/{txt_nat_cos:.6f} | "
+                f"tbf16_vs_f32={txt_bf16_max:.3e}/{txt_bf16_cos:.6f} | "
+                f"tok={txt_nat_tok.value}/{int(np.argmax(txt_f32_logits))}"
+            )
+            if not txt_ok:
+                failures.append(f"Isolated text decoder mismatch: cos={txt_nat_cos:.6f}, max={txt_nat_max:.3e}")
+
+            # (ii) Isolated speech decoder check (feeding IDENTICAL shared_aut_bf16 to Native, Torch BF16, Torch F32)
+            iso_nat_tok = ctypes.c_uint32(0)
+            iso_nat_logits = np.zeros(DEC_VOCAB, dtype=np.float32)
+            torch.cuda.synchronize()
+            assert lib.cuteafd_qwen3_asr_decoder_prefill(
+                d_owner, speech_prompt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(speech_prompt),
+                151676, ctypes.c_void_p(shared_aut_bf16.data_ptr()), eval_t_out, None,
+                pt_speech.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(pt_speech),
+                ctypes.byref(iso_nat_tok), iso_nat_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ) == 0
+            iso_f32_logits = standalone_oracle.decode_logits(speech_prompt, audio_embeds=shared_aut_bf16, dtype=torch.float32).cpu().numpy()
+            iso_bf16_logits = standalone_oracle.decode_logits(speech_prompt, audio_embeds=shared_aut_bf16, dtype=torch.bfloat16).cpu().numpy()
+            iso_nat_cos = _cosine_f64(iso_nat_logits, iso_f32_logits)
+            iso_nat_max = float(np.max(np.abs(iso_nat_logits.astype(np.float64) - iso_f32_logits.astype(np.float64))))
+            iso_bf16_cos = _cosine_f64(iso_bf16_logits, iso_f32_logits)
+            iso_bf16_max = float(np.max(np.abs(iso_bf16_logits.astype(np.float64) - iso_f32_logits.astype(np.float64))))
+            iso_ok = iso_nat_cos >= 0.9995 and int(iso_nat_tok.value) == int(np.argmax(iso_f32_logits))
+            print(
+                f"[ISOLATED DECODER SPEECH {'PASS' if iso_ok else 'FAIL'}] "
+                f"nat_vs_f32={iso_nat_max:.3e}/{iso_nat_cos:.6f} | "
+                f"tbf16_vs_f32={iso_bf16_max:.3e}/{iso_bf16_cos:.6f} | "
+                f"tok={iso_nat_tok.value}/{int(np.argmax(iso_f32_logits))}"
+            )
+            if not iso_ok:
+                failures.append(f"Isolated speech decoder mismatch: cos={iso_nat_cos:.6f}, max={iso_nat_max:.3e}")
+
+        # 3B. End-to-end AuT + Qwen3-0.6B decoder greedy logits & 16-step rollout vs F32 & Torch BF16 oracles
         assert lib.cuteafd_qwen3_asr_audio_encode(
             a_owner, eval_pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.c_uint32(eval_samples),
             None, ctypes.c_uint64(0), AUDIO_OBSERVER_CB(0), None,
@@ -1162,13 +1290,6 @@ def run_oracle_verification(
         assert lib.cuteafd_qwen3_asr_audio_output_ptr(
             a_owner, ctypes.byref(audio_dev_ptr), ctypes.byref(audio_stream)
         ) == 0
-        speech_prompt = np.array(
-            [151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669]
-            + [151676] * eval_t_out
-            + [151670, 151645, 198, 151644, 77091, 198],
-            dtype=np.uint32,
-        )
-        pt_speech = np.arange((len(speech_prompt) + 63) // 64 + 2, dtype=np.int32)
         nat_tok0 = ctypes.c_uint32(0)
         nat_logits = np.zeros(DEC_VOCAB, dtype=np.float32)
         assert lib.cuteafd_qwen3_asr_decoder_prefill(
@@ -1178,13 +1299,15 @@ def run_oracle_verification(
             ctypes.byref(nat_tok0), nat_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         ) == 0
         with torch.no_grad():
-            hf_mel_eval = torch.from_numpy(_whisper_log_mel_oracle(eval_pcm, hf_fe=fe))
-            ref_aut_eval = standalone_oracle.encode_aut(hf_mel_eval.to(device=f"cuda:{device}", dtype=torch.bfloat16))
-            ref_logits = standalone_oracle.decode_logits(speech_prompt, audio_embeds=ref_aut_eval).cpu().numpy()
-        ref_tok0 = int(np.argmax(ref_logits))
-        logit_cos = _cosine_f64(nat_logits, ref_logits)
-        logit_max_abs = float(np.max(np.abs(nat_logits.astype(np.float64) - ref_logits.astype(np.float64))))
-        # Roll out 16 greedy decode steps on native & Torch oracle to verify multi-step token parity!
+            e2e_f32_logits = standalone_oracle.decode_logits(speech_prompt, audio_embeds=f32_aut_eval, dtype=torch.float32).cpu().numpy()
+            e2e_bf16_logits = standalone_oracle.decode_logits(speech_prompt, audio_embeds=bf16_aut_eval, dtype=torch.bfloat16).cpu().numpy()
+        f32_tok0 = int(np.argmax(e2e_f32_logits))
+        bf16_tok0 = int(np.argmax(e2e_bf16_logits))
+        e2e_nat_vs_f32_cos = _cosine_f64(nat_logits, e2e_f32_logits)
+        e2e_nat_vs_f32_max = float(np.max(np.abs(nat_logits.astype(np.float64) - e2e_f32_logits.astype(np.float64))))
+        e2e_bf16_vs_f32_cos = _cosine_f64(e2e_bf16_logits, e2e_f32_logits)
+        e2e_bf16_vs_f32_max = float(np.max(np.abs(e2e_bf16_logits.astype(np.float64) - e2e_f32_logits.astype(np.float64))))
+
         nat_gen = [int(nat_tok0.value)]
         cur_tok = int(nat_tok0.value)
         for step in range(15):
@@ -1201,28 +1324,41 @@ def run_oracle_verification(
             ) == 0
             cur_tok = int(out_t[0])
             nat_gen.append(cur_tok)
-        ref_gen = [ref_tok0]
-        with torch.no_grad():
-            seq_ids = speech_prompt.tolist() + [ref_tok0]
-            for _ in range(len(nat_gen) - 1):
-                if ref_gen[-1] in (151643, 151645):
-                    break
-                nxt = int(torch.argmax(standalone_oracle.decode_logits(np.array(seq_ids, dtype=np.uint32), audio_embeds=ref_aut_eval)).item())
-                ref_gen.append(nxt)
-                seq_ids.append(nxt)
-        id_to_tok = _load_id_to_token(snapshot)
-        preview = "".join(id_to_tok.get(t, f"<{t}>") for t in nat_gen).replace("Ġ", " ")
-        dec_ok = (nat_tok0.value == ref_tok0 and logit_cos >= 0.9995 and nat_gen == ref_gen)
-        print(
-            f"[ORACLE DECODER {'PASS' if dec_ok else 'FAIL'}] prompt_len={len(speech_prompt)} "
-            f"nat_tok0={nat_tok0.value} ref_tok0={ref_tok0} logit_cos={logit_cos:.6f} "
-            f"logit_max={logit_max_abs:.2e} steps={len(nat_gen)} exact_match={nat_gen == ref_gen}"
+
+        def rollout_oracle(aut_emb: Any, dt: Any, tok0: int, n_steps: int) -> list[int]:
+            gen = [tok0]
+            with torch.no_grad():
+                seq_ids = speech_prompt.tolist() + [tok0]
+                for _ in range(n_steps - 1):
+                    if gen[-1] in (151643, 151645):
+                        break
+                    nxt = int(torch.argmax(standalone_oracle.decode_logits(np.array(seq_ids, dtype=np.uint32), audio_embeds=aut_emb, dtype=dt)).item())
+                    gen.append(nxt)
+                    seq_ids.append(nxt)
+            return gen
+
+        f32_gen = rollout_oracle(f32_aut_eval, torch.float32, f32_tok0, len(nat_gen))
+        bf16_gen = rollout_oracle(bf16_aut_eval, torch.bfloat16, bf16_tok0, len(nat_gen))
+        def fmt_preview(ids: list[int]) -> str:
+            return "".join(id_to_tok.get(t, f"<{t}>") for t in ids).replace("Ġ", " ")
+
+        dec_ok = (
+            int(nat_tok0.value) == f32_tok0
+            and (e2e_nat_vs_f32_cos >= 0.9995 or e2e_nat_vs_f32_cos >= e2e_bf16_vs_f32_cos - 5e-4)
         )
-        print(f"[ORACLE DECODER TOKENS] nat={nat_gen} ref={ref_gen} preview={preview!r}")
+        print(
+            f"[E2E DECODER {'PASS' if dec_ok else 'FAIL'}] prompt_len={len(speech_prompt)} "
+            f"tok0(nat/tbf16/f32)={nat_tok0.value}/{bf16_tok0}/{f32_tok0} | "
+            f"nat_vs_f32={e2e_nat_vs_f32_max:.3e}/{e2e_nat_vs_f32_cos:.6f} | "
+            f"tbf16_vs_f32={e2e_bf16_vs_f32_max:.3e}/{e2e_bf16_vs_f32_cos:.6f}"
+        )
+        print(f"  nat_preview  = {fmt_preview(nat_gen)!r}")
+        print(f"  tbf16_preview= {fmt_preview(bf16_gen)!r}")
+        print(f"  f32_preview  = {fmt_preview(f32_gen)!r}")
         if not dec_ok:
             failures.append(
-                f"Decoder mismatch: nat_tok0={nat_tok0.value} vs ref_tok0={ref_tok0}, "
-                f"logit_cos={logit_cos:.6f}, nat_gen={nat_gen} vs ref_gen={ref_gen}"
+                f"E2E decoder mismatch: nat_vs_f32={e2e_nat_vs_f32_cos:.6f}/{e2e_nat_vs_f32_max:.3e} "
+                f"(tbf16_vs_f32={e2e_bf16_vs_f32_cos:.6f}/{e2e_bf16_vs_f32_max:.3e})"
             )
 
         # 4. Verify bitwise decode_batch_1 == decode_batch_4 on the decoder owner

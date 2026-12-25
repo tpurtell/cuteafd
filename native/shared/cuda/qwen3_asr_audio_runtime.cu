@@ -288,8 +288,8 @@ __global__ void bias_residual_add_f32_to_bf16_kernel(
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total) return;
   const int col = static_cast<int>(idx % width);
-  const uint16_t delta = f32_to_bf16(in_f32[idx] + bf16_to_f32(bias_bf16[col]));
-  residual_inout[idx] = f32_to_bf16(bf16_to_f32(residual_inout[idx]) + bf16_to_f32(delta));
+  const float delta = in_f32[idx] + bf16_to_f32(bias_bf16[col]);
+  residual_inout[idx] = f32_to_bf16(bf16_to_f32(residual_inout[idx]) + delta);
 }
 
 // Permute [b_cur, 16(f), w3(t), 480(c)] -> [b_cur * w3, 480 * 16] matching
@@ -333,8 +333,7 @@ __global__ void add_sin_pos_and_unmask_kernel(
   const int valid_t = (b == 0) ? valid_t0 : valid_t1;
   if (t >= valid_t) return;
   const int dst_row = ((b == 0) ? dst_base0 : dst_base1) + t;
-  const uint16_t proj = f32_to_bf16(conv_out_f32[idx]);
-  const float sum = bf16_to_f32(proj) + bf16_to_f32(sin_pos_bf16[t * kDModel + d]);
+  const float sum = conv_out_f32[idx] + bf16_to_f32(sin_pos_bf16[t * kDModel + d]);
   aut_hidden[static_cast<int64_t>(dst_row) * kDModel + d] = f32_to_bf16(sum);
 }
 
