@@ -6,23 +6,26 @@ Modes:
 1. `--self-test` (pure CPU, zero GPU/SSH required):
    Validates all gate criteria, SM121 `other_bytes == 0` & `VmRSS` bound checks
    (`<= 2.739 GiB` solo sidecar / `+ 1.487 GiB` `--sidecar-only` process resident),
-   3-arm unthrottled contention delta computation (ASR off / loaded idle / live 300 s ASR),
-   0 B RTX KV loss verification, separate wire-cancel ACK vs compute-drain reporting,
-   pre-launch allocation failure isolation (`503` ASR, `0` primary errors), and fail-closed
-   rejection on every invariant violation.
+   streaming SSE per-decode-step inter-token latency extraction & confirmed overlap-window
+   filtering, 3-arm unthrottled contention delta computation (ASR off / loaded idle /
+   live 300 s ASR), 0 B RTX KV loss verification, separate wire-cancel ACK vs compute-drain
+   reporting, pre-launch allocation failure isolation (`503` ASR, `0` primary errors),
+   combined `--mode qualify` CLI exit codes, and fail-closed rejection on every invariant violation.
 2. `--mode standalone` (e.g. `kakapo --exclusive`):
    Connects to a running Spark `CAFDSC02` worker via HMAC-SHA256 `PROBE` + `HEALTH`,
    checks `other_bytes == 0`, checks `VmRSS` / `MemAvailable` delta against the exact
-   `2.739 GiB` solo bound (proving ~1.5 GiB `PackedQwen3AsrWeights` was dropped!), and
-   optionally runs `verify_qwen3_asr_oracle.py` EN+ZH + multi-rate WER/CER.
+   `2.739 GiB` solo bound (proving ~1.5 GiB `PackedQwen3AsrWeights` was dropped!).
 3. `--mode contention` (connected `raptor` RTX + serving Sparks):
-   Measures primary decode tok/s + p99 step time + RTX KV pool bytes across three arms:
-     (i)   ASR off (`baseline`)
-     (ii)  ASR loaded idle (`loaded_idle`)
-     (iii) Live unthrottled 300 s ASR pass (`live_300s_asr`)
-   Measures separate wire-cancel ACK vs compute-drain latency and runs the injected
-   pre-launch allocation failure isolation check (ASR `503`, primary `0` errors, subsequent
-   normal ASR `200 OK`).
+   Measures streaming SSE primary decode tok/s + per-step p99 inter-token latency (filtered
+   to the confirmed live ASR `[start, end]` overlap window for `live_300s`) + RTX KV pool
+   bytes for one arm (`baseline`, `loaded_idle`, or `live_300s`). Fails closed (nonzero exit)
+   if primary errors occur OR if a live ASR request fails (e.g. HTTP 503) or achieves zero
+   confirmed overlap steps.
+4. `--mode qualify`:
+   Combines the three measured arm JSONs (`--baseline-json`, `--loaded-idle-json`,
+   `--live-300s-json`) with measured cancellation (`--cancel-json` or explicit flags) and
+   fault-isolation (`--fault-json` or explicit flags) results, emits the full qualification
+   report, and exits nonzero when any required gate check fails.
 """
 from __future__ import annotations
 
@@ -35,16 +38,16 @@ import json
 import math
 import os
 import socket
-import statistics
 import struct
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import wave
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 GIB = 1 << 30
 MIB = 1 << 20
@@ -62,6 +65,7 @@ OP_PROBE = 1
 OP_HEALTH = 2
 OP_ASR_REQ = 3
 STATUS_OK = 0
+STATUS_ADMITTED = 100
 
 
 @dataclass(frozen=True)
@@ -73,7 +77,27 @@ class ArmMetrics:
     rtx_kv_bytes: int
     asr_requests_ok: int = 0
     asr_requests_503: int = 0
+    asr_requests_failed: int = 0
     asr_rtf: float | None = None
+    decode_step_count: int = 0
+    overlap_step_count: int = 0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ArmMetrics":
+        raw = data.get("metrics") if isinstance(data.get("metrics"), dict) else data
+        return cls(
+            arm=str(raw["arm"]),
+            primary_decode_tok_s=float(raw["primary_decode_tok_s"]),
+            primary_p99_step_ms=float(raw["primary_p99_step_ms"]),
+            primary_errors=int(raw["primary_errors"]),
+            rtx_kv_bytes=int(raw["rtx_kv_bytes"]),
+            asr_requests_ok=int(raw.get("asr_requests_ok", 0)),
+            asr_requests_503=int(raw.get("asr_requests_503", 0)),
+            asr_requests_failed=int(raw.get("asr_requests_failed", 0)),
+            asr_rtf=None if raw.get("asr_rtf") is None else float(raw["asr_rtf"]),
+            decode_step_count=int(raw.get("decode_step_count", 0)),
+            overlap_step_count=int(raw.get("overlap_step_count", 0)),
+        )
 
 
 @dataclass(frozen=True)
@@ -93,6 +117,14 @@ class CancelLatencyReport:
     wire_cancel_detect_us: int
     compute_drain_us: int
     phase: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CancelLatencyReport":
+        return cls(
+            wire_cancel_detect_us=int(data["wire_cancel_detect_us"]),
+            compute_drain_us=int(data["compute_drain_us"]),
+            phase=str(data["phase"]),
+        )
 
 
 @dataclass(frozen=True)
@@ -121,9 +153,15 @@ def cafdsc02_rpc(
     plan_hash_hex: str,
     op: int,
     payload: bytes = b"",
+    pcm_bytes: bytes = b"",
     timeout_s: float = 15.0,
 ) -> tuple[int, bytes]:
-    """Perform one authenticated CAFDSC02 request WITHOUT client half-close."""
+    """Perform one authenticated CAFDSC02 request WITHOUT client half-close.
+
+    For `OP_ASR_REQ`, `payload` carries the request metadata header (including pcm_len)
+    and `pcm_bytes` carries the raw float32 PCM payload transmitted ONLY after the
+    server returns `STATUS_ADMITTED` (100).
+    """
     plan_hash = bytes.fromhex(plan_hash_hex)
     if len(plan_hash) != 32:
         raise ValueError("plan_hash must be 64 hex chars")
@@ -139,6 +177,14 @@ def cafdsc02_rpc(
         sock.sendall(hdr)
         if payload:
             sock.sendall(payload)
+        if op == OP_ASR_REQ:
+            adm_hdr = _recv_exact(sock, 6)
+            adm_status, adm_len = struct.unpack("<HI", adm_hdr)
+            adm_body = _recv_exact(sock, adm_len) if adm_len else b""
+            if adm_status != STATUS_ADMITTED:
+                return adm_status, adm_body
+            if pcm_bytes:
+                sock.sendall(pcm_bytes)
         # Strictly DO NOT half-close (`sock.shutdown(SHUT_WR)` is forbidden by CAFDSC02!).
         resp_hdr = _recv_exact(sock, 6)
         status, resp_len = struct.unpack("<HI", resp_hdr)
@@ -228,14 +274,21 @@ def evaluate_contention_arms(
     cancel_report: CancelLatencyReport,
     fault_isolation: FaultIsolationResult,
 ) -> dict[str, Any]:
-    """Compute exact 3-arm contention ratios, verify 0 B RTX KV loss, separate wire vs drain
-    cancel reporting, and fault-isolation verdict."""
+    """Compute exact 3-arm contention ratios, verify 0 B RTX KV loss, confirmed decode-step
+    overlap telemetry, live ASR success, separate wire vs drain cancel reporting, and
+    fault-isolation verdict."""
     failures: list[str] = []
     for arm in (baseline, loaded_idle, live_300s):
         if arm.primary_decode_tok_s <= 0.0:
             failures.append(f"arm {arm.arm}: non-positive primary_decode_tok_s")
+        if arm.primary_p99_step_ms <= 0.0:
+            failures.append(f"arm {arm.arm}: non-positive primary_p99_step_ms")
         if arm.primary_errors != 0:
             failures.append(f"arm {arm.arm}: primary had {arm.primary_errors} error(s)")
+        if arm.decode_step_count < 1:
+            failures.append(
+                f"arm {arm.arm}: missing per-step decode telemetry (decode_step_count={arm.decode_step_count})"
+            )
 
     kv_delta_idle = loaded_idle.rtx_kv_bytes - baseline.rtx_kv_bytes
     kv_delta_live = live_300s.rtx_kv_bytes - baseline.rtx_kv_bytes
@@ -245,6 +298,15 @@ def evaluate_contention_arms(
         )
     if live_300s.asr_requests_ok < 1:
         failures.append("live_300s_asr arm recorded zero completed ASR requests")
+    if live_300s.asr_requests_503 > 0 or live_300s.asr_requests_failed > 0:
+        failures.append(
+            f"live_300s_asr arm had failed ASR request(s) "
+            f"(503={live_300s.asr_requests_503}, failed={live_300s.asr_requests_failed})"
+        )
+    if live_300s.overlap_step_count < 1:
+        failures.append(
+            "live_300s_asr arm recorded zero confirmed-overlap primary decode steps during Spark ASR compute"
+        )
     if cancel_report.wire_cancel_detect_us < 0 or cancel_report.compute_drain_us < 0:
         failures.append("invalid negative cancel latency measurement")
     if not fault_isolation.passed:
@@ -255,7 +317,8 @@ def evaluate_contention_arms(
     idle_p99_ratio = loaded_idle.primary_p99_step_ms / baseline.primary_p99_step_ms if baseline.primary_p99_step_ms > 0 else 0.0
     live_p99_ratio = live_300s.primary_p99_step_ms / baseline.primary_p99_step_ms if baseline.primary_p99_step_ms > 0 else 0.0
 
-    # RFC §3.2: `auto` promotion onto shared expert Sparks requires bounded unthrottled contention.
+    # RFC §3.2: `auto` promotion onto shared expert Sparks requires bounded unthrottled contention
+    # measured on streaming per-decode-step inter-token latencies inside a confirmed overlap window.
     auto_shared_expert_eligible = (
         not failures
         and idle_tok_ratio >= 0.99
@@ -331,6 +394,64 @@ def synthesize_wav_bytes(duration_s: float = 300.0, sample_rate: int = 16_000) -
     return buf.getvalue()
 
 
+def parse_sse_decode_steps(
+    timestamped_lines: Iterable[tuple[float, bytes | str]],
+) -> tuple[list[tuple[float, float]], int]:
+    """Extract per-decode-step `(step_end_t, inter_token_ms)` samples from streaming SSE lines.
+
+    The first non-empty token delta anchors the decode phase (excluding prefill / TTFT / HTTP
+    setup); every subsequent token delta produces one inter-token decode-step latency sample.
+    """
+    steps: list[tuple[float, float]] = []
+    prev_token_t: float | None = None
+    emitted_chunks = 0
+    for ts, raw_line in timestamped_lines:
+        line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else raw_line
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload_text = line[5:].strip()
+        if not payload_text or payload_text == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(payload_text)
+        except ValueError:
+            continue
+        choices = chunk.get("choices") or []
+        has_token_delta = False
+        for choice in choices:
+            delta = choice.get("delta") or {}
+            if delta.get("content") or delta.get("reasoning_content"):
+                has_token_delta = True
+                break
+        if not has_token_delta:
+            continue
+        emitted_chunks += 1
+        if prev_token_t is not None:
+            steps.append((ts, max(0.0, (ts - prev_token_t) * 1000.0)))
+        prev_token_t = ts
+    return steps, emitted_chunks
+
+
+def select_overlap_step_latencies(
+    step_samples: list[tuple[float, float]],
+    overlap_window: tuple[float, float] | None,
+) -> list[float]:
+    """Return decode-step latencies (ms), restricted to `overlap_window = [start_t, end_t]` when set."""
+    if overlap_window is None:
+        return [ms for _, ms in step_samples]
+    win_start, win_end = overlap_window
+    return [ms for ts, ms in step_samples if win_start <= ts <= win_end]
+
+
+def compute_p99(samples_ms: list[float]) -> float:
+    if not samples_ms:
+        return 0.0
+    ordered = sorted(samples_ms)
+    idx = min(len(ordered) - 1, max(0, int(math.ceil(0.99 * len(ordered))) - 1))
+    return ordered[idx]
+
+
 def _http_json(url: str, *, payload: dict[str, Any] | None = None, api_key: str = "", timeout_s: float = 120.0) -> tuple[int, dict[str, Any]]:
     headers = {"Accept": "application/json"}
     data = None
@@ -352,7 +473,47 @@ def _http_json(url: str, *, payload: dict[str, Any] | None = None, api_key: str 
         return err.code, body
 
 
-def _post_asr_multipart(url: str, wav_bytes: bytes, model: str = "qwen3-asr", api_key: str = "", timeout_s: float = 180.0) -> tuple[int, float]:
+def _stream_primary_decode_steps(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    api_key: str = "",
+    timeout_s: float = 120.0,
+) -> tuple[int, list[tuple[float, float]], int]:
+    stream_payload = dict(payload)
+    stream_payload["stream"] = True
+    headers = {
+        "Accept": "text/event-stream",
+        "Content-Type": "application/json",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(stream_payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = resp.status
+            timestamped: list[tuple[float, bytes]] = []
+            for raw_line in resp:
+                timestamped.append((time.monotonic(), raw_line))
+            steps, chunks = parse_sse_decode_steps(timestamped)
+            return status, steps, chunks
+    except urllib.error.HTTPError as err:
+        _ = err.read()
+        return err.code, [], 0
+
+
+def _post_asr_multipart(
+    url: str,
+    wav_bytes: bytes,
+    model: str = "qwen3-asr",
+    api_key: str = "",
+    timeout_s: float = 180.0,
+) -> tuple[int, float, float]:
     boundary = "----CuteAfdQualifyBoundary"
     parts = [
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n".encode(),
@@ -369,10 +530,10 @@ def _post_asr_multipart(url: str, wav_bytes: bytes, model: str = "qwen3-asr", ap
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             _ = resp.read()
-            return resp.status, time.monotonic() - t0
+            return resp.status, t0, time.monotonic()
     except urllib.error.HTTPError as err:
         _ = err.read()
-        return err.code, time.monotonic() - t0
+        return err.code, t0, time.monotonic()
 
 
 def _measure_primary_arm(
@@ -397,10 +558,10 @@ def _measure_primary_arm(
 
     asr_ok = 0
     asr_503 = 0
-    asr_elapsed = None
-    step_ms_samples: list[float] = []
-    total_tokens = 0
-    total_s = 0.0
+    asr_failed = 0
+    asr_window: tuple[float, float] | None = None
+    asr_elapsed: float | None = None
+    all_step_samples: list[tuple[float, float]] = []
     primary_errors = 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -413,9 +574,10 @@ def _measure_primary_arm(
                 "qwen3-asr",
                 api_key,
             )
-        for idx in range(rounds):
-            t0 = time.monotonic()
-            status, body = _http_json(
+        max_rounds = max(rounds, 16) if asr_future is not None else rounds
+        idx = 0
+        while idx < rounds or (asr_future is not None and not asr_future.done() and idx < max_rounds):
+            status, steps, _chunks = _stream_primary_decode_steps(
                 f"{api_url}/v1/chat/completions",
                 payload={
                     "model": primary_model,
@@ -425,29 +587,30 @@ def _measure_primary_arm(
                 },
                 api_key=api_key,
             )
-            dt = time.monotonic() - t0
-            if status != 200:
+            idx += 1
+            if status != 200 or not steps:
                 primary_errors += 1
                 continue
-            out_toks = int(body.get("usage", {}).get("completion_tokens") or 0)
-            if out_toks > 0:
-                total_tokens += out_toks
-                total_s += dt
-                step_ms_samples.append((dt * 1000.0) / out_toks)
+            all_step_samples.extend(steps)
         if asr_future is not None:
-            code, elapsed = asr_future.result()
-            asr_elapsed = elapsed
-            if code == 200:
-                asr_ok += 1
-            elif code == 503:
-                asr_503 += 1
+            try:
+                code, asr_start, asr_end = asr_future.result()
+                asr_window = (asr_start, asr_end)
+                asr_elapsed = max(0.0, asr_end - asr_start)
+                if code == 200:
+                    asr_ok += 1
+                elif code == 503:
+                    asr_503 += 1
+                    asr_failed += 1
+                else:
+                    asr_failed += 1
+            except Exception:
+                asr_failed += 1
 
-    tok_s = (total_tokens / total_s) if total_s > 0 else 0.0
-    p99_step_ms = (
-        sorted(step_ms_samples)[min(len(step_ms_samples) - 1, int(math.ceil(0.99 * len(step_ms_samples))) - 1)]
-        if step_ms_samples
-        else 0.0
-    )
+    active_steps_ms = select_overlap_step_latencies(all_step_samples, asr_window)
+    total_step_s = sum(active_steps_ms) / 1000.0
+    tok_s = (len(active_steps_ms) / total_step_s) if total_step_s > 0.0 else 0.0
+    p99_step_ms = compute_p99(active_steps_ms)
     rtf = (asr_elapsed / 300.0) if asr_elapsed is not None else None
     return ArmMetrics(
         arm=arm_name,
@@ -457,13 +620,30 @@ def _measure_primary_arm(
         rtx_kv_bytes=rtx_kv_bytes,
         asr_requests_ok=asr_ok,
         asr_requests_503=asr_503,
+        asr_requests_failed=asr_failed,
         asr_rtf=round(rtf, 4) if rtf is not None else None,
+        decode_step_count=len(all_step_samples),
+        overlap_step_count=len(active_steps_ms),
     )
 
 
+def arm_succeeded(arm_name: str, metrics: ArmMetrics) -> bool:
+    if metrics.primary_errors != 0 or metrics.decode_step_count < 1:
+        return False
+    if arm_name == "live_300s":
+        return (
+            metrics.asr_requests_ok >= 1
+            and metrics.asr_requests_503 == 0
+            and metrics.asr_requests_failed == 0
+            and metrics.overlap_step_count >= 1
+        )
+    return True
+
+
 def run_self_test() -> int:
-    """Pure-CPU verification of standalone RSS/other_bytes checks, 3-arm contention evaluator,
-    wire-ACK vs compute-drain reporting, WAV synthesis, and fail-closed violation handling."""
+    """Pure-CPU verification of standalone RSS/other_bytes checks, streaming SSE decode-step
+    extraction + overlap-window filtering, 3-arm contention evaluator, wire-ACK vs compute-drain
+    reporting, `--mode qualify` CLI exit codes, WAV synthesis, and fail-closed violations."""
     # 1. Valid standalone SM121 PROBE passes (`other_bytes == 0`, delta <= 2.739 GiB, RSS <= 2.739 + 1.487 GiB).
     good_probe = {
         "plan_hash": "ab" * 32,
@@ -498,11 +678,43 @@ def run_self_test() -> int:
     res_leaked = evaluate_standalone_sm121(leaked_rss, sidecar_only=True)
     assert not res_leaked.passed and any("VmRSS" in f for f in res_leaked.failures)
 
-    # 3. 3-arm unthrottled contention evaluation + 0 B RTX KV delta + separate wire/drain + fault isolation.
+    # 3. Streaming SSE decode-step extraction + overlap-window filtering catches a single 45 ms stall!
+    t = 100.0
+    sse_lines: list[tuple[float, str]] = [
+        (t, 'data: {"choices":[{"delta":{"role":"assistant"}}]}'),
+        (t + 0.250, 'data: {"choices":[{"delta":{"content":"Tok0"}}]}'),  # 250 ms TTFT excluded!
+    ]
+    t += 0.250
+    # 10 pre-overlap steps at 10 ms each (including one pre-overlap 80 ms jitter that must be excluded)
+    for i in range(10):
+        dt = 0.080 if i == 2 else 0.010
+        t += dt
+        sse_lines.append((t, f'data: {{"choices":[{{"delta":{{"content":"pre{i}"}}}}]}}'))
+    asr_start = t + 0.001
+    # 20 confirmed-overlap steps: 19 at 12 ms + 1 single 45 ms stall during Spark ASR compute!
+    for i in range(20):
+        dt = 0.045 if i == 11 else 0.012
+        t += dt
+        sse_lines.append((t, f'data: {{"choices":[{{"delta":{{"content":"ov{i}"}}}}]}}'))
+    asr_end = t + 0.001
+    sse_lines.append((t + 0.010, "data: [DONE]"))
+
+    parsed_steps, chunks = parse_sse_decode_steps(sse_lines)
+    assert chunks == 31 and len(parsed_steps) == 30
+    overlap_ms = select_overlap_step_latencies(parsed_steps, (asr_start, asr_end))
+    assert len(overlap_ms) == 20
+    # p99 over the confirmed overlap window catches the exact 45 ms stall and ignores both
+    # the 250 ms TTFT and the out-of-window 80 ms spike!
+    assert abs(compute_p99(overlap_ms) - 45.0) < 1e-6, compute_p99(overlap_ms)
+
+    # 4. 3-arm unthrottled contention evaluation + 0 B RTX KV delta + separate wire/drain + fault isolation.
     kv_pool = 48 * GIB
-    baseline = ArmMetrics("baseline_asr_off", 85.4, 12.1, 0, kv_pool)
-    loaded_idle = ArmMetrics("asr_loaded_idle", 85.2, 12.2, 0, kv_pool)
-    live_300s = ArmMetrics("asr_live_300s_unthrottled", 83.9, 12.6, 0, kv_pool, asr_requests_ok=1, asr_rtf=0.042)
+    baseline = ArmMetrics("baseline_asr_off", 85.4, 12.1, 0, kv_pool, decode_step_count=380, overlap_step_count=380)
+    loaded_idle = ArmMetrics("asr_loaded_idle", 85.2, 12.2, 0, kv_pool, decode_step_count=380, overlap_step_count=380)
+    live_300s = ArmMetrics(
+        "asr_live_300s_unthrottled", 83.9, 12.6, 0, kv_pool,
+        asr_requests_ok=1, asr_rtf=0.042, decode_step_count=380, overlap_step_count=240,
+    )
     cancel = CancelLatencyReport(wire_cancel_detect_us=340, compute_drain_us=3_210, phase="mid_decode")
     fault_ok = evaluate_fault_isolation(503, 0, 200)
     report = evaluate_contention_arms(baseline, loaded_idle, live_300s, cancel, fault_ok)
@@ -511,9 +723,32 @@ def run_self_test() -> int:
     assert report["auto_shared_expert_eligible"] is True
     assert report["cancel_latency"]["wire_cancel_detect_us"] == 340
     assert report["cancel_latency"]["compute_drain_us"] == 3_210
+    assert arm_succeeded("live_300s", live_300s) is True
 
-    # 4. RTX KV loss or primary error during fault injection MUST FAIL CLOSED!
-    bad_kv_live = ArmMetrics("asr_live_300s_unthrottled", 83.9, 12.6, 0, kv_pool - 2 * GIB, asr_requests_ok=1)
+    # 5. Live ASR 503 failure, zero confirmed overlap, RTX KV loss, and poisoned worker ALL FAIL CLOSED!
+    live_503 = ArmMetrics(
+        "asr_live_300s_unthrottled", 85.0, 12.2, 0, kv_pool,
+        asr_requests_ok=0, asr_requests_503=1, asr_requests_failed=1,
+        decode_step_count=380, overlap_step_count=120,
+    )
+    assert arm_succeeded("live_300s", live_503) is False
+    rep_503 = evaluate_contention_arms(baseline, loaded_idle, live_503, cancel, fault_ok)
+    assert rep_503["verdict"] == "FAIL"
+    assert any("failed ASR request" in f for f in rep_503["failures"])
+
+    live_no_overlap = ArmMetrics(
+        "asr_live_300s_unthrottled", 85.0, 12.2, 0, kv_pool,
+        asr_requests_ok=1, decode_step_count=380, overlap_step_count=0,
+    )
+    assert arm_succeeded("live_300s", live_no_overlap) is False
+    rep_no_ov = evaluate_contention_arms(baseline, loaded_idle, live_no_overlap, cancel, fault_ok)
+    assert rep_no_ov["verdict"] == "FAIL"
+    assert any("zero confirmed-overlap" in f for f in rep_no_ov["failures"])
+
+    bad_kv_live = ArmMetrics(
+        "asr_live_300s_unthrottled", 83.9, 12.6, 0, kv_pool - 2 * GIB,
+        asr_requests_ok=1, decode_step_count=380, overlap_step_count=200,
+    )
     bad_kv_report = evaluate_contention_arms(baseline, loaded_idle, bad_kv_live, cancel, fault_ok)
     assert bad_kv_report["verdict"] == "FAIL"
     assert any("RTX KV loss" in f for f in bad_kv_report["failures"])
@@ -521,7 +756,50 @@ def run_self_test() -> int:
     bad_fault = evaluate_fault_isolation(503, 0, 503)  # worker poisoned!
     assert not bad_fault.passed
 
-    # 5. Short WAV synthesis sanity check (1.0 s -> 16,000 samples * 2 B + 44 B header).
+    # 6. Combined `--mode qualify` CLI returns 0 on PASS and 1 on FAIL (503 or unpromoted when required).
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        p_base = td_path / "base.json"
+        p_idle = td_path / "idle.json"
+        p_live = td_path / "live.json"
+        p_live_503 = td_path / "live_503.json"
+        p_cancel = td_path / "cancel.json"
+        p_fault = td_path / "fault.json"
+        p_out = td_path / "qualify_out.json"
+        p_base.write_text(json.dumps({"mode": "contention_arm", "metrics": asdict(baseline)}))
+        p_idle.write_text(json.dumps({"mode": "contention_arm", "metrics": asdict(loaded_idle)}))
+        p_live.write_text(json.dumps({"mode": "contention_arm", "metrics": asdict(live_300s)}))
+        p_live_503.write_text(json.dumps({"mode": "contention_arm", "metrics": asdict(live_503)}))
+        p_cancel.write_text(json.dumps(asdict(cancel)))
+        p_fault.write_text(json.dumps({
+            "injected_asr_status": 503,
+            "primary_errors_during_fault": 0,
+            "post_fault_asr_status": 200,
+        }))
+        rc_ok = main([
+            "--mode", "qualify",
+            "--baseline-json", str(p_base),
+            "--loaded-idle-json", str(p_idle),
+            "--live-300s-json", str(p_live),
+            "--cancel-json", str(p_cancel),
+            "--fault-json", str(p_fault),
+            "--require-auto-eligible",
+            "--output-json", str(p_out),
+        ], quiet=True)
+        assert rc_ok == 0
+        assert json.loads(p_out.read_text())["verdict"] == "PASS"
+
+        rc_fail = main([
+            "--mode", "qualify",
+            "--baseline-json", str(p_base),
+            "--loaded-idle-json", str(p_idle),
+            "--live-300s-json", str(p_live_503),
+            "--cancel-json", str(p_cancel),
+            "--fault-json", str(p_fault),
+        ], quiet=True)
+        assert rc_fail == 1
+
+    # 7. Short WAV synthesis sanity check (1.0 s -> 16,000 samples * 2 B + 44 B header).
     wav_1s = synthesize_wav_bytes(duration_s=1.0, sample_rate=16_000)
     assert wav_1s[:4] == b"RIFF" and wav_1s[8:12] == b"WAVE"
     assert len(wav_1s) == 44 + 32_000
@@ -534,10 +812,10 @@ def run_self_test() -> int:
     return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None, *, quiet: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="run pure-CPU harness self-test")
-    parser.add_argument("--mode", choices=("standalone", "contention"), default="standalone")
+    parser.add_argument("--mode", choices=("standalone", "contention", "qualify"), default="standalone")
     parser.add_argument("--spark-peer", help="Spark CAFDSC02 HOST:PORT (for standalone PROBE / fault check)")
     parser.add_argument("--auth-file", type=Path, help="0600 CAFDSC02 auth secret file")
     parser.add_argument("--plan-hash", help="64-hex sidecar_plan_hash")
@@ -548,8 +826,25 @@ def main() -> int:
     parser.add_argument("--arm", choices=("baseline", "loaded_idle", "live_300s"), default="live_300s")
     parser.add_argument("--decode-tokens", type=int, default=128)
     parser.add_argument("--rounds", type=int, default=3)
+    # `--mode qualify` inputs combining 3 measured arms + cancellation + fault isolation.
+    parser.add_argument("--baseline-json", type=Path, help="baseline arm JSON (for --mode qualify)")
+    parser.add_argument("--loaded-idle-json", type=Path, help="loaded_idle arm JSON (for --mode qualify)")
+    parser.add_argument("--live-300s-json", type=Path, help="live_300s arm JSON (for --mode qualify)")
+    parser.add_argument("--cancel-json", type=Path, help="CancelLatencyReport JSON (for --mode qualify)")
+    parser.add_argument("--wire-cancel-us", type=int, default=None)
+    parser.add_argument("--compute-drain-us", type=int, default=None)
+    parser.add_argument("--cancel-phase", default="mid_decode")
+    parser.add_argument("--fault-json", type=Path, help="fault isolation JSON (for --mode qualify)")
+    parser.add_argument("--injected-asr-status", type=int, default=None)
+    parser.add_argument("--primary-errors-during-fault", type=int, default=None)
+    parser.add_argument("--post-fault-asr-status", type=int, default=None)
+    parser.add_argument(
+        "--require-auto-eligible",
+        action="store_true",
+        help="also exit nonzero if auto_shared_expert_eligible is false",
+    )
     parser.add_argument("--output-json", type=Path, help="optional path to write JSON qualification report")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
@@ -569,8 +864,58 @@ def main() -> int:
         text = json.dumps(payload, indent=2)
         if args.output_json:
             args.output_json.write_text(text + "\n")
-        print(text)
+        if not quiet:
+            print(text)
         return 0 if result.passed else 1
+
+    if args.mode == "qualify":
+        if not (args.baseline_json and args.loaded_idle_json and args.live_300s_json):
+            parser.error("--mode qualify requires --baseline-json, --loaded-idle-json, and --live-300s-json")
+        baseline = ArmMetrics.from_dict(json.loads(args.baseline_json.read_text()))
+        loaded_idle = ArmMetrics.from_dict(json.loads(args.loaded_idle_json.read_text()))
+        live_300s = ArmMetrics.from_dict(json.loads(args.live_300s_json.read_text()))
+        if args.cancel_json:
+            cancel = CancelLatencyReport.from_dict(json.loads(args.cancel_json.read_text()))
+        elif args.wire_cancel_us is not None and args.compute_drain_us is not None:
+            cancel = CancelLatencyReport(
+                wire_cancel_detect_us=args.wire_cancel_us,
+                compute_drain_us=args.compute_drain_us,
+                phase=args.cancel_phase,
+            )
+        else:
+            parser.error("--mode qualify requires --cancel-json or (--wire-cancel-us and --compute-drain-us)")
+        if args.fault_json:
+            fraw = json.loads(args.fault_json.read_text())
+            fault = evaluate_fault_isolation(
+                int(fraw["injected_asr_status"]),
+                int(fraw["primary_errors_during_fault"]),
+                int(fraw["post_fault_asr_status"]),
+            )
+        elif (
+            args.injected_asr_status is not None
+            and args.primary_errors_during_fault is not None
+            and args.post_fault_asr_status is not None
+        ):
+            fault = evaluate_fault_isolation(
+                args.injected_asr_status,
+                args.primary_errors_during_fault,
+                args.post_fault_asr_status,
+            )
+        else:
+            parser.error(
+                "--mode qualify requires --fault-json or "
+                "(--injected-asr-status, --primary-errors-during-fault, --post-fault-asr-status)"
+            )
+        report = evaluate_contention_arms(baseline, loaded_idle, live_300s, cancel, fault)
+        text = json.dumps(report, indent=2)
+        if args.output_json:
+            args.output_json.write_text(text + "\n")
+        if not quiet:
+            print(text)
+        passed = report["verdict"] == "PASS" and (
+            not args.require_auto_eligible or bool(report["auto_shared_expert_eligible"])
+        )
+        return 0 if passed else 1
 
     if not args.primary_model:
         parser.error("--mode contention requires --primary-model")
@@ -584,7 +929,8 @@ def main() -> int:
         rounds=args.rounds,
         concurrent_asr_wav=wav_300s,
     )
-    output: dict[str, Any] = {"mode": "contention_arm", "metrics": asdict(metrics)}
+    ok = arm_succeeded(args.arm, metrics)
+    output: dict[str, Any] = {"mode": "contention_arm", "passed": ok, "metrics": asdict(metrics)}
     if args.spark_peer and args.auth_file and args.plan_hash:
         host, port_str = args.spark_peer.rsplit(":", 1)
         secret = load_auth_secret(args.auth_file)
@@ -594,8 +940,9 @@ def main() -> int:
     text = json.dumps(output, indent=2)
     if args.output_json:
         args.output_json.write_text(text + "\n")
-    print(text)
-    return 0 if metrics.primary_errors == 0 else 1
+    if not quiet:
+        print(text)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

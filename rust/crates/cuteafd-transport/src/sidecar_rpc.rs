@@ -40,6 +40,10 @@ pub const SIDECAR_RPC_MAGIC: &[u8; 8] = b"CAFDSC02";
 /// Default server auth header timeout (RFC §4.2: 2 seconds).
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Default server upload deadline across the entire metadata + PCM upload (`OP_ASR_REQ`).
+/// Ensures stalled peers release byte & slot permits promptly instead of exhausting capacity.
+pub const DEFAULT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Maximum canonical 300 s `16 kHz mono f32le` clip payload in bytes (`4,800,000 * 4 B`).
 pub const ASR_MAX_PCM_BYTES: usize = 300 * 16_000 * 4; // 19,200,000 B exact
 
@@ -62,6 +66,9 @@ pub const OP_ASR_REQ: u16 = 3;
 
 /// RPC response status codes (`status: u16 LE`).
 pub const STATUS_OK: u16 = 0;
+/// Intermediate `OP_ASR_REQ` admission acknowledgement sent after validating metadata and
+/// acquiring the Spark byte/slot permit, BEFORE the client uploads PCM bytes.
+pub const STATUS_ADMITTED: u16 = 100;
 pub const STATUS_BAD_REQUEST: u16 = 400;
 pub const STATUS_CANCELLED: u16 = 499;
 pub const STATUS_QUEUE_FULL: u16 = 503;
@@ -510,6 +517,7 @@ pub struct SidecarRpcServerConfig {
     pub secret: SidecarAuthSecret,
     pub plan_hash: [u8; 32],
     pub auth_timeout: Duration,
+    pub upload_timeout: Duration,
     pub asr_byte_cap: usize,
     pub asr_max_inflight: usize,
     pub allow_fault_injection: bool,
@@ -524,6 +532,7 @@ impl SidecarRpcServerConfig {
             secret,
             plan_hash,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
+            upload_timeout: DEFAULT_UPLOAD_TIMEOUT,
             asr_byte_cap: ASR_BYTE_SEMAPHORE_CAP,
             asr_max_inflight: ASR_MAX_INFLIGHT_REQUESTS,
             allow_fault_injection,
@@ -535,6 +544,7 @@ struct ServerShared<H: SidecarRpcHandler> {
     secret: SidecarAuthSecret,
     plan_hash: [u8; 32],
     auth_timeout: Duration,
+    upload_timeout: Duration,
     allow_fault_injection: bool,
     asr_sem: Arc<AsrByteSemaphore>,
     /// Single active GPU execution permit (`1` active; up to `2` waiting inside `asr_sem`).
@@ -573,6 +583,7 @@ impl SidecarRpcServer {
             secret: config.secret,
             plan_hash: config.plan_hash,
             auth_timeout: config.auth_timeout,
+            upload_timeout: config.upload_timeout,
             allow_fault_injection: config.allow_fault_injection,
             asr_sem: Arc::clone(&asr_sem),
             asr_exec_gate: Arc::new(Semaphore::new(1)),
@@ -832,6 +843,10 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
     shared: &Arc<ServerShared<H>>,
 ) {
     let upload_started = Instant::now();
+    // Bounded deadline across the ENTIRE metadata + PCM upload so a stalled peer
+    // promptly releases its byte and request-slot permits.
+    let upload_deadline = tokio::time::Instant::now() + shared.upload_timeout;
+
     if payload_len < 4 {
         write_error_frame(
             writer,
@@ -844,13 +859,16 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
         return;
     }
     let mut meta_len_buf = [0u8; 4];
-    if reader.read_exact(&mut meta_len_buf).await.is_err() {
-        shared.cancel_metrics.record(
-            CancelPhase::MidUpload,
-            upload_started.elapsed().as_micros() as u64,
-            0,
-        );
-        return;
+    match tokio::time::timeout_at(upload_deadline, reader.read_exact(&mut meta_len_buf)).await {
+        Ok(Ok(_)) => {}
+        _ => {
+            shared.cancel_metrics.record(
+                CancelPhase::MidUpload,
+                upload_started.elapsed().as_micros() as u64,
+                0,
+            );
+            return;
+        }
     }
     let meta_len = u32::from_le_bytes(meta_len_buf) as usize;
     if meta_len == 0 || meta_len > ASR_MAX_META_BYTES || 4 + meta_len > payload_len {
@@ -880,13 +898,16 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
     }
 
     let mut meta_bytes = vec![0u8; meta_len];
-    if reader.read_exact(&mut meta_bytes).await.is_err() {
-        shared.cancel_metrics.record(
-            CancelPhase::MidUpload,
-            upload_started.elapsed().as_micros() as u64,
-            0,
-        );
-        return;
+    match tokio::time::timeout_at(upload_deadline, reader.read_exact(&mut meta_bytes)).await {
+        Ok(Ok(_)) => {}
+        _ => {
+            shared.cancel_metrics.record(
+                CancelPhase::MidUpload,
+                upload_started.elapsed().as_micros() as u64,
+                0,
+            );
+            return;
+        }
     }
     let mut meta: SidecarAsrRequestMeta = match serde_json::from_slice(&meta_bytes) {
         Ok(m) => m,
@@ -921,7 +942,7 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
         meta.inject_prelaunch_alloc_failure = false;
     }
 
-    // Acquire exact Spark UMA byte semaphore BEFORE allocating the PCM buffer!
+    // Acquire exact Spark UMA byte semaphore BEFORE acknowledging admission or allocating PCM!
     let _byte_permit = match shared.asr_sem.try_acquire(pcm_len) {
         Some(permit) => permit,
         None => {
@@ -941,14 +962,42 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
         }
     };
 
-    // Read canonical 16 kHz mono f32le PCM in bounded chunks so mid-upload disconnect aborts
-    // immediately with ZERO GPU work launched.
-    let mut pcm_bytes = vec![0u8; pcm_len];
-    let mut offset = 0usize;
-    while offset < pcm_len {
-        let end = (offset + 262_144).min(pcm_len);
-        match reader.read(&mut pcm_bytes[offset..end]).await {
-            Ok(0) | Err(_) => {
+    // Admission handshake: confirm admission BEFORE the client uploads PCM bytes so any
+    // QUEUE_FULL or metadata rejection is received cleanly without broken-pipe writes.
+    match tokio::time::timeout_at(
+        upload_deadline,
+        write_response_frame(writer, STATUS_ADMITTED, &[]),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        _ => {
+            shared.cancel_metrics.record(
+                CancelPhase::MidUpload,
+                upload_started.elapsed().as_micros() as u64,
+                0,
+            );
+            return;
+        }
+    }
+
+    // Read canonical 16 kHz mono f32le PCM incrementally directly into the final `Vec<f32>`
+    // using a fixed 64 KiB staging buffer (zero second full-size wire allocation, keeping
+    // peak heap within the single-buffer permit & 57.6 MB planner allowance).
+    let mut pcm_f32 = Vec::with_capacity(pcm_len / 4);
+    let mut chunk_buf = [0u8; 65_536];
+    let mut carry = [0u8; 4];
+    let mut carry_len = 0usize;
+    let mut remaining = pcm_len;
+    while remaining > 0 {
+        let to_read = remaining.min(chunk_buf.len());
+        let n = match tokio::time::timeout_at(
+            upload_deadline,
+            reader.read(&mut chunk_buf[..to_read]),
+        )
+        .await
+        {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
                 shared.cancel_metrics.record(
                     CancelPhase::MidUpload,
                     upload_started.elapsed().as_micros() as u64,
@@ -956,27 +1005,58 @@ async fn handle_asr_request<H: SidecarRpcHandler>(
                 );
                 return;
             }
-            Ok(n) => offset += n,
+            Ok(Ok(n)) => n,
+        };
+        remaining -= n;
+        let mut slice = &chunk_buf[..n];
+        if carry_len > 0 {
+            let need = 4 - carry_len;
+            if slice.len() < need {
+                carry[carry_len..carry_len + slice.len()].copy_from_slice(slice);
+                carry_len += slice.len();
+                continue;
+            }
+            carry[carry_len..4].copy_from_slice(&slice[..need]);
+            let sample = f32::from_le_bytes(carry);
+            if !sample.is_finite() {
+                write_error_frame(
+                    writer,
+                    STATUS_BAD_REQUEST,
+                    "nonfinite_pcm",
+                    "ASR_REQ PCM contains NaN or Inf sample",
+                    None,
+                )
+                .await;
+                return;
+            }
+            pcm_f32.push(sample);
+            carry_len = 0;
+            slice = &slice[need..];
+        }
+        let mut chunks = slice.chunks_exact(4);
+        for c in &mut chunks {
+            let sample = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if !sample.is_finite() {
+                write_error_frame(
+                    writer,
+                    STATUS_BAD_REQUEST,
+                    "nonfinite_pcm",
+                    "ASR_REQ PCM contains NaN or Inf sample",
+                    None,
+                )
+                .await;
+                return;
+            }
+            pcm_f32.push(sample);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            carry[..rem.len()].copy_from_slice(rem);
+            carry_len = rem.len();
         }
     }
-
-    let mut pcm_f32 = Vec::with_capacity(pcm_len / 4);
-    for chunk in pcm_bytes.chunks_exact(4) {
-        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if !sample.is_finite() {
-            write_error_frame(
-                writer,
-                STATUS_BAD_REQUEST,
-                "nonfinite_pcm",
-                "ASR_REQ PCM contains NaN or Inf sample",
-                None,
-            )
-            .await;
-            return;
-        }
-        pcm_f32.push(sample);
-    }
-    drop(pcm_bytes);
+    debug_assert_eq!(carry_len, 0);
+    debug_assert_eq!(pcm_f32.len(), pcm_len / 4);
 
     // Spawn per-connection EOF/FIN/RST cancel watcher.
     // Because clients NEVER half-close their write half while waiting for a response,
@@ -1356,6 +1436,17 @@ impl SidecarRpcClient {
             .write_all(&meta_bytes)
             .await
             .map_err(|e| SidecarRpcClientError::Transport(format!("writing ASR metadata: {e}")))?;
+        stream.flush().await.map_err(|e| {
+            SidecarRpcClientError::Transport(format!("flushing ASR admission header: {e}"))
+        })?;
+
+        // Wait for server admission acknowledgement BEFORE uploading PCM bytes so a
+        // QUEUE_FULL (503) or metadata rejection returns cleanly without broken-pipe writes.
+        let (admit_status, admit_payload) =
+            Self::read_response(&mut stream, Some(Duration::from_secs(10))).await?;
+        if admit_status != STATUS_ADMITTED {
+            return Err(Self::decode_error(admit_status, &admit_payload));
+        }
 
         // Write canonical f32le PCM in chunks without half-closing!
         let mut chunk_buf = Vec::with_capacity(65_536);
@@ -1392,6 +1483,7 @@ mod tests {
 
     struct PhaseMockHandler {
         plan_hash: String,
+        hold_entered: Option<Arc<Barrier>>,
         encode_entered: Option<Arc<Barrier>>,
         encode_release: Option<Arc<AtomicBool>>,
         prefill_entered: Option<Arc<Barrier>>,
@@ -1404,12 +1496,14 @@ mod tests {
         decode_steps: Arc<AtomicUsize>,
         fatal_code: Arc<Mutex<Option<(i32, String)>>>,
         trigger_sticky_cuda: Arc<AtomicBool>,
+        last_pcm_sum: Arc<Mutex<Option<f64>>>,
     }
 
     impl PhaseMockHandler {
         fn basic(plan_hash: &str) -> Self {
             Self {
                 plan_hash: plan_hash.to_owned(),
+                hold_entered: None,
                 encode_entered: None,
                 encode_release: None,
                 prefill_entered: None,
@@ -1422,6 +1516,7 @@ mod tests {
                 decode_steps: Arc::new(AtomicUsize::new(0)),
                 fatal_code: Arc::new(Mutex::new(None)),
                 trigger_sticky_cuda: Arc::new(AtomicBool::new(false)),
+                last_pcm_sum: Arc::new(Mutex::new(None)),
             }
         }
     }
@@ -1504,7 +1599,14 @@ mod tests {
                     message: "cudaErrorIllegalAddress".into(),
                 });
             }
+            *self.last_pcm_sum.lock().unwrap() =
+                Some(pcm_16k.iter().map(|&v| f64::from(v)).sum());
             if let Some(hold) = &self.hold_gate {
+                if hold.load(Ordering::Acquire) {
+                    if let Some(bar) = &self.hold_entered {
+                        bar.wait();
+                    }
+                }
                 while hold.load(Ordering::Acquire) {
                     if cancelled.load(Ordering::Acquire) {
                         return Err(SidecarAsrExecutionError::Cancelled(CancelPhase::Queued));
@@ -1663,7 +1765,9 @@ mod tests {
         let (secret, plan_hash, plan_hex) = test_secret_and_hash();
         let mut mock = PhaseMockHandler::basic(&plan_hex);
         let hold = Arc::new(AtomicBool::new(false));
+        let hold_entered = Arc::new(Barrier::new(2));
         mock.hold_gate = Some(Arc::clone(&hold));
+        mock.hold_entered = Some(Arc::clone(&hold_entered));
         let handler = Arc::new(mock);
         let server = SidecarRpcServer::start(
             SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
@@ -1688,7 +1792,8 @@ mod tests {
             .await?;
         assert_eq!(resp.text, "ok:1600samples");
 
-        // 2. Deliberately calling shutdown(Write) (half-close) triggers immediate EOF cancel!
+        // 2. Deliberately calling shutdown(Write) (half-close) AFTER compute entry deterministically
+        //    returns STATUS_CANCELLED!
         hold.store(true, Ordering::Release);
         let mut raw = TcpStream::connect(server.address()).await?;
         let mut greeting = [0u8; SERVER_GREETING_LEN];
@@ -1712,9 +1817,14 @@ mod tests {
         raw.write_all(&hdr).await?;
         raw.write_all(&(meta.len() as u32).to_le_bytes()).await?;
         raw.write_all(&meta).await?;
+        raw.flush().await?;
+        let (admit_status, _) =
+            SidecarRpcClient::read_response(&mut raw, Some(Duration::from_secs(5))).await?;
+        assert_eq!(admit_status, STATUS_ADMITTED);
         raw.write_all(&vec![0u8; 1600 * 4]).await?;
         raw.flush().await?;
-        // Half-close write side while server is running -> server treats EOF as cancel!
+        // Wait for server compute entry before half-closing so the EOF cancel is deterministic!
+        tokio::task::spawn_blocking(move || hold_entered.wait()).await?;
         raw.shutdown().await?;
         let (status, _) = SidecarRpcClient::read_response(&mut raw, Some(Duration::from_secs(5))).await?;
         assert_eq!(status, STATUS_CANCELLED);
@@ -1767,7 +1877,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        // 4th clip MUST fail fast with QUEUE_FULL (503 + Retry-After: 1).
+        // 4th clip — even at maximum 300 s (19.2 MB) size — MUST fail fast with typed
+        // QUEUE_FULL (503 + Retry-After: 1) via the pre-upload admission handshake (NEVER a
+        // broken-pipe transport error!).
         let err = client
             .transcribe_asr(
                 SidecarAsrRequestMeta {
@@ -1775,10 +1887,10 @@ mod tests {
                     prompt: None,
                     temperature: 0.0,
                     max_new_tokens: None,
-                    sample_count: 1600,
+                    sample_count: 4_800_000,
                     inject_prelaunch_alloc_failure: false,
                 },
-                &vec![0.0f32; 1600],
+                &clip_300s,
             )
             .await
             .unwrap_err();
@@ -1786,7 +1898,7 @@ mod tests {
             SidecarRpcClientError::QueueFull { retry_after_secs, .. } => {
                 assert_eq!(retry_after_secs, 1);
             }
-            other => panic!("expected QueueFull(503), got {other:?}"),
+            other => panic!("expected QueueFull(503) for full 300s clip, got {other:?}"),
         }
 
         // Release and verify all 3 succeed and semaphore returns to 0!
@@ -1833,6 +1945,10 @@ mod tests {
             raw.write_all(&hdr).await?;
             raw.write_all(&(meta.len() as u32).to_le_bytes()).await?;
             raw.write_all(&meta).await?;
+            raw.flush().await?;
+            let (admit_status, _) =
+                SidecarRpcClient::read_response(&mut raw, Some(Duration::from_secs(5))).await?;
+            assert_eq!(admit_status, STATUS_ADMITTED);
             // Send only half the PCM then drop socket!
             raw.write_all(&vec![0u8; 8_000 * 4]).await?;
             raw.flush().await?;
@@ -2036,6 +2152,107 @@ mod tests {
             .unwrap_err();
         assert!(matches!(fatal_err, SidecarRpcClientError::FatalCuda(_)), "{fatal_err:?}");
         assert_eq!(fatal_slot.lock().unwrap().as_ref().map(|(c, _)| *c), Some(700));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_upload_releases_permits_on_deadline_and_fragmented_incremental_decode_is_exact(
+    ) -> Result<()> {
+        let (secret, plan_hash, plan_hex) = test_secret_and_hash();
+        let handler = Arc::new(PhaseMockHandler::basic(&plan_hex));
+        let last_sum = Arc::clone(&handler.last_pcm_sum);
+        let mut cfg = SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash);
+        cfg.upload_timeout = Duration::from_millis(150);
+        let server = SidecarRpcServer::start(cfg, handler)?;
+
+        // 1. Stalled peer sends metadata, gets STATUS_ADMITTED, sends 13 bytes of a 64 KiB clip,
+        //    and holds the TCP socket open -> upload_timeout MUST abort and release byte/slot permit!
+        let mut stalled = TcpStream::connect(server.address()).await?;
+        let mut greeting = [0u8; SERVER_GREETING_LEN];
+        stalled.read_exact(&mut greeting).await?;
+        let mut nonce = [0u8; 32];
+        nonce.copy_from_slice(&greeting[8..40]);
+        let mac = compute_auth_mac(&secret, &plan_hash, &nonce);
+        let meta = serde_json::to_vec(&SidecarAsrRequestMeta {
+            language: None,
+            prompt: None,
+            temperature: 0.0,
+            max_new_tokens: None,
+            sample_count: 16_384,
+            inject_prelaunch_alloc_failure: false,
+        })?;
+        let payload_len = 4 + meta.len() + 16_384 * 4;
+        let mut hdr = [0u8; CLIENT_HEADER_LEN];
+        hdr[0..32].copy_from_slice(&mac);
+        hdr[32..34].copy_from_slice(&OP_ASR_REQ.to_le_bytes());
+        hdr[34..38].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        stalled.write_all(&hdr).await?;
+        stalled.write_all(&(meta.len() as u32).to_le_bytes()).await?;
+        stalled.write_all(&meta).await?;
+        stalled.flush().await?;
+        let (admit_status, _) =
+            SidecarRpcClient::read_response(&mut stalled, Some(Duration::from_secs(5))).await?;
+        assert_eq!(admit_status, STATUS_ADMITTED);
+        assert_eq!(server.byte_semaphore().snapshot(), (16_384 * 4, 1));
+        stalled.write_all(&[0u8; 13]).await?;
+        stalled.flush().await?;
+        // Keep `stalled` open past upload_timeout: server MUST release permit cleanly!
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.byte_semaphore().snapshot() != (0, 0) {
+            assert!(Instant::now() < deadline, "stalled upload never released byte permit");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(server.cancel_metrics().snapshot().mid_upload >= 1);
+        drop(stalled);
+
+        // 2. Fragmented non-4-byte-aligned PCM upload decodes incrementally into exact f32 samples!
+        let mut frag = TcpStream::connect(server.address()).await?;
+        frag.read_exact(&mut greeting).await?;
+        nonce.copy_from_slice(&greeting[8..40]);
+        let mac2 = compute_auth_mac(&secret, &plan_hash, &nonce);
+        let samples: Vec<f32> = (0..1_024).map(|i| (i as f32) * 0.001 - 0.5).collect();
+        let expected_sum: f64 = samples.iter().map(|&v| f64::from(v)).sum();
+        let mut raw_pcm = Vec::with_capacity(samples.len() * 4);
+        for &s in &samples {
+            raw_pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let meta2 = serde_json::to_vec(&SidecarAsrRequestMeta {
+            language: Some("en".into()),
+            prompt: None,
+            temperature: 0.0,
+            max_new_tokens: None,
+            sample_count: samples.len() as u32,
+            inject_prelaunch_alloc_failure: false,
+        })?;
+        let payload_len2 = 4 + meta2.len() + raw_pcm.len();
+        hdr[0..32].copy_from_slice(&mac2);
+        hdr[32..34].copy_from_slice(&OP_ASR_REQ.to_le_bytes());
+        hdr[34..38].copy_from_slice(&(payload_len2 as u32).to_le_bytes());
+        frag.write_all(&hdr).await?;
+        frag.write_all(&(meta2.len() as u32).to_le_bytes()).await?;
+        frag.write_all(&meta2).await?;
+        frag.flush().await?;
+        let (admit2, _) =
+            SidecarRpcClient::read_response(&mut frag, Some(Duration::from_secs(5))).await?;
+        assert_eq!(admit2, STATUS_ADMITTED);
+        // Send in awkward 7-byte, 3-byte, and 11-byte fragments spanning f32 boundaries!
+        let mut off = 0usize;
+        for step in [7usize, 3, 11, 5, 13, 1, 2, 17].into_iter().cycle() {
+            if off >= raw_pcm.len() {
+                break;
+            }
+            let end = (off + step).min(raw_pcm.len());
+            frag.write_all(&raw_pcm[off..end]).await?;
+            off = end;
+        }
+        frag.flush().await?;
+        let (status2, body2) =
+            SidecarRpcClient::read_response(&mut frag, Some(Duration::from_secs(5))).await?;
+        assert_eq!(status2, STATUS_OK);
+        let parsed: SidecarAsrResponse = serde_json::from_slice(&body2)?;
+        assert_eq!(parsed.text, "ok:1024samples");
+        let got_sum = last_sum.lock().unwrap().expect("handler ran");
+        assert!((got_sum - expected_sum).abs() < 1e-6, "got={got_sum} expected={expected_sum}");
         Ok(())
     }
 }

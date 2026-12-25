@@ -357,22 +357,22 @@ pub struct NativeExpertDaemonArgs {
     pub snapshot: Option<PathBuf>,
     /// Serve only Spark-hosted sidecars (and optional media encoders) without expert
     /// bootstrap or `WorkerSelection` (`experts == false && engram == false`).
-    #[arg(long)]
+    #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_only: bool,
     /// Dedicated `<SPARK_r_LANE_A>:<sidecar_port>` bind address for `CAFDSC02` sidecar RPC.
-    #[arg(long)]
+    #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_listen: Option<String>,
     /// Path to `0600` 32-byte HMAC secret file shared between coordinator and Spark worker.
-    #[arg(long)]
+    #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_auth_file: Option<PathBuf>,
     /// Deterministic 64-lowercase-hex SHA-256 sidecar placement plan hash.
-    #[arg(long)]
+    #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_plan_hash: Option<String>,
     /// Local snapshot directory for Spark-hosted `Qwen/Qwen3-ASR-0.6B` sidecar.
     #[arg(long)]
     pub sidecar_asr_snapshot: Option<PathBuf>,
     /// Public model ID advertised for Spark-hosted Qwen3-ASR (defaults to `Qwen/Qwen3-ASR-0.6B`).
-    #[arg(long)]
+    #[arg(long, requires = "sidecar_asr_snapshot")]
     pub sidecar_asr_model_id: Option<String>,
     /// Pinned BF16 KV pool token capacity for Spark-hosted Qwen3-ASR (default 8192).
     #[arg(long, default_value_t = 8_192)]

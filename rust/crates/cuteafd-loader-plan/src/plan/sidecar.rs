@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
 
+/// Maximum supported physical Spark rank count (`0..=7`).
+pub const MAX_SPARK_RANKS: usize = 8;
+
 /// Measured SM121 driver 13020 first-use cuBLAS initialization (1x per `expertd-native` process).
 /// Matches `cuteafd-loader-placement/src/placement/planner/serving.rs:172`.
 pub const SM121_CUBLAS_INIT_BYTES: u64 = 158_674_944;
@@ -666,23 +669,22 @@ pub fn solve_sidecar_placement(
         .map(|req| Ok((req, resolve_effective_target(req.kind, policy, req.gpu_override)?)))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut sparks: Vec<MutableSparkState> = hardware
-        .sparks
-        .iter()
-        .cloned()
-        .map(|b| {
-            let has_worker_now = b.has_existing_worker;
-            let has_blas_now = b.has_blas;
-            let remaining_free = b.remaining_free_bytes;
-            MutableSparkState {
-                budget: b,
-                sidecar_count: 0,
-                has_worker_now,
-                has_blas_now,
-                remaining_free,
-            }
-        })
-        .collect();
+    let mut sparks: Vec<MutableSparkState> = Vec::with_capacity(hardware.sparks.len());
+    for b in &hardware.sparks {
+        ensure!(
+            b.rank < MAX_SPARK_RANKS,
+            "Spark rank {} in sidecar hardware inventory is out of range (expected 0..={})",
+            b.rank,
+            MAX_SPARK_RANKS - 1
+        );
+        sparks.push(MutableSparkState {
+            budget: b.clone(),
+            sidecar_count: 0,
+            has_worker_now: b.has_existing_worker,
+            has_blas_now: b.has_blas,
+            remaining_free: b.remaining_free_bytes,
+        });
+    }
     sparks.sort_by_key(|s| s.budget.rank);
     for pair in sparks.windows(2) {
         ensure!(
@@ -1428,6 +1430,36 @@ mod tests {
         assert!(solve_sidecar_placement(SidecarDevicePolicy::Spark, std::slice::from_ref(&asr), &hw).is_err());
         assert!(solve_sidecar_placement(SidecarDevicePolicy::Auto, std::slice::from_ref(&asr), &hw).is_err());
         assert!(solve_sidecar_placement(SidecarDevicePolicy::Rtx, std::slice::from_ref(&asr), &hw).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_out_of_range_spark_inventory_ranks_before_placement() -> Result<()> {
+        let asr = SidecarRequest::asr(
+            "Qwen/Qwen3-ASR-0.6B",
+            "/snap/asr",
+            SidecarGpuOverride::Auto,
+            8_192,
+            4_096,
+        )?;
+        for bad_rank in [MAX_SPARK_RANKS, 42, usize::MAX] {
+            let hw = SidecarPlacementHardware {
+                sparks: vec![idle_spark(bad_rank, "bad-spark", 120)],
+                rtx: vec![rtx_budget(0, 90, 48)],
+                sidecar_port: 9103,
+            };
+            let err = solve_sidecar_placement(
+                SidecarDevicePolicy::Auto,
+                std::slice::from_ref(&asr),
+                &hw,
+            )
+            .expect_err(&format!("expected failure for out-of-range rank {bad_rank}"))
+            .to_string();
+            assert!(
+                err.contains("out of range"),
+                "unexpected error for rank {bad_rank}: {err}"
+            );
+        }
         Ok(())
     }
 }

@@ -1913,11 +1913,20 @@ struct SparkSidecarRpcService {
     sidecar_only: bool,
     asr_tx: std::sync::mpsc::SyncSender<SparkAsrWorkItem>,
     probe_state: Arc<Mutex<SidecarProbeResponse>>,
+    /// Gate `CAFDSC02` `PROBE` until `RunningSparkSidecars::update_preweight_sample` installs
+    /// the settled post-`release_sync_h2d_staging()` UMA sample (prevents serving a stale
+    /// pre-load sample with zero consumption during startup).
+    probe_settled: Arc<AtomicBool>,
     fatal_wake: WorkerFatalWake,
 }
 
 impl SidecarRpcHandler for SparkSidecarRpcService {
     fn probe(&self) -> Result<SidecarProbeResponse> {
+        ensure!(
+            self.probe_settled.load(Ordering::Acquire),
+            "spark{} sidecar preweight sample settling; retry PROBE",
+            self.rank
+        );
         let mut snap = self
             .probe_state
             .lock()
@@ -1994,6 +2003,7 @@ impl SidecarRpcHandler for SparkSidecarRpcService {
 pub struct RunningSparkSidecars {
     server: SidecarRpcServer,
     probe_state: Arc<Mutex<SidecarProbeResponse>>,
+    probe_settled: Arc<AtomicBool>,
     reserved_bytes: u64,
     _worker_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -2007,12 +2017,14 @@ impl RunningSparkSidecars {
         self.reserved_bytes
     }
 
-    /// Update the `PreweightMemorySample` served by `CAFDSC02` `PROBE` after
-    /// `release_sync_h2d_staging()` settles post-media/post-sidecar UMA headroom.
+    /// Install the settled `PreweightMemorySample` (after `release_sync_h2d_staging()` settles
+    /// post-media/post-sidecar UMA headroom) and open `CAFDSC02` `PROBE` readiness.
     pub fn update_preweight_sample(&self, sample: PreweightMemorySample) {
         let mut guard = self.probe_state.lock().unwrap_or_else(|e| e.into_inner());
         guard.preweight = sample;
         guard.process_rss_bytes = current_process_rss_bytes();
+        drop(guard);
+        self.probe_settled.store(true, Ordering::Release);
     }
 
     pub fn probe_snapshot(&self) -> SidecarProbeResponse {
@@ -2298,6 +2310,7 @@ pub fn start_spark_sidecars(
         cancel_metrics: SidecarCancelMetricsSnapshot::default(),
     }));
 
+    let probe_settled = Arc::new(AtomicBool::new(false));
     let service = Arc::new(SparkSidecarRpcService {
         plan_hash_hex,
         rank: config.rank,
@@ -2305,6 +2318,7 @@ pub fn start_spark_sidecars(
         sidecar_only: config.sidecar_only,
         asr_tx: work_tx,
         probe_state: Arc::clone(&probe_state),
+        probe_settled: Arc::clone(&probe_settled),
         fatal_wake,
     });
     let server = SidecarRpcServer::start(
@@ -2325,6 +2339,7 @@ pub fn start_spark_sidecars(
     Ok(RunningSparkSidecars {
         server,
         probe_state,
+        probe_settled,
         reserved_bytes,
         _worker_thread: Some(worker_thread),
     })
@@ -2654,10 +2669,40 @@ pub async fn connect_remote_spark_asr_sidecar(
     let expected_hash_hex = encode_hex_32(&spec.plan_hash);
     let client = SidecarRpcClient::new(spec.peer, spec.secret.clone(), spec.plan_hash);
 
-    let probe = client
-        .probe()
-        .await
-        .with_context(|| format!("CAFDSC02 PROBE failed for spark{} at {}", spec.spark_rank, spec.peer))?;
+    // Retry briefly if the Spark worker is still settling its post-H2D PreweightMemorySample
+    // (returns retryable Recoverable until `update_preweight_sample` publishes the final sample).
+    let mut probe = None;
+    for attempt in 0..30u32 {
+        match client.probe().await {
+            Ok(p) => {
+                probe = Some(p);
+                break;
+            }
+            Err(SidecarRpcClientError::Recoverable(msg)) if attempt + 1 < 30 => {
+                tracing::debug!(
+                    rank = spec.spark_rank,
+                    attempt = attempt + 1,
+                    reason = %msg,
+                    "CAFDSC02 PROBE settling; retrying"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "CAFDSC02 PROBE failed for spark{} at {}",
+                        spec.spark_rank, spec.peer
+                    )
+                });
+            }
+        }
+    }
+    let probe = probe.with_context(|| {
+        format!(
+            "CAFDSC02 PROBE timed out waiting for settled preweight sample on spark{} at {}",
+            spec.spark_rank, spec.peer
+        )
+    })?;
     ensure!(
         probe.plan_hash == expected_hash_hex,
         "spark{} CAFDSC02 PROBE plan_hash mismatch: expected {expected_hash_hex}, got {}",
@@ -2670,6 +2715,13 @@ pub async fn connect_remote_spark_asr_sidecar(
         spec.spark_rank,
         spec.spark_rank,
         probe.rank
+    );
+    ensure!(
+        probe.sidecar_only == spec.dedicated,
+        "spark{} CAFDSC02 PROBE hosting mode mismatch: coordinator expected dedicated={} but worker reported sidecar_only={}",
+        spec.spark_rank,
+        spec.dedicated,
+        probe.sidecar_only
     );
     for ledger in &probe.sidecar_ledgers {
         ensure!(
@@ -2714,7 +2766,7 @@ pub async fn connect_remote_spark_asr_sidecar(
     };
     owner.validate()?;
 
-    let reconcile_report = if spec.dedicated || probe.sidecar_only {
+    let reconcile_report = if spec.dedicated {
         let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
         let report = preweight::reconcile_sidecar_only_sample(
             &probe.preweight,
@@ -4083,6 +4135,217 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.text, "transcribed:1600");
+        Ok(())
+    }
+
+    struct ConfigurableProbeHandler {
+        plan_hash_hex: String,
+        rank: usize,
+        sidecar_only: bool,
+        probe_settled: Arc<AtomicBool>,
+    }
+
+    impl SidecarRpcHandler for ConfigurableProbeHandler {
+        fn probe(&self) -> Result<SidecarProbeResponse> {
+            ensure!(
+                self.probe_settled.load(Ordering::Acquire),
+                "spark{} sidecar preweight sample settling; retry PROBE",
+                self.rank
+            );
+            let native = 2_604_170_240u64;
+            let pre = 120 * (1u64 << 30);
+            let post = pre - native;
+            Ok(SidecarProbeResponse {
+                plan_hash: self.plan_hash_hex.clone(),
+                rank: self.rank,
+                world: 1,
+                sidecar_only: self.sidecar_only,
+                preweight: cuteafd_transport::worker_selection::PreweightMemorySample {
+                    rank: self.rank,
+                    world: 1,
+                    session_id: 0xface_b00c,
+                    device_id: 0,
+                    device_name: "NVIDIA GB10".into(),
+                    arch: "sm_121".into(),
+                    sm_major: 12,
+                    sm_minor: 1,
+                    phase: cuteafd_transport::worker_selection::PreweightSamplePhase::PostMediaPreweight,
+                    physical_bytes: 130_594_156_544,
+                    free_bytes: post,
+                    pre_media_free_bytes: Some(pre),
+                    media_reserved_bytes: native,
+                    source: "configurable probe test".into(),
+                },
+                sidecar_ledgers: vec![SidecarLedgerReport {
+                    sidecar: "qwen3-asr".into(),
+                    device: 0,
+                    weights_bytes: 1_564_852_480,
+                    kv_bytes: 939_524_096,
+                    workspace_bytes: native - 1_564_852_480 - 939_524_096,
+                    graphs_bytes: 0,
+                    other_bytes: 0,
+                    pool_tokens: 8_192,
+                    served_context: 8_192,
+                    rpc_buffer_cap_bytes: ASR_BYTE_SEMAPHORE_CAP as u64,
+                }],
+                process_rss_bytes: 1_040_000_000,
+                models: vec![SidecarModelMetadata {
+                    kind: "qwen3-asr".into(),
+                    model_id: DEFAULT_MODEL_ID.into(),
+                    pool_tokens: 8_192,
+                    max_new_tokens: 4_096,
+                    tied_weights: true,
+                }],
+                cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+            })
+        }
+
+        fn health(&self) -> SidecarHealthResponse {
+            SidecarHealthResponse {
+                ok: true,
+                plan_hash: self.plan_hash_hex.clone(),
+                rank: self.rank,
+                sidecar_only: self.sidecar_only,
+                active_asr_requests: 0,
+                queued_asr_bytes: 0,
+                asr_byte_cap: ASR_BYTE_SEMAPHORE_CAP,
+                cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+                reason: None,
+            }
+        }
+
+        fn transcribe_pcm(
+            &self,
+            _meta: SidecarAsrRequestMeta,
+            pcm_16k: Vec<f32>,
+            _cancelled: Arc<AtomicBool>,
+        ) -> std::result::Result<SidecarAsrResponse, SidecarAsrExecutionError> {
+            Ok(SidecarAsrResponse {
+                text: format!("ok:{}", pcm_16k.len()),
+                language: Some("English".into()),
+                duration_seconds: pcm_16k.len() as f64 / 16_000.0,
+                prompt_tokens: 40,
+                output_tokens: 4,
+                truncated: false,
+                finish_reason: "stop".into(),
+                encode_ms: 1.0,
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+            })
+        }
+
+        fn on_fatal_cuda(&self, _code: i32, _message: &str) {}
+    }
+
+    #[tokio::test]
+    async fn probe_readiness_gates_on_settled_sample_and_hosting_mode_mismatch_fails_closed() -> Result<()> {
+        let secret = SidecarAuthSecret::from_bytes([0x55; 32]);
+        let plan_hash = [0x66; 32];
+        let plan_hex = encode_hex_32(&plan_hash);
+
+        // 1. Before `probe_settled` flips true, direct PROBE returns retryable Recoverable;
+        //    connect_remote_spark_asr_sidecar retries cleanly once settled!
+        let settled = Arc::new(AtomicBool::new(false));
+        let server = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            Arc::new(ConfigurableProbeHandler {
+                plan_hash_hex: plan_hex.clone(),
+                rank: 0,
+                sidecar_only: true,
+                probe_settled: Arc::clone(&settled),
+            }),
+        )?;
+        let raw_client = SidecarRpcClient::new(server.address(), secret.clone(), plan_hash);
+        let err = raw_client.probe().await.unwrap_err();
+        assert!(
+            matches!(err, SidecarRpcClientError::Recoverable(ref m) if m.contains("settling")),
+            "expected retryable settling error before settled_sample, got {err:?}"
+        );
+
+        let flip_settled = Arc::clone(&settled);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            flip_settled.store(true, Ordering::Release);
+        });
+        let connected = connect_remote_spark_asr_sidecar(RemoteSparkAsrSpec {
+            peer: server.address(),
+            secret: secret.clone(),
+            plan_hash,
+            spark_rank: 0,
+            model_id: DEFAULT_MODEL_ID.into(),
+            aliases: vec!["qwen3-asr".into()],
+            pool_tokens: 8_192,
+            max_new_tokens: 4_096,
+            deduction_bytes: None,
+            native_ledger_bytes: None,
+            blas_bytes: None,
+            dedicated: true,
+            placement_reason: "settled probe test".into(),
+            health_poll_interval: Duration::from_secs(5),
+            install_process_deductions: false,
+        })
+        .await?;
+        assert!(connected.reconcile_report().is_some());
+        drop(connected);
+
+        // 2. Hosting mode mismatch MUST fail closed in BOTH directions:
+        //    (a) coordinator expects shared (dedicated=false) but worker reports sidecar_only=true
+        let err_a = connect_remote_spark_asr_sidecar(RemoteSparkAsrSpec {
+            peer: server.address(),
+            secret: secret.clone(),
+            plan_hash,
+            spark_rank: 0,
+            model_id: DEFAULT_MODEL_ID.into(),
+            aliases: vec!["qwen3-asr".into()],
+            pool_tokens: 8_192,
+            max_new_tokens: 4_096,
+            deduction_bytes: None,
+            native_ledger_bytes: None,
+            blas_bytes: None,
+            dedicated: false,
+            placement_reason: "mismatch shared vs sidecar_only".into(),
+            health_poll_interval: Duration::from_secs(5),
+            install_process_deductions: false,
+        })
+        .await
+        .err()
+        .expect("expected hosting mode mismatch (dedicated=false vs sidecar_only=true)")
+        .to_string();
+        assert!(err_a.contains("hosting mode mismatch"), "{err_a}");
+        drop(server);
+
+        //    (b) coordinator expects dedicated (dedicated=true) but worker reports sidecar_only=false
+        let shared_server = SidecarRpcServer::start(
+            SidecarRpcServerConfig::new("127.0.0.1:0".parse()?, secret.clone(), plan_hash),
+            Arc::new(ConfigurableProbeHandler {
+                plan_hash_hex: plan_hex,
+                rank: 0,
+                sidecar_only: false,
+                probe_settled: Arc::new(AtomicBool::new(true)),
+            }),
+        )?;
+        let err_b = connect_remote_spark_asr_sidecar(RemoteSparkAsrSpec {
+            peer: shared_server.address(),
+            secret,
+            plan_hash,
+            spark_rank: 0,
+            model_id: DEFAULT_MODEL_ID.into(),
+            aliases: vec!["qwen3-asr".into()],
+            pool_tokens: 8_192,
+            max_new_tokens: 4_096,
+            deduction_bytes: None,
+            native_ledger_bytes: None,
+            blas_bytes: None,
+            dedicated: true,
+            placement_reason: "mismatch dedicated vs shared".into(),
+            health_poll_interval: Duration::from_secs(5),
+            install_process_deductions: false,
+        })
+        .await
+        .err()
+        .expect("expected hosting mode mismatch (dedicated=true vs sidecar_only=false)")
+        .to_string();
+        assert!(err_b.contains("hosting mode mismatch"), "{err_b}");
         Ok(())
     }
 }

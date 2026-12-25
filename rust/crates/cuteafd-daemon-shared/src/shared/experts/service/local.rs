@@ -989,29 +989,37 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         // rendezvous sample so live headroom reflects only retained owners.
         library.release_sync_h2d_staging()?;
         if let Some(sidecars) = &running_sidecars {
-            if let Ok((free, total)) = library.cuda_allocatable_memory_info() {
-                sidecars.update_preweight_sample(
-                    cuteafd_transport::worker_selection::PreweightMemorySample {
-                        rank: config.rank,
-                        world: config.world,
-                        session_id: worker_session_id,
-                        device_id: worker_device_id,
-                        device_name: worker_device_name.clone(),
-                        arch: worker_arch.clone(),
-                        sm_major: worker_sm_major,
-                        sm_minor: worker_sm_minor,
-                        phase: cuteafd_transport::worker_selection::PreweightSamplePhase::PostMediaPreweight,
-                        physical_bytes: total as u64,
-                        free_bytes: free as u64,
-                        pre_media_free_bytes: Some(pre_media_allocatable.0 as u64),
-                        media_reserved_bytes: reserved,
-                        source: format!(
-                            "live spark{} pre-weight with sidecars ({worker_arch}, {worker_device_name}, session={worker_session_id:#018x}, allocatable {free}/{total})",
-                            config.rank
-                        ),
-                    },
-                );
-            }
+            let (free, total) = library
+                .cuda_allocatable_memory_info()
+                .context("query Spark post-sidecar allocatable memory")?;
+            ensure!(
+                total == pre_media_allocatable.1,
+                "Spark rank {} physical capacity changed across media/sidecar load ({} -> {})",
+                config.rank,
+                pre_media_allocatable.1,
+                total
+            );
+            sidecars.update_preweight_sample(
+                cuteafd_transport::worker_selection::PreweightMemorySample {
+                    rank: config.rank,
+                    world: config.world,
+                    session_id: worker_session_id,
+                    device_id: worker_device_id,
+                    device_name: worker_device_name.clone(),
+                    arch: worker_arch.clone(),
+                    sm_major: worker_sm_major,
+                    sm_minor: worker_sm_minor,
+                    phase: cuteafd_transport::worker_selection::PreweightSamplePhase::PostMediaPreweight,
+                    physical_bytes: total as u64,
+                    free_bytes: free as u64,
+                    pre_media_free_bytes: Some(pre_media_allocatable.0 as u64),
+                    media_reserved_bytes: reserved,
+                    source: format!(
+                        "live spark{} pre-weight with sidecars ({worker_arch}, {worker_device_name}, session={worker_session_id:#018x}, allocatable {free}/{total})",
+                        config.rank
+                    ),
+                },
+            );
         }
     }
     census.sample("after_media_owners_before_expert_bootstrap", None)?;

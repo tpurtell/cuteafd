@@ -1519,12 +1519,15 @@ def run_oracle_verification(
             if div_step is not None and div_step > 0:
                 # Re-prefill native cleanly and replay the shared F32 prefix up to div_step
                 # to inspect exact same-context logits at div_step and verify post-tie steps.
-                assert lib.cuteafd_qwen3_asr_decoder_prefill(
+                # Execute native calls unconditionally (never inside `assert`, which `python -O` strips!).
+                rc = lib.cuteafd_qwen3_asr_decoder_prefill(
                     d_owner, speech_prompt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(speech_prompt),
                     151676, audio_dev_ptr, eval_t_out, audio_stream,
                     pt_speech.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(pt_speech),
                     ctypes.byref(nat_tok0), None,
-                ) == 0
+                )
+                if rc != 0:
+                    raise RuntimeError(f"near-tie replay decoder_prefill failed with rc={rc}")
                 div_nat_logits = np.zeros(DEC_VOCAB, dtype=np.float32)
                 post_tie_matches = 0
                 post_tie_total = 0
@@ -1537,12 +1540,14 @@ def run_oracle_verification(
                         if (st + 1 == div_step)
                         else None
                     )
-                    assert lib.cuteafd_qwen3_asr_decoder_decode_batch(
+                    rc = lib.cuteafd_qwen3_asr_decoder_decode_batch(
                         d_owner, in_t.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
                         in_p.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                         pt_speech.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                         1, len(pt_speech), out_t.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), lg_ptr,
-                    ) == 0
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"near-tie replay decoder_decode_batch step={st} failed with rc={rc}")
                     if st + 1 > div_step:
                         post_tie_total += 1
                         if int(out_t[0]) == f32_gen[st + 1]:

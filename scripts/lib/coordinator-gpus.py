@@ -258,6 +258,8 @@ def parse_args() -> argparse.Namespace:
                          help="SIDECAR_*_GPU: auto, rtx, rtx:0, rtx:1, spark, or spark:0..7")
     sidecar.add_argument("--configured-sparks", type=int, default=0,
                          help="number of configured serving Sparks (0..8) available to the launch")
+    sidecar.add_argument("--spark-memory-samples", default="",
+                         help="JSON array of live per-rank Spark memory samples ([{\"bytes\": N, ...}, ...])")
     sidecar.add_argument("--pool-tokens", type=int, default=None)
     sidecar.add_argument("--max-concurrent", type=int, default=8)
     sidecar.add_argument("--no-decode-graphs", action="store_true")
@@ -628,6 +630,26 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
             for d in (deployment.get("memory_layout", {}).get("devices") or [])
             if d.get("kind") == "spark" and "index" in d
         }
+        live_spark_free_by_rank: dict[int, int] = {}
+        raw_spark_samples = (getattr(args, "spark_memory_samples", "") or "").strip()
+        if raw_spark_samples and not args.total_capacity:
+            try:
+                parsed_samples = json.loads(raw_spark_samples)
+            except ValueError as error:
+                raise SelectionError(f"invalid --spark-memory-samples JSON: {error}") from error
+            if not isinstance(parsed_samples, list):
+                raise SelectionError("--spark-memory-samples must be a JSON array")
+            for idx, entry in enumerate(parsed_samples):
+                if (
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("bytes"), (int, float))
+                    and not isinstance(entry.get("bytes"), bool)
+                ):
+                    live_spark_free_by_rank[idx] = max(0, int(entry["bytes"]))
+                elif isinstance(entry, (int, float)) and not isinstance(entry, bool):
+                    live_spark_free_by_rank[idx] = max(0, int(entry))
+                else:
+                    raise SelectionError(f"invalid --spark-memory-samples entry at rank {idx}: {entry!r}")
         configured_sparks = max(
             int(getattr(args, "configured_sparks", 0) or 0),
             int(deployment.get("spark_ranks") or 0),
@@ -653,6 +675,13 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
                 budget = int(dev.get("worker_budget_bytes") or dev.get("capacity_bytes") or DEFAULT_IDLE_SPARK_FREE_BYTES)
                 used = sum(int(item.get("bytes") or 0) for item in (dev.get("items") or []))
                 free_bytes = max(0, budget - used)
+            elif rank in live_spark_free_by_rank:
+                free_bytes = live_spark_free_by_rank[rank]
+            elif live_spark_free_by_rank:
+                raise SelectionError(
+                    f"--spark-memory-samples provided {len(live_spark_free_by_rank)} rank(s), "
+                    f"missing live headroom sample for Spark rank {rank}"
+                )
             else:
                 free_bytes = DEFAULT_IDLE_SPARK_FREE_BYTES
             spark_candidates.append({

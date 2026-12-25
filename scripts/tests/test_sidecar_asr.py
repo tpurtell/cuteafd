@@ -551,8 +551,274 @@ def test_sidecar_asr_spark_v41_forwards_remote_peer_and_auth_args(tmp_path: Path
     assert "--sidecar-args" in res.stderr
     assert "10.0.0.3:9203" in res.stderr
     assert "/run/cuteafd/sidecar/auth.key" in res.stderr
-    # Spark `expertd-native` workers have zero CUDA graph capture sites and stay on CUDA's
-    # default LAZY loading (forcing EAGER on GB10 SM121 adds ~1.60 GiB of eager fatbin bloat).
-    run_family_src = (ROOT / "scripts/launch/run-family.sh").read_text()
-    assert "sidecar_worker_mounts+=(-v \"$sc_auth:/run/cuteafd/sidecar/auth.key:ro\")" in run_family_src
-    assert 'sidecar_worker_mounts=" -v $(printf \'%q\' "$sidecar_spark_asr_remote_auth_file:/run/cuteafd/sidecar/auth.key:ro")"' in run_family_src
+
+
+def _extract_worker_docker_argvs(result: subprocess.CompletedProcess[str]) -> list[list[str]]:
+    out = []
+    for line in result.stderr.splitlines():
+        if line.startswith("docker run -d ") and " expertd-native " in line:
+            out.append(shlex.split(line))
+    return out
+
+
+def _docker_mount_destinations(argv: list[str]) -> list[str]:
+    dsts: list[str] = []
+    for idx, arg in enumerate(argv[:-1]):
+        if arg == "-v":
+            spec = argv[idx + 1]
+            parts = spec.split(":")
+            if len(parts) >= 2:
+                dsts.append(parts[1])
+    return dsts
+
+
+def test_sidecar_asr_auto_defers_cuda_module_loading_lazy_until_resolved(tmp_path: Path) -> None:
+    """Finding #7: default `auto` + explicit `CUDA_MODULE_LOADING=LAZY` must allow idle Spark
+    placement (coordinator has no in-process sidecar), while still failing closed when `auto`
+    falls back to coordinator RTX."""
+    asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
+    # 1. Idle Spark rank 1 configured (`SPARK_COUNT=2`, primary uses rank 0 only):
+    #    `auto` selects idle Spark rank 1 -> coordinator stays `CUDA_MODULE_LOADING=LAZY` cleanly!
+    sparks = "SPARK_COUNT=2\nSPARK_0_HOST=h0\nSPARK_0_LANE_A=10.0.0.1\nSPARK_1_HOST=h1\nSPARK_1_LANE_A=10.0.0.2\n"
+    spark_ok = _family_launch_result(
+        tmp_path / "auto-lazy-idle-spark",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "EXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            "CUDA_MODULE_LOADING=LAZY\n"
+            f"SIDECAR_ASR={asr_snap}\n"
+            + sparks
+        ),
+        physical_gpus=(0,),
+        preferred_ranks=1,
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready\nsidecar-only worker ready"},
+    )
+    assert spark_ok.returncode == 0, spark_ok.stderr
+    argv = _extract_serve_argv(spark_ok, "serve-glmf")
+    assert argv[argv.index("--sidecar-asr-peer") + 1] == "10.0.0.2:9103"
+    assert "CUDA_MODULE_LOADING=LAZY" in argv
+    assert "CUDA_MODULE_LOADING=EAGER" not in argv
+
+    # 2. Zero Sparks configured (`SPARK_COUNT=0`): `auto` falls back to coordinator RTX, so
+    #    the `resolved` check MUST reject explicit `CUDA_MODULE_LOADING=LAZY` fail-closed.
+    rtx_fail = _family_launch_result(
+        tmp_path / "auto-lazy-rtx-fallback",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "EXPERT_BACKEND=local\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            "CUDA_MODULE_LOADING=LAZY\n"
+            f"SIDECAR_ASR={asr_snap}\n"
+        ),
+        physical_gpus=(0,),
+    )
+    assert rtx_fail.returncode == 2, rtx_fail.stderr
+    assert "CUDA_MODULE_LOADING=LAZY cannot be combined with in-process sidecars" in rtx_fail.stderr
+
+
+def test_sidecar_asr_port_preflight_probes_all_listeners_on_shared_and_media_ranks(tmp_path: Path) -> None:
+    """Finding #8: ASR port preflight must probe ASR's listener IN ADDITION TO transport and/or
+    media listeners on both V4.1 and generic launchers."""
+    asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
+
+    # 1. V4.1 shared transport + ASR rank 2: BOTH port 9100 (transport) AND 9203 (ASR) must be probed!
+    sparks_4 = "SPARK_COUNT=4\n" + "".join(
+        f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
+    )
+    v41_res = _family_launch_result(
+        tmp_path / "v41-port-probe",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        (
+            "MODEL_REVISION=\nEXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+            "SIDECAR_DEVICE=spark\n"
+            f"SIDECAR_ASR={asr_snap}\n"
+            "SIDECAR_ASR_GPU=spark:2\n"
+            + sparks_4
+        ),
+        physical_gpus=(0, 1),
+        extra_args=("--wip", "sidecar"),
+    )
+    assert v41_res.returncode == 0, v41_res.stderr
+    h2_ss_lines = [l for l in v41_res.stderr.splitlines() if "h2" in l and "ss -ltn" in l]
+    assert any(":9100" in l for l in h2_ss_lines), h2_ss_lines
+    assert any(":9203" in l for l in h2_ss_lines), h2_ss_lines
+
+    # 2. Generic shared transport + ASR rank 0: BOTH port 9100 AND 9103 must be probed!
+    sparks_1 = "SPARK_COUNT=1\nSPARK_0_HOST=h0\nSPARK_0_LANE_A=10.0.0.1\n"
+    gen_res = _family_launch_result(
+        tmp_path / "generic-port-probe",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "EXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            "SIDECAR_DEVICE=spark\n"
+            f"SIDECAR_ASR={asr_snap}\n"
+            "SIDECAR_ASR_GPU=spark:0\n"
+            + sparks_1
+        ),
+        physical_gpus=(0,),
+    )
+    assert gen_res.returncode == 0, gen_res.stderr
+    h0_ss_lines = [l for l in gen_res.stderr.splitlines() if "h0" in l and "ss -ltn" in l]
+    assert any(":9100" in l for l in h0_ss_lines), h0_ss_lines
+    assert any(":9103" in l for l in h0_ss_lines), h0_ss_lines
+
+
+def test_sidecar_asr_hub_backed_spark_mounts_have_zero_duplicate_destinations(tmp_path: Path) -> None:
+    """Findings #16 & #17: Hub-backed `SIDECAR_ASR=on` on Spark must reuse primary Hub/namespace
+    mounts with ZERO duplicate Docker `-v` mount destinations on both V4.1 and generic launchers."""
+    asr_rev = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+
+    def stage_hub_asr(base: Path) -> None:
+        snap = base / "hf" / "hub" / "models--Qwen--Qwen3-ASR-0.6B" / "snapshots" / asr_rev
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}))
+
+    # 1. V4.1 Hub-backed Spark ASR (`execute_workers=True` executes the real remote worker script!)
+    v41_dir = tmp_path / "v41-hub"
+    stage_hub_asr(v41_dir)
+    sparks_2 = "SPARK_COUNT=2\nSPARK_0_HOST=h0\nSPARK_0_LANE_A=10.0.0.1\nSPARK_1_HOST=h1\nSPARK_1_LANE_A=10.0.0.2\n"
+    v41_res = _family_launch_result(
+        v41_dir,
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        (
+            "MODEL_REVISION=\nEXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+            "SIDECAR_DEVICE=spark\n"
+            "SIDECAR_ASR=on\n"
+            "SIDECAR_ASR_GPU=spark:1\n"
+            + sparks_2
+        ),
+        physical_gpus=(0, 1),
+        extra_args=("--wip", "sidecar"),
+        execute_workers=True,
+    )
+    assert v41_res.returncode == 0, v41_res.stderr
+    v41_workers = [a for a in _extract_worker_docker_argvs(v41_res) if "--sidecar-listen" in a]
+    assert len(v41_workers) == 1, v41_res.stderr
+    v41_dsts = _docker_mount_destinations(v41_workers[0])
+    assert len(v41_dsts) == len(set(v41_dsts)), f"duplicate V4.1 worker mount destinations: {v41_dsts}"
+    assert "/run/cuteafd/sidecar/auth.key" in v41_dsts
+    assert "CUDA_MODULE_LOADING=EAGER" not in v41_workers[0]
+    assert v41_workers[0][v41_workers[0].index("--sidecar-asr-snapshot") + 1].endswith(asr_rev)
+
+    # 2. Generic Hub-backed Spark ASR (`execute_workers=True`)
+    gen_dir = tmp_path / "gen-hub"
+    stage_hub_asr(gen_dir)
+    sparks_1 = "SPARK_COUNT=1\nSPARK_0_HOST=h0\nSPARK_0_LANE_A=10.0.0.1\n"
+    gen_res = _family_launch_result(
+        gen_dir,
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "EXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            "SIDECAR_DEVICE=spark\n"
+            "SIDECAR_ASR=on\n"
+            "SIDECAR_ASR_GPU=spark:0\n"
+            + sparks_1
+        ),
+        physical_gpus=(0,),
+        execute_workers=True,
+    )
+    assert gen_res.returncode == 0, gen_res.stderr
+    gen_workers = [a for a in _extract_worker_docker_argvs(gen_res) if "--sidecar-listen" in a]
+    assert len(gen_workers) == 1, gen_res.stderr
+    gen_dsts = _docker_mount_destinations(gen_workers[0])
+    assert len(gen_dsts) == len(set(gen_dsts)), f"duplicate generic worker mount destinations: {gen_dsts}"
+    assert "/run/cuteafd/sidecar/auth.key" in gen_dsts
+    assert "CUDA_MODULE_LOADING=EAGER" not in gen_workers[0]
+    assert gen_workers[0][gen_workers[0].index("--sidecar-asr-snapshot") + 1].endswith(asr_rev)
+
+
+def test_sidecar_asr_remote_auth_uses_private_per_launch_dir_and_cleans_up(tmp_path: Path) -> None:
+    """Finding #18: remote HMAC auth staging must use a private per-launch 0700 directory
+    (never port-keyed), run AFTER port preflight, and clean up remote credentials on teardown."""
+    import re
+
+    asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
+    sparks_1 = "SPARK_COUNT=1\nSPARK_0_HOST=h0\nSPARK_0_LANE_A=10.0.0.1\n"
+    cfg = (
+        "EXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+        "SIDECAR_DEVICE=spark\n"
+        f"SIDECAR_ASR={asr_snap}\n"
+        "SIDECAR_ASR_GPU=spark:0\n"
+        + sparks_1
+    )
+    res1 = _family_launch_result(
+        tmp_path / "auth-run-1", SPLIT_CONFIGS["glm5_flash"], "test/glmf", cfg, physical_gpus=(0,),
+    )
+    res2 = _family_launch_result(
+        tmp_path / "auth-run-2", SPLIT_CONFIGS["glm5_flash"], "test/glmf", cfg, physical_gpus=(0,),
+    )
+    assert res1.returncode == 0, res1.stderr
+    assert res2.returncode == 0, res2.stderr
+
+    # Never use port-keyed shared path `/tmp/cuteafd-sidecar-auth-9103`!
+    assert "/tmp/cuteafd-sidecar-auth-9103" not in res1.stderr
+    pat = re.compile(r"/tmp/cuteafd-sidecar-auth-([0-9a-f]{32})")
+    m1 = pat.search(res1.stderr)
+    m2 = pat.search(res2.stderr)
+    assert m1 is not None and m2 is not None, res1.stderr
+    assert m1.group(1) != m2.group(1), "separate launches reused the same remote auth directory"
+
+    remote_dir_1 = m1.group(0)
+    lines1 = res1.stderr.splitlines()
+    stage_idx = next(i for i, l in enumerate(lines1) if f"mkdir -m 0700 '{remote_dir_1}'" in l)
+    preflight_indices = [i for i, l in enumerate(lines1) if "ss -ltn" in l]
+    cleanup_indices = [i for i, l in enumerate(lines1) if f"rm -rf -- '{remote_dir_1}'" in l]
+    assert preflight_indices and stage_idx > max(preflight_indices), "auth staged before port preflight"
+    assert cleanup_indices and max(cleanup_indices) > stage_idx, "remote auth dir was never cleaned up"
+
+
+def test_asr_sidecar_admit_uses_live_spark_memory_samples_for_idle_ranks(tmp_path: Path) -> None:
+    """Finding #19: ranks absent from primary layout must use live `--spark-memory-samples`
+    headroom (falling back to RTX under `auto` when an idle Spark is low on memory) while
+    reserving the nominal 120 GiB estimate for offline `--total-capacity` planning."""
+    deployment = _write_deployment(tmp_path / "plan.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 30 * GIB},
+            {"category": "kv", "bytes": 60 * GIB},
+        ]},
+    ])
+    low_sample = json.dumps([{"bytes": 1 * GIB, "host": "h0"}])
+
+    # 1. Live `auto` with 1 GiB free on idle Spark rank 0 -> falls back cleanly to RTX!
+    fallback = _selector(
+        tmp_path / "low-auto",
+        "sidecar-admit", "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+        "--sidecar-device", "auto", "--configured-sparks", "1", "--gpu", "auto",
+        "--spark-memory-samples", low_sample,
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert fallback.returncode == 0, fallback.stderr
+    fb_data = json.loads(fallback.stdout)
+    assert fb_data["placement"] == "rtx"
+    assert fb_data["logical_device"] == 0
+
+    # 2. Live `spark-idle` with 1 GiB free -> fails closed citing the live 1024 MiB free headroom!
+    strict_fail = _selector(
+        tmp_path / "low-spark-idle",
+        "sidecar-admit", "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+        "--sidecar-device", "spark-idle", "--configured-sparks", "1", "--gpu", "auto",
+        "--spark-memory-samples", low_sample,
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert strict_fail.returncode == 2
+    assert "free 1024 MiB" in strict_fail.stderr
+
+    # 3. Offline `--total-capacity` ignores live samples and uses nominal 120 GiB estimate -> selects Spark!
+    offline = _selector(
+        tmp_path / "offline-nominal",
+        "sidecar-admit", "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+        "--sidecar-device", "auto", "--configured-sparks", "1", "--gpu", "auto",
+        "--spark-memory-samples", low_sample,
+        "--total-capacity",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert offline.returncode == 0, offline.stderr
+    assert json.loads(offline.stdout)["placement"] == "spark"

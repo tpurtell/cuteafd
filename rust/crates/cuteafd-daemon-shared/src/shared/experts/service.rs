@@ -27,6 +27,60 @@ use cuteafd_transport::expert::{BackboneRequest, SparkWorld};
 use std::{path::PathBuf, sync::{mpsc, Arc}, thread};
 use cuteafd_core::memory_layout::ArenaTag;
 
+/// Validate and assemble Spark-hosted sidecar worker config from `expertd-native` CLI args.
+/// Fails closed if any sidecar listener/auth/plan flag is passed without `--sidecar-asr-snapshot`
+/// (or vice versa), preventing a normal expert worker from silently ignoring requested sidecar flags.
+pub(crate) fn build_spark_sidecar_config(
+    args: &crate::cli::NativeExpertDaemonArgs,
+) -> Result<Option<crate::shared::qwen3_asr::SparkSidecarWorkerConfig>> {
+    let any_sidecar_flag = args.sidecar_only
+        || args.sidecar_listen.is_some()
+        || args.sidecar_auth_file.is_some()
+        || args.sidecar_plan_hash.is_some()
+        || args.sidecar_asr_snapshot.is_some()
+        || args.sidecar_asr_model_id.is_some();
+    if !any_sidecar_flag {
+        return Ok(None);
+    }
+    let asr_snapshot = args.sidecar_asr_snapshot.clone().context(
+        "--sidecar-asr-snapshot is required whenever --sidecar-only or --sidecar-{listen,auth-file,plan-hash,asr-model-id} is set",
+    )?;
+    let listen = args
+        .sidecar_listen
+        .clone()
+        .context("--sidecar-listen <SPARK_r_LANE_A>:<port> is required for Spark sidecars")?;
+    let auth_file = args
+        .sidecar_auth_file
+        .clone()
+        .context("--sidecar-auth-file is required for Spark sidecars")?;
+    let plan_hash = cuteafd_transport::sidecar_rpc::parse_hex_32(
+        args.sidecar_plan_hash
+            .as_deref()
+            .context("--sidecar-plan-hash is required for Spark sidecars")?,
+    )
+    .context("parsing --sidecar-plan-hash")?;
+    let model_id = args
+        .sidecar_asr_model_id
+        .clone()
+        .or_else(|| cuteafd_api::openai::snapshot_model_id(&asr_snapshot))
+        .unwrap_or_else(|| crate::shared::qwen3_asr::DEFAULT_MODEL_ID.to_owned());
+    let asr = Some(crate::shared::qwen3_asr::SparkAsrWorkerSpec {
+        snapshot: asr_snapshot,
+        model_id,
+        pool_tokens: args.sidecar_asr_pool_tokens,
+        max_new_tokens: args.sidecar_asr_max_new_tokens,
+    });
+    Ok(Some(crate::shared::qwen3_asr::SparkSidecarWorkerConfig {
+        listen,
+        auth_file,
+        plan_hash,
+        rank: args.rank as usize,
+        world: args.world as usize,
+        sidecar_only: args.sidecar_only,
+        asr,
+    }))
+}
+
 pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
     tracing::info!(target: "cuteafd::fabric", source = "sparknest", status = cuteafd_transport::traffic::storage_status(), "local storage traffic source");
     match cuteafd_transport::fabric::discover() {
@@ -77,50 +131,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
     } else {
         None
     };
-    let sidecars = if args.sidecar_only || args.sidecar_asr_snapshot.is_some() {
-        let listen = args
-            .sidecar_listen
-            .clone()
-            .context("--sidecar-listen <SPARK_r_LANE_A>:<port> is required for Spark sidecars")?;
-        let auth_file = args
-            .sidecar_auth_file
-            .clone()
-            .context("--sidecar-auth-file is required for Spark sidecars")?;
-        let plan_hash = cuteafd_transport::sidecar_rpc::parse_hex_32(
-            args.sidecar_plan_hash
-                .as_deref()
-                .context("--sidecar-plan-hash is required for Spark sidecars")?,
-        )
-        .context("parsing --sidecar-plan-hash")?;
-        let asr = args.sidecar_asr_snapshot.clone().map(|asr_snapshot| {
-            let model_id = args
-                .sidecar_asr_model_id
-                .clone()
-                .or_else(|| cuteafd_api::openai::snapshot_model_id(&asr_snapshot))
-                .unwrap_or_else(|| crate::shared::qwen3_asr::DEFAULT_MODEL_ID.to_owned());
-            crate::shared::qwen3_asr::SparkAsrWorkerSpec {
-                snapshot: asr_snapshot,
-                model_id,
-                pool_tokens: args.sidecar_asr_pool_tokens,
-                max_new_tokens: args.sidecar_asr_max_new_tokens,
-            }
-        });
-        ensure!(
-            asr.is_some(),
-            "--sidecar-only requires at least one Spark sidecar snapshot (e.g. --sidecar-asr-snapshot)"
-        );
-        Some(crate::shared::qwen3_asr::SparkSidecarWorkerConfig {
-            listen,
-            auth_file,
-            plan_hash,
-            rank: args.rank as usize,
-            world: args.world as usize,
-            sidecar_only: args.sidecar_only,
-            asr,
-        })
-    } else {
-        None
-    };
+    let sidecars = build_spark_sidecar_config(&args)?;
     if args.sidecar_only {
         let sidecar_cfg = sidecars.context("--sidecar-only requires Spark sidecar configuration")?;
         return tokio::task::spawn_blocking(move || -> Result<()> {
@@ -4532,5 +4543,72 @@ mod fitq2_service_tests {
         }
         ensure!(wrong.is_empty(), "{}", wrong.join("; "));
         Ok(())
+    }
+
+    #[test]
+    fn normal_expert_worker_rejects_sidecar_listener_flags_without_asr_snapshot() {
+        use crate::cli::test_cli::parse_subcommand;
+        use crate::cli::NativeExpertDaemonArgs;
+
+        // 1. Clap rejects --sidecar-listen / --sidecar-auth-file / --sidecar-plan-hash without --sidecar-asr-snapshot.
+        let incomplete_cli = parse_subcommand::<NativeExpertDaemonArgs>(
+            "expertd-native",
+            [
+                "cuteafd",
+                "expertd-native",
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/lib.so",
+                "--rank",
+                "0",
+                "--device-budget-bytes",
+                "128849018880",
+                "--sidecar-listen",
+                "10.0.0.1:9103",
+                "--sidecar-auth-file",
+                "/run/cuteafd/sidecar/auth.key",
+                "--sidecar-plan-hash",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ],
+        );
+        assert!(
+            incomplete_cli.is_err(),
+            "CLI must reject --sidecar-listen without --sidecar-asr-snapshot"
+        );
+
+        // 2. Direct struct validation (`build_spark_sidecar_config`) also fails closed!
+        let (_, mut args) = parse_subcommand::<NativeExpertDaemonArgs>(
+            "expertd-native",
+            [
+                "cuteafd",
+                "expertd-native",
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/lib.so",
+                "--rank",
+                "0",
+                "--device-budget-bytes",
+                "128849018880",
+            ],
+        )
+        .expect("baseline expert worker parses");
+        assert!(super::build_spark_sidecar_config(&args).unwrap().is_none());
+
+        args.sidecar_listen = Some("10.0.0.1:9103".into());
+        let err = super::build_spark_sidecar_config(&args)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--sidecar-asr-snapshot"), "unexpected error: {err}");
+
+        // 3. Complete sidecar config on a normal expert worker succeeds.
+        args.sidecar_asr_snapshot = Some(PathBuf::from("/asr"));
+        args.sidecar_auth_file = Some(PathBuf::from("/run/cuteafd/sidecar/auth.key"));
+        args.sidecar_plan_hash = Some("a".repeat(64));
+        let cfg = super::build_spark_sidecar_config(&args).unwrap().unwrap();
+        assert!(!cfg.sidecar_only);
+        assert_eq!(cfg.listen, "10.0.0.1:9103");
+        assert!(cfg.asr.is_some());
     }
 }
