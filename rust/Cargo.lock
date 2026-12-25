@@ -1157,6 +1157,7 @@ dependencies = [
  "cuteafd-loader-plan",
  "cuteafd-transport",
  "rustix",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

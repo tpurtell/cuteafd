@@ -322,15 +322,17 @@ impl<'a> Engine<'a> {
         if self.cfg.kv_cache.is_bms() { rows } else { zero_waste_row_bucket(rows, self.layout.decode_rows) }
     }
 
-    /// Runs decode steps as graphs from now on, with `reserves` of the plan by GPU. Unless that is turned off, the graphs that
-    /// short sequences need are made here.
-    pub fn record_graphs(&mut self, reserves: &[Resolved]) -> Result<()> {
+    /// Runs decode steps as graphs from now on, with `reserves` of the plan by GPU. Unless that is turned off, warm the traced geometries
+    /// for this placement (Spark ranks, onboard layers). Standalone fixtures have no placement.
+    pub fn record_graphs(&mut self, reserves: &[Resolved], placement: Option<(usize, usize)>) -> Result<()> {
         ensure!(!self.cfg.kv_cache.is_bms(), "GLM-5.4 decodes without graphs with {} KV: DECODE_GRAPHS=off", self.cfg.kv_cache);
         ensure!(self.graphs.is_none() && reserves.len() == self.gpus.len(), "graphs for {} GPUs, or twice", reserves.len());
         if self.selections.is_some() { return Err(selection::no_graphs()); }
         self.graphs = Some(Graphs::new(self.gpus.iter().map(|gpu| &*gpu.stream), reserves, &self.lists.decode)?);
         if crate::shared::decode_graph::prewarm_enabled() {
-            for bucket in effective_zero_waste_row_buckets(self.layout.decode_rows) { self.warm(bucket)?; }
+            let graphs = self.graphs.as_ref().context("GLM-5.4 records no graphs")?;
+            let plan = super::prewarm::plan(&self.layout, self.gpus.len(), placement)?;
+            graphs.prewarm(|| plan.into_iter().try_for_each(|(rows, columns)| self.warm(graphs, rows, columns)))?;
         }
         Ok(())
     }
@@ -367,11 +369,10 @@ impl<'a> Engine<'a> {
         }).with_context(|| format!("the selection of GLM-5.4's logical layer {}", point.logical))
     }
 
-    /// Makes the graphs of `rows` rows of sequences whose page table has its smallest width, without running anything.
-    fn warm(&self, rows: usize) -> Result<()> {
-        let graphs = self.graphs.as_ref().context("GLM-5.4 records no graphs")?;
+    /// Makes the graphs of `rows` rows with a page table of `columns` per GPU, without running anything.
+    fn warm(&self, graphs: &Graphs<'a>, rows: usize, columns: usize) -> Result<()> {
         let ranks = self.gpus.len();
-        let tables = StepTables::extents(&self.layout, &WindowPages::new(&self.cfg, ranks), rows, StepTables::stride(&self.layout, ranks, 1));
+        let tables = StepTables::extents(&self.layout, &WindowPages::new(&self.cfg, ranks), rows, columns);
         let frame = Frame { wave: 0, route: self.decode_route, tables: vec![tables; ranks], gathered: None, seals: None };
         graphs.cycle(|| {
             for section in &graphs.sections {

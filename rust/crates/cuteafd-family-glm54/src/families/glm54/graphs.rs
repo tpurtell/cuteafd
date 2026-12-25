@@ -110,6 +110,14 @@ impl<'a> Graphs<'a> {
             narrow: Default::default() })
     }
 
+    /// Keep startup capture misses out of request telemetry.
+    pub fn prewarm(&self, record: impl FnOnce() -> Result<()>) -> Result<()> {
+        for bank in &self.banks { bank.graphs.borrow_mut().cache_cycle(Cycle::Other); }
+        let result = record();
+        for bank in &self.banks { bank.graphs.borrow_mut().cache_cycle(Cycle::Decode); }
+        result
+    }
+
     /// One decode step, whose launches `step` queues. Graphs that the cache gives up are freed in front of it, once the steps
     /// that ran them have ended.
     pub fn cycle(&self, step: impl FnOnce() -> Result<()>) -> Result<()> {

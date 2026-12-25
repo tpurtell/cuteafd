@@ -332,7 +332,9 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     }
     memory_report::release_load_staging(&library)?;
     if let Some(dump) = selections { engine.attach_selection_dump(dump)?; }
-    if args.decode_graphs { engine.record_graphs(&planned.inputs.graph_reserve)?; }
+    if args.decode_graphs {
+        engine.record_graphs(&planned.inputs.graph_reserve, Some((planned.launch.bank.sparks, planned.admitted.placement.onboard_layers)))?;
+    }
     let window = engine.window_pool(sizes.slots)?;
     let backend = Backend::new(engine, host, window, images, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
     library.cuda_set_device(ids[0])?;
