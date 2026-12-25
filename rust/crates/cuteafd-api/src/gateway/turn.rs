@@ -106,12 +106,20 @@ pub struct Sampling {
 pub struct Reasoning {
     /// `None` leaves the backend default.
     pub enabled: Option<bool>,
+    /// `enabled` is false without a demand never to think (Messages without
+    /// `thinking`, or `between_tools`): a model that cannot turn thinking off
+    /// runs at its lowest effort.
+    #[serde(default)]
+    pub off_if_possible: bool,
     /// OpenAI effort (`minimal`/`low`/`medium`/`high`/`xhigh`, ...).
     pub effort: Option<String>,
     /// Anthropic `thinking.budget_tokens`.
     pub budget_tokens: Option<u32>,
-    /// Whether the client wants reasoning text back (Responses `summary`,
-    /// Anthropic `thinking`); hidden reasoning still counts in usage.
+    /// Whether the client gets reasoning text back; hidden reasoning still
+    /// counts in usage. Responses asks with `summary`. Messages gets it unless
+    /// `display` is `omitted`, which its renderer does not act on yet. No
+    /// `thinking` field is not `omitted`: a model that thinks anyway returns the
+    /// text, since only a block sent back keeps the next prompt's prefix.
     pub return_text: bool,
 }
 

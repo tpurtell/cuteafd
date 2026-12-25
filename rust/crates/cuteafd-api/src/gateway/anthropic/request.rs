@@ -156,18 +156,23 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
     turn.sampling.ignore_eos = boolean(value, "ignore_eos")?.unwrap_or(false);
     turn.sampling.min_tokens = number(value, "min_tokens")?;
     if let Some(thinking) = field(value, "thinking") {
-        turn.reasoning.enabled = Some(match string(thinking, "type")?.as_str() {
+        let kind = string(thinking, "type")?;
+        turn.reasoning.enabled = Some(match kind.as_str() {
             "enabled" | "adaptive" => true,
             "disabled" | "between_tools" => false,
             _ => return Err(GatewayError::invalid("unknown thinking.type")),
         });
+        // Anthropic: no thinking up front, though thinking blocks may still come.
+        turn.reasoning.off_if_possible = kind == "between_tools";
         turn.reasoning.budget_tokens = number(thinking, "budget_tokens")?;
         turn.reasoning.return_text =
             thinking.get("display").and_then(Value::as_str) != Some("omitted");
     } else {
-        // Anthropic's default is no extended thinking: a request without the
-        // field (Claude Code's title and quota calls) must not reason.
+        // A request without the field (Claude Code's title, quota and web
+        // search calls) must not reason where the model can do without.
         turn.reasoning.enabled = Some(false);
+        turn.reasoning.off_if_possible = true;
+        turn.reasoning.return_text = true;
     }
     let output = field(value, "output_config");
     turn.reasoning.effort = output

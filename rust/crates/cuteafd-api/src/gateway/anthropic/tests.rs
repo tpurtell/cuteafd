@@ -699,10 +699,21 @@ fn tool_definitions_and_unknown_server_tools() {
         value["tool_choice"] = json!({"type":mode});
         assert!(super::request::parse(&value, true).is_ok());
     }
-    for mode in ["adaptive", "disabled", "between_tools"] {
+    for (thinking, enabled, off_if_possible, return_text) in [
+        (Value::Null, false, true, true),
+        (json!({"type":"between_tools"}), false, true, true),
+        (json!({"type":"disabled"}), false, false, true),
+        (json!({"type":"adaptive"}), true, false, true),
+        (json!({"type":"adaptive","display":"omitted"}), true, false, false),
+    ] {
         let mut value = prompt(false);
-        value["thinking"] = json!({"type":mode});
-        assert!(super::request::parse(&value, true).is_ok());
+        value["thinking"] = thinking.clone();
+        let reasoning = super::request::parse(&value, true).unwrap().0.reasoning;
+        assert_eq!(
+            (reasoning.enabled, reasoning.off_if_possible, reasoning.return_text),
+            (Some(enabled), off_if_possible, return_text),
+            "{thinking}"
+        );
     }
 }
 

@@ -104,7 +104,17 @@ reports only that server's status, without the numbers.
 - `output_tokens_details.thinking_tokens` counts reasoning; `stop_details` is
   `null` except for a refusal.
 - A response the engine aborts ends in an error, never in `end_turn`.
-- Kimi K3 has no `medium` effort and runs it as `high`; K3 and K3.1 run `xhigh` as `max`.
+- An effort the model does not have runs as the nearest one it has. `medium` runs
+  as `high` on GLM, DeepSeek, Kimi K3, Qwen4 MoE and Hy4 (as does `low` on Hy4).
+  `xhigh` runs as `max` on GLM, Kimi, Hy4-flash and Tekken Mistral models, and as
+  `high` on DeepSeek V4. ERNIE, Mistral Large 4, Hy4 and Hy4.1-flash stop at
+  `high`; Muse, Qwen3.8 and Qwen4 MoE stop at `xhigh`. Ergo, Ling, LFM3 and MiMo
+  only turn thinking on or off. Responses maps the same way; Chat Completions
+  leaves `medium` to GLM's template, which renders it as Max.
+- A request without `thinking`, or with `between_tools`, runs with thinking off.
+  Step-5, Mistral and MiniMax cannot turn it off, nor can Muse when the request
+  has tools: they run at `low` instead and return their thinking as blocks, and
+  only an explicit `"thinking": {"type": "disabled"}` gets a 400.
 - A PDF or another document the server cannot read becomes a short note to the
   model that says so; the rest of the conversation runs.
 - Mistral models take a system message right after an answer or a tool result too: an empty user turn goes in front of it, the order their template allows.
