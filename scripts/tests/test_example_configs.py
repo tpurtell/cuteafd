@@ -1738,18 +1738,21 @@ def test_hy4_flash_fitq2_configs_pin_the_published_package() -> None:
 
 
 @pytest.mark.parametrize("size,rtx", [("min", "1"), ("max", "2")])
-def test_hy41_flash_fitq2_configs_are_unpinned_until_the_package_is_published(size, rtx) -> None:
-    """#1237: without a pin, the installed sweep skips an absent package (budget_cli.rs draft_config_exemption).
-    When it is published, pin MODEL_REVISION here and in release-scope.py, and drop FAMILY."""
+def test_hy41_flash_fitq2_configs_pin_the_published_package(size, rtx) -> None:
+    """#1237: the package is published; release-scope.py knows the same revision."""
     name = f"hy4.1-flash-fitq2-4bpw-{size}.config"
     text, values = (EXAMPLES / name).read_text(), keys(EXAMPLES / name)
-    assert (values["MODEL_ID"], values["FAMILY"], values["RTX_GPUS"], values["SPARK_COUNT"]) == (
-        "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", "hy4_flash", rtx, "0")
+    revision = "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779"
+    assert (values["MODEL_ID"], values["MODEL_REVISION"], values["RTX_GPUS"], values["SPARK_COUNT"]) == (
+        "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", revision, rtx, "0")
+    assert f"('{values['MODEL_ID']}', '{revision}')" in (ROOT / "scripts/build/release-scope.py").read_text()
     # It carries its own Engram tables.
-    assert not {"MODEL_REVISION", "ENGRAM_MODEL_ID", "ENGRAM_PLACEMENT", "EXL3_DECODE"} & values.keys()
-    assert "not measured yet" in " ".join(text.replace("#", " ").split())
+    assert not {"FAMILY", "ENGRAM_MODEL_ID", "ENGRAM_PLACEMENT", "EXL3_DECODE"} & values.keys()
+    tested = {"min": "Tested with this layout, text only", "max": "This layout is not tested yet"}
+    assert tested[size] in " ".join(text.replace("#", " ").split())
     assert f"({name})" in (EXAMPLES / "README.md").read_text()
-    assert f"examples/configs/{name}" in (ROOT / "docs/models/hy4_flash.md").read_text()
+    guide = (ROOT / "docs/models/hy4_flash.md").read_text()
+    assert f"examples/configs/{name}" in guide and revision in guide
     assert not [token for token in PRIVATE if token in text]
 
 

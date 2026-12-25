@@ -183,7 +183,7 @@ QWEN4_MOE_OFFLINE_PACKAGES = {
 FITQ2_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw', '86dbf10a130d7004b45ba6b7ab56125b7e42da5a'):
         ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
-    ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw', None):
+    ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw', '7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779'):
         ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4', None):    # one code, fq4: it runs the package of the two above
         ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
