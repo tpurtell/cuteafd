@@ -1,12 +1,10 @@
 //! OpenAI requests mapped to the Step-5 checkpoint's own template context.
 use serde_json::{json, Value};
 use crate::openai::chat::glm5::prompt::{reasoning_effort, response_format_instruction, template_message};
-pub use crate::openai::chat::glm5::GlmToolChoice as Step5ToolChoice;
 
 #[derive(Debug, Clone)]
 pub struct Step5PromptOptions {
     pub tool_names: Vec<String>,
-    pub tool_choice: Step5ToolChoice,
     pub response_format: Option<Value>,
 }
 
@@ -38,12 +36,6 @@ pub fn template_context(body: &Value, options: &Step5PromptOptions, bos: &str) -
     let mut instructions = Vec::new();
     if let Some(text) = options.response_format.as_ref().and_then(response_format_instruction) {
         instructions.push(text);
-    }
-    if !options.tool_names.is_empty() {
-        match &options.tool_choice {
-            Step5ToolChoice::Auto => {}
-            Step5ToolChoice::Required => instructions.push("You must call at least one provided function.".into()),
-        }
     }
     if !instructions.is_empty() {
         messages.insert(0, json!({"role": "system", "content": instructions.join("\n\n")}));

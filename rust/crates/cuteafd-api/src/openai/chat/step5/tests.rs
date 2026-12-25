@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 fn options(body: &Value) -> Step5PromptOptions {
     Step5PromptOptions { tool_names: body["tools"].as_array().into_iter().flatten()
         .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned()).collect(),
-        tool_choice: Step5ToolChoice::Auto, response_format: None }
+        response_format: None }
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn snapshot_loader_uses_own_headers_without_generation_config() {
 #[test]
 fn ordinary_openai_image_parts_reach_the_native_step_placeholder() {
     let encoding = super::fixtures::encoding();
-    let options = super::Step5PromptOptions { tool_names: vec![], tool_choice: super::Step5ToolChoice::Auto,
+    let options = super::Step5PromptOptions { tool_names: vec![],
         response_format: None };
     for kind in ["image", "image_url", "input_image"] {
         let body = serde_json::json!({"messages":[{"role":"user","content":[

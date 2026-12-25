@@ -3,7 +3,6 @@ use super::*;
 use crate::openai::chat::glm5::parser::GlmStop;
 use deepseek_recipe::stream::OutputChunk;
 use deepseek_recipe_core::tools::ToolDefinition;
-use prompt::QwenToolChoice;
 use serde_json::{json, Value};
 
 fn goldens() -> Vec<Value> {
@@ -47,10 +46,10 @@ fn request_for(context: &Value) -> Value {
     body
 }
 
-fn prompt_options(body: &Value, tool_choice: QwenToolChoice, response_format: Option<Value>) -> QwenPromptOptions {
+fn prompt_options(body: &Value, response_format: Option<Value>) -> QwenPromptOptions {
     let tool_names = body["tools"].as_array().into_iter().flatten()
         .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned()).collect();
-    QwenPromptOptions { thinking: prompt::resolve_thinking(body).unwrap(), tool_names, tool_choice, response_format }
+    QwenPromptOptions { thinking: prompt::resolve_thinking(body).unwrap(), tool_names, response_format }
 }
 
 #[test]
@@ -58,7 +57,7 @@ fn openai_requests_render_the_golden_prompts() {
     let encoding = encoding();
     for case in goldens() {
         let body = request_for(&case["context"]);
-        let options = prompt_options(&body, QwenToolChoice::Auto, None);
+        let options = prompt_options(&body, None);
         assert_eq!(encoding.render(&body, &options).unwrap(), case["expected"].as_str().unwrap(), "{}", case["name"]);
     }
 }
@@ -67,34 +66,34 @@ fn openai_requests_render_the_golden_prompts() {
 fn generation_prompt_opens_or_closes_thinking() {
     let encoding = encoding();
     let body = json!({"messages": [{"role": "user", "content": "Hi"}]});
-    assert!(encoding.render(&body, &prompt_options(&body, QwenToolChoice::Auto, None)).unwrap()
+    assert!(encoding.render(&body, &prompt_options(&body, None)).unwrap()
         .ends_with("<|im_start|>assistant\n<think>\n"));
     let body = json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "none"});
-    assert!(encoding.render(&body, &prompt_options(&body, QwenToolChoice::Auto, None)).unwrap()
+    assert!(encoding.render(&body, &prompt_options(&body, None)).unwrap()
         .ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
     // OpenAI efforts map onto the template's xhigh / medium / low.
     let body = json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "high"});
-    assert!(encoding.render(&body, &prompt_options(&body, QwenToolChoice::Auto, None)).unwrap()
+    assert!(encoding.render(&body, &prompt_options(&body, None)).unwrap()
         .contains("Reasoning effort is set to xhigh."));
     let body = json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "bogus"});
-    assert!(encoding.render(&body, &prompt_options(&body, QwenToolChoice::Auto, None)).is_err());
+    assert!(encoding.render(&body, &prompt_options(&body, None)).is_err());
 }
 
 #[test]
-fn tool_choice_and_response_format_join_the_leading_system_message() {
+fn a_response_format_joins_the_leading_system_message() {
     let encoding = encoding();
     let body = json!({"messages": [{"role": "system", "content": "Be terse."}, {"role": "user", "content": "Go"}],
         "tools": [{"type": "function", "function": {"name": "a"}}, {"type": "function", "function": {"name": "b"}}]});
-    let mut options = prompt_options(&body, QwenToolChoice::Required, Some(json!({"type": "json_object"})));
+    let mut options = prompt_options(&body, Some(json!({"type": "json_object"})));
     options.tool_names = vec!["b".into()];
     let context = template_context(&body, &options).unwrap();
     assert_eq!(context["messages"][0]["content"],
-        "Be terse.\n\nReturn only one valid JSON object with no surrounding prose or markdown.\n\nYou must call at least one provided function.");
+        "Be terse.\n\nReturn only one valid JSON object with no surrounding prose or markdown.");
     assert_eq!(context["tools"], json!([{"type": "function", "function": {"name": "b"}}]));
     let prompt = encoding.render(&body, &options).unwrap();
     assert!(prompt.contains("</IMPORTANT>\n\nBe terse.\n\nReturn only"));
     let body = json!({"messages": [{"role": "user", "content": "Go"}]});
-    let options = prompt_options(&body, QwenToolChoice::Auto, Some(json!({"type": "json_object"})));
+    let options = prompt_options(&body, Some(json!({"type": "json_object"})));
     let context = template_context(&body, &options).unwrap();
     assert_eq!(context["messages"][0]["role"], "system");
 }

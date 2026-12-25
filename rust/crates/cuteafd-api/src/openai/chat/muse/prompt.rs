@@ -6,7 +6,6 @@
 //! template's sandbox has no JSON parser), `current_date` is the server's.
 use serde_json::{json, Value};
 use crate::openai::chat::glm5::prompt::{reasoning_effort, response_format_instruction, template_message};
-pub use crate::openai::chat::glm5::GlmToolChoice as MuseToolChoice;
 
 /// The template's effort names; anything else raises in the template itself.
 pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
@@ -14,7 +13,6 @@ pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 #[derive(Debug, Clone)]
 pub struct MusePromptOptions {
     pub tool_names: Vec<String>,
-    pub tool_choice: MuseToolChoice,
     pub response_format: Option<Value>,
 }
 
@@ -60,12 +58,6 @@ pub(super) fn template_context_for(body: &Value, options: &MusePromptOptions, bo
     let schema = options.response_format.as_ref().filter(|f| native_schema && f["type"] == "json_schema");
     if let Some(text) = options.response_format.as_ref().filter(|_| schema.is_none()).and_then(response_format_instruction) {
         instructions.push(text);
-    }
-    if !options.tool_names.is_empty() {
-        match &options.tool_choice {
-            MuseToolChoice::Auto => {}
-            MuseToolChoice::Required => instructions.push("You must call at least one provided function.".into()),
-        }
     }
     if !instructions.is_empty() {
         // The template folds only the first system/developer message into its

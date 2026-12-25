@@ -16,7 +16,7 @@ use std::path::Path;
 
 use super::glm5::template::ChatTemplate;
 pub use parser::{MuseOutputParser, MuseParserOptions};
-pub use prompt::{MusePromptOptions, MuseToolChoice};
+pub use prompt::MusePromptOptions;
 
 pub const START: &str = "<|start|>";
 pub const MESSAGE: &str = "<|message|>";

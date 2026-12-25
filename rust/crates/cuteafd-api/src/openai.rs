@@ -1661,9 +1661,8 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Ling3(encoding), raw, thinking)) => {
-            let tool_choice = if selection.any() { glm5::GlmToolChoice::Required } else { glm5::GlmToolChoice::Auto };
             let options = glm5::GlmPromptOptions {
-                thinking: thinking.enabled, reasoning_effort: None, tool_choice, response_format,
+                thinking: thinking.enabled, reasoning_effort: None, response_format,
                 tool_names: if prompt_tools_offered { prompt_tool_names } else { Vec::new() },
             };
             let prompt = if expanded_media_probe { String::new() } else {
@@ -1680,10 +1679,9 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Glm(encoding), raw, thinking)) => {
-            let tool_choice = if selection.any() { glm5::GlmToolChoice::Required } else { glm5::GlmToolChoice::Auto };
             let options = glm5::GlmPromptOptions { thinking: thinking.enabled, reasoning_effort: thinking.effort,
                 tool_names: prompt_tool_names,
-                tool_choice, response_format };
+                response_format };
             // Native probe ids already contain image rows, irrespective of chat template.
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
@@ -1698,10 +1696,9 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Step5(encoding), raw, _thinking)) => {
-            let tool_choice = if selection.any() { step5::Step5ToolChoice::Required } else { step5::Step5ToolChoice::Auto };
             let options = step5::Step5PromptOptions {
                 tool_names: prompt_tool_names,
-                tool_choice, response_format };
+                response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
             };
@@ -1716,10 +1713,9 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Muse(encoding), raw, thinking)) => {
-            let tool_choice = if selection.any() { muse::MuseToolChoice::Required } else { muse::MuseToolChoice::Auto };
             let options = muse::MusePromptOptions {
                 tool_names: prompt_tool_names,
-                tool_choice, response_format };
+                response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
             };
@@ -1789,10 +1785,9 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Qwen(encoding), raw, thinking)) => {
-            let tool_choice = if selection.any() { qwen4::prompt::QwenToolChoice::Required } else { qwen4::prompt::QwenToolChoice::Auto };
             let options = qwen4::QwenPromptOptions { thinking: thinking.enabled,
                 tool_names: prompt_tool_names,
-                tool_choice, response_format };
+                response_format };
             // Native probe ids already contain image rows, irrespective of chat template.
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
@@ -1807,10 +1802,9 @@ fn build_shielded(
                 .with_finish_detail(finish_detail.clone())))
         }
         Some((Templated::Lfm3(encoding), raw, thinking)) => {
-            let tool_choice = if selection.any() { lfm3::Lfm3ToolChoice::Required } else { lfm3::Lfm3ToolChoice::Auto };
             let options = lfm3::Lfm3PromptOptions { thinking: thinking.enabled,
                 tool_names: prompt_tool_names,
-                tool_choice, response_format };
+                response_format };
             let prompt = if expanded_media_probe { String::new() } else {
                 encoding.render(&raw, &options).map_err(Rejection::bad)?
             };

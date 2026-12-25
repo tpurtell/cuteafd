@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{json, Value};
 use std::path::Path;
 
-use super::glm5::{ChatTemplate, GlmPromptOptions, GlmToolChoice};
+use super::glm5::{ChatTemplate, GlmPromptOptions};
 use super::glm5::prompt::{response_format_instruction, template_message};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,12 +129,6 @@ impl LingEncoding {
         let mut instructions = Vec::new();
         if let Some(instruction) = options.response_format.as_ref().and_then(response_format_instruction) {
             instructions.push(literal(&instruction));
-        }
-        if !options.tool_names.is_empty() {
-            match &options.tool_choice {
-                GlmToolChoice::Auto => {}
-                GlmToolChoice::Required => instructions.push("You must call at least one provided function.".to_owned()),
-            }
         }
         if !instructions.is_empty() {
             // Preserve the first vendor system message and its explicit

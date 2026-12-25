@@ -61,7 +61,7 @@ fn prompt_options(body: &Value, off: GlmThinkingOff) -> GlmPromptOptions {
         .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned()).collect();
     let thinking = resolve_glm_thinking(body, off).unwrap();
     GlmPromptOptions { thinking: thinking.enabled, reasoning_effort: thinking.effort, tool_names,
-        tool_choice: GlmToolChoice::Auto, response_format: None }
+        response_format: None }
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn snapshot_loading_reads_template_eos_and_special_tokens() {
     std::fs::write(path.join("chat_template.jinja"), "[gMASK]<sop>{{ messages | length }}").unwrap();
     let loaded = GlmEncoding::from_snapshot(path).unwrap();
     let options = GlmPromptOptions { thinking: true, reasoning_effort: None, tool_names: vec![],
-        tool_choice: GlmToolChoice::Auto, response_format: None };
+        response_format: None };
     assert_eq!(loaded.render(&json!({"messages": [{"role": "user", "content": "x"}]}), &options).unwrap(), "[gMASK]<sop>1");
 }
 
@@ -211,7 +211,7 @@ mod vision_template {
     }
 
     fn options() -> GlmPromptOptions {
-        GlmPromptOptions { thinking:true, reasoning_effort:None, tool_names:vec![], tool_choice:GlmToolChoice::Auto, response_format:None }
+        GlmPromptOptions { thinking:true, reasoning_effort:None, tool_names:vec![], response_format:None }
     }
 
     #[test]
@@ -1119,8 +1119,7 @@ mod router {
                 assert_eq!(calls["tags"][0]["begin"], "<tool_call>lookup");
                 assert_eq!(calls["tags"][0]["content"]["style"], "glm");
                 assert_eq!(calls["tags"].as_array().unwrap().len(), if named { 1 } else { 2 });
-                assert_eq!(job.prompt.contains("<|system|>You must call at least one provided function."), !named, "{}", job.prompt);
-                assert!(job.prompt.contains("other"), "{}", job.prompt);
+                assert!(job.prompt.contains("other") && !job.prompt.contains("must call"), "{}", job.prompt);
             }).await;
             assert_eq!(status, if valid { StatusCode::OK } else { StatusCode::INTERNAL_SERVER_ERROR });
         }
