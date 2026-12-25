@@ -80,6 +80,9 @@ pub const INKLING2_MINI_MANIFEST_SHA256: &str = "a7276a3e4f10653614bfe8b591acc3b
 pub const HY4_REVISION: &str = "0b1a914773c77072e768ee20ea2899806f554476";
 pub const HY4_CONFIG: &str = "hy4-flash-v1_20261118_own-text-bf16-f32";
 pub const HY4_MANIFEST_SHA256: &str = "9ffaf7dac6afa70d5360b1bc9c54c3ade21c3a26d1d234531fc53b9f44bbef87";
+pub const HY41_FLASH_REVISION: &str = "3b04613dc523c2ab28496000f5d1b620e260d16a";
+pub const HY41_FLASH_CONFIG: &str = "hy4.1-flash-v1_20261225_own-text-bf16-f32";
+pub const HY41_FLASH_MANIFEST_SHA256: &str = "2d05562b3e01277dd7ff56a6ea4a2bf6155a7d9c2d7bff4403b7419fb60b64f7";
 pub const HY4_FULL_REVISION: &str = "ac045b800155a747ac4292a48ea9155728f5863a";
 pub const HY4_FULL_CONFIG: &str = "hy4-v1_20261122_own-text-bf16-f32";
 pub const HY4_FULL_MANIFEST_SHA256: &str = "5b7a2ab20bb152393566ea23a5a4734c374f4db7ceb356d1527f375883e3ad7c";
@@ -426,6 +429,7 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (INKLING2_REVISION, INKLING2_CONFIG) => Some(INKLING2_MANIFEST_SHA256),
         (INKLING2_MINI_REVISION, INKLING2_MINI_CONFIG) => Some(INKLING2_MINI_MANIFEST_SHA256),
         (HY4_REVISION, HY4_CONFIG) => Some(HY4_MANIFEST_SHA256),
+        (HY41_FLASH_REVISION, HY41_FLASH_CONFIG) => Some(HY41_FLASH_MANIFEST_SHA256),
         (HY4_FULL_REVISION, HY4_FULL_CONFIG) => Some(HY4_FULL_MANIFEST_SHA256),
         (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG) => Some(ERNIE55_FLASH_MANIFEST_SHA256),
         (LFM3_REVISION, LFM3_CONFIG) => Some(LFM3_MANIFEST_SHA256),
@@ -4331,7 +4335,7 @@ mod tests {
             (MUSE_SPARK_REVISION, MUSE_SPARK_CONFIG), (MISTRAL_LARGE4_REVISION, MISTRAL_LARGE4_CONFIG),
             (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG), (INKLING2_REVISION, INKLING2_CONFIG),
             (INKLING2_MINI_REVISION, INKLING2_MINI_CONFIG),
-            (HY4_REVISION, HY4_CONFIG), (HY4_FULL_REVISION, HY4_FULL_CONFIG),
+            (HY4_REVISION, HY4_CONFIG), (HY41_FLASH_REVISION, HY41_FLASH_CONFIG), (HY4_FULL_REVISION, HY4_FULL_CONFIG),
             (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG), (LING3_REVISION, LING3_CONFIG)] {
             let root = temporary.path().join("wrldsuksgo2mars--cuteafd-fidelity").join(revision);
             std::fs::create_dir_all(root.join(config)).unwrap();
@@ -4413,6 +4417,15 @@ mod tests {
             let balance = standard_balance(&reference);
             assert_eq!(balance["decode"]["generated_positions"], 12645);
             assert_eq!(balance["prefill"]["generated_positions"], 11731);
+        }
+        if commit == HY41_FLASH_REVISION && config == HY41_FLASH_CONFIG {
+            assert_eq!(reference.checkpoint, HY41_FLASH_ROOT);
+            assert_eq!(reference.windows.len(), 70);
+            assert_eq!(identity["qualification"], "reference");
+            assert_eq!(identity["text_checkpoint"], HY41_FLASH_ROOT);
+            let balance = standard_balance(&reference);
+            assert_eq!(balance["decode"]["generated_positions"], 11667);
+            assert_eq!(balance["prefill"]["generated_positions"], 11549);
         }
         if commit == HY4_FULL_REVISION && config == HY4_FULL_CONFIG {
             assert_eq!(reference.checkpoint, HY4_FULL_ROOT);
