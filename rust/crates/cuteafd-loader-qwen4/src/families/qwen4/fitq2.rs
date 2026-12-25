@@ -4886,12 +4886,32 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
         let programs = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
         let exec = cuteafd_core::SparkExecutions::admit(&[16, 64], 128, 128, 1, &[1, 16, 64, 256])?;
         let slots = |class| Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false });
-        // SM121 TP2 class L, SparkInfer 12dfcc9d0666. Sum the recorded manifests'
-        // distinct allocations, private LUTs, sentinels and I/O per owner.
+        // Recounted from SparkInfer 12dfcc9d0666 SM121 qwen4moe-L/tp2-rank1
+        // v41_exl3.json files in m{1,16,64}-a8-decode and m256 (manifest SHA-256 prefix 1c476401735e4af0).
+        // Each owner takes the maximum per shared allocation through its covering export.
+        // Each export adds zero-on-create storage, a private LUT and a slot sentinel.
+        const PRIVATE_PER_EXPORT: u64 = 776 + 4_096 + 64;
+        const ROUTES_PER_ROW: u64 = 8 * 8; // top-8 index/weight pairs, also staged on host
+        const IO_PER_ROW: u64 = 2_048 * 2 + ROUTES_PER_ROW; // BF16 hidden input plus routes
+        const DECODE_16: u64 = 7_608_852 + 2 * PRIVATE_PER_EXPORT + 16 * IO_PER_ROW;
+        const DECODE_64: u64 = 11_546_772 + 3 * PRIVATE_PER_EXPORT + 64 * IO_PER_ROW;
+        // The 128-row prefill owner uses m256 scratch but only stages 128 rows.
+        const PREFILL_128: u64 = 39_921_812 + 4 * PRIVATE_PER_EXPORT + 128 * IO_PER_ROW;
+        const PINNED: u64 = (16 + 64 + 128) * ROUTES_PER_ROW;
         let tp2 = Qwen4Fitq2Topology::new(1, 2, 0, cfg.layers, 128, 1, 64, MountMode::DirectMount)?;
-        let recorded = spark_census_workspace_bound(slots(SlotClass::L), &tp2.spark_partition(&cfg, 1)?, &exec, programs)?;
-        assert_eq!(recorded.device_bytes, 7_685_284 + 11_827_820 + 40_474_036);
-        assert_eq!(recorded.pinned_bytes, 13_312);
+        let part = tp2.spark_partition(&cfg, 1)?;
+        let price = |plan: &cuteafd_core::SparkExecutions| spark_census_workspace_bound(slots(SlotClass::L), &part, plan, programs);
+        let recorded = price(&exec)?;
+        let source = "SparkInfer 12dfcc9d0666 SM121 TP2 rank 1 class L";
+        // Removing one lane isolates its charge without changing the prefill owner.
+        for (lane, expected) in [(0, DECODE_16), (1, DECODE_64)] {
+            let mut single = exec.clone();
+            single.decode.remove(lane);
+            assert_eq!(recorded.device_bytes.checked_sub(price(&single)?.device_bytes),
+                Some(expected), "{source} decode lane {lane}");
+        }
+        assert_eq!(recorded.device_bytes, DECODE_16 + DECODE_64 + PREFILL_128, "{source} including prefill");
+        assert_eq!(recorded.pinned_bytes, PINNED, "{source} route staging");
         for world in [4, 8] {
             let topology = Qwen4Fitq2Topology::new(1, world, 0, cfg.layers, 128, 1, 64, MountMode::DirectMount)?;
             let part = topology.spark_partition(&cfg, world - 1)?;

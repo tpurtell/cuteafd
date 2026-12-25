@@ -117,20 +117,20 @@ pub struct DeploymentSpec<'a> {
     pub report: &'a PlanReport,
 }
 
-/// Probe each routed INT8 decode binary the selected owners load. The Spark worker
-/// verifies the full manifest, output format and workspace before it mounts weights.
+/// Probe decode binaries only. Short prefill steps also use the decode ladder.
+/// The worker checks the separate prefill exports and workspace before mounting weights.
 fn fitq_spark_layouts(report: &PlanReport, ranks: usize) -> Result<Vec<String>> {
-    use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms, MAX_ROWS};
+    use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
     let decode = report.exl3_decode.as_ref().map_or(Policy::Exact, |decision| decision.decode.routed);
-    let programs = RoutedPrograms { decode, ..Policy::Exact.into() };
-    let rows = if decode == Policy::Int8 {
-        u64::from(report.decode_rows).max(report.prefill_unit_rows.unwrap_or_default()).min(u64::from(MAX_ROWS))
+    let layouts = if decode == Policy::Int8 {
+        let rows = u64::from(report.decode_rows).max(report.prefill_unit_rows.unwrap_or_default());
+        RoutedPrograms::int8_decode_capacities(usize::try_from(rows)?)
+            .iter().copied().map(RoutedPrograms::int8_decode_export).collect::<Vec<_>>()
     } else {
-        1
+        vec!["m1".to_owned()]
     };
-    let caps = programs.capacities(cuteafd_core::Exl3RowPolicy::Nearest, rows as usize)?;
-    Ok((0..ranks).flat_map(|rank| caps.iter().map(move |&cap| {
-        format!("tp{ranks}-rank{rank}/{}", programs.export(cap))
+    Ok((0..ranks).flat_map(|rank| layouts.iter().map(move |layout| {
+        format!("tp{ranks}-rank{rank}/{layout}")
     })).collect())
 }
 
@@ -416,6 +416,9 @@ mod tests {
         report.exl3_decode = Some(Decision { decode: Request::CORE_INT8.opt_in(), why_exact: None });
         assert_eq!(fitq_spark_layouts(&report, 2)?, exact);
         report.exl3_decode = Some(Decision { decode: Request::INT8.opt_in(), why_exact: None });
+        report.decode_rows = 1;
+        assert_eq!(fitq_spark_layouts(&report, 1)?, ["tp1-rank0/m1-a8-decode"]);
+        report.prefill_unit_rows = Some(256);
         assert_eq!(fitq_spark_layouts(&report, 2)?, [
             "tp2-rank0/m1-a8-decode", "tp2-rank0/m16-a8-decode", "tp2-rank0/m64-a8-decode",
             "tp2-rank1/m1-a8-decode", "tp2-rank1/m16-a8-decode", "tp2-rank1/m64-a8-decode",
