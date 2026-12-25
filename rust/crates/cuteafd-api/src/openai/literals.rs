@@ -57,7 +57,8 @@ fn scan_prefix_underscores(text: &str, max_extra: &mut Option<usize>) {
 /// media boundaries belong to the renderer, even when quoted by the model.
 fn assistant_output_marker(token: &str) -> bool {
     matches!(token,
-        "<think>" | "</think>" | "<tool_call>" | "</tool_call>" | "<tool_calls>" | "</tool_calls>"
+        "<think>" | "</think>" | "<mm:think>" | "</mm:think>"
+        | "<tool_call>" | "</tool_call>" | "<tool_calls>" | "</tool_calls>"
         | "<arg_key>" | "</arg_key>" | "<arg_value>" | "</arg_value>"
         | "<function=" | "</function>" | "<parameter=" | "</parameter>"
         | "<|tool_call_start|>" | "<|tool_call_end|>" | "｜DSML｜" | "]<]minimax[>["
@@ -2475,6 +2476,9 @@ mod tests {
         snapshot: &'static str,
         profile: fn(&std::path::Path) -> ModelProfile,
         tokens: &'static [&'static str],
+        // Only spellings that can be raw assistant output. Native segment
+        // renderers can reserve all added-token syntax for structured fields.
+        output_grammar: &'static [&'static str],
         schema_grammar: bool,
         check_extra_part_keys: bool,
     }
@@ -2496,6 +2500,7 @@ mod tests {
                         .with_v41_turns(V41Turns::DropCompletedIsolated)
                 },
                 tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "<｜Assistant｜>", "｜DSML｜", "<｜deepseek_image｜>"],
+                output_grammar: &["<think>", "</think>", "｜DSML｜"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2508,6 +2513,7 @@ mod tests {
                         .with_v41_turns(V41Turns::DropCompleted)
                 },
                 tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "<｜Assistant｜>", "｜DSML｜", "<｜deepseek_image｜>"],
+                output_grammar: &["<think>", "</think>", "｜DSML｜"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2517,6 +2523,7 @@ mod tests {
                 snapshot: "models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe",
                 profile: |_| ModelProfile::new(V41_ORIGINAL_MODEL_ID, ModelEncoding::DeepseekV41),
                 tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜System｜>", "｜DSML｜"],
+                output_grammar: &["<think>", "</think>", "｜DSML｜"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2525,6 +2532,7 @@ mod tests {
                 snapshot: "models--deepseek-ai--DeepSeek-V4-Pro-0813/snapshots/72e1d3230f6c080a530b0a1d46f8eb4602340597",
                 profile: |_| ModelProfile::new("deepseek-ai/DeepSeek-V4-Pro-0813", ModelEncoding::DeepseekV4),
                 tokens: &["<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "｜DSML｜"],
+                output_grammar: &["<think>", "</think>", "｜DSML｜"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2533,6 +2541,7 @@ mod tests {
                 snapshot: "models--zai-org--GLM-5.3-Flash/snapshots/eb9eb208eb0d988989d07a6a12d0fdeb5f52574a",
                 profile: |s| ModelProfile::new("zai-org/GLM-5.3-Flash", ModelEncoding::Glm(Arc::new(glm5::GlmEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|endoftext|>", "<|user|>", "<|system|>", "<|assistant|>", "<|observation|>", "<|image|>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"],
                 schema_grammar: true,
                 check_extra_part_keys: true,
             },
@@ -2541,6 +2550,7 @@ mod tests {
                 snapshot: "models--Qwen--Qwen3.8-Flash-Next/snapshots/de4b8e4d43b917e7706784d8bb445c9af86a3540",
                 profile: |s| ModelProfile::new("Qwen/Qwen3.8-Flash-Next", ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<|image_pad|>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2549,6 +2559,7 @@ mod tests {
                 snapshot: "models--XiaomiMiMo--MiMo-V2.6-Flash-MOPD/snapshots/2479e2d0029eca9a34cc7e7f55a121925f81908e",
                 profile: |s| ModelProfile::new("XiaomiMiMo/MiMo-V2.6-Flash-MOPD", ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<|image_pad|>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2557,6 +2568,7 @@ mod tests {
                 snapshot: "models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8",
                 profile: |s| ModelProfile::new("Qwen/Qwen4-35B-A3B", ModelEncoding::Qwen4Moe(Arc::new(qwen4_moe::Qwen4MoeEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<tool_call>", "<|image_pad|>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2565,6 +2577,7 @@ mod tests {
                 snapshot: "models--LiquidAI--LFM3-1.7B/snapshots/1da06bec6a819da10b54c67e5c90972b46d81871",
                 profile: |s| ModelProfile::new("LiquidAI/LFM3-1.7B", ModelEncoding::Lfm3(Arc::new(lfm3::Lfm3Encoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|im_end|>", "<|im_start|>", "<|endoftext|>", "<think>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>", "<|tool_call_start|>", "<|tool_call_end|>", "<function=", "</function>", "<parameter=", "</parameter>"],
                 schema_grammar: true,
                 check_extra_part_keys: true,
             },
@@ -2573,6 +2586,7 @@ mod tests {
                 snapshot: "models--stepfun-ai--Step-5-Preview/snapshots/364b3b03fed2477aa0953fe855a2c4c8c48ee3cc",
                 profile: |s| ModelProfile::new("stepfun-ai/Step-5-Preview", ModelEncoding::Step5(Arc::new(step5::Step5Encoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|im_end|>", "<|im_start|>", "<tool_call>", "<im_patch>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_calls>", "</tool_calls>"],
                 schema_grammar: true,
                 check_extra_part_keys: true,
             },
@@ -2581,6 +2595,7 @@ mod tests {
                 snapshot: "models--meta-models--Muse-Spark-Open-816B-A42B/snapshots/0fb02478b02565b2ce7fc57e6051c91172774ac9",
                 profile: |s| ModelProfile::new("meta-models/Muse-Spark-Open-816B-A42B", ModelEncoding::Muse(Arc::new(muse::MuseEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|eot|>", "<|eom|>", "<|start|>", "<|message|>"],
+                output_grammar: &[],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2589,6 +2604,7 @@ mod tests {
                 snapshot: "models--mistralai--Mistral-Large-4-1T-A52B/snapshots/f12dabdc0c1e99e7f7924461a6f308859b05af4d",
                 profile: |s| ModelProfile::new("mistralai/Mistral-Large-4-1T-A52B", ModelEncoding::Mistral(Arc::new(mistral::MistralEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[IMG]"],
+                output_grammar: &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2597,6 +2613,7 @@ mod tests {
                 snapshot: "models--MiniMaxAI--MiniMax-M3.1-Flash/snapshots/54e4e69dfc452b1e94a426c24a4fdeeaa8e3ad5e",
                 profile: |s| ModelProfile::new("MiniMaxAI/MiniMax-M3.1-Flash", ModelEncoding::MiniMax(Arc::new(minimax::MiniMaxEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["[e~[", "]~b]", "]<]minimax[>[", "]<]image[>["],
+                output_grammar: &[minimax::THINK_OPEN, minimax::THINK_CLOSE, "]<]minimax[>["],
                 schema_grammar: true,
                 check_extra_part_keys: true,
             },
@@ -2605,6 +2622,7 @@ mod tests {
                 snapshot: "models--thinkingmachines--Inkling-2-Small/snapshots/aac974122acd33ddb0d3e1f54433a9c5dd2249ce",
                 profile: |s| ModelProfile::new("thinkingmachines/Inkling-2-Small", ModelEncoding::Inkling(Arc::new(inkling2::InklingEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|end_message|>", "<|message_user|>", "<|message_model|>", "<|content_text|>"],
+                output_grammar: &["<|content_thinking|>", "<|content_text|>", "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2613,6 +2631,7 @@ mod tests {
                 snapshot: "models--tencent--Hy4-flash/snapshots/d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
                 profile: |s| ModelProfile::new("tencent/Hy4-flash", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(s).unwrap()))),
                 tokens: &["<｜hy_end:opensource｜>", "<｜hy_start:opensource｜>", "<｜hy_middle:opensource｜>", "<tool_calls:opensource>"],
+                output_grammar: &["<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "</tool_calls:opensource>", "<tool_call:opensource>", "</tool_call:opensource>", "<arg_key:opensource>", "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>"],
                 schema_grammar: false,
                 check_extra_part_keys: true,
             },
@@ -2621,6 +2640,7 @@ mod tests {
                 snapshot: "models--tencent--Hy4/snapshots/c10c0de5b6f850703fb0a90e65d1c32b558b9167",
                 profile: |s| ModelProfile::new("tencent/Hy4", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(s).unwrap()))),
                 tokens: &["<｜hy_end:opensource｜>", "<｜hy_start:opensource｜>", "<｜hy_middle:opensource｜>", "<tool_calls:opensource>"],
+                output_grammar: &["<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "</tool_calls:opensource>", "<tool_call:opensource>", "</tool_call:opensource>", "<arg_key:opensource>", "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>"],
                 schema_grammar: false,
                 check_extra_part_keys: true,
             },
@@ -2629,6 +2649,7 @@ mod tests {
                 snapshot: "models--baidu--ERNIE-5.5-Flash-Preview-BF16/snapshots/33a9925b17506c5ff57accac2b31a6520c951c4e",
                 profile: |s| ModelProfile::new("baidu/ERNIE-5.5-Flash-Preview-BF16", ModelEncoding::Ernie55Flash(Arc::new(ernie55_flash::ErnieEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|ernie:im_end|>", "<|ernie:im_start|>", "<ernie:tool_call>", "<ernie:tool_output>"],
+                output_grammar: &["<ernie:think>", "</ernie:think>", "<ernie:tool_call>", "</ernie:tool_call>"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2637,6 +2658,7 @@ mod tests {
                 snapshot: "models--inclusionAI--Ling-3.2-flash/snapshots/e3042e5f03c61d012b1574a0956bb03b16f464fc",
                 profile: |s| ModelProfile::new("inclusionAI/Ling-3.2-flash", ModelEncoding::Ling3(Arc::new(ling3::LingEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|role_end|>", "<|endoftext|>", "<role>", "<tool_call>"],
+                output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2645,6 +2667,7 @@ mod tests {
                 snapshot: "models--moonshotai--Kimi-K3/snapshots/f831ab66814297da540d832a5235f8e904f29d06",
                 profile: |s| ModelProfile::new("moonshotai/Kimi-K3", ModelEncoding::Kimi(Arc::new(kimi::KimiEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|end_of_msg|>", "<|open|>", "<|close|>", "<|sep|>"],
+                output_grammar: &[],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -2653,6 +2676,7 @@ mod tests {
                 snapshot: "models--Amazon-FMR--Ergo/snapshots/746d7568105afa62f08e88f7632cef007897e1be",
                 profile: |s| ModelProfile::new("Amazon-FMR/Ergo", ModelEncoding::Ergo(Arc::new(ergo::ErgoEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<ctrl100>", "<ctrl0>", "<ctrl3>", "<ctrl4>", "<eos>"],
+                output_grammar: &[],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -3011,16 +3035,40 @@ mod tests {
                 }
             }
 
-            // The first token for each profile is a turn boundary. Compare to
-            // the same template with ordinary history so real stops still count.
-            let history = |text: &str| {
-                let built = render(&profile, json!({"messages":[
-                    {"role":"user","content":"hi"},
-                    {"role":"assistant","content":text},
+            let history = |profile: &ModelProfile, assistant: Value| {
+                let built = render(profile, json!({"messages":[
+                    {"role":"user","content":"hi"}, assistant,
                     {"role":"user","content":"next"}
                 ]}));
-                tok.encode_prompt(&built.prompt, &built.literal_spans).unwrap()
+                let ids = tok.encode_prompt(&built.prompt, &built.literal_spans).unwrap();
+                (built.prompt, ids)
             };
+            let mut unshielded = profile.clone();
+            unshielded.literal_tokens = Arc::new(LiteralTokens::new([]));
+            let boundaries: Vec<_> = ids_map.iter().copied()
+                .filter(|(token, _)| !case.output_grammar.contains(token))
+                .collect();
+            let quoted = boundaries.iter().map(|(token, _)| *token).collect::<Vec<_>>().join(" ");
+            for field in ["content", "reasoning_content"] {
+                let mut assistant = json!({"role":"assistant","content":"answer","reasoning_content":"reason"});
+                let (_, baseline) = history(&profile, assistant.clone());
+                assistant[field] = json!(format!("x {quoted} y"));
+                let (_, replay) = history(&profile, assistant.clone());
+                for &(token, id) in &boundaries {
+                    assert_eq!(count_token(&replay, id), count_token(&baseline, id),
+                        "{}: assistant {field} injected {token}", case.name);
+                }
+                if !case.output_grammar.is_empty() {
+                    assistant[field] = json!(case.output_grammar.join(" "));
+                    assert_eq!(history(&profile, assistant.clone()), history(&unshielded, assistant),
+                        "{}: assistant {field} changed output grammar", case.name);
+                }
+            }
+            if case.name == "minimax" {
+                let inline = json!({"role":"assistant","content":"<mm:think>Think</mm:think>Answer"});
+                let explicit = json!({"role":"assistant","reasoning_content":"Think","content":"Answer"});
+                assert_eq!(history(&profile, inline), history(&unshielded, explicit));
+            }
             if case.name == "mistral" {
                 let marker = "[SYSTEM_PROMPT]";
                 let replay = render(&profile, json!({"messages":[
@@ -3036,13 +3084,6 @@ mod tests {
                     assert_eq!(count_token(&ids, tok.added_token_ids(&[token])[0]), 1, "{token}");
                 }
             }
-            let baseline = history("plain");
-            let quoted = history(&format!("x{primary}y"));
-            assert_eq!(
-                count_token(&quoted, ids_map[0].1),
-                count_token(&baseline, ids_map[0].1),
-                "{}: assistant content injected {primary}", case.name
-            );
         }
     }
 
