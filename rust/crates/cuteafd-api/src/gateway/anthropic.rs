@@ -120,16 +120,21 @@ async fn messages(
     // Catch an immediately available stream rejection without waiting for a
     // model token: a thinking pause must still receive message_start and pings.
     // Backend::start owns asynchronous HTTP/preflight failures.
-    let first = match stream.next().now_or_never() {
-        Some(Some(Ok(event))) => Some(event),
-        Some(Some(Err(error))) => return with_request_id(error.anthropic_response()),
-        Some(None) => {
-            return with_request_id(
-                GatewayError::upstream("backend stream ended without a stop reason")
-                    .anthropic_response(),
-            )
+    // Prompt usage known by now goes into message_start; a backend that only
+    // reports it later has it in message_delta.
+    let first = loop {
+        match stream.next().now_or_never() {
+            Some(Some(Ok(super::turn::TurnEvent::Usage { usage }))) => renderer.usage(usage),
+            Some(Some(Ok(event))) => break Some(event),
+            Some(Some(Err(error))) => return with_request_id(error.anthropic_response()),
+            Some(None) => {
+                return with_request_id(
+                    GatewayError::upstream("backend stream ended without a stop reason")
+                        .anthropic_response(),
+                )
+            }
+            None => break None,
         }
-        None => None,
     };
     let frames = async_stream::stream! {
         yield Ok::<_, Infallible>(sse(renderer.start()));

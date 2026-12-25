@@ -389,21 +389,56 @@ impl KvReserve {
     /// `draft` is its drafter's credit before admission (origin at its restored frontier).
     pub fn admit(&mut self, room: Room, demands: &[Demand<'_>], lease: &Lease, draft: Option<DraftDemand>,
         stalled: bool) -> Option<usize> {
+        let fits = if stalled { None } else { self.admissible(room, demands, lease, draft) };
+        if fits.is_none() { self.stats.admission_waits += 1; }
+        fits
+    }
+
+    /// [`KvReserve::admit`] without the stall rule and the statistics.
+    fn admissible(&self, room: Room, demands: &[Demand<'_>], lease: &Lease, draft: Option<DraftDemand>) -> Option<usize> {
         let pages = self.admission_pages(lease);
         let fresh = Demand { lease: *lease, held: 0, pages: &[], committed: lease.prompt, produced: 0,
             decoding: false, draft };
         let (need, draft_need) = self.charge(&room, &fresh, pages);
-        let fits = !stalled && room.fits(need, draft_need) && {
+        let fits = room.fits(need, draft_need) && {
             let mut after = room;
             after.take(need, draft_need);
             let admitted = Demand { held: pages, draft: draft.map(|d| DraftDemand { held: self.draft_held(&d, pages), ..d }),
                 ..fresh };
             self.safe(after, demands.iter().copied().chain([admitted]))
         };
-        if fits { Some(pages) } else {
-            self.stats.admission_waits += 1;
-            None
-        }
+        fits.then_some(pages)
+    }
+
+    /// The longest prompt an idle pool with `room` admits instead of the refused `lease`, with
+    /// the same maximum output (0: none).
+    ///
+    /// A longer prompt can need fewer pages: with a tail of at least half a chunk it reserves one
+    /// chunk, with a shorter tail its whole lifetime. Each extent alone grows with the prompt, so
+    /// up to `whole` every prompt is admitted and past `chunk` none is. In between it depends on
+    /// the tail, which repeats with every page and, close to `limit`, grows as the prompt shrinks:
+    /// if any prompt there is admitted, one is within one and a half chunks and a page of `chunk`.
+    pub fn largest_prompt(&self, room: Room, lease: &Lease, output: usize, limit: usize, draft: Option<DraftDemand>) -> usize {
+        let shorter = |prompt| self.lease(prompt, output, lease.step, limit).ok();
+        let last = |rows: &dyn Fn(&Lease) -> usize| {
+            let (mut fits, mut refused) = (0, lease.prompt);
+            while refused - fits > 1 {
+                let prompt = fits + (refused - fits) / 2;
+                let held = shorter(prompt).is_some_and(|lease| {
+                    let fresh = Demand { lease, held: 0, pages: &[], committed: prompt, produced: 0, decoding: false, draft };
+                    let (need, draft) = self.charge(&room, &fresh, self.pages_for(rows(&lease)));
+                    room.fits(need, draft)
+                });
+                if held { fits = prompt } else { refused = prompt }
+            }
+            fits
+        };
+        let whole = last(&|lease| lease.lifetime);
+        let chunk = last(&|lease| ((lease.prompt.saturating_add(self.config.chunk)) / self.page_rows * self.page_rows)
+            .min(lease.lifetime).max(lease.allowance).max(lease.round_rows(lease.prompt)));
+        (whole + 1..=chunk).rev().take(self.config.chunk.saturating_add(self.page_rows).saturating_mul(2))
+            .find(|&prompt| shorter(prompt).is_some_and(|lease| self.admissible(room, &[], &lease, draft).is_some()))
+            .unwrap_or(whole)
     }
 
     /// The grant for candidate `d` against `room` and the other requests: the next chunk, else

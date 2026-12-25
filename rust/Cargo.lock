@@ -686,6 +686,7 @@ dependencies = [
  "futures",
  "hmac",
  "http-body",
+ "httpdate",
  "image",
  "indexmap",
  "jiter",

@@ -25,7 +25,7 @@ impl Prepared {
                 &prompt,
                 std::mem::take(&mut job.images),
                 limits.context() as usize,
-            ).map_err(|error| cuteafd_api::openai::NativeFailure::BadRequest(format!("{error:#}")))?;
+            ).map_err(cuteafd_api::openai::NativeFailure::bad_request)?;
             (expanded.tokens, expanded.images)
         };
         if let Some(from) = super::super::scoring_frontier(&job.probe, prompt.len()) {
@@ -37,7 +37,7 @@ impl Prepared {
         // An oversized prompt is the client's fault, not the replica's: report it
         // as a bad request so the gateway does not mark this replica down.
         job.max_tokens = limits.output_for_prompt(prompt.len(), job.max_tokens)
-            .map_err(|error| cuteafd_api::openai::NativeFailure::BadRequest(format!("{error:#}")))?;
+            .map_err(cuteafd_api::openai::NativeFailure::bad_request)?;
         Ok(Self {
             job,
             prompt,
@@ -295,7 +295,8 @@ mod tests {
 
     // Exercise the same request-local handoff/continue boundary as the scheduler,
     // without constructing CUDA state. A rejected request must not hide its successor.
-    fn reject_then_admit(bad: NativeRequest, limits: cuteafd_api::openai::NativeLimits) {
+    fn reject_then_admit(bad: NativeRequest, limits: cuteafd_api::openai::NativeLimits)
+        -> cuteafd_api::openai::NativeFailure {
         let (events, mut output) = mpsc::unbounded_channel();
         let jobs = [bad, with_ids(vec![1])];
         let mut admitted = 0;
@@ -307,27 +308,51 @@ mod tests {
             admitted += 1;
         }
         assert_eq!(admitted, 1, "admission must continue after rejecting a client request");
-        assert!(matches!(output.try_recv().unwrap(), Err(cuteafd_api::openai::NativeFailure::BadRequest(_))));
+        let failure = output.try_recv().unwrap().unwrap_err();
         assert!(output.try_recv().is_err(), "reject only the bad request");
+        failure
+    }
+
+    fn assert_too_long(failure: cuteafd_api::openai::NativeFailure, tokens: usize, maximum: usize) {
+        let cuteafd_api::openai::NativeFailure::PromptTooLong(long) = failure else { panic!("{failure:?}") };
+        assert_eq!((long.tokens, long.maximum), (tokens, maximum));
+        // A pool smaller than the context lowers it further.
+        assert_eq!(long.within(maximum - 1).maximum, maximum - 2);
     }
 
     #[test]
     fn oversized_prompt_is_reported_as_a_bad_request() {
-        reject_then_admit(with_ids(vec![1; 8]), cuteafd_api::openai::NativeLimits::new(8, 4).unwrap());
+        let limits = cuteafd_api::openai::NativeLimits::new(8, 4).unwrap();
+        for tokens in [8, 9] {
+            assert_too_long(reject_then_admit(with_ids(vec![1; tokens]), limits), tokens, 7);
+        }
+        assert!(Prepared::new(with_ids(vec![1; 7]), std::path::Path::new("/unused-probe-snapshot"), limits).is_ok());
     }
 
     #[test]
     fn malformed_image_prompt_is_a_bad_request_and_next_request_survives() {
         let mut job = with_ids(vec![1]); // No placeholder for the supplied image.
         job.images.push(cuteafd_loader_io::V41Image::from_rgb(1, 1, &[0, 0, 0]).unwrap());
-        reject_then_admit(job, cuteafd_api::openai::NativeLimits::new(1024, 4).unwrap());
+        let failure = reject_then_admit(job, cuteafd_api::openai::NativeLimits::new(1024, 4).unwrap());
+        assert!(matches!(failure, cuteafd_api::openai::NativeFailure::BadRequest(_)), "{failure:?}");
     }
 
     #[test]
     fn expanded_image_over_context_is_a_bad_request_and_next_request_survives() {
-        let mut job = with_ids(vec![cuteafd_loader_io::V41_IMAGE_TOKEN_ID]);
-        job.images.push(cuteafd_loader_io::V41Image::from_rgb(1, 1, &[0, 0, 0]).unwrap());
-        reject_then_admit(job, cuteafd_api::openai::NativeLimits::new(8, 4).unwrap());
+        let image = || cuteafd_loader_io::V41Image::from_rgb(1, 1, &[0, 0, 0]).unwrap();
+        let rows = image().grid().tokens();
+        let job = || {
+            let mut job = with_ids(vec![cuteafd_loader_io::V41_IMAGE_TOKEN_ID]);
+            job.images.push(image());
+            job
+        };
+        // One token too many fails in expansion, a full context at the output check: the same maximum.
+        for context in [rows - 1, rows] {
+            let limits = cuteafd_api::openai::NativeLimits::new(context as u32, 4).unwrap();
+            assert_too_long(reject_then_admit(job(), limits), rows, context - 1);
+        }
+        let limits = cuteafd_api::openai::NativeLimits::new(rows as u32 + 1, 4).unwrap();
+        assert!(Prepared::new(job(), std::path::Path::new("/unused-probe-snapshot"), limits).is_ok());
     }
 
     #[test]

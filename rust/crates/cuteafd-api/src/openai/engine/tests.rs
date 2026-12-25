@@ -5,7 +5,7 @@
 //! protocol; dropping a gateway stream cancels the engine request.
 use super::*;
 use crate::openai::{chat::{glm5, qwen4}, router_for_model, ConsoleHub, GatewayMount, InferenceChunk, InferenceFinishReason,
-    NativeRequest, PromptUsage};
+    NativeFailure, NativeRequest, PromptUsage};
 use axum::body::Body;
 use std::sync::Mutex;
 use tokio::sync::mpsc;
@@ -399,7 +399,7 @@ async fn stop_reasons_map_from_engine_finish() {
     assert_eq!(message["stop_reason"], "stop_sequence", "{text}");
     assert_eq!(message["stop_sequence"], "STOP");
     assert_eq!(message["content"][0]["text"], "alpha", "the chat parser's text before the stop string");
-    assert_eq!(message["usage"]["input_tokens"].as_u64().unwrap() + message["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0), 11);
+    assert_eq!((&message["usage"]["input_tokens"], &message["usage"]["cache_read_input_tokens"]), (&json!(8), &json!(3)));
 }
 
 #[tokio::test]
@@ -2214,4 +2214,88 @@ async fn messages_and_responses_forward_ignore_eos_and_min_tokens_to_native_engi
     let _ = axum::body::to_bytes(ok_text_resp.into_body(), 1 << 20).await.unwrap();
 
     assert_eq!(*seen.lock().unwrap(), vec![(true, 10), (true, 12), (true, 6)]);
+}
+
+/// A served model whose engine refuses every request with `failure`.
+fn refusing(failure: NativeFailure) -> axum::Router {
+    let mut profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
+    profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(profile.id.clone()),
+        snapshot: None, search: None, gate: None, origins: Default::default() }));
+    let (tx, mut rx) = mpsc::channel::<NativeRequest>(4);
+    tokio::spawn(async move {
+        while let Some(job) = rx.recv().await { let _ = job.events.send(Err(failure.clone())); }
+    });
+    router_for_model(tx, NativeLimits::default(), Arc::new(Mutex::new(Value::Null)),
+        std::time::Duration::from_secs(5), ConsoleHub::disabled(), profile)
+}
+
+async fn answer(app: &axum::Router, path: &str, body: Value) -> (u16, Option<String>, Value) {
+    let request = axum::http::Request::post(path).header("content-type", "application/json")
+        .body(Body::from(body.to_string())).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let retry = response.headers().get("retry-after").map(|v| v.to_str().unwrap().to_owned());
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, retry, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn engine_refusals_keep_each_protocols_wording_and_retry_hint() {
+    let own = "prompt of 9000 tokens is outside 1..8192";
+    let chat = json!({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"x"}]});
+    for stream in [false, true] {
+        let mut chat = chat.clone();
+        chat["stream"] = json!(stream);
+        let responses = json!({"model":"m","input":"x","stream":stream});
+        let app = refusing(NativeFailure::prompt_outside(9000, 8192));
+        let (status, retry, body) = answer(&app, "/v1/messages", chat.clone()).await;
+        assert_eq!((status, retry), (400, None));
+        assert_eq!(body["error"], json!({"type":"invalid_request_error","message":"prompt is too long: 9000 tokens > 8191 maximum"}));
+        for (path, body) in [("/v1/chat/completions", &chat), ("/v1/responses", &responses)] {
+            let (status, _, body) = answer(&app, path, body.clone()).await;
+            assert_eq!((status, body["error"]["message"].as_str()), (400, Some(own)), "{path}");
+        }
+        let app = refusing(NativeFailure::Retry("no decode lane".into()));
+        for (path, body) in [("/v1/messages", &chat), ("/v1/chat/completions", &chat), ("/v1/responses", &responses)] {
+            let (status, retry, _) = answer(&app, path, body.clone()).await;
+            assert_eq!((status, retry.as_deref()), (429, Some("1")), "{path}");
+        }
+    }
+    // An empty prompt is refused by the same check, but is not too long.
+    let (status, _, body) = answer(&refusing(NativeFailure::prompt_outside(0, 8192)), "/v1/messages", chat).await;
+    assert_eq!((status, body["error"]["message"].as_str()), (400, Some("prompt of 0 tokens is outside 1..8192")));
+}
+
+#[test]
+fn an_oversized_prompt_keeps_its_numbers_through_error_layers() {
+    use cuteafd_loader_io::media::MediaError;
+    let long = || cuteafd_core::PromptTooLong::new(900, 800, "expanded prompt exceeds context limit");
+    for (error, text) in [
+        (anyhow::Error::new(long()), "expanded prompt exceeds context limit"),
+        (anyhow::Error::new(MediaError::TooLong(long())).context("image 1"),
+            "image 1: invalid image: expanded prompt exceeds context limit"),
+        (NativeLimits::new(801, 4).unwrap().output_for_prompt(900, 4).unwrap_err(),
+            "native prompt must contain 1..801 tokens to leave room for output"),
+    ] {
+        let NativeFailure::PromptTooLong(long) = NativeFailure::bad_request(error) else { panic!("{text}") };
+        assert_eq!((long.tokens, long.maximum, long.to_string().as_str()), (900, 800, text));
+    }
+    assert!(matches!(NativeFailure::bad_request(anyhow::anyhow!("bad image")), NativeFailure::BadRequest(m) if m == "bad image"));
+}
+
+#[tokio::test]
+async fn messages_split_engine_prompt_usage_by_cache_from_the_first_event() {
+    let profile = ModelProfile::new("test-qwen", ModelEncoding::Qwen(Arc::new(qwen4::fixtures::encoding())));
+    let (app, _) = serve(profile, None, vec!["hi", "hi"], false);
+    let mut body = json!({"model":"m","messages":[{"role":"user","content":"x"}],"max_tokens":8,"stream":true});
+    let fresh_and_cached = |usage: &Value| (usage["input_tokens"].as_u64(), usage["cache_read_input_tokens"].as_u64());
+    let (_, text) = post(&app, "/v1/messages", body.clone()).await;
+    let events = sse_events(&text);
+    assert_eq!(events[0]["type"], "message_start");
+    assert_eq!(fresh_and_cached(&events[0]["message"]["usage"]), (Some(8), Some(3)));
+    let last = events.iter().find(|e| e["type"] == "message_delta").unwrap();
+    assert_eq!(fresh_and_cached(&last["usage"]), (Some(8), Some(3)));
+    body["stream"] = json!(false);
+    let (_, text) = post(&app, "/v1/messages", body).await;
+    assert_eq!(fresh_and_cached(&serde_json::from_str::<Value>(&text).unwrap()["usage"]), (Some(8), Some(3)));
 }

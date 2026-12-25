@@ -360,13 +360,19 @@ pub use limits::{NativeLimits, DEFAULT_MAX_OUTPUT_TOKENS, MAX_CONTEXT_TOKENS};
 #[derive(Debug, Clone)]
 pub enum NativeFailure {
     BadRequest(String),
+    /// The prompt does not fit the context or the KV pool: a bad request that
+    /// keeps its numbers for protocols that report them.
+    PromptTooLong(cuteafd_core::PromptTooLong),
     Unavailable(String),
     Retry(String),
     Worker(String),
 }
 impl std::fmt::Display for NativeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::BadRequest(message) | Self::Unavailable(message) | Self::Retry(message) | Self::Worker(message) => f.write_str(message) }
+        match self {
+            Self::BadRequest(message) | Self::Unavailable(message) | Self::Retry(message) | Self::Worker(message) => f.write_str(message),
+            Self::PromptTooLong(error) => error.fmt(f),
+        }
     }
 }
 impl std::error::Error for NativeFailure {}
@@ -374,6 +380,7 @@ impl NativeFailure {
     fn rejection(self) -> Rejection {
         match self {
             Self::BadRequest(message) => Rejection::bad(message),
+            Self::PromptTooLong(error) => Rejection { too_long: Some((error.tokens, error.maximum)), ..Rejection::bad(error) },
             Self::Unavailable(message) => Rejection::unavailable(message).retry(),
             Self::Retry(message) => Rejection::new(StatusCode::TOO_MANY_REQUESTS, message).retry(),
             Self::Worker(message) => Rejection::new(StatusCode::INTERNAL_SERVER_ERROR, message),
@@ -390,6 +397,36 @@ impl NativeFailure {
             }
         }
         self.rejection()
+    }
+    /// A prompt outside `1..max_context` tokens.
+    pub fn prompt_outside(tokens: usize, max_context: usize) -> Self {
+        let detail = format!("prompt of {tokens} tokens is outside 1..{max_context}");
+        if tokens == 0 { return Self::BadRequest(detail); }
+        Self::prompt_too_long(tokens, max_context.saturating_sub(1), detail)
+    }
+    /// A prompt longer than the `maximum` that fits, refused with the check's own text.
+    pub fn prompt_too_long(tokens: usize, maximum: usize, detail: impl Into<String>) -> Self {
+        Self::PromptTooLong(cuteafd_core::PromptTooLong::new(tokens, maximum, detail))
+    }
+    /// An oversized prompt's maximum also respects the `rows` one sequence may hold.
+    pub fn within(self, rows: usize) -> Self {
+        match self {
+            Self::PromptTooLong(error) => Self::PromptTooLong(error.within(rows)),
+            other => other,
+        }
+    }
+    /// A refusal the client caused, keeping an oversized prompt's numbers.
+    pub fn bad_request(error: anyhow::Error) -> Self {
+        let detail = format!("{error:#}");
+        let long = error.chain().find_map(|cause| cause.downcast_ref::<cuteafd_core::PromptTooLong>()
+            .or_else(|| match cause.downcast_ref::<cuteafd_loader_io::media::MediaError>() {
+                Some(cuteafd_loader_io::media::MediaError::TooLong(long)) => Some(long),
+                _ => None,
+            }));
+        match long {
+            Some(long) => Self::PromptTooLong(long.clone().with_detail(detail)),
+            None => Self::BadRequest(detail),
+        }
     }
     fn sse_error(self) -> String {
         if matches!(self, Self::Retry(_)) {
@@ -916,14 +953,16 @@ pub(crate) struct Rejection {
     pub status: StatusCode,
     pub message: String,
     /// Clients may retry after a second (queue full, engine busy).
-    retry: bool,
+    pub retry: bool,
+    /// An oversized prompt's tokens and the longest prompt accepted.
+    pub too_long: Option<(usize, usize)>,
     /// The OpenAI strict-schema rejection keeps its own response shape.
     response: Option<Response>,
 }
 
 impl Rejection {
     fn new(status: StatusCode, message: impl ToString) -> Self {
-        Self { status, message: message.to_string(), retry: false, response: None }
+        Self { status, message: message.to_string(), retry: false, too_long: None, response: None }
     }
     fn retry(mut self) -> Self { self.retry = true; self }
     fn bad(message: impl ToString) -> Self { Self::new(StatusCode::BAD_REQUEST, message) }
@@ -943,6 +982,7 @@ impl Rejection {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: reason.clone(),
             retry: false,
+            too_long: None,
             response: Some(health::unavailable(reason)),
         }
     }
@@ -1020,7 +1060,7 @@ fn build_with_receipt(profile: &ModelProfile, limits: NativeLimits, headers: &ax
     }
     if matches!(profile.encoding, ModelEncoding::MiniMax(_)) {
         minimax::vision::validate_policy(&body).map_err(|message| Rejection {
-            status:StatusCode::BAD_REQUEST,message:message.clone(),retry:false,
+            status:StatusCode::BAD_REQUEST,message:message.clone(),retry:false,too_long:None,
             response:Some((StatusCode::BAD_REQUEST,Json(json!({"error":{
                 "message":message,"type":"invalid_request_error","param":"max_pixels"}}))).into_response()),
         })?;
@@ -1173,7 +1213,7 @@ fn build_shielded(
                             "response_format.json_schema.schema",
                         ) {
                             let message = rejection.message.clone();
-                            return Err(Rejection { status: rejection.status, message, retry: false, response: Some(rejection.into_response()) });
+                            return Err(Rejection { status: rejection.status, message, retry: false, too_long: None, response: Some(rejection.into_response()) });
                         }
                     }
                 }
@@ -1839,6 +1879,8 @@ pub(crate) struct Running {
     prefix_cache_source: PrefixCacheSource,
     finish_detail: FinishDetail,
     usage: Option<crate::usage::UsageHandle>,
+    /// The engine's prompt accounting at admission, before any output.
+    pub(crate) prompt_usage: Option<PromptUsage>,
     /// The prompt usage and matched client stop string, observed as the
     /// generator sees them.
     pub(crate) tap: Arc<Mutex<Tap>>,
@@ -1955,6 +1997,10 @@ impl Submitter {
                 ));
             }
         };
+        let prompt_usage = match &first {
+            InferenceChunk::Ready { prompt_usage, .. } => Some(*prompt_usage),
+            _ => None,
+        };
         // Never let a failed/disconnected backend be converted to a successful EOF.
         let failure = Arc::new(Mutex::new(None::<NativeFailure>));
         let input_failure = failure.clone();
@@ -2017,7 +2063,7 @@ impl Submitter {
                 }
             }
         };
-        Ok(Running { prefix_cache_source, finish_detail, usage: response_usage, chunks: Box::pin(chunks), failure, recorded_health: self.recorded_health.clone(), image_tokens, audio_tokens, tap, streaming, include_usage, id, model })
+        Ok(Running { prefix_cache_source, finish_detail, usage: response_usage, chunks: Box::pin(chunks), failure, recorded_health: self.recorded_health.clone(), image_tokens, audio_tokens, prompt_usage, tap, streaming, include_usage, id, model })
     }
 }
 

@@ -93,6 +93,16 @@ impl State {
         self.terminal = true;
         Ok(events)
     }
+    /// Prompt counts of a Messages `usage`. A count it leaves out keeps its last value.
+    fn prompt_usage(&mut self, usage: &Value) {
+        let last = self.usage;
+        let fresh = number(usage, "input_tokens").unwrap_or_else(|| last.input_tokens
+            .saturating_sub(last.cached_input_tokens).saturating_sub(last.cache_creation_input_tokens));
+        self.usage.cached_input_tokens = number(usage, "cache_read_input_tokens").unwrap_or(last.cached_input_tokens);
+        self.usage.cache_creation_input_tokens = number(usage, "cache_creation_input_tokens").unwrap_or(last.cache_creation_input_tokens);
+        self.usage.input_tokens = fresh.saturating_add(self.usage.cached_input_tokens)
+            .saturating_add(self.usage.cache_creation_input_tokens);
+    }
     fn parse(&mut self, frame: &str, flavor: Flavor) -> Result<Vec<TurnEvent>, GatewayError> {
         if frame == "[DONE]" { return self.finish(); }
         let value: Value = serde_json::from_str(frame).map_err(|_| GatewayError::upstream("invalid upstream SSE JSON"))?;
@@ -131,10 +141,7 @@ impl State {
             Flavor::Anthropic => match value["type"].as_str().unwrap_or_default() {
                 "message_start" => {
                     let usage = &value["message"]["usage"];
-                    self.usage.input_tokens = number(usage, "input_tokens").unwrap_or(0);
-                    self.usage.cached_input_tokens = number(usage, "cache_read_input_tokens").unwrap_or(0);
-                    self.usage.cache_creation_input_tokens = number(usage, "cache_creation_input_tokens").unwrap_or(0);
-                    self.usage.input_tokens = self.usage.input_tokens.saturating_add(self.usage.cached_input_tokens).saturating_add(self.usage.cache_creation_input_tokens);
+                    self.prompt_usage(usage);
                     self.usage.output_tokens = number(usage, "output_tokens").unwrap_or(0);
                     events.push(TurnEvent::Usage { usage: self.usage });
                 }
@@ -171,7 +178,9 @@ impl State {
                 }
                 "content_block_stop" => { let index = block_index(&value)?; if self.calls.contains_key(&index) { events.extend(self.end_call(index)?); } }
                 "message_delta" => {
+                    self.prompt_usage(&value["usage"]);
                     if let Some(n) = number(&value["usage"],"output_tokens") { self.usage.output_tokens = n; }
+                    if let Some(n) = number(&value["usage"]["output_tokens_details"],"thinking_tokens") { self.usage.reasoning_tokens = n; }
                     events.push(TurnEvent::Usage { usage: self.usage });
                     if let Some(reason) = value["delta"]["stop_reason"].as_str() {
                         self.stop = Some(stop(reason, value["delta"]["stop_sequence"].as_str().map(str::to_string))?);

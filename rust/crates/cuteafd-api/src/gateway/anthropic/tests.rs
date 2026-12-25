@@ -156,6 +156,7 @@ fn fold(events: &[Value]) -> Value {
             "message_delta" => {
                 message["stop_reason"] = event["delta"]["stop_reason"].clone();
                 message["stop_sequence"] = event["delta"]["stop_sequence"].clone();
+                message["stop_details"] = event["delta"]["stop_details"].clone();
                 message["usage"]
                     .as_object_mut()
                     .unwrap()
@@ -270,11 +271,246 @@ async fn stop_reasons_and_last_usage_win() {
         let result: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(result["stop_reason"], name);
         assert_eq!(result["stop_sequence"], json!(sequence));
+        let details = match name {
+            "refusal" => json!({"type":"refusal","category":null,"explanation":null}),
+            _ => Value::Null,
+        };
+        assert!(result.as_object().unwrap().contains_key("stop_details"));
+        assert_eq!(result["stop_details"], details);
         assert_eq!(result["usage"]["output_tokens"], 5);
         let (_, _, body) = wire(app, request(prompt(true))).await;
         let events = frames(&body);
         assert_eq!(events[events.len() - 2]["delta"]["stop_reason"], name);
+        assert_eq!(events[events.len() - 2]["delta"]["stop_details"], details);
     }
+}
+
+fn usage_event(input: u32, cached: u32, created: u32, output: u32, reasoning: u32) -> TurnEvent {
+    TurnEvent::Usage {
+        usage: Usage {
+            input_tokens: input,
+            cached_input_tokens: cached,
+            cache_creation_input_tokens: created,
+            output_tokens: output,
+            reasoning_tokens: reasoning,
+            ..Default::default()
+        },
+    }
+}
+fn split(usage: &Value) -> [u64; 5] {
+    [
+        &usage["input_tokens"],
+        &usage["cache_read_input_tokens"],
+        &usage["cache_creation_input_tokens"],
+        &usage["output_tokens"],
+        &usage["output_tokens_details"]["thinking_tokens"],
+    ]
+    .map(|n| n.as_u64().unwrap())
+}
+
+#[tokio::test]
+async fn message_start_reports_prompt_usage_split_by_cache() {
+    let script = vec![
+        usage_event(100, 80, 5, 0, 0),
+        text("hi"),
+        usage_event(100, 80, 5, 9, 6),
+        done(StopReason::EndTurn),
+    ];
+    let (app, _) = router(vec![script.clone(), script]);
+    let (_, _, body) = wire(app.clone(), request(prompt(true))).await;
+    let events = frames(&body);
+    assert_eq!(kinds(&events)[..3], ["message_start", "ping", "content_block_start"]);
+    assert_eq!(split(&events[0]["message"]["usage"]), [15, 80, 5, 0, 0]);
+    assert_eq!(split(&events[events.len() - 2]["usage"]), [15, 80, 5, 9, 6]);
+    let (_, _, body) = wire(app, request(prompt(false))).await;
+    let message: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(split(&message["usage"]), [15, 80, 5, 9, 6]);
+
+    // A backend that counts the prompt only at the end: the start does not wait
+    // for it, and message_delta corrects it.
+    let (app, _) = router(vec![vec![
+        text("hi"),
+        usage_event(100, 80, 0, 1, 0),
+        done(StopReason::EndTurn),
+    ]]);
+    let (_, _, body) = wire(app, request(prompt(true))).await;
+    let events = frames(&body);
+    assert_eq!(split(&events[0]["message"]["usage"]), [0, 0, 0, 0, 0]);
+    assert_eq!(split(&events[events.len() - 2]["usage"]), [20, 80, 0, 1, 0]);
+}
+
+#[tokio::test]
+async fn aborted_turns_are_errors_in_both_modes() {
+    let open_tool = vec![
+        TurnEvent::ToolCallStart {
+            index: 0,
+            id: "a".into(),
+            name: "f".into(),
+        },
+        TurnEvent::ToolCallDelta {
+            index: 0,
+            arguments: "{\"x\":1}".into(),
+        },
+    ];
+    for partial in [vec![text("half an ans")], open_tool] {
+        let mut script = partial;
+        script.push(done(StopReason::Cancelled));
+        let (app, _) = router(vec![script.clone(), script]);
+        let (status, _, body) = wire(app.clone(), request(prompt(false))).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["error"]["type"], "api_error");
+        let (_, _, body) = wire(app, request(prompt(true))).await;
+        let events = frames(&body);
+        assert_eq!(events.last().unwrap()["error"]["type"], "api_error");
+        assert!(!kinds(&events).contains(&"message_delta"));
+        assert!(!kinds(&events).contains(&"message_stop"));
+    }
+}
+
+#[tokio::test]
+async fn refusals_carry_retry_after_and_the_overflow_wording() {
+    let mut busy = GatewayError::new(gateway::ErrorKind::RateLimited, "queue full");
+    busy.retry_after = Some("1".parse().unwrap());
+    let mut long = GatewayError::invalid("prompt of 9000 tokens is outside 1..8192");
+    long.too_long = Some((9000, 8191));
+    for (error, status, retry, kind, message) in [
+        (busy, 429, Some("1"), "rate_limit_error", "queue full"),
+        (
+            long,
+            400,
+            None,
+            "invalid_request_error",
+            "prompt is too long: 9000 tokens > 8191 maximum",
+        ),
+    ] {
+        for stream in [false, true] {
+            let (app, backend) = router(vec![]);
+            backend
+                .scripts
+                .lock()
+                .unwrap()
+                .push(vec![Err(error.clone())]);
+            let (got, headers, body) = wire(app, request(prompt(stream))).await;
+            assert_eq!(got.as_u16(), status);
+            assert_eq!(
+                headers.get("retry-after").map(|v| v.to_str().unwrap()),
+                retry
+            );
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"]["type"], kind);
+            assert_eq!(body["error"]["message"], message);
+        }
+    }
+}
+
+#[test]
+fn null_optional_fields_are_absent_fields() {
+    let mut value = prompt(false);
+    for key in [
+        "system", "tools", "tool_choice", "thinking", "output_config", "output_format", "effort",
+        "stop_sequences", "temperature", "top_p", "top_k", "ignore_eos", "min_tokens", "stream",
+    ] {
+        value[key] = Value::Null;
+    }
+    let (turn, streaming) = super::request::parse(&value, true).unwrap();
+    let (bare, _) = super::request::parse(&prompt(false), true).unwrap();
+    assert!(!streaming);
+    assert_eq!(format!("{turn:?}"), format!("{bare:?}"));
+
+    let mut value = prompt(false);
+    value["tools"] = json!([
+        {"type":null,"name":"f","description":null,"input_schema":{"type":"object"},"strict":null},
+        {"type":"web_search_20250305","name":"web_search","max_uses":null,"allowed_domains":null,"blocked_domains":null,"user_location":null}]);
+    value["messages"] = json!([
+        {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"f","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":null,"is_error":null}]}]);
+    value["output_config"] = json!({"effort":null,"format":null});
+    let (turn, _) = super::request::parse(&value, true).unwrap();
+    assert_eq!(turn.tools[0].description, None);
+    assert_eq!(turn.hosted.web_search.unwrap().user_location, None);
+    assert_eq!(turn.response_format, None);
+    assert!(
+        matches!(&turn.items[1], Item::ToolResult { content, is_error: false, .. } if content.is_empty())
+    );
+    value["max_tokens"] = Value::Null;
+    assert!(super::request::parse(&value, true).is_err());
+}
+
+#[test]
+fn mid_conversation_tool_changes_apply_in_order() {
+    let tool = |name: &str, description: &str| json!({"name":name,"description":description,"input_schema":{"type":"object"}});
+    let offered = |blocks: Value| {
+        let mut value = prompt(false);
+        value["tools"] = json!([tool("a", "one"), tool("b", "one"), {"type":"web_search_20250305","name":"web_search"}]);
+        value["messages"] = json!([{"role":"user","content":"hi"},{"role":"system","content":blocks}]);
+        super::request::parse(&value, true).map(|(turn, _)| {
+            assert_eq!(turn.items.len(), 1, "a tool change is not conversation text");
+            let mut names: Vec<String> = turn
+                .tools
+                .iter()
+                .map(|t| format!("{}:{}", t.name, t.description.as_deref().unwrap()))
+                .collect();
+            names.extend(turn.hosted.web_search.map(|search| search.name));
+            names.join(" ")
+        })
+    };
+    let by_name = |kind: &str, name: &str| json!({"type":kind,"tool":{"type":"tool_reference","name":name}});
+    let define = |definition: Value| json!({"type":"tool_addition","tool":{"type":"tool_definition","definition":definition}});
+    for (blocks, expected) in [
+        (json!([by_name("tool_addition", "a")]), "a:one b:one web_search"),
+        (json!([by_name("tool_removal", "a")]), "b:one web_search"),
+        (json!([by_name("tool_removal", "a"), by_name("tool_addition", "a")]), "a:one b:one web_search"),
+        (json!([by_name("tool_removal", "web_search")]), "a:one b:one"),
+        (json!([define(tool("c", "new"))]), "a:one b:one c:new web_search"),
+        (json!([define(tool("a", "two"))]), "a:two b:one web_search"),
+        (json!([define(tool("c", "new")), define(tool("c", "new")), by_name("tool_removal", "b")]), "a:one c:new web_search"),
+        (json!([define(json!({"type":"web_search_20250305","name":"web_search"}))]), "a:one b:one web_search"),
+        (json!([by_name("tool_removal", "web_search"), define(json!({"type":"web_search_20260209","name":"search_b"}))]), "a:one b:one search_b"),
+        (json!([by_name("tool_removal", "web_search"), by_name("tool_removal", "web_search"), by_name("tool_addition", "web_search")]), "a:one b:one web_search"),
+        (json!([by_name("tool_removal", "web_search"), define(json!({"type":"web_search_20260209","name":"search_b"})),
+            by_name("tool_removal", "search_b"), by_name("tool_addition", "web_search")]), "a:one b:one web_search"),
+    ] {
+        assert_eq!(offered(blocks.clone()).unwrap(), expected, "{blocks}");
+    }
+    for blocks in [
+        json!([by_name("tool_addition", "missing")]),
+        json!([define(json!({"type":"web_search_20260209","name":"search_b"}))]),
+        json!([{"type":"tool_addition","tool":{"type":"mcp_toolset_reference","server_name":"s"}}]),
+    ] {
+        assert_eq!(offered(blocks).unwrap_err().status(), 400);
+    }
+}
+
+#[test]
+fn unreadable_documents_become_a_note_instead_of_an_error() {
+    let pdf = json!({"type":"document","title":"plan.pdf","source":{"type":"base64","media_type":"application/pdf","data":"cGRm"}});
+    let link = json!({"type":"document","source":{"type":"url","url":"https://example.com/a.pdf"}});
+    let mut value = prompt(false);
+    value["messages"] = json!([
+        {"role":"user","content":[{"type":"text","text":"read it"}, pdf, link]},
+        {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Read","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[pdf]}]}]);
+    let (turn, _) = super::request::parse(&value, true).unwrap();
+    let notes = |content: &[Part]| -> Vec<String> {
+        content
+            .iter()
+            .map(|part| match part {
+                Part::Text { text } => text.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let (Item::Message { content: user, .. }, Item::ToolResult { content: result, .. }) =
+        (&turn.items[0], &turn.items[2])
+    else {
+        panic!("{:?}", turn.items)
+    };
+    let user = notes(user);
+    assert_eq!(user[0], "read it");
+    assert!(user[1].starts_with("[Document \"plan.pdf\" (application/pdf): not readable."));
+    assert!(user[2].starts_with("[Document: not readable."));
+    assert_eq!(notes(result), [user[1].clone()]);
 }
 
 #[test]
@@ -308,9 +544,6 @@ fn all_request_blocks_and_controls() {
     assert_eq!(turn.sampling.top_k, Some(20));
     assert_eq!(turn.tool_choice, ToolChoice::Named { name: "fn".into() });
     assert!(turn.tools[0].strict);
-    assert!(
-        matches!(&turn.items[0], Item::Message { content, .. } if content.iter().any(|p| matches!(p, Part::File { .. })))
-    );
     assert!(
         matches!(&turn.items[5], Item::ServerToolResult { output, .. } if output["results"][0]["content"] == "snippet")
     );
@@ -463,11 +696,10 @@ async fn truncated_tools_preserve_max_tokens_and_partial_object() {
 }
 
 #[tokio::test]
-async fn refused_or_cancelled_open_tools_are_not_runnable() {
+async fn refused_open_tools_are_not_runnable() {
     for (stop, expected) in [
         (StopReason::Refusal, "refusal"),
         (StopReason::ContentFilter, "refusal"),
-        (StopReason::Cancelled, "max_tokens"),
     ] {
         let script = vec![
             TurnEvent::ToolCallStart {
