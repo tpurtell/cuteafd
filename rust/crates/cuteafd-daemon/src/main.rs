@@ -1139,7 +1139,29 @@ mod media_defaults_tests {
                 src.contains("process_paired_turn") && src.contains("SchedulerMedia::new("),
                 "{rel} must wire process_paired_turn() via SchedulerMedia"
             );
+            // Review #4813 #4: GLM, GLM Flash, and MiMo must not skip attaching
+            // `process_paired_turn` on 1-card P2P fallback (`engine.ranks() == 1`).
+            assert!(
+                !src.contains("(engine.ranks() > 1)\n            .then(crate::shared::gpu_turn::process_paired_turn)"),
+                "{rel} must attach process_paired_turn even on 1-card P2P fallback"
+            );
+            // Review #4813 #1: top-of-loop offer() must be gated on idle / no active
+            // decode requests so active decode steps offer the turn once, not twice.
+            let code = src.split("\n#[cfg(test)]").next().unwrap_or(&src);
+            assert!(
+                !code.contains("loop {\n        offer()?;")
+                    && !code.contains("loop {\n        engine.require_live()?;\n        offer()?;")
+                    && !code.contains("engine.library().check_peer_wait_timeout()?;\n        offer()?;"),
+                "{rel} must gate top-of-loop offer() on idle/no-active to prevent double offers per decode step"
+            );
         }
+        // Review #4813 #3: TTS sidecar synthesis must use `acquire_sidecar_turn`
+        // so it inherits the `scheduler_attached` fail-closed guard.
+        let tts_src = std::fs::read_to_string(crates.join("cuteafd-sidecar-tts/src/serve.rs"))?;
+        assert!(
+            tts_src.contains("acquire_sidecar_turn(gpu_turn)"),
+            "cuteafd-sidecar-tts/src/serve.rs must acquire piece turns via acquire_sidecar_turn"
+        );
         let shared_delegates = [
             ("cuteafd-family-ergo/src/families/ergo/scheduler.rs", "common::schedule("),
             ("cuteafd-family-ling3/src/families/ling3/scheduler.rs", "common::schedule("),

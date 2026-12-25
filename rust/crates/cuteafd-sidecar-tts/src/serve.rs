@@ -46,7 +46,7 @@ use cuteafd_api::{
 use cuteafd_daemon_shared::shared::{
     api::{scope_engine_health, EngineHealth, SidecarArgs},
     console::{self, EngineTotals},
-    gpu_turn::GpuTurn,
+    gpu_turn::{acquire_sidecar_turn, GpuTurn},
     memory_report::reconcile::{
         record_sidecar_owners, sidecar_owners_snapshot, SidecarMemoryTelemetryGuard,
         SidecarOwnerAccounting,
@@ -1624,25 +1624,27 @@ fn run_piece_task_with_runner(
             utterance_seed: piece_seed,
         };
 
-        // On 2-card TP2, take the shared GpuTurn per piece so native TTS CUDA
-        // calls never race with paired peer pushes and the primary scheduler
-        // can interleave cleanly between pieces.
-        let turn = gpu_turn.map(GpuTurn::media);
-        if turn.as_ref().is_some_and(|t| t.closed) {
-            drop(turn);
-            if is_cancelled() {
-                tracing::debug!(
-                    piece_index = piece_idx,
-                    "aborting Qwen3-TTS piece after closed GpuTurn during cancel/shutdown"
-                );
-                cancelled = true;
+        // On 2-card TP2, take the shared GpuTurn per piece via `acquire_sidecar_turn`
+        // so native TTS CUDA calls fail closed if no primary paired scheduler ever
+        // attached or once the primary turn closes, and never race with paired peer
+        // pushes while letting the primary scheduler interleave between pieces.
+        let turn = match acquire_sidecar_turn(gpu_turn) {
+            Ok(turn) => turn,
+            Err(err) => {
+                if is_cancelled() && gpu_turn.is_some_and(GpuTurn::is_closed) {
+                    tracing::debug!(
+                        piece_index = piece_idx,
+                        "aborting Qwen3-TTS piece after closed GpuTurn during cancel/shutdown"
+                    );
+                    cancelled = true;
+                    break;
+                }
+                let reason = format!("{err:#}");
+                health.record_failure(reason.clone());
+                task_err = Some(SpeechError::Unavailable(reason));
                 break;
             }
-            let reason = "primary TP2 GPU turn closed; refusing new TTS CUDA work".to_owned();
-            health.record_failure(reason.clone());
-            task_err = Some(SpeechError::Unavailable(reason));
-            break;
-        }
+        };
         if is_cancelled() {
             drop(turn);
             tracing::debug!(
@@ -2230,6 +2232,57 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SpeechError::Unavailable(_)));
+        assert!(!health.is_healthy());
+    }
+
+    #[test]
+    fn gpu_turn_unattached_refuses_cuda_work_and_marks_sidecar_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        write_byte_fallback_test_tokenizer(dir.path());
+        let tok = Qwen3TtsTokenizer::from_snapshot(dir.path()).unwrap();
+        let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
+
+        // Paired turn installed without any primary SchedulerTurn attached:
+        // acquire_sidecar_turn must fail closed immediately without touching CUDA.
+        let turn = Arc::new(GpuTurn::new());
+        assert!(!turn.is_scheduler_attached());
+        let req = ValidatedSpeechRequest {
+            model: "qwen3-tts".into(),
+            input: "Hello.".into(),
+            voice: Some("vivian".into()),
+            response_format: SpeechFormat::Wav,
+            language: Some("english".into()),
+        };
+        let health = EngineHealth::new();
+        let totals = EngineTotals::new();
+        let utterances = AtomicU64::new(0);
+        let frames = AtomicU64::new(0);
+        let truncs = AtomicU64::new(0);
+
+        let err = synthesize_utterance_with_runner(
+            &cfg,
+            &tok,
+            "vivian",
+            &req,
+            1,
+            512,
+            4096,
+            Some(&turn),
+            || false,
+            &health,
+            &totals,
+            &utterances,
+            &frames,
+            &truncs,
+            |_, _| panic!("native runner must not execute when TP2 GpuTurn is unattached"),
+        )
+        .unwrap_err();
+        match err {
+            SpeechError::Unavailable(msg) => {
+                assert!(msg.contains("never attached"), "unexpected message: {msg}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
         assert!(!health.is_healthy());
     }
 

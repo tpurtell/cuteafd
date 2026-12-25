@@ -3527,7 +3527,7 @@ mod tests {
         Ok(())
     }
 
-    fn make_pcm16_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+    fn make_mono_pcm16_wav(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
         let mut raw = Vec::with_capacity(samples.len() * 2);
         for &s in samples {
             raw.extend_from_slice(&s.to_le_bytes());
@@ -3562,7 +3562,7 @@ mod tests {
         };
 
         // 1. 3s digital silence with forced English returns empty immediately (zero GPU tokens).
-        let silence_wav = make_pcm16_wav(16_000, &vec![0i16; 16_000 * 3]);
+        let silence_wav = make_mono_pcm16_wav(16_000, &vec![0i16; 16_000 * 3]);
         let forced_res = prepare_asr_utterance(
             &tok,
             8192,
@@ -3587,7 +3587,7 @@ mod tests {
         }
 
         // 2. Auto-language near-silence (+-1 LSB dither) also short-circuits cleanly.
-        let dither_wav = make_pcm16_wav(
+        let dither_wav = make_mono_pcm16_wav(
             16_000,
             &(0..16_000).map(|i| if i % 2 == 0 { 1i16 } else { -1i16 }).collect::<Vec<_>>(),
         );
@@ -3621,7 +3621,7 @@ mod tests {
 
         // 4. Positive test: quiet real speech (-50 dBFS) WITH forced English MUST pass through!
         let quiet_speech = make_sine_pcm16_dbfs(16_000, 1000, -50.0);
-        let quiet_wav = make_pcm16_wav(16_000, &quiet_speech);
+        let quiet_wav = make_mono_pcm16_wav(16_000, &quiet_speech);
         let quiet_res =
             prepare_asr_utterance(&tok, 8192, 4096, &mk_req(quiet_wav, Some("en"), None), &|| false)
                 .unwrap();
@@ -3634,7 +3634,7 @@ mod tests {
         let mut sparse = vec![0i16; 16_000 * 10];
         let burst = make_sine_pcm16_dbfs(16_000, 100, -40.0);
         sparse[16_000 * 5..16_000 * 5 + burst.len()].copy_from_slice(&burst);
-        let sparse_wav = make_pcm16_wav(16_000, &sparse);
+        let sparse_wav = make_mono_pcm16_wav(16_000, &sparse);
         let sparse_res = prepare_asr_utterance(
             &tok,
             8192,
@@ -3655,7 +3655,7 @@ mod tests {
         // 200 ms speech @ 16 kHz (3,200 samples) -> padded to 8,000 samples (50 mel frames, 7 tokens)
         let short_samples = make_sine_pcm16_dbfs(16_000, 200, -26.0);
         assert_eq!(short_samples.len(), 3_200);
-        let short_wav = make_pcm16_wav(16_000, &short_samples);
+        let short_wav = make_mono_pcm16_wav(16_000, &short_samples);
         let req = TranscriptionRequest {
             audio_bytes: short_wav,
             format: cuteafd_loader_io::media::audio::AudioFormat::Wav,
@@ -3684,7 +3684,7 @@ mod tests {
         }
 
         // < 10 ms (100 samples @ 16 kHz) still fails closed with HTTP 400.
-        let too_short_wav = make_pcm16_wav(16_000, &vec![1000i16; 100]);
+        let too_short_wav = make_mono_pcm16_wav(16_000, &vec![1000i16; 100]);
         let too_short_req = TranscriptionRequest {
             audio_bytes: too_short_wav,
             ..req
@@ -3818,7 +3818,7 @@ mod tests {
         }
 
         let make_req = || TranscriptionRequest {
-            audio_bytes: make_pcm16_wav(16_000, &make_sine_pcm16_dbfs(16_000, 500, -24.0)),
+            audio_bytes: make_mono_pcm16_wav(16_000, &make_sine_pcm16_dbfs(16_000, 500, -24.0)),
             format: cuteafd_loader_io::media::audio::AudioFormat::Wav,
             filename: Some("speech.wav".into()),
             model: "qwen3-asr".into(),
@@ -4175,7 +4175,7 @@ mod tests {
         assert_eq!(forced_json["text"].as_str().unwrap(), en_text);
 
         // 5. Audit #4774 #2: 3 s digital silence with forced English returns empty text (zero hallucination).
-        let silence_wav = make_pcm16_wav(16_000, &vec![0i16; 16_000 * 3]);
+        let silence_wav = make_mono_pcm16_wav(16_000, &vec![0i16; 16_000 * 3]);
         let sil_resp = cuteafd_api::audio_transcriptions::execute_transcription(
             &entry.model_id,
             Arc::clone(&backend),
@@ -4208,7 +4208,7 @@ mod tests {
             .iter()
             .map(|&s| (s * 32767.0).clamp(-32768.0, 32767.0).round() as i16)
             .collect();
-        let short_wav = make_pcm16_wav(16_000, &short_slice);
+        let short_wav = make_mono_pcm16_wav(16_000, &short_slice);
         let short_resp = cuteafd_api::audio_transcriptions::execute_transcription(
             &entry.model_id,
             Arc::clone(&backend),
@@ -4255,6 +4255,7 @@ mod tests {
                 language: Some("en".into()),
                 prompt: None,
                 cancel: cancel_rx,
+                usage: None,
             })
             .await
             .expect("in-process realtime transcribe_stream failed");
@@ -5375,5 +5376,445 @@ mod tests {
         .to_string();
         assert!(err_b.contains("hosting mode mismatch"), "{err_b}");
         Ok(())
+    }
+
+    /// Review #4813 Small #5: compare 256-token `prefill_chunk` against single-shot
+    /// `prefill` for sequence lengths 255, 256, 257 (both text-tail and audio-tail at
+    /// pos 256), and 512 (audio spanning the 256-token chunk border), checking BOTH
+    /// last-token FP32 logits AND every written BF16 KV cache element across all
+    /// 28 layers × (K, V) × seq_len × 8 KV heads × 128 head_dim.
+    #[test]
+    #[ignore = "requires CUDA GPU, CUTEAFD_NATIVE_LIB, QWEN3_ASR_SNAPSHOT, and QWEN3_ASR_EN_WAV"]
+    fn qwen3_asr_prefill_chunk_256_matches_single_shot_logits_and_kv() {
+        use cuteafd_ffi::qwen3_asr::{
+            QWEN3_ASR_DEC_HEAD_DIM, QWEN3_ASR_DEC_KV_HEADS, QWEN3_ASR_DEC_LAYERS,
+            QWEN3_ASR_DEC_PAGE_SIZE, QWEN3_ASR_DEC_VOCAB,
+        };
+
+        let native_lib_path = PathBuf::from(
+            std::env::var("CUTEAFD_NATIVE_LIB").expect("set CUTEAFD_NATIVE_LIB"),
+        );
+        let snapshot = PathBuf::from(
+            std::env::var("QWEN3_ASR_SNAPSHOT").expect("set QWEN3_ASR_SNAPSHOT"),
+        );
+        let en_wav = PathBuf::from(
+            std::env::var("QWEN3_ASR_EN_WAV").expect("set QWEN3_ASR_EN_WAV"),
+        );
+        let device: i32 = std::env::var("QWEN3_ASR_DEVICE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
+        const POOL_TOKENS: u32 = 1024;
+        const MAX_PAGES: usize = (POOL_TOKENS as usize) / QWEN3_ASR_DEC_PAGE_SIZE; // 16
+        const CHUNK_SIZE: usize = 256;
+
+        let en_bytes = std::fs::read(&en_wav).expect("reading QWEN3_ASR_EN_WAV");
+        let base_pcm = cuteafd_loader_io::media::audio::decode_at_rate(
+            &en_bytes,
+            cuteafd_loader_io::media::audio::AudioFormat::Wav,
+            AudioDecodeLimits::default(),
+            16_000,
+        )
+        .expect("decoding QWEN3_ASR_EN_WAV at 16 kHz");
+        assert!(base_pcm.len() >= 16_000, "fixture audio too short");
+        // Tile real speech up to 40 s (640,000 samples) so 512-token prompts inject real audio across the 256 boundary.
+        let mut speech_40s = Vec::with_capacity(640_000);
+        while speech_40s.len() < 640_000 {
+            let take = (640_000 - speech_40s.len()).min(base_pcm.len());
+            speech_40s.extend_from_slice(&base_pcm[..take]);
+        }
+
+        let cfg = load_checkpoint_config(&snapshot).expect("load_checkpoint_config failed");
+        let packed = load_and_pack_weights(&snapshot, &cfg, POOL_TOKENS)
+            .expect("load_and_pack_weights failed");
+        // SAFETY: native_lib stays alive for the duration of the test.
+        let native_lib =
+            unsafe { NativeLibrary::load(&native_lib_path) }.expect("NativeLibrary::load");
+        native_lib.cuda_set_device(device).expect("cuda_set_device");
+        let audio_ledger =
+            NativeQwen3AsrAudio::required(&native_lib_path, &packed.audio_spec).unwrap();
+        let dec_ledger =
+            NativeQwen3AsrDecoder::required(&native_lib_path, &packed.decoder_spec).unwrap();
+        let mut audio_rt = NativeQwen3AsrAudio::load(
+            &native_lib_path,
+            &packed.audio_spec,
+            device,
+            audio_ledger.total_bytes().unwrap(),
+            &packed.audio_weights,
+            MediaTags::new("sidecar/qwen3-asr"),
+        )
+        .expect("NativeQwen3AsrAudio::load failed");
+        let mut dec_rt = NativeQwen3AsrDecoder::load(
+            &native_lib_path,
+            &packed.decoder_spec,
+            device,
+            dec_ledger.total_bytes().unwrap(),
+            &packed.decoder_weights,
+        )
+        .expect("NativeQwen3AsrDecoder::load failed");
+
+        let tokenizer =
+            LoadedTokenizer::from_snapshot(&snapshot).expect("LoadedTokenizer::from_snapshot");
+        let prefix_ids = tokenizer
+            .encode_ids("<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>")
+            .expect("encode prefix");
+        let suffix_ids = tokenizer
+            .encode_ids("<|audio_end|><|im_end|>\n<|im_start|>assistant\n")
+            .expect("encode suffix");
+        let pad_text_id = tokenizer.encode_ids(" speech").expect("encode pad")[0];
+
+        let bf16_to_f32 = |bits: u16| f32::from_bits((bits as u32) << 16);
+        let bf16_ordered = |bits: u16| -> u16 {
+            if bits & 0x8000 != 0 {
+                0x8000u16.wrapping_sub(bits)
+            } else {
+                bits | 0x8000
+            }
+        };
+
+        // Two disjoint 8-page ranges inside the 16-page KV cache:
+        // single-shot prefill writes pages 0..8, 256-token prefill_chunk writes pages 8..16.
+        let single_pages: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        let chunked_pages: [i32; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+        // (label, seq_len, pcm_samples, extra_prefix_pad)
+        // - 272_000 samples = 17.0 s -> 1700 mel frames -> 221 audio tokens
+        // - 560_000 samples = 35.0 s -> 3500 mel frames -> 455 audio tokens
+        let cases: &[(&str, usize, usize, usize)] = &[
+            ("len255", 255, 272_000, 0),
+            ("len256", 256, 272_000, 0),
+            ("len257_text_tail", 257, 272_000, 0),
+            ("len257_audio_at_256", 257, 272_000, 257 - 221 - prefix_ids.len()),
+            ("len512_audio_cross_256", 512, 560_000, 0),
+        ];
+
+        let kv_buf = dec_rt.kv_device_buffer().expect("kv_device_buffer");
+        let mut kv_bytes = vec![0u8; kv_buf.bytes];
+        let mut single_logits = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
+        let mut chunked_logits = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
+
+        for &(label, seq_len, pcm_samples, extra_prefix) in cases {
+            let encoded = audio_rt
+                .encode_to_device(&speech_40s[..pcm_samples])
+                .expect("encode_to_device");
+            let audio_tokens = encoded.token_count();
+            let mut token_ids = Vec::with_capacity(seq_len);
+            token_ids.extend_from_slice(&prefix_ids);
+            token_ids.extend(std::iter::repeat_n(pad_text_id, extra_prefix));
+            token_ids.extend(std::iter::repeat_n(TOKEN_AUDIO_PAD, audio_tokens));
+            if token_ids.len() < seq_len {
+                let rem = seq_len - token_ids.len();
+                let take_suf = rem.min(suffix_ids.len());
+                token_ids.extend_from_slice(&suffix_ids[..take_suf]);
+                while token_ids.len() < seq_len {
+                    token_ids.push(pad_text_id);
+                }
+            }
+            assert_eq!(token_ids.len(), seq_len, "{label}: prompt length mismatch");
+            assert_eq!(
+                token_ids.iter().filter(|&&id| id == TOKEN_AUDIO_PAD).count(),
+                audio_tokens,
+                "{label}: audio token count mismatch"
+            );
+
+            let single_tok = dec_rt
+                .prefill(
+                    &token_ids,
+                    TOKEN_AUDIO_PAD,
+                    Some(&encoded),
+                    &single_pages,
+                    Some(&mut single_logits),
+                )
+                .expect("single-shot prefill failed");
+
+            let mut audio_offset = 0usize;
+            let mut chunked_tok = None;
+            let mut start_pos = 0usize;
+            while start_pos < seq_len {
+                let end_pos = (start_pos + CHUNK_SIZE).min(seq_len);
+                let chunk = &token_ids[start_pos..end_pos];
+                let finalize = end_pos == seq_len;
+                let maybe_tok = dec_rt
+                    .prefill_chunk(
+                        chunk,
+                        start_pos,
+                        TOKEN_AUDIO_PAD,
+                        Some(&encoded),
+                        audio_offset,
+                        &chunked_pages,
+                        finalize,
+                        finalize.then_some(&mut chunked_logits[..]),
+                    )
+                    .expect("prefill_chunk failed");
+                audio_offset += chunk.iter().filter(|&&id| id == TOKEN_AUDIO_PAD).count();
+                if finalize {
+                    chunked_tok = maybe_tok;
+                }
+                start_pos = end_pos;
+            }
+            assert_eq!(audio_offset, audio_tokens, "{label}: chunk audio_offset drift");
+            let chunked_tok = chunked_tok.expect("finalize chunk must return next token");
+
+            // 1. Compare last-token FP32 logits.
+            let mut max_logit_diff = 0.0f32;
+            let mut sum_logit_diff = 0.0f64;
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&a, &b) in single_logits.iter().zip(&chunked_logits) {
+                assert!(a.is_finite() && b.is_finite(), "{label}: non-finite logits");
+                let d = (a - b).abs();
+                if d > max_logit_diff {
+                    max_logit_diff = d;
+                }
+                sum_logit_diff += d as f64;
+                dot += (a as f64) * (b as f64);
+                na += (a as f64) * (a as f64);
+                nb += (b as f64) * (b as f64);
+            }
+            let logit_cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+            let mean_logit_diff = sum_logit_diff / (QWEN3_ASR_DEC_VOCAB as f64);
+
+            // 2. Copy KV cache D2H and compare every written BF16 element across all
+            //    28 layers × 2 planes (K/V) × seq_len positions × 8 KV heads × 128 head_dim.
+            native_lib
+                .copy_d2h_quiescent(&mut kv_bytes, kv_buf)
+                .expect("copy_d2h_quiescent on KV backing failed");
+            let kv_u16: Vec<u16> = kv_bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let page_stride =
+                QWEN3_ASR_DEC_KV_HEADS * QWEN3_ASR_DEC_PAGE_SIZE * QWEN3_ASR_DEC_HEAD_DIM;
+            let elems_per_plane = MAX_PAGES * page_stride;
+
+            let mut kv_total = 0u64;
+            let mut kv_mismatches = 0u64;
+            let mut max_kv_abs_diff = 0.0f32;
+            let mut sum_kv_abs_diff = 0.0f64;
+            let mut max_kv_ulp_diff = 0u16;
+            let mut kv_dot = 0.0f64;
+            let mut kv_na = 0.0f64;
+            let mut kv_nb = 0.0f64;
+
+            let mut l0_total = 0u64;
+            let mut l0_mismatches = 0u64;
+            let mut l0_max_ulp = 0u16;
+            let mut l0_max_abs = 0.0f32;
+            let mut l0_max_abs_pair = (0.0f32, 0.0f32, 0u16);
+            let mut l0_sum_abs = 0.0f64;
+            let mut l0_dot = 0.0f64;
+            let mut l0_na = 0.0f64;
+            let mut l0_nb = 0.0f64;
+
+            for layer in 0..QWEN3_ASR_DEC_LAYERS {
+                for plane_kind in 0..2 {
+                    let plane_base = (layer * 2 + plane_kind) * elems_per_plane;
+                    for pos in 0..seq_len {
+                        let logical_page = pos / QWEN3_ASR_DEC_PAGE_SIZE;
+                        let slot = pos % QWEN3_ASR_DEC_PAGE_SIZE;
+                        let p_single = single_pages[logical_page] as usize;
+                        let p_chunked = chunked_pages[logical_page] as usize;
+                        for head in 0..QWEN3_ASR_DEC_KV_HEADS {
+                            let in_page = (head * QWEN3_ASR_DEC_PAGE_SIZE + slot)
+                                * QWEN3_ASR_DEC_HEAD_DIM;
+                            let idx_s = plane_base + p_single * page_stride + in_page;
+                            let idx_c = plane_base + p_chunked * page_stride + in_page;
+                            for d in 0..QWEN3_ASR_DEC_HEAD_DIM {
+                                let a = kv_u16[idx_s + d];
+                                let b = kv_u16[idx_c + d];
+                                kv_total += 1;
+                                let ulp = if a != b {
+                                    kv_mismatches += 1;
+                                    let u = bf16_ordered(a).abs_diff(bf16_ordered(b));
+                                    if u > max_kv_ulp_diff {
+                                        max_kv_ulp_diff = u;
+                                    }
+                                    u
+                                } else {
+                                    0
+                                };
+                                let fa = bf16_to_f32(a);
+                                let fb = bf16_to_f32(b);
+                                let diff = (fa - fb).abs();
+                                if diff > max_kv_abs_diff {
+                                    max_kv_abs_diff = diff;
+                                }
+                                sum_kv_abs_diff += diff as f64;
+                                kv_dot += (fa as f64) * (fb as f64);
+                                kv_na += (fa as f64) * (fa as f64);
+                                kv_nb += (fb as f64) * (fb as f64);
+                                if layer == 0 {
+                                    l0_total += 1;
+                                    if a != b {
+                                        l0_mismatches += 1;
+                                        if ulp > l0_max_ulp {
+                                            l0_max_ulp = ulp;
+                                        }
+                                    }
+                                    if diff > l0_max_abs {
+                                        l0_max_abs = diff;
+                                        l0_max_abs_pair = (fa, fb, ulp);
+                                    }
+                                    l0_sum_abs += diff as f64;
+                                    l0_dot += (fa as f64) * (fb as f64);
+                                    l0_na += (fa as f64) * (fa as f64);
+                                    l0_nb += (fb as f64) * (fb as f64);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let kv_cos = kv_dot / (kv_na.sqrt() * kv_nb.sqrt()).max(1e-30);
+            let kv_mean_abs = sum_kv_abs_diff / (kv_total as f64);
+            let kv_exact_pct = 100.0 * (kv_total - kv_mismatches) as f64 / kv_total as f64;
+            let l0_cos = l0_dot / (l0_na.sqrt() * l0_nb.sqrt()).max(1e-30);
+            let l0_mean_abs = l0_sum_abs / (l0_total as f64);
+            let l0_exact_pct = 100.0 * (l0_total - l0_mismatches) as f64 / l0_total as f64;
+            eprintln!(
+                "[PREFILL_EQUIV {label}] seq_len={seq_len} tok={single_tok}=={chunked_tok} \
+                 logits(max_diff={max_logit_diff:.6}, mean_diff={mean_logit_diff:.6}, cos={logit_cos:.8}) \
+                 l0_kv(exact={l0_exact_pct:.4}%, mean_abs={l0_mean_abs:.6}, max_abs={l0_max_abs:.6} [a={} b={} ulp={}], cos={l0_cos:.10}) \
+                 all_kv(elems={kv_total}, exact={kv_exact_pct:.4}%, mean_abs={kv_mean_abs:.6}, max_abs={max_kv_abs_diff:.6}, cos={kv_cos:.8})",
+                l0_max_abs_pair.0, l0_max_abs_pair.1, l0_max_abs_pair.2
+            );
+
+            assert_eq!(
+                single_tok, chunked_tok,
+                "{label}: greedy argmax mismatch (single={single_tok}, chunked={chunked_tok})"
+            );
+            if seq_len <= CHUNK_SIZE {
+                assert_eq!(
+                    max_logit_diff, 0.0,
+                    "{label}: single-chunk prefill_chunk must be bitwise identical to prefill on logits"
+                );
+                assert_eq!(
+                    kv_mismatches, 0,
+                    "{label}: single-chunk prefill_chunk must be bitwise identical to prefill on KV cache"
+                );
+            } else {
+                // Multi-chunk 256-tok prefill differs from single-shot (257/512) only by
+                // cuBLAS GEMM tile / <=4-row GEMV BF16 reduction order: Layer 0 KV matches
+                // to >99.9% exact BF16 bits (1-ULP on high-magnitude channels, cos >= 0.9999999),
+                // and 28-layer propagated logits & full KV cache stay tightly aligned (cos >= 0.9998)
+                // with identical greedy argmax.
+                assert!(
+                    l0_cos >= 0.9999999 && l0_exact_pct >= 99.9 && l0_mean_abs < 1e-3 && l0_max_abs_pair.2 <= 2,
+                    "{label}: layer-0 KV cache drift too large (cos={l0_cos}, exact={l0_exact_pct}%, mean_abs={l0_mean_abs}, max_abs={l0_max_abs} pair={l0_max_abs_pair:?})"
+                );
+                assert!(
+                    logit_cos >= 0.9998 && mean_logit_diff < 0.25 && max_logit_diff < 1.0,
+                    "{label}: logit drift too large (cos={logit_cos}, mean_diff={mean_logit_diff}, max_diff={max_logit_diff})"
+                );
+                assert!(
+                    kv_cos >= 0.9998 && kv_mean_abs < 0.05,
+                    "{label}: KV cache drift too large (cos={kv_cos}, mean_abs={kv_mean_abs}, max_abs={max_kv_abs_diff})"
+                );
+            }
+        }
+
+        // Optional 300 s full-decode diagnostic (when QWEN3_ASR_300S_WAV is set):
+        // compare single-shot prefill() vs 256-token prefill_chunk() end-to-end
+        // greedy transcript on the exact 300 s fixture to verify repeat coverage.
+        if let Ok(wav300) = std::env::var("QWEN3_ASR_300S_WAV") {
+            drop(dec_rt);
+            let packed8k = load_and_pack_weights(&snapshot, &cfg, DEFAULT_POOL_TOKENS)
+                .expect("load_and_pack_weights 8192");
+            let dec8k_ledger =
+                NativeQwen3AsrDecoder::required(&native_lib_path, &packed8k.decoder_spec).unwrap();
+            let mut dec8k = NativeQwen3AsrDecoder::load(
+                &native_lib_path,
+                &packed8k.decoder_spec,
+                device,
+                dec8k_ledger.total_bytes().unwrap(),
+                &packed8k.decoder_weights,
+            )
+            .expect("NativeQwen3AsrDecoder::load 8192");
+            let wav300_bytes = std::fs::read(&wav300).expect("reading QWEN3_ASR_300S_WAV");
+            let pcm300 = cuteafd_loader_io::media::audio::decode_at_rate(
+                &wav300_bytes,
+                cuteafd_loader_io::media::audio::AudioFormat::Wav,
+                AudioDecodeLimits::default(),
+                16_000,
+            )
+            .expect("decode 300s wav");
+            let encoded300 = audio_rt.encode_to_device(&pcm300).expect("encode 300s");
+            let plan300 = build_asr_prompt_and_reserve_kv(
+                &tokenizer,
+                encoded300.token_count(),
+                Some("English"),
+                None,
+                DEFAULT_POOL_TOKENS as usize,
+                DEFAULT_MAX_NEW_TOKENS,
+            )
+            .expect("plan 300s");
+            let pages8k: Vec<i32> =
+                (0..(DEFAULT_POOL_TOKENS as i32 / QWEN3_ASR_DEC_PAGE_SIZE as i32)).collect();
+            for chunked in [false, true] {
+                let first_tok = if chunked {
+                    let mut audio_off = 0usize;
+                    let mut start = 0usize;
+                    let mut last = 0u32;
+                    while start < plan300.token_ids.len() {
+                        let end = (start + CHUNK_SIZE).min(plan300.token_ids.len());
+                        let ch = &plan300.token_ids[start..end];
+                        let fin = end == plan300.token_ids.len();
+                        let t = dec8k
+                            .prefill_chunk(
+                                ch,
+                                start,
+                                TOKEN_AUDIO_PAD,
+                                Some(&encoded300),
+                                audio_off,
+                                &pages8k,
+                                fin,
+                                None,
+                            )
+                            .expect("300s prefill_chunk");
+                        audio_off += ch.iter().filter(|&&id| id == TOKEN_AUDIO_PAD).count();
+                        if let Some(tok) = t {
+                            last = tok;
+                        }
+                        start = end;
+                    }
+                    last
+                } else {
+                    dec8k
+                        .prefill(
+                            &plan300.token_ids,
+                            TOKEN_AUDIO_PAD,
+                            Some(&encoded300),
+                            &pages8k,
+                            None,
+                        )
+                        .expect("300s prefill")
+                };
+                let mut gen = Vec::new();
+                let mut next = first_tok;
+                let mut pos = plan300.token_ids.len() as i32;
+                while gen.len() < plan300.effective_max_new_tokens {
+                    if cfg.eos_token_ids.contains(&next) {
+                        break;
+                    }
+                    gen.push(next);
+                    next = dec8k
+                        .decode_one(next, pos, &pages8k, None)
+                        .expect("300s decode_one");
+                    pos += 1;
+                }
+                let raw = tokenizer.decode_ids(&gen, false).unwrap().text;
+                let (_, txt) = parse_asr_output(&raw, Some("English"));
+                let repeats = txt.matches("solo music").count();
+                eprintln!(
+                    "[300S_AUDIT chunked={chunked}] output_tokens={} chars={} repeats_solo_music={} tail={:?}",
+                    gen.len(),
+                    txt.len(),
+                    repeats,
+                    &txt[txt.len().saturating_sub(240)..]
+                );
+            }
+        }
     }
 }

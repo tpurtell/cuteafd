@@ -668,12 +668,17 @@ mod tests {
         let _duplicate = turn.scheduler();
     }
 
-    /// Review #4739 Important 2: 60-burst back-to-back sidecar/media simulation.
-    /// Previously, immediate `media()` re-acquisition starved the waiting primary
-    /// scheduler to ~1 round across 60 × 16 ms (~1 s) of bursts. With fairness,
-    /// every released `MediaTurn` yields to a waiting scheduler so primary and
-    /// media alternate ~1:1, while an idle scheduler leaves back-to-back bursts
-    /// completely unthrottled.
+    /// Review #4739 Important 2 + Review #4813 Important 1: 60-burst back-to-back
+    /// sidecar/media simulation.
+    /// - With fairness, every released `MediaTurn` yields to a waiting scheduler so
+    ///   primary and media alternate ~1:1 when the scheduler offers once per active
+    ///   step (top-of-loop offer gated on `!active`, plus the pre-decode offer).
+    /// - When `!active` (stalled/admitting), the top-of-loop offer still yields to
+    ///   media cleanly.
+    /// - Double-offering twice unconditionally per active step lets a waiting sidecar
+    ///   claim TWO bursts per primary step (~BURSTS/2 primary rounds), proving why
+    ///   active scheduler loops must gate their top-of-loop offer on idle/no-active.
+    /// - When the primary scheduler is idle, back-to-back bursts run unthrottled.
     #[test]
     fn back_to_back_media_bursts_do_not_starve_waiting_scheduler_and_run_unthrottled_when_idle() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -699,8 +704,15 @@ mod tests {
         };
 
         until_waiting(&turn);
+        // Model both offer sites of the scheduler loops: top-of-loop (only when
+        // nothing is active) and right before decode. With active=true, only the
+        // pre-decode offer executes per step so primary and media alternate ~1:1.
+        let active = true;
         let mut primary_rounds = 0usize;
         while !done.load(Ordering::Acquire) {
+            if !active {
+                primary.offer().unwrap();
+            }
             primary.offer().unwrap();
             primary_rounds += 1;
             // Short simulated primary decode step.
@@ -712,6 +724,58 @@ mod tests {
             primary_rounds >= BURSTS - 2,
             "primary scheduler was starved during {BURSTS} back-to-back 16ms media bursts: got only {primary_rounds} rounds"
         );
+
+        // Regression proof (Review #4813 #1): making BOTH offers unconditionally on
+        // every active step lets a waiting back-to-back sidecar take TWO bursts per
+        // primary round (halving primary rounds to ~BURSTS/2).
+        const DOUBLE_BURSTS: usize = 20;
+        let done_double = Arc::new(AtomicBool::new(false));
+        let media_runs_double = Arc::new(AtomicUsize::new(0));
+        let double_sidecar = {
+            let turn = Arc::clone(&turn);
+            let done_double = Arc::clone(&done_double);
+            let media_runs_double = Arc::clone(&media_runs_double);
+            thread::spawn(move || {
+                for _ in 0..DOUBLE_BURSTS {
+                    let _guard = turn.media();
+                    media_runs_double.fetch_add(1, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(8));
+                }
+                done_double.store(true, Ordering::Release);
+            })
+        };
+        until_waiting(&turn);
+        let mut double_offer_rounds = 0usize;
+        while !done_double.load(Ordering::Acquire) {
+            primary.offer().unwrap();
+            primary.offer().unwrap();
+            double_offer_rounds += 1;
+            thread::sleep(Duration::from_millis(1));
+        }
+        double_sidecar.join().unwrap();
+        assert_eq!(media_runs_double.load(Ordering::Relaxed), DOUBLE_BURSTS);
+        assert!(
+            double_offer_rounds <= DOUBLE_BURSTS / 2 + 2,
+            "unconditional double-offer should hand two bursts per round (got {double_offer_rounds} rounds for {DOUBLE_BURSTS} bursts)"
+        );
+
+        // When active=false (e.g. stalled/media-pending), the top-of-loop offer
+        // alone still yields cleanly to a waiting sidecar.
+        let (stalled_tx, stalled_rx) = mpsc::channel();
+        let stalled_sidecar = {
+            let turn = Arc::clone(&turn);
+            thread::spawn(move || {
+                let _guard = turn.media();
+                stalled_tx.send(()).unwrap();
+            })
+        };
+        until_waiting(&turn);
+        let active_stalled = false;
+        if !active_stalled {
+            primary.offer().unwrap();
+        }
+        stalled_rx.recv_timeout(TEST_WAIT).unwrap();
+        stalled_sidecar.join().unwrap();
 
         // When the primary scheduler is idle, 60 back-to-back media bursts complete
         // unthrottled without needing any offer().

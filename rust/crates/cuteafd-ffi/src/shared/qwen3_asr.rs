@@ -913,6 +913,21 @@ impl NativeQwen3AsrDecoder {
         Ok(out)
     }
 
+    /// Raw device backing for the paged BF16 KV cache (`[28 * 2, max_pages, 8, 64, 128]`),
+    /// used by GPU equivalence tests to verify written KV cache contents via `copy_d2h_quiescent`.
+    pub fn kv_device_buffer(&self) -> Result<crate::CuteafdDeviceBuffer, Qwen3AsrError> {
+        let ledger = self.ledger()?;
+        if self.backings.kv == 0 || ledger.kv == 0 {
+            return Err(Qwen3AsrError::InvalidInput("decoder KV backing unavailable"));
+        }
+        Ok(crate::CuteafdDeviceBuffer {
+            ptr: self.backings.kv as *mut c_void,
+            bytes: ledger.kv as usize,
+            device_id: self.device,
+            flags: 0,
+        })
+    }
+
     /// Prefill prompt tokens with optional lifetime-bound device-resident BF16 `audio`
     /// embeddings injected into `<|audio_pad|>` slots. Returns greedy argmax token ID and
     /// optionally fills `logits_out` (must have len `QWEN3_ASR_DEC_VOCAB` when `Some`).

@@ -4410,6 +4410,8 @@ mod tests {
                         output_tokens: 4,
                         truncated: false,
                         finish_reason: "stop".into(),
+                        compute_start_ms: None,
+                        compute_end_ms: None,
                     })
                 })
             }
@@ -4784,6 +4786,8 @@ mod tests {
                         output_tokens: 4,
                         truncated: false,
                         finish_reason: "stop".into(),
+                        compute_start_ms: None,
+                        compute_end_ms: None,
                     })
                 })
             }

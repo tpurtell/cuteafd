@@ -866,7 +866,9 @@ fn schedule(
     crate::shared::api::run_scheduler(|| {
     loop {
         engine.require_live()?;
-        offer()?;
+        if active.is_empty() {
+            offer()?;
+        }
         if let Some(reason) = cuteafd_transport::health::failure_reason() {
             anyhow::bail!("expert wire unavailable until restart: {reason}");
         }
