@@ -1,9 +1,87 @@
-//! Canonical tool grammar for the ID-delimited Qwen4 parser. JSON-encode
-//! parameter values, including strings like "123" that would otherwise be
-//! interpreted as numbers by the checkpoint's json.loads.
-use super::output::{TOOL_CLOSE, TOOL_OPEN};
+//! Tool grammar for the ID-delimited Qwen4 parser. The template writes strings
+//! raw and other values as JSON, so the grammar offers raw text wherever
+//! [`parameter_value`] reads it back as that string. Text it would read as
+//! something else (a quoted string, or a number beside a string) has to be a
+//! JSON string, which the parser accepts for every string parameter.
+use super::output::{PARAMETER_END, TOOL_CLOSE, TOOL_OPEN, parameter_value};
+use crate::openai::tools::schema_kinds;
 use anyhow::{Result, ensure};
+use regex::Regex;
 use serde_json::{Map, Value, json};
+use std::sync::LazyLock;
+
+/// Patterns whose matches contain neither a quote nor a line break: literals,
+/// `\d`, `\w` and classes of letters, digits and plain punctuation.
+static PLAIN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A(?:\\[dw./+*?()\[\]{}|$^-]|\[-?(?:[A-Za-z0-9]-[A-Za-z0-9]|\\[dw./+-]|[\w .:/@,;%#+])+-?\]|[\w :/@,;%#+*?{}()|^$-])*\z").unwrap()
+});
+
+/// The content between a parameter's tags.
+fn value(schema: &Value) -> Value {
+    let as_json = json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":schema});
+    let kinds = schema_kinds(schema, schema, 0);
+    let admits = |kind| kinds.as_ref().is_none_or(|kinds| kinds.contains(kind));
+    if !admits("string") {
+        return as_json;
+    }
+    let members = schema.get("const").map(std::slice::from_ref)
+        .or_else(|| schema.get("enum").and_then(Value::as_array).map(Vec::as_slice));
+    if let Some(members) = members {
+        let raw = members.iter().map(|member| {
+            let text = match member {
+                Value::String(text) if text.contains(PARAMETER_END) || text.ends_with('\r') => return None,
+                Value::String(text) => text.clone(),
+                Value::Array(_) | Value::Object(_) => return None,
+                scalar => scalar.to_string(),
+            };
+            let read = parameter_value(&text, Some(schema)).ok()?;
+            (serde_json::from_str::<Value>(read.get()).ok()? == *member).then(|| json!({"type":"const_string", "value":text}))
+        }).collect::<Option<Vec<_>>>();
+        return match raw {
+            Some(raw) if !raw.is_empty() => json!({"type":"or", "elements":raw}),
+            _ => as_json,
+        };
+    }
+    let text = json!({"type":"any_text", "excludes":[PARAMETER_END]});
+    let only_text = kinds.as_ref().is_some_and(|kinds| kinds.len() == 1);
+    let (shortest, longest) = (schema.get("minLength").and_then(Value::as_u64).unwrap_or(0), schema.get("maxLength").and_then(Value::as_u64));
+    if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
+        return if only_text && shortest == 0 && longest.is_none() && PLAIN_PATTERN.is_match(pattern) {
+            json!({"type":"regex", "pattern":pattern})
+        } else {
+            as_json
+        };
+    }
+    if shortest > 0 || longest.is_some() {
+        if !only_text || longest.is_some_and(|longest| longest < shortest.max(1)) {
+            return as_json;
+        }
+        // The counted characters stay on one line, away from the closing tag.
+        let raw = match longest {
+            Some(longest) => json!({"type":"regex", "pattern":format!("[^\"\\n\\r][^\\n\\r]{{{},{}}}", shortest.max(1) - 1, longest - 1)}),
+            None => json!({"type":"sequence", "elements":[
+                {"type":"regex", "pattern":format!("[^\"\\n][^\\n]{{{0},{0}}}", shortest - 1)}, text]}),
+        };
+        return json!({"type":"or", "elements":[raw, as_json]});
+    }
+    if only_text {
+        return text;
+    }
+    if schema.get("anyOf").and_then(Value::as_array).is_some_and(|branches| branches.iter().any(|branch| {
+        schema_kinds(branch, branch, 0).is_none_or(|kinds| kinds.contains("string"))
+            && ["anyOf", "enum", "const", "pattern", "minLength", "maxLength"].iter().any(|key| branch.get(*key).is_some())
+    })) {
+        return as_json;
+    }
+    // Raw text must not start like a value of another admitted kind.
+    let starts: String = [("number", "\\-0-9"), ("array", "\\["), ("object", "{")].into_iter()
+        .filter(|(kind, _)| admits(kind)).map(|(_, starts)| starts).collect();
+    if starts.is_empty() {
+        return text;
+    }
+    json!({"type":"or", "elements":[as_json, {"type":"const_string", "value":""},
+        {"type":"sequence", "elements":[{"type":"regex", "pattern":format!("[^\\n{starts}]")}, text]}]})
+}
 
 /// XGrammar can widen unsupported JSON Schema assertions. Only hand it
 /// property schemas whose semantics this tool grammar can enforce.
@@ -176,7 +254,7 @@ fn declared_parameters(name: &str, schema: &Map<String, Value>) -> Result<Value>
         );
         check_property(spec)?;
         let param = json!({"type":"tag", "begin":format!("<parameter={key}>\n"),
-            "content":{"type":"json_schema","json_schema":spec}, "end":"\n</parameter>\n"});
+            "content":value(spec), "end":"\n</parameter>\n"});
         elements.push(
             if required.is_some_and(|keys| keys.iter().any(|k| k == key)) {
                 param

@@ -1645,6 +1645,7 @@ fn build_shielded(
             let parser = qwen4_moe::output::OutputParser::new(&encoding, thinking.enabled, parser_stops.clone())
                 .with_tools(permitted, parallel)
                 .with_stream_args(stream_args, outcomes)
+                .with_schemas(converted.conversation.tools.iter().map(|tool| (tool.name.clone(), tool.parameters.clone())))
                 .with_stop_policy(stop_policy);
             (prompt, Vec::new(), OutputProcessor::Qwen4Moe(glm5::GlmStreamProcessor::new(generator, parser)
                 .with_stop_policy(stop_policy, processor_stops.clone())
