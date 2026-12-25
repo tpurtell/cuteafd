@@ -701,20 +701,34 @@ pub(crate) fn router_for_model_with_sessions(
     let router = router.layer(axum::middleware::from_fn_with_state(recorded_health, health::require_ready));
     if let Some(sidecars) = sidecars {
         let has_asr = sidecars.has_asr();
+        let has_tts = sidecars.has_tts();
         let middleware = crate::sidecar::SidecarMiddlewareState::new(
             sidecars,
             max_body_bytes,
             primary_models,
             primary_gate,
         );
+        // Register sidecar audio endpoints as matched routes BEFORE layering
+        // `sidecar::route_middleware` so subsequent `Router::merge(...)` calls in
+        // `api.app()` (usage/console/bench) cannot overwrite Axum's default fallback
+        // router and detach `sidecar::route_middleware` on live HTTP servers.
         let router = if has_asr {
-            // Register `/v1/audio/transcriptions` as a matched route BEFORE layering
-            // `sidecar::route_middleware` so subsequent `Router::merge(...)` calls in
-            // `api.app()` (usage/console/bench) cannot overwrite Axum's default fallback
-            // router and detach `sidecar::route_middleware` on live HTTP servers.
             router.route(
                 "/v1/audio/transcriptions",
                 post(|| async { StatusCode::NOT_FOUND }),
+            )
+        } else {
+            router
+        };
+        let router = if has_tts {
+            router.route(
+                "/v1/audio/speech",
+                post(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "TTS sidecar middleware bypassed",
+                    )
+                }),
             )
         } else {
             router

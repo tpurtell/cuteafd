@@ -247,3 +247,19 @@ pub fn failure(error: cuteafd_engine::media::MediaError) -> cuteafd_api::openai:
         error => cuteafd_api::openai::NativeFailure::BadRequest(error.to_string()),
     }
 }
+
+#[cfg(test)]
+mod gpu_turn_tests {
+    use super::Encoder;
+
+    #[test]
+    fn vision_encoder_off_does_not_attach_to_process_gpu_turn() {
+        let _lock = crate::shared::gpu_turn::test_process_gpu_turn_lock();
+        let primary_turn = std::sync::Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let _guard = crate::shared::gpu_turn::install_process_paired_turn(primary_turn);
+        assert!(
+            Encoder::Off.gpu_turn().is_none(),
+            "vision Encoder::Off must never fall back to the process-wide primary GpuTurn"
+        );
+    }
+}

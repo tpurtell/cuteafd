@@ -702,7 +702,8 @@ pub(super) fn serve(request: Request<'_>, eos: Vec<u32>, receive: &mut tokio::sy
     let args = request.args;
     with_runtime(request, None, |runtime| {
         scheduler::schedule(runtime.adapter, &args.snapshot, receive, stats, runtime.resolved.concurrency, args.engine.draft_length,
-            eos, runtime.prefix, args.decode_share, args.loop_abort.config(), args.token_select, || {
+            eos, runtime.prefix, args.decode_share, args.loop_abort.config(), args.token_select,
+            crate::shared::gpu_turn::primary_process_gpu_turn(runtime.resolved.ranks() > 1), || {
                 (runtime.check_usage)()?;
                 initialized(runtime.resolved, runtime.onboard_layers)
             })

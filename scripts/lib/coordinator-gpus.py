@@ -84,6 +84,21 @@ ASR_SIDECAR_GRAPHS_BYTES = 64 * MIB
 # when the deployment plan does not specify an explicit tighter floor.
 MIN_PRIMARY_KV_HEADROOM_BYTES = 512 * MIB
 
+# In-process Qwen3-TTS-12Hz-0.6B-CustomVoice sidecar VRAM model (PR 1 eager,
+# shares the primary CUDA context so 0 extra CUDA context overhead):
+# - 2,268,872,960 B (~2,164 MiB) exact 256B-aligned static arena (673 native BF16+F32 tensors;
+#   unused speech_tokenizer.encoder.* tensors omitted, saving 214.52 MiB)
+# - 474,284,032 B (~452 MiB) Talker 28L BF16 KV (4096 pos) + CP 5L BF16 KV (16 pos) + Decoder SWA-72 F32 KV
+# - 102,811,648 B (98.05 MiB) serialized single-utterance workspace (full-piece F32 decoder + Talker/CP + 4 MiB cuBLAS)
+# - 0 B graphs in PR 1; 0 B other_bytes (hard invariant)
+TTS_SIDECAR_WEIGHTS_BYTES = 2_268_872_960
+TTS_SIDECAR_KV_BYTES = 474_284_032
+TTS_SIDECAR_WORKSPACE_BYTES = 102_811_648
+
+
+def estimate_tts_sidecar_bytes() -> int:
+    return TTS_SIDECAR_WEIGHTS_BYTES + TTS_SIDECAR_KV_BYTES + TTS_SIDECAR_WORKSPACE_BYTES
+
 
 def estimate_asr_sidecar_bytes(
     pool_tokens: int,
@@ -188,10 +203,10 @@ def parse_args() -> argparse.Namespace:
                        help="check total GPU capacity only; do not read live free memory")
     sidecar = commands.add_parser(
         "sidecar-admit",
-        help="select a coordinator RTX GPU for an in-process sidecar (lfm3 or asr) and verify primary headroom",
+        help="select a coordinator RTX GPU for an in-process sidecar (lfm3, asr, or tts) and verify primary headroom",
     )
-    sidecar.add_argument("--kind", choices=("lfm3", "asr"), default="lfm3",
-                         help="sidecar engine kind (default: lfm3)")
+    sidecar.add_argument("--kind", choices=("lfm3", "asr", "tts"), default="lfm3",
+                         help="sidecar engine kind: lfm3 (default), asr (Qwen3-ASR), or tts (Qwen3-TTS-0.6B)")
     sidecar.add_argument("--uuids", required=True, help="selected primary coordinator GPU UUIDs, logical order")
     sidecar.add_argument("--deployment", required=True, help="primary deployment plan JSON file")
     sidecar.add_argument("--gpu", default="auto", help="SIDECAR_*_GPU: auto, rtx, rtx:0 or rtx:1")
@@ -200,7 +215,7 @@ def parse_args() -> argparse.Namespace:
     sidecar.add_argument("--no-decode-graphs", action="store_true")
     sidecar.add_argument("--asr-decode-graphs", action="store_true")
     sidecar.add_argument("--reserved-bytes", action="append", default=[],
-                         help="already-admitted sidecar bytes on a rank as RANK:BYTES (repeatable)")
+                         help="already-admitted co-resident sidecar bytes per logical rank as RANK:BYTES (repeatable)")
     sidecar.add_argument("--min-primary-kv-bytes", type=int, default=MIN_PRIMARY_KV_HEADROOM_BYTES)
     sidecar.add_argument("--reclaim-pid", action="append", type=int, default=[])
     sidecar.add_argument("--total-capacity", action="store_true",
@@ -481,33 +496,31 @@ def admit(args: argparse.Namespace) -> None:
 
 
 def sidecar_admit(args: argparse.Namespace) -> dict:
-    """Verify an in-process sidecar (LFM3 or Qwen3-ASR) fits beside the primary
-    model's fixed owners and minimum KV headroom on a selected coordinator RTX GPU."""
+    """Verify an in-process sidecar (LFM3, Qwen3-ASR, or Qwen3-TTS) fits beside
+    the primary model's fixed owners, any already-admitted co-resident sidecars,
+    and minimum KV headroom on a selected coordinator RTX GPU."""
     kind = getattr(args, "kind", "lfm3")
-    key_prefix = "SIDECAR_ASR" if kind == "asr" else "SIDECAR_LFM3"
-    label = "Qwen3-ASR" if kind == "asr" else "LFM3"
-    placement = (args.gpu or "auto").strip()
-    if placement.startswith("spark"):
-        raise SelectionError(
-            f"{key_prefix}_GPU={placement} is unsupported: {label} has no SM121 Spark kernels yet; "
-            "use auto, rtx, rtx:0 or rtx:1"
-        )
-    if placement in ("auto", "rtx"):
-        pinned_rank: int | None = None
-    elif re.fullmatch(r"rtx:[01]", placement):
-        pinned_rank = int(placement.split(":", 1)[1])
-    else:
-        raise SelectionError(
-            f"{key_prefix}_GPU={placement} is invalid; expected auto, rtx, rtx:0 or rtx:1"
-        )
-
     if kind == "asr":
+        gpu_key = "SIDECAR_ASR_GPU"
+        label = "Qwen3-ASR"
+        spark_msg = "Qwen3-ASR has no SM121 Spark kernels yet; use auto, rtx, rtx:0 or rtx:1"
+        remediation = "reduce SIDECAR_ASR_POOL_TOKENS or disable SIDECAR_ASR"
         pool_tokens = 8_192 if args.pool_tokens is None else args.pool_tokens
         sidecar_bytes = estimate_asr_sidecar_bytes(
             pool_tokens,
             decode_graphs=bool(getattr(args, "asr_decode_graphs", False)),
         )
+    elif kind == "tts":
+        gpu_key = "SIDECAR_TTS_GPU"
+        label = "Qwen3-TTS"
+        spark_msg = "Qwen3-TTS sidecar runs on coordinator RTX GPUs only; use auto, rtx, rtx:0 or rtx:1"
+        remediation = "disable SIDECAR_TTS or move to a GPU with more headroom"
+        sidecar_bytes = estimate_tts_sidecar_bytes()
     else:
+        gpu_key = "SIDECAR_LFM3_GPU"
+        label = "LFM3"
+        spark_msg = "LFM3 has no SM121 Spark kernels yet; use auto, rtx, rtx:0 or rtx:1"
+        remediation = "reduce SIDECAR_LFM3_POOL_TOKENS or disable SIDECAR_LFM3"
         pool_tokens = 131_072 if args.pool_tokens is None else args.pool_tokens
         sidecar_bytes = estimate_lfm3_sidecar_bytes(
             pool_tokens,
@@ -515,15 +528,23 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
             decode_graphs=not args.no_decode_graphs,
         )
 
-    reserved_per_rank: dict[int, int] = {}
+    placement = (args.gpu or "auto").strip()
+    if placement.startswith("spark"):
+        raise SelectionError(f"{gpu_key}={placement} is unsupported: {spark_msg}")
+    if placement in ("auto", "rtx"):
+        pinned_rank: int | None = None
+    elif re.fullmatch(r"rtx:[01]", placement):
+        pinned_rank = int(placement.split(":", 1)[1])
+    else:
+        raise SelectionError(f"{gpu_key}={placement} is invalid; expected auto, rtx, rtx:0 or rtx:1")
+
+    reserved_by_rank: dict[int, int] = {}
     for entry in getattr(args, "reserved_bytes", []) or []:
-        if ":" not in entry:
-            raise SelectionError(f"invalid --reserved-bytes {entry!r}; expected RANK:BYTES")
-        r_str, b_str = entry.split(":", 1)
-        if not (r_str.isdigit() and b_str.isdigit()):
-            raise SelectionError(f"invalid --reserved-bytes {entry!r}; expected non-negative integers")
-        rank_idx = int(r_str)
-        reserved_per_rank[rank_idx] = reserved_per_rank.get(rank_idx, 0) + int(b_str)
+        match = re.fullmatch(r"([0-9]+):([0-9]+)", entry.strip())
+        if not match:
+            raise SelectionError(f"invalid --reserved-bytes entry {entry!r} (expected RANK:BYTES)")
+        r_idx, r_bytes = int(match.group(1)), int(match.group(2))
+        reserved_by_rank[r_idx] = reserved_by_rank.get(r_idx, 0) + r_bytes
 
     gpus = inventory(args.nvidia_smi, set(args.reclaim_pid), total_capacity=args.total_capacity)
     selected = []
@@ -536,7 +557,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         raise SelectionError("no coordinator RTX GPUs selected for sidecar admission")
     if pinned_rank is not None and pinned_rank >= len(selected):
         raise SelectionError(
-            f"{key_prefix}_GPU={placement} requests logical GPU {pinned_rank}, "
+            f"{gpu_key}={placement} requests logical GPU {pinned_rank}, "
             f"but only {len(selected)} coordinator RTX GPU(s) are selected"
         )
 
@@ -570,11 +591,12 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
     reasons = []
     for logical in candidate_ranks:
         gpu = selected[logical]
-        fixed = fixed_per_rank[logical] + reserved_per_rank.get(logical, 0)
+        reserved = reserved_by_rank.get(logical, 0)
+        fixed = fixed_per_rank[logical] + reserved
         planned_kv = kv_per_rank[logical]
         free_bytes = gpu.effective_free_mib * MIB
         # Remaining physical free VRAM on this GPU after primary fixed owners
-        # plus any already-admitted co-resident sidecars.
+        # and any already-admitted co-resident sidecars.
         after_fixed = free_bytes - fixed
         # Subtract the sidecar from physical post-fixed free memory FIRST so
         # spare VRAM outside a smaller planned KV allocation still hosts the
@@ -582,7 +604,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         after_sidecar = after_fixed - sidecar_bytes
         remaining = min(after_sidecar, planned_kv) if planned_kv > 0 else after_sidecar
         if remaining >= min_kv:
-            evaluated.append((remaining, logical, gpu, after_fixed))
+            evaluated.append((reserved > 0, remaining, logical, gpu, after_fixed))
         else:
             reasons.append(
                 f"logical GPU {logical} (host GPU {gpu.index}, {gpu.uuid}) has "
@@ -596,12 +618,15 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         raise SelectionError(
             f"insufficient VRAM headroom for in-process {label} sidecar alongside primary model: "
             + "; ".join(reasons)
-            + f"; reduce {key_prefix}_POOL_TOKENS or disable {key_prefix}"
+            + f"; {remediation}"
         )
 
-    # Prefer the rank with the largest remaining headroom (tie-break: lower logical rank).
-    evaluated.sort(key=lambda item: (-item[0], item[1]))
-    remaining, logical, gpu, headroom = evaluated[0]
+    # Prefer eligible unreserved ranks (reserved_bytes == 0) first so automatic
+    # sidecars separate from pinned/earlier co-resident sidecars even when both
+    # ranks retain their full planned KV, then prefer the largest remaining KV
+    # headroom (tie-break: lower logical rank).
+    evaluated.sort(key=lambda item: (item[0], -item[1], item[2]))
+    _has_reserved, remaining, logical, gpu, headroom = evaluated[0]
     return {
         "kind": kind,
         "logical_device": logical,

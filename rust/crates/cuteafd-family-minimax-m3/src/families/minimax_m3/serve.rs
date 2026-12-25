@@ -207,7 +207,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 concurrency, if worker_args.dspark { scheduler::Drafts::Neural { depth:7 } } else { scheduler::Drafts::None },
                 worker_args.draft_length, eos, worker_args.decode_share,
                 &worker_args.prefix, worker_args.loop_abort.config(), worker_args.token_io.token_select,
-                &mut media, None, || {
+                &mut media, None,
+                crate::shared::gpu_turn::primary_process_gpu_turn(worker_args.split_device.is_some()), || {
                     backend.require_live()?;
                     RuntimeInventory::measure(&library, &physical, InventoryPhase::PostLoad,
                         |_| Ok(()))?.record("minimax_m3-serving-loaded", &loaded.admission_free);

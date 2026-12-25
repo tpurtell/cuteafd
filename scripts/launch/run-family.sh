@@ -849,25 +849,25 @@ if ((${#sidecar_mount_args[@]})); then
 fi
 }
 
-# Opt-in in-process sidecars (`SIDECAR_LFM3` and/or `SIDECAR_ASR`, default off -> zero args, zero overhead).
+# Opt-in in-process sidecars (`SIDECAR_LFM3`, `SIDECAR_ASR`, and/or `SIDECAR_TTS`; default off -> zero args, zero overhead).
 # Resolves snapshots & aliases, refuses unsupported Spark placement or self-sidecar on lfm3,
 # and verifies coordinator VRAM headroom alongside the primary deployment plan (accounting for
-# cumulative headroom when both sidecars coexist) before any container starts (including --dry-run).
+# cumulative headroom when multiple sidecars coexist) before any container starts (including --dry-run).
 sidecar_api_args=()
 sidecar_mount_args=()
 sidecar_summary=""
+sidecar_tts_summary=""
 shared_sidecar_args() {
   local primary_family="$1" deployment_json="$2" gpu_uuids_csv="$3"
   sidecar_api_args=()
   sidecar_mount_args=()
   sidecar_summary=""
-  local -a extra=()
+  sidecar_tts_summary=""
+  local -a extra=() reserved_args=() summary_parts=()
   ((${dry_run_total_capacity:-0} == 0)) || extra=(--total-capacity)
-  local -a reserved_args=()
-  local -a summary_parts=()
 
-  # --- 1. Parse, validate & resolve LFM3 sidecar (`SIDECAR_LFM3`) ---
-  local lfm3_enabled=0
+  # --- Phase 1: Parse, validate & resolve snapshots for all enabled sidecars ---
+  local lfm3_enabled=0 lfm3_pinned=0
   local lfm3_pool="" lfm3_max_concurrent="" lfm3_prefill_chunk="" lfm3_gpu_sel="" lfm3_rev="" lfm3_aliases=""
   local lfm3_model_id="" lfm3_snapshot=""
   local lfm3_spec
@@ -917,10 +917,10 @@ shared_sidecar_args() {
       [[ -d "$lfm3_snapshot" ]] ||
         release_die "SIDECAR_LFM3 snapshot is missing: $lfm3_model_id@$lfm3_rev ($hf_home/$rel)"
     fi
+    [[ "$lfm3_gpu_sel" == rtx:* ]] && lfm3_pinned=1
   fi
 
-  # --- 2. Parse, validate & resolve Qwen3-ASR STT sidecar (`SIDECAR_ASR`) ---
-  local asr_enabled=0
+  local asr_enabled=0 asr_pinned=0
   local asr_pool="" asr_max_new="" asr_gpu="" asr_rev="" asr_aliases=""
   local asr_model_id="" asr_snapshot=""
   local asr_spec
@@ -967,9 +967,59 @@ shared_sidecar_args() {
       [[ -d "$asr_snapshot" ]] ||
         release_die "SIDECAR_ASR snapshot is missing: $asr_model_id@$asr_rev ($hf_home/$rel)"
     fi
+    [[ "$asr_gpu" == rtx:* ]] && asr_pinned=1
   fi
 
-  if ((!lfm3_enabled && !asr_enabled)); then
+  local tts_enabled=0 tts_pinned=0
+  local tts_gpu_sel="" tts_rev="" tts_default_voice="" tts_aliases=""
+  local tts_model_id="" tts_snapshot=""
+  local tts_spec
+  tts_spec="$(get SIDECAR_TTS "")"
+  if [[ -n "$tts_spec" && "$tts_spec" != off ]]; then
+    tts_enabled=1
+    tts_gpu_sel="$(get SIDECAR_TTS_GPU auto)"
+    tts_rev="$(get SIDECAR_TTS_REVISION "")"
+    tts_default_voice="$(get SIDECAR_TTS_DEFAULT_VOICE vivian)"
+    tts_aliases="$(get SIDECAR_TTS_ALIAS "")"
+
+    release_validate_sidecar_tts_values \
+      "$tts_rev" "$tts_gpu_sel" "$tts_default_voice" "$tts_aliases"
+
+    local default_tts_id="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+    local default_tts_rev="85e237c12c027371202489a0ec509ded67b5e4b5"
+    if [[ "$tts_spec" == on ]]; then
+      tts_model_id="$default_tts_id"
+      [[ -n "$tts_rev" ]] || tts_rev="$default_tts_rev"
+    elif [[ "$tts_spec" == /* ]]; then
+      tts_snapshot="$(release_resolve_bounded "$tts_spec")" || exit 2
+      [[ -d "$tts_snapshot" ]] || release_die "SIDECAR_TTS local snapshot directory not found: $tts_spec"
+      tts_model_id="$default_tts_id"
+      sidecar_mount_args+=(-v "$tts_snapshot:$tts_snapshot:ro")
+    elif [[ "$tts_spec" == */* && "$tts_spec" != *[[:space:]]* ]]; then
+      tts_model_id="$tts_spec"
+      if [[ -z "$tts_rev" && "$tts_model_id" == "$default_tts_id" ]]; then
+        tts_rev="$default_tts_rev"
+      fi
+    else
+      release_die "SIDECAR_TTS must be off, on, a Hugging Face repo ID (ORG/MODEL), or an absolute snapshot directory path"
+    fi
+
+    if [[ -z "$tts_snapshot" ]]; then
+      if [[ -z "$tts_rev" ]]; then
+        tts_rev="$(release_resolve_model_revision "$tts_model_id" "" "$hf_home")" ||
+          release_die "SIDECAR_TTS_REVISION is empty and the revision of $tts_model_id could not be resolved"
+      fi
+      [[ "$tts_rev" =~ ^[0-9a-f]{40,64}$ ]] ||
+        release_die "resolved SIDECAR_TTS_REVISION is not 40..64 lowercase hex: $tts_rev"
+      local tts_rel="hub/models--${tts_model_id//\//--}/snapshots/$tts_rev"
+      tts_snapshot="$(release_resolve_bounded "$hf_home/$tts_rel")" || exit 2
+      [[ -d "$tts_snapshot" ]] ||
+        release_die "SIDECAR_TTS snapshot is missing: $tts_model_id@$tts_rev ($hf_home/$tts_rel)"
+    fi
+    [[ "$tts_gpu_sel" == rtx:* ]] && tts_pinned=1
+  fi
+
+  if ((!lfm3_enabled && !asr_enabled && !tts_enabled)); then
     return 0
   fi
 
@@ -981,27 +1031,20 @@ shared_sidecar_args() {
     release_die "SIDECAR_ASR is currently restricted to single-GPU (1xRTX) primary launches (selected ${#primary_gpu_uuids[@]} coordinator RTX GPUs); set RTX_GPUS=1 / COORDINATOR_SPLIT=off or wait for 2-card TP2 GpuTurn fairness and full-family scheduler coverage (#1572)"
   fi
 
-  # In-process sidecars share the primary CUDA context; force eager module loading
-  # so first-request cuBLAS/cuFFT loads happen before primary KV sizing and can never
-  # stall behind a live primary stream wait (commit 34057420ca).
-  local requested_module_loading
-  requested_module_loading="$(get CUDA_MODULE_LOADING "")"
-  if [[ "${requested_module_loading^^}" == LAZY ]]; then
-    release_die "CUDA_MODULE_LOADING=LAZY cannot be combined with in-process sidecars; unset CUDA_MODULE_LOADING or set EAGER"
-  fi
-  sidecar_mount_args+=(-e CUDA_MODULE_LOADING=EAGER)
-
-  # --- 3. Admit explicitly pinned (`rtx:<idx>`) sidecars BEFORE `auto`/`rtx` ---
-  # Ensures e.g. SIDECAR_LFM3_GPU=auto + SIDECAR_ASR_GPU=rtx:0 on a 2-GPU host
-  # places ASR on rank 0 first and lets LFM3 auto-select rank 1 cleanly.
+  # --- Phase 2: Admit explicitly pinned (`rtx:<idx>`) sidecars BEFORE automatic (`auto`/`rtx`) ---
+  # Ensures an automatic sidecar never steals a rank pinned by another sidecar
+  # when another coordinator RTX GPU can host the automatic sidecar.
   local -a admit_order=()
-  if ((lfm3_enabled)) && [[ "$lfm3_gpu_sel" == rtx:* ]]; then admit_order+=(lfm3); fi
-  if ((asr_enabled)) && [[ "$asr_gpu" == rtx:* ]]; then admit_order+=(asr); fi
-  if ((lfm3_enabled)) && [[ "$lfm3_gpu_sel" != rtx:* ]]; then admit_order+=(lfm3); fi
-  if ((asr_enabled)) && [[ "$asr_gpu" != rtx:* ]]; then admit_order+=(asr); fi
+  ((lfm3_enabled && lfm3_pinned)) && admit_order+=(lfm3)
+  ((asr_enabled && asr_pinned)) && admit_order+=(asr)
+  ((tts_enabled && tts_pinned)) && admit_order+=(tts)
+  ((lfm3_enabled && !lfm3_pinned)) && admit_order+=(lfm3)
+  ((asr_enabled && !asr_pinned)) && admit_order+=(asr)
+  ((tts_enabled && !tts_pinned)) && admit_order+=(tts)
 
   local lfm3_device="" lfm3_est_mib="" lfm3_rem_mib=""
   local asr_device="" asr_est_mib="" asr_rem_mib=""
+  local tts_device="" tts_est_mib="" tts_rem_mib=""
   local last_rem_mib=""
   local kind
   for kind in "${admit_order[@]}"; do
@@ -1018,7 +1061,7 @@ shared_sidecar_args() {
       lfm3_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$admit_json")"
       reserved_args+=(--reserved-bytes "${lfm3_device}:${est_bytes}")
       last_rem_mib="$lfm3_rem_mib"
-    else
+    elif [[ "$kind" == asr ]]; then
       local asr_admit_json asr_est_bytes
       asr_admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
         --kind asr --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "$asr_gpu" \
@@ -1031,9 +1074,22 @@ shared_sidecar_args() {
       asr_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$asr_admit_json")"
       reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
       last_rem_mib="$asr_rem_mib"
+    else
+      local tts_admit_json tts_est_bytes
+      tts_admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
+        --kind tts --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "$tts_gpu_sel" \
+        ${reserved_args[@]+"${reserved_args[@]}"} \
+        ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+      tts_device="$(jq -er '.logical_device' <<<"$tts_admit_json")" || release_die "invalid TTS sidecar admission JSON"
+      tts_est_bytes="$(jq -er '.estimated_bytes' <<<"$tts_admit_json")"
+      tts_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$tts_admit_json")"
+      tts_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$tts_admit_json")"
+      reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
+      last_rem_mib="$tts_rem_mib"
     fi
   done
 
+  # --- Phase 3: Emit deterministic sidecar flags & summaries ---
   if ((lfm3_enabled)); then
     sidecar_api_args+=(
       --sidecar-lfm3-snapshot "$lfm3_snapshot"
@@ -1057,6 +1113,17 @@ shared_sidecar_args() {
     [[ -z "$asr_aliases" ]] || sidecar_api_args+=(--sidecar-asr-alias "$asr_aliases")
   fi
 
+  if ((tts_enabled)); then
+    sidecar_api_args+=(
+      --sidecar-tts-snapshot "$tts_snapshot"
+      --sidecar-tts-model-id "$tts_model_id"
+      --sidecar-tts-device "$tts_device"
+      --sidecar-tts-default-voice "$tts_default_voice"
+    )
+    [[ -z "$tts_aliases" ]] || sidecar_api_args+=(--sidecar-tts-alias "$tts_aliases")
+    sidecar_tts_summary="$tts_model_id on logical GPU $tts_device (default_voice=$tts_default_voice, ~${tts_est_mib} MiB in-process, ~${tts_rem_mib} MiB primary KV headroom left)"
+  fi
+
   if ((lfm3_enabled && asr_enabled)) && [[ "$lfm3_device" == "$asr_device" ]]; then
     summary_parts+=(
       "$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, ~${lfm3_est_mib} MiB in-process)"
@@ -1070,6 +1137,9 @@ shared_sidecar_args() {
       summary_parts+=("$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process, ~${asr_rem_mib} MiB primary KV headroom left)")
     fi
   fi
+  if ((tts_enabled)); then
+    summary_parts+=("$sidecar_tts_summary")
+  fi
 
   local part
   for part in "${summary_parts[@]}"; do
@@ -1082,15 +1152,20 @@ shared_sidecar_args() {
 # never happens behind a stream wait only the engine thread releases (a cold 5090
 # card hung in a first-shape cuBLAS draft GEMM). EAGER loads every library kernel
 # at startup instead: about 17 s and 212 MiB more on an RTX 5090.
-# When an in-process sidecar (`SIDECAR_LFM3`) is enabled, unset automatically
-# defaults to EAGER so CUDA modules load before primary KV sizing and never
-# deadlock a live primary decode behind a stream wait; explicit LAZY fails closed.
+# When any in-process sidecar (`SIDECAR_LFM3`, `SIDECAR_ASR`, or `SIDECAR_TTS`) is
+# enabled, unset automatically defaults to EAGER so CUDA modules load before
+# primary KV sizing and never deadlock a live primary decode behind a stream wait;
+# explicit LAZY fails closed.
 coordinator_module_loading_args=()
 shared_module_loading_args() {
-  local mode sidecar_spec sidecar_active=0
+  local mode lfm3_spec asr_spec tts_spec sidecar_active=0
   mode="$(get CUDA_MODULE_LOADING "")"
-  sidecar_spec="$(get SIDECAR_LFM3 "")"
-  [[ -n "$sidecar_spec" && "$sidecar_spec" != off ]] && sidecar_active=1
+  lfm3_spec="$(get SIDECAR_LFM3 "")"
+  asr_spec="$(get SIDECAR_ASR "")"
+  tts_spec="$(get SIDECAR_TTS "")"
+  [[ -n "$lfm3_spec" && "$lfm3_spec" != off ]] && sidecar_active=1
+  [[ -n "$asr_spec" && "$asr_spec" != off ]] && sidecar_active=1
+  [[ -n "$tts_spec" && "$tts_spec" != off ]] && sidecar_active=1
   coordinator_module_loading_args=()
   case "$mode" in
     "")
@@ -1100,7 +1175,11 @@ shared_module_loading_args() {
       ;;
     LAZY)
       if ((sidecar_active)); then
-        release_die "CUDA_MODULE_LOADING=LAZY cannot be combined with SIDECAR_LFM3=$sidecar_spec: in-process sidecars require CUDA_MODULE_LOADING=EAGER so CUDA modules load before primary KV sizing and never deadlock a live primary decode behind a stream wait; unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER"
+        if [[ -n "$lfm3_spec" && "$lfm3_spec" != off && ( -z "$asr_spec" || "$asr_spec" == off ) && ( -z "$tts_spec" || "$tts_spec" == off ) ]]; then
+          release_die "CUDA_MODULE_LOADING=LAZY cannot be combined with SIDECAR_LFM3=$lfm3_spec: in-process sidecars require CUDA_MODULE_LOADING=EAGER so CUDA modules load before primary KV sizing and never deadlock a live primary decode behind a stream wait; unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER"
+        else
+          release_die "CUDA_MODULE_LOADING=LAZY cannot be combined with in-process sidecars; unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER"
+        fi
       fi
       coordinator_module_loading_args=(-e "CUDA_MODULE_LOADING=LAZY")
       ;;
@@ -5148,7 +5227,8 @@ release_coordinator_device_args "${coordinator_uuids[@]}"
 context_args=(--max-context-tokens "$(get MAX_CONTEXT_TOKENS auto)")
 # `coordinator_module_loading_args` was resolved and validated by
 # `shared_module_loading_args` above (before restart/dry-run): reaches the
-# coordinator container only, auto-enabling EAGER whenever SIDECAR_LFM3 is active.
+# coordinator container only, auto-enabling EAGER whenever any in-process
+# sidecar (`SIDECAR_LFM3`, `SIDECAR_ASR`, or `SIDECAR_TTS`) is active.
 release_managed_docker_labels "$instance" "$addr" "$port" "$generic_gpu_csv"
 docker run -d --cidfile "$generic_coordinator_cidfile" "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator_name" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" ${RELEASE_MANAGED_LABELS[@]+"${RELEASE_MANAGED_LABELS[@]}"} --network host --ipc host \
   --security-opt "seccomp=$repo_root/docker/seccomp-code-bench.json" \

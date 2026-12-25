@@ -28,6 +28,7 @@ members = [
   "crates/cuteafd-family-qwen4",
   "crates/cuteafd-family-step5",
   "crates/cuteafd-ffi",
+  "crates/cuteafd-sidecar-tts",
   "crates/cuteafd-loader-io",
   "crates/cuteafd-loader-placement",
   "crates/cuteafd-loader-plan",

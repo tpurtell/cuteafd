@@ -819,6 +819,7 @@ dependencies = [
  "cuteafd-loader-qwen3-5",
  "cuteafd-loader-qwen4",
  "cuteafd-loader-step5",
+ "cuteafd-sidecar-tts",
  "cuteafd-transport",
  "cuteafd-usage",
  "io-uring",
@@ -2149,6 +2150,23 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "cuteafd-sidecar-tts"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cuteafd-api",
+ "cuteafd-core",
+ "cuteafd-daemon-shared",
+ "cuteafd-ffi",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokenizers",
+ "tokio",
  "tracing",
 ]
 

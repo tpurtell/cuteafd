@@ -789,7 +789,8 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
             resolved_prefill_settings(backend.geometry().prefill_rows).publish();
             scheduler::schedule(&backend, &engine_args.snapshot, &mut receive, &worker_stats, lanes,
                 drafts, engine_args.draft_length, eos, engine_args.decode_share, &engine_args.prefix,
-                engine_args.loop_abort.config(), engine_args.token_io.token_select, &mut text_media(), None, || {
+                engine_args.loop_abort.config(), engine_args.token_io.token_select, &mut text_media(), None,
+                crate::shared::gpu_turn::primary_process_gpu_turn(engine_args.split_device.is_some()), || {
                     let history = startup_audit.map(|audit| audit.finish());
                     let census = crate::shared::inventory::startup_probe_enabled()
                         .then(|| backend.weight_census(engine_args.device)).transpose()?;

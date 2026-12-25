@@ -1,0 +1,317 @@
+//! Sentence-boundary text splitter and per-piece `max_frames` safety cap (`#1293` RFC §2.1).
+//!
+//! Splits long inputs into pieces targeting <= ~20 s (~250 frames; max ~220 text chars/piece)
+//! so single utterances remain bounded inside the decoder workspace and runaway missed-EOS
+//! loops are structurally impossible.
+
+pub const MAX_PIECE_CHARS: usize = 220;
+pub const MIN_PIECE_FRAMES: u32 = 64;
+pub const MAX_PIECE_FRAMES: u32 = 400;
+
+/// Exact per-piece `max_frames` cap from RFC §2.1:
+/// `min(400, max(64, ceil(piece_text_tokens * 6.0) + 48))`.
+pub fn piece_max_frames(piece_text_tokens: usize) -> u32 {
+    let scaled = ((piece_text_tokens as f64) * 6.0).ceil() as u64;
+    let raw = scaled.saturating_add(48);
+    raw.clamp(u64::from(MIN_PIECE_FRAMES), u64::from(MAX_PIECE_FRAMES)) as u32
+}
+
+fn is_sentence_terminator(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | '\n')
+}
+
+fn is_closing_punct(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\'' | ')' | ']' | '}' | '”' | '’' | '»' | '》' | '」' | '』' | '）' | '】'
+    )
+}
+
+fn is_clause_separator(c: char) -> bool {
+    matches!(c, ';' | ':' | ',' | '；' | '：' | '，' | '、' | '—' | '–')
+}
+
+/// Split `input` at sentence boundaries into pieces of at most `max_chars` Unicode
+/// scalar values, merging short adjacent sentences so prosody stays natural while
+/// falling back cleanly to clause punctuation, whitespace, or char boundaries on
+/// very long punctuation-free clauses.
+pub fn split_text_into_pieces(input: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return vec![trimmed.to_owned()];
+    }
+
+    let raw_spans = split_sentence_spans(trimmed);
+    let mut pieces = Vec::new();
+    let mut cur_range: Option<(usize, usize)> = None;
+
+    let flush = |range: &mut Option<(usize, usize)>, out: &mut Vec<String>| {
+        if let Some((start, end)) = range.take() {
+            let s = trimmed[start..end].trim();
+            if !s.is_empty() {
+                out.push(s.to_owned());
+            }
+        }
+    };
+
+    for (s_start, s_end) in raw_spans {
+        let s = &trimmed[s_start..s_end];
+        let s_chars = s.chars().count();
+        if s_chars <= max_chars {
+            match cur_range {
+                None => {
+                    cur_range = Some((s_start, s_end));
+                }
+                Some((cs, _ce)) => {
+                    // Preserve the exact original separator between adjacent spans
+                    // (e.g. zero-width separator on CJK or internal punctuation, or original whitespace).
+                    if trimmed[cs..s_end].chars().count() <= max_chars {
+                        cur_range = Some((cs, s_end));
+                    } else {
+                        flush(&mut cur_range, &mut pieces);
+                        cur_range = Some((s_start, s_end));
+                    }
+                }
+            }
+        } else {
+            flush(&mut cur_range, &mut pieces);
+            for sub in split_long_sentence(s, max_chars) {
+                let sub_t = sub.trim();
+                if !sub_t.is_empty() {
+                    pieces.push(sub_t.to_owned());
+                }
+            }
+        }
+    }
+    flush(&mut cur_range, &mut pieces);
+    pieces
+}
+
+fn trim_span_bounds(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let slice = &text[start..end];
+    let trimmed_start = slice.trim_start();
+    if trimmed_start.is_empty() {
+        return None;
+    }
+    let lead = slice.len() - trimmed_start.len();
+    let trimmed_both = trimmed_start.trim_end();
+    let s = start + lead;
+    let e = s + trimmed_both.len();
+    Some((s, e))
+}
+
+fn split_sentence_spans(text: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let (_byte_idx, c) = chars[i];
+        if is_sentence_terminator(c) {
+            // Avoid splitting decimal numbers ("3.14"), version strings ("v2.0"),
+            // or internal domain/identifier periods ("example.com").
+            if c == '.' && i > 0 && i + 1 < chars.len() {
+                let prev = chars[i - 1].1;
+                let next = chars[i + 1].1;
+                if prev.is_ascii_alphanumeric() && next.is_ascii_alphanumeric() {
+                    i += 1;
+                    continue;
+                }
+            }
+            // Absorb repeated terminators ("...", "?!") and trailing closing quotes/brackets
+            let mut end_i = i + 1;
+            while end_i < chars.len()
+                && (is_sentence_terminator(chars[end_i].1) || is_closing_punct(chars[end_i].1))
+            {
+                if chars[end_i].1 == '\n' && c != '\n' {
+                    break;
+                }
+                end_i += 1;
+            }
+            let end_byte = if end_i < chars.len() {
+                chars[end_i].0
+            } else {
+                text.len()
+            };
+            if let Some(span) = trim_span_bounds(text, start, end_byte) {
+                out.push(span);
+            }
+            start = end_byte;
+            i = end_i;
+            continue;
+        }
+        i += 1;
+    }
+
+    if start < text.len() {
+        if let Some(span) = trim_span_bounds(text, start, text.len()) {
+            out.push(span);
+        }
+    }
+    out
+}
+
+fn split_long_sentence(text: &str, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let chars: Vec<(usize, char)> = rest.char_indices().collect();
+        if chars.len() <= max_chars {
+            out.push(rest.to_owned());
+            break;
+        }
+        // Prefer splitting at the last clause separator inside [max_chars/3 .. max_chars],
+        // else last whitespace inside (0 .. max_chars], else exact char boundary max_chars.
+        let min_clause = max_chars / 3;
+        let mut split_at = None;
+        for idx in (min_clause..max_chars).rev() {
+            if is_clause_separator(chars[idx].1) {
+                split_at = Some(idx + 1);
+                break;
+            }
+        }
+        if split_at.is_none() {
+            for idx in (1..=max_chars).rev() {
+                let c = if idx < chars.len() { chars[idx].1 } else { ' ' };
+                if c.is_whitespace() {
+                    split_at = Some(idx);
+                    break;
+                }
+            }
+        }
+        let cut_idx = split_at.unwrap_or(max_chars).min(chars.len());
+        let cut_byte = if cut_idx < chars.len() {
+            chars[cut_idx].0
+        } else {
+            rest.len()
+        };
+        let head = rest[..cut_byte].trim();
+        if !head.is_empty() {
+            out.push(head.to_owned());
+        }
+        rest = rest[cut_byte..].trim();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piece_max_frames_matches_rfc_formula_exactly() {
+        assert_eq!(piece_max_frames(0), 64);
+        assert_eq!(piece_max_frames(1), 64);
+        assert_eq!(piece_max_frames(2), 64);
+        assert_eq!(piece_max_frames(3), 66); // ceil(18) + 48 = 66
+        assert_eq!(piece_max_frames(10), 108);
+        assert_eq!(piece_max_frames(50), 348);
+        assert_eq!(piece_max_frames(58), 396);
+        assert_eq!(piece_max_frames(59), 400); // min(400, 354 + 48 = 402)
+        assert_eq!(piece_max_frames(500), 400);
+    }
+
+    #[test]
+    fn splits_multisentence_and_preserves_decimals_and_cjk() {
+        // Short text stays a single piece.
+        let short = "Pi is 3.14159! That is exact.";
+        assert_eq!(split_text_into_pieces(short, MAX_PIECE_CHARS), vec![short]);
+
+        // Multi-sentence > 220 chars splits cleanly on sentence boundaries, not inside 3.14.
+        let s1 = "In 2026, the measured ratio was 3.14159 across every benchmark run on the cluster.";
+        let s2 = "The second sentence explains why sentence-boundary splitting keeps pieces under twenty seconds.";
+        let s3 = "Finally, the third sentence verifies that long multi-sentence passages concatenate cleanly without truncation.";
+        let combined = format!("{s1} {s2} {s3}");
+        assert!(combined.chars().count() > MAX_PIECE_CHARS);
+        let pieces = split_text_into_pieces(&combined, MAX_PIECE_CHARS);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces.iter().all(|p| p.chars().count() <= MAX_PIECE_CHARS));
+        assert!(pieces[0].contains("3.14159"));
+        assert!(pieces[0].ends_with('.'));
+        assert_eq!(pieces[1], s3);
+
+        // CJK sentence punctuation
+        let cjk = format!(
+            "{}。{}！{}？",
+            "今天天气很好我们去公园散步吧".repeat(8),
+            "明天还会继续出太阳".repeat(8),
+            "后天可能会下一点小雨".repeat(8)
+        );
+        let cjk_pieces = split_text_into_pieces(&cjk, MAX_PIECE_CHARS);
+        assert!(cjk_pieces.len() >= 2);
+        assert!(cjk_pieces.iter().all(|p| p.chars().count() <= MAX_PIECE_CHARS));
+    }
+
+    #[test]
+    fn splits_very_long_clause_without_terminators_on_clause_or_space_boundary() {
+        let clause = format!(
+            "{}, {}, {}",
+            "alpha beta gamma delta".repeat(6),
+            "epsilon zeta eta theta".repeat(6),
+            "iota kappa lambda mu".repeat(6)
+        );
+        let pieces = split_text_into_pieces(&clause, MAX_PIECE_CHARS);
+        assert!(pieces.len() >= 2);
+        assert!(pieces.iter().all(|p| !p.is_empty() && p.chars().count() <= MAX_PIECE_CHARS));
+
+        // Pure unspaced string falls back to exact char count without panicking on UTF-8.
+        let dense = "你".repeat(500);
+        let dense_pieces = split_text_into_pieces(&dense, MAX_PIECE_CHARS);
+        assert_eq!(dense_pieces.len(), 3);
+        assert_eq!(dense_pieces[0].chars().count(), 220);
+        assert_eq!(dense_pieces[1].chars().count(), 220);
+        assert_eq!(dense_pieces[2].chars().count(), 60);
+    }
+
+    #[test]
+    fn preserves_internal_periods_and_original_separators_in_long_inputs() {
+        // Internal periods like example.com and sub.domain.org must never become "example. com".
+        let s1 = "Check https://api.example.com and docs.sub.domain.org for full v2.0 release notes.";
+        let s2 = "The second sentence adds enough length so the overall input crosses the 220-character splitting threshold.";
+        let s3 = "The third sentence confirms merging keeps exact separators without inserting spaces where none existed.";
+        let combined = format!("{s1} {s2} {s3}");
+        assert!(combined.chars().count() > MAX_PIECE_CHARS);
+        let pieces = split_text_into_pieces(&combined, MAX_PIECE_CHARS);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces[0].contains("https://api.example.com"), "got {:?}", pieces[0]);
+        assert!(pieces[0].contains("docs.sub.domain.org"), "got {:?}", pieces[0]);
+        assert!(!pieces[0].contains("example. com"), "got {:?}", pieces[0]);
+        assert_eq!(pieces[0], format!("{s1} {s2}"));
+        assert_eq!(pieces[1], s3);
+
+        // Zero-whitespace boundaries (e.g. "Alpha!Beta" or CJK "你好。世界") must keep their
+        // original zero-width separator when merged into the same piece.
+        let no_space_long = format!(
+            "Alpha!Beta?Gamma. {} {} {}",
+            "Padding sentence one ensures total length crosses two hundred twenty characters cleanly.",
+            "Padding sentence two ensures a second piece is emitted after the first piece fills up.",
+            "Padding sentence three confirms the multi-piece path actually ran across boundaries."
+        );
+        assert!(no_space_long.chars().count() > MAX_PIECE_CHARS);
+        let no_space_pieces = split_text_into_pieces(&no_space_long, MAX_PIECE_CHARS);
+        assert!(no_space_pieces.len() >= 2);
+        assert!(
+            no_space_pieces[0].starts_with("Alpha!Beta?Gamma."),
+            "zero-width separator was corrupted: {:?}",
+            no_space_pieces[0]
+        );
+
+        let cjk_merged = format!(
+            "你好。世界！{}。{}",
+            "今天天气很好我们去公园散步吧".repeat(10),
+            "明天还会继续出太阳我们再去爬山".repeat(10)
+        );
+        let cjk_pieces = split_text_into_pieces(&cjk_merged, MAX_PIECE_CHARS);
+        assert!(cjk_pieces.len() >= 2);
+        assert!(
+            cjk_pieces[0].starts_with("你好。世界！"),
+            "CJK merge must not inject ASCII spaces: {:?}",
+            cjk_pieces[0]
+        );
+    }
+}

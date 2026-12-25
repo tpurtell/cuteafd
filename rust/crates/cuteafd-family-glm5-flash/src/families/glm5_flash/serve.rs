@@ -971,10 +971,11 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, args: &super::EngineArgs, 
     let mut kv_waiter = cuteafd_engine::prefix::DeferredAdmission::<MediaReady<super::media::Prompt>>::default();
     publish(stats, requests, generated_total, 0, 0, ring_misses, &cache, media, preparer, &lane.stats,
         &memory_boundaries, &reserve, 0);
-    let gpu_turn = media
-        .encoder()
-        .gpu_turn()
-        .or_else(crate::shared::gpu_turn::process_paired_turn);
+    let gpu_turn = media.encoder().gpu_turn().or_else(|| {
+        (engine.ranks() > 1)
+            .then(crate::shared::gpu_turn::process_paired_turn)
+            .flatten()
+    });
     let turn = SchedulerMedia::new(gpu_turn.as_deref())?;
     let offer = || turn.offer(|| engine.require_live());
     if nextn.is_some() {

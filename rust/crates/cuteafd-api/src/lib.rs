@@ -6,6 +6,7 @@ pub mod usage;
 pub mod gateway;
 pub mod openai;
 pub mod sidecar;
+pub mod speech;
 // Old module path, kept for one release (naming pass).
 pub use openai as native_v41;
 

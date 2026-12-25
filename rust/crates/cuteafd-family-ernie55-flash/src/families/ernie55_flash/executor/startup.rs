@@ -641,7 +641,8 @@ pub unsafe fn serve_target(
         let draft = if request.drafter { scheduler::Drafts::Neural { depth: cfg.dspark_block } } else { scheduler::Drafts::None };
         scheduler::schedule(engine, &input.checkpoint().snapshot, receive, stats, max_sequences,
             draft, draft_length, eos, decode_share, &prefix,
-            loop_abort, select, &mut media, None, || {
+            loop_abort, select, &mut media, None,
+            crate::shared::gpu_turn::primary_process_gpu_turn(physical.len() > 1), || {
                 engine.settle_ready()?;
                 engine.require_live()?;
                 prefix.reserve.config(engine.geometry().max_context)?;

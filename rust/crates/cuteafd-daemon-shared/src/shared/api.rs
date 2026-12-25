@@ -79,6 +79,25 @@ pub struct SidecarArgs {
     /// e.g. `--sidecar-asr-alias whisper-1,gpt-4o-transcribe`; `qwen3-asr` is always registered).
     #[arg(long = "sidecar-asr-alias", value_delimiter = ',')]
     pub asr_aliases: Vec<String>,
+    /// Local snapshot path for the opt-in in-process Qwen3-TTS sidecar (`SIDECAR_TTS`).
+    #[arg(long = "sidecar-tts-snapshot", env = "CUTEAFD_SIDECAR_TTS_SNAPSHOT")]
+    pub tts_snapshot: Option<PathBuf>,
+    /// Public model ID advertised for the in-process Qwen3-TTS sidecar (defaults to
+    /// the HF repo ID derived from `--sidecar-tts-snapshot`).
+    #[arg(long = "sidecar-tts-model-id")]
+    pub tts_model_id: Option<String>,
+    /// Logical RTX CUDA device ordinal for the in-process Qwen3-TTS sidecar (defaults
+    /// to the primary engine's device 0).
+    #[arg(long = "sidecar-tts-device")]
+    pub tts_device: Option<i32>,
+    /// Default built-in speaker or OpenAI voice alias for the in-process Qwen3-TTS sidecar.
+    #[arg(long = "sidecar-tts-default-voice", default_value = "vivian")]
+    pub tts_default_voice: String,
+    /// Extra model aliases or trailing-`*` patterns routed to Qwen3-TTS (repeatable,
+    /// e.g. `--sidecar-tts-alias gpt-4o-mini-tts`; `qwen3-tts`, `tts-1`, and `tts-1-hd`
+    /// are always registered).
+    #[arg(long = "sidecar-tts-alias", value_delimiter = ',')]
+    pub tts_aliases: Vec<String>,
 }
 
 impl Default for SidecarArgs {
@@ -101,15 +120,16 @@ impl Default for SidecarArgs {
             asr_pool_tokens: 8_192,
             asr_max_new_tokens: 4_096,
             asr_aliases: Vec::new(),
+            tts_snapshot: None,
+            tts_model_id: None,
+            tts_device: None,
+            tts_default_voice: "vivian".into(),
+            tts_aliases: Vec::new(),
         }
     }
 }
 
 impl SidecarArgs {
-    pub fn enabled(&self) -> bool {
-        self.lfm3_snapshot.is_some() || self.asr_snapshot.is_some()
-    }
-
     pub fn lfm3_enabled(&self) -> bool {
         self.lfm3_snapshot.is_some()
     }
@@ -118,12 +138,51 @@ impl SidecarArgs {
         self.asr_snapshot.is_some()
     }
 
+    pub fn tts_enabled(&self) -> bool {
+        self.tts_snapshot.is_some()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.lfm3_enabled() || self.asr_enabled() || self.tts_enabled()
+    }
+
     /// Parse configured extra aliases plus the default short alias `"lfm3"`.
     /// Accepts either `PATTERN` or `PATTERN=TARGET` (where `TARGET` is `"lfm3"`
     /// or matches `canonical_model_id`).
     pub fn resolved_aliases(&self, canonical_model_id: &str) -> anyhow::Result<Vec<String>> {
-        let mut out = vec!["lfm3".to_owned()];
-        for raw in &self.lfm3_aliases {
+        Self::parse_sidecar_aliases(
+            &self.lfm3_aliases,
+            &["lfm3"],
+            "lfm3",
+            canonical_model_id,
+            "--sidecar-lfm3-alias",
+        )
+    }
+
+    /// Parse configured extra aliases plus default TTS aliases (`qwen3-tts`, `tts-1`, `tts-1-hd`).
+    pub fn resolved_tts_aliases(&self, canonical_model_id: &str) -> anyhow::Result<Vec<String>> {
+        Self::parse_sidecar_aliases(
+            &self.tts_aliases,
+            &["qwen3-tts", "tts-1", "tts-1-hd"],
+            "qwen3-tts",
+            canonical_model_id,
+            "--sidecar-tts-alias",
+        )
+    }
+
+    fn parse_sidecar_aliases(
+        raw_aliases: &[String],
+        defaults: &[&str],
+        short_target: &str,
+        canonical_model_id: &str,
+        flag: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut out: Vec<String> = defaults
+            .iter()
+            .filter(|&&d| d != canonical_model_id)
+            .map(|&d| d.to_owned())
+            .collect();
+        for raw in raw_aliases {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
@@ -131,8 +190,8 @@ impl SidecarArgs {
             let pattern = match trimmed.split_once('=') {
                 Some((lhs, rhs)) => {
                     anyhow::ensure!(
-                        rhs == "lfm3" || rhs == canonical_model_id,
-                        "--sidecar-lfm3-alias {trimmed:?} targets unknown model {rhs:?} (expected 'lfm3' or {canonical_model_id:?})"
+                        rhs == short_target || rhs == canonical_model_id,
+                        "{flag} {trimmed:?} targets unknown model {rhs:?} (expected {short_target:?} or {canonical_model_id:?})"
                     );
                     lhs
                 }
@@ -140,17 +199,17 @@ impl SidecarArgs {
             };
             anyhow::ensure!(
                 !pattern.is_empty() && !pattern.chars().any(char::is_whitespace),
-                "invalid --sidecar-lfm3-alias pattern {pattern:?}"
+                "invalid {flag} pattern {pattern:?}"
             );
             if let Some(prefix) = pattern.strip_suffix('*') {
                 anyhow::ensure!(
                     !prefix.is_empty() && !prefix.contains('*'),
-                    "invalid wildcard --sidecar-lfm3-alias pattern {pattern:?}"
+                    "invalid wildcard {flag} pattern {pattern:?}"
                 );
             } else {
                 anyhow::ensure!(
                     !pattern.contains('*'),
-                    "invalid wildcard --sidecar-lfm3-alias pattern {pattern:?}"
+                    "invalid wildcard {flag} pattern {pattern:?}"
                 );
             }
             if pattern != canonical_model_id && !out.iter().any(|existing| existing == pattern) {
@@ -176,42 +235,13 @@ impl SidecarArgs {
 
     /// Parse configured extra aliases plus the default short alias `"qwen3-asr"`.
     pub fn resolved_asr_aliases(&self, canonical_model_id: &str) -> anyhow::Result<Vec<String>> {
-        let mut out = vec!["qwen3-asr".to_owned()];
-        for raw in &self.asr_aliases {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let pattern = match trimmed.split_once('=') {
-                Some((lhs, rhs)) => {
-                    anyhow::ensure!(
-                        rhs == "qwen3-asr" || rhs == canonical_model_id,
-                        "--sidecar-asr-alias {trimmed:?} targets unknown model {rhs:?} (expected 'qwen3-asr' or {canonical_model_id:?})"
-                    );
-                    lhs
-                }
-                None => trimmed,
-            };
-            anyhow::ensure!(
-                !pattern.is_empty() && !pattern.chars().any(char::is_whitespace),
-                "invalid --sidecar-asr-alias pattern {pattern:?}"
-            );
-            if let Some(prefix) = pattern.strip_suffix('*') {
-                anyhow::ensure!(
-                    !prefix.is_empty() && !prefix.contains('*'),
-                    "invalid wildcard --sidecar-asr-alias pattern {pattern:?}"
-                );
-            } else {
-                anyhow::ensure!(
-                    !pattern.contains('*'),
-                    "invalid wildcard --sidecar-asr-alias pattern {pattern:?}"
-                );
-            }
-            if pattern != canonical_model_id && !out.iter().any(|existing| existing == pattern) {
-                out.push(pattern.to_owned());
-            }
-        }
-        Ok(out)
+        Self::parse_sidecar_aliases(
+            &self.asr_aliases,
+            &["qwen3-asr"],
+            "qwen3-asr",
+            canonical_model_id,
+            "--sidecar-asr-alias",
+        )
     }
 
     /// Resolve the canonical served model ID for the Qwen3-ASR sidecar.
@@ -226,9 +256,22 @@ impl SidecarArgs {
             .unwrap_or_else(|| "Qwen/Qwen3-ASR-0.6B".to_owned())
     }
 
+    /// Resolve the canonical served model ID for the in-process Qwen3-TTS sidecar.
+    pub fn resolved_tts_model_id(&self) -> String {
+        self.tts_model_id
+            .clone()
+            .or_else(|| {
+                self.tts_snapshot
+                    .as_deref()
+                    .and_then(cuteafd_api::openai::snapshot_model_id)
+            })
+            .unwrap_or_else(|| "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice".to_owned())
+    }
+
     /// CPU-only startup validation before touching any GPU or worker state.
     pub fn validate_cpu(&self, primary_is_lfm3: bool) -> anyhow::Result<()> {
-        let mut lfm3_patterns: Vec<String> = Vec::new();
+        let mut lfm3_tokens: Option<(String, Vec<String>)> = None;
+        let mut asr_tokens: Option<(String, Vec<String>)> = None;
         if let Some(snapshot) = &self.lfm3_snapshot {
             anyhow::ensure!(
                 !primary_is_lfm3,
@@ -264,8 +307,8 @@ impl SidecarArgs {
                 );
             }
             let canonical = self.resolved_model_id();
-            lfm3_patterns.push(canonical.clone());
-            lfm3_patterns.extend(self.resolved_aliases(&canonical)?);
+            let aliases = self.resolved_aliases(&canonical)?;
+            lfm3_tokens = Some((canonical, aliases));
         }
 
         if let Some(snapshot) = &self.asr_snapshot {
@@ -290,11 +333,65 @@ impl SidecarArgs {
             );
             let canonical = self.resolved_asr_model_id();
             let aliases = self.resolved_asr_aliases(&canonical)?;
-            for tok in std::iter::once(&canonical).chain(aliases.iter()) {
+            if let Some((lfm3_id, lfm3_aliases)) = &lfm3_tokens {
+                for tok in std::iter::once(&canonical).chain(aliases.iter()) {
+                    anyhow::ensure!(
+                        tok != lfm3_id && !lfm3_aliases.iter().any(|existing| existing == tok),
+                        "sidecar model/alias {tok:?} collides between LFM3 and Qwen3-ASR sidecars"
+                    );
+                }
+            }
+            asr_tokens = Some((canonical, aliases));
+        }
+
+        if let Some(snapshot) = &self.tts_snapshot {
+            anyhow::ensure!(
+                !snapshot.as_os_str().is_empty(),
+                "--sidecar-tts-snapshot must not be empty"
+            );
+            if let Some(dev) = self.tts_device {
+                anyhow::ensure!(dev >= 0, "--sidecar-tts-device must be non-negative (got {dev})");
+            }
+            let voice = self.tts_default_voice.trim().to_ascii_lowercase();
+            const VALID_VOICES: [&str; 17] = [
+                "serena", "vivian", "uncle_fu", "ryan", "aiden", "ono_anna", "sohee", "eric",
+                "dylan", "alloy", "ash", "coral", "echo", "nova", "sage", "shimmer", "verse",
+            ];
+            anyhow::ensure!(
+                VALID_VOICES.contains(&voice.as_str()),
+                "invalid --sidecar-tts-default-voice {:?} (expected one of: {})",
+                self.tts_default_voice,
+                VALID_VOICES.join(", ")
+            );
+            let canonical = self.resolved_tts_model_id();
+            let aliases = self.resolved_tts_aliases(&canonical)?;
+            if let Some((lfm3_id, lfm3_aliases)) = &lfm3_tokens {
                 anyhow::ensure!(
-                    !lfm3_patterns.iter().any(|existing| existing == tok),
-                    "sidecar model/alias {tok:?} collides between LFM3 and Qwen3-ASR sidecars"
+                    lfm3_id != &canonical && !lfm3_aliases.contains(&canonical),
+                    "sidecar TTS model_id {:?} collides with sidecar LFM3",
+                    canonical
                 );
+                for alias in &aliases {
+                    anyhow::ensure!(
+                        alias != lfm3_id && !lfm3_aliases.iter().any(|a| a == alias),
+                        "sidecar TTS alias {:?} collides with sidecar LFM3",
+                        alias
+                    );
+                }
+            }
+            if let Some((asr_id, asr_aliases)) = &asr_tokens {
+                anyhow::ensure!(
+                    asr_id != &canonical && !asr_aliases.contains(&canonical),
+                    "sidecar TTS model_id {:?} collides with sidecar Qwen3-ASR",
+                    canonical
+                );
+                for alias in &aliases {
+                    anyhow::ensure!(
+                        alias != asr_id && !asr_aliases.iter().any(|a| a == alias),
+                        "sidecar TTS alias {:?} collides with sidecar Qwen3-ASR",
+                        alias
+                    );
+                }
             }
         }
         Ok(())
@@ -1345,5 +1442,46 @@ mod tests {
         api.sidecar = valid_asr;
         assert!(api.validate_sidecar_cpu(false).is_err());
         assert!(api.load().is_err());
+    }
+
+    #[test]
+    fn sidecar_tts_canonical_id_colliding_with_lfm3_alias_is_rejected_at_cpu_preflight() {
+        // Default LFM3 alias "lfm3" collides with --sidecar-tts-model-id lfm3.
+        let collides_default = SidecarArgs {
+            lfm3_snapshot: Some(PathBuf::from("/fixture/lfm3")),
+            tts_snapshot: Some(PathBuf::from("/fixture/tts")),
+            tts_model_id: Some("lfm3".into()),
+            ..Default::default()
+        };
+        let err = collides_default.validate_cpu(false).unwrap_err().to_string();
+        assert!(err.contains("collides with sidecar LFM3"), "unexpected error: {err}");
+
+        // Custom LFM3 alias collides with --sidecar-tts-model-id fast.
+        let collides_custom = SidecarArgs {
+            lfm3_snapshot: Some(PathBuf::from("/fixture/lfm3")),
+            lfm3_aliases: vec!["fast".into()],
+            tts_snapshot: Some(PathBuf::from("/fixture/tts")),
+            tts_model_id: Some("fast".into()),
+            ..Default::default()
+        };
+        let err = collides_custom.validate_cpu(false).unwrap_err().to_string();
+        assert!(err.contains("collides with sidecar LFM3"), "unexpected error: {err}");
+
+        // Converse: LFM3 canonical ID colliding with a default TTS alias.
+        let collides_converse = SidecarArgs {
+            lfm3_snapshot: Some(PathBuf::from("/fixture/lfm3")),
+            lfm3_model_id: Some("qwen3-tts".into()),
+            tts_snapshot: Some(PathBuf::from("/fixture/tts")),
+            ..Default::default()
+        };
+        assert!(collides_converse.validate_cpu(false).is_err());
+
+        // Non-colliding pair passes cleanly.
+        let valid_pair = SidecarArgs {
+            lfm3_snapshot: Some(PathBuf::from("/fixture/lfm3")),
+            tts_snapshot: Some(PathBuf::from("/fixture/tts")),
+            ..Default::default()
+        };
+        valid_pair.validate_cpu(false).unwrap();
     }
 }

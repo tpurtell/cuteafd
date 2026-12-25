@@ -1397,6 +1397,7 @@ pub fn schedule<'a, E: Execution<'a>>(
     select: SelectPlacement,
     encoder: Encoder,
     media_cache_bytes: usize,
+    gpu_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
     initialized: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let coverage = adapter.execution.borrow().coverage();
@@ -1421,6 +1422,7 @@ pub fn schedule<'a, E: Execution<'a>>(
         select,
         &mut media,
         None,
+        gpu_turn,
         initialized,
     )
 }

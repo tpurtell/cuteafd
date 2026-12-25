@@ -1380,4 +1380,15 @@ mod tests {
         assert_eq!(mark.regions.len(), 2);
         Ok(())
     }
+
+    #[test]
+    fn encoder_off_does_not_attach_to_process_gpu_turn() {
+        let _lock = crate::shared::gpu_turn::test_process_gpu_turn_lock();
+        let primary_turn = std::sync::Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let _guard = crate::shared::gpu_turn::install_process_paired_turn(primary_turn);
+        assert!(
+            Encoder::Off.gpu_turn().is_none(),
+            "Encoder::Off must never fall back to the process-wide primary GpuTurn"
+        );
+    }
 }

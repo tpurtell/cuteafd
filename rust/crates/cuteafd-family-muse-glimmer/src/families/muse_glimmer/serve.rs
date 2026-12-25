@@ -183,7 +183,8 @@ pub(super) fn schedule<'a, B: Backend<'a, Encoder = Encoder>>(args: &ServeArgs, 
     scheduler::schedule(backend, &args.snapshot, requests.receive, requests.stats,
         usize::from(args.max_sequences), drafts, args.draft_length, requests.eos,
         args.decode_share, &prefix, args.loop_abort.config(), args.token_io.token_select,
-        &mut media, image.as_deref(), || {
+        &mut media, image.as_deref(),
+        crate::shared::gpu_turn::primary_process_gpu_turn(args.split_device.is_some()), || {
             crate::shared::inventory::startup_probe(backend.library(), &args.devices(),
                 "muse-glimmer-ready", Default::default())?;
             requests.initialized.take().context("Glimmer already initialized")?

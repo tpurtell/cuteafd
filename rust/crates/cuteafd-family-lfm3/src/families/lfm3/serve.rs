@@ -615,6 +615,7 @@ pub async fn run(mut args: Args) -> Result<()> {
                 boot.token_io.token_select,
                 &mut media,
                 None,
+                crate::shared::gpu_turn::primary_process_gpu_turn(boot.split_device.is_some()),
                 || {
                     backend.engine.drain()?;
                     crate::shared::memory_report::reconcile::capture("ready");

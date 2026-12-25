@@ -1303,6 +1303,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 worker_args.token_io.token_select,
                 &mut media_admission,
                 None,
+                crate::shared::gpu_turn::primary_process_gpu_turn(worker_args.split_device.is_some()),
                 || {
                     backend.require_live()?;
                     crate::shared::memory_report::reconcile::capture("ready");

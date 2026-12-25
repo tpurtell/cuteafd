@@ -32,7 +32,7 @@ use std::{
 use anyhow::{bail, ensure, Result};
 use axum::{
     body::{to_bytes, Body},
-    extract::{Request, State},
+    extract::{rejection::BytesRejection, DefaultBodyLimit, FromRequest, Request, State},
     http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -41,7 +41,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
-use tower::ServiceExt;
+use tower::{Layer as _, ServiceExt};
 
 use crate::{
     audio_transcriptions::{
@@ -60,6 +60,7 @@ use crate::{
 pub enum SidecarRole {
     SidecarLlm,
     SidecarAsr,
+    SidecarTts,
 }
 
 impl SidecarRole {
@@ -67,6 +68,7 @@ impl SidecarRole {
         match self {
             Self::SidecarLlm => "sidecar_llm",
             Self::SidecarAsr => "sidecar_asr",
+            Self::SidecarTts => "sidecar_tts",
         }
     }
 }
@@ -266,6 +268,61 @@ impl SidecarEntry {
         }
     }
 
+    /// Build an in-process text-to-speech sidecar entry (`POST /v1/audio/speech`).
+    /// Advertised with `"role": "sidecar_tts"` in `/v1/models` and isolated from
+    /// primary `/health` and chat/messages/responses endpoints.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_tts_engine(
+        model_id: String,
+        aliases: Vec<String>,
+        health: HealthWitness,
+        voices: Vec<String>,
+        languages: Vec<String>,
+        backend: Arc<dyn crate::speech::SpeechBackend>,
+        stats: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    ) -> Self {
+        let record_id = model_id.clone();
+        let owner = model_id
+            .split_once('/')
+            .map_or("cuteafd", |(o, _)| o)
+            .to_owned();
+        let model_record: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(move || {
+            json!({
+                "id": record_id,
+                "object": "model",
+                "type": "model",
+                "display_name": record_id,
+                "owned_by": owner,
+                "context_window": Value::Null,
+                "max_output_tokens": Value::Null,
+                "capabilities": {
+                    "speech": true,
+                    "vision": false,
+                    "audio": false,
+                    "json_schema": false,
+                    "strict_tools": false,
+                },
+                "sample_rate": crate::speech::SPEECH_SAMPLE_RATE,
+                "response_formats": ["wav", "pcm"],
+                "max_input_chars": crate::speech::SPEECH_MAX_INPUT_CHARS,
+                "voices": voices,
+                "languages": languages,
+            })
+        });
+        let router = crate::speech::router(model_id.clone(), backend, health.clone());
+        Self {
+            model_id,
+            aliases,
+            role: SidecarRole::SidecarTts,
+            health,
+            model_record,
+            stats,
+            sessions: SessionStore::default(),
+            router,
+            asr_backend: None,
+        }
+    }
+
     /// Exact (non-wildcard) aliases advertised alongside the canonical ID.
     pub fn exact_aliases(&self) -> impl Iterator<Item = &str> {
         self.aliases
@@ -433,8 +490,12 @@ impl SidecarRouter {
         self.entries.iter().any(|e| e.role == SidecarRole::SidecarAsr)
     }
 
+    pub fn has_tts(&self) -> bool {
+        self.entries.iter().any(|e| e.role == SidecarRole::SidecarTts)
+    }
+
     /// Return the shared Responses [`SessionStore`] when all LLM sidecars share one
-    /// (always true for a single LLM sidecar alongside any ASR sidecars), allowing
+    /// (always true for a single LLM sidecar alongside any ASR/TTS sidecars), allowing
     /// the primary gateway to bind the exact same store so Responses IDs resolve
     /// seamlessly across gateways.
     pub fn shared_sessions(&self) -> Option<SessionStore> {
@@ -723,6 +784,9 @@ pub(crate) async fn route_middleware(
     if method == Method::POST && path == "/v1/audio/transcriptions" {
         return handle_audio_transcriptions_post(&state, request).await;
     }
+    if method == Method::POST && path == "/v1/audio/speech" && state.router.has_tts() {
+        return handle_audio_speech_post(&state, request).await;
+    }
     if method == Method::POST && is_model_post_route(&path) {
         return handle_model_post(&state, &path, request, next).await;
     }
@@ -742,6 +806,17 @@ pub(crate) async fn route_middleware(
     next.run(request).await
 }
 
+async fn read_body_with_limit(body: Body, limit: usize) -> Result<bytes::Bytes, BytesRejection> {
+    // Reuse Axum's exact `Bytes::from_request` + `DefaultBodyLimit` path so
+    // `LengthLimitError` maps strictly to `StatusCode::PAYLOAD_TOO_LARGE`
+    // while non-limit stream/transport read failures map to `BAD_REQUEST`.
+    let req = Request::new(body);
+    let svc = DefaultBodyLimit::max(limit).layer(tower::service_fn(|req: Request| async move {
+        Ok::<_, std::convert::Infallible>(bytes::Bytes::from_request(req, &()).await)
+    }));
+    svc.oneshot(req).await.expect("infallible body reader")
+}
+
 async fn handle_model_post(
     state: &SidecarMiddlewareState,
     path: &str,
@@ -749,9 +824,9 @@ async fn handle_model_post(
     next: Next,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    let bytes = match to_bytes(body, state.max_body_bytes).await {
+    let bytes = match read_body_with_limit(body, state.max_body_bytes).await {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             return protocol_error_response(
                 path,
                 &parts.headers,
@@ -760,6 +835,18 @@ async fn handle_model_post(
                     format!("request body exceeds {} byte limit", state.max_body_bytes),
                 ),
             );
+        }
+        Err(err) => {
+            let response = protocol_error_response(
+                path,
+                &parts.headers,
+                GatewayError::invalid(format!("failed to read request body: {}", err.body_text())),
+            );
+            return if is_anthropic_endpoint(path, &parts.headers) {
+                ensure_request_id(response)
+            } else {
+                response
+            };
         }
     };
     let peek = serde_json::from_slice::<ModelPeek<'_>>(&bytes).ok();
@@ -772,6 +859,25 @@ async fn handle_model_post(
                 let err = GatewayError::invalid(format!(
                     "model '{}' is an audio transcription model (sidecar_asr); use POST /v1/audio/transcriptions",
                     entry.model_id
+                ));
+                let response = protocol_error_response(path, &parts.headers, err);
+                return if is_anthropic_endpoint(path, &parts.headers) {
+                    ensure_request_id(response)
+                } else {
+                    response
+                };
+            }
+            if entry.role == SidecarRole::SidecarTts {
+                if let Some(usage) = parts.extensions.get::<UsageHandle>() {
+                    usage.details(Details {
+                        model_requested: Some(requested_model.to_owned()),
+                        model_served: Some(entry.model_id.clone()),
+                        stream,
+                        ..Default::default()
+                    });
+                }
+                let err = GatewayError::invalid(format!(
+                    "model '{requested_model}' is a text-to-speech sidecar model and only supports POST /v1/audio/speech"
                 ));
                 let response = protocol_error_response(path, &parts.headers, err);
                 return if is_anthropic_endpoint(path, &parts.headers) {
@@ -957,6 +1063,101 @@ async fn handle_audio_transcriptions_post(
         );
     }
     response
+}
+
+async fn handle_audio_speech_post(state: &SidecarMiddlewareState, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let speech_body_limit = state.max_body_bytes.min(crate::speech::SPEECH_MAX_BODY_BYTES);
+    let bytes = match read_body_with_limit(body, speech_body_limit).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return protocol_error_response(
+                "/v1/audio/speech",
+                &parts.headers,
+                GatewayError::new(
+                    ErrorKind::RequestTooLarge,
+                    format!("request body exceeds {speech_body_limit} byte limit"),
+                ),
+            );
+        }
+        Err(err) => {
+            return crate::speech::speech_invalid_request(
+                None,
+                format!(
+                    "failed to read request body for /v1/audio/speech: {}",
+                    err.body_text()
+                ),
+            );
+        }
+    };
+    let peek = match serde_json::from_slice::<ModelPeek<'_>>(&bytes) {
+        Ok(peek) => peek,
+        Err(err) => {
+            return crate::speech::speech_invalid_request(
+                None,
+                format!("invalid JSON body for /v1/audio/speech: {err}"),
+            );
+        }
+    };
+    let Some(requested_model) = peek.model.as_deref().filter(|m| !m.trim().is_empty()) else {
+        return crate::speech::speech_invalid_request(
+            Some("model"),
+            "missing required field 'model' for /v1/audio/speech",
+        );
+    };
+    let Some(entry) = state.router.resolve(requested_model) else {
+        return crate::speech::speech_invalid_request(
+            Some("model"),
+            format!("model '{requested_model}' is not a configured text-to-speech sidecar model"),
+        );
+    };
+    if entry.role != SidecarRole::SidecarTts {
+        return crate::speech::speech_invalid_request(
+            Some("model"),
+            format!(
+                "model '{requested_model}' is a '{}' model and does not support POST /v1/audio/speech",
+                entry.role.as_str()
+            ),
+        );
+    }
+    if let Some(retry) = state.gate.as_ref().and_then(|gate| gate()) {
+        if let Some(usage) = parts.extensions.get::<UsageHandle>() {
+            usage.details(Details {
+                model_requested: Some(requested_model.to_owned()),
+                model_served: Some(entry.model_id.clone()),
+                ..Default::default()
+            });
+            usage.engine_error("benchmark_active");
+        }
+        let err = GatewayError::new(
+            ErrorKind::Overloaded,
+            format!("a benchmark is running on this server; retry in about {retry} s"),
+        );
+        return err.openai_response();
+    }
+    if let Some(reason) = entry.health.reason() {
+        if let Some(usage) = parts.extensions.get::<UsageHandle>() {
+            usage.details(Details {
+                model_requested: Some(requested_model.to_owned()),
+                model_served: Some(entry.model_id.clone()),
+                ..Default::default()
+            });
+            usage.engine_error("sidecar_unavailable");
+        }
+        return sidecar_unavailable_response(
+            "/v1/audio/speech",
+            &parts.headers,
+            requested_model,
+            &reason,
+        );
+    }
+    let req = Request::from_parts(parts, Body::from(bytes));
+    entry
+        .router
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("infallible sidecar tts router")
 }
 
 #[derive(Default)]
@@ -2622,5 +2823,565 @@ mod tests {
         let body = json_body(resp).await;
         assert_eq!(body["text"], "transcribed:English:");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct StubSpeechBackend {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::speech::SpeechBackend for StubSpeechBackend {
+        fn synthesize(&self, req: crate::speech::ValidatedSpeechRequest) -> crate::speech::SpeechFuture {
+            let calls = self.calls.clone();
+            Box::pin(async move {
+                if let Some(v) = req.voice.as_deref() {
+                    if v == "unknown_voice" {
+                        return Err(crate::speech::SpeechError::BadRequest {
+                            param: "voice",
+                            message: "unknown voice".into(),
+                        });
+                    }
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::speech::SpeechOutput {
+                    pcm_i16: vec![100, -100, 200, -200],
+                    sample_rate: crate::speech::SPEECH_SAMPLE_RATE,
+                    text_tokens: 4,
+                    codec_frames: 2,
+                    hit_max_frames: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tts_sidecar_routes_speech_validates_strict_400_isolates_503_and_merges_models() {
+        const TTS_ID: &str = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice";
+
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let lfm3_calls = Arc::new(AtomicUsize::new(0));
+        let tts_calls = Arc::new(AtomicUsize::new(0));
+        let tts_fault: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let (p_tx, p_rx) = mpsc::channel(8);
+        let (s_tx, s_rx) = mpsc::channel(8);
+        spawn_echo_worker(p_rx, "from-primary", primary_calls.clone());
+        spawn_echo_worker(s_rx, "from-lfm3", lfm3_calls.clone());
+
+        let lfm3_entry = SidecarEntry::from_native_engine(
+            s_tx,
+            NativeLimits::new(65_536, 16_384).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ModelProfile::new(LFM3_ID, lfm3_encoding()),
+            vec!["lfm3".into()],
+            None,
+            None,
+        );
+        let tf = tts_fault.clone();
+        let tts_entry = SidecarEntry::from_tts_engine(
+            TTS_ID.into(),
+            vec!["qwen3-tts".into(), "tts-1".into(), "tts-1-hd".into()],
+            HealthWitness(Arc::new(move || tf.lock().unwrap().clone())),
+            vec!["vivian".into(), "eric".into(), "dylan".into()],
+            vec!["english".into(), "chinese".into()],
+            Arc::new(StubSpeechBackend {
+                calls: tts_calls.clone(),
+            }),
+            Some(Arc::new(|| json!({"memory": {"other_bytes": 0}}))),
+        );
+        let sidecars = Arc::new(SidecarRouter::new(vec![lfm3_entry, tts_entry]).unwrap());
+        // Co-resident TTS sidecar must preserve LFM3's shared Responses SessionStore.
+        assert!(sidecars.shared_sessions().is_some());
+
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::official_names(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            transcriber: None,
+            synthesizer: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecars);
+        let app = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        );
+
+        // 1. Default response_format=wav returns RIFF WAVE 24kHz mono PCM16.
+        let wav_resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "tts-1", "input": "Hello world.", "voice": "vivian"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wav_resp.status(), StatusCode::OK);
+        assert_eq!(wav_resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/wav");
+        let wav_bytes = to_bytes(wav_resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+        assert_eq!(wav_bytes.len(), 44 + 8);
+        assert_eq!(tts_calls.load(Ordering::SeqCst), 1);
+
+        // 2. response_format=pcm returns raw s16le bytes.
+        let pcm_resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": TTS_ID, "input": "Hi", "voice": "vivian", "response_format": "pcm"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(pcm_resp.status(), StatusCode::OK);
+        assert_eq!(pcm_resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/pcm");
+        let pcm_bytes = to_bytes(pcm_resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(pcm_bytes.len(), 8);
+        assert_eq!(tts_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Strict 400 validation across unsupported formats, speed, empty, >4096, instructions, sse.
+        for bad in [
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "mp3"}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "g711_ulaw"}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "g711_alaw"}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.25}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.0000005}),
+            json!({"model": "qwen3-tts", "input": "   ", "voice": "vivian"}),
+            json!({"model": "qwen3-tts", "input": "x".repeat(4097), "voice": "vivian"}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "instructions": "whisper"}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "stream_format": "sse"}),
+            json!({"model": "lfm3", "input": "Hi", "voice": "vivian"}),
+            json!({"model": PRIMARY_ID, "input": "Hi", "voice": "vivian"}),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(post_json("/v1/audio/speech", bad.clone()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+            let body = json_body(resp).await;
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+        }
+        assert_eq!(tts_calls.load(Ordering::SeqCst), 2);
+
+        // 3b. Oversized speech body (> SPEECH_MAX_BODY_BYTES) returns JSON 413 consistently
+        // at the shared middleware + speech router limit (never Axum plain-text 413).
+        let huge_speech = HttpRequest::post("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"model":"qwen3-tts","input":"{}"}}"#,
+                "x".repeat(crate::speech::SPEECH_MAX_BODY_BYTES + 256)
+            )))
+            .unwrap();
+        let resp_413 = app.clone().oneshot(huge_speech).await.unwrap();
+        assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body_413 = json_body(resp_413).await;
+        assert!(body_413["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&crate::speech::SPEECH_MAX_BODY_BYTES.to_string()));
+
+        // 4. Chat/Messages/Responses naming the TTS model MUST return 400 and NEVER invoke primary!
+        for (uri, payload) in [
+            (
+                "/v1/chat/completions",
+                json!({"model": "qwen3-tts", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/messages",
+                json!({"model": "tts-1", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/responses",
+                json!({"model": TTS_ID, "input": "hi"}),
+            ),
+        ] {
+            let resp = app.clone().oneshot(post_json(uri, payload)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 on {uri}");
+        }
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
+
+        // 5. /v1/models lists primary, sidecar_llm, and sidecar_tts together.
+        let models = json_body(
+            app.clone()
+                .oneshot(HttpRequest::get("/v1/models").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let data = models["data"].as_array().unwrap();
+        assert_eq!(data[0]["role"], "primary");
+        for id in [TTS_ID, "qwen3-tts", "tts-1", "tts-1-hd"] {
+            let entry = data.iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(entry["role"], "sidecar_tts");
+            assert_eq!(entry["capabilities"]["speech"], true);
+            assert_eq!(entry["sample_rate"], 24_000);
+        }
+
+        // 6. Faulted TTS returns 503 sidecar_unavailable while primary /health stays 200 and LLM routes work!
+        *tts_fault.lock().unwrap() = Some("tts stream drain fault".into());
+        let speech_503 = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(speech_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(speech_503.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let body_503 = json_body(speech_503).await;
+        assert_eq!(body_503["error"]["code"], "sidecar_unavailable");
+
+        let health = app
+            .clone()
+            .oneshot(HttpRequest::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let lfm3_ok = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                json!({"model": "lfm3", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "thinking": {"type": "disabled"}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(lfm3_ok.status(), StatusCode::OK);
+        assert_eq!(lfm3_calls.load(Ordering::SeqCst), 1);
+
+        let primary_ok = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                json!({"model": PRIMARY_ID, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(primary_ok.status(), StatusCode::OK);
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sidecar_middleware_maps_only_length_limit_to_413_and_stream_errors_to_400() {
+        const TTS_ID: &str = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice";
+
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let tts_calls = Arc::new(AtomicUsize::new(0));
+        let (p_tx, p_rx) = mpsc::channel(8);
+        spawn_echo_worker(p_rx, "from-primary", primary_calls.clone());
+
+        let tts_entry = SidecarEntry::from_tts_engine(
+            TTS_ID.into(),
+            vec!["qwen3-tts".into()],
+            HealthWitness(Arc::new(|| None)),
+            vec!["vivian".into()],
+            vec!["english".into()],
+            Arc::new(StubSpeechBackend {
+                calls: tts_calls.clone(),
+            }),
+            None,
+        );
+        let sidecars = Arc::new(SidecarRouter::new(vec![tts_entry]).unwrap());
+        let primary_profile =
+            ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41).with_sidecars(sidecars);
+        let app = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        );
+
+        // 1. Oversized /v1/audio/speech body (> SPEECH_MAX_BODY_BYTES) -> OpenAI JSON 413.
+        let huge = HttpRequest::post("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"model":"qwen3-tts","input":"{}"}}"#,
+                "x".repeat(crate::speech::SPEECH_MAX_BODY_BYTES + 64)
+            )))
+            .unwrap();
+        let resp_413 = app.clone().oneshot(huge).await.unwrap();
+        assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body_413 = json_body(resp_413).await;
+        assert!(body_413["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&crate::speech::SPEECH_MAX_BODY_BYTES.to_string()));
+
+        // 2. Non-length-limit stream failure before reaching the cap on /v1/audio/speech -> JSON 400 (NOT 413!).
+        let broken_speech_body = Body::from_stream(futures::stream::once(async {
+            Err::<bytes::Bytes, _>(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "client reset before body cap",
+            ))
+        }));
+        let resp_speech_err = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(broken_speech_body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_speech_err.status(), StatusCode::BAD_REQUEST);
+        let body_speech_err = json_body(resp_speech_err).await;
+        assert_eq!(body_speech_err["error"]["type"], "invalid_request_error");
+        assert!(body_speech_err["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("failed to read request body for /v1/audio/speech"));
+
+        // 3. Same non-length-limit stream failure on /v1/chat/completions -> JSON 400 (NOT 413!).
+        let broken_chat_body = Body::from_stream(futures::stream::once(async {
+            Err::<bytes::Bytes, _>(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated request stream",
+            ))
+        }));
+        let resp_chat_err = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(broken_chat_body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_chat_err.status(), StatusCode::BAD_REQUEST);
+        let body_chat_err = json_body(resp_chat_err).await;
+        assert_eq!(body_chat_err["error"]["type"], "invalid_request_error");
+        assert!(body_chat_err["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("failed to read request body"));
+
+        // 4. Same non-length-limit stream failure on Anthropic /v1/messages ->
+        // Anthropic JSON 400 envelope + `request-id` response header.
+        let broken_messages_body = Body::from_stream(futures::stream::once(async {
+            Err::<bytes::Bytes, _>(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated anthropic request stream",
+            ))
+        }));
+        let resp_msg_err = app
+            .oneshot(
+                HttpRequest::post("/v1/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(broken_messages_body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_msg_err.status(), StatusCode::BAD_REQUEST);
+        let req_id = resp_msg_err
+            .headers()
+            .get("request-id")
+            .expect("/v1/messages stream error must include request-id header")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            req_id.starts_with("req_"),
+            "unexpected request-id header value: {req_id:?}"
+        );
+        let body_msg_err = json_body(resp_msg_err).await;
+        assert_eq!(body_msg_err["type"], "error");
+        assert_eq!(body_msg_err["error"]["type"], "invalid_request_error");
+        assert_eq!(body_msg_err["request_id"], req_id);
+        assert!(body_msg_err["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("failed to read request body"));
+        assert_eq!(tts_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tts_route_survives_downstream_router_merges() {
+        // Reproduces live server `api.app()` mounting (`cuteafd_usage::http::mount_with_live`
+        // + `console_gate::Gate::mount` + `/bench`) which merges sub-routers with their own
+        // default fallbacks onto `router_for_model`. `/v1/audio/speech` MUST remain a matched
+        // route wrapped by `sidecar::route_middleware` when TTS is enabled, and MUST return
+        // HTTP 404 when TTS is NOT enabled (both with no sidecars and with LLM-only sidecars).
+        const TTS_ID: &str = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice";
+        let merge_downstream = |base: Router| {
+            let layered_usage = Router::new()
+                .route("/console/usage/summary", axum::routing::get(|| async { StatusCode::OK }))
+                .layer(axum::middleware::from_fn(|_req: Request, _next: Next| async {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }));
+            let plain_gate = Router::new()
+                .route("/console/unlock", axum::routing::get(|| async { StatusCode::OK }));
+            base.route("/bench", axum::routing::get(|| async { StatusCode::OK }))
+                .merge(layered_usage)
+                .merge(plain_gate)
+        };
+
+        // 1. With TTS enabled: POST /v1/audio/speech survives downstream merges (wav + pcm).
+        let (p_tx, mut p_rx) = mpsc::channel(8);
+        tokio::spawn(async move { while p_rx.recv().await.is_some() {} });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tts_entry = SidecarEntry::from_tts_engine(
+            TTS_ID.into(),
+            vec!["qwen3-tts".into(), "tts-1".into()],
+            HealthWitness(Arc::new(|| None)),
+            vec!["vivian".into(), "ryan".into()],
+            vec!["english".into()],
+            Arc::new(StubSpeechBackend {
+                calls: calls.clone(),
+            }),
+            None,
+        );
+        let sidecars = Arc::new(SidecarRouter::new(vec![tts_entry]).unwrap());
+        assert!(sidecars.has_tts());
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            transcriber: None,
+            synthesizer: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecars);
+        let app = merge_downstream(router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        ));
+
+        let wav_resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "qwen3-tts", "input": "Hello after merge.", "voice": "ryan"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wav_resp.status(), StatusCode::OK);
+        assert_eq!(wav_resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/wav");
+        let wav_bytes = to_bytes(wav_resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+        assert_eq!(wav_bytes.len(), 44 + 8);
+
+        let pcm_resp = app
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({
+                    "model": "qwen3-tts",
+                    "input": "PCM after merge.",
+                    "voice": "ryan",
+                    "response_format": "pcm",
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(pcm_resp.status(), StatusCode::OK);
+        assert_eq!(pcm_resp.headers().get(header::CONTENT_TYPE).unwrap(), "audio/pcm");
+        let pcm_bytes = to_bytes(pcm_resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(pcm_bytes.len(), 8);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 2. Without sidecars at all: POST /v1/audio/speech returns 404.
+        let (p_tx_no_sidecar, mut p_rx_no_sidecar) = mpsc::channel(8);
+        tokio::spawn(async move { while p_rx_no_sidecar.recv().await.is_some() {} });
+        let mut no_sidecar_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        no_sidecar_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            transcriber: None,
+            synthesizer: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        let app_no_sidecar = merge_downstream(router_for_model(
+            p_tx_no_sidecar,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            no_sidecar_profile,
+        ));
+        let resp_no_sidecar = app_no_sidecar
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "qwen3-tts", "input": "No TTS configured."}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_no_sidecar.status(), StatusCode::NOT_FOUND);
+
+        // 3. With LLM-only sidecar (no TTS): POST /v1/audio/speech returns 404 both
+        // before and after downstream merges.
+        let (p_tx_llm, mut p_rx_llm) = mpsc::channel(8);
+        tokio::spawn(async move { while p_rx_llm.recv().await.is_some() {} });
+        let (s_tx_llm, mut s_rx_llm) = mpsc::channel(8);
+        tokio::spawn(async move { while s_rx_llm.recv().await.is_some() {} });
+        let lfm3_entry = SidecarEntry::from_native_engine(
+            s_tx_llm,
+            NativeLimits::new(65_536, 16_384).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ModelProfile::new(LFM3_ID, lfm3_encoding()),
+            vec!["lfm3".into()],
+            None,
+            None,
+        );
+        let llm_only_sidecars = Arc::new(SidecarRouter::new(vec![lfm3_entry]).unwrap());
+        assert!(!llm_only_sidecars.has_tts());
+        let mut llm_only_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        llm_only_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            transcriber: None,
+            synthesizer: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        llm_only_profile = llm_only_profile.with_sidecars(llm_only_sidecars);
+        let base_llm_only = router_for_model(
+            p_tx_llm,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            llm_only_profile,
+        );
+        let resp_llm_only_bare = base_llm_only
+            .clone()
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "qwen3-tts", "input": "No TTS sidecar."}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_llm_only_bare.status(), StatusCode::NOT_FOUND);
+        let resp_llm_only_merged = merge_downstream(base_llm_only)
+            .oneshot(post_json(
+                "/v1/audio/speech",
+                json!({"model": "qwen3-tts", "input": "No TTS sidecar."}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_llm_only_merged.status(), StatusCode::NOT_FOUND);
     }
 }

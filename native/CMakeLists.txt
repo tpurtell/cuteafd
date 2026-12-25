@@ -528,6 +528,7 @@ if(CUTEAFD_ENABLE_CUDA)
     shared/cuda/token_io.cu
     shared/cuda/sampling.cu
     shared/cuda/sampling_gpu.cu
+    shared/cuda/tts_qwen3.cu
     shared/cuda/nibbles.cu
     shared/cuda/nvfp4_payload.cu
     shared/cuda/nvfp4_scale.cu

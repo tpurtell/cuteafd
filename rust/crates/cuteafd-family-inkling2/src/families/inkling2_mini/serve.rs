@@ -239,6 +239,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 worker_args.token_io.token_select,
                 &mut media_admission,
                 None,
+                None,
                 || {
                     backend.settle_ready()?;
                     RuntimeInventory::measure(&library, &[worker_args.device], InventoryPhase::PostLoad, |_| Ok(()))?
