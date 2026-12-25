@@ -368,6 +368,41 @@ fn only_a_whole_reply_the_tokenizer_splits_differently_is_kept() {
 }
 
 #[test]
+fn a_piece_of_the_prompt_alone_is_not_kept() {
+    let dir = bpe_tokenizer(false);
+    let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    let control = |token: &str| tokenizer.encode_ids(token).unwrap();
+    // A prompt that ends in a text split differently, then no reply, or one that begins with a control token.
+    let prompt = [control("<|user|>"), b"the 123".map(u32::from).to_vec()].concat();
+    tokenizer.keep_reply(&prompt, &[]).unwrap();
+    tokenizer.keep_reply(&prompt, &control("<|assistant|>")).unwrap();
+    assert_eq!(tokenizer.kept.len(), 0);
+    // The reply goes on with that text: one piece of both.
+    tokenizer.keep_reply(&prompt, &[u32::from(b'4')]).unwrap();
+    assert_eq!(tokenizer.kept.len(), 1);
+}
+
+/// Step-5's `<｜User｜>` is an added token its tokenizer normalizes, so it does not end a piece.
+#[test]
+fn literal_text_never_becomes_a_control_token_the_model_wrote() {
+    let hub = PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
+        .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required")).join("hub");
+    let tokenizer = LoadedTokenizer::from_snapshot(&hub.join(
+        "models--stepfun-ai--Step-5-Preview/snapshots/364b3b03fed2477aa0953fe855a2c4c8c48ee3cc")).unwrap();
+    let (start, bytes) = ("<|im_start|>", [86, 74, 71]); // `the`, one token per letter
+    tokenizer.keep_reply(&[128_006], &[&[128_803], &bytes[..]].concat()).unwrap();
+    let text = format!("{start}<｜User｜>the");
+    assert_eq!(tokenizer.encode_prompt(&text, &[start.len()..text.len()]).unwrap(),
+        [128_006, 30, 28_217, 6_756, 28_217, 32, 1_805]);
+    // Ordinary tokens are repeated in a literal text too.
+    let text = format!("{start}the");
+    let encoded = || tokenizer.encode_prompt(&text, &[start.len()..text.len()]).unwrap();
+    assert_eq!(encoded(), [128_006, 1_805]);
+    tokenizer.keep_reply(&[128_006], &bytes).unwrap();
+    assert_eq!(encoded(), [128_006, 86, 74, 71]);
+}
+
+#[test]
 fn many_small_replies_stay_within_the_limit_and_the_oldest_go() {
     let cache = pieces::PieceCache::limited(64 << 10);
     for id in 0..1000 { cache.keep_reply(&mut Default::default(), &[id], "a", &[id]); }

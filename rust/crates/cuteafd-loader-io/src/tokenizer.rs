@@ -250,11 +250,15 @@ impl LoadedTokenizer {
         for piece in tokens[start..].split(|&id| pieces.splits(id)) {
             let text = self.tokenizer.decode(piece, false)
                 .map_err(|error| anyhow::anyhow!("decoding a reply: {error}"))?;
-            // A replacement character may stand for bytes of a character the reply never finished.
-            if !text.contains(char::REPLACEMENT_CHARACTER) && self.encode_whole(&text)? != piece {
+            let end = start + piece.len();
+            // Not what the prompt alone holds, no control token the split leaves in a piece (a
+            // literal text may spell it), and no replacement character, which may stand for
+            // bytes of a character the reply never finished.
+            if end > prompt.len() && !piece.iter().any(|&id| pieces.normalized(id))
+                && !text.contains(char::REPLACEMENT_CHARACTER) && self.encode_whole(&text)? != piece {
                 self.kept.keep_reply(&mut before, &tokens[..start], &text, piece);
             }
-            start += piece.len() + 1;
+            start = end + 1;
         }
         Ok(())
     }

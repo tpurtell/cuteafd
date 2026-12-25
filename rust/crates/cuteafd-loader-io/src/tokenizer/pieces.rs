@@ -108,6 +108,7 @@ impl PieceCache {
 pub(super) struct Pieces {
     added: DoubleArrayAhoCorasick<u32>,
     ids: HashSet<u32>,
+    normalized: HashSet<u32>,
 }
 
 impl Pieces {
@@ -121,17 +122,23 @@ impl Pieces {
         if tokens.values().any(|token| token.single_word || token.lstrip || token.rstrip) {
             return None;
         }
+        let normalized = tokens.iter().filter(|(_, token)| token.normalized).map(|(&id, _)| id).collect();
         let patterns: Vec<(String, u32)> = tokens.into_iter().filter(|(_, token)| !token.normalized)
             .map(|(id, token)| (token.content, id)).collect();
         let ids = patterns.iter().map(|(_, id)| *id).collect();
         let added = DoubleArrayAhoCorasickBuilder::new().match_kind(MatchKind::LeftmostLongest)
             .build_with_values(patterns).ok()?;
-        Some(Self { added, ids })
+        Some(Self { added, ids, normalized })
     }
 
     /// Whether `id` ends a piece.
     pub(super) fn splits(&self, id: u32) -> bool {
         self.ids.contains(&id)
+    }
+
+    /// Whether `id` is an added token that stays within a piece.
+    pub(super) fn normalized(&self, id: u32) -> bool {
+        self.normalized.contains(&id)
     }
 
     /// Append `text`'s ids: each added token's id, and each piece's ids, kept or from `whole`.
