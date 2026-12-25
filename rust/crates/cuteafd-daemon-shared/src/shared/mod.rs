@@ -57,6 +57,7 @@ pub mod probe;
 pub mod remote_arena_session;
 pub mod loop_abort;
 pub mod qwen;
+pub mod qwen3_asr;
 pub mod repeat_guard;
 pub mod rht128;
 pub mod rope;

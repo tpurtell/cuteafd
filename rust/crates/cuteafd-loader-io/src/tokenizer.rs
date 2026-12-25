@@ -164,6 +164,10 @@ impl LoadedTokenizer {
         if !path.is_file() && tiktoken::present(snapshot_path) {
             return Self::from_tiktoken_snapshot(snapshot_path);
         }
+        if !path.is_file() && qwen2_bpe::present(snapshot_path) {
+            let tokenizer = qwen2_bpe::load(snapshot_path)?;
+            return Ok(Self::from_tokenizer(&snapshot_path.join("vocab.json"), tokenizer));
+        }
         Self::from_file(&path)
     }
 
@@ -435,6 +439,7 @@ impl LoadedTokenizer {
 }
 
 mod pieces;
+pub mod qwen2_bpe;
 #[doc(hidden)]
 pub mod testing;
 pub mod tekken;

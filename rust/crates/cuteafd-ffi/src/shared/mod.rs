@@ -44,6 +44,7 @@ pub(crate) mod token_io;
 pub mod vision;
 pub mod audio;
 pub mod pcm_audio;
+pub mod qwen3_asr;
 pub mod remote_arena;
 pub mod elastic_vmm;
 pub(crate) mod media_backings;

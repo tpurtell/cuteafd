@@ -57,6 +57,28 @@ pub struct SidecarArgs {
     /// e.g. `--sidecar-lfm3-alias claude-haiku-*`; `lfm3` is always registered).
     #[arg(long = "sidecar-lfm3-alias", value_delimiter = ',')]
     pub lfm3_aliases: Vec<String>,
+    /// Local snapshot path for the opt-in in-process Qwen3-ASR-0.6B STT sidecar (`SIDECAR_ASR`).
+    #[arg(long = "sidecar-asr-snapshot", env = "CUTEAFD_SIDECAR_ASR_SNAPSHOT")]
+    pub asr_snapshot: Option<PathBuf>,
+    /// Public model ID advertised for the in-process Qwen3-ASR sidecar (defaults to
+    /// the HF repo ID derived from `--sidecar-asr-snapshot`, or `Qwen/Qwen3-ASR-0.6B`).
+    #[arg(long = "sidecar-asr-model-id")]
+    pub asr_model_id: Option<String>,
+    /// Logical RTX CUDA device ordinal for the in-process Qwen3-ASR sidecar (defaults
+    /// to the primary engine's device 0).
+    #[arg(long = "sidecar-asr-device")]
+    pub asr_device: Option<i32>,
+    /// Pinned BF16 KV pool token capacity for the in-process Qwen3-ASR sidecar (default 8192:
+    /// 896.00 MiB BF16 KV supporting up to 300 s unsplit + up to 4096 output tokens).
+    #[arg(long = "sidecar-asr-pool-tokens", default_value_t = 8_192)]
+    pub asr_pool_tokens: u32,
+    /// Default output token cap per transcription request (1..=4096, default 4096).
+    #[arg(long = "sidecar-asr-max-new-tokens", default_value_t = 4_096)]
+    pub asr_max_new_tokens: usize,
+    /// Extra model aliases or trailing-`*` patterns routed to Qwen3-ASR (repeatable,
+    /// e.g. `--sidecar-asr-alias whisper-1,gpt-4o-transcribe`; `qwen3-asr` is always registered).
+    #[arg(long = "sidecar-asr-alias", value_delimiter = ',')]
+    pub asr_aliases: Vec<String>,
 }
 
 impl Default for SidecarArgs {
@@ -73,13 +95,27 @@ impl Default for SidecarArgs {
             lfm3_swa_kv_cache: cuteafd_core::KvPrecision::Fp8,
             lfm3_decode_graphs: true,
             lfm3_aliases: Vec::new(),
+            asr_snapshot: None,
+            asr_model_id: None,
+            asr_device: None,
+            asr_pool_tokens: 8_192,
+            asr_max_new_tokens: 4_096,
+            asr_aliases: Vec::new(),
         }
     }
 }
 
 impl SidecarArgs {
     pub fn enabled(&self) -> bool {
+        self.lfm3_snapshot.is_some() || self.asr_snapshot.is_some()
+    }
+
+    pub fn lfm3_enabled(&self) -> bool {
         self.lfm3_snapshot.is_some()
+    }
+
+    pub fn asr_enabled(&self) -> bool {
+        self.asr_snapshot.is_some()
     }
 
     /// Parse configured extra aliases plus the default short alias `"lfm3"`.
@@ -138,46 +174,129 @@ impl SidecarArgs {
             .unwrap_or_else(|| "LiquidAI/LFM3-1.7B-NVFP4".to_owned())
     }
 
+    /// Parse configured extra aliases plus the default short alias `"qwen3-asr"`.
+    pub fn resolved_asr_aliases(&self, canonical_model_id: &str) -> anyhow::Result<Vec<String>> {
+        let mut out = vec!["qwen3-asr".to_owned()];
+        for raw in &self.asr_aliases {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pattern = match trimmed.split_once('=') {
+                Some((lhs, rhs)) => {
+                    anyhow::ensure!(
+                        rhs == "qwen3-asr" || rhs == canonical_model_id,
+                        "--sidecar-asr-alias {trimmed:?} targets unknown model {rhs:?} (expected 'qwen3-asr' or {canonical_model_id:?})"
+                    );
+                    lhs
+                }
+                None => trimmed,
+            };
+            anyhow::ensure!(
+                !pattern.is_empty() && !pattern.chars().any(char::is_whitespace),
+                "invalid --sidecar-asr-alias pattern {pattern:?}"
+            );
+            if let Some(prefix) = pattern.strip_suffix('*') {
+                anyhow::ensure!(
+                    !prefix.is_empty() && !prefix.contains('*'),
+                    "invalid wildcard --sidecar-asr-alias pattern {pattern:?}"
+                );
+            } else {
+                anyhow::ensure!(
+                    !pattern.contains('*'),
+                    "invalid wildcard --sidecar-asr-alias pattern {pattern:?}"
+                );
+            }
+            if pattern != canonical_model_id && !out.iter().any(|existing| existing == pattern) {
+                out.push(pattern.to_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve the canonical served model ID for the Qwen3-ASR sidecar.
+    pub fn resolved_asr_model_id(&self) -> String {
+        self.asr_model_id
+            .clone()
+            .or_else(|| {
+                self.asr_snapshot
+                    .as_deref()
+                    .and_then(cuteafd_api::openai::snapshot_model_id)
+            })
+            .unwrap_or_else(|| "Qwen/Qwen3-ASR-0.6B".to_owned())
+    }
+
     /// CPU-only startup validation before touching any GPU or worker state.
     pub fn validate_cpu(&self, primary_is_lfm3: bool) -> anyhow::Result<()> {
-        let Some(snapshot) = &self.lfm3_snapshot else {
-            return Ok(());
-        };
-        anyhow::ensure!(
-            !primary_is_lfm3,
-            "--sidecar-lfm3-snapshot cannot be enabled when the primary model is already serve-lfm3"
-        );
-        anyhow::ensure!(
-            !snapshot.as_os_str().is_empty(),
-            "--sidecar-lfm3-snapshot must not be empty"
-        );
-        if let Some(dev) = self.lfm3_device {
-            anyhow::ensure!(dev >= 0, "--sidecar-lfm3-device must be non-negative (got {dev})");
-        }
-        anyhow::ensure!(
-            self.lfm3_pool_tokens >= 64 && self.lfm3_pool_tokens % 64 == 0,
-            "--sidecar-lfm3-pool-tokens must be a positive multiple of 64 (got {})",
-            self.lfm3_pool_tokens
-        );
-        anyhow::ensure!(
-            (1..=64).contains(&self.lfm3_max_sequences),
-            "--sidecar-lfm3-max-sequences must be in 1..=64 (got {})",
-            self.lfm3_max_sequences
-        );
-        if let Some(rows) = self.lfm3_prefill_rows {
+        let mut lfm3_patterns: Vec<String> = Vec::new();
+        if let Some(snapshot) = &self.lfm3_snapshot {
             anyhow::ensure!(
-                (64..=4096).contains(&rows),
-                "--sidecar-lfm3-prefill-rows must be in 64..=4096 (got {rows})"
+                !primary_is_lfm3,
+                "--sidecar-lfm3-snapshot cannot be enabled when the primary model is already serve-lfm3"
             );
-        }
-        if let Some(ctx) = self.lfm3_max_context_tokens {
             anyhow::ensure!(
-                ctx >= 64 && ctx as u64 <= self.lfm3_pool_tokens && ctx <= 262_144,
-                "--sidecar-lfm3-max-context-tokens ({ctx}) must be in 64..=min(pool_tokens, 262144)"
+                !snapshot.as_os_str().is_empty(),
+                "--sidecar-lfm3-snapshot must not be empty"
             );
+            if let Some(dev) = self.lfm3_device {
+                anyhow::ensure!(dev >= 0, "--sidecar-lfm3-device must be non-negative (got {dev})");
+            }
+            anyhow::ensure!(
+                self.lfm3_pool_tokens >= 64 && self.lfm3_pool_tokens % 64 == 0,
+                "--sidecar-lfm3-pool-tokens must be a positive multiple of 64 (got {})",
+                self.lfm3_pool_tokens
+            );
+            anyhow::ensure!(
+                (1..=64).contains(&self.lfm3_max_sequences),
+                "--sidecar-lfm3-max-sequences must be in 1..=64 (got {})",
+                self.lfm3_max_sequences
+            );
+            if let Some(rows) = self.lfm3_prefill_rows {
+                anyhow::ensure!(
+                    (64..=4096).contains(&rows),
+                    "--sidecar-lfm3-prefill-rows must be in 64..=4096 (got {rows})"
+                );
+            }
+            if let Some(ctx) = self.lfm3_max_context_tokens {
+                anyhow::ensure!(
+                    ctx >= 64 && ctx as u64 <= self.lfm3_pool_tokens && ctx <= 262_144,
+                    "--sidecar-lfm3-max-context-tokens ({ctx}) must be in 64..=min(pool_tokens, 262144)"
+                );
+            }
+            let canonical = self.resolved_model_id();
+            lfm3_patterns.push(canonical.clone());
+            lfm3_patterns.extend(self.resolved_aliases(&canonical)?);
         }
-        let canonical = self.resolved_model_id();
-        let _ = self.resolved_aliases(&canonical)?;
+
+        if let Some(snapshot) = &self.asr_snapshot {
+            anyhow::ensure!(
+                !snapshot.as_os_str().is_empty(),
+                "--sidecar-asr-snapshot must not be empty"
+            );
+            if let Some(dev) = self.asr_device {
+                anyhow::ensure!(dev >= 0, "--sidecar-asr-device must be non-negative (got {dev})");
+            }
+            anyhow::ensure!(
+                self.asr_pool_tokens >= 4_096
+                    && self.asr_pool_tokens <= 65_536
+                    && self.asr_pool_tokens % 64 == 0,
+                "--sidecar-asr-pool-tokens must be a multiple of 64 in 4096..=65536 (got {})",
+                self.asr_pool_tokens
+            );
+            anyhow::ensure!(
+                (1..=4_096).contains(&self.asr_max_new_tokens),
+                "--sidecar-asr-max-new-tokens must be in 1..=4096 (got {})",
+                self.asr_max_new_tokens
+            );
+            let canonical = self.resolved_asr_model_id();
+            let aliases = self.resolved_asr_aliases(&canonical)?;
+            for tok in std::iter::once(&canonical).chain(aliases.iter()) {
+                anyhow::ensure!(
+                    !lfm3_patterns.iter().any(|existing| existing == tok),
+                    "sidecar model/alias {tok:?} collides between LFM3 and Qwen3-ASR sidecars"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -1175,5 +1294,56 @@ mod tests {
         off_no_sidecar.gateway = "off".into();
         off_no_sidecar.validate_sidecar_cpu(false).unwrap();
         assert!(off_no_sidecar.load().is_ok());
+    }
+
+    #[test]
+    fn sidecar_asr_args_validation_coexistence_and_gateway_requirement() {
+        let valid_asr = SidecarArgs {
+            asr_snapshot: Some(PathBuf::from("/fixture/qwen3-asr")),
+            asr_pool_tokens: 8192,
+            asr_max_new_tokens: 4096,
+            asr_aliases: vec!["whisper-1".into(), "stt=qwen3-asr".into()],
+            ..Default::default()
+        };
+        assert!(valid_asr.enabled());
+        assert!(valid_asr.asr_enabled());
+        assert!(!valid_asr.lfm3_enabled());
+        // ASR sidecar is allowed even when the primary family is LFM3.
+        valid_asr.validate_cpu(false).unwrap();
+        valid_asr.validate_cpu(true).unwrap();
+        let aliases = valid_asr.resolved_asr_aliases("Qwen/Qwen3-ASR-0.6B").unwrap();
+        assert_eq!(aliases, vec!["qwen3-asr", "whisper-1", "stt"]);
+
+        // Pool tokens must be >= 4096 and a multiple of 64.
+        let bad_pool_small = SidecarArgs { asr_pool_tokens: 2048, ..valid_asr.clone() };
+        assert!(bad_pool_small.validate_cpu(false).is_err());
+        let bad_pool_align = SidecarArgs { asr_pool_tokens: 8193, ..valid_asr.clone() };
+        assert!(bad_pool_align.validate_cpu(false).is_err());
+        // max_new_tokens must be in 1..=4096.
+        let bad_max_new_zero = SidecarArgs { asr_max_new_tokens: 0, ..valid_asr.clone() };
+        assert!(bad_max_new_zero.validate_cpu(false).is_err());
+        let bad_max_new_big = SidecarArgs { asr_max_new_tokens: 4097, ..valid_asr.clone() };
+        assert!(bad_max_new_big.validate_cpu(false).is_err());
+
+        // Coexistence with LFM3 sidecar succeeds when aliases are disjoint...
+        let both = SidecarArgs {
+            lfm3_snapshot: Some(PathBuf::from("/fixture/lfm3")),
+            lfm3_aliases: vec!["fast".into()],
+            ..valid_asr.clone()
+        };
+        both.validate_cpu(false).unwrap();
+        // ...and fails closed if an alias collides across LFM3 and ASR.
+        let collide = SidecarArgs {
+            lfm3_aliases: vec!["whisper-1".into()],
+            ..both
+        };
+        assert!(collide.validate_cpu(false).is_err());
+
+        // --gateway off is rejected when ASR sidecar is enabled.
+        let mut api = ApiArgs::default();
+        api.gateway = "off".into();
+        api.sidecar = valid_asr;
+        assert!(api.validate_sidecar_cpu(false).is_err());
+        assert!(api.load().is_err());
     }
 }
