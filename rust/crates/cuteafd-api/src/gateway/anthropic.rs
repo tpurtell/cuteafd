@@ -4,7 +4,7 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, State},
     response::{
-        sse::{Event, Sse},
+        sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
     routing::post,
@@ -141,16 +141,7 @@ async fn messages(
         let mut pending = first;
         loop {
             let next = if let Some(event) = pending.take() { Some(Ok(event)) } else {
-                // Keep the same pending read alive when a ping is due, so dropping
-                // a polled future never loses a backend event.
-                let next = stream.next();
-                tokio::pin!(next);
-                loop {
-                    tokio::select! {
-                        event = &mut next => break event,
-                        _ = tokio::time::sleep(Duration::from_secs(15)) => yield Ok(sse(json!({"type":"ping"}))),
-                    }
-                }
+                stream.next().await
             };
             let result = match next {
                 Some(event) => event.and_then(|event| renderer.push(event)),
@@ -163,7 +154,12 @@ async fn messages(
             if renderer.done() { break; }
         }
     };
-    let mut response = Sse::new(frames).into_response();
+    // Measure inactivity on the wire. Omitted thinking can keep the backend
+    // busy for minutes without yielding another frame.
+    let keep_alive = KeepAlive::new()
+        .interval(Duration::from_secs(15))
+        .event(sse(json!({"type":"ping"})));
+    let mut response = Sse::new(frames).keep_alive(keep_alive).into_response();
     response
         .headers_mut()
         .insert("x-accel-buffering", "no".parse().unwrap());

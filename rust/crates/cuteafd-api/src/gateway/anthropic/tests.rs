@@ -959,6 +959,15 @@ async fn errors_before_first_event_and_mid_stream() {
 
 #[tokio::test(start_paused = true)]
 async fn initial_silence_keeps_stream_live_and_drop_cancels() {
+    check_keepalive(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn omitted_reasoning_keeps_stream_live_and_drop_cancels() {
+    check_keepalive(true).await;
+}
+
+async fn check_keepalive(omitted: bool) {
     use futures::StreamExt;
     use gateway::backend::{Backend, BackendCapabilities, ModelInfo, TurnStream};
     use std::sync::{
@@ -974,6 +983,7 @@ async fn initial_silence_keeps_stream_live_and_drop_cancels() {
         }
     }
     struct Delayed {
+        omitted: bool,
         release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         cancelled: Arc<AtomicBool>,
     }
@@ -988,11 +998,18 @@ async fn initial_silence_keeps_stream_live_and_drop_cancels() {
             Vec::new()
         }
         fn start(&self, _: TurnRequest) -> BoxFuture<'static, Result<TurnStream, GatewayError>> {
+            let omitted = self.omitted;
             let release = self.release.lock().unwrap().take().unwrap();
             let cancel = Cancel(self.cancelled.clone());
             Box::pin(async move {
                 let stream: TurnStream = Box::pin(async_stream::stream! {
                     let _cancel = cancel;
+                    if omitted {
+                        for _ in 0..9 {
+                            tokio::time::sleep(Duration::from_secs(4)).await;
+                            yield Ok(TurnEvent::ReasoningDelta { text: "private".into() });
+                        }
+                    }
                     let _ = release.await;
                     yield Ok(text("after silence"));
                     yield Ok(done(StopReason::EndTurn));
@@ -1008,14 +1025,19 @@ async fn initial_silence_keeps_stream_live_and_drop_cancels() {
         let (release, receiver) = tokio::sync::oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let backend = Delayed {
+            omitted,
             release: Mutex::new(Some(receiver)),
             cancelled: cancelled.clone(),
         };
         let mut models = ModelMap::single("served-model");
         models.accept_any = true;
         let app = gateway::router(Arc::new(Gateway::new(Arc::new(backend), models)));
+        let mut value = prompt(true);
+        if omitted {
+            value["thinking"] = json!({"type":"adaptive","display":"omitted"});
+        }
         let response =
-            tokio::time::timeout(Duration::from_secs(10), app.oneshot(request(prompt(true))))
+            tokio::time::timeout(Duration::from_secs(10), app.oneshot(request(value)))
                 .await
                 .expect("headers must not wait for a model token")
                 .unwrap();
@@ -1032,23 +1054,32 @@ async fn initial_silence_keeps_stream_live_and_drop_cancels() {
                 kind
             );
         }
+        if omitted {
+            let bytes = body.next().await.unwrap().unwrap();
+            let start = std::str::from_utf8(&bytes).unwrap();
+            assert!(!start.contains("private"));
+            assert_eq!(frames(start)[0]["type"], "content_block_start");
+        }
         if complete {
-            let bytes = tokio::time::timeout(Duration::from_secs(60), body.next())
-                .await
-                .expect("silent backend must receive a keepalive")
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                frames(std::str::from_utf8(&bytes).unwrap())[0]["type"],
-                "ping"
-            );
+            for _ in 0..2 {
+                let since = tokio::time::Instant::now();
+                let bytes = tokio::time::timeout(Duration::from_secs(16), body.next())
+                    .await
+                    .expect("wire silence must trigger a keepalive")
+                    .unwrap()
+                    .unwrap();
+                assert!(since.elapsed() >= Duration::from_secs(15));
+                assert_eq!(frames(std::str::from_utf8(&bytes).unwrap()), [json!({"type":"ping"})]);
+            }
             release.send(()).unwrap();
             let mut remaining = String::new();
             while let Some(bytes) = body.next().await {
                 remaining.push_str(std::str::from_utf8(&bytes.unwrap()).unwrap());
             }
             let events = frames(&remaining);
-            assert_eq!(events[1]["delta"]["text"], "after silence");
+            assert!(!remaining.contains("private"));
+            assert!(!remaining.contains("thinking_delta"));
+            assert!(events.iter().any(|event| event["delta"]["text"] == "after silence"));
             assert_eq!(events.last().unwrap()["type"], "message_stop");
         }
         drop(body);
