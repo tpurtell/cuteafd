@@ -1702,21 +1702,19 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             rtx_gpus,
             attention_placement: report.attention_placement,
         };
-        if fitq2_layout {
-            // A tensor without a program is listed already.
+        if fitq2_layout || family.fitq2_staged_layout(&ctx) {
+            // No layout can admit a tensor without a program.
             if report.components.iter().any(|component| component.status == Status::MissingKernel) { return Ok(report); }
+            if !fitq2_layout {
+                let Some(staged) = family.fitq2_executable_plan(&ctx)? else { return Ok(report); };
+                staged.accounting.validate()?;
+                inventory.resident_accounting = Some(staged.accounting);
+                inventory.expert_tile_order = Some(staged.expert_tile_order);
+                fitq2_layout = true;
+            }
             report.hints.retain(|h| h.what != fitq2::UNAVAILABLE_HINT);
             report.placement_supported = true;
             report.fits = true;
-        } else if family.fitq2_staged_layout(&ctx) {
-            let Some(staged) = family.fitq2_executable_plan(&ctx)? else { return Ok(report); };
-            staged.accounting.validate()?;
-            inventory.resident_accounting = Some(staged.accounting);
-            inventory.expert_tile_order = Some(staged.expert_tile_order);
-            report.hints.retain(|h| h.what != fitq2::UNAVAILABLE_HINT);
-            report.placement_supported = true;
-            report.fits = true;
-            fitq2_layout = true;
         } else if let Some(accounting) = family.fitq2_dense_accounting(&ctx)? {
             if inventory.routed_bytes != 0 || inventory.dense_slices.is_none() {
                 return Err(anyhow::anyhow!("dense FITQ admission requires native dense slices and zero experts").into());

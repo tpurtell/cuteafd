@@ -55,6 +55,9 @@ pub(crate) fn admit_local(
     };
 
     validate_geometry(input.cfg)?;
+    // The planner numbers the two visible ranks locally. Runtime binds physical devices.
+    ensure!(input.gpus.len() == 2 && input.spark_ranks == 0 && options.head_split,
+        "GLM Flash FITQ local admission requires two RTX ranks and no Sparks");
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let programs = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
     let book = Exl3Codebook::FitqF32;

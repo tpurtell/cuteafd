@@ -762,6 +762,7 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum LayoutMode {
+        MissingKernel,
         Solved,
         Missing,
         EmptyDevices,
@@ -799,6 +800,17 @@ mod tests {
         fn component_hint(&self, _component: Component) -> Option<Hint> {
             None
         }
+        fn fitq2_staged_layout(&self, _: &Fitq2PlanContext<'_>) -> bool {
+            matches!(self.layout_mode, LayoutMode::MissingKernel)
+        }
+        fn fitq2_components(&self, view: &CheckpointView) -> anyhow::Result<Vec<ComponentPlan>> {
+            if !matches!(self.layout_mode, LayoutMode::MissingKernel) {
+                return Ok(Vec::new());
+            }
+            components(view.fitq2().unwrap(), |_, _| Ok(Component::RoutedExpert), |_| false,
+                [Refused { component: Component::RoutedExpert, tensor: "model.layers.0.mlp.experts.0.gate_proj.weight",
+                    reason: "missing gate program" }])
+        }
         fn fitq2_executable_plan(
             &self,
             ctx: &Fitq2PlanContext<'_>,
@@ -832,6 +844,7 @@ mod tests {
                 + accounting.dense_arena_alignment_bytes;
             let routed_resident = accounting.total_resident_bytes - dense_resident;
             let memory_layout = match self.layout_mode {
+                LayoutMode::MissingKernel => panic!("missing kernel must stop before staging"),
                 LayoutMode::Missing | LayoutMode::Refused => None,
                 LayoutMode::EmptyDevices => Some(MemoryLayout {
                     devices: Vec::new(),
@@ -1033,6 +1046,24 @@ mod tests {
         ) -> anyhow::Result<Option<ExecutablePlan>> {
             self.inner.fitq2_executable_plan(ctx)
         }
+    }
+
+    #[test]
+    fn staged_layout_refuses_missing_kernel_before_admission() -> anyhow::Result<()> {
+        static FAMILY: TestFitq2Family = TestFitq2Family {
+            opt_in: true,
+            tamper_other_bytes: false,
+            layout_mode: LayoutMode::MissingKernel,
+            tile_order: ExpertTileOrder::InputMajor,
+        };
+        static REG: [&dyn Family; 1] = [&FAMILY];
+        let dir = tempfile::tempdir()?;
+        write_fixture(dir.path());
+        let input = PlanInput::open_with_families(dir.path(), &REG)?;
+        let report = input.plan_spark_count(&PlanOptions::default(), 2, Some(0))?;
+        assert!(report.components.iter().any(|c| c.status == Status::MissingKernel));
+        assert!(!report.placement_supported && !report.fits && !report.wip_launchable());
+        Ok(())
     }
 
     #[test]

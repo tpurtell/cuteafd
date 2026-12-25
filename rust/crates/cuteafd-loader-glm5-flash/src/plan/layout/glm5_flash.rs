@@ -127,14 +127,14 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         let decode_rows = crate::serving_capacity::glmf_program_decode_rows(decode_rows_req);
         anyhow::ensure!(exlr8.is_none() || decode_rows_req <= 64,
             "GLM 5.3 Flash native EXLR8 --decode-rows > 64 is pending #435 hardware qualification (use --decode-rows <= 64)");
-        let fitq = checkpoint.view.as_ref().filter(|v| v.fitq2().is_some());
-        if let Some(view) = fitq {
+        let fitq = checkpoint.view.as_ref().and_then(|view| view.fitq2().map(|manifest| (view, manifest)));
+        if let Some((_, manifest)) = fitq {
             anyhow::ensure!(fitq2::PRIVATE_SERVER && ranks == 2 && physical_sparks == 0
                 && options.glmf_drafter_disabled && options.drafter_bytes == 0
                 && options.glmf_drafter_snapshot.is_none() && !options.tp2_dflash
                 && !options.host_embedding && options.decode_graphs && exlr8.is_none(),
                 "GLM Flash FITQ qualification requires a local TP2 target, GPU embedding and decode graphs");
-            let block = view.fitq2().unwrap().a8;
+            let block = manifest.a8;
             options.fitq_prefill = options.fitq_prefill.for_a8_block(block)?.for_decode_rows(decode_rows as u32)?;
             options.fitq_decode = options.fitq_decode.for_a8_block(block)?;
             report.exl3_decode = Some(cuteafd_loader_placement::plan::fitq_decode::Decision { decode: options.fitq_decode.opt_in(), why_exact: None });
@@ -462,7 +462,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             if host_embedding { for rank in &mut alternate { rank.embedding = 0; } }
             process.alternate_resident = Some(alternate);
         }
-        if let Some(view) = fitq {
+        if let Some((view, _)) = fitq {
             anyhow::ensure!(core_charge.is_some(), "FITQ requires native core workspace");
             inputs.representation.head = resident::GlmfHeadFormat::Auto;
             inputs.blas_head = if fitq2::bf16_head(view) { options.bf16_target_head }
@@ -552,7 +552,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 .collect::<Result<Vec<_>, _>>()).collect::<Result<Vec<_>, _>>()?;
             process.native_load = Some(glmf::admission::NativeLoad::from_plans(&body, &vocabulary, &shared)?);
         }
-        let selected = if let Some(view) = fitq {
+        let selected = if let Some((view, _)) = fitq {
             anyhow::ensure!(!process.push_required, "GLM Flash FITQ qualification requires a mounted checkpoint");
             fitq2::admit_local(view, inputs, sms as usize, options, process)?
         } else {
