@@ -761,7 +761,6 @@ impl MlaLane<'_, '_, '_> {
                     embedding.ptr,
                     stream.raw,
                 ),
-                #[cfg(test)]
                 Embedding::Target(table) => table.gather(
                     token_ids.ptr,
                     std::ptr::null(),
@@ -1201,7 +1200,10 @@ fn glmf_fitq2_mtp_causal_history() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+// Stay within Flash's dense top-k while allowing multiple prefill units.
+// This same bound drives both record admission and lane construction.
+pub(super) const REPLAY_CAPACITY: usize = 2048;
+
 pub(super) fn replay_bytes(
     cfg: &GlmNextConfig,
     card: &cuteafd_core::coordinator_programs::launch::CardManifest,
@@ -1209,7 +1211,10 @@ pub(super) fn replay_bytes(
     experts: [usize; 2],
 ) -> Result<MlaBytes> {
     let rows = 64;
-    ensure!(cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8 && rows <= Storage::dense_limit(cfg)?);
+    ensure!(
+        cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8
+            && REPLAY_CAPACITY <= Storage::dense_limit(cfg)?
+    );
     let manifest = card.manifest();
     let exports = manifest["programs"].as_array().context("missing exports")?;
     let program = |name: &str| {
@@ -1236,7 +1241,7 @@ pub(super) fn replay_bytes(
     )?;
     let storage = Storage::plan(
         cfg,
-        rows,
+        REPLAY_CAPACITY,
         rows,
         scratch("glmf_stage_rank_norm_m64")?,
         usize::try_from(reduction)?

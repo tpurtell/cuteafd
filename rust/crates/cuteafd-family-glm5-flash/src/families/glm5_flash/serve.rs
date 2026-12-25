@@ -269,6 +269,19 @@ fn console_layout(args: &ServeArgs, model: &str, max_sequences: usize, speculato
 
 type VisionReady = Option<(Arc<cuteafd_api::openai::media::MediaPreparer>, Option<Arc<std::sync::atomic::AtomicBool>>)>;
 
+fn nextn_enabled(private_target: bool) -> bool {
+    cfg!(feature = "dev-glmf-fitq2") && private_target
+}
+
+#[test]
+fn nextn_requires_private_build_and_target() {
+    assert!(!nextn_enabled(false));
+    assert_eq!(nextn_enabled(true), cfg!(feature = "dev-glmf-fitq2"));
+    if nextn_enabled(true) {
+        assert!(cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::PRIVATE_SERVER);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: tokio::sync::oneshot::Sender<Result<(usize, VisionReady, Arc<cuteafd_api::openai::ConsoleHub>)>>, stats: Arc<Mutex<serde_json::Value>>, max_sequences: usize,
@@ -288,7 +301,23 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
     let private_target = cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::PRIVATE_SERVER
         && args.local_experts && args.peers.is_none() && !args.tp2_dflash
         && args.expert_window.is_none() && remote.is_none();
-    let opened = match super::open_selected(&args, private_target) {
+    let requested = std::env::var("CUTEAFD_GLMF_NEXTN").as_deref() == Ok("1");
+    if requested && !nextn_enabled(private_target) {
+        tracing::warn!("CUTEAFD_GLMF_NEXTN ignored, requires dev-glmf-fitq2 and a private local target");
+    }
+    let opened = match super::open_selected(&args, private_target).and_then(|opened| {
+        #[cfg(feature = "dev-glmf-fitq2")]
+        if requested && nextn_enabled(private_target) {
+            use super::fitq2::mtp::qualification::{Inputs, owners};
+            anyhow::ensure!(max_sequences == 1 && args.draft.is_none()
+                && args.device == 0 && args.split_device == Some(1)
+                && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::Off,
+                "NextN qualification requires standalone TP2 C1 with decode graph buckets off");
+            let sms = crate::shared::peer_split::on_device(&opened.library, args.device, || opened.library.sm_count())?;
+            args.nextn = Some((owners(&opened.view, &opened.cfg, &args, sms.try_into()?)?, Inputs::Serving));
+        }
+        Ok(opened)
+    }) {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));
@@ -367,7 +396,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         let _capture_session = crate::shared::decode_graph::CaptureWatch::session();
         let spark = matches!(engine.experts(), Some(super::engine::Experts::Spark { .. }));
         console::layer_classes(engine.weights.layers.iter().map(|l| console::layer_class(l.dense, spark)).collect());
-        schedule(engine, &opened, &args.snapshot, &mut receive, &stats, lanes, policy, decode_share, &prefix,
+        schedule(engine, &opened, &args, &args.snapshot, &mut receive, &stats, lanes, policy, decode_share, &prefix,
             loop_abort, (args.prefix_marks, args.mark_arena), args.token_io.token_select, &mut media, preparer.as_deref(),
             || {
                 // Ready once the prefix cache and the token selector exist; the API task logs the
@@ -884,7 +913,7 @@ fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, acti
 /// Message starts of the GLM chat template: a snapshot right before one is a message boundary.
 
 #[allow(clippy::too_many_arguments)]
-fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path,
+fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, args: &super::EngineArgs, snapshot: &std::path::Path,
     receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>, max_sequences: usize,
     policy: Policy, decode_share: DecodeShareArgs, prefix: &PrefixArgs,
     loop_abort: crate::shared::loop_abort::LoopAbortConfig,
@@ -898,6 +927,8 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
         Some(selector) => selector,
         None => TokenSelector::new(&opened.library, select, engine.cfg.vocab_size, engine.decode_rows)?,
     };
+    let mut nextn = args.nextn.map(|(bytes, _)|
+        super::fitq2::mtp::qualification::Serving::bind(engine, args, bytes)).transpose()?;
     let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::serve::GLM_MESSAGE_STARTS,
         Some(crate::shared::prefix::GLM_USER))?;
     let mut free_kda: Vec<i32> = (0..engine.slots as i32).rev().collect();
@@ -943,6 +974,9 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
     let gpu_turn = media.encoder().gpu_turn();
     let turn = SchedulerMedia::new(gpu_turn.as_deref())?;
     let offer = || turn.offer(|| engine.require_live());
+    if nextn.is_some() {
+        cuteafd_bench::context::set_resolved("mtp", "1");
+    }
     ready();
     crate::shared::api::run_scheduler(|| {
     loop {
@@ -1194,7 +1228,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
             let cap = if engine.packs_prefill() { limits.rows } else { 0 };
             let finished = prefills.round_steps(cap, DECODE_ROWS, excluded, |group, next| packable(group, next, &limits),
                 |group| if group.len() == 1 {
-                    vec![prefill_chunk(&cx, &mut selector, &mut cache, &mut group[0])]
+                    vec![prefill_chunk(&cx, &mut selector, &mut cache, &mut group[0], nextn.as_mut())]
                 } else {
                     prefill_group(&cx, &mut selector, &mut cache, group)
                 });
@@ -1332,7 +1366,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
         let cycle = Instant::now();
         let Some(finished) = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine, opened,
             verify_rows, &mut lane, &mut active, &mut shared, &mut selector, &family, &mut cache, &mut free_kda,
-            &mut free_slots, &mut trace)))? else {
+            &mut free_slots, &mut nextn, &mut trace)))? else {
             crate::shared::phase_stats::GLOBAL.record_decode_call(cycle.elapsed().as_nanos() as u64, prefill_waiting, members);
             continue;
         };
@@ -1510,7 +1544,7 @@ impl LaneCommit for Commit<'_, '_, '_, '_> {
 async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Opened,
     verify_rows: usize, lane: &mut DecodeLane, active: &mut Vec<Active<'_>>, shared: &mut Option<DraftPolicy>,
     selector: &mut TokenSelector<'_>, family: &GlmfPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
-    free_kda: &mut Vec<i32>, free_slots: &mut Vec<usize>, trace: &mut Option<crate::shared::speculation_trace::Trace>)
+    free_kda: &mut Vec<i32>, free_slots: &mut Vec<usize>, nextn: &mut Option<super::fitq2::mtp::qualification::Serving<'_, '_>>, trace: &mut Option<crate::shared::speculation_trace::Trace>)
     -> Result<Option<Vec<bool>>> {
     let drafter = engine.drafter.as_ref();
     let mut tally = console::Step::begin(lease.index());
@@ -1577,6 +1611,12 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
     // truncate against request grammars before settlement, then fit the row budget.
     let mut proposals: Vec<Vec<u32>> = drafted.iter().zip(&depths).map(|(draft, &depth)|
         draft.as_ref().map_or_else(Vec::new, |d| d.tokens[..depth.min(d.tokens.len())].to_vec())).collect();
+    let nextn_refreshed = if let Some(nextn) = nextn {
+        anyhow::ensure!(active.len() == 1);
+        proposals[0] = nextn.propose(active[0].ticket.id(), limits[0])?;
+        active[0].counts[3] += usize::from(!proposals[0].is_empty());
+        !proposals[0].is_empty()
+    } else { false };
     let shaped_round = match shared.as_mut() {
         Some(policy) => {
             let mut shaped: Vec<_> = active.iter().zip(proposals.iter_mut()).zip(&drafted).map(|((a, tokens), draft)|
@@ -1712,6 +1752,17 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
     let timer = Instant::now();
     lanes::commit(&mut Commit { engine, drafter, spec, commits: &commits, context: &context, kept: &kept,
         active: &mut *active }).await?;
+    if let Some(nextn) = nextn {
+        // Only a successful refresh consumed the previous shifted suffix.
+        // A skipped prompt or a full draft cache stays on ordinary decode.
+        if !finished[0] && nextn_refreshed {
+            let a = &active[0];
+            nextn.commit(a.ticket.id(), &a.history[before[0]..]);
+        }
+        if finished[0] {
+            tracing::info!(counts=?active[0].counts, baseline=probe::no_speculation(&active[0].job.probe), "NextN completed");
+        }
+    }
     lane.verify_s += timer.elapsed().as_secs_f64();
     if let Some(policy) = shared.as_mut() {
         let outcomes: Vec<_> = active.iter().zip(&verified).map(|(a, &(rows, accepted, censored))|
@@ -1813,7 +1864,8 @@ struct PrefillCx<'r, 'e, 'a> {
 /// One chunk of prompt `p` through its own pass (a lane wave where Spark prefill runs in lanes):
 /// the first token after its last chunk, the chunk's drafter context, its snapshot points.
 fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_>,
-    cache: &mut PrefixCache<HostCopyEngine<'a>>, p: &mut Prefill<'_>) -> Result<Chunk> {
+    cache: &mut PrefixCache<HostCopyEngine<'a>>, p: &mut Prefill<'_>,
+    nextn: Option<&mut super::fitq2::mtp::qualification::Serving<'_, '_>>) -> Result<Chunk> {
     let PrefillCx { engine, library, family, caching, first_prefill_seen, memory_boundaries, offer } = *cx;
     let drafter = engine.drafter.as_ref();
     if p.done == p.tokens.len() {
@@ -1836,8 +1888,11 @@ fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
     let (result, phases) = isolated_phases(&engine.profile, || -> Result<()> {
         let start = p.placement.len;
         let decode = cold_replay_decode(&p.job.probe, p.chunks);
+        let mut seed = nextn.filter(|lane| p.resume == 0 && start == p.done && media_index == 0
+            && !probe::no_speculation(&p.job.probe) && lane.fits_prompt(p.tokens.len())
+            && !p.job.probe.as_ref().is_some_and(|probe| probe.spec.cold_steps.iter().any(|step| step.decode)));
         let units = crate::shared::prefill_pipeline::PrefillUnitObserver::begin();
-        let logits = if cold_replay_decode(&p.job.probe, p.chunks) {
+        let logits = if decode {
             // Text replay must use serving's captured/fused decode, not eager scoring arithmetic.
             // Over BMS pages the replayed rows run as pieces that each end in the page their first
             // row opens, each sealed after its commit.
@@ -1858,7 +1913,16 @@ fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
             logits
         } else {
             first_prefill(std::iter::once((p.job.prefill_timing.as_deref(), p.chunks)));
-            engine.prefill_draft_chunk(&mut p.placement, chunk, Some(&p.media), draft_end)?
+            if let Some(lane) = seed.as_deref_mut() {
+                // SAFETY: end_unit supplies the live normalized rank-zero slot
+                // before reuse. Unit ranges are relative to this chunk.
+                engine.prefill_tapped_chunk(&mut p.placement, chunk, Some(&p.media), draft_end,
+                    Some(&mut |rows, normalized| unsafe {
+                        lane.seed_unit(&p.tokens, start + rows.start..start + rows.end, normalized)
+                    }))?
+            } else {
+                engine.prefill_draft_chunk(&mut p.placement, chunk, Some(&p.media), draft_end)?
+            }
         };
         let units = (!decode).then(|| units.finish().unwrap_or(1));
         if end == p.tokens.len() {
@@ -1879,7 +1943,11 @@ fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_
                 engine.cfg.vocab_size, &p.job.stop_token_ids, p.job.stop_policy(),
             )?;
             let selected = selector.select(&logits, &batch)?;
-            p.first = Some(take(p.constraint.as_mut(), &selected[0])?);
+            let first = take(p.constraint.as_mut(), &selected[0])?;
+            if let Some(lane) = seed {
+                lane.finish_prompt(p.ticket.id(), p.tokens.len(), first)?;
+            }
+            p.first = Some(first);
         }
         // The chunk's tapped tail becomes drafter context before the next step.
         if let (Some(drafter), Some(slot)) = (drafter, p.slot) {

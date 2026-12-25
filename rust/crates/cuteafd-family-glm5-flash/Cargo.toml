@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+dev-glmf-fitq2 = ["cuteafd-loader-glm5-flash/dev-glmf-fitq2"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true

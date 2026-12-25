@@ -228,23 +228,24 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     let inventory = CoreInventory::for_decode(cfg, &headers, decode.core)?;
     inventory.check_decode_body(decode.core)?;
     let devices = [args.device, peer];
-    #[cfg(test)]
-    let draft_home = args.nextn_replay.map(|_| 0);
-    #[cfg(not(test))]
+    #[cfg(any(test, feature = "dev-glmf-fitq2"))]
+    let draft_home = args.nextn.map(|_| 0);
+    #[cfg(not(any(test, feature = "dev-glmf-fitq2")))]
     let draft_home = None;
+
     let (admitted, plans, workers) = if world == 0 {
         let local = |process: ProcessOwners| -> Result<_> {
-            #[cfg(test)]
-            if let Some(bytes) = args.nextn_replay {
+            #[cfg(any(test, feature = "dev-glmf-fitq2"))]
+            if let Some((bytes, inputs)) = args.nextn {
                 let decode = args.fitq_decode;
                 use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
                 let mut process = process;
-                mtp::qualification::charge(args.native_lib.parent().context("missing kit")?, &mut process, cfg, bytes, decode)?;
+                mtp::qualification::charge(args.native_lib.parent().context("missing kit")?, &mut process, cfg, bytes, decode, inputs)?;
                 let rtx = local_rtx(view, &input, &devices, &package, policy)?;
                 let (admitted, plans, draft) = admit_rtx_with_mtp(view, input, sms, rtx, process)?;
                 ensure!(decode.for_a8_block(draft.a8_block())? == decode);
-                eprintln!("NextN admitted draft={} execution={bytes:?} embedding={}",
-                    draft.layout().bytes(), embedding_home(&admitted.placement));
+                tracing::info!(draft_bytes = draft.layout().bytes(), execution = ?bytes,
+                    embedding = %embedding_home(&admitted.placement), "NextN admitted");
                 return Ok((admitted, plans));
             }
             admit_local(view, input, sms, &devices, &package, policy, process)

@@ -452,6 +452,12 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 
 ## Optional performance levers
 
+Developer builds with `dev-glmf-fitq2` can set `CUTEAFD_GLMF_NEXTN=1` on the
+GLM Flash FITQ2 server to test bundled NextN (off by default). Use local TP2
+on devices 0 and 1, one sequence, FP8 KV and decode graph buckets off.
+Only fresh text prompts under 2048 tokens seed the draft cache. Restores,
+media and requests that exhaust draft storage use ordinary decode.
+
 For Muse-Glimmer Stage B builds (`#1085`), `GQA_KV_CACHE` (full attention) and
 `SWA_KV_CACHE` (sliding attention) each default to `i8` (1× RTX M5 F32
 strict paired non-inferiority passed on both BF16 and FITQ2-K6; expands the

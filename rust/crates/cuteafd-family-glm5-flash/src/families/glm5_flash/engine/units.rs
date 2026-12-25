@@ -32,7 +32,7 @@ fn staging_turn(owners: &mut [Option<(usize, usize)>; 2], ordinal: usize, layer:
     reuse
 }
 
-struct UnitHooks<'e, 'a, 'w, 'd, 'f, 't, 'n, 's> {
+struct UnitHooks<'e, 'a, 'w, 'd, 'f, 't, 'n, 's, 'p, 'b> {
     engine: &'e GlmfEngine<'a>,
     /// The Spark link's transport worker (every Spark layer's waves).
     transport: Option<&'t mut crate::shared::spark_waves::Waves<'n>>,
@@ -48,13 +48,14 @@ struct UnitHooks<'e, 'a, 'w, 'd, 'f, 't, 'n, 's> {
     device: bool,
     logits: Vec<f32>,
     scoring: Option<crate::shared::probe::ScoringRows<'s>>,
+    tap: Option<&'p mut PromptTap<'b>>,
     result: Option<DeviceLogits>,
     media: Option<&'w cuteafd_engine::media::RequestMedia>,
     on_layer: Option<&'d mut dyn FnMut(usize, &[u8]) -> Result<()>>,
     forced: Option<&'f dyn Fn(usize) -> Option<Vec<u8>>>,
 }
 
-impl<'a> UnitHooks<'_, 'a, '_, '_, '_, '_, '_, '_> {
+impl<'a> UnitHooks<'_, 'a, '_, '_, '_, '_, '_, '_, '_, '_> {
     fn rows(&self, unit: &Unit) -> usize { unit.rows.len() }
     fn peer(&self, unit: &Unit) -> Result<Option<&Workspace<'a>>> {
         self.peer.map(|p| p.get(unit.slot)).transpose()
@@ -121,7 +122,7 @@ impl<'a> UnitHooks<'_, 'a, '_, '_, '_, '_, '_, '_> {
     }
 }
 
-impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_, '_, '_, '_> {
+impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_, '_, '_, '_, '_, '_> {
     type Ticket = Ticket;
     fn route(&self, layer: usize) -> FfnRoute {
         if !self.engine.weights.layers[layer].dense
@@ -263,8 +264,15 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_, '_, '_, '_> {
             return Ok(());
         }
         let wanted = unit.rows.end.saturating_sub((self.total - self.wanted).max(unit.rows.start));
-        if wanted > 0 {
+        if wanted > 0 || self.tap.is_some() {
             e.normalize_head(w, unit.rows.len())?;
+        }
+        // Each slot may be reused immediately after commit. Consume its normalized
+        // rows in unit order, including units without a target logits request.
+        if let Some(tap) = &mut self.tap {
+            tap(unit.rows.clone(), w.x.buffer)?;
+        }
+        if wanted > 0 {
             if self.device {
                 e.logits(w, unit.rows.len(), wanted, false)?;
                 ensure!(wanted == self.wanted, "device logits must lie in the last unit");
@@ -295,7 +303,7 @@ impl<'a> GlmfEngine<'a> {
         media: Option<&cuteafd_engine::media::RequestMedia>, max_waves: usize,
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>,
         forced: Option<&dyn Fn(usize) -> Option<Vec<u8>>>,
-        scoring: Option<crate::shared::probe::ScoringRows<'_>>) -> Result<Option<StepLogits>> {
+        scoring: Option<crate::shared::probe::ScoringRows<'_>>, tap: Option<&mut PromptTap<'_>>) -> Result<Option<StepLogits>> {
         let waves = max_waves.min(self.prefill_waves).min(steps.len()).max(1);
         ensure!(on_layer.is_none() && forced.is_none() || waves == 1,
             "prefill diagnostics require executor N=1");
@@ -354,7 +362,7 @@ impl<'a> GlmfEngine<'a> {
         let run = |transport: Option<&mut crate::shared::spark_waves::Waves<'_>>| {
             let mut hooks = UnitHooks { engine: self, transport, steps, ranked, work: &work, peer: peer.as_ref(),
                 released, consumed, waves, total, wanted: logit_rows, device, logits: Vec::new(), result: None,
-                media, on_layer, forced, scoring };
+                media, on_layer, forced, scoring, tap };
             run_prefill_units(&mut hooks, &units, waves).map(|()| (hooks.result, hooks.logits))
         };
         // Spark waves build, post and land on the link's exchange worker
