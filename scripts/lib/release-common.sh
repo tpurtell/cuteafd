@@ -3215,7 +3215,9 @@ release_stop_all_worker_containers() {
     [[ -n "$host" ]] || continue
     if ((managed)); then
       if release_is_lan_seed "$host"; then
-        release_ssh "$host" bash -s -- "$host" "${RELEASE_LEASE_TICKET:-}" <<'REMOTE' &
+        # Background the group so declare -f emits valid Bash for WIP distribution.
+        {
+          release_ssh "$host" bash -s -- "$host" "${RELEASE_LEASE_TICKET:-}" <<'REMOTE'
 set -euo pipefail
 host="$1"; my_ticket="$2"
 ids="$(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-spark-expert-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true)"
@@ -3229,11 +3231,13 @@ for c in $ids; do
   fi
 done
 REMOTE
+        } &
       else
         release_ssh "$host" 'ids=$(docker ps -a --format "{{.Names}}" --filter "name=^cuteafd-spark-expert-.+-[0-9]+$" | grep -vE "^cuteafd-spark-expert-wip($|-)"); [ -z "$ids" ] || docker rm -f $ids >/dev/null' &
       fi
     else
-      release_ssh "$host" bash -s -- "$host" <<'REMOTE' &
+      {
+        release_ssh "$host" bash -s -- "$host" <<'REMOTE'
 set -euo pipefail
 host="$1"
 ids="$(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-spark-expert-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true)"
@@ -3254,6 +3258,7 @@ for c in $ids; do
   fi
 done
 REMOTE
+      } &
     fi
     pids+=("$!")
   done < <(release_stop_hosts)
@@ -3384,7 +3389,8 @@ release_stop_wip_containers() {
       continue
     fi
     if ((!${RELEASE_MANAGED_LEASE:-0})); then
-      release_ssh "$host" bash -s -- "$host" "$spark_container" <<'REMOTE' &
+      {
+        release_ssh "$host" bash -s -- "$host" "$spark_container" <<'REMOTE'
 set -euo pipefail
 host="$1"
 container="$2"
@@ -3417,6 +3423,7 @@ else
   echo "  $host: persistent $container is already stopped"
 fi
 REMOTE
+      } &
     else
       release_stop_persistent_remote_container "$host" "$spark_container" &
     fi
