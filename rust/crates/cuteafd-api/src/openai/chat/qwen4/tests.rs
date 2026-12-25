@@ -357,6 +357,24 @@ mod streamed_args {
         (chunks, parser.tool_calls())
     }
 
+    /// MiMo's template writes no breaks around a value, and its official parsers keep the ones they find.
+    #[test]
+    fn mimo_values_are_verbatim() {
+        let form = CallForm::of(&ChatTemplate::new(include_str!("../../fixtures/mimo_v26.jinja")).unwrap()).unwrap();
+        let text = concat!("<tool_call><function=search><parameter=query>\n  two\nlines\n</parameter><parameter=limit>4</parameter>",
+            "</function></tool_call>");
+        for streaming in [false, true] {
+            for (split, _) in text.char_indices() {
+                let mut parser = QwenOutputParser::with_stream_args(options(false, Some(tools())), streaming).with_call_form(form);
+                let mut chunks = parser.push(&text[..split]);
+                chunks.extend(parser.push(&text[split..]));
+                chunks.extend(parser.finish());
+                let arguments: Value = serde_json::from_str(&assembled(&chunks)).unwrap();
+                assert_eq!(arguments, json!({"query": "\n  two\nlines\n", "limit": 4}), "streaming {streaming}, split at {split}");
+            }
+        }
+    }
+
     /// Every two-way split, including one inside a close tag, must stream the
     /// same bytes the hold path assembles.
     fn assert_streamed_matches_hold(shape: &str, text: &str) {

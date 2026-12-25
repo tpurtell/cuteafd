@@ -1829,7 +1829,7 @@ fn build_shielded(
             };
             let parser = qwen4::QwenOutputParser::with_stream_args(qwen4::QwenParserOptions { thinking: thinking.enabled,
                 tools: tools_declared.then(|| converted.conversation.tools.clone()),
-                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy);
+                stop_sequences: parser_stops.clone() }, stream_args).with_stop_policy(stop_policy).with_call_form(encoding.call_form());
             let parser = JsonAnswer::new(parser, response_validator.is_some(),
                 thinking.enabled.then_some(qwen4::parser::THINK_CLOSE), &parser_stops);
             (prompt, Vec::new(), OutputProcessor::Qwen(glm5::GlmStreamProcessor::new(generator, parser)
