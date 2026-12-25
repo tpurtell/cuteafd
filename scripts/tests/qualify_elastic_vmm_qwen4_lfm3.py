@@ -112,6 +112,8 @@ class ThermalWindow:
     temp_c_max: int | None = None
     power_w_max: float | None = None
     throttle_seconds_delta: float = 0.0
+    throttle_fraction: float = 0.0
+    reasons: list[str] = field(default_factory=list)
     confounded: bool = False
     reason: str = ""
 
@@ -540,18 +542,42 @@ def diff_thermal(before: dict[str, Any], after: dict[str, Any]) -> ThermalWindow
             p_max = (g0.get("power_w") or {}).get("max")
             if p_max is not None:
                 win.power_w_max = float(p_max)
-            interval_thr = (g0.get("interval") or {}).get("throttle_s")
+            interval = g0.get("interval") or {}
+            interval_thr = interval.get("throttle_s")
+            reason_covered_s = float(interval.get("reason_covered_s") or 0.0)
             win_thr = g0.get("throttle_s")
             thr_any = 0.0
-            if isinstance(interval_thr, dict) and interval_thr.get("any") is not None:
-                thr_any = float(interval_thr["any"])
+            active_reasons: list[str] = []
+            if isinstance(interval_thr, dict):
+                if interval_thr.get("any") is not None:
+                    thr_any = float(interval_thr["any"])
+                active_reasons = sorted(
+                    k for k, v in interval_thr.items()
+                    if k != "any" and v is not None and float(v) > 0.0
+                )
             elif isinstance(win_thr, dict):
                 thr_any = max(
                     (float(v) for v in win_thr.values() if v is not None),
                     default=0.0,
                 )
+                active_reasons = sorted(
+                    k for k, v in win_thr.items()
+                    if v is not None and float(v) > 0.0
+                )
             win.throttle_seconds_delta = max(0.0, thr_any)
-            if win.throttle_seconds_delta > 0.5:
+            win.reasons = active_reasons
+            # Match `cuteafd-bench/src/throttle.rs` (`THROTTLED_FRACTION = 0.10`):
+            # flag confounding when throttled share reaches >= 10% of the reason-covered
+            # interval (or > 0.5s when `reason_covered_s` is absent).
+            if reason_covered_s > 0.0:
+                win.throttle_fraction = round(win.throttle_seconds_delta / reason_covered_s, 4)
+                if win.throttle_fraction >= 0.10:
+                    win.confounded = True
+                    win.reason = (
+                        f"GPU throttled {win.throttle_seconds_delta:.2f}s / {reason_covered_s:.2f}s "
+                        f"({win.throttle_fraction * 100.0:.1f}%, reasons={active_reasons})"
+                    )
+            elif win.throttle_seconds_delta > 0.5:
                 win.confounded = True
                 win.reason = f"GPU throttled {win.throttle_seconds_delta:.2f}s during measurement window"
             return win
@@ -1093,11 +1119,13 @@ def main() -> int:
         )
         # Untimed warmup batch (warms primary Qwen4 lazy decode/verify graphs across short+long,
         # seeds p0_prefix_seed so prefix-cache hit rate is exercised identically in both arms,
-        # and warms resident LFM3 graphs).
+        # and warms resident LFM3 graphs). Pause 1.5s (> 1 Hz gpu-powerd sample period) after
+        # warm_long so its prefill burst cannot bleed across the `/v1/thermal?from=` boundary.
         _ = query_completion(args.base_url, warm_short, api_key=args.api_key)
         _ = query_completion(args.base_url, sched[0], api_key=args.api_key)
         _ = query_completion(args.base_url, sched[1], api_key=args.api_key)
         _ = query_completion(args.base_url, warm_long, api_key=args.api_key)
+        time.sleep(1.5)
         _, st_ab0 = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=args.api_key)
         th0 = sample_thermal(args.base_url, args.api_key)
         from_s = th0.get("now_s")
