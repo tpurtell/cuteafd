@@ -102,7 +102,7 @@ pub struct GoldenArgs {
     /// Diagnostic: zero routed experts to isolate non-expert backbone (iHC, Engram, MLA, indexer, shared FFN).
     #[arg(long, hide = true)]
     pub skip_routed_experts: bool,
-    /// Optional path to `hy4f:exl3-k45-mul1` routed expert package directory.
+    /// RTX routed-expert kernel package (`hy4f:exl3-k45-mul1`). Weights come from the snapshot.
     #[arg(long)]
     pub expert_package: Option<PathBuf>,
     /// Exact prefix-restore gate: prefill `tokens[..P]`, capture, restore into a second slot,
@@ -163,15 +163,26 @@ fn check_qualification(args: &GoldenArgs) -> Result<()> {
     Ok(())
 }
 
+fn fidelity_settings(args: &GoldenArgs, unit: usize, decode_rows: usize) -> Result<serde_json::Value> {
+    ensure!(!args.skip_routed_experts,
+        "Hy4-flash cannot report snapshot fidelity with --skip-routed-experts");
+    // Both whole and TP2 RTX loaders read payloads from the selected checkpoint
+    // catalog. The package supplies executable programs, never a bitrate override.
+    Ok(serde_json::json!({
+        "core_view": args.attention.core_view.name(), "mla_kv_cache": args.kv_cache.label(),
+        "swa_kv_cache": KvFormats::launch(args.kv_cache, args.swa_kv_cache)?.swa.label(),
+        "decode_rows": decode_rows, "prefill_units": unit, "prefill_waves": args.prefill_waves,
+        "decode": args.decode, "decode_graphs": args.decode_graphs,
+        "expert_package": args.expert_package, "expert_weights": "snapshot",
+    }))
+}
+
 fn fidelity_run(args: &GoldenArgs, reference: &Reference, score: Fidelity, unit: usize,
     decode_rows: usize, seconds: f64) -> Result<fidelity::Run> {
     PublishedRun {
         panel: Panel::Flash, snapshot: &args.snapshot, view: args.attention.core_view,
         verify_rows: args.decode.then_some(decode_rows),
-        settings: serde_json::json!({"core_view": args.attention.core_view.name(), "mla_kv_cache": args.kv_cache.label(),
-            "swa_kv_cache": KvFormats::launch(args.kv_cache, args.swa_kv_cache)?.swa.label(),
-            "decode_rows": decode_rows, "prefill_units": unit, "prefill_waves": args.prefill_waves,
-            "decode": args.decode, "decode_graphs": args.decode_graphs}),
+        settings: fidelity_settings(args, unit, decode_rows)?,
     }.score(reference, score, seconds)
 }
 
@@ -1258,6 +1269,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn mul1_headers_record_expert_kernels_separately_from_weights() -> anyhow::Result<()> {
+        let mut args = parse(&["--core-view", "k6-compact", "--expert-package", "/kernels", "--nll"])?;
+        for split in [None, Some(1)] {
+            args.split_device = split;
+            let settings = super::fidelity_settings(&args, 2048, 64)?;
+            assert_eq!(settings["expert_package"], "/kernels");
+            assert_eq!(settings["expert_weights"], "snapshot");
+        }
+        args.expert_package = None;
+        assert!(super::fidelity_settings(&args, 2048, 64)?["expert_package"].is_null());
+        args.skip_routed_experts = true;
+        assert!(super::fidelity_settings(&args, 2048, 64).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires installed Hy4 Flash MC, published reference and A8 qualification"]
     async fn installed_flash_mul1_headers_and_verdict() -> anyhow::Result<()> {
@@ -1271,7 +1298,9 @@ mod tests {
             let reference = super::load_published_hy4_reference(std::path::Path::new(&panel), cfg.vocab_size)?;
             let dir = tempfile::tempdir()?;
             args.save_logits = Some(dir.path().to_owned());
+            args.expert_package = Some("/kernels".into());
             let run = super::fidelity_run(&args, &reference, super::Fidelity::default(), 2048, 64, 0.)?;
+            assert_eq!(run.settings["expert_package"], "/kernels");
             assert_eq!(run.reference_sha256, cuteafd_bench::fidelity_dataset::HY4_MANIFEST_SHA256);
             assert_eq!(run.settings["core_view"], view);
             assert_eq!(run.precision.as_ref().unwrap().expert_bpw, 4.);
