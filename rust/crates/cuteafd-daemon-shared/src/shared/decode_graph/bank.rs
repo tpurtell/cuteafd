@@ -210,7 +210,8 @@ impl CaptureTicket {
                 }
             }
         }
-        let peer = if source.spans_devices { cache.startup_peer() } else { None };
+        // Native inspection cannot see peer pointers in kernel arguments.
+        let peer = if self.spans_devices || source.spans_devices { cache.startup_peer() } else { None };
         // Instantiation/upload and budget sampling may block. Telemetry and
         // physical observers must not wait on CUDA while holding this mutex.
         drop(cache);
