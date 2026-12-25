@@ -1062,8 +1062,6 @@ mod tests {
         let client_gone = Arc::new(AtomicBool::new(false));
         let cancel_checks = Arc::new(AtomicUsize::new(0));
         let native_calls = Arc::new(AtomicUsize::new(0));
-        let worker_done = Arc::new(AtomicBool::new(false));
-        let (before_turn_tx, before_turn_rx) = std::sync::mpsc::channel::<()>();
 
         let worker = {
             let turn = turn.clone();
@@ -1075,9 +1073,8 @@ mod tests {
             let client_gone = client_gone.clone();
             let cancel_checks = cancel_checks.clone();
             let native_calls = native_calls.clone();
-            let worker_done = worker_done.clone();
             std::thread::spawn(move || {
-                let res = synthesize_utterance_with_runner(
+                synthesize_utterance_with_runner(
                     &cfg,
                     &tok,
                     "vivian",
@@ -1087,10 +1084,7 @@ mod tests {
                     4096,
                     Some(&turn),
                     || {
-                        let check_num = cancel_checks.fetch_add(1, Ordering::SeqCst) + 1;
-                        if check_num == 1 {
-                            let _ = before_turn_tx.send(());
-                        }
+                        cancel_checks.fetch_add(1, Ordering::SeqCst);
                         client_gone.load(Ordering::Acquire)
                     },
                     &health,
@@ -1102,28 +1096,36 @@ mod tests {
                         native_calls.fetch_add(1, Ordering::SeqCst);
                         panic!("CUDA runner must not execute when cancelled during GpuTurn wait")
                     },
-                );
-                worker_done.store(true, Ordering::Release);
-                res
+                )
             })
         };
 
-        // Wait until the pre-turn cancellation check passed (returned false),
-        // then disconnect the caller while the worker blocks on GpuTurn::media().
-        before_turn_rx.recv().unwrap();
-        client_gone.store(true, Ordering::Release);
-
-        // Offer the scheduler turn until the blocked worker wakes, sees
-        // cancellation, drops its MediaTurn, and exits.
+        // Wait deterministically until the worker has completed its pre-turn
+        // cancellation check (returning false) and registered as a blocked waiter
+        // inside `GpuTurn::media()`, BEFORE marking the client disconnected.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !worker_done.load(Ordering::Acquire) {
+        while turn.media_waiting() == 0 {
+            assert!(
+                !worker.is_finished(),
+                "TTS worker exited before queueing on GpuTurn::media()"
+            );
             assert!(
                 std::time::Instant::now() < deadline,
-                "TTS worker did not complete after GpuTurn offer"
+                "TTS worker did not queue on GpuTurn::media()"
             );
-            sched.offer().unwrap();
             std::thread::yield_now();
         }
+        assert_eq!(
+            cancel_checks.load(Ordering::SeqCst),
+            1,
+            "worker must have completed exactly its pre-turn check before blocking on GpuTurn"
+        );
+        client_gone.store(true, Ordering::Release);
+
+        // With the waiter already registered on `GpuTurn`, a single `offer()` hands
+        // off the turn and blocks until the woken worker sees cancellation, drops
+        // its `MediaTurn`, and returns the turn to the scheduler.
+        sched.offer().unwrap();
 
         let err = worker.join().unwrap().unwrap_err();
         assert!(matches!(err, SpeechError::Unavailable(_)));

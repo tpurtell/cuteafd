@@ -243,13 +243,17 @@ int32_t cuteafd_tts_decode_codes(void* owner,
  * - Pre-mutation validation rejections (such as null pointers, malformed
  *   prefill inputs, calls before prefill, skipped/reused/out-of-sequence
  *   `position`, out-of-range `position` or `frame_codes`, or device-selection
- *   errors before cache writes begin) fail closed with `cudaErrorInvalidValue`
- *   (or the device error) WITHOUT modifying the Talker KV cache or clearing
- *   `next_valid_talker_pos`; the Talker sequence is preserved and callers may
- *   retry at the expected `position` with valid inputs.
- * - By contrast, `cuteafd_tts_synthesize_piece` and any failure occurring AFTER
- *   Talker cache mutation begins invalidate `next_valid_talker_pos` until a
- *   subsequent successful `cuteafd_tts_talker_prefill_oracle`. */
+ *   errors prior to entering the mutation phase) fail closed with
+ *   `cudaErrorInvalidValue` (or the device error) WITHOUT modifying the Talker
+ *   KV cache or clearing `next_valid_talker_pos`; the Talker sequence is
+ *   preserved and callers may retry at the expected `position` with valid
+ *   inputs.
+ * - By contrast, `cuteafd_tts_synthesize_piece` and entry into the mutation
+ *   phase (after validation and device selection, before copying frame codes
+ *   to the device or launching device work) clear `next_valid_talker_pos`
+ *   immediately; any failure from that point onward leaves
+ *   `next_valid_talker_pos` invalidated until a subsequent successful
+ *   `cuteafd_tts_talker_prefill_oracle`. */
 int32_t cuteafd_tts_talker_prefill_oracle(void* owner,
                                           const cuteafd_tts_piece_input* input,
                                           float* out_logits_f32,     /* [3072] */

@@ -934,12 +934,302 @@ mod media_defaults_tests {
         assert!(api_bad.validate_sidecar_cpu(is_lfm3_bad).is_err());
         Ok(())
     }
+
+    #[test]
+    fn sidecar_tts_cuda_module_loading_defaults_eager_and_refuses_lazy() -> anyhow::Result<()> {
+        use std::ffi::{OsStr, OsString};
+        let os = |slice: &[&str]| -> Vec<OsString> { slice.iter().map(OsString::from).collect() };
+
+        // Unset CUDA_MODULE_LOADING with --sidecar-tts-snapshot sets EAGER.
+        let mut set_to = None;
+        super::configure_sidecar_tts_cuda_module_loading(
+            os(&["cuteafd", "serve-glmf", "--sidecar-tts-snapshot", "/tts"]),
+            None,
+            None,
+            |k, v| set_to = Some((k.to_owned(), v.to_owned())),
+        )?;
+        assert_eq!(set_to, Some(("CUDA_MODULE_LOADING".into(), "EAGER".into())));
+
+        // --sidecar-tts-snapshot=/tts with empty CUDA_MODULE_LOADING sets EAGER.
+        let mut set_empty = None;
+        super::configure_sidecar_tts_cuda_module_loading(
+            os(&["cuteafd", "serve-glmf", "--sidecar-tts-snapshot=/tts"]),
+            None,
+            Some(OsStr::new("")),
+            |k, v| set_empty = Some((k.to_owned(), v.to_owned())),
+        )?;
+        assert_eq!(set_empty, Some(("CUDA_MODULE_LOADING".into(), "EAGER".into())));
+
+        // Already EAGER is a no-op.
+        let mut called = false;
+        super::configure_sidecar_tts_cuda_module_loading(
+            os(&["cuteafd", "serve-glmf", "--sidecar-tts-snapshot", "/tts"]),
+            None,
+            Some(OsStr::new("EAGER")),
+            |_, _| called = true,
+        )?;
+        assert!(!called);
+
+        // Explicit LAZY (via CLI flag or env CUTEAFD_SIDECAR_TTS_SNAPSHOT) fails closed.
+        for (argv, env_snap, loading) in [
+            (
+                vec!["cuteafd", "serve-glmf", "--sidecar-tts-snapshot", "/tts"],
+                None,
+                "LAZY",
+            ),
+            (
+                vec!["cuteafd", "serve-glmf", "--sidecar-tts-snapshot=/tts"],
+                None,
+                "lazy",
+            ),
+            (vec!["cuteafd", "serve-glmf"], Some("/tts"), "LAZY"),
+            (
+                vec!["cuteafd", "serve-glmf", "--sidecar-tts-snapshot", "/tts"],
+                None,
+                "bogus",
+            ),
+        ] {
+            let err = super::configure_sidecar_tts_cuda_module_loading(
+                os(&argv),
+                env_snap.map(OsStr::new),
+                Some(OsStr::new(loading)),
+                |_, _| panic!("must not mutate env on refusal"),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("CUDA_MODULE_LOADING=EAGER"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        // Without TTS sidecar (or for --help), LAZY is untouched and allowed.
+        for argv in [
+            vec!["cuteafd", "serve-glmf", "--snapshot", "/model"],
+            vec![
+                "cuteafd",
+                "serve-glmf",
+                "--sidecar-tts-snapshot",
+                "/tts",
+                "--help",
+            ],
+            vec!["cuteafd", "help", "serve-glmf"],
+        ] {
+            super::configure_sidecar_tts_cuda_module_loading(
+                os(&argv),
+                None,
+                Some(OsStr::new("LAZY")),
+                |_, _| panic!("must not mutate env when TTS is inactive or help requested"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_tts_tp2_gate_refuses_unwired_deepseek_and_allows_wired_families() -> anyhow::Result<()> {
+        use clap::Parser;
+        // 2-card DeepSeek V4.1 and DeepSeek V4 fail closed until their custom schedulers wire GpuTurn.
+        for argv in [
+            vec![
+                "cuteafd",
+                "serve-native",
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--rtx-gpus",
+                "2",
+                "--sidecar-tts-snapshot",
+                "/tts",
+            ],
+            vec![
+                "cuteafd",
+                "serve-dsv4",
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--split-device",
+                "1",
+                "--sidecar-tts-snapshot",
+                "/tts",
+            ],
+        ] {
+            let cmd = super::cli::Cli::try_parse_from(&argv)?.command;
+            let err = super::validate_sidecar_tts_tp2_support(&cmd)
+                .expect_err(&format!("expected TP2 TTS refusal for {argv:?}"));
+            assert!(
+                format!("{err:#}").contains("GpuTurn"),
+                "unexpected error for {argv:?}: {err:#}"
+            );
+        }
+
+        // Single-card DeepSeek V4.1 / V4 and 2-card wired families (including serve-lfm3) pass.
+        for argv in [
+            vec![
+                "cuteafd",
+                "serve-native",
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--rtx-gpus",
+                "1",
+                "--sidecar-tts-snapshot",
+                "/tts",
+            ],
+            vec![
+                "cuteafd",
+                "serve-dsv4",
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--sidecar-tts-snapshot",
+                "/tts",
+            ],
+            vec![
+                "cuteafd",
+                "serve-lfm3",
+                "--snapshot",
+                "/lfm3",
+                "--native-lib",
+                "/native.so",
+                "--split-device",
+                "1",
+                "--sidecar-tts-snapshot",
+                "/tts",
+            ],
+            vec![
+                "cuteafd",
+                "serve-glmf",
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--split-device",
+                "1",
+                "--sidecar-tts-snapshot",
+                "/tts",
+            ],
+            vec![
+                "cuteafd",
+                "serve-native",
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--rtx-gpus",
+                "2",
+            ],
+        ] {
+            let cmd = super::cli::Cli::try_parse_from(&argv)?.command;
+            super::validate_sidecar_tts_tp2_support(&cmd)?;
+        }
+        Ok(())
+    }
+}
+
+fn sidecar_tts_requested_in_startup(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    tts_snapshot_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut iter = args.into_iter();
+    let _argv0 = iter.next();
+    let mut first_arg = true;
+    let mut saw_flag = false;
+    for arg in iter {
+        let bytes = arg.as_bytes();
+        if first_arg {
+            first_arg = false;
+            if bytes == b"help" {
+                return false;
+            }
+        }
+        if bytes == b"--" {
+            break;
+        }
+        if bytes == b"-h" || bytes == b"--help" || bytes == b"-V" || bytes == b"--version" {
+            return false;
+        }
+        if bytes == b"--sidecar-tts-snapshot" || bytes.starts_with(b"--sidecar-tts-snapshot=") {
+            saw_flag = true;
+        }
+    }
+    saw_flag || tts_snapshot_env.is_some_and(|v| !v.is_empty())
+}
+
+fn configure_sidecar_tts_cuda_module_loading(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    tts_snapshot_env: Option<&std::ffi::OsStr>,
+    current_loading: Option<&std::ffi::OsStr>,
+    set_env: impl FnOnce(&str, &str),
+) -> Result<()> {
+    if !sidecar_tts_requested_in_startup(args, tts_snapshot_env) {
+        return Ok(());
+    }
+    match current_loading {
+        None => {
+            set_env("CUDA_MODULE_LOADING", "EAGER");
+            Ok(())
+        }
+        Some(v) if v.is_empty() => {
+            set_env("CUDA_MODULE_LOADING", "EAGER");
+            Ok(())
+        }
+        Some(v) if v == "EAGER" => Ok(()),
+        Some(v) if v.to_str().is_some_and(|s| s.eq_ignore_ascii_case("LAZY")) => {
+            anyhow::bail!(
+                "--sidecar-tts-snapshot requires CUDA_MODULE_LOADING=EAGER to prevent concurrent lazy module-load stalls (refusing explicit CUDA_MODULE_LOADING={})",
+                v.to_string_lossy()
+            )
+        }
+        Some(v) => {
+            anyhow::bail!(
+                "--sidecar-tts-snapshot requires CUDA_MODULE_LOADING=EAGER (got CUDA_MODULE_LOADING={v:?})"
+            )
+        }
+    }
+}
+
+/// Fail closed when `--sidecar-tts-snapshot` is requested on a 2-card paired-RTX
+/// primary whose custom scheduler does not yet coordinate via `GpuTurn`.
+fn validate_sidecar_tts_tp2_support(command: &Commands) -> Result<()> {
+    let Some((api, _)) = command_api_args(command) else {
+        return Ok(());
+    };
+    if !api.sidecar.tts_enabled() {
+        return Ok(());
+    }
+    match command {
+        Commands::ServeNative(args) if args.rtx_gpus > 1 => {
+            anyhow::bail!(
+                "--sidecar-tts-snapshot is not yet supported on 2-card DeepSeek V4.1 (serve-native --rtx-gpus {}); its TP2 scheduler does not yet coordinate via GpuTurn (use --rtx-gpus 1 or wait for shared TP2 GpuTurn wiring)",
+                args.rtx_gpus
+            );
+        }
+        Commands::ServeDsv4(args) if args.engine.split_device.is_some() => {
+            anyhow::bail!(
+                "--sidecar-tts-snapshot is not yet supported on 2-card DeepSeek V4 (serve-dsv4 --split-device); its TP2 scheduler does not yet coordinate via GpuTurn (use single-card mode or wait for shared TP2 GpuTurn wiring)"
+            );
+        }
+        _ => Ok(()),
+    }
 }
 
 fn main() -> Result<()> {
     // Before any thread, tracing or CUDA: exec the AVX-512 build when this host
     // has AVX-512 and the image carries it (cuteafd_ffi::host_isa).
     let host_isa = cuteafd_ffi::host_isa::startup()?;
+    // Before any worker thread or CUDA driver init: enforce eager CUDA module
+    // loading whenever the opt-in Qwen3-TTS sidecar is requested (direct CLI or
+    // env) so concurrent sidecar + primary kernels never stall on lazy loads.
+    configure_sidecar_tts_cuda_module_loading(
+        std::env::args_os(),
+        std::env::var_os("CUTEAFD_SIDECAR_TTS_SNAPSHOT").as_deref(),
+        std::env::var_os("CUDA_MODULE_LOADING").as_deref(),
+        |key, value| std::env::set_var(key, value),
+    )?;
     // Before any worker thread: pin glibc's mmap threshold so a request's multi-megabyte
     // transients go back to the kernel on free instead of fragmenting the arenas
     // (shared::malloc_tune; CUTEAFD_MALLOC_TUNE=off keeps glibc's dynamic threshold).
@@ -1034,6 +1324,13 @@ async fn run() -> Result<()> {
     validate_command_host_cache_placement(&command)?;
     if let Some((api, is_lfm3)) = command_api_args(&command) {
         api.validate_sidecar_cpu(is_lfm3)?;
+        validate_sidecar_tts_tp2_support(&command)?;
+        if api.sidecar.tts_enabled() {
+            anyhow::ensure!(
+                std::env::var_os("CUDA_MODULE_LOADING").as_deref() == Some(std::ffi::OsStr::new("EAGER")),
+                "--sidecar-tts-snapshot requires CUDA_MODULE_LOADING=EAGER"
+            );
+        }
     }
     // Spanning graph sites always prewarm, so `off` is safe on every layout (#2303).
     let no_prewarm = initial_graph_policy.0 || family_graph_policy.0;
@@ -1172,6 +1469,7 @@ async fn run() -> Result<()> {
         let sidecar = &api.sidecar;
         if sidecar.enabled() {
             api.validate_sidecar_cpu(is_lfm3)?;
+            validate_sidecar_tts_tp2_support(&command)?;
             let sub_matches = matches.subcommand().map(|(_, sub)| sub);
             let native_lib = sub_matches
                 .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("native_lib").ok().flatten().cloned())

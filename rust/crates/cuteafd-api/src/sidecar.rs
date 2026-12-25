@@ -2463,6 +2463,7 @@ mod tests {
             ))
         }));
         let resp_chat_err = app
+            .clone()
             .oneshot(
                 HttpRequest::post("/v1/chat/completions")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2475,6 +2476,44 @@ mod tests {
         let body_chat_err = json_body(resp_chat_err).await;
         assert_eq!(body_chat_err["error"]["type"], "invalid_request_error");
         assert!(body_chat_err["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("failed to read request body"));
+
+        // 4. Same non-length-limit stream failure on Anthropic /v1/messages ->
+        // Anthropic JSON 400 envelope + `request-id` response header.
+        let broken_messages_body = Body::from_stream(futures::stream::once(async {
+            Err::<bytes::Bytes, _>(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated anthropic request stream",
+            ))
+        }));
+        let resp_msg_err = app
+            .oneshot(
+                HttpRequest::post("/v1/messages")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(broken_messages_body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_msg_err.status(), StatusCode::BAD_REQUEST);
+        let req_id = resp_msg_err
+            .headers()
+            .get("request-id")
+            .expect("/v1/messages stream error must include request-id header")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            req_id.starts_with("req_"),
+            "unexpected request-id header value: {req_id:?}"
+        );
+        let body_msg_err = json_body(resp_msg_err).await;
+        assert_eq!(body_msg_err["type"], "error");
+        assert_eq!(body_msg_err["error"]["type"], "invalid_request_error");
+        assert_eq!(body_msg_err["request_id"], req_id);
+        assert!(body_msg_err["error"]["message"]
             .as_str()
             .unwrap_or("")
             .contains("failed to read request body"));

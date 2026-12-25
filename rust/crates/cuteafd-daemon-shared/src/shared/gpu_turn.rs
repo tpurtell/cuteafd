@@ -108,6 +108,11 @@ impl GpuTurn {
         MediaTurn { turn: self, closed }
     }
 
+    /// Number of local media/sidecar owners currently queued in [`Self::media`].
+    pub fn media_waiting(&self) -> usize {
+        self.lock().media_waiting
+    }
+
     /// Block new paired submissions through the thread join. This is not a
     /// media permit: the closing thread must still be free to drain and exit.
     pub fn joining(&self) -> JoinTurn<'_> {
