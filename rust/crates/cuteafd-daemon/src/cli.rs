@@ -400,6 +400,9 @@ pub(crate) struct PlanArgs {
     /// Emit typed launch decisions; live artifact verification stays with the launcher.
     #[arg(long, conflicts_with_all = ["files", "fetch", "role", "file_layout"])]
     pub(crate) deployment: bool,
+    /// Include native Qwen3-ASR memory sizing for this KV capacity in the deployment.
+    #[arg(long, requires = "deployment")]
+    pub(crate) sidecar_asr_pool_tokens: Option<u32>,
     /// Ordered endpoint inventory; selected ranks take its prefix.
     #[arg(long = "deployment-peers", requires = "deployment", value_delimiter = ',')]
     pub(crate) deployment_peers: Vec<String>,

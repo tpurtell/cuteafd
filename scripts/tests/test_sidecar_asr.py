@@ -2,7 +2,7 @@
 
 Covers:
 1. `coordinator-gpus.py sidecar-admit --kind asr`: exact tied-weight + 8,192 BF16 KV
-   VRAM footprint (~2.45 GiB), RTX-only placement (refusing `spark*`), automatic rank
+   VRAM footprint, RTX and Spark placement, automatic rank
    selection, tight-VRAM startup refusal, and cumulative `--reserved-bytes` coexistence
    when both `SIDECAR_LFM3` and `SIDECAR_ASR` are enabled together.
 2. `release-common.sh` / `family-keys.sh` validation for all 6 `SIDECAR_ASR*` keys.
@@ -32,6 +32,9 @@ COMMON = ROOT / "scripts/lib/release-common.sh"
 FAMILY_KEYS = ROOT / "scripts/lib/family-keys.sh"
 GIB = 1 << 30
 MIB = 1 << 20
+# Planner outputs pinned by deployment_prices_asr_only_for_requested_pool.
+ASR_8K = {"pool_tokens": 8192, "native_ledger_bytes": 2_608_364_288}
+ASR_4K = {"pool_tokens": 4096, "native_ledger_bytes": 2_138_601_216}
 
 
 def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProcess[str]:
@@ -51,6 +54,7 @@ def _write_deployment(path: Path, rtx_devices: list[dict], spark_expert_world: i
     path.write_text(json.dumps({
         "spark_ranks": spark_expert_world,
         "spark_expert_world": spark_expert_world,
+        "asr_sizing": ASR_8K,
         "memory_layout": {"devices": rtx_devices},
     }))
     return path
@@ -104,9 +108,11 @@ def test_asr_sidecar_admit_footprint_and_pool_token_scaling(tmp_path: Path) -> N
     data_8k = json.loads(res_8k.stdout)
     assert data_8k["kind"] == "asr"
     assert data_8k["logical_device"] == 0
-    # Tied weights (1,492.36 MiB) + 896.00 MiB BF16 KV + 115 MiB workspace = ~2,504 MiB (~2.45 GiB)
-    assert int(2.35 * GIB) <= data_8k["estimated_bytes"] <= int(2.60 * GIB)
+    assert data_8k["estimated_bytes"] == ASR_8K["native_ledger_bytes"]
 
+    plan = json.loads(deployment.read_text())
+    plan["asr_sizing"] = ASR_4K
+    deployment.write_text(json.dumps(plan))
     res_4k = _selector(
         tmp_path / "4k",
         "sidecar-admit",
@@ -119,8 +125,23 @@ def test_asr_sidecar_admit_footprint_and_pool_token_scaling(tmp_path: Path) -> N
     )
     assert res_4k.returncode == 0, res_4k.stderr
     data_4k = json.loads(res_4k.stdout)
-    # Exact BF16 KV delta = 4096 * 28 * 2 * 8 * 128 * 2 = 469,762,048 B (448.00 MiB)
-    assert data_8k["estimated_bytes"] - data_4k["estimated_bytes"] == 4096 * 114_688
+    assert data_4k["estimated_bytes"] == ASR_4K["native_ledger_bytes"]
+
+
+@pytest.mark.parametrize("sizing", [None, ASR_4K, {"pool_tokens": 8192, "native_ledger_bytes": True},
+                                    {"pool_tokens": 8192, "native_ledger_bytes": 0}])
+def test_asr_sidecar_refuses_missing_stale_or_invalid_sizing(tmp_path: Path, sizing) -> None:
+    deployment = _write_deployment(tmp_path / "plan.json", [])
+    plan = json.loads(deployment.read_text())
+    if sizing is None:
+        del plan["asr_sizing"]
+    else:
+        plan["asr_sizing"] = sizing
+    deployment.write_text(json.dumps(plan))
+    result = _selector(tmp_path, "sidecar-admit", "--kind", "asr", "--uuids", FAKE_GPU_UUIDS[0],
+                       "--deployment", str(deployment), "--configured-sparks", "1")
+    assert result.returncode == 2
+    assert "deployment" in result.stderr and "ASR" in result.stderr
 
 
 def test_asr_sidecar_admit_spark_placement_and_reserved_coexistence(tmp_path: Path) -> None:
@@ -165,6 +186,7 @@ def test_asr_sidecar_admit_spark_placement_and_reserved_coexistence(tmp_path: Pa
         assert data["idle_spark"] is True
         assert data["sidecar_only"] is True
         assert data["truly_dedicated"] is True
+        assert data["native_ledger_bytes"] == ASR_8K["native_ledger_bytes"]
         assert data["rpc_buffer_bytes"] == 57_600_000
         assert data["primary_kv_delta_bytes"] == 0
 
@@ -176,6 +198,7 @@ def test_asr_sidecar_admit_spark_placement_and_reserved_coexistence(tmp_path: Pa
     shared_dep.write_text(json.dumps({
         "spark_ranks": 2,
         "spark_expert_world": 2,
+        "asr_sizing": ASR_8K,
         "spark_roles": [
             {"rank": 0, "experts": True, "engram": False, "encoder": {"kind": {"kind": "spark", "rank": 0}}},
             {"rank": 1, "experts": True, "engram": False, "encoder": None},
@@ -328,7 +351,7 @@ def test_opt_in_sidecar_asr_forwards_flags_and_coexists_with_lfm3(tmp_path: Path
             f"SIDECAR_LFM3={lfm3_snap}\n"
             "SIDECAR_LFM3_ALIAS=lfm3\n"
             f"SIDECAR_ASR={asr_snap}\n"
-            "SIDECAR_ASR_POOL_TOKENS=8192\n"
+            "SIDECAR_ASR_POOL_TOKENS=8256\n"
             "SIDECAR_ASR_MAX_NEW_TOKENS=1024\n"
             "SIDECAR_ASR_ALIAS=qwen3-asr,whisper-1\n"
         ),
@@ -340,7 +363,7 @@ def test_opt_in_sidecar_asr_forwards_flags_and_coexists_with_lfm3(tmp_path: Path
     assert argv[argv.index("--sidecar-asr-snapshot") + 1] == str(asr_snap)
     assert argv[argv.index("--sidecar-asr-model-id") + 1] == "Qwen/Qwen3-ASR-0.6B"
     assert argv[argv.index("--sidecar-asr-device") + 1] == "0"
-    assert argv[argv.index("--sidecar-asr-pool-tokens") + 1] == "8192"
+    assert argv[argv.index("--sidecar-asr-pool-tokens") + 1] == "8256"
     assert argv[argv.index("--sidecar-asr-max-new-tokens") + 1] == "1024"
     assert argv[argv.index("--sidecar-asr-alias") + 1] == "qwen3-asr,whisper-1"
     assert f"{asr_snap}:{asr_snap}:ro" in argv

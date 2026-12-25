@@ -719,6 +719,16 @@ release_profile_spark_wrapper "$(get PROFILE_SPARK)" "$(get PROFILE_SPARK_RANKS)
 spark_profile_wrapper=(${RELEASE_PROFILE_WRAPPER[@]+"${RELEASE_PROFILE_WRAPPER[@]}"})
 spark_profile_wrapper_args=(${RELEASE_PROFILE_WRAPPER_DOCKER_ARGS[@]+"${RELEASE_PROFILE_WRAPPER_DOCKER_ARGS[@]}"})
 }
+shared_deployment_args() {
+  readiness_args=(--require-ready)
+  [[ -z "$wip_slot" ]] || readiness_args=()
+  local asr_spec
+  asr_spec="$(get SIDECAR_ASR "")"
+  if [[ -n "$asr_spec" && "$asr_spec" != off ]]; then
+    readiness_args+=(--sidecar-asr-pool-tokens "$(get SIDECAR_ASR_POOL_TOKENS 8192)")
+  fi
+}
+
 # Both deployment paths have already called release_reject_unused_keys. The
 # family registry decides which reserves are supported. Build each device's
 # arguments once so the plan charges exactly what the launch requests.
@@ -1786,8 +1796,7 @@ if ((dry_run == 0 && SPARK_COUNT > 0)) && [[ -z "$(get SPARK_MEMORY_CAP)" ]]; th
 
 fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
-readiness_args=(--require-ready)
-[[ -z "$wip_slot" ]] || readiness_args=()
+shared_deployment_args
 shared_graph_reserve_args
 count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
@@ -4768,8 +4777,7 @@ audio_encoder_hash=""
     family_args+=(--spark-memory-samples "$spark_memory_samples")
   fi
   [[ -z "$(get KV_POOL_SIZE)" ]] || deployment_args+=(--kv-pool-size "$(get KV_POOL_SIZE)")
-  readiness_args=(--require-ready)
-  [[ -z "$wip_slot" ]] || readiness_args=()
+  shared_deployment_args
   # Only unresolved settings enter the config channel. Every other serving
   # choice is already represented by the composed argv above.
   plan_config_dir="$(cuteafd_cache_root)/run-config"

@@ -69,17 +69,6 @@ LFM3_SIDECAR_FP8_PAGE_BYTES = 405_504
 LFM3_SIDECAR_BASE_WORK_BYTES = 160 * MIB
 LFM3_SIDECAR_PER_SEQ_BYTES = 5 * MIB
 LFM3_SIDECAR_TP1_GRAPHS_BYTES = 122 * MIB
-# In-process Qwen/Qwen3-ASR-0.6B STT sidecar VRAM model (shared primary CUDA context):
-# - Tied 256 B-aligned BF16 weights (AuT + Qwen3-0.6B): 1,564,852,480 B (~1,492.36 MiB)
-# - BF16 KV: 28 layers x 2 (K/V) x 8 KV heads x 128 head_dim x 2 B = 114,688 B/tok
-#   (8,192 tokens = 939,524,096 B = 896.00 MiB exact; fits 300 s unsplit + 4096 out)
-# - Fixed workspace (AuT persistent + Stage A/B/C slab + cuFFT + Decoder scratch + cuBLAS):
-#   ~115 MiB conservative pre-launch estimate (runtime admission uses exact aligned required())
-# - Graphs: 0 MiB in eager PR 1 (64 MiB reserve when decode graphs enabled in PR 3)
-ASR_SIDECAR_WEIGHTS_BYTES = 1_564_852_480
-ASR_SIDECAR_KV_BYTES_PER_TOKEN = 28 * 2 * 8 * 128 * 2
-ASR_SIDECAR_WORK_BYTES = 115 * MIB
-ASR_SIDECAR_GRAPHS_BYTES = 64 * MIB
 # Exact SM121 GB10 Spark sidecar physical pricing constants (measured on GB10 CUDA 13.2, zero arbitrary margins):
 SM121_CUBLAS_INIT_BYTES = 158_674_944      # 151.32 MiB (1x per expert-native process, serving.rs:178)
 SM121_CUBLASLT_INIT_BYTES = 201_461_760    # 192.13 MiB (cuBLASLt first plan on SM121, serving.rs:178)
@@ -151,18 +140,16 @@ def price_spark_asr_bytes(
     }
 
 
-def estimate_asr_sidecar_bytes(
-    pool_tokens: int,
-    *,
-    decode_graphs: bool = False,
-) -> int:
-    if not (4096 <= pool_tokens <= 65536) or pool_tokens % 64 != 0:
+def planned_asr_sidecar_bytes(deployment: dict, pool_tokens: int) -> int:
+    sizing = deployment.get("asr_sizing")
+    if not isinstance(sizing, dict) or type(sizing.get("pool_tokens")) is not int or sizing["pool_tokens"] != pool_tokens:
         raise SelectionError(
-            f"SIDECAR_ASR_POOL_TOKENS must be a multiple of 64 in 4096..65536 (got {pool_tokens})"
+            f"deployment needs ASR sizing for SIDECAR_ASR_POOL_TOKENS={pool_tokens}"
         )
-    kv_bytes = pool_tokens * ASR_SIDECAR_KV_BYTES_PER_TOKEN
-    graphs_bytes = ASR_SIDECAR_GRAPHS_BYTES if decode_graphs else 0
-    return ASR_SIDECAR_WEIGHTS_BYTES + kv_bytes + ASR_SIDECAR_WORK_BYTES + graphs_bytes
+    native = sizing.get("native_ledger_bytes")
+    if type(native) is not int or native <= 0:
+        raise SelectionError("invalid deployment ASR native_ledger_bytes")
+    return native
 
 
 def estimate_lfm3_sidecar_bytes(
@@ -272,7 +259,6 @@ def parse_args() -> argparse.Namespace:
     sidecar.add_argument("--pool-tokens", type=int, default=None)
     sidecar.add_argument("--max-concurrent", type=int, default=8)
     sidecar.add_argument("--no-decode-graphs", action="store_true")
-    sidecar.add_argument("--asr-decode-graphs", action="store_true")
     sidecar.add_argument("--reserved-bytes", action="append", default=[],
                          help="already-admitted co-resident sidecar bytes per logical rank as RANK:BYTES (repeatable)")
     sidecar.add_argument("--min-primary-kv-bytes", type=int, default=MIN_PRIMARY_KV_HEADROOM_BYTES)
@@ -569,10 +555,6 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         label = "Qwen3-ASR"
         remediation = "reduce SIDECAR_ASR_POOL_TOKENS or disable SIDECAR_ASR"
         pool_tokens = 8_192 if args.pool_tokens is None else args.pool_tokens
-        sidecar_bytes = estimate_asr_sidecar_bytes(
-            pool_tokens,
-            decode_graphs=bool(getattr(args, "asr_decode_graphs", False)),
-        )
     elif kind == "tts":
         gpu_key = "SIDECAR_TTS_GPU"
         label = "Qwen3-TTS"
@@ -629,6 +611,9 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
             deployment = json.load(stream)
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise SelectionError(f"the primary deployment plan names no coordinator memory layout: {error}") from error
+
+    if kind == "asr":
+        sidecar_bytes = planned_asr_sidecar_bytes(deployment, pool_tokens)
 
     # --- Spark placement attempt for SM121-capable sidecars (Qwen3-ASR) ---
     if kind == "asr" and effective in ("auto", "spark", "spark-idle", "spark-pin"):
