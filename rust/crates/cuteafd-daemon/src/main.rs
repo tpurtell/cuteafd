@@ -956,11 +956,13 @@ mod media_defaults_tests {
                 }
             }
             let out = cmd.output()?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let marker = format!("TTS_LOADING_CHILD_OK:{case}");
             anyhow::ensure!(
-                out.status.success(),
-                "child case {case} failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+                out.status.success() && stdout.contains(&marker) && stdout.contains("1 passed"),
+                "child case {case} failed or did not execute helper (status={:?}):\nstdout:\n{}\nstderr:\n{}",
                 out.status,
-                String::from_utf8_lossy(&out.stdout),
+                stdout,
                 String::from_utf8_lossy(&out.stderr)
             );
         }
@@ -1085,6 +1087,7 @@ mod media_defaults_tests {
             }
             other => anyhow::bail!("unexpected test case {other}"),
         }
+        println!("TTS_LOADING_CHILD_OK:{case}");
         Ok(())
     }
 
