@@ -1980,6 +1980,7 @@ pub(super) fn serve(
             args.token_select,
             runtime.media_encoder,
             runtime.media_cache_bytes,
+            crate::shared::gpu_turn::primary_process_gpu_turn(runtime.resolved.ranks() > 1),
             || {
                 (runtime.check_usage)()?;
                 for warning in cell.unmeasured() {

@@ -32,7 +32,7 @@ use std::{
 use anyhow::{bail, ensure, Result};
 use axum::{
     body::{to_bytes, Body},
-    extract::{Request, State},
+    extract::{rejection::BytesRejection, DefaultBodyLimit, FromRequest, Request, State},
     http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -41,7 +41,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
-use tower::ServiceExt;
+use tower::{Layer as _, ServiceExt};
 
 use crate::{
     gateway::{ErrorKind, GatewayError, ModelMap, SessionStore, TurnGate},
@@ -725,6 +725,17 @@ pub(crate) async fn route_middleware(
     next.run(request).await
 }
 
+async fn read_body_with_limit(body: Body, limit: usize) -> Result<bytes::Bytes, BytesRejection> {
+    // Reuse Axum's exact `Bytes::from_request` + `DefaultBodyLimit` path so
+    // `LengthLimitError` maps strictly to `StatusCode::PAYLOAD_TOO_LARGE`
+    // while non-limit stream/transport read failures map to `BAD_REQUEST`.
+    let req = Request::new(body);
+    let svc = DefaultBodyLimit::max(limit).layer(tower::service_fn(|req: Request| async move {
+        Ok::<_, std::convert::Infallible>(bytes::Bytes::from_request(req, &()).await)
+    }));
+    svc.oneshot(req).await.expect("infallible body reader")
+}
+
 async fn handle_model_post(
     state: &SidecarMiddlewareState,
     path: &str,
@@ -732,9 +743,9 @@ async fn handle_model_post(
     next: Next,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    let bytes = match to_bytes(body, state.max_body_bytes).await {
+    let bytes = match read_body_with_limit(body, state.max_body_bytes).await {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             return protocol_error_response(
                 path,
                 &parts.headers,
@@ -743,6 +754,18 @@ async fn handle_model_post(
                     format!("request body exceeds {} byte limit", state.max_body_bytes),
                 ),
             );
+        }
+        Err(err) => {
+            let response = protocol_error_response(
+                path,
+                &parts.headers,
+                GatewayError::invalid(format!("failed to read request body: {}", err.body_text())),
+            );
+            return if is_anthropic_endpoint(path, &parts.headers) {
+                ensure_request_id(response)
+            } else {
+                response
+            };
         }
     };
     let peek = serde_json::from_slice::<ModelPeek<'_>>(&bytes).ok();
@@ -836,15 +859,24 @@ async fn handle_model_post(
 async fn handle_audio_speech_post(state: &SidecarMiddlewareState, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let speech_body_limit = state.max_body_bytes.min(crate::speech::SPEECH_MAX_BODY_BYTES);
-    let bytes = match to_bytes(body, speech_body_limit).await {
+    let bytes = match read_body_with_limit(body, speech_body_limit).await {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             return protocol_error_response(
                 "/v1/audio/speech",
                 &parts.headers,
                 GatewayError::new(
                     ErrorKind::RequestTooLarge,
                     format!("request body exceeds {speech_body_limit} byte limit"),
+                ),
+            );
+        }
+        Err(err) => {
+            return crate::speech::speech_invalid_request(
+                None,
+                format!(
+                    "failed to read request body for /v1/audio/speech: {}",
+                    err.body_text()
                 ),
             );
         }
@@ -2348,5 +2380,105 @@ mod tests {
             .unwrap();
         assert_eq!(primary_ok.status(), StatusCode::OK);
         assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sidecar_middleware_maps_only_length_limit_to_413_and_stream_errors_to_400() {
+        const TTS_ID: &str = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice";
+
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let tts_calls = Arc::new(AtomicUsize::new(0));
+        let (p_tx, p_rx) = mpsc::channel(8);
+        spawn_echo_worker(p_rx, "from-primary", primary_calls.clone());
+
+        let tts_entry = SidecarEntry::from_tts_engine(
+            TTS_ID.into(),
+            vec!["qwen3-tts".into()],
+            HealthWitness(Arc::new(|| None)),
+            vec!["vivian".into()],
+            vec!["english".into()],
+            Arc::new(StubSpeechBackend {
+                calls: tts_calls.clone(),
+            }),
+            None,
+        );
+        let sidecars = Arc::new(SidecarRouter::new(vec![tts_entry]).unwrap());
+        let primary_profile =
+            ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41).with_sidecars(sidecars);
+        let app = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        );
+
+        // 1. Oversized /v1/audio/speech body (> SPEECH_MAX_BODY_BYTES) -> OpenAI JSON 413.
+        let huge = HttpRequest::post("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"model":"qwen3-tts","input":"{}"}}"#,
+                "x".repeat(crate::speech::SPEECH_MAX_BODY_BYTES + 64)
+            )))
+            .unwrap();
+        let resp_413 = app.clone().oneshot(huge).await.unwrap();
+        assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body_413 = json_body(resp_413).await;
+        assert!(body_413["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&crate::speech::SPEECH_MAX_BODY_BYTES.to_string()));
+
+        // 2. Non-length-limit stream failure before reaching the cap on /v1/audio/speech -> JSON 400 (NOT 413!).
+        let broken_speech_body = Body::from_stream(futures::stream::once(async {
+            Err::<bytes::Bytes, _>(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "client reset before body cap",
+            ))
+        }));
+        let resp_speech_err = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(broken_speech_body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_speech_err.status(), StatusCode::BAD_REQUEST);
+        let body_speech_err = json_body(resp_speech_err).await;
+        assert_eq!(body_speech_err["error"]["type"], "invalid_request_error");
+        assert!(body_speech_err["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("failed to read request body for /v1/audio/speech"));
+
+        // 3. Same non-length-limit stream failure on /v1/chat/completions -> JSON 400 (NOT 413!).
+        let broken_chat_body = Body::from_stream(futures::stream::once(async {
+            Err::<bytes::Bytes, _>(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated request stream",
+            ))
+        }));
+        let resp_chat_err = app
+            .oneshot(
+                HttpRequest::post("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(broken_chat_body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_chat_err.status(), StatusCode::BAD_REQUEST);
+        let body_chat_err = json_body(resp_chat_err).await;
+        assert_eq!(body_chat_err["error"]["type"], "invalid_request_error");
+        assert!(body_chat_err["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("failed to read request body"));
+        assert_eq!(tts_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
     }
 }

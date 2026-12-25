@@ -611,7 +611,9 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
     let mut failures = FailureRecipients::default();
     publish(stats, requests, generated_total, 0, 0, cache, media, preparer, &reserve, 0);
     // The API may advertise capacity only after every fallible startup owner exists.
-    let gpu_turn = media.encoder().gpu_turn();
+    let gpu_turn = media.encoder().gpu_turn().or_else(|| {
+        crate::shared::gpu_turn::primary_process_gpu_turn(engine.ranks() > 1)
+    });
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
     let offer = || turn.offer(|| engine.require_live());
     ready();

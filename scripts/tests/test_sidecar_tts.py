@@ -450,3 +450,61 @@ def test_pinned_tts_admitted_before_auto_lfm3_on_two_gpus(tmp_path: Path) -> Non
     argv = _extract_serve_argv(res, "serve-native")
     assert argv[argv.index("--sidecar-tts-device") + 1] == "0", argv
     assert argv[argv.index("--sidecar-lfm3-device") + 1] == "1", argv
+
+
+def test_auto_sidecar_prefers_unreserved_rank_when_capped_kv_scores_tie(tmp_path: Path) -> None:
+    # Two 96 GiB GPUs, each with 30 GiB fixed + 50 GiB planned KV (16 GiB unallocated slack).
+    # Even after pinning one sidecar on rank 0 (~2.65 GiB), BOTH ranks retain their full
+    # 50 GiB capped planned KV (tied KV score!). Automatic admission MUST prefer the
+    # eligible unreserved rank (rank 1) rather than breaking the tie onto reserved rank 0.
+    deployment = _write_deployment(tmp_path / "tied_kv.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 30 * GIB},
+            {"category": "kv", "bytes": 50 * GIB},
+        ]},
+        {"kind": "rtx", "index": 1, "items": [
+            {"category": "weights", "bytes": 30 * GIB},
+            {"category": "kv", "bytes": 50 * GIB},
+        ]},
+    ])
+    uuids = f"{FAKE_GPU_UUIDS[0]},{FAKE_GPU_UUIDS[1]}"
+    res_lfm3 = _selector(
+        tmp_path / "lfm3-auto", "sidecar-admit",
+        "--kind", "lfm3", "--uuids", uuids, "--deployment", str(deployment), "--gpu", "auto",
+        "--reserved-bytes", "0:2845968640",
+        gpus=fake_gpus(2, free_mib=96 << 10),
+    )
+    assert res_lfm3.returncode == 0, res_lfm3.stderr
+    data = json.loads(res_lfm3.stdout)
+    assert data["logical_device"] == 1
+    assert data["remaining_primary_kv_bytes"] == 50 * GIB
+
+    # End-to-end run-family.sh check with ample slack (8 GiB fixed, 64 GiB planned KV on
+    # two 96 GiB GPUs): both ranks retain their full 64 GiB planned KV after pinned TTS
+    # on rtx:0, so auto LFM3 must still separate cleanly onto logical GPU 1.
+    lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    tts_snap = _make_fake_tts_snapshot(tmp_path / "tts-snap")
+    sparks = "SPARK_COUNT=4\n" + "".join(
+        f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
+    )
+    res_launch = _family_launch_result(
+        tmp_path / "launch-tied-kv",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        (
+            "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+            + sparks
+            + f"SIDECAR_LFM3={lfm3_snap}\n"
+            + "SIDECAR_LFM3_GPU=auto\n"
+            + f"SIDECAR_TTS={tts_snap}\n"
+            + "SIDECAR_TTS_GPU=rtx:0\n"
+        ),
+        physical_gpus=(0, 1),
+        gpu_free_mib=96 << 10,
+        plan_rtx_bytes=8 * GIB,
+        extra_args=("--wip", "sidecar"),
+    )
+    assert res_launch.returncode == 0, res_launch.stderr
+    argv = _extract_serve_argv(res_launch, "serve-native")
+    assert argv[argv.index("--sidecar-tts-device") + 1] == "0", argv
+    assert argv[argv.index("--sidecar-lfm3-device") + 1] == "1", argv

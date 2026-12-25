@@ -599,6 +599,7 @@ fn worker(args: &ServeArgs, receive: &mut tokio::sync::mpsc::Receiver<cuteafd_ap
         };
         scheduler::schedule(backend, &args.snapshot, receive, stats, sequences, drafts, args.draft_length, eos,
             args.decode_share, &prefix, args.loop_abort.config(), args.token_io.token_select, &mut media, None,
+            crate::shared::gpu_turn::primary_process_gpu_turn(args.split_device.is_some()),
             || {
                 crate::shared::inventory::startup_probe(backend.library(), &args.devices(), "muse-scheduler-ready", Default::default())?;
                 initialized(api)

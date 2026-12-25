@@ -395,7 +395,8 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         }
         let scheduler = observe_startup(observe, "fitq2/scheduler");
         scheduler::schedule(&Qwen4Backend { engine, opened: &opened }, &args.snapshot, &mut receive, &stats, max_sequences, draft, length, eos,
-            decode_share, &prefix, loop_abort, args.token_io.token_select, &mut media, preparer.as_deref(), || {
+            decode_share, &prefix, loop_abort, args.token_io.token_select, &mut media, preparer.as_deref(),
+            crate::shared::gpu_turn::primary_process_gpu_turn(args.split_device.is_some()), || {
                 log_startup(scheduler);
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(Ok((engine.max_context, preparer.clone().map(|p| (p, health.clone())))));

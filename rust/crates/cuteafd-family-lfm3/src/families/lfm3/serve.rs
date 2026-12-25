@@ -605,6 +605,7 @@ pub async fn run(mut args: Args) -> Result<()> {
                 boot.token_io.token_select,
                 &mut media,
                 None,
+                None,
                 || {
                     backend.engine.drain()?;
                     crate::shared::memory_report::reconcile::capture("ready");
@@ -1083,6 +1084,9 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                 LoopAbortArgs::default().config(),
                 SelectPlacement::Device,
                 &mut media,
+                None,
+                // In-process LFM3 sidecar is NOT the primary paired scheduler:
+                // it MUST never attach to the primary TP2 GpuTurn.
                 None,
                 || {
                     backend.engine.drain()?;

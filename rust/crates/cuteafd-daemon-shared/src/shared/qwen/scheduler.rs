@@ -1024,6 +1024,64 @@ mod readiness_tests {
         assert!(schedule.contains("probe::prefill_step(&p.job.probe, count)"), "a prompt that runs alone reports its own rows");
         Ok(())
     }
+
+    #[test]
+    fn non_primary_scheduler_with_encoder_off_does_not_attach_to_primary_gpu_turn() -> Result<()> {
+        let _lock = crate::shared::gpu_turn::test_process_gpu_turn_lock();
+        let primary_turn = std::sync::Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let _guard = crate::shared::gpu_turn::install_process_gpu_turn(primary_turn.clone());
+
+        // Non-primary scheduler (e.g. in-process LFM3 sidecar) uses Encoder::Off
+        // and passes explicit `gpu_turn: None`: it must NOT attach to primary_turn.
+        let sidecar_encoder = crate::shared::qwen::Encoder::Off;
+        let sidecar_resolved = resolve_scheduler_gpu_turn(&sidecar_encoder, None);
+        assert!(
+            sidecar_resolved.is_none(),
+            "non-primary Qwen scheduler with Encoder::Off must not attach to primary GpuTurn"
+        );
+        let sidecar_media = crate::shared::gpu_turn::SchedulerMedia::new(sidecar_resolved.as_deref())?;
+
+        // Primary paired scheduler with Encoder::Off passes explicit
+        // `primary_process_gpu_turn(true)` and becomes the sole SchedulerTurn holder.
+        let primary_encoder = crate::shared::qwen::Encoder::Off;
+        let primary_resolved = resolve_scheduler_gpu_turn(
+            &primary_encoder,
+            crate::shared::gpu_turn::primary_process_gpu_turn(true),
+        );
+        assert!(
+            primary_resolved
+                .as_ref()
+                .is_some_and(|t| std::sync::Arc::ptr_eq(t, &primary_turn)),
+            "primary paired Qwen scheduler must attach explicitly to primary GpuTurn"
+        );
+        let primary_media = crate::shared::gpu_turn::SchedulerMedia::new(primary_resolved.as_deref())?;
+
+        // Dropping the non-primary scheduler must NEVER close primary_turn for TTS!
+        drop(sidecar_media);
+
+        let tts_turn = primary_turn.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let tts = std::thread::spawn(move || {
+            let media = tts_turn.media();
+            entered_tx.send(media.closed).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            primary_media.offer(|| Ok(()))?;
+            if let Ok(closed) = entered_rx.try_recv() {
+                assert!(
+                    !closed,
+                    "dropping non-primary scheduler must not close primary GpuTurn for TTS"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "TTS did not observe primary turn offer");
+            std::thread::yield_now();
+        }
+        tts.join().unwrap();
+        drop(primary_media);
+        Ok(())
+    }
 }
 
 fn packed_chunk<P: Placement, D>(p: &Prefill<'_, P, D>) -> Option<(usize, usize)> {
@@ -1251,6 +1309,23 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
         }).collect()
 }
 
+fn resolve_scheduler_gpu_turn(
+    encoder: &impl Encoder,
+    explicit_gpu_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
+) -> Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>> {
+    match (encoder.gpu_turn(), explicit_gpu_turn) {
+        (Some(enc_turn), Some(explicit_turn)) => {
+            debug_assert!(
+                std::sync::Arc::ptr_eq(&enc_turn, &explicit_turn),
+                "local encoder and primary scheduler must share the same paired GpuTurn"
+            );
+            Some(enc_turn)
+        }
+        (Some(enc_turn), None) => Some(enc_turn),
+        (None, explicit_turn) => explicit_turn,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>, max_sequences: usize,
@@ -1258,6 +1333,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     loop_abort: LoopAbortConfig, select: SelectPlacement,
     media: &mut MediaAdmission<Prompt, B::Encoder>,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>,
+    gpu_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
     initialized: impl FnOnce() -> Result<()>)
     -> Result<()> {
     let geometry = engine.geometry();
@@ -1266,7 +1342,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         && max_sequences <= geometry.slots, "scheduler lanes exceed target decode/state capacity");
     let width = match drafts { Drafts::Neural { depth, .. } => depth, Drafts::None => 0 };
     // Publish readiness only after all fallible scheduler-owned startup work.
-    let gpu_turn = media.encoder().gpu_turn();
+    let gpu_turn = resolve_scheduler_gpu_turn(media.encoder(), gpu_turn);
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
     let (family, mut cache, markers, mut grammars, tokenizer, mut selector, mut shared, mut trace, mut prefills, mut reserve, runtime) = initialize(|| {
         let (family, cache) = engine.prefix_cache(prefix, max_sequences)?;

@@ -233,14 +233,23 @@ int32_t cuteafd_tts_decode_codes(void* owner,
  *
  * Strict sequencing contract:
  * - `cuteafd_tts_talker_prefill_oracle` initializes Talker KV positions
- *   `0 .. (*out_prefill_len - 1)` and sets the owner's next valid step
- *   position to `*out_prefill_len`.
+ *   `0 .. (*out_prefill_len - 1)` and sets the owner's `next_valid_talker_pos`
+ *   to `*out_prefill_len`.
  * - `cuteafd_tts_talker_step_oracle` MUST only be called after a successful
  *   `cuteafd_tts_talker_prefill_oracle` on the same `owner` (with no
- *   intervening `cuteafd_tts_synthesize_piece` or failed prefill/step), and
+ *   intervening `cuteafd_tts_synthesize_piece` or post-mutation failure), and
  *   `position` MUST advance consecutively (`*out_prefill_len`,
- *   `*out_prefill_len + 1`, ...). Calls before prefill or with non-consecutive
- *   positions fail closed with `cudaErrorInvalidValue`. */
+ *   `*out_prefill_len + 1`, ...).
+ * - Pre-mutation validation rejections (such as null pointers, malformed
+ *   prefill inputs, calls before prefill, skipped/reused/out-of-sequence
+ *   `position`, out-of-range `position` or `frame_codes`, or device-selection
+ *   errors before cache writes begin) fail closed with `cudaErrorInvalidValue`
+ *   (or the device error) WITHOUT modifying the Talker KV cache or clearing
+ *   `next_valid_talker_pos`; the Talker sequence is preserved and callers may
+ *   retry at the expected `position` with valid inputs.
+ * - By contrast, `cuteafd_tts_synthesize_piece` and any failure occurring AFTER
+ *   Talker cache mutation begins invalidate `next_valid_talker_pos` until a
+ *   subsequent successful `cuteafd_tts_talker_prefill_oracle`. */
 int32_t cuteafd_tts_talker_prefill_oracle(void* owner,
                                           const cuteafd_tts_piece_input* input,
                                           float* out_logits_f32,     /* [3072] */

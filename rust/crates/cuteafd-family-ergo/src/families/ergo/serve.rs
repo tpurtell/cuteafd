@@ -659,6 +659,7 @@ fn start(
                     args.decode_share,
                     args.loop_abort.config(),
                     args.token_select,
+                    crate::shared::gpu_turn::primary_process_gpu_turn(physical.len() > 1),
                     || {
                         super::ready::check_usage(library, &physical, solved)?;
                         initialized((meta.shape.context, meta.onboarded, meta.active_sparks))

@@ -140,7 +140,8 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             scheduler::schedule(&backend, &worker_args.snapshot, &mut receive, &worker_stats,
                 worker_args.max_sequences, drafts, worker_args.draft_length, eos,
                 worker_args.decode_share, &worker_args.prefix, worker_args.loop_abort.config(),
-                worker_args.token_io.token_select, &mut media_admission, None, || {
+                worker_args.token_io.token_select, &mut media_admission, None,
+                crate::shared::gpu_turn::primary_process_gpu_turn(worker_args.split_device.is_some()), || {
                     backend.require_live()?;
                     let devices = std::iter::once(worker_args.device).chain(worker_args.split_device).collect::<Vec<_>>();
                     RuntimeInventory::measure(&library, &devices, InventoryPhase::PostLoad,

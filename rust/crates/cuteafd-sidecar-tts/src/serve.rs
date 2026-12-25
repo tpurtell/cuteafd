@@ -686,6 +686,16 @@ fn synthesize_utterance_with_runner(
                 health.record_failure(reason.clone());
                 return Err(SpeechError::Unavailable(reason));
             }
+            if is_cancelled() {
+                drop(turn);
+                tracing::debug!(
+                    piece_index = piece_idx,
+                    total_pieces = prompts.len(),
+                    "aborting Qwen3-TTS synthesis after GpuTurn wait because caller disconnected"
+                );
+                cancelled = true;
+                return Ok(());
+            }
             let (pcm_piece, frames, hit_max) = run_piece(prompt, &sampling).map_err(|err| {
                 match err {
                     TtsError::InvalidInput(msg) => SpeechError::BadRequest {
@@ -1023,6 +1033,114 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, SpeechError::Unavailable(_)));
         assert!(!health.is_healthy());
+    }
+
+    #[test]
+    fn cancellation_during_blocked_gpu_turn_wait_skips_cuda_and_retires_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        write_byte_fallback_test_tokenizer(dir.path());
+        let tok = Qwen3TtsTokenizer::from_snapshot(dir.path()).unwrap();
+        let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
+
+        let turn = Arc::new(GpuTurn::new());
+        // Primary scheduler holds the turn so GpuTurn::media() blocks until offered.
+        let sched = turn.scheduler().unwrap();
+
+        let req = ValidatedSpeechRequest {
+            model: "qwen3-tts".into(),
+            input: "Hello.".into(),
+            voice: Some("vivian".into()),
+            response_format: SpeechFormat::Wav,
+            language: Some("english".into()),
+        };
+
+        let health = Arc::new(EngineHealth::new());
+        let totals = Arc::new(EngineTotals::new());
+        let utterances = Arc::new(AtomicU64::new(0));
+        let frames = Arc::new(AtomicU64::new(0));
+        let truncs = Arc::new(AtomicU64::new(0));
+        let client_gone = Arc::new(AtomicBool::new(false));
+        let cancel_checks = Arc::new(AtomicUsize::new(0));
+        let native_calls = Arc::new(AtomicUsize::new(0));
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let (before_turn_tx, before_turn_rx) = std::sync::mpsc::channel::<()>();
+
+        let worker = {
+            let turn = turn.clone();
+            let health = health.clone();
+            let totals = totals.clone();
+            let utterances = utterances.clone();
+            let frames = frames.clone();
+            let truncs = truncs.clone();
+            let client_gone = client_gone.clone();
+            let cancel_checks = cancel_checks.clone();
+            let native_calls = native_calls.clone();
+            let worker_done = worker_done.clone();
+            std::thread::spawn(move || {
+                let res = synthesize_utterance_with_runner(
+                    &cfg,
+                    &tok,
+                    "vivian",
+                    &req,
+                    11,
+                    512,
+                    4096,
+                    Some(&turn),
+                    || {
+                        let check_num = cancel_checks.fetch_add(1, Ordering::SeqCst) + 1;
+                        if check_num == 1 {
+                            let _ = before_turn_tx.send(());
+                        }
+                        client_gone.load(Ordering::Acquire)
+                    },
+                    &health,
+                    &totals,
+                    &utterances,
+                    &frames,
+                    &truncs,
+                    |_, _| {
+                        native_calls.fetch_add(1, Ordering::SeqCst);
+                        panic!("CUDA runner must not execute when cancelled during GpuTurn wait")
+                    },
+                );
+                worker_done.store(true, Ordering::Release);
+                res
+            })
+        };
+
+        // Wait until the pre-turn cancellation check passed (returned false),
+        // then disconnect the caller while the worker blocks on GpuTurn::media().
+        before_turn_rx.recv().unwrap();
+        client_gone.store(true, Ordering::Release);
+
+        // Offer the scheduler turn until the blocked worker wakes, sees
+        // cancellation, drops its MediaTurn, and exits.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !worker_done.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "TTS worker did not complete after GpuTurn offer"
+            );
+            sched.offer().unwrap();
+            std::thread::yield_now();
+        }
+
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(matches!(err, SpeechError::Unavailable(_)));
+        assert_eq!(
+            cancel_checks.load(Ordering::SeqCst),
+            2,
+            "must check cancellation both before and after acquiring GpuTurn"
+        );
+        assert_eq!(native_calls.load(Ordering::SeqCst), 0);
+        assert!(health.is_healthy(), "cancellation must never poison health");
+        assert_eq!(totals.active(), 0, "cancelled request must retire totals");
+        let snap = totals.snapshot();
+        assert_eq!(snap["requests_admitted"], 1);
+        assert_eq!(snap["requests_retired"], 1);
+        assert_eq!(utterances.load(Ordering::Relaxed), 0);
+        assert_eq!(frames.load(Ordering::Relaxed), 0);
+        assert!(sched.check().is_ok(), "primary GpuTurn must stay healthy");
     }
 
     #[tokio::test]

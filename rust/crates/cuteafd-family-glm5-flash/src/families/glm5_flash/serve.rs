@@ -939,7 +939,9 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
     let mut kv_waiter = cuteafd_engine::prefix::DeferredAdmission::<MediaReady<super::media::Prompt>>::default();
     publish(stats, requests, generated_total, 0, 0, ring_misses, &cache, media, preparer, &lane.stats,
         &memory_boundaries, &reserve, 0);
-    let gpu_turn = media.encoder().gpu_turn();
+    let gpu_turn = media.encoder().gpu_turn().or_else(|| {
+        crate::shared::gpu_turn::primary_process_gpu_turn(engine.ranks() > 1)
+    });
     let turn = SchedulerMedia::new(gpu_turn.as_deref())?;
     let offer = || turn.offer(|| engine.require_live());
     ready();

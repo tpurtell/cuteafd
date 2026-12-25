@@ -1741,6 +1741,47 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
         assert rc == 0 and 0 <= int(tok_out.item()) < 200, (
             f"top_k=200 leaked out-of-top-k token {tok_out.item()}"
         )
+    # Verify combined top_k=200 (>128) + top_p=0.5 applies top_p OVER the retained
+    # 200 top-k candidates (not over the full 2,048 vocabulary first):
+    # With 2,048 equal logits and ascending token-ID tie-breaking:
+    # - Correct order (top_k=200 -> IDs 0..199, then top_p=0.5 -> IDs 0..99):
+    #   uniform draw u selects floor(u * 100) in 0..99.
+    # - Wrong order (top_p=0.5 over 2,048 -> IDs 0..1023, then top_k=200 -> IDs 0..199):
+    #   uniform draw u selects floor(u * 200), which lands in 100..199 whenever u >= 0.5.
+    def _splitmix64_uniform(seed: int, counter: int) -> float:
+        mask = (1 << 64) - 1
+        z = (seed ^ (((counter * 0x9E3779B97F4A7C15) + 0xBF58476D1CE4E5B9) & mask)) & mask
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+        z = (z ^ (z >> 31)) & mask
+        return (z >> 11) * (1.0 / 9007199254740992.0)
+
+    eq_logits = torch.zeros((2048,), device=dev, dtype=torch.float32)
+    fixed_seed = 2
+    fixed_counter = 0 * 16 + 1  # frame_idx=0, codebook_idx=1
+    fixed_u = _splitmix64_uniform(fixed_seed, fixed_counter)
+    wrong_order_tok = int(fixed_u * 200)
+    expected_tok = int(fixed_u * 100)
+    assert 0.5 <= fixed_u < 1.0 and 100 <= wrong_order_tok < 200 and 0 <= expected_tok < 100, (
+        f"seed={fixed_seed} must discriminate wrong-order ({wrong_order_tok}) vs correct ({expected_tok})"
+    )
+    rc = lib.cuteafd_cuda_tts_sample_subcode(
+        eq_logits.data_ptr(), tok_out.data_ptr(), 2048, 0, 1, 1, 1.0, 200, 0.5, fixed_seed, None
+    )
+    assert rc == 0 and int(tok_out.item()) == expected_tok, (
+        f"combined top_k=200 + top_p=0.5 with seed={fixed_seed} expected {expected_tok} "
+        f"(top-p-first would pick {wrong_order_tok}), got {tok_out.item()}"
+    )
+    for seed in range(1, 65):
+        u_s = _splitmix64_uniform(seed, fixed_counter)
+        rc = lib.cuteafd_cuda_tts_sample_subcode(
+            eq_logits.data_ptr(), tok_out.data_ptr(), 2048, 0, 1, 1, 1.0, 200, 0.5, seed, None
+        )
+        got = int(tok_out.item())
+        exp = int(u_s * 100)
+        assert rc == 0 and 0 <= got < 100 and got == exp, (
+            f"combined top_k=200 + top_p=0.5 seed={seed} expected {exp} (<100), got {got}"
+        )
     # Invalid top_p rejected cleanly
     assert lib.cuteafd_cuda_tts_sample_subcode(
         nuc_logits.data_ptr(), tok_out.data_ptr(), 2048, 0, 1, 1, 1.0, 0, 0.0, 1, None

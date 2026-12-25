@@ -97,7 +97,6 @@ impl Encoder {
             Self::Split { image, audio } => image.gpu_turn().or_else(|| audio.gpu_turn()),
             _ => None,
         }
-        .or_else(crate::shared::gpu_turn::process_gpu_turn)
     }
 }
 
@@ -1380,5 +1379,16 @@ mod tests {
         let mark = MarkLayout::for_recurrent_layers(&skewed_map, &[0], nano_l64, &[])?;
         assert_eq!(mark.regions.len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn encoder_off_does_not_attach_to_process_gpu_turn() {
+        let _lock = crate::shared::gpu_turn::test_process_gpu_turn_lock();
+        let primary_turn = std::sync::Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let _guard = crate::shared::gpu_turn::install_process_gpu_turn(primary_turn);
+        assert!(
+            Encoder::Off.gpu_turn().is_none(),
+            "Encoder::Off must never fall back to the process-wide primary GpuTurn"
+        );
     }
 }

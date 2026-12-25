@@ -554,7 +554,8 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
     reasons = []
     for logical in candidate_ranks:
         gpu = selected[logical]
-        fixed = fixed_per_rank[logical] + reserved_by_rank.get(logical, 0)
+        reserved = reserved_by_rank.get(logical, 0)
+        fixed = fixed_per_rank[logical] + reserved
         planned_kv = kv_per_rank[logical]
         free_bytes = gpu.effective_free_mib * MIB
         # Remaining physical free VRAM on this GPU after primary fixed owners
@@ -566,7 +567,7 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         after_sidecar = after_fixed - sidecar_bytes
         remaining = min(after_sidecar, planned_kv) if planned_kv > 0 else after_sidecar
         if remaining >= min_kv:
-            evaluated.append((remaining, logical, gpu, after_fixed))
+            evaluated.append((reserved > 0, remaining, logical, gpu, after_fixed))
         else:
             reasons.append(
                 f"logical GPU {logical} (host GPU {gpu.index}, {gpu.uuid}) has "
@@ -583,9 +584,12 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
             + f"; {remediation}"
         )
 
-    # Prefer the rank with the largest remaining headroom (tie-break: lower logical rank).
-    evaluated.sort(key=lambda item: (-item[0], item[1]))
-    remaining, logical, gpu, headroom = evaluated[0]
+    # Prefer eligible unreserved ranks (reserved_bytes == 0) first so automatic
+    # sidecars separate from pinned/earlier co-resident sidecars even when both
+    # ranks retain their full planned KV, then prefer the largest remaining KV
+    # headroom (tie-break: lower logical rank).
+    evaluated.sort(key=lambda item: (item[0], -item[1], item[2]))
+    _has_reserved, remaining, logical, gpu, headroom = evaluated[0]
     return {
         "kind": kind,
         "logical_device": logical,

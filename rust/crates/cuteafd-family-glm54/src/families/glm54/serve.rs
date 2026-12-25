@@ -50,7 +50,8 @@ fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequ
         let (prefix, context) = (planned.prefix(&engine.prefix), backend.geometry().max_context);
         let drafts = planned.drafts().map_or(Drafts::None, |depth| Drafts::Neural { depth });
         schedule(&backend, &engine.snapshot, receive, stats, engine.max_sequences, drafts, engine.draft_length, eos, args.decode_share, &prefix,
-            args.loop_abort.config(), engine.token_io.token_select, &mut media, preparer.as_deref(), || {
+            args.loop_abort.config(), engine.token_io.token_select, &mut media, preparer.as_deref(),
+            crate::shared::gpu_turn::primary_process_gpu_turn(engine.devices().len() > 1), || {
                 backend.require_live()?;
                 backend.check_memory()?;
                 check_usage()?;

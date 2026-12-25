@@ -649,6 +649,7 @@ pub fn schedule<'a, E: Execution<'a>>(
     decode_share: crate::shared::prefill_share::DecodeShareArgs,
     loop_abort: crate::shared::loop_abort::LoopAbortConfig,
     select: SelectPlacement,
+    gpu_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
     initialized: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let coverage = adapter.execution.borrow().coverage();
@@ -659,7 +660,7 @@ pub fn schedule<'a, E: Execution<'a>>(
         depth => common::Drafts::Neural { depth },
     };
     common::schedule(adapter, snapshot, receive, stats, max_sequences, drafts, draft_length, eos, decode_share, prefix, loop_abort, select,
-        &mut media, None, initialized)
+        &mut media, None, gpu_turn, initialized)
 }
 
 #[cfg(test)]

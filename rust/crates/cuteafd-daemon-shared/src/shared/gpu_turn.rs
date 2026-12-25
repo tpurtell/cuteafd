@@ -297,11 +297,27 @@ pub fn process_gpu_turn() -> Option<Arc<GpuTurn>> {
         .and_then(|cell| cell.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
+/// Return the process-wide paired-RTX [`GpuTurn`] exclusively for the sole
+/// primary paired scheduler (`paired == true`). Non-primary schedulers (such as
+/// in-process sidecars) MUST pass `None` rather than calling this helper so
+/// `GpuTurn`'s single-scheduler invariant is preserved.
+pub fn primary_process_gpu_turn(paired: bool) -> Option<Arc<GpuTurn>> {
+    paired.then(process_gpu_turn).flatten()
+}
+
 pub fn paired_turn(paired: bool) -> Option<Arc<GpuTurn>> {
     if !paired {
         return None;
     }
     process_gpu_turn().or_else(|| Some(Arc::new(GpuTurn::new())))
+}
+
+#[cfg(test)]
+pub(crate) fn test_process_gpu_turn_lock() -> MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -452,6 +468,7 @@ mod tests {
 
     #[test]
     fn process_gpu_turn_is_shared_with_paired_turn_and_clears_on_drop() {
+        let _lock = test_process_gpu_turn_lock();
         assert!(process_gpu_turn().is_none());
         let turn = Arc::new(GpuTurn::new());
         {
@@ -459,7 +476,11 @@ mod tests {
             let shared = paired_turn(true).expect("paired turn");
             assert!(Arc::ptr_eq(&shared, &turn));
             assert!(paired_turn(false).is_none());
+            let primary = primary_process_gpu_turn(true).expect("primary paired turn");
+            assert!(Arc::ptr_eq(&primary, &turn));
+            assert!(primary_process_gpu_turn(false).is_none());
         }
         assert!(process_gpu_turn().is_none());
+        assert!(primary_process_gpu_turn(true).is_none());
     }
 }
