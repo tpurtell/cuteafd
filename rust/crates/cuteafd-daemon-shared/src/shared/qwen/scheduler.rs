@@ -1541,7 +1541,8 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     &crate::shared::prefix::boundaries(&tokens, &markers), first_user, family.capture_reach(),
                     prefix.prefix_cache_min_tokens, prefix.points(), keys.spans())
             } else {
-                // The same cuts at the shared start as with the cache on, for the same results.
+                // Cut at the shared start as with the cache on. The other points and their cuts
+                // (dense Qwen's in front of the answer) need the cache, so results can differ.
                 PointPlan { points: Vec::new(), ..cuteafd_engine::prefix::plan_shared_points(resume, tokens.len(),
                     geometry.prefill_rows, &[], first_user, 0, prefix.prefix_cache_min_tokens,
                     PointPolicy { gap: 0, boundaries: 0, ..prefix.points() }, keys.spans()) }
