@@ -15,9 +15,6 @@
 //!   (`sidecar_unavailable`) without touching primary `/health`.
 
 use std::{
-    collections::BTreeMap,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -34,7 +31,7 @@ use cuteafd_api::{
     gateway::{ErrorKind, GatewayError},
     sidecar::SidecarEntry,
 };
-use cuteafd_core::DType;
+use cuteafd_loader_placement::plan::Checkpoint;
 use cuteafd_ffi::{
     memory_ledger::MediaTags,
     qwen3_asr::{
@@ -48,7 +45,7 @@ use cuteafd_ffi::{
 };
 use cuteafd_loader_io::{
     media::audio::{decode_asr_16k, AudioDecodeLimits, AudioError, ASR_SAMPLE_RATE},
-    read_safetensors_metadata, LoadedTokenizer, SafetensorsTensorMetadata,
+    LoadedTokenizer,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -57,6 +54,7 @@ use serde_json::{json, Value};
 
 use crate::shared::{
     api::{self, EngineHealth, SidecarArgs},
+    checkpoint_read::read_bf16_into,
     console,
     memory_report::reconcile::{
         self, SidecarMemoryTelemetryGuard, SidecarOwnerAccounting,
@@ -564,85 +562,6 @@ pub fn load_checkpoint_config(snapshot: &Path) -> Result<Qwen3AsrCheckpointConfi
     })
 }
 
-struct SafetensorsSource {
-    tensors: BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>,
-}
-
-impl SafetensorsSource {
-    fn open(snapshot: &Path) -> Result<Self> {
-        let mut tensors = BTreeMap::new();
-        let single = snapshot.join("model.safetensors");
-        let index = snapshot.join("model.safetensors.index.json");
-        let files: Vec<PathBuf> = if single.is_file() {
-            vec![single]
-        } else if index.is_file() {
-            let raw: Value = serde_json::from_slice(&std::fs::read(&index)?)?;
-            let wm = raw["weight_map"]
-                .as_object()
-                .context("model.safetensors.index.json missing weight_map")?;
-            let mut set = std::collections::BTreeSet::new();
-            for v in wm.values() {
-                if let Some(f) = v.as_str() {
-                    set.insert(snapshot.join(f));
-                }
-            }
-            set.into_iter().collect()
-        } else {
-            bail!(
-                "Qwen3-ASR snapshot {} lacks model.safetensors or model.safetensors.index.json",
-                snapshot.display()
-            );
-        };
-        for file in files {
-            for meta in read_safetensors_metadata(&file)? {
-                tensors.insert(meta.name.clone(), (file.clone(), meta));
-            }
-        }
-        Ok(Self { tensors })
-    }
-
-    fn contains(&self, name: &str) -> bool {
-        self.tensors.contains_key(name)
-    }
-
-    fn read_bf16_into(
-        &self,
-        name: &str,
-        expected_bytes: usize,
-        dst: &mut [u8],
-    ) -> Result<()> {
-        let (path, meta) = self
-            .tensors
-            .get(name)
-            .with_context(|| format!("missing tensor {name:?} in Qwen3-ASR checkpoint"))?;
-        ensure!(
-            meta.dtype == DType::Bf16,
-            "tensor {name:?} has dtype {:?}, expected BF16",
-            meta.dtype
-        );
-        ensure!(
-            meta.byte_length as usize == expected_bytes,
-            "tensor {name:?} has {} bytes, expected {expected_bytes}",
-            meta.byte_length
-        );
-        ensure!(
-            dst.len() >= expected_bytes,
-            "destination slice too small for {name:?}"
-        );
-        let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        file.seek(SeekFrom::Start(meta.byte_offset))?;
-        file.read_exact(&mut dst[..expected_bytes])
-            .with_context(|| format!("reading tensor {name:?}"))?;
-        Ok(())
-    }
-
-    fn read_bf16_vec(&self, name: &str, expected_bytes: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; expected_bytes];
-        self.read_bf16_into(name, expected_bytes, &mut buf)?;
-        Ok(buf)
-    }
-}
-
 /// Packed host BF16 weight arenas ready for H2D upload, with verified weight-tying status.
 pub struct PackedQwen3AsrWeights {
     pub audio_spec: Qwen3AsrAudioSpec,
@@ -660,13 +579,15 @@ pub fn load_and_pack_weights(
     cfg: &Qwen3AsrCheckpointConfig,
     pool_tokens: u32,
 ) -> Result<PackedQwen3AsrWeights> {
-    let src = SafetensorsSource::open(snapshot)?;
+    let src = Checkpoint::open(snapshot).context("opening Qwen3-ASR checkpoint")?;
 
     // 1. Verify tie_word_embeddings with a full byte-compare on load.
     let emb_bytes = QWEN3_ASR_DEC_VOCAB * 1024 * 2;
-    let embed_buf = src.read_bf16_vec("thinker.model.embed_tokens.weight", emb_bytes)?;
-    let (tied_lm_head, lm_head_buf) = if src.contains("thinker.lm_head.weight") {
-        let lm_buf = src.read_bf16_vec("thinker.lm_head.weight", emb_bytes)?;
+    let mut embed_buf = vec![0; emb_bytes];
+    read_bf16_into(&src, "thinker.model.embed_tokens.weight", &mut embed_buf)?;
+    let (tied_lm_head, lm_head_buf) = if src.weight_map.contains_key("thinker.lm_head.weight") {
+        let mut lm_buf = vec![0; emb_bytes];
+        read_bf16_into(&src, "thinker.lm_head.weight", &mut lm_buf)?;
         if cfg.tie_word_embeddings && embed_buf == lm_buf {
             (true, None)
         } else {
@@ -683,7 +604,7 @@ pub fn load_and_pack_weights(
     let mut audio_weights = vec![0u8; audio_spec.weight_bytes as usize];
     let mut put_a = |name: &str, off: u64, bytes: usize| -> Result<()> {
         let start = off as usize;
-        src.read_bf16_into(name, bytes, &mut audio_weights[start..start + bytes])
+        read_bf16_into(&src, name, &mut audio_weights[start..start + bytes])
     };
     put_a("thinker.audio_tower.conv2d1.weight", audio_spec.conv2d1_w, 480 * 9 * 2)?;
     put_a("thinker.audio_tower.conv2d1.bias", audio_spec.conv2d1_b, 480 * 2)?;
@@ -731,7 +652,7 @@ pub fn load_and_pack_weights(
     }
     let mut put_d = |name: &str, off: u64, bytes: usize| -> Result<()> {
         let start = off as usize;
-        src.read_bf16_into(name, bytes, &mut decoder_weights[start..start + bytes])
+        read_bf16_into(&src, name, &mut decoder_weights[start..start + bytes])
     };
     put_d("thinker.model.norm.weight", decoder_spec.final_norm_w, 1024 * 2)?;
     for (i, layer) in decoder_spec.layers.iter().enumerate() {
@@ -1710,6 +1631,18 @@ mod tests {
         assert_eq!(snap["workspace_bytes"], acct.workspace_bytes);
         assert_eq!(snap["graphs_bytes"], 0);
         drop(guard);
+    }
+
+    #[test]
+    #[ignore = "requires the official Qwen3-ASR-0.6B snapshot"]
+    fn pack_official_asr_checkpoint() -> Result<()> {
+        let snapshot = PathBuf::from(std::env::var("QWEN3_ASR_SNAPSHOT")?);
+        let cfg = load_checkpoint_config(&snapshot)?;
+        let packed = load_and_pack_weights(&snapshot, &cfg, 8192)?;
+        assert!(packed.tied_lm_head);
+        assert_eq!(packed.audio_weights.len(), packed.audio_spec.weight_bytes as usize);
+        assert_eq!(packed.decoder_weights.len(), packed.decoder_spec.weight_bytes as usize);
+        Ok(())
     }
 
     #[tokio::test]
