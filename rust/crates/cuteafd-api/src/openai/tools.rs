@@ -400,6 +400,11 @@ impl ToolConstraints {
                     "content":{"type":"template_tool_schema", "style":"ernie", "strict":true, "json_schema":schema},
                     "end":"</invoke>"}),
                 ToolSyntax::Hy4Xml(tokens) => {
+                    // The parser trims names.
+                    let names = tool.parameters.get("properties").and_then(Value::as_object).filter(|_| strict);
+                    if let Some((name, _)) = names.into_iter().flatten().find(|(name, _)| name.is_empty() || name.trim() != name.as_str()) {
+                        anyhow::bail!("tool {}: a parameter name is empty or has blanks around it: {name:?}", tool.name);
+                    }
                     // The grammar knows each argument's form, not which ones a call needs.
                     if constrained {
                         outcome = ToolGrammarOutcome::Fallback;

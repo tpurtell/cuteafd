@@ -244,6 +244,12 @@ std::string TemplateToolCallingConverter::GenerateRef(const RefSpec& spec, const
 }
 // A declared name as the template writes it. Only Kimi's template escapes names.
 std::string TemplateToolCallingConverter::Name(const std::string& key) const {
+  // Parsers trim a name, and lose a call with an empty one.
+  static const std::set<std::string> blanks = {" ", "\t", "\n", "\v", "\f", "\r", "\u0085", "\u00a0", "\u1680", "\u2000", "\u2001",
+      "\u2002", "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008", "\u2009", "\u200a", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000"};
+  const auto characters = Characters(key);
+  if (characters.empty() || blanks.count(characters.front()) || blanks.count(characters.back()))
+    throw std::invalid_argument("a parameter name is empty or has blanks around it: \"" + key + "\"");
   const bool quoted = std::string(form_.open).back() == '"';
   if (!form_.typed) {
     if (key.find_first_of(quoted ? "\"\n" : "<>\n") != std::string::npos)

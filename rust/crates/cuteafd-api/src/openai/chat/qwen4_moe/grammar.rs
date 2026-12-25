@@ -4,7 +4,7 @@
 //! something else (a quoted string, or a number beside a string) has to be a
 //! JSON string, which the parser accepts for every string parameter.
 use super::output::{PARAMETER_END, TOOL_CLOSE, TOOL_OPEN, parameter_value};
-use crate::openai::tools::schema_kinds;
+use crate::openai::{constraints::compile_schema, tools::schema_kinds};
 use anyhow::{Result, ensure};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -16,7 +16,8 @@ static PLAIN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A(?:\\[dw./+*?()\[\]{}|$^-]|\[-?(?:[A-Za-z0-9]-[A-Za-z0-9]|\\[dw./+-]|[\w .:/@,;%#+])+-?\]|[\w :/@,;%#+*?{}()|^$-])*\z").unwrap()
 });
 
-/// Every value `schema` admits, if it lists them (as TypeScript's unions do).
+/// The values `schema` lists (as TypeScript's unions do), if it lists all it
+/// admits. Other keywords may still exclude some of them.
 fn listed(schema: &Value) -> Option<Vec<Value>> {
     if let Some(value) = schema.get("const") { return Some(vec![value.clone()]); }
     if let Some(values) = schema.get("enum").and_then(Value::as_array) { return Some(values.clone()); }
@@ -29,11 +30,12 @@ fn listed(schema: &Value) -> Option<Vec<Value>> {
     Some(branches.iter().map(listed).collect::<Option<Vec<_>>>()?.concat())
 }
 
-/// Whether `schema` admits every string.
-fn any_string(schema: &Value) -> bool {
-    if let Some(branches) = schema.get("anyOf").and_then(Value::as_array) { return branches.iter().any(any_string); }
-    schema_kinds(schema, schema, 0).is_none_or(|kinds| kinds.contains("string"))
-        && !["enum", "const", "pattern", "minLength", "maxLength"].iter().any(|key| schema.get(*key).is_some())
+/// Whether `schema` has only a type and keywords that say nothing about text.
+fn plain(schema: &Value) -> bool {
+    schema.as_object().is_none_or(|object| object.keys().all(|key| matches!(key.as_str(),
+        "type" | "items" | "properties" | "required" | "additionalProperties" | "minItems" | "maxItems"
+            | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
+            | "title" | "description" | "default" | "examples" | "$comment")))
 }
 
 /// The content between a parameter's tags.
@@ -44,7 +46,8 @@ fn value(schema: &Value) -> Value {
     if !admits("string") {
         return as_json;
     }
-    if let Some(members) = listed(schema) {
+    if let Some(mut members) = listed(schema) {
+        if let Ok(validator) = compile_schema(schema) { members.retain(|member| validator.is_valid(member)); }
         let raw = |member: &Value| {
             let text = match member {
                 Value::String(text) if text.contains(PARAMETER_END) || text.ends_with('\r') => return None,
@@ -85,15 +88,18 @@ fn value(schema: &Value) -> Value {
         if shortest == 0 { elements.push(json!({"type":"const_string", "value":""})); }
         return json!({"type":"or", "elements":elements});
     }
-    if !any_string(schema) {
+    // Raw text needs a branch that admits any string, and no branch in doubt.
+    let branches = schema.get("anyOf").and_then(Value::as_array).map_or(std::slice::from_ref(schema), Vec::as_slice);
+    let any_string = |branch: &Value| plain(branch) && schema_kinds(branch, branch, 0).is_none_or(|kinds| kinds.contains("string"));
+    if !branches.iter().any(any_string) || !branches.iter().all(|branch| plain(branch) || listed(branch).is_some()) {
         return as_json;
     }
     if only_text {
         return text;
     }
     // Raw `false` would be read as a boolean although only `true` is listed.
-    let words = schema.get("anyOf").and_then(Value::as_array).map(|branches| branches.iter().filter_map(listed).flatten().collect::<Vec<_>>());
-    if words.is_some_and(|words| words.contains(&json!(true)) != words.contains(&json!(false))) {
+    let words = branches.iter().filter_map(listed).flatten().collect::<Vec<_>>();
+    if words.contains(&json!(true)) != words.contains(&json!(false)) {
         return as_json;
     }
     // Raw text must not start like a value of another admitted kind.

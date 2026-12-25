@@ -26,7 +26,7 @@ encodings!(DeepseekV4, DeepseekV41, Glm, Qwen, Lfm3, Qwen4Moe, Kimi, Step5, Muse
     Inkling, Hy4Flash, Ernie55Flash, Ling3, Ergo);
 
 /// Installed checkpoints whose example config is missing or names one that is not installed.
-const FURTHER: &[&str] = &["zai-org/GLM-5.4-BF16", "inclusionAI/Ling-3.2-flash"];
+const FURTHER: &[&str] = &["zai-org/GLM-5.4-BF16", "inclusionAI/Ling-3.2-flash", "baidu/ERNIE-5.5-Flash-Preview-BF16", "tencent/Hy4"];
 
 fn encoding(model_type: &str, root: &Path) -> Result<ModelEncoding> {
     Ok(match model_type {
@@ -78,6 +78,18 @@ fn template(root: &Path) -> Result<Vec<u8>> {
     let mut hash = sha2::Sha256::new();
     for name in names { hash.update(std::fs::read(name)?); }
     Ok(hash.finalize().to_vec())
+}
+
+/// Whether the files that a tokenizer and a template need can be read; a host
+/// that is down can take the only copy with it.
+fn readable(root: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if ["config.json", "params.json", "generation_config", "tokenizer", "tekken", "chat_template", "encoding_"].iter()
+            .any(|start| name.starts_with(start)) && path.is_file() { std::fs::read(&path)?; }
+    }
+    Ok(())
 }
 
 struct Family<'a> {
@@ -243,7 +255,8 @@ const NO_GRAMMAR: &str = "no grammar for this schema";
 /// Parameters, the arguments that must arrive, and ones the grammar must refuse.
 struct Shape { parameters: Value, good: Vec<Value>, bad: Vec<Value> }
 
-fn shapes() -> Vec<Shape> {
+/// `narrows`: this family's grammar applies the keywords beside an `enum`.
+fn shapes(narrows: bool) -> Vec<Shape> {
     let object = |key: &str, schema: Value| json!({"type": "object", "properties": {key: schema}, "required": [key], "additionalProperties": false});
     let shape = |schema: Value, good: Vec<Value>, bad: Vec<Value>| Shape { parameters: object("k", schema),
         good: good.into_iter().map(|value| json!({"k": value})).collect(), bad: bad.into_iter().map(|value| json!({"k": value})).collect() };
@@ -272,6 +285,10 @@ fn shapes() -> Vec<Shape> {
         shape(json!({"anyOf": colors}), vec![json!("red"), json!("blue")], vec![json!("green")]),
         shape(json!({"oneOf": colors}), vec![json!("red"), json!("blue")], vec![json!("green")]),
         shape(json!({"anyOf": [{"enum": ["a", "b"]}, {"type": "string", "const": "c"}]}), vec![json!("b"), json!("c")], vec![json!("d")]),
+        // Keywords beside a list and unions inside unions narrow the text as well.
+        shape(json!({"type": "string", "enum": ["a", "long"], "maxLength": 1}), vec![json!("a")], if narrows { vec![json!("long")] } else { vec![] }),
+        shape(json!({"anyOf": [{"oneOf": colors}, {"type": "string", "pattern": "^a$"}]}), vec![], vec![json!("green")]),
+        shape(json!({"anyOf": [{"type": "string"}, {"anyOf": [{"const": true}, {"type": "integer"}]}]}), vec![], vec![json!(false)]),
         shape(json!({"type": "string", "minLength": 1}), vec![json!("a b")], vec![json!("")]),
         shape(json!({"type": "string", "pattern": "^a.*b$"}), vec![json!("a, b")], vec![json!("ba")]),
         shape(json!({"type": "string", "maxLength": 3}), vec![json!("a<b"), json!("")], vec![json!("abcd")]),
@@ -283,7 +300,7 @@ fn shapes() -> Vec<Shape> {
         shape(json!({"type": "string", "format": "uri"}), vec![json!("https://example.com/a?b=c")], vec![]),
         Shape { parameters: json!({"type": "object", "const": {"x": 1}}), good: vec![json!({"x": 1})], bad: vec![] },
     ];
-    for key in ["a\"b", "a&b", "a&amp;b", "a>b", "a b", "名"] {
+    for key in ["a\"b", "a&b", "a&amp;b", "a>b", "a b", "名", "", " x ", "x\t", "x\u{a0}"] {
         shapes.push(Shape { parameters: object(key, json!({"type": "string"})), good: vec![json!({key: "x"})], bad: vec![] });
     }
     // Markup in a value, whatever its schema, must not end the parameter or the call.
@@ -516,15 +533,16 @@ async fn qwen4_text_and_other_values_stay_apart() -> Result<()> {
 async fn forced_calls_come_back_as_written() -> Result<()> {
     let home = hf_home()?;
     let only = std::env::var("FORCED_CALLS_ONLY").ok();
-    let (mut seen, mut covered, mut failures) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+    let (mut seen, mut covered, mut failures, mut unreadable) = (BTreeSet::new(), BTreeSet::new(), Vec::new(), false);
     for (name, revision) in checkpoints()? {
-        if only.as_ref().is_some_and(|only| !name.contains(only.as_str())) { continue; }
+        if only.as_ref().is_some_and(|only| !only.split(',').any(|part| name.contains(part))) { continue; }
         let snapshots = home.join(format!("hub/models--{}/snapshots", name.replace('/', "--")));
         let root = match revision {
             Some(revision) => Some(snapshots.join(revision)).filter(|root| root.exists()),
             None => std::fs::read_dir(&snapshots).ok().and_then(|mut entries| entries.next()?.ok()).map(|e| e.path()),
         };
         let Some(root) = root else { println!("{name}: not installed, skipped"); continue };
+        if let Err(error) = readable(&root) { println!("{name}: {error}, skipped"); unreadable = true; continue; }
         let config = ["config.json", "params.json"].iter().find_map(|file| std::fs::read(root.join(file)).ok()).context("no config")?;
         let config: Value = serde_json::from_slice(&config)?;
         let model_type = config["model_type"].as_str().unwrap_or("nemochonk");
@@ -576,9 +594,14 @@ async fn forced_calls_come_back_as_written() -> Result<()> {
                 Err(error) => failures.push(format!("{name}, {}, changes: {error:#}", mode.label)),
             }
         }
+        for tool in ["", " pick", "pick\t"] {
+            let mut body = offered[0].body.clone();
+            body["tools"] = json!([{"type": "function", "function": {"name": tool, "parameters": {"type": "object"}}}]);
+            if family.send(&body, None).await.is_ok() { failures.push(format!("{name}: a tool may be named {tool:?}")); }
+        }
         for mode in offered.iter().filter(|mode| mode.body["tool_choice"] == "required" && !mode.reasoning.is_empty()) {
             let strict = mode.body["tools"][0]["function"]["strict"] == true;
-            for Shape { parameters, good, bad } in shapes() {
+            for Shape { parameters, good, bad } in shapes(json_text) {
                 // Without `strict` a constant root or an odd parameter name is not part of the grammar.
                 if !strict && parameters["properties"].get("k").is_none() { continue; }
                 let mut body = mode.body.clone();
@@ -591,16 +614,19 @@ async fn forced_calls_come_back_as_written() -> Result<()> {
                     let refused = line.contains(NO_GRAMMAR) || line.contains("the grammar refuses") || line.contains("refused:");
                     if !wanted {
                         // Without `strict` only Qwen4's grammar knows the schema; Hy4's knows an argument's form, not its values.
-                        if !refused && (strict || json_text) && !values_unknown { failures.push(line); }
+                        // Read as another value, such as the text "false", it is one the schema admits.
+                        if !refused && !line.contains("arrives as") && (strict || json_text) && !values_unknown { failures.push(line); }
                         continue;
                     }
                     if result.is_ok() { continue; }
                     let value = &arguments["k"];
                     // DeepSeek's grammar escapes blanks and quotes in a name, which its parser reads back.
                     let escaped_name = escapes_names && refused && parameters["properties"].as_object()
-                        .is_some_and(|names| names.keys().any(|name| name.contains([' ', '"'])));
+                        .is_some_and(|names| names.keys().any(|name| name.contains([' ', '"', '\t'])));
                     let hard = hard_texts().iter().any(|text| *value == *text || *value == json!([text]));
-                    let allowed = line.contains(NO_GRAMMAR) || (hard && (refused || line.contains("comes back as"))) || arguments.to_string().contains("<|")
+                    // An odd parameter name may refuse the request as well.
+                    let odd_name = parameters["properties"].get("k").is_none();
+                    let allowed = line.contains(NO_GRAMMAR) || (odd_name && line.contains("refused:")) || (hard && (refused || line.contains("comes back as"))) || arguments.to_string().contains("<|")
                         || escaped_name || (json_text && value.as_str().is_some_and(|text| text.starts_with('"')))
                         // Qwen4's grammar keeps text with a complex pattern or a format in quotes.
                         || (json_text && refused && ["pattern", "format"].iter().any(|key| parameters["properties"]["k"].get(key).is_some()))
@@ -619,9 +645,11 @@ async fn forced_calls_come_back_as_written() -> Result<()> {
             }
         }
         println!("{}: {} failures", family.name, failures.len() - before);
+        for failure in &failures[before..] { println!("  FAILED {failure}"); }
     }
     let missing: Vec<_> = ENCODINGS.iter().filter(|name| !covered.contains(*name)).collect();
-    ensure!(only.is_some() || missing.is_empty(), "no installed checkpoint for {missing:?}");
+    if !missing.is_empty() { println!("not checked: {missing:?}"); }
     ensure!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+    ensure!(only.is_some() || unreadable || missing.is_empty(), "no installed checkpoint for {missing:?}");
     Ok(())
 }

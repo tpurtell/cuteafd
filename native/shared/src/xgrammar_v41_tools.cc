@@ -510,6 +510,7 @@ std::string V41ToolCallingConverter::GenerateRef(const RefSpec& spec, const std:
 std::string V41ToolCallingConverter::FormatProperty(const std::string& key, const std::string& value,
     const std::string& name, int64_t index) {
   if (level_ != 1) return JSONSchemaConverter::FormatProperty(key, value, name, index);
+  if (key.empty()) throw std::invalid_argument("a parameter name is empty");
   return Literal("<｜DSML｜" + space_ + "parameter name=" + Key(key) + " string=\"") + " " +
       value + " " + Literal(end_);
 }

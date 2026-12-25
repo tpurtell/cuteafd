@@ -167,6 +167,7 @@ std::string MuseToolCallingConverter::GenerateEnum(const EnumSpec& spec, const s
 std::string MuseToolCallingConverter::FormatProperty(const std::string& key, const std::string& value,
     const std::string& name, int64_t index) {
   if (level_ != 1) return JSONSchemaConverter::FormatProperty(key, value, name, index);
+  if (key.empty()) throw std::invalid_argument("a parameter name is empty");
   return Literal(kOpen + Attribute(key) + kNameEnd) + " (" + value + ") " + Literal(kEnd + "\n");
 }
 std::string MuseToolCallingConverter::FormatOtherProperty(const std::string& key, const std::string& value,
