@@ -1046,20 +1046,29 @@ struct RoundTrip {
 
 /// The token limit explains a difference only where the reply ends: its last tokens may merge differently, and
 /// the template closes or drops what was open. Where this many tokens in a row come back later, the reply goes on.
-/// Of the prompt, only the opening of the new answer may differ: fewer than this many tokens at its end.
+/// Fewer than this many tokens at the prompt's end also count as the opening of the new answer.
 const GOES_ON: usize = 8;
 
 impl RoundTrip {
     /// The last token of a reply is never run, so no cache holds it. Unless the token limit `cut` the
     /// reply, that is a stop token, and a template may end the turn with another one. `parts` is set for
     /// a reply whose reasoning a template may leave out.
+    ///
+    /// Decided in this order:
+    /// 1. `Changed`: the prompt differs before the opening of the new answer, whatever follows.
+    /// 2. The whole reply is back: `Reopened` behind another opening, else `Uncached` or `Same`.
+    /// 3. The whole answer is back without its reasoning: `Uncached` or `Unreasoned`.
+    /// 4. `Cut`: the limit cut the reply, and it differs only at its end.
+    /// 5. `Unjudged`: the answer was not found, or more than reasoning and markers is missing before it.
+    /// 6. `Changed`: everything else.
     fn judge(first: &ProbeRecord, next: &ProbeRecord, cut: bool, caching: bool, parts: Option<Result<Parts>>) -> Self {
         let common = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
         let (prompt, reply) = (&first.prompt_ids[..], &first.generated[..]);
         let prompt_same = common(prompt, &next.prompt_ids);
-        let reply_same = common(reply, &next.prompt_ids[prompt_same..]);
+        let prompt_changed = prompt.len() - prompt_same >= GOES_ON;
+        let reply_same = if prompt_changed { 0 } else { common(reply, &next.prompt_ids[prompt_same..]) };
         let needed = if cut { reply.len() } else { reply.len().saturating_sub(1) };
-        let ended = |wrote: &[u32], rendered: &[u32]| cut && prompt.len() - prompt_same < GOES_ON
+        let ended = |wrote: &[u32], rendered: &[u32]| cut
             && !wrote.windows(GOES_ON).any(|run| rendered.windows(GOES_ON).any(|other| run == other));
         // All of the reasoning may be missing, and the markers around it, but nothing of the visible answer.
         let turn = [prompt, reply].concat();
@@ -1081,7 +1090,7 @@ impl RoundTrip {
             Some(Ok(Returned::Unjudged)) => Some("more than the reasoning and known markers is missing before the answer".into()),
             _ => None,
         };
-        let returned = if reply_same > 0 && reply_same >= needed {
+        let returned = if prompt_changed { Returned::Changed } else if reply_same > 0 && reply_same >= needed {
             if prompt_same < prompt.len() { Returned::Reopened }
             else if caching && next.cached_tokens + 1 < prompt.len() + reply.len() { Returned::Uncached }
             else { Returned::Same }
@@ -2192,29 +2201,46 @@ mod tests {
     }
 
     #[test]
-    fn template_excuses_no_early_prompt_change_by_a_cut() {
-        use Returned::{Changed, Cut};
+    fn template_fails_every_early_prompt_change() {
+        use Returned::{Changed, Cut, Reopened, Unreasoned};
         // The prompt ends with the opening of the new answer, 302 303; its third token comes back differently.
         let prompt: Vec<u32> = (1..=20).chain(OPEN).collect();
         let early = [&prompt[..2], &[90], &prompt[3..]].concat();
-        let (long, short) = ((30..60).collect::<Vec<u32>>(), vec![30, 31, 32]);
-        let judge = |reply: &[u32], next: &[&[u32]], parts: Option<Result<Parts>>| {
+        let judge = |cut: bool, reply: &[u32], next: &[&[u32]], parts: Option<Result<Parts>>| {
             let first = ProbeRecord { prompt_ids: prompt.clone(), generated: reply.into(), ..ProbeRecord::default() };
-            RoundTrip::judge(&first, &ProbeRecord { prompt_ids: next.concat(), ..ProbeRecord::default() }, true, true, parts).returned
+            RoundTrip::judge(&first, &ProbeRecord { prompt_ids: next.concat(), ..ProbeRecord::default() }, cut, false, parts)
         };
-        for reply in [&long, &short] {
-            // The reply comes back in full, without its last token, or not at all.
-            for back in [&reply[..], &reply[..reply.len() - 1], &[]] {
-                assert_eq!(judge(reply, &[&early, back, &[END, 5]], None), Changed, "{back:?}");
+        let (long, short) = ((30..60).collect::<Vec<u32>>(), vec![30, 31, 32]);
+        for text in [&long, &short] {
+            for cut in [false, true] {
+                let reply = [&text[..], if cut { &[] } else { &[END] }].concat();
+                // The reply comes back in full, without its last token, or not at all; the prompt changed or mostly gone.
+                for back in [&text[..], &text[..text.len() - 1], &[]] {
+                    for before in [&early[..], &prompt[..2]] {
+                        let trip = judge(cut, &reply, &[before, back, &[END, 5]], None);
+                        assert_eq!(trip.returned, Changed, "cut {cut}, {before:?}, {back:?}");
+                        assert!(trip.describe().contains("the prompt before the reply differs from token 2 of"), "{}", trip.describe());
+                    }
+                }
+                // The opening of the new answer is the prompt's last seven tokens at most.
+                for (kept, returned) in [(14, Changed), (15, Reopened), (20, Reopened)] {
+                    assert_eq!(judge(cut, &reply, &[&prompt[..kept], text, &[END, 5]], None).returned, returned, "cut {cut}, {kept}");
+                }
             }
-            // Only the opening is left out, with the unfinished reasoning.
-            assert_eq!(judge(reply, &[&prompt[..20], &[END, 5]], None), Cut);
+            // The opening is left out with the unfinished reasoning.
+            assert_eq!(judge(true, text, &[&prompt[..20], &[END, 5]], None).returned, Cut);
         }
-        // Most of the prompt is gone, not only the reasoning (7) before a cut answer.
-        let reply = [7, 303, 30, 31, 32];
-        for (kept, returned) in [(2, Changed), (20, Cut)] {
-            let parts = parts(&reply, "w7", "w30 w31 w32");
-            assert_eq!(judge(&reply, &[&prompt[..kept], &[303, 30, 31, END, 5]], Some(parts)), returned, "{kept}");
+        // The template leaves out the reasoning (7); the answer comes back in full or without its last token.
+        for (cut, reply) in [(false, &[7, 303, 30, 31, 32, END][..]), (true, &[7, 303, 30, 31, 32])] {
+            for (answer, kept) in [(&[30, 31, 32][..], Unreasoned), (&[30, 31], if cut { Cut } else { Changed })] {
+                for (before, returned) in [(&early[..], Changed), (&prompt[..2], Changed), (&prompt[..20], kept)] {
+                    let next = [before, &[303], answer, &[END, 5]];
+                    let trip = judge(cut, reply, &next, Some(parts(reply, "w7", "w30 w31 w32")));
+                    assert_eq!(trip.returned, returned, "cut {cut}, {next:?}");
+                    // Also where the answer cannot be found.
+                    if before.len() != 20 { assert_eq!(judge(cut, reply, &next, Some(parts(reply, "w7", "other"))).returned, Changed); }
+                }
+            }
         }
     }
 
