@@ -84,9 +84,9 @@ fn the_built_programs_pass_the_checks_before_a_mount() -> Result<()> {
     let catalog = Catalog::open(&view)?;
     let recipe = tempfile::tempdir()?;
     let planned = testing::write_programs(recipe.path(), catalog.routed_programs(&view)?, &[1, 2], &[]);
-    for cards in [1usize, 2] {
+    for (cards, decode_rows) in [(1usize, 64usize), (1, 128), (2, 64), (2, 128)] {
         let open = |programs| RoutedBank::open(&view, &catalog, &RoutedRequest { programs, cards, sparks: 0, rows: 4096,
-            decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO });
+            decode_rows, prefill: Request::Auto, decode: fitq_decode::Request::AUTO });
         let bank = open(&programs)?;
         assert_eq!(bank.card_workspace()?, open(&planned)?.card_workspace()?, "{cards} cards");
         let devices: Vec<i32> = (0..cards as i32).collect();
