@@ -858,6 +858,9 @@ pub fn snapshots() -> Vec<Snapshot> {
 struct GrowthObserver {
     baseline: Option<u64>,
     high_water: Option<u64>,
+    // Growth preceding a peer upload belongs to outstanding local tickets.
+    // Keep the physical peak intact even if usage dips before settlement.
+    pending_local_growth: u64,
     level: Option<u64>,
     last_sample: Option<super::observer::PhysicalSample>,
 }
@@ -865,6 +868,11 @@ impl GrowthObserver {
     /// Returns `(high-water growth, current level)`; the first sample seeds
     /// both from the attach residual and reports no growth.
     fn observe(&mut self, free: u64, total: u64, tracked: u64, rounding: u64, unclaimed: u64) -> (u64, u64) {
+        let (growth, level) = self.sample_growth(free, total, tracked, rounding, unclaimed);
+        (growth.saturating_add(std::mem::take(&mut self.pending_local_growth)), level)
+    }
+
+    fn sample_growth(&mut self, free: u64, total: u64, tracked: u64, rounding: u64, unclaimed: u64) -> (u64, u64) {
         let sample = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
         let residual = sample.untracked;
         let baseline = *self.baseline.get_or_insert(residual);
@@ -884,6 +892,7 @@ impl GrowthObserver {
         let sample = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
         self.baseline = Some(sample.untracked);
         self.high_water = Some(sample.untracked);
+        self.pending_local_growth = 0;
         self.level = Some(0);
         self.last_sample = Some(sample);
         sample
@@ -1411,11 +1420,15 @@ impl DeviceCache {
         (free, total, tracked, rounding, unclaimed): (u64, u64, u64, u64, u64)) {
         let delta = untracked(free, total, tracked, rounding, unclaimed).saturating_sub(before);
         if delta == 0 { return }
-        let (growth, level) = self.observer.observe(free, total, tracked, rounding, unclaimed);
+        let (growth, level) = self.observer.sample_growth(free, total, tracked, rounding, unclaimed);
         self.level = Some(level);
         self.sample_physical(free, tracked);
         // Exclude both earlier unrelated growth and reuse below a prior peak.
         let bytes = growth.min(delta);
+        if self.unmeasured {
+            // Only a normal settlement may consume a local capture's share.
+            self.observer.pending_local_growth = self.observer.pending_local_growth.saturating_add(growth - bytes);
+        }
         if bytes > 0 {
             self.account_growth(bytes, None);
             tracing::info!(target: "cuteafd::memory", device = self.device, bytes, "spanning graph peer upload");
@@ -2651,7 +2664,7 @@ impl DeviceCache {
         // Exclude eager first-touch since the last observation, but never swallow
         // growth from another capture in the same unobserved batch.
         let (free, total, tracked, rounding, unclaimed) = sample()?;
-        let (_, level) = self.observer.observe(free, total, tracked, rounding, unclaimed);
+        let (_, level) = self.observer.sample_growth(free, total, tracked, rounding, unclaimed);
         self.level = Some(level);
         self.sample_physical(free, tracked);
         self.captured_since_observation = true;
@@ -7039,6 +7052,27 @@ mod observer_tests {
         assert_eq!(cache.charged, 10, "tracked growth");
         cache.charge_peer_upload(130, (815, 1000, 30, 15, 5));
         assert_eq!(cache.charged, 15);
+    }
+
+    #[test]
+    fn peer_upload_preserves_pending_local_capture_growth_until_settlement() {
+        let mut cache = test_cache(-8813, 64 << 20);
+        cache.observer.observe(900, 1000, 0, 0, 0);
+        cache.event_completion = true;
+        let Miss::Capture(id) = cache.miss(key(1), site(Preference::Capture), None, false) else { panic!() };
+        assert!(cache.completed_capture(id));
+        // 20 B already grown by the local capture, then 10 B on upload.
+        cache.charge_peer_upload(120, (870, 1000, 0, 0, 0));
+        assert_eq!(cache.charged, 10);
+        // Returning to the peak must not spend the pending 20 B twice.
+        cache.charge_peer_upload(110, (870, 1000, 0, 0, 0));
+        assert_eq!(cache.charged, 10);
+        assert!(cache.records[&id].pending_capture);
+        let growth = cache.observer.observe(865, 1000, 0, 0, 0).0;
+        cache.measured_capture(growth);
+        assert_eq!(cache.records[&id].stats.capture_bytes, Some(25));
+        assert_eq!(cache.charged, 35);
+        assert_eq!(cache.observer.observe(865, 1000, 0, 0, 0).0, 0);
     }
 
     #[test]
