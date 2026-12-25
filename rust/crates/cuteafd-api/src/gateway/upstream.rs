@@ -198,7 +198,8 @@ pub(crate) fn http_error(status: u16) -> GatewayError {
 }
 /// Whether a `Retry-After` value is one of its two forms: seconds or an HTTP date.
 fn retry_after(value: &reqwest::header::HeaderValue) -> bool {
-    value.to_str().is_ok_and(|value| value.parse::<u32>().is_ok() || httpdate::parse_http_date(value).is_ok())
+    value.to_str().is_ok_and(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+        || httpdate::parse_http_date(value).is_ok())
 }
 pub(crate) fn number(value: &Value, key: &str) -> Option<u32> {
     value[key].as_u64().and_then(|n| u32::try_from(n).ok())

@@ -406,14 +406,6 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     }
     answer_server_calls(&mut messages, &server_calls);
     if systems == SystemPlacement::FirstOnly { messages = first_system_only(messages); }
-    // A forced choice needs a tool to force, as on /v1/chat/completions.
-    match &turn.tool_choice {
-        ToolChoice::Required if turn.tools.is_empty() =>
-            return Err(GatewayError::invalid("required tool_choice needs at least one tool").with_param("tool_choice")),
-        ToolChoice::Named { name } if !turn.tools.iter().any(|t| &t.name == name) =>
-            return Err(GatewayError::invalid(format!("tool_choice: no tool named '{name}' was specified")).with_param("tool_choice")),
-        _ => {}
-    }
     let mut body = json!({"model": profile.id, "messages": messages, "stream": true,
         "stream_options": {"include_usage": true}});
     if !turn.tools.is_empty() && turn.tool_choice != ToolChoice::None {

@@ -279,8 +279,8 @@ pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json:
         if job.probe.as_ref().is_some_and(|p| p.spec.prompt_ids.is_some() && !images.is_empty()) {
             let probe = job.probe.as_ref().unwrap();
             probe.spec.validate_media_geometry(cuteafd_loader_io::media::ImageFamily::Qwen.token_geometry())?;
-            anyhow::ensure!(probe.spec.media.len() == images.len() && tokens.len() <= max_context,
-                "expanded probe media count/context differs");
+            cuteafd_core::PromptTooLong::check(tokens.len(), max_context, "expanded probe media prompt exceeds context limit")?;
+            anyhow::ensure!(probe.spec.media.len() == images.len(), "expanded probe media count differs");
             anyhow::ensure!(tokens.iter().all(|&id| id < expander.vocabulary), "probe token outside vocabulary");
             let mut spans = Vec::with_capacity(images.len());
             for (span, image) in probe.spec.media.iter().zip(&images) {
@@ -1019,6 +1019,11 @@ mod tests {
         assert_eq!(prompt.tokens, tokens);
         assert_eq!(record.media[0].fixture, span.fixture);
         assert!(record.media[0].image_url.is_none());
+        let mut job = request(vec![image()]);
+        job.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(tokens.clone()), media: vec![span.clone()], ..Default::default() }));
+        let Err(long) = prepare(job, tokens.clone(), &config(), 32, 2, 7) else { panic!("8 tokens in 7 rows") };
+        let long = long.downcast_ref::<cuteafd_core::PromptTooLong>().unwrap();
+        assert_eq!((long.tokens, long.maximum), (8, 6));
         let mut wrong = span.clone(); wrong.key = "08".repeat(32); assert!(run(wrong, tokens.clone()).is_err());
         let mut wrong = span.clone(); wrong.grid = [1, 2, 8]; assert!(run(wrong, tokens.clone()).is_err());
         let mut wrong = tokens.clone(); wrong[3] = 1; assert!(run(span.clone(), wrong).is_err());

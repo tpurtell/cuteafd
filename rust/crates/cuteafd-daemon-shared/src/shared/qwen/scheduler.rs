@@ -351,6 +351,14 @@ impl<P: Placement, D> Active<'_, P, D> {
         crate::shared::serve::retire_first(emitted, &self.job.events, &mut self.ticket, self.generated, requests, generated_total)
     }
 
+    /// Keep the model's own split of its reply for the next prompt.
+    fn keep_reply(&self, tokenizer: &cuteafd_loader_io::LoadedTokenizer) -> Result<()> {
+        let (prompt, reply) = self.history.split_at(self.history.len() - self.generated);
+        if self.placement.spans().is_empty() { return tokenizer.keep_reply(prompt, reply); }
+        // The history holds expanded media; the next prompt is encoded before its expansion.
+        tokenizer.keep_reply(&self.job.encode_prompt(tokenizer)?, reply)
+    }
+
     /// Streams each selected token once in the family's output representation;
     /// returns true when the request is finished.
     fn emit(&mut self, token: u32) -> Result<bool> {
@@ -1800,6 +1808,9 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     After::from_logits(row, true)) {
                     tracing::warn!("turn snapshot not retained: {error:#}");
                 }
+                if let Err(error) = request.keep_reply(&tokenizer) {
+                    tracing::warn!("reply tokens not kept: {error:#}");
+                }
             }
             release(&family, &mut cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
         }
@@ -2573,13 +2584,13 @@ mod loop_abort_tests {
     }
 
     #[derive(Clone, Default)]
-    struct TestPlacement { len: usize }
+    struct TestPlacement { len: usize, spans: Vec<cuteafd_core::MediaSpan> }
     impl Placement for TestPlacement {
         fn len(&self) -> usize { self.len }
         fn set_len(&mut self, len: usize) { self.len = len; }
         fn units(&self) -> &[u32] { &[] }
         fn slot(&self) -> i32 { 0 }
-        fn spans(&self) -> &[cuteafd_core::MediaSpan] { &[] }
+        fn spans(&self) -> &[cuteafd_core::MediaSpan] { &self.spans }
     }
 
     #[derive(Default)]
@@ -2639,6 +2650,28 @@ mod loop_abort_tests {
 
     fn disabled() -> crate::shared::loop_abort::LoopAbortConfig {
         crate::shared::loop_abort::LoopAbortConfig { run: 0, copies: 8, fast_span: 0, fast_copies: 8 }
+    }
+
+    #[test]
+    fn a_reply_after_an_image_is_found_by_the_next_prompt() {
+        let dir = byte_tokenizer();
+        let path = dir.path().join("tokenizer.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["added_tokens"] = [(256, "<image>"), (257, "<turn>")].map(|(id, content)| serde_json::json!({"id": id,
+            "content": content, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true})).into();
+        std::fs::write(&path, json.to_string()).unwrap();
+        let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+        // The prompt holds one image token, the history the three rows it became.
+        let (mut request, _receive) = active(&dir, 16, disabled());
+        request.job.prompt = "<image>?<turn>".into();
+        request.history = [&[256, 256, 256, u32::from(b'?'), 257], &b"one".map(u32::from)[..]].concat();
+        request.generated = 3;
+        request.placement.spans = vec![cuteafd_core::MediaSpan { start: 0, len: 3, key: cuteafd_core::ImageKey([1; 32]).into() }];
+        let next = || tokenizer.encode_prompt("<image>?<turn>one<turn>", &[]).unwrap();
+        let written = [&[256, u32::from(b'?'), 257], &b"one".map(u32::from)[..], &[257]].concat();
+        assert_ne!(next(), written, "the tokenizer splits this reply its own way");
+        request.keep_reply(&tokenizer).unwrap();
+        assert_eq!(next(), written);
     }
 
     #[test]

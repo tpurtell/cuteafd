@@ -232,11 +232,14 @@ pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json:
         let expander = if config.get("vision_config").is_some() { SpanExpander::from_config(config, vocabulary as u32)? }
             else { SpanExpander::from_audio_config(config, vocabulary as u32)? };
         let images = job.media.iter().map(|image| image.as_ref().clone()).collect::<Vec<_>>();
+        if job.probe.as_ref().is_some_and(|p| p.spec.prompt_ids.is_some()) {
+            cuteafd_core::PromptTooLong::check(tokens.len(), max_context, "expanded probe media prompt exceeds context limit")?;
+        }
         if job.probe.as_ref().is_some_and(|p| !p.spec.audio.is_empty()) {
             let probe = job.probe.as_ref().unwrap();
             probe.spec.validate_audio()?;
-            anyhow::ensure!(images.is_empty() && probe.spec.audio.len() == job.audio.len() && tokens.len() <= max_context,
-                "expanded audio probe count/context differs");
+            anyhow::ensure!(images.is_empty() && probe.spec.audio.len() == job.audio.len(),
+                "expanded audio probe count differs");
             anyhow::ensure!(tokens.iter().all(|&id| id < expander.vocabulary), "probe token outside vocabulary");
             let marker = |name| config.get(name).and_then(serde_json::Value::as_u64)
                 .and_then(|id| u32::try_from(id).ok()).context("audio probe marker missing");
@@ -258,8 +261,7 @@ pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json:
         } else if job.probe.as_ref().is_some_and(|p| p.spec.prompt_ids.is_some() && !images.is_empty()) {
             let probe = job.probe.as_ref().unwrap();
             probe.spec.validate_media_geometry(cuteafd_loader_io::media::ImageFamily::Mimo.token_geometry())?;
-            anyhow::ensure!(probe.spec.media.len() == images.len() && tokens.len() <= max_context,
-                "expanded probe media count/context differs");
+            anyhow::ensure!(probe.spec.media.len() == images.len(), "expanded probe media count differs");
             anyhow::ensure!(tokens.iter().all(|&id| id < expander.vocabulary), "probe token outside vocabulary");
             let mut spans = Vec::with_capacity(images.len());
             for (span, image) in probe.spec.media.iter().zip(&images) {
@@ -663,6 +665,20 @@ mod tests {
             spec.prompt_ids = Some(prompt.tokens.clone()); prompt.job.probe = Some(Probe::new(spec));
             let cfg = serde_json::json!({"audio_start_token_id":7,"audio_token_id":8,"audio_end_token_id":9});
             assert!(prepare(prompt.job, prompt.tokens, &cfg, 32, 2, 32).is_err(), "{mutation}");
+        }
+    }
+    #[test]
+    fn a_probe_longer_than_the_context_names_its_length_and_the_maximum() {
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        let (audio, _, _) = audio_feature_request();
+        let audio_config = serde_json::json!({"audio_start_token_id":7,"audio_token_id":8,"audio_end_token_id":9});
+        let mut images = request(vec![image()]);
+        images.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![1; 6]), ..Default::default() }));
+        for (job, tokens, config) in [(audio.job, audio.tokens, audio_config), (images, vec![1; 6], config())] {
+            let tokens_len = tokens.len();
+            let Err(error) = prepare(job, tokens, &config, 32, 2, 5) else { panic!("{tokens_len} tokens") };
+            let long = error.downcast_ref::<cuteafd_core::PromptTooLong>().unwrap();
+            assert_eq!((long.tokens, long.maximum), (tokens_len, 4));
         }
     }
     #[test]

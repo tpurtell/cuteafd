@@ -52,8 +52,6 @@ struct Call {
     name: String,
     /// The call's text from `[TOOL_CALLS]`, content again if the call is lost.
     text: String,
-    /// Whitespace held before `[TOOL_CALLS]`, kept with a lost call's text.
-    before: String,
     /// The assembled arguments object (streaming only).
     arguments: String,
     /// Incremental brace/string scanner over the arguments object.
@@ -101,8 +99,6 @@ pub struct MistralOutputParser {
     pending: String,
     call: Option<Call>,
     calls: usize,
-    content_started: bool,
-    held_whitespace: String,
     stop: Option<GlmStop>,
     /// Emit tool-call argument deltas as they arrive instead of holding the
     /// whole call until it closes.
@@ -124,7 +120,7 @@ impl MistralOutputParser {
     pub fn with_stream_args(mut options: MistralParserOptions, stream_args: bool) -> Self {
         options.stop_sequences.retain(|sequence| !sequence.is_empty());
         Self { options, mode: Mode::Content, pending: String::new(), call: None, calls: 0,
-            content_started: false, held_whitespace: String::new(), stop: None,
+            stop: None,
             stream_args: ArgStream::new(stream_args), streamed: false,
             stop_suppressed: false, saw_suppressed_stop: false }
     }
@@ -201,8 +197,7 @@ impl MistralOutputParser {
             Marker::ThinkOpen => self.mode = Mode::Reasoning,
             Marker::ThinkClose => self.mode = Mode::Content,
             Marker::Call => {
-                let before = std::mem::take(&mut self.held_whitespace);
-                self.call = Some(Call { text: TOOL_CALLS.into(), before, ..Call::default() });
+                self.call = Some(Call { text: TOOL_CALLS.into(), ..Call::default() });
                 self.mode = Mode::Name;
             }
             Marker::Stop => {
@@ -365,8 +360,7 @@ impl MistralOutputParser {
             tracing::warn!(reason, text = %excerpt(&call.text), "Mistral tool call streamed, then found unreadable");
         } else {
             tracing::warn!(reason, "malformed Mistral tool call returned as content");
-            self.held_whitespace = call.before;
-            if self.calls == 0 { self.emit_content(&call.text, out); }
+            if self.calls == 0 { out.push(OutputChunk::Raw { content: call.text }); }
         }
         self.mode = Mode::Content;
     }
@@ -374,7 +368,6 @@ impl MistralOutputParser {
     fn halt(&mut self, reason: GlmStop) {
         self.stop = Some(reason);
         self.pending.clear();
-        self.held_whitespace.clear();
         self.call = None;
         self.mode = Mode::Done;
     }
@@ -385,22 +378,8 @@ impl MistralOutputParser {
             out.push(OutputChunk::Reasoning { content: text });
             return;
         }
-        if self.calls == 0 { self.emit_content(&text, out); }
-    }
-
-    /// Visible content: leading whitespace is dropped, trailing whitespace
-    /// waits for more content.
-    fn emit_content(&mut self, text: &str, out: &mut Vec<OutputChunk>) {
-        let text = if self.content_started { text } else { text.trim_start() };
-        if text.is_empty() { return; }
-        self.content_started = true;
-        let body = text.trim_end();
-        let trailing = &text[body.len()..];
-        if !body.is_empty() {
-            let content = std::mem::take(&mut self.held_whitespace) + body;
-            out.push(OutputChunk::Raw { content });
-        }
-        self.held_whitespace.push_str(trailing);
+        // The template renders content as it is: its outer whitespace goes out too.
+        if self.calls == 0 { out.push(OutputChunk::Raw { content: text }); }
     }
 }
 
@@ -428,7 +407,6 @@ impl TextParser for MistralOutputParser {
             while self.step(true, &mut out) {}
             self.mode = Mode::Done;
         }
-        self.held_whitespace.clear();
         out
     }
 

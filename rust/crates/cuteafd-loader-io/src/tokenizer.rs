@@ -217,18 +217,50 @@ impl LoadedTokenizer {
     /// before keeps its ids (module `pieces`): a repeated or growing long prompt encodes only
     /// what is new.
     pub fn encode_ids(&self, text: &str) -> Result<Vec<u32>> {
-        let whole = |text: &str| -> Result<Vec<u32>> {
-            Ok(self
-                .tokenizer
-                .encode_fast(text, false)
-                .map_err(|err| PromptEncodingError(err.to_string()))?
-                .get_ids()
-                .to_vec())
-        };
+        let mut ids = Vec::new();
         match &self.pieces {
-            Some(pieces) if text.len() >= pieces::LONG_TEXT => pieces.encode(&self.kept, text, whole),
-            _ => whole(text),
+            Some(pieces) if text.len() >= pieces::LONG_TEXT =>
+                pieces.encode(&self.kept, text, None, |piece| self.encode_whole(piece), &mut ids)?,
+            _ => ids = self.encode_whole(text)?,
         }
+        Ok(ids)
+    }
+
+    fn encode_whole(&self, text: &str) -> Result<Vec<u32>> {
+        Ok(self
+            .tokenizer
+            .encode_fast(text, false)
+            .map_err(|err| PromptEncodingError(err.to_string()))?
+            .get_ids()
+            .to_vec())
+    }
+
+    /// Keep the tokens the model wrote after `prompt` (as [`Self::encode_prompt`] returned it)
+    /// where it split a text differently than the tokenizer does: Hy4 often writes `.` and a
+    /// paragraph break as two tokens, the tokenizer as one. [`Self::encode_prompt`] repeats the
+    /// model's split, so that the next turn matches the cached rows.
+    pub fn keep_reply(&self, prompt: &[u32], reply: &[u32]) -> Result<()> {
+        // Only a byte-level decoder returns the exact text of a few tokens.
+        let (Some(pieces), Some(tokenizers::DecoderWrapper::ByteLevel(_))) = (&self.pieces, self.tokenizer.get_decoder())
+            else { return Ok(()) };
+        // The reply's first piece may start in the prompt.
+        let mut start = prompt.iter().rposition(|&id| pieces.splits(id)).map_or(0, |at| at + 1);
+        let tokens = [prompt, reply].concat();
+        let mut before = pieces::Before::default();
+        for piece in tokens[start..].split(|&id| pieces.splits(id)) {
+            let text = self.tokenizer.decode(piece, false)
+                .map_err(|error| anyhow::anyhow!("decoding a reply: {error}"))?;
+            let end = start + piece.len();
+            // Not what the prompt alone holds, no control token the split leaves in a piece (a
+            // literal text may spell it), and no replacement character, which may stand for
+            // bytes of a character the reply never finished.
+            if end > prompt.len() && !piece.iter().any(|&id| pieces.normalized(id))
+                && !text.contains(char::REPLACEMENT_CHARACTER) && self.encode_whole(&text)? != piece {
+                self.kept.keep_reply(&mut before, &tokens[..start], &text, piece);
+            }
+            start = end + 1;
+        }
+        Ok(())
     }
 
     /// Tokenize one checkpoint encoder data segment; an added-token spelling is ordinary text here.
@@ -270,23 +302,27 @@ impl LoadedTokenizer {
     /// it still recognizes added tokens, including GLM's non-special image token.
     /// Long literal runs keep their ids in the shared LRU cache under a distinct
     /// literal key so repeated or growing isolated prompts reuse cached runs
-    /// without colliding with normal-piece lookups.
+    /// without colliding with normal-piece lookups. What the model wrote earlier in this
+    /// conversation keeps the model's own tokens ([`Self::keep_reply`]).
     pub fn encode_prompt(&self, text: &str, literals: &[std::ops::Range<usize>]) -> Result<Vec<u32>> {
-        if literals.is_empty() { return self.encode_ids(text); }
         let mut ids = Vec::new();
+        let mut before = pieces::Before::default();
+        let rendered = |text: &str, before: &mut pieces::Before, ids: &mut Vec<u32>| {
+            match &self.pieces {
+                Some(pieces) => pieces.encode(&self.kept, text, Some(before), |piece| self.encode_whole(piece), ids),
+                None => { ids.extend(self.encode_whole(text)?); Ok(()) }
+            }
+        };
         let mut end = 0;
         for span in literals {
             anyhow::ensure!(span.start >= end && span.end >= span.start && text.get(span.clone()).is_some(),
                 "invalid literal prompt span");
-            if span.start > end {
-                ids.extend(self.encode_ids(&text[end..span.start])?);
-            }
-            self.encode_literal_into(&text[span.clone()], &mut ids)?;
+            rendered(&text[end..span.start], &mut before, &mut ids)?;
+            let literal = &text[span.clone()];
+            if !self.kept.reply(&mut before, literal, &mut ids) { self.encode_literal_into(literal, &mut ids)?; }
             end = span.end;
         }
-        if end < text.len() {
-            ids.extend(self.encode_ids(&text[end..])?);
-        }
+        rendered(&text[end..], &mut before, &mut ids)?;
         Ok(ids)
     }
 

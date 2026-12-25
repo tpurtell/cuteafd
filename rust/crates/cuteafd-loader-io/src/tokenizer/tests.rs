@@ -308,6 +308,110 @@ fn a_growing_conversation_encodes_only_its_new_pieces() {
 }
 
 #[test]
+fn the_next_prompt_repeats_the_tokens_the_model_wrote() {
+    let dir = bpe_tokenizer(false);
+    let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    // The tokenizer joins `the` and `123`; the model wrote one token per byte, control tokens aside.
+    let written = |text: &str| -> Vec<u32> { text.bytes().map(u32::from).collect() };
+    let control = |token: &str| tokenizer.encode_ids(token).unwrap();
+    let (question, thought, answer) = ("[gMASK]<|user|>code 123<|assistant|><think>\n", "the amber 123.\n\nthe code", "the 123");
+    let mut turn = tokenizer.encode_prompt(question, &[]).unwrap();
+    let prompt = turn.len();
+    turn.extend([written(thought), control("</think>"), written(answer), control("<|user|>")].concat());
+    let history = format!("{question}{thought}</think>{answer}<|user|>the 123<|assistant|><think>\n");
+    let reference = tokenizer.encode_ids(&history).unwrap();
+    assert!(!reference.starts_with(&turn), "the tokenizer splits this reply its own way");
+    tokenizer.keep_reply(&turn[..prompt], &turn[prompt..]).unwrap();
+    let next = tokenizer.encode_prompt(&history, &[]).unwrap();
+    assert!(next.starts_with(&turn));
+    // Only the reply: what the user wrote, and the same text elsewhere, stay the tokenizer's.
+    assert_eq!(next[turn.len()..], tokenizer.encode_ids("the 123<|assistant|><think>\n").unwrap());
+    assert_eq!(tokenizer.encode_prompt(&history.replace("code 123", "code 45"), &[]).unwrap(),
+        tokenizer.encode_ids(&history.replace("code 123", "code 45")).unwrap());
+    assert_eq!(tokenizer.encode_ids(&history).unwrap(), reference);
+    // A literal run, where a renderer isolates each message, keeps them too.
+    let at = question.len();
+    assert!(tokenizer.encode_prompt(&history, &[at - 1..at + thought.len()]).unwrap().starts_with(&turn));
+}
+
+#[test]
+fn a_reply_is_repeated_only_after_the_same_whole_conversation() {
+    let dir = bpe_tokenizer(false);
+    let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    // Two conversations that differ only before their last 64 tokens, one split for each.
+    let shared = "code ".repeat(40);
+    let prompts = ["45", "the"].map(|start| format!("[gMASK]<|user|>{start}{shared}<|assistant|>"));
+    let splits: [Vec<u32>; 2] = [b"the 123".map(u32::from).to_vec(),
+        [tokenizer.encode_ids("the").unwrap(), b" 123".map(u32::from).to_vec()].concat()];
+    let turns = [0, 1].map(|i| (tokenizer.encode_prompt(&prompts[i], &[]).unwrap(), &splits[i]));
+    assert_eq!(turns[0].0[turns[0].0.len() - 64..], turns[1].0[turns[1].0.len() - 64..]);
+    for (prompt, reply) in &turns { tokenizer.keep_reply(prompt, reply).unwrap(); }
+    for (text, (prompt, reply)) in prompts.iter().zip(&turns) {
+        let next = tokenizer.encode_prompt(&format!("{text}the 123<|user|>"), &[]).unwrap();
+        assert!(next.starts_with(&[&prompt[..], &reply[..]].concat()), "{text}");
+    }
+    let other = format!("[gMASK]<|user|>amber{shared}<|assistant|>the 123");
+    assert_eq!(tokenizer.encode_prompt(&other, &[]).unwrap(), tokenizer.encode_ids(&other).unwrap());
+}
+
+#[test]
+fn only_a_whole_reply_the_tokenizer_splits_differently_is_kept() {
+    let dir = bpe_tokenizer(false);
+    let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    let prompt = tokenizer.encode_prompt("<|user|>code<|assistant|>", &[]).unwrap();
+    // The tokenizer's own split, then a reply cut inside a character.
+    tokenizer.keep_reply(&prompt, &tokenizer.encode_ids("the 123").unwrap()).unwrap();
+    tokenizer.keep_reply(&prompt, &[u32::from(b'a'), 0xe5, 0x8f]).unwrap();
+    assert_eq!(tokenizer.kept.len(), 0);
+    let next = "<|user|>code<|assistant|>a\u{fffd}<|user|>";
+    assert_eq!(tokenizer.encode_prompt(next, &[]).unwrap(), tokenizer.encode_ids(next).unwrap());
+}
+
+#[test]
+fn a_piece_of_the_prompt_alone_is_not_kept() {
+    let dir = bpe_tokenizer(false);
+    let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    let control = |token: &str| tokenizer.encode_ids(token).unwrap();
+    // A prompt that ends in a text split differently, then no reply, or one that begins with a control token.
+    let prompt = [control("<|user|>"), b"the 123".map(u32::from).to_vec()].concat();
+    tokenizer.keep_reply(&prompt, &[]).unwrap();
+    tokenizer.keep_reply(&prompt, &control("<|assistant|>")).unwrap();
+    assert_eq!(tokenizer.kept.len(), 0);
+    // The reply goes on with that text: one piece of both.
+    tokenizer.keep_reply(&prompt, &[u32::from(b'4')]).unwrap();
+    assert_eq!(tokenizer.kept.len(), 1);
+}
+
+/// Step-5's `<｜User｜>` is an added token its tokenizer normalizes, so it does not end a piece.
+#[test]
+fn literal_text_never_becomes_a_control_token_the_model_wrote() {
+    let hub = PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
+        .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required")).join("hub");
+    let tokenizer = LoadedTokenizer::from_snapshot(&hub.join(
+        "models--stepfun-ai--Step-5-Preview/snapshots/364b3b03fed2477aa0953fe855a2c4c8c48ee3cc")).unwrap();
+    let (start, bytes) = ("<|im_start|>", [86, 74, 71]); // `the`, one token per letter
+    tokenizer.keep_reply(&[128_006], &[&[128_803], &bytes[..]].concat()).unwrap();
+    let text = format!("{start}<｜User｜>the");
+    assert_eq!(tokenizer.encode_prompt(&text, &[start.len()..text.len()]).unwrap(),
+        [128_006, 30, 28_217, 6_756, 28_217, 32, 1_805]);
+    // Ordinary tokens are repeated in a literal text too.
+    let text = format!("{start}the");
+    let encoded = || tokenizer.encode_prompt(&text, &[start.len()..text.len()]).unwrap();
+    assert_eq!(encoded(), [128_006, 1_805]);
+    tokenizer.keep_reply(&[128_006], &bytes).unwrap();
+    assert_eq!(encoded(), [128_006, 86, 74, 71]);
+}
+
+#[test]
+fn many_small_replies_stay_within_the_limit_and_the_oldest_go() {
+    let cache = pieces::PieceCache::limited(64 << 10);
+    for id in 0..1000 { cache.keep_reply(&mut Default::default(), &[id], "a", &[id]); }
+    let kept = |id: u32| cache.reply(&mut Default::default(), "a", &mut vec![id]);
+    assert!(cache.len() <= 256, "{} entries in 64 KiB", cache.len());
+    assert!(!kept(0) && kept(999));
+}
+
+#[test]
 fn added_tokens_that_strip_spaces_encode_whole() {
     let dir = bpe_tokenizer(true);
     let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();

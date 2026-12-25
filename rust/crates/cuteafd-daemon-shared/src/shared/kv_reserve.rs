@@ -407,6 +407,22 @@ mod tests {
         }
     }
 
+    /// The same maximum where the pool has less room than the lease allows.
+    #[test]
+    fn a_prompt_the_pool_refuses_gets_the_longest_one_it_admits() {
+        let (family, mut cache, mut reserve) = setup(16, 256, 0, -1);
+        let limit = Reserve::limit(&cache, &family, 1 << 20);
+        cache.admit_cold(&family, 64, 5 * ROWS, |pages| Placed { pages }).unwrap();
+        let lease = |reserve: &Reserve, prompt| reserve.lease(prompt, 100, 4, limit).unwrap();
+        let admitted = |reserve: &mut Reserve, prompt| {
+            let lease = lease(reserve, prompt);
+            reserve.admit(&cache, &family, &[] as &[Request], &[], &[], &lease).is_some()
+        };
+        assert!(!admitted(&mut reserve, limit - 1));
+        let maximum = reserve.largest_prompt(&cache, &family, &lease(&reserve, limit - 1), 100, limit);
+        assert!(maximum > 0 && admitted(&mut reserve, maximum) && !admitted(&mut reserve, maximum + 1), "{maximum}");
+    }
+
     #[test]
     fn every_serve_loop_reserves_by_chunks_and_stalls_instead_of_truncating() {
         for (family, source) in [
