@@ -1,7 +1,7 @@
 //! Spark request adapter: preserve the compact BF16 wire response and write
 //! directly into registered send storage when the transport permits it.
 use super::{
-    execution::{Exl3Epilogue, Exl3Execution, Exl3Exports, Exl3InputFormat, Exl3Modules, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
+    execution::{plane_rows, Exl3Epilogue, Exl3Execution, Exl3Exports, Exl3InputFormat, Exl3Modules, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
     Exl3Weights,
 };
 use crate::shared::experts::execution::HostExpertExchange;
@@ -13,7 +13,8 @@ use cuteafd_transport::{
     expert::BackboneRequest, ExpertProtocolV2DeviceResponseRef, ExpertProtocolV2ResponseRef,
     ExpertV2Dtype, EXPERT_PROTOCOL_V2_RESPONSE_HEADER_LEN,
 };
-use std::{io::Write, path::Path, rc::Rc};
+use cuteafd_loader_placement::plan::{fitq_decode::RoutedPrograms, fitq_prefill::Policy};
+use std::{io::Write, ops::Range, path::Path, rc::Rc};
 
 /// How a call uploads its routes and waits for its GPU work
 /// (`CUTEAFD_EXL3_WORKER_PATH`, read once when the worker is built).
@@ -182,17 +183,27 @@ pub struct Exl3Worker<'a> {
 
 /// How a call selects its execution and that execution's layer binding.
 enum Exl3Selection {
-    /// One homogeneous package's capacity ladder, frozen to the m1 reduction.
-    Ladder { row_policy: Exl3RowPolicy, reduction_plan: Exl3ReductionPlan, exact_prefill: bool },
+    /// One homogeneous package's capacity ladder, frozen to the m1 reduction. `prefill`: the owner runs prefill units.
+    Ladder { row_policy: Exl3RowPolicy, reduction_plan: Exl3ReductionPlan, programs: RoutedPrograms, prefill: bool,
+        exact_prefill: bool },
     /// Ling class banks: the layer's bank at the smallest installed program that covers the rows.
     Banks(Exl3Banks),
 }
 
 impl Exl3Selection {
+    /// The rows of each launch of a request ([`RoutedPrograms::launches`]).
+    fn launches(&self, rows: usize) -> impl Iterator<Item = Range<usize>> + Clone {
+        let (programs, prefill) = match self {
+            Self::Ladder { programs, prefill, .. } => (*programs, *prefill),
+            Self::Banks(_) => (Policy::Exact.into(), false),
+        };
+        programs.launches(prefill, rows)
+    }
+
     /// `(execution, layer binding inside it)` for `rows` rows of resident layer `resident`.
     fn select(&self, resident: usize, rows: usize, capacities: impl Iterator<Item = usize>) -> Result<(usize, usize)> {
         match self {
-            Self::Ladder { row_policy, reduction_plan, exact_prefill } => {
+            Self::Ladder { row_policy, reduction_plan, exact_prefill, .. } => {
                 if *exact_prefill {
                     ensure!(rows > 0, "EXL3 exact prefill requires at least one row");
                     // On the prefill owner even a one-row prompt must use a 16-bit prefill program.
@@ -699,8 +710,9 @@ impl<'a> Exl3Worker<'a> {
         let mut executions = Vec::new();
         let row_policy = if exports.int8_decode { Exl3RowPolicy::Nearest } else { Exl3RowPolicy::active() };
         let capacities = exports.capacities(capacity)?;
-        let exact_prefill = extent.is_some_and(|e| e.owner == cuteafd_core::ExecutionOwner::Prefill)
-            && exports.programs().short_prefill_capacity(1).is_some_and(|floor|
+        let programs = exports.programs();
+        let prefill = extent.is_some_and(|e| e.owner == cuteafd_core::ExecutionOwner::Prefill);
+        let exact_prefill = prefill && programs.short_prefill_capacity(1).is_some_and(|floor|
                 capacities.iter().any(|&c| c as usize >= floor));
         let directories: Vec<_> = capacities.iter().map(|&c| exports.directory(directory, c)).collect();
         let reduction_plan = Exl3ReductionPlan::new(&directories)?;
@@ -750,7 +762,7 @@ impl<'a> Exl3Worker<'a> {
             executions.push(execution);
         }
         let fused_replies = epilogue == Exl3Epilogue::Sum && !cuteafd_core::expert_geometry().fp32_combined_reply();
-        Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Ladder { row_policy, reduction_plan, exact_prefill },
+        Self::assemble(library, weights, layer_ids, executions, Exl3Selection::Ladder { row_policy, reduction_plan, programs, prefill, exact_prefill },
             arena, segment_slab, budget, post_wave_bytes, capacity, input_rows, input_format, epilogue, fused_replies, segments_directory)
     }
 
@@ -1425,30 +1437,38 @@ impl<'a> Exl3Worker<'a> {
         // aligned for it); otherwise they are first copied on the stream.
         let hidden_bytes = request.hidden().len();
         ensure!(hidden_bytes <= self.inputs[0].buffer.bytes, "EXL3 request hidden rows exceed the input buffer");
-        let (selected, local) = self.selection.select(self.layer, request.rows() as usize,
-            self.executions.iter().map(|e| e.capacity()))?;
+        let rows = request.rows() as usize;
+        let launches = self.selection.launches(rows);
+        let select = |rows| self.selection.select(self.layer, rows, self.executions.iter().map(|e| e.capacity()));
+        // The program that holds all rows; its workspace output has room for every launch's sums.
+        let (covering, _) = select(rows)?;
         let partial = request.partial_plan()?;
         let partial_reference = request.partial_reference();
         // Refused before any copy, arrive, or launch is staged on the stream.
-        if self.executions[selected].fitq_ws_a8() {
-            fitq_ws_a8_reply(request.output_dtype(), partial.is_some())?;
-        } else if self.executions[selected].fused_sum() {
-            fused_sum_reply(request.output_dtype(), partial.is_some())?;
+        let mut decodes = true;
+        for launch in launches.clone() {
+            let execution = &self.executions[select(launch.len())?.0];
+            decodes &= execution.decodes_wire_rows();
+            if execution.fitq_ws_a8() {
+                fitq_ws_a8_reply(request.output_dtype(), partial.is_some())?;
+            } else if execution.fused_sum() {
+                fused_sum_reply(request.output_dtype(), partial.is_some())?;
+            }
         }
+        ensure!(partial.is_none() || launches.clone().count() == 1, "partial replies are written by one launch");
         if let Some(plan) = &partial {
             ensure!(destination.is_some(), "partial-reply requests are served into a mapped reply slot only");
             let epilogue = self.partial.as_ref()
                 .context("partial-reply request reached a worker without the epilogue")?;
             epilogue.validate_request_before_launch(
                 plan,
-                request.rows() as usize,
+                rows,
                 partial_reference,
-                self.executions[selected].fc2_dtype(),
+                self.executions[covering].fc2_dtype(),
             )?;
         } else if self.partial.as_ref().is_some_and(|epilogue| epilogue.requires_partial_requests()) {
             anyhow::bail!("Ergo checked rotated partial worker serves partial-reply requests only");
         }
-        let decodes = self.executions[selected].decodes_wire_rows();
         // SAFETY: the owner stream outlives every queued unit (#762 pace).
         unsafe { self.pending.arrive(self.stream.raw)?; }
         let (hidden, used_shared_input) = self.upload_singleton_hidden(request, hidden_view, decodes)?;
@@ -1485,10 +1505,6 @@ impl<'a> Exl3Worker<'a> {
         if let Some([start, _]) = &self.timing {
             unsafe { self.library.cuda_event_record(start.raw, self.stream.raw)?; }
         }
-        let inputs = [hidden, self.inputs[1].buffer, self.inputs[2].buffer];
-        // Modules and storage are resolved before accepting requests. This
-        // bounded selection performs no allocation, loading or compilation.
-        let execution = &mut self.executions[selected];
         // SAFETY: worker events and stream stay live through the existing completion below.
         if let Some(timing) = &self.worker_timing {
             unsafe { timing.record(0, self.stream.raw)?; }
@@ -1498,25 +1514,34 @@ impl<'a> Exl3Worker<'a> {
         ensure!(request.output_dtype() != ExpertV2Dtype::F32 || destination.is_some(),
             "native FP32 reply requires a mapped output");
         ensure!(!compressed || destination.is_some(), "compressed replies require a mapped response slot");
-        let output = unsafe {
-            match (destination, partial.as_ref()) {
-                (Some(output), None) if compressed => {
-                    let sources = execution.launch_layer_core(local, inputs, request.rows() as usize, self.stream.raw)?;
-                    self.reply_fused.as_ref().context("combined reply reached a partial-only worker")?.launch(
-                        request.output_dtype(), sources, inputs[1], inputs[2], output, request.rows() as usize, self.stream.raw)?;
-                    output
-                }
-                // Partial replies: the core, then the per-region epilogue into the reply slot.
-                (Some(output), Some(plan)) => {
+        let output = match destination {
+            Some(output) => output,
+            None => self.executions[covering].output().context("EXL3 execution has no weighted token output")?,
+        };
+        let input_row = hidden_bytes / rows;
+        let route_row = Self::topk() * 4;
+        // Modules and storage are resolved before accepting requests. This
+        // bounded selection performs no allocation, loading or compilation.
+        for launch in launches {
+            let count = launch.len();
+            let (selected, local) = self.selection.select(self.layer, count, self.executions.iter().map(|e| e.capacity()))?;
+            let execution = &mut self.executions[selected];
+            let inputs = [plane_rows(hidden, &launch, input_row), plane_rows(self.inputs[1].buffer, &launch, route_row),
+                plane_rows(self.inputs[2].buffer, &launch, route_row)];
+            // SAFETY: the staged request, the reply slot and the workspace live through the unit's completion. Launches
+            // follow each other on the owner's stream, so they may share the workspace.
+            unsafe {
+                if let Some(plan) = &partial {
+                    // Partial replies: the core, then the per-region epilogue into the reply slot.
                     let epilogue = self.partial.as_mut()
                         .context("partial-reply request reached a worker without the epilogue")?;
-                    let sources = execution.launch_layer_core(local, inputs, request.rows() as usize, self.stream.raw)?;
+                    let sources = execution.launch_layer_core(local, inputs, count, self.stream.raw)?;
                     let geometry = cuteafd_core::expert_geometry();
                     epilogue.launch_slot(
                         slot,
                         self.layer,
                         plan,
-                        request.rows() as usize,
+                        count,
                         geometry.topk as usize,
                         geometry.hidden as usize,
                         partial_reference,
@@ -1525,24 +1550,18 @@ impl<'a> Exl3Worker<'a> {
                         output,
                         self.stream.raw,
                     )?;
-                    output
+                    continue;
                 }
-                (None, Some(_)) => anyhow::bail!("partial-reply requests are served into a mapped reply slot only"),
-                (Some(output), None) => execution.launch_layer_into(
-                    local,
-                    inputs,
-                    request.rows() as usize,
-                    self.stream.raw,
-                    output,
-                )?,
-                (None, None) => execution.launch_layer(
-                    local,
-                    inputs,
-                    request.rows() as usize,
-                    self.stream.raw,
-                )?,
+                let output = plane_rows(output, &launch, bytes / rows);
+                if compressed {
+                    let sources = execution.launch_layer_core(local, inputs, count, self.stream.raw)?;
+                    self.reply_fused.as_ref().context("combined reply reached a partial-only worker")?.launch(
+                        request.output_dtype(), sources, inputs[1], inputs[2], output, count, self.stream.raw)?;
+                } else {
+                    execution.launch_layer_into(local, inputs, count, self.stream.raw, output)?;
+                }
             }
-        };
+        }
         let enqueued_us = started.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
         if let Some([_, end]) = &self.timing {
             unsafe { self.library.cuda_event_record(end.raw, self.stream.raw)?; }

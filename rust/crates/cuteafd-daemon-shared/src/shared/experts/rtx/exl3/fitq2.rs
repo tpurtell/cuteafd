@@ -950,6 +950,66 @@ pub mod fixture {
         }
         Ok(())
     }
+
+    /// Put a CPU module that computes nothing beside the record of each slot export in `directories`. The packages load as
+    /// long as the returned handles live, and [`Fixture::take_exl3_launches`] tells what each module launched.
+    ///
+    /// [`Fixture::take_exl3_launches`]: cuteafd_ffi::native_library_lifetime_fixture::Fixture::take_exl3_launches
+    pub fn install_cpu_slot_modules(
+        directories: &[PathBuf],
+        geometry: ExpertGeometry,
+        world: usize,
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+        element_bytes: u32,
+    ) -> Result<Vec<cuteafd_ffi::NativeLibrary>> {
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_io::formats::fitq2::slots::{SLOT_ABI_VERSION, SLOT_COUNT};
+        use sha2::{Digest, Sha256};
+        let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"), "/../../../third_party/sparkinfer.lock.json")))?;
+        directories.iter().map(|directory| {
+            let manifest = directory.join("v41_exl3.json");
+            let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+            let lut = [0u8; 4096];
+            std::fs::write(directory.join("trellis_lut.bin"), lut)?;
+            doc["trellis_lut"]["sha256"] = format!("{:x}", Sha256::digest(lut)).into();
+            doc["sparkinfer_revision"] = lock["revision"].clone();
+            let routes = directory.join("routes");
+            std::fs::create_dir_all(&routes)?;
+            std::fs::write(routes.join("v41_exl3_routes.json"), b"{}")?;
+            doc["route_preparation"] = serde_json::json!({
+                "manifest": "routes/v41_exl3_routes.json",
+                "sha256": format!("{:x}", Sha256::digest(b"{}")),
+            });
+            std::fs::write(&manifest, serde_json::to_vec(&doc)?)?;
+            let slots = |object: usize, kind: &str| doc["objects"][object][kind].as_array().map_or(0, |slots| slots.len() as u32);
+            let module = Fixture::build_for_tests()?;
+            let handle = module.load()?;
+            module.configure_exl3(&handle, &[
+                cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,
+                geometry.hidden,
+                geometry.intermediate / world as u32,
+                geometry.experts,
+                doc["capacity"].as_u64().context("capacity")? as u32,
+                geometry.topk,
+                SLOT_COUNT as u32,
+                slots(0, "pointer_slots"),
+                slots(0, "scalar_slots"),
+                slots(1, "pointer_slots"),
+                slots(1, "scalar_slots"),
+                class.id(),
+                doc["fitq2_slots"]["fitq_code_menu"].as_u64().context("fitq_code_menu")? as u32,
+                0, // InputMajor
+                SLOT_ABI_VERSION,
+                element_bytes,
+            ])?;
+            for link in [directory.join("libcuteafd_exl3.so"), routes.join("libv41_exl3_routes.so")] {
+                if link.exists() { std::fs::remove_file(&link)?; }
+                std::os::unix::fs::symlink(module.module_path(), link)?;
+            }
+            Ok(handle)
+        }).collect()
+    }
 }
 
 #[cfg(test)]
@@ -959,7 +1019,7 @@ mod tests {
 
     use super::fixture::write_rtx_package;
 
-    /// Under INT8 decode every step up to 64 rows runs an `m<capacity>-a8-decode` export and every wider one a prefill
+    /// Under INT8 decode every launch up to 64 rows runs an `m<capacity>-a8-decode` export and every wider one a prefill
     /// export, never a 16-bit decode one; all three share one reduction, so a row's bits don't depend on the wave.
     #[test]
     fn int8_decode_replaces_the_decode_capacities_and_keeps_one_reduction() -> Result<()> {
@@ -990,7 +1050,7 @@ mod tests {
         let (narrow, wide) = (requests(1024, int8)?, requests(1024, Policy::Exact.into())?);
         assert!(narrow[1] == wide[1] && narrow[0] <= wide[0], "{narrow:?} against {wide:?}");
         assert!(requests(64, int8)?[0] < requests(64, Policy::Exact.into())?[0], "m64 against the ladder's m80");
-        // An executor of 65 to 128 rows runs m256: that program's scratch, and the replies of its own rows.
+        // An executor of 65 to 128 rows binds m256: that program's scratch, and the replies of its own rows.
         for rows in [65, 100, 128] {
             let [scratch, output] = requests(rows, int8)?;
             assert_eq!(scratch, requests(256, int8)?[0], "{rows} rows");
@@ -1060,6 +1120,51 @@ mod tests {
                     || plan.execution_index(rows, required, capacities.iter().map(|&c| c as usize)),
                 )?;
                 assert_eq!(capacities[index], expected_cap, "{geom:?} tp{tp} rows={rows}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A step runs the programs of its phase. Only where decode is INT8 and prefill is not does the phase change what
+    /// the row count picks: short prefill steps then stay at 16 bits.
+    #[test]
+    fn a_familys_prefill_steps_run_at_the_precision_of_its_prefill() -> Result<()> {
+        use super::super::launch_index;
+        use cuteafd_ffi::expert_usage::UsagePhase;
+        for (launch, geom, prefill, decode) in [
+            ("GLM-5.4", ExpertGeometry::GLM5, Policy::Int8, Policy::Int8),
+            ("Hy4-flash", ExpertGeometry::HY4_FLASH, Policy::Int8, Policy::Int8),
+            ("Hy4-flash without INT8 prefill", ExpertGeometry::HY4_FLASH, Policy::Exact, Policy::Int8),
+            ("NemoChonk", ExpertGeometry::NEMOCHONK_NANO, Policy::Exact, Policy::Exact),
+            ("NemoChonk, EXL3_DECODE=int8", ExpertGeometry::NEMOCHONK_NANO, Policy::Exact, Policy::Int8),
+            ("GLM Flash", ExpertGeometry::GLM5_FLASH, Policy::Int8, Policy::Exact),
+            ("GLM Flash, EXL3_DECODE=int8", ExpertGeometry::GLM5_FLASH, Policy::Int8, Policy::Int8),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            write_rtx_package(tmp.path(), geom, 1, [FITQ_FQ2, FITQ_FQ3], ExpertTileOrder::InputMajor, [12, 0], "fp32", true)?;
+            fixture::write_rtx_decode(tmp.path())?;
+            let programs = RoutedPrograms { prefill, decode, c6_decode: false };
+            let ladder = Exl3RowPolicy::for_geometry(geom);
+            let capacities = programs.capacities(ladder, 1024)?;
+            let plan = Exl3ReductionPlan::new(&capacities.iter().map(|&c| tmp.path().join(programs.export(c))).collect::<Vec<_>>())?;
+            let export = |phase, rows| launch_index(capacities.iter().map(|&c| c as usize), Some(&plan), selection(programs),
+                Exl3Prefill::from(prefill), ladder, phase, rows).map(|index| programs.export(capacities[index]));
+            let wide = |capacity| format!("m{capacity}{}", if prefill == Policy::Int8 { "-a8" } else { "" });
+            for rows in 1..=1024 {
+                let by_rows = match (decode, rows) {
+                    (Policy::Int8, 1) => "m1-a8-decode".into(),
+                    (Policy::Int8, 2..=16) => "m16-a8-decode".into(),
+                    (Policy::Int8, 17..=64) => "m64-a8-decode".into(),
+                    (Policy::Exact, 1) => "m1".into(),
+                    (Policy::Exact, 2..=16) if ladder == Exl3RowPolicy::Nearest => "m16".into(),
+                    (Policy::Exact, 2..=80) => "m80".into(),
+                    (Policy::Exact, 81..=128) => "m128".into(),
+                    (_, ..=256) => wide(256),
+                    _ => wide(1024),
+                };
+                let short = decode == Policy::Int8 && prefill == Policy::Exact && rows <= 64;
+                assert_eq!(export(UsagePhase::Prefill, rows)?, if short { "m256".into() } else { by_rows.clone() }, "{launch}: {rows} rows");
+                assert_eq!(export(UsagePhase::Decode, rows)?, by_rows, "{launch}: {rows} rows");
             }
         }
         Ok(())

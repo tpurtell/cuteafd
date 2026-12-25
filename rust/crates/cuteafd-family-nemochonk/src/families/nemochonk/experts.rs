@@ -46,7 +46,7 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{ExpertGeometry, SparkIngress};
 use cuteafd_ffi::{
-    nemochonk::NemoChonkExpertInputQuant, CuteafdDeviceBuffer as Buffer, F32Bf16Narrow,
+    expert_usage::UsagePhase, nemochonk::NemoChonkExpertInputQuant, CuteafdDeviceBuffer as Buffer, F32Bf16Narrow,
     NativeLibrary,
 };
 use cuteafd_loader_io::Exl3Codebook;
@@ -843,6 +843,7 @@ impl<'a> TrunkExperts<'a> {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn enqueue_routed(
         &mut self,
+        phase: UsagePhase,
         sublayer: usize,
         rows: usize,
         latent_in: Buffer,
@@ -885,7 +886,8 @@ impl<'a> TrunkExperts<'a> {
                     .context("NemoChonk EXL3 trunk FP32 output bytes overflow")?;
                 // SAFETY: caller guarantees live, bounds-checked operand buffers on `stream`'s device.
                 unsafe {
-                    exec.enqueue(
+                    exec.enqueue_phase(
+                        phase,
                         sublayer,
                         rows,
                         ExpertInput::Bf16(latent_in.ptr),
@@ -950,9 +952,9 @@ impl<'a> MtpExpertsBackend<'a> {
         );
         if policy.decode == fitq_prefill::Policy::Int8 {
             ensure!(
-                max_rows <= fitq_decode::MAX_ROWS as usize,
+                max_rows <= fitq_decode::STRIPED_MAX_ROWS,
                 "NemoChonk native FITQ 2.0 MTP INT8 decode requires DECODE_ROWS <= {}, got {max_rows}",
-                fitq_decode::MAX_ROWS
+                fitq_decode::STRIPED_MAX_ROWS
             );
         }
         let requests = fitq2_rtx_workspace_requests(geometry, package, 1, max_rows, policy, tile_order)?;
@@ -1019,9 +1021,9 @@ impl<'a> MtpExpertsBackend<'a> {
                 "NemoChonk FITQ 2.0 MTP INT8 decode is paired-only; slot packages are deferred"
             );
             ensure!(
-                workspace.rows <= fitq_decode::MAX_ROWS as usize,
+                workspace.rows <= fitq_decode::STRIPED_MAX_ROWS,
                 "NemoChonk FITQ 2.0 MTP INT8 decode requires DECODE_ROWS <= {}, got {}",
-                fitq_decode::MAX_ROWS,
+                fitq_decode::STRIPED_MAX_ROWS,
                 workspace.rows
             );
             fitq_decode::Decode {
@@ -1752,6 +1754,7 @@ impl<'a> RoutedExperts<'a> {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run_trunk(
         &mut self,
+        phase: UsagePhase,
         sublayer: usize,
         rows: usize,
         latent_in: Buffer,
@@ -1766,7 +1769,7 @@ impl<'a> RoutedExperts<'a> {
             .with_context(|| format!("NemoChonk trunk routed sublayer {sublayer} not onboarded"))?;
         // SAFETY: caller guarantees `latent_in`, `ids`, `weights`, and `latent_out` are live,
         // appropriately sized device buffers on `stream`'s device retained until stream drain.
-        unsafe { trunk.enqueue_routed(sublayer, rows, latent_in, ids, weights, latent_out, stream) }
+        unsafe { trunk.enqueue_routed(phase, sublayer, rows, latent_in, ids, weights, latent_out, stream) }
     }
 
     /// Execute one rank's balanced TP2 half of onboarded trunk routed experts (`Fp8MoeTp2`
@@ -1779,6 +1782,7 @@ impl<'a> RoutedExperts<'a> {
     pub unsafe fn run_trunk_tp2_rank(
         &mut self,
         rank: usize,
+        phase: UsagePhase,
         sublayer: usize,
         rows: usize,
         latent_dim: usize,
@@ -1827,7 +1831,8 @@ impl<'a> RoutedExperts<'a> {
                 // SAFETY: `rank < 2` and `bytes` overflow were checked above; caller guarantees all
                 // operand buffers are live on `rank`'s device and ordered on `stream`.
                 unsafe {
-                    owner.enqueue(
+                    owner.enqueue_phase(
+                        phase,
                         sublayer,
                         rows,
                         ExpertInput::Bf16(latent_in.ptr),

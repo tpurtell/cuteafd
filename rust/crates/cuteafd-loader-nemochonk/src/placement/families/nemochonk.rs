@@ -219,10 +219,10 @@ pub fn check_fitq2_prefill(
 ///   `decode_rows` in `1..=128` (striped in 64-row chunks above 64), and `a8_block_size` compatible
 ///   with 128 (`Default` or `Block(128)`).
 /// - `rtx:int8` (`core:exact,rtx:int8`) is accepted for native FITQ 2.0 paired routed packages
-///   on 1 or 2 RTX GPUs with or without Sparks (`decode_rows <= 64`, `a8_block_size` compatible with 128,
+///   on 1 or 2 RTX GPUs with or without Sparks (`decode_rows <= 128`, `a8_block_size` compatible with 128,
 ///   non-`fq5` paired trunk and active MTP tiers).
 /// - `int8` (`core:int8,rtx:int8`) runs both stacked dense-core INT8 and paired routed INT8
-///   under all routed INT8 preconditions with or without Sparks (`decode_rows <= 64`, paired trunk +
+///   under all routed INT8 preconditions with or without Sparks (`decode_rows <= 128`, paired trunk +
 ///   active MTP, non-`fq5` tiers, `a8_block_size` compatible with 128).
 /// - Non-FITQ 2.0 checkpoints fail closed for any explicit INT8 selection.
 #[allow(clippy::too_many_arguments)]

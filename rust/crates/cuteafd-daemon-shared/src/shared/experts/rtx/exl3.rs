@@ -6,7 +6,7 @@ use super::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxSelectionPolic
 use crate::shared::experts::{
     exl3::{
         execution::{
-            Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Modules, Exl3Prefill, Exl3ReductionPlan,
+            plane_rows, Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Modules, Exl3Prefill, Exl3ReductionPlan,
             Exl3RowPolicy, Exl3Workspace, Exl3WorkspaceAlign,
         },
         Exl3Weights,
@@ -246,10 +246,20 @@ fn select_group_rows_index(
 
 /// The execution of a prefill step whose row count alone would pick an INT8 decode program, where the launch prefills at
 /// 16 bits and the executor binds a prefill capacity ([`RoutedPrograms::short_prefill_capacity`]).
-fn short_prefill_index(mut capacities: impl Iterator<Item = usize>, phase: UsagePhase, rows: usize,
+pub(in crate::shared::experts) fn short_prefill_index(mut capacities: impl Iterator<Item = usize>, phase: UsagePhase, rows: usize,
     programs: RoutedPrograms) -> Option<usize> {
     let least = programs.short_prefill_capacity(rows).filter(|_| phase == UsagePhase::Prefill)?;
     capacities.position(|capacity| capacity >= least)
+}
+
+/// The execution of one launch of `rows` rows of a `phase` step on a lane that binds `capacities`.
+fn launch_index(capacities: impl Iterator<Item = usize> + Clone, plan: Option<&Exl3ReductionPlan>, selection: RtxSelectionPolicy,
+    prefill: Exl3Prefill, row_policy: Exl3RowPolicy, phase: UsagePhase, rows: usize) -> Result<usize> {
+    let programs = programs(selection, prefill);
+    if let Some(index) = short_prefill_index(capacities.clone(), phase, rows, programs) { return Ok(index); }
+    let required = programs.required_capacity(row_policy, rows);
+    selection.execution_index(rows, required, capacities.clone(),
+        || plan.context("missing canonical EXL3 plan")?.execution_index(rows, required, capacities))
 }
 
 fn selected_capacities(
@@ -1055,30 +1065,12 @@ impl<'a> Exl3Tp2<'a> {
     }
 
     fn execution_index(&self, phase: UsagePhase, rows: usize) -> Result<usize> {
-        let programs = programs(self.selection, self.prefill);
-        let required = programs.required_capacity(self.row_policy, rows);
         let executions = self
             .executions
             .as_ref()
             .context("uninitialized EXL3 rank")?;
-        if let Some(index) = short_prefill_index(executions.iter().map(|execution| execution.capacity()), phase, rows, programs) {
-            return Ok(index);
-        }
-        self.selection.execution_index(
-            rows,
-            required,
-            executions.iter().map(|execution| execution.capacity()),
-            || {
-                self.reduction_plan
-                    .as_ref()
-                    .context("missing canonical EXL3 plan")?
-                    .execution_index(
-                        rows,
-                        required,
-                        executions.iter().map(|execution| execution.capacity()),
-                    )
-            },
-        )
+        launch_index(executions.iter().map(|execution| execution.capacity()), self.reduction_plan.as_ref(),
+            self.selection, self.prefill, self.row_policy, phase, rows)
     }
 
     pub fn resident_bytes(&self) -> usize {
@@ -1292,18 +1284,24 @@ impl Exl3Tp2<'_> {
                 buffer(routes.ids, self.geometry.topk as usize * 4),
                 buffer(routes.weights, self.geometry.topk as usize * 4),
             ];
-            let selected = self.execution_index(phase, rows)?;
-            self.device.run(|| {
-                let executions = self.executions.as_mut().expect("initialized EXL3 rank");
-                let execution = &mut executions[selected];
-                // SAFETY: caller owns rank-local inputs and exclusive stream/arena/output use through completion.
-                unsafe {
-                    let index = super::resident_index(&self.layers, layer)?;
-                    execution.launch_layer_into(index, inputs, rows, stream, output)
-                }
-            })
+            let programs = programs(self.selection, self.prefill);
+            let index = super::resident_index(&self.layers, layer)?;
+            let sum_bytes = self.geometry.hidden as usize * 4;
+            ensure!(output.bytes >= rows * sum_bytes, "EXL3 output buffer contract mismatch");
+            for launch in programs.launches(phase == UsagePhase::Prefill, rows) {
+                let selected = self.execution_index(phase, launch.len())?;
+                let inputs = inputs.map(|plane| plane_rows(plane, &launch, plane.bytes / rows));
+                let output = plane_rows(output, &launch, sum_bytes);
+                self.device.run(|| {
+                    let executions = self.executions.as_mut().expect("initialized EXL3 rank");
+                    // SAFETY: caller owns rank-local inputs and exclusive stream/arena/output use through completion.
+                    // Launches follow each other on the stream, so they may share the arena.
+                    unsafe { executions[selected].launch_layer_into(index, inputs, launch.len(), stream, output) }
+                })?;
+            }
+            Ok(())
         })();
-        self.completion.finish(result.map(|_| ()), stream, abort)
+        self.completion.finish(result, stream, abort)
     }
 }
 

@@ -362,9 +362,15 @@ int fixture_native_initializations(void) { return native_initializations; }
 int cuteafd_tp2_native_initialize(void) { ++native_initializations; return 0; }
 int cuteafd_peer_exchange_initialize(void) { return 0; }
 /* Binding-only: CPU ownership fixtures never implement BF16 arithmetic. */
-/* Expert reductions and the wire quantizer: bound so their owners construct; launches fail. */
+/* Expert reductions and the wire quantizer: bound so their owners construct; launches fail. The local reduction is
+ * recorded with the EXL3 launches, and accepted beside immediate copies. */
+static void exl3_launched(char kind, uint32_t rows, uint32_t nptrs, void *const *ptrs);
 int cuteafd_finish_local_experts_async(const float *routed, const uint16_t *shared, uint16_t *out, uint32_t rows,
-    uint32_t token_sums, void *stream) { (void)routed; (void)shared; (void)out; (void)rows; (void)token_sums; (void)stream; return 1; }
+    uint32_t token_sums, void *stream) {
+    (void)token_sums; (void)stream;
+    exl3_launched('f', rows, 3, (void *const[]){(void *)routed, (void *)shared, out});
+    return immediate_copies ? 0 : 1;
+}
 int cuteafd_reduce_tp2_experts_async(const float *a, const float *b, uint16_t *out, uint32_t rows,
     uint32_t token_sums, void *stream) { (void)a; (void)b; (void)out; (void)rows; (void)token_sums; (void)stream; return 1; }
 int cuteafd_v41_expert_input_quant_initialize(void **out) { static int context; *out = &context; return 0; }
@@ -1858,19 +1864,42 @@ int cuteafd_exl3_info(uint32_t *out, uint32_t count) {
     memcpy(out, words, sizeof(exl3_words));
     return 0;
 }
+/* What this module was asked to launch: the w(ire decode), the r(outes), the c(ore), the s(um) or the local f(inish), with its pointers. The
+ * core and the sum name no rows here. Past the last record nothing is kept. */
+struct exl3_launch { uint32_t kind, rows, nptrs; uint64_t ptrs[64]; };
+static struct exl3_launch exl3_launches[512];
+static uint32_t exl3_launch_count;
+static void exl3_launched(char kind, uint32_t rows, uint32_t nptrs, void *const *ptrs) {
+    if (exl3_launch_count == 512 || nptrs > 64) return;
+    struct exl3_launch *launch = &exl3_launches[exl3_launch_count++];
+    launch->kind = (uint32_t)kind; launch->rows = rows; launch->nptrs = nptrs;
+    for (uint32_t i = 0; i < nptrs; ++i) launch->ptrs[i] = (uint64_t)(uintptr_t)ptrs[i];
+}
+int fixture_exl3_launch(uint32_t at, struct exl3_launch *out) {
+    if (at >= exl3_launch_count) return 1;
+    *out = exl3_launches[at];
+    return 0;
+}
+void fixture_forget_exl3_launches(void) { exl3_launch_count = 0; }
 int cuteafd_exl3_create(void **out) { return exl3_create(out, 4096, 'K'); }
 void cuteafd_exl3_destroy(void *handle) { exl3_destroy(handle, 'k'); }
 int cuteafd_exl3_core(void *handle, void *const *ptrs, const int *scalars, void *stream) {
-    (void)handle; (void)ptrs; (void)scalars; (void)stream; return 0;
+    (void)handle; (void)scalars; (void)stream;
+    exl3_launched('c', 0, exl3_words[7], ptrs);
+    return 0;
 }
 int cuteafd_exl3_sum(void *handle, void *const *ptrs, const int *scalars, void *stream) {
-    return cuteafd_exl3_core(handle, ptrs, scalars, stream);
+    (void)handle; (void)scalars; (void)stream;
+    exl3_launched('s', 0, exl3_words[9], ptrs);
+    return 0;
 }
 int cuteafd_exl3_routes_create(void **out) { return exl3_create(out, 1024, 'R'); }
 int cuteafd_exl3_routes_destroy(void *handle) { exl3_destroy(handle, 'r'); return 0; }
 int cuteafd_exl3_routes_launch(void *handle, void *const *ptrs,
                              const uint64_t *bytes, int rows, void *stream) {
-    (void)handle; (void)ptrs; (void)bytes; (void)rows; (void)stream; return 0;
+    (void)handle; (void)bytes; (void)stream;
+    exl3_launched('r', (uint32_t)rows, 1, ptrs);
+    return 0;
 }
 int cuteafd_exl3_wire_initialize(void **out) { return exl3_create(out, 512, 'W'); }
 /* Ergo K4 resident unit packing: allocation-only mounts reorder nothing. */
@@ -1882,8 +1911,9 @@ int32_t cuteafd_ergo_exl3_pack_units(const uint8_t *input, uint64_t input_bytes,
 void cuteafd_exl3_wire_destroy(void *handle) { exl3_destroy(handle, 'w'); }
 int cuteafd_exl3_wire_decode(void *handle, const uint8_t *input, uint64_t in_bytes,
                            uint16_t *output, uint64_t out_bytes, uint32_t rows, void *stream) {
-    (void)handle; (void)input; (void)in_bytes; (void)output;
-    (void)out_bytes; (void)rows; (void)stream; return 0;
+    (void)handle; (void)in_bytes; (void)out_bytes; (void)stream;
+    exl3_launched('w', rows, 2, (void *const[]){(void *)input, output});
+    return 0;
 }
 
 /* Device SEND registration fails deliberately; the real ring must select and

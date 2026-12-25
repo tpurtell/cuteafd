@@ -10,10 +10,10 @@ use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_pre
 const HIDDEN: usize = GEOMETRY.hidden as usize;
 
 /// One card's experts with the inputs of up to 4096 rows.
-struct Card<'a> { experts: Exl3Tp2<'a>, stream: Stream<'a>, wire: Allocation<'a>, ids: Allocation<'a>, weights: Allocation<'a> }
+pub(super) struct Card<'a> { pub experts: Exl3Tp2<'a>, stream: Stream<'a>, pub wire: Allocation<'a>, pub ids: Allocation<'a>, pub weights: Allocation<'a> }
 
 impl Card<'_> {
-    fn call(&mut self, library: &NativeLibrary, phase: UsagePhase, layer: usize, rows: &Rows) -> Result<Vec<f32>> {
+    pub fn call(&mut self, library: &NativeLibrary, phase: UsagePhase, layer: usize, rows: &Rows) -> Result<Vec<f32>> {
         let bytes = |values: &[[u8; 4]]| values.concat();
         let ids = bytes(&rows.ids.iter().map(|v| v.to_le_bytes()).collect::<Vec<_>>());
         let weights = bytes(&rows.weights.iter().map(|v| v.to_le_bytes()).collect::<Vec<_>>());
@@ -48,11 +48,11 @@ fn setup() -> Result<(usize, std::path::PathBuf, NativeLibrary)> {
 }
 
 /// The experts of `layers` of the package in `dir`, mounted with exactly the bytes the planner counts.
-fn mount<'a>(library: &'a NativeLibrary, programs: &std::path::Path, cards: usize, dir: &std::path::Path, layers: &[usize],
-    class: &str) -> Result<Vec<Card<'a>>> {
+pub(super) fn mount<'a>(library: &'a NativeLibrary, programs: &std::path::Path, cards: usize, dir: &std::path::Path, layers: &[usize],
+    class: &str, decode_rows: usize) -> Result<Vec<Card<'a>>> {
     let view = CheckpointView::select(dir, CoreView::Original)?;
     let catalog = Catalog::open(&view)?;
-    let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs, cards, sparks: 0, rows: 4096, decode_rows: 64,
+    let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs, cards, sparks: 0, rows: 4096, decode_rows,
         prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
     ensure!(matches!(bank.routed, cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(slots) if slots.class.name() == class), "{:?} is not class {class}", bank.routed);
     println!("class {class}: {}", bank.package.display());
@@ -84,9 +84,9 @@ fn the_built_programs_pass_the_checks_before_a_mount() -> Result<()> {
     let catalog = Catalog::open(&view)?;
     let recipe = tempfile::tempdir()?;
     let planned = testing::write_programs(recipe.path(), catalog.routed_programs(&view)?, &[1, 2], &[]);
-    for cards in [1usize, 2] {
+    for (cards, decode_rows) in [(1usize, 64usize), (1, 128), (2, 64), (2, 128)] {
         let open = |programs| RoutedBank::open(&view, &catalog, &RoutedRequest { programs, cards, sparks: 0, rows: 4096,
-            decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO });
+            decode_rows, prefill: Request::Auto, decode: fitq_decode::Request::AUTO });
         let bank = open(&programs)?;
         assert_eq!(bank.card_workspace()?, open(&planned)?.card_workspace()?, "{cards} cards");
         let devices: Vec<i32> = (0..cards as i32).collect();
@@ -110,7 +110,7 @@ fn cards_run_the_experts_of_a_looped_layer() -> Result<()> {
     // The first and the last looped layer, and the one after the loop.
     let layers = [26, 53, 54];
     testing::write_live(dir.path(), &layers, live::code);
-    let mut mounted = mount(&library, &programs, cards, dir.path(), &layers, "H")?;
+    let mut mounted = mount(&library, &programs, cards, dir.path(), &layers, "H", 64)?;
     let mut call = |phase, layer, rows: &Rows| -> Result<Vec<Vec<f32>>> {
         mounted.iter_mut().map(|card| card.call(&library, phase, layer, rows)).collect()
     };
@@ -171,6 +171,42 @@ fn cards_run_the_experts_of_a_looped_layer() -> Result<()> {
     Ok(())
 }
 
+/// A row of a step of up to 128 rows has the bits it has alone, wherever the step is cut into two launches. Prefill steps
+/// stay one launch.
+#[test]
+#[ignore = "requires CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAMS of a build with GLM-5.4's expert programs, and CUTEAFD_CARDS (1 or 2) RTX cards"]
+fn a_decode_row_has_the_same_bits_alone_and_among_128() -> Result<()> {
+    let (cards, programs, library) = setup()?;
+    let dir = tempfile::tempdir()?;
+    testing::write_live(dir.path(), &[26], live::code);
+    let mut mounted = mount(&library, &programs, cards, dir.path(), &[26], "H", 128)?;
+    let rows = Rows::new(128, 0);
+    let mut call = |phase, rows: &Rows| -> Result<Vec<Vec<f32>>> {
+        mounted.iter_mut().map(|card| card.call(&library, phase, 26, rows)).collect()
+    };
+    let alone = (0..128).map(|row| call(UsagePhase::Decode, &rows.part(row..row + 1))).collect::<Result<Vec<_>>>()?;
+    ensure!((1..128).all(|row| alone[row] != alone[0]), "two different rows have the same sums");
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    // Every count from the front, then the same rows with the cut elsewhere.
+    let steps = [1, 63, 64, 65, 127, 128].map(|count| 0..count).into_iter().chain([1..65, 1..66, 37..128, 63..128, 100..128]);
+    for step in steps {
+        let got = call(UsagePhase::Decode, &rows.part(step.clone()))?;
+        for (at, row) in step.clone().enumerate() {
+            for (card, got) in got.iter().enumerate() {
+                ensure!(bits(&got[at * HIDDEN..][..HIDDEN]) == bits(&alone[row][card]), "card {card}: row {row} differs in decode rows {step:?}");
+            }
+        }
+        println!("{cards} cards, decode rows {step:?}: every row as alone");
+    }
+    let work = tempfile::tempdir()?;
+    let want = live::reference(work.path(), 26, &rows, None)?;
+    for (phase, count) in [(UsagePhase::Decode, 128), (UsagePhase::Prefill, 65), (UsagePhase::Prefill, 128)] {
+        let error = live::check("128 rows", &sum(&call(phase, &rows.part(0..count))?), &want[..count * HIDDEN])?;
+        println!("{cards} cards, {count} rows in {phase:?}: largest error {error:.5}");
+    }
+    Ok(())
+}
+
 /// The package with 3 bits everywhere runs the programs of class M. The host can't decode it, so the same matrices in a
 /// package of class H are the reference; [`cards_run_the_experts_of_a_looped_layer`] compares that class with the host.
 #[test]
@@ -182,7 +218,7 @@ fn the_three_bit_package_gives_what_class_h_gives() -> Result<()> {
     let run = |code, class| -> Result<Vec<Vec<f32>>> {
         let dir = tempfile::tempdir()?;
         testing::write_live(dir.path(), &layers, code);
-        let mut mounted = mount(&library, &programs, cards, dir.path(), &layers, class)?;
+        let mut mounted = mount(&library, &programs, cards, dir.path(), &layers, class, 64)?;
         let mut out = Vec::new();
         for layer in layers {
             for (phase, count) in calls {

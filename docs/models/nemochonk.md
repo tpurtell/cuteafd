@@ -42,10 +42,14 @@ explicit INT8 decode:
   reuse) on 1 or 2 RTX cards with or without Sparks, paired or slot routed packages,
   and `DECODE_ROWS <= 128` (striped in 64-row chunks above 64).
 - `EXL3_DECODE=rtx:int8` (`#1115`): paired routed experts on 1 or 2 RTX cards (with or without Sparks,
-  `DECODE_ROWS <= 64`, no `fq5` tiers; trunk and paired native FITQ 2.0 MTP;
+  `DECODE_ROWS <= 128`, no `fq5` tiers; trunk and paired native FITQ 2.0 MTP;
   slot-package routed INT8 decode waits on paired 2× RTX whole-step measurements).
 - `EXL3_DECODE=int8`: stacked dense-core INT8 + paired routed INT8 (with or without Sparks, paired
-  trunk + active MTP, `DECODE_ROWS <= 64`, no `fq5` tiers).
+  trunk + active MTP, `DECODE_ROWS <= 128`, no `fq5` tiers).
+
+The experts always prefill at 16 bits, and beside INT8 decode (`rtx:int8` or `int8`) that includes a prompt's short last
+step, unless `PREFILL_ROWS` is 64: then the Sparks prefill in INT8, and so do the cards if `DECODE_ROWS` is at most 64.
+
 See [launch options](../options.md#nemochonk-nano) and
 [FITQ INT8 decode](../options.md#fitq-int8-decode).
 

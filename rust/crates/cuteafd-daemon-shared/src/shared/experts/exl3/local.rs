@@ -10,10 +10,10 @@
 mod shared_tp2_tests;
 use crate::shared::experts::exl3::{
     aot_layout_directory_for,
-    execution::{Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
+    execution::{plane_rows, Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
     Exl3Weights,
 };
-use crate::shared::experts::{layer::{ExpertLayer, ExpertWeights}, rtx::ExpertInput};
+use crate::shared::experts::{layer::{ExpertLayer, ExpertWeights}, rtx::{exl3::short_prefill_index, ExpertInput}};
 use crate::shared::memory::{DeviceAllocation, Tag};
 
 /// Expert kernel scratch bound per launch capacity.
@@ -22,7 +22,7 @@ const EXPERT_SCRATCH: Tag = Tag::workspace("v4/local-experts/scratch");
 const EXPERT_OUTPUT: Tag = Tag::workspace("v4/local-experts/output");
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
-    CuteafdDeviceBuffer, NativeLibrary, V41ExpertKernel, V41ExpertLaunchArgs, V41LocalExpertReducer,
+    expert_usage::UsagePhase, CuteafdDeviceBuffer, NativeLibrary, V41ExpertKernel, V41ExpertLaunchArgs, V41LocalExpertReducer,
     V41_EXPERT_POINTER_COUNT,
 };
 use cuteafd_loader_placement::{
@@ -589,6 +589,13 @@ impl<'a> LocalExperts<'a> {
         }
     }
 
+    /// A step runs as several launches, none of which sees how many rows the output takes in all.
+    fn check_output(&self, rows: usize) -> Result<()> {
+        let most = self.output.buffer.bytes / (cuteafd_core::expert_geometry().hidden as usize * 2);
+        ensure!(rows <= most, "{rows} rows exceed the {most} that the local experts' output holds");
+        Ok(())
+    }
+
     /// Runs layer `layer`'s experts for `rows` wire rows with device routes
     /// and writes routed + shared into [`Self::output`].
     ///
@@ -607,13 +614,14 @@ impl<'a> LocalExperts<'a> {
         shared: *mut c_void,
         stream: *mut c_void,
     ) -> Result<()> {
+        self.check_output(rows)?;
         // SAFETY: this instance retains its private output through every queued reader.
-        unsafe { self.run_into(layer, rows, ExpertInput::Fp8K32(wire), ids, weights, shared, self.output.buffer.ptr, stream) }
+        unsafe { self.run_into(UsagePhase::Decode, layer, rows, ExpertInput::Fp8K32(wire), ids, weights, shared, self.output.buffer.ptr, stream) }
     }
 
     /// Runs layer `layer`'s experts for `rows` decode/verify rows, chunking Native MXFP4
     /// batches above its canonical decode ceiling (`<= 80`) so `1..=128` never crosses onto
-    /// `m256`'s prefill/atomic reduction recipe. EXL3 already exports an invariant `m128`.
+    /// `m256`'s prefill/atomic reduction recipe. EXL3 picks its decode launches in [`Self::run_into`].
     ///
     /// # Safety
     /// Same contract as [`Self::run`].
@@ -636,6 +644,7 @@ impl<'a> LocalExperts<'a> {
             // SAFETY: identical pointer/stream contract to `run`.
             return unsafe { self.run(layer, rows, wire, ids, weights, shared, stream) };
         };
+        self.check_output(rows)?;
         let h = cuteafd_core::expert_geometry().hidden as usize;
         let wire_row_bytes = h + h / 32;
         let route_row_bytes = self.topk * 4;
@@ -645,9 +654,10 @@ impl<'a> LocalExperts<'a> {
         while start < rows {
             let chunk = (rows - start).min(limit);
             // SAFETY: every chunk lies strictly inside the caller's `[0..rows]` slices and
-            // `self.output` (sized for `max_rows >= rows`), ordered sequentially on `stream`.
+            // `self.output` (checked above), ordered sequentially on `stream`.
             unsafe {
                 self.run_into(
+                    UsagePhase::Decode,
                     layer,
                     chunk,
                     ExpertInput::Fp8K32(wire.cast::<u8>().add(start * wire_row_bytes).cast()),
@@ -663,14 +673,14 @@ impl<'a> LocalExperts<'a> {
         Ok(())
     }
 
-    /// As `run`, reducing directly into the consumer's output instead of copying it later. `input` is the FP8 K32 wire
+    /// As `run` for a step of `phase`, reducing directly into the consumer's output instead of copying it later. `input` is the FP8 K32 wire
     /// rows.
     ///
     /// # Safety
     /// The `run` input contract applies; `out` holds `rows * hidden` BF16 elements,
     /// is disjoint from `shared`, and remains live through all queued consumers.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn run_into(&mut self, layer: LocalLayer, rows: usize, input: ExpertInput,
+    pub unsafe fn run_into(&mut self, phase: UsagePhase, layer: LocalLayer, rows: usize, input: ExpertInput,
         ids: *mut c_void, weights: *mut c_void, shared: *mut c_void, out: *mut c_void,
         stream: *mut c_void) -> Result<()> {
         let (backbone_ids, layers, stages, states, reduction_plan) = match &mut self.backend {
@@ -678,31 +688,29 @@ impl<'a> LocalExperts<'a> {
                 (ids, layers, stages, states, reduction_plan),
             Backend::Exl3 { executions, row_policy, programs, reduction_plan, stages, layers } => {
                 let index = exl3_index(layers, *stages, layer)?;
-                let required = programs.required_capacity(*row_policy, rows);
-                let selected = reduction_plan.execution_index(rows, required,
-                    executions.iter().map(|e| e.capacity()))?;
-                let execution = &mut executions[selected];
-                let buffer = |ptr: *mut c_void, bytes: usize| CuteafdDeviceBuffer {
-                    ptr, bytes, device_id: self.device, ..Default::default()
-                };
                 let h = cuteafd_core::expert_geometry().hidden as usize;
-                let hidden = match input {
-                    ExpertInput::Fp8K32(wire) => buffer(wire, rows * (h + h / 32)),
-                    ExpertInput::Bf16(_) => anyhow::bail!("local EXL3 experts take FP8 wire rows"),
-                };
-                let inputs = [
-                    hidden,
-                    buffer(ids, rows * self.topk * 4),
-                    buffer(weights, rows * self.topk * 4),
-                ];
-                // SAFETY: the caller's inputs are complete in stream order and
-                // live until it drains; the execution's arena is exclusive to
-                // this stream.
-                unsafe {
-                    let values = execution.launch_layer(index, inputs, rows, stream)?;
-                    return self.reducer.finish(values.ptr.cast(), shared.cast(), out.cast(),
-                        rows as u32, true, stream);
+                let ExpertInput::Fp8K32(wire) = input else { anyhow::bail!("local EXL3 experts take FP8 wire rows") };
+                for launch in programs.launches(phase == UsagePhase::Prefill, rows) {
+                    let count = launch.len();
+                    let capacities = executions.iter().map(|e| e.capacity());
+                    let selected = match short_prefill_index(capacities.clone(), phase, count, *programs) {
+                        Some(index) => index,
+                        None => reduction_plan.execution_index(count, programs.required_capacity(*row_policy, count), capacities)?,
+                    };
+                    let plane = |ptr: *mut c_void, row_bytes: usize| plane_rows(CuteafdDeviceBuffer {
+                        ptr, device_id: self.device, ..Default::default()
+                    }, &launch, row_bytes);
+                    let inputs = [plane(wire, h + h / 32), plane(ids, self.topk * 4), plane(weights, self.topk * 4)];
+                    // SAFETY: the caller's inputs are complete in stream order and
+                    // live until it drains; the execution's arena is exclusive to
+                    // this stream, on which each launch is reduced before the next.
+                    unsafe {
+                        let values = executions[selected].launch_layer(index, inputs, count, stream)?;
+                        self.reducer.finish(values.ptr.cast(), plane(shared, h * 2).ptr.cast(), plane(out, h * 2).ptr.cast(),
+                            count as u32, true, stream)?;
+                    }
                 }
+                return Ok(());
             }
         };
         let ExpertInput::Fp8K32(wire) = input else { anyhow::bail!("native local experts take FP8 wire rows") };
@@ -742,6 +750,105 @@ impl<'a> LocalExperts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Experts sized for 64 rows refuse 65 before the first launch, though each launch of the step would fit.
+    #[test]
+    fn a_step_wider_than_the_output_launches_nothing() -> Result<()> {
+        use crate::shared::{experts::{exl3::fitq2::{mount_fitq2_layers, residency_for_fitq2_layer},
+            rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs}}, memory::{device::Device, TEST}};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_glm54::families::glm54::{live, routed::{self, RoutedBank, RoutedRequest, GEOMETRY, PROGRAMS}, testing, Catalog};
+        use cuteafd_loader_placement::{formats::fitq2::Fitq2RoutedPrograms, plan::{checkpoint::{CheckpointView, CoreView},
+            fitq_decode, fitq_prefill}, V41Exl3Layer};
+        const CHILD: &str = "CUTEAFD_LOCAL_OUTPUT_CHILD";
+        const HIDDEN: usize = GEOMETRY.hidden as usize;
+        // The expert geometry holds for a whole process.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "shared::experts::exl3::local::tests::a_step_wider_than_the_output_launches_nothing", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            ensure!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return Ok(());
+        }
+        cuteafd_core::set_expert_geometry(GEOMETRY).map_err(|set| anyhow::anyhow!("geometry {set:?}"))?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_memory(&library, 0, 96 << 30)?;
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        testing::write_live(dir.path(), &[], live::three_bits);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Catalog::open(&view)?;
+        let routed_programs = catalog.routed_programs(&view)?;
+        let Fitq2RoutedPrograms::Slots(slots) = routed_programs else { anyhow::bail!("expected slot programs") };
+        let programs = testing::write_programs(dir.path(), routed_programs, &[1], &[]);
+        let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &programs, cards: 1, sparks: 0, rows: 4096,
+            decode_rows: 64, prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })?;
+        let layout = dir.path().join("exl3").join(routed::package_name(routed_programs)).join("rtx-tp1");
+        write_slot_programs(&layout, GEOMETRY, 1, slots.class, bank.tile_order, PROGRAMS, false, 4096)?;
+        let capacities = PROGRAMS.capacities(Exl3RowPolicy::Nearest, 64)?;
+        let directories: Vec<_> = capacities.iter().map(|&capacity| layout.join(PROGRAMS.export(capacity))).collect();
+        let modules = install_cpu_slot_modules(&directories, GEOMETRY, 1, slots.class, 4)?;
+        let plans = bank.card_layers(&view, 0, &[54])?.into_iter().map(|(layer, plan)| {
+            let residency = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer), &plan)?;
+            Ok((plan, residency))
+        }).collect::<Result<Vec<_>>>()?;
+        let weights = Rc::new(mount_fitq2_layers(Device { library: &library, id: 0 }, &view, plans, 0, usize::MAX)?);
+        let arena = Exl3Workspace::new(&library, &directories, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)?;
+        let executions = directories.iter().map(|directory| {
+            // SAFETY: the fake programs compute nothing.
+            unsafe { Exl3Execution::with_shared_workspace(&library, weights.clone(), directory, Exl3InputFormat::Fp8K32,
+                Exl3Epilogue::Sum, Some(arena.clone())) }
+        }).collect::<Result<Vec<_>>>()?;
+        let mut experts = LocalExperts {
+            backend: Backend::Exl3 { executions, row_policy: Exl3RowPolicy::Nearest, programs: PROGRAMS,
+                reduction_plan: Exl3ReductionPlan::new(&directories)?, stages: 0, layers: vec![54] },
+            reducer: library.v41_local_expert_reducer()?,
+            output: DeviceAllocation::new(&library, 64 * HIDDEN * 2, EXPERT_OUTPUT)?,
+            topk: GEOMETRY.topk as usize, device: 0, resident_weights: 0,
+        };
+        let planes = [HIDDEN * 33 / 32, 32, 32, HIDDEN * 2].map(|bytes| DeviceAllocation::new(&library, 128 * bytes, TEST));
+        let [wire, ids, routes, shared] = planes.each_ref().map(|plane| plane.as_ref().unwrap().buffer.ptr);
+        // The launches of a step in the main library: `w` decodes the wire rows, `f` reduces them into the output.
+        let mut step = |experts: &mut LocalExperts<'_>, decode: bool, rows: usize| -> Result<(Result<()>, String)> {
+            let layer = LocalLayer::Backbone(54);
+            let stream = std::ptr::null_mut();
+            // SAFETY: the planes hold 128 rows, and the fake programs read nothing.
+            let ran = unsafe {
+                if decode { experts.run_decode(layer, rows, wire, ids, routes, shared, stream) }
+                else { experts.run(layer, rows, wire, ids, routes, shared, stream) }
+            };
+            let took = Fixture::take_exl3_launches(&library)?.iter().map(|launch| launch.kind).collect();
+            Ok((ran, took))
+        };
+        let refused = |(ran, took): (Result<()>, String), rows: usize| {
+            assert_eq!(ran.unwrap_err().to_string(), format!("{rows} rows exceed the 64 that the local experts' output holds"));
+            assert_eq!(took, "");
+        };
+        for decode in [false, true] {
+            for rows in [1, 64] {
+                let (ran, took) = step(&mut experts, decode, rows)?;
+                ran?;
+                assert_eq!(took, "wf", "{rows} rows");
+            }
+            for module in &modules { Fixture::take_exl3_launches(module)?; }
+            for rows in [65, 128] { refused(step(&mut experts, decode, rows)?, rows); }
+            for module in &modules { assert_eq!(Fixture::take_exl3_launches(module)?, []); }
+        }
+        // With room for them the same step is two launches, each reduced before the next.
+        experts.output = DeviceAllocation::new(&library, 128 * HIDDEN * 2, EXPERT_OUTPUT)?;
+        let (ran, took) = step(&mut experts, true, 65)?;
+        ran?;
+        assert_eq!(took, "wfwf");
+        // The native experts split above their own limit.
+        experts.output = DeviceAllocation::new(&library, 64 * HIDDEN * 2, EXPERT_OUTPUT)?;
+        experts.backend = Backend::Native { ids: Vec::new(), layers: Vec::new(), stages: Vec::new(), states: Vec::new(),
+            reduction_plan: crate::shared::experts::ExpertReductionPlan::new(&[(1, ()), (16, ())], 16)?,
+            _scratch: DeviceAllocation::new(&library, 256, EXPERT_SCRATCH)? };
+        for rows in [65, 128] { refused(step(&mut experts, true, rows)?, rows); }
+        Ok(())
+    }
 
     /// Whole-layer FITQ export selection (#587, review #1866): activations are validated on
     /// every present selected export, with or without the unused A16 prefill twins.

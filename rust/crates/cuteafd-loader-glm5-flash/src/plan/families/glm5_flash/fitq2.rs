@@ -1730,8 +1730,7 @@ mod tests {
         assert_eq!(report.fitq2.unwrap().routed_abi, Fitq2RoutedAbi::Slots);
         // Which codes decode at INT8 is for the installed programs to say; this plan has none.
         assert_eq!(plan(Request::INT8, 64)?.runtime, Some(RuntimeStatus::Planned));
-        let error = plan(Request::INT8, 128).err().context("accepted 128 rows of routed INT8")?;
-        assert!(format!("{error:#}").contains("int8 decode programs of the routed experts stop at 64 rows"), "{error:#}");
+        assert_eq!(plan(Request::INT8, 128)?.runtime, Some(RuntimeStatus::Planned));
 
         let mut draft = DenseRank::mtp(view, ExpertTileOrder::InputMajor)?;
         check_stack_signs(&draft.projections)?;

@@ -203,12 +203,14 @@ fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()
         assert_eq!(workspace.pinned_bytes, (16 + 64 + 128) * u64::from(geometry.topk * 8));
         for exact_prefill in [false, true] {
             let selection = Exl3Selection::Ladder { row_policy: Exl3RowPolicy::Nearest,
-                reduction_plan: Exl3ReductionPlan::new(&dirs)?, exact_prefill };
+                reduction_plan: Exl3ReductionPlan::new(&dirs)?, programs, prefill: exact_prefill, exact_prefill };
             assert!(selection.select(0, 0, caps.iter().map(|&c| c as usize)).is_err());
             for rows in 1..=128 {
                 let (idx, _) = selection.select(0, rows, caps.iter().map(|&c| c as usize))?;
                 assert_eq!(caps[idx], if exact_prefill || rows > 64 { 256 }
                     else if rows == 1 { 1 } else if rows <= 16 { 16 } else { 64 });
+                let launches: Vec<_> = selection.launches(rows).collect();
+                assert_eq!(launches, if exact_prefill || rows <= 64 { vec![0..rows] } else { vec![0..64, 64..rows] });
             }
         }
         let file = dirs[2].join("v41_exl3.json");
@@ -262,7 +264,7 @@ fn spark_int8_decode_and_prefill_check_distinct_slot_contracts_and_package_label
     publish(&variants)?;
     for &cap in &caps { exports.check_export(&root, cap)?; }
     let selection = Exl3Selection::Ladder { row_policy: Exl3RowPolicy::Nearest,
-        reduction_plan: Exl3ReductionPlan::new(&dirs)?, exact_prefill: false };
+        reduction_plan: Exl3ReductionPlan::new(&dirs)?, programs: exports.programs(), prefill: true, exact_prefill: false };
     for rows in 65..=128 {
         let (idx, _) = selection.select(0, rows, caps.iter().map(|&c| c as usize))?;
         assert!(dirs[idx].ends_with("m256-a8"));
@@ -1402,7 +1404,8 @@ fn install_partial_epilogue_honors_configured_queue_depth_for_decode_and_shallow
             worker_timing: None,
             executions: Vec::new(),
             segments: None,
-            selection: Exl3Selection::Ladder { exact_prefill: false, row_policy: Exl3RowPolicy::Nearest,
+            selection: Exl3Selection::Ladder { programs: Exl3Exports::default().programs(), prefill: false, exact_prefill: false,
+                row_policy: Exl3RowPolicy::Nearest,
                 reduction_plan: Exl3ReductionPlan::new(std::slice::from_ref(&m1))? },
             input_format: Exl3InputFormat::Fp8K32,
             capacity: 16,

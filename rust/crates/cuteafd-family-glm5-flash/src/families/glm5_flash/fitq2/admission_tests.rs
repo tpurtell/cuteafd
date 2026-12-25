@@ -851,94 +851,12 @@ fn cpu_slot_modules(
     tp: usize,
     element_bytes: u32,
 ) -> Result<Vec<cuteafd_ffi::NativeLibrary>> {
-    use cuteafd_core::ExpertGeometry;
-    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader_io::formats::fitq2::slots::{C6_MAX_ROWS, SLOT_ABI_VERSION, SLOT_COUNT};
-    use sha2::{Digest, Sha256};
-
-    let geometry = ExpertGeometry::GLM5_FLASH;
-    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../third_party/sparkinfer.lock.json"
-    )))?;
-    let mut modules = Vec::new();
-    for &capacity in capacities {
-        let dir_name = if c6_decode && capacity <= C6_MAX_ROWS {
-            format!("m{capacity}-c6")
-        } else {
-            format!("m{capacity}")
-        };
-        let path = package.join(&dir_name);
-        let manifest = path.join("v41_exl3.json");
-        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-        let lut = [0u8; 4096];
-        std::fs::write(path.join("trellis_lut.bin"), lut)?;
-        doc["trellis_lut"]["sha256"] = format!("{:x}", Sha256::digest(lut)).into();
-        doc["sparkinfer_revision"] = lock["revision"].clone();
-        let routes_dir = path.join("routes");
-        std::fs::create_dir_all(&routes_dir)?;
-        let routes_manifest = b"{}";
-        std::fs::write(routes_dir.join("v41_exl3_routes.json"), routes_manifest)?;
-        doc["route_preparation"] = serde_json::json!({
-            "manifest": "routes/v41_exl3_routes.json",
-            "sha256": format!("{:x}", Sha256::digest(routes_manifest)),
-        });
-        std::fs::write(&manifest, serde_json::to_vec(&doc)?)?;
-
-        let core_ptrs = doc["objects"][0]["pointer_slots"]
-            .as_array()
-            .unwrap()
-            .len() as u32;
-        let core_scalars = doc["objects"][0]["scalar_slots"]
-            .as_array()
-            .unwrap()
-            .len() as u32;
-        let sum_ptrs = doc["objects"][1]["pointer_slots"]
-            .as_array()
-            .unwrap()
-            .len() as u32;
-        let sum_scalars = doc["objects"][1]["scalar_slots"]
-            .as_array()
-            .unwrap()
-            .len() as u32;
-        let menu_mask = doc["fitq2_slots"]["fitq_code_menu"].as_u64().unwrap() as u32;
-
-        let module = Fixture::build_for_tests()?;
-        let handle = module.load()?;
-        module.configure_exl3(
-            &handle,
-            &[
-                cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,
-                geometry.hidden,
-                geometry.intermediate / tp as u32,
-                geometry.experts,
-                capacity,
-                geometry.topk,
-                SLOT_COUNT as u32,
-                core_ptrs,
-                core_scalars,
-                sum_ptrs,
-                sum_scalars,
-                class.id(),
-                menu_mask,
-                0, // InputMajor
-                SLOT_ABI_VERSION,
-                element_bytes,
-            ],
-        )?;
-        let core_so = path.join("libcuteafd_exl3.so");
-        if core_so.exists() {
-            std::fs::remove_file(&core_so)?;
-        }
-        std::os::unix::fs::symlink(module.module_path(), core_so)?;
-        let routes_so = routes_dir.join("libv41_exl3_routes.so");
-        if routes_so.exists() {
-            std::fs::remove_file(&routes_so)?;
-        }
-        std::os::unix::fs::symlink(module.module_path(), routes_so)?;
-        modules.push(handle);
-    }
-    Ok(modules)
+    use cuteafd_loader_io::formats::fitq2::slots::C6_MAX_ROWS;
+    let directories: Vec<_> = capacities.iter().map(|&capacity| {
+        package.join(if c6_decode && capacity <= C6_MAX_ROWS { format!("m{capacity}-c6") } else { format!("m{capacity}") })
+    }).collect();
+    crate::shared::experts::rtx::exl3::fitq2::fixture::install_cpu_slot_modules(
+        &directories, cuteafd_core::ExpertGeometry::GLM5_FLASH, tp, class, element_bytes)
 }
 
 /// Exact CPU admission, owner-by-owner memory reconciliation (including `slot_sentinel`
@@ -1373,8 +1291,11 @@ fn glmf_fitq2_slot_experts_decode_in_int8_with_the_installed_programs() -> Resul
                 let scratch: usize = layout.owners.iter().map(|owner| owner.bytes as usize).sum();
                 assert_eq!(workspace.requests, [scratch, 1024 * 4096 * 4], "{label}");
                 assert_eq!(routed::prepare(&admitted, &[3, 1][..tp], root.path())?.1.len(), tp, "{label}");
-                let wide = format!("{:#}", admit(128).err().context("admitted 128 decode rows")?);
-                assert!(wide.contains("DECODE_ROWS is 128"), "{label}: {wide}");
+                // Two launches share the scratch of one.
+                let (wide, _) = admit(128).with_context(|| format!("{label}, 128 rows"))?;
+                assert_eq!(wide.fitq2_workspace.unwrap().requests, workspace.requests, "{label}, 128 rows");
+                let wide = format!("{:#}", admit(129).err().context("admitted 129 decode rows")?);
+                assert!(wide.contains("DECODE_ROWS is 129"), "{label}: {wide}");
             }
         }
     }

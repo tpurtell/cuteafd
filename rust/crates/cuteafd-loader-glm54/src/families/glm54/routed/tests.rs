@@ -61,7 +61,7 @@ fn what_has_no_int8_program_is_refused_by_name() -> Result<()> {
         (&(|l: &mut RoutedRequest<'_>| l.prefill = Request::Exact) as &dyn Fn(&mut RoutedRequest<'_>), "EXL3_PREFILL=exact asks for 16-bit"),
         (&|l| l.decode = fitq_decode::Request::EXACT, "EXL3_DECODE=exact asks for 16-bit"),
         (&|l| l.decode = fitq_decode::Request::CORE_INT8, "asks for 16-bit experts"),
-        (&|l| l.decode_rows = 65, "stop at 64"),
+        (&|l| l.decode_rows = 129, "stops at 128"),
         (&|l| l.cards = 3, "1 or 2 cards"),
         (&|l| l.cards = 2, "rtx-tp2"),
         (&|l| l.sparks = 1, "do not fit on 1 Spark"),
@@ -186,8 +186,15 @@ fn sparks_run_the_same_int8_programs_for_both_calls_of_a_layer() -> Result<()> {
         }
         assert!(here.spark_workspace(sparks, &executions).is_err());
     }
-    // No execution of a decode step may be wider than the INT8 decode.
-    assert!(spark_executions(4096, 80, 1).is_err());
+    // A lane of 65 to 128 rows runs two launches in the scratch of the prefill program that covers it.
+    for rows in [65, 128] {
+        let wide = spark_executions(4096, rows, 1)?;
+        assert!(wide.decode.iter().all(|lane| (lane.capacity as usize, lane.compiled_capacity) == (rows, 256)), "{wide:?}");
+        let bank = open(&RoutedRequest { sparks: 2, decode_rows: rows, ..launch(&installed) })?;
+        let [wide, narrow] = [wide, spark_executions(4096, 64, 1)?].map(|executions| bank.spark_workspace(0, &executions));
+        assert!(wide?.device_bytes > narrow?.device_bytes);
+    }
+    assert!(spark_executions(4096, 129, 1).is_err());
     let refused = |sparks| format!("{:#}", open(&RoutedRequest { sparks, ..launch(&installed) }).unwrap_err());
     let package = with.path().join("exl3").join(package_name(routed));
     std::fs::remove_dir_all(package.join("tp4-rank3/m64-a8-decode"))?;

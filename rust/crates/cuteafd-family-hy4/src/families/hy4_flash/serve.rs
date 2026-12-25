@@ -1499,7 +1499,7 @@ mod tests {
         };
         check(0, 64, "int8", &["int8", "exact", "core:int8,rtx:exact", "core:exact,rtx:int8"])?;
         check(2, 64, "int8", &["int8", "exact", "core:int8,rtx:exact"])?;
-        check(0, 128, "core:int8,rtx:exact", &["exact"])?;
+        check(0, 128, "int8", &["exact"])?;
 
         // A build with only some of the programs refuses auto; exact starts and shows as a changed option.
         let card = open(0, 64, "exact")?.bank.card_dir();

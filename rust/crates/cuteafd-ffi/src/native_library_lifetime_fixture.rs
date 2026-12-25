@@ -28,6 +28,15 @@ pub struct RecordedProgramLaunch {
     pub scalars: Vec<u64>,
 }
 
+/// One launch that a fake EXL3 module took: the wire decode `w`, the routes `r`, the core `c` or the sum `s`, or the local
+/// reduction `f` of the main library. The core and the sum name no rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedExl3Launch {
+    pub kind: char,
+    pub rows: usize,
+    pub ptrs: Vec<usize>,
+}
+
 /// One queued peer operation of [`Fixture::peer_ordering_model`]: a push (`p`), a wait (`w`) or a copy without a
 /// signal (`c`). Fields that the kind doesn't have are 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -705,6 +714,24 @@ impl Fixture {
                 ptrs: raw.ptrs[..raw.nptrs as usize].iter().map(|&p| p as usize).collect(),
                 scalars: raw.scalars[..raw.nscalars as usize].to_vec(),
             });
+        }
+        Ok(out)
+    }
+
+    /// The EXL3 launches that the fixture `module` took since the last call, in order.
+    pub fn take_exl3_launches(module: &NativeLibrary) -> Result<Vec<RecordedExl3Launch>> {
+        #[repr(C)]
+        struct Raw { kind: u32, rows: u32, nptrs: u32, ptrs: [u64; 64] }
+        let mut out = Vec::new();
+        // SAFETY: both exports belong to the fixture; the first copies one record of this layout.
+        unsafe {
+            let fetch = module.lib.get::<unsafe extern "C" fn(u32, *mut Raw) -> i32>(b"fixture_exl3_launch")?;
+            let mut raw = Raw { kind: 0, rows: 0, nptrs: 0, ptrs: [0; 64] };
+            while fetch(out.len() as u32, &mut raw) == 0 {
+                out.push(RecordedExl3Launch { kind: raw.kind as u8 as char, rows: raw.rows as usize,
+                    ptrs: raw.ptrs[..raw.nptrs as usize].iter().map(|&ptr| ptr as usize).collect() });
+            }
+            module.lib.get::<unsafe extern "C" fn()>(b"fixture_forget_exl3_launches")?();
         }
         Ok(out)
     }
