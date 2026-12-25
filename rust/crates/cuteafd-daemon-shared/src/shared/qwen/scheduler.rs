@@ -1267,8 +1267,10 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
     let (family, mut cache, markers, mut grammars, tokenizer, mut selector, mut shared, mut trace, mut prefills, mut reserve, runtime) = initialize(|| {
         let (family, cache) = engine.prefix_cache(prefix, max_sequences)?;
-        if streamed_scoring && !console::is_sidecar_scope() {
-            cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
+        if streamed_scoring {
+            if !console::is_sidecar_scope() {
+                cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
+            }
         }
         let markers = crate::shared::prefix::marker_ids(snapshot, engine.message_starts())?;
         let grammars = crate::shared::constraints::Compiler::with_vocab(
