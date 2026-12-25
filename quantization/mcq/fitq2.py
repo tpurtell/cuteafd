@@ -574,8 +574,7 @@ class Plan:
                 dtype = TORCH_DTYPES[str(tensor.dtype).removeprefix("torch.")]
                 items.append(Exact(name, dtype, tuple(tensor.shape), unit, layer, native_stack))
             reads = adapter.read_plan(unit)
-            for extent in (extent for read in reads if read is reads[0] or read.native or read.keep_original
-                           for extent in read.extents):
+            for extent in _package_extents(adapter, reads):
                 if extent.name in seen:
                     continue
                 seen.add(extent.name)
@@ -648,8 +647,7 @@ class Plan:
                 dtype = TORCH_DTYPES[str(tensor.dtype).removeprefix("torch.")]
                 items.append(Exact(name, dtype, tuple(tensor.shape), unit, layer, native_stack))
             reads = adapter.read_plan(unit)
-            for extent in (extent for read in reads if read is reads[0] or read.native or read.keep_original
-                           for extent in read.extents):
+            for extent in _package_extents(adapter, reads):
                 if extent.name in seen:
                     continue
                 seen.add(extent.name)
@@ -707,6 +705,30 @@ class Plan:
             split_outer_vision = bool(getattr(adapter, "split_outer_vision", False))
         return cls(items, names=names_for(adapter, items), model_type=model_type,
                    split_outer_vision=split_outer_vision, **bounds)
+
+
+def _package_extents(adapter, reads):
+    """The source tensors of a unit's core, native and ``keep_original`` reads, in read order. A native table read in
+    parts (``Extent.parts``) counts once, as the whole tensor: its parts must follow each other and cover it."""
+    open_table = end = None
+    for read in reads:
+        if not (read is reads[0] or read.native or read.keep_original):
+            continue
+        for extent in read.extents:
+            if open_table is not None and (extent.whole != open_table.name or extent.offset != end):
+                raise ValueError(f"the parts of {open_table.name} are not read in order: {extent.name}")
+            if not extent.whole:
+                yield extent
+                continue
+            whole = adapter.inventory[extent.whole]
+            if open_table is None:
+                if extent.offset != whole.offset or not read.native or not file_layout.is_table(whole.name):
+                    raise ValueError(f"only a native table is read in parts, from its first row: {extent.name}")
+                yield whole
+            end = extent.offset + extent.nbytes
+            open_table = None if end == whole.offset + whole.nbytes else whole
+    if open_table is not None:
+        raise ValueError(f"the read plan ends inside {open_table.name}")
 
 
 def unit_layer(adapter, unit, drafter_units=()):
@@ -872,6 +894,7 @@ class Writer:
         self.metrics_dir.mkdir(parents=True, exist_ok=True)
         self._stored = getattr(adapter, "stored", lambda name: None)
         self._extras = getattr(adapter, "extras", lambda unit: {})
+        self._part = None            # the open table: (name, bytes written, SHA-256 so far)
         self._extras_done, self._rows, self._tail, self._signs, self._sha, self._dead = set(), {}, {}, {}, {}, {}
         if plan.undecided:
             for unit in journal.sealed:          # a resumed run: the codes of the units it has sealed
@@ -929,6 +952,31 @@ class Writer:
         self._digest(unit, name, {"data": data})
         self._put(unit, name, data)
 
+    def exact_part(self, unit, name, offset, data):
+        """The next bytes of a table that arrives in parts, ``offset`` bytes into it: the same file bytes and digest as
+        ``exact`` with the whole table. Nothing else is written to its file until its last part."""
+        r = self.plan.records.get(name)
+        if r is None or r["kind"] != "exact" or r["unit"] != unit or r["stack"] != "tables":
+            raise ValueError(f"{name} is not a table of {unit}")
+        filename, slot = self.plan.entries[name]
+        view = memoryview(data).cast("B")
+        known, done, digest = self._part or (name, 0, hashlib.sha256())
+        if known != name or offset != done or done + view.nbytes > slot.nbytes or slot.tail:
+            raise ValueError(f"{name}: a part at byte {offset}, after byte {done} of {known}")
+        file = self._file(filename)
+        start = self.plan.data_offsets[filename] + slot.offset
+        if done == 0:
+            self._advance(filename, file, start)
+        elif file.length != start + done:
+            raise ValueError(f"{filename}: something was written between two parts of {name}")
+        file.append(view)
+        digest.update(view)
+        done += view.nbytes
+        self._part = (name, done, digest)
+        if done == slot.nbytes:
+            self._sha.setdefault(unit, {})[name] = digest.hexdigest()
+            self._part = None
+
     def int8row(self, unit, name, scale, u8):
         """One ``int8row`` table record (F16 ``scale`` [R] and U8 ``u8`` [R, d])."""
         r = self.plan.records.get(name)
@@ -952,6 +1000,12 @@ class Writer:
             for name, tensor in self._extras(unit).items():
                 self.exact(unit, name, tensor_bytes(tensor))
         for extent in lease.unit.extents:
+            if extent.whole:
+                if self._stored(extent.whole) is not None:
+                    raise ValueError(f"{extent.whole} is stored converted: it cannot be read in parts")
+                self.exact_part(unit, extent.whole, extent.offset - self.adapter.inventory[extent.whole].offset,
+                                lease.raw(extent.name))
+                continue
             r = self.plan.records.get(extent.name)
             if r is None or r["unit"] != unit:
                 continue          # a quantized module's source, or a tensor another unit writes

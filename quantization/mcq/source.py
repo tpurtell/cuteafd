@@ -26,7 +26,7 @@ import argparse
 import bisect
 import collections
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import json
 import math
@@ -140,6 +140,16 @@ class Extent:
     nbytes: int
     dtype: str
     shape: tuple[int, ...]
+    whole: str = ""              # the native tensor this is one part of (``parts``)
+
+    def parts(self, max_bytes):
+        """The tensor as consecutive runs of whole rows, each at most ``max_bytes`` in a buffer: for a native table
+        larger than the RAM window. Each part names the tensor in ``whole``; a FITQ 2.0 package stores one tensor."""
+        rows = max_bytes // ALIGNMENT * ALIGNMENT // (self.nbytes // self.shape[0])
+        if rows < 1:
+            raise OversizedUnit(f"one row of {self.name} is larger than the {max_bytes}-byte window")
+        return [replace(self.rows(start, min(start + rows, self.shape[0])), whole=self.name)
+                for start in range(0, self.shape[0], rows)]
 
     def rows(self, start, stop, name=None):
         """Rows ``start:stop`` of the leading dimension (one expert of a stacked tensor)."""

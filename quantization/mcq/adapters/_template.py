@@ -48,7 +48,8 @@ is the smallest runnable one. Rules that every adapter keeps:
   stable: they are the numeric contract.
 - A native table too large for the core lease (an n-gram embedding) goes in
   ``native=True`` read units after the core unit; ``gather(module, tensors,
-  context)`` sees each one once. ``stored(name)`` (an ``adapters.Stored``) and
+  context)`` sees each one once. A single tensor larger than the RAM window is read in
+  ``Extent.parts``, one after another; only the FITQ 2.0 writer stores it. ``stored(name)`` (an ``adapters.Stored``) and
   ``extras(unit)`` store a native tensor converted and add package tensors the
   source lacks (its scale), when the package format asks for them.
 - Use the pinned fork's or the vendor's own arithmetic for the block. Do not
@@ -164,6 +165,10 @@ class Adapter:
         source module."""
         raise NotImplementedError
         yield calibrate.Capture(modules={}, rows=lambda: ())
+
+    # def late_stages(self, module, context, combined):
+    #     """Optional: further captures, of core matrices that read the routed sum ``combined`` (a latent MoE's up
+    #     projection). They run after the experts' replay; list their modules last among the unit's core modules."""
 
     def expert_groups(self, unit) -> calibrate.ExpertSpec | None:
         """The routed layer's geometry, or None for a unit without routed experts. ``stages``

@@ -55,6 +55,11 @@ whole records as the engine does. An adapter that does not declare `whole_docume
 message saying what to update; adapters are brought up to it when their family is next quantized.
 `long_context = "windowed"` (2,048-token windows) only reproduces an older quant from its pinned recipe.
 
+With `panel_revision` set to Panel v5's commit (`naming.PANEL_V5_REVISION`), `corpus --panel DIR` renders `DIR/calibration.jsonl`
+with `panel_v5.py` and prints the manifest's SHA-256. Put it into the recipe as `panel_manifest_sha256`: every other command
+refuses a corpus with another manifest. v5 needs `long_context = "full"`. It has no held-out split: the probe
+and the bars beside the run use the tails of its first records, which the calibration has seen too.
+
 MC recipes select compact views with `core_widths = [8, 6]` or a subset.
 For EXL3, `core_widths = []` keeps the source core byte for byte and writes no MC views.
 For FITQ 2.0, use `codebooks = ["fitq2"]` and `core_widths = []`. The encoder writes a single quantized core.

@@ -94,6 +94,10 @@ class SourceForward:
     @torch.inference_mode()
     def finish(self):
         combined = None if self.reducer is None else self.reducer.finish()
+        late = getattr(self.adapter, "late_stages", None)
+        if self.captures is not None and combined is not None and late is not None:
+            for capture in late(self.module, self.context, combined):
+                self.captures.add(torch.cat(list(capture.rows())), capture.modules)
         yield from self.adapter.finish(self.module, self.context, combined, self.bank)
         if self.captures is not None:
             self.captures.complete()

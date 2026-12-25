@@ -622,3 +622,14 @@ def test_close_that_cannot_delete_a_file_still_deletes_the_rest_and_frees_the_di
     undeletable.clear()
     drain(source, plan, scratch)            # the next run gets the directory and clears the file
     assert list(scratch.iterdir()) == []
+
+
+def test_a_table_in_parts_covers_every_row_once(snapshot):
+    source = src.SnapshotSource(snapshot[0])
+    extent = source.inventory()["layers.0.core.weight"]             # 48 rows of 64 bytes
+    parts = extent.parts(7 * 64)
+    assert [part.shape[0] for part in parts] == [7] * 6 + [6] and {part.whole for part in parts} == {extent.name}
+    assert parts[0].offset == extent.offset and sum(part.nbytes for part in parts) == extent.nbytes
+    assert all(a.offset + a.nbytes == b.offset for a, b in zip(parts, parts[1:]))
+    with pytest.raises(src.OversizedUnit):
+        extent.parts(63)

@@ -1238,10 +1238,11 @@ class CausalPass:
     def _record(self, evidence, codec, name, tensors):
         evidence["modules"][f"{codec}:{name}"] = self.journal.packed(f"{codec}:{name}", tensors)
 
-    def captures(self, module, context, evidence):
-        """Run the unit's core forward: ``CoreEncodes``'s captures, each ``(modules, raw Hessian, widths)``."""
+    def captures(self, module, context, evidence, stages=None):
+        """Run the unit's core forward: ``CoreEncodes``'s captures, each ``(modules, raw Hessian, widths)``. ``stages``:
+        other captures than the adapter's ``stages`` (its ``late_stages``)."""
         captures = []
-        for capture in self.adapter.stages(module, context):
+        for capture in self.adapter.stages(module, context) if stages is None else stages:
             self.journal.beat()
             if self.curve is not None:
                 self.curve.core(context, capture)
@@ -1458,7 +1459,7 @@ class CausalPass:
             if captures else None)
         del captures
 
-        def commit_core():
+        def commit_core(core):
             for modules, encoded in core.results():
                 for name in modules:
                     for output in self.outputs:
@@ -1480,10 +1481,23 @@ class CausalPass:
                                       for key, value in tensors.items()})
                         output.sink.core(unit, name, packed, metrics)
                 journal.beat()
+
+        def late_core():
+            """The core matrices that read the routed sum (``Adapter.late_stages``), after every other core matrix."""
+            if late is None or not self.outputs:
+                return
+            encodes = encoding.CoreEncodes(self.captures(module, context, evidence, late(module, context, combined)),
+                                           self.device, codecs=self.codecs)
+            with encodes:
+                commit_core(encodes)
+
         combined = bank = boundary = None
         boundary_written = False
+        late = None if forward_only or spec is None else getattr(adapter, "late_stages", None)
+        if late is not None and (self.curve is not None or self.offline is not None or len(spec.replay_slices) > 1):
+            raise ValueError(f"{unit}: late core stages need the routed sum of one whole source pass")
         if core is not None and (routed is None or not core.parallel):
-            commit_core()
+            commit_core(core)
             core = None
         if routed is not None:
             # Nothing runs between the start of the core encodes and this block that could leave them behind.
@@ -1501,7 +1515,7 @@ class CausalPass:
                                   inputs=placed, **routed)
             timing.mark("routes_ns")
             if core is not None:
-                commit_core()
+                commit_core(core)
                 core = None
                 self._release_cached()
             receipts = list(bank.receipts())
@@ -1625,6 +1639,7 @@ class CausalPass:
                     write_partitioned_boundary()
                 else:
                     combined = routed_sum()
+                    late_core()
                 widths = mix.choose()
                 for output in self.outputs:
                     output.sink.decide(widths[output.key])
@@ -1657,6 +1672,7 @@ class CausalPass:
                     write_partitioned_boundary()
                 else:
                     combined = routed_sum()
+                    late_core()
         if boundary is None and not boundary_written and self.offline is None:
             self._boundary(unit, module, context, combined, bank, evidence)()
             del combined
