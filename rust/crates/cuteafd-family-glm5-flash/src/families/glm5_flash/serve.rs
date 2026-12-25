@@ -17,10 +17,11 @@
 //! admission restores the deepest retained snapshot whose tokens prefix the
 //! prompt (shared units, the copied tail unit, the KDA state mark) and
 //! prefills only the rest; a whole-prompt hit takes its first token from the
-//! retained logits. The prompt is retained at prompt end (unless it was a
-//! whole hit), the conversation at a normal finish (`Turn`; its kept rows are
-//! committed to the KDA state first), a prefill whose client left is parked
-//! at its last chunk; a decode whose client left is not retained.
+//! retained logits. The prompt is retained in front of its first user message
+//! (`PrefixArgs::plan`) and at prompt end (unless it was a whole hit), the
+//! conversation at a normal finish (`Turn`; its kept rows are committed to the
+//! KDA state first), a prefill whose client left is parked at its last chunk;
+//! a decode whose client left is not retained.
 //! `prompt_cache_hit_tokens` reports the restored rows; `/v1/stats` carries
 //! the cache's counters.
 use crate::shared::gpu_turn::SchedulerMedia;
@@ -897,7 +898,8 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
         Some(selector) => selector,
         None => TokenSelector::new(&opened.library, select, engine.cfg.vocab_size, engine.decode_rows)?,
     };
-    let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::serve::GLM_MESSAGE_STARTS, None)?;
+    let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::serve::GLM_MESSAGE_STARTS,
+        Some(crate::shared::prefix::GLM_USER))?;
     let mut free_kda: Vec<i32> = (0..engine.slots as i32).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, snapshot.join("tokenizer.json"), engine.cfg.vocab_size, engine.cfg.eos.clone());
@@ -1858,7 +1860,7 @@ fn draft_context_end(p: &Prefill<'_>, start: usize) -> usize {
         &p.plan.points.iter().map(|&(_, point)| point).collect::<Vec<_>>(), start)
 }
 
-/// Intermediate snapshot points prompt `p`'s current chunk ends at (off unless configured).
+/// Intermediate snapshot points prompt `p`'s current chunk ends at.
 fn capture_points<'a>(family: &GlmfPrefix<'_, 'a>, cache: &mut PrefixCache<HostCopyEngine<'a>>, p: &Prefill<'_>) {
     for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
         cache.capture_session(p.ticket.session());

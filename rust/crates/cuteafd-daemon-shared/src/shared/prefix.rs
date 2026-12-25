@@ -373,18 +373,20 @@ pub fn marker_ids(snapshot: &std::path::Path, markers: &[&str]) -> Result<Vec<u3
     Ok(cuteafd_loader_io::cached_tokenizer(snapshot)?.added_token_ids(markers))
 }
 
-/// How the checkpoints' chat templates open a user message: control token, role name.
+/// How the checkpoints' chat templates open a user message: control token, role name (GLM has a
+/// control token per role).
 pub const CHATML_USER: (&str, &str) = ("<|im_start|>", "user");
 pub const HY4_USER: (&str, &str) = ("<｜hy_start:opensource｜>", "user");
+pub const GLM_USER: (&str, &str) = ("<|user|>", "");
 
 /// Token ids that open a message of `role`: the chat template's `control` token and the role's
-/// name. Request text can spell the control token but never encodes to its id, so these ids
+/// name, if any. Request text can spell the control token but never encodes to its id, so these ids
 /// only match headers the template wrote.
 pub fn header_ids(snapshot: &std::path::Path, (control, role): (&str, &str)) -> Result<Vec<u32>> {
     let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot)?;
     let ids = tokenizer.encode_ids(&format!("{control}{role}"))?;
     let first = tokenizer.added_token_ids(&[control]);
-    anyhow::ensure!(first.len() == 1 && ids.len() > 1 && ids[0] == first[0],
+    anyhow::ensure!(first.len() == 1 && ids.len() > usize::from(!role.is_empty()) && ids[0] == first[0],
         "{control:?} is not a control token of this checkpoint");
     Ok(ids)
 }

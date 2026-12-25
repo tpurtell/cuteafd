@@ -2875,9 +2875,10 @@ if [[ "$family" == glm54 ]]; then
   # shared system prompt, which the next question then doesn't compute again.
   family_args+=(--prefix-point-boundaries "$(get PREFIX_POINT_BOUNDARIES 2)" --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
 fi
-if [[ "$family" == hy4_flash && -n "$(get PREFIX_POINT_BOUNDARIES)" ]]; then
-  family_args+=(--prefix-point-boundaries "$(get PREFIX_POINT_BOUNDARIES)")
-fi
+case $family in
+  hy4_flash|glm5_flash)
+    [[ -z "$(get PREFIX_POINT_BOUNDARIES)" ]] || family_args+=(--prefix-point-boundaries "$(get PREFIX_POINT_BOUNDARIES)") ;;
+esac
 if [[ "$family" == lfm3 || "$family" == muse_glimmer ]]; then
   release_kv_cache dense_gqa_kv GQA_KV_CACHE
   release_kv_cache dense_swa_kv SWA_KV_CACHE
