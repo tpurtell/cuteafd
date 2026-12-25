@@ -5,14 +5,15 @@ pub const LING_STILL: u32 = 8;
 
 impl NativeVision {
     /// Private qualification on consecutive resized RGB8 HWC frames. Each
-    /// temporal pair emits one projected grid in time order. Discard all
+    /// call drains one temporal pair (or singleton). Discard all
     /// output on error, as earlier pairs may have completed.
-    pub fn encode_ling_video_into(
+    pub fn encode_ling_video_grid_into(
         &mut self,
         rgb: &[u8],
         frames_hw: [usize; 3],
         lut: &[f32; 768],
         output: &mut [u16],
+        grid: usize,
     ) -> Result<(), VisionError> {
         let pair = self.ling_pair.ok_or(VisionError::InvalidInput(
             "expected a Ling vision owner with cuteafd_vision_encode_ling_pair",
@@ -25,27 +26,27 @@ impl NativeVision {
             rgb.len(),
             output.len(),
         )?;
-        for ((range, encode), dst) in temporal_groups(frames, frame_bytes, pair, self.encode)
+        let ((range, encode), dst) = temporal_groups(frames, frame_bytes, pair, self.encode)
             .zip(output.chunks_exact_mut(grid_elements))
-        {
-            let src = &rgb[range];
-            // SAFETY: layout checked for every frame and projected grid before
-            // dispatch. The synchronous owner drains before releasing borrows.
-            super::check(unsafe {
-                encode(
-                    self.owner,
-                    src.as_ptr(),
-                    src.len() as u64,
-                    lut.as_ptr(),
-                    h as i32,
-                    w as i32,
-                    dst.as_mut_ptr(),
-                    std::mem::size_of_val(dst) as u64,
-                    None,
-                    std::ptr::null_mut(),
-                )
-            })?;
-        }
+            .nth(grid)
+            .ok_or(VisionError::InvalidInput("Ling video grid out of range"))?;
+        let src = &rgb[range];
+        // SAFETY: layout checked for every frame and projected grid before
+        // dispatch. The synchronous owner drains before releasing borrows.
+        super::check(unsafe {
+            encode(
+                self.owner,
+                src.as_ptr(),
+                src.len() as u64,
+                lut.as_ptr(),
+                h as i32,
+                w as i32,
+                dst.as_mut_ptr(),
+                std::mem::size_of_val(dst) as u64,
+                None,
+                std::ptr::null_mut(),
+            )
+        })?;
         Ok(())
     }
 }

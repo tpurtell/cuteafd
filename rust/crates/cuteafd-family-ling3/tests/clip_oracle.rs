@@ -2,11 +2,11 @@
 //! The CPU diagnostic failed grid 0 in #30525 (cosine 0.99790927, relative L2 0.06606093).
 //! Set CUTEAFD_LING_VISION_SNAPSHOT to the official revision. For the device
 //! test, reserve one SM120, expose it as device 0 and set CUTEAFD_VISION_LIBRARY
-//! to a matching library with the paired entry point and d72 attention.
+//! to the full native runtime with CUDA admission, paired encode and d72 attention.
 use anyhow::{Result, ensure};
 use cuteafd_family_ling3::{
-    families::ling3::media::{DecodedClip, EncodedClip, Positions, StillProcessor},
-    shared::vision::{TowerSpec, VitRuntime},
+    families::ling3::media::{EncodedClip, Positions, StillProcessor},
+    shared::vision::{EncoderService, TowerSpec},
 };
 
 #[path = "clip/reference.rs"]
@@ -33,7 +33,7 @@ fn vendor_clip_contract() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires one reserved SM120, paired vision library, official snapshot and vendor clip"]
+#[ignore = "requires one reserved SM120, full native runtime with paired vision and d72 attention, official snapshot and vendor clip"]
 fn paired_clip_matches_vendor() -> Result<()> {
     let case = Case::load(None)?;
     ensure!(

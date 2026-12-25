@@ -3,14 +3,14 @@
 //! full Ling runtime (the vision-only library cannot execute scatter).
 use super::{
     execution::Tables,
-    media::{DecodedClip, EncodedClip, Positions, StillProcessor},
+    media::{EncodedClip, Positions, StillProcessor},
     prefix::Placement,
     scatter::Scatter,
     workspace::Workspace,
 };
 use crate::shared::{
     memory::device::{Device, Stream},
-    vision::{TowerSpec, VitRuntime},
+    vision::{EncoderService, TowerSpec},
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::{DType, memory_layout::Category};

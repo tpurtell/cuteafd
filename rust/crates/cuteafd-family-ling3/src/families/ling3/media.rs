@@ -6,7 +6,7 @@ pub use video::SampledClip;
 use crate::shared::{
     probe,
     qwen::scheduler::Prompt,
-    vision::{TowerSpec, VitRuntime},
+    vision::{EncoderService, EncoderTicket, TowerSpec},
 };
 use anyhow::{Context, Result, ensure};
 use cuteafd_api::openai::{NativeRequest, media::MediaPreparer};
@@ -77,7 +77,7 @@ impl VideoSampling {
     }
 
     /// Decode these frames in order. Leave the last singleton unpadded for
-    /// encode_video, which repeats its RGB and timestamp together.
+    /// submit_video, which repeats its RGB and timestamp together.
     pub fn indices(&self) -> &[usize] {
         &self.indices
     }
@@ -123,7 +123,42 @@ pub struct EncodedClip {
     grid_elements: usize,
 }
 
+/// Dropping the ticket cancels unpublished work. The queue owns both
+/// buffers until CUDA drains, even when the request is cancelled.
+pub struct PendingClip {
+    ticket: EncoderTicket,
+    encoded: Option<EncodedClip>,
+}
+
+impl PendingClip {
+    pub fn poll(&mut self) -> Result<Option<EncodedClip>> {
+        ensure!(self.encoded.is_some(), "clip already consumed");
+        let result = match self.ticket.poll() {
+            Ok(None) => return Ok(None),
+            Ok(Some(features)) => Ok(features),
+            Err(error) => Err(error),
+        };
+        let clip = self.encoded.take().context("clip already consumed")?;
+        clip.complete(result?).map(Some)
+    }
+
+    /// Offline qualification only. Serving must poll.
+    pub fn wait(self) -> Result<EncodedClip> {
+        let clip = self.encoded.context("clip already consumed")?;
+        clip.complete(self.ticket.wait()?)
+    }
+}
+
 impl EncodedClip {
+    fn complete(mut self, features: Vec<u16>) -> Result<Self> {
+        ensure!(
+            self.grid_elements.checked_mul(self.positions.0.len()) == Some(features.len()),
+            "Ling clip feature extent mismatch"
+        );
+        self.features = features;
+        Ok(self)
+    }
+
     pub fn prompt(&self) -> (&[u32], &Positions) {
         (&self.tokens, &self.positions)
     }
@@ -234,22 +269,40 @@ impl StillProcessor {
         self.preparer.clone()
     }
 
-    /// Encode with the already admitted Ling owner. Only publish the prompt
-    /// and its projected rows after every temporal group has completed.
-    pub fn encode_video(
+    /// Submit one unpadded THWC clip to the admitted tower. Validate prompt,
+    /// temporal layout and context before occupying the bounded owner queue.
+    pub fn submit_video(
         &self,
-        tower: &mut VitRuntime,
+        service: &EncoderService,
         template: &[u32],
-        clip: DecodedClip<'_>,
+        rgb: Arc<Vec<u8>>,
+        frames_hw: [usize; 3],
+        timestamps: &[f64],
         context: usize,
-    ) -> Result<EncodedClip> {
-        self.encode_video_with(template, clip, context, |shape, output| {
-            let lut = self.preparer.config().normalization_parameters();
-            tower.encode_ling_video_into(clip.rgb, shape, &lut, output)?;
-            Ok(())
+    ) -> Result<PendingClip> {
+        ensure!(
+            (1..=32).contains(&frames_hw[0]),
+            "Ling V1 requires 1..=32 frames"
+        );
+        let clip = DecodedClip {
+            rgb: &rgb,
+            frames_hw,
+            timestamps,
+        };
+        let (shape, mut encoded) = self.plan_video(template, clip, context)?;
+        let ticket = service.submit_ling_clip(
+            rgb,
+            shape,
+            self.preparer.config().normalization_parameters(),
+            std::mem::take(&mut encoded.features),
+        )?;
+        Ok(PendingClip {
+            ticket,
+            encoded: Some(encoded),
         })
     }
 
+    #[cfg(test)]
     fn encode_video_with(
         &self,
         template: &[u32],
@@ -257,6 +310,17 @@ impl StillProcessor {
         context: usize,
         encode: impl FnOnce([usize; 3], &mut [u16]) -> Result<()>,
     ) -> Result<EncodedClip> {
+        let (shape, mut encoded) = self.plan_video(template, clip, context)?;
+        encode(shape, &mut encoded.features)?;
+        Ok(encoded)
+    }
+
+    fn plan_video(
+        &self,
+        template: &[u32],
+        clip: DecodedClip<'_>,
+        context: usize,
+    ) -> Result<([usize; 3], EncodedClip)> {
         let [frames, height, width] = clip.frames_hw;
         let patch = self.preparer.config().patch as usize;
         clip.validate_rgb()?;
@@ -276,14 +340,16 @@ impl StillProcessor {
         let mut features = Vec::new();
         features.try_reserve_exact(elements)?;
         features.resize(elements, 0);
-        encode(shape, &mut features)?;
-        Ok(EncodedClip {
-            tokens,
-            positions,
-            features,
-            hidden: self.hidden,
-            grid_elements,
-        })
+        Ok((
+            shape,
+            EncodedClip {
+                tokens,
+                positions,
+                features,
+                hidden: self.hidden,
+                grid_elements,
+            },
+        ))
     }
 
     /// Private qualification only. The e3042e5f chat template emits one
@@ -377,7 +443,7 @@ impl StillProcessor {
     }
 
     /// Position-only qualification of one clip in a fully expanded prompt.
-    /// As in encode_ling_video_into, H/W count patches before spatial merge.
+    /// As in encode_ling_video_grid_into, H/W count patches before spatial merge.
     /// Bailing e3042e5f _expand_video_tokens wraps each temporal pair in its
     /// own vision markers. Timestamps and wrappers are ordinary text rows.
     pub fn video_positions(&self, tokens: &[u32], [frames, h, w]: [usize; 3]) -> Result<Positions> {
@@ -678,24 +744,74 @@ mod tests {
         let (processor, _) = StillProcessor::load(&root, revision, 120, 64)?;
         let template = cuteafd_loader_io::cached_tokenizer(&root)?
             .encode_ids(r["prompt"].as_str().unwrap())?;
-        let rgb = fs::read(dir.join("clip.rgb"))?;
+        use crate::shared::vision::VisionError;
+        let rgb = Arc::new(fs::read(dir.join("clip.rgb"))?);
         let data = fs::read(dir.join("projected.bf16"))?;
-        let times: Vec<f64> = serde_json::from_value(r["timestamps"].clone())?;
-        let input = DecodedClip {
-            rgb: &rgb,
-            frames_hw: serde_json::from_value(r["frames_hw"].clone())?,
-            timestamps: &times,
+        let features = || {
+            data.chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect::<Vec<_>>()
         };
+        let times: Vec<f64> = serde_json::from_value(r["timestamps"].clone())?;
+        let frames_hw = serde_json::from_value(r["frames_hw"].clone())?;
         let tokens: Vec<u32> = serde_json::from_value(r["tokens"].clone())?;
         let positions: Vec<i64> = serde_json::from_value(r["positions"].clone())?;
-        let replay = || {
-            processor.encode_video_with(&template, input, tokens.len(), |_, dst| {
-                ensure!(data.len() == dst.len() * 2);
-                for (row, bytes) in dst.iter_mut().zip(data.chunks_exact(2)) {
-                    *row = u16::from_le_bytes([bytes[0], bytes[1]]);
-                }
-                Ok(())
-            })
+        let (service, reply) = EncoderService::clip_queue_for_test();
+        let submit = || {
+            processor.submit_video(
+                &service,
+                &template,
+                rgb.clone(),
+                frames_hw,
+                &times,
+                tokens.len(),
+            )
+        };
+        assert!(
+            processor
+                .submit_video(
+                    &service,
+                    &template,
+                    rgb.clone(),
+                    frames_hw,
+                    &times,
+                    tokens.len() - 1
+                )
+                .is_err()
+        );
+        let queued = submit()?;
+        let mut pending = submit()?;
+        assert!(pending.poll()?.is_none());
+        let full = submit().err().context("expected backpressure")?;
+        assert!(matches!(
+            full.downcast_ref::<VisionError>(),
+            Some(VisionError::QueueFull)
+        ));
+        drop(queued);
+        assert!(reply(Err(VisionError::Cancelled)).1);
+        let retry = submit()?;
+        assert!(Arc::ptr_eq(&reply(Ok(features())).0, &rgb));
+        let ready = pending.poll()?.context("missing projected grids")?;
+        assert_eq!(ready.prompt().0, tokens);
+        assert_eq!(
+            pending.poll().err().unwrap().to_string(),
+            "clip already consumed"
+        );
+        assert!(Arc::ptr_eq(&reply(Ok(features())).0, &rgb));
+        assert_eq!(retry.wait()?.prompt().0, tokens);
+        for result in [Err(VisionError::Cancelled), Ok(features()[1..].to_vec())] {
+            let mut failed = submit()?;
+            reply(result);
+            assert!(failed.poll().is_err());
+            assert_eq!(
+                failed.poll().err().unwrap().to_string(),
+                "clip already consumed"
+            );
+        }
+        let replay = || -> Result<EncodedClip> {
+            let ticket = submit()?;
+            reply(Ok(features()));
+            ticket.wait()
         };
         let mut short = EmbeddingCache::new(0).with_ephemeral_limit(data.len() - 1);
         assert!(replay()?.into_prefill(&mut short).is_err());
