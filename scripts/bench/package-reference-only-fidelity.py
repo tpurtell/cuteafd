@@ -341,7 +341,28 @@ ROOT_PRECISIONS = [
 ]
 
 
+def validate_hy4_flash_root(meta, panel):
+    from families.hy4_flash import sources
+    snapshot = meta["snapshot_identity"]
+    revision = snapshot["snapshot_revision"]
+    if revision not in sources.CHECKPOINTS:
+        raise ValueError("unknown Hy4-flash snapshot revision")
+    checkpoint, config, index = sources.CHECKPOINTS[revision]
+    pins = meta["source_pin"]
+    if (snapshot["checkpoint"] != checkpoint or panel["checkpoint"] != checkpoint
+            or pins.get("checkpoint") != checkpoint or pins.get("revision") != revision
+            or pins.get("config_sha256") != config or pins.get("index_sha256") != index):
+        raise ValueError("Hy4-flash checkpoint and source pins differ")
+    expected = sources.ROOT_ARITHMETIC if revision == sources.REVISION else sources.EXACT_ROWS_ARITHMETIC
+    if meta.get("root_arithmetic") != expected:
+        raise ValueError("Hy4-flash Engram arithmetic differs from the pinned checkpoint")
+
+
 def reference_precision(meta, panel):
+    if panel.get("family") == "hy4_flash":
+        from families.hy4_flash import sources
+        if meta.get("root_arithmetic") == sources.EXACT_ROWS_ARITHMETIC:
+            return "BF16 checkpoint (F32 computation, exact BF16 Engram rows)"
     if panel.get('family') == 'nemochonk':
         if meta.get('root_arithmetic') != golden_root('nemochonk'):
             raise ValueError('invalid NemoChonk Flash root arithmetic')
@@ -743,6 +764,8 @@ def package(source, out, config, tokenizer_path, license_path, identity=None, *,
         raise ValueError('output must be fresh and config must be a safe component')
     read = lambda name: json.loads(contained(source, name).read_text())
     meta, panel = read('golden/meta.json'), read('golden/windows.json')
+    if panel.get("family") == "hy4_flash":
+        validate_hy4_flash_root(meta, panel)
     if root_equivalence is not None and panel.get('family') != 'qwen4_moe':
         raise ValueError('root equivalence is exclusive to native Qwen4 F32 publication')
     root_lineage = root_certificate = None

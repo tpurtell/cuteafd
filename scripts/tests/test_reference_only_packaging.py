@@ -738,3 +738,21 @@ def test_public_panel_rejects_stray_local_endpoints_without_echoing(endpoint):
     with pytest.raises(ValueError, match='local network address') as error:
         packager.public_panel(source)
     assert endpoint not in str(error.value)
+
+
+def test_hy4_flash_publication_binds_engram_arithmetic_to_revision():
+    from families.hy4_flash import sources
+    for revision, (checkpoint, config, index) in sources.CHECKPOINTS.items():
+        exact = checkpoint == "tencent/Hy4.1-flash"
+        panel = dict(family="hy4_flash", checkpoint=checkpoint)
+        meta = dict(snapshot_identity=dict(checkpoint=checkpoint, snapshot_revision=revision),
+                    source_pin=dict(checkpoint=checkpoint, revision=revision, config_sha256=config, index_sha256=index),
+                    root_arithmetic=sources.EXACT_ROWS_ARITHMETIC if exact else sources.ROOT_ARITHMETIC)
+        packager.validate_hy4_flash_root(meta, panel)
+        _, arithmetic, _ = packager.root_description(meta, panel)
+        assert ("exact BF16 Engram rows" in arithmetic) == exact
+        with pytest.raises(ValueError, match="Engram arithmetic"):
+            packager.validate_hy4_flash_root(
+                dict(meta, root_arithmetic=sources.ROOT_ARITHMETIC if exact else sources.EXACT_ROWS_ARITHMETIC), panel)
+        with pytest.raises(ValueError, match="source pins"):
+            packager.validate_hy4_flash_root(meta, dict(panel, checkpoint="tencent/Hy4-flash" if exact else "tencent/Hy4.1-flash"))
