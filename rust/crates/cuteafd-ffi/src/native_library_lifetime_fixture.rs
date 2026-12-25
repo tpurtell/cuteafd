@@ -28,8 +28,8 @@ pub struct RecordedProgramLaunch {
     pub scalars: Vec<u64>,
 }
 
-/// One launch that a fake EXL3 module took: the wire decode `w`, the routes `r`, the core `c` or the sum `s`. The core
-/// and the sum name no rows.
+/// One launch that a fake EXL3 module took: the wire decode `w`, the routes `r`, the core `c` or the sum `s`, or the local
+/// reduction `f` of the main library. The core and the sum name no rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedExl3Launch {
     pub kind: char,

@@ -362,9 +362,15 @@ int fixture_native_initializations(void) { return native_initializations; }
 int cuteafd_tp2_native_initialize(void) { ++native_initializations; return 0; }
 int cuteafd_peer_exchange_initialize(void) { return 0; }
 /* Binding-only: CPU ownership fixtures never implement BF16 arithmetic. */
-/* Expert reductions and the wire quantizer: bound so their owners construct; launches fail. */
+/* Expert reductions and the wire quantizer: bound so their owners construct; launches fail. The local reduction is
+ * recorded with the EXL3 launches, and accepted beside immediate copies. */
+static void exl3_launched(char kind, uint32_t rows, uint32_t nptrs, void *const *ptrs);
 int cuteafd_finish_local_experts_async(const float *routed, const uint16_t *shared, uint16_t *out, uint32_t rows,
-    uint32_t token_sums, void *stream) { (void)routed; (void)shared; (void)out; (void)rows; (void)token_sums; (void)stream; return 1; }
+    uint32_t token_sums, void *stream) {
+    (void)token_sums; (void)stream;
+    exl3_launched('f', rows, 3, (void *const[]){(void *)routed, (void *)shared, out});
+    return immediate_copies ? 0 : 1;
+}
 int cuteafd_reduce_tp2_experts_async(const float *a, const float *b, uint16_t *out, uint32_t rows,
     uint32_t token_sums, void *stream) { (void)a; (void)b; (void)out; (void)rows; (void)token_sums; (void)stream; return 1; }
 int cuteafd_v41_expert_input_quant_initialize(void **out) { static int context; *out = &context; return 0; }
@@ -1858,7 +1864,7 @@ int cuteafd_exl3_info(uint32_t *out, uint32_t count) {
     memcpy(out, words, sizeof(exl3_words));
     return 0;
 }
-/* What this module was asked to launch: the w(ire decode), the r(outes), the c(ore) or the s(um), with its pointers. The
+/* What this module was asked to launch: the w(ire decode), the r(outes), the c(ore), the s(um) or the local f(inish), with its pointers. The
  * core and the sum name no rows here. Past the last record nothing is kept. */
 struct exl3_launch { uint32_t kind, rows, nptrs; uint64_t ptrs[64]; };
 static struct exl3_launch exl3_launches[512];

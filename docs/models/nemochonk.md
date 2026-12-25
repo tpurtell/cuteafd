@@ -48,7 +48,7 @@ explicit INT8 decode:
   trunk + active MTP, `DECODE_ROWS <= 128`, no `fq5` tiers).
 
 The experts always prefill at 16 bits, and beside INT8 decode (`rtx:int8` or `int8`) that includes a prompt's short last
-step, unless `PREFILL_ROWS` is 64 and `DECODE_ROWS` at most 64.
+step, unless `PREFILL_ROWS` is 64: then the Sparks prefill in INT8, and so do the cards if `DECODE_ROWS` is at most 64.
 
 See [launch options](../options.md#nemochonk-nano) and
 [FITQ INT8 decode](../options.md#fitq-int8-decode).
