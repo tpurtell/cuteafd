@@ -1,0 +1,1941 @@
+//! Pre-endpoint in-process multi-model sidecar router.
+//!
+//! Sits in front of all four serving surfaces (`/v1/chat/completions`,
+//! `/v1/messages` + `/v1/messages/count_tokens`, `/v1/responses` + subroutes,
+//! and `/v1/models` + `/v1/models/{id}`), dispatching requests that name a
+//! registered sidecar model or alias directly to that sidecar's in-process
+//! router before primary model handling.
+//!
+//! Design contracts:
+//! - Sidecar names/aliases match **first**, ahead of the primary `ModelMap`
+//!   (even when primary `accept_any` / official-model-names mode is enabled).
+//! - Unhealthy/faulted sidecars fail closed with **HTTP 503 Service
+//!   Unavailable** in the endpoint's wire format (OpenAI or Anthropic JSON) and
+//!   **never** fall through to the primary model.
+//! - Primary requests bypass sidecar execution with zero behavior change; when
+//!   no sidecars are configured, the middleware is not mounted at all.
+//! - Usage accounting (`crate::usage::track`) wraps the primary server once, so
+//!   each proxied sidecar request shares that single `UsageHandle` and is
+//!   counted exactly once.
+//! - `GET /v1/models` merges the primary model first (`"role": "primary"`),
+//!   followed by healthy sidecar entries (`"role": "sidecar_llm"`), with each
+//!   model reporting its own accurate `context_window`, `max_output_tokens`,
+//!   and `capabilities`.
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{bail, ensure, Result};
+use axum::{
+    body::{to_bytes, Body},
+    extract::{Request, State},
+    http::{header, HeaderMap, Method, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tower::ServiceExt;
+
+use crate::{
+    gateway::{ErrorKind, GatewayError, ModelMap, SessionStore, TurnGate},
+    openai::{
+        health::HealthWitness, model_record_for, router_for_model_with_sessions, ConsoleHub,
+        GatewayMount, ModelProfile, NativeLimits, NativeRequest, SharedStats,
+    },
+    usage::{Details, UsageHandle},
+};
+
+/// Serving role advertised in `/v1/models` when sidecars are enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarRole {
+    SidecarLlm,
+}
+
+impl SidecarRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SidecarLlm => "sidecar_llm",
+        }
+    }
+}
+
+/// One in-process sidecar engine registered behind the shared gateway.
+#[derive(Clone)]
+pub struct SidecarEntry {
+    /// Canonical served model ID (e.g. `LiquidAI/LFM3-1.7B-NVFP4`).
+    pub model_id: String,
+    /// Exact short aliases (e.g. `lfm3`) and/or trailing-`*` prefix patterns
+    /// (e.g. `claude-haiku-*`).
+    pub aliases: Vec<String>,
+    /// Role reported in `/v1/models` (`"sidecar_llm"`).
+    pub role: SidecarRole,
+    /// Per-sidecar health witness; a fault here returns HTTP 503 on sidecar
+    /// routes without affecting primary `/health`.
+    pub health: HealthWitness,
+    /// Produces this sidecar's own `/v1/models` JSON entry (never copied from
+    /// the primary model).
+    pub model_record: Arc<dyn Fn() -> Value + Send + Sync>,
+    /// Optional per-sidecar stats snapshot exposed under primary `/v1/stats`.
+    pub stats: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    /// Responses `SessionStore` bound to this sidecar's gateway (shared with
+    /// the primary gateway and consulted for ID-based Responses routing).
+    pub sessions: SessionStore,
+    /// In-process Axum router handling `/v1/chat/completions`, `/v1/messages`,
+    /// `/v1/messages/count_tokens`, `/v1/responses`, `/v1/responses/input_tokens`,
+    /// and `/v1/responses/compact` directly over the sidecar engine.
+    pub router: Router,
+}
+
+impl std::fmt::Debug for SidecarEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SidecarEntry")
+            .field("model_id", &self.model_id)
+            .field("aliases", &self.aliases)
+            .field("role", &self.role)
+            .finish()
+    }
+}
+
+impl SidecarEntry {
+    /// Build an in-process sidecar entry from a native engine queue, limits,
+    /// and profile. Mounts the sidecar's own `Gateway` (Chat, Messages,
+    /// Responses) without outer auth or usage middleware so the primary
+    /// server's outer `require_key` and `usage::track` apply exactly once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_native_engine(
+        queue: mpsc::Sender<NativeRequest>,
+        limits: NativeLimits,
+        stats: SharedStats,
+        wait: Duration,
+        mut profile: ModelProfile,
+        aliases: Vec<String>,
+        snapshot: Option<std::path::PathBuf>,
+        stats_extra: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+    ) -> Self {
+        let model_id = profile.id.clone();
+        let queue_check = queue.clone();
+        let base_health = profile.engine_health.clone();
+        let health = HealthWitness(Arc::new(move || {
+            base_health
+                .as_ref()
+                .and_then(HealthWitness::reason)
+                .or_else(|| queue_check.is_closed().then(|| "sidecar scheduler stopped".into()))
+        }));
+        profile.engine_health = Some(health.clone());
+        profile.sidecars = None;
+
+        // Accept the sidecar's canonical ID plus all configured aliases on its
+        // own ModelMap, with `accept_any = false` so unknown IDs never silently
+        // misroute.
+        let mut model_map = ModelMap::single(model_id.clone());
+        for alias in &aliases {
+            if alias != &model_id {
+                model_map.aliases.push((alias.clone(), model_id.clone()));
+                if !alias.ends_with('*') && !model_map.listed.contains(alias) {
+                    model_map.listed.push(alias.clone());
+                }
+            }
+        }
+        if profile.gateway.is_none() {
+            profile.gateway = Some(Arc::new(GatewayMount {
+                models: model_map,
+                snapshot,
+                search: None,
+                gate: None,
+                origins: Default::default(),
+            }));
+        }
+
+        let record_profile = profile.clone();
+        let model_record: Arc<dyn Fn() -> Value + Send + Sync> =
+            Arc::new(move || gateway_model_entry(&record_profile, limits));
+
+        let stats_cell = stats.clone();
+        let stats_provider: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(move || {
+            let mut out = stats_cell
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or(Value::Null);
+            if !out.is_object() {
+                out = json!({});
+            }
+            if let Some(extra) = &stats_extra {
+                if let (Some(dst), Value::Object(src)) = (out.as_object_mut(), extra()) {
+                    for (k, v) in src {
+                        dst.insert(k, v);
+                    }
+                }
+            }
+            out
+        });
+
+        let sessions = SessionStore::default();
+        let router = router_for_model_with_sessions(
+            queue,
+            limits,
+            stats,
+            wait,
+            ConsoleHub::disabled(),
+            profile,
+            Some(sessions.clone()),
+        );
+
+        Self {
+            model_id,
+            aliases,
+            role: SidecarRole::SidecarLlm,
+            health,
+            model_record,
+            stats: Some(stats_provider),
+            sessions,
+            router,
+        }
+    }
+
+    /// Exact (non-wildcard) aliases advertised alongside the canonical ID.
+    pub fn exact_aliases(&self) -> impl Iterator<Item = &str> {
+        self.aliases
+            .iter()
+            .map(String::as_str)
+            .filter(|alias| !alias.ends_with('*') && *alias != self.model_id)
+    }
+
+    /// Build a normalized `/v1/models` entry for `advertised_id` from this
+    /// sidecar's own metadata, tagged with `"role": self.role.as_str()`.
+    pub fn normalized_model_entry(&self, advertised_id: &str) -> Value {
+        normalize_sidecar_model_entry((self.model_record)(), advertised_id, &self.model_id, self.role)
+    }
+}
+
+/// Produce the combined OpenAI + Anthropic `/v1/models` JSON entry for a
+/// native engine profile & limits (matching `gateway::models_routes`).
+fn gateway_model_entry(profile: &ModelProfile, limits: NativeLimits) -> Value {
+    let owner = profile.id.split_once('/').map_or("cuteafd", |(owner, _)| owner);
+    let context = limits.context();
+    let max_output = limits.output();
+    let mut entry = json!({
+        "id": profile.id,
+        "object": "model",
+        "type": "model",
+        "display_name": profile.id,
+        "created": 0,
+        "created_at": "1970-01-01T00:00:00Z",
+        "owned_by": owner,
+        "context_window": context,
+        "max_output_tokens": max_output,
+        "max_input_tokens": context,
+        "max_tokens": max_output,
+        "capabilities": null,
+        "lifecycle": "active",
+        "deprecated_at": null,
+        "retires_at": null,
+        "line": null
+    });
+    let extra = model_record_for(profile, limits);
+    if let (Some(dst), Value::Object(src)) = (entry.as_object_mut(), extra) {
+        for (key, value) in src {
+            if key != "id" {
+                dst.insert(key, value);
+            }
+        }
+    }
+    entry
+}
+
+fn normalize_sidecar_model_entry(
+    mut value: Value,
+    advertised_id: &str,
+    canonical_id: &str,
+    role: SidecarRole,
+) -> Value {
+    if !value.is_object() {
+        value = json!({});
+    }
+    let obj = value.as_object_mut().expect("JSON object");
+    let owner = obj
+        .get("owned_by")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| canonical_id.split_once('/').map_or("cuteafd", |(o, _)| o).to_owned());
+    let context = obj
+        .get("context_window")
+        .or_else(|| obj.get("max_context_tokens"))
+        .or_else(|| obj.get("max_input_tokens"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let max_output = obj
+        .get("max_output_tokens")
+        .or_else(|| obj.get("max_tokens"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    obj.insert("id".into(), json!(advertised_id));
+    obj.entry("object").or_insert_with(|| json!("model"));
+    obj.entry("type").or_insert_with(|| json!("model"));
+    obj.insert("display_name".into(), json!(advertised_id));
+    obj.entry("created").or_insert_with(|| json!(0));
+    obj.entry("created_at").or_insert_with(|| json!("1970-01-01T00:00:00Z"));
+    obj.insert("owned_by".into(), json!(owner));
+    obj.insert("context_window".into(), context.clone());
+    obj.entry("max_context_tokens").or_insert_with(|| context.clone());
+    obj.insert("max_input_tokens".into(), context);
+    obj.insert("max_output_tokens".into(), max_output.clone());
+    obj.insert("max_tokens".into(), max_output);
+    obj.entry("lifecycle").or_insert_with(|| json!("active"));
+    obj.entry("deprecated_at").or_insert(Value::Null);
+    obj.entry("retires_at").or_insert(Value::Null);
+    obj.entry("line").or_insert(Value::Null);
+    obj.insert("role".into(), json!(role.as_str()));
+    value
+}
+
+/// Validated registry of in-process sidecars mounted in front of primary routes.
+#[derive(Debug)]
+pub struct SidecarRouter {
+    entries: Vec<SidecarEntry>,
+}
+
+impl SidecarRouter {
+    pub fn new(entries: Vec<SidecarEntry>) -> Result<Self> {
+        let mut seen_ids = HashSet::new();
+        let mut seen_patterns: BTreeMap<String, String> = BTreeMap::new();
+        for entry in &entries {
+            validate_model_token(&entry.model_id, "sidecar model_id", false)?;
+            ensure!(
+                seen_ids.insert(entry.model_id.clone()),
+                "duplicate sidecar model_id {:?}",
+                entry.model_id
+            );
+            if let Some(other) = seen_patterns.insert(entry.model_id.clone(), entry.model_id.clone()) {
+                bail!(
+                    "sidecar model_id {:?} collides with alias for {:?}",
+                    entry.model_id,
+                    other
+                );
+            }
+            for alias in &entry.aliases {
+                validate_model_token(alias, "sidecar alias", true)?;
+                if alias == &entry.model_id {
+                    continue;
+                }
+                if let Some(other) = seen_patterns.get(alias) {
+                    ensure!(
+                        other == &entry.model_id,
+                        "ambiguous sidecar alias {:?} mapped to both {:?} and {:?}",
+                        alias,
+                        other,
+                        entry.model_id
+                    );
+                } else {
+                    seen_patterns.insert(alias.clone(), entry.model_id.clone());
+                }
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    /// Fail closed if any configured sidecar canonical ID or alias pattern
+    /// would shadow the primary model's own served ID.
+    pub fn validate_primary_id(&self, primary_id: &str) -> Result<()> {
+        if let Some(hit) = self.resolve(primary_id) {
+            bail!(
+                "sidecar {:?} (aliases {:?}) collides with primary served model {:?}",
+                hit.model_id,
+                hit.aliases,
+                primary_id
+            );
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[SidecarEntry] {
+        &self.entries
+    }
+
+    /// Return the shared Responses [`SessionStore`] when all sidecars share one
+    /// (always true for a single sidecar), allowing the primary gateway to bind
+    /// the exact same store so Responses IDs resolve seamlessly across gateways.
+    pub fn shared_sessions(&self) -> Option<SessionStore> {
+        let first = self.entries.first()?;
+        if self.entries.iter().skip(1).all(|e| e.sessions.ptr_eq(&first.sessions)) {
+            Some(first.sessions.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Locate the sidecar whose Responses `SessionStore` holds `response_id`
+    /// (fallback when multiple sidecars use distinct stores).
+    pub fn entry_owning_response(&self, response_id: &str) -> Option<&SidecarEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.sessions.response(response_id).is_some())
+    }
+
+    /// Resolve a requested model name against configured sidecars:
+    /// 1. Exact canonical `model_id` match
+    /// 2. Exact non-wildcard alias match
+    /// 3. Longest prefix wildcard (`prefix*`) match
+    pub fn resolve(&self, requested: &str) -> Option<&SidecarEntry> {
+        if requested.is_empty() {
+            return None;
+        }
+        if let Some(entry) = self.entries.iter().find(|e| e.model_id == requested) {
+            return Some(entry);
+        }
+        if let Some(entry) = self.entries.iter().find(|e| {
+            e.aliases
+                .iter()
+                .any(|alias| !alias.ends_with('*') && alias == requested)
+        }) {
+            return Some(entry);
+        }
+        let mut best: Option<(usize, &SidecarEntry)> = None;
+        for entry in &self.entries {
+            for alias in &entry.aliases {
+                if let Some(prefix) = alias.strip_suffix('*') {
+                    if requested.starts_with(prefix)
+                        && best.is_none_or(|(len, _)| prefix.len() > len)
+                    {
+                        best = Some((prefix.len(), entry));
+                    }
+                }
+            }
+        }
+        best.map(|(_, entry)| entry)
+    }
+
+    /// Structured per-sidecar status & telemetry snapshot for `/v1/stats`.
+    pub fn stats_snapshot(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        for entry in &self.entries {
+            let reason = entry.health.reason();
+            let mut item = json!({
+                "model_id": entry.model_id,
+                "aliases": entry.aliases,
+                "role": entry.role.as_str(),
+                "healthy": reason.is_none(),
+                "reason": reason,
+            });
+            if let Some(provider) = &entry.stats {
+                let extra = provider();
+                if let (Some(dst), Value::Object(src)) = (item.as_object_mut(), extra) {
+                    for (k, v) in src {
+                        dst.entry(k).or_insert(v);
+                    }
+                }
+            }
+            let key = entry
+                .exact_aliases()
+                .next()
+                .unwrap_or(&entry.model_id)
+                .to_owned();
+            map.insert(key, item);
+        }
+        Value::Object(map)
+    }
+}
+
+fn validate_model_token(token: &str, kind: &str, allow_trailing_star: bool) -> Result<()> {
+    ensure!(!token.is_empty(), "{kind} must not be empty");
+    ensure!(
+        !token.chars().any(char::is_whitespace),
+        "{kind} {token:?} must not contain whitespace"
+    );
+    if allow_trailing_star {
+        if let Some(prefix) = token.strip_suffix('*') {
+            ensure!(
+                !prefix.is_empty(),
+                "{kind} '*' wildcard is too broad and would hijack the primary model"
+            );
+            ensure!(
+                !prefix.contains('*'),
+                "{kind} {token:?} may only use '*' as a trailing suffix"
+            );
+        } else {
+            ensure!(
+                !token.contains('*'),
+                "{kind} {token:?} may only use '*' as a trailing suffix"
+            );
+        }
+    } else {
+        ensure!(
+            !token.contains('*'),
+            "{kind} {token:?} must not contain '*'"
+        );
+    }
+    Ok(())
+}
+
+/// State attached to the pre-endpoint sidecar middleware layer.
+#[derive(Clone)]
+pub(crate) struct SidecarMiddlewareState {
+    router: Arc<SidecarRouter>,
+    max_body_bytes: usize,
+    primary_models: Arc<dyn Fn() -> Vec<Value> + Send + Sync>,
+    gate: Option<TurnGate>,
+}
+
+impl SidecarMiddlewareState {
+    pub(crate) fn new(
+        router: Arc<SidecarRouter>,
+        max_body_bytes: usize,
+        primary_models: Arc<dyn Fn() -> Vec<Value> + Send + Sync>,
+        gate: Option<TurnGate>,
+    ) -> Self {
+        Self {
+            router,
+            max_body_bytes,
+            primary_models,
+            gate,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelPeek<'a> {
+    #[serde(borrow, default)]
+    model: Option<Cow<'a, str>>,
+    #[serde(default)]
+    stream: Option<bool>,
+}
+
+fn is_model_post_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/chat/completions"
+            | "/v1/messages"
+            | "/v1/messages/count_tokens"
+            | "/v1/responses"
+            | "/v1/responses/input_tokens"
+            | "/v1/responses/compact"
+    )
+}
+
+fn is_generation_post_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/chat/completions" | "/v1/messages" | "/v1/responses" | "/v1/responses/compact"
+    )
+}
+
+/// Extract `:id` for ID-based OpenAI Responses endpoints (`GET/DELETE /v1/responses/:id`,
+/// `POST /v1/responses/:id/cancel`, `GET /v1/responses/:id/input_items`).
+fn responses_id_route<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
+    let rest = path.strip_prefix("/v1/responses/")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if *method == Method::POST {
+        let id = rest.strip_suffix("/cancel")?;
+        return (!id.is_empty() && !id.contains('/')).then_some(id);
+    }
+    if *method == Method::GET {
+        if let Some(id) = rest.strip_suffix("/input_items") {
+            return (!id.is_empty() && !id.contains('/')).then_some(id);
+        }
+        return (!rest.contains('/') && rest != "compact" && rest != "input_tokens").then_some(rest);
+    }
+    if *method == Method::DELETE {
+        return (!rest.contains('/') && rest != "compact" && rest != "input_tokens").then_some(rest);
+    }
+    None
+}
+
+fn is_anthropic_endpoint(path: &str, headers: &HeaderMap) -> bool {
+    path.starts_with("/v1/messages")
+        || (path.starts_with("/v1/models")
+            && (headers.contains_key("anthropic-version") || headers.contains_key("x-api-key")))
+}
+
+/// Fail-closed HTTP `503 Service Unavailable` formatted for OpenAI or Anthropic
+/// clients (always status 503 — never 529 and never falling through to primary).
+pub fn sidecar_unavailable_response(
+    path: &str,
+    headers: &HeaderMap,
+    requested_model: &str,
+    reason: &str,
+) -> Response {
+    let message = format!("sidecar model '{requested_model}' is unavailable: {reason}");
+    if is_anthropic_endpoint(path, headers) {
+        let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+        let body = json!({
+            "type": "error",
+            "error": {
+                "type": "overloaded_error",
+                "message": message,
+            },
+            "request_id": request_id,
+        });
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+        response
+            .headers_mut()
+            .insert("request-id", request_id.parse().unwrap());
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        response
+    } else {
+        let body = json!({
+            "error": {
+                "message": message,
+                "type": "server_error",
+                "param": "model",
+                "code": "sidecar_unavailable",
+            }
+        });
+        let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        response
+    }
+}
+
+fn protocol_error_response(path: &str, headers: &HeaderMap, error: GatewayError) -> Response {
+    if is_anthropic_endpoint(path, headers) {
+        error.anthropic_response()
+    } else {
+        error.openai_response()
+    }
+}
+
+fn ensure_request_id(mut response: Response) -> Response {
+    if !response.headers().contains_key("request-id") {
+        let id = format!("req_{}", uuid::Uuid::new_v4().simple());
+        response
+            .headers_mut()
+            .insert("request-id", id.parse().unwrap());
+    }
+    response
+}
+
+/// Pre-endpoint middleware installed ahead of `health::require_ready` and all
+/// `/v1/*` handlers whenever one or more sidecars are registered.
+pub(crate) async fn route_middleware(
+    State(state): State<SidecarMiddlewareState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.router.is_empty() {
+        return next.run(request).await;
+    }
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+
+    if method == Method::GET && path == "/v1/models" {
+        return handle_models_list(&state, request).await;
+    }
+    if method == Method::GET && path.starts_with("/v1/models/") {
+        let raw_id = &path["/v1/models/".len()..];
+        if !raw_id.is_empty() {
+            return handle_model_one(&state.router, raw_id, request, next).await;
+        }
+    }
+    if method == Method::POST && is_model_post_route(&path) {
+        return handle_model_post(&state, &path, request, next).await;
+    }
+    if let Some(response_id) = responses_id_route(&method, &path) {
+        if state.router.shared_sessions().is_none() {
+            if let Some(entry) = state.router.entry_owning_response(response_id) {
+                return entry
+                    .router
+                    .clone()
+                    .oneshot(request)
+                    .await
+                    .expect("infallible sidecar router");
+            }
+        }
+    }
+
+    next.run(request).await
+}
+
+async fn handle_model_post(
+    state: &SidecarMiddlewareState,
+    path: &str,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = match to_bytes(body, state.max_body_bytes).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return protocol_error_response(
+                path,
+                &parts.headers,
+                GatewayError::new(
+                    ErrorKind::RequestTooLarge,
+                    format!("request body exceeds {} byte limit", state.max_body_bytes),
+                ),
+            );
+        }
+    };
+    let peek = serde_json::from_slice::<ModelPeek<'_>>(&bytes).ok();
+    let requested = peek.as_ref().and_then(|p| p.model.as_deref());
+    let stream = peek.as_ref().and_then(|p| p.stream).unwrap_or(false);
+
+    if let Some(requested_model) = requested {
+        if let Some(entry) = state.router.resolve(requested_model) {
+            if is_generation_post_route(path) {
+                if let Some(retry) = state.gate.as_ref().and_then(|gate| gate()) {
+                    if let Some(usage) = parts.extensions.get::<UsageHandle>() {
+                        usage.details(Details {
+                            model_requested: Some(requested_model.to_owned()),
+                            model_served: Some(entry.model_id.clone()),
+                            stream,
+                            ..Default::default()
+                        });
+                        usage.engine_error("benchmark_active");
+                    }
+                    let err = GatewayError::new(
+                        ErrorKind::Overloaded,
+                        format!("a benchmark is running on this server; retry in about {retry} s"),
+                    );
+                    let response = protocol_error_response(path, &parts.headers, err);
+                    return if is_anthropic_endpoint(path, &parts.headers) {
+                        ensure_request_id(response)
+                    } else {
+                        response
+                    };
+                }
+            }
+            if let Some(reason) = entry.health.reason() {
+                if let Some(usage) = parts.extensions.get::<UsageHandle>() {
+                    usage.details(Details {
+                        model_requested: Some(requested_model.to_owned()),
+                        model_served: Some(entry.model_id.clone()),
+                        stream,
+                        ..Default::default()
+                    });
+                    usage.engine_error("sidecar_unavailable");
+                }
+                return sidecar_unavailable_response(path, &parts.headers, requested_model, &reason);
+            }
+            let headers_snapshot = parts.headers.clone();
+            let requested_owned = requested_model.to_owned();
+            let req = Request::from_parts(parts, Body::from(bytes));
+            let response = entry
+                .router
+                .clone()
+                .oneshot(req)
+                .await
+                .expect("infallible sidecar router");
+            // If the sidecar faulted concurrently during dispatch, ensure
+            // every protocol (including Anthropic /v1/messages) sees HTTP 503.
+            if (response.status() == StatusCode::SERVICE_UNAVAILABLE
+                || response.status().as_u16() == 529)
+                && entry.health.reason().is_some()
+            {
+                let reason = entry
+                    .health
+                    .reason()
+                    .unwrap_or_else(|| "sidecar unavailable".into());
+                return sidecar_unavailable_response(path, &headers_snapshot, &requested_owned, &reason);
+            }
+            return response;
+        }
+    }
+
+    next.run(Request::from_parts(parts, Body::from(bytes))).await
+}
+
+#[derive(Default)]
+struct ModelsPage {
+    limit: Option<usize>,
+    before_id: Option<String>,
+    after_id: Option<String>,
+}
+
+fn parse_models_page(query: Option<&str>) -> Result<ModelsPage, ()> {
+    let mut page = ModelsPage::default();
+    let Some(query) = query else { return Ok(page) };
+    if query.is_empty() {
+        return Ok(page);
+    }
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "limit" => {
+                page.limit = Some(value.parse::<usize>().map_err(|_| ())?);
+            }
+            "before_id" => {
+                page.before_id = Some(value.into_owned());
+            }
+            "after_id" => {
+                page.after_id = Some(value.into_owned());
+            }
+            _ => {}
+        }
+    }
+    Ok(page)
+}
+
+async fn handle_models_list(state: &SidecarMiddlewareState, request: Request) -> Response {
+    let sidecars = &state.router;
+    let headers = request.headers().clone();
+    let page = match parse_models_page(request.uri().query()) {
+        Ok(page) => page,
+        Err(()) => {
+            return ensure_request_id(protocol_error_response(
+                "/v1/models",
+                &headers,
+                GatewayError::invalid("invalid model pagination parameters"),
+            ));
+        }
+    };
+    let anthropic = headers.contains_key("anthropic-version");
+    let limit = page.limit.unwrap_or(if anthropic { 20 } else { 1000 });
+    if !(1..=1000).contains(&limit) || (page.before_id.is_some() && page.after_id.is_some()) {
+        return ensure_request_id(protocol_error_response(
+            "/v1/models",
+            &headers,
+            GatewayError::invalid("limit must be 1..1000; use before_id or after_id, not both"),
+        ));
+    }
+
+    // Read primary's complete unpaginated model registry directly (no 1,000-entry
+    // HTTP page cap) so pagination runs accurately over all primary + sidecar IDs.
+    let primary_data = (state.primary_models)();
+
+    let mut merged: Vec<Value> = Vec::with_capacity(primary_data.len() + sidecars.entries().len() * 2);
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for (index, mut item) in primary_data.into_iter().enumerate() {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        // Entry 0 is always the primary served model. Later alias entries that
+        // are routed to a sidecar must report that sidecar's own metadata and
+        // role (or be omitted if that sidecar is currently unhealthy), never
+        // the primary model's limits.
+        if index > 0 {
+            if let Some(sidecar) = sidecars.resolve(&id) {
+                if sidecar.health.reason().is_none() {
+                    merged.push(sidecar.normalized_model_entry(&id));
+                }
+                continue;
+            }
+        }
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("role".into(), json!("primary"));
+        }
+        merged.push(item);
+    }
+
+    for sidecar in sidecars.entries() {
+        if sidecar.health.reason().is_some() {
+            continue;
+        }
+        if seen_ids.insert(sidecar.model_id.clone()) {
+            merged.push(sidecar.normalized_model_entry(&sidecar.model_id));
+        }
+        for alias in sidecar.exact_aliases() {
+            if seen_ids.insert(alias.to_owned()) {
+                merged.push(sidecar.normalized_model_entry(alias));
+            }
+        }
+    }
+
+    let (mut start, mut end) = (0usize, merged.len());
+    if let Some(cursor) = page.after_id.as_deref() {
+        let Some(pos) = merged
+            .iter()
+            .position(|m| m.get("id").and_then(Value::as_str) == Some(cursor))
+        else {
+            return ensure_request_id(protocol_error_response(
+                "/v1/models",
+                &headers,
+                GatewayError::invalid("unknown after_id cursor"),
+            ));
+        };
+        start = pos + 1;
+    }
+    let before = page.before_id.is_some();
+    if let Some(cursor) = page.before_id.as_deref() {
+        let Some(pos) = merged
+            .iter()
+            .position(|m| m.get("id").and_then(Value::as_str) == Some(cursor))
+        else {
+            return ensure_request_id(protocol_error_response(
+                "/v1/models",
+                &headers,
+                GatewayError::invalid("unknown before_id cursor"),
+            ));
+        };
+        end = pos;
+    }
+    let has_more = end.saturating_sub(start) > limit;
+    if before {
+        start = end.saturating_sub(limit).max(start);
+    } else {
+        end = (start + limit).min(end);
+    }
+    let slice = &merged[start..end];
+    let first_id = slice
+        .first()
+        .and_then(|m| m.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let last_id = slice
+        .last()
+        .and_then(|m| m.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let payload = json!({
+        "object": "list",
+        "data": slice,
+        "has_more": has_more,
+        "first_id": first_id,
+        "last_id": last_id,
+    });
+    ensure_request_id(Json(payload).into_response())
+}
+
+async fn handle_model_one(
+    sidecars: &SidecarRouter,
+    raw_id: &str,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers().clone();
+    let decoded = percent_encoding::percent_decode_str(raw_id).decode_utf8_lossy();
+    if let Some(sidecar) = sidecars.resolve(&decoded) {
+        if let Some(reason) = sidecar.health.reason() {
+            return sidecar_unavailable_response(request.uri().path(), &headers, &decoded, &reason);
+        }
+        return ensure_request_id(Json(sidecar.normalized_model_entry(&decoded)).into_response());
+    }
+
+    let response = next.run(request).await;
+    if !response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = to_bytes(body, 4 << 20).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    let Ok(mut payload) = serde_json::from_slice::<Value>(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("role".into(), json!("primary"));
+    }
+    let mut out = Json(payload).into_response();
+    if let Some(req_id) = parts.headers.get("request-id") {
+        out.headers_mut().insert("request-id", req_id.clone());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        openai::{
+            chat::lfm3::{Lfm3Encoding, Lfm3TokenIds},
+            router_for_model, InferenceChunk, InferenceFinishReason, MediaCapabilities,
+            ModelEncoding, NativeLimits, PromptUsage,
+        },
+        usage::{Counters, Middleware as UsageMiddleware, Record, UsageSink},
+    };
+    use axum::{body::Body, http::Request as HttpRequest};
+    use futures::StreamExt;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
+    };
+
+    const LFM3_ID: &str = "LiquidAI/LFM3-1.7B-NVFP4";
+    const PRIMARY_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
+
+    #[derive(Default)]
+    struct TestUsageSink {
+        records: Mutex<Vec<Record>>,
+        counters: Counters,
+    }
+
+    impl UsageSink for TestUsageSink {
+        fn record(&self, record: Record) {
+            self.counters.recorded.fetch_add(1, Ordering::Relaxed);
+            self.records.lock().unwrap().push(record);
+        }
+        fn counters(&self) -> &Counters {
+            &self.counters
+        }
+    }
+
+    fn lfm3_encoding() -> ModelEncoding {
+        let template = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant: ";
+        let enc = Lfm3Encoding::new(
+            template,
+            Lfm3TokenIds {
+                eos: vec![2],
+                think_close: 3,
+                tool_call: [4, 5],
+                turn_markers: vec![],
+            },
+            None,
+        )
+        .unwrap();
+        ModelEncoding::Lfm3(Arc::new(enc))
+    }
+
+    fn spawn_echo_worker(
+        mut rx: mpsc::Receiver<NativeRequest>,
+        reply: &'static str,
+        count: Arc<AtomicUsize>,
+    ) {
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = job.events.send(Ok(InferenceChunk::Ready {
+                    system_fingerprint: None,
+                    prompt_usage: PromptUsage {
+                        prompt_tokens: 12,
+                        prompt_cache_hit_tokens: 0,
+                    },
+                }));
+                let _ = job.events.send(Ok(InferenceChunk::Text {
+                    content: reply.to_owned(),
+                    content_tokens: 4,
+                }));
+                let _ = job.events.send(Ok(InferenceChunk::Finish {
+                    finish_reason: InferenceFinishReason::Stop,
+                }));
+            }
+        });
+    }
+
+    struct Harness {
+        app: Router,
+        primary_calls: Arc<AtomicUsize>,
+        sidecar_calls: Arc<AtomicUsize>,
+        primary_fault: Arc<Mutex<Option<String>>>,
+        sidecar_fault: Arc<Mutex<Option<String>>>,
+        usage_sink: Arc<TestUsageSink>,
+        _sidecar_snapshot: tempfile::TempDir,
+    }
+
+    fn build_harness(sidecar_aliases: Vec<String>) -> Harness {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let sidecar_calls = Arc::new(AtomicUsize::new(0));
+        let primary_fault: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let sidecar_fault: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let sidecar_snapshot = tempfile::tempdir().unwrap();
+        cuteafd_loader_io::tokenizer::testing::write_kimi_tokenizer(sidecar_snapshot.path());
+
+        let (p_tx, p_rx) = mpsc::channel(16);
+        let (s_tx, s_rx) = mpsc::channel(16);
+        spawn_echo_worker(p_rx, "from-primary", primary_calls.clone());
+        spawn_echo_worker(s_rx, "from-lfm3-sidecar", sidecar_calls.clone());
+
+        let mut sidecar_profile = ModelProfile::new(LFM3_ID, lfm3_encoding());
+        sidecar_profile.capabilities = MediaCapabilities {
+            vision: false,
+            audio: false,
+            vision_refusal: None,
+        };
+        let sf = sidecar_fault.clone();
+        sidecar_profile.engine_health = Some(HealthWitness(Arc::new(move || sf.lock().unwrap().clone())));
+        let sidecar_limits = NativeLimits::new(65_536, 16_384).unwrap();
+        let sidecar_entry = SidecarEntry::from_native_engine(
+            s_tx,
+            sidecar_limits,
+            Arc::new(Mutex::new(json!({"pool_tokens": 65536}))),
+            Duration::from_secs(5),
+            sidecar_profile,
+            sidecar_aliases,
+            Some(sidecar_snapshot.path().to_path_buf()),
+            Some(Arc::new(|| json!({"memory": {"other_bytes": 0}}))),
+        );
+        let sidecar_router = Arc::new(SidecarRouter::new(vec![sidecar_entry]).unwrap());
+        sidecar_router.validate_primary_id(PRIMARY_ID).unwrap();
+
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.capabilities = MediaCapabilities {
+            vision: true,
+            audio: false,
+            vision_refusal: None,
+        };
+        let pf = primary_fault.clone();
+        primary_profile.engine_health = Some(HealthWitness(Arc::new(move || pf.lock().unwrap().clone())));
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::official_names(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecar_router);
+
+        let primary_limits = NativeLimits::new(262_144, 65_536).unwrap();
+        let router = router_for_model(
+            p_tx,
+            primary_limits,
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        );
+        let usage_sink = Arc::new(TestUsageSink::default());
+        let app = router.layer(axum::middleware::from_fn_with_state(
+            UsageMiddleware::new(usage_sink.clone()),
+            crate::usage::track,
+        ));
+
+        Harness {
+            app,
+            primary_calls,
+            sidecar_calls,
+            primary_fault,
+            sidecar_fault,
+            usage_sink,
+            _sidecar_snapshot: sidecar_snapshot,
+        }
+    }
+
+    async fn json_body(response: Response) -> Value {
+        let bytes = to_bytes(response.into_body(), 4 << 20).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            panic!("invalid JSON ({e}): {}", String::from_utf8_lossy(&bytes))
+        })
+    }
+
+    fn post_json(uri: &str, body: Value) -> HttpRequest<Body> {
+        HttpRequest::post(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn routes_full_id_short_alias_and_wildcard_across_all_endpoints_and_counts_usage_once() {
+        let h = build_harness(vec!["lfm3".into(), "claude-haiku-*".into()]);
+
+        // 1. /v1/chat/completions via full ID, short alias, and wildcard alias
+        for (i, model) in [LFM3_ID, "lfm3", "claude-haiku-4-5"].into_iter().enumerate() {
+            let resp = h
+                .app
+                .clone()
+                .oneshot(post_json(
+                    "/v1/chat/completions",
+                    json!({
+                        "model": model,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 8,
+                        "thinking": {"type": "disabled"}
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "chat model={model}");
+            let body = json_body(resp).await;
+            assert_eq!(body["choices"][0]["message"]["content"], "from-lfm3-sidecar");
+            assert_eq!(h.sidecar_calls.load(Ordering::SeqCst), i + 1);
+            assert_eq!(h.primary_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. /v1/messages via short alias & wildcard alias
+        for model in [LFM3_ID, "lfm3", "claude-haiku-5-5"] {
+            let resp = h
+                .app
+                .clone()
+                .oneshot(post_json(
+                    "/v1/messages",
+                    json!({
+                        "model": model,
+                        "max_tokens": 8,
+                        "thinking": {"type": "disabled"},
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "messages model={model}");
+            let body = json_body(resp).await;
+            assert_eq!(body["content"][0]["text"], "from-lfm3-sidecar");
+        }
+        assert_eq!(h.sidecar_calls.load(Ordering::SeqCst), 6);
+        assert_eq!(h.primary_calls.load(Ordering::SeqCst), 0);
+
+        // 3. /v1/messages/count_tokens routes to sidecar (does not touch primary)
+        let resp = h
+            .app
+            .clone()
+            .oneshot(post_json(
+                "/v1/messages/count_tokens",
+                json!({"model": "lfm3", "messages": [{"role": "user", "content": "hello world"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert!(body["input_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(h.primary_calls.load(Ordering::SeqCst), 0);
+
+        // 4. /v1/responses via short alias & wildcard alias
+        for model in [LFM3_ID, "lfm3", "claude-haiku-4-5"] {
+            let resp = h
+                .app
+                .clone()
+                .oneshot(post_json(
+                    "/v1/responses",
+                    json!({
+                        "model": model,
+                        "input": "hi",
+                        "max_output_tokens": 16,
+                        "reasoning": {"effort": "none"}
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "responses model={model}");
+            let body = json_body(resp).await;
+            assert_eq!(body["output"][0]["content"][0]["text"], "from-lfm3-sidecar");
+        }
+        assert_eq!(h.sidecar_calls.load(Ordering::SeqCst), 9);
+        assert_eq!(h.primary_calls.load(Ordering::SeqCst), 0);
+
+        // 5. Non-sidecar models still route cleanly to primary across all endpoints
+        for (uri, payload) in [
+            (
+                "/v1/chat/completions",
+                json!({
+                    "model": PRIMARY_ID,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 8,
+                    "thinking": {"type": "disabled"}
+                }),
+            ),
+            (
+                "/v1/messages",
+                json!({
+                    "model": "claude-opus-5-5",
+                    "max_tokens": 8,
+                    "thinking": {"type": "disabled"},
+                    "messages": [{"role": "user", "content": "hi"}]
+                }),
+            ),
+            (
+                "/v1/responses",
+                json!({
+                    "model": "gpt-6.1-sol",
+                    "input": "hi",
+                    "max_output_tokens": 16,
+                    "reasoning": {"effort": "none"}
+                }),
+            ),
+        ] {
+            let resp = h.app.clone().oneshot(post_json(uri, payload)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "primary {uri}");
+            let body = json_body(resp).await;
+            let text = body["choices"][0]["message"]["content"]
+                .as_str()
+                .or_else(|| body["content"][0]["text"].as_str())
+                .or_else(|| body["output"][0]["content"][0]["text"].as_str())
+                .unwrap();
+            assert_eq!(text, "from-primary");
+        }
+        assert_eq!(h.primary_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(h.sidecar_calls.load(Ordering::SeqCst), 9);
+
+        // 6. Verify single usage counting: 9 sidecar inference + 1 count_tokens + 3 primary = 13 total records
+        let records = h.usage_sink.records.lock().unwrap();
+        assert_eq!(records.len(), 13, "each request must be counted exactly once");
+        let sidecar_records: Vec<_> = records
+            .iter()
+            .filter(|r| r.model_served.as_deref() == Some(LFM3_ID))
+            .collect();
+        assert_eq!(sidecar_records.len(), 10, "all sidecar calls attributed to LFM3 once");
+        let primary_records: Vec<_> = records
+            .iter()
+            .filter(|r| r.model_served.as_deref() == Some(PRIMARY_ID))
+            .collect();
+        assert_eq!(primary_records.len(), 3, "primary calls attributed to primary once");
+    }
+
+    #[tokio::test]
+    async fn faulted_sidecar_fails_closed_with_503_per_protocol_and_never_falls_through_to_primary() {
+        let h = build_harness(vec!["lfm3".into(), "claude-haiku-*".into()]);
+        *h.sidecar_fault.lock().unwrap() = Some("lfm3 graph drain fault".into());
+
+        // Primary /health MUST remain 200 OK even when sidecar is dead!
+        let health = h
+            .app
+            .clone()
+            .oneshot(HttpRequest::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // OpenAI /v1/chat/completions -> 503 OpenAI error JSON
+        let chat = h
+            .app
+            .clone()
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                json!({"model": "lfm3", "messages": [{"role": "user", "content": "hi"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(chat.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let chat_body = json_body(chat).await;
+        assert_eq!(chat_body["error"]["code"], "sidecar_unavailable");
+        assert!(chat_body["error"]["message"].as_str().unwrap().contains("lfm3 graph drain fault"));
+
+        // OpenAI /v1/responses -> 503 OpenAI error JSON
+        let responses = h
+            .app
+            .clone()
+            .oneshot(post_json(
+                "/v1/responses",
+                json!({"model": LFM3_ID, "input": "hi"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(responses.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let resp_body = json_body(responses).await;
+        assert_eq!(resp_body["error"]["code"], "sidecar_unavailable");
+
+        // Anthropic /v1/messages & /v1/messages/count_tokens -> 503 Anthropic error JSON
+        for (uri, payload) in [
+            (
+                "/v1/messages",
+                json!({"model": "claude-haiku-4-5", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/messages/count_tokens",
+                json!({"model": "lfm3", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        ] {
+            let msg = h.app.clone().oneshot(post_json(uri, payload)).await.unwrap();
+            assert_eq!(msg.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert!(msg.headers().contains_key("request-id"));
+            let body = json_body(msg).await;
+            assert_eq!(body["type"], "error");
+            assert_eq!(body["error"]["type"], "overloaded_error");
+        }
+
+        // GET /v1/models/lfm3 -> 503, never primary
+        let one = h
+            .app
+            .clone()
+            .oneshot(HttpRequest::get("/v1/models/lfm3").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(one.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Primary model was NEVER invoked by any failed sidecar call
+        assert_eq!(h.primary_calls.load(Ordering::SeqCst), 0);
+
+        // Primary model still serves cleanly while sidecar is down!
+        let primary_ok = h
+            .app
+            .clone()
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                json!({"model": PRIMARY_ID, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(primary_ok.status(), StatusCode::OK);
+        assert_eq!(h.primary_calls.load(Ordering::SeqCst), 1);
+
+        // Conversely: if primary faults, sidecar still serves cleanly!
+        *h.sidecar_fault.lock().unwrap() = None;
+        *h.primary_fault.lock().unwrap() = Some("primary wire failed".into());
+        let sidecar_ok = h
+            .app
+            .clone()
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                json!({"model": "lfm3", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(sidecar_ok.status(), StatusCode::OK);
+        assert_eq!(h.sidecar_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn merged_models_reports_distinct_per_model_limits_capabilities_and_roles() {
+        let h = build_harness(vec!["lfm3".into(), "claude-haiku-*".into()]);
+
+        let resp = h
+            .app
+            .clone()
+            .oneshot(HttpRequest::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        let data = body["data"].as_array().unwrap();
+
+        // Primary model is ALWAYS first with its own 262,144 context & vision=true
+        assert_eq!(data[0]["id"], PRIMARY_ID);
+        assert_eq!(data[0]["role"], "primary");
+        assert_eq!(data[0]["context_window"], 262_144);
+        assert_eq!(data[0]["max_output_tokens"], 65_536);
+        assert_eq!(data[0]["capabilities"]["vision"], true);
+
+        // Sidecar canonical ID & short alias carry LFM3's OWN 65,536 context & vision=false!
+        for id in [LFM3_ID, "lfm3", "claude-haiku-4-5"] {
+            let entry = data
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("missing {id} in /v1/models: {data:?}"));
+            assert_eq!(entry["role"], "sidecar_llm", "id={id}");
+            assert_eq!(entry["context_window"], 65_536, "id={id}");
+            assert_eq!(entry["max_context_tokens"], 65_536, "id={id}");
+            assert_eq!(entry["max_output_tokens"], 16_384, "id={id}");
+            assert_eq!(entry["capabilities"]["vision"], false, "id={id}");
+        }
+
+        // Single-model lookup preserves slash IDs and distinct limits
+        let one = h
+            .app
+            .clone()
+            .oneshot(
+                HttpRequest::get(format!("/v1/models/{LFM3_ID}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(one.status(), StatusCode::OK);
+        let one_body = json_body(one).await;
+        assert_eq!(one_body["id"], LFM3_ID);
+        assert_eq!(one_body["role"], "sidecar_llm");
+        assert_eq!(one_body["context_window"], 65_536);
+        assert_eq!(one_body["capabilities"]["vision"], false);
+
+        // /v1/stats surfaces sidecar status and memory telemetry
+        let stats_resp = h
+            .app
+            .clone()
+            .oneshot(HttpRequest::get("/v1/stats").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stats_resp.status(), StatusCode::OK);
+        let stats_body = json_body(stats_resp).await;
+        assert_eq!(stats_body["sidecars"]["lfm3"]["model_id"], LFM3_ID);
+        assert_eq!(stats_body["sidecars"]["lfm3"]["healthy"], true);
+        assert_eq!(stats_body["sidecars"]["lfm3"]["memory"]["other_bytes"], 0);
+
+        // When sidecar is faulted, GET /v1/models still returns 200 with primary and omits dead sidecar
+        *h.sidecar_fault.lock().unwrap() = Some("dead".into());
+        let degraded = h
+            .app
+            .clone()
+            .oneshot(HttpRequest::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(degraded.status(), StatusCode::OK);
+        let degraded_body = json_body(degraded).await;
+        let degraded_data = degraded_body["data"].as_array().unwrap();
+        assert_eq!(degraded_data[0]["id"], PRIMARY_ID);
+        assert!(!degraded_data.iter().any(|m| m["id"] == LFM3_ID || m["id"] == "lfm3" || m["id"] == "claude-haiku-4-5"));
+    }
+
+    #[tokio::test]
+    async fn streaming_sse_delivers_incrementally_and_client_disconnect_cancels_sidecar_request() {
+        let (p_tx, _p_rx) = mpsc::channel(4);
+        let (s_tx, mut s_rx) = mpsc::channel::<NativeRequest>(4);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_worker = cancelled.clone();
+        let (chunk1_sent_tx, chunk1_sent_rx) = tokio::sync::oneshot::channel();
+        let (release_chunk2_tx, release_chunk2_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let job = s_rx.recv().await.unwrap();
+            let _ = job.events.send(Ok(InferenceChunk::Ready {
+                system_fingerprint: None,
+                prompt_usage: PromptUsage { prompt_tokens: 4, prompt_cache_hit_tokens: 0 },
+            }));
+            let _ = job.events.send(Ok(InferenceChunk::Text {
+                content: "chunk-one-🦀".into(),
+                content_tokens: 2,
+            }));
+            let _ = chunk1_sent_tx.send(());
+            // Wait until either the test releases chunk 2 or the downstream
+            // client disconnects (closing `job.events`).
+            tokio::select! {
+                _ = job.events.closed() => {
+                    cancelled_worker.store(true, Ordering::SeqCst);
+                }
+                _ = release_chunk2_rx => {
+                    let _ = job.events.send(Ok(InferenceChunk::Text {
+                        content: "chunk-two".into(),
+                        content_tokens: 2,
+                    }));
+                    let _ = job.events.send(Ok(InferenceChunk::Finish {
+                        finish_reason: InferenceFinishReason::Stop,
+                    }));
+                }
+            }
+        });
+
+        let sidecar_profile = ModelProfile::new(LFM3_ID, lfm3_encoding());
+        let sidecar = SidecarEntry::from_native_engine(
+            s_tx,
+            NativeLimits::new(65_536, 16_384).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            sidecar_profile,
+            vec!["lfm3".into()],
+            None,
+            None,
+        );
+        let sidecars = Arc::new(SidecarRouter::new(vec![sidecar]).unwrap());
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecars);
+        let app = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        );
+
+        let resp = app
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                json!({"model": "lfm3", "stream": true, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream"));
+
+        chunk1_sent_rx.await.unwrap();
+        let mut stream = resp.into_body().into_data_stream();
+        let mut seen = String::new();
+        while !seen.contains("chunk-one-🦀") {
+            let frame = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("chunk 1 must stream incrementally before chunk 2")
+                .expect("stream frame")
+                .unwrap();
+            seen.push_str(std::str::from_utf8(&frame).unwrap());
+        }
+        assert!(seen.contains("chunk-one-🦀"));
+
+        // Simulate client disconnect by dropping the response stream while
+        // keeping `release_chunk2_tx` alive so the worker only exits via
+        // `job.events.closed()`.
+        drop(stream);
+        for _ in 0..50 {
+            if cancelled.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "dropping downstream SSE body must cancel in-process sidecar generation"
+        );
+        drop(release_chunk2_tx);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_default_off_keeps_identical_behavior_without_role_field() {
+        let (p_tx, p_rx) = mpsc::channel(4);
+        let calls = Arc::new(AtomicUsize::new(0));
+        spawn_echo_worker(p_rx, "primary-only", calls.clone());
+        let profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        assert!(profile.sidecars.is_none());
+        let app = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            profile,
+        );
+        let resp = app
+            .clone()
+            .oneshot(HttpRequest::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert!(body["data"][0].get("role").is_none());
+
+        let stats = app
+            .oneshot(HttpRequest::get("/v1/stats").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let stats_body = json_body(stats).await;
+        assert!(stats_body.get("sidecars").is_none());
+    }
+
+    #[test]
+    fn registry_rejects_collisions_and_wildcards() {
+        let dummy = |id: &str, aliases: Vec<&str>| SidecarEntry {
+            model_id: id.into(),
+            aliases: aliases.into_iter().map(str::to_owned).collect(),
+            role: SidecarRole::SidecarLlm,
+            health: HealthWitness::default(),
+            model_record: Arc::new(|| json!({})),
+            stats: None,
+            sessions: SessionStore::default(),
+            router: Router::new(),
+        };
+        assert!(SidecarRouter::new(vec![dummy(LFM3_ID, vec!["*"])]).is_err());
+        assert!(SidecarRouter::new(vec![dummy(LFM3_ID, vec!["bad*mid"])]).is_err());
+        assert!(SidecarRouter::new(vec![dummy(LFM3_ID, vec!["has space"])]).is_err());
+        assert!(SidecarRouter::new(vec![dummy(LFM3_ID, vec!["lfm3"]), dummy(LFM3_ID, vec![])]).is_err());
+        assert!(SidecarRouter::new(vec![
+            dummy(LFM3_ID, vec!["fast"]),
+            dummy("other/model", vec!["fast"]),
+        ])
+        .is_err());
+        let valid = SidecarRouter::new(vec![dummy(LFM3_ID, vec!["lfm3", "claude-haiku-*"])]).unwrap();
+        assert!(valid.validate_primary_id(LFM3_ID).is_err());
+        assert!(valid.validate_primary_id("lfm3").is_err());
+        assert!(valid.validate_primary_id(PRIMARY_ID).is_ok());
+    }
+
+    #[tokio::test]
+    async fn models_list_merges_past_1000_primary_aliases_without_truncating() {
+        let (p_tx, _p_rx) = mpsc::channel(4);
+        let (s_tx, _s_rx) = mpsc::channel(4);
+        let sidecar_entry = SidecarEntry::from_native_engine(
+            s_tx,
+            NativeLimits::new(65_536, 16_384).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ModelProfile::new(LFM3_ID, lfm3_encoding()),
+            vec!["lfm3".into()],
+            None,
+            None,
+        );
+        let sidecars = Arc::new(SidecarRouter::new(vec![sidecar_entry]).unwrap());
+
+        let mut models = ModelMap::single(PRIMARY_ID);
+        let custom_names = (0..1050)
+            .map(|i| format!("custom-alias-{i:04}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        models.apply_names_file(&custom_names).unwrap();
+
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models,
+            snapshot: None,
+            search: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecars);
+        let app = router_for_model_with_sessions(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+            None,
+        );
+
+        // Page 1 (default OpenAI limit=1000): must report has_more=true rather
+        // than silently truncating primary entries past 1,000.
+        let page1_resp = app
+            .clone()
+            .oneshot(HttpRequest::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(page1_resp.status(), StatusCode::OK);
+        let page1 = json_body(page1_resp).await;
+        assert_eq!(page1["data"].as_array().unwrap().len(), 1000);
+        assert_eq!(page1["has_more"], true);
+        let last_id = page1["last_id"].as_str().unwrap().to_owned();
+
+        // Page 2 via after_id must reach the remaining 51 primary IDs PLUS both sidecar IDs!
+        let page2_resp = app
+            .oneshot(
+                HttpRequest::get(format!("/v1/models?after_id={last_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page2_resp.status(), StatusCode::OK);
+        let page2 = json_body(page2_resp).await;
+        let ids: Vec<&str> = page2["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(page2["has_more"], false);
+        assert!(ids.contains(&"custom-alias-1049"), "late primary alias must not be dropped");
+        assert!(ids.contains(&LFM3_ID), "sidecar canonical ID must appear on page 2");
+        assert!(ids.contains(&"lfm3"), "sidecar alias must appear on page 2");
+    }
+
+    #[tokio::test]
+    async fn benchmark_gate_blocks_sidecar_generation_turns_across_protocols() {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let sidecar_calls = Arc::new(AtomicUsize::new(0));
+        let (p_tx, p_rx) = mpsc::channel(8);
+        let (s_tx, s_rx) = mpsc::channel(8);
+        spawn_echo_worker(p_rx, "from-primary", primary_calls.clone());
+        spawn_echo_worker(s_rx, "from-lfm3-sidecar", sidecar_calls.clone());
+
+        let snapshot = tempfile::tempdir().unwrap();
+        cuteafd_loader_io::tokenizer::testing::write_kimi_tokenizer(snapshot.path());
+        let sidecar_entry = SidecarEntry::from_native_engine(
+            s_tx,
+            NativeLimits::new(65_536, 16_384).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ModelProfile::new(LFM3_ID, lfm3_encoding()),
+            vec!["lfm3".into()],
+            Some(snapshot.path().to_path_buf()),
+            None,
+        );
+        let sidecars = Arc::new(SidecarRouter::new(vec![sidecar_entry]).unwrap());
+
+        let gate_active = Arc::new(AtomicBool::new(true));
+        let gate_flag = gate_active.clone();
+        let gate: TurnGate = Arc::new(move || gate_flag.load(Ordering::Acquire).then_some(42));
+
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::official_names(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            gate: Some(gate),
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecars);
+        let app = router_for_model_with_sessions(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+            None,
+        );
+
+        // While benchmark gate is active, sidecar generation turns across all 3
+        // protocols MUST be refused without invoking the sidecar worker.
+        for (uri, expected_status, payload) in [
+            (
+                "/v1/chat/completions",
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"model": "lfm3", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "thinking": {"type": "disabled"}}),
+            ),
+            (
+                "/v1/messages",
+                StatusCode::from_u16(529).unwrap(),
+                json!({"model": "lfm3", "max_tokens": 8, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/responses",
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"model": "lfm3", "input": "hi", "max_output_tokens": 16, "reasoning": {"effort": "none"}}),
+            ),
+        ] {
+            let resp = app.clone().oneshot(post_json(uri, payload)).await.unwrap();
+            assert_eq!(resp.status(), expected_status, "gated {uri}");
+            let body = json_body(resp).await;
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("benchmark is running"),
+                "expected benchmark refusal on {uri}: {body}"
+            );
+        }
+        assert_eq!(sidecar_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 0);
+
+        // Non-generation count_tokens remains allowed (matches Gateway::count_tokens).
+        let count_resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/messages/count_tokens",
+                json!({"model": "lfm3", "messages": [{"role": "user", "content": "hello"}]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(count_resp.status(), StatusCode::OK);
+
+        // Once the benchmark gate clears, sidecar generation succeeds on all 3 protocols.
+        gate_active.store(false, Ordering::Release);
+        for (uri, payload) in [
+            (
+                "/v1/chat/completions",
+                json!({"model": "lfm3", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "thinking": {"type": "disabled"}}),
+            ),
+            (
+                "/v1/messages",
+                json!({"model": "lfm3", "max_tokens": 8, "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/responses",
+                json!({"model": "lfm3", "input": "hi", "max_output_tokens": 16, "reasoning": {"effort": "none"}}),
+            ),
+        ] {
+            let resp = app.clone().oneshot(post_json(uri, payload)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "ungated {uri}");
+        }
+        assert_eq!(sidecar_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn responses_store_retrieve_input_items_cancel_and_delete_work_for_sidecar_ids() {
+        let h = build_harness(vec!["lfm3".into()]);
+
+        // 1. Create a stored response via sidecar alias.
+        let created_resp = h
+            .app
+            .clone()
+            .oneshot(post_json(
+                "/v1/responses",
+                json!({
+                    "model": "lfm3",
+                    "input": "hello sidecar responses",
+                    "store": true,
+                    "max_output_tokens": 16,
+                    "reasoning": {"effort": "none"}
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::OK);
+        let created = json_body(created_resp).await;
+        let resp_id = created["id"].as_str().expect("response id").to_owned();
+        assert_eq!(created["output"][0]["content"][0]["text"], "from-lfm3-sidecar");
+        assert_eq!(h.sidecar_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(h.primary_calls.load(Ordering::SeqCst), 0);
+
+        // 2. GET /v1/responses/:id retrieves the sidecar response (never 404).
+        let fetched_resp = h
+            .app
+            .clone()
+            .oneshot(
+                HttpRequest::get(format!("/v1/responses/{resp_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fetched_resp.status(), StatusCode::OK);
+        let fetched = json_body(fetched_resp).await;
+        assert_eq!(fetched["id"], resp_id);
+        assert_eq!(fetched["output"][0]["content"][0]["text"], "from-lfm3-sidecar");
+
+        // 3. GET /v1/responses/:id/input_items succeeds on the stored ID.
+        let items_resp = h
+            .app
+            .clone()
+            .oneshot(
+                HttpRequest::get(format!("/v1/responses/{resp_id}/input_items"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(items_resp.status(), StatusCode::OK);
+        let items = json_body(items_resp).await;
+        assert!(!items["data"].as_array().unwrap().is_empty());
+
+        // 4. POST /v1/responses/:id/cancel finds the ID (400 non-background, NOT 404).
+        let cancel_resp = h
+            .app
+            .clone()
+            .oneshot(
+                HttpRequest::post(format!("/v1/responses/{resp_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::BAD_REQUEST);
+        let cancel_body = json_body(cancel_resp).await;
+        assert!(cancel_body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("background"));
+
+        // 5. Chained turn via previous_response_id resolves the stored sidecar response.
+        let follow_resp = h
+            .app
+            .clone()
+            .oneshot(post_json(
+                "/v1/responses",
+                json!({
+                    "model": "lfm3",
+                    "previous_response_id": resp_id,
+                    "input": "follow-up",
+                    "max_output_tokens": 16,
+                    "reasoning": {"effort": "none"}
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(follow_resp.status(), StatusCode::OK);
+        assert_eq!(h.sidecar_calls.load(Ordering::SeqCst), 2);
+
+        // 6. DELETE /v1/responses/:id removes it, then subsequent GET returns 404.
+        let del_resp = h
+            .app
+            .clone()
+            .oneshot(
+                HttpRequest::delete(format!("/v1/responses/{resp_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del = json_body(del_resp).await;
+        assert_eq!(del["deleted"], true);
+
+        let missing_resp = h
+            .app
+            .clone()
+            .oneshot(
+                HttpRequest::get(format!("/v1/responses/{resp_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+}

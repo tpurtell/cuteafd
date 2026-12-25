@@ -57,6 +57,43 @@ DUAL_LAYER_BYTES_BY_FORMAT = {
     "nvfp4": 3_822_059_520,
 }
 
+# In-process LFM3-1.7B-NVFP4 sidecar VRAM model (shares the primary CUDA context,
+# so 0 extra CUDA context overhead):
+# - 1,745 MiB NVFP4 safetensors weights
+# - 6 full-attention layers x 4 KV heads x 128 head_dim FP8 records = 6,336 B/tok
+#   = 405,504 B per 64-token page (131,072 tokens = 792 MiB; 65,536 tokens = 396 MiB)
+# - ~160 MiB base active/workspace/modules + ~5 MiB per concurrent sequence slot
+# - 122 MiB TP1 decode graph reserve (W1=18 MiB -> soft 118 MiB + 4 MiB capture)
+LFM3_SIDECAR_WEIGHTS_BYTES = 1_745 * MIB
+LFM3_SIDECAR_FP8_PAGE_BYTES = 405_504
+LFM3_SIDECAR_BASE_WORK_BYTES = 160 * MIB
+LFM3_SIDECAR_PER_SEQ_BYTES = 5 * MIB
+LFM3_SIDECAR_TP1_GRAPHS_BYTES = 122 * MIB
+# Minimum primary KV headroom preserved on a GPU co-hosting an in-process sidecar
+# when the deployment plan does not specify an explicit tighter floor.
+MIN_PRIMARY_KV_HEADROOM_BYTES = 512 * MIB
+
+
+def estimate_lfm3_sidecar_bytes(
+    pool_tokens: int,
+    max_concurrent: int,
+    *,
+    decode_graphs: bool = True,
+) -> int:
+    if pool_tokens < 64 or pool_tokens % 64 != 0:
+        raise SelectionError(
+            f"SIDECAR_LFM3_POOL_TOKENS must be a positive multiple of 64 (got {pool_tokens})"
+        )
+    if not 1 <= max_concurrent <= 64:
+        raise SelectionError(
+            f"SIDECAR_LFM3_MAX_CONCURRENT must be in 1..64 (got {max_concurrent})"
+        )
+    pages = pool_tokens // 64
+    kv_bytes = math.ceil((pages * LFM3_SIDECAR_FP8_PAGE_BYTES) / (2 * MIB)) * (2 * MIB)
+    work_bytes = LFM3_SIDECAR_BASE_WORK_BYTES + max_concurrent * LFM3_SIDECAR_PER_SEQ_BYTES
+    graphs_bytes = LFM3_SIDECAR_TP1_GRAPHS_BYTES if decode_graphs else 0
+    return LFM3_SIDECAR_WEIGHTS_BYTES + kv_bytes + work_bytes + graphs_bytes
+
 
 class SelectionError(ValueError):
     pass
@@ -124,6 +161,20 @@ def parse_args() -> argparse.Namespace:
     admit.add_argument("--reclaim-pid", action="append", type=int, default=[])
     admit.add_argument("--total-capacity", action="store_true",
                        help="check total GPU capacity only; do not read live free memory")
+    sidecar = commands.add_parser(
+        "sidecar-admit",
+        help="select a coordinator RTX GPU for an in-process LFM3 sidecar and verify primary headroom",
+    )
+    sidecar.add_argument("--uuids", required=True, help="selected primary coordinator GPU UUIDs, logical order")
+    sidecar.add_argument("--deployment", required=True, help="primary deployment plan JSON file")
+    sidecar.add_argument("--gpu", default="auto", help="SIDECAR_LFM3_GPU: auto, rtx, rtx:0 or rtx:1")
+    sidecar.add_argument("--pool-tokens", type=int, default=131_072)
+    sidecar.add_argument("--max-concurrent", type=int, default=8)
+    sidecar.add_argument("--no-decode-graphs", action="store_true")
+    sidecar.add_argument("--min-primary-kv-bytes", type=int, default=MIN_PRIMARY_KV_HEADROOM_BYTES)
+    sidecar.add_argument("--reclaim-pid", action="append", type=int, default=[])
+    sidecar.add_argument("--total-capacity", action="store_true",
+                         help="check total GPU capacity only; do not read live free memory")
     return parser.parse_args()
 
 
@@ -399,6 +450,115 @@ def admit(args: argparse.Namespace) -> None:
                              + "; free it or name other GPUs with COORDINATOR_GPUS")
 
 
+def sidecar_admit(args: argparse.Namespace) -> dict:
+    """Verify an in-process LFM3 sidecar fits beside the primary model's fixed
+    owners and minimum KV headroom on a selected coordinator RTX GPU."""
+    placement = (args.gpu or "auto").strip()
+    if placement.startswith("spark"):
+        raise SelectionError(
+            f"SIDECAR_LFM3_GPU={placement} is unsupported: LFM3 has no SM121 Spark kernels yet; "
+            "use auto, rtx, rtx:0 or rtx:1"
+        )
+    if placement in ("auto", "rtx"):
+        pinned_rank: int | None = None
+    elif re.fullmatch(r"rtx:[01]", placement):
+        pinned_rank = int(placement.split(":", 1)[1])
+    else:
+        raise SelectionError(
+            f"SIDECAR_LFM3_GPU={placement} is invalid; expected auto, rtx, rtx:0 or rtx:1"
+        )
+
+    sidecar_bytes = estimate_lfm3_sidecar_bytes(
+        args.pool_tokens,
+        args.max_concurrent,
+        decode_graphs=not args.no_decode_graphs,
+    )
+    gpus = inventory(args.nvidia_smi, set(args.reclaim_pid), total_capacity=args.total_capacity)
+    selected = []
+    for uuid in (uuid for uuid in args.uuids.split(",") if uuid):
+        found = [gpu for gpu in gpus if gpu.uuid == uuid]
+        if not found:
+            raise SelectionError(f"selected coordinator GPU {uuid} disappeared from nvidia-smi")
+        selected.append(found[0])
+    if not selected:
+        raise SelectionError("no coordinator RTX GPUs selected for sidecar admission")
+    if pinned_rank is not None and pinned_rank >= len(selected):
+        raise SelectionError(
+            f"SIDECAR_LFM3_GPU={placement} requests logical GPU {pinned_rank}, "
+            f"but only {len(selected)} coordinator RTX GPU(s) are selected"
+        )
+
+    try:
+        with open(args.deployment) as stream:
+            deployment = json.load(stream)
+        flexible = {"kv"} | ({"experts"} if deployment.get("spark_expert_world") else set())
+        devices = sorted(
+            (device for device in deployment["memory_layout"]["devices"] if device["kind"] == "rtx"),
+            key=lambda device: device["index"],
+        )
+        fixed_per_rank = [
+            sum(item["bytes"] for item in device["items"] if item["category"] not in flexible)
+            for device in devices
+        ]
+        kv_per_rank = [
+            sum(item["bytes"] for item in device["items"] if item["category"] == "kv")
+            for device in devices
+        ]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise SelectionError(f"the primary deployment plan names no coordinator memory layout: {error}") from error
+
+    if len(fixed_per_rank) != len(selected):
+        raise SelectionError(
+            f"the primary deployment plans {len(fixed_per_rank)} coordinator GPU(s) for {len(selected)} selected"
+        )
+
+    candidate_ranks = [pinned_rank] if pinned_rank is not None else list(range(len(selected)))
+    min_kv = max(0, int(args.min_primary_kv_bytes))
+    evaluated = []
+    reasons = []
+    for logical in candidate_ranks:
+        gpu = selected[logical]
+        fixed = fixed_per_rank[logical]
+        planned_kv = kv_per_rank[logical]
+        free_bytes = gpu.effective_free_mib * MIB
+        # Remaining physical free VRAM on this GPU after primary fixed owners.
+        after_fixed = free_bytes - fixed
+        # Subtract the sidecar from physical post-fixed free memory FIRST so
+        # spare VRAM outside a smaller planned KV allocation still hosts the
+        # sidecar cleanly, then cap remaining KV capacity at the planned KV.
+        after_sidecar = after_fixed - sidecar_bytes
+        remaining = min(after_sidecar, planned_kv) if planned_kv > 0 else after_sidecar
+        if remaining >= min_kv:
+            evaluated.append((remaining, logical, gpu, after_fixed))
+        else:
+            reasons.append(
+                f"logical GPU {logical} (host GPU {gpu.index}, {gpu.uuid}) has "
+                f"{after_fixed // MIB} MiB physical headroom after fixed owners "
+                f"(planned primary KV {planned_kv // MIB} MiB), "
+                f"leaving {remaining // MIB} MiB after {math.ceil(sidecar_bytes / MIB)} MiB "
+                f"in-process LFM3 sidecar, below the {math.ceil(min_kv / MIB)} MiB primary KV floor"
+            )
+
+    if not evaluated:
+        raise SelectionError(
+            "insufficient VRAM headroom for in-process LFM3 sidecar alongside primary model: "
+            + "; ".join(reasons)
+            + "; reduce SIDECAR_LFM3_POOL_TOKENS or disable SIDECAR_LFM3"
+        )
+
+    # Prefer the rank with the largest remaining headroom (tie-break: lower logical rank).
+    evaluated.sort(key=lambda item: (-item[0], item[1]))
+    remaining, logical, gpu, headroom = evaluated[0]
+    return {
+        "logical_device": logical,
+        "gpu_index": gpu.index,
+        "gpu_uuid": gpu.uuid,
+        "estimated_bytes": sidecar_bytes,
+        "primary_kv_headroom_bytes": headroom,
+        "remaining_primary_kv_bytes": remaining,
+    }
+
+
 def main() -> int:
     args = parse_args()
     try:
@@ -409,6 +569,8 @@ def main() -> int:
                 print(gpu.index, gpu.uuid, gpu.pci)
         elif args.command == "select":
             print(json.dumps(select(args)))
+        elif args.command == "sidecar-admit":
+            print(json.dumps(sidecar_admit(args)))
         else:
             admit(args)
         return 0

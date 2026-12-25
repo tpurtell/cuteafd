@@ -43,6 +43,122 @@ struct Producer {
     gauges_at: AtomicU64,
 }
 
+/// Per-engine lifetime serving counters, used by in-process sidecars so
+/// sidecar traffic never mutates the primary engine's global `totals`.
+#[derive(Default)]
+pub struct EngineTotals {
+    admitted: AtomicU64,
+    retired: AtomicU64,
+    input: AtomicU64,
+    cached: AtomicU64,
+    prefill: AtomicU64,
+    output: AtomicU64,
+    rounds: AtomicU64,
+    draft_passes: AtomicU64,
+    drafted: AtomicU64,
+    verified: AtomicU64,
+    accepted: AtomicU64,
+    loop_aborts: AtomicU64,
+}
+
+impl EngineTotals {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn admitted(&self, prompt: usize, cached: usize) {
+        self.admitted.fetch_add(1, Ordering::Relaxed);
+        self.input.fetch_add(prompt as u64, Ordering::Relaxed);
+        self.cached.fetch_add(cached as u64, Ordering::Relaxed);
+    }
+
+    pub fn active(&self) -> u64 {
+        self.admitted
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.retired.load(Ordering::Relaxed))
+    }
+
+    pub fn retired(&self) {
+        self.retired.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn prefill(&self, rows: usize) {
+        self.prefill.fetch_add(rows as u64, Ordering::Relaxed);
+    }
+
+    pub fn loop_abort(&self) {
+        self.loop_aborts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn output(&self, tokens: usize) {
+        self.output.fetch_add(tokens as u64, Ordering::Relaxed);
+    }
+
+    pub fn round(&self, drafted: u64, verified: u64, accepted: u64, emitted: u64, draft_passes: u64) {
+        self.draft_passes.fetch_add(draft_passes, Ordering::Relaxed);
+        self.rounds.fetch_add(1, Ordering::Relaxed);
+        self.drafted.fetch_add(drafted, Ordering::Relaxed);
+        self.verified.fetch_add(verified, Ordering::Relaxed);
+        self.accepted.fetch_add(accepted, Ordering::Relaxed);
+        self.output.fetch_add(emitted, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "requests_admitted": self.admitted.load(Ordering::Relaxed),
+            "requests_retired": self.retired.load(Ordering::Relaxed),
+            "input_tokens": self.input.load(Ordering::Relaxed),
+            "cached_input_tokens": self.cached.load(Ordering::Relaxed),
+            "prefill_tokens": self.prefill.load(Ordering::Relaxed),
+            "output_tokens": self.output.load(Ordering::Relaxed),
+            "verification_rounds": self.rounds.load(Ordering::Relaxed),
+            "drafted_tokens": self.drafted.load(Ordering::Relaxed),
+            "draft_verify_passes": self.draft_passes.load(Ordering::Relaxed),
+            "verified_drafts": self.verified.load(Ordering::Relaxed),
+            "accepted_drafts": self.accepted.load(Ordering::Relaxed),
+            "loop_aborts": self.loop_aborts.load(Ordering::Relaxed),
+        })
+    }
+}
+
+thread_local! {
+    static SIDECAR_TOTALS: std::cell::RefCell<Option<Arc<EngineTotals>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Restores the previous thread-local sidecar console scope on drop.
+/// `!Send` so it can never be dropped on a different thread and leave the
+/// creating worker's TLS slot routed to the sidecar.
+pub struct SidecarConsoleGuard(
+    Option<Arc<EngineTotals>>,
+    std::marker::PhantomData<std::rc::Rc<()>>,
+);
+
+impl Drop for SidecarConsoleGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        SIDECAR_TOTALS.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+/// Scope the current worker thread as an in-process sidecar engine:
+/// skips primary console event emission, never touches primary `PRODUCER`,
+/// and routes all request/step counters into `totals`.
+#[must_use = "the sidecar console scope ends when the guard drops"]
+pub fn scope_sidecar(totals: Arc<EngineTotals>) -> SidecarConsoleGuard {
+    let prev = SIDECAR_TOTALS.with(|slot| slot.borrow_mut().replace(totals));
+    SidecarConsoleGuard(prev, std::marker::PhantomData)
+}
+
+/// True while the current thread is executing inside an in-process sidecar scope.
+#[inline]
+pub fn is_sidecar_scope() -> bool {
+    SIDECAR_TOTALS.with(|slot| slot.borrow().is_some())
+}
+
+fn current_sidecar_totals() -> Option<Arc<EngineTotals>> {
+    SIDECAR_TOTALS.with(|slot| slot.borrow().clone())
+}
+
 static PRODUCER: OnceLock<Producer> = OnceLock::new();
 
 /// A handle that exists only while at least one console viewer is connected.
@@ -52,6 +168,9 @@ pub struct Live(&'static Producer);
 /// The console handle if a viewer is connected; `None` costs one atomic load.
 #[inline]
 pub fn live() -> Option<Live> {
+    if is_sidecar_scope() {
+        return None;
+    }
     let producer = PRODUCER.get()?;
     (producer.hub.viewers() > 0).then_some(Live(producer))
 }
@@ -76,6 +195,9 @@ impl Live {
 /// is installed. That keeps the snapshot's request list right for a page that
 /// connects in the middle of a long generation.
 pub fn lifecycle(event: Event) {
+    if is_sidecar_scope() {
+        return;
+    }
     if let Some(producer) = PRODUCER.get() { let _ = producer.events.try_send(event); }
 }
 
@@ -242,7 +364,13 @@ pub mod totals {
     pub fn retired() { RETIRED.fetch_add(1, Relaxed); }
     pub fn prefill(rows: usize) { PREFILL.fetch_add(rows as u64, Relaxed); }
     /// A reply the loop guard aborted.
-    pub fn loop_abort() { LOOP_ABORTS.fetch_add(1, Relaxed); }
+    pub fn loop_abort() {
+        if let Some(sidecar) = super::current_sidecar_totals() {
+            sidecar.loop_abort();
+            return;
+        }
+        LOOP_ABORTS.fetch_add(1, Relaxed);
+    }
     pub fn output(tokens: usize) { OUTPUT.fetch_add(tokens as u64, Relaxed); }
     /// One verification step per sequence that had a draft, including rejected drafts.
     pub fn draft_verify_pass(drafted: usize, verified: usize) -> u64 {
@@ -323,6 +451,8 @@ pub struct Ticket {
     /// The request sent its finish (EOS, stop or length) to the client.
     finished: bool,
     usage: Option<cuteafd_api::usage::UsageHandle>,
+    /// Per-engine counters when running inside a sidecar scope (`None` = primary globals).
+    sidecar: Option<Arc<EngineTotals>>,
 }
 
 /// Admit a request: always counted, announced while a console is installed.
@@ -340,11 +470,16 @@ impl Ticket {
     /// A ticket for request `id` on `lane` whose family owns the id. Nothing is
     /// counted or shown until [`Self::announce`]; dropped before that, it is silent.
     pub fn new(id: u64, lane: u8, usage: Option<cuteafd_api::usage::UsageHandle>) -> Self {
+        let sidecar = current_sidecar_totals();
         if let Some(usage) = &usage {
-            if crate::shared::draft::history::speculation_enabled() { usage.enable_speculation(); }
-            crate::shared::draft::history::register_request(id, usage.rid());
+            if sidecar.is_none() && crate::shared::draft::history::speculation_enabled() {
+                usage.enable_speculation();
+            }
+            if sidecar.is_none() {
+                crate::shared::draft::history::register_request(id, usage.rid());
+            }
         }
-        Self { id, lane, done: true, finished: false, usage }
+        Self { id, lane, done: true, finished: false, usage, sidecar }
     }
 
     /// Count and announce the admission. `cached` prompt rows came from the prefix
@@ -352,9 +487,14 @@ impl Ticket {
     pub fn announce(&mut self, prompt: usize, cached: usize, max: usize, grammar: bool, images: usize,
         restore: (Instant, Instant)) {
         self.done = false;
+        let active = self.sidecar.as_ref().map_or_else(totals::active, |s| s.active());
         if let Some(usage) = &self.usage {
-            usage.admitted(totals::active() as u64 + 1);
+            usage.admitted(active + 1);
             usage.prompt_tokens(prompt as u64, cached as u64);
+        }
+        if let Some(sidecar) = &self.sidecar {
+            sidecar.admitted(prompt, cached);
+            return;
         }
         totals::admitted(prompt, cached);
         lifecycle(Event::Admit { id: self.id, at: restore.0, prompt: prompt as u32, cached: cached as u32,
@@ -377,6 +517,10 @@ impl Ticket {
     /// A prefill chunk of `rows` prompt rows that began at `started` just finished.
     #[inline]
     pub fn prefill(&self, rows: usize, index: usize, of: usize, started: Instant) {
+        if let Some(sidecar) = &self.sidecar {
+            sidecar.prefill(rows);
+            return;
+        }
         totals::prefill(rows);
         if let Some(live) = live() {
             live.push(Event::Prefill(Prefill { id: Some(self.id), kind: PrefillKind::Chunk, lane: 0,
@@ -388,6 +532,10 @@ impl Ticket {
     /// The first generated token was emitted.
     pub fn first(&self, token: u32) {
         if let Some(usage) = &self.usage { usage.first_token(); }
+        if let Some(sidecar) = &self.sidecar {
+            sidecar.output(1);
+            return;
+        }
         totals::output(1);
         lifecycle(Event::First { id: self.id, at: Instant::now(), token });
     }
@@ -416,6 +564,11 @@ impl Ticket {
     fn retire(&mut self, reason: &'static str, generated: usize) -> bool {
         if std::mem::replace(&mut self.done, true) { return false; }
         if let Some(usage) = &self.usage { usage.retired(generated as u64, reason); }
+        if let Some(sidecar) = &self.sidecar {
+            sidecar.retired();
+            crate::shared::host_heap::on_request_retired();
+            return true;
+        }
         totals::retired();
         crate::shared::host_heap::on_request_retired();
         lifecycle(Event::Retire { id: self.id, at: Instant::now(), reason, generated: generated as u32 });
@@ -426,7 +579,9 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         self.retire("failed", 0);
-        crate::shared::draft::history::unregister_request(self.id);
+        if self.sidecar.is_none() {
+            crate::shared::draft::history::unregister_request(self.id);
+        }
     }
 }
 
@@ -467,15 +622,17 @@ pub struct Step {
     text: bool,
     requests: Vec<RoundRequest>,
     tally: [u64; 5],
+    sidecar: Option<Arc<EngineTotals>>,
 }
 
 impl Step {
     #[inline]
     pub fn begin(lane: usize) -> Self {
-        let live = live();
+        let sidecar = current_sidecar_totals();
+        let live = if sidecar.is_some() { None } else { live() };
         if live.is_some() { LAYER_MARKS.with(|marks| *marks.borrow_mut() = Some(Vec::with_capacity(128))); }
         Self { started: Instant::now(), lane: lane as u8, live, text: live.is_some_and(Live::text),
-            requests: Vec::new(), tally: [0; 5] }
+            requests: Vec::new(), tally: [0; 5], sidecar }
     }
 
     /// When the round began and on which lane (for the speculation trace's round times).
@@ -513,6 +670,10 @@ impl Step {
     /// returns (microseconds by the layout's stage keys).
     pub fn end(mut self, stages: impl FnOnce() -> Vec<(&'static str, f64)>) {
         let [drafted, verified, accepted, emitted, passes] = self.tally;
+        if let Some(sidecar) = &self.sidecar {
+            sidecar.round(drafted, verified, accepted, emitted, passes);
+            return;
+        }
         totals::round(drafted, verified, accepted, emitted, passes);
         let Some(live) = self.live else { return };
         let marks = LAYER_MARKS.with(|marks| marks.borrow_mut().take()).unwrap_or_default();
@@ -566,9 +727,9 @@ mod tests {
 
     #[test]
     fn step_counts_members_without_a_viewer() {
-        let ticket = Ticket { id: 7, lane: 0, done: true, finished: false, usage: None };
+        let ticket = Ticket { id: 7, lane: 0, done: true, finished: false, usage: None, sidecar: None };
         let mut step = Step { started: Instant::now(), lane: 0, live: None, text: false, requests: Vec::new(),
-            tally: [0; 5] };
+            tally: [0; 5], sidecar: None };
         // 5 drafted, 3 verified, 2 accepted (3 emitted); then a plain decode row.
         step.member(&ticket, &[1, 2, 3, 4, 5], 3, &[1, 2, 9], false, false);
         step.member(&ticket, &[], 0, &[4], true, true);
@@ -726,5 +887,40 @@ mod tests {
         let path = std::path::Path::new("/hf/hub/models--zai-org--GLM-5.3/snapshots/0123456789abcdef");
         assert_eq!(checkpoint(path), "zai-org/GLM-5.3@01234567");
         assert_eq!(checkpoint(std::path::Path::new("/models/glm")), "glm");
+    }
+
+    #[test]
+    fn sidecar_console_scope_isolates_totals_and_suppresses_primary_console() {
+        let primary_before = totals::snapshot();
+        let sidecar = Arc::new(EngineTotals::new());
+        {
+            let _guard = scope_sidecar(sidecar.clone());
+            assert!(is_sidecar_scope());
+            assert!(live().is_none());
+            let mut ticket = admit(16, 4, 32, false, 0, Instant::now(), None);
+            ticket.prefill(12, 0, 1, Instant::now());
+            ticket.first(99);
+            let mut step = Step::begin(0);
+            step.member(&ticket, &[], 0, &[100], false, true);
+            step.end(Vec::new);
+            totals::loop_abort();
+            ticket.finishing();
+            ticket.done(2);
+        }
+        assert!(!is_sidecar_scope());
+        let snap = sidecar.snapshot();
+        assert_eq!(snap["requests_admitted"], 1);
+        assert_eq!(snap["requests_retired"], 1);
+        assert_eq!(snap["input_tokens"], 16);
+        assert_eq!(snap["cached_input_tokens"], 4);
+        assert_eq!(snap["prefill_tokens"], 12);
+        assert_eq!(snap["output_tokens"], 2);
+        assert_eq!(snap["verification_rounds"], 1);
+        assert_eq!(snap["loop_aborts"], 1);
+        assert_eq!(
+            totals::snapshot()["input_tokens"],
+            primary_before["input_tokens"],
+            "sidecar scope must not increment primary totals"
+        );
     }
 }

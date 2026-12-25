@@ -752,7 +752,10 @@ fn publish<E: Encoder, M: Clone + Default>(stats: &Mutex<serde_json::Value>, req
     }
     // Sampled once, outside the stats lock, after the first request retires so a
     // settled device is measured rather than a partial decode step. Silent when
-    // the family publishes no reconciliation provenance.
+    // the family publishes no reconciliation provenance or inside a sidecar scope.
+    if console::is_sidecar_scope() {
+        return;
+    }
     if requests > 0 {
         static FIRST: std::sync::Once = std::sync::Once::new();
         crate::shared::probe::first_request(&FIRST, requests, || crate::shared::memory_report::reconcile::capture("first_request"));
@@ -1178,8 +1181,10 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
     group: &mut [Prefill<'_, B::Placement, B::Draft>], neural: bool) -> Vec<Result<Chunk>> {
     use crate::shared::prefill_packing::{member_outcomes, row_shares};
     let timer = Instant::now();
-    for p in group.iter() {
-        crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
+    if !console::is_sidecar_scope() {
+        for p in group.iter() {
+            crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
+        }
     }
     let ends = group.iter().map(|p| p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len())).collect::<Vec<_>>();
     let counts = group.iter().zip(&ends).map(|(p, end)| end - p.done).collect::<Vec<_>>();
@@ -1266,7 +1271,9 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     let (family, mut cache, markers, mut grammars, tokenizer, mut selector, mut shared, mut trace, mut prefills, mut reserve, runtime) = initialize(|| {
         let (family, cache) = engine.prefix_cache(prefix, max_sequences)?;
         if streamed_scoring {
-            cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
+            if !console::is_sidecar_scope() {
+                cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
+            }
         }
         let markers = crate::shared::prefix::marker_ids(snapshot, engine.message_starts())?;
         let grammars = crate::shared::constraints::Compiler::with_vocab(
@@ -1330,7 +1337,12 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         }
                         let job = if !busy && media.is_empty() {
                             engine.poll_idle()?;
-                            match crate::shared::phase_stats::GLOBAL.time_idle_wait(|| turn.receive(&runtime, receive))? {
+                            let received = if console::is_sidecar_scope() {
+                                turn.receive(&runtime, receive)?
+                            } else {
+                                crate::shared::phase_stats::GLOBAL.time_idle_wait(|| turn.receive(&runtime, receive))?
+                            };
+                            match received {
                                 Some(job) => job,
                                 None => return Ok(()),
                             }
@@ -1577,7 +1589,9 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 if p.done == p.tokens.len() { return Ok(Chunk::Done); }
                 offer().inspect_err(|_| p.failure = PrefillFailure::FailedPass)?;
                 let timer = Instant::now();
-                crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
+                if !console::is_sidecar_scope() {
+                    crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
+                }
                 let end = p.plan.chunks.get(p.chunks).copied().unwrap_or(p.tokens.len());
                 let count = end - p.done;
                 let chunk = &p.tokens[p.done..end];
@@ -1758,7 +1772,9 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         let Some(finished) = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine, &geometry, drafts,
             &mut lane, &mut active, &mut shared, &mut selector, &mut cache, &family, &mut free_slots, &mut trace,
             cycle, admitted_any || resumed_from_stalled)))? else {
-            crate::shared::phase_stats::GLOBAL.record_decode_call(cycle.elapsed().as_nanos() as u64, prefill_waiting, members);
+            if !console::is_sidecar_scope() {
+                crate::shared::phase_stats::GLOBAL.record_decode_call(cycle.elapsed().as_nanos() as u64, prefill_waiting, members);
+            }
             continue;
         };
         for index in (0..active.len()).rev() {
@@ -1799,7 +1815,9 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         console::gauges(|| console::Gauges::prefix_cache(&cache, active.len() + stalled.len(), prefills.len(),
             receive.len() + kv_waiter.len()));
         let elapsed = cycle.elapsed();
-        crate::shared::phase_stats::GLOBAL.record_decode_call(elapsed.as_nanos() as u64, prefill_waiting, members);
+        if !console::is_sidecar_scope() {
+            crate::shared::phase_stats::GLOBAL.record_decode_call(elapsed.as_nanos() as u64, prefill_waiting, members);
+        }
         prefills.stepped(elapsed.as_secs_f64());
     }
     })

@@ -689,13 +689,15 @@ impl<'a> Backend<'a> for Runtime<'a> {
             min_tokens: args.prefix_cache_min_tokens,
         };
         let cache = PrefixCache::new(layout.clone(), conf, host)?;
-        cuteafd_bench::context::set_kv(
-            (layout.pages * layout.page_rows) as u64,
-            Some((layout.pages * layout.page_rows) as u64),
-            layout.pages as u64,
-            &family.record_format().to_string(),
-            host_bytes,
-        );
+        if !crate::shared::console::is_sidecar_scope() {
+            cuteafd_bench::context::set_kv(
+                (layout.pages * layout.page_rows) as u64,
+                Some((layout.pages * layout.page_rows) as u64),
+                layout.pages as u64,
+                &family.record_format().to_string(),
+                host_bytes,
+            );
+        }
         Ok((family, cache))
     }
     fn prepare(

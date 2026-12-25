@@ -92,7 +92,7 @@ pub struct Args {
     #[command(flatten)]
     token_io: TokenIoArgs,
     #[command(flatten)]
-    api: api::ApiArgs,
+    pub api: api::ApiArgs,
     #[command(flatten)]
     console: console::ConsoleArgs,
 }
@@ -685,6 +685,478 @@ pub async fn run(mut args: Args) -> Result<()> {
     Ok(())
 }
 
+/// Configuration for running `LFM3` as an in-process sidecar sharing the
+/// primary process's CUDA context, HTTP server, and auth/usage middleware.
+#[derive(Debug, Clone)]
+pub struct InProcessSidecarSpec {
+    pub snapshot: PathBuf,
+    pub native_lib: PathBuf,
+    pub manifest: PathBuf,
+    pub device: i32,
+    pub model_id: Option<String>,
+    pub aliases: Vec<String>,
+    pub pool_tokens: u64,
+    pub max_sequences: usize,
+    pub prefill_rows: Option<usize>,
+    pub max_context_tokens: Option<usize>,
+    pub gqa_kv_cache: GqaKvFormat,
+    pub swa_kv_cache: KvPrecision,
+    pub decode_graphs: bool,
+}
+
+impl InProcessSidecarSpec {
+    pub fn from_args(
+        args: &api::SidecarArgs,
+        native_lib: PathBuf,
+        manifest: PathBuf,
+        default_device: i32,
+    ) -> Result<Self> {
+        let snapshot = args
+            .lfm3_snapshot
+            .clone()
+            .context("--sidecar-lfm3-snapshot is required to start the LFM3 sidecar")?;
+        let canonical = args.resolved_model_id();
+        let aliases = args.resolved_aliases(&canonical)?;
+        Ok(Self {
+            snapshot,
+            native_lib,
+            manifest,
+            device: args.lfm3_device.unwrap_or(default_device),
+            model_id: Some(canonical),
+            aliases,
+            pool_tokens: args.lfm3_pool_tokens,
+            max_sequences: args.lfm3_max_sequences,
+            prefill_rows: args.lfm3_prefill_rows,
+            max_context_tokens: args.lfm3_max_context_tokens,
+            gqa_kv_cache: args.lfm3_gqa_kv_cache,
+            swa_kv_cache: args.lfm3_swa_kv_cache,
+            decode_graphs: args.lfm3_decode_graphs,
+        })
+    }
+
+    pub fn validate_cpu(&self) -> Result<(KvFormats, PrefillPlan, usize, usize)> {
+        ensure!(self.device >= 0, "LFM3 sidecar device must be non-negative");
+        ensure!(
+            self.pool_tokens >= 64 && self.pool_tokens % 64 == 0,
+            "LFM3 sidecar pool_tokens ({}) must be a positive multiple of 64",
+            self.pool_tokens
+        );
+        cuteafd_core::concurrency::validate("lfm3", self.max_sequences as u64)?;
+        let formats = KvFormats::resolve(Some(self.gqa_kv_cache), Some(self.swa_kv_cache))?;
+        // Unthrottled by default (4096 prefill rows); explicit prefill_rows passes through cleanly.
+        let prefill = prefill_shape(
+            0,
+            LFM3.prefill_limits(),
+            PrefillOverrides {
+                unit_rows: self.prefill_rows.map(|rows| rows as u64),
+                waves: Some(1),
+                span_rows: None,
+                reserve_rows: None,
+            },
+        )?;
+        let decode_rows = cuteafd_loader_plan::plan::decode_rows::resolve(
+            &LFM3,
+            cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
+                requested: None,
+                concurrency: self.max_sequences as u64,
+                decode_lanes: 1,
+                rtx_gpus: 1,
+                draft_length: Some(0),
+            },
+        )? as usize;
+        if formats.full.bms_layout().is_some() {
+            ensure!(
+                decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
+                "LFM3 sidecar BMS KV needs decode_rows <= {} (got {decode_rows})",
+                cuteafd_core::KV_BMS_SEAL_ROWS
+            );
+        }
+        let max_context = self
+            .max_context_tokens
+            .unwrap_or_else(|| usize::try_from(self.pool_tokens.min(262_144)).unwrap_or(262_144));
+        ensure!(
+            max_context >= 64 && max_context as u64 <= self.pool_tokens && max_context <= 262_144,
+            "LFM3 sidecar max_context ({max_context}) must be in 64..=min(pool_tokens, 262144)"
+        );
+        Ok((formats, prefill, decode_rows, max_context))
+    }
+}
+
+/// Named device owner breakdown derived from an admitted LFM3 plan (`other_bytes == 0`),
+/// separating admitted graph reserve (`graphs_bytes`) from actually resident graph bytes.
+pub fn sidecar_owner_accounting(
+    plan: &p::ResolvedPlan,
+    graph_policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
+    device: i32,
+    graphs_resident_bytes: Option<(u64, u64)>,
+    graph_namespace: Option<String>,
+) -> crate::shared::memory_report::reconcile::SidecarOwnerAccounting {
+    use cuteafd_core::memory_layout::Category;
+    let mut weights_bytes = 0u64;
+    let mut kv_bytes = 0u64;
+    let mut workspace_bytes = 0u64;
+    for owner in plan.facts.allocations.iter().filter(|owner| {
+        owner.view.is_none() && owner.location.domain == p::Domain::Device
+    }) {
+        match owner.category {
+            Category::Weights | Category::Embedding | Category::Experts | Category::Drafter => {
+                weights_bytes = weights_bytes.saturating_add(owner.bytes);
+            }
+            Category::Kv | Category::Prefix => {
+                kv_bytes = kv_bytes.saturating_add(owner.bytes);
+            }
+            _ => {
+                workspace_bytes = workspace_bytes.saturating_add(owner.bytes);
+            }
+        }
+    }
+    let graphs_bytes: u64 = graph_policy.iter().map(|r| r.bytes).sum();
+    crate::shared::memory_report::reconcile::SidecarOwnerAccounting {
+        sidecar: "lfm3".into(),
+        device,
+        weights_bytes,
+        kv_bytes,
+        workspace_bytes,
+        graphs_bytes,
+        graphs_resident_bytes,
+        graph_namespace,
+        other_bytes: 0,
+        pool_tokens: plan.pool_tokens,
+        served_context: usize::try_from(plan.served_context()).unwrap_or(0),
+    }
+}
+
+/// Live RAII handle for a running in-process LFM3 sidecar.
+/// Dropping closes its scheduler queue and releases its memory telemetry guard.
+pub struct RunningLfm3Sidecar {
+    entry: cuteafd_api::sidecar::SidecarEntry,
+    health: api::EngineHealth,
+    _telemetry: crate::shared::memory_report::reconcile::SidecarMemoryTelemetryGuard,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl RunningLfm3Sidecar {
+    pub fn entry(&self) -> cuteafd_api::sidecar::SidecarEntry {
+        self.entry.clone()
+    }
+
+    pub fn health(&self) -> &api::EngineHealth {
+        &self.health
+    }
+}
+
+impl Drop for RunningLfm3Sidecar {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+/// Boot an in-process LFM3 sidecar engine BEFORE the primary model loads so
+/// both share one CUDA context and the primary model's pre-weight VRAM sample
+/// automatically reflects LFM3's exact admitted footprint.
+pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<RunningLfm3Sidecar> {
+    let (formats, prefill, decode_rows, max_context) = spec.validate_cpu()?;
+    let unit_rows = usize::try_from(prefill.unit_rows)?;
+    let lanes = spec.max_sequences;
+    let snapshot = spec.snapshot.clone();
+    let encoding = Arc::new(Lfm3Encoding::from_snapshot(&snapshot)?);
+    let eos = encoding.tokens().eos.clone();
+    let model_id = spec
+        .model_id
+        .clone()
+        .or_else(|| cuteafd_api::openai::snapshot_model_id(&snapshot))
+        .context("LFM3 sidecar snapshot without HF identity requires --sidecar-lfm3-model-id")?;
+    let mut profile = ModelProfile::new(model_id.clone(), ModelEncoding::Lfm3(encoding));
+    profile = profile.with_tokenizer(&snapshot)?;
+    let health = api::EngineHealth::new();
+    profile.engine_health = Some(health.witness());
+
+    let (queue, mut receiver) = tokio::sync::mpsc::channel::<NativeRequest>(
+        cuteafd_core::concurrency::queue_depth(lanes as u64) as usize,
+    );
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let worker_stats = Arc::clone(&stats);
+    let totals = Arc::new(console::EngineTotals::new());
+    let worker_totals = Arc::clone(&totals);
+    let worker_health = health.clone();
+    let drain_faulted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_drain_faulted = Arc::clone(&drain_faulted);
+
+    type ReadyPayload = (
+        usize,
+        crate::shared::memory_report::reconcile::SidecarMemoryTelemetryGuard,
+    );
+    let (send, receive) = tokio::sync::oneshot::channel::<Result<ReadyPayload>>();
+    let boot = spec.clone();
+
+    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
+        // Scope all four per-engine boundaries to this sidecar thread:
+        // 1. Console totals & event suppression (never touches primary PRODUCER)
+        // 2. Per-engine health (never touches primary cuteafd_transport::health)
+        // 3. Fatal drain policy (faults sidecar + quarantines storage, never abort())
+        // 4. Isolated decode-graph DeviceCache namespace on the shared physical GPU
+        let _console_guard = console::scope_sidecar(worker_totals);
+        let _health_guard = api::scope_engine_health(worker_health.clone());
+        let fault_health = worker_health.clone();
+        let fault_flag = worker_drain_faulted.clone();
+        let _drain_guard = crate::shared::decode_graph::scope_fatal_drain_policy(
+            crate::shared::decode_graph::FatalDrainPolicy::FaultEngine(Arc::new(
+                move |site, error| {
+                    fault_flag.store(true, std::sync::atomic::Ordering::Release);
+                    fault_health.record_failure(format!(
+                        "sidecar lfm3 graph drain failed at {site}: {error:#}"
+                    ));
+                },
+            )),
+        );
+        let _graph_ns_guard =
+            crate::shared::decode_graph::device::scope_device_namespace("sidecar/lfm3");
+
+        let mut ready = Some(send);
+        let result = (|| -> Result<()> {
+            let devices = vec![boot.device];
+            let checkpoint = Checkpoint::open(&boot.snapshot)?;
+            // SAFETY: library survives every engine, copy owner and device stream on this thread.
+            let library = Arc::new(unsafe { NativeLibrary::load(&boot.native_lib)? });
+            library.cuda_set_device(boot.device)?;
+            let manifest = programs::manifest(&boot.manifest)?;
+            let ceiling = crate::shared::context::checkpoint_context(
+                &boot.snapshot,
+                &boot.manifest,
+                "lfm3",
+                max_context,
+            )?;
+            let context = ContextLimit::resolve(ceiling as u64, Some(max_context as u64));
+            use cuteafd_loader_lfm3::serving_capacity::lfm3_graphs;
+            use cuteafd_loader_placement::serving_capacity::peer_graph_host_hooks;
+            let launch = lfm3_graphs::Launch {
+                requested: crate::shared::decode_graph::DecodeGraphBuckets::Off.into(),
+                decode_graphs: boot.decode_graphs,
+                ranks: 1,
+                formats,
+                context: context.maximum,
+                prefill_rows: prefill.unit_rows,
+                decode_rows,
+                pool_tokens: Some(boot.pool_tokens),
+                peer_host_hooks: peer_graph_host_hooks(),
+            };
+            let selection = lfm3_graphs::select(&launch, &checkpoint.snapshot, &manifest)?;
+            let programs = library.programs()?.with_manifest_value(manifest)?;
+            let metadata = programs.family_metadata("lfm3")?;
+            let (compiled_rows, compiled_heads) = programs::capacities(metadata)?;
+            ensure!(
+                unit_rows <= compiled_rows && decode_rows <= compiled_heads,
+                "LFM3 sidecar requested rows ({unit_rows}) / decode_rows ({decode_rows}) exceed native capacities ({compiled_rows} / {compiled_heads})"
+            );
+            let gpu = library.cuda_device_info(boot.device)?;
+            ensure!(
+                gpu.cuda_available != 0
+                    && gpu.integrated == 0
+                    && (gpu.compute_capability_major, gpu.compute_capability_minor) == (12, 0),
+                "LFM3 sidecar requires a discrete SM120 RTX GPU (device {})",
+                boot.device
+            );
+
+            let mut scratch = 0;
+            let pre = RuntimeInventory::measure(
+                &library,
+                &devices,
+                InventoryPhase::PreWeight,
+                |_| {
+                    let (_rank, bytes) =
+                        programs::RankPrograms::load(&programs, 1, formats, unit_rows, ceiling)?;
+                    scratch = scratch.max(bytes);
+                    Ok(())
+                },
+            )?;
+            let samples: Vec<(u64, u64)> = pre
+                .gpus
+                .iter()
+                .map(|g| (g.free_bytes, g.total_bytes))
+                .collect();
+            let host = host_memory()?;
+            let logical = cuteafd_ffi::coordinator_gpu_budget().map(|cap| cap.0);
+
+            // Sidecar prefix config: exact prefix marks on GPU, zero host-RAM cache
+            // so the sidecar never competes for pinned host cache with the primary model.
+            let prefix_args = PrefixArgs::sidecar_device_only(lanes);
+
+            // Preserve GPU cap & padding from process MemoryPolicy, but decouple
+            // primary KV bounds so primary KV_MIN_TOKENS / KV_TARGET_TOKENS never
+            // reject LFM3's pinned pool_tokens.
+            let mut sidecar_policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+            sidecar_policy.kv_target = None;
+            sidecar_policy.kv_min = None;
+            sidecar_policy.kv_max = None;
+            let (selected, admitted) = sidecar_policy.scoped(|| {
+                selection.solve(&launch, |candidate| {
+                    let admitted = admission::solve(
+                        &checkpoint,
+                        admission::Settings {
+                            formats,
+                            context,
+                            pool: Some(boot.pool_tokens),
+                            slots: lanes,
+                            rows: unit_rows,
+                            head_rows: decode_rows,
+                            prefix: &prefix_args,
+                            selector: SelectPlacement::Device,
+                            graphs: &candidate.reserves,
+                        },
+                        &samples,
+                        logical,
+                        host,
+                        scratch,
+                    )?;
+                    Ok((admitted.plan.pool_tokens, admitted))
+                })
+            })?;
+            let live = selected.live();
+            let graph_policy = selected.reserves;
+
+            // Tag every LFM3 sidecar device allocation under an explicit owner scope.
+            let _ledger_owner = cuteafd_ffi::memory_ledger::owner("sidecar/lfm3");
+            let mut engine = Engine::open(
+                &programs,
+                &checkpoint,
+                &devices,
+                formats,
+                &admitted.capacity,
+                live,
+            )?;
+            reconcile_runtime_inventory(
+                &admitted.plan.facts.allocations,
+                &engine.inventory(&devices)?.receipts,
+            )?;
+            crate::shared::memory_report::release_load_staging(&library)?;
+            engine.enable_graphs(&graph_policy)?;
+            engine.prewarm_graphs(decode_rows)?;
+
+            let sidecar_graph_resident = crate::shared::decode_graph::device::snapshots_for_namespace("sidecar/lfm3")
+                .into_iter()
+                .find(|sample| sample.device == boot.device)
+                .map(|sample| (sample.level.unwrap_or(sample.charged), sample.charged));
+            let accounting = sidecar_owner_accounting(
+                &admitted.plan,
+                &graph_policy,
+                boot.device,
+                sidecar_graph_resident,
+                Some("sidecar/lfm3".into()),
+            );
+            let total_mib = accounting.total_bytes() / (1 << 20);
+            tracing::info!(
+                model = %model_id,
+                device = boot.device,
+                pool_tokens = accounting.pool_tokens,
+                served_context = accounting.served_context,
+                total_mib,
+                weights_mib = accounting.weights_bytes / (1 << 20),
+                kv_mib = accounting.kv_bytes / (1 << 20),
+                graphs_mib = accounting.graphs_bytes / (1 << 20),
+                "in-process LFM3 sidecar admitted (shared CUDA context)"
+            );
+            let telemetry_guard =
+                crate::shared::memory_report::reconcile::record_sidecar_owners(accounting)?;
+            let mut telemetry_slot = Some(telemetry_guard);
+
+            let backend = Runtime::new(
+                engine,
+                decode_rows,
+                admitted.served_context,
+                admitted.host,
+                crate::shared::prefill_packing::PackingMode::Unrestricted,
+            )?;
+            let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, lanes);
+            let length = DraftLength::default();
+            let served_context = admitted.served_context;
+            let schedule_result = scheduler::schedule(
+                &backend,
+                &boot.snapshot,
+                &mut receiver,
+                &worker_stats,
+                lanes,
+                scheduler::Drafts::None,
+                length,
+                eos,
+                DecodeShareArgs { decode_share: 0.2 },
+                &prefix_args,
+                LoopAbortArgs::default().config(),
+                SelectPlacement::Device,
+                &mut media,
+                None,
+                || {
+                    backend.engine.drain()?;
+                    if let Some(send) = ready.take() {
+                        let guard = telemetry_slot
+                            .take()
+                            .context("sidecar telemetry guard already moved")?;
+                        let _ = send.send(Ok((served_context, guard)));
+                    }
+                    Ok(())
+                },
+            );
+            // If a graph storage drain failed under FaultEngine, quarantine the
+            // sidecar's GPU buffers rather than freeing unproved pointers while
+            // the primary model continues serving on the shared CUDA context.
+            if worker_drain_faulted.load(std::sync::atomic::Ordering::Acquire) {
+                tracing::error!(
+                    "quarantining LFM3 sidecar GPU storage after failed drain to protect shared CUDA context"
+                );
+                std::mem::forget(backend);
+            }
+            schedule_result
+        })();
+        crate::shared::serve::forward_initialization(
+            result,
+            ready.is_some(),
+            "LFM3 sidecar initialization failed",
+            |error| {
+                ready
+                    .take()
+                    .expect("pending sidecar readiness")
+                    .send(Err(error))
+                    .map_err(|result| result.unwrap_err())
+            },
+        )
+    });
+
+    let (context, telemetry_guard) = receive
+        .await
+        .context("LFM3 sidecar worker exited before readiness")??;
+    let limits = cuteafd_api::openai::NativeLimits::new(
+        u32::try_from(context).context("LFM3 sidecar context exceeds u32")?,
+        cuteafd_api::openai::DEFAULT_MAX_OUTPUT_TOKENS,
+    )?;
+
+    let totals_for_stats = Arc::clone(&totals);
+    let stats_extra: Arc<dyn Fn() -> serde_json::Value + Send + Sync> = Arc::new(move || {
+        serde_json::json!({
+            "totals": totals_for_stats.snapshot(),
+            "memory": crate::shared::memory_report::reconcile::sidecar_owners_snapshot("lfm3"),
+            "graph_cache": crate::shared::decode_graph::device::snapshots_for_namespace("sidecar/lfm3"),
+        })
+    });
+
+    let entry = cuteafd_api::sidecar::SidecarEntry::from_native_engine(
+        queue,
+        limits,
+        stats,
+        Duration::from_secs(25),
+        profile,
+        spec.aliases,
+        Some(snapshot),
+        Some(stats_extra),
+    );
+    let watcher = tokio::spawn(api::watch_sidecar_scheduler(worker, health.clone()));
+
+    Ok(RunningLfm3Sidecar {
+        entry,
+        health,
+        _telemetry: telemetry_guard,
+        watcher,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,6 +1458,49 @@ mod tests {
             assert_eq!(attention, "heads");
             assert_eq!(args.model_id.as_deref(), Some("LiquidAI/LFM3-1.7B-NVFP4"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn in_process_sidecar_spec_defaults_unthrottled_and_validates_cpu_contract() -> Result<()> {
+        let mut args = api::SidecarArgs::default();
+        args.lfm3_snapshot = Some(PathBuf::from(
+            "/hf/hub/models--LiquidAI--LFM3-1.7B-NVFP4/snapshots/cfe4b5eabe33e828256f760f72c0af600ceff0ad",
+        ));
+        args.lfm3_aliases = vec!["claude-haiku-*=lfm3".into()];
+        let spec = InProcessSidecarSpec::from_args(
+            &args,
+            PathBuf::from("/opt/cuteafd/lib/libcuteafd_native.so"),
+            PathBuf::from("/opt/cuteafd/share/PROGRAMS.json"),
+            0,
+        )?;
+        assert_eq!(spec.device, 0);
+        assert_eq!(spec.pool_tokens, 131_072);
+        assert_eq!(spec.max_sequences, 8);
+        assert_eq!(spec.prefill_rows, None, "sidecar runs unthrottled by default");
+        assert_eq!(spec.aliases, vec!["lfm3", "claude-haiku-*"]);
+
+        let (formats, prefill, decode_rows, max_context) = spec.validate_cpu()?;
+        assert_eq!(formats, KvFormats::default());
+        assert_eq!((prefill.unit_rows, prefill.waves), (4096, 1));
+        assert_eq!(decode_rows, 64);
+        assert_eq!(max_context, 131_072);
+
+        // Optional explicit prefill chunk passes through cleanly.
+        let mut custom = spec.clone();
+        custom.prefill_rows = Some(1024);
+        custom.pool_tokens = 65_536;
+        let (_, prefill_custom, _, ctx_custom) = custom.validate_cpu()?;
+        assert_eq!((prefill_custom.unit_rows, prefill_custom.waves), (1024, 1));
+        assert_eq!(ctx_custom, 65_536);
+
+        // Invalid pool alignment and negative device fail closed.
+        let mut bad_pool = spec.clone();
+        bad_pool.pool_tokens = 100;
+        assert!(bad_pool.validate_cpu().is_err());
+        let mut bad_dev = spec;
+        bad_dev.device = -1;
+        assert!(bad_dev.validate_cpu().is_err());
         Ok(())
     }
 }

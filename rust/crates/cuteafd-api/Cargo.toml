@@ -40,6 +40,7 @@ http-body = "1"
 httpdate = "1"
 hmac = "=0.12.1"
 time = { version = "=0.3.55", features = ["formatting", "parsing"] }
+tower.workspace = true
 
 [dev-dependencies]
 cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
@@ -47,4 +48,3 @@ image.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 tokio-tungstenite = "0.24"
-tower.workspace = true

@@ -142,6 +142,7 @@ mod tests {
         ("kimi_k3/draft.rs", "&demand.group"),
         ("kimi_k3/draft.rs", "K6_DRAFT_HEAD_GROUP"),
         ("kimi_k3/draft.rs", "FP8_DRAFT_HEAD_GROUP"),
+        ("lfm3/serve.rs", "\"sidecar/lfm3\""),
         ("mimo_v2/engine.rs", "\"mimo/transport/peer\""),
         ("mimo_v2/engine.rs", "&format!(\"mimo/owner-{rank}/state.prefill_kv_wide\")"),
         ("mimo_v2/engine.rs", "&format!(\"{prefix}.{name}\")"),

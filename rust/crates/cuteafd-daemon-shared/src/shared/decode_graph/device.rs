@@ -625,10 +625,43 @@ pub type SharedCache = Arc<Mutex<DeviceCache>>;
 // Banks and capture tickets own the controller, not the process registry.
 // After teardown the next serving lifetime must sample a fresh baseline.
 static DEVICES: OnceLock<Mutex<HashMap<i32, std::sync::Weak<Mutex<DeviceCache>>>>> = OnceLock::new();
+/// Independent per-namespace device caches for in-process sidecars sharing a
+/// physical GPU with the primary engine so reserves and bases never collide.
+static NAMESPACED_DEVICES: OnceLock<Mutex<HashMap<(i32, &'static str), std::sync::Weak<Mutex<DeviceCache>>>>> = OnceLock::new();
 static PHYSICAL_FLOOR: OnceLock<Option<String>> = OnceLock::new();
+thread_local! {
+    static DEVICE_NAMESPACE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static TEST_CONTROLLERS: std::cell::RefCell<Vec<std::sync::Weak<Mutex<DeviceCache>>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Restores the thread's previous graph device-cache namespace on drop.
+/// `!Send` so it must always drop on the thread that installed the scope.
+pub struct DeviceNamespaceGuard(
+    Option<&'static str>,
+    std::marker::PhantomData<std::rc::Rc<()>>,
+);
+
+impl Drop for DeviceNamespaceGuard {
+    fn drop(&mut self) {
+        DEVICE_NAMESPACE.with(|slot| slot.set(self.0));
+    }
+}
+
+/// Partition `DeviceCache` registration on this thread into `namespace`
+/// (e.g. `"sidecar/lfm3"`) so an in-process sidecar on the same physical GPU
+/// owns its own reserve, basis, and ARC bank independently of the primary engine.
+#[must_use = "the graph device namespace ends when the guard drops"]
+pub fn scope_device_namespace(namespace: &'static str) -> DeviceNamespaceGuard {
+    let prev = DEVICE_NAMESPACE.with(|slot| slot.replace(Some(namespace)));
+    DeviceNamespaceGuard(prev, std::marker::PhantomData)
+}
+
+#[inline]
+fn current_namespace() -> Option<&'static str> {
+    DEVICE_NAMESPACE.with(|slot| slot.get())
 }
 
 pub fn set_physical_floor(text: Option<String>) -> anyhow::Result<()> {
@@ -701,6 +734,36 @@ pub(super) fn startup_sample(library: &cuteafd_ffi::NativeLibrary, site: &str, d
 
 pub(super) fn device_cache_sampled(device: i32, reserve: u64, basis: Basis,
     sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>) -> anyhow::Result<SharedCache> {
+    if let Some(namespace) = current_namespace() {
+        let mut devices = NAMESPACED_DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cache) = devices.get(&(device, namespace)).and_then(std::sync::Weak::upgrade) {
+            anyhow::ensure!(cache.lock().unwrap_or_else(|p| p.into_inner()).reserve == reserve,
+                "graph banks on device {device} ({namespace}) disagree on reserve");
+            anyhow::ensure!(cache.lock().unwrap_or_else(|p| p.into_inner()).basis == basis,
+                "graph banks on device {device} ({namespace}) disagree on estimator basis");
+            return Ok(cache);
+        }
+        let mut controller = DeviceCache::new(device, reserve);
+        #[cfg(any(test, feature = "test-support"))]
+        if device < 0 && reserve < GRAPH_CHUNK {
+            controller.soft.granule = 1;
+            controller.soft.margin = 1;
+            controller.soft.limit = reserve.saturating_sub(1);
+        }
+        if device >= 0 {
+            let padding = cuteafd_core::memory_policy::MemoryPolicy::current().memory_padding
+                .unwrap_or(cuteafd_core::memory_policy::DEFAULT_MEMORY_PADDING);
+            controller.physical_floor = cuteafd_loader_placement::placement::graph_reserve::physical_floor(
+                PHYSICAL_FLOOR.get().and_then(|text| text.as_deref()), device as usize, padding)?;
+        }
+        controller.basis = basis;
+        let (free, total, tracked, rounding, unclaimed) = sample()?;
+        controller.level = Some(controller.observer.observe(free, total, tracked, rounding, unclaimed).1);
+        controller.sample_physical(free, tracked);
+        let cache = Arc::new(Mutex::new(controller));
+        devices.insert((device, namespace), Arc::downgrade(&cache));
+        return Ok(cache);
+    }
     let mut devices = DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
     if let Some(cache) = devices.get(&device).and_then(std::sync::Weak::upgrade) {
         anyhow::ensure!(cache.lock().unwrap_or_else(|p| p.into_inner()).reserve == reserve,
@@ -738,9 +801,15 @@ pub(super) fn device_cache_sampled(device: i32, reserve: u64, basis: Basis,
 
 /// Attach the admitted charge's provenance after a family has bound its banks.
 pub fn set_reserve_policy(device: i32, policy: cuteafd_loader_placement::placement::graph_reserve::Resolved) -> anyhow::Result<()> {
-    let devices = DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
-    let cache = devices.get(&device).and_then(std::sync::Weak::upgrade)
-        .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device}"))?;
+    let cache = if let Some(namespace) = current_namespace() {
+        NAMESPACED_DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner())
+            .get(&(device, namespace)).and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device} ({namespace})"))?
+    } else {
+        let devices = DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
+        devices.get(&device).and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| anyhow::anyhow!("no graph cache on device {device}"))?
+    };
     let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
     anyhow::ensure!(cache.reserve == policy.bytes, "graph reserve policy disagrees with admission on device {device}");
     cache.apply_reserve_policy(policy);
@@ -847,7 +916,22 @@ fn untracked(free: u64, total: u64, tracked: u64, rounding: u64, unclaimed: u64)
 pub type GraphVisitor<'a> = dyn FnMut(i32, &'static str, bool,
     &mut dyn super::CacheAttached) -> anyhow::Result<()> + 'a;
 
+pub fn snapshots_for_namespace(namespace: &str) -> Vec<Snapshot> {
+    let caches: Vec<_> = NAMESPACED_DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|((_, ns), _)| *ns == namespace)
+        .filter_map(|(_, cache)| std::sync::Weak::upgrade(cache))
+        .collect();
+    let mut rows: Vec<_> = caches.iter().map(|cache| cache.lock().unwrap_or_else(|p| p.into_inner()).snapshot()).collect();
+    rows.sort_by_key(|row| row.device);
+    rows
+}
+
 fn existing_cache(device: i32) -> Option<SharedCache> {
+    if let Some(namespace) = current_namespace() {
+        return NAMESPACED_DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner())
+            .get(&(device, namespace)).and_then(std::sync::Weak::upgrade);
+    }
     DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner())
         .get(&device).and_then(std::sync::Weak::upgrade)
 }
@@ -3779,13 +3863,17 @@ impl Drop for DeviceCache {
 }
 
 pub fn shutdown_traces() {
-    let caches: Vec<_> = DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner())
+    let mut caches: Vec<_> = DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner())
         .values().filter(|cache| {
             #[cfg(any(test, feature = "test-support"))]
             { return TEST_CONTROLLERS.with(|owned| owned.borrow().iter().any(|weak| std::sync::Weak::ptr_eq(weak, cache))); }
             #[cfg(not(any(test, feature = "test-support")))]
             { let _ = cache; true }
         }).filter_map(std::sync::Weak::upgrade).collect();
+    caches.extend(
+        NAMESPACED_DEVICES.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner())
+            .values().filter_map(std::sync::Weak::upgrade)
+    );
     for cache in caches {
         let writer = cache.lock().unwrap_or_else(|p| p.into_inner()).finish_trace();
         // No cache lock is held while waiting for JSON or filesystem work.
@@ -7003,5 +7091,27 @@ mod observer_tests {
         observe_device_sampled(-99112, || Ok((900, 1000, 0, 0, 64))).unwrap();
         let arena = refreshed_arena_sampled(-99112, || Ok((900, 1000, 0, 0, 64))).unwrap();
         assert_eq!(arena, (0, 0), "a measured owner at a settled sample is not level");
+    }
+
+    #[test]
+    fn sidecar_device_namespace_isolates_reserve_and_basis_on_same_gpu() {
+        let primary = device_cache_sampled(-99199, 512 << 20, Basis::Bytes, || Ok((1000, 2000, 0, 0, 0))).unwrap();
+        // Same physical ordinal with a different reserve & basis inside a sidecar namespace must NOT collide!
+        let sidecar = {
+            let _guard = scope_device_namespace("sidecar/lfm3-test");
+            device_cache_sampled(
+                -99199,
+                122 << 20,
+                Basis::Nodes { node_rate: 4096, graph_rate: 1 << 20 },
+                || Ok((900, 2000, 0, 0, 0)),
+            )
+            .unwrap()
+        };
+        assert_eq!(primary.lock().unwrap().reserve, 512 << 20);
+        assert_eq!(sidecar.lock().unwrap().reserve, 122 << 20);
+        assert_eq!(snapshots_for_namespace("sidecar/lfm3-test").len(), 1);
+        drop(sidecar);
+        assert!(snapshots_for_namespace("sidecar/lfm3-test").is_empty());
+        drop(primary);
     }
 }

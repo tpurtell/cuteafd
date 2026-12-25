@@ -173,10 +173,11 @@ fn full_step_rows(
         .then_some(rows)
 }
 
-pub struct Engine<'a> {
-    // Engine Drop publishes aborts and drains before Graphs Drop or any
-    // exchange, stream, or buffer retirement.
-    terminal: Cell<TerminalState>,
+/// GPU-owning resources held by [`Engine`], wrapped in `ManuallyDrop` so
+/// `Engine::drop` can quarantine every buffer, rank stream, and graph bank
+/// whenever teardown drain cannot be proved under `FatalDrainPolicy::FaultEngine`
+/// (including during panic unwind).
+pub struct EngineResources<'a> {
     graphs: Option<Graphs<'a>>,
     sealer: Option<PreparedProgramSealer<'a>>,
     exchange: Option<PeerExchange<'a>>,
@@ -193,6 +194,20 @@ pub struct Engine<'a> {
     /// shared ladder.
     live: bool,
     pub ranks: Vec<Rank<'a>>,
+}
+
+pub struct Engine<'a> {
+    // Engine Drop publishes aborts and drains before Graphs Drop or any
+    // exchange, stream, or buffer retirement.
+    terminal: Cell<TerminalState>,
+    resources: std::mem::ManuallyDrop<EngineResources<'a>>,
+}
+
+impl<'a> std::ops::Deref for Engine<'a> {
+    type Target = EngineResources<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.resources
+    }
 }
 
 /// Bound private native roles, held across the post-module/pre-weight
@@ -593,16 +608,18 @@ impl<'a> Engine<'a> {
         let logits = Allocation::new(device, bytes * 4, Tag::workspace("lfm3/f32-logits"))?;
         Ok(Self {
             terminal: Cell::new(TerminalState::Active),
-            graphs: None,
-            sealer,
-            exchange,
-            reduce_slots: ReduceSlots::default(),
-            gathered,
-            head_ack: Cell::new(false),
-            logits,
-            graph_coverage: LaunchCoverage::new(),
-            live,
-            ranks,
+            resources: std::mem::ManuallyDrop::new(EngineResources {
+                graphs: None,
+                sealer,
+                exchange,
+                reduce_slots: ReduceSlots::default(),
+                gathered,
+                head_ack: Cell::new(false),
+                logits,
+                graph_coverage: LaunchCoverage::new(),
+                live,
+                ranks,
+            }),
         })
     }
 
@@ -722,9 +739,11 @@ impl<'a> Engine<'a> {
         crate::shared::experts::rtx::pair::submit(
             || self.require_live(),
             || {
-                // Without a quarantine owner, abort the process rather than
-                // allowing error/unwind to release unproved queued storage.
-                decode_graph::fatal_drain(self.shutdown(), "LFM3 submission shutdown");
+                // Primary uses AbortProcess; in-process sidecar uses FaultEngine
+                // (faulting only this sidecar without aborting the process).
+                if !decode_graph::fatal_drain_checked(self.shutdown(), "LFM3 submission shutdown") {
+                    anyhow::bail!("LFM3 sidecar submission shutdown drain failed");
+                }
                 Ok(())
             },
             work,
@@ -744,7 +763,8 @@ impl<'a> Engine<'a> {
         &mut self,
         policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
     ) -> Result<()> {
-        self.graphs = Graphs::new(&self.ranks, policy)?;
+        let graphs = Graphs::new(&self.resources.ranks, policy)?;
+        self.resources.graphs = graphs;
         Ok(())
     }
 
@@ -1524,8 +1544,14 @@ impl Drop for Engine<'_> {
     fn drop(&mut self) {
         // Runs before Graphs Drop (which synchronizes and clears its banks),
         // including after a panic/partial submission. A successful retirement
-        // is idempotent; unproved drainage must never reach field drop.
-        decode_graph::fatal_drain(self.shutdown(), "LFM3 engine teardown");
+        // is idempotent; primary aborts on unproved drain while sidecar faults
+        // via FatalDrainPolicy::FaultEngine and quarantines every GPU buffer,
+        // rank stream, and graph bank rather than dropping `self.resources`.
+        let drained = self.shutdown();
+        // SAFETY: called once in Drop with no further access to `self.resources`.
+        unsafe {
+            decode_graph::drop_or_quarantine(&mut self.resources, drained, "LFM3 engine teardown");
+        }
     }
 }
 

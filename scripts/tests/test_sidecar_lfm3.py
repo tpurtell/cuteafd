@@ -1,0 +1,457 @@
+"""Pure-CPU verification for opt-in in-process LFM3 sidecar (`SIDECAR_LFM3*`).
+
+Covers:
+1. `coordinator-gpus.py sidecar-admit`: VRAM footprint estimation, RTX-only
+   placement (refusing `spark*`), automatic rank selection by remaining primary
+   KV headroom, explicit `rtx:0`/`rtx:1` pinning, and startup refusal when
+   primary KV headroom is tight (including V4.1 Max 2xRTX 1.66 + 1.11 GiB KV).
+2. `release-common.sh` / `family-keys.sh` key validation & `stop` mode support.
+3. End-to-end `run-family.sh` launcher sandbox tests (off-by-default zero-args,
+   unthrottled opt-in forwarding, optional `--sidecar-lfm3-prefill-rows`,
+   self-sidecar refusal on primary `lfm3`, and tight-VRAM startup refusal).
+"""
+from __future__ import annotations
+
+import json
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from launcher_sandbox import FAKE_GPU_UUIDS, fake_gpus, fake_nvidia_smi
+from test_run_family_dispatch import LFM3_FIXTURE_CONFIG, SPLIT_CONFIGS, _family_launch_result
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from hermetic_env import minimal_env  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+SELECTOR = ROOT / "scripts/lib/coordinator-gpus.py"
+COMMON = ROOT / "scripts/lib/release-common.sh"
+FAMILY_KEYS = ROOT / "scripts/lib/family-keys.sh"
+GIB = 1 << 30
+MIB = 1 << 20
+
+
+def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProcess[str]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    fake_nvidia_smi(tmp_path)
+    env = {**minimal_env(), "FAKE_GPUS": json.dumps(gpus if gpus is not None else fake_gpus(2))}
+    return subprocess.run(
+        [sys.executable, str(SELECTOR), "--nvidia-smi", str(tmp_path / "nvidia-smi"), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+
+
+def _write_deployment(path: Path, rtx_devices: list[dict], spark_expert_world: int = 0) -> Path:
+    path.write_text(json.dumps({
+        "spark_ranks": spark_expert_world,
+        "spark_expert_world": spark_expert_world,
+        "memory_layout": {"devices": rtx_devices},
+    }))
+    return path
+
+
+def _make_fake_lfm3_snapshot(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "config.json").write_text(json.dumps({"model_type": "lfm3"}))
+    return path
+
+
+# --- coordinator-gpus.py sidecar-admit ---------------------------------------
+
+
+def test_sidecar_admit_succeeds_with_generous_kv_and_tracks_pool_tokens(tmp_path: Path) -> None:
+    deployment = _write_deployment(tmp_path / "plan.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 30 * GIB},
+            {"category": "kv", "bytes": 60 * GIB},
+        ]},
+    ])
+    res_128k = _selector(
+        tmp_path / "128k",
+        "sidecar-admit",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(deployment),
+        "--gpu", "auto",
+        "--pool-tokens", "131072",
+        "--max-concurrent", "8",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert res_128k.returncode == 0, res_128k.stderr
+    data_128k = json.loads(res_128k.stdout)
+    assert data_128k["logical_device"] == 0
+    assert data_128k["gpu_uuid"] == FAKE_GPU_UUIDS[0]
+    # ~1745 MiB weights + ~792 MiB FP8 KV (128K * 6336 B) + ~122 MiB graphs + ~200 MiB active
+    # => roughly 2.7..3.1 GiB in-process (sharing the single primary CUDA context).
+    assert int(2.6 * GIB) <= data_128k["estimated_bytes"] <= int(3.2 * GIB)
+    assert data_128k["remaining_primary_kv_bytes"] > 50 * GIB
+
+    res_64k = _selector(
+        tmp_path / "64k",
+        "sidecar-admit",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(deployment),
+        "--gpu", "rtx",
+        "--pool-tokens", "65536",
+        "--max-concurrent", "8",
+        gpus=fake_gpus(1),
+    )
+    assert res_64k.returncode == 0, res_64k.stderr
+    data_64k = json.loads(res_64k.stdout)
+    # 65536 fewer tokens * 6336 B/token = 415,236,096 B (~396 MiB) smaller.
+    delta = data_128k["estimated_bytes"] - data_64k["estimated_bytes"]
+    assert delta == 65536 * 6336
+
+
+def test_sidecar_admit_refuses_tight_v41_max_kv_headroom(tmp_path: Path) -> None:
+    """V4.1 Max 2xRTX leaves only 1.66 + 1.11 GiB free after fixed owners/reserves:
+    in-process LFM3 (~2.83 GiB) MUST fail closed at startup rather than wiping out primary KV."""
+    deployment = _write_deployment(tmp_path / "v41_max.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": int(90.0 * GIB)},
+            {"category": "reserve", "bytes": int(4.34 * GIB)},
+            {"category": "kv", "bytes": int(1.66 * GIB)},
+        ]},
+        {"kind": "rtx", "index": 1, "items": [
+            {"category": "weights", "bytes": int(90.5 * GIB)},
+            {"category": "reserve", "bytes": int(4.39 * GIB)},
+            {"category": "kv", "bytes": int(1.11 * GIB)},
+        ]},
+    ])
+    res = _selector(
+        tmp_path,
+        "sidecar-admit",
+        "--uuids", f"{FAKE_GPU_UUIDS[0]},{FAKE_GPU_UUIDS[1]}",
+        "--deployment", str(deployment),
+        "--gpu", "auto",
+        "--pool-tokens", "131072",
+        "--max-concurrent", "8",
+        gpus=fake_gpus(2),
+    )
+    assert res.returncode == 2, f"expected refusal, got rc={res.returncode} out={res.stdout}"
+    assert "insufficient VRAM headroom for in-process LFM3 sidecar" in res.stderr
+    assert "logical GPU 0" in res.stderr and "logical GPU 1" in res.stderr
+
+
+def test_sidecar_admit_uses_spare_free_vram_outside_planned_kv(tmp_path: Path) -> None:
+    """With 8 GiB physical free after fixed owners, 2 GiB planned KV, and ~2.83 GiB
+    sidecar, subtracting sidecar from physical post-fixed free first leaves ~5.17 GiB,
+    which holds all 2 GiB planned KV cleanly (no false rejection)."""
+    deployment = _write_deployment(tmp_path / "spare_vram.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 88 * GIB},
+            {"category": "kv", "bytes": 2 * GIB},
+        ]},
+    ])
+    res = _selector(
+        tmp_path,
+        "sidecar-admit",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(deployment),
+        "--gpu", "auto",
+        "--pool-tokens", "131072",
+        "--max-concurrent", "8",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["logical_device"] == 0
+    assert data["primary_kv_headroom_bytes"] == 8 * GIB
+    # 8 GiB - ~2.83 GiB = ~5.17 GiB > 2 GiB planned KV => capped at 2 GiB planned KV.
+    assert data["remaining_primary_kv_bytes"] == 2 * GIB
+
+
+def test_sidecar_admit_picks_rank_with_largest_headroom_and_honors_pinning(tmp_path: Path) -> None:
+    deployment = _write_deployment(tmp_path / "dual.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 75 * GIB},
+            {"category": "kv", "bytes": 15 * GIB},
+        ]},
+        {"kind": "rtx", "index": 1, "items": [
+            {"category": "weights", "bytes": 55 * GIB},
+            {"category": "kv", "bytes": 35 * GIB},
+        ]},
+    ])
+    uuids = f"{FAKE_GPU_UUIDS[0]},{FAKE_GPU_UUIDS[1]}"
+    auto = _selector(
+        tmp_path / "auto", "sidecar-admit",
+        "--uuids", uuids, "--deployment", str(deployment),
+        "--gpu", "auto", "--pool-tokens", "131072", "--max-concurrent", "8",
+    )
+    assert auto.returncode == 0, auto.stderr
+    assert json.loads(auto.stdout)["logical_device"] == 1
+
+    pinned = _selector(
+        tmp_path / "pin0", "sidecar-admit",
+        "--uuids", uuids, "--deployment", str(deployment),
+        "--gpu", "rtx:0", "--pool-tokens", "131072", "--max-concurrent", "8",
+    )
+    assert pinned.returncode == 0, pinned.stderr
+    assert json.loads(pinned.stdout)["logical_device"] == 0
+
+    oob = _selector(
+        tmp_path / "oob", "sidecar-admit",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(_write_deployment(tmp_path / "single.json", [
+            {"kind": "rtx", "index": 0, "items": [{"category": "weights", "bytes": 30 * GIB}, {"category": "kv", "bytes": 50 * GIB}]},
+        ])),
+        "--gpu", "rtx:1", "--pool-tokens", "131072", "--max-concurrent", "8",
+        gpus=fake_gpus(1),
+    )
+    assert oob.returncode == 2
+    assert "only 1 coordinator RTX GPU(s)" in oob.stderr
+
+
+@pytest.mark.parametrize("gpu_sel", ["spark", "spark:0", "spark:3"])
+def test_sidecar_admit_refuses_spark_placement(tmp_path: Path, gpu_sel: str) -> None:
+    deployment = _write_deployment(tmp_path / "plan.json", [
+        {"kind": "rtx", "index": 0, "items": [{"category": "weights", "bytes": 20 * GIB}, {"category": "kv", "bytes": 60 * GIB}]},
+    ])
+    res = _selector(
+        tmp_path, "sidecar-admit",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(deployment),
+        "--gpu", gpu_sel,
+        "--pool-tokens", "131072",
+        "--max-concurrent", "8",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert res.returncode == 2
+    assert "no SM121 Spark kernels yet" in res.stderr
+
+
+def test_sidecar_admit_reclaims_only_replaced_container_on_restart(tmp_path: Path) -> None:
+    deployment = _write_deployment(tmp_path / "plan.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 40 * GIB},
+            {"category": "kv", "bytes": 40 * GIB},
+        ]},
+    ])
+    gpus = fake_gpus(1, free_mib=42 << 10, apps=((0, 777, 50 << 10),))
+    base = ("sidecar-admit", "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+            "--gpu", "rtx:0", "--pool-tokens", "131072", "--max-concurrent", "8")
+    refused = _selector(tmp_path / "busy", *base, gpus=gpus)
+    assert refused.returncode == 2
+    assert "insufficient VRAM headroom" in refused.stderr
+    admitted = _selector(tmp_path / "reclaim", *base, "--reclaim-pid", "777", gpus=gpus)
+    assert admitted.returncode == 0, admitted.stderr
+
+
+# --- release-common.sh / family-keys.sh / stop mode --------------------------
+
+
+def test_sidecar_keys_recognized_validated_and_accepted_by_stop_mode(tmp_path: Path) -> None:
+    cfg = tmp_path / "sidecar.config"
+    cfg.write_text(
+        "MODEL_ID=LiquidAI/Test-Primary\n"
+        "SIDECAR_LFM3=on\n"
+        "SIDECAR_LFM3_POOL_TOKENS=131072\n"
+        "SIDECAR_LFM3_MAX_CONCURRENT=8\n"
+        "SIDECAR_LFM3_GPU=auto\n"
+        "SIDECAR_LFM3_ALIAS=lfm3,claude-haiku-*\n"
+    )
+    script = f'''set -euo pipefail
+source "{COMMON}"
+source "{FAMILY_KEYS}"
+for k in SIDECAR_LFM3 SIDECAR_LFM3_REVISION SIDECAR_LFM3_POOL_TOKENS SIDECAR_LFM3_MAX_CONCURRENT SIDECAR_LFM3_PREFILL_CHUNK SIDECAR_LFM3_GPU SIDECAR_LFM3_ALIAS; do
+  release_known_key "$k"
+done
+release_load_config "{cfg}" stop
+printf 'OK:%s:%s:%s:%s' "$SIDECAR_LFM3" "$SIDECAR_LFM3_POOL_TOKENS" "$SIDECAR_LFM3_GPU" "$SIDECAR_LFM3_ALIAS"
+'''
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "OK:on:131072:auto:lfm3,claude-haiku-*"
+
+
+@pytest.mark.parametrize("bad_line,expected_err", [
+    ("SIDECAR_LFM3_POOL_TOKENS=100", "multiple of 64"),
+    ("SIDECAR_LFM3_POOL_TOKENS=0", "multiple of 64"),
+    ("SIDECAR_LFM3_POOL_TOKENS=18446744073709551680", "multiple of 64"),
+    ("SIDECAR_LFM3_MAX_CONCURRENT=0", "1..64"),
+    ("SIDECAR_LFM3_MAX_CONCURRENT=99", "1..64"),
+    ("SIDECAR_LFM3_MAX_CONCURRENT=18446744073709551680", "1..64"),
+    ("SIDECAR_LFM3_PREFILL_CHUNK=32", "64..4096"),
+    ("SIDECAR_LFM3_PREFILL_CHUNK=8192", "64..4096"),
+    ("SIDECAR_LFM3_PREFILL_CHUNK=18446744073709551680", "64..4096"),
+    ("SIDECAR_LFM3_GPU=spark:0", "no SM121 Spark kernels yet"),
+    ("SIDECAR_LFM3_GPU=rtx:2", "auto, rtx, rtx:0 or rtx:1"),
+    ("SIDECAR_LFM3_REVISION=not-a-sha", "40..64 lowercase hex"),
+    ("SIDECAR_LFM3_ALIAS=lfm3 bad", "whitespace"),
+])
+def test_release_load_config_rejects_invalid_sidecar_keys(
+    tmp_path: Path, bad_line: str, expected_err: str
+) -> None:
+    cfg = tmp_path / "bad.config"
+    cfg.write_text(f"MODEL_ID=LiquidAI/Test-Primary\nSIDECAR_LFM3=on\n{bad_line}\n")
+    script = f'set -euo pipefail; source "{COMMON}"; release_load_config "{cfg}"'
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert res.returncode != 0, f"expected failure for {bad_line}"
+    assert expected_err in res.stderr, res.stderr
+
+
+@pytest.mark.parametrize("bad_line,expected_err", [
+    ("SIDECAR_LFM3_PREFILL_CHUNK=18446744073709551680", "64..4096"),
+    ("SIDECAR_LFM3_MAX_CONCURRENT=18446744073709551680", "1..64"),
+    ("SIDECAR_LFM3_POOL_TOKENS=18446744073709551680", "multiple of 64"),
+])
+def test_run_family_rejects_u64_wrapping_sidecar_values_before_containers(
+    tmp_path: Path, bad_line: str, expected_err: str
+) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    result = _family_launch_result(
+        tmp_path,
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        f"SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\nSIDECAR_LFM3={snap}\n{bad_line}\n",
+        physical_gpus=(0,),
+    )
+    assert result.returncode == 2, result.stderr
+    assert expected_err in result.stderr, result.stderr
+    assert "docker run -d" not in result.stderr
+
+
+# --- run-family.sh sandbox integration ---------------------------------------
+
+
+def _extract_serve_argv(result: subprocess.CompletedProcess[str], serve_cmd: str) -> list[str]:
+    launch = next(
+        (
+            line for line in result.stderr.splitlines()
+            if "docker run -d" in line and f" {serve_cmd} " in line
+        ),
+        None,
+    )
+    assert launch is not None, result.stderr
+    return shlex.split(launch)
+
+
+def test_default_off_emits_zero_sidecar_flags(tmp_path: Path) -> None:
+    result = _family_launch_result(
+        tmp_path,
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n",
+        physical_gpus=(0,),
+    )
+    assert result.returncode == 0, result.stderr
+    argv = _extract_serve_argv(result, "serve-glmf")
+    assert not any(arg.startswith("--sidecar-lfm3") for arg in argv), argv
+
+
+def test_opt_in_sidecar_forwards_unthrottled_flags_and_optional_chunk(tmp_path: Path) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    # 1. Default unthrottled (no --sidecar-lfm3-prefill-rows emitted)
+    res_default = _family_launch_result(
+        tmp_path / "unthrottled",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            f"SIDECAR_LFM3={snap}\n"
+            "SIDECAR_LFM3_ALIAS=lfm3,claude-haiku-*\n"
+        ),
+        physical_gpus=(0,),
+    )
+    assert res_default.returncode == 0, res_default.stderr
+    argv = _extract_serve_argv(res_default, "serve-glmf")
+    assert argv[argv.index("--sidecar-lfm3-snapshot") + 1] == str(snap)
+    assert argv[argv.index("--sidecar-lfm3-model-id") + 1] == "LiquidAI/LFM3-1.7B-NVFP4"
+    assert argv[argv.index("--sidecar-lfm3-device") + 1] == "0"
+    assert argv[argv.index("--sidecar-lfm3-pool-tokens") + 1] == "131072"
+    assert argv[argv.index("--sidecar-lfm3-max-sequences") + 1] == "8"
+    assert argv[argv.index("--sidecar-lfm3-alias") + 1] == "lfm3,claude-haiku-*"
+    assert "--sidecar-lfm3-prefill-rows" not in argv
+    assert f"{snap}:{snap}:ro" in argv
+
+    # 2. Explicit SIDECAR_LFM3_PREFILL_CHUNK forwards --sidecar-lfm3-prefill-rows
+    res_chunk = _family_launch_result(
+        tmp_path / "chunked",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            f"SIDECAR_LFM3={snap}\n"
+            "SIDECAR_LFM3_POOL_TOKENS=65536\n"
+            "SIDECAR_LFM3_PREFILL_CHUNK=512\n"
+        ),
+        physical_gpus=(0,),
+    )
+    assert res_chunk.returncode == 0, res_chunk.stderr
+    argv_chunk = _extract_serve_argv(res_chunk, "serve-glmf")
+    assert argv_chunk[argv_chunk.index("--sidecar-lfm3-pool-tokens") + 1] == "65536"
+    assert argv_chunk[argv_chunk.index("--sidecar-lfm3-prefill-rows") + 1] == "512"
+
+
+def test_opt_in_sidecar_refuses_self_sidecar_on_primary_lfm3(tmp_path: Path) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    result = _family_launch_result(
+        tmp_path,
+        LFM3_FIXTURE_CONFIG,
+        "LiquidAI/LFM3-1.7B-NVFP4",
+        f"SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nSIDECAR_LFM3={snap}\n",
+        physical_gpus=(0,),
+    )
+    assert result.returncode == 2, result.stderr
+    assert "unsupported when the primary family is already lfm3" in result.stderr
+    assert "docker run -d" not in result.stderr
+
+
+def test_opt_in_sidecar_v41_forwards_flags_and_changes_fingerprint(tmp_path: Path) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    sparks = "SPARK_COUNT=4\n" + "".join(
+        f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
+    )
+    base = "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + sparks
+    off_res = _family_launch_result(
+        tmp_path / "v41-off",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        base,
+        physical_gpus=(0, 1),
+        extra_args=("--wip", "sidecar"),
+    )
+    assert off_res.returncode == 0, off_res.stderr
+    off_argv = _extract_serve_argv(off_res, "serve-native")
+    assert not any(a.startswith("--sidecar-lfm3") for a in off_argv)
+
+    on_res = _family_launch_result(
+        tmp_path / "v41-on",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        base + f"SIDECAR_LFM3={snap}\nSIDECAR_LFM3_ALIAS=lfm3,claude-haiku-*\n",
+        physical_gpus=(0, 1),
+        extra_args=("--wip", "sidecar"),
+    )
+    assert on_res.returncode == 0, on_res.stderr
+    on_argv = _extract_serve_argv(on_res, "serve-native")
+    assert on_argv[on_argv.index("--sidecar-lfm3-snapshot") + 1] == str(snap)
+    assert on_argv[on_argv.index("--sidecar-lfm3-model-id") + 1] == "LiquidAI/LFM3-1.7B-NVFP4"
+    assert on_argv[on_argv.index("--sidecar-lfm3-pool-tokens") + 1] == "131072"
+    assert on_argv[on_argv.index("--sidecar-lfm3-alias") + 1] == "lfm3,claude-haiku-*"
+    assert "--sidecar-lfm3-prefill-rows" not in on_argv
+    # Changing SIDECAR_LFM3 must change the V4.1 container fingerprint label.
+    off_fp = next(a for a in off_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
+    on_fp = next(a for a in on_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
+    assert off_fp != on_fp
+
+
+def test_opt_in_sidecar_refuses_when_primary_vram_headroom_is_insufficient(tmp_path: Path) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    # Plan uses 92 GiB fixed on a 96 GiB card => only ~4 GiB free -> 4 GiB - 2.83 GiB < 1.5 GiB floor.
+    result = _family_launch_result(
+        tmp_path,
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        f"SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\nSIDECAR_LFM3={snap}\n",
+        physical_gpus=(0,),
+        plan_rtx_bytes=92 * GIB,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "insufficient VRAM headroom for in-process LFM3 sidecar" in result.stderr
+    assert "docker run -d" not in result.stderr

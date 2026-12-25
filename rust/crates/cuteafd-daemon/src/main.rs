@@ -276,6 +276,71 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
     Ok(())
 }
 
+/// Extract opt-in in-process sidecar configuration from any serving command.
+/// Matches `Commands` exhaustively so adding a new serve command automatically
+/// wires in-process sidecar support and `--gateway` validation.
+fn command_api_args(command: &Commands) -> Option<(&shared::api::ApiArgs, bool)> {
+    match command {
+        Commands::ServeNative(args) => Some((&args.api, false)),
+        Commands::ServeDsv4(args) => Some((&args.api, false)),
+        Commands::ServeGlm(args) => Some((&args.api, false)),
+        Commands::ServeGlmf(args) => Some((&args.api, false)),
+        Commands::ServeGlm54(args) => Some((&args.api, false)),
+        Commands::ServeMimo(args) => Some((&args.api, false)),
+        Commands::ServeQwen4(args) => Some((&args.api, false)),
+        Commands::ServeQwen35(args) => Some((&args.api, false)),
+        Commands::ServeKimi(args) => Some((&args.api, false)),
+        Commands::ServeStep5(args) => Some((&args.api, false)),
+        Commands::ServeMinimax(args) => Some((&args.api, false)),
+        Commands::ServeMuseGlimmer(args) => Some((&args.api, false)),
+        Commands::ServeMuse(args) => Some((&args.api, false)),
+        Commands::ServeErgo(args) => Some((&args.api, false)),
+        Commands::ServeLing3(args) => Some((&args.api, false)),
+        Commands::ServeNemoChonk(args) => Some((&args.api, false)),
+        Commands::ServeErnie55f(args) => Some((&args.api, false)),
+        Commands::ServeInkling2(args) => Some((&args.api, false)),
+        Commands::ServeInkling2Mini(args) => Some((&args.api, false)),
+        Commands::ServeHy4f(args) => Some((&args.api, false)),
+        Commands::ServeHy4(args) => Some((&args.api, false)),
+        Commands::ServeLfm3(args) => Some((&args.api, true)),
+        Commands::Gateway(_)
+        | Commands::Usage(_)
+        | Commands::Doctor(_)
+        | Commands::Plan(_)
+        | Commands::Fabric(_)
+        | Commands::ProgramsCheck(_)
+        | Commands::Serve(_)
+        | Commands::Golden(_)
+        | Commands::V41Golden(_)
+        | Commands::Dsv4Golden(_)
+        | Commands::GlmGolden(_)
+        | Commands::Lfm3Golden(_)
+        | Commands::MimoGolden(_)
+        | Commands::GlmfGolden(_)
+        | Commands::Glm54Golden(_)
+        | Commands::Qwen4Golden(_)
+        | Commands::Qwen35Golden(_)
+        | Commands::Step5Golden(_)
+        | Commands::KimiGolden(_)
+        | Commands::MinimaxGolden(_)
+        | Commands::Inkling2Golden(_)
+        | Commands::Inkling2MiniGolden(_)
+        | Commands::Hy4fGolden(_)
+        | Commands::Hy4Golden(_)
+        | Commands::ErgoGolden(_)
+        | Commands::Ling3Golden(_)
+        | Commands::NemoChonkGolden(_)
+        | Commands::MuseGlimmerGolden(_)
+        | Commands::MuseGolden(_)
+        | Commands::Expertd(_)
+        | Commands::Bench(_)
+        | Commands::BenchRdma(_)
+        | Commands::BenchRdmaRing(_)
+        | Commands::BenchRemoteArena(_)
+        | Commands::TransportCapabilities(_) => None,
+    }
+}
+
 fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader_plan::plan::MediaMode,
     audio: cuteafd_loader_plan::plan::MediaMode) -> Result<(cuteafd_loader_plan::plan::MediaMode, cuteafd_loader_plan::plan::MediaMode)> {
     use cuteafd_loader_plan::plan::MediaMode;
@@ -748,6 +813,73 @@ mod media_defaults_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn sidecar_cli_flags_parse_across_primary_serve_commands_and_refuse_serve_lfm3() -> anyhow::Result<()> {
+        use clap::Parser;
+        for sub in ["serve-native", "serve-qwen4", "serve-hy4f", "serve-glmf"] {
+            let cmd = super::cli::Cli::try_parse_from([
+                "cuteafd",
+                sub,
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--sidecar-lfm3-snapshot",
+                "/lfm3",
+                "--sidecar-lfm3-pool-tokens",
+                "131072",
+                "--sidecar-lfm3-max-sequences",
+                "8",
+                "--sidecar-lfm3-alias",
+                "claude-haiku-*",
+            ])?
+            .command;
+            let (api, is_lfm3) =
+                super::command_api_args(&cmd).expect("serve command exposes api/sidecar args");
+            assert!(!is_lfm3);
+            assert!(api.sidecar.enabled());
+            api.validate_sidecar_cpu(is_lfm3)?;
+        }
+
+        let gateway_off = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-glmf",
+            "--snapshot",
+            "/model",
+            "--native-lib",
+            "/native.so",
+            "--gateway",
+            "off",
+            "--sidecar-lfm3-snapshot",
+            "/lfm3",
+        ])?
+        .command;
+        let (api_off, is_lfm3_off) = super::command_api_args(&gateway_off).unwrap();
+        assert!(
+            api_off.validate_sidecar_cpu(is_lfm3_off).is_err(),
+            "--gateway off must refuse attaching an LFM3 sidecar"
+        );
+
+        let lfm3_cmd = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-lfm3",
+            "--snapshot",
+            "/lfm3",
+            "--native-lib",
+            "/native.so",
+            "--sidecar-lfm3-snapshot",
+            "/lfm3",
+        ])?
+        .command;
+        let (api, is_lfm3) = super::command_api_args(&lfm3_cmd).unwrap();
+        assert!(is_lfm3);
+        assert!(
+            api.validate_sidecar_cpu(is_lfm3).is_err(),
+            "serve-lfm3 must refuse attaching an LFM3 sidecar"
+        );
+        Ok(())
+    }
 }
 
 fn main() -> Result<()> {
@@ -844,8 +976,11 @@ async fn run() -> Result<()> {
             initial_wait, initial_reply, initial_weight_budget, initial_graph_floor.clone(), initial_graph_policy),
     };
     // Fail closed BEFORE decode-graph configuration or fault-spool preopening so rejected
-    // `--host-cache-placement spark` invocations create zero process-level side effects.
+    // `--host-cache-placement spark` or invalid sidecar invocations create zero process-level side effects.
     validate_command_host_cache_placement(&command)?;
+    if let Some((api, is_lfm3)) = command_api_args(&command) {
+        api.validate_sidecar_cpu(is_lfm3)?;
+    }
     // Spanning graph sites always prewarm, so `off` is safe on every layout (#2303).
     let no_prewarm = initial_graph_policy.0 || family_graph_policy.0;
     let donor_always = initial_graph_policy.1 || family_graph_policy.1;
@@ -971,6 +1106,37 @@ async fn run() -> Result<()> {
             shared::thermal::monitor("coordinator");
         }
         _ => {}
+    }
+    // Opt-in in-process LFM3 sidecar boots BEFORE the primary family loads so
+    // both engines share one CUDA context and primary pre-weight admission sees
+    // LFM3's exact resident VRAM footprint (off by default -> zero overhead).
+    let mut _sidecar_runtime = None;
+    let mut _sidecar_registration = None;
+    if let Some((api, false)) = command_api_args(&command) {
+        let sidecar = &api.sidecar;
+        if sidecar.enabled() {
+            api.validate_sidecar_cpu(false)?;
+            let sub_matches = matches.subcommand().map(|(_, sub)| sub);
+            let native_lib = sub_matches
+                .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("native_lib").ok().flatten().cloned())
+                .unwrap_or_else(|| std::path::PathBuf::from("/opt/cuteafd/lib/libcuteafd_native.so"));
+            let manifest = sub_matches
+                .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("manifest").ok().flatten().cloned())
+                .unwrap_or_else(|| std::path::PathBuf::from("/opt/cuteafd/share/PROGRAMS.json"));
+            let default_device = sub_matches
+                .and_then(|sub| sub.try_get_one::<i32>("device").ok().flatten().copied())
+                .unwrap_or(0);
+            let spec = families::lfm3::serve::InProcessSidecarSpec::from_args(
+                sidecar,
+                native_lib,
+                manifest,
+                default_device,
+            )?;
+            let running = families::lfm3::serve::spawn_in_process_sidecar(spec).await?;
+            let guard = shared::api::install_process_sidecars(vec![running.entry()])?;
+            _sidecar_runtime = Some(running);
+            _sidecar_registration = Some(guard);
+        }
     }
     match command {
         Commands::Serve(_) | Commands::Golden(_) => unreachable!("resolved to a family command above"),
