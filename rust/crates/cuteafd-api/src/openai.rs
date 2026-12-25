@@ -1475,7 +1475,9 @@ fn build_shielded(
         let syntax = match &glm_request {
             Some((Templated::Glm(_) | Templated::Ling3(_), _, _)) => tools::ToolSyntax::GlmXml,
             Some((Templated::Qwen4Moe(_), _, _)) => tools::ToolSyntax::Qwen4Moe,
-            Some((Templated::Qwen(_), _, _)) | Some((Templated::Lfm3(_), _, _)) | Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml,
+            Some((Templated::Qwen(encoding), _, _)) => tools::ToolSyntax::QwenXml(encoding.call_form()),
+            Some((Templated::Lfm3(_), _, _)) => tools::ToolSyntax::QwenXml(lfm3::CALL_FORM),
+            Some((Templated::Step5(_), _, _)) => tools::ToolSyntax::QwenXml(step5::CALL_FORM),
             Some((Templated::Kimi(_), _, _)) => tools::ToolSyntax::KimiXtml,
             Some((Templated::Muse(_), _, _)) => tools::ToolSyntax::MuseAtem,
             Some((Templated::Mistral(_), _, _)) => tools::ToolSyntax::MistralCalls,

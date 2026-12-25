@@ -461,13 +461,13 @@ fn stop_sequences_match_visible_content_only() {
 fn tool_constraints_use_the_qwen_xml_style() {
     use crate::openai::tools::{ToolConstraints, ToolSyntax};
     use deepseek_recipe_core::tools::ToolChoice;
-    let constraints = ToolConstraints::new(&tools(), ToolChoice::Auto, true, true, false, ToolSyntax::QwenXml)
+    let constraints = ToolConstraints::new(&tools(), ToolChoice::Auto, true, true, false, ToolSyntax::QwenXml(Default::default()))
         .unwrap().unwrap();
     let format = constraints.format.unwrap();
     assert_eq!(format["separator"], "\n");
     assert_eq!(format["tags"][0]["begin"], "<tool_call>\n<function=get_weather>\n");
-    assert_eq!(format["tags"][0]["end"], "\n</function>\n</tool_call>");
-    assert_eq!(format["tags"][0]["content"]["style"], "qwen_xml");
+    assert_eq!(format["tags"][0]["end"], "</function>\n</tool_call>");
+    assert_eq!(format["tags"][0]["content"]["style"], "qwen_lines");
     assert_eq!(constraints.triggered.unwrap()["triggers"], json!(["<tool_call>\n<function="]));
 }
 

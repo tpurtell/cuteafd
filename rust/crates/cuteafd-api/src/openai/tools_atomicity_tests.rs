@@ -343,7 +343,7 @@ fn grammar_outcome_classifies_constrained_unconstrained_and_fallback_across_all_
         ToolSyntax::ErnieXml,
         ToolSyntax::KimiXtml,
         ToolSyntax::GlmXml,
-        ToolSyntax::QwenXml,
+        ToolSyntax::QwenXml(Default::default()),
         ToolSyntax::MuseAtem,
         ToolSyntax::MistralCalls,
         ToolSyntax::Dsml,

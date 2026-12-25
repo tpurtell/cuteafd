@@ -40,8 +40,8 @@ pub(super) enum ToolSyntax {
     /// (XGrammar's native `glm_xml` JSON-schema style, as glmrt served it).
     GlmXml,
     /// Qwen3-Coder `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`
-    /// (XGrammar's `qwen_xml` style, as its `qwen_3_5` structural tag).
-    QwenXml,
+    /// with the line breaks of the checkpoint's own template.
+    QwenXml(super::chat::qwen4::CallForm),
     Qwen4Moe,
     /// Kimi XTML; assisted decoding uses its native JSON-object call form.
     KimiXtml,
@@ -97,6 +97,8 @@ pub(super) struct ToolConstraints {
     pub format: Option<Value>,
     /// Free text until a call trigger, then tool calls only.
     pub triggered: Option<Value>,
+    /// What the template writes between the reasoning and a call without text.
+    pub after_reasoning: &'static str,
     parallel: bool,
     outcomes: BTreeMap<String, ToolGrammarOutcome>,
     validators: BTreeMap<String, Option<jsonschema::JSONSchema>>,
@@ -350,9 +352,10 @@ impl ToolConstraints {
                     built.format
                 }
                 ToolSyntax::Qwen4Moe => Value::Null,
-                ToolSyntax::QwenXml => json!({"type":"tag", "begin":format!("<tool_call>\n<function={}>\n", tool.name),
-                    "content":{"type":"json_schema", "json_schema":schema, "style":"qwen_xml", "any_order":false},
-                    "end":"\n</function>\n</tool_call>"}),
+                ToolSyntax::QwenXml(form) => json!({"type":"tag",
+                    "begin":format!("<tool_call>{0}<function={1}>{0}", form.line, tool.name),
+                    "content":{"type":"template_tool_schema", "style":form.style, "strict":strict, "json_schema":schema},
+                    "end":format!("</function>{}</tool_call>", form.line)}),
                 // One tool message (the template's render_atem), opened after `<|start|>assistant`.
                 ToolSyntax::MuseAtem => json!({"type":"tag",
                     "begin":format!(" to={}<|message|><atem:function_calls>\n<atem:invoke name=\"{}\">\n",
@@ -362,8 +365,9 @@ impl ToolConstraints {
             });
             outcomes.insert(tool.name.clone(), outcome);
         }
+        let after_reasoning = if let ToolSyntax::QwenXml(form) = syntax { form.after_reasoning } else { "" };
         if optional_minimax_fallback || !(assistance || strict_requested || required) {
-            return Ok(Some(Self { required, format: None, triggered: None, parallel, outcomes, validators }));
+            return Ok(Some(Self { required, format: None, triggered: None, after_reasoning, parallel, outcomes, validators }));
         }
         let (format, triggered) = match syntax {
             ToolSyntax::ErgoJson => (
@@ -477,14 +481,14 @@ impl ToolConstraints {
                     "stop_after_first":!parallel}),
             ),
             ToolSyntax::Qwen4Moe => super::chat::qwen4_moe::grammar::calls(tags, parallel),
-            ToolSyntax::QwenXml => (
-                json!({"type":"tags_with_separator", "tags":tags, "separator":"\n", "at_least_one":true,
+            ToolSyntax::QwenXml(form) => (
+                json!({"type":"tags_with_separator", "tags":tags, "separator":form.separator, "at_least_one":true,
                     "stop_after_first":!parallel}),
-                json!({"type":"triggered_tags", "triggers":["<tool_call>\n<function="], "tags":tags,
+                json!({"type":"triggered_tags", "triggers":[format!("<tool_call>{}<function=", form.line)], "tags":tags,
                     "at_least_one":false, "stop_after_first":!parallel}),
             ),
         };
-        Ok(Some(Self { required, format: Some(format), triggered: Some(triggered), parallel, outcomes, validators }))
+        Ok(Some(Self { required, format: Some(format), triggered: Some(triggered), after_reasoning, parallel, outcomes, validators }))
     }
 
     /// Grammar outcome for a declared tool, or `None` if undeclared.
@@ -828,7 +832,7 @@ mod tests {
             (ToolSyntax::Dsml, "<｜DSML｜ invoke name=\"refresh\">\n", "</｜DSML｜ invoke>"),
             (ToolSyntax::DsmlV4, "<｜DSML｜invoke name=\"refresh\">\n", "</｜DSML｜invoke>"),
             (ToolSyntax::GlmXml, "<tool_call>refresh", "</tool_call>"),
-            (ToolSyntax::QwenXml, "<tool_call>\n<function=refresh>\n", "\n</function>\n</tool_call>"),
+            (ToolSyntax::QwenXml(Default::default()), "<tool_call>\n<function=refresh>\n", "</function>\n</tool_call>"),
             (ToolSyntax::KimiXtml, "<|open|>call tool=\"refresh\" index=\"", "<|close|>call<|sep|>"),
             (ToolSyntax::MistralCalls, "[TOOL_CALLS]refresh[ARGS]", ""),
         ] {
@@ -1511,7 +1515,7 @@ mod tests {
             },
             TextFamilyCase {
                 name: "qwen4_lfm3",
-                syntax: ToolSyntax::QwenXml,
+                syntax: ToolSyntax::QwenXml(Default::default()),
                 valid_call: "<tool_call>\n<function=weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>",
                 post_stop_calls: "<tool_call>\n<function=weather>\n<parameter=city>\nLA\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=bogus>\n</function>\n</tool_call>",
                 inline_stop_marker: Some("<|im_end|>"),
@@ -1527,7 +1531,7 @@ mod tests {
             },
             TextFamilyCase {
                 name: "step5",
-                syntax: ToolSyntax::QwenXml,
+                syntax: ToolSyntax::QwenXml(Default::default()),
                 valid_call: "</think><tool_call>\n<function=weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call>",
                 post_stop_calls: "<tool_call>\n<function=weather>\n<parameter=city>\nLA\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=bogus>\n</function>\n</tool_call>",
                 inline_stop_marker: Some("<|im_end|>"),

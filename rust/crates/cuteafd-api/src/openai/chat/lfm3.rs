@@ -8,6 +8,10 @@ pub use super::qwen4::parser::{self, QwenOutputParser as Lfm3OutputParser, QwenP
 pub use super::qwen4::prompt::{resolve_thinking, template_context, QwenPromptOptions as Lfm3PromptOptions, QwenToolChoice as Lfm3ToolChoice};
 pub use super::qwen4::ChatTemplate;
 
+/// LFM3's template writes Qwen's tags, with nothing before a call and an empty line between two.
+pub const CALL_FORM: super::qwen4::CallForm =
+    super::qwen4::CallForm { style: "qwen_lines", line: "\n", after_reasoning: "", separator: "\n\n" };
+
 /// Special-token ids an LFM3 checkpoint's API contract depends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lfm3TokenIds {

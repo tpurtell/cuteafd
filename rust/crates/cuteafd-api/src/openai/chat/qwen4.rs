@@ -12,7 +12,7 @@ pub mod parser;
 pub mod prompt;
 
 use anyhow::{bail, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::Path;
 
 pub use super::glm5::template::ChatTemplate;
@@ -40,12 +40,50 @@ impl QwenTokenIds {
     }
 }
 
+/// The blanks and value words of a template's `<tool_call>` blocks: Qwen
+/// writes one tag per line, MiMo none, and Qwen 3.5 prints Python's `True`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallForm {
+    /// The arguments' form in the native grammar (`xgrammar_template_tools.cc`).
+    pub style: &'static str,
+    pub line: &'static str,
+    /// Between the reasoning and a call without text.
+    pub after_reasoning: &'static str,
+    /// Between two calls.
+    pub separator: &'static str,
+}
+
+impl Default for CallForm {
+    fn default() -> Self { Self { style: "qwen_lines", line: "\n", after_reasoning: "\n\n", separator: "\n" } }
+}
+
+impl CallForm {
+    /// Read the form from two calls the template renders itself.
+    fn of(template: &ChatTemplate) -> Option<Self> {
+        let call = json!({"id": "0", "type": "function", "function": {"name": "f", "arguments": {"k": true}}});
+        let text = template.render(&json!({"add_generation_prompt": false, "messages": [{"role": "user", "content": "u"},
+            {"role": "assistant", "content": "", "reasoning_content": "r", "tool_calls": [call, call]}]})).ok()?;
+        let blanks = |text: &str| ["", "\n", "\n\n"].into_iter().find(|blanks| *blanks == text);
+        let (before, calls) = text.split_once(parser::TOOL_CALL)?;
+        let line = blanks(calls.split_once("<function=")?.0)?;
+        let style = match (line, calls.contains("True")) {
+            ("\n", true) => "qwen_lines_python",
+            ("\n", false) => "qwen_lines",
+            ("", false) => "qwen_joined",
+            _ => return None,
+        };
+        Some(Self { style, line, after_reasoning: blanks(before.rsplit_once(parser::THINK_CLOSE)?.1)?,
+            separator: blanks(calls.split_once(parser::TOOL_CALL_END)?.1.split_once(parser::TOOL_CALL)?.0)? })
+    }
+}
+
 /// A Qwen checkpoint's prompt template and stop contract.
 #[derive(Debug)]
 pub struct QwenEncoding {
     template: ChatTemplate,
     pub(crate) message_tools: bool,
     tokens: QwenTokenIds,
+    call_form: CallForm,
 }
 
 impl QwenEncoding {
@@ -54,7 +92,11 @@ impl QwenEncoding {
         // MiMo shares this encoding with Qwen, whose template ignores message.tools.
         let message_tools = template_source.contains("render_tools(message.tools)");
         let template = ChatTemplate::new(template_source).context("compile Qwen chat template")?;
-        Ok(Self { template, tokens, message_tools })
+        let call_form = CallForm::of(&template).unwrap_or_else(|| {
+            tracing::warn!("the chat template's tool calls have an unknown form; forced calls use Qwen 3.8's");
+            CallForm::default()
+        });
+        Ok(Self { template, message_tools, tokens, call_form })
     }
 
     /// Load `chat_template.jinja` (or `tokenizer_config.json`'s
@@ -100,6 +142,8 @@ impl QwenEncoding {
     }
 
     pub fn tokens(&self) -> &QwenTokenIds { &self.tokens }
+
+    pub fn call_form(&self) -> CallForm { self.call_form }
 
     /// Render the prompt for an OpenAI chat request body.
     pub fn render(&self, body: &Value, options: &QwenPromptOptions) -> Result<String, String> {
