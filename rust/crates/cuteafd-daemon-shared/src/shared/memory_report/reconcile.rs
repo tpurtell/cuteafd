@@ -142,17 +142,20 @@ pub fn sidecar_owners_snapshot(sidecar: &str) -> Value {
 }
 
 /// Resolve actual resident graph arena bytes `(level, high_water)` for a
-/// registered sidecar, preferring live namespaced `DeviceCache` snapshots and
-/// falling back to the recorded prewarm measurement.
+/// registered sidecar. When a live `graph_namespace` is configured, ONLY a live
+/// `DeviceCache` snapshot is accepted (never falling back to stale prewarm bytes
+/// if the sidecar cache has exited/dropped); `graphs_resident_bytes` is used
+/// only when `graph_namespace` is `None`.
 fn sidecar_resident_graph_arena(a: &SidecarOwnerAccounting) -> Option<(u64, u64)> {
     if a.graphs_bytes == 0 {
         return Some((0, 0));
     }
     if let Some(ns) = a.graph_namespace.as_deref() {
         let live = crate::shared::decode_graph::device::snapshots_for_namespace(ns);
-        if let Some(sample) = live.into_iter().find(|s| s.device == a.device) {
-            return Some((sample.level.unwrap_or(sample.charged), sample.charged));
-        }
+        return live
+            .into_iter()
+            .find(|s| s.device == a.device)
+            .map(|sample| (sample.level.unwrap_or(sample.charged), sample.charged));
     }
     a.graphs_resident_bytes
 }
@@ -185,7 +188,7 @@ fn fold_sidecar_owners_for_balance(
         .map(|owner| owner.bytes)
         .sum();
     let mut combined_graph_arena = if primary_graph_reserve == 0 {
-        Some((0u64, 0u64))
+        Some(primary_graph_arena.unwrap_or((0, 0)))
     } else {
         primary_graph_arena
     };
@@ -3990,6 +3993,145 @@ mod tests {
             after_row["sidecar_owners"][0]["graphs_resident_bytes"],
             json!(sidecar_graph_resident)
         );
+        drop(guard);
+    }
+
+    #[test]
+    fn sidecar_reconcile_preserves_live_primary_graph_arena_when_primary_graph_reserve_is_zero() {
+        let mib = 1u64 << 20;
+        let total = 96_000 * mib;
+        let primary_weights = 30_000 * mib;
+        let primary_kv = 10_000 * mib;
+        let primary_graph_resident = 256 * mib;
+        let sidecar_weights = 1_745 * mib;
+        let sidecar_kv = 792 * mib;
+        let sidecar_graph_reserve = 512 * mib;
+        let sidecar_graph_resident = 122 * mib;
+
+        // Primary has NO admitted "graph reserve" component, yet has live
+        // resident primary graph bytes (256 MiB) in its graph_charge sample.
+        let used = primary_weights + primary_kv + primary_graph_resident
+            + sidecar_weights + sidecar_kv + sidecar_graph_resident;
+        let free = total - used;
+        let primary_breakdown = cuteafd_core::memory_policy::DeviceBreakdown {
+            device: "rtx0".into(),
+            cap_bytes: total,
+            weights_bytes: primary_weights,
+            workspace_bytes: 0,
+            reserve: vec![cuteafd_core::memory_policy::ReserveComponent {
+                name: "release padding".into(),
+                bytes: 100 * mib,
+            }],
+            reserve_overridden: false,
+            kv_bytes: primary_kv,
+            other_bytes: 0,
+        };
+        let inputs = json!({
+            "device.rtx0": primary_breakdown,
+            "memory_reconciliation_provenance": { "devices": [{"device": 43}] }
+        });
+
+        let guard = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "lfm3".into(),
+            device: 43,
+            weights_bytes: sidecar_weights,
+            kv_bytes: sidecar_kv,
+            workspace_bytes: 0,
+            graphs_bytes: sidecar_graph_reserve,
+            graphs_resident_bytes: Some((sidecar_graph_resident, sidecar_graph_resident)),
+            graph_namespace: None,
+            other_bytes: 0,
+            pool_tokens: 131_072,
+            served_context: 131_072,
+        })
+        .unwrap();
+
+        let report = capture_with(
+            "ready",
+            &inputs,
+            &BTreeMap::new(),
+            &|dev| Ok((dev == 43).then_some((free as usize, total as usize, 0))),
+            &|dev, _| (dev == 43).then_some((primary_graph_resident, primary_graph_resident)),
+        )
+        .unwrap();
+        let row = &report["devices"][0];
+        // Live primary graph residency (256 MiB) must be preserved as the base
+        // when aggregating with sidecar residency (122 MiB) => 378 MiB total,
+        // reconciling the device-wide sample to exact 0 drift.
+        assert_eq!(
+            row["graph_arena_bytes"].as_u64(),
+            Some(primary_graph_resident + sidecar_graph_resident)
+        );
+        assert_eq!(row["graph_reserve_bytes"].as_u64(), Some(sidecar_graph_reserve));
+        assert_eq!(row["delta_vs_measured"].as_i64(), Some(0));
+        drop(guard);
+    }
+
+    #[test]
+    fn sidecar_reconcile_fails_closed_when_namespaced_graph_cache_disappears() {
+        let mib = 1u64 << 20;
+        let total = 96_000 * mib;
+        let primary_weights = 30_000 * mib;
+        let primary_kv = 10_000 * mib;
+        let sidecar_weights = 1_745 * mib;
+        let sidecar_kv = 792 * mib;
+        let sidecar_graph_reserve = 512 * mib;
+        let stale_prewarm_resident = 122 * mib;
+
+        let used = primary_weights + primary_kv + sidecar_weights + sidecar_kv + stale_prewarm_resident;
+        let free = total - used;
+        let primary_breakdown = cuteafd_core::memory_policy::DeviceBreakdown {
+            device: "rtx0".into(),
+            cap_bytes: total,
+            weights_bytes: primary_weights,
+            workspace_bytes: 0,
+            reserve: vec![cuteafd_core::memory_policy::ReserveComponent {
+                name: "release padding".into(),
+                bytes: 100 * mib,
+            }],
+            reserve_overridden: false,
+            kv_bytes: primary_kv,
+            other_bytes: 0,
+        };
+        let inputs = json!({
+            "device.rtx0": primary_breakdown,
+            "memory_reconciliation_provenance": { "devices": [{"device": 44}] }
+        });
+
+        // A live graph_namespace is configured, but no DeviceCache exists in that
+        // namespace (e.g. sidecar exited/dropped). Must NOT fall back to the stale
+        // one-time prewarm `graphs_resident_bytes` value!
+        let guard = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "lfm3".into(),
+            device: 44,
+            weights_bytes: sidecar_weights,
+            kv_bytes: sidecar_kv,
+            workspace_bytes: 0,
+            graphs_bytes: sidecar_graph_reserve,
+            graphs_resident_bytes: Some((stale_prewarm_resident, stale_prewarm_resident)),
+            graph_namespace: Some("sidecar/lfm3-exited-test".into()),
+            other_bytes: 0,
+            pool_tokens: 131_072,
+            served_context: 131_072,
+        })
+        .unwrap();
+
+        let report = capture_with(
+            "ready",
+            &inputs,
+            &BTreeMap::new(),
+            &|dev| Ok((dev == 44).then_some((free as usize, total as usize, 0))),
+            &|_, _| None,
+        )
+        .unwrap();
+        let row = &report["devices"][0];
+        assert!(
+            row["graph_arena_bytes"].is_null(),
+            "missing live namespaced cache must not reuse stale prewarm bytes: {row}"
+        );
+        assert!(row["delta_vs_measured"].is_null());
+        assert!(row["graph_measurement_unavailable_reason"].is_string());
+        assert!(row["sidecar_owners"][0]["graphs_resident_bytes"].is_null());
         drop(guard);
     }
 }
