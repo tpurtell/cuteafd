@@ -30,19 +30,7 @@ use cuteafd_transport::{
 };
 use std::{path::Path, rc::Rc};
 
-pub fn validate_geometry(cfg: &GlmNextConfig) -> Result<()> {
-    let g = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-    ensure!(
-        cfg.layers == g.layers as usize
-            && cfg.hidden == g.hidden as usize
-            && cfg.experts == g.experts as usize
-            && cfg.topk == g.topk as usize
-            && cfg.moe_intermediate == g.intermediate as usize
-            && Some(cfg.swiglu_limit) == g.swiglu_limit().map(f64::from),
-        "expected native GLM Flash geometry for the FITQ package"
-    );
-    Ok(())
-}
+pub use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::validate_geometry;
 
 /// Owners are ordered like SparkExecutions::owners (decode lanes, then prefill).
 pub struct Mounted<'a> {

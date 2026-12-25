@@ -295,6 +295,9 @@ pub trait Family: Sync {
     /// Whether the family runs every FITQ 2.0 package with the slot programs, also one whose codes fit a pair program.
     fn fitq2_slots_only(&self) -> bool { false }
 
+    /// Continue from validated staging into the shared family solver for a deployment.
+    fn fitq2_staged_layout(&self, _ctx: &super::fitq2::Fitq2PlanContext<'_>) -> bool { false }
+
     /// What a FITQ 2.0 package holds, by component, with the tensors that have no program as rejections.
     /// An error means the package itself is wrong. A family without a catalog returns nothing.
     fn fitq2_components(&self, _view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView)

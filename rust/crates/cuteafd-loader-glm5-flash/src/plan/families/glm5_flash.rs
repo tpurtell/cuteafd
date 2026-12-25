@@ -57,6 +57,12 @@ impl Family for GlmFlash {
         dense_slices(view, ranks, &expected(&cfg), NATIVE_CORE_WIDTHS, |stem| fitq2::split(&cfg, stem, attention)).map(Some)
     }
 
+    fn fitq2_staged_layout(&self, ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>) -> bool {
+        fitq2::PRIVATE_SERVER && ctx.options.layout.is_some() && ctx.rtx_gpus == 2
+            && ctx.options.placement.spark_ranks() == 0
+            && ctx.options.draft_ownership.is_none_or(|d| d == cuteafd_loader_plan::plan::spec::DraftOwnership::None)
+    }
+
     fn fitq2_executable_plan(&self, ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>)
         -> Result<Option<cuteafd_loader_plan::plan::fitq2::ExecutablePlan>> {
         fitq2::plan(ctx)

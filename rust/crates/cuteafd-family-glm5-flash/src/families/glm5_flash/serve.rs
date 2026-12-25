@@ -38,7 +38,7 @@ use crate::shared::kv_reserve::{reserved_drafts, Holding, Reserve, Reserving};
 use cuteafd_engine::reserve::Lease;
 use cuteafd_engine::prefix::{After, PointPlan, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use crate::shared::speculation::dflash::{ContextRow, Draft, DraftSeq, TAP_ROWS};
-use super::{open, Opened};
+use super::Opened;
 use crate::shared::token_io::{RowResult, SelectBatch, SelectPlacement, TokenSelector};
 use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs, StepPrompt};
 use anyhow::{Context, Result};
@@ -284,7 +284,10 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         args.prefix_marks = marks;
     }
     cuteafd_bench::context::set_resolved("prefix-marks", match args.prefix_marks { PrefixMarks::Arena => "arena", PrefixMarks::Pool => "pool" });
-    let opened = match open(&args) {
+    let private_target = cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::PRIVATE_SERVER
+        && args.local_experts && args.peers.is_none() && !args.tp2_dflash
+        && args.expert_window.is_none() && remote.is_none();
+    let opened = match super::open_selected(&args, private_target) {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(anyhow::anyhow!("{error:#}")));

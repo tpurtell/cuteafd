@@ -1677,6 +1677,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         report.max_image_tokens = cuteafd_loader_io::media::ProcessorConfig::from_snapshot(&checkpoint.snapshot,
             cuteafd_loader_io::media::ImageFamily::Mistral).ok().map(|config| config.max_image_tokens);
     }
+    let mut fitq2_layout = native_fitq.is_some() && family.fitq2_family_layout();
     if let (Some(inventory), Some(view)) = (&mut report.fitq2, native_fitq) {
         inventory.dense_slices = family.fitq2_dense_slices(view, rtx_gpus, report.attention_placement)?;
         // Family detection and option checks apply to native FITQ too. Its
@@ -1701,9 +1702,16 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             rtx_gpus,
             attention_placement: report.attention_placement,
         };
-        if family.fitq2_family_layout() {
-            // A tensor without a program is listed already.
+        if fitq2_layout || family.fitq2_staged_layout(&ctx) {
+            // No layout can admit a tensor without a program.
             if report.components.iter().any(|component| component.status == Status::MissingKernel) { return Ok(report); }
+            if !fitq2_layout {
+                let Some(staged) = family.fitq2_executable_plan(&ctx)? else { return Ok(report); };
+                staged.accounting.validate()?;
+                inventory.resident_accounting = Some(staged.accounting);
+                inventory.expert_tile_order = Some(staged.expert_tile_order);
+                fitq2_layout = true;
+            }
             report.hints.retain(|h| h.what != fitq2::UNAVAILABLE_HINT);
             report.placement_supported = true;
             report.fits = true;
@@ -1824,7 +1832,6 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     }
 
     // The family's own catalog has listed the components of such a package.
-    let fitq2_layout = native_fitq.is_some() && family.fitq2_family_layout();
     let census = input.census.get_or_init(|| if fitq2_layout {
         ReportCensus { mapped_only: model.mapped_only_table_placement(checkpoint), ..Default::default() }
     } else { report_census(checkpoint, family, model, modelopt) });
