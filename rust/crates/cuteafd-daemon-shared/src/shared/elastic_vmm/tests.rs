@@ -869,6 +869,8 @@ fn deterministic_bounded_shutdown_reclaims_clean_sidecars_and_never_hangs_on_wed
                 },
             )
         };
+        let destroy_calls = Arc::clone(&coord.driver().backend().destroy_calls);
+        let abandoned_flag = Arc::clone(&coord.driver().backend().abandoned_flag);
         let workers = vec![make_clean_worker(1, gate1), make_clean_worker(2, gate2)];
         let report = deterministic_bounded_shutdown(
             &mut coord,
@@ -885,7 +887,15 @@ fn deterministic_bounded_shutdown_reclaims_clean_sidecars_and_never_hangs_on_wed
         assert!(report.pool_destroyed);
         assert!(!report.primary_fail_stopped);
         assert!(coord.driver().backend().destroyed);
+        assert!(!coord.driver().is_abandoned());
         assert_eq!(pool.free(), pool.capacity());
+        drop(coord);
+        assert_eq!(
+            destroy_calls.load(Ordering::SeqCst),
+            1,
+            "clean shutdown must destroy pool exactly once (and not double-destroy on drop)"
+        );
+        assert!(!abandoned_flag.load(Ordering::SeqCst));
     }
 
     // 2. Deliberately wedged sidecar thread: shutdown MUST complete within bounded timeout,
@@ -938,6 +948,8 @@ fn deterministic_bounded_shutdown_reclaims_clean_sidecars_and_never_hangs_on_wed
             std::thread::sleep(Duration::from_millis(1));
         }
 
+        let destroy_calls = Arc::clone(&coord.driver().backend().destroy_calls);
+        let abandoned_flag = Arc::clone(&coord.driver().backend().abandoned_flag);
         let report = deterministic_bounded_shutdown(
             &mut coord,
             &mut pool,
@@ -960,7 +972,17 @@ fn deterministic_bounded_shutdown_reclaims_clean_sidecars_and_never_hangs_on_wed
             "must NOT destroy ElasticVmmPool underneath an unjoined live thread"
         );
         assert!(!report.primary_fail_stopped);
+        assert!(coord.driver().is_abandoned());
         assert!(pool.capacity() < cap_before);
+
+        // Dropping the coordinator after skipped destroy MUST STILL never invoke destroy_pool()!
+        drop(coord);
+        assert_eq!(
+            destroy_calls.load(Ordering::SeqCst),
+            0,
+            "dropping coordinator after unjoined-thread shutdown must NOT invoke destroy_pool()"
+        );
+        assert!(abandoned_flag.load(Ordering::SeqCst));
 
         // Clean up the background test thread so the test process exits tidily.
         let (mu, cv) = &*unwedge;
@@ -1450,6 +1472,8 @@ fn shutdown_skips_pool_destroy_when_any_slot_pre_faulted_or_primary_fail_stopped
             },
         );
 
+        let destroy_calls = Arc::clone(&coord.driver().backend().destroy_calls);
+        let abandoned_flag = Arc::clone(&coord.driver().backend().abandoned_flag);
         let report = deterministic_bounded_shutdown(
             &mut coord,
             &mut pool,
@@ -1466,6 +1490,14 @@ fn shutdown_skips_pool_destroy_when_any_slot_pre_faulted_or_primary_fail_stopped
             "pre-shutdown Faulted slot must skip destroy_pool() even when worker thread joined"
         );
         assert!(!coord.driver().backend().destroyed);
+        assert!(coord.driver().is_abandoned());
+        drop(coord);
+        assert_eq!(
+            destroy_calls.load(Ordering::SeqCst),
+            0,
+            "dropping coordinator after pre-Faulted shutdown must NOT invoke destroy_pool()"
+        );
+        assert!(abandoned_flag.load(Ordering::SeqCst));
     }
 
     // Case B: primary_fail_stopped == true MUST skip destroy_pool() even with joined threads!
@@ -1489,6 +1521,8 @@ fn shutdown_skips_pool_destroy_when_any_slot_pre_faulted_or_primary_fail_stopped
         assert!(matches!(err, CoordinatorError::PrimaryFailStop(_)));
         assert!(coord.is_primary_fail_stopped());
 
+        let destroy_calls = Arc::clone(&coord.driver().backend().destroy_calls);
+        let abandoned_flag = Arc::clone(&coord.driver().backend().abandoned_flag);
         let report = deterministic_bounded_shutdown(
             &mut coord,
             &mut pool,
@@ -1504,6 +1538,14 @@ fn shutdown_skips_pool_destroy_when_any_slot_pre_faulted_or_primary_fail_stopped
             "primary_fail_stopped must skip destroy_pool()"
         );
         assert!(!coord.driver().backend().destroyed);
+        assert!(coord.driver().is_abandoned());
+        drop(coord);
+        assert_eq!(
+            destroy_calls.load(Ordering::SeqCst),
+            0,
+            "dropping coordinator after PrimaryFailStop shutdown must NOT invoke destroy_pool()"
+        );
+        assert!(abandoned_flag.load(Ordering::SeqCst));
     }
 
     // Case C: Slot faulting during shutdown Step 4 (fence timeout on a joined sidecar) skips destroy.
@@ -1515,6 +1557,8 @@ fn shutdown_skips_pool_destroy_when_any_slot_pre_faulted_or_primary_fail_stopped
         coord.complete_wake(1, gen, Ok(()), &mut pool, t0).unwrap();
         coord.fence_mut().result = BoundedFenceResult::TimedOut;
 
+        let destroy_calls = Arc::clone(&coord.driver().backend().destroy_calls);
+        let abandoned_flag = Arc::clone(&coord.driver().backend().abandoned_flag);
         let report = deterministic_bounded_shutdown(
             &mut coord,
             &mut pool,
@@ -1530,6 +1574,45 @@ fn shutdown_skips_pool_destroy_when_any_slot_pre_faulted_or_primary_fail_stopped
             "quarantined slabs during shutdown must skip destroy_pool()"
         );
         assert!(!coord.driver().backend().destroyed);
+        assert!(coord.driver().is_abandoned());
+        drop(coord);
+        assert_eq!(
+            destroy_calls.load(Ordering::SeqCst),
+            0,
+            "dropping coordinator after quarantined-slabs shutdown must NOT invoke destroy_pool()"
+        );
+        assert!(abandoned_flag.load(Ordering::SeqCst));
+    }
+
+    // Case D: Failed primary stream synchronization skips destroy AND disarms Drop.
+    {
+        let (mut coord, mut pool) = make_coordinator(2, 6, 65_536, cfg);
+        coord.register_sidecar(lfm3_slot_spec(1, "lfm3", 2)).unwrap();
+        let t0 = Instant::now();
+        let gen = coord.begin_wake(1, &mut pool, t0).unwrap();
+        coord.complete_wake(1, gen, Ok(()), &mut pool, t0).unwrap();
+
+        let destroy_calls = Arc::clone(&coord.driver().backend().destroy_calls);
+        let abandoned_flag = Arc::clone(&coord.driver().backend().abandoned_flag);
+        let report = deterministic_bounded_shutdown(
+            &mut coord,
+            &mut pool,
+            vec![],
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+            || Err("primary stream sync failed".into()),
+        );
+        assert!(!report.pool_destroyed);
+        assert_eq!(report.quarantined_slabs, 2);
+        assert!(!coord.driver().backend().destroyed);
+        assert!(coord.driver().is_abandoned());
+        drop(coord);
+        assert_eq!(
+            destroy_calls.load(Ordering::SeqCst),
+            0,
+            "dropping coordinator after primary-sync-failure shutdown must NOT invoke destroy_pool()"
+        );
+        assert!(abandoned_flag.load(Ordering::SeqCst));
     }
 }
 

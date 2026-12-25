@@ -323,25 +323,50 @@ impl LaunchGate {
         let mut guard = self.drain_mu.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let (obs_gen, obs_phase) = unpack(self.state.load(Ordering::SeqCst));
-            if obs_phase == GatePhase::Faulted {
-                return Err(LaunchGateError::Faulted {
-                    generation: obs_gen,
-                });
+            match obs_phase {
+                GatePhase::Faulted => {
+                    return Err(LaunchGateError::Faulted {
+                        generation: obs_gen,
+                    });
+                }
+                GatePhase::Closed if obs_gen > gen => {
+                    // Another closer already completed this drain.
+                    return Ok(obs_gen);
+                }
+                GatePhase::Closing if obs_gen == gen => {}
+                phase => {
+                    return Err(LaunchGateError::InvalidTransition {
+                        phase,
+                        current_gen: obs_gen,
+                        active: self.active.load(Ordering::SeqCst),
+                    });
+                }
             }
             let active = self.active.load(Ordering::SeqCst);
             if active == 0 {
                 let next_gen = gen.wrapping_add(1);
-                self.state
+                return self
+                    .state
                     .compare_exchange(
                         pack(gen, GatePhase::Closing),
                         pack(next_gen, GatePhase::Closed),
                         Ordering::SeqCst,
                         Ordering::SeqCst,
                     )
-                    .map_err(|observed| LaunchGateError::Faulted {
-                        generation: unpack(observed).0,
-                    })?;
-                return Ok(next_gen);
+                    .map(|_| {
+                        self.drain_cv.notify_all();
+                        next_gen
+                    })
+                    .or_else(|observed| match unpack(observed) {
+                        // Another closer already completed this drain.
+                        (g, GatePhase::Closed) if g > gen => Ok(g),
+                        (g, GatePhase::Faulted) => Err(LaunchGateError::Faulted { generation: g }),
+                        (g, phase) => Err(LaunchGateError::InvalidTransition {
+                            phase,
+                            current_gen: g,
+                            active: self.active.load(Ordering::SeqCst),
+                        }),
+                    });
             }
             let now = Instant::now();
             if now >= deadline {

@@ -1057,3 +1057,106 @@ fn launch_gate_close_and_drain_never_overwrites_concurrent_mark_faulted() {
     assert_eq!(gate.phase(), GatePhase::Faulted);
     assert_eq!(gate.active_count(), 0);
 }
+
+#[test]
+fn launch_gate_concurrent_close_and_drain_observes_closed_ok_not_faulted() {
+    // 1. Two concurrent `close_and_drain` callers both waiting on the same `Closing(gen)`
+    // generation MUST both return `Ok(gen + 1)` when the guard drops (never `Faulted`).
+    for &(gen, promote) in &[(5u64, false), (11u64, true)] {
+        let gate = Arc::new(LaunchGate::new());
+        gate.open_for_waking(gen).unwrap();
+        let kind = if promote {
+            gate.promote_to_resident(gen).unwrap();
+            LaunchKind::Inference
+        } else {
+            LaunchKind::Waking
+        };
+        let held_guard = gate.try_enter(gen, kind).unwrap();
+
+        let barrier = Arc::new(Barrier::new(3));
+        let stop_probes = Arc::new(AtomicBool::new(false));
+        let probe_gate = Arc::clone(&gate);
+        let probe_stop = Arc::clone(&stop_probes);
+        let prober = thread::spawn(move || {
+            while !probe_stop.load(Ordering::Relaxed) {
+                let _ = probe_gate.try_enter(0, LaunchKind::Waking);
+            }
+        });
+
+        let g1 = Arc::clone(&gate);
+        let b1 = Arc::clone(&barrier);
+        let c1 = thread::spawn(move || {
+            b1.wait();
+            g1.close_and_drain(Duration::from_secs(2))
+        });
+
+        let g2 = Arc::clone(&gate);
+        let b2 = Arc::clone(&barrier);
+        let c2 = thread::spawn(move || {
+            b2.wait();
+            g2.close_and_drain(Duration::from_secs(2))
+        });
+
+        barrier.wait();
+        while gate.phase() != GatePhase::Closing {
+            thread::yield_now();
+        }
+        // Give both closers time to enter the Closing(gen) wait path before dropping the guard.
+        thread::sleep(Duration::from_millis(5));
+        drop(held_guard);
+
+        let r1 = c1.join().unwrap();
+        let r2 = c2.join().unwrap();
+        stop_probes.store(true, Ordering::Relaxed);
+        prober.join().unwrap();
+
+        assert_eq!(
+            r1,
+            Ok(gen + 1),
+            "first concurrent closer must succeed with gen+1"
+        );
+        assert_eq!(
+            r2,
+            Ok(gen + 1),
+            "second concurrent closer observing Closed(g > gen) must return Ok(g), not Faulted"
+        );
+        assert_eq!(gate.phase(), GatePhase::Closed);
+        assert_eq!(gate.generation(), gen + 1);
+        assert_eq!(gate.active_count(), 0);
+        // Gate remains healthy and can reopen cleanly.
+        gate.open_for_waking(gen + 1).unwrap();
+        assert_eq!(gate.phase(), GatePhase::Waking);
+    }
+
+    // 2. Repeated 3-closer concurrency stress loop: no closer may ever misreport Faulted.
+    for cycle in 0..100u64 {
+        let gate = Arc::new(LaunchGate::new());
+        let gen = cycle + 1;
+        gate.open_for_waking(gen).unwrap();
+        let guard = gate.try_enter(gen, LaunchKind::Waking).unwrap();
+        let start = Arc::new(Barrier::new(4));
+
+        let mut closers = Vec::new();
+        for _ in 0..3 {
+            let g = Arc::clone(&gate);
+            let b = Arc::clone(&start);
+            closers.push(thread::spawn(move || {
+                b.wait();
+                g.close_and_drain(Duration::from_secs(2))
+            }));
+        }
+        start.wait();
+        thread::yield_now();
+        drop(guard);
+
+        for h in closers {
+            let closed_gen = h.join().unwrap().expect("concurrent closer must not fail");
+            assert!(
+                closed_gen > gen,
+                "returned generation {closed_gen} must be > {gen}"
+            );
+        }
+        assert_eq!(gate.phase(), GatePhase::Closed);
+        assert_eq!(gate.active_count(), 0);
+    }
+}

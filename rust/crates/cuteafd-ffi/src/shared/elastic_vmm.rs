@@ -11,6 +11,8 @@ use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_void, CStr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Minimum supported elastic VMM slab size (16 MiB; Track 2 proved 2 MiB is 6-8x slower).
@@ -141,6 +143,12 @@ pub enum ElasticVmmError {
         detail: String,
         quarantined_slabs: Vec<SlabId>,
     },
+    #[error("elastic VMM native {op} failed ({detail}); quarantined_slabs={}", quarantined_slabs.len())]
+    NativeStepFailed {
+        op: &'static str,
+        detail: String,
+        quarantined_slabs: Vec<SlabId>,
+    },
     #[error("elastic VMM zero-scrub failed ({detail}); quarantined_slabs={}", quarantined_slabs.len())]
     ZeroScrubFailed {
         step: VmmStep,
@@ -164,6 +172,9 @@ impl ElasticVmmError {
     pub fn quarantined_slabs(&self) -> &[SlabId] {
         match self {
             Self::StepFailed {
+                quarantined_slabs, ..
+            }
+            | Self::NativeStepFailed {
                 quarantined_slabs, ..
             }
             | Self::ZeroScrubFailed {
@@ -380,6 +391,11 @@ pub trait ElasticVmmDriver {
         false
     }
     fn destroy_pool(&mut self) -> std::result::Result<(), ElasticVmmError>;
+    /// Disarm pool teardown so dropping the driver will NOT invoke `destroy_pool()` /
+    /// `cuteafd_elastic_vmm_destroy()`, leaving GPU VMM memory cleanup safely to OS process exit.
+    /// Used by bounded shutdown whenever an unjoined thread, faulted slot, quarantined slab,
+    /// unsynced primary stream, or primary VA-hole fail-stop makes live teardown unsafe.
+    fn abandon_pool(&mut self);
 }
 
 /// Production CUDA Driver VMM elastic KV slab pool backed by `libcuteafd_native.so`.
@@ -398,6 +414,7 @@ pub struct NativeElasticVmmPool<'a> {
     faulted_slots: BTreeSet<u32>,
     dummy_va: u64,
     destroyed: bool,
+    abandoned: bool,
 }
 
 impl<'a> NativeElasticVmmPool<'a> {
@@ -531,7 +548,12 @@ impl<'a> NativeElasticVmmPool<'a> {
             faulted_slots: BTreeSet::new(),
             dummy_va,
             destroyed: false,
+            abandoned: false,
         })
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned
     }
 
     pub fn kv_buffers(&self) -> &[CuteafdDeviceBuffer] {
@@ -695,10 +717,15 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
                 if !quarantined_slabs.is_empty() {
                     self.faulted_slots.insert(slot_id);
                 }
-                Err(ElasticVmmError::StepFailed {
-                    // The C ABI does not report the exact failing step.
-                    step: VmmStep::Fence,
-                    detail: err.to_string(),
+                let detail = match err {
+                    ElasticVmmError::Native { status, detail } => {
+                        format!("status={status}: {detail}")
+                    }
+                    other => other.to_string(),
+                };
+                Err(ElasticVmmError::NativeStepFailed {
+                    op: "lend",
+                    detail,
                     quarantined_slabs,
                 })
             }
@@ -774,10 +801,15 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
                     }
                     q
                 };
-                Err(ElasticVmmError::StepFailed {
-                    // The C ABI does not report the exact failing step.
-                    step: VmmStep::Fence,
-                    detail: err.to_string(),
+                let detail = match err {
+                    ElasticVmmError::Native { status, detail } => {
+                        format!("status={status}: {detail}")
+                    }
+                    other => other.to_string(),
+                };
+                Err(ElasticVmmError::NativeStepFailed {
+                    op: "reclaim",
+                    detail,
                     quarantined_slabs,
                 })
             }
@@ -874,11 +906,21 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
             check_native_status(self.library, "cuteafd_elastic_vmm_destroy", status)
         }
     }
+
+    fn abandon_pool(&mut self) {
+        if !self.destroyed {
+            self.abandoned = true;
+            self.destroyed = true;
+            self.raw = std::ptr::null_mut();
+        }
+    }
 }
 
 impl Drop for NativeElasticVmmPool<'_> {
     fn drop(&mut self) {
-        let _ = self.destroy_pool();
+        if !self.abandoned {
+            let _ = self.destroy_pool();
+        }
     }
 }
 
@@ -930,6 +972,7 @@ pub trait VmmBackend {
         let _ = self.zero_scrub_sync(stream);
     }
     fn destroy_backend(&mut self) -> std::result::Result<(), String>;
+    fn abandon_backend(&mut self) {}
 }
 
 #[derive(Debug, Clone)]
@@ -960,6 +1003,7 @@ pub struct SteppedElasticVmmPool<B: VmmBackend> {
     planes: Vec<Vec<SteppedSlabRecord>>,
     sidecars: BTreeMap<u32, SteppedSidecarSlot>,
     destroyed: bool,
+    abandoned: bool,
 }
 
 impl<B: VmmBackend> SteppedElasticVmmPool<B> {
@@ -1033,7 +1077,12 @@ impl<B: VmmBackend> SteppedElasticVmmPool<B> {
             planes,
             sidecars: BTreeMap::new(),
             destroyed: false,
+            abandoned: false,
         })
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned
     }
 
     pub fn backend(&self) -> &B {
@@ -1714,6 +1763,22 @@ impl<B: VmmBackend> ElasticVmmDriver for SteppedElasticVmmPool<B> {
                 detail,
             })
     }
+
+    fn abandon_pool(&mut self) {
+        if !self.destroyed {
+            self.abandoned = true;
+            self.destroyed = true;
+            self.backend.abandon_backend();
+        }
+    }
+}
+
+impl<B: VmmBackend> Drop for SteppedElasticVmmPool<B> {
+    fn drop(&mut self) {
+        if !self.abandoned {
+            let _ = self.destroy_pool();
+        }
+    }
 }
 
 /// Virtual-memory backing state tracked by [`MockVmmBackend`] to assert physical hardware
@@ -1762,6 +1827,9 @@ pub struct MockVmmBackend {
     pub fault_rules: Vec<FaultRule>,
     pub next_va: u64,
     pub destroyed: bool,
+    pub abandoned: bool,
+    pub destroy_calls: Arc<AtomicUsize>,
+    pub abandoned_flag: Arc<AtomicBool>,
     pub host_restore_raced_with_pending_scrub: bool,
 }
 
@@ -1793,6 +1861,9 @@ impl MockVmmBackend {
             fault_rules: Vec::new(),
             next_va: 0x0000_7000_0000_0000,
             destroyed: false,
+            abandoned: false,
+            destroy_calls: Arc::new(AtomicUsize::new(0)),
+            abandoned_flag: Arc::new(AtomicBool::new(false)),
             host_restore_raced_with_pending_scrub: false,
         }
     }
@@ -2040,7 +2111,13 @@ impl VmmBackend for MockVmmBackend {
 
     fn destroy_backend(&mut self) -> std::result::Result<(), String> {
         self.destroyed = true;
+        self.destroy_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn abandon_backend(&mut self) {
+        self.abandoned = true;
+        self.abandoned_flag.store(true, Ordering::SeqCst);
     }
 }
 
@@ -2305,6 +2382,9 @@ mod tests {
             fn destroy_backend(&mut self) -> std::result::Result<(), String> {
                 self.0.borrow_mut().destroy_backend()
             }
+            fn abandon_backend(&mut self) {
+                self.0.borrow_mut().abandon_backend();
+            }
         }
 
         for (step, nth) in [(VmmStep::ZeroScrubEnqueue, 2), (VmmStep::ZeroScrubSync, 1)] {
@@ -2486,6 +2566,82 @@ mod tests {
         assert_eq!(pool.backend().read_kv_va(slab).unwrap(), [0u8; 64]);
     }
 
+    #[test]
+    fn stepped_pool_drop_destroys_by_default_and_abandon_pool_disarms_drop() {
+        // 1. Dropping a live pool invokes destroy_backend() once (mirrors NativeElasticVmmPool::Drop).
+        {
+            let pool = make_pool(&[2]);
+            let destroy_calls = Arc::clone(&pool.backend().destroy_calls);
+            let abandoned_flag = Arc::clone(&pool.backend().abandoned_flag);
+            assert_eq!(destroy_calls.load(Ordering::SeqCst), 0);
+            assert!(!abandoned_flag.load(Ordering::SeqCst));
+            drop(pool);
+            assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+            assert!(!abandoned_flag.load(Ordering::SeqCst));
+        }
+
+        // 2. Explicit destroy_pool() followed by Drop invokes destroy_backend() exactly once.
+        {
+            let mut pool = make_pool(&[2]);
+            let destroy_calls = Arc::clone(&pool.backend().destroy_calls);
+            let abandoned_flag = Arc::clone(&pool.backend().abandoned_flag);
+            pool.destroy_pool().unwrap();
+            assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+            drop(pool);
+            assert_eq!(destroy_calls.load(Ordering::SeqCst), 1);
+            assert!(!abandoned_flag.load(Ordering::SeqCst));
+        }
+
+        // 3. abandon_pool() disarms both subsequent destroy_pool() and Drop so teardown never runs.
+        {
+            let mut pool = make_pool(&[2]);
+            let destroy_calls = Arc::clone(&pool.backend().destroy_calls);
+            let abandoned_flag = Arc::clone(&pool.backend().abandoned_flag);
+            pool.abandon_pool();
+            assert!(pool.is_abandoned());
+            assert!(!pool.backend().destroyed);
+            assert!(pool.backend().abandoned);
+            pool.destroy_pool().unwrap();
+            drop(pool);
+            assert_eq!(
+                destroy_calls.load(Ordering::SeqCst),
+                0,
+                "abandon_pool() must disarm Drop and destroy_pool()"
+            );
+            assert!(abandoned_flag.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn native_step_failed_display_reports_op_without_misattributing_fence() {
+        let slabs = vec![SlabId { plane: 0, slab: 1 }, SlabId { plane: 0, slab: 2 }];
+        let lend_err = ElasticVmmError::NativeStepFailed {
+            op: "lend",
+            detail: "status=-4: cuMemMap failed".into(),
+            quarantined_slabs: slabs.clone(),
+        };
+        assert!(!lend_err.is_fail_stop());
+        assert_eq!(lend_err.quarantined_slabs(), &slabs);
+        let lend_msg = lend_err.to_string();
+        assert!(lend_msg.contains("native lend failed"), "{lend_msg}");
+        assert!(lend_msg.contains("cuMemMap failed"), "{lend_msg}");
+        assert!(lend_msg.contains("quarantined_slabs=2"), "{lend_msg}");
+        assert!(!lend_msg.contains("Fence"), "{lend_msg}");
+
+        let reclaim_err = ElasticVmmError::NativeStepFailed {
+            op: "reclaim",
+            detail: "status=-4: zero-scrub sync failed".into(),
+            quarantined_slabs: slabs.clone(),
+        };
+        assert!(!reclaim_err.is_fail_stop());
+        assert_eq!(reclaim_err.quarantined_slabs(), &slabs);
+        let reclaim_msg = reclaim_err.to_string();
+        assert!(reclaim_msg.contains("native reclaim failed"), "{reclaim_msg}");
+        assert!(reclaim_msg.contains("zero-scrub sync failed"), "{reclaim_msg}");
+        assert!(reclaim_msg.contains("quarantined_slabs=2"), "{reclaim_msg}");
+        assert!(!reclaim_msg.contains("Fence"), "{reclaim_msg}");
+    }
+
     fn load_native_gpu_test_library() -> Result<NativeLibrary> {
         let path = match std::env::var_os("CUTEAFD_NATIVE_LIB") {
             Some(explicit) => std::path::PathBuf::from(explicit),
@@ -2600,6 +2756,10 @@ mod tests {
                     .unwrap_err();
                 assert!(!err.is_fail_stop(), "expected recoverable error at {step:?}, got {err:?}");
                 assert!(
+                    matches!(err, ElasticVmmError::NativeStepFailed { op: "lend", .. }),
+                    "expected NativeStepFailed(lend), got {err:?}"
+                );
+                assert!(
                     err.quarantined_slabs().is_empty(),
                     "clean rollback at {step:?} must report 0 quarantined slabs: {err:?}"
                 );
@@ -2652,6 +2812,10 @@ mod tests {
                 .unwrap_err();
             assert!(!err.is_fail_stop(), "dummy quarantine should prevent fail-stop: {err:?}");
             assert!(
+                matches!(err, ElasticVmmError::NativeStepFailed { op: "lend", .. }),
+                "expected NativeStepFailed(lend), got {err:?}"
+            );
+            assert!(
                 !err.quarantined_slabs().is_empty(),
                 "rollback failure at {rb_step:?} must surface quarantined slabs in typed error"
             );
@@ -2696,6 +2860,10 @@ mod tests {
                 )
                 .unwrap_err();
             assert!(!err.is_fail_stop());
+            assert!(
+                matches!(err, ElasticVmmError::NativeStepFailed { op: "reclaim", .. }),
+                "expected NativeStepFailed(reclaim), got {err:?}"
+            );
             assert!(err.quarantined_slabs().is_empty());
             for &id in &slabs {
                 assert_eq!(pool.slab_state(id)?, SlabState::SidecarRw);
@@ -2731,6 +2899,10 @@ mod tests {
                 )
                 .unwrap_err();
             assert!(!err.is_fail_stop());
+            assert!(
+                matches!(err, ElasticVmmError::NativeStepFailed { op: "reclaim", .. }),
+                "expected NativeStepFailed(reclaim), got {err:?}"
+            );
             assert_eq!(err.quarantined_slabs(), &slabs);
             for &id in &slabs {
                 assert_eq!(pool.slab_state(id)?, SlabState::QuarantinedDummyRo);

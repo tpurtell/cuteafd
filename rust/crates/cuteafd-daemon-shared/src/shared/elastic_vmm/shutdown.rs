@@ -204,8 +204,9 @@ where
 
     // Step 5: Destroy ElasticVmmPool ONLY when zero wedged threads remain live, primary streams
     // synced cleanly, zero slots are Faulted, zero slabs are quarantined, and primary has not
-    // fail-stopped (otherwise leave pool cleanup to process exit so bounded shutdown never hangs
-    // in cudaDeviceSynchronize() and quarantined slabs stay untouched).
+    // fail-stopped. Otherwise explicitly disarm (`abandon_pool()`) the driver so dropping the
+    // coordinator later never runs `cuteafd_elastic_vmm_destroy` / `cudaDeviceSynchronize()`,
+    // leaving GPU cleanup safely to OS process exit.
     let any_faulted = coordinator.slot_ids().into_iter().any(|id| {
         matches!(
             coordinator.sidecar_state(id),
@@ -222,6 +223,7 @@ where
     {
         coordinator.driver_mut().destroy_pool().is_ok()
     } else {
+        coordinator.driver_mut().abandon_pool();
         false
     };
 
