@@ -170,8 +170,21 @@ their config, never by their name. What differs:
   the page cache keeps as many of them as host memory allows. Keep the package on a fast local disk.
 - **Reasoning effort:** the chat template knows `no_think` and `high`, not `max`.
 
-`wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw` is not published yet, and its speed and quality are not measured yet. Build
-and start it as described [above](#fitq-20-package), without the second checkpoint, with one of these configs:
+[`wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw`](https://huggingface.co/wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw) is the published FITQ 2.0 package,
+209.88 GB in all. The example configs pin its `main` at `7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779`. It needs CuteAFD newer
+than v9.0.0 and is tested on 1 RTX PRO 6000 without Sparks, text only, with room for 1.21 million tokens of KV cache
+beside the drafter. Two RTX, Sparks and image input are not tested yet. On text that the model wrote itself, its mean KL
+from the BF16 original is 0.0058 in decode and in prefill; the [model card](https://huggingface.co/wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw)
+has the conditions and the results on other text.
+
+In `main`, the experts of layers 1 to 3 have 2 bits. The branch
+[`fitq-allocation`](https://huggingface.co/wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw/tree/fitq-allocation) has the 0.5 to
+1.75 bits that FITQ chose for them. It is 1.43 GB smaller, which leaves room for 1.38 million tokens instead of 1.21 on
+one card. In return it is further from the original on plain text without the chat format, though `main` does not predict
+the real text measurably better, and on answers the two are practically equal. To use it, set `MODEL_REVISION` to the
+branch's commit. Speed is measured on `fitq-allocation` only; the model card has the first figures.
+
+Build and start it as described [above](#fitq-20-package), without the second checkpoint, with one of these configs:
 
 | Layout | Starting config |
 |---|---|
