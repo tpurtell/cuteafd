@@ -16,6 +16,26 @@ static PLAIN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A(?:\\[dw./+*?()\[\]{}|$^-]|\[-?(?:[A-Za-z0-9]-[A-Za-z0-9]|\\[dw./+-]|[\w .:/@,;%#+])+-?\]|[\w :/@,;%#+*?{}()|^$-])*\z").unwrap()
 });
 
+/// Every value `schema` admits, if it lists them (as TypeScript's unions do).
+fn listed(schema: &Value) -> Option<Vec<Value>> {
+    if let Some(value) = schema.get("const") { return Some(vec![value.clone()]); }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) { return Some(values.clone()); }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("null") => return Some(vec![Value::Null]),
+        Some("boolean") => return Some(vec![json!(true), json!(false)]),
+        _ => {}
+    }
+    let branches = schema.get("anyOf").or_else(|| schema.get("oneOf"))?.as_array()?;
+    Some(branches.iter().map(listed).collect::<Option<Vec<_>>>()?.concat())
+}
+
+/// Whether `schema` admits every string.
+fn any_string(schema: &Value) -> bool {
+    if let Some(branches) = schema.get("anyOf").and_then(Value::as_array) { return branches.iter().any(any_string); }
+    schema_kinds(schema, schema, 0).is_none_or(|kinds| kinds.contains("string"))
+        && !["enum", "const", "pattern", "minLength", "maxLength"].iter().any(|key| schema.get(*key).is_some())
+}
+
 /// The content between a parameter's tags.
 fn value(schema: &Value) -> Value {
     let as_json = json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":schema});
@@ -24,9 +44,7 @@ fn value(schema: &Value) -> Value {
     if !admits("string") {
         return as_json;
     }
-    let members = schema.get("const").map(std::slice::from_ref)
-        .or_else(|| schema.get("enum").and_then(Value::as_array).map(Vec::as_slice));
-    if let Some(members) = members {
+    if let Some(members) = listed(schema) {
         let raw = |member: &Value| {
             let text = match member {
                 Value::String(text) if text.contains(PARAMETER_END) || text.ends_with('\r') => return None,
@@ -63,15 +81,19 @@ fn value(schema: &Value) -> Value {
             None => json!({"type":"sequence", "elements":[
                 {"type":"regex", "pattern":format!("[^\"\\n][^\\n]{{{0},{0}}}", shortest - 1)}, text]}),
         };
-        return json!({"type":"or", "elements":[raw, as_json]});
+        let mut elements = vec![raw, as_json];
+        if shortest == 0 { elements.push(json!({"type":"const_string", "value":""})); }
+        return json!({"type":"or", "elements":elements});
+    }
+    if !any_string(schema) {
+        return as_json;
     }
     if only_text {
         return text;
     }
-    if schema.get("anyOf").and_then(Value::as_array).is_some_and(|branches| branches.iter().any(|branch| {
-        schema_kinds(branch, branch, 0).is_none_or(|kinds| kinds.contains("string"))
-            && ["anyOf", "enum", "const", "pattern", "minLength", "maxLength"].iter().any(|key| branch.get(*key).is_some())
-    })) {
+    // Raw `false` would be read as a boolean although only `true` is listed.
+    let words = schema.get("anyOf").and_then(Value::as_array).map(|branches| branches.iter().filter_map(listed).flatten().collect::<Vec<_>>());
+    if words.is_some_and(|words| words.contains(&json!(true)) != words.contains(&json!(false))) {
         return as_json;
     }
     // Raw text must not start like a value of another admitted kind.
@@ -118,6 +140,7 @@ fn check_property(schema: &Value) -> Result<()> {
                 | "minItems"
                 | "maxItems"
                 | "anyOf"
+                | "oneOf"
         )),
         "unsupported Qwen4 property schema"
     );
@@ -127,11 +150,19 @@ fn check_property(schema: &Value) -> Result<()> {
             "pattern outside regular-expression subset"
         );
     }
-    if let Some(branches) = obj.get("anyOf").and_then(Value::as_array) {
+    if obj.contains_key("oneOf") {
+        // The grammar takes any branch, which is the same if no two share a value.
+        let values = listed(schema).ok_or_else(|| anyhow::anyhow!("oneOf without listed values"))?;
         ensure!(
-            obj.keys().all(|k| matches!(
+            values.iter().enumerate().all(|(at, value)| !values[..at].contains(value)),
+            "oneOf with overlapping branches"
+        );
+    }
+    if let Some(branches) = obj.get("anyOf").or_else(|| obj.get("oneOf")).and_then(Value::as_array) {
+        ensure!(
+            obj.contains_key("anyOf") != obj.contains_key("oneOf") && obj.keys().all(|k| matches!(
                 k.as_str(),
-                "anyOf" | "title" | "description" | "default" | "examples" | "$comment"
+                "anyOf" | "oneOf" | "title" | "description" | "default" | "examples" | "$comment"
             )),
             "combined anyOf assertions"
         );

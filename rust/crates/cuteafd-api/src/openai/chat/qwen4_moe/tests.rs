@@ -107,3 +107,23 @@ fn official_qwen4_moe_ids() {
     failures.sort_unstable();
     assert_eq!(failures, ["conflicting-off", "conflicting-on", "invalid-medium"]);
 }
+
+#[test]
+fn unions_of_constants_are_not_free_text() {
+    let format = |schema: Value| {
+        let built = grammar::function("f", &json!({"type":"object", "properties":{"k":schema}, "required":["k"]})).unwrap();
+        (built.constrained, built.format.to_string())
+    };
+    let colors = json!([{"const":"red"}, {"type":"string", "const":"blue"}]);
+    for schema in [json!({"anyOf":colors}), json!({"oneOf":colors})] {
+        let (constrained, format) = format(schema);
+        assert!(constrained && format.contains("\"red\"") && format.contains("\"blue\"") && !format.contains("any_text"), "{format}");
+    }
+    // Raw `false` would be read as a boolean the schema does not admit.
+    let (constrained, text) = format(json!({"anyOf":[{"type":"string"}, {"const":true}]}));
+    assert!(constrained && !text.contains("any_text"), "{text}");
+    // Any text, whatever else is listed, stays without quotes.
+    assert!(format(json!({"anyOf":[{"type":"string"}, {"const":"auto"}]})).1.contains("any_text"));
+    // Two branches share a value: not a schema this grammar can enforce.
+    assert!(!format(json!({"oneOf":[{"const":"a"}, {"enum":["a", "b"]}]})).0);
+}
