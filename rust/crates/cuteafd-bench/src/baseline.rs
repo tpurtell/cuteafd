@@ -23,8 +23,6 @@ const DECODE_TOKENS: u64 = 320;
 const SWEEP_TOKENS: u64 = 160;
 /// Output limit of the template check's replies.
 const REPLY_TOKENS: u64 = 2048;
-/// Most tokens a template puts around an answer's reasoning.
-const REASONING_MARKERS: usize = 8;
 /// The prefill case's prompt length.
 const PREFILL_TOKENS: u64 = crate::prefill::CARD_TOKENS;
 
@@ -991,6 +989,41 @@ enum Returned {
     Cut,
     /// With other tokens.
     Changed,
+    /// Differently, and nothing tells whether only the reasoning is missing.
+    Unjudged,
+}
+
+/// Where a reply's tokens hold the reasoning and the visible answer.
+#[derive(Debug)]
+struct Parts {
+    reasoning: std::ops::Range<usize>,
+    answer: std::ops::Range<usize>,
+    /// Of the tokens before the answer: whether it is a marker of the tokenizer (an added token) or white space.
+    markers: Vec<bool>,
+}
+
+impl Parts {
+    /// Both texts as the server parsed them, found from the end in what the tokens decode to.
+    fn find(reply: &[u32], reasoning: &str, answer: &str, decode: impl Fn(&[u32]) -> Result<String>,
+        added: impl Fn(u32, &str) -> bool) -> Result<Self> {
+        let find = |name: &str, text: &str, limit: usize| {
+            let text = text.trim();
+            anyhow::ensure!(!text.is_empty(), "the reply has no {name}");
+            let holds = |start: usize, end: usize| anyhow::Ok(decode(&reply[start..end])?.trim_start().starts_with(text));
+            for start in (0..limit).rev() {
+                if !holds(start, limit)? { continue; }
+                for end in start + 1..limit { if holds(start, end)? { return Ok(start..end); } }
+                return Ok(start..limit);
+            }
+            anyhow::bail!("the reply's tokens do not show where its {name} is")
+        };
+        let answer = find("answer", answer, reply.len())?;
+        let markers = reply[..answer.start].iter().map(|&id| {
+            let text = decode(&[id])?;
+            Ok(text.trim().is_empty() || added(id, &text))
+        }).collect::<Result<_>>()?;
+        Ok(Self { reasoning: find("reasoning", reasoning, answer.start)?, answer, markers })
+    }
 }
 
 /// A reply and the next prompt, which repeats it.
@@ -1006,34 +1039,48 @@ struct RoundTrip {
     /// The ids from the first difference on.
     wrote: Vec<u32>,
     rendered: Vec<u32>,
+    /// Why a difference is not judged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unjudged: Option<String>,
 }
 
 impl RoundTrip {
     /// The last token of a reply is never run, so no cache holds it, and a template may end the turn
-    /// with another one. `reasoning` counts the reasoning tokens a template may leave out.
-    fn judge(first: &ProbeRecord, next: &ProbeRecord, cut: bool, caching: bool, reasoning: usize) -> Self {
+    /// with another one. `parts` is set for a reply whose reasoning a template may leave out.
+    fn judge(first: &ProbeRecord, next: &ProbeRecord, cut: bool, caching: bool, parts: Option<Result<Parts>>) -> Self {
         let common = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
         let (prompt, reply) = (&first.prompt_ids[..], &first.generated[..]);
         let prompt_same = common(prompt, &next.prompt_ids);
         let reply_same = common(reply, &next.prompt_ids[prompt_same..]);
-        // Without the reasoning the next prompt goes on with the rest of the reply, markers around it aside.
+        // All of the reasoning may be missing, and the markers around it, but nothing of the visible answer.
         let turn = [prompt, reply].concat();
         let from = common(&turn, &next.prompt_ids);
-        let unreasoned = reasoning > 0 && (from + 1..=from + reasoning + REASONING_MARKERS).take_while(|at| at + 1 < turn.len())
-            .any(|at| next.prompt_ids[from..].starts_with(&turn[at..turn.len() - 1]));
+        let unreasoned = parts.and_then(|parts| parts.map(|Parts { reasoning, answer, markers }| {
+            if from > prompt.len() + reasoning.start { return None; }
+            let end = answer.end.max(reply.len() - 1);
+            let at = (reasoning.end..=answer.start).find(|&at| next.prompt_ids[from..].starts_with(&reply[at..end]))?;
+            Some((from.saturating_sub(prompt.len())..reasoning.start).chain(reasoning.end..at).all(|i| markers[i]))
+        }).transpose());
+        let unjudged = match &unreasoned {
+            Some(Err(error)) => Some(format!("{error:#}")),
+            Some(Ok(false)) => Some("more than the reasoning and known markers is missing before the answer".into()),
+            _ => None,
+        };
         let returned = if reply_same > 0 && reply_same + 1 >= reply.len() {
             if prompt_same < prompt.len() { Returned::Reopened }
             else if caching && next.cached_tokens + 1 < prompt.len() + reply.len() { Returned::Uncached }
             else { Returned::Same }
-        } else if unreasoned {
+        } else if matches!(unreasoned, Some(Ok(true))) {
             if caching && from >= prompt.len() && next.cached_tokens + 1 < prompt.len() { Returned::Uncached }
             else { Returned::Unreasoned }
-        } else if cut && (prompt_same == prompt.len() || reply_same > 0) { Returned::Cut } else { Returned::Changed };
+        } else if cut && (prompt_same == prompt.len() || reply_same > 0) { Returned::Cut }
+        else if unjudged.is_some() { Returned::Unjudged } else { Returned::Changed };
         let ids = |ids: &[u32], from: usize| ids[from..].iter().take(4).copied().collect();
         Self { returned, prompt_tokens: prompt.len(), reply_tokens: reply.len(), prompt_same, reply_same,
             cached_tokens: next.cached_tokens,
             wrote: if prompt_same < prompt.len() && reply_same == 0 { ids(prompt, prompt_same) } else { ids(reply, reply_same) },
-            rendered: ids(&next.prompt_ids, prompt_same + reply_same) }
+            rendered: ids(&next.prompt_ids, prompt_same + reply_same),
+            unjudged: unjudged.filter(|_| returned == Returned::Unjudged) }
     }
 
     fn describe(&self) -> String {
@@ -1051,6 +1098,7 @@ impl RoundTrip {
             Returned::Unreasoned => format!("identical, but the template leaves out earlier reasoning ({cached})"),
             Returned::Uncached => format!("identical, but NOT FROM THE CACHE ({cached})"),
             Returned::Cut => format!("cut at the token limit, {differs}: not judged ({cached})"),
+            Returned::Unjudged => format!("not judged, {}: {differs} ({cached})", self.unjudged.as_deref().unwrap_or("?")),
             Returned::Changed => format!("OTHER TOKENS: {differs}, wrote {:?}, rendered {:?} ({cached})",
                 self.wrote, self.rendered),
         }
@@ -1071,8 +1119,13 @@ fn round_trip(run: &Run<'_>, mut body: Value, first: &Chat, after: Vec<Value>) -
     let caching = run.setting("prefix-cache-entries") != Some("0");
     let cut = first.timing.finish_reason.as_deref() == Some("length");
     // Every template keeps the reasoning of a turn that is still calling tools.
-    let reasoning = if first.tool_calls.is_empty() { first.timing.reasoning_tokens as usize } else { 0 };
-    Ok(Some(RoundTrip::judge(written, next, cut, caching, reasoning)))
+    let parts = (first.tool_calls.is_empty() && !first.reasoning.trim().is_empty()).then(|| {
+        let snapshot = run.info.configuration.snapshot.as_deref().context("the server names no snapshot to read its tokenizer from")?;
+        let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot.as_ref()).context("no tokenizer to find the answer with")?;
+        Parts::find(&written.generated, &first.reasoning, &first.content, |ids| Ok(tokenizer.decode_ids(ids, false)?.text),
+            |id, text| tokenizer.added_token_ids(&[text]).contains(&id))
+    });
+    Ok(Some(RoundTrip::judge(written, next, cut, caching, parts)))
 }
 
 /// A tool call after reasoning, and an answer in paragraphs, must come back in the next prompt with
@@ -1142,7 +1195,7 @@ fn template(run: &mut Run<'_>, check: &mut Check) -> Result<()> {
     }
     let any = |wanted: &[Returned]| trips.iter().flat_map(|(_, trip)| trip).any(|trip| wanted.contains(&trip.returned));
     check.status = if any(&[Returned::Changed, Returned::Uncached]) { CheckStatus::Fail }
-        else if !thought || any(&[Returned::Cut]) || trips.iter().any(|(_, trip)| trip.is_none()) { CheckStatus::Info }
+        else if !thought || any(&[Returned::Cut, Returned::Unjudged]) || trips.iter().any(|(_, trip)| trip.is_none()) { CheckStatus::Info }
         else { CheckStatus::Pass };
     check.summary = summary;
     Ok(())
@@ -1845,6 +1898,8 @@ mod tests {
         CutCall,
         /// The template leaves the opening of a new answer out of earlier ones.
         Reopened,
+        /// The template leaves out the reasoning of an earlier answer without a tool call.
+        Unreasoned,
         /// The cache keeps nothing.
         Uncached,
     }
@@ -1870,7 +1925,7 @@ mod tests {
         for message in body["messages"].as_array().unwrap() {
             let text = |key: &str| message[key].as_str().unwrap_or("").to_string();
             if message["role"] == "assistant" && script != Script::Reopened { ids.extend(OPEN); }
-            ids.extend(tokens(&text("reasoning_content")));
+            if script != Script::Unreasoned || message.get("tool_calls").is_some() { ids.extend(tokens(&text("reasoning_content"))); }
             ids.extend(tokens(&text("content")));
             if let Some(call) = message["tool_calls"].get(0) { ids.extend(tokens(call["function"]["arguments"].as_str().unwrap())); }
             ids.push(END);
@@ -1922,7 +1977,9 @@ mod tests {
                         _ => {}
                     }
                     if script != Script::CutCall { reply.push(END); }
-                    (json!({"content": text}), if script == Script::CutCall { "length" } else { "stop" }, reply)
+                    if script == Script::Unreasoned { reply.splice(..0, tokens("Cold.")); }
+                    let reasoning = if script == Script::Unreasoned { "Cold." } else { "" };
+                    (json!({"reasoning_content": reasoning, "content": text}), if script == Script::CutCall { "length" } else { "stop" }, reply)
                 };
                 let cached = if script == Script::Uncached { 0 } else {
                     written.iter().zip(&prompt).take_while(|(a, b)| a == b).count().min(written.len().saturating_sub(1))
@@ -1979,27 +2036,79 @@ mod tests {
         assert_eq!(check.metrics["tool_call"]["returned"], "same");
     }
 
+    /// Small ids as words, two of them as the markers of the reasoning.
+    fn words(ids: &[u32]) -> Result<String> {
+        Ok(ids.iter().map(|id| match *id { 302 => "<think>".into(), 303 => "</think>".into(), 304 => "\n\n".into(),
+            END => "<end>".into(), id => format!("w{id} ") }).collect())
+    }
+
+    fn parts(reply: &[u32], reasoning: &str, answer: &str) -> Result<Parts> {
+        Parts::find(reply, reasoning, answer, words, |id, _| [302, 303, END].contains(&id))
+    }
+
     #[test]
-    fn template_expects_no_reasoning_a_template_leaves_out() {
+    fn template_accepts_missing_reasoning_but_no_missing_answer() {
         let record = |prompt_ids: &[u32], generated: &[u32], cached_tokens: usize| ProbeRecord { prompt_ids: prompt_ids.into(),
             generated: generated.into(), cached_tokens, ..ProbeRecord::default() };
-        let (think, close) = (302, 303);
-        // Reasoning 7 8 9, then the answer 20 to 23.
-        let first = record(&[1, 2, think], &[7, 8, 9, close, 20, 21, 22, 23, END], 0);
-        for (next, cached, reasoning, returned) in [
-            // The template closes the block at once, writes the close alone (V4.1), or writes neither marker (Qwen3.5).
-            (&[1, 2, think, close, 20, 21, 22, 23, END, 5][..], 3, 3, Returned::Unreasoned),
-            (&[1, 2, close, 20, 21, 22, 23, END, 5], 0, 3, Returned::Unreasoned),
-            (&[1, 2, 20, 21, 22, 23, END, 5], 0, 3, Returned::Unreasoned),
+        let (think, close, gap) = (302, 303, 304);
+        // The reasoning 7 8 9, then the answer 20 to 23; the prompt has three tokens.
+        let first = record(&[1, 2, think], &[7, 8, 9, close, gap, 20, 21, 22, 23, END], 0);
+        let found = parts(&first.generated, "w7 w8 w9", "w20 w21 w22 w23").unwrap();
+        assert_eq!((found.reasoning, found.answer), (0..3, 5..9));
+        use Returned::{Changed, Uncached, Unreasoned};
+        for (next, cached, returned) in [
+            // The template closes the block at once, writes the close alone (V4.1), or neither marker (Qwen3.5).
+            (&[1, 2, think, close, gap, 20, 21, 22, 23, END, 5][..], 3, Unreasoned),
+            (&[1, 2, close, gap, 20, 21, 22, 23, END, 5], 0, Unreasoned),
+            (&[1, 2, 20, 21, 22, 23, END, 5], 0, Unreasoned),
             // The prompt before the reasoning is still expected from the cache.
-            (&[1, 2, think, close, 20, 21, 22, 23, END, 5], 0, 3, Returned::Uncached),
-            // Another split of the answer, and reasoning lost where the template keeps it.
-            (&[1, 2, think, close, 20, 30, 23, END, 5], 3, 3, Returned::Changed),
-            (&[1, 2, think, close, 20, 21, 22, 23, END, 5], 3, 0, Returned::Changed),
+            (&[1, 2, think, close, gap, 20, 21, 22, 23, END, 5], 0, Uncached),
+            // Answer tokens lost at its start, in its middle and at its end, or split differently.
+            (&[1, 2, think, 21, 22, 23, END, 5], 3, Changed),
+            (&[1, 2, think, close, gap, 21, 22, 23, END, 5], 3, Changed),
+            (&[1, 2, think, close, gap, 20, 22, 23, END, 5], 3, Changed),
+            (&[1, 2, think, close, gap, 20, 21, 22, END, 5], 3, Changed),
+            (&[1, 2, think, close, gap, 20, 30, 23, END, 5], 3, Changed),
+            // Only a part of the reasoning is missing.
+            (&[1, 2, think, 7, close, gap, 20, 21, 22, 23, END, 5], 3, Changed),
+            (&[1, 2, think, 9, close, gap, 20, 21, 22, 23, END, 5], 3, Changed),
         ] {
-            let trip = RoundTrip::judge(&first, &record(next, &[120], cached), false, true, reasoning);
+            let trip = RoundTrip::judge(&first, &record(next, &[120], cached), false, true,
+                Some(parts(&first.generated, "w7 w8 w9", "w20 w21 w22 w23")));
             assert_eq!(trip.returned, returned, "{next:?}: {}", trip.describe());
         }
+        // One token of reasoning and no marker: the answer's first token is no marker either.
+        let first = record(&[1, 2, 3], &[7, 20, 21, END], 0);
+        for (next, returned) in [(&[1, 2, 3, 21, END, 5][..], Changed), (&[1, 2, 3, 20, 21, END, 5], Unreasoned)] {
+            let parts = parts(&first.generated, "w7", "w20 w21");
+            let trip = RoundTrip::judge(&first, &record(next, &[120], 3), false, true, Some(parts));
+            assert_eq!(trip.returned, returned, "{next:?}: {}", trip.describe());
+        }
+        // An answer that stops at the token limit is all needed, its last token too.
+        let first = record(&[1, 2, 3], &[7, close, 20, 21, 22], 0);
+        for (next, returned) in [(&[1, 2, 3, close, 20, 21, 22, END, 5][..], Unreasoned), (&[1, 2, 3, close, 20, 21, END, 5], Returned::Cut)] {
+            let parts = parts(&first.generated, "w7", "w20 w21 w22");
+            let trip = RoundTrip::judge(&first, &record(next, &[120], 3), true, true, Some(parts));
+            assert_eq!(trip.returned, returned, "{next:?}: {}", trip.describe());
+        }
+    }
+
+    #[test]
+    fn template_does_not_judge_an_answer_it_cannot_find() {
+        let record = |prompt_ids: &[u32], generated: &[u32]| ProbeRecord { prompt_ids: prompt_ids.into(),
+            generated: generated.into(), cached_tokens: 3, ..ProbeRecord::default() };
+        let first = record(&[1, 2, 3], &[7, 303, 20, 21, END]);
+        // The server's answer is not in the tokens, or lacks the first word (20), which is no marker.
+        for (answer, next, reason) in [("another text", &[1, 2, 3, 20, 21, END, 5][..], "the reply's tokens do not show where its answer is"),
+            ("w21", &[1, 2, 3, 21, END, 5], "more than the reasoning and known markers is missing before the answer")] {
+            let trip = RoundTrip::judge(&first, &record(next, &[120]), false, true, Some(parts(&first.generated, "w7", answer)));
+            assert_eq!(trip.returned, Returned::Unjudged);
+            assert!(trip.describe().starts_with(&format!("not judged, {reason}")), "{}", trip.describe());
+        }
+        // Without a snapshot to read the tokenizer from, the whole check gives no verdict either.
+        let (check, _) = scripted_template(Script::Unreasoned, "hy4_flash");
+        assert_eq!((check.status, &check.metrics["paragraphs"]["returned"]), (CheckStatus::Info, &json!("unjudged")), "{}", check.summary);
+        assert!(check.summary.contains("not judged, the server names no snapshot"), "{}", check.summary);
     }
 
     #[test]
