@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import sys
@@ -11,9 +11,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "python/reference"))
 import layer_major
+from families import hy4_common
 from families.hy4_flash import model, sources
 
 REL_LIMIT = 1e-4
+# Two experts whose scores (0 to 1) differ by less than this are tied: rounding alone picks the winner.
+TIED_SCORES = 1e-6
 
 
 def expected_source_identity(_runtime=None, *, revision=sources.REVISION):
@@ -188,8 +191,6 @@ class Family:
         return nullcontext()
 
     def official_geometry(self):
-        from contextlib import contextmanager
-
         @contextmanager
         def select():
             self.official_mode = True
@@ -313,6 +314,33 @@ def rel_l2(actual, expected):
     return float((actual - expected).norm() / expected.norm().clamp_min(1e-30))
 
 
+@contextmanager
+def official_ties(module, ties):
+    """While the independent stream runs, resolve ties for the last expert place as the official router did.
+
+    Appends the score gap of every tie to `ties`. Any other difference in the chosen experts stays and fails parity.
+    """
+    import torch
+    own = model.routing
+    chosen = module["official_experts"]
+
+    def routing(x, w, c):
+        ids, probs = own(x, w, c)
+        scores, choice = hy4_common.routing_scores(x, w, c)
+        gap = choice.gather(1, ids).amin(-1) - choice.gather(1, chosen).amin(-1)
+        tied = (ids.sort(-1).values != chosen.sort(-1).values).any(-1) & (gap < TIED_SCORES)
+        ties.extend(gap[tied].tolist())
+        follow = torch.full_like(choice, -torch.inf).scatter(1, chosen, choice.gather(1, chosen))
+        other_ids, other_probs = hy4_common.native_routes(scores, follow, c)
+        return torch.where(tied[:, None], other_ids, ids), torch.where(tied[:, None], other_probs, probs)
+
+    model.routing = routing
+    try:
+        yield
+    finally:
+        model.routing = own
+
+
 def preflight(family, snapshot, out):
     """Compare independent streams end-to-end, and each layer on captured oracle inputs."""
     import torch
@@ -335,15 +363,21 @@ def preflight(family, snapshot, out):
     for index in range(family.layers):
         family.begin_layer_memory()
         module = family.load_layer(index)
-        local = []
+        local, ties = [], []
+        routed = family.config.mlp_layer_types[index] != "dense"
+        if routed:
+            family.official_layer(module, index).mlp.gate.register_forward_hook(
+                lambda _gate, _args, out: module.update(official_experts=out[2]))
         for j, ids in enumerate(tokens):
             golden_input = native[j]
             native[j] = family.official_forward(module, index, golden_input, ids)
-            same = model.layer_forward(golden_input[0], ids, module["weights"], family.config, index).unsqueeze(0)
+            with official_ties(module, ties) if routed else nullcontext():
+                same = model.layer_forward(golden_input[0], ids, module["weights"], family.config, index).unsqueeze(0)
+                adapted[j] = model.layer_forward(adapted[j][0], ids, module["weights"], family.config, index).unsqueeze(0)
             local.append(rel_l2(same, native[j]))
-            adapted[j] = model.layer_forward(adapted[j][0], ids, module["weights"], family.config, index).unsqueeze(0)
         evidence = {"layer": index, "same_input_relative_l2": local,
-                    "trajectory_relative_l2": [rel_l2(a, n) for a, n in zip(adapted, native)]}
+                    "trajectory_relative_l2": [rel_l2(a, n) for a, n in zip(adapted, native)],
+                    "expert_tie_score_gaps": ties}
         if index == 0:
             g = family.official_forward(module, index, long_hidden, long_tokens)
             h = model.layer_forward(long_hidden[0], long_tokens, module["weights"], family.config, index).unsqueeze(0)
@@ -365,7 +399,7 @@ def preflight(family, snapshot, out):
                 layer_major.atomic_json(out, {"passed": False, "relative_l2_max": REL_LIMIT, "layers": checks,
                                               "truncated_logit_relative_l2": truncated})
                 raise ValueError(f"Hy4 upstream truncated forward fails F32 parity: {truncated}")
-        print(f"Hy4 preflight layer {index + 1}/{family.layers}: {max(local):.3e}", flush=True)
+        print(f"Hy4 preflight layer {index + 1}/{family.layers}: {max(local):.3e}, {len(ties)} expert ties", flush=True)
     family.load_final()
     full = [rel_l2(family.final(a[0]).to(family.device), family.official_final(n[0])) for a, n in zip(adapted, native)]
     family.release_final()
