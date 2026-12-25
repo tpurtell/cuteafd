@@ -5,7 +5,7 @@ use crate::report::Report;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Busy wait timeout installed on every `bench.sqlite` connection (matches rusqlite's 5000 ms default).
 pub const BUSY_TIMEOUT_MS: u64 = 5000;
@@ -105,11 +105,27 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        // journal_mode=WAL cannot run inside an explicit transaction; apply it first
-        // while busy_timeout serializes concurrent startups, then serialize DDL checks
-        // and ALTER TABLE additions under BEGIN IMMEDIATE so concurrent openers cannot
-        // race on duplicate column additions.
-        self.connection.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // journal_mode=WAL cannot run inside an explicit transaction and can return
+        // SQLITE_BUSY immediately (bypassing busy_timeout) when concurrent openers race
+        // on a lock upgrade from a fresh or rollback-journal DB; retry with short backoff
+        // bounded by BUSY_TIMEOUT_MS, then serialize DDL checks and ALTER TABLE additions
+        // under BEGIN IMMEDIATE so concurrent openers cannot race on duplicate columns.
+        let wal_deadline = Instant::now() + Duration::from_millis(BUSY_TIMEOUT_MS);
+        let mut backoff_ms = 10u64;
+        loop {
+            match self.connection.execute_batch("PRAGMA journal_mode=WAL;") {
+                Ok(()) => break,
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if matches!(err.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                        && Instant::now() < wal_deadline =>
+                {
+                    let remaining = wal_deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(Duration::from_millis(backoff_ms).min(remaining));
+                    backoff_ms = (backoff_ms * 2).min(50);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
         self.connection.execute_batch("BEGIN IMMEDIATE;")?;
         let result = (|| -> Result<()> {
             self.connection.execute_batch(
@@ -506,5 +522,22 @@ mod tests {
             h.join().unwrap().unwrap();
         }
         assert_eq!(Store::open(legacy.path()).unwrap().list(20).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn open_retries_wal_pragma_on_sqlite_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bench.sqlite");
+        let blocker = Connection::open(&db_path).unwrap();
+        blocker.execute_batch("CREATE TABLE IF NOT EXISTS keep (id INTEGER PRIMARY KEY); BEGIN EXCLUSIVE;").unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            blocker.execute_batch("COMMIT;").unwrap();
+        });
+        let store = Store::open(dir.path()).unwrap();
+        releaser.join().unwrap();
+        assert_eq!(store.busy_timeout_ms().unwrap(), 5000);
+        let mode: String = store.connection.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
     }
 }

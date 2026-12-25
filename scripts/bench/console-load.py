@@ -127,15 +127,29 @@ def worker(index, args, stop, counts, lock):
         time.sleep(rng.uniform(0, args.pause))
 
 
+def _default_base_url(fallback: str = "http://127.0.0.1:8000") -> str:
+    import pathlib
+    import sys
+    hw_dir = next((p / "hw" for p in pathlib.Path(__file__).resolve().parents if (p / "hw" / "peerswarm_resource.py").is_file()), None)
+    if hw_dir is not None:
+        if str(hw_dir) not in sys.path:
+            sys.path.insert(0, str(hw_dir))
+        import peerswarm_resource
+        return peerswarm_resource.resolve_managed_base_url(default=fallback)
+    return fallback
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--url", default="http://127.0.0.1:8000")
+    parser.add_argument("--url", default=None)
     parser.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash")
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--minutes", type=float, default=10)
     parser.add_argument("--stagger", type=float, default=2.0, help="seconds between worker starts")
     parser.add_argument("--pause", type=float, default=2.0, help="max idle seconds between a worker's requests")
     args = parser.parse_args()
+    if args.url is None:
+        args.url = _default_base_url()
     stop, lock, counts = threading.Event(), threading.Lock(), {}
     threads = [threading.Thread(target=worker, args=(i, args, stop, counts, lock), daemon=True) for i in range(args.workers)]
     for thread in threads:

@@ -303,10 +303,21 @@ def torture(args, reference: list[list[dict]] | None, send=stream, get_stats=sta
     return dict(results=results, idle=idle, problems=problems, notes=notes)
 
 
+def _default_base_url(fallback: str = "http://127.0.0.1:8000") -> str:
+    import sys
+    hw_dir = next((p / "hw" for p in Path(__file__).resolve().parents if (p / "hw" / "peerswarm_resource.py").is_file()), None)
+    if hw_dir is not None:
+        if str(hw_dir) not in sys.path:
+            sys.path.insert(0, str(hw_dir))
+        import peerswarm_resource
+        return peerswarm_resource.resolve_managed_base_url(default=fallback)
+    return fallback
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=["reference", "check", "torture"])
-    parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--base-url", default=None)
     parser.add_argument("--model", default="default")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
@@ -324,6 +335,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cancel-min-s", type=float, default=0.02, help="prefill cancellations: earliest hang-up")
     parser.add_argument("--cancel-max-s", type=float, default=0.6, help="prefill cancellations: latest hang-up")
     args = parser.parse_args(argv)
+    if args.base_url is None:
+        args.base_url = _default_base_url()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report: dict = dict(mode=args.mode, base_url=args.base_url, problems=[], notes=[])
     reference = json.loads(args.reference.read_text())["conversations"] if args.reference else None

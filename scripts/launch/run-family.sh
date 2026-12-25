@@ -826,7 +826,7 @@ local AUDIO requested_audio
 requested_audio="$(get AUDIO off)"
 [[ "$requested_audio" == off ]] || release_die "AUDIO=$requested_audio is unsupported for DeepSeek V4.1; use AUDIO=off"
 # The release loader validates every key (run.sh --set overrides are in $config).
-release_load_config "$config"
+release_load_config "$config" serve
 AUDIO=off
 release_memory_args memory_policy_args release_memory_variable
 release_memory_args plan_memory_args release_memory_variable GPU_MEMORY_CAP
@@ -996,10 +996,13 @@ expert_format=native
 model_is_nvfp4="$(jq -r '.quantization_config.moe_quant_algo // empty' "$hf_home/$snapshot_rel/config.json" 2>/dev/null || true)"
 [[ "$model_is_nvfp4" == "NVFP4" ]] && expert_format=nvfp4
 gpu_selection_mode="$RTX_GPUS"
-# A 32 GB card serves V4.1 alone unless COORDINATOR_GPUS names the pair.
-if [[ "$gpu_selection_mode" == auto && "$COORDINATOR_GPUS" != *,* ]] &&
+# A 32 GB card serves V4.1 alone unless the operator explicitly named a pair in COORDINATOR_GPUS.
+if [[ "$gpu_selection_mode" == auto && ( "$COORDINATOR_GPUS" != *,* || "${RELEASE_COORDINATOR_GPUS_EXPLICIT:-1}" == 0 ) ]] &&
   ((profile_cap <= 32 << 30)); then
   gpu_selection_mode=1
+  if ((RELEASE_MANAGED_LEASE)) && [[ "${RELEASE_COORDINATOR_GPUS_EXPLICIT:-0}" == 0 && "$COORDINATOR_GPUS" == *,* ]]; then
+    COORDINATOR_GPUS="${RELEASE_LEASE_GPUS[0]}"
+  fi
 fi
 compact_selection_args=()
 ((dry_run_total_capacity == 0)) || compact_selection_args+=(--total-capacity)
@@ -1414,6 +1417,9 @@ fi
 shared_api_state "$COORDINATOR_DOCKER_INFERENCE" "${INSTANCE:-default}"
 if ((restart)); then
   if [[ -z "${restart_stopped:-}" ]]; then
+    if ((restart_all && !RELEASE_MANAGED_LEASE)); then
+      RELEASE_UNMANAGED_ALL=1
+    fi
     release_stop_services "$coordinator" "$spark_prefix"
     ((restart_all == 0)) || release_stop_all_worker_containers
   fi
@@ -1435,24 +1441,30 @@ for i in "${spark_worker_ranks[@]}"; do
     release_die "${hosts[$i]}:$worker_port is already in use; stop the development worker first"
 done
 
+v41_started_coordinator=0
+v41_saved_identity=0
+v41_started_workers_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-v41-started-workers-XXXXXX")"
+wip_ephemeral_dirs+=("$v41_started_workers_dir")
 cleanup() {
-  cleanup_wip_ephemeral_dirs
-  docker rm -f "$coordinator" >/dev/null 2>&1 || true
+  if ((v41_started_coordinator)); then
+    docker rm -f "$coordinator" >/dev/null 2>&1 || true
+  fi
   for i in "${spark_worker_ranks[@]}"; do
-    if ((!RELEASE_MANAGED_LEASE)) || release_host_in_leased_sparks "${hosts[$i]}"; then
+    if [[ -f "$v41_started_workers_dir/${hosts[$i]}" ]] && { ((!RELEASE_MANAGED_LEASE)) || release_host_allowed_by_lease "${hosts[$i]}"; }; then
       release_ssh "${hosts[$i]}" "docker rm -f '${spark_prefix}-${hosts[$i]}-${EXPERT_PORT}' >/dev/null 2>&1 || true" || true
     fi
   done
-  release_clear_launch_identity "${INSTANCE:-}"
+  if ((v41_saved_identity)); then
+    release_clear_launch_identity "${INSTANCE:-}"
+  fi
+  cleanup_wip_ephemeral_dirs
 }
 trap cleanup EXIT
 trap 'cleanup; trap - INT; kill -INT $$' INT
 trap 'cleanup; trap - TERM; kill -TERM $$' TERM
-release_managed_docker_labels "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT"
+release_managed_docker_labels "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT" "$gpu_index_csv"
 v41_launched_sparks=()
 for i in "${spark_worker_ranks[@]}"; do v41_launched_sparks+=("${hosts[$i]}"); done
-release_save_launch_identity "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT" \
-  "$(IFS=,; echo "${v41_launched_sparks[*]}")" "$gpu_index_csv" deepseek_v41 "$RELEASE_CONFIG"
 
 # Workers bootstrap first; the coordinator selects exact owners over TCP.
 # Optional RDMA tuning values travel to both roles only when the operator sets
@@ -1584,6 +1596,10 @@ docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator" --restart no "$
   "${api_mount_args[@]}" -e "CUTEAFD_IMAGE=$COORDINATOR_DOCKER_INFERENCE" -v "$bench_dir:/run/cuteafd/bench" -v "$fidelity_cache:/run/cuteafd/fidelity" -e CUTEAFD_FIDELITY_CACHE=/run/cuteafd/fidelity \
   ${profile_wrapper_args[@]+"${profile_wrapper_args[@]}"} \
   "${namespace_mount_args[@]}" "$COORDINATOR_DOCKER_INFERENCE" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd "${graph_policy_args[@]}" "${args[@]}" >/dev/null
+v41_started_coordinator=1
+release_save_launch_identity "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT" \
+  "$(IFS=,; echo "${v41_launched_sparks[*]}")" "$gpu_index_csv" deepseek_v41 "$RELEASE_CONFIG"
+v41_saved_identity=1
 }
 deadline=$((SECONDS + ${CUTEAFD_RELEASE_READY_TIMEOUT_SECONDS:-900}))
 if [[ -n "${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:-}" ]]; then
@@ -1629,6 +1645,7 @@ for i in "${spark_worker_ranks[@]}"; do
   # PROFILE switches (absent unless set), the shared worker environment and a
   # PROFILE_SPARK rank's stop options; its profiler argv follows --profile-wrapper.
   release_profile_docker_args "${PROFILE:-}" "${PROFILE_DIR:-}" "$host" "${PROFILE_SPARK:-}"
+  release_managed_docker_labels "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT" "" "$host"
   remote_args+=(--profile-args ${RELEASE_MANAGED_LABELS[@]+"${RELEASE_MANAGED_LABELS[@]}"} ${RELEASE_PROFILE_ARGS[@]+"${RELEASE_PROFILE_ARGS[@]}"} "${shared_worker_env_args[@]}")
   release_profile_spark_wrapper "${PROFILE_SPARK:-}" "${PROFILE_SPARK_RANKS:-}" "${PROFILE_DIR:-}" "$host" "$i" "$SPARK_COUNT" \
     "${PROFILE_SPARK_NCU_KERNEL:-}" "${PROFILE_SPARK_NCU_COUNT:-}" "${PROFILE_SPARK_NCU_SET:-}" \
@@ -1639,7 +1656,8 @@ for i in "${spark_worker_ranks[@]}"; do
   # SPARK_MEMORY_CAP / SPARK_RESERVE: the worker's global memory flags, always
   # the last segment, behind their own sentinel.
   [[ -z "${spark_memory_args[*]-}" ]] || remote_args+=(--memory-args "${spark_memory_args[@]}")
-  release_ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); export -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args; HF_HOME=$(printf %q "$hf_home") CUTEAFD_SITE_HUB=$site_hub CUTEAFD_NAMESPACE_ROOT=$(printf %q "$namespace_root") CUTEAFD_REMOTE_CACHE_ROOT=$(release_remote_cache_root) bash -s -- $(printf '%q ' "${remote_args[@]}")" <<'REMOTE' &
+  (
+    release_ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); export -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args; HF_HOME=$(printf %q "$hf_home") CUTEAFD_SITE_HUB=$site_hub CUTEAFD_NAMESPACE_ROOT=$(printf %q "$namespace_root") CUTEAFD_REMOTE_CACHE_ROOT=$(release_remote_cache_root) bash -s -- $(printf '%q ' "${remote_args[@]}")" <<'REMOTE'
 set -euo pipefail
 namespace_root="${CUTEAFD_NAMESPACE_ROOT:-/mnt/sparknest}"
 image="$1"; name="$2"; rank="$3"; budget="$4"; port="$5"; snapshot_rel="$6"; fingerprint="$7"; world="$8"
@@ -1706,9 +1724,12 @@ expert_args=(--rank "$rank" --device-budget-bytes "$budget")
 [[ "${17}" != 1 ]] || expert_args=(--rank "$rank" --world "$world" --device-budget-bytes "$budget" --listen "0.0.0.0:$port")
 docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$name" --restart no "${CUTEAFD_CDI_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband -e "CUTEAFD_RELEASE_CONFIG_SHA256=$fingerprint" -e "RUST_LOG=$rust_log" "${rdma_args[@]}" "${wip_args[@]}" ${profile_args[@]+"${profile_args[@]}"} "${worker_mounts[@]}" "$image" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd ${memory_args[@]+"${memory_args[@]}"} expertd-native --snapshot "$worker_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so "${expert_args[@]}" "${encoder_args[@]}" >/dev/null
 REMOTE
+    : >"$v41_started_workers_dir/$host"
+  ) &
   pids+=("$!")
 done
 for pid in "${pids[@]}"; do wait "$pid"; done
+release_managed_docker_labels "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT" "$gpu_index_csv"
 
 for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"; remote="${spark_prefix}-${host}-${EXPERT_PORT}"
@@ -1795,7 +1816,7 @@ if ((RELEASE_MANAGED_LEASE)); then
   fi
   if [[ ",$_RELEASE_EXPLICIT_OVERRIDE_KEYS," != *,ADDR,* ]]; then
     _cur_addr="$(get ADDR)"
-    if [[ -z "${cfg_file[ADDR]:-}" ]] || { [[ -z "${cfg_file[INSTANCE]:-}" ]] && [[ "${_cur_addr##*:}" == 8000 ]]; }; then
+    if [[ -z "${cfg_file[ADDR]:-}" || "${_cur_addr##*:}" == 8000 ]]; then
       if [[ -n "$_cur_addr" && "$_cur_addr" == *:* ]]; then
         _bind_host="${_cur_addr%:*}"
       elif [[ "$family" == ergo ]]; then
@@ -1808,7 +1829,7 @@ if ((RELEASE_MANAGED_LEASE)); then
   fi
   if [[ ",$_RELEASE_EXPLICIT_OVERRIDE_KEYS," != *,EXPERT_PORT,* ]]; then
     _cur_ep="$(get EXPERT_PORT)"
-    if [[ -z "${cfg_file[EXPERT_PORT]:-}" ]] || { [[ -z "${cfg_file[INSTANCE]:-}" ]] && [[ "$_cur_ep" == 19441 ]]; }; then
+    if [[ -z "${cfg_file[EXPERT_PORT]:-}" || "$_cur_ep" == 19441 ]]; then
       cfg[EXPERT_PORT]="$RELEASE_LEASE_EXPERT_PORT"
     fi
   fi
@@ -2506,6 +2527,7 @@ fi
 if [[ "$family" == ernie55_flash && "$coordinator_gpu_count" == auto && "$explicit_coordinator_gpus" != *,* ]]; then
   if ((ranks == 0)); then coordinator_gpu_count=2; else coordinator_gpu_count=1; fi
 fi
+operator_coordinator_gpus="$explicit_coordinator_gpus"
 if ((RELEASE_MANAGED_LEASE)); then
   if ((${#RELEASE_LEASE_GPUS[@]} == 0)); then
     release_die "managed PeerSwarm lease grants no coordinator GPU (PEERSWARM_LOCKS_HELD=${PEERSWARM_LOCKS_HELD:-})"
@@ -2529,7 +2551,7 @@ gpu="${RELEASE_COORDINATOR_GPU_INDICES[0]}"
 second=""
 ((${#RELEASE_COORDINATOR_GPU_INDICES[@]} < 2)) || second="${RELEASE_COORDINATOR_GPU_INDICES[1]}"
 explicit_split=0
-if [[ "$rtx_gpus" == 2 || "$explicit_coordinator_gpus" == *,* || "$split" == heads ]]; then
+if [[ "$rtx_gpus" == 2 || "$operator_coordinator_gpus" == *,* || "$split" == heads ]]; then
   explicit_split=1
 fi
 split_hint=""
@@ -3921,10 +3943,24 @@ audio_encoder_hash=""
       previous_csv="$(docker inspect --format '{{json .Config.Cmd}}' "$coordinator_name" 2>/dev/null \
         | python3 -c 'import json,sys; c=json.load(sys.stdin); out=[]; [out.extend(c[i+1].split(",")) for i,a in enumerate(c[:-1]) if a in ("--peers","--engram-peers")]; print(",".join(dict.fromkeys(p for p in out if p)))' 2>/dev/null || true)"
     fi
-    docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
+    if ((RELEASE_MANAGED_LEASE)); then
+      release_stop_local_container "$coordinator_name" ||
+        release_die "$coordinator_name belongs to another managed PeerSwarm lease; use a distinct INSTANCE"
+      release_stop_leased_coordinator_leftovers "$coordinator_name" || true
+    else
+      docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
+    fi
     for ((rank = 0; rank < ranks; rank++)); do
       host="$(get "SPARK_${rank}_HOST")"
-      if ((!RELEASE_MANAGED_LEASE)) || release_host_in_leased_sparks "$host"; then
+      if ((RELEASE_MANAGED_LEASE)); then
+        if release_host_allowed_by_lease "$host"; then
+          if release_is_lan_seed "$host"; then
+            release_stop_remote_containers "$host" "cuteafd-spark-expert-$host-$port" "cuteafd-phase0-tcp-expertd-$host-$port"
+          else
+            release_stop_remote_leased_workers "$host"
+          fi
+        fi
+      else
         release_stop_remote_containers "$host" "cuteafd-spark-expert-$host-$port" "cuteafd-phase0-tcp-expertd-$host-$port"
       fi
     done
@@ -4366,12 +4402,26 @@ if [[ "$restart" == 1 ]]; then
     previous_csv="$(docker inspect --format '{{json .Config.Cmd}}' "$coordinator_name" 2>/dev/null \
       | python3 -c 'import json,sys; c=json.load(sys.stdin); out=[]; [out.extend(c[i+1].split(",")) for i,a in enumerate(c[:-1]) if a in ("--peers","--engram-peers")]; print(",".join(dict.fromkeys(p for p in out if p)))' 2>/dev/null || true)"
   fi
-  docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
+  if ((RELEASE_MANAGED_LEASE)); then
+    release_stop_local_container "$coordinator_name" ||
+      release_die "$coordinator_name belongs to another managed PeerSwarm lease; use a distinct INSTANCE"
+    release_stop_leased_coordinator_leftovers "$coordinator_name" || true
+  elif ((restart_all)); then
+    _c_tseq="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}' "$coordinator_name" 2>/dev/null || true)"
+    [[ "$_c_tseq" != "<no value>" ]] || _c_tseq=""
+    if [[ -n "$_c_tseq" ]]; then
+      echo "  coordinator: skipping PeerSwarm-leased container $coordinator_name (ticket=$_c_tseq)"
+      release_die "$coordinator_name is owned by PeerSwarm ticket $_c_tseq; use a distinct INSTANCE or stop it under its lease"
+    fi
+    docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
+  else
+    docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
+  fi
   if [[ -z "${restart_stopped:-}" && -n "$previous_csv" ]] && { ((!RELEASE_MANAGED_LEASE)) || ((${#RELEASE_LEASE_SPARKS[@]} > 0)); }; then
     IFS=, read -r -a previous_peers <<<"$previous_csv"
     for ((rank = 0; rank < configured_ranks; rank++)); do
       host="$(get "SPARK_${rank}_HOST")"; lane="$(get "SPARK_${rank}_LANE_A")"
-      if ((RELEASE_MANAGED_LEASE)) && ! release_host_in_leased_sparks "$host"; then continue; fi
+      if ((RELEASE_MANAGED_LEASE)) && ! release_host_allowed_by_lease "$host"; then continue; fi
       for peer in "${previous_peers[@]}"; do
         old_port="${peer##*:}"
         if [[ "${peer%:*}" == "$lane" && "$old_port" =~ ^[0-9]+$ ]]; then
@@ -4383,13 +4433,34 @@ if [[ "$restart" == 1 ]]; then
   if ((RELEASE_MANAGED_LEASE)); then
     if ((restart_all)); then
       for host in ${RELEASE_LEASE_SPARKS[@]+"${RELEASE_LEASE_SPARKS[@]}"}; do
-        ssh "$host" 'ids=$(docker ps -a --format "{{.Names}}" --filter "name=^cuteafd-spark-expert-.+-[0-9]+$" | grep -vE "^cuteafd-spark-expert-wip($|-)"); [ -z "$ids" ] || docker rm -f $ids >/dev/null 2>&1 || true'
+        if release_is_lan_seed "$host"; then
+          ssh "$host" bash -s -- "$host" "${RELEASE_LEASE_TICKET:-}" <<'REMOTE'
+set -euo pipefail
+host="$1"; my_ticket="$2"
+ids="$(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-spark-expert-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true)"
+for c in $ids; do
+  tseq="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}' "$c" 2>/dev/null || true)"
+  [[ "$tseq" != "<no value>" ]] || tseq=""
+  if [[ -n "$my_ticket" && "$tseq" == "$my_ticket" ]]; then
+    docker rm -f "$c" >/dev/null 2>&1 || true
+  else
+    echo "  $host: skipping shared-seed container $c (ticket=${tseq:-none})"
+  fi
+done
+REMOTE
+        else
+          release_stop_remote_leased_workers "$host"
+        fi
       done
     else
       for rank in "${spark_worker_ranks[@]}"; do
         host="$(get "SPARK_${rank}_HOST")"
-        if release_host_in_leased_sparks "$host"; then
-          ssh "$host" "docker rm -f cuteafd-spark-expert-$host-$port >/dev/null 2>&1 || true"
+        if release_host_allowed_by_lease "$host"; then
+          if release_is_lan_seed "$host"; then
+            ssh "$host" "docker rm -f cuteafd-spark-expert-$host-$port >/dev/null 2>&1 || true"
+          else
+            release_stop_remote_leased_workers "$host"
+          fi
         fi
       done
     fi
@@ -4399,12 +4470,33 @@ if [[ "$restart" == 1 ]]; then
     for rank in "${cleanup_ranks[@]}"; do
       host="$(get "SPARK_${rank}_HOST")"
       if ((restart_all)); then
-        ssh "$host" 'ids=$(docker ps -a --format "{{.Names}}" --filter "name=^cuteafd-spark-expert-.+-[0-9]+$" | grep -vE "^cuteafd-spark-expert-wip($|-)"); [ -z "$ids" ] || docker rm -f $ids >/dev/null 2>&1 || true'
+        ssh "$host" bash -s -- "$host" <<'REMOTE'
+set -euo pipefail
+host="$1"
+ids="$(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-spark-expert-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true)"
+for c in $ids; do
+  tseq="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}' "$c" 2>/dev/null || true)"
+  [[ "$tseq" != "<no value>" ]] || tseq=""
+  if [[ -n "$tseq" ]]; then
+    echo "  $host: skipping PeerSwarm-leased container $c (ticket=$tseq)"
+  else
+    docker rm -f "$c" >/dev/null 2>&1 || true
+  fi
+done
+REMOTE
       else
         ssh "$host" "docker rm -f cuteafd-spark-expert-$host-$port >/dev/null 2>&1 || true"
       fi
     done
   fi
+else
+  [[ -z "$(docker ps -aq --filter "name=^${coordinator_name}$" 2>/dev/null || true)" ]] ||
+    release_die "$coordinator_name already exists; use --restart"
+  for rank in ${spark_worker_ranks[@]+"${spark_worker_ranks[@]}"}; do
+    host="$(get "SPARK_${rank}_HOST")"
+    [[ -z "$(ssh "$host" "docker ps -aq --filter 'name=^cuteafd-spark-expert-$host-$port$'" 2>/dev/null || true)" ]] ||
+      release_die "cuteafd-spark-expert-$host-$port already exists; use --restart"
+  done
 fi
 shared_coordinator_env_args
 shared_worker_env_args+=("${ring_profile_env[@]}")
@@ -4494,31 +4586,45 @@ STAGE
     spark_wip_layout_slot[$rank]="$staged_slot"
   done
 fi
-release_managed_docker_labels "$instance" "$addr" "$port"
 generic_launched_sparks=()
 for rank in "${spark_worker_ranks[@]}"; do generic_launched_sparks+=("$(get "SPARK_${rank}_HOST")"); done
 generic_gpu_indices=("${RELEASE_COORDINATOR_GPU_INDICES[@]:0:${#coordinator_uuids[@]}}")
-release_save_launch_identity "$instance" "$addr" "$port" \
-  "$(IFS=,; echo "${generic_launched_sparks[*]}")" \
-  "$(IFS=,; echo "${generic_gpu_indices[*]}")" "$family" "$config"
+generic_gpu_csv="$(IFS=,; echo "${generic_gpu_indices[*]}")"
+if command -v ss >/dev/null 2>&1; then
+  ss -ltn "sport = :${addr##*:}" 2>/dev/null | tail -n +2 | grep -q . &&
+    release_die "API port ${addr##*:} is already in use"
+  for rank in "${spark_worker_ranks[@]}"; do
+    host="$(get "SPARK_${rank}_HOST")"
+    worker_port="$port"
+    release_spark_role_has_transport_worker "$deployment_json" "$rank" || worker_port="$encoder_port"
+    ssh "$host" "! ss -ltn 'sport = :$worker_port' 2>/dev/null | tail -n +2 | grep -q ." ||
+      release_die "${host}:${worker_port} is already in use"
+  done
+fi
+generic_started_coordinator=0
+generic_saved_identity=0
+generic_started_workers_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-started-workers-XXXXXX")"
+wip_ephemeral_dirs+=("$generic_started_workers_dir")
 generic_startup_cleanup() {
-  cleanup_wip_ephemeral_dirs
-  docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
+  if ((generic_started_coordinator)); then
+    docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
+  fi
   local _rk _h
   for _rk in ${spark_worker_ranks[@]+"${spark_worker_ranks[@]}"}; do
     _h="$(get "SPARK_${_rk}_HOST")"
     [[ -n "$_h" ]] || continue
-    if ((!RELEASE_MANAGED_LEASE)) || release_host_in_leased_sparks "$_h"; then
+    if [[ -f "$generic_started_workers_dir/$_h" ]] && { ((!RELEASE_MANAGED_LEASE)) || release_host_allowed_by_lease "$_h"; }; then
       ssh "$_h" "docker rm -f cuteafd-spark-expert-$_h-$port >/dev/null 2>&1 || true" || true
     fi
   done
-  release_clear_launch_identity "$instance"
+  if ((generic_saved_identity)); then
+    release_clear_launch_identity "$instance"
+  fi
+  cleanup_wip_ephemeral_dirs
 }
 trap generic_startup_cleanup EXIT
 trap 'generic_startup_cleanup; trap - INT; kill -INT $$' INT
 trap 'generic_startup_cleanup; trap - TERM; kill -TERM $$' TERM
-worker_managed_labels_str=""
-((${#RELEASE_MANAGED_LABELS[@]} == 0)) || worker_managed_labels_str=" $(printf '%q ' "${RELEASE_MANAGED_LABELS[@]}")"
 worker_pids=()
 for rank in "${spark_worker_ranks[@]}"; do
   host="$(get "SPARK_${rank}_HOST")"
@@ -4562,11 +4668,17 @@ for rank in "${spark_worker_ranks[@]}"; do
       -e PATH=/opt/cuteafd/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
       -e CUTEAFD_NATIVE_LIB=/opt/cuteafd/lib/libcuteafd_native.so --entrypoint /opt/cuteafd/share/release-entrypoint.sh"
   fi
-  ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; ${worker_prep}docker run -d --name cuteafd-spark-expert-$host-$port --restart no${worker_managed_labels_str} \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
-    --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $rank_wip_worker_args $device_map_env$worker_profile \
-    \"\${RELEASE_HUB_MOUNTS[@]}\" '$spark_image' \
-    ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$RELEASE_HUB_SNAPSHOT\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so \
-    $expert_args $encoder_args >/dev/null" &
+  release_managed_docker_labels "$instance" "$addr" "$port" "" "$host"
+  worker_managed_labels_str=""
+  ((${#RELEASE_MANAGED_LABELS[@]} == 0)) || worker_managed_labels_str=" $(printf '%q ' "${RELEASE_MANAGED_LABELS[@]}")"
+  (
+    ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; ${worker_prep}docker run -d --name cuteafd-spark-expert-$host-$port --restart no${worker_managed_labels_str} \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
+      --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $rank_wip_worker_args $device_map_env$worker_profile \
+      \"\${RELEASE_HUB_MOUNTS[@]}\" '$spark_image' \
+      ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$RELEASE_HUB_SNAPSHOT\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so \
+      $expert_args $encoder_args >/dev/null" &&
+      : >"$generic_started_workers_dir/$host"
+  ) &
   worker_pids+=("$!")
 done
 for pid in "${worker_pids[@]}"; do wait "$pid"; done
@@ -4641,6 +4753,7 @@ case "$(get CUDA_MODULE_LOADING "")" in
   LAZY|EAGER) coordinator_module_loading_args=(-e "CUDA_MODULE_LOADING=$(get CUDA_MODULE_LOADING)") ;;
   *) release_die "CUDA_MODULE_LOADING must be LAZY or EAGER" ;;
 esac
+release_managed_docker_labels "$instance" "$addr" "$port" "$generic_gpu_csv"
 docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator_name" --restart no "${RELEASE_COORDINATOR_DEVICE_ARGS[@]}" ${RELEASE_MANAGED_LABELS[@]+"${RELEASE_MANAGED_LABELS[@]}"} --network host --ipc host \
   --security-opt "seccomp=$repo_root/docker/seccomp-code-bench.json" \
   --ulimit memlock=-1:-1 --device=/dev/infiniband -e "RUST_LOG=${RUST_LOG:-info}" "${shared_env_args[@]:0:4}" \
@@ -4652,6 +4765,11 @@ docker run -d "${RELEASE_SERVING_ARGS[@]}" --name "$coordinator_name" --restart 
   --max-sequences "$effective_concurrency" "${context_args[@]}" \
   --max-output-tokens "$(get MAX_OUTPUT_TOKENS 131072)" "${kv_reserve_args[@]}" "${dspark_args[@]}" \
   "${family_args[@]}" "${draft_args[@]}" "${served_args[@]}" >/dev/null
+generic_started_coordinator=1
+release_save_launch_identity "$instance" "$addr" "$port" \
+  "$(IFS=,; echo "${generic_launched_sparks[*]}")" \
+  "$generic_gpu_csv" "$family" "$config"
+generic_saved_identity=1
 url="$(release_probe_url "$addr")"
 ready_deadline=$((SECONDS + 900))
 until curl --max-time 5 -sf "$url/health" >/dev/null; do

@@ -215,9 +215,20 @@ def request(args, body):
     return text, usage['completion_tokens'], finish - first, server_ms, reason
 
 
+def _default_base_url(fallback: str = 'http://127.0.0.1:8000') -> str:
+    import sys
+    hw_dir = next((p / 'hw' for p in Path(__file__).resolve().parents if (p / 'hw' / 'peerswarm_resource.py').is_file()), None)
+    if hw_dir is not None:
+        if str(hw_dir) not in sys.path:
+            sys.path.insert(0, str(hw_dir))
+        import peerswarm_resource
+        return peerswarm_resource.resolve_managed_base_url(default=fallback)
+    return fallback
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--base-url', default='http://127.0.0.1:8000')
+    parser.add_argument('--base-url', default=None)
     parser.add_argument('--model', help='served model id (default: the first of /v1/models)')
     parser.add_argument('--output', type=Path, required=True, help='new JSON file for every request and the summary')
     parser.add_argument('--repeats', type=int, default=5)
@@ -230,6 +241,8 @@ def main():
     parser.add_argument('--timeout', type=float, default=300.0)
     parser.add_argument('--label', default='')
     args = parser.parse_args()
+    if args.base_url is None:
+        args.base_url = _default_base_url()
     if args.output.exists():
         parser.error(f'refusing to overwrite {args.output}')
     if args.model is None:

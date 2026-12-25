@@ -95,13 +95,32 @@ async def run(args):
     print("Realtime conformance PASS; backend turns requested:", int(args.generate))
 
 
+def _default_ws_url(fallback: str = "ws://127.0.0.1:8000") -> str:
+    import pathlib
+    import sys
+    hw_dir = next((p / "hw" for p in pathlib.Path(__file__).resolve().parents if (p / "hw" / "peerswarm_resource.py").is_file()), None)
+    if hw_dir is not None:
+        if str(hw_dir) not in sys.path:
+            sys.path.insert(0, str(hw_dir))
+        import peerswarm_resource
+        http_url = peerswarm_resource.resolve_managed_base_url(default="http://127.0.0.1:8000")
+        if http_url.startswith("https://"):
+            return "wss://" + http_url[len("https://"):]
+        if http_url.startswith("http://"):
+            return "ws://" + http_url[len("http://"):]
+        return http_url
+    return fallback
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="ws://127.0.0.1:8000")
+    parser.add_argument("--url", default=None)
     parser.add_argument("--model", default="gpt-realtime")
     parser.add_argument("--beta", action="store_true")
     parser.add_argument("--generate", action="store_true", help="request one backend turn (may incur upstream cost)")
     args = parser.parse_args()
+    if args.url is None:
+        args.url = _default_ws_url()
     asyncio.run(run(args))
 
 

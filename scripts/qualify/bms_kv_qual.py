@@ -1057,11 +1057,18 @@ def parse_coordinator_gpus(
                 out.append(idx)
         return out
     rtx = rtx_gpus_raw.strip()
+    pr = _load_peerswarm_resource_module()
+    leased_gpus = pr.leased_gpu_devices() if pr is not None and hasattr(pr, "leased_gpu_devices") else None
     if rtx.isdigit() and int(rtx) > 0:
-        return list(range(int(rtx)))
+        n = int(rtx)
+        if leased_gpus and len(leased_gpus) >= n and not set(range(n)).issubset(set(leased_gpus)):
+            return list(leased_gpus[:n])
+        return list(range(n))
     split = coordinator_split_raw.strip().lower()
     if split in ("heads", "context", "tp2"):
         return [0, 1]
+    if leased_gpus and 0 not in leased_gpus:
+        return [leased_gpus[0]]
     return [0]
 
 
@@ -1082,28 +1089,8 @@ def extract_topology(
     if not model_id or "/" not in model_id or any(ch.isspace() for ch in model_id):
         raise ValueError(f"MODEL_ID must be a Hugging Face repo ID (`org/model`), got {model_id!r}")
     model_revision = (model_revision_override or config.get("MODEL_REVISION") or "").strip()
-    pr = _load_peerswarm_resource_module()
-    managed_ident = pr.managed_lease_identity() if pr is not None and hasattr(pr, "managed_lease_identity") else None
-    raw_addr = (config.get("ADDR") or "").strip()
-    if raw_addr:
-        addr = raw_addr
-    elif managed_ident is not None:
-        addr = str(managed_ident["addr"])
-    else:
-        addr = "0.0.0.0:8000"
-    base_url = normalize_base_url(base_url_override or addr)
-    raw_port = (config.get("EXPERT_PORT") or "").strip()
-    if raw_port:
-        port_raw = raw_port
-    elif managed_ident is not None:
-        port_raw = str(managed_ident["expert_port"])
-    else:
-        port_raw = "19441"
-    if not port_raw.isdigit() or not (1 <= int(port_raw) <= 65535):
-        raise ValueError(f"invalid EXPERT_PORT {port_raw!r}")
-    expert_port = int(port_raw)
-
-    instance = (instance_override if instance_override is not None else config.get("INSTANCE", "")).strip()
+    explicit_instance = (instance_override if instance_override is not None else config.get("INSTANCE", "")).strip()
+    instance = explicit_instance
     if not instance:
         # A config that sets only WIP_INSTANCE must not launch under the shared default
         # container (cuteafd-coordinator), which concurrent launches would collide on.
@@ -1115,6 +1102,32 @@ def extract_topology(
         )
     if not INSTANCE_RE.fullmatch(instance):
         raise ValueError(f"invalid INSTANCE {instance!r}; expected [A-Za-z0-9_.-]")
+
+    pr = _load_peerswarm_resource_module()
+    managed_ident = pr.managed_lease_identity() if pr is not None and hasattr(pr, "managed_lease_identity") else None
+    raw_addr = (config.get("ADDR") or "").strip()
+    if managed_ident is not None and (
+        not raw_addr or raw_addr.rsplit(":", 1)[-1] == "8000"
+    ):
+        bind_host = (
+            raw_addr.rsplit(":", 1)[0]
+            if (raw_addr and ":" in raw_addr)
+            else str(managed_ident["addr"]).rsplit(":", 1)[0]
+        )
+        addr = f"{bind_host}:{managed_ident['api_port']}"
+    else:
+        addr = raw_addr or "0.0.0.0:8000"
+    base_url = normalize_base_url(base_url_override or addr)
+    raw_port = (config.get("EXPERT_PORT") or "").strip()
+    if managed_ident is not None and (
+        not raw_port or raw_port == "19441"
+    ):
+        port_raw = str(managed_ident["expert_port"])
+    else:
+        port_raw = raw_port or "19441"
+    if not port_raw.isdigit() or not (1 <= int(port_raw) <= 65535):
+        raise ValueError(f"invalid EXPERT_PORT {port_raw!r}")
+    expert_port = int(port_raw)
 
     rtx_gpus = (config.get("RTX_GPUS") or "auto").strip()
     coordinator_gpus = parse_coordinator_gpus(
@@ -1260,12 +1273,10 @@ def synthesize_effective_config(
     exact same effective `INSTANCE` and Spark host/peer-IP topology (never stopping an unrelated
     deployment from the original config).
     """
-    managed_addr_needed = (
-        not (config.get("ADDR") or "").strip() and not topology.base_url.endswith(":8000")
-    )
-    managed_port_needed = (
-        not (config.get("EXPERT_PORT") or "").strip() and topology.expert_port != 19441
-    )
+    raw_cfg_addr = (config.get("ADDR") or "").strip()
+    raw_cfg_port = (config.get("EXPERT_PORT") or "").strip()
+    managed_addr_needed = topology.addr != (raw_cfg_addr or "0.0.0.0:8000")
+    managed_port_needed = str(topology.expert_port) != (raw_cfg_port or "19441")
     has_override = any(
         val is not None
         for val in (
@@ -1282,8 +1293,7 @@ def synthesize_effective_config(
 
     effective: dict[str, str] = dict(config)
     if managed_addr_needed:
-        parsed_url = urllib.parse.urlsplit(topology.base_url)
-        effective["ADDR"] = f"{parsed_url.hostname or '0.0.0.0'}:{parsed_url.port}"
+        effective["ADDR"] = topology.addr
     if managed_port_needed:
         effective["EXPERT_PORT"] = str(topology.expert_port)
     if model_id_override is not None:
@@ -1596,7 +1606,11 @@ def check_enclosing_lease(
                 if topology.spark_count > 0 and (spec is None or not spec.rtx_only)
                 else ()
             )
-            extra = [lk for lk in required_locks if lk != "sparks" and not lk.startswith("gpu") and lk not in spark_hosts]
+            sparks_inferred = any(h not in pr.DEDICATED_SPARK_HOSTS for h in spark_hosts)
+            extra = [
+                lk for lk in required_locks
+                if lk not in spark_hosts and not (lk == "sparks" and sparks_inferred)
+            ]
             missing = pr.locks_cover_layout(
                 held_list,
                 gpus=topology.coordinator_gpus,

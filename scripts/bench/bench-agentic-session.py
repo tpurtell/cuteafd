@@ -629,13 +629,27 @@ def render(summary: dict) -> str:
     return "\n".join(lines)
 
 
+def _default_base_url(fallback: str = "http://127.0.0.1:8000") -> str:
+    smoke_url = os.environ.get("CUTEAFD_SMOKE_URL")
+    if smoke_url:
+        return smoke_url
+    import sys
+    hw_dir = next((p / "hw" for p in Path(__file__).resolve().parents if (p / "hw" / "peerswarm_resource.py").is_file()), None)
+    if hw_dir is not None:
+        if str(hw_dir) not in sys.path:
+            sys.path.insert(0, str(hw_dir))
+        import peerswarm_resource
+        return peerswarm_resource.resolve_managed_base_url(default=fallback)
+    return fallback
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="mode", required=True)
     for name in ("record", "replay"):
         p = sub.add_parser(name)
-        p.add_argument("--base-url", default=os.environ.get("CUTEAFD_SMOKE_URL", "http://127.0.0.1:8000"),
-                       help="default: CUTEAFD_SMOKE_URL (a wip-cards --client hook), else http://127.0.0.1:8000")
+        p.add_argument("--base-url", default=None,
+                       help="default: CUTEAFD_SMOKE_URL (a wip-cards --client hook), managed lease ADDR, else http://127.0.0.1:8000")
         p.add_argument("--model", default=os.environ.get("CUTEAFD_API_MODEL", "default"),
                        help="'auto' asks the server's /v1/models for its served id")
         p.add_argument("--api-key")
@@ -673,6 +687,8 @@ def main(argv: list[str] | None = None) -> int:
         for path in args.results:
             print(f"{path}:\n{render(json.loads(path.read_text())['summary'])}\n")
         return 0
+    if args.base_url is None:
+        args.base_url = _default_base_url()
     if args.api_key is None and args.api_key_file is not None:
         args.api_key = args.api_key_file.read_text().strip()
     if args.mode == "record" and (args.target_context is not None) != args.chain_tasks:

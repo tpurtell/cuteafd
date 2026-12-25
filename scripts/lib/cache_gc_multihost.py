@@ -1827,6 +1827,26 @@ def load_peerswarm_liveness(
 
         resolved_peerswarm_bin = _resolve_peerswarm_bin(inventory.repo_root, peerswarm_bin)
 
+        def normalize_pool_resources(raw_list: list[str]) -> list[str]:
+            normalized: list[str] = []
+            for res in raw_list:
+                if res.startswith('sparks:') and res.split(':', 1)[1].isdigit():
+                    candidates = list(inventory.sparks) if inventory.sparks else ['sparks']
+                    for cand in candidates:
+                        if cand not in normalized:
+                            normalized.append(cand)
+                elif res.startswith('gpu:') and res.split(':', 1)[1].isdigit():
+                    gpu_members = [
+                        r for r in ('gpu0', 'gpu1')
+                        if r in inventory.resource_hosts
+                    ] or [res]
+                    for g in gpu_members:
+                        if g not in normalized:
+                            normalized.append(g)
+                elif res not in normalized:
+                    normalized.append(res)
+            return normalized
+
         def map_resources_to_hosts(res_list: list[str]) -> list[str]:
             mapped: list[str] = []
             for res in res_list:
@@ -2273,6 +2293,7 @@ def load_peerswarm_liveness(
                     raise LivenessError(f'malformed granted_resources_json on ticket #{seq}: {error}') from error
                 if granted_list:
                     res_list = granted_list
+            res_list = normalize_pool_resources(res_list)
             owner = str(rec['owner'] or '')
             command = str(rec['command'] or '')
             task = str(rec.get('task') or '')
@@ -5207,7 +5228,7 @@ def run_multihost_gc(
             res_list = ticket.get('resources') or []
             blocking = [
                 r for r in res_list
-                if (r in BUILD_CACHE_BLOCKING_RESOURCES or r.endswith('-build'))
+                if (r in BUILD_CACHE_BLOCKING_RESOURCES or r in inventory.serving_exclusive_resources or r.endswith('-build'))
                 and spec.name in inventory.resource_hosts.get(r, [])
             ]
             if blocking:

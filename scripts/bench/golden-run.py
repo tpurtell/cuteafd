@@ -1045,6 +1045,9 @@ def enclosing_lease_missing(state, env=None):
     """
     held = hwlock.held_locks(env)
     if state.get('sm121'):
+        host = state['sm121']['host']
+        if host not in hwlock.LAN_SEEDS:
+            return hwlock.locks_cover_layout(held, spark_hosts=(host,))
         return hwlock.locks_cover_layout(held, extra_locks=state['locks'])
     spark_hosts = state['sparks']['hosts'] if state.get('sparks') else ()
     return hwlock.locks_cover_layout(held, gpus=state.get('gpus') or (), spark_hosts=spark_hosts)
@@ -1969,7 +1972,7 @@ def run_arm(state, name, repeat, arms):
                   slot=f"{slot['instance']}:{slot['slot']}", slot_root=slot['root'], source_commit=slot['source_commit'],
                   source_dirty=slot['source_dirty'], env=env, arm_env=arm['env'], arm_args=arm['args'], gpus=state['gpus'],
                   locks=state['locks'], snapshot=state['snapshot'], timeout_s=state['timeout'],
-                  power_before=governor_summary())
+                  power_before=governor_summary(), sibling_power_lock=state.get('sibling_power_lock'))
     if state.get('timing'):
         record['timing_memory'] = timed_memory(sparks['hosts'], [[budget] for budget in budgets], samples)
     print(f"golden-run: {name} r{repeat} -> {out_dir}", flush=True)
@@ -2384,6 +2387,15 @@ def write_summary(state, records, comparisons):
         exit_cell = str(r['exit']) + (f" ({r['problem']})" if r['problem'] else '')
         lines.append(f"| {r['arm']} | {r['repeat']} | {exit_cell} | {r['seconds']} | {r['slot']} | "
                      f"{r['seal_sha256'][:12]} | {r['image_id'][7:19]} | {env} | {power} |")
+    if state.get('sibling_power_lock'):
+        spl = state['sibling_power_lock']
+        holders_desc = ', '.join(spl.get('holders') or ()) or 'unknown'
+        lines += [
+            '',
+            f"Power mode: sibling active {spl.get('watts', rtx_power_lock.LOCK_WATTS)} W RTX power lock "
+            f"({holders_desc}); single-GPU run proceeded without modifying gpu-powerd "
+            f"(not comparable to floating 600 W timing).",
+        ]
     if state.get('sparks'):
         sparks = state['sparks']
         lines += ['', f"Spark expert ranks: {', '.join(f'{r}={h}' for r, h in enumerate(sparks['hosts']))} "
@@ -2821,6 +2833,8 @@ def main(argv=None):
         ticket_seq = grant.get('ticket_seq') if isinstance(grant, dict) else None
         if not state.get('sm121') and not state.get('power_lock'):
             ensure_rtx_power_mode(state)
+            if state.get('sibling_power_lock'):
+                (root / 'plan.json').write_text(json.dumps(dict(state, order=order, arms=arms), indent=2, default=str) + '\n')
         power_ctx = (
             rtx_power_lock.hold(reason=f'golden-run {args.task}', ticket_seq=ticket_seq)
             if state.get('power_lock') else contextlib.nullcontext()
@@ -2839,7 +2853,10 @@ def main(argv=None):
     try:
         if held and not missing:
             if exclusive:
-                spark_hosts = state['sparks']['hosts'] if state.get('sparks') else ()
+                spark_hosts = (
+                    state['sparks']['hosts'] if state.get('sparks')
+                    else ((state['sm121']['host'],) if state.get('sm121') else ())
+                )
                 require_exclusive_parent(state['locks'], spark_hosts=spark_hosts)
             body()  # an enclosing hwlock already holds our locks
         else:

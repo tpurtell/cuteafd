@@ -782,10 +782,18 @@ def card_layout(card, overrides=None):
     if overrides:
         values = {**values, **overrides}
     try:
-        gpus = [int(x) for x in str(values.get('COORDINATOR_GPUS', '')).split(',') if x]
+        explicit_gpus = [int(x) for x in str(values.get('COORDINATOR_GPUS', '')).split(',') if x]
     except ValueError:
         raise ValueError('invalid coordinator GPUs') from None
-    gpus = gpus or list(card.get('gpus', [0]))
+    if explicit_gpus:
+        gpus = explicit_gpus
+    else:
+        gpus = list(card.get('gpus', [0]))
+        leased_gpus = hwlock.leased_gpu_devices()
+        if leased_gpus and len(gpus) == 1 and gpus[0] not in leased_gpus:
+            valid_leased = [g for g in leased_gpus if g in (0, 1)]
+            if valid_leased:
+                gpus = [valid_leased[0]]
     if not 1 <= len(gpus) <= 2 or len(set(gpus)) != len(gpus) or not set(gpus) <= {0, 1}:
         raise ValueError('invalid coordinator GPUs')
     hosts = list(card.get('sparks', []))
@@ -1202,7 +1210,7 @@ def layout_locks(layouts):
         if set(hosts) & set(HOSTS[:4]):
             names.add('sparks')
         names.update(f'gpu{gpu}' for gpu in gpus)
-        names.update(set(hosts) & {'rhea', 'moa'})
+        names.update(set(hosts) & {'rhea', 'moa', *SEED_HOSTS})
     return hwlock.canonical(names)
 
 

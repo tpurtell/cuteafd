@@ -67,15 +67,35 @@ def stop_all(arms: dict[str, Path], log: Path) -> None:
         subprocess.run(["./stop.sh"], cwd=path, stdout=open(log, "a"), stderr=subprocess.STDOUT)
 
 
+def _bind_addr_for_url(base_url: str, ident: dict[str, object] | None) -> str:
+    if ident is not None and str(ident.get("probe_url") or "") == base_url and ident.get("addr"):
+        return str(ident["addr"])
+    import urllib.parse
+    parsed = urllib.parse.urlsplit(base_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return f"{host}:{port}"
+
+
 def session(arm: str, path: Path, arms: dict[str, Path], rtx: int, out: Path, args) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     log = out / "session.log"
     stop_all(arms, log)
     started = time.monotonic()
-    extra = [*args.run_arg, *[w for a in args.arm_arg if a.split("=", 1)[0] == arm for w in shlex.split(a.split("=", 1)[1])]]
-    run([*shlex.split(args.launch.format(rtx=rtx)), *extra], cwd=path, log=log, timeout=1800)
-    ready_s = time.monotonic() - started
+    ident = peerswarm_resource.managed_lease_identity()
     base_url = peerswarm_resource.resolve_managed_base_url(args.base_url)
+    extra = [*args.run_arg, *[w for a in args.arm_arg if a.split("=", 1)[0] == arm for w in shlex.split(a.split("=", 1)[1])]]
+    launch_argv = [*shlex.split(args.launch.format(rtx=rtx)), *extra]
+    # Pass one explicit ADDR to both arms under managed leases (or explicit --base-url)
+    # so older checkouts without lease-port derivation bind the same port we probe.
+    has_addr_arg = any(
+        tok.startswith("ADDR=") or tok == "ADDR" for tok in launch_argv
+    )
+    if not has_addr_arg and (ident is not None or args.base_url is not None):
+        bind_addr = _bind_addr_for_url(base_url, ident)
+        launch_argv.extend(["--set", f"ADDR={bind_addr}"])
+    run(launch_argv, cwd=path, log=log, timeout=1800)
+    ready_s = time.monotonic() - started
     py = str(REPO / ".venv/bin/python")
     if args.battery == "agentic":
         return agentic_session(arm, rtx, ready_s, out, log, py, args, base_url=base_url)

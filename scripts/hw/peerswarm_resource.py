@@ -191,7 +191,7 @@ def leased_spark_hosts(env: Mapping[str, str] | None = None) -> list[str] | None
             for h in LEGACY_SPARK_HOSTS:
                 if h not in hosts:
                     hosts.append(h)
-        elif tok in ALL_SPARK_HOSTS and tok not in hosts:
+        elif tok in FABRIC_SPARK_HOSTS and tok not in hosts:
             hosts.append(tok)
     return hosts
 
@@ -355,7 +355,7 @@ def extract_grant_env(
                 for h in LEGACY_SPARK_HOSTS:
                     if h not in spark_hosts:
                         spark_hosts.append(h)
-            elif tok in ALL_SPARK_HOSTS and tok not in spark_hosts:
+            elif tok in FABRIC_SPARK_HOSTS and tok not in spark_hosts:
                 spark_hosts.append(tok)
 
     # 3. PEERSWARM_GPU_LOCKS & PEERSWARM_GPU_DEVICES
@@ -411,16 +411,13 @@ def _launch_identity_dir(env: Mapping[str, str] | None = None) -> Path:
     explicit = (source.get('CUTEAFD_LAUNCH_IDENTITY_DIR') or '').strip()
     if explicit:
         return Path(explicit)
-    cache_root = (source.get('CUTEAFD_CACHE_ROOT') or source.get('PEERSWARM_CACHES') or '').strip()
-    if cache_root:
-        return Path(cache_root) / 'launch-identities'
-    root = repo_root()
-    home_real = Path(source.get('HOME') or Path.home()).resolve()
-    try:
-        root.relative_to(home_real)
-        return root / 'peerswarm.state' / 'caches' / 'launch-identities'
-    except ValueError:
-        return home_real / 'Developer' / 'cuteafd' / 'peerswarm.state' / 'caches' / 'launch-identities'
+    import importlib.util
+    paths_file = Path(__file__).resolve().parents[1] / 'lib' / 'cuteafd_paths.py'
+    spec = importlib.util.spec_from_file_location('_peerswarm_cuteafd_paths', paths_file)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.cache_root(env=dict(source)) / 'launch-identities'
 
 
 def managed_lease_identity(env: Mapping[str, str] | None = None) -> dict[str, object] | None:
@@ -578,26 +575,44 @@ def is_free(locks) -> bool:
     )
     data = json.loads(res.stdout)
     by_name = {entry['name']: entry for entry in data.get('resources', [])}
+
+    def _entry_is_free(entry: Mapping[str, object]) -> bool:
+        return (
+            entry.get('held_slots', 0) == 0
+            and not entry.get('drained', False)
+            and entry.get('status') not in ('draining', 'drained')
+        )
+
+    pinned_concrete: set[str] = set()
+    pool_specs: list[tuple[str, int]] = []
     for name in ordered:
         spec = parse_pool_spec(name)
         if spec is None:
-            if by_name.get(name, {}).get('held_slots', 0) != 0:
+            pinned_concrete.add(name)
+            if name in by_name:
+                if not _entry_is_free(by_name[name]):
+                    return False
+            elif name in LEGACY_SPARK_HOSTS and 'sparks' in by_name:
+                if not _entry_is_free(by_name['sparks']):
+                    return False
+            else:
                 return False
         else:
-            pool, needed = spec
-            pools_data = data.get('pools') if isinstance(data.get('pools'), Mapping) else {}
-            pool_entry = pools_data.get(pool)
-            pool_members = _extract_pool_members(pool_entry)
-            members = tuple(pool_members) if pool_members else (GPU_LOCKS if pool == 'gpu' else FABRIC_SPARK_HOSTS)
-            free_members = sum(
-                1 for m in members
-                if m in by_name
-                and by_name[m].get('held_slots', 0) == 0
-                and not by_name[m].get('drained', False)
-                and by_name[m].get('status') not in ('draining', 'drained')
-            )
-            if free_members < needed:
-                return False
+            pool_specs.append(spec)
+
+    pools_data = data.get('pools') if isinstance(data.get('pools'), Mapping) else {}
+    for pool, needed in pool_specs:
+        pool_members = _extract_pool_members(pools_data.get(pool))
+        members = tuple(pool_members) if pool_members else (GPU_LOCKS if pool == 'gpu' else FABRIC_SPARK_HOSTS)
+        excluded = set(pinned_concrete)
+        if 'sparks' in pinned_concrete:
+            excluded.update(LEGACY_SPARK_HOSTS)
+        free_members = sum(
+            1 for m in members
+            if m not in excluded and m in by_name and _entry_is_free(by_name[m])
+        )
+        if free_members < needed:
+            return False
     return True
 
 
@@ -761,3 +776,12 @@ def hold(
                 watchdog.cancel()
             if proc_to_stop is not None:
                 _stop_proc(proc_to_stop, timeout=15.0)
+
+
+if __name__ == '__main__':
+    import sys
+    if len(sys.argv) >= 2 and sys.argv[1] == 'resolve-base-url':
+        explicit = sys.argv[2] if len(sys.argv) >= 3 else None
+        print(resolve_managed_base_url(explicit))
+        raise SystemExit(0)
+    raise SystemExit('usage: peerswarm_resource.py resolve-base-url [EXPLICIT_URL]')

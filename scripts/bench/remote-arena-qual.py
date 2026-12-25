@@ -703,6 +703,17 @@ def parse_coordinator_gpus(coord_gpus_raw: str, rtx_gpus_raw: str) -> list[int]:
     return list(range(int(rtx)))
 
 
+def _load_peerswarm_resource_module():
+    try:
+        hw_dir = str(REPO_ROOT / "scripts" / "hw")
+        if hw_dir not in sys.path:
+            sys.path.insert(0, hw_dir)
+        import peerswarm_resource as pr  # type: ignore[import-not-found]
+        return pr
+    except Exception:
+        return None
+
+
 def extract_topology(
     config_path: Path,
     config: Mapping[str, str],
@@ -719,24 +730,51 @@ def extract_topology(
     if not model_id or "/" not in model_id or any(ch.isspace() for ch in model_id):
         raise ValueError(f"MODEL_ID must be a Hugging Face repo ID (`org/model`), got {model_id!r}")
     model_revision = (model_revision_override or config.get("MODEL_REVISION") or "").strip()
-    addr = (config.get("ADDR") or "0.0.0.0:8000").strip()
+    pr = _load_peerswarm_resource_module()
+    managed_ident = pr.managed_lease_identity() if pr is not None and hasattr(pr, "managed_lease_identity") else None
+    raw_addr = (config.get("ADDR") or "").strip()
+    if managed_ident is not None and (not raw_addr or raw_addr.rsplit(":", 1)[-1] == "8000"):
+        bind_host = (
+            raw_addr.rsplit(":", 1)[0]
+            if (raw_addr and ":" in raw_addr)
+            else str(managed_ident["addr"]).rsplit(":", 1)[0]
+        )
+        addr = f"{bind_host}:{managed_ident['api_port']}"
+    else:
+        addr = raw_addr or "0.0.0.0:8000"
     local_base_url = normalize_base_url(addr)
     base_url = normalize_base_url(base_url_override or addr)
     base_url_overridden = (
         base_url_override is not None
         and _canonical_http_origin(base_url) != _canonical_http_origin(local_base_url)
     )
-    port_raw = (config.get("EXPERT_PORT") or "19441").strip()
+    raw_port = (config.get("EXPERT_PORT") or "").strip()
+    if managed_ident is not None and (not raw_port or raw_port == "19441"):
+        port_raw = str(managed_ident["expert_port"])
+    else:
+        port_raw = raw_port or "19441"
     if not port_raw.isdigit() or not (1 <= int(port_raw) <= 65535):
         raise ValueError(f"invalid EXPERT_PORT {port_raw!r}")
     expert_port = int(port_raw)
 
     instance = (instance_override if instance_override is not None else config.get("INSTANCE", "")).strip()
+    if not instance and managed_ident is not None:
+        instance = str(managed_ident["instance"])
     if instance and not INSTANCE_RE.fullmatch(instance):
         raise ValueError(f"invalid INSTANCE {instance!r}; expected [A-Za-z0-9_.-]")
 
     rtx_gpus = (config.get("RTX_GPUS") or "auto").strip()
-    coordinator_gpus = parse_coordinator_gpus(config.get("COORDINATOR_GPUS", ""), rtx_gpus)
+    coord_raw = config.get("COORDINATOR_GPUS", "")
+    if not coord_raw.strip() and managed_ident is not None and managed_ident.get("coordinator_gpus"):
+        leased_g = list(managed_ident["coordinator_gpus"])
+        if rtx_gpus.isdigit() and int(rtx_gpus) > 0:
+            coordinator_gpus = leased_g[: int(rtx_gpus)]
+            if len(coordinator_gpus) < int(rtx_gpus):
+                coordinator_gpus = parse_coordinator_gpus(coord_raw, rtx_gpus)
+        else:
+            coordinator_gpus = leased_g
+    else:
+        coordinator_gpus = parse_coordinator_gpus(coord_raw, rtx_gpus)
 
     indexed_hosts: list[tuple[int, str]] = []
     lane_map: dict[str, str] = {}
@@ -951,17 +989,37 @@ def compute_required_locks(
     return ordered
 
 
-def check_enclosing_lease(required_locks: Sequence[str], env: Mapping[str, str] | None = None) -> None:
-    """Verifies `PEERSWARM_LOCKS_HELD` covers every required hardware lock."""
+def check_enclosing_lease(
+    required_locks: Sequence[str],
+    env: Mapping[str, str] | None = None,
+    *,
+    spark_hosts: Sequence[str] = (),
+) -> None:
+    """Verifies `PEERSWARM_LOCKS_HELD` / `CUTEAFD_HW_LOCKS_HELD` covers every required hardware lock."""
     if not required_locks:
         return
     environ = os.environ if env is None else env
-    held = {
-        tok.strip()
-        for tok in environ.get("PEERSWARM_LOCKS_HELD", "").split(",")
-        if tok.strip()
-    }
-    missing = [lock for lock in required_locks if lock not in held]
+    pr = _load_peerswarm_resource_module()
+    if pr is not None and hasattr(pr, "held_locks") and hasattr(pr, "locks_cover_layout"):
+        held_list = pr.held_locks(environ)
+        if spark_hosts:
+            sparks_inferred = any(h not in pr.DEDICATED_SPARK_HOSTS for h in spark_hosts)
+            extra = [
+                lk for lk in required_locks
+                if lk not in spark_hosts and not (lk == "sparks" and sparks_inferred)
+            ]
+            missing = pr.locks_cover_layout(held_list, spark_hosts=spark_hosts, extra_locks=extra)
+        else:
+            missing = pr.locks_cover_layout(held_list, extra_locks=required_locks)
+        held = set(held_list)
+    else:
+        held = {
+            tok.strip()
+            for key in ("PEERSWARM_LOCKS_HELD", "CUTEAFD_HW_LOCKS_HELD")
+            for tok in environ.get(key, "").split(",")
+            if tok.strip()
+        }
+        missing = [lock for lock in required_locks if lock not in held]
     if missing:
         locks_csv = ",".join(required_locks)
         raise RuntimeError(
@@ -1770,6 +1828,10 @@ def _make_launch_and_stop(
         launch_cmd += ["--set", f"MODEL_REVISION={topology.model_revision}"]
     if topology.instance:
         launch_cmd += ["--set", f"INSTANCE={topology.instance}"]
+    if topology.addr and topology.addr != "0.0.0.0:8000":
+        launch_cmd += ["--set", f"ADDR={topology.addr}"]
+    if topology.expert_port and topology.expert_port != 19441:
+        launch_cmd += ["--set", f"EXPERT_PORT={topology.expert_port}"]
     if topology.spark_override_set_pairs:
         if len(topology.spark_hosts) != topology.spark_count or topology.spark_count > MAX_SPARK_SLOTS:
             raise ValueError(
@@ -10753,7 +10815,7 @@ def main(argv: Sequence[str] | None = None, *, repo_root: Path | None = None) ->
 
     if not args.allow_unleased:
         try:
-            check_enclosing_lease(plan.required_locks)
+            check_enclosing_lease(plan.required_locks, spark_hosts=plan.topology.spark_hosts)
         except RuntimeError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
