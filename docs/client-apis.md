@@ -168,6 +168,12 @@ All of its model slots (`ANTHROPIC_MODEL`,
 `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`)
 map to the served model.
 
+Use manual tool approvals with local models. CuteAFD's `/v1/messages` ignores
+`safeguards` and provides no classifier for Claude Code's auto mode. In a
+headless test with Claude Code 2.1.332, auto mode denied an MCP tool call
+without prompting and still exited successfully. Check `permission_denials`
+in the SDK result.
+
 **Codex CLI,** in `~/.codex/config.toml`:
 
 ```toml
