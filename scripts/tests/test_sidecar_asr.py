@@ -263,33 +263,75 @@ def test_opt_in_sidecar_asr_forwards_flags_and_coexists_with_lfm3(tmp_path: Path
         assert "cumulative primary KV headroom left on logical GPU 0" in summary_line
 
 
-def test_sidecar_asr_pinned_rtx0_admitted_before_auto_lfm3_on_tight_2gpu_host(tmp_path: Path) -> None:
-    """With SIDECAR_LFM3_GPU=auto and SIDECAR_ASR_GPU=rtx:0 on a tight 2-GPU host
-    where each GPU has 5 GiB free (fits either sidecar alone, not both together),
-    explicitly pinned ASR must be admitted on rank 0 first so auto LFM3 lands on rank 1."""
+def test_sidecar_asr_refuses_2gpu_tp2_primary_and_allows_single_gpu_split_off(tmp_path: Path) -> None:
+    """PR 1 restricts in-process Qwen3-ASR to single-GPU (1xRTX) primary launches:
+    2-card TP2 launches (GLM Flash and V4.1) fail closed cleanly before starting containers,
+    while forcing COORDINATOR_SPLIT=off on a 2-GPU host selects 1 card and admits ASR."""
     asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
     lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
-    res = _family_launch_result(
-        tmp_path / "pinned-first",
+
+    # 1. 2-card GLM Flash TP2 + SIDECAR_ASR -> refused fail-closed.
+    glmf_tp2 = _family_launch_result(
+        tmp_path / "glmf-tp2",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        f"SPECULATOR=off\nVISION=off\nAUDIO=off\nSIDECAR_ASR={asr_snap}\n",
+        physical_gpus=(0, 1),
+    )
+    assert glmf_tp2.returncode == 2, glmf_tp2.stderr
+    assert "restricted to single-GPU (1xRTX) primary launches" in glmf_tp2.stderr
+    assert "#1572" in glmf_tp2.stderr
+
+    # 2. 2-card DeepSeek V4.1 TP2 + SIDECAR_ASR -> refused fail-closed.
+    sparks = "SPARK_COUNT=4\n" + "".join(
+        f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
+    )
+    v41_tp2 = _family_launch_result(
+        tmp_path / "v41-tp2",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + sparks + f"SIDECAR_ASR={asr_snap}\n",
+        physical_gpus=(0, 1),
+        extra_args=("--wip", "sidecar"),
+    )
+    assert v41_tp2.returncode == 2, v41_tp2.stderr
+    assert "restricted to single-GPU (1xRTX) primary launches" in v41_tp2.stderr
+    assert "#1572" in v41_tp2.stderr
+
+    # 3. 2-GPU host with COORDINATOR_SPLIT=off selects 1 coordinator card -> ASR admitted cleanly.
+    glmf_1gpu = _family_launch_result(
+        tmp_path / "glmf-split-off",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            f"SIDECAR_ASR={asr_snap}\n"
+        ),
+        physical_gpus=(0, 1),
+    )
+    assert glmf_1gpu.returncode == 0, glmf_1gpu.stderr
+    argv = _extract_serve_argv(glmf_1gpu, "serve-glmf")
+    assert argv[argv.index("--sidecar-asr-device") + 1] == "0"
+    assert argv[argv.index("--sidecar-asr-max-new-tokens") + 1] == "4096"
+    assert "CUDA_MODULE_LOADING=EAGER" in argv
+
+    # 4. Pinned LFM3-only on 2-GPU host continues to work cleanly without ASR.
+    lfm3_2gpu = _family_launch_result(
+        tmp_path / "lfm3-2gpu-pinned",
         SPLIT_CONFIGS["glm5_flash"],
         "test/glmf",
         (
             "SPECULATOR=off\nVISION=off\nAUDIO=off\n"
             f"SIDECAR_LFM3={lfm3_snap}\n"
-            "SIDECAR_LFM3_GPU=auto\n"
-            f"SIDECAR_ASR={asr_snap}\n"
-            "SIDECAR_ASR_GPU=rtx:0\n"
+            "SIDECAR_LFM3_GPU=rtx:0\n"
         ),
         physical_gpus=(0, 1),
         plan_rtx_bytes=91 * GIB,
     )
-    assert res.returncode == 0, res.stderr
-    argv = _extract_serve_argv(res, "serve-glmf")
-    assert argv[argv.index("--sidecar-asr-device") + 1] == "0"
-    assert argv[argv.index("--sidecar-lfm3-device") + 1] == "1"
-    # Default max_new_tokens is now 4096 (preventing truncation on 300 s dense speech).
-    assert argv[argv.index("--sidecar-asr-max-new-tokens") + 1] == "4096"
-    assert "CUDA_MODULE_LOADING=EAGER" in argv
+    assert lfm3_2gpu.returncode == 0, lfm3_2gpu.stderr
+    lfm3_argv = _extract_serve_argv(lfm3_2gpu, "serve-glmf")
+    assert lfm3_argv[lfm3_argv.index("--sidecar-lfm3-device") + 1] == "0"
+    assert "CUDA_MODULE_LOADING=EAGER" in lfm3_argv
 
 
 def test_sidecar_asr_is_allowed_on_primary_lfm3(tmp_path: Path) -> None:
@@ -325,18 +367,18 @@ def test_sidecar_asr_refuses_explicit_cuda_module_loading_lazy(tmp_path: Path) -
     assert "CUDA_MODULE_LOADING=LAZY cannot be combined with in-process sidecars" in res.stderr
 
 
-def test_sidecar_asr_v41_forwards_flags_and_changes_fingerprint(tmp_path: Path) -> None:
+def test_sidecar_asr_v41_1gpu_forwards_flags_and_changes_fingerprint(tmp_path: Path) -> None:
     asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
     sparks = "SPARK_COUNT=4\n" + "".join(
         f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
     )
-    base = "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + sparks
+    base = "MODEL_REVISION=\nRTX_GPUS=1\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + sparks
     off_res = _family_launch_result(
         tmp_path / "v41-off",
         {"model_type": "deepseek_v41"},
         "deepseek-ai/DeepSeek-V4.1-Flash",
         base,
-        physical_gpus=(0, 1),
+        physical_gpus=(0,),
         extra_args=("--wip", "sidecar"),
     )
     assert off_res.returncode == 0, off_res.stderr
@@ -347,13 +389,14 @@ def test_sidecar_asr_v41_forwards_flags_and_changes_fingerprint(tmp_path: Path) 
         {"model_type": "deepseek_v41"},
         "deepseek-ai/DeepSeek-V4.1-Flash",
         base + f"SIDECAR_ASR={asr_snap}\nSIDECAR_ASR_ALIAS=whisper-1\n",
-        physical_gpus=(0, 1),
+        physical_gpus=(0,),
         extra_args=("--wip", "sidecar"),
     )
     assert on_res.returncode == 0, on_res.stderr
     on_argv = _extract_serve_argv(on_res, "serve-native")
     assert on_argv[on_argv.index("--sidecar-asr-snapshot") + 1] == str(asr_snap)
     assert on_argv[on_argv.index("--sidecar-asr-alias") + 1] == "whisper-1"
+    assert "CUDA_MODULE_LOADING=EAGER" in on_argv
     off_fp = next(a for a in off_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
     on_fp = next(a for a in on_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
     assert off_fp != on_fp

@@ -972,12 +972,20 @@ shared_sidecar_args() {
     return 0
   fi
 
+  local -a primary_gpu_uuids=()
+  if [[ -n "$gpu_uuids_csv" ]]; then
+    IFS=',' read -r -a primary_gpu_uuids <<<"$gpu_uuids_csv"
+  fi
+  if ((asr_enabled && ${#primary_gpu_uuids[@]} > 1)); then
+    release_die "SIDECAR_ASR is currently restricted to single-GPU (1xRTX) primary launches (selected ${#primary_gpu_uuids[@]} coordinator RTX GPUs); set RTX_GPUS=1 / COORDINATOR_SPLIT=off or wait for 2-card TP2 GpuTurn fairness and full-family scheduler coverage (#1572)"
+  fi
+
   # In-process sidecars share the primary CUDA context; force eager module loading
   # so first-request cuBLAS/cuFFT loads happen before primary KV sizing and can never
   # stall behind a live primary stream wait (commit 34057420ca).
   local requested_module_loading
   requested_module_loading="$(get CUDA_MODULE_LOADING "")"
-  if [[ "$requested_module_loading" == LAZY ]]; then
+  if [[ "${requested_module_loading^^}" == LAZY ]]; then
     release_die "CUDA_MODULE_LOADING=LAZY cannot be combined with in-process sidecars; unset CUDA_MODULE_LOADING or set EAGER"
   fi
   sidecar_mount_args+=(-e CUDA_MODULE_LOADING=EAGER)

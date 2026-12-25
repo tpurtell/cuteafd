@@ -427,6 +427,10 @@ impl SidecarRouter {
         &self.entries
     }
 
+    pub fn has_asr(&self) -> bool {
+        self.entries.iter().any(|e| e.role == SidecarRole::SidecarAsr)
+    }
+
     /// Return the shared Responses [`SessionStore`] when all LLM sidecars share one
     /// (always true for a single LLM sidecar alongside any ASR sidecars), allowing
     /// the primary gateway to bind the exact same store so Responses IDs resolve
@@ -2533,5 +2537,80 @@ mod tests {
         for h in handles {
             assert_eq!(h.await.unwrap().status(), StatusCode::OK);
         }
+    }
+
+    #[tokio::test]
+    async fn asr_route_survives_downstream_router_merges_and_accepts_over_2mib_uploads() {
+        // Reproduces live server `api.app()` mounting (`cuteafd_usage::http::mount_with_live`
+        // + `console_gate::Gate::mount`) which merges sub-routers with their own default
+        // fallbacks onto `router_for_model`. `/v1/audio/transcriptions` MUST remain a real
+        // matched route wrapped by `sidecar::route_middleware` and accept uploads > 2 MiB
+        // (Axum's default body limit) up to `MAX_MULTIPART_BODY_BYTES`.
+        const PRIMARY_ID: &str = "primary/model";
+        const ASR_ID: &str = "Qwen/Qwen3-ASR-0.6B";
+        let (p_tx, mut p_rx) = mpsc::channel(8);
+        tokio::spawn(async move { while p_rx.recv().await.is_some() {} });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let asr_entry = SidecarEntry::from_asr_backend(
+            ASR_ID.into(),
+            vec!["qwen3-asr".into()],
+            8192,
+            4096,
+            HealthWitness(Arc::new(|| None)),
+            None,
+            Arc::new(FakeAsrBackend {
+                calls: calls.clone(),
+                truncate: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+        let sidecar_router = Arc::new(SidecarRouter::new(vec![asr_entry]).unwrap());
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecar_router);
+        let base = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        );
+
+        // Simulate `mount_console`: merge a layered sub-router (whose default fallback
+        // rejects unauthenticated calls) AND a plain sub-router with Axum's default 404.
+        let layered_usage = Router::new()
+            .route("/console/usage/summary", axum::routing::get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn(|_req: Request, _next: Next| async {
+                StatusCode::UNAUTHORIZED.into_response()
+            }));
+        let plain_gate = Router::new()
+            .route("/console/unlock", axum::routing::get(|| async { StatusCode::OK }));
+        let app = base.merge(layered_usage).merge(plain_gate);
+
+        // 3 MiB WAV upload (> Axum's 2 MiB DefaultBodyLimit, well within 32 MiB ASR limit).
+        let mut big_wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00".to_vec();
+        big_wav.resize(3 << 20, 0u8);
+        let resp = app
+            .oneshot(post_multipart(
+                "/v1/audio/transcriptions",
+                "B-BIG",
+                &[
+                    ("model", None, None, b"qwen3-asr"),
+                    ("file", Some("big.wav"), Some("audio/wav"), &big_wav),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["text"], "transcribed:English:");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

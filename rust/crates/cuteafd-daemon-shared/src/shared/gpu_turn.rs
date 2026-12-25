@@ -264,61 +264,8 @@ impl<'a> SchedulerMedia<'a> {
     }
 }
 
-static PROCESS_PAIRED_TURN: Mutex<Option<Arc<GpuTurn>>> = Mutex::new(None);
-
-/// RAII guard clearing the process-level paired [`GpuTurn`] on shutdown.
-pub struct ProcessGpuTurnGuard(Arc<GpuTurn>);
-
-impl Drop for ProcessGpuTurnGuard {
-    fn drop(&mut self) {
-        let mut slot = PROCESS_PAIRED_TURN
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &self.0)) {
-            *slot = None;
-        }
-    }
-}
-
-/// Install (or reuse) a process-wide [`GpuTurn`] when an in-process sidecar shares
-/// a 2-GPU paired coordinator with the primary scheduler.
-pub fn install_process_paired_turn() -> (Arc<GpuTurn>, ProcessGpuTurnGuard) {
-    let mut slot = PROCESS_PAIRED_TURN
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let turn = slot
-        .get_or_insert_with(|| Arc::new(GpuTurn::new()))
-        .clone();
-    (Arc::clone(&turn), ProcessGpuTurnGuard(turn))
-}
-
-/// Return the process-wide paired [`GpuTurn`] if an in-process sidecar installed one.
-pub fn process_paired_turn() -> Option<Arc<GpuTurn>> {
-    PROCESS_PAIRED_TURN
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
-}
-
-/// Return the process-wide paired [`GpuTurn`] ONLY for the primary (non-sidecar)
-/// scheduler so an in-process sidecar scheduler (e.g. LFM3 running the shared
-/// Qwen scheduler under `console::scope_sidecar`) never violates `GpuTurn`'s
-/// single-scheduler invariant.
-pub fn primary_paired_turn() -> Option<Arc<GpuTurn>> {
-    if crate::shared::console::is_sidecar_scope() {
-        return None;
-    }
-    process_paired_turn()
-}
-
 pub fn paired_turn(paired: bool) -> Option<Arc<GpuTurn>> {
-    if !paired {
-        return None;
-    }
-    if let Some(existing) = primary_paired_turn() {
-        return Some(existing);
-    }
-    Some(Arc::new(GpuTurn::new()))
+    paired.then(|| Arc::new(GpuTurn::new()))
 }
 
 #[cfg(test)]
@@ -465,25 +412,5 @@ mod tests {
             "late completion must not hide a stall"
         );
         assert!(turn.media().closed, "a stalled turn stays terminal");
-    }
-
-    #[test]
-    fn process_paired_turn_is_shared_by_paired_turn_and_cleared_on_drop() {
-        assert!(process_paired_turn().is_none());
-        let (installed, guard) = install_process_paired_turn();
-        assert!(Arc::ptr_eq(&installed, &process_paired_turn().unwrap()));
-        assert!(Arc::ptr_eq(&installed, &primary_paired_turn().unwrap()));
-        assert!(Arc::ptr_eq(&installed, &paired_turn(true).unwrap()));
-        assert!(paired_turn(false).is_none());
-        {
-            // Inside a sidecar scheduler scope (e.g. LFM3), primary_paired_turn must
-            // return None so a sidecar never attaches as a second GpuTurn scheduler.
-            let _sidecar = crate::shared::console::scope_sidecar(Arc::new(
-                crate::shared::console::EngineTotals::new(),
-            ));
-            assert!(primary_paired_turn().is_none());
-        }
-        drop(guard);
-        assert!(process_paired_turn().is_none());
     }
 }

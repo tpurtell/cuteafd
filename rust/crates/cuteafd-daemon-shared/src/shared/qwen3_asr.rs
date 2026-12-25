@@ -1731,7 +1731,6 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
-        let (turn, _turn_guard) = crate::shared::gpu_turn::install_process_paired_turn();
         let sidecar = spawn_in_process_asr_sidecar(InProcessAsrSidecarSpec {
             snapshot,
             native_lib,
@@ -1740,7 +1739,7 @@ mod tests {
             aliases: vec!["qwen3-asr".into(), "whisper-1".into()],
             pool_tokens: DEFAULT_POOL_TOKENS,
             max_new_tokens: DEFAULT_MAX_NEW_TOKENS,
-            gpu_turn: Some(turn),
+            gpu_turn: None,
         })
         .await
         .expect("spawn_in_process_asr_sidecar failed");
