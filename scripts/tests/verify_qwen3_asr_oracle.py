@@ -222,6 +222,61 @@ def _format_top_mismatches(native: np.ndarray, oracle: np.ndarray, axis_names: t
     return "; ".join(parts)
 
 
+def _gpt2_unicode_to_byte() -> dict[str, int]:
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_GPT2_U2B = _gpt2_unicode_to_byte()
+
+
+def _decode_qwen2_tokens(ids: list[int], id_to_tok: dict[int, str], special_ids: set[int] | None = None) -> str:
+    """Decode Qwen2/Qwen3 ByteLevel BPE token IDs cleanly to UTF-8 (English, Chinese, etc.)."""
+    special = special_ids if special_ids is not None else set(range(151643, 151705))
+    out_parts: list[str] = []
+    byte_buf = bytearray()
+
+    def flush() -> None:
+        if byte_buf:
+            out_parts.append(byte_buf.decode("utf-8", errors="replace"))
+            byte_buf.clear()
+
+    for tid in ids:
+        tok = id_to_tok.get(tid)
+        if tok is None:
+            flush()
+            out_parts.append(f"<{tid}>")
+        elif tid in special:
+            flush()
+            out_parts.append(tok)
+        else:
+            for ch in tok:
+                b = _GPT2_U2B.get(ch)
+                if b is not None:
+                    byte_buf.append(b)
+                else:
+                    flush()
+                    out_parts.append(ch)
+    flush()
+    return "".join(out_parts)
+
+
+def _extract_asr_text(raw: str) -> str:
+    for eos in ("<|im_end|>", "<|endoftext|>"):
+        if eos in raw:
+            raw = raw.split(eos, 1)[0]
+    if "<asr_text>" in raw:
+        return raw.split("<asr_text>", 1)[1].strip()
+    return raw.strip()
+
+
 def _load_id_to_token(snapshot: Path) -> dict[int, str]:
     """Pure-stdlib token ID -> display string map from vocab.json + tokenizer_config.json."""
     id_to_tok: dict[int, str] = {}
@@ -1034,6 +1089,9 @@ def run_oracle_verification(
     snapshot: Path,
     speech_wav: Path,
     device: int,
+    *,
+    speech_zh_wav: Path | None = None,
+    check_edge_cases: bool = False,
 ) -> None:
     """Verify Mel, AuT [T_out, 1024], Decoder greedy token parity, and bitwise
     decode_batch_1 == decode_batch_4 against patched PyTorch oracle on real speech."""
@@ -1354,17 +1412,21 @@ def run_oracle_verification(
         f32_gen = rollout_oracle(f32_aut_eval, torch.float32, f32_tok0, len(nat_gen))
         bf16_gen = rollout_oracle(bf16_aut_eval, torch.bfloat16, bf16_tok0, len(nat_gen))
         def fmt_preview(ids: list[int]) -> str:
-            return "".join(id_to_tok.get(t, f"<{t}>") for t in ids).replace("Ġ", " ")
+            return _decode_qwen2_tokens(ids, id_to_tok)
 
         dec_ok = (
             int(nat_tok0.value) == f32_tok0
-            and (e2e_nat_vs_f32_cos >= 0.9995 or e2e_nat_vs_f32_cos >= e2e_bf16_vs_f32_cos - 5e-4)
+            and nat_gen == f32_gen
+            and nat_gen == bf16_gen
+            and e2e_nat_vs_f32_cos >= 0.998
+            and e2e_nat_vs_f32_max <= max(1.0, 1.5 * e2e_bf16_vs_f32_max)
         )
         print(
             f"[E2E DECODER {'PASS' if dec_ok else 'FAIL'}] prompt_len={len(speech_prompt)} "
             f"tok0(nat/tbf16/f32)={nat_tok0.value}/{bf16_tok0}/{f32_tok0} | "
             f"nat_vs_f32={e2e_nat_vs_f32_max:.3e}/{e2e_nat_vs_f32_cos:.6f} | "
-            f"tbf16_vs_f32={e2e_bf16_vs_f32_max:.3e}/{e2e_bf16_vs_f32_cos:.6f}"
+            f"tbf16_vs_f32={e2e_bf16_vs_f32_max:.3e}/{e2e_bf16_vs_f32_cos:.6f} | "
+            f"exact_16={nat_gen == f32_gen and nat_gen == bf16_gen}"
         )
         print(f"  nat_preview  = {fmt_preview(nat_gen)!r}")
         print(f"  tbf16_preview= {fmt_preview(bf16_gen)!r}")
@@ -1372,8 +1434,128 @@ def run_oracle_verification(
         if not dec_ok:
             failures.append(
                 f"E2E decoder mismatch: nat_vs_f32={e2e_nat_vs_f32_cos:.6f}/{e2e_nat_vs_f32_max:.3e} "
-                f"(tbf16_vs_f32={e2e_bf16_vs_f32_cos:.6f}/{e2e_bf16_vs_f32_max:.3e})"
+                f"(tbf16_vs_f32={e2e_bf16_vs_f32_cos:.6f}/{e2e_bf16_vs_f32_max:.3e}), "
+                f"exact_f32={nat_gen == f32_gen}, exact_bf16={nat_gen == bf16_gen}"
             )
+
+        def native_transcribe_pcm(pcm_16k: np.ndarray, *, max_steps: int = 32, assistant_prefix: list[int] | None = None) -> list[int]:
+            pcm_c = np.ascontiguousarray(pcm_16k, dtype=np.float32)
+            t_o = output_tokens_for_mel_frames(pcm_c.size // 160)
+            assert lib.cuteafd_qwen3_asr_audio_encode(
+                a_owner, pcm_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.c_uint32(pcm_c.size),
+                None, ctypes.c_uint64(0), AUDIO_OBSERVER_CB(0), None,
+            ) == 0
+            a_ptr = ctypes.c_void_p()
+            a_str = ctypes.c_void_p()
+            assert lib.cuteafd_qwen3_asr_audio_output_ptr(a_owner, ctypes.byref(a_ptr), ctypes.byref(a_str)) == 0
+            prefix = assistant_prefix or []
+            pr = np.array(
+                [151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669]
+                + [151676] * t_o
+                + [151670, 151645, 198, 151644, 77091, 198]
+                + prefix,
+                dtype=np.uint32,
+            )
+            pt = np.arange((len(pr) + max_steps + 63) // 64 + 2, dtype=np.int32)
+            t0 = ctypes.c_uint32(0)
+            assert lib.cuteafd_qwen3_asr_decoder_prefill(
+                d_owner, pr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(pr),
+                151676, a_ptr, t_o, a_str,
+                pt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(pt),
+                ctypes.byref(t0), None,
+            ) == 0
+            out = [int(t0.value)]
+            cur = int(t0.value)
+            for st in range(max_steps - 1):
+                if cur in (151643, 151645):
+                    break
+                it = np.array([cur], dtype=np.uint32)
+                ip = np.array([len(pr) + st], dtype=np.int32)
+                ot = np.zeros(1, dtype=np.uint32)
+                assert lib.cuteafd_qwen3_asr_decoder_decode_batch(
+                    d_owner, it.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                    ip.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    pt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    1, len(pt), ot.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), None,
+                ) == 0
+                cur = int(ot[0])
+                out.append(cur)
+            return out
+
+        # 3C. Optional Chinese speech oracle check (--speech-zh-wav)
+        if speech_zh_wav is not None:
+            zh_wav, zh_sr = _load_audio_mono_f32(speech_zh_wav)
+            zh_16k = _resample_mono_f32(zh_wav, zh_sr, 16000) if zh_sr != 16000 else zh_wav
+            zh_nat = native_transcribe_pcm(zh_16k, max_steps=32)
+            zh_t_out = output_tokens_for_mel_frames(zh_16k.size // 160)
+            zh_prompt = np.array(
+                [151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669]
+                + [151676] * zh_t_out
+                + [151670, 151645, 198, 151644, 77091, 198],
+                dtype=np.uint32,
+            )
+            with torch.no_grad():
+                zh_mel = torch.from_numpy(_whisper_log_mel_oracle(zh_16k, hf_fe=fe)).to(device=f"cuda:{device}", dtype=torch.float32)
+                zh_aut_f32 = standalone_oracle.encode_aut(zh_mel, dtype=torch.float32)
+                zh_aut_bf16 = standalone_oracle.encode_aut(zh_mel, dtype=torch.bfloat16)
+
+                def rollout_zh(aut_e: Any, dt: Any) -> list[int]:
+                    ids_seq = zh_prompt.tolist()
+                    gen: list[int] = []
+                    for _ in range(len(zh_nat)):
+                        nxt = int(torch.argmax(standalone_oracle.decode_logits(np.array(ids_seq, dtype=np.uint32), audio_embeds=aut_e, dtype=dt)).item())
+                        gen.append(nxt)
+                        ids_seq.append(nxt)
+                        if nxt in (151643, 151645):
+                            break
+                    return gen
+
+                zh_f32 = rollout_zh(zh_aut_f32, torch.float32)
+                zh_bf16 = rollout_zh(zh_aut_bf16, torch.bfloat16)
+            zh_nat_txt = fmt_preview(zh_nat)
+            zh_f32_txt = fmt_preview(zh_f32)
+            zh_bf16_txt = fmt_preview(zh_bf16)
+            zh_ok = (zh_nat == zh_f32) or (zh_nat == zh_bf16)
+            print(f"[E2E ZH {'PASS' if zh_ok else 'FAIL'}] steps={len(zh_nat)} exact_f32={zh_nat == zh_f32} exact_bf16={zh_nat == zh_bf16}")
+            print(f"  zh_nat  = {zh_nat_txt!r}")
+            print(f"  zh_tbf16= {zh_bf16_txt!r}")
+            print(f"  zh_f32  = {zh_f32_txt!r}")
+            if not zh_ok:
+                failures.append(f"Chinese E2E mismatch: nat={zh_nat_txt!r} vs f32={zh_f32_txt!r}")
+
+        # 3D. Optional multi-rate (8/24/44.1/48 kHz) resampling + silence/noise hallucination check (claude #4669 I6, I8)
+        if check_edge_cases:
+            base_text = _extract_asr_text(fmt_preview(nat_gen))
+            for rate in (8000, 24000, 44100, 48000):
+                rt_pcm = _resample_mono_f32(_resample_mono_f32(eval_pcm, 16000, rate), rate, 16000)
+                rt_ids = native_transcribe_pcm(rt_pcm, max_steps=16)
+                rt_text = _extract_asr_text(fmt_preview(rt_ids))
+                wer_rt = compute_wer(base_text, rt_text)
+                rate_ok = (wer_rt == 0.0) if rate >= 24000 else (wer_rt <= 0.25)
+                print(f"[EDGE RATE {'PASS' if rate_ok else 'FAIL'}] {rate:5d} Hz -> 16 kHz: wer={wer_rt*100:.2f}% text={rt_text!r}")
+                if not rate_ok:
+                    failures.append(f"Multi-rate {rate} Hz WER={wer_rt:.3f} text={rt_text!r} vs base={base_text!r}")
+
+            rng = np.random.default_rng(1234)
+            edge_non_speech = [
+                ("silence", np.full(16000 * 3, 0.0, dtype=np.float32)),
+                ("white_noise", (rng.standard_normal(16000 * 3) * 0.05).astype(np.float32)),
+            ]
+            for label, ns_pcm in edge_non_speech:
+                auto_ids = native_transcribe_pcm(ns_pcm, max_steps=32)
+                auto_raw = fmt_preview(auto_ids)
+                auto_text = _extract_asr_text(auto_raw)
+                auto_ok = (auto_text == "")
+                print(f"[EDGE HALLUCINATION AUTO {'PASS' if auto_ok else 'FAIL'}] {label:11s} -> raw={auto_raw!r} text={auto_text!r}")
+                if not auto_ok:
+                    failures.append(f"Auto hallucination on {label}: raw={auto_raw!r}")
+
+                forced_ids = native_transcribe_pcm(ns_pcm, max_steps=32, assistant_prefix=[11528, 6364, 151704])
+                forced_raw = fmt_preview(forced_ids)
+                forced_eos = any(t in (151643, 151645) for t in forced_ids)
+                print(f"[EDGE HALLUCINATION FORCED {'PASS' if forced_eos else 'FAIL'}] {label:11s} -> tokens={len(forced_ids)} eos={forced_eos} raw={forced_raw!r}")
+                if not forced_eos:
+                    failures.append(f"Forced-English non-speech runaway on {label}: raw={forced_raw!r}")
 
         # 4. Verify bitwise decode_batch_1 == decode_batch_4 on the decoder owner
         pt_single = np.arange(4, dtype=np.int32)
@@ -1533,6 +1715,8 @@ def main() -> int:
     p.add_argument("--native-lib", type=Path, help="Path to libcuteafd_native.so")
     p.add_argument("--snapshot", type=Path, help="Path to Qwen/Qwen3-ASR-0.6B HF snapshot")
     p.add_argument("--speech-wav", type=Path, help="Path to real speech WAV clip for oracle verification")
+    p.add_argument("--speech-zh-wav", type=Path, help="Optional real Chinese speech WAV clip for bilingual E2E parity")
+    p.add_argument("--check-edge-cases", action="store_true", help="Run 8/24/44.1/48 kHz resampling + silence/white-noise hallucination checks")
     p.add_argument("--device", type=int, default=0)
     p.add_argument("--server-url", default="http://127.0.0.1:8000")
     p.add_argument("--audio-manifest", type=Path, help="JSON manifest with speech + non_speech clips for --mode wer")
@@ -1545,7 +1729,14 @@ def main() -> int:
         assert args.native_lib and args.snapshot and args.speech_wav, (
             "--native-lib, --snapshot, and --speech-wav are required for oracle"
         )
-        run_oracle_verification(args.native_lib, args.snapshot, args.speech_wav, args.device)
+        run_oracle_verification(
+            args.native_lib,
+            args.snapshot,
+            args.speech_wav,
+            args.device,
+            speech_zh_wav=args.speech_zh_wav,
+            check_edge_cases=args.check_edge_cases,
+        )
     if args.mode in ("wer", "all") and args.audio_manifest:
         run_http_wer_and_hallucination_gate(args.server_url, args.audio_manifest)
     return 0
