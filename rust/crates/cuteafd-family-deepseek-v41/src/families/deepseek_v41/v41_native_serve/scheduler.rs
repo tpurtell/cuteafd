@@ -1376,10 +1376,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                             }
                             break;
                         }
-                        // The reservation just admitted this prompt on its own, so its length is
-                        // not at fault: units it counted on are not back yet.
-                        let _ = events.send(Err(cuteafd_api::openai::NativeFailure::Unavailable(
-                            "the GPU KV pool could not supply this request's pages; retry".into())));
+                        let _ = events.send(Err(cuteafd_api::openai::NativeFailure::BadRequest(
+                            "prompt leaves no room for output in the GPU KV pool; shorten the prompt or increase the pool".into())));
                     } else {
                         let failure = error.downcast_ref::<cuteafd_api::openai::NativeFailure>()
                             .cloned().unwrap_or_else(|| format!("{error:#}").into());
