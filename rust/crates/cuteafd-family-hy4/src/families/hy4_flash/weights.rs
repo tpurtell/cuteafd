@@ -921,7 +921,8 @@ impl<'a> Hy4RankWeights<'a> {
         dense.release();
         if let Some(source) = &fitq2 {
             for rank in &mut ranks {
-                (rank.native, rank.embedding) = source.finish(rank.device, rank.rank, &rank.arena, programs)?;
+                let loaded = rank.embedding.take();
+                (rank.native, rank.embedding) = source.finish(rank.device, rank.rank, &rank.arena, programs, loaded)?;
             }
             return Ok(ranks);
         }

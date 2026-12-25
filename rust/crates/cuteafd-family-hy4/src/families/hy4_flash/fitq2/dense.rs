@@ -93,8 +93,10 @@ impl<'c> DenseSource<'c> {
         Some(matrix.offset..matrix.offset + n * k * 2)
     }
 
-    /// Stage the core, decode `kv_b` and the Engram projections on the card and the vocabulary on the host.
-    pub(in crate::families::hy4_flash) fn finish<'a>(&self, device: Device<'a>, rank: usize, arena: &DeviceWeightArena<'a>, programs: &'a Programs<'a>)
+    /// Stage the core, decode `kv_b` and the Engram projections on the card and the vocabulary on the host. `loaded` is
+    /// the embedding of a package that stores it as BF16, which the plain loader has filled. It is returned as it is.
+    pub(in crate::families::hy4_flash) fn finish<'a>(&self, device: Device<'a>, rank: usize, arena: &DeviceWeightArena<'a>, programs: &'a Programs<'a>,
+        loaded: Option<TokenEmbedding<'a>>)
         -> Result<(Hy4NativeCore<'a>, Option<TokenEmbedding<'a>>)> {
         let card = &self.dense.cards[rank];
         let (staged, _) = stage_dense_in_combined_arena(device, self.snapshot, arena, &card.staging.native)?;
@@ -103,7 +105,7 @@ impl<'c> DenseSource<'c> {
             self.decode(device, arena, programs, matrix)
                 .with_context(|| format!("decoding {} to BF16", matrix.source.record_name))?;
         }
-        let mut embedding = None;
+        let mut embedding = loaded;
         for name in &self.dense.host_rows {
             // The second card has no embedding.
             let Some(bytes) = arena.layout().view(name).map(|view| view.bytes()) else { continue };
@@ -118,6 +120,8 @@ impl<'c> DenseSource<'c> {
                 upload_bf16_rows(device, &rows, rank * share..(rank + 1) * share, target.buffer)?;
             }
         }
+        ensure!(embedding.is_some() || arena.layout().view(EMBEDDING).is_none(),
+            "card {rank}: {EMBEDDING} was neither loaded as BF16 nor decoded");
         Ok((core, embedding))
     }
 
