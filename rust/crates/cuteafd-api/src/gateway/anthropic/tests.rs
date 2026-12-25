@@ -715,6 +715,18 @@ fn tool_definitions_and_unknown_server_tools() {
             "{thinking}"
         );
     }
+    for kind in ["disabled", "between_tools"] {
+        for display in ["omitted", "summarized", "updates"] {
+            let mut value = prompt(false);
+            value["thinking"] = json!({"type":kind,"display":display});
+            let error = super::request::parse(&value, true).unwrap_err();
+            assert_eq!(error.kind, gateway::ErrorKind::InvalidRequest);
+            assert_eq!(
+                error.message,
+                format!("thinking.display is not allowed with thinking.type {kind}")
+            );
+        }
+    }
 }
 
 #[test]

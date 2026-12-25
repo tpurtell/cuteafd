@@ -162,6 +162,11 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
             "disabled" | "between_tools" => false,
             _ => return Err(GatewayError::invalid("unknown thinking.type")),
         });
+        if turn.reasoning.enabled == Some(false) && field(thinking, "display").is_some() {
+            return Err(GatewayError::invalid(format!(
+                "thinking.display is not allowed with thinking.type {kind}"
+            )));
+        }
         // Anthropic: no thinking up front, though thinking blocks may still come.
         turn.reasoning.off_if_possible = kind == "between_tools";
         turn.reasoning.budget_tokens = number(thinking, "budget_tokens")?;
