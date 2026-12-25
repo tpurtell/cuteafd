@@ -2318,15 +2318,20 @@ pub fn resolve_decode(
 ) -> Result<(Qwen4Fitq2Topology, ProgramBankVerification, Option<String>)> {
     let ((topology, bank, ()), why_exact) = resolve_decode_and(
         catalog, topology, manifest_path, decode, prefill, spark_reply, rank_sms, external_draft,
-        |_, _| Ok(()),
+        |_, _, _| Ok(()),
     )?;
     Ok((topology, bank, why_exact))
 }
 
-// Keep the draft inside the same auto-decode decision as the target. A
-// missing INT8 draft export alongside installed target exports is a partial build.
+// Before CUDA inventory use the same coordinator estimate for target and draft.
+fn coordinator_sms(sms: &[usize], ranks: usize) -> std::borrow::Cow<'_, [usize]> {
+    if sms.is_empty() { vec![188; ranks].into() } else { sms.into() }
+}
+
+/// Keep the draft inside the same auto-decode decision as the target. A
+/// missing INT8 draft export alongside installed target exports is a partial build.
 #[allow(clippy::too_many_arguments)]
-fn resolve_decode_and<T>(
+pub fn resolve_decode_and<T>(
     catalog: &Qwen4Fitq2Catalog,
     topology: &Qwen4Fitq2Topology,
     manifest_path: &Path,
@@ -2335,13 +2340,14 @@ fn resolve_decode_and<T>(
     spark_reply: SparkReplyFormat,
     rank_sms: &[usize],
     external_draft: Option<Fitq2ExternalDraftBank<'_>>,
-    bind: impl Fn(&Qwen4Fitq2Topology, &mut ProgramBankVerification) -> Result<T>,
+    bind: impl Fn(&Qwen4Fitq2Topology, &mut ProgramBankVerification, &[usize]) -> Result<T>,
 ) -> Result<((Qwen4Fitq2Topology, ProgramBankVerification, T), Option<String>)> {
+    let rank_sms = coordinator_sms(rank_sms, topology.rtx_ranks);
     decode.resolve(|decode| {
         let topology = topology.clone().with_decode(catalog, decode)?;
-        let mut bank = verify_program_bank_with_draft(catalog, &topology, manifest_path, prefill, spark_reply, rank_sms,
+        let mut bank = verify_program_bank_with_draft(catalog, &topology, manifest_path, prefill, spark_reply, &rank_sms,
             external_draft)?;
-        let draft = bind(&topology, &mut bank)?;
+        let draft = bind(&topology, &mut bank, &rank_sms)?;
         Ok((topology, bank, draft))
     })
 }
@@ -2508,11 +2514,7 @@ pub fn verify_program_bank_with_draft(
         );
         let core_projs = catalog.dense_core_projections()?;
         let owners = topology.layer_owners(None)?;
-        let sms = if rank_sms.is_empty() {
-            vec![188usize; topology.rtx_ranks]
-        } else {
-            rank_sms.to_vec()
-        };
+        let sms = coordinator_sms(rank_sms, topology.rtx_ranks);
         CoreCharges::from_package_with_routed(
             &catalog.geometry,
             SplitCore::Trellis(&core_projs),

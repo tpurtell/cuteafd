@@ -1616,6 +1616,13 @@ fn open_coordinator(args: &EngineArgs, cfg: &Qwen4Config) -> Result<(CheckpointV
 }
 
 pub fn open(args: &EngineArgs) -> Result<Opened> {
+    Ok(open_for(args, None)?.0)
+}
+
+fn open_for(
+    args: &EngineArgs,
+    native: Option<cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNativeFormat>,
+) -> Result<(Opened, Option<cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative>)> {
     let cfg = Qwen4Config::read(&args.snapshot)?;
     let rtx = 1 + usize::from(args.split_device.is_some());
     let sparks = args.peers.as_deref().map_or(0, |peers| peers.split(',').filter(|p| !p.is_empty()).count());
@@ -1655,8 +1662,8 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
             // Verify CLI, catalog, Option-C + fitq_abi == 1 program bank, #1061
             // staging plan, RTX routed preflight, and SparkAdmission::plan_fitq2 strictly
             // BEFORE loading NativeLibrary or touching any GPU (zero legacy Exl3Catalog).
-            let opened_fitq2 =
-                fitq2_startup::prepare_fitq2_execution_gate(args, &cfg, view, mount_mode, &[])?;
+            let (opened_fitq2, draft) =
+                fitq2_startup::prepare_execution(args, &cfg, view, mount_mode, &[], native)?;
             let checkpoint = fitq2_startup::fitq2_exact_checkpoint(&opened_fitq2.view, cfg.layers)?;
             let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
             ensure!(
@@ -1672,16 +1679,17 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
             // SAFETY: the library is the cuteafd native shim built for this engine.
             let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
             library.cuda_set_device(args.device)?;
-            return Ok(Opened {
+            return Ok((Opened {
                 checkpoint,
                 cfg,
                 library,
                 experts: None,
                 moe: None,
                 fitq2: Some(Box::new(opened_fitq2)),
-            });
+            }, draft));
         }
     }
+    ensure!(native.is_none(), "native FITQ MTP requires a Qwen4 MoE FITQ 2.0 checkpoint");
     let (view, checkpoint) = open_coordinator(args, &cfg)?;
     cuteafd_bench::context::set_family(cfg.family_id());
     let (geometry, moe) = match cfg.architecture {
@@ -1737,7 +1745,7 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
     library.cuda_set_device(args.device)?;
-    Ok(Opened { checkpoint, cfg, library, experts, moe, fitq2: None })
+    Ok((Opened { checkpoint, cfg, library, experts, moe, fitq2: None }, None))
 }
 
 impl Opened {
@@ -3110,7 +3118,7 @@ impl Opened {
             PushPolicy::Mount => MountMode::DirectMount,
         };
         let (catalog, topology) = fitq2_startup::validate_execution(
-            args, &self.cfg, &fitq2.view, mount_mode, draft,
+            args, &self.cfg, &fitq2.view, mount_mode, draft.is_some(),
         )?;
         let topology = topology.with_decode(&catalog, fitq2.topology.decode)?;
         if QUALIFY_TP2_PUSH {
