@@ -444,6 +444,7 @@ mod tests {
         }
         std::fs::write(temp.path().join("tokenizer_config.json"), json!({"added_tokens_decoder":added}).to_string()).unwrap();
         std::fs::write(temp.path().join("generation_config.json"), json!({"eos_token_id":163586}).to_string()).unwrap();
+        std::fs::write(temp.path().join("config.json"), json!({"model_type":"kimi_k3"}).to_string()).unwrap();
         let encoding = Arc::new(openai::chat::kimi::KimiEncoding::from_snapshot(temp.path()).unwrap());
         // Byte vocabulary makes every part of an XTML delimiter span tokens.
         let mut vocab = serde_json::Map::new();

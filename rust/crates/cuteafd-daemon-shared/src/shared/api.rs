@@ -361,6 +361,8 @@ mod tests {
             serde_json::json!({"added_tokens_decoder": added}).to_string()).unwrap();
         std::fs::write(kimi_dir.path().join("generation_config.json"),
             serde_json::json!({"eos_token_id": 163586}).to_string()).unwrap();
+        std::fs::write(kimi_dir.path().join("config.json"),
+            serde_json::json!({"model_type": "kimi_k3"}).to_string()).unwrap();
 
         let template = "{{ messages[0].content }}";
         let glm = Arc::new(chat::glm5::GlmEncoding::new(template, chat::glm5::GlmTokenIds {

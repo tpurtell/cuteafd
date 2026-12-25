@@ -1647,6 +1647,63 @@ fn qwen4_moe_effort_normalization_covers_all_gateway_levels_with_and_without_thi
     assert_eq!(chat_body(&turn_with(None, Some("none")), &ernie_profile).unwrap()["thinking"], json!({"type": "disabled"}));
 }
 
+/// The first request of a Claude Code session, captured and shortened.
+fn claude_code_request(effort: &str) -> Value {
+    let mut request: Value = serde_json::from_str(include_str!("../fixtures/claude-code-request.json")).unwrap();
+    request["output_config"]["effort"] = json!(effort);
+    request
+}
+
+#[tokio::test]
+async fn claude_code_efforts_reach_both_kimi_generations_as_levels_they_know() {
+    use crate::openai::chat::kimi;
+    for (encoding, medium) in [(kimi::fixture_encoding(), "high"), (kimi::k31_fixture_encoding(), "medium")] {
+        let profile = ModelProfile::new("test-kimi", ModelEncoding::Kimi(Arc::new(encoding)));
+        let (app, worker) = serve(profile, None, vec![], false);
+        let last = || worker.prompts.lock().unwrap().last().unwrap().clone();
+        let thinks = |prompt: &str| prompt.ends_with("<|open|>think<|sep|>");
+        for (effort, level) in [("minimal", "low"), ("low", "low"), ("medium", medium), ("high", "high"), ("xhigh", "max"), ("max", "max")] {
+            let line = format!("Now the system is invoked with `thinking_effort={level}`.<|close|>message<|sep|>");
+            let (status, text) = post(&app, "/v1/messages", claude_code_request(effort)).await;
+            assert_eq!(status, StatusCode::OK, "messages {effort}: {text}");
+            assert!(last().contains(&line) && thinks(&last()), "messages {effort}: {}", last());
+            let (status, text) = post(&app, "/v1/responses",
+                json!({"model":"m","input":"hi","store":false,"reasoning":{"effort":effort}})).await;
+            assert_eq!(status, StatusCode::OK, "responses {effort}: {text}");
+            assert!(last().contains(&line) && thinks(&last()), "responses {effort}: {}", last());
+        }
+        // Neither "none" nor a missing effort overrides the request's thinking switch.
+        let mut absent = claude_code_request("none");
+        absent.as_object_mut().unwrap().remove("output_config");
+        for request in [claude_code_request("none"), absent] {
+            let (status, text) = post(&app, "/v1/messages", request).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert!(!last().contains("thinking_effort=") && thinks(&last()), "{}", last());
+        }
+        let (status, text) = post(&app, "/v1/messages", claude_code_request("bogus")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("bogus"), "{text}");
+        // Chat takes the checkpoint's own levels only.
+        for (effort, accepted) in [("low", true), ("medium", medium == "medium"), ("high", true), ("xhigh", false), ("max", true)] {
+            let (status, text) = post(&app, "/v1/chat/completions", json!({"model":"test-kimi","max_tokens":8,
+                "messages":[{"role":"user","content":"hi"}],"reasoning_effort":effort})).await;
+            assert_eq!(status, if accepted { StatusCode::OK } else { StatusCode::BAD_REQUEST }, "chat {effort}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_family_accepts_every_claude_code_effort() {
+    for profile in structured_profiles() {
+        let id = profile.id.clone();
+        let (app, _) = serve(profile, None, vec![], false);
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let (status, text) = post(&app, "/v1/messages", claude_code_request(effort)).await;
+            assert_eq!(status, StatusCode::OK, "{id} {effort}: {text}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn qwen4_moe_gateway_dispatch_handles_every_effort_and_thinking_mode() {
     use crate::openai::chat::qwen4_moe;
