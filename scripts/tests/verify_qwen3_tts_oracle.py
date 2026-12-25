@@ -1164,8 +1164,8 @@ class TorchDecoderF32Oracle:
     def _snake_beta(x, alpha, beta):
         import torch
         a = torch.exp(alpha)[None, :, None]
-        b = torch.exp(-beta)[None, :, None]
-        return x + b * torch.sin(x * a).pow(2)
+        b = torch.exp(beta)[None, :, None]
+        return x + (1.0 / (b + 1e-9)) * torch.sin(x * a).pow(2)
 
     def decode(self, codes_np: np.ndarray):
         import torch
@@ -1282,6 +1282,9 @@ def write_wav_pcm16(path: Path, pcm_i16: np.ndarray) -> None:
 
 def run_talker_oracle(session: NativeTtsSession, device: str, steps: int = 16) -> dict[str, Any]:
     import torch
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
     verify_mrope_1d_equivalence(device)
 
     tok = load_text_tokenizer(session.snapshot)
@@ -1527,20 +1530,43 @@ def run_decoder_oracle(session: NativeTtsSession, device: str, num_frames: int =
     import torch
     assert num_frames >= 300, "RFC §6 requires >= 300 frames to exercise SWA=72 wraparound"
 
+    # Disable cuDNN/cuBLAS TF32 so the PyTorch F32 oracle runs true 23-bit IEEE FP32
+    # matching our native CUBLAS_PEDANTIC_MATH kernels (PyTorch defaults cudnn.allow_tf32=True!).
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
+    print(
+        f"[decoder F32 oracle] torch IEEE FP32 enforced: "
+        f"matmul.allow_tf32={torch.backends.cuda.matmul.allow_tf32}, "
+        f"cudnn.allow_tf32={torch.backends.cudnn.allow_tf32}"
+    )
+
     rng = np.random.default_rng(20261225)
     codes = rng.integers(0, 2048, size=(num_frames, TTS_NUM_CODE_GROUPS), dtype=np.int32)
 
     with torch.no_grad():
         dec_oracle = TorchDecoderF32Oracle(session.snapshot, device)
+        torch.cuda.synchronize()
         t0 = time.perf_counter()
         ref_f32 = dec_oracle.decode(codes).cpu().numpy()
+        torch.cuda.synchronize()
         torch_ms = (time.perf_counter() - t0) * 1000.0
 
     expected_samples = num_frames * TTS_SAMPLES_PER_FRAME
     nat_f32 = np.empty(expected_samples, dtype=np.float32)
     nat_i16 = np.empty(expected_samples, dtype=np.int16)
 
-    # Warm once + time native decode
+    # Warm once + measure warmed native decode
+    rc = session.lib.cuteafd_tts_decode_codes(
+        session.owner,
+        codes.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        num_frames,
+        nat_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        nat_i16.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+        expected_samples,
+    )
+    assert rc == 0, f"cuteafd_tts_decode_codes warmup failed rc={rc}"
+
     t1 = time.perf_counter()
     rc = session.lib.cuteafd_tts_decode_codes(
         session.owner,
@@ -1569,6 +1595,40 @@ def run_decoder_oracle(session: NativeTtsSession, device: str, num_frames: int =
         "torch_f32_ms": round(torch_ms, 2),
     }
     print(f"[decoder F32 oracle ({num_frames} frames)] {json.dumps(summary, indent=2)}")
+
+    if m["snr_db"] < 60.0 or m["max_abs"] > 5e-4:
+        abs_diff = np.abs(nat_f32.astype(np.float64) - ref_f32.astype(np.float64))
+        top_idx = np.argpartition(abs_diff, -10)[-10:]
+        top_idx = top_idx[np.argsort(abs_diff[top_idx])[::-1]]
+        print("[decoder diagnostic] top-10 |native - torch| sample diffs:")
+        for si in top_idx:
+            si_int = int(si)
+            frame = si_int // TTS_SAMPLES_PER_FRAME
+            print(
+                f"  sample={si_int:7d} frame={frame:3d} tile_frame={frame % 16:2d} "
+                f"in_frame={si_int % TTS_SAMPLES_PER_FRAME:4d} "
+                f"native={nat_f32[si_int]:+.6f} torch={ref_f32[si_int]:+.6f} diff={abs_diff[si_int]:.6e}"
+            )
+        # Single-tile (16-frame, zero tile seam) check to localize intra-tile vs tile-seam diffs
+        n16 = 16 * TTS_SAMPLES_PER_FRAME
+        nat16 = np.empty(n16, dtype=np.float32)
+        rc16 = session.lib.cuteafd_tts_decode_codes(
+            session.owner,
+            codes[:16].ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            16,
+            nat16.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            None,
+            n16,
+        )
+        assert rc16 == 0
+        with torch.no_grad():
+            ref16 = dec_oracle.decode(codes[:16]).cpu().numpy()
+        m16 = metrics(nat16, ref16)
+        print(
+            f"[decoder diagnostic] 16-frame single-tile check: "
+            f"snr_db={m16['snr_db']:.2f}, cos={m16['cosine']:.8f}, max_abs={m16['max_abs']:.6e}"
+        )
+
     assert m["snr_db"] >= 60.0, f"Decoder SNR < 60 dB: {m['snr_db']:.2f}"
     assert m["cosine"] >= 0.99999, f"Decoder cosine < 0.99999: {m['cosine']:.8f}"
     assert m["max_abs"] <= 5e-4, f"Decoder max_abs > 5e-4: {m['max_abs']:.6e}"
