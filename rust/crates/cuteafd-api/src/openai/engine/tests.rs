@@ -1808,19 +1808,28 @@ async fn requests_without_a_thinking_field_run_on_every_family() {
     }
 }
 
-/// A request without `thinking` to each family that thinks anyway: the reply has a thinking
-/// block, then the text, and sent back they extend the prompt by exactly what the model wrote,
-/// in its template's own form (Step-5, Mistral and Muse lose whitespace around the answer).
+/// A request without `thinking` to each family that thinks anyway, and one with it to Hy4: the reply has a thinking
+/// block, the text and maybe a tool call, and sent back they extend the prompt by exactly what
+/// the model wrote. MiniMax's template writes its own whitespace around the answer.
 async fn unrequested_thinking_comes_back_with_the_next_request(stream: bool) {
-    let replies = [("test-step5", "\nPlan.\n</think>Answer."),
+    let replies = [("test-step5", "\nPlan.\n</think>\n\nAnswer.\n"),
+        ("test-step5", "Plan.\n</think>\n\nAnswer.\n\n<tool_call>\n<function=Read>\n<parameter=file_path>\na.txt\n</parameter>\n\
+            </function>\n</tool_call>"),
         ("test-minimax", "<mm:think>\nPlan.\n</mm:think>Answer."),
-        ("test-mistral", "[THINK]\nPlan.\n[/THINK]Answer."),
-        ("test-muse", " to=self<|message|>\nPlan.\n<|eom|><|start|>assistant to=user<|message|>Answer.")];
+        ("test-mistral", "[THINK]\nPlan.\n[/THINK]\n\nAnswer. \n"),
+        ("test-mistral", "[THINK]Plan.[/THINK]\nAnswer.\n\n[TOOL_CALLS]Read[ARGS]{\"file_path\": \"a.txt\"}"),
+        ("test-muse", " to=self<|message|>\nPlan.\n<|eom|><|start|>assistant to=user<|message|>\n\nAnswer. \n"),
+        ("test-muse", " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>\nAnswer.\n<|eom|>\
+            <|start|>assistant to=Read<|message|><atem:function_calls>\n<atem:invoke name=\"Read\">\n\
+            <atem:parameter name=\"file_path\">a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"),
+        ("test-hy4", "\nPlan.\n</think:opensource>\n\nAnswer.\n<tool_calls:opensource><tool_call:opensource>Read\
+            <arg_key:opensource>file_path</arg_key:opensource><arg_value:opensource>a.txt</arg_value:opensource>\
+            </tool_call:opensource></tool_calls:opensource>")];
     for (id, reply) in replies {
         let profile = structured_profiles().into_iter().find(|profile| profile.id == id).unwrap();
         let (app, worker) = serve(profile, None, vec![reply], false);
         let mut request = claude_code_request("medium");
-        request.as_object_mut().unwrap().remove("thinking");
+        if id != "test-hy4" { request.as_object_mut().unwrap().remove("thinking"); }
         request["stream"] = json!(stream);
         let (status, text) = post(&app, "/v1/messages", request.clone()).await;
         assert_eq!(status, StatusCode::OK, "{id}: {text}");
@@ -1830,27 +1839,67 @@ async fn unrequested_thinking_comes_back_with_the_next_request(stream: bool) {
                 let event: Value = serde_json::from_str(event).unwrap();
                 match event["type"].as_str().unwrap() {
                     "content_block_start" => blocks.push(event["content_block"].clone()),
-                    "content_block_delta" => for key in ["thinking", "signature", "text"] {
+                    "content_block_delta" => for key in ["thinking", "signature", "text", "partial_json"] {
                         if let Some(delta) = event["delta"][key].as_str() {
                             let block = &mut blocks[event["index"].as_u64().unwrap() as usize][key];
-                            *block = json!(format!("{}{delta}", block.as_str().unwrap()));
+                            *block = json!(format!("{}{delta}", block.as_str().unwrap_or_default()));
                         }
                     },
                     _ => {}
                 }
             }
+            for block in blocks.iter_mut().filter(|block| block["type"] == "tool_use") {
+                let input = block.as_object_mut().unwrap().remove("partial_json").unwrap();
+                block["input"] = serde_json::from_str(input.as_str().unwrap()).unwrap();
+            }
             json!(blocks)
         } else { serde_json::from_str::<Value>(&text).unwrap()["content"].clone() };
         let kinds: Vec<_> = content.as_array().unwrap().iter().map(|block| block["type"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["thinking", "text"], "{id}: {text}");
+        assert_eq!(kinds[..2], ["thinking", "text"], "{id}: {text}");
+        let next = match content.get(2) {
+            Some(call) => json!([{"type":"tool_result","tool_use_id":call["id"],"content":"next"}]),
+            None => json!("next"),
+        };
         assert!(content[0]["thinking"].as_str().unwrap().contains("Plan."), "{id}: {text}");
         assert!(content[1]["text"].as_str().unwrap().contains("Answer."), "{id}: {text}");
         request["messages"].as_array_mut().unwrap().extend([
-            json!({"role":"assistant","content":content}), json!({"role":"user","content":"next"})]);
+            json!({"role":"assistant","content":content}), json!({"role":"user","content":next})]);
         let (status, text) = post(&app, "/v1/messages", request).await;
         assert_eq!(status, StatusCode::OK, "{id}: {text}");
         let prompts = worker.prompts.lock().unwrap().clone();
         assert!(prompts[1].starts_with(&format!("{}{reply}", prompts[0])), "{id}: {:?}\n{:?}", prompts[0], prompts[1]);
+    }
+}
+
+/// Hy4 often writes the end of a sentence and the paragraph break as two tokens where its
+/// tokenizer has one: the next prompt has to repeat the two.
+#[tokio::test]
+async fn the_next_prompt_repeats_the_tokens_hy4_wrote() {
+    let hub = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
+        .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required")).join("hub");
+    let snapshot = hub.join("models--tencent--Hy4-flash/snapshots/d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959");
+    let profile = structured_profiles().into_iter().find(|profile| profile.id == "test-hy4").unwrap();
+    let (app, worker) = serve(profile, Some(snapshot.clone()), vec![], false);
+    let mut request = json!({"model":"test-hy4","messages":[{"role":"user","content":"Hi"}],"max_tokens":64,
+        "tools":[{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{}}}}]});
+    let (status, text) = post(&app, "/v1/chat/completions", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let tokenizer = cuteafd_loader_io::cached_tokenizer(&snapshot).unwrap();
+    let mut turn = worker.token_ids.lock().unwrap()[0].clone();
+    let prompt = turn.len();
+    for text in ["First.", "\n\n", "Then.", "</think:opensource>", "One.", "\n\n", "Two.",
+        "<tool_calls:opensource><tool_call:opensource>list</tool_call:opensource></tool_calls:opensource><｜hy_end:opensource｜>"] {
+        turn.extend(tokenizer.encode_ids(text).unwrap());
+    }
+    request["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","reasoning_content":"First.\n\nThen.","content":"One.\n\nTwo.",
+            "tool_calls":[{"id":"a","type":"function","function":{"name":"list","arguments":"{}"}}]}),
+        json!({"role":"tool","tool_call_id":"a","content":"Next"})]);
+    for kept in [false, true] {
+        if kept { tokenizer.keep_reply(&turn, prompt).unwrap(); }
+        let (status, text) = post(&app, "/v1/chat/completions", request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(worker.token_ids.lock().unwrap().last().unwrap().starts_with(&turn), kept);
     }
 }
 

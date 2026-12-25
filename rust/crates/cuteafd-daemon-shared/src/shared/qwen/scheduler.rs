@@ -1802,6 +1802,9 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     After::from_logits(row, true)) {
                     tracing::warn!("turn snapshot not retained: {error:#}");
                 }
+                if let Err(error) = tokenizer.keep_reply(&request.history, request.history.len() - request.generated) {
+                    tracing::warn!("reply tokens not kept: {error:#}");
+                }
             }
             release(&family, &mut cache, &mut free_slots, &request.placement, geometry.family, || engine.cancel(&request.placement));
         }

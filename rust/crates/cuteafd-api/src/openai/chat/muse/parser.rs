@@ -97,7 +97,8 @@ pub struct MuseOutputParser {
     body: String,
     calls: usize,
     content_started: bool,
-    held_whitespace: String,
+    /// The next visible text starts a message after an earlier one.
+    joins: bool,
     stop: Option<GlmStop>,
     /// Emit tool-call argument deltas as they arrive instead of holding the
     /// whole call until it closes.
@@ -143,7 +144,7 @@ impl MuseOutputParser {
         options.stop_sequences.retain(|sequence| !sequence.is_empty());
         let mode = if options.prefilled_user { Mode::Body } else { Mode::Header };
         Self { options, mode, pending: String::new(), recipient: Recipient::Visible, body: String::new(),
-            calls: 0, content_started: false, held_whitespace: String::new(), stop: None,
+            calls: 0, content_started: false, joins: false, stop: None,
             stream_args: ArgStream::new(stream_args), streamed: false, stream_pos: 0,
             stream_state: StreamState::SeekCalls, stream_args_open: false, stream_call_complete: false,
             stream_failed: false, stream_block_closed: false, stream_tool_name: String::new(),
@@ -198,7 +199,6 @@ impl MuseOutputParser {
             self.pending.clear();
             self.mode = Mode::Done;
         }
-        self.held_whitespace.clear();
         out
     }
 
@@ -266,7 +266,7 @@ impl MuseOutputParser {
     }
 
     fn open(&mut self, recipient: Recipient) {
-        if recipient == Recipient::Visible && self.content_started { self.held_whitespace.push_str("\n\n"); }
+        self.joins = recipient == Recipient::Visible && self.content_started;
         self.recipient = recipient;
         self.body.clear();
         self.stream_reset();
@@ -549,7 +549,7 @@ impl MuseOutputParser {
                     if self.stream_args_open { self.calls += 1; }
                     tracing::warn!(recipient, text = %excerpt(&body), "Muse tool call streamed, then found unreadable");
                 } else if self.calls == 0 {
-                    if self.content_started { self.held_whitespace.push_str("\n\n"); }
+                    self.joins = self.content_started;
                     self.emit_content(&body, out);
                 }
             } else if self.stream_call_complete {
@@ -567,7 +567,7 @@ impl MuseOutputParser {
                 self.calls += 1;
                 tracing::warn!(recipient, text = %excerpt(&body), "Muse tool call streamed, then found unreadable");
             } else if !self.streamed && self.calls == 0 {
-                if self.content_started { self.held_whitespace.push_str("\n\n"); }
+                self.joins = self.content_started;
                 self.emit_content(&body, out);
             }
             self.stream_reset();
@@ -602,7 +602,7 @@ impl MuseOutputParser {
             Err(reason) => {
                 tracing::warn!(reason, recipient, text = %excerpt(&body), "Muse tool message returned as content");
                 if self.calls == 0 {
-                    if self.content_started { self.held_whitespace.push_str("\n\n"); }
+                    self.joins = self.content_started;
                     self.emit_content(&body, out);
                 }
             }
@@ -612,24 +612,15 @@ impl MuseOutputParser {
     fn halt(&mut self, reason: GlmStop) {
         self.stop = Some(reason);
         self.pending.clear();
-        self.held_whitespace.clear();
         self.body.clear();
         self.mode = Mode::Done;
     }
 
-    /// Visible content: leading whitespace is dropped, trailing whitespace
-    /// waits for more content.
+    /// Visible content as it is, like the template renders it.
     fn emit_content(&mut self, text: &str, out: &mut Vec<OutputChunk>) {
-        let text = if self.content_started { text } else { text.trim_start() };
-        if text.is_empty() { return; }
         self.content_started = true;
-        let body = text.trim_end();
-        let trailing = &text[body.len()..];
-        if !body.is_empty() {
-            let content = std::mem::take(&mut self.held_whitespace) + body;
-            out.push(OutputChunk::Raw { content });
-        }
-        self.held_whitespace.push_str(trailing);
+        let separator = if std::mem::take(&mut self.joins) { "\n\n" } else { "" };
+        out.push(OutputChunk::Raw { content: format!("{separator}{text}") });
     }
 }
 

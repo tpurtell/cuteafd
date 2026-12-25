@@ -12,7 +12,7 @@
 //! added token is left to the tokenizer within its piece, as it does itself.
 use anyhow::Result;
 use daachorse::{DoubleArrayAhoCorasick, DoubleArrayAhoCorasickBuilder, MatchKind};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -22,14 +22,18 @@ pub(super) const LONG_TEXT: usize = 64 << 10;
 pub(super) const KEPT_PIECE: usize = 4 << 10;
 /// Kept pieces' bytes (text and ids) before the least recently used goes.
 const KEPT_BYTES: usize = 256 << 20;
+/// A reply's piece is found by its text and this many token ids before it.
+const REPLY_CONTEXT: usize = 64;
 
 /// Distinguishes pieces encoded with the tokenizer's added vocabulary from
 /// literal runs encoded with no added vocabulary so identical text containing
-/// added-token spellings can never collide in the cache.
+/// added-token spellings can never collide in the cache, and both from the
+/// model's own split of a piece it wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PieceKind {
     Normal,
     Literal,
+    Reply,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,6 +72,18 @@ impl PieceCache {
         Ok(())
     }
 
+    /// Keep `ids`, the tokens the model wrote for `piece` after `before`.
+    pub(super) fn keep_reply(&self, before: &[u32], piece: &str, ids: &[u32]) {
+        self.kept().insert(reply_key(before, piece), piece, ids.into());
+    }
+
+    /// Append the tokens the model wrote for `piece` after `ids`, if it did write it there.
+    pub(super) fn reply(&self, piece: &str, ids: &mut Vec<u32>) -> bool {
+        let Some(kept) = self.kept().get(reply_key(ids, piece), piece) else { return false };
+        ids.extend_from_slice(&kept);
+        true
+    }
+
     fn kept(&self) -> MutexGuard<'_, Kept> {
         self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -85,6 +101,7 @@ impl PieceCache {
 
 pub(super) struct Pieces {
     added: DoubleArrayAhoCorasick<u32>,
+    ids: HashSet<u32>,
 }
 
 impl Pieces {
@@ -100,28 +117,46 @@ impl Pieces {
         }
         let patterns: Vec<(String, u32)> = tokens.into_iter().filter(|(_, token)| !token.normalized)
             .map(|(id, token)| (token.content, id)).collect();
+        let ids = patterns.iter().map(|(_, id)| *id).collect();
         let added = DoubleArrayAhoCorasickBuilder::new().match_kind(MatchKind::LeftmostLongest)
             .build_with_values(patterns).ok()?;
-        Some(Self { added })
+        Some(Self { added, ids })
     }
 
-    /// `text`'s ids: each added token's id, and each piece's ids, kept or from `whole`.
+    /// Whether `id` ends a piece.
+    pub(super) fn splits(&self, id: u32) -> bool {
+        self.ids.contains(&id)
+    }
+
+    /// Append `text`'s ids: each added token's id, and each piece's ids, kept or from `whole`.
+    /// With `replies`, a piece the model wrote here keeps the model's own tokens.
     pub(super) fn encode(
         &self,
         cache: &PieceCache,
         text: &str,
+        replies: bool,
         whole: impl Fn(&str) -> Result<Vec<u32>>,
-    ) -> Result<Vec<u32>> {
-        let mut ids = Vec::new();
+        ids: &mut Vec<u32>,
+    ) -> Result<()> {
+        let piece = |piece: &str, ids: &mut Vec<u32>| {
+            if replies && !piece.is_empty() && cache.reply(piece, ids) { return Ok(()); }
+            cache.encode_piece(PieceKind::Normal, piece, &whole, ids)
+        };
         let mut start = 0;
         for found in self.added.leftmost_find_iter(text) {
-            cache.encode_piece(PieceKind::Normal, &text[start..found.start()], &whole, &mut ids)?;
+            piece(&text[start..found.start()], ids)?;
             ids.push(found.value());
             start = found.end();
         }
-        cache.encode_piece(PieceKind::Normal, &text[start..], &whole, &mut ids)?;
-        Ok(ids)
+        piece(&text[start..], ids)
     }
+}
+
+fn reply_key(before: &[u32], piece: &str) -> CacheKey {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    before[before.len().saturating_sub(REPLY_CONTEXT)..].hash(&mut hasher);
+    piece.hash(&mut hasher);
+    CacheKey { kind: PieceKind::Reply, hash: hasher.finish() }
 }
 
 fn key(piece: &str) -> u64 {

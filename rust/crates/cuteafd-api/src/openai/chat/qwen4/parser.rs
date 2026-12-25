@@ -113,6 +113,8 @@ struct Call {
 pub struct QwenOutputParser {
     options: QwenParserOptions,
     turn_markers: &'static [&'static str],
+    /// The template renders content as it is, so the whitespace around it goes out.
+    verbatim: bool,
     mode: Mode,
     pending: String,
     call: Option<Call>,
@@ -150,10 +152,15 @@ impl QwenOutputParser {
         turn_markers: &'static [&'static str], stream_args: bool) -> Self {
         options.stop_sequences.retain(|sequence| !sequence.is_empty());
         let mode = if options.thinking { Mode::Reasoning } else { Mode::Content };
-        Self { options, turn_markers, mode, pending: String::new(), call: None, calls: 0,
+        Self { options, turn_markers, verbatim: false, mode, pending: String::new(), call: None, calls: 0,
             content_started: false, held_whitespace: String::new(), stop: None,
             stream_args: ArgStream::new(stream_args), streamed: false,
             stop_suppressed: false, saw_suppressed_stop: false }
+    }
+
+    pub(crate) fn verbatim(mut self) -> Self {
+        self.verbatim = true;
+        self
     }
 
     pub fn with_stop_policy(mut self, policy: cuteafd_core::StopPolicy) -> Self {
@@ -302,8 +309,12 @@ impl QwenOutputParser {
     }
 
     /// Visible content: leading whitespace is dropped, trailing whitespace
-    /// waits for more content.
+    /// waits for more content, as Qwen's template trims both and writes its own.
     fn emit_content(&mut self, text: &str, out: &mut Vec<OutputChunk>) {
+        if self.verbatim {
+            out.push(OutputChunk::Raw { content: text.to_owned() });
+            return;
+        }
         let text = if self.content_started { text } else { text.trim_start() };
         if text.is_empty() { return; }
         self.content_started = true;

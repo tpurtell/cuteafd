@@ -263,7 +263,7 @@ fn tool_messages_without_tools_and_stop_sequences_end_the_output() {
         None, &[]);
     assert_eq!((parsed.content.as_str(), parsed.stop), ("Hi", Some(GlmStop::Marker("to=get_weather".into()))));
     let parsed = parse(" to=self<|message|>STOP here<|eom|><|start|>assistant to=user<|message|>a STOP b", None, &["STOP"]);
-    assert_eq!((parsed.reasoning.as_str(), parsed.content.as_str()), ("STOP here", "a"));
+    assert_eq!((parsed.reasoning.as_str(), parsed.content.as_str()), ("STOP here", "a "));
     assert_eq!(parsed.stop, Some(GlmStop::Sequence("STOP".into())));
 }
 

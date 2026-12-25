@@ -308,6 +308,33 @@ fn a_growing_conversation_encodes_only_its_new_pieces() {
 }
 
 #[test]
+fn the_next_prompt_repeats_the_tokens_the_model_wrote() {
+    let dir = bpe_tokenizer(false);
+    let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    // The tokenizer joins `the` and `123`; the model wrote one token per byte, control tokens aside.
+    let written = |text: &str| -> Vec<u32> { text.bytes().map(u32::from).collect() };
+    let control = |token: &str| tokenizer.encode_ids(token).unwrap();
+    let (question, thought, answer) = ("[gMASK]<|user|>code 123<|assistant|><think>\n", "the amber 123.\n\nthe code", "the 123");
+    let mut turn = tokenizer.encode_prompt(question, &[]).unwrap();
+    let prompt = turn.len();
+    turn.extend([written(thought), control("</think>"), written(answer), control("<|user|>")].concat());
+    let history = format!("{question}{thought}</think>{answer}<|user|>the 123<|assistant|><think>\n");
+    let reference = tokenizer.encode_ids(&history).unwrap();
+    assert!(!reference.starts_with(&turn), "the tokenizer splits this reply its own way");
+    tokenizer.keep_reply(&turn, prompt).unwrap();
+    let next = tokenizer.encode_prompt(&history, &[]).unwrap();
+    assert!(next.starts_with(&turn));
+    // Only the reply: what the user wrote, and the same text elsewhere, stay the tokenizer's.
+    assert_eq!(next[turn.len()..], tokenizer.encode_ids("the 123<|assistant|><think>\n").unwrap());
+    assert_eq!(tokenizer.encode_prompt(&history.replace("code 123", "code 45"), &[]).unwrap(),
+        tokenizer.encode_ids(&history.replace("code 123", "code 45")).unwrap());
+    assert_eq!(tokenizer.encode_ids(&history).unwrap(), reference);
+    // A literal run, where a renderer isolates each message, keeps them too.
+    let at = question.len();
+    assert!(tokenizer.encode_prompt(&history, &[at - 1..at + thought.len()]).unwrap().starts_with(&turn));
+}
+
+#[test]
 fn added_tokens_that_strip_spaces_encode_whole() {
     let dir = bpe_tokenizer(true);
     let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
