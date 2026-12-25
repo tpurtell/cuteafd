@@ -955,8 +955,9 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
         if family == 'hy4_flash' and name.startswith(_HY4F_VISION_PREFIX):
             continue
         routed = is_routed_tensor(name)
-        # Hy4-flash decodes its head at load, so the head may leave its output side unrotated and unsigned.
-        plain_output = family == 'hy4_flash' and name == names['head'] and record.get('rot_out') == 1
+        # Both loaders decode input-only rotated heads to BF16 at load time.
+        plain_output = (family in ('hy4_flash', 'glm5_flash') and name == names['head']
+                        and record.get('rot_out') == 1)
         if kind in ('packed', 'plain8'):
             shape = record.get('shape')
             if (not isinstance(shape, list) or len(shape) != 2
