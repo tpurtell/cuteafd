@@ -4149,4 +4149,239 @@ async fn server_vad_retains_utterances_at_transcription_capacity_and_drains_on_s
             .count(),
         1
     );
+
+    // Raising silence_duration_ms after a deferred stop must not recheck or merge new speech.
+    let mut buf2 = audio::Buffer::default();
+    let (_, paused_cap) = buf2
+        .append_with_limit(&STANDARD.encode(&two_utterances), &vad_settings, 1)
+        .unwrap();
+    assert!(paused_cap);
+    assert!(buf2.has_deferred_stop());
+    let mut raised_cfg = cfg.clone();
+    raised_cfg["audio"]["input"]["turn_detection"]["silence_duration_ms"] = json!(5000);
+    let raised_settings = audio::settings(&raised_cfg, false).unwrap();
+    let (ev_after_raise, _) = buf2.drain_ready_vad(&raised_settings, 2);
+    assert_eq!(
+        ev_after_raise
+            .iter()
+            .filter(|a| matches!(a, audio::Activity::Stopped { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn server_vad_drain_gates_implicit_response_and_rearms_idle_timer() {
+    struct GatedTranscriber {
+        gate: Arc<tokio::sync::Notify>,
+        started: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl audio::Transcriber for GatedTranscriber {
+        fn transcribe_stream(
+            &self,
+            req: audio::TranscriptionRequest,
+        ) -> BoxFuture<'static, Result<audio::TranscriptStream, GatewayError>> {
+            self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.gate.clone();
+            let item_id = req.item_id;
+            Box::pin(async move {
+                let s = async_stream::try_stream! {
+                    if item_id.starts_with("gate_") {
+                        gate.notified().await;
+                        yield audio::TranscriptEvent::Completed {
+                            text: format!("gated:{item_id}"),
+                            language: Some("en".into()),
+                            truncated: false,
+                        };
+                    } else if item_id.starts_with("hold_") {
+                        std::future::pending::<()>().await;
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        yield audio::TranscriptEvent::Completed {
+                            text: "queued_vad_speech".into(),
+                            language: Some("en".into()),
+                            truncated: false,
+                        };
+                    }
+                };
+                Ok(Box::pin(s) as audio::TranscriptStream)
+            })
+        }
+    }
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = Arc::new(Scripted::new(vec![vec![
+        TurnEvent::TextDelta {
+            text: "saw both".into(),
+        },
+        TurnEvent::Done {
+            stop: StopReason::EndTurn,
+        },
+    ]]));
+    let s = server_with_audio(
+        backend.clone(),
+        Some(Arc::new(GatedTranscriber {
+            gate: gate.clone(),
+            started: started.clone(),
+        })),
+        None,
+    )
+    .await;
+    let mut c = connect(&s, false).await;
+    emit(
+        &mut c,
+        json!({
+            "type": "session.update",
+            "session": {
+                "output_modalities": ["text"],
+                "audio": {
+                    "input": {
+                        "turn_detection": {
+                            "type": "server_vad",
+                            "threshold": 0.5,
+                            "prefix_padding_ms": 300,
+                            "silence_duration_ms": 500,
+                            "create_response": false,
+                            "interrupt_response": false,
+                            "idle_timeout_ms": 6000
+                        },
+                        "transcription": {"model": "qwen3-asr"}
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "session.updated");
+
+    // Fill 31 slots with held items (deleted below) + 1 gated item (32 total = full capacity).
+    let quiet_b64 = STANDARD.encode(vec![0u8; 4800]);
+    let hold_parts: Vec<Value> = (0..16)
+        .map(|_| json!({"type": "input_audio", "audio": quiet_b64}))
+        .collect();
+    create(
+        &mut c,
+        json!({"type": "message", "id": "hold_0", "role": "user", "content": hold_parts}),
+        Value::Null,
+        false,
+    )
+    .await;
+    let hold_parts_2: Vec<Value> = (0..15)
+        .map(|_| json!({"type": "input_audio", "audio": quiet_b64}))
+        .collect();
+    create(
+        &mut c,
+        json!({"type": "message", "id": "hold_1", "role": "user", "content": hold_parts_2}),
+        Value::Null,
+        false,
+    )
+    .await;
+    create(
+        &mut c,
+        json!({
+            "type": "message",
+            "id": "gate_0",
+            "role": "user",
+            "content": [{"type": "input_audio", "audio": quiet_b64}]
+        }),
+        Value::Null,
+        false,
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while started.load(std::sync::atomic::Ordering::SeqCst)
+            < super::MAX_INFLIGHT_TRANSCRIPTIONS
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Queue one completed VAD utterance while at full capacity.
+    let loud_sample = 16000i16.to_le_bytes();
+    let mut utterance = Vec::with_capacity(48 * (200 + 600));
+    for _ in 0..(24 * 200) {
+        utterance.extend_from_slice(&loud_sample);
+    }
+    utterance.extend(std::iter::repeat_n(0u8, 48 * 600));
+    emit(
+        &mut c,
+        json!({"type": "input_audio_buffer.append", "audio": STANDARD.encode(&utterance)}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "input_audio_buffer.speech_started");
+    assert_eq!(recv(&mut c).await["type"], "input_audio_buffer.speech_stopped");
+
+    // Request an implicit-history response, then delete hold_0 and hold_1 so only gate_0
+    // remains, then release gate_0: the queued VAD utterance must drain BEFORE response
+    // starts and be included in the turn's input!
+    emit(&mut c, json!({"type": "response.create"})).await;
+    emit(&mut c, json!({"type": "conversation.item.delete", "item_id": "hold_0"})).await;
+    emit(&mut c, json!({"type": "conversation.item.delete", "item_id": "hold_1"})).await;
+    gate.notify_waiters();
+
+    let done = until(&mut c, "response.done").await;
+    assert_eq!(done.last().unwrap()["response"]["status"], "completed");
+    let turn_items = &backend.turns()[0].items;
+    let texts: Vec<&str> = turn_items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Message { content, .. } => content.first().and_then(|p| match p {
+                Part::Text { text: t } => Some(t.as_str()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"gated:gate_0") && texts.contains(&"queued_vad_speech"),
+        "implicit response must include both gate_0 and drained VAD utterance, got {texts:?}"
+    );
+
+    // Direct check that drain_pending_vad_commits restores the idle deadline when
+    // create_response=false and idle_timeout_ms is configured.
+    let gateway = Arc::new(Gateway::new(
+        Arc::new(Scripted::default()),
+        ModelMap::single("served-model"),
+    ));
+    let session = gateway.sessions.create("sess_idle_drain");
+    let mut cfg = protocol::defaults("served-model", false, false);
+    cfg["audio"]["input"]["turn_detection"]["idle_timeout_ms"] = json!(6000);
+    cfg["audio"]["input"]["turn_detection"]["create_response"] = json!(false);
+    let mut conn = Connection {
+        gateway,
+        session,
+        config: cfg,
+        beta: false,
+        transcription: false,
+        conversation_id: "conv_idle_drain".into(),
+        tape: Default::default(),
+        audio: Default::default(),
+        active: None,
+        cancel: None,
+        idle: None,
+        usage: None,
+        turn_usage: None,
+        next_generation_id: 0,
+        transcriptions: Default::default(),
+        transcription_states: Default::default(),
+        pending_vad_commits: Default::default(),
+        pending_response: None,
+        poll_cursor: 0,
+    };
+    conn.pending_vad_commits.push_back(super::PendingVadCommit {
+        item_id: "queued_idle_item".into(),
+        format: "pcm16".into(),
+        audio: vec![0u8; 4800],
+        create_response: false,
+    });
+    assert!(conn.idle.is_none());
+    let drained = conn.drain_pending_vad_commits().await;
+    assert!(drained.iter().any(|e| e["type"] == "input_audio_buffer.committed"));
+    assert!(
+        conn.idle.is_some(),
+        "drain_pending_vad_commits must restore idle timer when connection returns to idle"
+    );
 }

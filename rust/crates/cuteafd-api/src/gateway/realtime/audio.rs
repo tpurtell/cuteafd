@@ -368,17 +368,25 @@ pub struct Buffer {
     timeline_ms: u64,
     speech: Option<String>,
     silence_ms: u32,
+    deferred_stop: Option<Activity>,
 }
 
 impl Buffer {
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty() && self.pending.is_empty()
+        self.bytes.is_empty() && self.pending.is_empty() && self.deferred_stop.is_none()
     }
     pub fn len(&self) -> usize {
-        self.bytes.len() + self.pending.len()
+        let deferred = match &self.deferred_stop {
+            Some(Activity::Stopped { audio, .. }) => audio.len(),
+            _ => 0,
+        };
+        self.bytes.len() + self.pending.len() + deferred
     }
     pub fn speaking(&self) -> bool {
         self.speech.is_some()
+    }
+    pub fn has_deferred_stop(&self) -> bool {
+        self.deferred_stop.is_some()
     }
     /// Idle commits may contain less than the manual commit's 100ms minimum.
     /// Enforces the 300 s per-format byte cap defensively.
@@ -404,6 +412,7 @@ impl Buffer {
         self.pending.clear();
         self.speech = None;
         self.silence_ms = 0;
+        self.deferred_stop = None;
     }
     pub fn commit(&mut self, settings: &Settings) -> Result<(String, Vec<u8>), GatewayError> {
         let len = self.bytes.len() + self.pending.len();
@@ -438,7 +447,7 @@ impl Buffer {
         max_stops: usize,
     ) -> Result<(Vec<Activity>, bool), GatewayError> {
         let bytes = decode(data, &settings.format)?;
-        if self.bytes.len() + self.pending.len() + bytes.len() > settings.max_bytes() {
+        if self.len() + bytes.len() > settings.max_bytes() {
             // Preserve already-accumulated audio so the client can commit or clear.
             return Err(audio_limit_error(&settings.format));
         }
@@ -461,26 +470,23 @@ impl Buffer {
         settings: &Settings,
         max_stops: usize,
     ) -> (Vec<Activity>, bool) {
-        let Some(vad) = &settings.vad else {
-            return (vec![], false);
-        };
         let mut events = Vec::new();
         let mut stops_emitted = 0usize;
-        let min_silence = vad.silence_ms.max(10);
-        if self.speech.is_some() && self.silence_ms >= min_silence {
+        // Emit any previously finalized stop captured at its original silence boundary
+        // before consulting updated VAD settings or processing remaining frames.
+        if let Some(stop) = self.deferred_stop.take() {
             if stops_emitted < max_stops {
-                let item_id = self.speech.take().unwrap();
-                events.push(Activity::Stopped {
-                    item_id,
-                    end_ms: self.timeline_ms,
-                    audio: std::mem::take(&mut self.bytes),
-                });
-                self.silence_ms = 0;
+                events.push(stop);
                 stops_emitted += 1;
             } else {
+                self.deferred_stop = Some(stop);
                 return (events, true);
             }
         }
+        let Some(vad) = &settings.vad else {
+            return (events, false);
+        };
+        let min_silence = vad.silence_ms.max(10);
         let frame_bytes = settings.bytes_per_ms() * 10;
         let full = self.pending.len() / frame_bytes * frame_bytes;
         if full == 0 {
@@ -507,16 +513,21 @@ impl Buffer {
             self.bytes.extend_from_slice(frame);
             self.timeline_ms += 10;
             if self.speech.is_some() && self.silence_ms >= min_silence {
+                let item_id = self.speech.take().unwrap();
+                let stop = Activity::Stopped {
+                    item_id,
+                    end_ms: self.timeline_ms,
+                    audio: std::mem::take(&mut self.bytes),
+                };
+                self.silence_ms = 0;
                 if stops_emitted < max_stops {
-                    let item_id = self.speech.take().unwrap();
-                    events.push(Activity::Stopped {
-                        item_id,
-                        end_ms: self.timeline_ms,
-                        audio: std::mem::take(&mut self.bytes),
-                    });
-                    self.silence_ms = 0;
+                    events.push(stop);
                     stops_emitted += 1;
                 } else {
+                    // Capture the finalized stop at its original boundary and restore
+                    // any unconsumed frames so later session.update changes cannot merge
+                    // new speech into this utterance.
+                    self.deferred_stop = Some(stop);
                     let consumed = (frame_idx + 1) * frame_bytes;
                     if consumed < frames.len() {
                         let mut tail = frames[consumed..].to_vec();

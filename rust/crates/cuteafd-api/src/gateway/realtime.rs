@@ -794,18 +794,24 @@ impl Connection {
                 Err(e) => events.push(protocol::error(e, None, None)),
             }
         }
-        if any_create_response && !self.transcription {
+        if any_create_response
+            && !self.transcription
+            && !self.pending_response.as_ref().is_some_and(|p| !p.explicit_input)
+        {
             match self.start_or_queue_response(&json!({}), true).await {
                 Ok(re) => events.extend(re),
                 Err(e) => events.push(protocol::error(e, None, None)),
             }
         }
         let available = self.vad_commit_budget(&settings);
-        if available > 0 && settings.vad.is_some() {
+        if available > 0 && (settings.vad.is_some() || self.audio.has_deferred_stop()) {
             let (activities, _) = self.audio.drain_ready_vad(&settings, available);
             if !activities.is_empty() {
                 events.extend(self.handle_vad_activities(activities, &settings, None).await);
             }
+        }
+        if self.idle.is_none() {
+            self.arm_idle();
         }
         events
     }
@@ -827,7 +833,10 @@ impl Connection {
                 }
                 keys
             };
-            if !remaining.is_empty() {
+            if !remaining.is_empty()
+                || !self.pending_vad_commits.is_empty()
+                || self.audio.has_deferred_stop()
+            {
                 pending.required_transcriptions = remaining;
                 self.pending_response = Some(pending);
                 return vec![];
@@ -982,16 +991,17 @@ impl Connection {
                     "content_index": content_index,
                     "transcript": text,
                 })];
-                let ready = if let Some(pending) = self.pending_response.as_mut() {
+                if let Some(pending) = self.pending_response.as_mut() {
                     pending.required_transcriptions.retain(|k| k != &key);
-                    pending.required_transcriptions.is_empty()
-                } else {
-                    false
-                };
-                if ready {
-                    events.extend(self.try_start_pending_response().await);
                 }
                 events.extend(self.drain_pending_vad_commits().await);
+                if self
+                    .pending_response
+                    .as_ref()
+                    .is_some_and(|p| p.required_transcriptions.is_empty())
+                {
+                    events.extend(self.try_start_pending_response().await);
+                }
                 events
             }
             Some(Err(err)) => self.fail_transcription(key, err).await,
@@ -1329,17 +1339,24 @@ impl Connection {
                     Some(Err(err)) => {
                         let pending = self.pending_response.take().unwrap();
                         events.extend(self.fail_pending_response(pending, err).await);
+                        events.extend(self.drain_pending_vad_commits().await);
                     }
                     Some(Ok(true)) => {
                         let pending = self.pending_response.take().unwrap();
                         events.extend(self.cancel_pending_response(pending).await);
+                        events.extend(self.drain_pending_vad_commits().await);
                     }
-                    Some(Ok(false)) => {
-                        events.extend(self.try_start_pending_response().await);
+                    Some(Ok(false)) | None => {
+                        events.extend(self.drain_pending_vad_commits().await);
+                        if self
+                            .pending_response
+                            .as_ref()
+                            .is_some_and(|p| p.required_transcriptions.is_empty())
+                        {
+                            events.extend(self.try_start_pending_response().await);
+                        }
                     }
-                    None => {}
                 }
-                events.extend(self.drain_pending_vad_commits().await);
                 Ok(events)
             }
             "conversation.item.truncate" => self.truncate_item(event).await,
@@ -1355,7 +1372,7 @@ impl Connection {
                     )
                     .with_code("too_many_transcriptions"));
                 }
-                let (activities, paused) =
+                let (activities, _paused) =
                     self.audio
                         .append_with_limit(string(event, "audio")?, &settings, budget)?;
                 if self.audio.speaking()
@@ -1363,32 +1380,21 @@ impl Connection {
                     || self.active.is_some()
                     || self.pending_response.is_some()
                     || !self.pending_vad_commits.is_empty()
+                    || self.audio.has_deferred_stop()
                 {
                     self.idle = None;
                 } else if self.idle.is_none() {
                     self.arm_idle();
                 }
                 let event_id = event.get("event_id").and_then(Value::as_str);
-                let mut events = self
+                let events = self
                     .handle_vad_activities(activities, &settings, event_id)
                     .await;
-                if paused {
-                    events.push(protocol::error(
-                        GatewayError::new(
-                            ErrorKind::Overloaded,
-                            format!(
-                                "too many concurrent input audio transcriptions in flight (max {MAX_INFLIGHT_TRANSCRIPTIONS})"
-                            ),
-                        )
-                        .with_code("too_many_transcriptions"),
-                        event_id,
-                        None,
-                    ));
-                }
                 if !self.audio.speaking()
                     && self.active.is_none()
                     && self.pending_response.is_none()
                     && self.pending_vad_commits.is_empty()
+                    && !self.audio.has_deferred_stop()
                     && self.idle.is_none()
                 {
                     self.arm_idle();
@@ -2150,6 +2156,7 @@ impl Connection {
             || self.active.is_some()
             || self.pending_response.is_some()
             || !self.pending_vad_commits.is_empty()
+            || self.audio.has_deferred_stop()
         {
             self.idle = None;
             return;
