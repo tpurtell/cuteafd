@@ -1,10 +1,10 @@
 //! Where the first user message starts in what the checkpoints' own chat templates render from
 //! real API requests (#1298). Needs the tokenizers and templates only, no weights.
-use super::{header_ids, CHATML_USER, HY4_USER};
+use super::{header_ids, CHATML_USER, GLM_USER, HY4_USER};
 use anyhow::{ensure, Context, Result};
 use axum::{body::Body, http::Request};
 use cuteafd_api::gateway::ModelMap;
-use cuteafd_api::openai::{self, chat::{hy4_flash, qwen4}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
+use cuteafd_api::openai::{self, chat::{glm5, hy4_flash, qwen4}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
 use cuteafd_engine::prefix::first_header;
 use cuteafd_loader_io::LoadedTokenizer;
 use serde_json::{json, Value};
@@ -36,12 +36,16 @@ async fn token_ids(profile: &ModelProfile, tokenizer: &LoadedTokenizer, mut body
 async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()> {
     let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else { return Ok(()) };
     for (repo, header) in [("tencent--Hy4-flash", HY4_USER), ("tencent--Hy4.1-flash", HY4_USER),
-        ("Qwen--Qwen3.5-9B", CHATML_USER), ("Qwen--Qwen3.6-27B-FP8", CHATML_USER), ("Qwen--Qwen3.8-27B-FP8", CHATML_USER)] {
+        ("Qwen--Qwen3.5-9B", CHATML_USER), ("Qwen--Qwen3.6-27B-FP8", CHATML_USER), ("Qwen--Qwen3.8-27B-FP8", CHATML_USER),
+        ("zai-org--GLM-5.3-Flash", GLM_USER)] {
         let snapshots = std::path::Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));
         let snapshot = std::fs::read_dir(&snapshots).with_context(|| format!("{}", snapshots.display()))?
             .next().context("no snapshot")??.path();
-        let encoding = if header == HY4_USER { ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(&snapshot)?)) }
-            else { ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(&snapshot)?)) };
+        let encoding = match header {
+            HY4_USER => ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(&snapshot)?)),
+            GLM_USER => ModelEncoding::Glm(Arc::new(glm5::GlmEncoding::from_snapshot(&snapshot)?)),
+            _ => ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(&snapshot)?)),
+        };
         let mut profile = ModelProfile::new(repo, encoding).with_tokenizer(&snapshot)?;
         profile.gateway = Some(Arc::new(GatewayMount { models: ModelMap::official_names(profile.id.clone()),
             snapshot: Some(snapshot.clone()), search: None, gate: None, origins: Default::default() }));

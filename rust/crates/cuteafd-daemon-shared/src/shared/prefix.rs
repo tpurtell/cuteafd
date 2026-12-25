@@ -1,7 +1,7 @@
 //! The prefix cache's serving knobs and host tier setup, shared by every generic family
 //! (`cuteafd_engine::prefix` does the work; each family implements `PrefixFamily`).
 use anyhow::Result;
-use cuteafd_engine::prefix::{FamilyLayout, PointPolicy};
+use cuteafd_engine::prefix::{plan_shared_points, FamilyLayout, PointPlan, PointPolicy};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 
 #[path = "prefix/budget.rs"]
@@ -223,6 +223,22 @@ impl PrefixArgs {
         cuteafd_engine::prefix::first_header(tokens, user_header)
     }
 
+    /// The prefill chunks of a prompt that goes on at `resume`, and the snapshots to take on the
+    /// way. `reach` is the family's `capture_reach`, or `None` with the prefix cache off: then
+    /// only the cut at the shared start stays. The other points and their cuts (dense Qwen's in
+    /// front of the answer) need the cache, so results can differ.
+    pub fn plan(&self, starts: &MessageStarts, tokens: &[u32], resume: usize, rows: usize, reach: Option<usize>,
+        media: &[cuteafd_core::MediaSpan]) -> PointPlan {
+        let shared = self.shared_start(tokens, &starts.user);
+        let plan = |boundaries: &[usize], reach, policy| plan_shared_points(resume, tokens.len(), rows, boundaries,
+            shared, reach, self.prefix_cache_min_tokens, policy, media);
+        match reach {
+            Some(reach) => plan(&boundaries(tokens, &starts.any), reach, self.points()),
+            None => PointPlan { points: Vec::new(),
+                ..plan(&[], 0, PointPolicy { gap: 0, boundaries: 0, ..self.points() }) },
+        }
+    }
+
     /// Carve embedding-cache bytes in addition to the usual host-prefix headroom.
     pub fn with_media_headroom(&self, requested: Option<u64>) -> Result<(Self, usize)> {
         self.media_headroom(requested, budget::host_memory()?)
@@ -361,23 +377,40 @@ impl PrefixArgs {
     }
 }
 
+/// Token ids that start messages in the prompts a checkpoint's chat template renders.
+pub struct MessageStarts {
+    /// Control tokens that start a message, whatever its role.
+    any: Vec<u32>,
+    /// How a user message opens ([`header_ids`]); empty for a family that doesn't name it.
+    user: Vec<u32>,
+}
+
+impl MessageStarts {
+    pub fn load(snapshot: &std::path::Path, any: &[&str], user: Option<(&str, &str)>) -> Result<Self> {
+        Ok(Self { any: marker_ids(snapshot, any)?,
+            user: user.map(|header| header_ids(snapshot, header)).transpose()?.unwrap_or_default() })
+    }
+}
+
 /// Explicit added-token message boundaries from the checkpoint's native tokenizer.
 pub fn marker_ids(snapshot: &std::path::Path, markers: &[&str]) -> Result<Vec<u32>> {
     Ok(cuteafd_loader_io::cached_tokenizer(snapshot)?.added_token_ids(markers))
 }
 
-/// How the checkpoints' chat templates open a user message: control token, role name.
+/// How the checkpoints' chat templates open a user message: control token, role name (GLM has a
+/// control token per role).
 pub const CHATML_USER: (&str, &str) = ("<|im_start|>", "user");
 pub const HY4_USER: (&str, &str) = ("<｜hy_start:opensource｜>", "user");
+pub const GLM_USER: (&str, &str) = ("<|user|>", "");
 
 /// Token ids that open a message of `role`: the chat template's `control` token and the role's
-/// name. Request text can spell the control token but never encodes to its id, so these ids
+/// name, if any. Request text can spell the control token but never encodes to its id, so these ids
 /// only match headers the template wrote.
 pub fn header_ids(snapshot: &std::path::Path, (control, role): (&str, &str)) -> Result<Vec<u32>> {
     let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot)?;
     let ids = tokenizer.encode_ids(&format!("{control}{role}"))?;
     let first = tokenizer.added_token_ids(&[control]);
-    anyhow::ensure!(first.len() == 1 && ids.len() > 1 && ids[0] == first[0],
+    anyhow::ensure!(first.len() == 1 && ids.len() > usize::from(!role.is_empty()) && ids[0] == first[0],
         "{control:?} is not a control token of this checkpoint");
     Ok(ids)
 }
@@ -428,6 +461,28 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         prefix: PrefixArgs,
+    }
+
+    /// With the cache on or off, and wherever a prompt goes on, it is cut at the shared start.
+    #[test]
+    fn every_plan_cuts_at_the_first_user_message() {
+        let mut tokens = vec![1; 9000];
+        for (at, message) in [(0, [7, 5]), (3000, [7, 3]), (8000, [7, 5]), (8990, [7, 4])] { tokens[at..at + 2].copy_from_slice(&message); }
+        let starts = |user: &[u32]| MessageStarts { any: vec![7], user: user.to_vec() };
+        let plan = |args: &[&str], user: &[u32], resume, reach| {
+            let plan = Cli::parse_from(["serve"].iter().chain(args)).prefix.plan(&starts(user), &tokens, resume, 4096, reach, &[]);
+            (plan.chunks, plan.points)
+        };
+        let two = ["--prefix-point-boundaries", "2"];
+        assert_eq!(plan(&[], &[7, 3], 0, Some(0)), (vec![3000, 7096, 9000], vec![(0, 3000)]));
+        assert_eq!(plan(&[], &[7, 3], 0, None), (vec![3000, 7096, 9000], vec![]));
+        assert_eq!(plan(&two, &[7, 3], 0, None), (vec![3000, 7096, 9000], vec![]));
+        assert_eq!(plan(&two, &[7, 3], 0, Some(0)), (vec![3000, 7096, 8000, 8990, 9000], vec![(0, 3000), (2, 8000), (3, 8990)]));
+        assert_eq!(plan(&[], &[7, 3], 3000, Some(0)), (vec![7096, 9000], vec![]));
+        // Not named, or turned off.
+        for (args, user) in [(&[][..], &[][..]), (&["--prefix-point-boundaries", "0"], &[7, 3])] {
+            for reach in [None, Some(0)] { assert_eq!(plan(args, user, 0, reach), (vec![4096, 8192, 9000], vec![])); }
+        }
     }
 
     #[test]

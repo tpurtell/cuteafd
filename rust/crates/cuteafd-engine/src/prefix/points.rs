@@ -49,12 +49,6 @@ pub struct PointPlan {
     pub points: Vec<(usize, usize)>,
 }
 
-/// Positions of `marker` (message starts) in `tokens`: a snapshot of `tokens[..p]` ends right
-/// before a message.
-pub fn message_boundaries(tokens: &[u32], marker: u32) -> Vec<usize> {
-    tokens.iter().enumerate().filter(|&(_, &t)| t == marker).map(|(i, _)| i).collect()
-}
-
 /// Plan the prefill of `tokens[resume..len]` in chunks of at most `chunk` rows with the points
 /// `policy` asks for. `boundaries` are message-start positions; `reach` is how far behind a
 /// chunk end the family can capture; points below `min_tokens` or at or before `resume` are
@@ -278,10 +272,5 @@ mod tests {
         // Nothing asked, nothing planned; a single short chunk.
         let p = plan(0, 300, 4096, &[], 124, 64, PointPolicy { gap: 0, boundaries: 0, per_request: 4 });
         assert_eq!((p.chunks, p.points), (vec![300], vec![]));
-    }
-
-    #[test]
-    fn message_boundaries_are_marker_positions() {
-        assert_eq!(message_boundaries(&[7, 1, 2, 7, 3, 7], 7), vec![0, 3, 5]);
     }
 }

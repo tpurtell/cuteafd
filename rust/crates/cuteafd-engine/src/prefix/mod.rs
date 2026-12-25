@@ -32,5 +32,5 @@ pub use family::{BoxError, CaptureTicket, Eviction, FamilyLayout, LaggedState, M
     RestoreContext, RestoreFidelity, RestorePlan};
 pub use marks::{ArenaExhausted, MarkArena, MarkSlot};
 pub use pages::{Fork, FreedPage, Need, PoolExhausted, RefPagePool, TailCopy};
-pub use points::{first_header, message_boundaries, plan as plan_points, plan_media as plan_media_points,
+pub use points::{first_header, plan as plan_points, plan_media as plan_media_points,
     plan_shared as plan_shared_points, PointPlan, PointPolicy, SHARED_START_MIN_TOKENS};
