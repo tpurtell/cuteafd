@@ -141,6 +141,7 @@ impl MistralEncoding {
     /// the shared shield to recover literal spans after rendering.
     pub(crate) fn render_prompt(&self, body: &Value, options: &MistralPromptOptions)
         -> Result<(String, Option<cuteafd_loader_io::LiteralSpans>), String> {
+        let body = &*prompt::seat_system_messages(body);
         match &self.renderer {
             Renderer::Tekken(settings) => tekken::render(body, options, settings).map(|p| (p.text, Some(p.literals))),
             Renderer::Template { template, bos_token, eos_token } => {

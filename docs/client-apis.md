@@ -106,6 +106,7 @@ reports only that server's status, without the numbers.
 - A response the engine aborts ends in an error, never in `end_turn`.
 - A PDF or another document the server cannot read becomes a short note to the
   model that says so; the rest of the conversation runs.
+- Mistral models take a system message right after an answer or a tool result too: an empty user turn goes in front of it, the order their template allows.
 - A tool with `defer_loading: true` stays out of the prompt until a
   `tool_reference` in a tool result names it. Its definition then stands at that
   place, so everything before it stays in the prefix cache, and grammars for

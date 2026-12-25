@@ -5,6 +5,8 @@
 //! (low/medium/high, default high). It has no thinking-off form and no
 //! tool-choice text: `mistral_common` renders `tool_choice` identically for
 //! every value, so selection is enforced by constrained decoding only.
+use std::borrow::Cow;
+
 use serde_json::{json, Value};
 
 use crate::openai::chat::glm5::prompt::reasoning_effort;
@@ -29,6 +31,25 @@ pub fn effort(body: &Value) -> Result<Option<String>, String> {
         Some(effort) if matches!(effort.as_str(), "low" | "medium" | "high") => Ok(Some(effort)),
         Some(effort) => Err(format!("reasoning_effort must be one of low, medium, high for this checkpoint, got {effort}")),
     }
+}
+
+/// Every Mistral generation refuses a system message right after an answer or a
+/// tool result, but takes one after a user turn. An empty user turn in front
+/// keeps the text between its own `[SYSTEM_PROMPT]` control tokens, which
+/// shielded user and tool text cannot produce, and leaves the prompt before it as it was.
+pub fn seat_system_messages(body: &Value) -> Cow<'_, Value> {
+    let refused = |pair: &[Value]| matches!(pair[0]["role"].as_str(), Some("assistant" | "tool"))
+        && matches!(pair[1]["role"].as_str(), Some("system" | "developer"));
+    if !body["messages"].as_array().is_some_and(|messages| messages.windows(2).any(refused)) {
+        return Cow::Borrowed(body);
+    }
+    let mut body = body.clone();
+    if let Some(messages) = body["messages"].as_array_mut() {
+        for at in (1..messages.len()).rev() {
+            if refused(&messages[at - 1..=at]) { messages.insert(at, json!({"role": "user", "content": ""})); }
+        }
+    }
+    Cow::Owned(body)
 }
 
 pub fn template_context(body: &Value, options: &MistralPromptOptions, bos: &str, eos: &str) -> Result<Value, String> {

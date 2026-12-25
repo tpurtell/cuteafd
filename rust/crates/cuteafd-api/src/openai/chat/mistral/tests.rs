@@ -290,3 +290,41 @@ fn stop_policy_continues_past_mistral_tool_markers_without_tools() {
         .collect();
     assert_eq!(content, "alphabetagamma");
 }
+
+#[test]
+fn late_system_messages_keep_their_own_tokens_and_the_cached_prefix() {
+    let settings = serde_json::from_value(json!({"reasoning_effort": {"type": "enum", "accepts_none": false,
+        "default": "high", "values": ["low", "high", "max"]}, "json_schema": {"type": "json_schema"}})).unwrap();
+    let tekken = MistralEncoding { renderer: Renderer::Tekken(settings), tokens: encoding().tokens };
+    let user = json!({"role": "user", "content": "Go"});
+    let answer = json!({"role": "assistant", "content": "Done"});
+    let system = |text: &str| json!({"role": "system", "content": text});
+    let calls = |ids: &[&str]| json!({"role": "assistant", "content": "", "tool_calls": ids.iter()
+        .map(|id| json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}})).collect::<Vec<_>>()});
+    let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": id});
+    for encoding in [encoding(), tekken] {
+        let render = |messages: &[Value]| {
+            let body = json!({"messages": messages});
+            encoding.render(&body, &options(&body))
+        };
+        for (name, history, tail) in [
+            ("user", vec![user.clone(), system("S")], "[INST]Go[/INST][SYSTEM_PROMPT]S[/SYSTEM_PROMPT]"),
+            ("answer", vec![user.clone(), answer.clone(), system("S")], "Done</s>[INST][/INST][SYSTEM_PROMPT]S[/SYSTEM_PROMPT]"),
+            ("tool result", vec![user.clone(), calls(&["a"]), result("a"), system("S")],
+                "[TOOL_RESULTS]a[/TOOL_RESULTS][INST][/INST][SYSTEM_PROMPT]S[/SYSTEM_PROMPT]"),
+            ("two in a row", vec![user.clone(), calls(&["a"]), result("a"), system("S"), system("T")],
+                "[TOOL_RESULTS]a[/TOOL_RESULTS][INST][/INST][SYSTEM_PROMPT]S[/SYSTEM_PROMPT][SYSTEM_PROMPT]T[/SYSTEM_PROMPT]"),
+            ("parallel results", vec![user.clone(), calls(&["a", "b"]), result("a"), result("b"), system("S")],
+                "[TOOL_RESULTS]a[/TOOL_RESULTS][TOOL_RESULTS]b[/TOOL_RESULTS][INST][/INST][SYSTEM_PROMPT]S[/SYSTEM_PROMPT]"),
+        ] {
+            let prompt = render(&history).unwrap();
+            assert!(prompt.ends_with(tail), "{name}: {prompt}");
+            for next in [vec![answer.clone(), user.clone()], vec![calls(&["c"]), result("c"), system("U")], vec![user.clone()]] {
+                let longer = render(&[history.clone(), next].concat()).unwrap();
+                assert!(longer.starts_with(&prompt), "{name}: {longer}");
+            }
+        }
+        assert!(render(&[user.clone(), calls(&["a", "b"]), result("a"), system("S"), result("b")]).is_err(),
+            "a system message between the results of one call batch is refused, not dropped");
+    }
+}

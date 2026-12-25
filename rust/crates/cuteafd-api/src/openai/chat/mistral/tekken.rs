@@ -430,12 +430,6 @@ pub fn render(body: &Value, options: &MistralPromptOptions, settings: &Settings)
                 // Serving mode requires all replies, even at the end of history.
                 let (results, remaining) = messages.split_at_checked(calls.len()).ok_or("missing tool replies")?;
                 out.calls(&calls, results)?;
-                if remaining
-                    .first()
-                    .is_some_and(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
-                {
-                    return Err("unexpected system message after assistant or tool".into());
-                }
                 messages = remaining;
             }
             _ => return Err("unexpected message role or unmatched tool reply".into()),
