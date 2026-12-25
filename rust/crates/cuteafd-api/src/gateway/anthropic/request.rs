@@ -167,9 +167,10 @@ pub(super) fn parse(value: &Value, require_max: bool) -> Result<(TurnRequest, bo
         turn.reasoning.return_text =
             thinking.get("display").and_then(Value::as_str) != Some("omitted");
     } else {
-        // Anthropic's default is no extended thinking: a request without the
-        // field (Claude Code's title and quota calls) must not reason.
+        // A request without the field (Claude Code's title, quota and web
+        // search calls) must not reason where the model can do without.
         turn.reasoning.enabled = Some(false);
+        turn.reasoning.off_by_default = true;
     }
     let output = field(value, "output_config");
     turn.reasoning.effort = output

@@ -1692,14 +1692,113 @@ async fn claude_code_efforts_reach_both_kimi_generations_as_levels_they_know() {
     }
 }
 
+/// Every family, and what its prompt says for `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
+fn effort_texts() -> Vec<(ModelProfile, [&'static str; 6])> {
+    use crate::openai::chat::{kimi, ling3};
+    let mut profiles = structured_profiles();
+    profiles.extend([
+        ModelProfile::new("test-k31", ModelEncoding::Kimi(Arc::new(kimi::k31_fixture_encoding()))),
+        ModelProfile::new("test-ling3", ModelEncoding::Ling3(Arc::new(ling3::tests::encoding()))),
+        ModelProfile::new("test-mimo", ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::new(
+            include_str!("../fixtures/mimo_v26.jinja"), qwen4::QwenTokenIds::qwen38()).unwrap()))),
+    ]);
+    profiles.into_iter().map(|profile| {
+        let texts = match profile.id.as_str() {
+            "deepseek-ai/DeepSeek-V4-Flash-0731" => ["", "", "Absolute maximum with", "Absolute maximum with",
+                "Absolute maximum with", "Beyond maximum"],
+            id if id.starts_with("deepseek-ai/DeepSeek-V4.1") => ["Effort: 25 ", "Effort: 25 ", "Effort: 50 ",
+                "Effort: 50 ", "Effort: 75 ", "Effort: 100 "],
+            "test-glm" => ["Effort: Low<", "Effort: Low<", "Effort: High<", "Effort: High<", "Effort: Max<", "Effort: Max<"],
+            // Qwen3.8 says nothing for medium.
+            "test-qwen" => ["effort is set to low", "effort is set to low", "", "effort is set to xhigh",
+                "effort is set to xhigh", "effort is set to xhigh"],
+            "test-qwen4-moe" => ["effort is set to low", "effort is set to low", "effort is set to high",
+                "effort is set to high", "effort is set to xhigh", "effort is set to xhigh"],
+            "test-ernie" => ["effort=low", "effort=low", "effort=medium", "effort=high", "effort=high", "effort=high"],
+            "test-step5" => ["Reasoning: low", "Reasoning: low", "Reasoning: medium", "Reasoning: high",
+                "Reasoning: xhigh", "Reasoning: max"],
+            "test-kimi" => ["effort=low`", "effort=low`", "effort=high`", "effort=high`", "effort=max`", "effort=max`"],
+            "test-k31" => ["effort=low`", "effort=low`", "effort=medium`", "effort=high`", "effort=max`", "effort=max`"],
+            "test-muse" => ["strength: 8.", "strength: 8.", "strength: 32.", "strength: 256.", "strength: 512.", "strength: 512."],
+            "test-mistral" => ["effort\": \"low", "effort\": \"low", "effort\": \"medium", "effort\": \"high",
+                "effort\": \"high", "effort\": \"high"],
+            "test-minimax" => ["<effort>low", "<effort>low", "<effort>medium", "<effort>high", "<effort>xhigh", "<effort>max"],
+            "test-inkling" => ["level: 0.1<", "level: 0.2<", "level: 0.7<", "level: 0.9<", "level: 0.99<", "level: 0.99<"],
+            "test-hy4" => ["effort:high", "effort:high", "effort:high", "effort:high", "effort:max", "effort:max"],
+            // These only turn thinking on or off.
+            "test-ergo" | "test-ling3" | "test-mimo" => [""; 6],
+            id => panic!("no effort texts for {id}"),
+        };
+        (profile, texts)
+    }).collect()
+}
+
 #[tokio::test]
-async fn every_family_accepts_every_claude_code_effort() {
-    for profile in structured_profiles() {
+async fn every_family_shows_the_model_the_nearest_effort_it_knows() {
+    for (profile, texts) in effort_texts() {
         let id = profile.id.clone();
-        let (app, _) = serve(profile, None, vec![], false);
-        for effort in ["low", "medium", "high", "xhigh", "max"] {
-            let (status, text) = post(&app, "/v1/messages", claude_code_request(effort)).await;
-            assert_eq!(status, StatusCode::OK, "{id} {effort}: {text}");
+        let (app, worker) = serve(profile, None, vec![], false);
+        for path in ["/v1/messages", "/v1/responses"] {
+            let mut prompts = Vec::new();
+            for effort in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+                let body = if path == "/v1/messages" { claude_code_request(effort) }
+                    else { json!({"model":"m","input":"hi","store":false,"reasoning":{"effort":effort}}) };
+                let (status, text) = post(&app, path, body).await;
+                assert_eq!(status, StatusCode::OK, "{id} {path} {effort}: {text}");
+                prompts.push(worker.prompts.lock().unwrap().last().unwrap().clone());
+            }
+            for (i, prompt) in prompts.iter().enumerate() {
+                assert!(prompt.contains(texts[i]), "{id} {path} {:?}: {prompt}", texts[i]);
+                for (j, other) in prompts.iter().enumerate() {
+                    assert_eq!(prompt == other, texts[i] == texts[j], "{id} {path} levels {i} and {j}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_keeps_the_glm_templates_own_reading_of_medium() {
+    let profile = ModelProfile::new("test-glm", ModelEncoding::Glm(Arc::new(glm5::fixtures::encoding())));
+    let (app, worker) = serve(profile, None, vec![], false);
+    let (status, text) = post(&app, "/v1/chat/completions", json!({"model":"test-glm","max_tokens":8,
+        "messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium"})).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(worker.prompts.lock().unwrap()[0].contains("Reasoning Effort: Max"));
+}
+
+#[tokio::test]
+async fn requests_without_a_thinking_field_run_on_every_family() {
+    // Claude Code's web search helper, captured: a hosted tool, an effort and no `thinking`.
+    let search: Value = serde_json::from_str(include_str!("../fixtures/claude-code-web-search.json")).unwrap();
+    let mut tools = claude_code_request("medium");
+    tools.as_object_mut().unwrap().remove("thinking");
+    let mut plain = tools.clone();
+    plain.as_object_mut().unwrap().remove("tools");
+    for (mut profile, _) in effort_texts() {
+        let id = profile.id.clone();
+        let always_thinks = ["test-step5", "test-mistral", "test-minimax"].contains(&id.as_str());
+        profile.gateway = Some(Arc::new(GatewayMount { models: crate::gateway::ModelMap::official_names(id.clone()),
+            snapshot: None, gate: None, origins: Default::default(),
+            search: Some(Arc::new(crate::gateway::search::Searxng::new("http://127.0.0.1:9").unwrap())) }));
+        let (app, worker) = serve_with_gateway(profile, None, vec![], false, false);
+        for (name, request) in [("search", &search), ("tools", &tools), ("plain", &plain)] {
+            let on = always_thinks || id == "test-muse" && name != "plain";
+            let mut disabled = request.clone();
+            disabled["thinking"] = json!({"type":"disabled"});
+            let mut low = request.clone();
+            low["thinking"] = json!({"type":"adaptive"});
+            low["output_config"] = json!({"effort":"low"});
+            let (status, text) = post(&app, "/v1/messages", request.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{id} {name}: {text}");
+            let (status, text) = post(&app, "/v1/messages", if on { low } else { disabled.clone() }).await;
+            assert_eq!(status, StatusCode::OK, "{id} {name}: {text}");
+            let prompts = std::mem::take(&mut *worker.prompts.lock().unwrap());
+            assert_eq!(prompts[0], prompts[1], "{id} {name}");
+            if on {
+                let (status, text) = post(&app, "/v1/messages", disabled).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{id} {name}: {text}");
+            }
         }
     }
 }

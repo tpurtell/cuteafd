@@ -412,6 +412,8 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
     let effort = turn.reasoning.effort.as_deref().map(|e| match (e, &profile.encoding) {
         // The V4.1 adapter knows low/high/xhigh/max; medium is its high.
         ("medium", ModelEncoding::DeepseekV4 | ModelEncoding::DeepseekV41) => "high",
+        // GLM's template knows low and high and renders any other effort as Max.
+        ("medium", ModelEncoding::Glm(_)) => "high",
         // Translate gateway effort names only. Direct chat validates the checkpoint enum.
         ("medium", _) if tekken => "high",
         ("minimal", _) if tekken => "low",
@@ -430,12 +432,18 @@ fn chat_body_with(turn: &TurnRequest, profile: &ModelProfile, names: &ToolNames,
         // Kimi K3 knows low/high/max; K3.1 adds medium.
         ("medium", ModelEncoding::Kimi(encoding)) if !encoding.knows_effort("medium") => "high",
         ("xhigh", ModelEncoding::Kimi(_)) => "max",
-        ("minimal", ModelEncoding::Kimi(_)) => "low",
+        ("minimal", ModelEncoding::Kimi(_) | ModelEncoding::Step5(_) | ModelEncoding::MiniMax(_)
+            | ModelEncoding::Hy4Flash(_)) => "low",
         (e, _) => e,
     });
     // ERNIE's effort vocabulary has no "none": it is the explicit thinking switch.
     let enabled = turn.reasoning.enabled.or_else(|| (matches!(profile.encoding, ModelEncoding::Ernie55Flash(_))
         && effort == Some("none")).then_some(false));
+    // Muse turns thinking off by opening the final answer, which rules out tool calls.
+    let can_turn_off = profile.encoding.supports_thinking_off()
+        && !(matches!(profile.encoding, ModelEncoding::Muse(_)) && body.get("tools").is_some());
+    let (enabled, effort) = if turn.reasoning.off_by_default && !can_turn_off { (Some(true), Some("low")) }
+        else { (enabled, effort) };
     match enabled {
         Some(enabled) => {
             body["thinking"] = json!({"type": if enabled { "enabled" } else { "disabled" }});

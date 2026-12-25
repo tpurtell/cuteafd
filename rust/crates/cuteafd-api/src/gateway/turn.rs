@@ -102,6 +102,10 @@ pub struct Sampling {
 pub struct Reasoning {
     /// `None` leaves the backend default.
     pub enabled: Option<bool>,
+    /// `enabled` is false only because a Messages request has no `thinking`
+    /// field: a model that cannot turn thinking off runs at its lowest effort.
+    #[serde(default)]
+    pub off_by_default: bool,
     /// OpenAI effort (`minimal`/`low`/`medium`/`high`/`xhigh`, ...).
     pub effort: Option<String>,
     /// Anthropic `thinking.budget_tokens`.
