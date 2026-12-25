@@ -36,6 +36,15 @@ const WHOLE: LayerMode = LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner };
 /// - `heads`: explicit opt-in head-split across both GPUs (replicates DSA KV).
 pub use cuteafd_loader_placement::placement::executor_modes::HY4_FLASH;
 
+/// Width of a single target projection, independent of the number of devices
+/// holding the model. Context and Heads both shard the projection weights.
+pub fn target_parts(gpus: usize, placement: AttentionPlacement) -> usize {
+    match placement {
+        AttentionPlacement::Layers => 1,
+        AttentionPlacement::Heads | AttentionPlacement::Context => gpus,
+    }
+}
+
 pub fn layer_modes(cfg: &Hy4FlashConfig, gpus: usize, placement: AttentionPlacement) -> Vec<LayerMode> {
     if gpus == 1 {
         return vec![WHOLE; cfg.layers];
@@ -318,7 +327,11 @@ impl Hy4Inputs {
             TerminalHome::Head
         };
         HopSpec {
-            storage: HopStorage::ReceiveSlots,
+            storage: if self.placement == AttentionPlacement::Layers {
+                HopStorage::DirectInput
+            } else {
+                HopStorage::ReceiveSlots
+            },
             row_bytes: (self.cfg.hc_mult * self.cfg.hidden * 2) as u64,
             rows: self.prefill.rows.max(u64::from(self.decode_rows)),
             lanes: LANES,
@@ -469,9 +482,13 @@ impl Hy4Inputs {
 
         let target = self.targets.get(gpu).ok_or_else(|| invalid("missing target arena"))?;
         out.extend(target.weight_components(maximum)?);
+        let layers = crate::families::hy4_flash::execution::CacheLayers::new(cfg, &target.layers)
+            .map_err(refusal)?;
+        let (owned_dsa, owned_swa) = (layers.dsa.len(), layers.swa.len());
+        let parts = if self.modes.iter().all(|m| matches!(m, LayerMode::Whole { .. })) { 1 } else { self.gpus };
         if let Some(draft) = &self.draft {
             let verify_id = format!("hy4_flash/dfly2/verify-keys/gpu{gpu}");
-            let verify_bytes = draft.verify_bytes as u64;
+            let verify_bytes = draft.verify_bytes(owned_dsa) as u64;
             out.extend(buffer(
                 verify_id.clone(),
                 location,
@@ -589,7 +606,7 @@ impl Hy4Inputs {
         }
         let chain_rows = if let Some(prefill) = &self.target_prefill {
             let (chain_rows, slot) = prefill.admit_rank(
-                &target.core, !target.fp8.is_empty(), self.gpus, rows as usize, self.decode_rows as usize,
+                &target.core, !target.fp8.is_empty(), parts, rows as usize, self.decode_rows as usize,
             ).map_err(refusal)?;
             for (owner, bytes) in slot.owners {
                 out.extend(buffer(
@@ -657,24 +674,6 @@ impl Hy4Inputs {
                 "Hy4-flash FP32 vocabulary head cuBLAS workspace",
                 maximum,
             ));
-        }
-
-        // Owned DSA and SWA layers on this GPU.
-        let mut owned_dsa = 0usize;
-        let mut owned_swa = 0usize;
-        for (layer, &mode) in self.modes.iter().enumerate() {
-            let owns = match mode {
-                LayerMode::Whole { gpu: owner, .. } => usize::from(owner) == gpu,
-                LayerMode::HeadSplit | LayerMode::ContextSplit => true,
-            };
-            if !owns {
-                continue;
-            }
-            if cfg.sparse_layer[layer] {
-                owned_dsa += 1;
-            } else {
-                owned_swa += 1;
-            }
         }
 
         let cache = CacheLayout::for_unit(
@@ -787,17 +786,18 @@ impl Hy4Inputs {
             .map_err(|_| Refusal::Overflow("Hy4 context pages"))?
             .div_ceil(PAGE_ROWS)
             .max(16);
-        let local_vocab = cfg.vocab_size / self.gpus;
-        let shared = SharedScratchLayout::new_with_context(
+        let local_vocab = target.local_vocab(cfg, parts);
+        let shared = SharedScratchLayout::for_target(
             cfg,
             gpu,
-            self.gpus,
+            parts,
             capacity_rows,
             self.decode_rows as usize,
             max_seq_pages,
             self.sequences as usize,
             local_vocab,
             context_split,
+            gpu == usize::from(self.head_gpu()),
         )
         .map_err(refusal)?;
         out.extend(buffer(
@@ -814,7 +814,7 @@ impl Hy4Inputs {
                 cfg,
                 gpu,
                 slot,
-                self.gpus,
+                parts,
                 capacity_rows,
                 max_seq_pages,
                 self.sequences as usize,

@@ -778,9 +778,10 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
             // module bytes are measured once and never double-charged.
             let context_split = attention_placement == AttentionPlacement::Context;
             let formats = worker_args.kv_formats()?;
+            let parts = cuteafd_loader_hy4::placement::families::hy4_flash::target_parts(gpus, attention_placement);
             let mut preloaded_programs: Vec<Hy4Programs<'_>> = Vec::with_capacity(gpus);
             let pre = RuntimeInventory::measure(&library, &device_ids, InventoryPhase::PreWeight, |_| {
-                preloaded_programs.push(Hy4Programs::load(&programs, gpus, formats, context_split, decode_rows)?);
+                preloaded_programs.push(Hy4Programs::load(&programs, parts, formats, context_split, decode_rows)?);
                 Ok(())
             })?;
 
@@ -1267,6 +1268,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 .value("speculator", if worker_args.dfly2 == Some(true) { "dfly2" } else { "off" })
                 .publish();
 
+            let logits_device = engine.logits_device_id();
             let backend = Hy4Backend::new(engine, served_context, unit_rows,
                 worker_args.prefill_packing, host, &worker_args.snapshot, media.preparer.is_some())?;
             let mut image = media.preparer.clone();
@@ -1277,7 +1279,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 media.encoder,
                 worker_args.max_sequences,
             );
-            library.cuda_set_device(worker_args.device)?;
+            library.cuda_set_device(logits_device)?;
             scheduler::schedule(
                 &backend,
                 &worker_args.snapshot,

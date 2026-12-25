@@ -737,15 +737,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
         for request in verified {
             let Some((kept, after)) = request.kept else { continue; };
             if speculative {
-                ensure!(kept > 0 && kept <= request.rows.len()
-                    && request.placement.len == request.start + kept
-                    && request.placement.state_len == request.start,
-                    "Hy4 provisional acceptance moved outside the committed prefix");
-                engine.commit_provisional_keys(request.history, request.start, request.first_row, kept)?;
-                let placement = &mut request.placement;
-                placement.engram_tail = cuteafd_loader_hy4::families::hy4_flash::advance_tail(
-                    placement.engram_tail, request.rows, kept);
-                placement.state_len = placement.len;
+                engine.commit_verified(request.placement, request.start, request.first_row, request.rows, kept)?;
             }
             if request.neural {
                 if speculative {

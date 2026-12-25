@@ -175,6 +175,14 @@ impl CoordinatorWeights {
         )
     }
 
+    pub fn local_vocab(&self, cfg: &Hy4FlashConfig, parts: usize) -> usize {
+        if self.has_bf16_head() || self.core.contains_key(HEAD_STEM) || self.fp8.contains_key(HEAD_STEM) {
+            cfg.vocab_size / parts
+        } else {
+            0
+        }
+    }
+
     pub fn has_bf16_head(&self) -> bool {
         self.arena.views().contains_key(HEAD_WEIGHT)
     }
