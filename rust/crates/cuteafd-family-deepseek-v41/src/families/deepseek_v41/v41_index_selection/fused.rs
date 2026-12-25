@@ -139,6 +139,10 @@ impl IndexSelectionWave<'_> {
             // SAFETY: enqueue holds the validated leases and scratch guard.
             // Native checks extents and aliases before launching each group.
             unsafe { binding.launch(&descriptor, stream)? };
+            static FIRST: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+            FIRST[descriptor.mode as usize].call_once(|| {
+                tracing::info!(mode = ?descriptor.mode, "private Top-512 enqueue");
+            });
         }
         ensure!(end == rows, "incomplete fused score group coverage");
         Ok(())
