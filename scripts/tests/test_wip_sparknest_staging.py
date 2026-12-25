@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import tarfile
@@ -126,6 +127,10 @@ def nest_fixture(tmp_path):
     """Hermetic offline harness simulating peerswarm leases, multi-host SSH/Docker, and SparkNest."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    # Keep the mock host isolated even when zstd lives outside the system PATH.
+    zstd = shutil.which("zstd")
+    assert zstd, "SparkNest staging tests require zstd"
+    (bin_dir / "zstd").symlink_to(Path(zstd).absolute())
     calls = tmp_path / "calls"
     active = tmp_path / "active"
     deny_file = tmp_path / "deny-locks"
