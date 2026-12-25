@@ -3459,7 +3459,7 @@ if [[ "$family" == glm54 ]]; then
   family_args+=(--prefix-point-boundaries "$(get PREFIX_POINT_BOUNDARIES 2)" --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
 fi
 case $family in
-  hy4_flash|glm5_flash)
+  hy4_flash|glm5_flash|mimo_v2)
     [[ -z "$(get PREFIX_POINT_BOUNDARIES)" ]] || family_args+=(--prefix-point-boundaries "$(get PREFIX_POINT_BOUNDARIES)") ;;
 esac
 if [[ "$family" == lfm3 || "$family" == muse_glimmer ]]; then
