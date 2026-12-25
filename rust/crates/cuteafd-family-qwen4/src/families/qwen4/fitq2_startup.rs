@@ -106,8 +106,8 @@ pub fn validate_qwen4_fitq2_cli_and_catalog(
     validate_execution(args, cfg, view, mount_mode, false)
 }
 
-// Only the private device qualification caller supplies a draft. Resolve the
-// live row capacity and attention plan with its actual depth.
+/// Validate the native MTP request before program resolution and again at live
+/// startup. Only private qualification sets `native_mtp` in either phase.
 pub(super) fn validate_execution(
     args: &EngineArgs,
     cfg: &Qwen4Config,
@@ -639,8 +639,8 @@ pub fn plan_fitq2_spark_admissions(
     })
 }
 
-/// The launch's decode with its program bank, by the check of its plan ([`resolve_decode`]). Logs what decode and verify
-/// steps run and, where `auto` takes 16 bits, why. The launcher passes the plan's decode by name and prints its reason.
+/// Resolve target and optional native MTP programs together via [`resolve_decode_and`].
+/// Log the decode used for verification and why any automatic choice fell back to exact.
 fn resolve_launch_decode(
     args: &EngineArgs,
     catalog: &Qwen4Fitq2Catalog,
@@ -1339,6 +1339,58 @@ pub(super) mod tests {
         ];
         argv.extend(extra.iter().map(|s| (*s).to_string()));
         Ok(Cli::try_parse_from(argv)?.engine)
+    }
+
+    #[test]
+    fn fitq2_mtp_preflight_binds_tp1_draft_before_cuda_for_tp2_target() -> Result<()> {
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::{
+            package_name,
+            test_fixture::{add_int8_decode_experts, write_qwen4_fitq2_snapshot_with_mtp, MtpFixtureCore},
+        };
+        let snapshot = tempfile::tempdir()?;
+        let kit = tempfile::tempdir()?;
+        let (target, draft) = (QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_4BPW_PAIR);
+        write_qwen4_fitq2_snapshot_with_mtp(
+            snapshot.path(),
+            &Qwen4Fitq2FixtureSpec::for_pair(target),
+            Some((MtpFixtureCore::Fq6WithBf16Feedback, &draft)),
+        )?;
+        install_fitq2_program_bank(kit.path(), draft, true, false, 1, true)?;
+        let manifest = install_fitq2_program_bank(kit.path(), target, true, false, 1, true)?;
+        let cfg = Qwen4Config::read(snapshot.path())?;
+        let view = CheckpointView::select(snapshot.path(), CoreView::Original)?;
+        let args = |decode| make_args(snapshot.path(), &manifest, &[
+            "--local-experts", "--split-device", "1", "--mtp", "2", "--exl3-decode", decode,
+        ]);
+        let native = Some(MtpNativeFormat::Fq6);
+        let prepare = |decode| prepare_execution(
+            &args(decode)?, &cfg, view.clone(), MountMode::DirectMount, &[], native,
+        );
+
+        // Empty SM inventory is the real pre-CUDA entry. Both banks must agree
+        // on the retry to exact, then on INT8 when both exports are installed.
+        let (exact, plan) = prepare("auto")?;
+        assert_eq!(exact.topology.rtx_ranks, 2);
+        assert_eq!(exact.topology.decode, fitq_decode::Decode::EXACT);
+        assert_eq!(plan.context("missing TP1 draft")?.programs.pair(), Some(draft));
+        add_int8_decode_programs(&manifest, target)?;
+        add_int8_decode_experts(&manifest, draft)?;
+        let (int8, _) = prepare("auto")?;
+        assert_eq!(int8.topology.decode.to_string(), "int8");
+
+        // Break only the draft. open_for must reject the partial build before
+        // reaching make_args' nonexistent native library or touching CUDA.
+        let missing = format!("exl3/{}/rtx-tp1/m1-a8-decode/v41_exl3.json", package_name(&draft));
+        fs::remove_file(kit.path().join(&missing))?;
+        for decode in ["auto", "int8"] {
+            let err = super::super::open_for(&args(decode)?, native).err().context("accepted partial MTP kit")?;
+            let message = format!("{err:#}");
+            assert!(message.contains("missing FITQ MTP routed int8 decode program")
+                && message.contains(&missing), "{decode}: {message}");
+        }
+        let (explicit, _) = prepare("exact")?;
+        assert_eq!(explicit.bank, exact.bank);
+        Ok(())
     }
 
     #[test]
