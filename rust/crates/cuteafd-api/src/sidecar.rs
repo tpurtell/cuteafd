@@ -44,6 +44,9 @@ use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 use crate::{
+    audio_transcriptions::{
+        self, TranscriptionBackend, MAX_MULTIPART_BODY_BYTES,
+    },
     gateway::{ErrorKind, GatewayError, ModelMap, SessionStore, TurnGate},
     openai::{
         health::HealthWitness, model_record_for, router_for_model_with_sessions, ConsoleHub,
@@ -56,12 +59,14 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidecarRole {
     SidecarLlm,
+    SidecarAsr,
 }
 
 impl SidecarRole {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SidecarLlm => "sidecar_llm",
+            Self::SidecarAsr => "sidecar_asr",
         }
     }
 }
@@ -69,12 +74,12 @@ impl SidecarRole {
 /// One in-process sidecar engine registered behind the shared gateway.
 #[derive(Clone)]
 pub struct SidecarEntry {
-    /// Canonical served model ID (e.g. `LiquidAI/LFM3-1.7B-NVFP4`).
+    /// Canonical served model ID (e.g. `LiquidAI/LFM3-1.7B-NVFP4` or `Qwen/Qwen3-ASR-0.6B`).
     pub model_id: String,
-    /// Exact short aliases (e.g. `lfm3`) and/or trailing-`*` prefix patterns
+    /// Exact short aliases (e.g. `lfm3`, `qwen3-asr`) and/or trailing-`*` prefix patterns
     /// (e.g. `claude-haiku-*`).
     pub aliases: Vec<String>,
-    /// Role reported in `/v1/models` (`"sidecar_llm"`).
+    /// Role reported in `/v1/models` (`"sidecar_llm"` or `"sidecar_asr"`).
     pub role: SidecarRole,
     /// Per-sidecar health witness; a fault here returns HTTP 503 on sidecar
     /// routes without affecting primary `/health`.
@@ -89,8 +94,11 @@ pub struct SidecarEntry {
     pub sessions: SessionStore,
     /// In-process Axum router handling `/v1/chat/completions`, `/v1/messages`,
     /// `/v1/messages/count_tokens`, `/v1/responses`, `/v1/responses/input_tokens`,
-    /// and `/v1/responses/compact` directly over the sidecar engine.
+    /// and `/v1/responses/compact` directly over an LLM sidecar engine.
     pub router: Router,
+    /// Optional ASR transcription backend for `SidecarRole::SidecarAsr` entries
+    /// (serves `POST /v1/audio/transcriptions` directly without double-parsing multipart).
+    pub asr_backend: Option<Arc<dyn TranscriptionBackend>>,
 }
 
 impl std::fmt::Debug for SidecarEntry {
@@ -196,6 +204,63 @@ impl SidecarEntry {
             stats: Some(stats_provider),
             sessions,
             router,
+            asr_backend: None,
+        }
+    }
+
+    /// Build an in-process ASR sidecar entry serving `POST /v1/audio/transcriptions`
+    /// under `"role": "sidecar_asr"`. Chat/Messages/Responses POSTs naming this model
+    /// are rejected with HTTP 400.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_asr_backend(
+        model_id: String,
+        aliases: Vec<String>,
+        pool_tokens: usize,
+        max_new_tokens: usize,
+        health: HealthWitness,
+        stats: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
+        backend: Arc<dyn TranscriptionBackend>,
+    ) -> Self {
+        let record_id = model_id.clone();
+        let model_record: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(move || {
+            let owner = record_id
+                .split_once('/')
+                .map_or("cuteafd", |(owner, _)| owner);
+            json!({
+                "id": record_id,
+                "object": "model",
+                "type": "model",
+                "display_name": record_id,
+                "created": 0,
+                "created_at": "1970-01-01T00:00:00Z",
+                "owned_by": owner,
+                "context_window": pool_tokens,
+                "max_context_tokens": pool_tokens,
+                "max_input_tokens": pool_tokens,
+                "max_output_tokens": max_new_tokens,
+                "max_tokens": max_new_tokens,
+                "capabilities": {
+                    "audio_transcription": true,
+                    "streaming_transcription": false,
+                    "timestamps": false,
+                    "max_audio_seconds": 300
+                },
+                "lifecycle": "active",
+                "deprecated_at": null,
+                "retires_at": null,
+                "line": null
+            })
+        });
+        Self {
+            model_id,
+            aliases,
+            role: SidecarRole::SidecarAsr,
+            health,
+            model_record,
+            stats,
+            sessions: SessionStore::default(),
+            router: Router::new(),
+            asr_backend: Some(backend),
         }
     }
 
@@ -362,12 +427,17 @@ impl SidecarRouter {
         &self.entries
     }
 
-    /// Return the shared Responses [`SessionStore`] when all sidecars share one
-    /// (always true for a single sidecar), allowing the primary gateway to bind
-    /// the exact same store so Responses IDs resolve seamlessly across gateways.
+    /// Return the shared Responses [`SessionStore`] when all LLM sidecars share one
+    /// (always true for a single LLM sidecar alongside any ASR sidecars), allowing
+    /// the primary gateway to bind the exact same store so Responses IDs resolve
+    /// seamlessly across gateways.
     pub fn shared_sessions(&self) -> Option<SessionStore> {
-        let first = self.entries.first()?;
-        if self.entries.iter().skip(1).all(|e| e.sessions.ptr_eq(&first.sessions)) {
+        let mut llm_entries = self
+            .entries
+            .iter()
+            .filter(|e| e.role == SidecarRole::SidecarLlm);
+        let first = llm_entries.next()?;
+        if llm_entries.all(|e| e.sessions.ptr_eq(&first.sessions)) {
             Some(first.sessions.clone())
         } else {
             None
@@ -642,6 +712,9 @@ pub(crate) async fn route_middleware(
             return handle_model_one(&state.router, raw_id, request, next).await;
         }
     }
+    if method == Method::POST && path == "/v1/audio/transcriptions" {
+        return handle_audio_transcriptions_post(&state, request).await;
+    }
     if method == Method::POST && is_model_post_route(&path) {
         return handle_model_post(&state, &path, request, next).await;
     }
@@ -687,6 +760,18 @@ async fn handle_model_post(
 
     if let Some(requested_model) = requested {
         if let Some(entry) = state.router.resolve(requested_model) {
+            if entry.role == SidecarRole::SidecarAsr {
+                let err = GatewayError::invalid(format!(
+                    "model '{}' is an audio transcription model (sidecar_asr); use POST /v1/audio/transcriptions",
+                    entry.model_id
+                ));
+                let response = protocol_error_response(path, &parts.headers, err);
+                return if is_anthropic_endpoint(path, &parts.headers) {
+                    ensure_request_id(response)
+                } else {
+                    response
+                };
+            }
             if is_generation_post_route(path) {
                 if let Some(retry) = state.gate.as_ref().and_then(|gate| gate()) {
                     if let Some(usage) = parts.extensions.get::<UsageHandle>() {
@@ -748,6 +833,107 @@ async fn handle_model_post(
     }
 
     next.run(Request::from_parts(parts, Body::from(bytes))).await
+}
+
+async fn handle_audio_transcriptions_post(
+    state: &SidecarMiddlewareState,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let max_bytes = state.max_body_bytes.max(MAX_MULTIPART_BODY_BYTES);
+    let bytes = match to_bytes(body, max_bytes).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return GatewayError::new(
+                ErrorKind::RequestTooLarge,
+                format!("transcription request body exceeds {} byte limit", max_bytes),
+            )
+            .openai_response();
+        }
+    };
+    let req = match audio_transcriptions::parse_transcription_request(&parts.headers, &bytes) {
+        Ok(req) => req,
+        Err(err) => return err.openai_response(),
+    };
+    let usage = parts.extensions.get::<UsageHandle>().cloned();
+    let Some(entry) = state.router.resolve(&req.model) else {
+        return GatewayError::invalid(format!(
+            "unknown ASR transcription model '{}'; check GET /v1/models for sidecar_asr models",
+            req.model
+        ))
+        .openai_response();
+    };
+    if entry.role != SidecarRole::SidecarAsr {
+        return GatewayError::invalid(format!(
+            "model '{}' has role '{}' and does not support POST /v1/audio/transcriptions",
+            entry.model_id,
+            entry.role.as_str()
+        ))
+        .openai_response();
+    }
+    if let Some(retry) = state.gate.as_ref().and_then(|gate| gate()) {
+        if let Some(u) = &usage {
+            u.details(Details {
+                model_requested: Some(req.model.clone()),
+                model_served: Some(entry.model_id.clone()),
+                stream: false,
+                n_audio: Some(1),
+                ..Default::default()
+            });
+            u.engine_error("benchmark_active");
+        }
+        return GatewayError::new(
+            ErrorKind::Overloaded,
+            format!("a benchmark is running on this server; retry in about {retry} s"),
+        )
+        .openai_response();
+    }
+    if let Some(reason) = entry.health.reason() {
+        if let Some(u) = &usage {
+            u.details(Details {
+                model_requested: Some(req.model.clone()),
+                model_served: Some(entry.model_id.clone()),
+                stream: false,
+                n_audio: Some(1),
+                ..Default::default()
+            });
+            u.engine_error("sidecar_unavailable");
+        }
+        return sidecar_unavailable_response(
+            "/v1/audio/transcriptions",
+            &parts.headers,
+            &req.model,
+            &reason,
+        );
+    }
+    let Some(backend) = entry.asr_backend.clone() else {
+        return sidecar_unavailable_response(
+            "/v1/audio/transcriptions",
+            &parts.headers,
+            &req.model,
+            "ASR backend not initialized",
+        );
+    };
+    let response = audio_transcriptions::execute_transcription(
+        &entry.model_id,
+        backend,
+        req,
+        usage,
+    )
+    .await;
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE && entry.health.reason().is_some() {
+        let reason = entry
+            .health
+            .reason()
+            .unwrap_or_else(|| "sidecar unavailable".into());
+        return sidecar_unavailable_response(
+            "/v1/audio/transcriptions",
+            &parts.headers,
+            &entry.model_id,
+            &reason,
+        );
+    }
+    response
 }
 
 #[derive(Default)]
@@ -1610,6 +1796,7 @@ mod tests {
             stats: None,
             sessions: SessionStore::default(),
             router: Router::new(),
+            asr_backend: None,
         };
         assert!(SidecarRouter::new(vec![dummy(LFM3_ID, vec!["*"])]).is_err());
         assert!(SidecarRouter::new(vec![dummy(LFM3_ID, vec!["bad*mid"])]).is_err());
@@ -1937,5 +2124,274 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    struct FakeAsrBackend {
+        calls: Arc<AtomicUsize>,
+        truncate: Arc<AtomicBool>,
+    }
+
+    impl TranscriptionBackend for FakeAsrBackend {
+        fn transcribe(
+            &self,
+            req: audio_transcriptions::TranscriptionRequest,
+        ) -> futures::future::BoxFuture<'static, Result<audio_transcriptions::TranscriptionOutput, GatewayError>>
+        {
+            let calls = self.calls.clone();
+            let truncate = self.truncate.load(Ordering::SeqCst);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let lang = req.language.clone().unwrap_or_else(|| "English".into());
+                Ok(audio_transcriptions::TranscriptionOutput {
+                    text: format!("transcribed:{lang}:{}", req.prompt.unwrap_or_default()),
+                    language: Some(lang),
+                    duration_seconds: 1.5,
+                    prompt_tokens: 42,
+                    output_tokens: if truncate { 512 } else { 7 },
+                    truncated: truncate,
+                    finish_reason: if truncate { "length" } else { "stop" }.into(),
+                })
+            })
+        }
+    }
+
+    fn post_multipart(
+        uri: &str,
+        boundary: &str,
+        fields: &[(&str, Option<&str>, Option<&str>, &[u8])],
+    ) -> HttpRequest<Body> {
+        let mut body = Vec::new();
+        for (name, filename, ct, bytes) in fields {
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            match filename {
+                Some(f) => body.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{f}\"\r\n")
+                        .as_bytes(),
+                ),
+                None => body.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n").as_bytes(),
+                ),
+            }
+            if let Some(ct) = ct {
+                body.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
+            }
+            body.extend_from_slice(b"\r\n");
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        HttpRequest::post(uri)
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn asr_sidecar_routes_transcriptions_rejects_chat_isolates_503_and_coexists_with_lfm3() {
+        const ASR_ID: &str = "Qwen/Qwen3-ASR-0.6B";
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let lfm3_calls = Arc::new(AtomicUsize::new(0));
+        let asr_calls = Arc::new(AtomicUsize::new(0));
+        let asr_fault: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let asr_truncate = Arc::new(AtomicBool::new(false));
+        let sidecar_snapshot = tempfile::tempdir().unwrap();
+        cuteafd_loader_io::tokenizer::testing::write_kimi_tokenizer(sidecar_snapshot.path());
+
+        let (p_tx, p_rx) = mpsc::channel(16);
+        let (l_tx, l_rx) = mpsc::channel(16);
+        spawn_echo_worker(p_rx, "from-primary", primary_calls.clone());
+        spawn_echo_worker(l_rx, "from-lfm3", lfm3_calls.clone());
+
+        let lfm3_profile = ModelProfile::new(LFM3_ID, lfm3_encoding());
+        let lfm3_entry = SidecarEntry::from_native_engine(
+            l_tx,
+            NativeLimits::new(65_536, 16_384).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            lfm3_profile,
+            vec!["lfm3".into()],
+            Some(sidecar_snapshot.path().to_path_buf()),
+            None,
+        );
+
+        let af = asr_fault.clone();
+        let asr_entry = SidecarEntry::from_asr_backend(
+            ASR_ID.into(),
+            vec!["qwen3-asr".into(), "whisper-1".into()],
+            8192,
+            512,
+            HealthWitness(Arc::new(move || af.lock().unwrap().clone())),
+            Some(Arc::new(|| json!({"memory": {"other_bytes": 0}}))),
+            Arc::new(FakeAsrBackend {
+                calls: asr_calls.clone(),
+                truncate: asr_truncate.clone(),
+            }),
+        );
+
+        let sidecar_router = Arc::new(SidecarRouter::new(vec![lfm3_entry, asr_entry]).unwrap());
+        assert!(
+            sidecar_router.shared_sessions().is_some(),
+            "ASR sidecar must not break LFM3 shared Responses SessionStore"
+        );
+        sidecar_router.validate_primary_id(PRIMARY_ID).unwrap();
+
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::single(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecar_router);
+        let app = router_for_model(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+        );
+
+        // 1. /v1/models lists primary, sidecar_llm, and sidecar_asr (canonical + exact aliases).
+        let models_resp = app
+            .clone()
+            .oneshot(HttpRequest::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(models_resp.status(), StatusCode::OK);
+        let models = json_body(models_resp).await;
+        let data = models["data"].as_array().unwrap();
+        assert!(data.iter().any(|m| m["id"] == PRIMARY_ID && m["role"] == "primary"));
+        assert!(data.iter().any(|m| m["id"] == LFM3_ID && m["role"] == "sidecar_llm"));
+        assert!(data.iter().any(|m| m["id"] == ASR_ID && m["role"] == "sidecar_asr" && m["context_window"] == 8192));
+        assert!(data.iter().any(|m| m["id"] == "whisper-1" && m["role"] == "sidecar_asr"));
+
+        // 2. POST /v1/audio/transcriptions succeeds for canonical ID, short alias, and custom alias.
+        let wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00";
+        for model in [ASR_ID, "qwen3-asr", "whisper-1"] {
+            let resp = app
+                .clone()
+                .oneshot(post_multipart(
+                    "/v1/audio/transcriptions",
+                    "B1",
+                    &[
+                        ("model", None, None, model.as_bytes()),
+                        ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                        ("language", None, None, b"en"),
+                        ("prompt", None, None, b"domain"),
+                    ],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "model={model}");
+            assert_eq!(resp.headers().get("x-cuteafd-truncated").unwrap(), "false");
+            let body = json_body(resp).await;
+            assert_eq!(body["text"], "transcribed:en:domain");
+        }
+        assert_eq!(asr_calls.load(Ordering::SeqCst), 3);
+
+        // 3. Truncation marker surfaced in both JSON body and headers.
+        asr_truncate.store(true, Ordering::SeqCst);
+        let trunc_resp = app
+            .clone()
+            .oneshot(post_multipart(
+                "/v1/audio/transcriptions",
+                "B1",
+                &[
+                    ("model", None, None, b"qwen3-asr"),
+                    ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(trunc_resp.status(), StatusCode::OK);
+        assert_eq!(trunc_resp.headers().get("x-cuteafd-truncated").unwrap(), "true");
+        assert_eq!(trunc_resp.headers().get("x-cuteafd-finish-reason").unwrap(), "length");
+        let trunc_body = json_body(trunc_resp).await;
+        assert_eq!(trunc_body["truncated"], true);
+        assert_eq!(trunc_body["finish_reason"], "length");
+        asr_truncate.store(false, Ordering::SeqCst);
+
+        // 4. Plain text response_format returns text/plain.
+        let text_resp = app
+            .clone()
+            .oneshot(post_multipart(
+                "/v1/audio/transcriptions",
+                "B1",
+                &[
+                    ("model", None, None, b"qwen3-asr"),
+                    ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                    ("response_format", None, None, b"text"),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(text_resp.status(), StatusCode::OK);
+        let text_bytes = to_bytes(text_resp.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(std::str::from_utf8(&text_bytes).unwrap(), "transcribed:English:");
+
+        // 5. Chat / Messages / Responses POSTs naming an ASR model return HTTP 400.
+        for (uri, payload) in [
+            (
+                "/v1/chat/completions",
+                json!({"model": "qwen3-asr", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/messages",
+                json!({"model": ASR_ID, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/responses",
+                json!({"model": "whisper-1", "input": "hi"}),
+            ),
+        ] {
+            let resp = app.clone().oneshot(post_json(uri, payload)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        }
+
+        // 6. Faulted ASR returns HTTP 503 with sidecar_unavailable + Retry-After: 1
+        // while primary /health and primary/LFM3 chat remain 200 OK.
+        *asr_fault.lock().unwrap() = Some("asr worker faulted".into());
+        let fail_resp = app
+            .clone()
+            .oneshot(post_multipart(
+                "/v1/audio/transcriptions",
+                "B1",
+                &[
+                    ("model", None, None, b"qwen3-asr"),
+                    ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(fail_resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let fail_body = json_body(fail_resp).await;
+        assert_eq!(fail_body["error"]["code"], "sidecar_unavailable");
+
+        let health_resp = app
+            .clone()
+            .oneshot(HttpRequest::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+
+        // Faulted ASR is hidden from /v1/models while primary + LFM3 stay listed.
+        let models_after = json_body(
+            app.clone()
+                .oneshot(HttpRequest::get("/v1/models").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(!models_after["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "sidecar_asr"));
     }
 }

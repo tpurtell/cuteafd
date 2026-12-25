@@ -1,0 +1,304 @@
+"""Pure-CPU verification for opt-in in-process Qwen3-ASR STT sidecar (`SIDECAR_ASR*`).
+
+Covers:
+1. `coordinator-gpus.py sidecar-admit --kind asr`: exact tied-weight + 8,192 BF16 KV
+   VRAM footprint (~2.45 GiB), RTX-only placement (refusing `spark*`), automatic rank
+   selection, tight-VRAM startup refusal, and cumulative `--reserved-bytes` coexistence
+   when both `SIDECAR_LFM3` and `SIDECAR_ASR` are enabled together.
+2. `release-common.sh` / `family-keys.sh` validation for all 6 `SIDECAR_ASR*` keys.
+3. End-to-end `run-family.sh` launcher sandbox tests (off-by-default zero-args,
+   opt-in `--sidecar-asr-*` forwarding, allowed on primary `lfm3`, coexisting
+   `SIDECAR_LFM3` + `SIDECAR_ASR` forwarding + cumulative VRAM refusal, and V4.1 fingerprint).
+"""
+from __future__ import annotations
+
+import json
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from launcher_sandbox import FAKE_GPU_UUIDS, fake_gpus, fake_nvidia_smi
+from test_run_family_dispatch import LFM3_FIXTURE_CONFIG, SPLIT_CONFIGS, _family_launch_result
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from hermetic_env import minimal_env  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+SELECTOR = ROOT / "scripts/lib/coordinator-gpus.py"
+COMMON = ROOT / "scripts/lib/release-common.sh"
+FAMILY_KEYS = ROOT / "scripts/lib/family-keys.sh"
+GIB = 1 << 30
+MIB = 1 << 20
+
+
+def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProcess[str]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    fake_nvidia_smi(tmp_path)
+    env = {**minimal_env(), "FAKE_GPUS": json.dumps(gpus if gpus is not None else fake_gpus(2))}
+    return subprocess.run(
+        [sys.executable, str(SELECTOR), "--nvidia-smi", str(tmp_path / "nvidia-smi"), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+
+
+def _write_deployment(path: Path, rtx_devices: list[dict], spark_expert_world: int = 0) -> Path:
+    path.write_text(json.dumps({
+        "spark_ranks": spark_expert_world,
+        "spark_expert_world": spark_expert_world,
+        "memory_layout": {"devices": rtx_devices},
+    }))
+    return path
+
+
+def _make_fake_asr_snapshot(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}))
+    return path
+
+
+def _make_fake_lfm3_snapshot(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "config.json").write_text(json.dumps({"model_type": "lfm3"}))
+    return path
+
+
+def _extract_serve_argv(result: subprocess.CompletedProcess[str], serve_cmd: str) -> list[str]:
+    launch = next(
+        (
+            line for line in result.stderr.splitlines()
+            if "docker run -d" in line and f" {serve_cmd} " in line
+        ),
+        None,
+    )
+    assert launch is not None, result.stderr
+    return shlex.split(launch)
+
+
+# --- coordinator-gpus.py sidecar-admit --kind asr ----------------------------
+
+
+def test_asr_sidecar_admit_footprint_and_pool_token_scaling(tmp_path: Path) -> None:
+    deployment = _write_deployment(tmp_path / "plan.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 30 * GIB},
+            {"category": "kv", "bytes": 60 * GIB},
+        ]},
+    ])
+    res_8k = _selector(
+        tmp_path / "8k",
+        "sidecar-admit",
+        "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(deployment),
+        "--gpu", "auto",
+        "--pool-tokens", "8192",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert res_8k.returncode == 0, res_8k.stderr
+    data_8k = json.loads(res_8k.stdout)
+    assert data_8k["kind"] == "asr"
+    assert data_8k["logical_device"] == 0
+    # Tied weights (1,492.36 MiB) + 896.00 MiB BF16 KV + 115 MiB workspace = ~2,504 MiB (~2.45 GiB)
+    assert int(2.35 * GIB) <= data_8k["estimated_bytes"] <= int(2.60 * GIB)
+
+    res_4k = _selector(
+        tmp_path / "4k",
+        "sidecar-admit",
+        "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(deployment),
+        "--gpu", "rtx:0",
+        "--pool-tokens", "4096",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert res_4k.returncode == 0, res_4k.stderr
+    data_4k = json.loads(res_4k.stdout)
+    # Exact BF16 KV delta = 4096 * 28 * 2 * 8 * 128 * 2 = 469,762,048 B (448.00 MiB)
+    assert data_8k["estimated_bytes"] - data_4k["estimated_bytes"] == 4096 * 114_688
+
+
+def test_asr_sidecar_admit_refuses_spark_and_tracks_reserved_coexistence(tmp_path: Path) -> None:
+    deployment = _write_deployment(tmp_path / "plan.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 90 * GIB},
+            {"category": "kv", "bytes": 6 * GIB},
+        ]},
+    ])
+    spark = _selector(
+        tmp_path / "spark",
+        "sidecar-admit",
+        "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(deployment),
+        "--gpu", "spark:0",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert spark.returncode == 2
+    assert "SIDECAR_ASR_GPU=spark:0 is unsupported" in spark.stderr
+
+    # 6 GiB headroom fits ASR (~2.45 GiB) alone, but reserving 3.5 GiB for LFM3 leaves
+    # only 6 - 3.5 - 2.45 = 0.05 GiB < 512 MiB floor -> refused cleanly!
+    tight = _selector(
+        tmp_path / "coexist-tight",
+        "sidecar-admit",
+        "--kind", "asr",
+        "--uuids", FAKE_GPU_UUIDS[0],
+        "--deployment", str(deployment),
+        "--gpu", "auto",
+        "--pool-tokens", "8192",
+        "--reserved-bytes", f"0:{int(3.5 * GIB)}",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert tight.returncode == 2
+    assert "insufficient VRAM headroom for in-process Qwen3-ASR sidecar" in tight.stderr
+
+
+# --- release-common.sh / family-keys.sh validation ---------------------------
+
+
+def test_release_load_config_accepts_sidecar_asr_keys(tmp_path: Path) -> None:
+    cfg = tmp_path / "asr.config"
+    cfg.write_text(
+        "MODEL_ID=LiquidAI/Test-Primary\n"
+        "SIDECAR_ASR=on\n"
+        "SIDECAR_ASR_POOL_TOKENS=8192\n"
+        "SIDECAR_ASR_MAX_NEW_TOKENS=512\n"
+        "SIDECAR_ASR_GPU=auto\n"
+        "SIDECAR_ASR_ALIAS=qwen3-asr,whisper-1\n"
+    )
+    script = f'''set -euo pipefail
+source "{COMMON}"
+source "{FAMILY_KEYS}"
+for k in SIDECAR_ASR SIDECAR_ASR_REVISION SIDECAR_ASR_POOL_TOKENS SIDECAR_ASR_MAX_NEW_TOKENS SIDECAR_ASR_GPU SIDECAR_ASR_ALIAS; do
+  release_known_key "$k"
+done
+release_load_config "{cfg}" stop
+printf 'OK:%s:%s:%s:%s:%s' "$SIDECAR_ASR" "$SIDECAR_ASR_POOL_TOKENS" "$SIDECAR_ASR_MAX_NEW_TOKENS" "$SIDECAR_ASR_GPU" "$SIDECAR_ASR_ALIAS"
+'''
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "OK:on:8192:512:auto:qwen3-asr,whisper-1"
+
+
+@pytest.mark.parametrize("bad_line,expected_err", [
+    ("SIDECAR_ASR_POOL_TOKENS=2048", "4096..65536"),
+    ("SIDECAR_ASR_POOL_TOKENS=8200", "multiple of 64"),
+    ("SIDECAR_ASR_POOL_TOKENS=18446744073709551680", "4096..65536"),
+    ("SIDECAR_ASR_MAX_NEW_TOKENS=0", "1..4096"),
+    ("SIDECAR_ASR_MAX_NEW_TOKENS=5000", "1..4096"),
+    ("SIDECAR_ASR_GPU=spark:0", "no SM121 Spark sidecar kernels yet"),
+    ("SIDECAR_ASR_GPU=rtx:2", "auto, rtx, rtx:0 or rtx:1"),
+    ("SIDECAR_ASR_REVISION=badsha", "40..64 lowercase hex"),
+    ("SIDECAR_ASR_ALIAS=whisper-1 bad", "whitespace"),
+])
+def test_release_load_config_rejects_invalid_sidecar_asr_keys(
+    tmp_path: Path, bad_line: str, expected_err: str
+) -> None:
+    cfg = tmp_path / "bad.config"
+    cfg.write_text(f"MODEL_ID=LiquidAI/Test-Primary\nSIDECAR_ASR=on\n{bad_line}\n")
+    script = f'set -euo pipefail; source "{COMMON}"; release_load_config "{cfg}"'
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert res.returncode != 0, f"expected failure for {bad_line}"
+    assert expected_err in res.stderr, res.stderr
+
+
+# --- run-family.sh sandbox integration ---------------------------------------
+
+
+def test_default_off_emits_zero_sidecar_asr_flags(tmp_path: Path) -> None:
+    result = _family_launch_result(
+        tmp_path,
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n",
+        physical_gpus=(0,),
+    )
+    assert result.returncode == 0, result.stderr
+    argv = _extract_serve_argv(result, "serve-glmf")
+    assert not any(arg.startswith("--sidecar-asr") for arg in argv), argv
+
+
+def test_opt_in_sidecar_asr_forwards_flags_and_coexists_with_lfm3(tmp_path: Path) -> None:
+    asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
+    lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+
+    res = _family_launch_result(
+        tmp_path / "both",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            f"SIDECAR_LFM3={lfm3_snap}\n"
+            "SIDECAR_LFM3_ALIAS=lfm3\n"
+            f"SIDECAR_ASR={asr_snap}\n"
+            "SIDECAR_ASR_POOL_TOKENS=8192\n"
+            "SIDECAR_ASR_MAX_NEW_TOKENS=1024\n"
+            "SIDECAR_ASR_ALIAS=qwen3-asr,whisper-1\n"
+        ),
+        physical_gpus=(0,),
+    )
+    assert res.returncode == 0, res.stderr
+    argv = _extract_serve_argv(res, "serve-glmf")
+    assert argv[argv.index("--sidecar-lfm3-snapshot") + 1] == str(lfm3_snap)
+    assert argv[argv.index("--sidecar-asr-snapshot") + 1] == str(asr_snap)
+    assert argv[argv.index("--sidecar-asr-model-id") + 1] == "Qwen/Qwen3-ASR-0.6B"
+    assert argv[argv.index("--sidecar-asr-device") + 1] == "0"
+    assert argv[argv.index("--sidecar-asr-pool-tokens") + 1] == "8192"
+    assert argv[argv.index("--sidecar-asr-max-new-tokens") + 1] == "1024"
+    assert argv[argv.index("--sidecar-asr-alias") + 1] == "qwen3-asr,whisper-1"
+    assert f"{asr_snap}:{asr_snap}:ro" in argv
+    assert f"{lfm3_snap}:{lfm3_snap}:ro" in argv
+
+
+def test_sidecar_asr_is_allowed_on_primary_lfm3(tmp_path: Path) -> None:
+    asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
+    res = _family_launch_result(
+        tmp_path,
+        LFM3_FIXTURE_CONFIG,
+        "LiquidAI/LFM3-1.7B-NVFP4",
+        f"SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nSIDECAR_ASR={asr_snap}\n",
+        physical_gpus=(0,),
+    )
+    assert res.returncode == 0, res.stderr
+    argv = _extract_serve_argv(res, "serve-lfm3")
+    assert argv[argv.index("--sidecar-asr-snapshot") + 1] == str(asr_snap)
+
+
+def test_sidecar_asr_v41_forwards_flags_and_changes_fingerprint(tmp_path: Path) -> None:
+    asr_snap = _make_fake_asr_snapshot(tmp_path / "asr-snap")
+    sparks = "SPARK_COUNT=4\n" + "".join(
+        f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
+    )
+    base = "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + sparks
+    off_res = _family_launch_result(
+        tmp_path / "v41-off",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        base,
+        physical_gpus=(0, 1),
+        extra_args=("--wip", "sidecar"),
+    )
+    assert off_res.returncode == 0, off_res.stderr
+    off_argv = _extract_serve_argv(off_res, "serve-native")
+
+    on_res = _family_launch_result(
+        tmp_path / "v41-on",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        base + f"SIDECAR_ASR={asr_snap}\nSIDECAR_ASR_ALIAS=whisper-1\n",
+        physical_gpus=(0, 1),
+        extra_args=("--wip", "sidecar"),
+    )
+    assert on_res.returncode == 0, on_res.stderr
+    on_argv = _extract_serve_argv(on_res, "serve-native")
+    assert on_argv[on_argv.index("--sidecar-asr-snapshot") + 1] == str(asr_snap)
+    assert on_argv[on_argv.index("--sidecar-asr-alias") + 1] == "whisper-1"
+    off_fp = next(a for a in off_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
+    on_fp = next(a for a in on_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
+    assert off_fp != on_fp

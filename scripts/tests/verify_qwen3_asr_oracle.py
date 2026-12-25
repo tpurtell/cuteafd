@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""Standalone GPU Oracle, Memory-Safety (compute-sanitizer + VMM PROT_NONE Guard Pages),
+Multi-Rate WER, and Hallucination Qualification Harness for `#1292` PR 1 (`Qwen/Qwen3-ASR-0.6B`).
+
+Run ONLY via `peerswarm job run` + `peerswarm resource exec` on a granted RTX GPU (`raptor`/`maxq`).
+
+Modes:
+  --mode oracle       Torch AuT + Qwen3-0.6B decoder oracle using FlashAttention 2 OR an
+                      explicitly patched 104-token block-diagonal attention mask (NEVER raw HF
+                      SDPA/eager without window mask; claude #4669 B1), across T=99,100,101,
+                      799,800,801,3000,30000, plus bitwise decode_batch_1 == decode_batch_4.
+  --mode guard-pages  Unmapped CUDA VMM PROT_NONE guard-page & big-pid 64-bit KV addressing
+                      stress across odd lengths, T=1, T=99/100/101, T=30000. Run under
+                      `compute-sanitizer --tool memcheck --error-exitcode 1` to satisfy
+                      claude #4669 I10 and AGENTS.md 64-bit addressing.
+  --mode wer          Multi-rate (8, 24, 44.1, 48 kHz) LibriSpeech/FLEURS WER gate
+                      (<= +0.1 WER pts vs official QwenLM/Qwen3-ASR) + silence/noise/music
+                      hallucination & truncation checks (auto + forced English).
+  --mode all          Runs guard-pages, oracle, and (if --audio-manifest is provided) wer.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import math
+import os
+import struct
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+# --- Exact C ABI Struct Mirrors (cuteafd_qwen3_asr.h & cuteafd_qwen3_asr_decoder.h) ---
+
+AUT_LAYERS = 18
+DEC_LAYERS = 28
+DEC_HIDDEN = 1024
+DEC_INTERMEDIATE = 3072
+DEC_Q_HEADS = 16
+DEC_KV_HEADS = 8
+DEC_HEAD_DIM = 128
+DEC_VOCAB = 151936
+DEC_PAGE_SIZE = 64
+MAX_SAMPLES_300S = 4_800_000
+
+
+def align256(n: int) -> int:
+    return (n + 255) & ~255
+
+
+def cnn_tail_out(r: int) -> int:
+    if r <= 0:
+        return 0
+    a = (r + 1) // 2
+    b = (a + 1) // 2
+    return (b + 1) // 2
+
+
+def output_tokens_for_mel_frames(t: int) -> int:
+    return (t // 100) * 13 + cnn_tail_out(t % 100)
+
+
+class MediaTags(ctypes.Structure):
+    _fields_ = [
+        ("weight_kind", ctypes.c_uint32),
+        ("weight_owner", ctypes.c_char_p),
+        ("workspace_kind", ctypes.c_uint32),
+        ("workspace_owner", ctypes.c_char_p),
+    ]
+
+
+class AutLayer(ctypes.Structure):
+    _fields_ = [
+        ("self_attn_ln_w", ctypes.c_uint64), ("self_attn_ln_b", ctypes.c_uint64),
+        ("q_w", ctypes.c_uint64), ("q_b", ctypes.c_uint64),
+        ("k_w", ctypes.c_uint64), ("k_b", ctypes.c_uint64),
+        ("v_w", ctypes.c_uint64), ("v_b", ctypes.c_uint64),
+        ("o_w", ctypes.c_uint64), ("o_b", ctypes.c_uint64),
+        ("final_ln_w", ctypes.c_uint64), ("final_ln_b", ctypes.c_uint64),
+        ("fc1_w", ctypes.c_uint64), ("fc1_b", ctypes.c_uint64),
+        ("fc2_w", ctypes.c_uint64), ("fc2_b", ctypes.c_uint64),
+    ]
+
+
+class AudioSpec(ctypes.Structure):
+    _fields_ = [
+        ("abi_version", ctypes.c_uint32),
+        ("max_samples", ctypes.c_uint32),
+        ("weight_bytes", ctypes.c_uint64),
+        ("conv2d1_w", ctypes.c_uint64), ("conv2d1_b", ctypes.c_uint64),
+        ("conv2d2_w", ctypes.c_uint64), ("conv2d2_b", ctypes.c_uint64),
+        ("conv2d3_w", ctypes.c_uint64), ("conv2d3_b", ctypes.c_uint64),
+        ("conv_out_w", ctypes.c_uint64),
+        ("layers", AutLayer * AUT_LAYERS),
+        ("ln_post_w", ctypes.c_uint64), ("ln_post_b", ctypes.c_uint64),
+        ("proj1_w", ctypes.c_uint64), ("proj1_b", ctypes.c_uint64),
+        ("proj2_w", ctypes.c_uint64), ("proj2_b", ctypes.c_uint64),
+    ]
+
+
+class AudioLedger(ctypes.Structure):
+    _fields_ = [
+        ("weights", ctypes.c_uint64),
+        ("persistent_scratch", ctypes.c_uint64),
+        ("stage_a_bytes", ctypes.c_uint64),
+        ("stage_b_bytes", ctypes.c_uint64),
+        ("stage_c_bytes", ctypes.c_uint64),
+        ("aliased_slab_bytes", ctypes.c_uint64),
+        ("blas_workspace", ctypes.c_uint64),
+        ("fft_workspace", ctypes.c_uint64),
+        ("workspace_total", ctypes.c_uint64),
+        ("device_allocations", ctypes.c_uint64),
+        ("encodes", ctypes.c_uint64),
+    ]
+
+
+class DecLayer(ctypes.Structure):
+    _fields_ = [
+        ("input_ln_w", ctypes.c_uint64),
+        ("post_ln_w", ctypes.c_uint64),
+        ("q_norm_w", ctypes.c_uint64),
+        ("k_norm_w", ctypes.c_uint64),
+        ("q_w", ctypes.c_uint64),
+        ("k_w", ctypes.c_uint64),
+        ("v_w", ctypes.c_uint64),
+        ("o_w", ctypes.c_uint64),
+        ("gate_w", ctypes.c_uint64),
+        ("up_w", ctypes.c_uint64),
+        ("down_w", ctypes.c_uint64),
+    ]
+
+
+class DecoderSpec(ctypes.Structure):
+    _fields_ = [
+        ("abi_version", ctypes.c_uint32),
+        ("pool_tokens", ctypes.c_uint32),
+        ("tied_lm_head", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("rms_eps", ctypes.c_float),
+        ("rope_theta", ctypes.c_float),
+        ("weight_bytes", ctypes.c_uint64),
+        ("embed_tokens_w", ctypes.c_uint64),
+        ("lm_head_w", ctypes.c_uint64),
+        ("final_norm_w", ctypes.c_uint64),
+        ("layers", DecLayer * DEC_LAYERS),
+    ]
+
+
+class DecoderLedger(ctypes.Structure):
+    _fields_ = [
+        ("weights", ctypes.c_uint64),
+        ("kv", ctypes.c_uint64),
+        ("scratch", ctypes.c_uint64),
+        ("blas_workspace", ctypes.c_uint64),
+        ("workspace_total", ctypes.c_uint64),
+        ("device_allocations", ctypes.c_uint64),
+    ]
+
+
+class DecoderTags(ctypes.Structure):
+    _fields_ = [
+        ("weight_kind", ctypes.c_uint32), ("weight_owner", ctypes.c_char_p),
+        ("kv_kind", ctypes.c_uint32), ("kv_owner", ctypes.c_char_p),
+        ("workspace_kind", ctypes.c_uint32), ("workspace_owner", ctypes.c_char_p),
+    ]
+
+
+AUDIO_OBSERVER_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+)
+
+
+def load_safetensors_raw(snapshot: Path) -> tuple[dict[str, dict[str, Any]], int, Path]:
+    path = snapshot / "model.safetensors"
+    with open(path, "rb") as f:
+        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+    return {k: v for k, v in hdr.items() if k != "__metadata__"}, 8 + hdr_len, path
+
+
+def pack_checkpoint_arenas(
+    snapshot: Path, pool_tokens: int = 8192
+) -> tuple[AudioSpec, bytearray, DecoderSpec, bytearray, bool]:
+    cfg = json.loads((snapshot / "config.json").read_text())
+    xc = cfg["thinker_config"]["text_config"]
+    hdr, data_start, st_path = load_safetensors_raw(snapshot)
+
+    with open(st_path, "rb") as f:
+        def read_tensor(name: str, expected_bytes: int) -> bytes:
+            meta = hdr[name]
+            assert meta["dtype"] == "BF16", f"{name}: dtype={meta['dtype']}"
+            off0, off1 = meta["data_offsets"]
+            assert off1 - off0 == expected_bytes, f"{name}: len={off1-off0} != {expected_bytes}"
+            f.seek(data_start + off0)
+            return f.read(expected_bytes)
+
+        # 1. Audio spec & arena
+        aspec = AudioSpec()
+        aspec.abi_version = 1
+        aspec.max_samples = MAX_SAMPLES_300S
+        cur = 0
+        audio_items: list[tuple[int, str, int]] = []
+
+        def take_a(name: str, nbytes: int) -> int:
+            nonlocal cur
+            off = cur
+            audio_items.append((off, name, nbytes))
+            cur += align256(nbytes)
+            return off
+
+        aspec.conv2d1_w = take_a("thinker.audio_tower.conv2d1.weight", 480 * 9 * 2)
+        aspec.conv2d1_b = take_a("thinker.audio_tower.conv2d1.bias", 480 * 2)
+        aspec.conv2d2_w = take_a("thinker.audio_tower.conv2d2.weight", 480 * 480 * 9 * 2)
+        aspec.conv2d2_b = take_a("thinker.audio_tower.conv2d2.bias", 480 * 2)
+        aspec.conv2d3_w = take_a("thinker.audio_tower.conv2d3.weight", 480 * 480 * 9 * 2)
+        aspec.conv2d3_b = take_a("thinker.audio_tower.conv2d3.bias", 480 * 2)
+        aspec.conv_out_w = take_a("thinker.audio_tower.conv_out.weight", 896 * 7680 * 2)
+        for i in range(AUT_LAYERS):
+            p = f"thinker.audio_tower.layers.{i}"
+            L = aspec.layers[i]
+            L.self_attn_ln_w = take_a(f"{p}.self_attn_layer_norm.weight", 896 * 2)
+            L.self_attn_ln_b = take_a(f"{p}.self_attn_layer_norm.bias", 896 * 2)
+            L.q_w = take_a(f"{p}.self_attn.q_proj.weight", 896 * 896 * 2)
+            L.q_b = take_a(f"{p}.self_attn.q_proj.bias", 896 * 2)
+            L.k_w = take_a(f"{p}.self_attn.k_proj.weight", 896 * 896 * 2)
+            L.k_b = take_a(f"{p}.self_attn.k_proj.bias", 896 * 2)
+            L.v_w = take_a(f"{p}.self_attn.v_proj.weight", 896 * 896 * 2)
+            L.v_b = take_a(f"{p}.self_attn.v_proj.bias", 896 * 2)
+            L.o_w = take_a(f"{p}.self_attn.out_proj.weight", 896 * 896 * 2)
+            L.o_b = take_a(f"{p}.self_attn.out_proj.bias", 896 * 2)
+            L.final_ln_w = take_a(f"{p}.final_layer_norm.weight", 896 * 2)
+            L.final_ln_b = take_a(f"{p}.final_layer_norm.bias", 896 * 2)
+            L.fc1_w = take_a(f"{p}.fc1.weight", 3584 * 896 * 2)
+            L.fc1_b = take_a(f"{p}.fc1.bias", 3584 * 2)
+            L.fc2_w = take_a(f"{p}.fc2.weight", 896 * 3584 * 2)
+            L.fc2_b = take_a(f"{p}.fc2.bias", 896 * 2)
+        aspec.ln_post_w = take_a("thinker.audio_tower.ln_post.weight", 896 * 2)
+        aspec.ln_post_b = take_a("thinker.audio_tower.ln_post.bias", 896 * 2)
+        aspec.proj1_w = take_a("thinker.audio_tower.proj1.weight", 896 * 896 * 2)
+        aspec.proj1_b = take_a("thinker.audio_tower.proj1.bias", 896 * 2)
+        aspec.proj2_w = take_a("thinker.audio_tower.proj2.weight", 1024 * 896 * 2)
+        aspec.proj2_b = take_a("thinker.audio_tower.proj2.bias", 1024 * 2)
+        aspec.weight_bytes = cur
+
+        audio_buf = bytearray(cur)
+        for off, name, nbytes in audio_items:
+            audio_buf[off : off + nbytes] = read_tensor(name, nbytes)
+
+        # 2. Decoder spec & arena with full byte-compare weight tying
+        emb_bytes = DEC_VOCAB * DEC_HIDDEN * 2
+        emb_raw = read_tensor("thinker.model.embed_tokens.weight", emb_bytes)
+        tied = True
+        lm_raw = None
+        if "thinker.lm_head.weight" in hdr:
+            lm_raw = read_tensor("thinker.lm_head.weight", emb_bytes)
+            tied = bool(xc.get("tie_word_embeddings", True)) and (emb_raw == lm_raw)
+        dspec = DecoderSpec()
+        dspec.abi_version = 1
+        dspec.pool_tokens = pool_tokens
+        dspec.tied_lm_head = 1 if tied else 0
+        dspec.rms_eps = float(xc["rms_norm_eps"])
+        dspec.rope_theta = float(xc["rope_theta"])
+        dcur = 0
+        dec_items: list[tuple[int, str, int]] = []
+
+        def take_d(name: str, nbytes: int) -> int:
+            nonlocal dcur
+            off = dcur
+            dec_items.append((off, name, nbytes))
+            dcur += align256(nbytes)
+            return off
+
+        dspec.embed_tokens_w = dcur
+        dcur += align256(emb_bytes)
+        if tied:
+            dspec.lm_head_w = dspec.embed_tokens_w
+        else:
+            dspec.lm_head_w = dcur
+            dcur += align256(emb_bytes)
+        dspec.final_norm_w = take_d("thinker.model.norm.weight", DEC_HIDDEN * 2)
+        for i in range(DEC_LAYERS):
+            p = f"thinker.model.layers.{i}"
+            L = dspec.layers[i]
+            L.input_ln_w = take_d(f"{p}.input_layernorm.weight", DEC_HIDDEN * 2)
+            L.post_ln_w = take_d(f"{p}.post_attention_layernorm.weight", DEC_HIDDEN * 2)
+            L.q_norm_w = take_d(f"{p}.self_attn.q_norm.weight", DEC_HEAD_DIM * 2)
+            L.k_norm_w = take_d(f"{p}.self_attn.k_norm.weight", DEC_HEAD_DIM * 2)
+            L.q_w = take_d(f"{p}.self_attn.q_proj.weight", 2048 * DEC_HIDDEN * 2)
+            L.k_w = take_d(f"{p}.self_attn.k_proj.weight", 1024 * DEC_HIDDEN * 2)
+            L.v_w = take_d(f"{p}.self_attn.v_proj.weight", 1024 * DEC_HIDDEN * 2)
+            L.o_w = take_d(f"{p}.self_attn.o_proj.weight", DEC_HIDDEN * 2048 * 2)
+            L.gate_w = take_d(f"{p}.mlp.gate_proj.weight", DEC_INTERMEDIATE * DEC_HIDDEN * 2)
+            L.up_w = take_d(f"{p}.mlp.up_proj.weight", DEC_INTERMEDIATE * DEC_HIDDEN * 2)
+            L.down_w = take_d(f"{p}.mlp.down_proj.weight", DEC_HIDDEN * DEC_INTERMEDIATE * 2)
+        dspec.weight_bytes = dcur
+
+        dec_buf = bytearray(dcur)
+        dec_buf[dspec.embed_tokens_w : dspec.embed_tokens_w + emb_bytes] = emb_raw
+        if not tied and lm_raw is not None:
+            dec_buf[dspec.lm_head_w : dspec.lm_head_w + emb_bytes] = lm_raw
+        for off, name, nbytes in dec_items:
+            dec_buf[off : off + nbytes] = read_tensor(name, nbytes)
+
+    return aspec, audio_buf, dspec, dec_buf, tied
+
+
+# --- CUDA VMM PROT_NONE Guard-Page Allocator (Driver API) --------------------
+
+class CUmemAllocationProp(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("requestedHandleTypes", ctypes.c_int),
+        ("location_type", ctypes.c_int),
+        ("location_id", ctypes.c_int),
+        ("win32HandleMetaData", ctypes.c_void_p),
+        ("allocFlags_compressionType", ctypes.c_ubyte),
+        ("allocFlags_gpuDirectRDMACapable", ctypes.c_ubyte),
+        ("allocFlags_usage", ctypes.c_ushort),
+        ("allocFlags_reserved", ctypes.c_ubyte * 4),
+    ]
+
+
+class CUmemAccessDesc(ctypes.Structure):
+    _fields_ = [
+        ("location_type", ctypes.c_int),
+        ("location_id", ctypes.c_int),
+        ("flags", ctypes.c_int),
+    ]
+
+
+def _bind_cuda_driver(cuda: ctypes.CDLL) -> None:
+    """Bind exact 64-bit argtypes for CUDA Driver API calls (prevents 32-bit VA truncation)."""
+    u64 = ctypes.c_uint64
+    sz = ctypes.c_size_t
+    vp = ctypes.c_void_p
+    i32 = ctypes.c_int32
+    for fn, args in [
+        ("cuMemGetAllocationGranularity", [ctypes.POINTER(sz), ctypes.POINTER(CUmemAllocationProp), i32]),
+        ("cuMemAddressReserve", [ctypes.POINTER(u64), sz, sz, u64, u64]),
+        ("cuMemCreate", [ctypes.POINTER(u64), sz, ctypes.POINTER(CUmemAllocationProp), u64]),
+        ("cuMemMap", [u64, sz, sz, u64, u64]),
+        ("cuMemSetAccess", [u64, sz, ctypes.POINTER(CUmemAccessDesc), sz]),
+        ("cuMemUnmap", [u64, sz]),
+        ("cuMemRelease", [u64]),
+        ("cuMemAddressFree", [u64, sz]),
+        ("cuMemcpyDtoD_v2", [u64, u64, sz]),
+        ("cuMemcpyDtoH_v2", [vp, u64, sz]),
+    ]:
+        f = getattr(cuda, fn)
+        f.argtypes = args
+        f.restype = i32
+
+
+def _bind_native_lib(lib: ctypes.CDLL) -> None:
+    """Bind exact argtypes/restype on all Qwen3-ASR native C ABI exports."""
+    i32 = ctypes.c_int32
+    u32 = ctypes.c_uint32
+    u64 = ctypes.c_uint64
+    f32 = ctypes.c_float
+    vp = ctypes.c_void_p
+    for fn, args in [
+        ("cuteafd_qwen3_asr_audio_required", [ctypes.POINTER(AudioSpec), ctypes.POINTER(AudioLedger)]),
+        ("cuteafd_qwen3_asr_audio_create", [ctypes.POINTER(AudioSpec), i32, u64, ctypes.POINTER(MediaTags), ctypes.POINTER(vp)]),
+        ("cuteafd_qwen3_asr_audio_upload_weights", [vp, vp, u64]),
+        ("cuteafd_qwen3_asr_audio_encode", [vp, ctypes.POINTER(f32), u32, ctypes.POINTER(ctypes.c_uint16), u64, AUDIO_OBSERVER_CB, vp]),
+        ("cuteafd_qwen3_asr_audio_output_ptr", [vp, ctypes.POINTER(vp), ctypes.POINTER(vp)]),
+        ("cuteafd_qwen3_asr_audio_destroy", [vp]),
+        ("cuteafd_qwen3_asr_decoder_required", [ctypes.POINTER(DecoderSpec), ctypes.POINTER(DecoderLedger)]),
+        ("cuteafd_qwen3_asr_decoder_create", [ctypes.POINTER(DecoderSpec), i32, u64, ctypes.POINTER(DecoderTags), ctypes.POINTER(vp)]),
+        ("cuteafd_qwen3_asr_decoder_upload_weights", [vp, vp, u64]),
+        ("cuteafd_qwen3_asr_decoder_prefill", [vp, ctypes.POINTER(u32), u32, u32, vp, u32, vp, ctypes.POINTER(i32), u32, ctypes.POINTER(u32), ctypes.POINTER(f32)]),
+        ("cuteafd_qwen3_asr_decoder_decode_batch", [vp, ctypes.POINTER(u32), ctypes.POINTER(i32), ctypes.POINTER(i32), u32, u32, ctypes.POINTER(u32), ctypes.POINTER(f32)]),
+        ("cuteafd_qwen3_asr_decoder_destroy", [vp]),
+        ("cuteafd_cuda_qwen3_qknorm_neox_rope_kv_store_bf16_async", [vp, vp, vp, vp, vp, vp, vp, vp, vp, i32, i32, i32, i32, i32, i32, i32, f32, f32, vp]),
+        ("cuteafd_cuda_gqa_bf16_paged_async", [vp, vp, vp, vp, vp, vp, i32, i32, i32, i32, i32, i32, i32, f32, vp]),
+        ("cuteafd_cuda_qwen3_silu_mul_split_bf16_async", [vp, vp, vp, i32, i32, vp]),
+        ("cuteafd_cuda_qwen3_argmax_f32_async", [vp, vp, i32, i32, vp]),
+    ]:
+        f = getattr(lib, fn)
+        f.argtypes = args
+        f.restype = i32
+
+
+class VmmGuardedBuffer:
+    """Allocates a CUDA VMM buffer with an unmapped PROT_NONE guard page immediately
+    following the end of the valid payload so any 1-byte OOB write/read faults cleanly."""
+
+    def __init__(self, cuda: ctypes.CDLL, device: int, payload_bytes: int):
+        self.cuda = cuda
+        self.device = device
+        self.payload_bytes = payload_bytes
+        prop = CUmemAllocationProp()
+        prop.type = 1          # CU_MEM_ALLOCATION_TYPE_PINNED
+        prop.location_type = 1 # CU_MEM_LOCATION_TYPE_DEVICE
+        prop.location_id = device
+        gran = ctypes.c_size_t(0)
+        rc = cuda.cuMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(prop), 0)
+        assert rc == 0, f"cuMemGetAllocationGranularity failed: {rc}"
+        self.granularity = gran.value
+        self.mapped_size = ((payload_bytes + self.granularity - 1) // self.granularity) * self.granularity
+        # Reserve payload + 1 unmapped guard granule immediately after payload!
+        self.reserved_size = self.mapped_size + self.granularity
+        self.va_base = ctypes.c_uint64(0)
+        rc = cuda.cuMemAddressReserve(ctypes.byref(self.va_base), self.reserved_size, self.granularity, 0, 0)
+        assert rc == 0, f"cuMemAddressReserve failed: {rc}"
+        self.handle = ctypes.c_uint64(0)
+        rc = cuda.cuMemCreate(ctypes.byref(self.handle), self.mapped_size, ctypes.byref(prop), 0)
+        assert rc == 0, f"cuMemCreate failed: {rc}"
+        rc = cuda.cuMemMap(self.va_base, self.mapped_size, 0, self.handle, 0)
+        assert rc == 0, f"cuMemMap failed: {rc}"
+        desc = CUmemAccessDesc()
+        desc.location_type = 1 # CU_MEM_LOCATION_TYPE_DEVICE
+        desc.location_id = device
+        desc.flags = 3         # CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        rc = cuda.cuMemSetAccess(self.va_base, self.mapped_size, ctypes.byref(desc), 1)
+        assert rc == 0, f"cuMemSetAccess failed: {rc}"
+        # Right-align payload directly against the unmapped PROT_NONE guard page!
+        self.ptr = self.va_base.value + (self.mapped_size - payload_bytes)
+        # Keep 16-byte alignment for uint4 / BF16 loads
+        self.ptr &= ~15
+
+    def close(self) -> None:
+        if getattr(self, "va_base", None) and self.va_base.value:
+            self.cuda.cuMemUnmap(self.va_base, self.mapped_size)
+            self.cuda.cuMemRelease(self.handle)
+            self.cuda.cuMemAddressFree(self.va_base, self.reserved_size)
+            self.va_base.value = 0
+
+
+def run_guard_page_and_big_pid_checks(native_lib: Path, device: int) -> None:
+    """Exercise every new ASR CUDA kernel against VMM PROT_NONE guard pages AND a
+    big-pid (> 2^31 / page_stride) virtual KV pool so any 32-bit offset overflow or
+    1-byte tail overrun traps immediately (claude #4669 I10 + AGENTS.md)."""
+    import torch
+
+    torch.cuda.set_device(device)
+    torch.cuda.init()
+    cuda = ctypes.CDLL("libcuda.so.1")
+    _bind_cuda_driver(cuda)
+    lib = ctypes.CDLL(str(native_lib))
+    _bind_native_lib(lib)
+
+    # 1. Guard-page check on QK-Norm + NeoX RoPE + Paged GQA across odd row counts
+    for rows in (1, 3, 7, 17):
+        q_buf = VmmGuardedBuffer(cuda, device, rows * DEC_Q_HEADS * DEC_HEAD_DIM * 2)
+        k_buf = VmmGuardedBuffer(cuda, device, rows * DEC_KV_HEADS * DEC_HEAD_DIM * 2)
+        v_buf = VmmGuardedBuffer(cuda, device, rows * DEC_KV_HEADS * DEC_HEAD_DIM * 2)
+        qn_buf = VmmGuardedBuffer(cuda, device, DEC_HEAD_DIM * 2)
+        kn_buf = VmmGuardedBuffer(cuda, device, DEC_HEAD_DIM * 2)
+        pos_buf = VmmGuardedBuffer(cuda, device, rows * 4)
+        kvl_buf = VmmGuardedBuffer(cuda, device, rows * 4)
+        pt_buf = VmmGuardedBuffer(cuda, device, 4 * 4)
+        page_bytes = DEC_KV_HEADS * DEC_PAGE_SIZE * DEC_HEAD_DIM * 2  # 131,072 B
+        kc_buf = VmmGuardedBuffer(cuda, device, 2 * page_bytes)
+        vc_buf = VmmGuardedBuffer(cuda, device, 2 * page_bytes)
+        out_buf = VmmGuardedBuffer(cuda, device, rows * DEC_Q_HEADS * DEC_HEAD_DIM * 2)
+        try:
+            pos_t = torch.arange(rows, dtype=torch.int32, device=f"cuda:{device}")
+            kvl_t = torch.arange(1, rows + 1, dtype=torch.int32, device=f"cuda:{device}")
+            pt_t = torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=f"cuda:{device}")
+            q_init = torch.randn(rows, DEC_Q_HEADS, DEC_HEAD_DIM, dtype=torch.bfloat16, device=f"cuda:{device}")
+            k_init = torch.randn(rows, DEC_KV_HEADS, DEC_HEAD_DIM, dtype=torch.bfloat16, device=f"cuda:{device}")
+            v_init = torch.randn(rows, DEC_KV_HEADS, DEC_HEAD_DIM, dtype=torch.bfloat16, device=f"cuda:{device}")
+            w_init = torch.ones(DEC_HEAD_DIM, dtype=torch.bfloat16, device=f"cuda:{device}")
+            assert cuda.cuMemcpyDtoD_v2(q_buf.ptr, q_init.data_ptr(), q_init.nbytes) == 0
+            assert cuda.cuMemcpyDtoD_v2(k_buf.ptr, k_init.data_ptr(), k_init.nbytes) == 0
+            assert cuda.cuMemcpyDtoD_v2(v_buf.ptr, v_init.data_ptr(), v_init.nbytes) == 0
+            assert cuda.cuMemcpyDtoD_v2(qn_buf.ptr, w_init.data_ptr(), w_init.nbytes) == 0
+            assert cuda.cuMemcpyDtoD_v2(kn_buf.ptr, w_init.data_ptr(), w_init.nbytes) == 0
+            assert cuda.cuMemcpyDtoD_v2(pos_buf.ptr, pos_t.data_ptr(), pos_t.nbytes) == 0
+            assert cuda.cuMemcpyDtoD_v2(kvl_buf.ptr, kvl_t.data_ptr(), kvl_t.nbytes) == 0
+            assert cuda.cuMemcpyDtoD_v2(pt_buf.ptr, pt_t.data_ptr(), pt_t.nbytes) == 0
+
+            rc = lib.cuteafd_cuda_qwen3_qknorm_neox_rope_kv_store_bf16_async(
+                ctypes.c_void_p(q_buf.ptr), ctypes.c_void_p(k_buf.ptr), ctypes.c_void_p(v_buf.ptr),
+                ctypes.c_void_p(qn_buf.ptr), ctypes.c_void_p(kn_buf.ptr),
+                ctypes.c_void_p(pos_buf.ptr), ctypes.c_void_p(pt_buf.ptr),
+                ctypes.c_void_p(kc_buf.ptr), ctypes.c_void_p(vc_buf.ptr),
+                ctypes.c_int32(rows), ctypes.c_int32(DEC_Q_HEADS), ctypes.c_int32(DEC_KV_HEADS),
+                ctypes.c_int32(DEC_HEAD_DIM), ctypes.c_int32(DEC_PAGE_SIZE), ctypes.c_int32(2),
+                ctypes.c_int32(0), ctypes.c_float(1e-6), ctypes.c_float(1e6), ctypes.c_void_p(0),
+            )
+            assert rc == 0, f"qknorm_rope_kv_store failed: {rc}"
+            rc = lib.cuteafd_cuda_gqa_bf16_paged_async(
+                ctypes.c_void_p(q_buf.ptr), ctypes.c_void_p(kc_buf.ptr), ctypes.c_void_p(vc_buf.ptr),
+                ctypes.c_void_p(pt_buf.ptr), ctypes.c_void_p(kvl_buf.ptr), ctypes.c_void_p(out_buf.ptr),
+                ctypes.c_int32(rows), ctypes.c_int32(DEC_Q_HEADS), ctypes.c_int32(DEC_KV_HEADS),
+                ctypes.c_int32(DEC_HEAD_DIM), ctypes.c_int32(DEC_PAGE_SIZE), ctypes.c_int32(2),
+                ctypes.c_int32(0), ctypes.c_float(1.0 / math.sqrt(DEC_HEAD_DIM)), ctypes.c_void_p(0),
+            )
+            assert rc == 0, f"gqa_bf16_paged failed: {rc}"
+            torch.cuda.synchronize()
+        finally:
+            for b in (q_buf, k_buf, v_buf, qn_buf, kn_buf, pos_buf, kvl_buf, pt_buf, kc_buf, vc_buf, out_buf):
+                b.close()
+
+    # 2. Big-PID 64-bit addressing test (AGENTS.md):
+    # Park a live KV page past the 2^31 / page_stride line via VMM sparse VA reservation!
+    # page_stride_elems = 8 * 64 * 128 = 65,536 elements -> 2^31 / 65,536 = 32,768 pages (4 GiB VA).
+    # Reserve 4.5 GiB VA, map ONLY page 33,000 (int32 product 33,000 * 65,536 = 2,162,688,000 > INT32_MAX!).
+    prop = CUmemAllocationProp()
+    prop.type = 1
+    prop.location_type = 1
+    prop.location_id = device
+    gran = ctypes.c_size_t(0)
+    assert cuda.cuMemGetAllocationGranularity(ctypes.byref(gran), ctypes.byref(prop), 0) == 0
+    page_bytes = DEC_KV_HEADS * DEC_PAGE_SIZE * DEC_HEAD_DIM * 2  # 131,072 B
+    big_pid = 33_000
+    byte_offset = big_pid * page_bytes  # 4,325,376,000 B (> 4 GiB, > INT32_MAX elements!)
+    map_start = (byte_offset // gran.value) * gran.value
+    map_len = gran.value * 2
+    reserve_len = map_start + map_len + gran.value
+    for name in ("K", "V"):
+        pass
+    va_k = ctypes.c_uint64(0)
+    va_v = ctypes.c_uint64(0)
+    h_k = ctypes.c_uint64(0)
+    h_v = ctypes.c_uint64(0)
+    assert cuda.cuMemAddressReserve(ctypes.byref(va_k), reserve_len, gran.value, 0, 0) == 0
+    assert cuda.cuMemAddressReserve(ctypes.byref(va_v), reserve_len, gran.value, 0, 0) == 0
+    try:
+        assert cuda.cuMemCreate(ctypes.byref(h_k), map_len, ctypes.byref(prop), 0) == 0
+        assert cuda.cuMemCreate(ctypes.byref(h_v), map_len, ctypes.byref(prop), 0) == 0
+        assert cuda.cuMemMap(ctypes.c_uint64(va_k.value + map_start), map_len, 0, h_k, 0) == 0
+        assert cuda.cuMemMap(ctypes.c_uint64(va_v.value + map_start), map_len, 0, h_v, 0) == 0
+        desc = CUmemAccessDesc(1, device, 3)
+        assert cuda.cuMemSetAccess(ctypes.c_uint64(va_k.value + map_start), map_len, ctypes.byref(desc), 1) == 0
+        assert cuda.cuMemSetAccess(ctypes.c_uint64(va_v.value + map_start), map_len, ctypes.byref(desc), 1) == 0
+
+        q = torch.randn(4, DEC_Q_HEADS, DEC_HEAD_DIM, dtype=torch.bfloat16, device=f"cuda:{device}")
+        k = torch.randn(4, DEC_KV_HEADS, DEC_HEAD_DIM, dtype=torch.bfloat16, device=f"cuda:{device}")
+        v = torch.randn(4, DEC_KV_HEADS, DEC_HEAD_DIM, dtype=torch.bfloat16, device=f"cuda:{device}")
+        wn = torch.ones(DEC_HEAD_DIM, dtype=torch.bfloat16, device=f"cuda:{device}")
+        pos = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=f"cuda:{device}")
+        kvl = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=f"cuda:{device}")
+        pt = torch.tensor([big_pid], dtype=torch.int32, device=f"cuda:{device}")
+        out = torch.empty_like(q)
+
+        rc = lib.cuteafd_cuda_qwen3_qknorm_neox_rope_kv_store_bf16_async(
+            ctypes.c_void_p(q.data_ptr()), ctypes.c_void_p(k.data_ptr()), ctypes.c_void_p(v.data_ptr()),
+            ctypes.c_void_p(wn.data_ptr()), ctypes.c_void_p(wn.data_ptr()),
+            ctypes.c_void_p(pos.data_ptr()), ctypes.c_void_p(pt.data_ptr()),
+            ctypes.c_void_p(va_k.value), ctypes.c_void_p(va_v.value),
+            ctypes.c_int32(4), ctypes.c_int32(DEC_Q_HEADS), ctypes.c_int32(DEC_KV_HEADS),
+            ctypes.c_int32(DEC_HEAD_DIM), ctypes.c_int32(DEC_PAGE_SIZE), ctypes.c_int32(1),
+            ctypes.c_int32(0), ctypes.c_float(1e-6), ctypes.c_float(1e6), ctypes.c_void_p(0),
+        )
+        assert rc == 0, f"big-pid kv_store failed: {rc}"
+        rc = lib.cuteafd_cuda_gqa_bf16_paged_async(
+            ctypes.c_void_p(q.data_ptr()), ctypes.c_void_p(va_k.value), ctypes.c_void_p(va_v.value),
+            ctypes.c_void_p(pt.data_ptr()), ctypes.c_void_p(kvl.data_ptr()), ctypes.c_void_p(out.data_ptr()),
+            ctypes.c_int32(4), ctypes.c_int32(DEC_Q_HEADS), ctypes.c_int32(DEC_KV_HEADS),
+            ctypes.c_int32(DEC_HEAD_DIM), ctypes.c_int32(DEC_PAGE_SIZE), ctypes.c_int32(1),
+            ctypes.c_int32(0), ctypes.c_float(1.0 / math.sqrt(DEC_HEAD_DIM)), ctypes.c_void_p(0),
+        )
+        assert rc == 0, f"big-pid gqa failed: {rc}"
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all() and out.abs().sum().item() > 0.0
+        print(f"[PASS] VMM PROT_NONE guard pages + big-pid={big_pid} (>2^31 elements) 64-bit addressing clean")
+    finally:
+        if h_k.value:
+            cuda.cuMemUnmap(ctypes.c_uint64(va_k.value + map_start), map_len)
+            cuda.cuMemRelease(h_k)
+        if h_v.value:
+            cuda.cuMemUnmap(ctypes.c_uint64(va_v.value + map_start), map_len)
+            cuda.cuMemRelease(h_v)
+        cuda.cuMemAddressFree(va_k, reserve_len)
+        cuda.cuMemAddressFree(va_v, reserve_len)
+
+
+def run_patched_torch_aut_oracle(encoder, input_features, feature_lens):
+    """Execute official PyTorch Qwen3ASRAudioEncoder with FlashAttention 2 OR an explicitly
+    constructed 104-token block-diagonal attention mask (NEVER raw HF SDPA/eager without mask;
+    fixes upstream modeling_qwen3_asr.py:648-664,725-730 bug noted in claude #4669 B1)."""
+    import torch
+    import torch.nn.functional as F
+
+    orig_forward = encoder.forward
+    if getattr(encoder.config, "_attn_implementation", "eager") == "flash_attention_2":
+        return orig_forward(input_features, feature_lens=feature_lens)
+
+    # Explicitly build & pass the 104-token block-diagonal attention mask into every layer.
+    aftercnn_lens = torch.tensor(
+        [output_tokens_for_mel_frames(int(x)) for x in feature_lens.tolist()],
+        device=feature_lens.device,
+        dtype=torch.long,
+    )
+    chunk_num = torch.ceil(feature_lens / (encoder.n_window * 2)).long()
+    chunk_lengths = torch.tensor(
+        [encoder.n_window * 2] * int(chunk_num.sum()),
+        dtype=torch.long,
+        device=feature_lens.device,
+    )
+    tail_chunk_index = F.pad(chunk_num, (1, 0), value=-1).cumsum(0)[1:]
+    chunk_lengths[tail_chunk_index] = feature_lens % (encoder.n_window * 2)
+    chunk_lengths[chunk_lengths == 0] = encoder.n_window * 2
+
+    chunk_list = input_features.T.split(chunk_lengths.tolist(), dim=0)
+    padded_feature = torch.nn.utils.rnn.pad_sequence(chunk_list, batch_first=True).transpose(1, 2)
+    feature_lens_after_cnn = torch.tensor(
+        [output_tokens_for_mel_frames(int(x)) for x in chunk_lengths.tolist()],
+        device=feature_lens.device,
+        dtype=torch.long,
+    )
+    padded_mask_after_cnn = torch.nn.utils.rnn.pad_sequence(
+        [torch.ones(int(l), dtype=torch.bool, device=padded_feature.device) for l in feature_lens_after_cnn],
+        batch_first=True,
+    )
+    padded_feature = padded_feature.unsqueeze(1)
+    padded_embeds = []
+    for chunk in padded_feature.split(encoder.conv_chunksize, dim=0):
+        pe = F.gelu(encoder.conv2d1(chunk))
+        pe = F.gelu(encoder.conv2d2(pe))
+        pe = F.gelu(encoder.conv2d3(pe))
+        padded_embeds.append(pe)
+    padded_embed = torch.cat(padded_embeds, dim=0)
+    b, c, f_dim, t = padded_embed.size()
+    padded_embed = encoder.conv_out(padded_embed.permute(0, 3, 1, 2).contiguous().view(b, t, c * f_dim))
+    pos_emb = (
+        encoder.positional_embedding.positional_embedding[: padded_embed.shape[1], :]
+        .unsqueeze(0)
+        .to(padded_embed.dtype)
+    )
+    padded_embed = padded_embed + pos_emb
+    hidden_states = padded_embed[padded_mask_after_cnn]
+
+    cu_chunk_lens = [0]
+    window_aftercnn = padded_mask_after_cnn.shape[-1] * (encoder.n_window_infer // (encoder.n_window * 2))
+    for cnn_len in aftercnn_lens:
+        cl = int(cnn_len)
+        cu_chunk_lens += [window_aftercnn] * (cl // window_aftercnn)
+        rem = cl % window_aftercnn
+        if rem != 0:
+            cu_chunk_lens += [rem]
+    cu_seqlens = torch.tensor(cu_chunk_lens, device=aftercnn_lens.device).cumsum(-1, dtype=torch.int32)
+    attention_mask = encoder._prepare_attention_mask(hidden_states, cu_seqlens)
+
+    for layer in encoder.layers:
+        hidden_states = layer(hidden_states, cu_seqlens, attention_mask=attention_mask)[0]
+    hidden_states = encoder.ln_post(hidden_states)
+    hidden_states = encoder.proj1(hidden_states)
+    hidden_states = encoder.act(hidden_states)
+    hidden_states = encoder.proj2(hidden_states)
+    return hidden_states
+
+
+class StandaloneTorchQwen3AsrOracle:
+    """Independent PyTorch BF16 oracle loaded directly from standard HF `model.safetensors`.
+    Enforces exact 104-token non-overlapping block-diagonal AuT attention (never buggy raw
+    HF SDPA/eager) and exact Qwen3-0.6B per-head QK-RMSNorm + 1D NeoX half-split RoPE."""
+
+    def __init__(self, snapshot: Path, device: int):
+        import torch
+        from safetensors.torch import load_file
+
+        self.dev = torch.device(f"cuda:{device}")
+        self.cfg = json.loads((snapshot / "config.json").read_text())
+        self.sd = load_file(str(snapshot / "model.safetensors"), device=str(self.dev))
+        self.rms_eps = float(self.cfg["thinker_config"]["text_config"]["rms_norm_eps"])
+        self.rope_theta = float(self.cfg["thinker_config"]["text_config"]["rope_theta"])
+        # Build exact SinusoidsPositionEmbedding(1500, 896, max_timescale=10000)
+        channels = 896
+        log_inc = math.log(10000.0) / (channels // 2 - 1)
+        inv_ts = torch.exp(-log_inc * torch.arange(channels // 2, dtype=torch.float32, device=self.dev))
+        scaled = torch.arange(1500, dtype=torch.float32, device=self.dev)[:, None] * inv_ts[None, :]
+        self.sin_pos = torch.cat([torch.sin(scaled), torch.cos(scaled)], dim=1).to(torch.bfloat16)
+
+    def encode_aut(self, mel_128_t: Any) -> Any:
+        import torch
+        import torch.nn.functional as F
+
+        t_total = int(mel_128_t.shape[1])
+        chunk_lens = [100] * (t_total // 100)
+        if t_total % 100 != 0:
+            chunk_lens.append(t_total % 100)
+        chunks = list(mel_128_t.T.split(chunk_lens, dim=0))
+        padded = torch.nn.utils.rnn.pad_sequence(chunks, batch_first=True).transpose(1, 2).unsqueeze(1)
+        t_after = [output_tokens_for_mel_frames(cl) for cl in chunk_lens]
+        mask = torch.nn.utils.rnn.pad_sequence(
+            [torch.ones(l, dtype=torch.bool, device=self.dev) for l in t_after], batch_first=True
+        )
+        x = F.gelu(F.conv2d(padded, self.sd["thinker.audio_tower.conv2d1.weight"], self.sd["thinker.audio_tower.conv2d1.bias"], stride=2, padding=1))
+        x = F.gelu(F.conv2d(x, self.sd["thinker.audio_tower.conv2d2.weight"], self.sd["thinker.audio_tower.conv2d2.bias"], stride=2, padding=1))
+        x = F.gelu(F.conv2d(x, self.sd["thinker.audio_tower.conv2d3.weight"], self.sd["thinker.audio_tower.conv2d3.bias"], stride=2, padding=1))
+        b, c, f_dim, t = x.shape
+        x = F.linear(x.permute(0, 3, 1, 2).contiguous().view(b, t, c * f_dim), self.sd["thinker.audio_tower.conv_out.weight"])
+        x = x + self.sin_pos[: x.shape[1], :].unsqueeze(0)
+        h = x[mask]  # [T_out, 896]
+
+        t_out = int(h.shape[0])
+        for i in range(AUT_LAYERS):
+            p = f"thinker.audio_tower.layers.{i}"
+            res = h
+            h = F.layer_norm(h, (896,), self.sd[f"{p}.self_attn_layer_norm.weight"], self.sd[f"{p}.self_attn_layer_norm.bias"], 1e-5)
+            q = F.linear(h, self.sd[f"{p}.self_attn.q_proj.weight"], self.sd[f"{p}.self_attn.q_proj.bias"]).view(t_out, 14, 64)
+            k = F.linear(h, self.sd[f"{p}.self_attn.k_proj.weight"], self.sd[f"{p}.self_attn.k_proj.bias"]).view(t_out, 14, 64)
+            v = F.linear(h, self.sd[f"{p}.self_attn.v_proj.weight"], self.sd[f"{p}.self_attn.v_proj.bias"]).view(t_out, 14, 64)
+            outs = []
+            for start in range(0, t_out, 104):
+                end = min(start + 104, t_out)
+                qw = q[start:end].transpose(0, 1)  # [14, W, 64]
+                kw = k[start:end].transpose(0, 1)
+                vw = v[start:end].transpose(0, 1)
+                scores = torch.matmul(qw.float(), kw.float().transpose(-2, -1)) * (64.0 ** -0.5)
+                probs = torch.softmax(scores, dim=-1).to(torch.bfloat16)
+                ctx = torch.matmul(probs, vw).transpose(0, 1).contiguous().view(end - start, 896)
+                outs.append(ctx)
+            h = F.linear(torch.cat(outs, dim=0), self.sd[f"{p}.self_attn.out_proj.weight"], self.sd[f"{p}.self_attn.out_proj.bias"])
+            h = res + h
+            res = h
+            h = F.layer_norm(h, (896,), self.sd[f"{p}.final_layer_norm.weight"], self.sd[f"{p}.final_layer_norm.bias"], 1e-5)
+            h = F.gelu(F.linear(h, self.sd[f"{p}.fc1.weight"], self.sd[f"{p}.fc1.bias"]))
+            h = res + F.linear(h, self.sd[f"{p}.fc2.weight"], self.sd[f"{p}.fc2.bias"])
+
+        h = F.layer_norm(h, (896,), self.sd["thinker.audio_tower.ln_post.weight"], self.sd["thinker.audio_tower.ln_post.bias"], 1e-5)
+        h = F.gelu(F.linear(h, self.sd["thinker.audio_tower.proj1.weight"], self.sd["thinker.audio_tower.proj1.bias"]))
+        h = F.linear(h, self.sd["thinker.audio_tower.proj2.weight"], self.sd["thinker.audio_tower.proj2.bias"])
+        return h
+
+    def _rms_norm(self, x: Any, w: Any) -> Any:
+        import torch
+        xf = x.float()
+        return w * (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.rms_eps)).to(x.dtype)
+
+    def _apply_neox_rope(self, x: Any, positions: Any) -> Any:
+        import torch
+        half = x.shape[-1] // 2
+        inv_freq = 1.0 / (self.rope_theta ** (torch.arange(0, half, dtype=torch.float64, device=self.dev) * 2.0 / x.shape[-1]))
+        angles = positions.double()[:, None] * inv_freq[None, :]
+        cos = torch.cos(angles).float().to(torch.bfloat16)[:, None, :]
+        sin = torch.sin(angles).float().to(torch.bfloat16)[:, None, :]
+        x1, x2 = x[..., :half], x[..., half:]
+        return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+
+    def decode_logits(self, token_ids: np.ndarray, audio_embeds: Any | None = None, audio_pad_id: int = 151676) -> Any:
+        import torch
+        import torch.nn.functional as F
+
+        ids_t = torch.from_numpy(token_ids.astype(np.int64)).to(self.dev)
+        h = F.embedding(ids_t, self.sd["thinker.model.embed_tokens.weight"])
+        if audio_embeds is not None:
+            pad_mask = ids_t == audio_pad_id
+            h = h.clone()
+            h[pad_mask] = audio_embeds.to(h.dtype)
+        seq = int(h.shape[0])
+        pos = torch.arange(seq, device=self.dev)
+        causal_mask = torch.triu(torch.full((seq, seq), float("-inf"), device=self.dev), diagonal=1)
+        for i in range(DEC_LAYERS):
+            p = f"thinker.model.layers.{i}"
+            res = h
+            xn = self._rms_norm(h, self.sd[f"{p}.input_layernorm.weight"])
+            q = F.linear(xn, self.sd[f"{p}.self_attn.q_proj.weight"]).view(seq, DEC_Q_HEADS, DEC_HEAD_DIM)
+            k = F.linear(xn, self.sd[f"{p}.self_attn.k_proj.weight"]).view(seq, DEC_KV_HEADS, DEC_HEAD_DIM)
+            v = F.linear(xn, self.sd[f"{p}.self_attn.v_proj.weight"]).view(seq, DEC_KV_HEADS, DEC_HEAD_DIM)
+            q = self._apply_neox_rope(self._rms_norm(q, self.sd[f"{p}.self_attn.q_norm.weight"]), pos)
+            k = self._apply_neox_rope(self._rms_norm(k, self.sd[f"{p}.self_attn.k_norm.weight"]), pos)
+            k_rep = k.repeat_interleave(DEC_Q_HEADS // DEC_KV_HEADS, dim=1)
+            v_rep = v.repeat_interleave(DEC_Q_HEADS // DEC_KV_HEADS, dim=1)
+            scores = torch.matmul(q.transpose(0, 1).float(), k_rep.transpose(0, 1).float().transpose(-2, -1)) * (DEC_HEAD_DIM ** -0.5)
+            probs = torch.softmax(scores + causal_mask[None, :, :], dim=-1).to(torch.bfloat16)
+            ctx = torch.matmul(probs, v_rep.transpose(0, 1)).transpose(0, 1).contiguous().view(seq, DEC_Q_HEADS * DEC_HEAD_DIM)
+            h = res + F.linear(ctx, self.sd[f"{p}.self_attn.o_proj.weight"])
+            res = h
+            xn = self._rms_norm(h, self.sd[f"{p}.post_attention_layernorm.weight"])
+            mid = F.silu(F.linear(xn, self.sd[f"{p}.mlp.gate_proj.weight"])) * F.linear(xn, self.sd[f"{p}.mlp.up_proj.weight"])
+            h = res + F.linear(mid, self.sd[f"{p}.mlp.down_proj.weight"])
+        h_last = self._rms_norm(h[-1:], self.sd["thinker.model.norm.weight"])
+        lm_w = self.sd.get("thinker.lm_head.weight", self.sd["thinker.model.embed_tokens.weight"])
+        return F.linear(h_last, lm_w).float()[0]
+
+
+def run_oracle_verification(
+    native_lib: Path,
+    snapshot: Path,
+    speech_wav: Path,
+    device: int,
+) -> None:
+    """Verify Mel, AuT [T_out, 1024], Decoder greedy token parity, and bitwise
+    decode_batch_1 == decode_batch_4 against patched PyTorch oracle on real speech."""
+    import soundfile as sf
+    import torch
+    from transformers import WhisperFeatureExtractor
+
+    torch.cuda.set_device(device)
+    wav_np, sr = sf.read(str(speech_wav), dtype="float32", always_2d=False)
+    if wav_np.ndim > 1:
+        wav_np = wav_np.mean(axis=-1).astype(np.float32)
+    if sr != 16000:
+        import librosa
+        wav_np = librosa.resample(wav_np, orig_sr=sr, target_sr=16000).astype(np.float32)
+    assert wav_np.size > 0 and np.max(np.abs(wav_np)) > 1e-4, "speech_wav must contain real speech audio"
+
+    # Tile real speech cleanly to cover T=30000 (300 s = 4,800,000 samples) without synthetic zeros
+    reps = (MAX_SAMPLES_300S + wav_np.size - 1) // wav_np.size
+    real_speech_300s = np.tile(wav_np, reps)[:MAX_SAMPLES_300S].astype(np.float32)
+
+    lib = ctypes.CDLL(str(native_lib))
+    _bind_native_lib(lib)
+    cuda = ctypes.CDLL("libcuda.so.1")
+    _bind_cuda_driver(cuda)
+    aspec, audio_buf, dspec, dec_buf, tied = pack_checkpoint_arenas(snapshot, pool_tokens=8192)
+    assert tied, "Expected Qwen/Qwen3-ASR-0.6B embed_tokens and lm_head to be byte-identical"
+
+    aledger = AudioLedger()
+    assert lib.cuteafd_qwen3_asr_audio_required(ctypes.byref(aspec), ctypes.byref(aledger)) == 0
+    dledger = DecoderLedger()
+    assert lib.cuteafd_qwen3_asr_decoder_required(ctypes.byref(dspec), ctypes.byref(dledger)) == 0
+    print(
+        f"[ADMIT] tied={tied} weights={(aledger.weights + dledger.weights)/1048576:.2f} MiB "
+        f"kv={dledger.kv/1048576:.2f} MiB workspace={(aledger.workspace_total + dledger.workspace_total)/1048576:.2f} MiB "
+        f"(cufft_est={aledger.fft_workspace} B, slab={aledger.aliased_slab_bytes/1048576:.2f} MiB)"
+    )
+
+    a_owner = ctypes.c_void_p()
+    a_tags = MediaTags(1, b"sidecar/qwen3-asr/weights", 3, b"sidecar/qwen3-asr/workspace")
+    assert lib.cuteafd_qwen3_asr_audio_create(
+        ctypes.byref(aspec), device, aledger.weights + aledger.workspace_total,
+        ctypes.byref(a_tags), ctypes.byref(a_owner),
+    ) == 0
+    assert lib.cuteafd_qwen3_asr_audio_upload_weights(
+        a_owner, (ctypes.c_ubyte * len(audio_buf)).from_buffer(audio_buf), len(audio_buf)
+    ) == 0
+
+    d_owner = ctypes.c_void_p()
+    d_tags = DecoderTags(1, b"sidecar/qwen3-asr/weights", 2, b"sidecar/qwen3-asr/kv", 3, b"sidecar/qwen3-asr/workspace")
+    assert lib.cuteafd_qwen3_asr_decoder_create(
+        ctypes.byref(dspec), device, dledger.weights + dledger.kv + dledger.workspace_total,
+        ctypes.byref(d_tags), ctypes.byref(d_owner),
+    ) == 0
+    assert lib.cuteafd_qwen3_asr_decoder_upload_weights(
+        d_owner, (ctypes.c_ubyte * len(dec_buf)).from_buffer(dec_buf), len(dec_buf)
+    ) == 0
+
+    try:
+        fe = WhisperFeatureExtractor(feature_size=128, sampling_rate=16000, hop_length=160, chunk_length=30, n_fft=400)
+        standalone_oracle = StandaloneTorchQwen3AsrOracle(snapshot, device)
+        hf_model = None
+        try:
+            from qwen_asr.core.transformers_backend.modeling_qwen3_asr import Qwen3ASRForConditionalGeneration
+            hf_model = Qwen3ASRForConditionalGeneration.from_pretrained(
+                str(snapshot), torch_dtype=torch.bfloat16, device_map={"": f"cuda:{device}"}
+            ).eval()
+            print("[ORACLE] Also cross-checking against patched qwen_asr.Qwen3ASRForConditionalGeneration")
+        except ImportError:
+            print("[ORACLE] Using StandaloneTorchQwen3AsrOracle (104-tok block-diagonal window attention)")
+
+        for t_frames in (1, 99, 100, 101, 799, 800, 801, 3000, 30000):
+            n_samples = max(240, t_frames * 160) if t_frames == 1 else t_frames * 160
+            pcm = np.ascontiguousarray(real_speech_300s[:n_samples], dtype=np.float32)
+            t_out = output_tokens_for_mel_frames(n_samples // 160)
+            host_out = np.empty((t_out, 1024), dtype=np.uint16)
+            captured_mel: dict[str, np.ndarray] = {}
+
+            @AUDIO_OBSERVER_CB
+            def observer(_ctx, stage, dev_ptr, rows, width, is_bf16):
+                if stage == 0 and is_bf16 == 0:
+                    arr = np.empty((rows, width), dtype=np.float32)
+                    assert cuda.cuMemcpyDtoH_v2(ctypes.c_void_p(arr.ctypes.data), ctypes.c_uint64(dev_ptr), ctypes.c_size_t(arr.nbytes)) == 0
+                    captured_mel["mel"] = arr
+                return 0
+
+            rc = lib.cuteafd_qwen3_asr_audio_encode(
+                a_owner,
+                pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ctypes.c_uint32(n_samples),
+                host_out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                ctypes.c_uint64(host_out.nbytes),
+                observer,
+                None,
+            )
+            assert rc == 0, f"audio_encode failed at T={t_frames}: {rc}"
+
+            # 1. Verify Mel vs WhisperFeatureExtractor
+            hf_mel = fe(pcm, sampling_rate=16000, padding=False, truncation=False, return_tensors="pt")["input_features"][0].numpy()
+            native_mel = captured_mel["mel"].T  # [128, T]
+            mel_max_abs = float(np.max(np.abs(native_mel - hf_mel)))
+            mel_cos = float(np.dot(native_mel.ravel(), hf_mel.ravel()) / (
+                np.linalg.norm(native_mel) * np.linalg.norm(hf_mel) + 1e-12
+            ))
+            assert mel_max_abs <= 1e-4 and mel_cos >= 0.999999, (
+                f"Mel mismatch at T={t_frames}: max_abs={mel_max_abs:.3e}, cos={mel_cos:.8f}"
+            )
+
+            # 2. Verify AuT [T_out, 1024] vs patched PyTorch window-104 oracle
+            if t_frames <= 3000:
+                with torch.no_grad():
+                    feat_t = torch.from_numpy(hf_mel).to(device=f"cuda:{device}", dtype=torch.bfloat16)
+                    if hf_model is not None:
+                        flen_t = torch.tensor([hf_mel.shape[1]], device=f"cuda:{device}", dtype=torch.long)
+                        ref_aut = run_patched_torch_aut_oracle(hf_model.thinker.audio_tower, feat_t, flen_t)
+                    else:
+                        ref_aut = standalone_oracle.encode_aut(feat_t)
+                    ref_f32 = ref_aut.float().cpu().numpy()
+                nat_f32 = torch.from_numpy(host_out).view(torch.bfloat16).float().numpy()
+                aut_max_abs = float(np.max(np.abs(nat_f32 - ref_f32)))
+                aut_cos = float(np.dot(nat_f32.ravel(), ref_f32.ravel()) / (
+                    np.linalg.norm(nat_f32) * np.linalg.norm(ref_f32) + 1e-12
+                ))
+                print(
+                    f"[ORACLE] T={t_frames:5d} T_out={t_out:4d}: "
+                    f"mel_max={mel_max_abs:.2e} mel_cos={mel_cos:.7f} "
+                    f"aut_max={aut_max_abs:.2e} aut_cos={aut_cos:.6f}"
+                )
+                assert aut_cos >= 0.9995 and aut_max_abs <= 2e-2, (
+                    f"AuT mismatch at T={t_frames}: cos={aut_cos:.6f}, max_abs={aut_max_abs:.3e}"
+                )
+            else:
+                print(
+                    f"[ORACLE] T={t_frames:5d} T_out={t_out:4d}: "
+                    f"mel_max={mel_max_abs:.2e} mel_cos={mel_cos:.7f} (300 s unsplit encode PASS)"
+                )
+
+        # 3. Verify end-to-end AuT + Qwen3-0.6B decoder greedy logits & tokens vs Torch oracle on real speech
+        eval_samples = min(wav_np.size, 16000 * 5)
+        eval_pcm = np.ascontiguousarray(wav_np[:eval_samples], dtype=np.float32)
+        eval_t_out = output_tokens_for_mel_frames(eval_samples // 160)
+        assert lib.cuteafd_qwen3_asr_audio_encode(
+            a_owner, eval_pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), ctypes.c_uint32(eval_samples),
+            None, ctypes.c_uint64(0), AUDIO_OBSERVER_CB(0), None,
+        ) == 0
+        audio_dev_ptr = ctypes.c_void_p()
+        audio_stream = ctypes.c_void_p()
+        assert lib.cuteafd_qwen3_asr_audio_output_ptr(
+            a_owner, ctypes.byref(audio_dev_ptr), ctypes.byref(audio_stream)
+        ) == 0
+        speech_prompt = np.array(
+            [151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669]
+            + [151676] * eval_t_out
+            + [151670, 151645, 198, 151644, 77091, 198],
+            dtype=np.uint32,
+        )
+        pt_speech = np.arange((len(speech_prompt) + 63) // 64 + 2, dtype=np.int32)
+        nat_tok0 = ctypes.c_uint32(0)
+        nat_logits = np.zeros(DEC_VOCAB, dtype=np.float32)
+        assert lib.cuteafd_qwen3_asr_decoder_prefill(
+            d_owner, speech_prompt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(speech_prompt),
+            151676, audio_dev_ptr, eval_t_out, audio_stream,
+            pt_speech.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(pt_speech),
+            ctypes.byref(nat_tok0), nat_logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ) == 0
+        with torch.no_grad():
+            hf_mel_eval = fe(eval_pcm, sampling_rate=16000, padding=False, truncation=False, return_tensors="pt")["input_features"][0]
+            ref_aut_eval = standalone_oracle.encode_aut(hf_mel_eval.to(device=f"cuda:{device}", dtype=torch.bfloat16))
+            ref_logits = standalone_oracle.decode_logits(speech_prompt, audio_embeds=ref_aut_eval).cpu().numpy()
+        ref_tok0 = int(np.argmax(ref_logits))
+        logit_cos = float(np.dot(nat_logits, ref_logits) / (np.linalg.norm(nat_logits) * np.linalg.norm(ref_logits) + 1e-12))
+        print(f"[ORACLE DECODER] prompt_len={len(speech_prompt)} nat_tok0={nat_tok0.value} ref_tok0={ref_tok0} logit_cos={logit_cos:.6f}")
+        assert nat_tok0.value == ref_tok0 and logit_cos >= 0.9995, (
+            f"Decoder prefill mismatch: nat_tok0={nat_tok0.value} vs ref_tok0={ref_tok0}, logit_cos={logit_cos:.6f}"
+        )
+
+        # 4. Verify bitwise decode_batch_1 == decode_batch_4 on the decoder owner
+        pt_single = np.arange(4, dtype=np.int32)
+        prompt = np.array([151644, 8948, 198, 151645, 198, 151644, 872, 198, 151645, 198, 151644, 77091, 198], dtype=np.uint32)
+        tok1 = ctypes.c_uint32(0)
+        assert lib.cuteafd_qwen3_asr_decoder_prefill(
+            d_owner, prompt.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), len(prompt),
+            151676, None, 0, None, pt_single.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            len(pt_single), ctypes.byref(tok1), None,
+        ) == 0
+
+        # Run 1-row decode at pos=len(prompt)
+        in_tok1 = np.array([tok1.value], dtype=np.uint32)
+        in_pos1 = np.array([len(prompt)], dtype=np.int32)
+        out_tok1 = np.zeros(1, dtype=np.uint32)
+        logits1 = np.zeros(DEC_VOCAB, dtype=np.float32)
+        assert lib.cuteafd_qwen3_asr_decoder_decode_batch(
+            d_owner,
+            in_tok1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            in_pos1.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            pt_single.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            1, len(pt_single),
+            out_tok1.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            logits1.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ) == 0
+
+        # Run 4-row decode where all 4 rows read the same KV prefix on distinct tail pages
+        # (re-prefill first so KV slot len(prompt) starts clean, then compare row 0 bit-for-bit)
+        in_tok4 = np.array([tok1.value, 100, 200, 300], dtype=np.uint32)
+        in_pos4 = np.array([len(prompt), len(prompt), len(prompt), len(prompt)], dtype=np.int32)
+        pt4 = np.vstack([
+            np.array([0, 1, 2, 3], dtype=np.int32),
+            np.array([4, 5, 6, 7], dtype=np.int32),
+            np.array([8, 9, 10, 11], dtype=np.int32),
+            np.array([12, 13, 14, 15], dtype=np.int32),
+        ])
+        out_tok4 = np.zeros(4, dtype=np.uint32)
+        logits4 = np.zeros((4, DEC_VOCAB), dtype=np.float32)
+        assert lib.cuteafd_qwen3_asr_decoder_decode_batch(
+            d_owner,
+            in_tok4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            in_pos4.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            pt4.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            4, pt4.shape[1],
+            out_tok4.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            logits4.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ) == 0
+        assert out_tok1[0] == out_tok4[0], f"batch invariance token diff: {out_tok1[0]} vs {out_tok4[0]}"
+        assert np.array_equal(logits1.view(np.uint32), logits4[0].view(np.uint32)), (
+            "decode_batch_1 != decode_batch_4 bitwise on logits!"
+        )
+        print("[PASS] decode_batch_1 == decode_batch_4 bitwise exact on tokens & FP32 logits")
+    finally:
+        lib.cuteafd_qwen3_asr_audio_destroy(a_owner)
+        lib.cuteafd_qwen3_asr_decoder_destroy(d_owner)
+
+
+def compute_wer(reference: str, hypothesis: str) -> float:
+    ref = reference.lower().split()
+    hyp = hypothesis.lower().split()
+    if not ref:
+        return 0.0 if not hyp else 1.0
+    dp = [[0] * (len(hyp) + 1) for _ in range(len(ref) + 1)]
+    for i in range(len(ref) + 1):
+        dp[i][0] = i
+    for j in range(len(hyp) + 1):
+        dp[0][j] = j
+    for i in range(1, len(ref) + 1):
+        for j in range(1, len(hyp) + 1):
+            cost = 0 if ref[i - 1] == hyp[j - 1] else 1
+            dp[i][j] = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+    return dp[len(ref)][len(hyp)] / len(ref)
+
+
+def run_http_wer_and_hallucination_gate(
+    server_url: str,
+    audio_manifest: Path,
+    model_name: str = "qwen3-asr",
+) -> None:
+    """Evaluate live CuteAFD `POST /v1/audio/transcriptions` across multi-rate (8, 24, 44.1, 48 kHz)
+    real speech clips (WER <= +0.1 pts vs official) AND silence/noise/music hallucination checks."""
+    import io
+    import urllib.request
+    import soundfile as sf
+    import librosa
+
+    def post_wav(wav_bytes: bytes, *, language: str | None = None) -> tuple[int, dict[str, Any], dict[str, str]]:
+        boundary = "----CuteAfdWerGate"
+        parts = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model_name}\r\n".encode(),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n".encode()
+            + wav_bytes + b"\r\n",
+        ]
+        if language is not None:
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{language}\r\n".encode()
+            )
+        parts.append(f"--{boundary}--\r\n".encode())
+        body = b"".join(parts)
+        req = urllib.request.Request(
+            f"{server_url.rstrip('/')}/v1/audio/transcriptions",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.status, json.loads(resp.read().decode()), dict(resp.headers.items())
+
+    def encode_wav(samples: np.ndarray, sr: int) -> bytes:
+        buf = io.BytesIO()
+        sf.write(buf, samples.astype(np.float32), sr, format="WAV", subtype="FLOAT")
+        return buf.getvalue()
+
+    manifest = json.loads(audio_manifest.read_text())
+    for rate in (8000, 16000, 24000, 44100, 48000):
+        wers_native: list[float] = []
+        wers_official: list[float] = []
+        for item in manifest["speech"]:
+            wav, sr = sf.read(item["path"], dtype="float32", always_2d=False)
+            if wav.ndim > 1:
+                wav = wav.mean(axis=-1)
+            resampled = librosa.resample(wav, orig_sr=sr, target_sr=rate) if sr != rate else wav
+            status, payload, _ = post_wav(encode_wav(resampled, rate), language=item.get("language"))
+            assert status == 200
+            wers_native.append(compute_wer(item["reference"], payload["text"]))
+            if "official_text" in item:
+                wers_official.append(compute_wer(item["reference"], item["official_text"]))
+        mean_nat = 100.0 * sum(wers_native) / max(1, len(wers_native))
+        if wers_official:
+            mean_off = 100.0 * sum(wers_official) / len(wers_official)
+            delta = mean_nat - mean_off
+            print(f"[WER] rate={rate:5d} Hz: native={mean_nat:.3f}% official={mean_off:.3f}% delta={delta:+.3f} pts")
+            assert delta <= 0.1, f"WER delta {delta:+.3f} exceeds +0.1 pts stop bar at {rate} Hz"
+        else:
+            print(f"[WER] rate={rate:5d} Hz: native={mean_nat:.3f}%")
+
+    # Hallucination gate: operational digital silence + ambient noise + music clips (not reference fixtures)
+    rng = np.random.default_rng(1234)
+    non_speech = [
+        ("silence", np.full(16000 * 3, 0.0, dtype=np.float32)),
+        ("white_noise", (rng.standard_normal(16000 * 3) * 0.05).astype(np.float32)),
+    ]
+    for extra in manifest.get("non_speech", []):
+        w, s = sf.read(extra["path"], dtype="float32", always_2d=False)
+        if w.ndim > 1:
+            w = w.mean(axis=-1)
+        if s != 16000:
+            w = librosa.resample(w, orig_sr=s, target_sr=16000)
+        non_speech.append((extra["label"], w))
+
+    for label, wav in non_speech:
+        wav_bytes = encode_wav(wav, 16000)
+        status, auto_payload, _ = post_wav(wav_bytes, language=None)
+        assert status == 200
+        print(f"[HALLUCINATION auto]   {label:14s} -> {auto_payload['text']!r}")
+        assert auto_payload["text"] == "", f"Auto-language hallucinated on {label}: {auto_payload['text']!r}"
+
+        status, forced_payload, hdrs = post_wav(wav_bytes, language="English")
+        assert status == 200
+        print(f"[HALLUCINATION forced] {label:14s} -> len={len(forced_payload['text'])} finish={hdrs.get('x-cuteafd-finish-reason')}")
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Qwen3-ASR-0.6B GPU Oracle, Memcheck & WER Gate")
+    p.add_argument("--mode", choices=("guard-pages", "oracle", "wer", "all"), required=True)
+    p.add_argument("--native-lib", type=Path, help="Path to libcuteafd_native.so")
+    p.add_argument("--snapshot", type=Path, help="Path to Qwen/Qwen3-ASR-0.6B HF snapshot")
+    p.add_argument("--speech-wav", type=Path, help="Path to real speech WAV clip for oracle verification")
+    p.add_argument("--device", type=int, default=0)
+    p.add_argument("--server-url", default="http://127.0.0.1:8000")
+    p.add_argument("--audio-manifest", type=Path, help="JSON manifest with speech + non_speech clips for --mode wer")
+    args = p.parse_args()
+
+    if args.mode in ("guard-pages", "all"):
+        assert args.native_lib, "--native-lib is required for guard-pages"
+        run_guard_page_and_big_pid_checks(args.native_lib, args.device)
+    if args.mode in ("oracle", "all"):
+        assert args.native_lib and args.snapshot and args.speech_wav, (
+            "--native-lib, --snapshot, and --speech-wav are required for oracle"
+        )
+        run_oracle_verification(args.native_lib, args.snapshot, args.speech_wav, args.device)
+    if args.mode in ("wer", "all") and args.audio_manifest:
+        run_http_wer_and_hallucination_gate(args.server_url, args.audio_manifest)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

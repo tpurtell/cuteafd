@@ -9,6 +9,10 @@ pub const SAMPLE_RATE: u32 = 24_000;
 pub const MAX_CLIP_SAMPLES: usize = 300 * SAMPLE_RATE as usize;
 pub const MAX_REQUEST_SAMPLES: usize = 600 * SAMPLE_RATE as usize;
 pub const MAX_CLIPS: usize = 4;
+pub const ASR_SAMPLE_RATE: u32 = 16_000;
+pub const ASR_MAX_CLIP_SAMPLES: usize = 300 * ASR_SAMPLE_RATE as usize;
+pub const ASR_MIN_CLIP_SAMPLES: usize = 160;
+pub const ASR_MAX_ENCODED_BYTES: usize = 32 << 20;
 const FFT: usize = 960;
 const HOP: usize = 240;
 const SEGMENT: usize = 6000;
@@ -242,11 +246,15 @@ impl Pcm {
         self.samples.push(value);
         Ok(())
     }
-    fn finish(self) -> Result<Vec<f32>> {
+    fn finish_at_rate(self, target_rate: u32) -> Result<Vec<f32>> {
         if self.samples.len() % self.channels != 0 {
             return Err(invalid("incomplete interleaved PCM frame"));
         }
-        resample_pcm(&self.samples, self.rate, self.channels)
+        resample_to_rate(&self.samples, self.rate, self.channels, target_rate)
+    }
+    #[cfg(test)]
+    fn finish(self) -> Result<Vec<f32>> {
+        self.finish_at_rate(SAMPLE_RATE)
     }
 }
 
@@ -261,7 +269,77 @@ pub fn decode_with_geometry(encoded: &[u8], format: AudioFormat, limits: AudioDe
     Ok(pcm)
 }
 
+/// Decode WAV/FLAC/MP3 to mono float32 at an arbitrary bounded target sample rate
+/// (8,000..=192,000 Hz, max 300 s). MiMo's `decode()` stays pinned to 24 kHz.
+pub fn decode_at_rate(
+    encoded: &[u8],
+    format: AudioFormat,
+    limits: AudioDecodeLimits,
+    target_rate: u32,
+) -> Result<Vec<f32>> {
+    decode_pcm_at_rate(encoded, format, limits, target_rate)
+}
+
+/// Decode WAV/FLAC/MP3 for Qwen3-ASR: bounded <= 32 MiB encoded, 16 kHz mono f32,
+/// 10 ms..=300 s unsplit, with peak > 1.0 range normalization matching official utils.py.
+pub fn decode_asr_16k(
+    encoded: &[u8],
+    format: AudioFormat,
+    limits: AudioDecodeLimits,
+) -> Result<Vec<f32>> {
+    let capped = AudioDecodeLimits {
+        encoded_bytes: limits.encoded_bytes.min(ASR_MAX_ENCODED_BYTES),
+        source_pcm_bytes: limits.source_pcm_bytes,
+    };
+    let mut pcm = decode_pcm_at_rate(encoded, format, capped, ASR_SAMPLE_RATE)?;
+    if pcm.len() > ASR_MAX_CLIP_SAMPLES {
+        return Err(AudioError::TooLong);
+    }
+    if pcm.len() < ASR_MIN_CLIP_SAMPLES {
+        return Err(invalid(format!(
+            "audio clip too short for 16 kHz ASR: {} samples, need >= {ASR_MIN_CLIP_SAMPLES}",
+            pcm.len()
+        )));
+    }
+    float_range_normalize_in_place(&mut pcm);
+    Ok(pcm)
+}
+
+/// Official Qwen3-ASR `float_range_normalize`: conservatively rescale only if
+/// peak > 1.0 and clamp to [-1.0, 1.0].
+pub fn float_range_normalize_in_place(audio: &mut [f32]) {
+    if audio.is_empty() {
+        return;
+    }
+    let peak = audio
+        .iter()
+        .copied()
+        .map(f32::abs)
+        .fold(0.0f32, f32::max);
+    if peak == 0.0 {
+        return;
+    }
+    if peak > 1.0 {
+        let inv = 1.0 / peak;
+        for sample in audio.iter_mut() {
+            *sample *= inv;
+        }
+    }
+    for sample in audio.iter_mut() {
+        *sample = sample.clamp(-1.0, 1.0);
+    }
+}
+
 fn decode_pcm(encoded: &[u8], format: AudioFormat, limits: AudioDecodeLimits) -> Result<Vec<f32>> {
+    decode_pcm_at_rate(encoded, format, limits, SAMPLE_RATE)
+}
+
+fn decode_pcm_at_rate(
+    encoded: &[u8],
+    format: AudioFormat,
+    limits: AudioDecodeLimits,
+    target_rate: u32,
+) -> Result<Vec<f32>> {
     if encoded.is_empty() || encoded.len() > limits.encoded_bytes {
         return Err(invalid("encoded audio is empty or exceeds byte limit"));
     }
@@ -367,7 +445,7 @@ fn decode_pcm(encoded: &[u8], format: AudioFormat, limits: AudioDecodeLimits) ->
         }
     };
     // No compressed bytes or decoder state survive request preparation.
-    pcm.finish()
+    pcm.finish_at_rate(target_rate)
 }
 
 fn flac_streaminfo(encoded: &[u8]) -> Result<(claxon::metadata::StreamInfo, usize)> {
@@ -495,8 +573,28 @@ pub fn resample_mono(interleaved: &[f32], rate: u32, channels: usize) -> Result<
     Ok(pcm)
 }
 
+/// Resample interleaved PCM to mono float32 at an explicit target rate (8..=192 kHz).
+pub fn resample_mono_to_rate(
+    interleaved: &[f32],
+    rate: u32,
+    channels: usize,
+    target_rate: u32,
+) -> Result<Vec<f32>> {
+    resample_to_rate(interleaved, rate, channels, target_rate)
+}
+
 fn resample_pcm(interleaved: &[f32], rate: u32, channels: usize) -> Result<Vec<f32>> {
+    resample_to_rate(interleaved, rate, channels, SAMPLE_RATE)
+}
+
+fn resample_to_rate(
+    interleaved: &[f32],
+    rate: u32,
+    channels: usize,
+    target_rate: u32,
+) -> Result<Vec<f32>> {
     if !(8_000..=192_000).contains(&rate)
+        || !(8_000..=192_000).contains(&target_rate)
         || !(1..=8).contains(&channels)
         || interleaved.len() % channels != 0
         || interleaved.iter().any(|x| !x.is_finite())
@@ -509,11 +607,12 @@ fn resample_pcm(interleaved: &[f32], rate: u32, channels: usize) -> Result<Vec<f
     if frames > rate as usize * 300 {
         return Err(AudioError::TooLong);
     }
-    let count = (frames * SAMPLE_RATE as usize).div_ceil(rate as usize);
+    let max_output_samples = 300 * target_rate as usize;
+    let count = (frames * target_rate as usize).div_ceil(rate as usize);
     if count == 0 { return Err(invalid("empty PCM")); }
-    if count > MAX_CLIP_SAMPLES { return Err(AudioError::TooLong); }
+    if count > max_output_samples { return Err(AudioError::TooLong); }
     let mut output = vec![0f32; count];
-    if rate == SAMPLE_RATE {
+    if rate == target_rate {
         for (out, frame) in output.iter_mut().zip(interleaved.chunks_exact(channels)) {
             *out = frame.iter().sum::<f32>() / channels as f32;
         }
@@ -522,9 +621,9 @@ fn resample_pcm(interleaved: &[f32], rate: u32, channels: usize) -> Result<Vec<f
         }
         return Ok(output);
     }
-    let common = gcd(rate, SAMPLE_RATE);
+    let common = gcd(rate, target_rate);
     let orig = rate / common;
-    let new = SAMPLE_RATE / common;
+    let new = target_rate / common;
     let base = f64::from(orig.min(new)) * 0.99;
     let width = (6.0 * f64::from(orig) / base).ceil() as isize;
     let phases = (0..new)
@@ -831,5 +930,97 @@ mod patch_geometry_tests {
           for _ in 0..16 { w.write_sample(123i16).unwrap(); } w.finalize().unwrap(); }
         assert_eq!(decode_with_geometry(data.get_ref(), AudioFormat::Wav, Default::default(), policy).unwrap().len(), 16);
         assert!(decode(data.get_ref(), AudioFormat::Wav, Default::default()).is_err());
+    }
+
+    #[test]
+    fn mimo_preprocess_id_is_byte_invariant() {
+        // Locked SHA-256 of MiMo's 24 kHz preprocess_id() contract (claude #4669 nit).
+        // Extracting `resample_to_rate` for 16 kHz ASR must NEVER perturb MiMo's hash or rate.
+        const EXPECTED: [u8; 32] = [
+            0x9c, 0xeb, 0xac, 0xf3, 0x3a, 0xfd, 0x1c, 0xb8,
+            0xa8, 0xac, 0xf3, 0x3c, 0x64, 0xfd, 0x47, 0xa7,
+            0xf6, 0x0f, 0x25, 0xd9, 0x48, 0x2a, 0x21, 0xac,
+            0x16, 0x4d, 0x48, 0x39, 0x5f, 0x0a, 0x88, 0xfb,
+        ];
+        assert_eq!(SAMPLE_RATE, 24_000);
+        assert_eq!(preprocess_id().0, EXPECTED);
+    }
+
+    #[test]
+    fn asr_16khz_decode_resampling_and_limits() {
+        for rate in [8_000u32, 16_000, 24_000, 44_100, 48_000] {
+            let frames = rate as usize / 2; // 0.5 s
+            let mut data = Cursor::new(Vec::new());
+            {
+                let mut w = hound::WavWriter::new(
+                    &mut data,
+                    hound::WavSpec {
+                        channels: 2,
+                        sample_rate: rate,
+                        bits_per_sample: 32,
+                        sample_format: hound::SampleFormat::Float,
+                    },
+                )
+                .unwrap();
+                for i in 0..frames {
+                    let s = ((i as f32) * 440.0 * 2.0 * std::f32::consts::PI / rate as f32).sin() * 0.5;
+                    w.write_sample(s).unwrap();
+                    w.write_sample(s).unwrap();
+                }
+                w.finalize().unwrap();
+            }
+            let pcm = decode_asr_16k(data.get_ref(), AudioFormat::Wav, AudioDecodeLimits::default()).unwrap();
+            assert_eq!(pcm.len(), (frames * 16_000).div_ceil(rate as usize));
+            assert!(pcm.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)));
+        }
+
+        // Peak > 1.0 normalizes cleanly into [-1.0, 1.0].
+        let mut data = Cursor::new(Vec::new());
+        {
+            let mut w = hound::WavWriter::new(
+                &mut data,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 16_000,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                },
+            )
+            .unwrap();
+            for i in 0..320 {
+                w.write_sample(if i % 2 == 0 { 2.0f32 } else { -1.0f32 }).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        let norm = decode_asr_16k(data.get_ref(), AudioFormat::Wav, AudioDecodeLimits::default()).unwrap();
+        assert_eq!(norm.len(), 320);
+        assert!((norm[0] - 1.0).abs() < 1e-6);
+        assert!((norm[1] + 0.5).abs() < 1e-6);
+
+        // Clip shorter than 160 samples (10 ms) rejected cleanly.
+        let mut short = Cursor::new(Vec::new());
+        {
+            let mut w = hound::WavWriter::new(
+                &mut short,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 16_000,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for _ in 0..100 {
+                w.write_sample(0i16).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+        assert!(decode_asr_16k(short.get_ref(), AudioFormat::Wav, AudioDecodeLimits::default()).is_err());
+
+        // > 300 s at 16 kHz rejected as TooLong.
+        assert!(matches!(
+            resample_mono_to_rate(&vec![0.0f32; ASR_MAX_CLIP_SAMPLES + 1], 16_000, 1, 16_000),
+            Err(AudioError::TooLong)
+        ));
     }
 }

@@ -848,10 +848,10 @@ if ((${#sidecar_mount_args[@]})); then
 fi
 }
 
-# Opt-in in-process LFM3 sidecar (`SIDECAR_LFM3`, default off -> zero args, zero overhead).
-# Resolves snapshot & aliases, refuses unsupported Spark placement or self-sidecar on lfm3,
-# and verifies coordinator VRAM headroom alongside the primary deployment plan before any
-# container starts (including --dry-run).
+# Opt-in in-process sidecars (`SIDECAR_LFM3` and/or `SIDECAR_ASR`, default off -> zero args, zero overhead).
+# Resolves snapshots & aliases, refuses unsupported Spark placement or self-sidecar on lfm3,
+# and verifies coordinator VRAM headroom alongside the primary deployment plan (accounting for
+# cumulative headroom when both sidecars coexist) before any container starts (including --dry-run).
 sidecar_api_args=()
 sidecar_mount_args=()
 sidecar_summary=""
@@ -860,78 +860,159 @@ shared_sidecar_args() {
   sidecar_api_args=()
   sidecar_mount_args=()
   sidecar_summary=""
-  local spec
-  spec="$(get SIDECAR_LFM3 "")"
-  [[ -n "$spec" && "$spec" != off ]] || return 0
-  [[ "$primary_family" != lfm3 ]] ||
-    release_die "SIDECAR_LFM3 is unsupported when the primary family is already lfm3; set SIDECAR_LFM3=off"
-
-  local pool_tokens max_concurrent prefill_chunk gpu_sel rev aliases
-  pool_tokens="$(get SIDECAR_LFM3_POOL_TOKENS 131072)"
-  max_concurrent="$(get SIDECAR_LFM3_MAX_CONCURRENT 8)"
-  prefill_chunk="$(get SIDECAR_LFM3_PREFILL_CHUNK "")"
-  gpu_sel="$(get SIDECAR_LFM3_GPU auto)"
-  rev="$(get SIDECAR_LFM3_REVISION "")"
-  aliases="$(get SIDECAR_LFM3_ALIAS "")"
-
-  release_validate_sidecar_lfm3_values \
-    "$rev" "$pool_tokens" "$max_concurrent" "$prefill_chunk" "$gpu_sel" "$aliases"
-
-  local sidecar_model_id="" sidecar_snapshot=""
-  local default_lfm3_id="LiquidAI/LFM3-1.7B-NVFP4"
-  local default_lfm3_rev="cfe4b5eabe33e828256f760f72c0af600ceff0ad"
-  if [[ "$spec" == on ]]; then
-    sidecar_model_id="$default_lfm3_id"
-    [[ -n "$rev" ]] || rev="$default_lfm3_rev"
-  elif [[ "$spec" == /* ]]; then
-    sidecar_snapshot="$(release_resolve_bounded "$spec")" || exit 2
-    [[ -d "$sidecar_snapshot" ]] || release_die "SIDECAR_LFM3 local snapshot directory not found: $spec"
-    sidecar_model_id="$default_lfm3_id"
-    sidecar_mount_args+=(-v "$sidecar_snapshot:$sidecar_snapshot:ro")
-  elif [[ "$spec" == */* && "$spec" != *[[:space:]]* ]]; then
-    sidecar_model_id="$spec"
-    if [[ -z "$rev" && "$sidecar_model_id" == "$default_lfm3_id" ]]; then
-      rev="$default_lfm3_rev"
-    fi
-  else
-    release_die "SIDECAR_LFM3 must be off, on, a Hugging Face repo ID (ORG/MODEL), or an absolute snapshot directory path"
-  fi
-
-  if [[ -z "$sidecar_snapshot" ]]; then
-    if [[ -z "$rev" ]]; then
-      rev="$(release_resolve_model_revision "$sidecar_model_id" "" "$hf_home")" ||
-        release_die "SIDECAR_LFM3_REVISION is empty and the revision of $sidecar_model_id could not be resolved"
-    fi
-    [[ "$rev" =~ ^[0-9a-f]{40,64}$ ]] ||
-      release_die "resolved SIDECAR_LFM3_REVISION is not 40..64 lowercase hex: $rev"
-    local rel="hub/models--${sidecar_model_id//\//--}/snapshots/$rev"
-    sidecar_snapshot="$(release_resolve_bounded "$hf_home/$rel")" || exit 2
-    [[ -d "$sidecar_snapshot" ]] ||
-      release_die "SIDECAR_LFM3 snapshot is missing: $sidecar_model_id@$rev ($hf_home/$rel)"
-  fi
-
   local -a extra=()
   ((${dry_run_total_capacity:-0} == 0)) || extra=(--total-capacity)
-  local admit_json
-  admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
-    --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "$gpu_sel" \
-    --pool-tokens "$pool_tokens" --max-concurrent "$max_concurrent" \
-    ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
-  local sidecar_device est_mib rem_mib
-  sidecar_device="$(jq -er '.logical_device' <<<"$admit_json")" || release_die "invalid sidecar admission JSON"
-  est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$admit_json")"
-  rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$admit_json")"
+  local -a reserved_args=()
+  local -a summary_parts=()
 
-  sidecar_api_args=(
-    --sidecar-lfm3-snapshot "$sidecar_snapshot"
-    --sidecar-lfm3-model-id "$sidecar_model_id"
-    --sidecar-lfm3-device "$sidecar_device"
-    --sidecar-lfm3-pool-tokens "$pool_tokens"
-    --sidecar-lfm3-max-sequences "$max_concurrent"
-  )
-  [[ -z "$prefill_chunk" ]] || sidecar_api_args+=(--sidecar-lfm3-prefill-rows "$prefill_chunk")
-  [[ -z "$aliases" ]] || sidecar_api_args+=(--sidecar-lfm3-alias "$aliases")
-  sidecar_summary="$sidecar_model_id on logical GPU $sidecar_device (pool=$pool_tokens, max_concurrent=$max_concurrent, ~${est_mib} MiB in-process, ~${rem_mib} MiB primary KV headroom left)"
+  # --- 1. Opt-in in-process LFM3 LLM sidecar (`SIDECAR_LFM3`) ---
+  local lfm3_spec
+  lfm3_spec="$(get SIDECAR_LFM3 "")"
+  if [[ -n "$lfm3_spec" && "$lfm3_spec" != off ]]; then
+    [[ "$primary_family" != lfm3 ]] ||
+      release_die "SIDECAR_LFM3 is unsupported when the primary family is already lfm3; set SIDECAR_LFM3=off"
+
+    local pool_tokens max_concurrent prefill_chunk gpu_sel rev aliases
+    pool_tokens="$(get SIDECAR_LFM3_POOL_TOKENS 131072)"
+    max_concurrent="$(get SIDECAR_LFM3_MAX_CONCURRENT 8)"
+    prefill_chunk="$(get SIDECAR_LFM3_PREFILL_CHUNK "")"
+    gpu_sel="$(get SIDECAR_LFM3_GPU auto)"
+    rev="$(get SIDECAR_LFM3_REVISION "")"
+    aliases="$(get SIDECAR_LFM3_ALIAS "")"
+
+    release_validate_sidecar_lfm3_values \
+      "$rev" "$pool_tokens" "$max_concurrent" "$prefill_chunk" "$gpu_sel" "$aliases"
+
+    local sidecar_model_id="" sidecar_snapshot=""
+    local default_lfm3_id="LiquidAI/LFM3-1.7B-NVFP4"
+    local default_lfm3_rev="cfe4b5eabe33e828256f760f72c0af600ceff0ad"
+    if [[ "$lfm3_spec" == on ]]; then
+      sidecar_model_id="$default_lfm3_id"
+      [[ -n "$rev" ]] || rev="$default_lfm3_rev"
+    elif [[ "$lfm3_spec" == /* ]]; then
+      sidecar_snapshot="$(release_resolve_bounded "$lfm3_spec")" || exit 2
+      [[ -d "$sidecar_snapshot" ]] || release_die "SIDECAR_LFM3 local snapshot directory not found: $lfm3_spec"
+      sidecar_model_id="$default_lfm3_id"
+      sidecar_mount_args+=(-v "$sidecar_snapshot:$sidecar_snapshot:ro")
+    elif [[ "$lfm3_spec" == */* && "$lfm3_spec" != *[[:space:]]* ]]; then
+      sidecar_model_id="$lfm3_spec"
+      if [[ -z "$rev" && "$sidecar_model_id" == "$default_lfm3_id" ]]; then
+        rev="$default_lfm3_rev"
+      fi
+    else
+      release_die "SIDECAR_LFM3 must be off, on, a Hugging Face repo ID (ORG/MODEL), or an absolute snapshot directory path"
+    fi
+
+    if [[ -z "$sidecar_snapshot" ]]; then
+      if [[ -z "$rev" ]]; then
+        rev="$(release_resolve_model_revision "$sidecar_model_id" "" "$hf_home")" ||
+          release_die "SIDECAR_LFM3_REVISION is empty and the revision of $sidecar_model_id could not be resolved"
+      fi
+      [[ "$rev" =~ ^[0-9a-f]{40,64}$ ]] ||
+        release_die "resolved SIDECAR_LFM3_REVISION is not 40..64 lowercase hex: $rev"
+      local rel="hub/models--${sidecar_model_id//\//--}/snapshots/$rev"
+      sidecar_snapshot="$(release_resolve_bounded "$hf_home/$rel")" || exit 2
+      [[ -d "$sidecar_snapshot" ]] ||
+        release_die "SIDECAR_LFM3 snapshot is missing: $sidecar_model_id@$rev ($hf_home/$rel)"
+    fi
+
+    local admit_json
+    admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
+      --kind lfm3 --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "$gpu_sel" \
+      --pool-tokens "$pool_tokens" --max-concurrent "$max_concurrent" \
+      ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+    local sidecar_device est_bytes est_mib rem_mib
+    sidecar_device="$(jq -er '.logical_device' <<<"$admit_json")" || release_die "invalid sidecar admission JSON"
+    est_bytes="$(jq -er '.estimated_bytes' <<<"$admit_json")"
+    est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$admit_json")"
+    rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$admit_json")"
+    reserved_args+=(--reserved-bytes "${sidecar_device}:${est_bytes}")
+
+    sidecar_api_args+=(
+      --sidecar-lfm3-snapshot "$sidecar_snapshot"
+      --sidecar-lfm3-model-id "$sidecar_model_id"
+      --sidecar-lfm3-device "$sidecar_device"
+      --sidecar-lfm3-pool-tokens "$pool_tokens"
+      --sidecar-lfm3-max-sequences "$max_concurrent"
+    )
+    [[ -z "$prefill_chunk" ]] || sidecar_api_args+=(--sidecar-lfm3-prefill-rows "$prefill_chunk")
+    [[ -z "$aliases" ]] || sidecar_api_args+=(--sidecar-lfm3-alias "$aliases")
+    summary_parts+=("$sidecar_model_id on logical GPU $sidecar_device (pool=$pool_tokens, max_concurrent=$max_concurrent, ~${est_mib} MiB in-process, ~${rem_mib} MiB primary KV headroom left)")
+  fi
+
+  # --- 2. Opt-in in-process Qwen3-ASR STT sidecar (`SIDECAR_ASR`) ---
+  local asr_spec
+  asr_spec="$(get SIDECAR_ASR "")"
+  if [[ -n "$asr_spec" && "$asr_spec" != off ]]; then
+    local asr_pool asr_max_new asr_gpu asr_rev asr_aliases
+    asr_pool="$(get SIDECAR_ASR_POOL_TOKENS 8192)"
+    asr_max_new="$(get SIDECAR_ASR_MAX_NEW_TOKENS 512)"
+    asr_gpu="$(get SIDECAR_ASR_GPU auto)"
+    asr_rev="$(get SIDECAR_ASR_REVISION "")"
+    asr_aliases="$(get SIDECAR_ASR_ALIAS "")"
+
+    release_validate_sidecar_asr_values \
+      "$asr_rev" "$asr_pool" "$asr_max_new" "$asr_gpu" "$asr_aliases"
+
+    local asr_model_id="" asr_snapshot=""
+    local default_asr_id="Qwen/Qwen3-ASR-0.6B"
+    local default_asr_rev="5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+    if [[ "$asr_spec" == on ]]; then
+      asr_model_id="$default_asr_id"
+      [[ -n "$asr_rev" ]] || asr_rev="$default_asr_rev"
+    elif [[ "$asr_spec" == /* ]]; then
+      asr_snapshot="$(release_resolve_bounded "$asr_spec")" || exit 2
+      [[ -d "$asr_snapshot" ]] || release_die "SIDECAR_ASR local snapshot directory not found: $asr_spec"
+      asr_model_id="$default_asr_id"
+      sidecar_mount_args+=(-v "$asr_snapshot:$asr_snapshot:ro")
+    elif [[ "$asr_spec" == */* && "$asr_spec" != *[[:space:]]* ]]; then
+      asr_model_id="$asr_spec"
+      if [[ -z "$asr_rev" && "$asr_model_id" == "$default_asr_id" ]]; then
+        asr_rev="$default_asr_rev"
+      fi
+    else
+      release_die "SIDECAR_ASR must be off, on, a Hugging Face repo ID (ORG/MODEL), or an absolute snapshot directory path"
+    fi
+
+    if [[ -z "$asr_snapshot" ]]; then
+      if [[ -z "$asr_rev" ]]; then
+        asr_rev="$(release_resolve_model_revision "$asr_model_id" "" "$hf_home")" ||
+          release_die "SIDECAR_ASR_REVISION is empty and the revision of $asr_model_id could not be resolved"
+      fi
+      [[ "$asr_rev" =~ ^[0-9a-f]{40,64}$ ]] ||
+        release_die "resolved SIDECAR_ASR_REVISION is not 40..64 lowercase hex: $asr_rev"
+      local rel="hub/models--${asr_model_id//\//--}/snapshots/$asr_rev"
+      asr_snapshot="$(release_resolve_bounded "$hf_home/$rel")" || exit 2
+      [[ -d "$asr_snapshot" ]] ||
+        release_die "SIDECAR_ASR snapshot is missing: $asr_model_id@$asr_rev ($hf_home/$rel)"
+    fi
+
+    local asr_admit_json
+    asr_admit_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
+      --kind asr --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "$asr_gpu" \
+      --pool-tokens "$asr_pool" \
+      ${reserved_args[@]+"${reserved_args[@]}"} \
+      ${extra[@]+"${extra[@]}"} ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+    local asr_device asr_est_mib asr_rem_mib
+    asr_device="$(jq -er '.logical_device' <<<"$asr_admit_json")" || release_die "invalid ASR sidecar admission JSON"
+    asr_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$asr_admit_json")"
+    asr_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$asr_admit_json")"
+
+    sidecar_api_args+=(
+      --sidecar-asr-snapshot "$asr_snapshot"
+      --sidecar-asr-model-id "$asr_model_id"
+      --sidecar-asr-device "$asr_device"
+      --sidecar-asr-pool-tokens "$asr_pool"
+      --sidecar-asr-max-new-tokens "$asr_max_new"
+    )
+    [[ -z "$asr_aliases" ]] || sidecar_api_args+=(--sidecar-asr-alias "$asr_aliases")
+    summary_parts+=("$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process, ~${asr_rem_mib} MiB primary KV headroom left)")
+  fi
+
+  if ((${#summary_parts[@]})); then
+    local IFS="; "
+    sidecar_summary="${summary_parts[*]}"
+  fi
 }
 
 shared_surface_unqualified_work_warnings() {
@@ -1558,7 +1639,7 @@ if ((dry_run)); then
   echo "  memory policy: ${memory_policy_args[*]:-defaults (full GPU cap, family reserves, 2M KV target)}"
   echo "  host cache placement: $v41_host_cache_placement; engram placement: $v41_engram_placement"
   ((${#engram_args[@]} == 0)) || echo "  Engram tables: $engram_model@$engram_revision"
-  [[ -z "$sidecar_summary" ]] || echo "  in-process LFM3 sidecar: $sidecar_summary"
+  [[ -z "$sidecar_summary" ]] || echo "  in-process sidecar(s): $sidecar_summary"
   echo "  prefill batch tokens: $PREFILL_BATCH_TOKENS; expert capacity: $expert_capacity"
   echo "  dSpark draft: ${draft_length:+fixed }${draft_length:-$(get DRAFT_POLICY history) (native block 7)}"
   [[ -z "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" ]] || echo "  RDMA device map: $CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP"

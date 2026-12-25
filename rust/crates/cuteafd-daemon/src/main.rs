@@ -1107,15 +1107,16 @@ async fn run() -> Result<()> {
         }
         _ => {}
     }
-    // Opt-in in-process LFM3 sidecar boots BEFORE the primary family loads so
-    // both engines share one CUDA context and primary pre-weight admission sees
-    // LFM3's exact resident VRAM footprint (off by default -> zero overhead).
-    let mut _sidecar_runtime = None;
+    // Opt-in in-process sidecars (LFM3 and/or Qwen3-ASR) boot BEFORE the primary
+    // family loads so all engines share one CUDA context and primary pre-weight
+    // admission sees their exact resident VRAM footprint (off by default -> zero overhead).
+    let mut _sidecar_lfm3_runtime = None;
+    let mut _sidecar_asr_runtime = None;
     let mut _sidecar_registration = None;
-    if let Some((api, false)) = command_api_args(&command) {
+    if let Some((api, primary_is_lfm3)) = command_api_args(&command) {
         let sidecar = &api.sidecar;
         if sidecar.enabled() {
-            api.validate_sidecar_cpu(false)?;
+            api.validate_sidecar_cpu(primary_is_lfm3)?;
             let sub_matches = matches.subcommand().map(|(_, sub)| sub);
             let native_lib = sub_matches
                 .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("native_lib").ok().flatten().cloned())
@@ -1126,16 +1127,32 @@ async fn run() -> Result<()> {
             let default_device = sub_matches
                 .and_then(|sub| sub.try_get_one::<i32>("device").ok().flatten().copied())
                 .unwrap_or(0);
-            let spec = families::lfm3::serve::InProcessSidecarSpec::from_args(
-                sidecar,
-                native_lib,
-                manifest,
-                default_device,
-            )?;
-            let running = families::lfm3::serve::spawn_in_process_sidecar(spec).await?;
-            let guard = shared::api::install_process_sidecars(vec![running.entry()])?;
-            _sidecar_runtime = Some(running);
-            _sidecar_registration = Some(guard);
+            let mut entries = Vec::new();
+            if sidecar.lfm3_enabled() {
+                let spec = families::lfm3::serve::InProcessSidecarSpec::from_args(
+                    sidecar,
+                    native_lib.clone(),
+                    manifest,
+                    default_device,
+                )?;
+                let running = families::lfm3::serve::spawn_in_process_sidecar(spec).await?;
+                entries.push(running.entry());
+                _sidecar_lfm3_runtime = Some(running);
+            }
+            if sidecar.asr_enabled() {
+                let spec = shared::qwen3_asr::InProcessAsrSidecarSpec::from_args(
+                    sidecar,
+                    native_lib,
+                    default_device,
+                )?;
+                let running = shared::qwen3_asr::spawn_in_process_asr_sidecar(spec).await?;
+                entries.push(running.entry());
+                _sidecar_asr_runtime = Some(running);
+            }
+            if !entries.is_empty() {
+                let guard = shared::api::install_process_sidecars(entries)?;
+                _sidecar_registration = Some(guard);
+            }
         }
     }
     match command {

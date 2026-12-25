@@ -464,7 +464,8 @@ if(CUTEAFD_ENABLE_CUDA)
   include("${CMAKE_CURRENT_BINARY_DIR}/cuteafd_mxfp4_artifacts.cmake")
   # Extract the real undocumented registration ABI; upgrades must match our
   # forwarding static_assert rather than silently corrupting registrations.
-  file(READ "${CUDAToolkit_INCLUDE_DIRS}/crt/host_runtime.h" CUTEAFD_CUDA_HOST_RUNTIME)
+  list(GET CUDAToolkit_INCLUDE_DIRS 0 CUTEAFD_CUDA_PRIMARY_INCLUDE_DIR)
+  file(READ "${CUTEAFD_CUDA_PRIMARY_INCLUDE_DIR}/crt/host_runtime.h" CUTEAFD_CUDA_HOST_RUNTIME)
   string(REGEX MATCH "extern void CUDARTAPI __cudaRegisterFunction\\([^;]*;"
     CUTEAFD_CUDA_REGISTRATION_ABI "${CUTEAFD_CUDA_HOST_RUNTIME}")
   if(NOT CUTEAFD_CUDA_REGISTRATION_ABI)
@@ -530,6 +531,8 @@ if(CUTEAFD_ENABLE_CUDA)
     shared/cuda/nibbles.cu
     shared/cuda/nvfp4_payload.cu
     shared/cuda/nvfp4_scale.cu
+    shared/cuda/qwen3_asr_audio_runtime.cu
+    shared/cuda/qwen3_asr_decoder.cu
   )
   # SM120 builds use the family-specific target (sm_120f); every live AOT
   # export and hand kernel is qualified with it.
@@ -751,7 +754,7 @@ if(CUTEAFD_ENABLE_CUDA)
   if(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT)
     target_compile_definitions(cuteafd_native PRIVATE CUTEAFD_V41_VOCAB_ROW_EXPERIMENT=1)
   endif()
-  target_link_libraries(cuteafd_native PUBLIC CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cuda_driver)
+  target_link_libraries(cuteafd_native PUBLIC CUDA::cudart CUDA::cublas CUDA::cublasLt CUDA::cufft CUDA::cuda_driver)
   set_target_properties(cuteafd_native PROPERTIES
     CUDA_ARCHITECTURES "${CUTEAFD_CUDA_ARCHITECTURES}"
   )
