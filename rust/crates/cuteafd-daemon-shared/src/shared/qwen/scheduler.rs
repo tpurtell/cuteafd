@@ -1260,13 +1260,59 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>,
     initialized: impl FnOnce() -> Result<()>)
     -> Result<()> {
+    schedule_inner(
+        engine, snapshot, receive, stats, max_sequences, drafts, length, eos,
+        decode_share, prefix, loop_abort, select, media, preparer, None, initialized,
+    )
+}
+
+/// Sidecar entry point sharing the primary 2-GPU paired [`crate::shared::gpu_turn::GpuTurn`]
+/// (or `None` on 1-GPU launches with zero overhead). Acquires `GpuTurn::media()`
+/// only around bounded CUDA steps so the sidecar never races a paired TP2
+/// primary peer push and never holds the turn while idle.
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_sidecar<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
+    receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>, max_sequences: usize,
+    drafts: Drafts, length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: &PrefixArgs,
+    loop_abort: LoopAbortConfig, select: SelectPlacement,
+    media: &mut MediaAdmission<Prompt, B::Encoder>,
+    preparer: Option<&cuteafd_api::openai::media::MediaPreparer>,
+    sidecar_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
+    initialized: impl FnOnce() -> Result<()>)
+    -> Result<()> {
+    schedule_inner(
+        engine, snapshot, receive, stats, max_sequences, drafts, length, eos,
+        decode_share, prefix, loop_abort, select, media, preparer, sidecar_turn, initialized,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
+    receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>, max_sequences: usize,
+    drafts: Drafts, length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: &PrefixArgs,
+    loop_abort: LoopAbortConfig, select: SelectPlacement,
+    media: &mut MediaAdmission<Prompt, B::Encoder>,
+    preparer: Option<&cuteafd_api::openai::media::MediaPreparer>,
+    sidecar_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
+    initialized: impl FnOnce() -> Result<()>)
+    -> Result<()> {
     let geometry = engine.geometry();
     let streamed_scoring = engine.streamed_prefill_scoring();
     anyhow::ensure!(geometry.decode_rows > 0 && max_sequences <= geometry.decode_rows
         && max_sequences <= geometry.slots, "scheduler lanes exceed target decode/state capacity");
     let width = match drafts { Drafts::Neural { depth, .. } => depth, Drafts::None => 0 };
     // Publish readiness only after all fallible scheduler-owned startup work.
-    let gpu_turn = media.encoder().gpu_turn();
+    // Sidecars never take the paired primary SchedulerTurn: they coordinate as
+    // co-resident MediaTurn owners via `sidecar_turn`. Primary schedulers reuse
+    // any process-wide paired GpuTurn even when local media is off.
+    let gpu_turn = if sidecar_turn.is_some() || console::is_sidecar_scope() {
+        None
+    } else {
+        media
+            .encoder()
+            .gpu_turn()
+            .or_else(crate::shared::gpu_turn::process_paired_turn)
+    };
     let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
     let (family, mut cache, markers, mut grammars, tokenizer, mut selector, mut shared, mut trace, mut prefills, mut reserve, runtime) = initialize(|| {
         let (family, cache) = engine.prefix_cache(prefix, max_sequences)?;
@@ -1451,11 +1497,18 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             let build = |units| engine.placement(units, slot);
             let request_neural = effective_neural(neural, &ready.job().job.probe);
             let compatible = |saved: &B::Meta, frontier| engine.snapshot_compatible(saved, frontier, request_neural);
-            let admission = if cold { cache.admit_cold(&family, ready.job().tokens.len(), extent, build) }
-                else if engine.needs_snapshot_filter(request_neural) {
-                    cache.admit_native_compatible(&family, ready.job().keys.tokens(), ready.job().tokens.as_slice(),
-                        ready.job().keys.spans(), extent, true, Some(&compatible), build)
-                } else { cache.admit_media(&family, ready.job().keys.tokens(), ready.job().keys.spans(), extent, true, build) };
+            let admission = {
+                let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
+                if ready.job().job.events.is_closed() {
+                    free_slots.push(slot);
+                    continue;
+                }
+                if cold { cache.admit_cold(&family, ready.job().tokens.len(), extent, build) }
+                    else if engine.needs_snapshot_filter(request_neural) {
+                        cache.admit_native_compatible(&family, ready.job().keys.tokens(), ready.job().tokens.as_slice(),
+                            ready.job().keys.spans(), extent, true, Some(&compatible), build)
+                    } else { cache.admit_media(&family, ready.job().keys.tokens(), ready.job().keys.spans(), extent, true, build) }
+            };
             let admitted = match admission {
                 Ok(admitted) => admitted,
                 Err(error) => {
@@ -1488,9 +1541,11 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             let mut placement = admitted.placement;
             // Native ids and this request's grids rebuild positions on EVERY restore.
             let mut seq = B::Draft::default();
+            let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
             let bound = engine.bind_request(&mut placement, rope, request_media, &tokens, resume)
                 .and_then(|()| if request_neural { engine.restore_draft(&placement, resume, &tokens, &mut seq) }
                     else { Ok(()) });
+            drop(_sidecar);
             if !bound_before_ready(bound, || {
                 release(&family, &mut cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
             }, &job.events) { continue; }
@@ -1507,6 +1562,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     streamed_scoring, engine.bms_pages(), &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
+                        let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
                         if streamed_scoring {
                             engine.prefill_scoring(placement, chunk, rows, position, &job.probe, cache.pool())
                         } else {
@@ -1516,6 +1572,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     // One piece: the scoring plan ends each decode step in its first row's page.
                     |placement, chunk| {
                         offer()?;
+                        let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
                         score_appended(engine, placement, chunk, cache.pool())?.context("scoring needs every layer")
                     });
                 if let Err(stall) = turn.check() {
@@ -1579,6 +1636,23 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 Err(anyhow::anyhow!(reason.clone()))
                             }).collect();
                         }
+                        let _sidecar = match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
+                            Ok(guard) => guard,
+                            Err(error) => {
+                                let reason = error.to_string();
+                                return group.iter_mut().map(|p| {
+                                    p.failure = PrefillFailure::FailedPass;
+                                    Err(anyhow::anyhow!(reason.clone()))
+                                }).collect();
+                            }
+                        };
+                        // Re-check client cancellation after waiting for the paired GPU turn.
+                        if group.iter().all(|p| p.job.events.is_closed()) {
+                            return group.iter_mut().map(|p| {
+                                p.failure = PrefillFailure::Cancelled;
+                                Err(anyhow::anyhow!("client went away"))
+                            }).collect();
+                        }
                         return prefill_group(engine, &family, &mut cache, &mut selector, group, neural);
                     }
                     group.iter_mut().map(|p| {
@@ -1588,6 +1662,14 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 }
                 if p.done == p.tokens.len() { return Ok(Chunk::Done); }
                 offer().inspect_err(|_| p.failure = PrefillFailure::FailedPass)?;
+                let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())
+                    .inspect_err(|_| p.failure = PrefillFailure::FailedPass)?;
+                // Re-check cancellation after acquiring the paired GPU turn so a
+                // request that disconnected while queued launches no CUDA work.
+                if p.job.events.is_closed() {
+                    p.failure = PrefillFailure::Cancelled;
+                    anyhow::bail!("client went away");
+                }
                 let timer = Instant::now();
                 if !console::is_sidecar_scope() {
                     crate::shared::phase_stats::GLOBAL.record_first_chunk_wait(p.chunks, p.started, timer);
@@ -1661,9 +1743,22 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 }
                 return Err(error);
             }
+            if sidecar_turn.as_deref().is_some_and(crate::shared::gpu_turn::GpuTurn::is_closed) {
+                let error = anyhow::anyhow!("paired primary GPU turn closed; sidecar cannot submit CUDA work");
+                crate::shared::api::publish_scheduler_failure(&error);
+                for (prompt, _) in &finished {
+                    let _ = prompt.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
+                }
+                return Err(error);
+            }
             for (mut p, prefilled) in finished {
                 let (placement, resume) = (p.placement.clone(), p.resume);
                 if let Err(error) = &prefilled {
+                    let _sidecar = if p.failure == PrefillFailure::Cancelled {
+                        crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?
+                    } else {
+                        None
+                    };
                     p.retire(&family, &mut cache, &mut free_slots, geometry.family, error, || engine.cancel(&placement));
                     continue;
                 }
@@ -1703,10 +1798,17 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let session = p.ticket.session();
                 let retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'_>, B::Meta>, placement: &B::Placement| {
                     if let (Some(prompt), Some(logits)) = (&prompt, &logits) {
-                        cache.capture_session(session.clone());
-                        if let Err(error) = cache.capture_media(&family, SnapshotKind::Prompt, prompt, &spans, placement,
-                            After::from_logits(logits, true)) {
-                            tracing::warn!("prompt snapshot not retained: {error:#}");
+                        match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
+                            Ok(_sidecar) => {
+                                cache.capture_session(session.clone());
+                                if let Err(error) = cache.capture_media(&family, SnapshotKind::Prompt, prompt, &spans, placement,
+                                    After::from_logits(logits, true)) {
+                                    tracing::warn!("prompt snapshot not retained: {error:#}");
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!("prompt snapshot skipped: {error:#}");
+                            }
                         }
                     }
                 };
@@ -1769,13 +1871,23 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         let members = active.len() as u64;
         let prefill_waiting = !prefills.is_empty();
         let cycle = Instant::now();
-        let Some(finished) = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine, &geometry, drafts,
-            &mut lane, &mut active, &mut shared, &mut selector, &mut cache, &family, &mut free_slots, &mut trace,
-            cycle, admitted_any || resumed_from_stalled)))? else {
-            if !console::is_sidecar_scope() {
-                crate::shared::phase_stats::GLOBAL.record_decode_call(cycle.elapsed().as_nanos() as u64, prefill_waiting, members);
+        let finished = {
+            let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
+            // Re-check cancellation after waiting for the paired GPU turn so
+            // disconnected clients launch zero unnecessary decode work.
+            if active.iter().all(|a| a.job.events.is_closed()) {
+                vec![true; active.len()]
+            } else {
+                let Some(finished) = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine, &geometry, drafts,
+                    &mut lane, &mut active, &mut shared, &mut selector, &mut cache, &family, &mut free_slots, &mut trace,
+                    cycle, admitted_any || resumed_from_stalled)))? else {
+                    if !console::is_sidecar_scope() {
+                        crate::shared::phase_stats::GLOBAL.record_decode_call(cycle.elapsed().as_nanos() as u64, prefill_waiting, members);
+                    }
+                    continue;
+                };
+                finished
             }
-            continue;
         };
         for index in (0..active.len()).rev() {
             if !finished[index] {
@@ -1797,6 +1909,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 // The conversation so far: every committed row (the last token is not in it).
                 let rows = &request.keyed_history[..request.placement.len()];
                 let spans = request.placement.spans();
+                let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
                 cache.capture_session(request.ticket.session());
                 if let Err(error) = cache.capture_media(&family, SnapshotKind::Turn, rows, spans, &request.placement,
                     After::from_logits(row, true)) {

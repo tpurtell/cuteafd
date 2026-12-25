@@ -1134,9 +1134,13 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     let mut admitted = std::collections::VecDeque::<PackedAdmission>::new();
     let mut media_ready = std::collections::VecDeque::new();
     // Validate the final startup owner before publishing a healthy front door.
+    let gpu_turn = crate::shared::gpu_turn::process_paired_turn();
+    let turn = crate::shared::gpu_turn::SchedulerMedia::new(gpu_turn.as_deref())?;
+    let offer = || turn.offer(|| Ok(()));
     let mut prefills = finish_startup::<QueuedPrompt<'a, P::Suffix>>(&args.decode_share, ready)?;
     let result = crate::shared::api::run_scheduler(|| {
     loop {
+        offer()?;
         unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
             crate::shared::decode_graph::device::observe_completed(lib, |f| {
             first.visit_graph_banks(f)?;
@@ -1238,7 +1242,13 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                         stats_published = Instant::now();
                     }
                     // Idle is exactly this wait: nothing admitted, nothing queued.
-                    let received = crate::shared::phase_stats::GLOBAL.time_idle_wait(|| receive.blocking_recv());
+                    let received = crate::shared::phase_stats::GLOBAL.time_idle_wait(|| {
+                        if turn.is_active() {
+                            turn.receive(runtime, receive)
+                        } else {
+                            Ok(receive.blocking_recv())
+                        }
+                    })?;
                     match received {
                         Some(job) => {
                             stall::mark(stall::Phase::Admission, 1);
@@ -1459,6 +1469,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         // A prefill round at a completed boundary (both decode lanes drained):
         // one call of each waiting prompt, or every prompt whole with share 0.
         if prefills.due(active.iter().any(Option::is_some)) {
+            offer()?;
             stall::mark(stall::Phase::Admission, active.iter().flatten().count() + prefills.len());
             let mut round = Round { lib, args, runtime, first: &mut *first, first_transport: &mut *first_transport,
                 second_transport: second_transport.as_deref_mut(), requests: &mut *requests, prefill: &mut *prefill_slots,
@@ -1525,6 +1536,7 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         let cycle = (!whole && !prefills.is_empty()).then(Instant::now);
         stall::mark(stall::Phase::Decode, active.iter().flatten().count() + prefills.len());
         let decode_started = cycle.unwrap_or_else(Instant::now);
+        offer()?;
         let result = room.and_then(|_| P::decode_round(lib, runtime, first, second.as_deref_mut(),
             requests, first_transport, second_transport.as_deref_mut(), &mut active, &members,
             draft.as_deref_mut(), &mut prefixes, receive,
@@ -1536,7 +1548,8 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                     host_pending(media.full(), !media.backlog.is_empty(), &prefix_waiters, &donors)
                 },
                 retry: kv_waiter.pending().map(|prepared| (&prepared.job, requests.release_epoch())),
-                prefill_due: cycle.map(|started| started + Duration::from_secs_f64(prefills.decode_seconds())) }));
+                prefill_due: cycle.map(|started| started + Duration::from_secs_f64(prefills.decode_seconds())),
+                gpu_turn: turn.raw() }));
         // The call's wall time, whether prompts were waiting to prefill behind it, and
         // its member rows.
         let decode_elapsed = decode_started.elapsed();

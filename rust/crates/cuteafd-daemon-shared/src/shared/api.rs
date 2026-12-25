@@ -551,7 +551,13 @@ pub fn publish_scheduler_failure(error: &anyhow::Error) {
 }
 
 pub fn run_scheduler(work: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
-    run_scheduler_with_health(work, |reason| cuteafd_transport::health::record_failure(reason))
+    run_scheduler_with_health(work, |reason| {
+        if let Some(health) = SCOPED_ENGINE_HEALTH.with(|slot| slot.borrow().clone()) {
+            health.record_failure(reason);
+        } else {
+            cuteafd_transport::health::record_failure(reason);
+        }
+    })
 }
 
 fn run_scheduler_with_health(work: impl FnOnce() -> anyhow::Result<()>, publish: impl FnOnce(String)) -> anyhow::Result<()> {
@@ -1070,6 +1076,27 @@ mod tests {
         watch_sidecar_scheduler(handle, panic_health.clone()).await;
         assert!(!panic_health.is_healthy());
         assert!(panic_health.reason().unwrap().contains("sidecar scheduler panicked"));
+        assert_eq!(cuteafd_transport::health::failure_reason(), primary_before);
+
+        // `run_scheduler` inside a sidecar health scope must route both errors
+        // and panics ONLY into the sidecar's `EngineHealth`, never touching the
+        // primary process's `cuteafd_transport::health`.
+        let scoped_err = EngineHealth::new();
+        {
+            let _guard = scope_engine_health(scoped_err.clone());
+            assert!(run_scheduler(|| Err(anyhow::anyhow!("sidecar loop error"))).is_err());
+        }
+        assert!(!scoped_err.is_healthy());
+        assert!(scoped_err.reason().unwrap().contains("sidecar loop error"));
+        assert_eq!(cuteafd_transport::health::failure_reason(), primary_before);
+
+        let scoped_panic = EngineHealth::new();
+        {
+            let _guard = scope_engine_health(scoped_panic.clone());
+            assert!(run_scheduler(|| panic!("sidecar loop panic")).is_err());
+        }
+        assert!(!scoped_panic.is_healthy());
+        assert!(scoped_panic.reason().unwrap().contains("scheduler panicked"));
         assert_eq!(cuteafd_transport::health::failure_reason(), primary_before);
     }
 

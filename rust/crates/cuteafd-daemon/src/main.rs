@@ -341,6 +341,71 @@ fn command_api_args(command: &Commands) -> Option<(&shared::api::ApiArgs, bool)>
     }
 }
 
+/// True when a serving command launches a 2-GPU paired TP2 coordinator so
+/// co-resident single-GPU owners (in-process sidecar + local media encoders)
+/// share a process-wide [`shared::gpu_turn::GpuTurn`]. Returns `false` on
+/// 1-GPU launches (zero overhead). Matches `Commands` exhaustively.
+fn command_is_paired_rtx(command: &Commands) -> bool {
+    match command {
+        Commands::ServeNative(args) => args.rtx_gpus > 1,
+        Commands::ServeDsv4(args) => args.engine.split_device.is_some(),
+        Commands::ServeGlm(args) => args.engine.split_device.is_some(),
+        Commands::ServeGlmf(args) => args.engine.split_device.is_some(),
+        Commands::ServeGlm54(args) => args.engine.split_device.is_some(),
+        Commands::ServeMimo(args) => args.engine.split_device.is_some(),
+        Commands::ServeQwen4(args) => args.engine.split_device.is_some(),
+        Commands::ServeQwen35(args) => args.split_device.is_some(),
+        Commands::ServeKimi(args) => args.split_device.is_some(),
+        Commands::ServeStep5(args) => args.split_device.is_some(),
+        Commands::ServeMinimax(args) => args.split_device.is_some(),
+        Commands::ServeMuseGlimmer(args) => args.split_device.is_some(),
+        Commands::ServeMuse(args) => args.split_device.is_some(),
+        Commands::ServeErgo(args) => args.split_device.is_some(),
+        Commands::ServeLing3(args) => args.engine.split_device.is_some(),
+        Commands::ServeNemoChonk(args) => args.engine.split_device.is_some(),
+        Commands::ServeErnie55f(args) => args.split_device.is_some(),
+        Commands::ServeInkling2(args) => args.split_device.is_some(),
+        Commands::ServeInkling2Mini(_) | Commands::ServeLfm3(_) => false,
+        Commands::ServeHy4f(args) => args.split_device.is_some(),
+        Commands::ServeHy4(args) => args.split_device.is_some(),
+        Commands::Gateway(_)
+        | Commands::Usage(_)
+        | Commands::Doctor(_)
+        | Commands::Plan(_)
+        | Commands::Fabric(_)
+        | Commands::ProgramsCheck(_)
+        | Commands::Serve(_)
+        | Commands::Golden(_)
+        | Commands::V41Golden(_)
+        | Commands::Dsv4Golden(_)
+        | Commands::GlmGolden(_)
+        | Commands::Lfm3Golden(_)
+        | Commands::MimoGolden(_)
+        | Commands::GlmfGolden(_)
+        | Commands::Glm54Golden(_)
+        | Commands::Qwen4Golden(_)
+        | Commands::Qwen35Golden(_)
+        | Commands::Step5Golden(_)
+        | Commands::KimiGolden(_)
+        | Commands::MinimaxGolden(_)
+        | Commands::Inkling2Golden(_)
+        | Commands::Inkling2MiniGolden(_)
+        | Commands::Hy4fGolden(_)
+        | Commands::Hy4Golden(_)
+        | Commands::ErgoGolden(_)
+        | Commands::Ling3Golden(_)
+        | Commands::NemoChonkGolden(_)
+        | Commands::MuseGlimmerGolden(_)
+        | Commands::MuseGolden(_)
+        | Commands::Expertd(_)
+        | Commands::Bench(_)
+        | Commands::BenchRdma(_)
+        | Commands::BenchRdmaRing(_)
+        | Commands::BenchRemoteArena(_)
+        | Commands::TransportCapabilities(_) => false,
+    }
+}
+
 fn resolve_serve_media(command: &mut Commands, vision: cuteafd_loader_plan::plan::MediaMode,
     audio: cuteafd_loader_plan::plan::MediaMode) -> Result<(cuteafd_loader_plan::plan::MediaMode, cuteafd_loader_plan::plan::MediaMode)> {
     use cuteafd_loader_plan::plan::MediaMode;
@@ -878,6 +943,26 @@ mod media_defaults_tests {
             api.validate_sidecar_cpu(is_lfm3).is_err(),
             "serve-lfm3 must refuse attaching an LFM3 sidecar"
         );
+
+        // Paired-RTX detection enables shared GpuTurn ONLY on 2-GPU primaries.
+        let v41_1gpu = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so", "--rtx-gpus", "1",
+        ])?.command;
+        assert!(!super::command_is_paired_rtx(&v41_1gpu));
+        let v41_2gpu = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so", "--rtx-gpus", "2",
+        ])?.command;
+        assert!(super::command_is_paired_rtx(&v41_2gpu));
+        for sub in ["serve-glmf", "serve-qwen4", "serve-hy4f", "serve-step5"] {
+            let single = super::cli::Cli::try_parse_from([
+                "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
+            ])?.command;
+            assert!(!super::command_is_paired_rtx(&single), "{sub} 1-GPU must not enable GpuTurn");
+            let paired = super::cli::Cli::try_parse_from([
+                "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so", "--split-device", "1",
+            ])?.command;
+            assert!(super::command_is_paired_rtx(&paired), "{sub} TP2 must enable GpuTurn");
+        }
         Ok(())
     }
 }
@@ -1110,6 +1195,7 @@ async fn run() -> Result<()> {
     // Opt-in in-process LFM3 sidecar boots BEFORE the primary family loads so
     // both engines share one CUDA context and primary pre-weight admission sees
     // LFM3's exact resident VRAM footprint (off by default -> zero overhead).
+    let mut _sidecar_turn_guard = None;
     let mut _sidecar_runtime = None;
     let mut _sidecar_registration = None;
     if let Some((api, false)) = command_api_args(&command) {
@@ -1126,12 +1212,18 @@ async fn run() -> Result<()> {
             let default_device = sub_matches
                 .and_then(|sub| sub.try_get_one::<i32>("device").ok().flatten().copied())
                 .unwrap_or(0);
+            let gpu_turn = command_is_paired_rtx(&command)
+                .then(|| std::sync::Arc::new(shared::gpu_turn::GpuTurn::new()));
+            _sidecar_turn_guard = gpu_turn
+                .as_ref()
+                .map(|turn| shared::gpu_turn::install_process_paired_turn(std::sync::Arc::clone(turn)));
             let spec = families::lfm3::serve::InProcessSidecarSpec::from_args(
                 sidecar,
                 native_lib,
                 manifest,
                 default_device,
-            )?;
+            )?
+            .with_gpu_turn(gpu_turn);
             let running = families::lfm3::serve::spawn_in_process_sidecar(spec).await?;
             let guard = shared::api::install_process_sidecars(vec![running.entry()])?;
             _sidecar_runtime = Some(running);

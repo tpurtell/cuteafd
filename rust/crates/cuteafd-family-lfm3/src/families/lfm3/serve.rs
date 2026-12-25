@@ -556,6 +556,16 @@ pub async fn run(mut args: Args) -> Result<()> {
             crate::shared::memory_report::release_load_staging(&library)?;
             engine.enable_graphs(&graph_policy)?;
             engine.prewarm_graphs(decode_rows)?;
+            // `RankPrograms::load` binds all 15 CuTe AOT modules during
+            // `RuntimeInventory::measure`, and `prewarm_graphs` runs Pass 0
+            // (a 1-token dummy eager step + drain) when decode graphs and
+            // `GRAPH_PREWARM` are both enabled. When either is disabled, run
+            // `warm_eager_step()` explicitly before readiness so first-launch
+            // modules, logit-widen paths, and library workspaces settle before
+            // the primary model sizes KV and begins live serving.
+            if !engine.graphs_enabled() || !crate::shared::decode_graph::prewarm_enabled() {
+                engine.warm_eager_step()?;
+            }
             let graph_reserve_str = if graph_policy.iter().all(|r| r.bytes == 0) {
                 "0".to_string()
             } else {
@@ -702,6 +712,9 @@ pub struct InProcessSidecarSpec {
     pub gqa_kv_cache: GqaKvFormat,
     pub swa_kv_cache: KvPrecision,
     pub decode_graphs: bool,
+    /// Shared paired-RTX GPU turn when co-resident with a 2-GPU TP2 primary
+    /// engine (`None` on 1-GPU launches -> zero overhead).
+    pub gpu_turn: Option<Arc<crate::shared::gpu_turn::GpuTurn>>,
 }
 
 impl InProcessSidecarSpec {
@@ -731,7 +744,16 @@ impl InProcessSidecarSpec {
             gqa_kv_cache: args.lfm3_gqa_kv_cache,
             swa_kv_cache: args.lfm3_swa_kv_cache,
             decode_graphs: args.lfm3_decode_graphs,
+            gpu_turn: None,
         })
+    }
+
+    pub fn with_gpu_turn(
+        mut self,
+        gpu_turn: Option<Arc<crate::shared::gpu_turn::GpuTurn>>,
+    ) -> Self {
+        self.gpu_turn = gpu_turn;
+        self
     }
 
     pub fn validate_cpu(&self) -> Result<(KvFormats, PrefillPlan, usize, usize)> {
@@ -849,6 +871,33 @@ impl Drop for RunningLfm3Sidecar {
     fn drop(&mut self) {
         self.watcher.abort();
     }
+}
+
+/// Retire the in-process LFM3 sidecar backend after `schedule_sidecar` exits.
+///
+/// Any runtime error, panic, or failed graph drain quarantines the backend
+/// (leaving its GPU buffers, streams, and graph banks leaked in `ManuallyDrop`)
+/// rather than calling `cudaFree` / `cudaStreamSynchronize` while the primary
+/// model is actively decoding on the shared CUDA context. Only a clean shutdown
+/// drops the backend, taking `GpuTurn::media()` first on 2-GPU TP2 primaries.
+fn retire_sidecar_backend<T>(
+    mut backend: std::mem::ManuallyDrop<T>,
+    drain_faulted: bool,
+    schedule_ok: bool,
+    gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
+) -> bool {
+    if drain_faulted || !schedule_ok {
+        tracing::error!(
+            drain_faulted,
+            schedule_ok,
+            "quarantining LFM3 sidecar GPU storage after fault to protect shared CUDA context"
+        );
+        return false;
+    }
+    let _teardown_turn = gpu_turn.map(crate::shared::gpu_turn::GpuTurn::media);
+    // SAFETY: schedule exited cleanly and no drain fault occurred; drop once.
+    unsafe { std::mem::ManuallyDrop::drop(&mut backend) };
+    true
 }
 
 /// Boot an in-process LFM3 sidecar engine BEFORE the primary model loads so
@@ -1031,6 +1080,16 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
             crate::shared::memory_report::release_load_staging(&library)?;
             engine.enable_graphs(&graph_policy)?;
             engine.prewarm_graphs(decode_rows)?;
+            // `RankPrograms::load` binds all 15 CuTe AOT modules during
+            // `RuntimeInventory::measure`, and `prewarm_graphs` runs Pass 0
+            // (a 1-token dummy eager step + drain) when decode graphs and
+            // `GRAPH_PREWARM` are both enabled. When either is disabled, run
+            // `warm_eager_step()` explicitly before readiness so first-launch
+            // modules, logit-widen paths, and library workspaces settle before
+            // the primary model sizes KV and begins live serving.
+            if !engine.graphs_enabled() || !crate::shared::decode_graph::prewarm_enabled() {
+                engine.warm_eager_step()?;
+            }
 
             let sidecar_graph_resident = crate::shared::decode_graph::device::snapshots_for_namespace("sidecar/lfm3")
                 .into_iter()
@@ -1059,51 +1118,59 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                 crate::shared::memory_report::reconcile::record_sidecar_owners(accounting)?;
             let mut telemetry_slot = Some(telemetry_guard);
 
-            let backend = Runtime::new(
+            let backend = std::mem::ManuallyDrop::new(Runtime::new(
                 engine,
                 decode_rows,
                 admitted.served_context,
                 admitted.host,
                 crate::shared::prefill_packing::PackingMode::Unrestricted,
-            )?;
+            )?);
             let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, lanes);
             let length = DraftLength::default();
             let served_context = admitted.served_context;
-            let schedule_result = scheduler::schedule(
-                &backend,
-                &boot.snapshot,
-                &mut receiver,
-                &worker_stats,
-                lanes,
-                scheduler::Drafts::None,
-                length,
-                eos,
-                DecodeShareArgs { decode_share: 0.2 },
-                &prefix_args,
-                LoopAbortArgs::default().config(),
-                SelectPlacement::Device,
-                &mut media,
-                None,
-                || {
-                    backend.engine.drain()?;
-                    if let Some(send) = ready.take() {
-                        let guard = telemetry_slot
-                            .take()
-                            .context("sidecar telemetry guard already moved")?;
-                        let _ = send.send(Ok((served_context, guard)));
-                    }
-                    Ok(())
-                },
+            let sidecar_turn = boot.gpu_turn.clone();
+            let schedule_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scheduler::schedule_sidecar(
+                    &*backend,
+                    &boot.snapshot,
+                    &mut receiver,
+                    &worker_stats,
+                    lanes,
+                    scheduler::Drafts::None,
+                    length,
+                    eos,
+                    DecodeShareArgs { decode_share: 0.2 },
+                    &prefix_args,
+                    LoopAbortArgs::default().config(),
+                    SelectPlacement::Device,
+                    &mut media,
+                    None,
+                    sidecar_turn,
+                    || {
+                        backend.engine.drain()?;
+                        if let Some(send) = ready.take() {
+                            let guard = telemetry_slot
+                                .take()
+                                .context("sidecar telemetry guard already moved")?;
+                            let _ = send.send(Ok((served_context, guard)));
+                        }
+                        Ok(())
+                    },
+                )
+            }))
+            .unwrap_or_else(|_| {
+                worker_health.record_failure("LFM3 sidecar scheduler panicked");
+                Err(anyhow::anyhow!("LFM3 sidecar scheduler panicked"))
+            });
+            // Quarantine LFM3 GPU storage on ANY runtime fault, panic, or failed
+            // drain so destructors never invoke cudaFree/device syncs while the
+            // primary model continues serving on the shared CUDA context.
+            retire_sidecar_backend(
+                backend,
+                worker_drain_faulted.load(std::sync::atomic::Ordering::Acquire),
+                schedule_result.is_ok(),
+                boot.gpu_turn.as_deref(),
             );
-            // If a graph storage drain failed under FaultEngine, quarantine the
-            // sidecar's GPU buffers rather than freeing unproved pointers while
-            // the primary model continues serving on the shared CUDA context.
-            if worker_drain_faulted.load(std::sync::atomic::Ordering::Acquire) {
-                tracing::error!(
-                    "quarantining LFM3 sidecar GPU storage after failed drain to protect shared CUDA context"
-                );
-                std::mem::forget(backend);
-            }
             schedule_result
         })();
         crate::shared::serve::forward_initialization(
@@ -1479,6 +1546,20 @@ mod tests {
         assert_eq!(spec.max_sequences, 8);
         assert_eq!(spec.prefill_rows, None, "sidecar runs unthrottled by default");
         assert_eq!(spec.aliases, vec!["lfm3", "claude-haiku-*"]);
+        assert!(spec.gpu_turn.is_none(), "1-GPU sidecar defaults to no GpuTurn");
+
+        let shared_turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let paired_spec = spec.clone().with_gpu_turn(Some(Arc::clone(&shared_turn)));
+        assert!(
+            Arc::ptr_eq(paired_spec.gpu_turn.as_ref().unwrap(), &shared_turn),
+            "InProcessSidecarSpec must carry shared Arc<GpuTurn> intact"
+        );
+        let cloned_paired = paired_spec.clone();
+        assert!(Arc::ptr_eq(
+            cloned_paired.gpu_turn.as_ref().unwrap(),
+            &shared_turn
+        ));
+        paired_spec.validate_cpu()?;
 
         let (formats, prefill, decode_rows, max_context) = spec.validate_cpu()?;
         assert_eq!(formats, KvFormats::default());
@@ -1502,5 +1583,77 @@ mod tests {
         bad_dev.device = -1;
         assert!(bad_dev.validate_cpu().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn sidecar_backend_quarantines_on_any_runtime_fault_and_takes_turn_on_clean_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Any schedule error quarantines storage even when drain_faulted is false.
+        let err_drops = Arc::new(AtomicUsize::new(0));
+        assert!(!retire_sidecar_backend(
+            std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&err_drops))),
+            false,
+            false,
+            None,
+        ));
+        assert_eq!(err_drops.load(Ordering::SeqCst), 0);
+
+        // 2. Drain fault quarantines storage even when schedule_ok is true.
+        let drain_drops = Arc::new(AtomicUsize::new(0));
+        assert!(!retire_sidecar_backend(
+            std::mem::ManuallyDrop::new(DropCounter(Arc::clone(&drain_drops))),
+            true,
+            true,
+            None,
+        ));
+        assert_eq!(drain_drops.load(Ordering::SeqCst), 0);
+
+        // 3. Clean exit without drain fault drops cleanly while respecting GpuTurn.
+        let turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let scheduler = turn.scheduler().unwrap();
+        let clean_drops = Arc::new(AtomicUsize::new(0));
+        let handle = {
+            let turn = Arc::clone(&turn);
+            let drops = Arc::clone(&clean_drops);
+            std::thread::spawn(move || {
+                assert!(retire_sidecar_backend(
+                    std::mem::ManuallyDrop::new(DropCounter(drops)),
+                    false,
+                    true,
+                    Some(&turn),
+                ));
+            })
+        };
+        while !turn.has_waiters() {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            clean_drops.load(Ordering::SeqCst),
+            0,
+            "clean teardown must wait for paired primary SchedulerTurn::offer"
+        );
+        scheduler.offer().unwrap();
+        handle.join().unwrap();
+        assert_eq!(clean_drops.load(Ordering::SeqCst), 1);
+
+        // 4. Verify spawn_in_process_sidecar wires warm_eager_step and schedule_sidecar.
+        let src = include_str!("serve.rs");
+        let spawn = src
+            .split_once("pub async fn spawn_in_process_sidecar")
+            .unwrap()
+            .1
+            .split_once("#[cfg(test)]")
+            .unwrap()
+            .0;
+        assert!(spawn.contains("engine.warm_eager_step()?"));
+        assert!(spawn.contains("scheduler::schedule_sidecar("));
+        assert!(spawn.contains("retire_sidecar_backend("));
     }
 }
