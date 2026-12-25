@@ -263,6 +263,176 @@ struct ElasticCounters {
     page_table_checks_passed: u64,
     page_table_violations: u64,
     cold_prefix_evictions_for_wake: u64,
+    last_wake_ms: Option<f64>,
+}
+
+/// Handle a single `SidecarWakeEvent::WakeRequest` on the primary scheduler thread:
+/// - Skips lending completely if the caller already timed out and dropped `reply`.
+/// - Tracks whether the slot started `Cold` so if `reply.send(...)` fails after `begin_wake`
+///   granted a new `Waking` generation, the newly granted generation is immediately rolled back
+///   (and slabs reclaimed cleanly) without stranding slabs or disturbing an already-`Resident` slot.
+#[allow(clippy::too_many_arguments)]
+fn handle_wake_request_with<C, D, F, WithPool, SyncFn, EvictFn, BeforeSendFn>(
+    ctx: &mut C,
+    coord: &mut ElasticVmmCoordinator<D, F>,
+    counters: &mut ElasticCounters,
+    slot_id: u32,
+    reply: tokio::sync::oneshot::Sender<std::result::Result<u64, SidecarWakeError>>,
+    has_pending_captures: bool,
+    now: Instant,
+    mut with_pool: WithPool,
+    mut sync_primary: SyncFn,
+    mut evict_one_cold_prefix: EvictFn,
+    before_send: BeforeSendFn,
+) -> Result<bool>
+where
+    D: cuteafd_ffi::elastic_vmm::ElasticVmmDriver,
+    F: crate::shared::elastic_vmm::SidecarStreamFence,
+    WithPool: FnMut(
+        &mut C,
+        &mut dyn FnMut(&mut cuteafd_engine::prefix::RefPagePool),
+    ),
+    SyncFn: FnMut(&mut C) -> Result<()>,
+    EvictFn: FnMut(&mut C) -> Result<bool>,
+    BeforeSendFn: FnOnce(),
+{
+    if reply.is_closed() {
+        counters.timeouts_total += 1;
+        tracing::debug!(slot_id, "dropping cancelled elastic sidecar WakeRequest before lending");
+        return Ok(false);
+    }
+    if has_pending_captures {
+        let _ = reply.send(Err(SidecarWakeError::Preempted { slot_id }));
+        return Ok(true);
+    }
+    if let Err(err) = sync_primary(ctx) {
+        tracing::error!(slot_id, %err, "primary stream fence failed before elastic lend");
+        counters.faults_total += 1;
+        let _ = reply.send(Err(SidecarWakeError::Faulted {
+            slot_id,
+            reason: err.to_string(),
+        }));
+        return Ok(true);
+    }
+
+    let was_cold = matches!(coord.sidecar_state(slot_id), Some(SidecarSlotState::Cold));
+    let wake_result = loop {
+        if reply.is_closed() {
+            counters.timeouts_total += 1;
+            tracing::debug!(
+                slot_id,
+                "dropping cancelled elastic sidecar WakeRequest during cold-prefix eviction"
+            );
+            return Ok(true);
+        }
+        let mut attempt = None;
+        with_pool(ctx, &mut |pool| {
+            attempt = Some(coord.begin_wake(slot_id, pool, now));
+        });
+        match attempt.expect("with_pool must invoke callback") {
+            Ok(gen) => {
+                if was_cold {
+                    counters.wakes_total += 1;
+                }
+                break Ok(gen);
+            }
+            Err(CoordinatorError::Wake(SidecarWakeError::InsufficientRoom { .. })) => {
+                match evict_one_cold_prefix(ctx) {
+                    Ok(true) => {
+                        counters.cold_prefix_evictions_for_wake += 1;
+                        if let Err(err) = sync_primary(ctx) {
+                            break Err(SidecarWakeError::Faulted {
+                                slot_id,
+                                reason: err.to_string(),
+                            });
+                        }
+                        continue;
+                    }
+                    Ok(false) => break Err(SidecarWakeError::InsufficientRoom { slot_id }),
+                    Err(err) => {
+                        break Err(SidecarWakeError::Faulted {
+                            slot_id,
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            }
+            Err(CoordinatorError::PrimaryFailStop(msg)) => {
+                counters.faults_total += 1;
+                let _ = reply.send(Err(SidecarWakeError::Faulted {
+                    slot_id,
+                    reason: msg.clone(),
+                }));
+                bail!("FATAL elastic VMM primary fail-stop: {msg}");
+            }
+            Err(CoordinatorError::Wake(wake_err)) => {
+                if matches!(wake_err, SidecarWakeError::Faulted { .. }) {
+                    counters.faults_total += 1;
+                }
+                break Err(wake_err);
+            }
+            Err(err) => {
+                counters.faults_total += 1;
+                break Err(SidecarWakeError::Faulted {
+                    slot_id,
+                    reason: err.to_string(),
+                });
+            }
+        }
+    };
+
+    before_send();
+    if let Err(undelivered) = reply.send(wake_result) {
+        counters.timeouts_total += 1;
+        if let Ok(gen) = undelivered {
+            if was_cold {
+                tracing::warn!(
+                    slot_id,
+                    generation = gen,
+                    "elastic sidecar dropped WakeRequest receiver before grant delivery; rolling back Waking generation"
+                );
+                let mut rb = None;
+                with_pool(ctx, &mut |pool| {
+                    rb = Some(coord.complete_wake(
+                        slot_id,
+                        gen,
+                        Err("wake reply receiver dropped before grant delivery".into()),
+                        pool,
+                        now,
+                    ));
+                });
+                match rb.expect("with_pool must invoke rollback callback") {
+                    Ok(WakeCompletionDisposition::UploadFailedReclaimed { .. }) => {
+                        counters.evicts_total += 1;
+                    }
+                    Ok(WakeCompletionDisposition::UploadFailedQuarantined { reason }) => {
+                        counters.faults_total += 1;
+                        tracing::error!(
+                            slot_id,
+                            generation = gen,
+                            %reason,
+                            "abandoned wake rollback faulted; slabs quarantined"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(CoordinatorError::PrimaryFailStop(msg)) => {
+                        counters.faults_total += 1;
+                        bail!("FATAL elastic VMM primary fail-stop during abandoned wake rollback: {msg}");
+                    }
+                    Err(err) => {
+                        counters.faults_total += 1;
+                        tracing::error!(
+                            slot_id,
+                            generation = gen,
+                            %err,
+                            "abandoned wake rollback error"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Primary engine-owned elastic VMM state on `Qwen4Engine<'a>`.
@@ -625,91 +795,41 @@ impl<'a> Qwen4ElasticVmmState<'a> {
         for event in events {
             match event {
                 SidecarWakeEvent::WakeRequest { slot_id, reply } => {
-                    changed = true;
-                    // Complete primary stream fence BEFORE lending slabs:
-                    // (a) PrefixCopies::drain() (compute + prefix copy streams),
-                    // (b) HostCopyEngine::synchronize(Store | Restore).
-                    if cache.has_pending_captures() {
-                        let _ = reply.send(Err(SidecarWakeError::Preempted { slot_id }));
-                        continue;
-                    }
-                    if let Err(err) = Self::sync_all_primary_streams(cache, family) {
-                        tracing::error!(slot_id, %err, "primary stream fence failed before elastic lend");
-                        self.counters.borrow_mut().faults_total += 1;
-                        let _ = reply.send(Err(SidecarWakeError::Faulted {
-                            slot_id,
-                            reason: err.to_string(),
-                        }));
-                        continue;
-                    }
                     let min_retained_pages = ((cache.pool().capacity() as f64)
                         * self.config.prefix_floor)
                         .ceil() as usize;
-                    let wake_result = loop {
-                        let attempt = cache.with_pool_and_reclaimer(|pool, _| {
-                            self.coordinator.borrow_mut().begin_wake(slot_id, pool, now)
-                        });
-                        match attempt {
-                            Ok(gen) => {
-                                self.counters.borrow_mut().wakes_total += 1;
-                                break Ok(gen);
-                            }
-                            Err(CoordinatorError::Wake(SidecarWakeError::InsufficientRoom {
-                                ..
-                            })) => {
-                                // Evict cold prefix entries above SIDECAR_PREFIX_FLOOR to free
-                                // contiguous 16 MiB slab groups for the waking sidecar.
-                                match cache
-                                    .evict_one_cold_prefix_for_elastic(family, min_retained_pages)
-                                {
-                                    Ok(true) => {
-                                        self.counters.borrow_mut().cold_prefix_evictions_for_wake +=
-                                            1;
-                                        if let Err(err) = Self::sync_all_primary_streams(cache, family)
-                                        {
-                                            break Err(SidecarWakeError::Faulted {
-                                                slot_id,
-                                                reason: err.to_string(),
-                                            });
-                                        }
-                                        continue;
-                                    }
-                                    Ok(false) => {
-                                        break Err(SidecarWakeError::InsufficientRoom { slot_id });
-                                    }
-                                    Err(err) => {
-                                        break Err(SidecarWakeError::Faulted {
-                                            slot_id,
-                                            reason: err.to_string(),
-                                        });
-                                    }
-                                }
-                            }
-                            Err(CoordinatorError::PrimaryFailStop(msg)) => {
-                                self.counters.borrow_mut().faults_total += 1;
-                                let _ = reply.send(Err(SidecarWakeError::Faulted {
-                                    slot_id,
-                                    reason: msg.clone(),
-                                }));
-                                self.sync_sidecar_accounting_and_stats();
-                                bail!("FATAL elastic VMM primary fail-stop: {msg}");
-                            }
-                            Err(CoordinatorError::Wake(wake_err)) => {
-                                if matches!(wake_err, SidecarWakeError::Faulted { .. }) {
-                                    self.counters.borrow_mut().faults_total += 1;
-                                }
-                                break Err(wake_err);
-                            }
-                            Err(err) => {
-                                self.counters.borrow_mut().faults_total += 1;
-                                break Err(SidecarWakeError::Faulted {
-                                    slot_id,
-                                    reason: err.to_string(),
-                                });
+                    let has_pending = cache.has_pending_captures();
+                    let res = {
+                        let mut coord = self.coordinator.borrow_mut();
+                        let mut counters = self.counters.borrow_mut();
+                        handle_wake_request_with(
+                            cache,
+                            &mut *coord,
+                            &mut counters,
+                            slot_id,
+                            reply,
+                            has_pending,
+                            now,
+                            |c, f| c.with_pool_and_reclaimer(|pool, _| f(pool)),
+                            |c| Self::sync_all_primary_streams(c, family),
+                            |c| {
+                                c.evict_one_cold_prefix_for_elastic(family, min_retained_pages)
+                                    .map_err(|e| anyhow::anyhow!("{e}"))
+                            },
+                            || {},
+                        )
+                    };
+                    match res {
+                        Ok(did_change) => {
+                            if did_change {
+                                changed = true;
                             }
                         }
-                    };
-                    let _ = reply.send(wake_result);
+                        Err(err) => {
+                            self.sync_sidecar_accounting_and_stats();
+                            return Err(err);
+                        }
+                    }
                 }
                 SidecarWakeEvent::UploadComplete {
                     slot_id,
@@ -717,6 +837,14 @@ impl<'a> Qwen4ElasticVmmState<'a> {
                     outcome,
                 } => {
                     changed = true;
+                    let waking_started = match self.coordinator.borrow().sidecar_state(slot_id) {
+                        Some(SidecarSlotState::Waking {
+                            generation: g,
+                            started_at,
+                            ..
+                        }) if *g == generation => Some(*started_at),
+                        _ => None,
+                    };
                     let res = cache.with_pool_and_reclaimer(|pool, _| {
                         self.coordinator
                             .borrow_mut()
@@ -724,6 +852,12 @@ impl<'a> Qwen4ElasticVmmState<'a> {
                     });
                     match res {
                         Ok(WakeCompletionDisposition::PromotedResident { generation }) => {
+                            if let Some(started_at) = waking_started {
+                                let wake_ms =
+                                    now.saturating_duration_since(started_at).as_secs_f64()
+                                        * 1000.0;
+                                self.counters.borrow_mut().last_wake_ms = Some(wake_ms);
+                            }
                             tracing::info!(slot_id, generation, "elastic sidecar promoted Resident");
                         }
                         Ok(WakeCompletionDisposition::StaleIgnored { expected, got }) => {
@@ -948,6 +1082,7 @@ impl<'a> Qwen4ElasticVmmState<'a> {
                 "cold_prefix_evictions_for_wake": counters.cold_prefix_evictions_for_wake,
                 "page_table_checks_passed": counters.page_table_checks_passed,
                 "page_table_violations": counters.page_table_violations,
+                "last_wake_ms": counters.last_wake_ms,
             },
             "host_mirrors": crate::shared::memory_report::reconcile::sidecar_host_mirrors_snapshot(),
             "slots": slots,
@@ -1067,6 +1202,159 @@ mod tests {
         assert_eq!(default_hooks.assert_page_table, cfg!(debug_assertions));
         // Ensure `ELASTIC_VMM=off` default config disables elastic VMM completely.
         assert!(!ElasticVmmConfig::default().enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_wake_receiver_skips_pre_lend_and_rolls_back_newly_granted_waking_generation() -> Result<()> {
+        use crate::shared::elastic_vmm::{
+            ImmediateFence, SidecarPriority, SidecarSlotSpec,
+        };
+        use cuteafd_engine::elastic::MIN_SLAB_BYTES;
+        use cuteafd_ffi::elastic_vmm::{MockVmmBackend, SteppedElasticVmmPool};
+
+        let slab_bytes = MIN_SLAB_BYTES;
+        let plane_slabs = vec![4usize; 2];
+        let backend = MockVmmBackend::new(&plane_slabs, slab_bytes);
+        let driver =
+            SteppedElasticVmmPool::new(backend, 0, &plane_slabs, slab_bytes, std::ptr::null_mut())?;
+        let page_bytes = 65_536;
+        let total_pages = (4 * slab_bytes) / page_bytes;
+        let slab_map = SlabMap::new(
+            &[page_bytes; 2],
+            &[4 * slab_bytes; 2],
+            slab_bytes,
+            total_pages,
+            1,
+        )?;
+        let mut pool = cuteafd_engine::prefix::RefPagePool::with_reserved(total_pages, 64, 1);
+        let initial_free = pool.free();
+        let cfg = ElasticVmmConfig {
+            enabled: true,
+            prefix_floor: 0.10,
+            ..Default::default()
+        };
+        let mut coord = ElasticVmmCoordinator::new(cfg, driver, slab_map, ImmediateFence);
+        let slot_bytes = 2 * slab_bytes;
+        let _gate = coord.register_sidecar(SidecarSlotSpec {
+            slot_id: 0,
+            sidecar_id: "lfm3".into(),
+            priority: SidecarPriority::ActiveLlm,
+            slot_bytes,
+            active_weights_bytes: (slot_bytes / 2) as u64,
+            active_kv_bytes: (slot_bytes / 4) as u64,
+            active_workspace_bytes: (slot_bytes / 8) as u64,
+            static_graph_and_const_bytes: 128 << 20,
+            graphs_bytes: 122 << 20,
+            graphs_resident_bytes: Some((122 << 20, 122 << 20)),
+            graph_namespace: None,
+            host_weights_mirror_bytes: 1792 << 20,
+            pool_tokens: 131_072,
+            served_context: 131_072,
+        })?;
+        let mut counters = ElasticCounters::default();
+        let now = Instant::now();
+
+        // 1. Pre-lend cancellation: receiver already dropped before coordinator runs -> 0 slabs lent!
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        drop(rx1);
+        let changed = handle_wake_request_with(
+            &mut pool,
+            &mut coord,
+            &mut counters,
+            0,
+            tx1,
+            false,
+            now,
+            |p, f| f(p),
+            |_| Ok(()),
+            |_| Ok(false),
+            || {},
+        )?;
+        assert!(!changed);
+        assert_eq!(coord.sidecar_state(0), Some(&SidecarSlotState::Cold));
+        assert_eq!(coord.slab_map().lent_bytes_for_sidecar(0), 0);
+        assert_eq!(pool.free(), initial_free);
+        assert_eq!(counters.wakes_total, 0);
+        assert_eq!(counters.timeouts_total, 1);
+
+        // 2. Post-lend delivery failure: receiver drops AFTER `begin_wake` granted Waking gen,
+        //    right before `reply.send` -> coordinator MUST immediately roll back to Cold with 0 lent slabs!
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let mut rx2_opt = Some(rx2);
+        let changed = handle_wake_request_with(
+            &mut pool,
+            &mut coord,
+            &mut counters,
+            0,
+            tx2,
+            false,
+            now,
+            |p, f| f(p),
+            |_| Ok(()),
+            |_| Ok(false),
+            || {
+                // Simulate LFM3 timing out and dropping its receiver concurrently while `begin_wake` ran!
+                drop(rx2_opt.take());
+            },
+        )?;
+        assert!(changed);
+        assert_eq!(
+            coord.sidecar_state(0),
+            Some(&SidecarSlotState::Cold),
+            "abandoned Waking generation must be rolled back immediately to Cold"
+        );
+        assert_eq!(coord.slab_map().lent_bytes_for_sidecar(0), 0);
+        assert_eq!(pool.free(), initial_free);
+        assert_eq!(counters.wakes_total, 1);
+        assert_eq!(counters.evicts_total, 1);
+        assert_eq!(counters.timeouts_total, 2);
+        assert!(coord.residency_generation(0).unwrap() >= 2);
+
+        // 3. Duplicate WakeRequest on an already-Resident slot whose receiver drops MUST NOT evict it!
+        let (tx3, rx3) = tokio::sync::oneshot::channel();
+        handle_wake_request_with(
+            &mut pool,
+            &mut coord,
+            &mut counters,
+            0,
+            tx3,
+            false,
+            now,
+            |p, f| f(p),
+            |_| Ok(()),
+            |_| Ok(false),
+            || {},
+        )?;
+        let gen3 = rx3.blocking_recv().unwrap().unwrap();
+        coord.complete_wake(0, gen3, Ok(()), &mut pool, now)?;
+        assert!(matches!(
+            coord.sidecar_state(0),
+            Some(SidecarSlotState::Resident { .. })
+        ));
+
+        let (tx4, rx4) = tokio::sync::oneshot::channel();
+        let mut rx4_opt = Some(rx4);
+        handle_wake_request_with(
+            &mut pool,
+            &mut coord,
+            &mut counters,
+            0,
+            tx4,
+            false,
+            now,
+            |p, f| f(p),
+            |_| Ok(()),
+            |_| Ok(false),
+            || {
+                drop(rx4_opt.take());
+            },
+        )?;
+        assert!(
+            matches!(coord.sidecar_state(0), Some(SidecarSlotState::Resident { .. })),
+            "dropping a duplicate wake receiver on an already-Resident slot must not evict it"
+        );
+        assert_eq!(coord.slab_map().lent_bytes_for_sidecar(0), slot_bytes as u64);
         Ok(())
     }
 }

@@ -478,19 +478,57 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         family: &F,
         min_retained_pages: usize,
     ) -> Result<bool, PrefixError> {
-        let retained_pages: std::collections::BTreeSet<u32> = self
-            .entries
-            .values()
-            .flat_map(|e| e.pages.iter().chain(e.mark_pages()).copied())
-            .collect();
-        if retained_pages.len() <= min_retained_pages {
+        let mut retained_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for entry in self.entries.values() {
+            let mut seen = std::collections::BTreeSet::new();
+            for &page in entry.pages.iter().chain(entry.mark_pages()) {
+                if seen.insert(page) {
+                    *retained_counts.entry(page).or_default() += 1;
+                }
+            }
+        }
+        let total_retained = retained_counts.len();
+        if total_retained <= min_retained_pages {
             return Ok(false);
         }
+        let max_drop = total_retained - min_retained_pages;
         let frees = family.eviction() == Eviction::FreesPages;
-        let victim = self
-            .filtered_victim(None, frees, true)
-            .or_else(|| if frees { self.freeing_victim(None) } else { self.victim(None) });
-        let Some(id) = victim else {
+        let freeable: Option<std::collections::BTreeSet<u32>> =
+            frees.then(|| self.snapshot_only_pages().collect());
+
+        let exclusive_retained_pages = |entry: &Entry<M>| -> usize {
+            let mut seen = std::collections::BTreeSet::new();
+            entry
+                .pages
+                .iter()
+                .chain(entry.mark_pages())
+                .filter(|&&page| {
+                    seen.insert(page) && retained_counts.get(&page).copied().unwrap_or(0) == 1
+                })
+                .count()
+        };
+
+        let pick = |host_mirrored_only: bool| -> Option<EntryId> {
+            victim(
+                self.entries
+                    .iter()
+                    .filter(|(_, entry)| {
+                        (!host_mirrored_only || self.entry_is_host_mirrored(entry))
+                            && freeable.as_ref().is_none_or(|set| {
+                                entry
+                                    .pages
+                                    .iter()
+                                    .chain(entry.mark_pages())
+                                    .any(|p| set.contains(p))
+                            })
+                            && exclusive_retained_pages(entry) <= max_drop
+                    })
+                    .map(|(&id, entry)| (id, entry.kind, entry.last_use)),
+            )
+        };
+
+        let victim_id = pick(true).or_else(|| pick(false));
+        let Some(id) = victim_id else {
             return Ok(false);
         };
         self.evict(family, id)?;

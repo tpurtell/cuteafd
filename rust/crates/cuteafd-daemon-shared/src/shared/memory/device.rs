@@ -178,7 +178,14 @@ impl<'a> Allocation<'a> {
     /// Borrow an externally owned device buffer (e.g., a CUDA Driver VMM elastic plane or
     /// pre-reserved `sidecar_va` arena owned by `NativeElasticVmmPool`). `Allocation::view`
     /// works identically, and `Drop` does NOT invoke `cudaFree`.
-    pub fn borrowed_external(device: Device<'a>, buffer: CuteafdDeviceBuffer) -> Result<Self> {
+    ///
+    /// # Safety
+    /// - The external VMM reservation / backing for `buffer` MUST outlive this `Allocation`
+    ///   and every `Rc<Allocation>` view derived from it.
+    /// - Every GPU access through this `Allocation` or its derived views MUST occur only while
+    ///   the accessed virtual address range is mapped on `device`, and all in-flight GPU work
+    ///   touching that range MUST be fenced/drained before the external owner unmaps or releases it.
+    pub unsafe fn borrowed_external(device: Device<'a>, buffer: CuteafdDeviceBuffer) -> Result<Self> {
         ensure!(
             buffer.device_id == device.id && !buffer.ptr.is_null() && buffer.bytes > 0,
             "external device allocation buffer is null, empty, or on wrong device (expected {}, got {})",

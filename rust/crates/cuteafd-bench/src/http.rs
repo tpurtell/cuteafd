@@ -49,6 +49,16 @@ impl Drop for ColdProbeGuard {
 /// into one-shot in-process cold probes so concurrent external sweeps stay cold
 /// on the ordinary streaming path.
 pub async fn lockout(State(bench): State<Arc<Bench>>, mut request: Request, next: Next) -> Response {
+    if request
+        .headers()
+        .get(BENCH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| bench.accepts_internal(t))
+    {
+        request
+            .extensions_mut()
+            .insert(cuteafd_api::sidecar::InternalBenchAuthorized);
+    }
     if inference(request.method(), request.headers(), request.uri().path()) {
         // The run's own requests carry its token; tools it runs as subprocesses
         // (tool-eval-bench) pass it as their API key.

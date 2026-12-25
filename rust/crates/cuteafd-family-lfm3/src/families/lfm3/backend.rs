@@ -286,6 +286,9 @@ impl<'a> ElasticLfm3Controller<'a> {
         engine: &Engine<'a>,
         cache: &mut PrefixCache<HostCopyEngine<'a>>,
     ) -> std::result::Result<(), String> {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return Err("LFM3 elastic sidecar shutting down".into());
+        }
         match self.launch_gate.phase() {
             GatePhase::Resident => return Ok(()),
             GatePhase::Faulted => {
@@ -303,24 +306,16 @@ impl<'a> ElasticLfm3Controller<'a> {
             .wake_tx
             .request_wake(self.slot_id)
             .map_err(|e| format!("LFM3 elastic sidecar wake request failed: {e}"))?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(format!(
-                "LFM3 elastic sidecar stage wake timed out after {} ms",
-                self.config.stage_timeout_ms
-            ));
-        }
-        let gen = self
-            .wait_rt
-            .block_on(async { tokio::time::timeout(remaining, reply_rx).await })
-            .map_err(|_| {
-                format!(
-                    "LFM3 elastic sidecar stage wake timed out after {} ms",
-                    self.config.stage_timeout_ms
-                )
-            })?
-            .map_err(|_| "LFM3 elastic sidecar wake reply dropped".to_string())?
-            .map_err(|e| format!("LFM3 elastic sidecar wake refused: {e}"))?;
+        let gen = await_wake_grant_bounded(
+            &self.wait_rt,
+            &self.wake_tx,
+            self.slot_id,
+            reply_rx,
+            deadline,
+            self.config.stage_timeout_ms,
+            &self.stop_flag,
+            &self.stop_notify,
+        )?;
 
         if self.launch_gate.phase() == GatePhase::Resident
             && self.launch_gate.generation() == gen
@@ -329,7 +324,7 @@ impl<'a> ElasticLfm3Controller<'a> {
         }
 
         // Perform 32 MiB chunked H2D upload + persistent constant/RoPE reinit + KV zeroing
-        // strictly under generation-bound `LaunchGate(Waking)` guards!
+        // strictly under generation-bound `LaunchGate(Waking)` guards with deadline + stop checks!
         let library = engine.ranks[0].stream.device.library;
         let device_id = engine.ranks[0].stream.device.id;
         let stage_res: Result<()> = (|| {
@@ -341,8 +336,27 @@ impl<'a> ElasticLfm3Controller<'a> {
                 &self.launch_gate,
                 gen,
                 ELASTIC_H2D_CHUNK_BYTES,
+                deadline,
+                &self.stop_flag,
             )?;
-            self.h2d_stream.drain()?;
+            wait_stream_bounded(
+                library,
+                device_id,
+                self.h2d_stream.raw,
+                deadline,
+                &self.stop_flag,
+                "LFM3 H2D weight upload",
+            )?;
+
+            if self.stop_flag.load(Ordering::Acquire) {
+                bail!("LFM3 elastic staging aborted by sidecar shutdown before persistent reinit");
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "LFM3 elastic staging timed out after {} ms before persistent reinit",
+                    self.config.stage_timeout_ms
+                );
+            }
 
             // Reinitialize workspace constants (`ids`, `probabilities`), RoPE tables, and zero KV.
             {
@@ -356,6 +370,15 @@ impl<'a> ElasticLfm3Controller<'a> {
             // One-time decode graph prewarm on wake #1 ONLY (invariant sidecar_va -> 0 recaptures
             // across all subsequent wakes #2..#N!), followed by re-zeroing KV/conv/SWA scratch.
             if self.decode_graphs && !self.graphs_prewarmed.get() {
+                if self.stop_flag.load(Ordering::Acquire) {
+                    bail!("LFM3 elastic staging aborted by sidecar shutdown before graph prewarm");
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "LFM3 elastic staging timed out after {} ms before graph prewarm",
+                        self.config.stage_timeout_ms
+                    );
+                }
                 {
                     let _guard = self
                         .launch_gate
@@ -367,7 +390,14 @@ impl<'a> ElasticLfm3Controller<'a> {
                 self.graphs_prewarmed.set(true);
             }
 
-            engine.ranks[0].stream.drain()?;
+            wait_stream_bounded(
+                library,
+                device_id,
+                engine.ranks[0].stream.raw,
+                deadline,
+                &self.stop_flag,
+                "LFM3 compute staging",
+            )?;
             Ok(())
         })();
 
@@ -399,6 +429,9 @@ impl<'a> ElasticLfm3Controller<'a> {
             if cur_gen > gen {
                 return Err("LFM3 elastic sidecar wake preempted by urgent primary KV pressure".into());
             }
+            if self.stop_flag.load(Ordering::Acquire) {
+                return Err("LFM3 elastic sidecar shutting down during wake promotion".into());
+            }
             if Instant::now() >= deadline {
                 return Err(format!(
                     "LFM3 elastic sidecar promotion timed out after {} ms",
@@ -414,6 +447,217 @@ impl<'a> ElasticLfm3Controller<'a> {
         self.launch_gate
             .try_enter(gen, LaunchKind::Inference)
             .map_err(|e| format!("LFM3 elastic sidecar evicted or unavailable: {e}"))
+    }
+}
+
+trait StreamWaitOps {
+    fn get_device(&mut self) -> Result<i32>;
+    fn set_device(&mut self, device_id: i32) -> Result<()>;
+    fn event_create_ordering(&mut self) -> Result<*mut std::ffi::c_void>;
+    unsafe fn event_record(
+        &mut self,
+        event: *mut std::ffi::c_void,
+        stream: *mut std::ffi::c_void,
+    ) -> Result<()>;
+    unsafe fn event_query(&mut self, event: *mut std::ffi::c_void) -> Result<bool>;
+    unsafe fn event_destroy(&mut self, event: *mut std::ffi::c_void) -> Result<()>;
+}
+
+impl StreamWaitOps for &NativeLibrary {
+    fn get_device(&mut self) -> Result<i32> {
+        self.cuda_get_device()
+    }
+    fn set_device(&mut self, device_id: i32) -> Result<()> {
+        self.cuda_set_device(device_id)
+    }
+    fn event_create_ordering(&mut self) -> Result<*mut std::ffi::c_void> {
+        self.cuda_event_create_ordering()
+    }
+    unsafe fn event_record(
+        &mut self,
+        event: *mut std::ffi::c_void,
+        stream: *mut std::ffi::c_void,
+    ) -> Result<()> {
+        unsafe { self.cuda_event_record(event, stream) }
+    }
+    unsafe fn event_query(&mut self, event: *mut std::ffi::c_void) -> Result<bool> {
+        unsafe { self.cuda_event_query(event) }
+    }
+    unsafe fn event_destroy(&mut self, event: *mut std::ffi::c_void) -> Result<()> {
+        unsafe { self.cuda_event_destroy(event) }
+    }
+}
+
+/// Deadline- and shutdown-aware CUDA stream completion wait using `cudaEventRecord` +
+/// non-blocking `cudaEventQuery` polling instead of unbounded `cudaStreamSynchronize`.
+///
+/// Always calls `cudaEventDestroy` before returning (CUDA defers release of recorded,
+/// incomplete events non-blockingly). Callers route timeout/stop errors through failed-wake
+/// `UploadComplete(Err)` cleanup so the coordinator fences/quarantines without unmapping
+/// in-flight GPU work.
+fn wait_stream_bounded_with<O: StreamWaitOps>(
+    ops: &mut O,
+    device_id: i32,
+    stream: *mut std::ffi::c_void,
+    deadline: Instant,
+    stop_flag: &AtomicBool,
+    stage: &str,
+) -> Result<()> {
+    if stop_flag.load(Ordering::Acquire) {
+        bail!("{stage} aborted by sidecar shutdown");
+    }
+    if Instant::now() >= deadline {
+        bail!("{stage} timed out before stream fence");
+    }
+    let prev_dev = ops.get_device().ok();
+    ops.set_device(device_id)
+        .with_context(|| format!("cuda_set_device({device_id}) failed for {stage}"))?;
+
+    let outcome = (|| -> Result<()> {
+        let ev = ops
+            .event_create_ordering()
+            .with_context(|| format!("cudaEventCreate failed for {stage}"))?;
+        // SAFETY: `ev` is newly created on `device_id`, `stream` is live on this worker thread.
+        if let Err(err) = unsafe { ops.event_record(ev, stream) } {
+            let _ = unsafe { ops.event_destroy(ev) };
+            return Err(err).with_context(|| format!("cudaEventRecord failed for {stage}"));
+        }
+        let res = loop {
+            // SAFETY: `ev` was recorded on `stream` on `device_id`.
+            match unsafe { ops.event_query(ev) } {
+                Ok(true) => break Ok(()),
+                Ok(false) => {}
+                Err(err) => {
+                    break Err(err).with_context(|| format!("cudaEventQuery failed for {stage}"));
+                }
+            }
+            if stop_flag.load(Ordering::Acquire) {
+                break Err(anyhow::anyhow!("{stage} aborted by sidecar shutdown while awaiting GPU completion"));
+            }
+            if Instant::now() >= deadline {
+                break Err(anyhow::anyhow!("{stage} timed out awaiting GPU completion"));
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        };
+        // SAFETY: `ev` is destroyed exactly once; CUDA defers release if still incomplete.
+        let _ = unsafe { ops.event_destroy(ev) };
+        res
+    })();
+
+    if let Some(prev) = prev_dev {
+        if prev != device_id {
+            let _ = ops.set_device(prev);
+        }
+    }
+    outcome
+}
+
+fn wait_stream_bounded(
+    library: &NativeLibrary,
+    device_id: i32,
+    stream: *mut std::ffi::c_void,
+    deadline: Instant,
+    stop_flag: &AtomicBool,
+    stage: &str,
+) -> Result<()> {
+    let mut ops: &NativeLibrary = library;
+    wait_stream_bounded_with(&mut ops, device_id, stream, deadline, stop_flag, stage)
+}
+
+/// Wait for a wake grant reply up to `deadline` while watching `stop_flag`/`stop_notify`.
+///
+/// If waiting times out or is cancelled by shutdown, explicitly closes `reply_rx` and checks
+/// `reply_rx.try_recv()` for a grant that raced into the channel immediately prior to `close()`;
+/// if one arrived, immediately reports `UploadComplete(Err)` so the coordinator rolls back the
+/// generation instead of stranding slabs in `Waking`.
+fn await_wake_grant_bounded(
+    wait_rt: &tokio::runtime::Runtime,
+    wake_tx: &SidecarWakeSender,
+    slot_id: u32,
+    mut reply_rx: tokio::sync::oneshot::Receiver<
+        std::result::Result<u64, crate::shared::elastic_vmm::SidecarWakeError>,
+    >,
+    deadline: Instant,
+    stage_timeout_ms: u64,
+    stop_flag: &AtomicBool,
+    stop_notify: &tokio::sync::Notify,
+) -> std::result::Result<u64, String> {
+    enum GrantOutcome {
+        Reply(
+            std::result::Result<
+                std::result::Result<u64, crate::shared::elastic_vmm::SidecarWakeError>,
+                tokio::sync::oneshot::error::RecvError,
+            >,
+        ),
+        TimedOut,
+        Stopped,
+    }
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        reply_rx.close();
+        if let Ok(Ok(gen)) = reply_rx.try_recv() {
+            let _ = wake_tx.notify_upload_complete(
+                slot_id,
+                gen,
+                Err(format!(
+                    "LFM3 elastic sidecar stage wake timed out after {stage_timeout_ms} ms before staging"
+                )),
+            );
+        }
+        return Err(format!(
+            "LFM3 elastic sidecar stage wake timed out after {stage_timeout_ms} ms"
+        ));
+    }
+
+    let outcome = wait_rt.block_on(async {
+        let notified = stop_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if stop_flag.load(Ordering::Acquire) {
+            return GrantOutcome::Stopped;
+        }
+        let sleep = tokio::time::sleep(remaining);
+        tokio::pin!(sleep);
+        tokio::select! {
+            res = &mut reply_rx => GrantOutcome::Reply(res),
+            _ = &mut sleep => GrantOutcome::TimedOut,
+            _ = notified => GrantOutcome::Stopped,
+        }
+    });
+
+    match outcome {
+        GrantOutcome::Reply(Ok(Ok(gen))) => Ok(gen),
+        GrantOutcome::Reply(Ok(Err(err))) => {
+            Err(format!("LFM3 elastic sidecar wake refused: {err}"))
+        }
+        GrantOutcome::Reply(Err(_)) => Err("LFM3 elastic sidecar wake reply dropped".to_string()),
+        GrantOutcome::TimedOut => {
+            reply_rx.close();
+            if let Ok(Ok(gen)) = reply_rx.try_recv() {
+                let _ = wake_tx.notify_upload_complete(
+                    slot_id,
+                    gen,
+                    Err(format!(
+                        "LFM3 elastic sidecar stage wake timed out after {stage_timeout_ms} ms before staging"
+                    )),
+                );
+            }
+            Err(format!(
+                "LFM3 elastic sidecar stage wake timed out after {stage_timeout_ms} ms"
+            ))
+        }
+        GrantOutcome::Stopped => {
+            reply_rx.close();
+            if let Ok(Ok(gen)) = reply_rx.try_recv() {
+                let _ = wake_tx.notify_upload_complete(
+                    slot_id,
+                    gen,
+                    Err("LFM3 elastic sidecar shutting down before wake staging".into()),
+                );
+            }
+            Err("LFM3 elastic sidecar shutting down during wake".to_string())
+        }
     }
 }
 
@@ -476,6 +720,18 @@ impl<'a> Runtime<'a> {
     pub fn with_elastic_controller(mut self, controller: ElasticLfm3Controller<'a>) -> Self {
         self.elastic = Some(controller);
         self
+    }
+
+    /// Synchronize/drain the sidecar's compute and H2D CUDA streams before retiring them on
+    /// clean shutdown (must run BEFORE `retire_sidecar_backend` destroys the streams).
+    pub fn drain_elastic_streams(&self) -> Result<()> {
+        for rank in &self.engine.ranks {
+            rank.stream.drain()?;
+        }
+        if let Some(ctrl) = &self.elastic {
+            ctrl.h2d_stream.drain()?;
+        }
+        Ok(())
     }
 
     fn enter_elastic_inference(&self) -> Result<Option<LaunchGuard>> {
@@ -1501,6 +1757,242 @@ mod tests {
             .is_err(),
             "logit_rows exceeding head capacity must fail before unit 0"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wait_stream_bounded_enforces_deadline_and_stop_flag_and_destroys_events() -> Result<()> {
+        use std::collections::BTreeSet;
+
+        struct MockStreamWait {
+            device: i32,
+            next_ev: usize,
+            live_events: BTreeSet<usize>,
+            destroyed_events: Vec<usize>,
+            queries_before_ready: usize,
+            query_calls: usize,
+            query_error: bool,
+        }
+
+        impl MockStreamWait {
+            fn new(queries_before_ready: usize) -> Self {
+                Self {
+                    device: 0,
+                    next_ev: 100,
+                    live_events: BTreeSet::new(),
+                    destroyed_events: Vec::new(),
+                    queries_before_ready,
+                    query_calls: 0,
+                    query_error: false,
+                }
+            }
+        }
+
+        impl StreamWaitOps for MockStreamWait {
+            fn get_device(&mut self) -> Result<i32> {
+                Ok(self.device)
+            }
+            fn set_device(&mut self, device_id: i32) -> Result<()> {
+                self.device = device_id;
+                Ok(())
+            }
+            fn event_create_ordering(&mut self) -> Result<*mut std::ffi::c_void> {
+                let id = self.next_ev;
+                self.next_ev += 1;
+                self.live_events.insert(id);
+                Ok(id as *mut std::ffi::c_void)
+            }
+            unsafe fn event_record(
+                &mut self,
+                event: *mut std::ffi::c_void,
+                _stream: *mut std::ffi::c_void,
+            ) -> Result<()> {
+                assert!(self.live_events.contains(&(event as usize)));
+                Ok(())
+            }
+            unsafe fn event_query(&mut self, event: *mut std::ffi::c_void) -> Result<bool> {
+                assert!(self.live_events.contains(&(event as usize)));
+                self.query_calls += 1;
+                if self.query_error {
+                    bail!("simulated CUDA event query error");
+                }
+                Ok(self.query_calls > self.queries_before_ready)
+            }
+            unsafe fn event_destroy(&mut self, event: *mut std::ffi::c_void) -> Result<()> {
+                let id = event as usize;
+                assert!(self.live_events.remove(&id), "double destroy of event {id}");
+                self.destroyed_events.push(id);
+                Ok(())
+            }
+        }
+
+        let fake_stream = 0x1000usize as *mut std::ffi::c_void;
+        let stop = AtomicBool::new(false);
+
+        // 1. Stream completes before deadline -> Ok(()), event destroyed, device restored.
+        let mut ok_ops = MockStreamWait::new(2);
+        ok_ops.device = 3;
+        wait_stream_bounded_with(
+            &mut ok_ops,
+            1,
+            fake_stream,
+            Instant::now() + Duration::from_secs(1),
+            &stop,
+            "H2D upload",
+        )?;
+        assert!(ok_ops.live_events.is_empty(), "event must be destroyed on completion");
+        assert_eq!(ok_ops.destroyed_events.len(), 1);
+        assert_eq!(ok_ops.device, 3, "previous CUDA device must be restored");
+
+        // 2. Stalled stream exceeds stage deadline -> returns Err promptly, destroys event
+        //    (so caller routes failure through UploadComplete(Err) without unmapping in-flight work!).
+        let mut stalled_ops = MockStreamWait::new(usize::MAX);
+        let started = Instant::now();
+        let err = wait_stream_bounded_with(
+            &mut stalled_ops,
+            0,
+            fake_stream,
+            Instant::now() + Duration::from_millis(15),
+            &stop,
+            "LFM3 compute staging",
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(
+            stalled_ops.live_events.is_empty(),
+            "event must be destroyed even on timeout"
+        );
+        assert_eq!(stalled_ops.destroyed_events.len(), 1);
+
+        // 3. Shutdown stop_flag set while stream is pending -> aborts immediately and destroys event.
+        let stop_arc = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop_arc);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            stop_trigger.store(true, Ordering::Release);
+        });
+        let mut stopped_ops = MockStreamWait::new(usize::MAX);
+        let started = Instant::now();
+        let err = wait_stream_bounded_with(
+            &mut stopped_ops,
+            0,
+            fake_stream,
+            Instant::now() + Duration::from_secs(5),
+            &stop_arc,
+            "LFM3 H2D staging",
+        )
+        .unwrap_err();
+        trigger.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(err.to_string().contains("shutdown"), "{err:#}");
+        assert!(stopped_ops.live_events.is_empty());
+
+        // 4. Query error returns Err and still destroys event.
+        let mut err_ops = MockStreamWait::new(0);
+        err_ops.query_error = true;
+        let err = wait_stream_bounded_with(
+            &mut err_ops,
+            0,
+            fake_stream,
+            Instant::now() + Duration::from_secs(1),
+            &AtomicBool::new(false),
+            "LFM3 compute staging",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cudaEventQuery"), "{err:#}");
+        assert!(err_ops.live_events.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn await_wake_grant_bounded_reports_failed_wake_if_grant_races_with_timeout_or_stop() -> Result<()> {
+        use crate::shared::elastic_vmm::{sidecar_wake_channel, SidecarWakeEvent};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (wake_tx, mut wake_rx) = sidecar_wake_channel();
+        let stop_flag = AtomicBool::new(false);
+        let stop_notify = tokio::sync::Notify::new();
+
+        // Case 1: Grant already arrived in channel right as deadline hits 0 -> close() + try_recv()
+        // MUST emit `UploadComplete(Err)` so coordinator rolls back generation 42 immediately!
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        reply_tx.send(Ok(42)).unwrap();
+        let res = await_wake_grant_bounded(
+            &rt,
+            &wake_tx,
+            7,
+            reply_rx,
+            Instant::now() - Duration::from_millis(1),
+            50,
+            &stop_flag,
+            &stop_notify,
+        );
+        assert!(res.is_err());
+        let events = wake_rx.try_drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SidecarWakeEvent::UploadComplete {
+                slot_id,
+                generation,
+                outcome: Err(msg),
+            } => {
+                assert_eq!((*slot_id, *generation), (7, 42));
+                assert!(msg.contains("timed out"), "{msg}");
+            }
+            other => panic!("expected UploadComplete(Err) rollback, got {other:?}"),
+        }
+
+        // Case 2: Timeout while sender is still alive -> receiver is closed so subsequent
+        // coordinator `reply.send(Ok(gen))` observes `Err(Ok(gen))` and rolls back!
+        let (reply_tx2, reply_rx2) = tokio::sync::oneshot::channel();
+        let res2 = await_wake_grant_bounded(
+            &rt,
+            &wake_tx,
+            7,
+            reply_rx2,
+            Instant::now() + Duration::from_millis(10),
+            10,
+            &stop_flag,
+            &stop_notify,
+        );
+        assert!(res2.is_err());
+        assert!(
+            reply_tx2.is_closed(),
+            "receiver must be closed on timeout so coordinator sees cancellation"
+        );
+        assert!(reply_tx2.send(Ok(43)).is_err());
+
+        // Case 3: Shutdown while awaiting grant -> returns promptly even with long deadline,
+        // and emits UploadComplete(Err) if a grant raced before close.
+        stop_flag.store(true, Ordering::Release);
+        let (reply_tx3, reply_rx3) = tokio::sync::oneshot::channel();
+        reply_tx3.send(Ok(44)).unwrap();
+        let started = Instant::now();
+        let res3 = await_wake_grant_bounded(
+            &rt,
+            &wake_tx,
+            7,
+            reply_rx3,
+            Instant::now() + Duration::from_secs(30),
+            30_000,
+            &stop_flag,
+            &stop_notify,
+        );
+        assert!(res3.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let events3 = wake_rx.try_drain();
+        assert_eq!(events3.len(), 1);
+        assert!(matches!(
+            &events3[0],
+            SidecarWakeEvent::UploadComplete {
+                slot_id: 7,
+                generation: 44,
+                outcome: Err(_),
+            }
+        ));
         Ok(())
     }
 }

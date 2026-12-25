@@ -1102,6 +1102,7 @@ shared_sidecar_args() {
   local asr_device="" asr_est_mib="" asr_rem_mib=""
   local tts_device="" tts_est_mib="" tts_rem_mib=""
   local last_rem_mib=""
+  local -a non_lfm3_reserved_args=()
   local kind
   for kind in "${admit_order[@]}"; do
     if [[ "$kind" == lfm3 ]]; then
@@ -1138,6 +1139,7 @@ shared_sidecar_args() {
       asr_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$asr_admit_json")"
       asr_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$asr_admit_json")"
       reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
+      non_lfm3_reserved_args+=(--reserved-bytes "${asr_device}:${asr_est_bytes}")
       last_rem_mib="$asr_rem_mib"
     else
       local tts_admit_json tts_est_bytes
@@ -1150,9 +1152,28 @@ shared_sidecar_args() {
       tts_est_mib="$(jq -er '(.estimated_bytes / 1048576) | ceil' <<<"$tts_admit_json")"
       tts_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$tts_admit_json")"
       reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
+      non_lfm3_reserved_args+=(--reserved-bytes "${tts_device}:${tts_est_bytes}")
       last_rem_mib="$tts_rem_mib"
     fi
   done
+
+  # Recheck elastic LFM3 lendable KV against the final co-resident reservations
+  # (ASR/TTS admitted on the same GPU after LFM3), passing ONLY non-LFM3
+  # reservations so LFM3's own static reserve is never double-counted.
+  if ((lfm3_enabled)) && [[ "$elastic_vmm" == on ]] && ((${#non_lfm3_reserved_args[@]} > 0)); then
+    local recheck_json
+    local -a lfm3_recheck_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor")
+    recheck_json="$(python3 "$repo_root/scripts/lib/coordinator-gpus.py" sidecar-admit \
+      --kind lfm3 --uuids "$gpu_uuids_csv" --deployment /dev/stdin --gpu "rtx:${lfm3_device}" \
+      --pool-tokens "$lfm3_pool" --max-concurrent "$lfm3_max_concurrent" \
+      "${non_lfm3_reserved_args[@]}" \
+      ${extra[@]+"${extra[@]}"} "${lfm3_recheck_extra[@]}" \
+      ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"} <<<"$deployment_json")" || exit 2
+    lfm3_rem_mib="$(jq -er '(.remaining_primary_kv_bytes / 1048576) | floor' <<<"$recheck_json")"
+    lfm3_slot_mib="$(jq -er '(.elastic_slot_bytes / 1048576) | ceil' <<<"$recheck_json")"
+    lfm3_lend_mib="$(jq -er '(.lendable_kv_bytes / 1048576) | floor' <<<"$recheck_json")"
+    last_rem_mib="$lfm3_rem_mib"
+  fi
 
   # --- Phase 3: Emit deterministic sidecar flags & summaries ---
   if ((lfm3_enabled)); then

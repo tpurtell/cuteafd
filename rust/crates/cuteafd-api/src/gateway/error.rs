@@ -41,11 +41,14 @@ pub struct GatewayError {
     pub retry_after: Option<axum::http::HeaderValue>,
     /// An oversized prompt's tokens and the longest prompt accepted.
     pub too_long: Option<(usize, usize)>,
+    /// Keep HTTP 503 on Anthropic `/v1/messages` (for elastic VMM sidecar wake/preemption
+    /// unavailability) instead of mapping `ErrorKind::Overloaded` to Anthropic 529.
+    pub preserve_503: bool,
 }
 
 impl GatewayError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: bounded(message.into()), param: None, code: None, upstream_status: None, retry_after: None, too_long: None }
+        Self { kind, message: bounded(message.into()), param: None, code: None, upstream_status: None, retry_after: None, too_long: None, preserve_503: false }
     }
     pub fn invalid(message: impl Into<String>) -> Self { Self::new(ErrorKind::InvalidRequest, message) }
     pub fn unsupported(message: impl Into<String>) -> Self { Self::new(ErrorKind::Unsupported, message) }
@@ -140,7 +143,7 @@ impl GatewayError {
         let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
         let mut body = self.anthropic_body();
         body["request_id"] = serde_json::Value::String(request_id.clone());
-        let status = if self.kind == ErrorKind::Overloaded { 529 } else { self.status() };
+        let status = if self.kind == ErrorKind::Overloaded && !self.preserve_503 { 529 } else { self.status() };
         let mut response = (status_code(status), axum::Json(body)).into_response();
         response.headers_mut().insert("request-id", request_id.parse().unwrap());
         self.retry_header(response)

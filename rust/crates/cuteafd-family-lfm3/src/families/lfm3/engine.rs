@@ -530,7 +530,12 @@ impl<'a> Engine<'a> {
             formats,
             scratch,
         )?;
-        let va_root = Rc::new(Allocation::borrowed_external(device, sidecar_va)?);
+        // SAFETY: `sidecar_va` is a permanently invariant VMM reservation owned by the primary
+        // `Qwen4ElasticVmmState` / `NativeElasticVmmPool`, which joins this worker thread (dropping
+        // this `Engine` and every `Rc<Allocation>` view derived from `va_root`) before Step 5 of
+        // `deterministic_bounded_shutdown` destroys the pool; all GPU accesses occur strictly under
+        // generation-bound `LaunchGate` guards while mapped and are drained/fenced before unmap.
+        let va_root = Rc::new(unsafe { Allocation::borrowed_external(device, sidecar_va)? });
         let view_slice = |r: &Range<usize>| -> Result<Rc<Allocation<'a>>> {
             Ok(Rc::new(Allocation::view(&va_root, r.start, r.len())?))
         };

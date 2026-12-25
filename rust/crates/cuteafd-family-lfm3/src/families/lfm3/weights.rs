@@ -126,7 +126,9 @@ impl PinnedWeightMirror {
 
     /// Stream the pinned weight mirror into `dst_base` inside `sidecar_va["lfm3"]` in
     /// `chunk_bytes` (default 32 MiB) chunks on `stream`, acquiring a fresh generation-bound
-    /// `LaunchGate::try_enter(expected_gen, LaunchKind::Waking)` guard for EVERY chunk!
+    /// `LaunchGate::try_enter(expected_gen, LaunchKind::Waking)` guard for EVERY chunk and
+    /// checking both `deadline` and `stop_flag` before each chunk!
+    #[allow(clippy::too_many_arguments)]
     pub fn upload_chunked_under_gate(
         &self,
         library: &NativeLibrary,
@@ -136,6 +138,8 @@ impl PinnedWeightMirror {
         gate: &Arc<LaunchGate>,
         expected_gen: u64,
         chunk_bytes: usize,
+        deadline: std::time::Instant,
+        stop_flag: &std::sync::atomic::AtomicBool,
     ) -> Result<()> {
         let total = self.layout.bytes();
         ensure!(
@@ -154,6 +158,12 @@ impl PinnedWeightMirror {
         );
         let mut offset = 0usize;
         while offset < total {
+            if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                anyhow::bail!("LFM3 H2D chunk aborted by sidecar shutdown at offset {offset}/{total}");
+            }
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("LFM3 H2D staging timed out before chunk at offset {offset}/{total}");
+            }
             let len = (total - offset).min(chunk_bytes);
             // Register-first-then-check generation-bound guard per 32 MiB chunk (`claude #4679 B2`).
             let _guard = gate

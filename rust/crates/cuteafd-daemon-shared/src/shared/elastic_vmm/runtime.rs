@@ -20,16 +20,50 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Lifecycle state of an elastic sidecar slot's registered CUDA streams.
+#[derive(Debug, Clone)]
+enum SlotStreamState {
+    /// Streams are live on the sidecar worker thread and must be fenced with CUDA events.
+    Active(Vec<usize>),
+    /// Sidecar worker exited cleanly, synchronized/drained all registered streams, and retired
+    /// them before destroying the handles — coordinator fencing can skip CUDA calls cleanly.
+    RetiredDrained,
+    /// Sidecar worker failed to drain or exited with a fault — coordinator fence must fail
+    /// closed so slabs are quarantined rather than reclaimed.
+    Faulted(String),
+}
+
 /// Thread-safe registry of active raw CUDA stream handles (`cudaStream_t` stored as `usize`)
 /// owned by each elastic sidecar slot (both compute streams and dedicated H2D upload streams).
+///
+/// Coordinates clean worker retirement (`retire_drained`) with coordinator stream fencing
+/// (`RealSidecarStreamFence`) through a per-slot mutex so stream handles are never destroyed
+/// while `cudaEventRecord` is accessing them, and normal shutdown of a `Resident` slot never
+/// calls `cudaEventRecord` on already-destroyed handles.
 #[derive(Clone, Default, Debug)]
 pub struct SidecarStreamRegistry {
-    streams: Arc<Mutex<BTreeMap<u32, Vec<usize>>>>,
+    slots: Arc<Mutex<BTreeMap<u32, Arc<Mutex<SlotStreamState>>>>>,
 }
 
 impl SidecarStreamRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn slot_lock(&self, slot_id: u32) -> Option<Arc<Mutex<SlotStreamState>>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slot_id)
+            .cloned()
+    }
+
+    fn slot_lock_or_insert(&self, slot_id: u32, initial: SlotStreamState) -> Arc<Mutex<SlotStreamState>> {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(slot_id)
+                .or_insert_with(|| Arc::new(Mutex::new(initial))),
+        )
     }
 
     /// Replace the set of CUDA streams (compute + H2D) that must be fenced before unmapping
@@ -40,28 +74,215 @@ impl SidecarStreamRegistry {
             .filter(|p| !p.is_null())
             .map(|&p| p as usize)
             .collect();
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(slot_id, handles);
+        let lock = self.slot_lock_or_insert(slot_id, SlotStreamState::Active(Vec::new()));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = SlotStreamState::Active(handles);
     }
 
-    /// Remove registered streams for `slot_id` (only after the sidecar thread has joined).
+    /// Synchronize and retire a sidecar slot's registered streams under the per-slot fence lock
+    /// BEFORE destroying those CUDA stream handles on clean worker exit.
+    ///
+    /// - If `drain()` succeeds, transitions the slot to `RetiredDrained` (clearing raw handles)
+    ///   so any subsequent coordinator fence during bounded shutdown completes without touching
+    ///   destroyed CUDA stream handles.
+    /// - If `drain()` fails, transitions the slot to `Faulted` so the coordinator quarantines
+    ///   slabs rather than reclaiming them.
+    pub fn retire_drained<F>(&self, slot_id: u32, drain: F) -> anyhow::Result<()>
+    where
+        F: FnOnce() -> anyhow::Result<()>,
+    {
+        let lock = self.slot_lock_or_insert(slot_id, SlotStreamState::Active(Vec::new()));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match drain() {
+            Ok(()) => {
+                *guard = SlotStreamState::RetiredDrained;
+                Ok(())
+            }
+            Err(err) => {
+                *guard = SlotStreamState::Faulted(format!("{err:#}"));
+                Err(err)
+            }
+        }
+    }
+
+    /// Mark a sidecar slot's streams as faulted (e.g. scheduler error, panic, or graph drain
+    /// fault) so coordinator fencing fails closed and quarantines its slabs.
+    pub fn mark_faulted(&self, slot_id: u32, reason: impl Into<String>) {
+        let lock = self.slot_lock_or_insert(slot_id, SlotStreamState::Active(Vec::new()));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = SlotStreamState::Faulted(reason.into());
+    }
+
+    /// Remove registered streams for `slot_id` (only after the sidecar thread has joined and
+    /// bounded shutdown has finished fencing).
     pub fn clear_slot(&self, slot_id: u32) {
-        self.streams
+        self.slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&slot_id);
     }
 
     pub fn streams_for(&self, slot_id: u32) -> Vec<*mut c_void> {
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&slot_id)
-            .map(|v| v.iter().map(|&addr| addr as *mut c_void).collect())
-            .unwrap_or_default()
+        let Some(lock) = self.slot_lock(slot_id) else {
+            return Vec::new();
+        };
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            SlotStreamState::Active(v) => v.iter().map(|&addr| addr as *mut c_void).collect(),
+            SlotStreamState::RetiredDrained | SlotStreamState::Faulted(_) => Vec::new(),
+        }
     }
+}
+
+trait CudaEventFenceOps {
+    fn get_device(&mut self) -> anyhow::Result<i32>;
+    fn set_device(&mut self, device_id: i32) -> anyhow::Result<()>;
+    fn event_create_ordering(&mut self) -> anyhow::Result<*mut c_void>;
+    unsafe fn event_record(&mut self, event: *mut c_void, stream: *mut c_void) -> anyhow::Result<()>;
+    unsafe fn event_query(&mut self, event: *mut c_void) -> anyhow::Result<bool>;
+    unsafe fn event_destroy(&mut self, event: *mut c_void) -> anyhow::Result<()>;
+}
+
+impl CudaEventFenceOps for &NativeLibrary {
+    fn get_device(&mut self) -> anyhow::Result<i32> {
+        self.cuda_get_device()
+    }
+    fn set_device(&mut self, device_id: i32) -> anyhow::Result<()> {
+        self.cuda_set_device(device_id)
+    }
+    fn event_create_ordering(&mut self) -> anyhow::Result<*mut c_void> {
+        self.cuda_event_create_ordering()
+    }
+    unsafe fn event_record(&mut self, event: *mut c_void, stream: *mut c_void) -> anyhow::Result<()> {
+        unsafe { self.cuda_event_record(event, stream) }
+    }
+    unsafe fn event_query(&mut self, event: *mut c_void) -> anyhow::Result<bool> {
+        unsafe { self.cuda_event_query(event) }
+    }
+    unsafe fn event_destroy(&mut self, event: *mut c_void) -> anyhow::Result<()> {
+        unsafe { self.cuda_event_destroy(event) }
+    }
+}
+
+fn fence_slot_with<O: CudaEventFenceOps>(
+    ops: &mut O,
+    registry: &SidecarStreamRegistry,
+    device_id: i32,
+    slot_id: u32,
+    timeout: Duration,
+) -> BoundedFenceResult {
+    let Some(slot_lock) = registry.slot_lock(slot_id) else {
+        return BoundedFenceResult::Completed;
+    };
+
+    let prev_dev: Option<i32>;
+    let events: Vec<*mut c_void> = {
+        let guard = slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            SlotStreamState::RetiredDrained => return BoundedFenceResult::Completed,
+            SlotStreamState::Faulted(reason) => {
+                return BoundedFenceResult::Error(format!(
+                    "sidecar {slot_id} retired in faulted state: {reason}"
+                ));
+            }
+            SlotStreamState::Active(handles) => {
+                if handles.is_empty() {
+                    return BoundedFenceResult::Completed;
+                }
+                prev_dev = ops.get_device().ok();
+                if let Err(err) = ops.set_device(device_id) {
+                    return BoundedFenceResult::Error(format!(
+                        "cuda_set_device({device_id}) failed during sidecar {slot_id} fence: {err:#}"
+                    ));
+                }
+                let mut created_events: Vec<*mut c_void> = Vec::with_capacity(handles.len());
+                for &addr in handles {
+                    let stream = addr as *mut c_void;
+                    let ev = match ops.event_create_ordering() {
+                        Ok(ev) => ev,
+                        Err(err) => {
+                            for created in created_events {
+                                // SAFETY: `created` is a valid event created on `device_id`.
+                                let _ = unsafe { ops.event_destroy(created) };
+                            }
+                            if let Some(prev) = prev_dev {
+                                if prev != device_id {
+                                    let _ = ops.set_device(prev);
+                                }
+                            }
+                            return BoundedFenceResult::Error(format!(
+                                "cudaEventCreate failed for sidecar {slot_id}: {err:#}"
+                            ));
+                        }
+                    };
+                    // SAFETY: `ev` is valid and `stream` is live while `guard` holds the slot lock.
+                    if let Err(err) = unsafe { ops.event_record(ev, stream) } {
+                        let _ = unsafe { ops.event_destroy(ev) };
+                        for created in created_events {
+                            let _ = unsafe { ops.event_destroy(created) };
+                        }
+                        if let Some(prev) = prev_dev {
+                            if prev != device_id {
+                                let _ = ops.set_device(prev);
+                            }
+                        }
+                        return BoundedFenceResult::Error(format!(
+                            "cudaEventRecord failed for sidecar {slot_id}: {err:#}"
+                        ));
+                    }
+                    created_events.push(ev);
+                }
+                created_events
+            }
+        }
+    };
+
+    let deadline = Instant::now() + timeout;
+    let mut pending: Vec<bool> = vec![true; events.len()];
+    let mut outcome = BoundedFenceResult::Completed;
+    loop {
+        let mut any_pending = false;
+        for (idx, &ev) in events.iter().enumerate() {
+            if !pending[idx] {
+                continue;
+            }
+            // SAFETY: `ev` was recorded on a live stream of `device_id` before releasing the lock.
+            match unsafe { ops.event_query(ev) } {
+                Ok(true) => pending[idx] = false,
+                Ok(false) => any_pending = true,
+                Err(err) => {
+                    outcome = BoundedFenceResult::Error(format!(
+                        "cudaEventQuery failed for sidecar {slot_id}: {err:#}"
+                    ));
+                    any_pending = false;
+                    break;
+                }
+            }
+        }
+        if !any_pending {
+            break;
+        }
+        if Instant::now() >= deadline {
+            outcome = BoundedFenceResult::TimedOut;
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+
+    // Destroy ALL created events even on timeout or query error: `cudaEventDestroy` is
+    // non-blocking for recorded, incomplete events (CUDA defers resource release until
+    // completion), preventing permanent handle leaks while preserving the fence error outcome.
+    for ev in events {
+        // SAFETY: `ev` was created on `device_id` and is destroyed exactly once.
+        let _ = unsafe { ops.event_destroy(ev) };
+    }
+
+    if let Some(prev) = prev_dev {
+        if prev != device_id {
+            let _ = ops.set_device(prev);
+        }
+    }
+    outcome
 }
 
 /// Real CUDA bounded sidecar stream fence (`claude #4679 B2`).
@@ -92,95 +313,8 @@ impl RealSidecarStreamFence {
 
 impl SidecarStreamFence for RealSidecarStreamFence {
     fn fence_sidecar(&mut self, slot_id: u32, timeout: Duration) -> BoundedFenceResult {
-        let streams = self.registry.streams_for(slot_id);
-        if streams.is_empty() {
-            return BoundedFenceResult::Completed;
-        }
-        let prev_dev = self.library.cuda_get_device().ok();
-        if let Err(err) = self.library.cuda_set_device(self.device_id) {
-            return BoundedFenceResult::Error(format!(
-                "cuda_set_device({}) failed during sidecar {slot_id} fence: {err:#}",
-                self.device_id
-            ));
-        }
-        let result = (|| -> BoundedFenceResult {
-            let mut events: Vec<*mut c_void> = Vec::with_capacity(streams.len());
-            for &stream in &streams {
-                let ev = match self.library.cuda_event_create_ordering() {
-                    Ok(ev) => ev,
-                    Err(err) => {
-                        for created in events {
-                            // SAFETY: freshly created unrecorded or completed event on current device.
-                            let _ = unsafe { self.library.cuda_event_destroy(created) };
-                        }
-                        return BoundedFenceResult::Error(format!(
-                            "cudaEventCreate failed for sidecar {slot_id}: {err:#}"
-                        ));
-                    }
-                };
-                // SAFETY: `ev` is valid and `stream` is registered by the sidecar whose LaunchGate
-                // is already closed with active == 0.
-                if let Err(err) = unsafe { self.library.cuda_event_record(ev, stream) } {
-                    let _ = unsafe { self.library.cuda_event_destroy(ev) };
-                    for created in events {
-                        let _ = unsafe { self.library.cuda_event_destroy(created) };
-                    }
-                    return BoundedFenceResult::Error(format!(
-                        "cudaEventRecord failed for sidecar {slot_id}: {err:#}"
-                    ));
-                }
-                events.push(ev);
-            }
-
-            let deadline = Instant::now() + timeout;
-            let mut pending: Vec<bool> = vec![true; events.len()];
-            let mut outcome = BoundedFenceResult::Completed;
-            loop {
-                let mut any_pending = false;
-                for (idx, &ev) in events.iter().enumerate() {
-                    if !pending[idx] {
-                        continue;
-                    }
-                    // SAFETY: `ev` was recorded on a live stream of `self.device_id`.
-                    match unsafe { self.library.cuda_event_query(ev) } {
-                        Ok(true) => pending[idx] = false,
-                        Ok(false) => any_pending = true,
-                        Err(err) => {
-                            outcome = BoundedFenceResult::Error(format!(
-                                "cudaEventQuery failed for sidecar {slot_id}: {err:#}"
-                            ));
-                            any_pending = false;
-                            break;
-                        }
-                    }
-                }
-                if !any_pending {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    outcome = BoundedFenceResult::TimedOut;
-                    break;
-                }
-                std::thread::sleep(Duration::from_micros(100));
-            }
-
-            // Destroy ONLY events known to have completed (do not destroy an event still queued
-            // on a wedged stream after timeout; leaking one event handle avoids driver UAF).
-            for (idx, ev) in events.into_iter().enumerate() {
-                if !pending[idx] {
-                    // SAFETY: event completed (`cudaEventQuery == true`).
-                    let _ = unsafe { self.library.cuda_event_destroy(ev) };
-                }
-            }
-            outcome
-        })();
-
-        if let Some(prev) = prev_dev {
-            if prev != self.device_id {
-                let _ = self.library.cuda_set_device(prev);
-            }
-        }
-        result
+        let mut lib: &NativeLibrary = self.library.as_ref();
+        fence_slot_with(&mut lib, &self.registry, self.device_id, slot_id, timeout)
     }
 }
 
@@ -325,4 +459,356 @@ pub fn elastic_vmm_stats_snapshot() -> Option<Value> {
     ELASTIC_STATS
         .get()
         .and_then(|cell| cell.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::elastic_vmm::{
+        deterministic_bounded_shutdown, ElasticVmmCoordinator, SidecarSlotState,
+    };
+    use cuteafd_engine::elastic::{SlabMap, MIN_SLAB_BYTES};
+    use cuteafd_engine::prefix::RefPagePool;
+    use cuteafd_ffi::elastic_vmm::{MockVmmBackend, SteppedElasticVmmPool};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct FakeEventFenceDriver {
+        device: i32,
+        next_ev: usize,
+        live_events: BTreeSet<usize>,
+        destroyed_events: Vec<usize>,
+        recorded_streams: Vec<usize>,
+        destroyed_streams: BTreeSet<usize>,
+        /// Per event-index (0-based creation order): Ok(true)=ready, Ok(false)=pending, Err=query error.
+        query_results: Vec<Result<bool, &'static str>>,
+        fail_record_on_stream: Option<usize>,
+        ev_to_idx: BTreeMap<usize, usize>,
+    }
+
+    impl FakeEventFenceDriver {
+        fn new(query_results: Vec<Result<bool, &'static str>>) -> Self {
+            Self {
+                device: 2,
+                next_ev: 500,
+                live_events: BTreeSet::new(),
+                destroyed_events: Vec::new(),
+                recorded_streams: Vec::new(),
+                destroyed_streams: BTreeSet::new(),
+                query_results,
+                fail_record_on_stream: None,
+                ev_to_idx: BTreeMap::new(),
+            }
+        }
+    }
+
+    impl CudaEventFenceOps for FakeEventFenceDriver {
+        fn get_device(&mut self) -> anyhow::Result<i32> {
+            Ok(self.device)
+        }
+        fn set_device(&mut self, device_id: i32) -> anyhow::Result<()> {
+            self.device = device_id;
+            Ok(())
+        }
+        fn event_create_ordering(&mut self) -> anyhow::Result<*mut c_void> {
+            let id = self.next_ev;
+            self.next_ev += 1;
+            let idx = self.ev_to_idx.len();
+            self.ev_to_idx.insert(id, idx);
+            self.live_events.insert(id);
+            Ok(id as *mut c_void)
+        }
+        unsafe fn event_record(
+            &mut self,
+            event: *mut c_void,
+            stream: *mut c_void,
+        ) -> anyhow::Result<()> {
+            let sid = stream as usize;
+            assert!(self.live_events.contains(&(event as usize)));
+            if self.destroyed_streams.contains(&sid) {
+                anyhow::bail!("CUDA_ERROR_INVALID_RESOURCE_HANDLE: stream {sid:#x} already destroyed");
+            }
+            if self.fail_record_on_stream == Some(sid) {
+                anyhow::bail!("simulated cudaEventRecord failure on stream {sid:#x}");
+            }
+            self.recorded_streams.push(sid);
+            Ok(())
+        }
+        unsafe fn event_query(&mut self, event: *mut c_void) -> anyhow::Result<bool> {
+            let id = event as usize;
+            assert!(self.live_events.contains(&id));
+            let idx = self.ev_to_idx[&id];
+            match self.query_results.get(idx).copied().unwrap_or(Ok(true)) {
+                Ok(ready) => Ok(ready),
+                Err(msg) => anyhow::bail!("{msg}"),
+            }
+        }
+        unsafe fn event_destroy(&mut self, event: *mut c_void) -> anyhow::Result<()> {
+            let id = event as usize;
+            assert!(self.live_events.remove(&id), "double destroy of event {id}");
+            self.destroyed_events.push(id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fence_destroys_all_created_events_on_completion_timeout_query_error_and_record_error() {
+        let s0 = 0x1001usize as *mut c_void;
+        let s1 = 0x1002usize as *mut c_void;
+        let reg = SidecarStreamRegistry::new();
+        reg.register_streams(0, &[s0, s1]);
+
+        // 1. Completion: both events destroyed, device restored.
+        let mut ok_drv = FakeEventFenceDriver::new(vec![Ok(true), Ok(true)]);
+        assert_eq!(
+            fence_slot_with(&mut ok_drv, &reg, 0, 0, Duration::from_millis(20)),
+            BoundedFenceResult::Completed
+        );
+        assert!(ok_drv.live_events.is_empty());
+        assert_eq!(ok_drv.destroyed_events.len(), 2);
+        assert_eq!(ok_drv.device, 2);
+
+        // 2. Timeout with 1 completed + 1 still pending: BOTH events MUST be destroyed, outcome stays TimedOut!
+        let mut to_drv = FakeEventFenceDriver::new(vec![Ok(true), Ok(false)]);
+        assert_eq!(
+            fence_slot_with(&mut to_drv, &reg, 0, 0, Duration::from_millis(5)),
+            BoundedFenceResult::TimedOut
+        );
+        assert!(
+            to_drv.live_events.is_empty(),
+            "incomplete timed-out event must still be destroyed (CUDA defers release)"
+        );
+        assert_eq!(to_drv.destroyed_events.len(), 2);
+        assert_eq!(to_drv.device, 2);
+
+        // 3. Query error on 2nd event while 1st is pending: ALL created events MUST be destroyed, outcome stays Error!
+        let mut qerr_drv = FakeEventFenceDriver::new(vec![Ok(false), Err("simulated query error")]);
+        let res = fence_slot_with(&mut qerr_drv, &reg, 0, 0, Duration::from_millis(20));
+        assert!(matches!(res, BoundedFenceResult::Error(_)), "{res:?}");
+        assert!(
+            qerr_drv.live_events.is_empty(),
+            "all created events must be destroyed on query error"
+        );
+        assert_eq!(qerr_drv.destroyed_events.len(), 2);
+        assert_eq!(qerr_drv.device, 2);
+
+        // 4. Record error on 2nd stream: BOTH events MUST be destroyed, device restored.
+        let mut rerr_drv = FakeEventFenceDriver::new(vec![Ok(true), Ok(true)]);
+        rerr_drv.fail_record_on_stream = Some(s1 as usize);
+        let res = fence_slot_with(&mut rerr_drv, &reg, 0, 0, Duration::from_millis(20));
+        assert!(matches!(res, BoundedFenceResult::Error(_)), "{res:?}");
+        assert!(rerr_drv.live_events.is_empty());
+        assert_eq!(rerr_drv.destroyed_events.len(), 2);
+        assert_eq!(rerr_drv.device, 2);
+    }
+
+    struct RegistryBackedFakeFence {
+        registry: SidecarStreamRegistry,
+        driver: Arc<Mutex<FakeEventFenceDriver>>,
+    }
+
+    impl SidecarStreamFence for RegistryBackedFakeFence {
+        fn fence_sidecar(&mut self, slot_id: u32, timeout: Duration) -> BoundedFenceResult {
+            let mut drv = self.driver.lock().unwrap();
+            fence_slot_with(&mut *drv, &self.registry, 0, slot_id, timeout)
+        }
+    }
+
+    #[test]
+    fn clean_shutdown_of_resident_slot_retires_drained_streams_and_reclaims_without_quarantine() {
+        let slab_bytes = MIN_SLAB_BYTES;
+        let plane_slabs = vec![4usize; 2];
+        let backend = MockVmmBackend::new(&plane_slabs, slab_bytes);
+        let vmm_driver =
+            SteppedElasticVmmPool::new(backend, 0, &plane_slabs, slab_bytes, std::ptr::null_mut())
+                .unwrap();
+        let page_bytes = 65_536;
+        let total_pages = (4 * slab_bytes) / page_bytes;
+        let slab_map = SlabMap::new(
+            &[page_bytes; 2],
+            &[4 * slab_bytes; 2],
+            slab_bytes,
+            total_pages,
+            1,
+        )
+        .unwrap();
+        let mut pool = RefPagePool::with_reserved(total_pages, 64, 1);
+
+        let registry = SidecarStreamRegistry::new();
+        let fake_driver = Arc::new(Mutex::new(FakeEventFenceDriver::new(vec![
+            Ok(true),
+            Ok(true),
+        ])));
+        let fence = RegistryBackedFakeFence {
+            registry: registry.clone(),
+            driver: Arc::clone(&fake_driver),
+        };
+        let cfg = ElasticVmmConfig {
+            enabled: true,
+            prefix_floor: 0.10,
+            ..Default::default()
+        };
+        let mut coord = ElasticVmmCoordinator::new(cfg, vmm_driver, slab_map, fence);
+        coord.set_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+
+        let slot_bytes = 2 * slab_bytes;
+        let spec = SidecarSlotSpec {
+            slot_id: 0,
+            sidecar_id: "lfm3".into(),
+            priority: SidecarPriority::ActiveLlm,
+            slot_bytes,
+            active_weights_bytes: (slot_bytes / 2) as u64,
+            active_kv_bytes: (slot_bytes / 4) as u64,
+            active_workspace_bytes: (slot_bytes / 8) as u64,
+            static_graph_and_const_bytes: 128 << 20,
+            graphs_bytes: 122 << 20,
+            graphs_resident_bytes: Some((122 << 20, 122 << 20)),
+            graph_namespace: None,
+            host_weights_mirror_bytes: 1792 << 20,
+            pool_tokens: 131_072,
+            served_context: 131_072,
+        };
+        let _gate = coord.register_sidecar(spec).unwrap();
+
+        let compute_stream_id = 0xCAFE_0001usize;
+        let h2d_stream_id = 0xCAFE_0002usize;
+        let compute_stream = compute_stream_id as *mut c_void;
+        let h2d_stream = h2d_stream_id as *mut c_void;
+        registry.register_streams(0, &[compute_stream, h2d_stream]);
+
+        // Wake and promote slot 0 to `Resident`!
+        let t0 = Instant::now();
+        let gen = coord.begin_wake(0, &mut pool, t0).unwrap();
+        coord
+            .complete_wake(0, gen, Ok(()), &mut pool, t0)
+            .unwrap();
+        assert!(matches!(
+            coord.sidecar_state(0),
+            Some(SidecarSlotState::Resident { .. })
+        ));
+
+        // Spawn a worker that simulates clean retirement: waits for stop, drains & retires
+        // streams via `retire_drained`, THEN destroys those CUDA stream handles before exiting!
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sf_cb = Arc::clone(&stop_flag);
+        let sf_worker = Arc::clone(&stop_flag);
+        let reg_worker = registry.clone();
+        let drv_worker = Arc::clone(&fake_driver);
+        let worker = BoundedSidecarThread::spawn(
+            0,
+            move || sf_cb.store(true, std::sync::atomic::Ordering::Release),
+            move || {
+                while !sf_worker.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                reg_worker
+                    .retire_drained(0, || Ok(()))
+                    .expect("clean drain succeeds");
+                // Simulate `retire_sidecar_backend` dropping Engine + h2d_stream (cudaStreamDestroy).
+                let mut drv = drv_worker.lock().unwrap();
+                drv.destroyed_streams.insert(compute_stream_id);
+                drv.destroyed_streams.insert(h2d_stream_id);
+            },
+        );
+
+        let report = deterministic_bounded_shutdown(
+            &mut coord,
+            &mut pool,
+            vec![worker],
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+            || Ok(()),
+        );
+        assert_eq!(report.joined_sidecars, vec![0]);
+        assert!(report.unjoined_sidecars.is_empty());
+        assert_eq!(
+            report.reclaimed_sidecars,
+            vec![0],
+            "Resident slot must reclaim cleanly on normal shutdown without hitting destroyed stream handles"
+        );
+        assert_eq!(report.quarantined_slabs, 0);
+        assert!(report.pool_destroyed);
+        assert!(
+            fake_driver.lock().unwrap().recorded_streams.is_empty(),
+            "coordinator must skip recording events on already-drained retired streams"
+        );
+    }
+
+    #[test]
+    fn failed_retirement_drain_quarantines_slabs_on_shutdown() {
+        let slab_bytes = MIN_SLAB_BYTES;
+        let plane_slabs = vec![4usize; 2];
+        let backend = MockVmmBackend::new(&plane_slabs, slab_bytes);
+        let vmm_driver =
+            SteppedElasticVmmPool::new(backend, 0, &plane_slabs, slab_bytes, std::ptr::null_mut())
+                .unwrap();
+        let page_bytes = 65_536;
+        let total_pages = (4 * slab_bytes) / page_bytes;
+        let slab_map = SlabMap::new(
+            &[page_bytes; 2],
+            &[4 * slab_bytes; 2],
+            slab_bytes,
+            total_pages,
+            1,
+        )
+        .unwrap();
+        let mut pool = RefPagePool::with_reserved(total_pages, 64, 1);
+
+        let registry = SidecarStreamRegistry::new();
+        let fake_driver = Arc::new(Mutex::new(FakeEventFenceDriver::new(vec![Ok(true)])));
+        let fence = RegistryBackedFakeFence {
+            registry: registry.clone(),
+            driver: Arc::clone(&fake_driver),
+        };
+        let mut coord = ElasticVmmCoordinator::new(
+            ElasticVmmConfig {
+                enabled: true,
+                prefix_floor: 0.10,
+                ..Default::default()
+            },
+            vmm_driver,
+            slab_map,
+            fence,
+        );
+        coord.set_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+        let slot_bytes = 2 * slab_bytes;
+        let _gate = coord
+            .register_sidecar(SidecarSlotSpec {
+                slot_id: 0,
+                sidecar_id: "lfm3".into(),
+                priority: SidecarPriority::ActiveLlm,
+                slot_bytes,
+                active_weights_bytes: (slot_bytes / 2) as u64,
+                active_kv_bytes: (slot_bytes / 4) as u64,
+                active_workspace_bytes: (slot_bytes / 8) as u64,
+                static_graph_and_const_bytes: 128 << 20,
+                graphs_bytes: 122 << 20,
+                graphs_resident_bytes: Some((122 << 20, 122 << 20)),
+                graph_namespace: None,
+                host_weights_mirror_bytes: 1792 << 20,
+                pool_tokens: 131_072,
+                served_context: 131_072,
+            })
+            .unwrap();
+        registry.register_streams(0, &[0xBEEF_0001usize as *mut c_void]);
+        let t0 = Instant::now();
+        let gen = coord.begin_wake(0, &mut pool, t0).unwrap();
+        coord
+            .complete_wake(0, gen, Ok(()), &mut pool, t0)
+            .unwrap();
+
+        assert!(registry
+            .retire_drained(0, || anyhow::bail!("CUDA stream sync error"))
+            .is_err());
+        let report = deterministic_bounded_shutdown(
+            &mut coord,
+            &mut pool,
+            vec![],
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+            || Ok(()),
+        );
+        assert!(report.reclaimed_sidecars.is_empty());
+        assert_eq!(report.quarantined_slabs, 2);
+        assert!(!report.pool_destroyed);
+    }
 }

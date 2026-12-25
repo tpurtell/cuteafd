@@ -2276,7 +2276,11 @@ impl<'a> Qwen4Engine<'a> {
                         );
                         // Expose an exact `records`-byte view over the 16 MiB-aligned VMM backing so
                         // BMS formats (`i4m`, `i4mr`) see exact `pages * kv_width.page` pool bytes.
-                        let vmm_alloc = Rc::new(Allocation::borrowed_external(device, vmm_buf)?);
+                        // SAFETY: `Qwen4Engine` declares `kv` before `elastic_vmm`, so every `vmm_alloc`
+                        // view drops before `Qwen4ElasticVmmState` / `NativeElasticVmmPool` is destroyed;
+                        // primary KV VAs remain mapped at all times (either to physical KV slabs or to
+                        // `dummy_zero_handle`) and live page tables never reference withheld/lent slabs.
+                        let vmm_alloc = Rc::new(unsafe { Allocation::borrowed_external(device, vmm_buf)? });
                         kv.push(Some(Rc::new(Allocation::view(&vmm_alloc, 0, records)?)));
                         let pooled_alloc = zeroed(pooled, Tag::kv("qwen4/kv-pooled-keys"))?;
                         index.push(Some((pooled_alloc, full_layers[owner])));

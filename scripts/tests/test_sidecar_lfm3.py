@@ -831,3 +831,106 @@ def test_run_family_elastic_vmm_refuses_wsl_spark_host_cache_and_tp2_on_qwen4(
     assert res_tp2.returncode == 2, res_tp2.stderr
     assert "TP2" in res_tp2.stderr
     assert "docker run -d" not in res_tp2.stderr
+
+
+def test_run_family_elastic_vmm_rechecks_lfm3_after_coresident_asr_and_tts_without_double_count(
+    tmp_path: Path,
+) -> None:
+    """When ASR or TTS is admitted AFTER elastic LFM3 on the same GPU, `run-family.sh`
+    must recheck LFM3's lendable KV against final co-resident reservations — refusing a
+    post-ASR/TTS lendable-KV breach while NOT double-counting LFM3's own static reserve."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("coordinator_gpus", SELECTOR)
+    assert spec and spec.loader
+    cg = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = cg
+    try:
+        spec.loader.exec_module(cg)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    asr_snap = tmp_path / "asr-snap"
+    asr_snap.mkdir(parents=True, exist_ok=True)
+    (asr_snap / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}))
+    tts_snap = tmp_path / "tts-snap"
+    tts_snap.mkdir(parents=True, exist_ok=True)
+    (tts_snap / "config.json").write_text(json.dumps({"model_type": "qwen3_tts"}))
+
+    # Fake RTX PRO 6000 has 96 GiB free (`fake_gpus` default 96 << 10 MiB).
+    # Compute exact elastic LFM3 + ASR static footprints from coordinator-gpus.py.
+    slab_bytes = 16 * MIB
+    lfm3_static = cg.LFM3_SIDECAR_TP1_GRAPHS_BYTES + slab_bytes
+    lfm3_slot = ((cg.estimate_lfm3_sidecar_bytes(131_072, 8, decode_graphs=False) + slab_bytes - 1) // slab_bytes) * slab_bytes
+    asr_bytes = cg.estimate_asr_sidecar_bytes(8_192, decode_graphs=False)
+    tts_bytes = cg.estimate_tts_sidecar_bytes()
+    # With prefix_floor=0.25, need slab_aligned_kv where (kv - ceil(kv * 0.25)) >= lfm3_slot.
+    min_kv_needed = lfm3_slot
+    while True:
+        floor_b = (min_kv_needed * 25 + 99) // 100
+        if min_kv_needed - floor_b >= lfm3_slot and min_kv_needed - slab_bytes >= lfm3_slot:
+            break
+        min_kv_needed += slab_bytes
+
+    gpu_free = 97_000 * MIB  # matches `_family_launch_result` default `gpu_free_mib=97000`
+    # 1. Elastic LFM3 alone fits cleanly with 5 GiB free after primary fixed weights,
+    #    but adding co-resident ASR (~2.45 GiB) OR TTS (~2.5 GiB) afterward shrinks lendable KV
+    #    below lfm3_slot -> MUST fail closed at startup (rc=2, zero docker run)!
+    tight_primary = gpu_free - (min_kv_needed + lfm3_static + 512 * MIB)
+    base_cfg = (
+        "SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+        f"SIDECAR_LFM3={lfm3_snap}\nELASTIC_VMM=on\n"
+        "ELASTIC_VMM_SLAB_MIB=16\nSIDECAR_PREFIX_FLOOR=0.25\n"
+    )
+    res_lfm3_only = _family_launch_result(
+        tmp_path / "lfm3-only",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        base_cfg,
+        physical_gpus=(0,),
+        plan_rtx_bytes=tight_primary,
+    )
+    assert res_lfm3_only.returncode == 0, res_lfm3_only.stderr
+
+    res_lfm3_plus_asr = _family_launch_result(
+        tmp_path / "lfm3-asr-breach",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        base_cfg + f"SIDECAR_ASR={asr_snap}\n",
+        physical_gpus=(0,),
+        plan_rtx_bytes=tight_primary,
+    )
+    assert res_lfm3_plus_asr.returncode == 2, res_lfm3_plus_asr.stderr
+    assert "insufficient lendable primary KV" in res_lfm3_plus_asr.stderr, res_lfm3_plus_asr.stderr
+    assert "docker run -d" not in res_lfm3_plus_asr.stderr
+
+    res_lfm3_plus_tts = _family_launch_result(
+        tmp_path / "lfm3-tts-breach",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        base_cfg + f"SIDECAR_TTS={tts_snap}\n",
+        physical_gpus=(0,),
+        plan_rtx_bytes=tight_primary,
+    )
+    assert res_lfm3_plus_tts.returncode == 2, res_lfm3_plus_tts.stderr
+    assert "insufficient lendable primary KV" in res_lfm3_plus_tts.stderr, res_lfm3_plus_tts.stderr
+    assert "docker run -d" not in res_lfm3_plus_tts.stderr
+
+    # 2. Exact no-double-count boundary: leave room for primary + ASR + LFM3 static reserve ONCE
+    #    + min_kv_needed + 16 MiB slack (< lfm3_static extra). If LFM3's own static reserve (138 MiB)
+    #    were double-counted during recheck, this launch would falsely fail!
+    assert tts_bytes > 0 and lfm3_static > 32 * MIB
+    exact_boundary_primary = gpu_free - (asr_bytes + lfm3_static + min_kv_needed + 16 * MIB)
+    res_no_double_count = _family_launch_result(
+        tmp_path / "lfm3-asr-exact-boundary",
+        SPLIT_CONFIGS["qwen4"],
+        "Qwen/Qwen4-Test",
+        base_cfg + f"SIDECAR_ASR={asr_snap}\n",
+        physical_gpus=(0,),
+        plan_rtx_bytes=exact_boundary_primary,
+    )
+    assert res_no_double_count.returncode == 0, (
+        "elastic LFM3 recheck must not double-count LFM3's own static reserve: "
+        + res_no_double_count.stderr
+    )

@@ -55,6 +55,13 @@ use crate::{
     usage::{Details, UsageHandle},
 };
 
+/// In-process request extension inserted ONLY by `cuteafd-bench`'s lockout
+/// middleware after verifying the internal active-run `BENCH_HEADER` token,
+/// allowing `/v1/bench/probe` loopback probes to target registered sidecars
+/// while external client traffic stays blocked by `TurnGate`.
+#[derive(Debug, Clone, Copy)]
+pub struct InternalBenchAuthorized;
+
 /// Serving role advertised in `/v1/models` when sidecars are enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidecarRole {
@@ -886,7 +893,9 @@ async fn handle_model_post(
                     response
                 };
             }
-            if is_generation_post_route(path) {
+            if is_generation_post_route(path)
+                && parts.extensions.get::<InternalBenchAuthorized>().is_none()
+            {
                 if let Some(retry) = state.gate.as_ref().and_then(|gate| gate()) {
                     if let Some(usage) = parts.extensions.get::<UsageHandle>() {
                         usage.details(Details {
@@ -944,18 +953,15 @@ async fn handle_model_post(
             }
             // Fail-closed HTTP 503 + Retry-After: 1 on elastic sidecar cold-wake
             // stage timeout or KV-pressure preemption (never falling through to primary).
+            // Elastic wake/preemption failures emit `NativeFailure::ElasticUnavailable`,
+            // which already produces HTTP 503 + Retry-After: 1 + Anthropic error JSON on
+            // `/v1/messages`, leaving ordinary non-elastic 529 overload responses untouched.
             if response.status() == StatusCode::SERVICE_UNAVAILABLE
                 && !response.headers().contains_key(header::RETRY_AFTER)
             {
                 response
                     .headers_mut()
                     .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
-            } else if response.status().as_u16() == 529 && path.starts_with("/v1/messages") {
-                if !response.headers().contains_key(header::RETRY_AFTER) {
-                    response
-                        .headers_mut()
-                        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
-                }
             }
             return response;
         }
@@ -3404,5 +3410,147 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_llm_only_merged.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn elastic_unavailable_maps_to_503_on_anthropic_messages_while_ordinary_overload_stays_529() {
+        use crate::openai::NativeFailure;
+
+        let (p_tx, mut p_rx) = mpsc::channel(8);
+        tokio::spawn(async move { while p_rx.recv().await.is_some() {} });
+
+        // Sidecar worker replies with ElasticUnavailable when prompt contains "elastic",
+        // and ordinary non-elastic Unavailable otherwise.
+        let (s_tx, mut s_rx) = mpsc::channel::<NativeRequest>(8);
+        tokio::spawn(async move {
+            while let Some(req) = s_rx.recv().await {
+                if req.prompt.contains("elastic") {
+                    let _ = req.events.send(Err(NativeFailure::ElasticUnavailable(
+                        "LFM3 elastic sidecar stage wake timed out after 2000 ms".into(),
+                    )));
+                } else {
+                    let _ = req.events.send(Err(NativeFailure::Unavailable(
+                        "ordinary sidecar queue overloaded".into(),
+                    )));
+                }
+            }
+        });
+
+        let sidecar_entry = SidecarEntry::from_native_engine(
+            s_tx,
+            NativeLimits::new(65_536, 16_384).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ModelProfile::new(LFM3_ID, lfm3_encoding()),
+            vec!["lfm3".into()],
+            None,
+            None,
+        );
+        let sidecars = Arc::new(SidecarRouter::new(vec![sidecar_entry]).unwrap());
+
+        let mut primary_profile = ModelProfile::new(PRIMARY_ID, ModelEncoding::DeepseekV41);
+        primary_profile.gateway = Some(Arc::new(GatewayMount {
+            models: ModelMap::official_names(PRIMARY_ID),
+            snapshot: None,
+            search: None,
+            transcriber: None,
+            synthesizer: None,
+            gate: None,
+            origins: Default::default(),
+        }));
+        primary_profile = primary_profile.with_sidecars(sidecars);
+        let app = router_for_model_with_sessions(
+            p_tx,
+            NativeLimits::new(262_144, 65_536).unwrap(),
+            Arc::new(Mutex::new(json!({}))),
+            Duration::from_secs(5),
+            ConsoleHub::disabled(),
+            primary_profile,
+            None,
+        );
+
+        // 1. Healthy elastic sidecar wake timeout on Anthropic `/v1/messages` -> HTTP 503
+        //    with Anthropic error JSON body, `request-id`, and `Retry-After: 1`.
+        let elastic_resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/messages",
+                json!({
+                    "model": "lfm3",
+                    "max_tokens": 8,
+                    "thinking": {"type": "disabled"},
+                    "messages": [{"role": "user", "content": "trigger elastic wake timeout"}]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(elastic_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            elastic_resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert!(elastic_resp.headers().contains_key("request-id"));
+        let elastic_body = json_body(elastic_resp).await;
+        assert_eq!(elastic_body["type"], "error");
+        assert_eq!(elastic_body["error"]["type"], "overloaded_error");
+        assert!(
+            elastic_body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("stage wake timed out"),
+            "unexpected elastic error body: {elastic_body}"
+        );
+        assert!(elastic_body["request_id"].as_str().unwrap_or("").starts_with("req_"));
+
+        // 2. Ordinary non-elastic `NativeFailure::Unavailable` on `/v1/messages` -> stays HTTP 529!
+        let overload_resp = app
+            .clone()
+            .oneshot(post_json(
+                "/v1/messages",
+                json!({
+                    "model": "lfm3",
+                    "max_tokens": 8,
+                    "thinking": {"type": "disabled"},
+                    "messages": [{"role": "user", "content": "ordinary overload check"}]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(overload_resp.status(), StatusCode::from_u16(529).unwrap());
+        let overload_body = json_body(overload_resp).await;
+        assert_eq!(overload_body["type"], "error");
+        assert_eq!(overload_body["error"]["type"], "overloaded_error");
+        assert!(
+            overload_body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ordinary sidecar queue overloaded"),
+            "unexpected ordinary overload body: {overload_body}"
+        );
+
+        // 3. OpenAI `/v1/chat/completions` elastic wake timeout also returns 503 + Retry-After: 1.
+        let chat_resp = app
+            .oneshot(post_json(
+                "/v1/chat/completions",
+                json!({
+                    "model": "lfm3",
+                    "max_tokens": 8,
+                    "thinking": {"type": "disabled"},
+                    "messages": [{"role": "user", "content": "trigger elastic wake timeout"}]
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(chat_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            chat_resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
     }
 }

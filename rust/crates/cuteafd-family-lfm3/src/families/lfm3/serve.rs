@@ -1570,10 +1570,33 @@ pub fn prepare_elastic_sidecar_plan(
                         worker_health.record_failure("elastic LFM3 sidecar scheduler panicked");
                         Err(anyhow::anyhow!("elastic LFM3 sidecar scheduler panicked"))
                     });
+                    let mut drain_faulted =
+                        worker_drain_faulted.load(std::sync::atomic::Ordering::Acquire);
+                    if schedule_result.is_ok() && !drain_faulted {
+                        if let Err(err) = binding_stream_registry
+                            .retire_drained(slot_id, || backend.drain_elastic_streams())
+                        {
+                            drain_faulted = true;
+                            worker_health.record_failure(format!(
+                                "elastic LFM3 sidecar retirement stream drain failed: {err:#}"
+                            ));
+                            tracing::error!(
+                                slot_id,
+                                %err,
+                                "elastic LFM3 sidecar failed to drain streams during retirement; quarantining backend"
+                            );
+                        }
+                    } else {
+                        let reason = match &schedule_result {
+                            Err(err) => format!("elastic LFM3 sidecar stopped with error: {err:#}"),
+                            Ok(()) => "elastic LFM3 sidecar graph drain faulted".into(),
+                        };
+                        binding_stream_registry.mark_faulted(slot_id, reason);
+                    }
                     let retired = retire_sidecar_backend(
                         backend,
                         Some(&library),
-                        worker_drain_faulted.load(std::sync::atomic::Ordering::Acquire),
+                        drain_faulted,
                         schedule_result.is_ok(),
                         None,
                     );
@@ -2098,5 +2121,26 @@ mod tests {
         assert!(spawn.contains("engine.warm_eager_step()?"));
         assert!(spawn.contains("scheduler::schedule_sidecar("));
         assert!(spawn.contains("retire_sidecar_backend("));
+
+        // 5. Verify elastic worker drains and retires streams BEFORE `retire_sidecar_backend`
+        //    destroys them (preventing invalid stream handle / spurious slab quarantine on clean shutdown).
+        let elastic_spawn = src
+            .split_once("pub fn prepare_elastic_sidecar_plan")
+            .unwrap()
+            .1
+            .split_once("#[cfg(test)]")
+            .unwrap()
+            .0;
+        let retire_drained_pos = elastic_spawn
+            .find(".retire_drained(slot_id, || backend.drain_elastic_streams())")
+            .expect("elastic worker must drain & retire streams before destroying backend");
+        let retire_backend_pos = elastic_spawn
+            .find("retire_sidecar_backend(")
+            .expect("elastic worker must call retire_sidecar_backend");
+        assert!(
+            retire_drained_pos < retire_backend_pos,
+            "retire_drained must run before retire_sidecar_backend destroys CUDA streams"
+        );
+        assert!(elastic_spawn.contains("binding_stream_registry.mark_faulted(slot_id, reason)"));
     }
 }

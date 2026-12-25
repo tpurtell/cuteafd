@@ -533,6 +533,15 @@ impl Bench {
         let mut client = Client::new(&base, Some(active.token), active.cancel).with_local_probes().with_api_key(self.api_key.get().cloned());
         client.discover()?;
         let model = client.model.clone();
+        // Allow `/v1/bench/probe` callers to target a registered sidecar model/alias when
+        // `body["model"]` explicitly names one (preserving primary default when omitted).
+        if fixture.is_none() {
+            if let Some(requested) = body.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if requested != client.model {
+                    client.model = requested.to_owned();
+                }
+            }
+        }
         let mut value = if let Some(fixture) = fixture {
             let info = self.server_info(&model);
             client.configuration = info.configuration.clone();

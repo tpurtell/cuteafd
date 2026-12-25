@@ -583,7 +583,7 @@ impl<P: Placement, D> Prefill<'_, P, D> {
     ) {
         if self.failure == PrefillFailure::Evicted {
             tracing::warn!("elastic sidecar prefill evicted: {error:#}");
-            let _ = self.job.events.send(Err(NativeFailure::Unavailable(format!("{error:#}"))));
+            let _ = self.job.events.send(Err(NativeFailure::ElasticUnavailable(format!("{error:#}"))));
             slots.push(self.placement.slot());
             cache.pool_mut_release_evicted(self.placement.units());
             return;
@@ -912,7 +912,7 @@ mod readiness_tests {
         let (wake_tx, mut wake_rx) = sidecar_wake_channel();
         let wakeup = wake_rx.wakeup_notify();
         let (_req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
-        let mut turn = SchedulerMedia::new(None)?;
+        let turn = SchedulerMedia::new(None)?;
 
         let worker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
@@ -926,11 +926,15 @@ mod readiness_tests {
         }
         let started = Instant::now();
         let ev = turn.receive_select(&runtime, async {
-            tokio::select! {
-                r = req_rx.recv() => Event::Req(r),
-                _ = wakeup.notified() => Event::Wake,
-            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    r = req_rx.recv() => Event::Req(r),
+                    _ = wakeup.notified() => Event::Wake,
+                }
+            })
+            .await
         })?;
+        let ev = ev.expect("idle receive_select timed out waiting for SidecarWakeChannel wakeup");
         assert!(matches!(ev, Event::Wake), "idle receive_select must wake on SidecarWakeChannel");
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -948,6 +952,132 @@ mod readiness_tests {
         }
         let outcome = worker.join().expect("worker thread joined");
         assert_eq!(outcome, Ok(1));
+        Ok(())
+    }
+
+    #[test]
+    fn elastic_sidecar_stop_wait_enables_notified_before_flag_check_preventing_lost_wakeups() -> Result<()> {
+        use crate::shared::gpu_turn::SchedulerMedia;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        // Structural contract: `schedule(...)` enables `notified` BEFORE checking `stop_flag`.
+        let schedule = include_str!("scheduler.rs")
+            .split_once("\npub fn schedule")
+            .unwrap()
+            .1
+            .split_once("\n#[cfg(test)]")
+            .unwrap()
+            .0;
+        let stop_arm = schedule
+            .split_once("(None, Some((stop_flag, stop_notify))) => {")
+            .unwrap()
+            .1
+            .split_once("(None, None) =>")
+            .unwrap()
+            .0;
+        let enable_pos = stop_arm
+            .find("notified.as_mut().enable();")
+            .expect("stop wait must pin and enable notified before flag check");
+        let load_pos = stop_arm
+            .find("stop_flag.load(std::sync::atomic::Ordering::Acquire)")
+            .expect("stop wait must check stop_flag");
+        assert!(
+            enable_pos < load_pos,
+            "notified.as_mut().enable() must precede stop_flag.load(Acquire)"
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let turn = SchedulerMedia::new(None)?;
+
+        enum StopWait {
+            Job(Option<u32>),
+            Stopped,
+        }
+
+        // 1. Shutdown fires BEFORE entering wait (with HTTP channel sender still open!).
+        {
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_notify = Arc::new(tokio::sync::Notify::new());
+            stop_flag.store(true, Ordering::Release);
+            stop_notify.notify_waiters();
+            let res = turn.receive_select(&runtime, async {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    let notified = stop_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if stop_flag.load(Ordering::Acquire) {
+                        return StopWait::Stopped;
+                    }
+                    tokio::select! {
+                        job = rx.recv() => StopWait::Job(job),
+                        _ = notified => StopWait::Stopped,
+                    }
+                })
+                .await
+            })?;
+            assert!(matches!(res.expect("must not time out"), StopWait::Stopped));
+        }
+
+        // 2. Shutdown fires AFTER `enable()` and BEFORE `select!` polls (the exact race where
+        //    `notify_waiters()` would lose a wakeup if `notified()` were created after the flag check!).
+        {
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_notify = Arc::new(tokio::sync::Notify::new());
+            let res = turn.receive_select(&runtime, async {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    let notified = stop_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    // Simulate shutdown landing AFTER flag check returns false (by firing notify_waiters
+                    // after enable() while skipping the early-return path).
+                    stop_flag.store(true, Ordering::Release);
+                    stop_notify.notify_waiters();
+                    tokio::select! {
+                        job = rx.recv() => StopWait::Job(job),
+                        _ = notified => StopWait::Stopped,
+                    }
+                })
+                .await
+            })?;
+            assert!(matches!(res.expect("enabled waiter must receive notify_waiters"), StopWait::Stopped));
+        }
+
+        // 3. Concurrent shutdown from another thread while blocked in `select!`.
+        {
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_notify = Arc::new(tokio::sync::Notify::new());
+            let sf = Arc::clone(&stop_flag);
+            let sn = Arc::clone(&stop_notify);
+            let stopper = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                sf.store(true, Ordering::Release);
+                sn.notify_waiters();
+            });
+            let res = turn.receive_select(&runtime, async {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    let notified = stop_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if stop_flag.load(Ordering::Acquire) {
+                        return StopWait::Stopped;
+                    }
+                    tokio::select! {
+                        job = rx.recv() => StopWait::Job(job),
+                        _ = notified => StopWait::Stopped,
+                    }
+                })
+                .await
+            })?;
+            stopper.join().expect("stopper thread joined");
+            assert!(matches!(res.expect("concurrent shutdown must wake select"), StopWait::Stopped));
+        }
         Ok(())
     }
 
@@ -1886,18 +2016,21 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                     }
                                 }
                                 (None, Some((stop_flag, stop_notify))) => {
-                                    if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-                                        return Ok(());
-                                    }
                                     enum StopWait {
                                         Job(Option<NativeRequest>),
                                         Stopped,
                                     }
                                     let mut wait = || {
                                         turn.receive_select(&runtime, async {
+                                            let notified = stop_notify.notified();
+                                            tokio::pin!(notified);
+                                            notified.as_mut().enable();
+                                            if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                                return StopWait::Stopped;
+                                            }
                                             tokio::select! {
                                                 job = receive.recv() => StopWait::Job(job),
-                                                _ = stop_notify.notified() => StopWait::Stopped,
+                                                _ = notified => StopWait::Stopped,
                                             }
                                         })
                                     };
@@ -1927,7 +2060,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         };
                         accepted_events.track(&job.events);
                         if let Err(reason) = engine.prepare_request_for_elastic_sidecar(cache, family) {
-                            let _ = job.events.send(Err(NativeFailure::Unavailable(reason)));
+                            let _ = job.events.send(Err(NativeFailure::ElasticUnavailable(reason)));
                             accepted_events.retire(&job.events);
                             continue;
                         }
@@ -2051,7 +2184,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 Err(reason) => {
                     free_slots.push(slot);
                     cache.clear_for_evicted_sidecar();
-                    let _ = ready.job().job.events.send(Err(NativeFailure::Unavailable(reason)));
+                    let _ = ready.job().job.events.send(Err(NativeFailure::ElasticUnavailable(reason)));
                     accepted_events.retire(&ready.job().job.events);
                     continue;
                 }
@@ -2758,7 +2891,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             tracing::warn!(%reason, "elastic sidecar evicted mid-decode; returning fail-closed 503");
             for request in active.drain(..) {
                 if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
-                let _ = request.job.events.send(Err(NativeFailure::Unavailable(reason.clone())));
+                let _ = request.job.events.send(Err(NativeFailure::ElasticUnavailable(reason.clone())));
                 free_slots.push(request.placement.slot());
                 cache.pool_mut_release_evicted(&request.placement.units());
             }
