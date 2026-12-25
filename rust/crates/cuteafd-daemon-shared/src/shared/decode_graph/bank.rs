@@ -210,9 +210,12 @@ impl CaptureTicket {
                 }
             }
         }
+        // Native inspection cannot see peer pointers in kernel arguments.
+        let peer = if self.spans_devices || source.spans_devices { cache.startup_peer() } else { None };
         // Instantiation/upload and budget sampling may block. Telemetry and
         // physical observers must not wait on CUDA while holding this mutex.
         drop(cache);
+        let peer = peer.and_then(|id| super::device::PeerUpload::begin(library, id));
         // Time inside instantiation (instantiate and upload), counted whether or not it
         // succeeds: published top-level as `graph_instantiate_ns`. The counter is shared
         // code beside the bank, because every graph-using family captures through it.
@@ -227,6 +230,7 @@ impl CaptureTicket {
             let _ = unsafe { library.cuda_graph_exec_destroy(exec) };
             return Err(error);
         }
+        if let Some(peer) = peer { peer.finish(library); }
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
             .register_native(self.id, exec as usize, source.signature.clone());
         Ok((exec, source.nodes, source.width, source.spans_devices, inspection_error))

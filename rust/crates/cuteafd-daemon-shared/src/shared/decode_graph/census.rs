@@ -17,22 +17,32 @@ thread_local! {
 /// rank-local graphs so peer-side growth and gaps between uploads stay visible.
 pub fn startup_step<T>(library: &cuteafd_ffi::NativeLibrary, site: &'static str, devices: i32,
     capture: impl FnOnce() -> T) -> T {
-    if !enabled() { return capture(); }
+    // The device scope also bounds peer upload accounting with diagnostics off.
     struct Restore(Option<(&'static str, i32)>);
     impl Drop for Restore {
         fn drop(&mut self) { STARTUP_STEP.set(self.0); }
     }
     let _restore = Restore(STARTUP_STEP.replace(Some((site, devices))));
+    if !enabled() { return capture(); }
     super::device::startup_sample(library, site, devices, "begin", std::ptr::null_mut());
     let result = capture();
     super::device::startup_sample(library, site, devices, "end", std::ptr::null_mut());
     result
 }
 
+/// Only a two-device startup step identifies the peer unambiguously.
+pub(super) fn startup_peer(owner: i32) -> Option<i32> {
+    match (STARTUP_STEP.get(), owner) {
+        (Some((_, 2)), 0 | 1) => Some(1 - owner),
+        _ => None,
+    }
+}
+
 /// Pre-exec samples have no handle. In the ordered engine-thread log, each
 /// before_capture closes the previous group even if recorded or uploaded
 /// is missing. Pair a recorded source with an upload only within its group.
 pub(super) fn startup_phase(library: &cuteafd_ffi::NativeLibrary, phase: &'static str, exec: *mut std::ffi::c_void) {
+    if !enabled() { return }
     if let Some((site, devices)) = STARTUP_STEP.get() {
         super::device::startup_sample(library, site, devices, phase, exec);
     }

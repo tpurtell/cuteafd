@@ -858,6 +858,9 @@ pub fn snapshots() -> Vec<Snapshot> {
 struct GrowthObserver {
     baseline: Option<u64>,
     high_water: Option<u64>,
+    // Growth preceding a peer upload belongs to outstanding local tickets.
+    // Keep the physical peak intact even if usage dips before settlement.
+    pending_local_growth: u64,
     level: Option<u64>,
     last_sample: Option<super::observer::PhysicalSample>,
 }
@@ -865,6 +868,11 @@ impl GrowthObserver {
     /// Returns `(high-water growth, current level)`; the first sample seeds
     /// both from the attach residual and reports no growth.
     fn observe(&mut self, free: u64, total: u64, tracked: u64, rounding: u64, unclaimed: u64) -> (u64, u64) {
+        let (growth, level) = self.sample_growth(free, total, tracked, rounding, unclaimed);
+        (growth.saturating_add(std::mem::take(&mut self.pending_local_growth)), level)
+    }
+
+    fn sample_growth(&mut self, free: u64, total: u64, tracked: u64, rounding: u64, unclaimed: u64) -> (u64, u64) {
         let sample = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
         let residual = sample.untracked;
         let baseline = *self.baseline.get_or_insert(residual);
@@ -884,6 +892,7 @@ impl GrowthObserver {
         let sample = super::observer::PhysicalSample::from_raw(free, total, tracked, rounding, unclaimed);
         self.baseline = Some(sample.untracked);
         self.high_water = Some(sample.untracked);
+        self.pending_local_growth = 0;
         self.level = Some(0);
         self.last_sample = Some(sample);
         sample
@@ -1375,6 +1384,56 @@ pub(super) fn observe_device_sampled_for_test(
     sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>,
 ) -> anyhow::Result<()> {
     observe_device_sampled(device, sample)
+}
+
+/// A spanning executable has one ticket, but instantiate/upload can allocate
+/// driver backing on either rank. Only bracket that operation during serialized
+/// startup. Never settle the peer's local tickets or sample inside recording.
+pub(super) struct PeerUpload {
+    device: i32,
+    cache: SharedCache,
+    before: u64,
+}
+
+impl PeerUpload {
+    pub(super) fn begin(library: &cuteafd_ffi::NativeLibrary, device: i32) -> Option<Self> {
+        let cache = existing_cache(device)?;
+        let (free, total, tracked, rounding, unclaimed) = memory_sample(library, device)
+            .inspect_err(|error| tracing::warn!(%error, device, "cannot sample peer before graph upload")).ok()?;
+        Some(Self { device, cache, before: untracked(free, total, tracked, rounding, unclaimed) })
+    }
+
+    pub(super) fn finish(self, library: &cuteafd_ffi::NativeLibrary) {
+        match memory_sample(library, self.device) {
+            Ok(sample) => self.cache.lock().unwrap_or_else(|p| p.into_inner()).charge_peer_upload(self.before, sample),
+            Err(error) => tracing::warn!(%error, device = self.device, "cannot sample peer after graph upload"),
+        }
+    }
+}
+
+impl DeviceCache {
+    pub(super) fn startup_peer(&self) -> Option<i32> {
+        super::census::startup_peer(self.device)
+    }
+
+    fn charge_peer_upload(&mut self, before: u64,
+        (free, total, tracked, rounding, unclaimed): (u64, u64, u64, u64, u64)) {
+        let delta = untracked(free, total, tracked, rounding, unclaimed).saturating_sub(before);
+        if delta == 0 { return }
+        let (growth, level) = self.observer.sample_growth(free, total, tracked, rounding, unclaimed);
+        self.level = Some(level);
+        self.sample_physical(free, tracked);
+        // Exclude both earlier unrelated growth and reuse below a prior peak.
+        let bytes = growth.min(delta);
+        if self.unmeasured {
+            // Only a normal settlement may consume a local capture's share.
+            self.observer.pending_local_growth = self.observer.pending_local_growth.saturating_add(growth - bytes);
+        }
+        if bytes > 0 {
+            self.account_growth(bytes, None);
+            tracing::info!(target: "cuteafd::memory", device = self.device, bytes, "spanning graph peer upload");
+        }
+    }
 }
 
 /// Observe once per physical device, even when several banks or lanes completed.
@@ -2605,7 +2664,7 @@ impl DeviceCache {
         // Exclude eager first-touch since the last observation, but never swallow
         // growth from another capture in the same unobserved batch.
         let (free, total, tracked, rounding, unclaimed) = sample()?;
-        let (_, level) = self.observer.observe(free, total, tracked, rounding, unclaimed);
+        let (_, level) = self.observer.sample_growth(free, total, tracked, rounding, unclaimed);
         self.level = Some(level);
         self.sample_physical(free, tracked);
         self.captured_since_observation = true;
@@ -3599,11 +3658,15 @@ impl DeviceCache {
         self.pending_bytes = self.pending_bytes.saturating_sub(settled_bytes);
         self.unmeasured = self.records.values().any(|r| r.pending_capture);
         if !self.unmeasured { self.pending_growth = 0; self.captured_since_observation = false; }
+        self.account_growth(bytes, completed);
+        settled_info
+    }
+
+    fn account_growth(&mut self, bytes: u64, completed: Option<u64>) {
         let credited = bytes.min(self.failed_measurement_credit);
         self.failed_measurement_credit -= credited;
         self.charged = self.charged.saturating_add(bytes - credited);
         self.apply_soft_pressure(bytes, completed);
-        settled_info
     }
 
     pub fn destroyed(&mut self, ids: &[u64], measurement: ReleaseMeasurement) {
@@ -6973,6 +7036,69 @@ mod observer_tests {
                 record.stats.capture_bytes.expect("startup capture measured")).sum::<u64>(), cache.charged);
             assert_eq!(cache.snapshot().cycles[&Cycle::Other].captures, 3);
         }
+    }
+
+    #[test]
+    fn peer_upload_charges_only_new_untracked_growth_inside_upload() {
+        let mut cache = test_cache(-8812, 64 << 20);
+        cache.observer.observe(900, 1000, 0, 0, 0);
+        // 20 B already present, 40 B ledger-owned, 10 B new driver backing.
+        cache.charge_peer_upload(120, (830, 1000, 20, 15, 5));
+        assert_eq!(cache.charged, 10);
+        assert_eq!(cache.observer.observe(830, 1000, 20, 15, 5).0, 0);
+        cache.charge_peer_upload(100, (830, 1000, 20, 15, 5));
+        assert_eq!(cache.charged, 10, "return to peak");
+        cache.charge_peer_upload(130, (820, 1000, 30, 15, 5));
+        assert_eq!(cache.charged, 10, "tracked growth");
+        cache.charge_peer_upload(130, (815, 1000, 30, 15, 5));
+        assert_eq!(cache.charged, 15);
+    }
+
+    #[test]
+    fn peer_upload_preserves_pending_local_capture_growth_until_settlement() {
+        let controller = attached(-8813);
+        controller.lock().unwrap().event_completion = true;
+        pending(&controller);
+        let mut cache = controller.lock().unwrap();
+        let id = cache.next_id;
+        assert!(cache.completed_capture(id));
+        // 20 B already grown by the local capture, then 10 B on upload.
+        cache.charge_peer_upload(120, (870, 1000, 0, 0, 0));
+        assert_eq!(cache.charged, 10);
+        // Returning to the peak must not spend the pending 20 B twice.
+        cache.charge_peer_upload(110, (870, 1000, 0, 0, 0));
+        assert_eq!(cache.charged, 10);
+        assert!(cache.records[&id].pending_capture);
+        let growth = cache.observer.observe(865, 1000, 0, 0, 0).0;
+        cache.measured_capture(growth);
+        assert_eq!(cache.records[&id].stats.capture_bytes, Some(25));
+        assert_eq!(cache.charged, 35);
+        assert_eq!(cache.observer.observe(865, 1000, 0, 0, 0).0, 0);
+    }
+
+    #[test]
+    fn canceled_local_capture_retains_physical_growth_once_across_peer_upload() {
+        let device = -8814;
+        let controller = attached(device);
+        controller.lock().unwrap().event_completion = true;
+        pending(&controller);
+        {
+            let mut cache = controller.lock().unwrap();
+            let id = cache.next_id;
+            cache.charge_peer_upload(120, (870, 1000, 0, 0, 0));
+            cache.cancel_capture(id);
+            assert_eq!(cache.charged, 10);
+            assert!(!cache.records.contains_key(&id));
+        }
+        // Cancellation removes the owner but does not release driver backing.
+        observe_device_sampled(device, || Ok((870, 1000, 0, 0, 0))).unwrap();
+        assert_eq!(controller.lock().unwrap().charged, 30);
+        pending(&controller);
+        observe_device_sampled(device, || Ok((865, 1000, 0, 0, 0))).unwrap();
+        let cache = controller.lock().unwrap();
+        assert_eq!(cache.charged, 35);
+        assert_eq!(cache.records[&cache.next_id].stats.capture_bytes, Some(5));
+        assert_eq!(cache.observer.pending_local_growth, 0);
     }
 
     #[test]
