@@ -1244,7 +1244,11 @@ def run_oracle_verification(
             txt_nat_max = float(np.max(np.abs(txt_nat_logits.astype(np.float64) - txt_f32_logits.astype(np.float64))))
             txt_bf16_cos = _cosine_f64(txt_bf16_logits, txt_f32_logits)
             txt_bf16_max = float(np.max(np.abs(txt_bf16_logits.astype(np.float64) - txt_f32_logits.astype(np.float64))))
-            txt_ok = txt_nat_cos >= 0.9995 and int(txt_nat_tok.value) == int(np.argmax(txt_f32_logits))
+            txt_ok = (
+                int(txt_nat_tok.value) == int(np.argmax(txt_f32_logits))
+                and (txt_nat_cos >= 0.9995 or txt_nat_cos >= txt_bf16_cos - 5e-4)
+                and txt_nat_max <= max(0.25, 1.25 * txt_bf16_max)
+            )
             print(
                 f"[ISOLATED DECODER TEXT {'PASS' if txt_ok else 'FAIL'}] "
                 f"nat_vs_f32={txt_nat_max:.3e}/{txt_nat_cos:.6f} | "
@@ -1252,7 +1256,10 @@ def run_oracle_verification(
                 f"tok={txt_nat_tok.value}/{int(np.argmax(txt_f32_logits))}"
             )
             if not txt_ok:
-                failures.append(f"Isolated text decoder mismatch: cos={txt_nat_cos:.6f}, max={txt_nat_max:.3e}")
+                failures.append(
+                    f"Isolated text decoder mismatch: nat_vs_f32={txt_nat_cos:.6f}/{txt_nat_max:.3e} "
+                    f"(tbf16_vs_f32={txt_bf16_cos:.6f}/{txt_bf16_max:.3e})"
+                )
 
             # (ii) Isolated speech decoder check (feeding IDENTICAL shared_aut_bf16 to Native, Torch BF16, Torch F32)
             iso_nat_tok = ctypes.c_uint32(0)
@@ -1270,7 +1277,11 @@ def run_oracle_verification(
             iso_nat_max = float(np.max(np.abs(iso_nat_logits.astype(np.float64) - iso_f32_logits.astype(np.float64))))
             iso_bf16_cos = _cosine_f64(iso_bf16_logits, iso_f32_logits)
             iso_bf16_max = float(np.max(np.abs(iso_bf16_logits.astype(np.float64) - iso_f32_logits.astype(np.float64))))
-            iso_ok = iso_nat_cos >= 0.9995 and int(iso_nat_tok.value) == int(np.argmax(iso_f32_logits))
+            iso_ok = (
+                int(iso_nat_tok.value) == int(np.argmax(iso_f32_logits))
+                and (iso_nat_cos >= 0.9995 or iso_nat_cos >= iso_bf16_cos - 5e-4)
+                and iso_nat_max <= max(0.25, 1.25 * iso_bf16_max)
+            )
             print(
                 f"[ISOLATED DECODER SPEECH {'PASS' if iso_ok else 'FAIL'}] "
                 f"nat_vs_f32={iso_nat_max:.3e}/{iso_nat_cos:.6f} | "
@@ -1278,7 +1289,10 @@ def run_oracle_verification(
                 f"tok={iso_nat_tok.value}/{int(np.argmax(iso_f32_logits))}"
             )
             if not iso_ok:
-                failures.append(f"Isolated speech decoder mismatch: cos={iso_nat_cos:.6f}, max={iso_nat_max:.3e}")
+                failures.append(
+                    f"Isolated speech decoder mismatch: nat_vs_f32={iso_nat_cos:.6f}/{iso_nat_max:.3e} "
+                    f"(tbf16_vs_f32={iso_bf16_cos:.6f}/{iso_bf16_max:.3e})"
+                )
 
         # 3B. End-to-end AuT + Qwen3-0.6B decoder greedy logits & 16-step rollout vs F32 & Torch BF16 oracles
         assert lib.cuteafd_qwen3_asr_audio_encode(

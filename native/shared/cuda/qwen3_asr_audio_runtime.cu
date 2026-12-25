@@ -425,13 +425,16 @@ __global__ void unpack_heads_bf16_kernel(
   dst[idx] = src[src_idx];
 }
 
-// Row-wise FP32 softmax on scores [batches * win_len, win_len] -> probs_bf16
+// Row-wise FP32 softmax on scores [batches * win_len, win_len] -> probs_bf16.
+// Uses distinct shared arrays for max and sum reductions so warp 0 can never
+// clobber max_v before warps 2..3 (keys 64..103) read it.
 __global__ void softmax_window_f32_to_bf16_kernel(
     const float* __restrict__ scores,
     uint16_t* __restrict__ probs_bf16,
     int num_rows,
     int win_len) {
-  __shared__ float shared[128];
+  __shared__ float s_max[128];
+  __shared__ float s_sum[128];
   const int row = blockIdx.x;
   if (row >= num_rows) return;
   const int tid = threadIdx.x;
@@ -439,22 +442,22 @@ __global__ void softmax_window_f32_to_bf16_kernel(
   uint16_t* row_out = probs_bf16 + static_cast<int64_t>(row) * win_len;
 
   float v = (tid < win_len) ? row_in[tid] : -CUDART_INF_F;
-  shared[tid] = v;
+  s_max[tid] = v;
   __syncthreads();
   for (int step = 64; step > 0; step >>= 1) {
-    if (tid < step) shared[tid] = fmaxf(shared[tid], shared[tid + step]);
+    if (tid < step) s_max[tid] = fmaxf(s_max[tid], s_max[tid + step]);
     __syncthreads();
   }
-  const float max_v = shared[0];
+  const float max_v = s_max[0];
 
   float e = (tid < win_len) ? expf(v - max_v) : 0.0f;
-  shared[tid] = e;
+  s_sum[tid] = e;
   __syncthreads();
   for (int step = 64; step > 0; step >>= 1) {
-    if (tid < step) shared[tid] += shared[tid + step];
+    if (tid < step) s_sum[tid] += s_sum[tid + step];
     __syncthreads();
   }
-  const float inv_sum = 1.0f / fmaxf(shared[0], 1e-20f);
+  const float inv_sum = 1.0f / fmaxf(s_sum[0], 1e-20f);
   if (tid < win_len) {
     row_out[tid] = f32_to_bf16(e * inv_sum);
   }
