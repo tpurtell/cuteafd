@@ -1484,6 +1484,7 @@ fn build_shielded(
             Some((Templated::Hy4Flash(encoding), _, _)) => tools::ToolSyntax::Hy4Xml(encoding.tokens().tools),
             Some((Templated::Ernie55Flash(_), _, _)) => tools::ToolSyntax::ErnieXml,
             Some((Templated::Ergo(_), _, _)) => tools::ToolSyntax::ErgoJson,
+            None if matches!(profile.encoding, ModelEncoding::DeepseekV4) => tools::ToolSyntax::DsmlV4,
             None => tools::ToolSyntax::Dsml,
         };
         tools::ToolConstraints::new(&converted.conversation.tools,

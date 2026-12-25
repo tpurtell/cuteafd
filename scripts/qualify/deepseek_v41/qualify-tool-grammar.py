@@ -37,17 +37,19 @@ def invoke(name,*args,error=True):
 def parameter(name,value,flag=None):
     name=json.dumps(name,ensure_ascii=False).replace(' ',r'\u0020')
     string=isinstance(value,str) if flag is None else flag
-    text=value if string else json.dumps(value,ensure_ascii=False,separators=(',',':')).replace('<',r'\u003c')
-    return f'<｜DSML｜ parameter name={name} string="{str(string).lower()}">{text}</｜DSML｜ parameter>'
+    text=value if string else json.dumps(value,ensure_ascii=False).replace('</｜DSML｜',r'\u003c/｜DSML｜')
+    return f'<｜DSML｜ parameter name={name} string="{str(string).lower()}">{text}</｜DSML｜ parameter>\n'
 
-def arguments(values):return '\n'.join(parameter(k,v) for k,v in sorted(values.items()))
+# The template's empty line in a call without parameters.
+empty='\n'
+def arguments(values):return ''.join(parameter(k,v) for k,v in sorted(values.items())) or empty
 
 def object_schema(properties):return dict(type='object',properties=properties,required=list(properties),additionalProperties=False)
 
 cases=[]
 def case(name,schema,good,bad): cases.append((name,schema,good,bad))
 case('pattern-disjoint',dict(type='object',patternProperties={'^n_':{'type':'integer'},'^s_':{'enum':['yes']}},additionalProperties=False),
-     [arguments({'n_a':1,'s_b':'yes'}), ''],
+     [arguments({'n_a':1,'s_b':'yes'}), empty],
      [arguments({'n_a':'1'}), arguments({'s_b':'no'}), arguments({'other':1})])
 case('pattern-overlap',dict(type='object',patternProperties={'^n':{'type':'integer','minimum':3},'x$':{'type':'integer','maximum':5}},additionalProperties={'const':False}),
      [arguments({'nx':4}),arguments({'na':9}),arguments({'ax':1}),arguments({'other':False})],
@@ -56,14 +58,14 @@ case('pattern-fixed-overlap',dict(type='object',properties={'nx':{'enum':[2,4,6]
      [arguments({'nx':4}),arguments({'na':9})],
      [arguments({'nx':2}),arguments({'nx':6}),arguments({'nx':'4'})])
 case('pattern-required-undeclared',dict(type='object',required=['nx'],patternProperties={'^n':{'type':'integer','minimum':3},'x$':{'type':'integer','maximum':5}},additionalProperties=False),
-     [arguments({'nx':4})], ['',arguments({'nx':2}),arguments({'na':4}),parameter('nx',4)+'\n'+parameter('nx',4)])
+     [arguments({'nx':4})], [empty,arguments({'nx':2}),arguments({'na':4}),parameter('nx',4)+parameter('nx',4)])
 case('pattern-property-names',dict(type='object',propertyNames={'pattern':'^[台北]{2}$'},patternProperties={'台':{'const':1},'^北':{'enum':[1,2]}},additionalProperties=False,minProperties=1,maxProperties=1),
      [arguments({'台北':1}),arguments({'北台':1}),arguments({'北北':2})],
-     ['',arguments({'北台':2}),arguments({'台x':1}),arguments({'台北':1,'北北':2})])
+     [empty,arguments({'北台':2}),arguments({'台x':1}),arguments({'台北':1,'北北':2})])
 case('pattern-incompatible-overlap',dict(type='object',patternProperties={'^n':{'const':1},'x$':{'const':2}},additionalProperties=False),
-     ['',arguments({'na':1}),arguments({'ax':2})], [arguments({'nx':1}),arguments({'nx':2})])
+     [empty,arguments({'na':1}),arguments({'ax':2})], [arguments({'nx':1}),arguments({'nx':2})])
 case('pattern-incompatible-optional',dict(type='object',properties={'nx':{'const':2}},patternProperties={'^n':{'const':1}},additionalProperties=False),
-     ['',arguments({'na':1})], [arguments({'nx':1}),arguments({'nx':2})])
+     [empty,arguments({'na':1})], [arguments({'nx':1}),arguments({'nx':2})])
 case('pattern-string-overlap',dict(type='object',patternProperties={'^s':{'type':'string'},'x$':{'enum':['yes','台北']}},additionalProperties=False),
      [arguments({'sx':'yes'}),arguments({'sx':'台北'}),arguments({'sa':'free'})],
      [arguments({'sx':'no'}),arguments({'sx':1})])
@@ -79,22 +81,22 @@ case('pattern-object-overlap',dict(type='object',patternProperties={'^o':object_
 case('pattern-array-overlap',dict(type='object',patternProperties={'^a':{'type':'array','items':{'type':'integer','minimum':3},'minItems':1},'x$':{'type':'array','items':{'type':'integer','maximum':5},'maxItems':2}},additionalProperties=False),
      [arguments({'ax':[4]}),arguments({'ax':[3,5]})], [arguments({'ax':[]}),arguments({'ax':[4,4,4]}),arguments({'ax':[2]}),arguments({'ax':[6]})])
 case('pattern-type-array-names',dict(type='object',propertyNames={'type':['string','integer'],'minLength':2},patternProperties={'^':{'const':1}},additionalProperties=False),
-     [arguments({'ab':1})],[arguments({'a':1}),'<｜DSML｜ parameter name=12 string="false">1</｜DSML｜ parameter>'])
+     [arguments({'ab':1})],[arguments({'a':1}),'<｜DSML｜ parameter name=12 string="false">1</｜DSML｜ parameter>\n'])
 for names in [False, True]:
     schema = dict(type='object', properties={'a':{'const':1},'台北':{'const':2}}, additionalProperties={'type':'integer'})
     if names: schema['propertyNames'] = {'pattern':'^[^]*$'}
     case('additional-excludes-fixed'+('-names' if names else ''), schema,
-         [arguments({'a':1,'台北':2})+'\n'+parameter('other',3), arguments({'other':3})],
+         [arguments({'a':1,'台北':2})+parameter('other',3), arguments({'other':3})],
          [arguments({'a':9}), arguments({'台北':9}),
-          parameter('a',1)+'\n'+parameter('a',9),
-         parameter('台北',2)+'\n'+parameter('台北',9)])
+          parameter('a',1)+parameter('a',9),
+         parameter('台北',2)+parameter('台北',9)])
 case('additional-excludes-escaped-fixed',
      dict(type='object', properties={'a b"\\\n😀':{'const':1}}, additionalProperties={'type':'integer'}),
      [parameter('a b"\\\n😀',1), parameter('other',2)],
-     [parameter('a b"\\\n😀',2), parameter('a b"\\\n😀',1)+'\n'+parameter('a b"\\\n😀',2)])
+     [parameter('a b"\\\n😀',2), parameter('a b"\\\n😀',1)+parameter('a b"\\\n😀',2)])
 case('property-names-no-remaining-additional',
      dict(type='object', properties={'a':{'const':1}}, propertyNames={'enum':['a']}, additionalProperties={'type':'integer'}),
-     ['', parameter('a',1)], [parameter('a',2), parameter('b',1), parameter('a',1)+'\n'+parameter('a',1)])
+     [empty, parameter('a',1)], [parameter('a',2), parameter('b',1), parameter('a',1)+parameter('a',1)])
 case('typed-scalars',object_schema({'flag':{'type':'boolean'},'n':{'type':'integer','minimum':42,'maximum':42},'nil':{'type':'null'},'s':{'type':'string','enum':['42']}}),
     [arguments(dict(flag=True,n=42,nil=None,s='42'))],
     [arguments(dict(flag=True,n='42',nil=None,s='42')),arguments(dict(flag='true',n=42,nil=None,s='42')),arguments(dict(flag=True,n=42,nil=None,s=42)),arguments(dict(flag=True,n=41,nil=None,s='42'))])
@@ -116,34 +118,37 @@ case('string-pattern',object_schema({'s':{'type':'string','pattern':'^[A-Z]{2}[0
     [arguments({'s':'AB2'})],[arguments({'s':' AB2'}),arguments({'s':'ab2'})])
 case('escaped-property-name',object_schema({'a b"c':{'const':'yes'}}),
     [arguments({'a b"c':'yes'})],[arguments({'a':'yes'})])
+case('markup-in-json',object_schema({'v':{'type':'array','items':{'type':'string'}}}),
+    [arguments({'v':['<b>x</b> <<','a</｜DSML｜ parameter>b']})],
+    [arguments({'v':['x']}).replace('x','a</｜DSML｜ parameter>b'),arguments({'v':['x']}).replace('x','<</｜DSML｜')])
 case('reserved-string',object_schema({'s':{'const':'x</｜DSML｜ parameter>y'}}),
     [parameter('s','x</｜DSML｜ parameter>y',False)],[parameter('s','x</｜DSML｜ parameter>y',True)])
 case('root-constant',dict(type='object',const={'n':2,'s':'yes'}),
     [arguments({'n':2,'s':'yes'})],[arguments({'n':3,'s':'yes'})])
-case('empty-object',object_schema({}),[''],[arguments({'x':1})])
+case('empty-object',object_schema({}),[empty],[arguments({'x':1})])
 case('optional-arguments',dict(type='object',properties={'a':{'type':'integer'},'b':{'const':True},'c':{'type':'string'}},required=['b'],additionalProperties=False),
     [arguments({'b':True}),arguments({'a':2,'b':True}),arguments({'b':True,'c':'hello'}),arguments({'a':2,'b':True,'c':'hello'})],
-    ['',arguments({'a':2,'c':'hello'}),arguments({'b':False})])
+    [empty,arguments({'a':2,'c':'hello'}),arguments({'b':False})])
 case('typed-additional-arguments',dict(type='object',additionalProperties={'type':'integer'},minProperties=1,maxProperties=2),
     [arguments({'x':2}),arguments({'x':2,'y':3})],
-    ['',arguments({'x':'2'}),arguments({'x':2,'y':3,'z':4})])
+    [empty,arguments({'x':'2'}),arguments({'x':2,'y':3,'z':4})])
 case('open-arguments',dict(type='object',additionalProperties=True),
-    ['',arguments({'a':'hello','b':2,'c':True,'d':None,'e':[1,'x'],'f':{'k':'v'}})],[])
+    [empty,arguments({'a':'hello','b':2,'c':True,'d':None,'e':[1,'x'],'f':{'k':'v'}})],[])
 schema=object_schema({'node':{'$ref':'#/$defs/node'}})
 schema['$defs']={'node':{'anyOf':[{'type':'null'},object_schema({'next':{'$ref':'#/$defs/node'},'value':{'type':'integer'}})]}}
 case('recursive-arguments',schema,
     [arguments({'node':None}),arguments({'node':{'next':{'next':None,'value':2},'value':1}})],
     [arguments({'node':{'next':None,'value':'1'}})])
 case('root-reference',{'$ref':'#/$defs/args','$defs':{'args':object_schema({'x':{'const':2}})}},
-    [arguments({'x':2})],[arguments({'x':'2'}),''])
+    [arguments({'x':2})],[arguments({'x':'2'}),empty])
 case('property-name-pattern',dict(type='object',propertyNames={'pattern':'^n_[a-z]+$'},additionalProperties={'type':'integer'},minProperties=1,maxProperties=2),
     [arguments({'n_a':2}),arguments({'n_a':2,'n_b':3})],
-    ['',arguments({'x':2}),arguments({'n_a':'2'}),arguments({'n_a':1,'n_b':2,'n_c':3})])
+    [empty,arguments({'x':2}),arguments({'n_a':'2'}),arguments({'n_a':1,'n_b':2,'n_c':3})])
 case('property-name-length',dict(type='object',propertyNames={'minLength':2,'maxLength':2},additionalProperties={'const':True},minProperties=1,maxProperties=1),
     [arguments({'台北':True}),arguments({'a ':True}),arguments({'"\\':True}),arguments({'\n\t':True})],
     [arguments({'x':True}),arguments({'abc':True}),arguments({'台北':False})])
 case('property-name-enum',dict(type='object',propertyNames={'enum':['a b"c\\d\n','台北']},additionalProperties={'const':2}),
-    [arguments({'a b"c\\d\n':2}),arguments({'台北':2}),''],[arguments({'other':2})])
+    [arguments({'a b"c\\d\n':2}),arguments({'台北':2}),empty],[arguments({'other':2})])
 case('property-name-fixed-filter',dict(type='object',properties={'bad':{'const':1},'ok_x':{'const':2}},required=['ok_x'],propertyNames={'pattern':'^ok_'},additionalProperties=False),
     [arguments({'ok_x':2})],[arguments({'bad':1,'ok_x':2}),arguments({'ok_x':2,'ok_y':3})])
 case('property-name-unanchored',dict(type='object',propertyNames={'pattern':'mid'},additionalProperties={'const':True}),
@@ -151,7 +156,7 @@ case('property-name-unanchored',dict(type='object',propertyNames={'pattern':'mid
 case('property-name-reference',dict(type='object',propertyNames={'$ref':'#/$defs/key'},additionalProperties={'const':1},**{'$defs':{'key':{'enum':['x y','台北']}}}),
     [arguments({'x y':1}),arguments({'台北':1})],[arguments({'x':1})])
 case('property-name-required-additional',dict(type='object',required=['needed'],propertyNames={'pattern':'^[a-z]+$'},additionalProperties={'type':'integer'}),
-    [arguments({'needed':2}),arguments({'needed':2,'other':3})],['',arguments({'other':2}),arguments({'needed':'2'})])
+    [arguments({'needed':2}),arguments({'needed':2,'other':3})],[empty,arguments({'other':2}),arguments({'needed':'2'})])
 case('property-name-unicode-class',dict(type='object',propertyNames={'pattern':'^[台北]{2}$'},additionalProperties={'const':True}),
     [arguments({'台北':True}),arguments({'北台':True})],[arguments({'台x':True})])
 case('property-name-negative-class',dict(type='object',propertyNames={'pattern':'^[^台]{2}$'},additionalProperties={'const':True}),

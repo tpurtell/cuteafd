@@ -6,7 +6,8 @@ namespace xgrammar {
 // a generated copy of the upstream converter; the vendored source stays intact.
 class V41ToolCallingConverter : public JSONSchemaConverter {
  public:
-  explicit V41ToolCallingConverter(RefResolver resolver);
+  // `space` precedes the tag names: " " in V4.1's template, nothing in V4's.
+  V41ToolCallingConverter(RefResolver resolver, std::string space);
  protected:
   std::string GenerateInteger(const IntegerSpec&, const std::string&) override;
   std::string GenerateNumber(const NumberSpec&, const std::string&) override;
@@ -33,6 +34,7 @@ class V41ToolCallingConverter : public JSONSchemaConverter {
   bool key_context_ = false;
   bool regular_context_ = false;
   RefResolver resolver_;
+  std::string space_, end_;
   std::unordered_map<std::string, std::string> cache_, refs_;
   std::string ContextKey(const std::string&) const;
   std::string Flag(const std::string&, bool string = false) const;
@@ -43,4 +45,5 @@ class V41ToolCallingConverter : public JSONSchemaConverter {
       const std::vector<ObjectSpec::Property>&);
 };
 std::string V41ToolSchemaToEBNF(const picojson::value& schema, bool strict);
+std::string V4ToolSchemaToEBNF(const picojson::value& schema, bool strict);
 }  // namespace xgrammar

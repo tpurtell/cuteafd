@@ -32,8 +32,10 @@ impl Selection {
 /// Tool-call markup a model family emits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolSyntax {
-    /// DeepSeek V4/V4.1 `<｜DSML｜ calls>` blocks (engine-side schema grammar).
+    /// DeepSeek V4.1 `<｜DSML｜ calls>` blocks (engine-side schema grammar).
     Dsml,
+    /// DeepSeek V4 `<｜DSML｜tool_calls>` blocks: V4.1's form with other tag names.
+    DsmlV4,
     /// GLM `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`
     /// (XGrammar's native `glm_xml` JSON-schema style, as glmrt served it).
     GlmXml,
@@ -311,9 +313,12 @@ impl ToolConstraints {
                         {"type":"ds41_json_schema", "strict":strict, "json_schema":schema},
                         {"type":"const_string", "value":"<|close|>json<|sep|>"}]},
                     "end":"<|close|>call<|sep|>"}),
-                ToolSyntax::Dsml => json!({"type":"tag", "begin":format!("<｜DSML｜ invoke name=\"{}\">", tool.name),
+                ToolSyntax::Dsml => json!({"type":"tag", "begin":format!("<｜DSML｜ invoke name=\"{}\">\n", tool.name),
                     "content":{"type":"ds41_tool_schema", "strict":strict, "json_schema":schema},
                     "end":"</｜DSML｜ invoke>"}),
+                ToolSyntax::DsmlV4 => json!({"type":"tag", "begin":format!("<｜DSML｜invoke name=\"{}\">\n", tool.name),
+                    "content":{"type":"ds4_tool_schema", "strict":strict, "json_schema":schema},
+                    "end":"</｜DSML｜invoke>"}),
                 ToolSyntax::GlmXml => {
                     // An absent parameter schema converts to `{}`; glmrt
                     // constrained such tools to zero arguments.
@@ -396,17 +401,15 @@ impl ToolConstraints {
                 // XTML response composition owns the optional/required branch.
                 (calls.clone(), calls)
             }
-            ToolSyntax::Dsml => {
-                let calls = json!({"type":"tag",
-                    "begin":"<｜DSML｜ calls>",
-                    "content":{"type":"sequence", "elements":[
-                        {"type":"regex", "pattern":"[ \\n\\t]{0,16}"},
-                        {"type":"tags_with_separator", "tags":tags, "separator":"\n", "at_least_one":true, "stop_after_first":!parallel},
-                        {"type":"regex", "pattern":"[ \\n\\t]{0,16}"}]},
-                    "end":"</｜DSML｜ calls>"});
-                let triggered = json!({"type":"triggered_tags", "triggers":["<｜DSML｜ calls>"],
-                    "tags":[calls.clone()], "at_least_one":false, "stop_after_first":true});
-                (calls, triggered)
+            ToolSyntax::Dsml | ToolSyntax::DsmlV4 => {
+                let block = if syntax == ToolSyntax::Dsml { "｜DSML｜ calls" } else { "｜DSML｜tool_calls" };
+                // An empty line comes before the block, with or without text; free text brings its own.
+                let calls = |gap: &str| json!({"type":"tag", "begin":format!("{gap}<{block}>\n"),
+                    "content":{"type":"tags_with_separator", "tags":tags, "separator":"\n", "at_least_one":true, "stop_after_first":!parallel},
+                    "end":format!("\n</{block}>")});
+                let triggered = json!({"type":"triggered_tags", "triggers":[format!("<{block}>")],
+                    "tags":[calls("")], "at_least_one":false, "stop_after_first":true});
+                (calls("\n\n"), triggered)
             }
             ToolSyntax::GlmXml => (
                 json!({"type":"tags_with_separator", "tags":tags, "separator":"", "at_least_one":true,
@@ -822,7 +825,8 @@ mod tests {
     #[test]
     fn zero_argument_tags_keep_other_family_delimiters() {
         for (syntax, begin, end) in [
-            (ToolSyntax::Dsml, "<｜DSML｜ invoke name=\"refresh\">", "</｜DSML｜ invoke>"),
+            (ToolSyntax::Dsml, "<｜DSML｜ invoke name=\"refresh\">\n", "</｜DSML｜ invoke>"),
+            (ToolSyntax::DsmlV4, "<｜DSML｜invoke name=\"refresh\">\n", "</｜DSML｜invoke>"),
             (ToolSyntax::GlmXml, "<tool_call>refresh", "</tool_call>"),
             (ToolSyntax::QwenXml, "<tool_call>\n<function=refresh>\n", "\n</function>\n</tool_call>"),
             (ToolSyntax::KimiXtml, "<|open|>call tool=\"refresh\" index=\"", "<|close|>call<|sep|>"),
@@ -833,8 +837,7 @@ mod tests {
             let constraints = ToolConstraints::new(&[tool], ToolChoice::Auto, true, false, true, syntax).unwrap().unwrap();
             let format = constraints.format.as_ref().unwrap();
             let tags = match syntax {
-                ToolSyntax::Dsml => &format["content"]["elements"][1]["tags"],
-                ToolSyntax::KimiXtml => &format["content"]["tags"],
+                ToolSyntax::Dsml | ToolSyntax::DsmlV4 | ToolSyntax::KimiXtml => &format["content"]["tags"],
                 _ => &format["tags"],
             };
             assert_eq!(tags[0]["begin"].as_str().unwrap().as_bytes(), begin.as_bytes(), "{syntax:?}");
