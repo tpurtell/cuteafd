@@ -336,6 +336,9 @@ MERGE_INSTALLED_PLANNERS = (
     'openai::chat::mistral::oracle::vendor_tekken_v15',
     'installed_mimo_min_onboarding_is_eligible',
     'installed_launcher_and_direct_config_resolver_parity',
+    # Every family's forced tool calls against its installed template and tokenizer (#1309).
+    'shared::constraints::forced_calls::forced_calls_come_back_as_written',
+    'shared::constraints::forced_calls::qwen4_text_and_other_values_stay_apart',
     'families::glm5::weights::inventory_tests::ml4_non_native_index_query_is_refused_before_upload',
     'families::kimi_k3::admission::tests::k31_mla_and_index_cache_owners_reconcile_without_cross_cancellation',
     'families::kimi_k3::device::packing_inventory_tests::installed_kimi_programs_equal_runtime_required_packing_inventory',

@@ -4,6 +4,7 @@ members = [
   "crates/cuteafd-api",
   "crates/cuteafd-bench",
   "crates/cuteafd-usage",
+  "crates/cuteafd-test-grammar",
   "crates/cuteafd-core",
   "crates/cuteafd-daemon",
   "crates/cuteafd-daemon-shared",

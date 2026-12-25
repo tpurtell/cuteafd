@@ -101,5 +101,6 @@ cuteafd-loader-qwen4 = { path = "../cuteafd-loader-qwen4", features = ["test-sup
 cuteafd-loader-step5 = { path = "../cuteafd-loader-step5", features = ["test-support"] }
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-transport = { path = "../cuteafd-transport", features = ["test-support"] }
+cuteafd-test-grammar = { path = "../cuteafd-test-grammar" }
 tempfile.workspace = true
 tower.workspace = true

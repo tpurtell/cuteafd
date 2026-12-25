@@ -158,12 +158,12 @@ impl Family<'_> {
 
     /// Whether `grammar` accepts `reply` whole; else where it stops.
     fn refusal(&mut self, grammar: &NativeConstraint, reply: &[u32]) -> Result<Option<usize>> {
-        let mut state = self.compiler.matcher(grammar)?;
+        let mut state = self.compiler.matcher(grammar).context(NO_GRAMMAR)?;
         Ok(reply.iter().position(|&id| state.accept(id).is_err()))
     }
 
     /// Parse `reply`, send it back and compare the tokens; `Err` names the difference.
-    async fn round_trip(&self, body: &Value, reply: &[u32]) -> Result<Value> {
+    async fn round_trip(&self, body: &Value, reply: &[u32]) -> Result<()> {
         let (turn, message) = self.send(body, Some(reply)).await?;
         let next = self.send(&Self::next(body, &message), None).await?.0.prompt;
         let next = &next[reply_start(&turn.prompt, &next).context("the prompt itself changes")?..];
@@ -171,7 +171,7 @@ impl Family<'_> {
         let near = |ids: &[u32]| self.text(&ids[same.min(ids.len())..ids.len().min(same + 6)]);
         ensure!(same == reply.len(), "comes back as {:?} instead of {:?} after {:?}", near(next), near(reply),
             self.text(&reply[same.saturating_sub(8)..same]));
-        Ok(message)
+        Ok(())
     }
 }
 
@@ -227,6 +227,33 @@ fn hard_texts() -> Vec<&'static str> {
         "a<parameter=x>b", "a</function>b", "a<tool_call>b", "a</arg_value>b", "a<arg_key>b", "a</｜DSML｜ parameter>b", "a</atem:parameter>b", "a</tool_call>b", "a<|im_end|>b", "a<ctrl4>b"]
 }
 
+/// A schema this family's grammar cannot express: the request is refused.
+const NO_GRAMMAR: &str = "no grammar for this schema";
+
+/// Parameters `k` whose schema lists or shapes the values, with the values to write.
+fn shaped() -> Vec<(Value, Vec<Value>)> {
+    let separators = json!({"type": "string", "enum": [", ", ";", "a, b", "\", \""]});
+    let mut shaped = vec![
+        (separators.clone(), vec![json!(", "), json!(";"), json!("a, b"), json!("\", \"")]),
+        (json!({"type": "array", "items": separators}), vec![json!([", ", ";"]), json!(["\", \"", "a, b"])]),
+        (json!({"type": "array", "items": {}}), vec![json!([]), json!([1, [2, ", "], {"a": ", ", "b": null}])]),
+        (json!({"type": "object", "additionalProperties": true}), vec![json!({"a": [1, 2], "b": {"c": ", "}})]),
+        (json!({"type": "object", "properties": {", ": {"type": "string"}, "a, b": {"type": "integer"}},
+            "required": [", ", "a, b"], "additionalProperties": false}), vec![json!({", ": "x", "a, b": 1})]),
+        (json!({"type": "array", "items": {"enum": ["text/plain", "a: b"]}}), vec![json!(["text/plain", "a: b"])]),
+        (json!({"type": "number", "enum": [0.1, 2.5, 3]}), vec![json!(0.1), json!(2.5), json!(3)]),
+        (json!({"type": "array", "enum": [[1, 2], [0.1, -3]]}), vec![json!([1, 2]), json!([0.1, -3])]),
+        (json!({"type": "object", "const": {"lat": 1, "at": {"b": [1, 2], "a": ", "}}}), vec![json!({"lat": 1, "at": {"b": [1, 2], "a": ", "}})]),
+    ];
+    // A listed text that holds markup must not end the parameter or the call.
+    for text in hard_texts() {
+        let listed = json!({"type": "string", "enum": [text, "ok"]});
+        shaped.push((listed.clone(), vec![json!(text)]));
+        shaped.push((json!({"type": "array", "items": listed}), vec![json!([text])]));
+    }
+    shaped
+}
+
 struct Mode { label: String, body: Value, reasoning: &'static str, content: &'static str }
 
 fn modes(name: &str, thinking_off: bool, mixed: bool) -> Vec<Mode> {
@@ -278,10 +305,10 @@ impl Family<'_> {
             anyhow::bail!("the grammar refuses {:?} after {:?}", self.text(&reply[at..reply.len().min(at + 4)]),
                 self.text(&reply[at.saturating_sub(12)..at]));
         }
-        let back = arguments(&self.round_trip(&mode.body, &reply).await?);
+        let back = arguments(&self.send(&mode.body, Some(&reply)).await?.1);
         let sent: Vec<_> = calls.iter().map(|(name, value)| (name.to_string(), value.clone())).collect();
         ensure!(back == sent, "arrives as {back:?}");
-        Ok(())
+        self.round_trip(&mode.body, &reply).await
     }
 
     /// Change the template's reply by one blank or quote at a time. What the
@@ -331,17 +358,24 @@ fn open<'a>(library: &'a NativeLibrary, name: &str, root: &Path, config: &Value,
         compiler: Compiler::with_vocab(library, root.join("tokenizer.json"), vocab, eos), name: name.to_owned() })
 }
 
+/// This checkout's grammars, and the installed checkpoints.
+fn installed() -> Result<(NativeLibrary, PathBuf)> {
+    let home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").context("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required")?;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("libcuteafd_native.so");
+    std::fs::write(&path, cuteafd_test_grammar::LIBRARY)?;
+    // SAFETY: this repository's own library, built without devices.
+    Ok((unsafe { NativeLibrary::load(path)? }, home.into()))
+}
+
 /// Qwen4 writes text without quotes: what each schema's grammar lets through,
 /// and the argument it arrives as (`None`: refused).
 #[tokio::test]
 async fn qwen4_text_and_other_values_stay_apart() -> Result<()> {
-    let (Some(path), Some(home)) = (std::env::var_os("CUTEAFD_NATIVE_LIB"), std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"))
-        else { return Ok(()) };
-    // SAFETY: the CPU library outlives the matchers and compilers below.
-    let library = unsafe { NativeLibrary::load(path)? };
+    let (library, home) = installed()?;
     let name = "Qwen/Qwen4-35B-A3B-FP8";
     let revision = checkpoints()?.remove(name).flatten().context("no pinned Qwen4 revision")?;
-    let root = PathBuf::from(&home).join("hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots").join(revision);
+    let root = home.join("hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots").join(revision);
     let config: Value = serde_json::from_slice(&std::fs::read(root.join("config.json"))?)?;
     let mut family = open(&library, name, &root, &config, encoding("qwen4_moe", &root)?)?;
     let some = |value: Value| Some(value);
@@ -359,6 +393,7 @@ async fn qwen4_text_and_other_values_stay_apart() -> Result<()> {
         (json!({"type": "string", "enum": ["a", "1"]}), vec![("a", some(json!("a"))), ("1", some(json!("1"))), ("b", None)]),
         (json!({"enum": ["1", 1]}), vec![("1", some(json!(1))), ("\"1\"", some(json!("1")))]),
         (json!({"enum": ["celsius", null]}), vec![("celsius", some(json!("celsius"))), ("null", some(Value::Null)), ("kelvin", None)]),
+        (json!({"enum": ["a", "\"b\"", [1, 2]]}), vec![("a", some(json!("a"))), ("\"\\\"b\\\"\"", some(json!("\"b\""))), ("\"b\"", None), ("[1, 2]", some(json!([1, 2])))]),
         (json!({"type": "string", "pattern": "^[A-Z]{2}\\d+$"}), vec![("AB12", some(json!("AB12"))), ("ab", None)]),
         (json!({"type": "string", "pattern": "^.+@.+$"}), vec![("\"a@b\"", some(json!("a@b"))), ("a@b", None)]),
         (json!({"type": "string", "minLength": 1}), vec![("x", some(json!("x"))), ("x\ny", some(json!("x\ny"))), ("\"x\"", some(json!("x"))), ("", None), ("\"\"", None)]),
@@ -385,26 +420,27 @@ async fn qwen4_text_and_other_values_stay_apart() -> Result<()> {
 
 #[tokio::test]
 async fn forced_calls_come_back_as_written() -> Result<()> {
-    let (Some(path), Some(home)) = (std::env::var_os("CUTEAFD_NATIVE_LIB"), std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME"))
-        else { return Ok(()) };
-    // SAFETY: the CPU library outlives the matchers and compilers below.
-    let library = unsafe { NativeLibrary::load(path)? };
+    let (library, home) = installed()?;
     let only = std::env::var("FORCED_CALLS_ONLY").ok();
     let (mut seen, mut covered, mut failures) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for (name, revision) in checkpoints()? {
         if only.as_ref().is_some_and(|only| !name.contains(only.as_str())) { continue; }
-        let snapshots = PathBuf::from(&home).join(format!("hub/models--{}/snapshots", name.replace('/', "--")));
+        let snapshots = home.join(format!("hub/models--{}/snapshots", name.replace('/', "--")));
         let root = match revision {
             Some(revision) => Some(snapshots.join(revision)).filter(|root| root.exists()),
             None => std::fs::read_dir(&snapshots).ok().and_then(|mut entries| entries.next()?.ok()).map(|e| e.path()),
         };
-        let Some(root) = root else { eprintln!("{name}: not installed"); continue };
+        let Some(root) = root else { println!("{name}: not installed, skipped"); continue };
         let config = ["config.json", "params.json"].iter().find_map(|file| std::fs::read(root.join(file)).ok()).context("no config")?;
         let config: Value = serde_json::from_slice(&config)?;
         let model_type = config["model_type"].as_str().unwrap_or("nemochonk");
         if !seen.insert((model_type.to_owned(), template(&root)?)) { continue; }
         let encoding = encoding(model_type, &root).with_context(|| name.clone())?;
         covered.insert(variant(&encoding));
+        // Qwen4's official parser also takes the quotes off text that is a JSON string.
+        let json_text = matches!(encoding, ModelEncoding::Qwen4Moe { .. });
+        // MiniMax's grammar lets untyped values be text only.
+        let untyped_text = matches!(encoding, ModelEncoding::MiniMax { .. });
         let thinking_off = encoding.supports_thinking_off();
         let mut family = open(&library, &name, &root, &config, encoding)?;
         let before = failures.len();
@@ -430,18 +466,31 @@ async fn forced_calls_come_back_as_written() -> Result<()> {
             for (key, value) in hard_texts().into_iter().flat_map(|text| [("text", json!(text)), ("tags", json!([text]))]).chain(mixed.then_some(("note", Value::Null))) {
                 let calls = [("record", json!({key: value}))];
                 let Err(error) = family.check(mode, &calls).await else { continue };
-                let as_sent = !value.is_null() && !value.to_string().contains("<|");
+                let as_sent = !value.is_null() && !value.to_string().contains("<|") && !(json_text && value == "\"quoted\"");
                 let line = format!("{name}, {}, {value}: {error:#}", mode.label);
                 if as_sent && line.contains("arrives as") { failures.push(line); } else { println!("  note {line}"); }
             }
         }
-        for mode in offered.iter().filter(|mode| mode.body["tool_choice"] == "required"
+        for mode in offered.iter_mut().filter(|mode| mode.body["tool_choice"] == "required"
             && mode.body["tools"][0]["function"]["strict"] == true) {
             let calls = [("record", json!({"text": "a b", "count": 3, "done": true, "tags": ["x", "y"], "place": {"name": "z", "floor": 2}})),
                 ("refresh", json!({}))];
             match family.check_changes(mode, &calls, "a b").await {
                 Ok(found) => failures.extend(found.into_iter().map(|f| format!("{name}, {}: {f}", mode.label))),
                 Err(error) => failures.push(format!("{name}, {}, changes: {error:#}", mode.label)),
+            }
+            for (schema, values) in shaped() {
+                mode.body["tools"] = json!([{"type": "function", "function": {"name": "pick", "strict": true, "parameters":
+                    {"type": "object", "properties": {"k": schema}, "required": ["k"], "additionalProperties": false}}}]);
+                for value in values {
+                    let Err(error) = family.check(mode, &[("pick", json!({"k": value}))]).await else { continue };
+                    let line = format!("{name}, {}, {value} of {schema}: {error:#}", mode.label);
+                    let hard = hard_texts().iter().any(|text| value == *text || value == json!([text]));
+                    let allowed = line.contains(NO_GRAMMAR) || (hard && !line.contains("arrives as")) || value.to_string().contains("<|")
+                        || (json_text && value.as_str().is_some_and(|text| text.starts_with('"')))
+                        || (untyped_text && (schema["items"] == json!({}) || schema["additionalProperties"] == true));
+                    if allowed { println!("  note {line}"); } else { failures.push(line); }
+                }
             }
         }
         println!("{}: {} failures", family.name, failures.len() - before);
