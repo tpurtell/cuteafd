@@ -71,8 +71,16 @@ pub struct ArtifactRequirements<'a> {
 }
 
 #[derive(Debug, Serialize)]
+pub struct AsrSizing {
+    pub pool_tokens: u32,
+    pub native_ledger_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct DeploymentSpec<'a> {
     pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asr_sizing: Option<AsrSizing>,
     pub family: &'a str,
     pub snapshot: &'a str,
     pub rtx_gpus: usize,
@@ -139,6 +147,17 @@ fn fitq_spark_layouts(report: &PlanReport, ranks: usize) -> Result<Vec<String>> 
 }
 
 impl<'a> DeploymentSpec<'a> {
+    /// Price the requested pool before the launcher chooses an RTX or Spark rank.
+    pub fn with_asr_pool(mut self, pool_tokens: Option<u32>) -> Result<Self> {
+        if let Some(pool_tokens) = pool_tokens {
+            self.asr_sizing = Some(AsrSizing {
+                pool_tokens,
+                native_ledger_bytes: super::sidecar::qwen3_asr_native_ledger_bytes(pool_tokens)?,
+            });
+        }
+        Ok(self)
+    }
+
     pub fn from_report(report: &'a PlanReport, options: &'a DeploymentOptions) -> Result<Self> {
         Self::build(report, options, None)
     }
@@ -296,7 +315,7 @@ impl<'a> DeploymentSpec<'a> {
                 }
             }
         }
-        Ok(Self { version: 1, family, snapshot: &report.snapshot,
+        Ok(Self { version: 1, asr_sizing: None, family, snapshot: &report.snapshot,
             rtx_gpus: options.rtx_gpus, spark_ranks: physical, spark_expert_world: ranks,
             replay_records: report.replay_records, spark_roles,
             prefill_unit_rows: report.prefill_unit_rows.unwrap_or(0),
@@ -565,6 +584,27 @@ mod tests {
         let mut too_many = minimal_report("qwen4_moe", 9);
         too_many.engram_placement = hybrid.engram_placement.clone();
         assert!(DeploymentSpec::from_report(&too_many, &DeploymentOptions { rtx_gpus: 1, ..Default::default() }).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deployment_prices_asr_only_for_requested_pool() -> Result<()> {
+        let report = minimal_report("deepseek_v41", 0);
+        let options = DeploymentOptions { rtx_gpus: 2, ..Default::default() };
+        let plan = || DeploymentSpec::from_report(&report, &options);
+        assert!(serde_json::to_value(plan()?.with_asr_pool(None)?)?.get("asr_sizing").is_none());
+        assert!(plan()?.with_asr_pool(Some(4097)).is_err());
+        // Keep the launcher sandbox in sync, including the page-table alignment step at 8256.
+        for (pool, expected) in [
+            (4096, 2_138_601_216_u64),
+            (8192, 2_608_364_288),
+            (8256, 2_615_704_576),
+            (65536, 9_185_047_296),
+        ] {
+            let value = serde_json::to_value(plan()?.with_asr_pool(Some(pool))?)?;
+            assert_eq!(value["asr_sizing"]["pool_tokens"], pool);
+            assert_eq!(value["asr_sizing"]["native_ledger_bytes"], expected);
+        }
         Ok(())
     }
 

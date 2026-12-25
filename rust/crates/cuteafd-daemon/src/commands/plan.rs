@@ -1853,7 +1853,9 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
                     peers: args.deployment_peers.clone(), speculator: args.speculator.clone(),
                     admission: AdmissionArgs { kv_pool_size: args.kv_pool_size.clone(),
                         pool_tokens: args.pool_tokens, memory_policy: args.memory.policy() } };
-                println!("{}", serde_json::to_string_pretty(&resolved_output(serde_json::to_value(DeploymentSpec::from_exlr8(&native, &deployment)?)?, &args, settings, &cfg, replay_explicit))?);
+                let spec = DeploymentSpec::from_exlr8(&native, &deployment)?
+                    .with_asr_pool(args.sidecar_asr_pool_tokens)?;
+                println!("{}", serde_json::to_string_pretty(&resolved_output(serde_json::to_value(spec)?, &args, settings, &cfg, replay_explicit))?);
             } else if args.json { println!("{}", serde_json::to_string_pretty(&resolved_output(serde_json::to_value(&native.report)?, &args, settings, &cfg, replay_explicit))?); }
             else { print_settings(&resolved_output(serde_json::to_value(&native.report)?, &args, settings, &cfg, replay_explicit)); print!("{}", render(&native.report));
                 if let Some(layout) = &native.report.memory_layout { print!("{}", layout.render()); }
@@ -2072,7 +2074,9 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             admission: AdmissionArgs { kv_pool_size: args.kv_pool_size.clone(),
                 pool_tokens: args.pool_tokens, memory_policy: args.memory.policy() },
         };
-        println!("{}", serde_json::to_string_pretty(&resolved_output(serde_json::to_value(DeploymentSpec::from_report(&report, &deployment)?)?, &args, settings, &cfg, replay_explicit))?);
+        let spec = DeploymentSpec::from_report(&report, &deployment)?
+            .with_asr_pool(args.sidecar_asr_pool_tokens)?;
+        println!("{}", serde_json::to_string_pretty(&resolved_output(serde_json::to_value(spec)?, &args, settings, &cfg, replay_explicit))?);
     } else if args.json {
         println!("{}", serde_json::to_string_pretty(&resolved_output(serde_json::to_value(&report)?, &args, settings, &cfg, replay_explicit))?);
     } else {
@@ -6329,7 +6333,7 @@ mod tests {
             json: true,
             resolve_settings_only: false,
             checkpoint_model_id: None,
-            deployment: false, deployment_peers: vec![], spark_memory_samples: None,
+            deployment: false, sidecar_asr_pool_tokens: None, deployment_peers: vec![], spark_memory_samples: None,
             kv_pool_size: None,
             files: false, role: None, host: None, file_layout: None, fetch_parallel: 2, fetch: false, destination: None, source: None, forward_agent: false,
             dry_run: false, force: false, include_speculator: false,
