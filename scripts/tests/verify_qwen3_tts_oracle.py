@@ -41,6 +41,7 @@ import struct
 import subprocess
 import sys
 import time
+import unicodedata
 import wave
 from pathlib import Path
 from typing import Any
@@ -641,9 +642,221 @@ class NativeTtsSession:
 # ---------------------------------------------------------------------------
 
 
+def _gpt2_bytes_to_unicode() -> dict[int, str]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, (chr(c) for c in cs)))
+
+
+def _qwen2_pretokenize(text: str) -> list[str]:
+    r"""Pure-stdlib implementation of Qwen2Tokenizer PRETOKENIZE_REGEX:
+    (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    """
+    text = unicodedata.normalize("NFC", text)
+    n = len(text)
+    if n == 0:
+        return []
+
+    cats = [unicodedata.category(ch)[0] for ch in text]
+    is_letter = [c == "L" for c in cats]
+    is_number = [c == "N" for c in cats]
+    is_space = [ch.isspace() for ch in text]
+    is_other = [(not is_space[k]) and (not is_letter[k]) and (not is_number[k]) for k in range(n)]
+
+    tokens: list[str] = []
+    i = 0
+    while i < n:
+        ch = text[i]
+
+        # 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if ch == "'":
+            rem2 = text[i : i + 2].lower()
+            rem3 = text[i : i + 3].lower()
+            if rem3 in ("'re", "'ve", "'ll"):
+                tokens.append(text[i : i + 3])
+                i += 3
+                continue
+            if rem2 in ("'s", "'t", "'m", "'d"):
+                tokens.append(text[i : i + 2])
+                i += 2
+                continue
+
+        # 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        if is_letter[i]:
+            j = i + 1
+            while j < n and is_letter[j]:
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+            continue
+        if (
+            ch not in ("\r", "\n")
+            and not is_number[i]
+            and i + 1 < n
+            and is_letter[i + 1]
+        ):
+            j = i + 2
+            while j < n and is_letter[j]:
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+            continue
+
+        # 3. \p{N}
+        if is_number[i]:
+            tokens.append(ch)
+            i += 1
+            continue
+
+        # 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+        if is_other[i] or (ch == " " and i + 1 < n and is_other[i + 1]):
+            j = i + 1 if ch == " " else i
+            while j < n and is_other[j]:
+                j += 1
+            while j < n and text[j] in ("\r", "\n"):
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+            continue
+
+        # 5-7. \s*[\r\n]+ | \s+(?!\S) | \s+
+        if is_space[i]:
+            k = i
+            last_nl = -1
+            while k < n and is_space[k]:
+                if text[k] in ("\r", "\n"):
+                    last_nl = k
+                k += 1
+            if last_nl != -1:
+                tokens.append(text[i : last_nl + 1])
+                i = last_nl + 1
+            elif k == n:
+                tokens.append(text[i:k])
+                i = k
+            elif k - i > 1:
+                tokens.append(text[i : k - 1])
+                i = k - 1
+            else:
+                tokens.append(text[i:k])
+                i = k
+            continue
+
+        # Fallback (unreachable for valid Unicode)
+        tokens.append(ch)
+        i += 1
+    return tokens
+
+
+class PurePythonQwen2Tokenizer:
+    """Zero-dependency Qwen2 byte-level BPE tokenizer reading standard HF
+    `vocab.json`, `merges.txt`, and `tokenizer_config.json`."""
+
+    def __init__(self, snapshot: Path) -> None:
+        vocab_path = snapshot / "vocab.json"
+        merges_path = snapshot / "merges.txt"
+        cfg_path = snapshot / "tokenizer_config.json"
+
+        self.vocab: dict[str, int] = json.loads(vocab_path.read_text(encoding="utf-8"))
+        self.bpe_ranks: dict[tuple[str, str], int] = {}
+        rank = 0
+        for line_no, line in enumerate(merges_path.read_text(encoding="utf-8").splitlines()):
+            if line_no == 0 and line.startswith("#version:"):
+                continue
+            stripped = line.strip()
+            if not stripped:
+                continue
+            a, b = stripped.split(" ", 1)
+            self.bpe_ranks[(a, b)] = rank
+            rank += 1
+
+        self.special_tokens: dict[str, int] = {}
+        if cfg_path.is_file():
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for id_str, entry in (cfg.get("added_tokens_decoder") or {}).items():
+                content = entry.get("content")
+                if content:
+                    self.special_tokens[content] = int(id_str)
+
+        if self.special_tokens:
+            ordered = sorted(self.special_tokens.keys(), key=len, reverse=True)
+            self._special_re: re.Pattern[str] | None = re.compile(
+                "(" + "|".join(re.escape(tok) for tok in ordered) + ")"
+            )
+        else:
+            self._special_re = None
+
+        self.byte_encoder = _gpt2_bytes_to_unicode()
+        self._bpe_cache: dict[str, tuple[str, ...]] = {}
+
+    def _bpe(self, token: str) -> tuple[str, ...]:
+        cached = self._bpe_cache.get(token)
+        if cached is not None:
+            return cached
+        word = tuple(token)
+        if len(word) <= 1:
+            self._bpe_cache[token] = word
+            return word
+        ranks = self.bpe_ranks
+        while True:
+            best_pair: tuple[str, str] | None = None
+            best_rank = 1 << 60
+            for idx in range(len(word) - 1):
+                pair = (word[idx], word[idx + 1])
+                r = ranks.get(pair)
+                if r is not None and r < best_rank:
+                    best_rank = r
+                    best_pair = pair
+            if best_pair is None:
+                break
+            first, second = best_pair
+            new_word: list[str] = []
+            i = 0
+            while i < len(word):
+                if i + 1 < len(word) and word[i] == first and word[i + 1] == second:
+                    new_word.append(first + second)
+                    i += 2
+                else:
+                    new_word.append(word[i])
+                    i += 1
+            word = tuple(new_word)
+            if len(word) == 1:
+                break
+        self._bpe_cache[token] = word
+        return word
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        _ = add_special_tokens
+        if not text:
+            return []
+        spans = self._special_re.split(text) if self._special_re is not None else [text]
+        out: list[int] = []
+        for span in spans:
+            if not span:
+                continue
+            sp_id = self.special_tokens.get(span)
+            if sp_id is not None:
+                out.append(sp_id)
+                continue
+            for piece in _qwen2_pretokenize(span):
+                encoded_bytes = "".join(self.byte_encoder[b] for b in piece.encode("utf-8"))
+                for bpe_tok in self._bpe(encoded_bytes):
+                    out.append(self.vocab[bpe_tok])
+        return out
+
+
 def load_text_tokenizer(snapshot: Path):
-    from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(str(snapshot), trust_remote_code=False)
+    """Load Qwen2 BPE tokenizer using pure Python stdlib (zero transformers dependency)."""
+    return PurePythonQwen2Tokenizer(snapshot)
 
 
 def resolve_voice_and_language(speaker: str, language: str) -> tuple[int, list[int]]:

@@ -371,4 +371,43 @@ mod tests {
         assert_eq!(p_eric.meta_codec_ids, vec![2154, 2156, 2062, 2157, 2875]);
         assert_eq!(p_eric.prefill_len, 11 + p_eric.text_ids.len());
     }
+
+    #[test]
+    fn real_snapshot_tokenizer_matches_python_oracle_when_env_set() {
+        let Some(snap) = std::env::var_os("CUTEAFD_TEST_TTS_SNAPSHOT") else {
+            return;
+        };
+        let snap = std::path::PathBuf::from(snap);
+        let tok = Qwen3TtsTokenizer::from_snapshot(&snap).unwrap();
+        let cfg = Qwen3TtsConfig::from_snapshot(&snap).unwrap();
+        let resolved = cfg
+            .resolve_voice_and_language(Some("vivian"), Some("auto"), DEFAULT_TTS_VOICE)
+            .unwrap();
+
+        if let Some(cases_path) = std::env::var_os("CUTEAFD_TEST_TTS_PY_CASES") {
+            let raw = std::fs::read_to_string(cases_path).unwrap();
+            let cases: Vec<Value> = serde_json::from_str(&raw).unwrap();
+            for (idx, item) in cases.iter().enumerate() {
+                let text = item["text"].as_str().unwrap();
+                let py_ids: Vec<i32> = item["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_i64().unwrap() as i32)
+                    .collect();
+                let rs_ids = tok.encode(text).unwrap();
+                assert_eq!(
+                    rs_ids, py_ids,
+                    "case {idx} token ID mismatch between Rust Qwen3TtsTokenizer and PurePythonQwen2Tokenizer for {text:?}"
+                );
+                if !text.contains("<|im_start|>") {
+                    let prompt = tok.build_non_streaming_prompt(text, &resolved, &cfg).unwrap();
+                    assert_eq!(
+                        prompt.text_ids, py_ids,
+                        "case {idx} framed slice mismatch for {text:?}"
+                    );
+                }
+            }
+        }
+    }
 }
