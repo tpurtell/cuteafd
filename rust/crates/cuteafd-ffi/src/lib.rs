@@ -3,7 +3,7 @@ pub use families::muse_glimmer;
 pub use families::{ergo, ernie55_flash, inkling2, inkling2_mini, lfm3, ling3, minimax_m3, qwen4, qwen4_moe, qwen_dense};
 pub use families::glm5::glm_mla::MlaPrefillKernel;
 mod shared;
-pub use shared::{fir_strided, fir_replay, fir_history, recurrent_draft, audio, pcm_audio, dense_trellis, mul1_dense, v41_core, draft_projection, nvfp4_w4a16_linear, exlr8, pmul1x, pmul_k2, fp8_moe, glm_stage, mla_draft, native_attention, native_dense, native_dense_glue, peer_exchange, programs, projected_index, projected_kda, index_cache, remote_arena, vision};
+pub use shared::{elastic_vmm, fir_strided, fir_replay, fir_history, recurrent_draft, audio, pcm_audio, dense_trellis, mul1_dense, v41_core, draft_projection, nvfp4_w4a16_linear, exlr8, pmul1x, pmul_k2, fp8_moe, glm_stage, mla_draft, native_attention, native_dense, native_dense_glue, peer_exchange, programs, projected_index, projected_kda, index_cache, remote_arena, vision};
 pub use families::kimi_k3::{KimiMla, KimiMlaProjection, KimiMlaBatch, KimiMlaError, KimiMlaMode, KimiMlaWeights, KimiBmsDenseContract,
     KimiMlaPartial, KimiMlaPartialBatch, KimiIndexProducer, KimiIndexWeights, KimiIndexBatch,
     KimiSparseMla, KimiSparseBatch, KimiIndexTopK, KimiIndexSelection, KimiIndexMode,
@@ -633,6 +633,7 @@ pub struct NativeStatusError {
 }
 
 pub const CUTEAFD_STATUS_OK: CuteafdStatus = 0;
+pub const CUTEAFD_STATUS_INVALID_ARGUMENT: CuteafdStatus = 1;
 pub const CUTEAFD_STATUS_BUFFER_TOO_SMALL: CuteafdStatus = 2;
 pub const CUTEAFD_STATUS_ALLOCATION_FAILED: CuteafdStatus = 4;
 pub const CUTEAFD_STATUS_CUDA_UNAVAILABLE: CuteafdStatus = 3;
@@ -701,6 +702,9 @@ pub fn is_gpu_memory_refusal(error: &anyhow::Error) -> bool {
 }
 
 pub const CUTEAFD_STATUS_GRAPH_TOO_SMALL: CuteafdStatus = 10;
+/// Distinct fail-stop status returned by elastic VMM when any primary KV VA slab lacks
+/// confirmed zero-scrubbed `KvRw` or confirmed `DummyRo` backing after rollback/quarantine.
+pub const CUTEAFD_STATUS_VMM_VA_HOLE_FAIL_STOP: CuteafdStatus = 11;
 pub const CUTEAFD_DEVICE_BUFFER_FLAG_HOST_FALLBACK: u64 = 1;
 pub const CUTEAFD_DEVICE_BUFFER_FLAG_MANAGED: u64 = 2;
 pub const CUTEAFD_DEVICE_BUFFER_FLAG_MAPPED_HOST: u64 = 4;
@@ -1363,6 +1367,8 @@ type AllocCarveoutDeviceBufferFn = unsafe extern "C" fn(bytes: usize, fds: *cons
     fd_count: usize, out: *mut CuteafdDeviceBuffer, out_tail_bytes: *mut usize, kind: u32, owner: *const c_char) -> CuteafdStatus;
 /// `cuteafd_device_buffer_flags_t::CUTEAFD_DEVICE_BUFFER_FLAG_CARVEOUT`.
 pub const DEVICE_BUFFER_FLAG_CARVEOUT: u64 = 8;
+/// `cuteafd_device_buffer_flags_t::CUTEAFD_DEVICE_BUFFER_FLAG_VMM_ELASTIC`.
+pub const DEVICE_BUFFER_FLAG_VMM_ELASTIC: u64 = 16;
 type CudaStreamCreateFn = unsafe extern "C" fn(out: *mut *mut c_void) -> CuteafdStatus;
 type CudaStreamDestroyFn = unsafe extern "C" fn(cuda_stream: *mut c_void) -> CuteafdStatus;
 type CudaStreamSynchronizeFn = unsafe extern "C" fn(cuda_stream: *mut c_void) -> CuteafdStatus;

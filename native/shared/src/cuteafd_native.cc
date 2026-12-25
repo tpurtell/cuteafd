@@ -1439,6 +1439,10 @@ extern "C" cuteafd_status_t cuteafd_free_device_buffer(cuteafd_device_buffer_t* 
   if (buf == nullptr) {
     return fail(CUTEAFD_STATUS_INVALID_ARGUMENT, "device buffer pointer is null");
   }
+  if (buf->ptr != nullptr && (buf->flags & CUTEAFD_DEVICE_BUFFER_FLAG_VMM_ELASTIC) != 0) {
+    return fail(CUTEAFD_STATUS_INVALID_ARGUMENT,
+                "VMM elastic buffer must be released via cuteafd_elastic_vmm_destroy");
+  }
 #if CUTEAFD_NATIVE_ENABLE_CUDA
   if (buf->ptr != nullptr && (buf->flags & CUTEAFD_DEVICE_BUFFER_FLAG_CARVEOUT) != 0) {
     CarveoutRange range;

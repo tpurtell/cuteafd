@@ -88,6 +88,172 @@ pub fn admit(bytes: u64, deferred: u64, headroom: u64) -> Result<cuteafd_core::m
     crate::shared::memory::budget::admit_host_memory(bytes, &[], deferred, headroom)
 }
 
+/// Pinned host weight mirror for one elastic VMM sidecar (`Space::Pinned`, tagged
+/// `sidecar/<id>/host-weights`). Explicitly admitted against host RAM BEFORE sizing the primary
+/// host prefix cache so sidecar mirrors (~6.15 GiB for LFM3+ASR+TTS) never silently overcommit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SidecarHostMirror {
+    pub sidecar_id: String,
+    pub bytes: u64,
+}
+
+impl SidecarHostMirror {
+    pub fn owner(&self) -> String {
+        sidecar_host_weights_owner(&self.sidecar_id)
+    }
+}
+
+/// Canonical `Space::Pinned` ledger owner label for an elastic sidecar's pinned host weights.
+pub fn sidecar_host_weights_owner(sidecar_id: &str) -> String {
+    format!("sidecar/{sidecar_id}/host-weights")
+}
+
+/// Checked total pinned host RAM required by `mirrors`.
+pub fn total_sidecar_host_mirror_bytes(mirrors: &[SidecarHostMirror]) -> Result<u64> {
+    mirrors.iter().try_fold(0u64, |acc, m| {
+        acc.checked_add(m.bytes)
+            .context("sidecar pinned host weight mirror byte sum overflow")
+    })
+}
+
+/// Admit sidecar pinned host weight mirrors FIRST against `memory` + host reserve, then size the
+/// primary host prefix cache on the remaining host RAM. Returns `(primary_prefix_bytes, total_mirror_bytes)`.
+pub fn resolve_bytes_with_sidecar_mirrors(
+    layout: FamilyLayout,
+    explicit: Option<u64>,
+    concurrency: usize,
+    max_context: usize,
+    chunk: u64,
+    memory: HostMemory,
+    sidecar_mirrors: &[SidecarHostMirror],
+    headroom: u64,
+) -> Result<(u64, u64)> {
+    let total_mirrors = total_sidecar_host_mirror_bytes(sidecar_mirrors)?;
+    let reserve = cuteafd_loader_placement::placement::reserve::host(memory.total, headroom);
+    let required_for_mirrors = total_mirrors
+        .checked_add(reserve)
+        .context("sidecar host mirror + reserve overflow")?;
+    ensure!(
+        memory.available >= required_for_mirrors && memory.total >= required_for_mirrors,
+        "insufficient host RAM for elastic sidecar pinned weight mirrors ({total_mirrors} B) + host reserve ({reserve} B): available={} B, total={} B",
+        memory.available,
+        memory.total
+    );
+
+    let remaining_memory = HostMemory {
+        total: memory.total.checked_sub(total_mirrors).context("host total underflow")?,
+        available: memory.available.checked_sub(total_mirrors).context("host available underflow")?,
+    };
+    let mut prefix_bytes = resolve_bytes(layout, explicit, concurrency, max_context, chunk, remaining_memory)?;
+    let max_fit = remaining_memory.available.saturating_sub(reserve);
+    if let Some(explicit_bytes) = explicit {
+        ensure!(
+            explicit_bytes <= max_fit,
+            "explicit host prefix budget ({explicit_bytes} B) + sidecar pinned mirrors ({total_mirrors} B) + reserve ({reserve} B) exceeds available host RAM ({} B)",
+            memory.available
+        );
+    } else if chunk > 0 && prefix_bytes > max_fit {
+        prefix_bytes = (max_fit / chunk) * chunk;
+        match layout.host_geometry().min_bytes(chunk) {
+            Some(min) if prefix_bytes >= min => {}
+            _ => prefix_bytes = 0,
+        }
+    }
+    Ok((prefix_bytes, total_mirrors))
+}
+
+/// Admit the primary host prefix cache AND every named `sidecar/<id>/host-weights` pinned mirror
+/// together in one complete `HostLayout` working set.
+pub fn admit_with_sidecar_mirrors(
+    prefix_bytes: u64,
+    sidecar_mirrors: &[SidecarHostMirror],
+    deferred: u64,
+    headroom: u64,
+) -> Result<cuteafd_core::memory_layout::HostLayout> {
+    let owned_labels: Vec<(String, u64)> = sidecar_mirrors
+        .iter()
+        .filter(|m| m.bytes > 0)
+        .map(|m| (m.owner(), m.bytes))
+        .collect();
+    let table_refs: Vec<(&str, u64)> = owned_labels
+        .iter()
+        .map(|(label, bytes)| (label.as_str(), *bytes))
+        .collect();
+    crate::shared::memory::budget::admit_host_memory(prefix_bytes, &table_refs, deferred, headroom)
+}
+
+/// Pure host-memory admission helper over an explicit `(total, available)` sample (used for
+/// startup dry-run validation and CPU unit testing without touching host `/proc/meminfo`).
+pub fn admit_with_sidecar_mirrors_for_memory(
+    memory: HostMemory,
+    resident_items: Vec<cuteafd_core::memory_layout::Item>,
+    prefix_bytes: u64,
+    sidecar_mirrors: &[SidecarHostMirror],
+    deferred: u64,
+    headroom: u64,
+) -> Result<cuteafd_core::memory_layout::HostLayout> {
+    use cuteafd_core::memory_layout::{Basis, Category, HostLayout, Item, ItemLifetime};
+    let mut items = resident_items;
+    for mirror in sidecar_mirrors.iter().filter(|m| m.bytes > 0) {
+        items.push(
+            Item::new(
+                Category::Weights,
+                mirror.owner(),
+                "pinned",
+                mirror.bytes,
+                Basis::Exact,
+            )
+            .with_lifetime(ItemLifetime::PostReadyReserve),
+        );
+    }
+    items.push(
+        Item::new(
+            Category::Workspace,
+            "scoring/full-logits",
+            "FP32",
+            deferred,
+            Basis::Formula,
+        )
+        .with_lifetime(ItemLifetime::PostReadyReserve),
+    );
+    let reserve = cuteafd_loader_placement::placement::reserve::host(memory.total, headroom);
+    let layout = HostLayout::new(memory.total, memory.available, reserve, prefix_bytes, items)
+        .context("host admission byte count overflow")?;
+    ensure!(
+        layout.shortfall_bytes == 0,
+        "coordinator host memory cannot admit host cache {} plus sidecar pinned mirrors & deferred {} and reserve {}: available {}, total {}, resident {}, shortfall {} bytes",
+        layout.host_budget_bytes,
+        layout.deferred_bytes,
+        layout.reserve_bytes,
+        layout.available_bytes,
+        layout.total_bytes,
+        layout.resident_bytes,
+        layout.shortfall_bytes
+    );
+    Ok(layout)
+}
+
+/// `/v1/stats` host accounting JSON snippet for elastic sidecar pinned host weight mirrors.
+pub fn sidecar_host_mirrors_stats_json(mirrors: &[SidecarHostMirror]) -> serde_json::Value {
+    let total_bytes = total_sidecar_host_mirror_bytes(mirrors).unwrap_or(u64::MAX);
+    let owners: Vec<serde_json::Value> = mirrors
+        .iter()
+        .filter(|m| m.bytes > 0)
+        .map(|m| {
+            serde_json::json!({
+                "owner": m.owner(),
+                "space": "pinned",
+                "bytes": m.bytes,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "space": "pinned",
+        "total_bytes": total_bytes,
+        "owners": owners,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +387,58 @@ mod tests {
         assert_eq!(resolve_bytes(layout, None, 1, 65, 1024, memory)?, 7 * 1024);
         assert_eq!(resolve_bytes(layout, None, 16, 4096, 1024, memory)?, 8 * 1024);
         assert!(retained_bytes(layout, usize::MAX, usize::MAX, 1024).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sidecar_mirror_tight_ram_clamp_disables_host_prefix_when_below_geometry_minimum() -> Result<()> {
+        let chunk = 256u64 << 20; // 256 MiB
+        // Geometry needs both a page chunk and a mark chunk, so min_bytes(chunk) == 2 * chunk (512 MiB).
+        let layout = FamilyLayout {
+            open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+            page_rows: 64,
+            pages: 4096,
+            page_bytes: 1 << 20,
+            mark_bytes: 1 << 20,
+            draft_bytes: 0,
+            rule: cuteafd_core::prefix::ReuseRule::EXACT,
+            mark_store: Default::default(),
+            page_owners: Default::default(),
+            draft_page_bytes: 0,
+        };
+        assert_eq!(layout.host_geometry().min_bytes(chunk), Some(2 * chunk));
+        assert!(layout.host_geometry().validate_quota(chunk, chunk).is_err());
+
+        let mirrors = vec![SidecarHostMirror {
+            sidecar_id: "lfm3".into(),
+            bytes: 6 * GIB,
+        }];
+        let total = 64 * GIB;
+        let reserve = cuteafd_loader_placement::placement::reserve::host(total, 0);
+        // Leave exactly 1 chunk + 128 MiB above mirrors + reserve: clamped value would be 1 chunk
+        // (< min_bytes = 2 chunks), so auto mode MUST disable cleanly by returning 0!
+        let available = 6 * GIB + reserve + chunk + (128 << 20);
+        let memory = HostMemory { total, available };
+        let (prefix_bytes, total_mirrors) = resolve_bytes_with_sidecar_mirrors(
+            layout, None, 8, 65_536, chunk, memory, &mirrors, 0,
+        )?;
+        assert_eq!(total_mirrors, 6 * GIB);
+        assert_eq!(
+            prefix_bytes, 0,
+            "clamped sub-minimum auto quota must disable host prefix tier cleanly instead of returning an unusable 1-chunk quota"
+        );
+        layout.host_geometry().validate_quota(prefix_bytes, chunk)?;
+
+        // With >= 2 chunks available above mirrors + reserve, auto mode retains >= min_bytes!
+        let memory_ok = HostMemory {
+            total,
+            available: 6 * GIB + reserve + 2 * chunk,
+        };
+        let (prefix_ok, _) = resolve_bytes_with_sidecar_mirrors(
+            layout, None, 8, 65_536, chunk, memory_ok, &mirrors, 0,
+        )?;
+        assert_eq!(prefix_ok, 2 * chunk);
+        layout.host_geometry().validate_quota(prefix_ok, chunk)?;
         Ok(())
     }
 }

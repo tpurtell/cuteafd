@@ -19,6 +19,7 @@ pub mod constraints;
 pub mod decode_graph;
 pub mod dense_trellis;
 pub mod draft;
+pub mod elastic_vmm;
 pub mod experts;
 pub mod fault;
 pub mod fitq2_staging;

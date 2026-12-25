@@ -19,11 +19,18 @@ static SIDECAR_TELEMETRY_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Named device owner accounting for an in-process sidecar (e.g. `sidecar/lfm3`).
 /// Every byte is accounted under an explicit owner (`other_bytes` is always 0).
-/// `graphs_bytes` holds the admitted graph reserve while `graphs_resident_bytes`
-/// (and/or live `graph_namespace` snapshots) holds `(current_level, high_water)`
-/// of bytes actually resident in the sidecar's graph arena so device-wide
-/// reconciliation distinguishes reserve from resident occupancy.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+///
+/// - In Track 1 static-carveout mode (`elastic_vmm == false`), `weights_bytes`,
+///   `kv_bytes`, `workspace_bytes`, and `graphs_bytes` add onto the device's
+///   primary breakdown, while `graphs_resident_bytes` / `graph_namespace`
+///   distinguish admitted graph reserve from live resident graph occupancy.
+/// - In Track 5 elastic VMM mode (`elastic_vmm == true`), sidecar weights, KV,
+///   workspace, slab rounding slack, and quarantined slabs are physically
+///   borrowed from the primary KV slab pool (`checked_sub` conservation in
+///   [`fold_sidecar_owners_for_balance`]), while `static_graph_and_const_bytes`
+///   holds static non-elastic device bytes and `host_weights_mirror_bytes`
+///   records pinned host weight mirrors (`sidecar/<id>/host-weights`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SidecarOwnerAccounting {
     pub sidecar: String,
     pub device: i32,
@@ -36,31 +43,87 @@ pub struct SidecarOwnerAccounting {
     pub other_bytes: u64,
     pub pool_tokens: u64,
     pub served_context: usize,
+    pub elastic_vmm: bool,
+    pub borrowed_weights_bytes: u64,
+    pub borrowed_kv_bytes: u64,
+    pub borrowed_workspace_bytes: u64,
+    pub slab_rounding_slack_bytes: u64,
+    pub quarantined_slab_bytes: u64,
+    pub static_graph_and_const_bytes: u64,
+    pub dummy_zero_slab_bytes: u64,
+    pub host_weights_mirror_bytes: u64,
 }
 
 impl SidecarOwnerAccounting {
+    /// Checked sum of active borrowed slab bytes (excluding permanently quarantined slabs).
+    pub fn borrowed_active_bytes(&self) -> Option<u64> {
+        self.borrowed_weights_bytes
+            .checked_add(self.borrowed_kv_bytes)?
+            .checked_add(self.borrowed_workspace_bytes)?
+            .checked_add(self.slab_rounding_slack_bytes)
+    }
+
+    /// Checked sum of all physical KV-pool slab bytes attributed to this sidecar
+    /// (borrowed + rounding slack + quarantined).
+    pub fn borrowed_plus_quarantined_bytes(&self) -> Option<u64> {
+        self.borrowed_active_bytes()?
+            .checked_add(self.quarantined_slab_bytes)
+    }
+
     pub fn total_bytes(&self) -> u64 {
-        self.weights_bytes
-            .saturating_add(self.kv_bytes)
-            .saturating_add(self.workspace_bytes)
-            .saturating_add(self.graphs_bytes)
-            .saturating_add(self.other_bytes)
+        if self.elastic_vmm {
+            self.borrowed_plus_quarantined_bytes()
+                .and_then(|b| b.checked_add(self.static_graph_and_const_bytes))
+                .and_then(|b| b.checked_add(self.other_bytes))
+                .unwrap_or(u64::MAX)
+        } else {
+            self.weights_bytes
+                .saturating_add(self.kv_bytes)
+                .saturating_add(self.workspace_bytes)
+                .saturating_add(self.graphs_bytes)
+                .saturating_add(self.other_bytes)
+        }
     }
 
     pub fn owner_rows(&self) -> Vec<Value> {
         let prefix = format!("sidecar/{}", self.sidecar);
         let mut rows = Vec::new();
-        for (suffix, bytes) in [
-            ("weights", self.weights_bytes),
-            ("kv", self.kv_bytes),
-            ("workspace", self.workspace_bytes),
-            ("graphs", self.graphs_bytes),
-        ] {
-            if bytes > 0 {
-                rows.push(json!({"owner": format!("{prefix}/{suffix}"), "bytes": bytes}));
+        if self.elastic_vmm {
+            for (suffix, bytes) in [
+                ("borrowed-weights", self.borrowed_weights_bytes),
+                ("borrowed-kv", self.borrowed_kv_bytes),
+                ("borrowed-workspace", self.borrowed_workspace_bytes),
+                ("slab-rounding-slack", self.slab_rounding_slack_bytes),
+                ("quarantined-slabs", self.quarantined_slab_bytes),
+                ("static-graph-and-const", self.static_graph_and_const_bytes),
+            ] {
+                if bytes > 0 {
+                    rows.push(json!({"owner": format!("{prefix}/{suffix}"), "bytes": bytes}));
+                }
+            }
+        } else {
+            for (suffix, bytes) in [
+                ("weights", self.weights_bytes),
+                ("kv", self.kv_bytes),
+                ("workspace", self.workspace_bytes),
+                ("graphs", self.graphs_bytes),
+            ] {
+                if bytes > 0 {
+                    rows.push(json!({"owner": format!("{prefix}/{suffix}"), "bytes": bytes}));
+                }
             }
         }
         rows
+    }
+
+    pub fn host_mirror_row(&self) -> Option<Value> {
+        (self.host_weights_mirror_bytes > 0).then(|| {
+            json!({
+                "owner": format!("sidecar/{}/host-weights", self.sidecar),
+                "space": "pinned",
+                "bytes": self.host_weights_mirror_bytes,
+            })
+        })
     }
 }
 
@@ -102,6 +165,27 @@ pub fn record_sidecar_owners(accounting: SidecarOwnerAccounting) -> Result<Sidec
         accounting.sidecar,
         accounting.other_bytes
     );
+    if accounting.elastic_vmm {
+        ensure!(
+            accounting.weights_bytes == 0
+                && accounting.kv_bytes == 0
+                && accounting.workspace_bytes == 0,
+            "elastic VMM sidecar {} must report borrowed_* buckets rather than static weights/kv/workspace",
+            accounting.sidecar
+        );
+        ensure!(
+            accounting.borrowed_plus_quarantined_bytes().is_some(),
+            "elastic VMM sidecar {} borrowed + quarantined byte sum overflowed u64",
+            accounting.sidecar
+        );
+        ensure!(
+            accounting.static_graph_and_const_bytes >= accounting.graphs_bytes,
+            "elastic VMM sidecar {} static_graph_and_const_bytes ({}) < graphs_bytes ({})",
+            accounting.sidecar,
+            accounting.static_graph_and_const_bytes,
+            accounting.graphs_bytes
+        );
+    }
     let token = SIDECAR_TELEMETRY_TOKEN.fetch_add(1, Ordering::Relaxed);
     let device = accounting.device;
     let sidecar = accounting.sidecar.clone();
@@ -110,6 +194,25 @@ pub fn record_sidecar_owners(accounting: SidecarOwnerAccounting) -> Result<Sidec
         .unwrap_or_else(|e| e.into_inner())
         .insert((device, sidecar.clone()), RegisteredSidecarOwners { accounting, token });
     Ok(SidecarMemoryTelemetryGuard { device, sidecar, token })
+}
+
+/// Snapshot of registered pinned host weight mirrors (`sidecar/<id>/host-weights`) for
+/// `/v1/stats` host accounting.
+pub fn sidecar_host_mirrors_snapshot() -> Value {
+    let map = sidecar_owners().lock().unwrap_or_else(|e| e.into_inner());
+    let mut rows = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in map.values() {
+        if let Some(row) = entry.accounting.host_mirror_row() {
+            total_bytes = total_bytes.saturating_add(entry.accounting.host_weights_mirror_bytes);
+            rows.push(row);
+        }
+    }
+    json!({
+        "space": "pinned",
+        "total_bytes": total_bytes,
+        "owners": rows,
+    })
 }
 
 /// Snapshot of registered in-process sidecar owners for `/v1/stats`.
@@ -122,15 +225,25 @@ pub fn sidecar_owners_snapshot(sidecar: &str) -> Value {
             let a = &entry.accounting;
             json!({
                 "device": a.device,
+                "elastic_vmm": a.elastic_vmm,
                 "weights_bytes": a.weights_bytes,
                 "kv_bytes": a.kv_bytes,
                 "workspace_bytes": a.workspace_bytes,
                 "graphs_bytes": a.graphs_bytes,
+                "borrowed_weights_bytes": a.borrowed_weights_bytes,
+                "borrowed_kv_bytes": a.borrowed_kv_bytes,
+                "borrowed_workspace_bytes": a.borrowed_workspace_bytes,
+                "slab_rounding_slack_bytes": a.slab_rounding_slack_bytes,
+                "quarantined_slab_bytes": a.quarantined_slab_bytes,
+                "static_graph_and_const_bytes": a.static_graph_and_const_bytes,
+                "dummy_zero_slab_bytes": a.dummy_zero_slab_bytes,
+                "host_weights_mirror_bytes": a.host_weights_mirror_bytes,
                 "other_bytes": a.other_bytes,
                 "total_bytes": a.total_bytes(),
                 "pool_tokens": a.pool_tokens,
                 "served_context": a.served_context,
                 "owners": a.owner_rows(),
+                "host_owner": a.host_mirror_row(),
             })
         })
         .collect();
@@ -164,11 +277,25 @@ fn sidecar_resident_graph_arena(a: &SidecarOwnerAccounting) -> Option<(u64, u64)
 /// `DeviceBreakdown` and graph-arena measurement BEFORE `observed_row` computes
 /// `charged_bytes`, `delta_vs_admitted`, and `delta_vs_measured`, distinguishing
 /// admitted graph reserve (`graphs_bytes`) from resident graph bytes.
+///
+/// For Track 5 elastic VMM sidecars (`elastic_vmm == true`), enforces **checked
+/// per-device conservation (`checked_sub` / `checked_add`, never `saturating_sub`)**:
+/// - `sum_borrowed_all = sum_sidecars(borrowed_weights + borrowed_kv + borrowed_workspace + slab_rounding_slack + quarantined_slab_bytes)`
+/// - `primary_active_kv = primary_physical_kv_slabs.checked_sub(sum_borrowed_all)`
+/// - Total device charge equals `primary_physical_kv_slabs + dummy_zero_slab + sum_sidecars(static_graph_and_const_bytes)`
+///   across `Cold`, `Waking`, `Resident`, and `Quarantined` states with `other_bytes == 0`.
+/// Any conservation underflow, overflow, or mismatch is recorded loudly in the
+/// returned `elastic_vmm_conservation` report so [`qualify_snapshot`] fails closed.
 fn fold_sidecar_owners_for_balance(
     device: i32,
     primary_owners: &cuteafd_core::memory_policy::DeviceBreakdown,
     primary_graph_arena: Option<(u64, u64)>,
-) -> (cuteafd_core::memory_policy::DeviceBreakdown, Option<(u64, u64)>, Vec<Value>) {
+) -> (
+    cuteafd_core::memory_policy::DeviceBreakdown,
+    Option<(u64, u64)>,
+    Vec<Value>,
+    Option<Value>,
+) {
     let registered: Vec<SidecarOwnerAccounting> = {
         let map = sidecar_owners().lock().unwrap_or_else(|e| e.into_inner());
         map.values()
@@ -177,7 +304,7 @@ fn fold_sidecar_owners_for_balance(
             .collect()
     };
     if registered.is_empty() {
-        return (primary_owners.clone(), primary_graph_arena, Vec::new());
+        return (primary_owners.clone(), primary_graph_arena, Vec::new(), None);
     }
 
     let mut effective = primary_owners.clone();
@@ -194,34 +321,241 @@ fn fold_sidecar_owners_for_balance(
     };
     let mut sidecar_rows = Vec::with_capacity(registered.len());
 
+    let any_elastic = registered.iter().any(|a| a.elastic_vmm);
+    let mut elastic_violation: Option<String> = None;
+    let mut sum_borrowed_weights = 0u64;
+    let mut sum_borrowed_kv = 0u64;
+    let mut sum_borrowed_workspace = 0u64;
+    let mut sum_slab_rounding_slack = 0u64;
+    let mut sum_quarantined_slabs = 0u64;
+    let mut sum_static_graph_and_const = 0u64;
+    let mut sum_host_weights_mirror = 0u64;
+    let mut device_dummy_zero_slab: Option<u64> = None;
+
     for a in &registered {
-        effective.weights_bytes = effective.weights_bytes.saturating_add(a.weights_bytes);
-        effective.kv_bytes = effective.kv_bytes.saturating_add(a.kv_bytes);
-        effective.workspace_bytes = effective.workspace_bytes.saturating_add(a.workspace_bytes);
-        effective.other_bytes = effective.other_bytes.saturating_add(a.other_bytes);
         let sidecar_graph = sidecar_resident_graph_arena(a);
-        if a.graphs_bytes > 0 {
-            effective.reserve.push(cuteafd_core::memory_policy::ReserveComponent {
-                name: "graph reserve".into(),
-                bytes: a.graphs_bytes,
-            });
-            combined_graph_arena = combined_graph_arena
-                .zip(sidecar_graph)
-                .map(|((pl, ph), (sl, sh))| (pl.saturating_add(sl), ph.saturating_add(sh)));
+        if a.elastic_vmm {
+            if a.other_bytes != 0 {
+                elastic_violation.get_or_insert_with(|| {
+                    format!(
+                        "elastic sidecar {} has forbidden nonzero other_bytes ({})",
+                        a.sidecar, a.other_bytes
+                    )
+                });
+            }
+            if a.weights_bytes != 0 || a.kv_bytes != 0 || a.workspace_bytes != 0 {
+                elastic_violation.get_or_insert_with(|| {
+                    format!(
+                        "elastic sidecar {} carries non-zero static Track-1 buckets alongside elastic_vmm=true",
+                        a.sidecar
+                    )
+                });
+            }
+            if a.dummy_zero_slab_bytes > 0 {
+                match device_dummy_zero_slab {
+                    None => device_dummy_zero_slab = Some(a.dummy_zero_slab_bytes),
+                    Some(prev) if prev == a.dummy_zero_slab_bytes => {}
+                    Some(prev) => {
+                        elastic_violation.get_or_insert_with(|| {
+                            format!(
+                                "conflicting dummy_zero_slab_bytes on device {device}: {prev} vs {}",
+                                a.dummy_zero_slab_bytes
+                            )
+                        });
+                    }
+                }
+            }
+            let add_checked = |acc: &mut u64, val: u64, label: &str, err: &mut Option<String>| {
+                match acc.checked_add(val) {
+                    Some(next) => *acc = next,
+                    None => {
+                        err.get_or_insert_with(|| {
+                            format!("elastic VMM conservation overflow summing {label} on device {device}")
+                        });
+                    }
+                }
+            };
+            add_checked(&mut sum_borrowed_weights, a.borrowed_weights_bytes, "borrowed_weights_bytes", &mut elastic_violation);
+            add_checked(&mut sum_borrowed_kv, a.borrowed_kv_bytes, "borrowed_kv_bytes", &mut elastic_violation);
+            add_checked(&mut sum_borrowed_workspace, a.borrowed_workspace_bytes, "borrowed_workspace_bytes", &mut elastic_violation);
+            add_checked(&mut sum_slab_rounding_slack, a.slab_rounding_slack_bytes, "slab_rounding_slack_bytes", &mut elastic_violation);
+            add_checked(&mut sum_quarantined_slabs, a.quarantined_slab_bytes, "quarantined_slab_bytes", &mut elastic_violation);
+            add_checked(&mut sum_static_graph_and_const, a.static_graph_and_const_bytes, "static_graph_and_const_bytes", &mut elastic_violation);
+            add_checked(&mut sum_host_weights_mirror, a.host_weights_mirror_bytes, "host_weights_mirror_bytes", &mut elastic_violation);
+
+            match a.static_graph_and_const_bytes.checked_sub(a.graphs_bytes) {
+                Some(static_const_only) => {
+                    match effective.workspace_bytes.checked_add(static_const_only) {
+                        Some(next) => effective.workspace_bytes = next,
+                        None => {
+                            elastic_violation.get_or_insert_with(|| {
+                                format!("elastic VMM workspace_bytes overflow on device {device}")
+                            });
+                        }
+                    }
+                }
+                None => {
+                    elastic_violation.get_or_insert_with(|| {
+                        format!(
+                            "elastic sidecar {} static_graph_and_const_bytes ({}) < graphs_bytes ({})",
+                            a.sidecar, a.static_graph_and_const_bytes, a.graphs_bytes
+                        )
+                    });
+                }
+            }
+            if a.graphs_bytes > 0 {
+                effective.reserve.push(cuteafd_core::memory_policy::ReserveComponent {
+                    name: "graph reserve".into(),
+                    bytes: a.graphs_bytes,
+                });
+                combined_graph_arena = combined_graph_arena
+                    .zip(sidecar_graph)
+                    .map(|((pl, ph), (sl, sh))| (pl.saturating_add(sl), ph.saturating_add(sh)));
+            }
+            effective.other_bytes = effective.other_bytes.saturating_add(a.other_bytes);
+        } else {
+            effective.weights_bytes = effective.weights_bytes.saturating_add(a.weights_bytes);
+            match effective.kv_bytes.checked_add(a.kv_bytes) {
+                Some(next) => effective.kv_bytes = next,
+                None => {
+                    effective.kv_bytes = u64::MAX;
+                    elastic_violation.get_or_insert_with(|| {
+                        format!(
+                            "static sidecar {} kv_bytes overflow on device {device}",
+                            a.sidecar
+                        )
+                    });
+                }
+            }
+            effective.workspace_bytes = effective.workspace_bytes.saturating_add(a.workspace_bytes);
+            effective.other_bytes = effective.other_bytes.saturating_add(a.other_bytes);
+            if a.graphs_bytes > 0 {
+                effective.reserve.push(cuteafd_core::memory_policy::ReserveComponent {
+                    name: "graph reserve".into(),
+                    bytes: a.graphs_bytes,
+                });
+                combined_graph_arena = combined_graph_arena
+                    .zip(sidecar_graph)
+                    .map(|((pl, ph), (sl, sh))| (pl.saturating_add(sl), ph.saturating_add(sh)));
+            }
         }
         sidecar_rows.push(json!({
             "sidecar": a.sidecar,
+            "elastic_vmm": a.elastic_vmm,
             "weights_bytes": a.weights_bytes,
             "kv_bytes": a.kv_bytes,
             "workspace_bytes": a.workspace_bytes,
             "graphs_bytes": a.graphs_bytes,
             "graphs_resident_bytes": sidecar_graph.map(|(level, _)| level),
             "graphs_high_water_bytes": sidecar_graph.map(|(_, hw)| hw),
+            "borrowed_weights_bytes": a.borrowed_weights_bytes,
+            "borrowed_kv_bytes": a.borrowed_kv_bytes,
+            "borrowed_workspace_bytes": a.borrowed_workspace_bytes,
+            "slab_rounding_slack_bytes": a.slab_rounding_slack_bytes,
+            "quarantined_slab_bytes": a.quarantined_slab_bytes,
+            "static_graph_and_const_bytes": a.static_graph_and_const_bytes,
+            "dummy_zero_slab_bytes": a.dummy_zero_slab_bytes,
+            "host_weights_mirror_bytes": a.host_weights_mirror_bytes,
             "other_bytes": a.other_bytes,
             "total_bytes": a.total_bytes(),
             "owners": a.owner_rows(),
+            "host_owner": a.host_mirror_row(),
         }));
     }
+
+    let elastic_conservation = if any_elastic {
+        let primary_physical_kv_slabs = primary_owners.kv_bytes;
+        let dummy_zero = device_dummy_zero_slab.unwrap_or(0);
+        let sum_borrowed_active = sum_borrowed_weights
+            .checked_add(sum_borrowed_kv)
+            .and_then(|v| v.checked_add(sum_borrowed_workspace))
+            .and_then(|v| v.checked_add(sum_slab_rounding_slack));
+        let sum_borrowed_all = sum_borrowed_active.and_then(|v| v.checked_add(sum_quarantined_slabs));
+        let primary_active_kv = match sum_borrowed_all {
+            Some(total_borrowed) => match primary_physical_kv_slabs.checked_sub(total_borrowed) {
+                Some(active) => Some(active),
+                None => {
+                    elastic_violation.get_or_insert_with(|| {
+                        format!(
+                            "elastic VMM conservation underflow on device {device}: borrowed+quarantined ({total_borrowed}) > primary_physical_kv_slabs ({primary_physical_kv_slabs})"
+                        )
+                    });
+                    None
+                }
+            },
+            None => {
+                elastic_violation.get_or_insert_with(|| {
+                    format!("elastic VMM conservation overflow summing borrowed+quarantined on device {device}")
+                });
+                None
+            }
+        };
+
+        if elastic_violation.is_none() {
+            let active_kv = primary_active_kv.expect("checked_sub succeeded");
+            let total_borrowed = sum_borrowed_all.expect("checked_add succeeded");
+            // Exact conservation check: active + borrowed + quarantined == primary_physical_kv_slabs.
+            if active_kv.checked_add(total_borrowed) != Some(primary_physical_kv_slabs) {
+                elastic_violation = Some(format!(
+                    "elastic VMM conservation identity mismatch on device {device}"
+                ));
+            } else {
+                // Re-attribute borrowed physical KV slabs into their exact named device categories
+                // using checked arithmetic (total device charge is strictly conserved!).
+                // `effective.kv_bytes` still holds primary + static-sidecar KV here; preserve any
+                // static sidecar KV contribution (e.g. Track 1 LFM3 sharing the device).
+                let static_sidecar_kv = effective.kv_bytes - primary_owners.kv_bytes;
+                match (
+                    effective.weights_bytes.checked_add(sum_borrowed_weights),
+                    effective.workspace_bytes.checked_add(sum_borrowed_workspace),
+                    active_kv
+                        .checked_add(sum_borrowed_kv)
+                        .and_then(|v| v.checked_add(sum_slab_rounding_slack))
+                        .and_then(|v| v.checked_add(sum_quarantined_slabs))
+                        .and_then(|v| v.checked_add(dummy_zero))
+                        .and_then(|v| v.checked_add(static_sidecar_kv)),
+                ) {
+                    (Some(w), Some(ws), Some(kv)) => {
+                        effective.weights_bytes = w;
+                        effective.workspace_bytes = ws;
+                        effective.kv_bytes = kv;
+                    }
+                    _ => {
+                        elastic_violation = Some(format!(
+                            "elastic VMM effective breakdown overflow on device {device}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(ref violation) = elastic_violation {
+            tracing::error!(
+                target: "cuteafd::memory_reconciliation",
+                device,
+                violation = %violation,
+                "elastic VMM per-device conservation invariant failed"
+            );
+        }
+
+        Some(json!({
+            "primary_physical_kv_slabs_bytes": primary_physical_kv_slabs,
+            "primary_active_kv_bytes": primary_active_kv,
+            "borrowed_weights_bytes": sum_borrowed_weights,
+            "borrowed_kv_bytes": sum_borrowed_kv,
+            "borrowed_workspace_bytes": sum_borrowed_workspace,
+            "slab_rounding_slack_bytes": sum_slab_rounding_slack,
+            "quarantined_slab_bytes": sum_quarantined_slabs,
+            "total_borrowed_and_quarantined_bytes": sum_borrowed_all,
+            "dummy_zero_slab_bytes": dummy_zero,
+            "static_graph_and_const_bytes": sum_static_graph_and_const,
+            "host_weights_mirror_bytes": sum_host_weights_mirror,
+            "conserved": elastic_violation.is_none(),
+            "violation": elastic_violation,
+        }))
+    } else {
+        None
+    };
 
     let total_graph_reserve: u64 = effective
         .reserve
@@ -234,7 +568,7 @@ fn fold_sidecar_owners_for_balance(
     } else {
         combined_graph_arena
     };
-    (effective, final_graph_arena, sidecar_rows)
+    (effective, final_graph_arena, sidecar_rows, elastic_conservation)
 }
 
 fn sidecar_owners_for_device(device: i32) -> Vec<Value> {
@@ -1077,16 +1411,19 @@ fn capture_with_remote_arenas(
             identity["device_sample"] = devices.get(index).cloned().unwrap_or(Value::Null);
             let graph_arena = physical.and_then(|device| i32::try_from(device).ok())
                 .and_then(|device| graph_charge(device, sample));
-            let (effective_owners, effective_graph_arena, sidecars) =
+            let (effective_owners, effective_graph_arena, sidecars, elastic_conservation) =
                 if let Some(dev) = physical.and_then(|d| i32::try_from(d).ok()) {
                     fold_sidecar_owners_for_balance(dev, &owners, graph_arena)
                 } else {
-                    (owners.clone(), graph_arena, Vec::new())
+                    (owners.clone(), graph_arena, Vec::new(), None)
                 };
             let mut record = observed_row(id, sample, &effective_owners, effective_graph_arena, identity,
                 sample_error.as_deref().or_else(|| sample.is_none().then_some("no active CUDA primary context sample")));
             if !sidecars.is_empty() {
                 record["sidecar_owners"] = Value::Array(sidecars);
+            }
+            if let Some(conservation) = elastic_conservation {
+                record["elastic_vmm_conservation"] = conservation;
             }
             rows.push(record);
         } else if let Some(rank) = id.strip_prefix("spark").and_then(|n| n.trim_start_matches('.').parse::<u32>().ok()) {
@@ -1281,6 +1618,16 @@ fn qualify_rtx_stage(
                 "{name} stage {stage} carries forbidden nonzero other_bytes ({other})"
             )),
             None => violations.push(format!("{name} stage {stage} missing owners.other_bytes")),
+        }
+        if let Some(elastic) = row.get("elastic_vmm_conservation").filter(|v| !v.is_null()) {
+            if elastic["conserved"].as_bool() != Some(true) {
+                let reason = elastic["violation"]
+                    .as_str()
+                    .unwrap_or("elastic VMM per-device conservation check failed");
+                violations.push(format!(
+                    "{name} stage {stage} failed elastic VMM conservation: {reason}"
+                ));
+            }
         }
         match row["delta_vs_measured"].as_i64().map(i128::from) {
             Some(delta) => {
@@ -3982,6 +4329,7 @@ mod tests {
             other_bytes: 1,
             pool_tokens: 131_072,
             served_context: 131_072,
+            ..Default::default()
         };
         assert!(record_sidecar_owners(bad).is_err(), "nonzero other_bytes must fail closed");
 
@@ -3997,6 +4345,7 @@ mod tests {
             other_bytes: 0,
             pool_tokens: 131_072,
             served_context: 131_072,
+            ..Default::default()
         })
         .unwrap();
         let snap = sidecar_owners_snapshot("lfm3-test");
@@ -4087,6 +4436,7 @@ mod tests {
             other_bytes: 0,
             pool_tokens: 131_072,
             served_context: 131_072,
+            ..Default::default()
         })
         .unwrap();
 
@@ -4170,6 +4520,7 @@ mod tests {
             other_bytes: 0,
             pool_tokens: 131_072,
             served_context: 131_072,
+            ..Default::default()
         })
         .unwrap();
 
@@ -4240,6 +4591,7 @@ mod tests {
             other_bytes: 0,
             pool_tokens: 131_072,
             served_context: 131_072,
+            ..Default::default()
         })
         .unwrap();
 

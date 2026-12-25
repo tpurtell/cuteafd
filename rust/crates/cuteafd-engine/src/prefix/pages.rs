@@ -73,6 +73,27 @@ impl std::ops::Add for Need {
     }
 }
 
+/// Optional elastic VMM page-withholding & quarantine overlay. Allocated lazily only when
+/// `ELASTIC_VMM=on` withholds or quarantines pages; `None` keeps `RefPagePool` at zero
+/// overhead and unmodified LIFO free-list order.
+struct ElasticPageOverlay {
+    withheld: Vec<bool>,
+    quarantined: Vec<bool>,
+    withheld_halves: [usize; 2],
+    quarantined_halves: [usize; 2],
+}
+
+impl ElasticPageOverlay {
+    fn new(pages: usize) -> Self {
+        Self {
+            withheld: vec![false; pages],
+            quarantined: vec![false; pages],
+            withheld_halves: [0, 0],
+            quarantined_halves: [0, 0],
+        }
+    }
+}
+
 pub struct RefPagePool {
     refs: Vec<u32>,
     generation: Vec<u32>,
@@ -85,6 +106,7 @@ pub struct RefPagePool {
     parity: bool,
     page_rows: usize,
     release_epoch: u64,
+    elastic: Option<Box<ElasticPageOverlay>>,
 }
 
 impl RefPagePool {
@@ -124,6 +146,7 @@ impl RefPagePool {
             parity,
             page_rows,
             release_epoch: 0,
+            elastic: None,
         }
     }
 
@@ -135,13 +158,170 @@ impl RefPagePool {
     pub fn owner(&self, page: u32) -> Option<u8> {
         self.parity.then_some((page & 1) as u8)
     }
-    /// Pages the pool can hand out (reserved ones excluded).
+    /// Pages the pool can hand out (reserved and permanently quarantined ones excluded).
     pub fn capacity(&self) -> usize {
-        self.refs.len() - self.reserved_ids()
+        self.refs.len() - self.reserved_ids() - self.quarantined_total()
     }
     /// Pages one half can hand out (the whole capacity in a uniform pool's `[0]`).
     pub fn half_capacity(&self) -> [usize; 2] {
-        if self.parity { [self.capacity() / 2; 2] } else { [self.capacity(), 0] }
+        if self.parity {
+            let base = (self.refs.len() - self.reserved_ids()) / 2;
+            let q = self.quarantined_halves();
+            [base - q[0], base - q[1]]
+        } else {
+            [self.capacity(), 0]
+        }
+    }
+    /// Total pages stored in the underlying pool (including reserved and quarantined).
+    pub fn total_pages(&self) -> usize {
+        self.refs.len()
+    }
+    /// Pages currently withheld (lent to elastic sidecars, reclaimable) per half.
+    pub fn withheld_halves(&self) -> [usize; 2] {
+        self.elastic.as_ref().map_or([0, 0], |e| e.withheld_halves)
+    }
+    /// Pages permanently quarantined out of the pool per half.
+    pub fn quarantined_halves(&self) -> [usize; 2] {
+        self.elastic.as_ref().map_or([0, 0], |e| e.quarantined_halves)
+    }
+    /// Total permanently quarantined pages deducted from [`Self::capacity`].
+    pub fn quarantined_total(&self) -> usize {
+        let q = self.quarantined_halves();
+        q[0] + q[1]
+    }
+    /// Whether `page` is currently withheld (lent, reclaimable).
+    pub fn is_withheld(&self, page: u32) -> bool {
+        self.elastic
+            .as_ref()
+            .is_some_and(|e| e.withheld.get(page as usize).copied().unwrap_or(false))
+    }
+    /// Whether `page` is permanently quarantined.
+    pub fn is_quarantined(&self, page: u32) -> bool {
+        self.elastic
+            .as_ref()
+            .is_some_and(|e| e.quarantined.get(page as usize).copied().unwrap_or(false))
+    }
+    /// Whether `page` is unavailable to primary allocations (lent or quarantined).
+    pub fn is_withheld_or_quarantined(&self, page: u32) -> bool {
+        self.is_withheld(page) || self.is_quarantined(page)
+    }
+    /// Debug/test assertion verifying that every page in a live page table is resident
+    /// (neither lent/withheld nor quarantined).
+    pub fn assert_pages_resident(&self, pages: &[u32]) {
+        for &page in pages {
+            assert!(
+                !self.is_withheld_or_quarantined(page),
+                "live page table references non-resident elastic VMM page {page} (withheld={}, quarantined={})",
+                self.is_withheld(page),
+                self.is_quarantined(page),
+            );
+        }
+    }
+    /// Opt-in elastic hook: withhold free pages from `free` while preserving the exact relative
+    /// LIFO order of all remaining free pages. Every page must be unreserved, unreferenced
+    /// (`refs == 0`), and not already withheld or quarantined.
+    pub fn withhold_pages(&mut self, pages: &[u32]) {
+        if pages.is_empty() {
+            return;
+        }
+        let total = self.refs.len();
+        let reserved = self.reserved_ids() as u32;
+        let parity = self.parity;
+        let overlay = self
+            .elastic
+            .get_or_insert_with(|| Box::new(ElasticPageOverlay::new(total)));
+        let mut to_remove = [std::collections::BTreeSet::<u32>::new(), std::collections::BTreeSet::<u32>::new()];
+        for &page in pages {
+            let idx = page as usize;
+            assert!(idx < total, "withhold page {page} out of range {total}");
+            assert!(page >= reserved, "cannot withhold reserved page {page}");
+            assert_eq!(self.refs[idx], 0, "cannot withhold referenced page {page}");
+            assert!(!overlay.withheld[idx], "page {page} is already withheld");
+            assert!(!overlay.quarantined[idx], "page {page} is already quarantined");
+            let half = if parity { (page & 1) as usize } else { 0 };
+            assert!(to_remove[half].insert(page), "duplicate page {page} in withhold_pages");
+            overlay.withheld[idx] = true;
+            overlay.withheld_halves[half] += 1;
+        }
+        for half in 0..2 {
+            if !to_remove[half].is_empty() {
+                let before = self.free[half].len();
+                self.free[half].retain(|p| !to_remove[half].contains(p));
+                assert_eq!(
+                    before - self.free[half].len(),
+                    to_remove[half].len(),
+                    "withhold_pages expected every unreferenced page to exist in free list"
+                );
+            }
+        }
+    }
+    /// Opt-in elastic hook: republish previously withheld pages back to the LIFO free list
+    /// AFTER zero-scrub synchronization has completed. Bumps page generation and `release_epoch`.
+    pub fn republish_pages(&mut self, pages: &[u32]) {
+        if pages.is_empty() {
+            return;
+        }
+        let parity = self.parity;
+        let overlay = self
+            .elastic
+            .as_mut()
+            .expect("republish_pages called without elastic overlay");
+        for &page in pages {
+            let idx = page as usize;
+            assert_eq!(self.refs[idx], 0, "cannot republish referenced page {page}");
+            assert!(overlay.withheld[idx], "page {page} is not withheld");
+            assert!(!overlay.quarantined[idx], "cannot republish quarantined page {page}");
+            let half = if parity { (page & 1) as usize } else { 0 };
+            overlay.withheld[idx] = false;
+            overlay.withheld_halves[half] -= 1;
+            self.generation[idx] = self.generation[idx].wrapping_add(1);
+            self.free[half].push(page);
+        }
+        self.release_epoch = self.release_epoch.wrapping_add(1);
+    }
+    /// Opt-in elastic hook: permanently quarantine pages out of `RefPagePool`, immediately
+    /// reducing [`Self::capacity`] and [`Self::half_capacity`]. Safe for pages currently either
+    /// withheld or still in `free` (idempotent if already quarantined).
+    pub fn quarantine_pages(&mut self, pages: &[u32]) {
+        if pages.is_empty() {
+            return;
+        }
+        let total = self.refs.len();
+        let reserved = self.reserved_ids() as u32;
+        let parity = self.parity;
+        let overlay = self
+            .elastic
+            .get_or_insert_with(|| Box::new(ElasticPageOverlay::new(total)));
+        let mut remove_from_free = [std::collections::BTreeSet::<u32>::new(), std::collections::BTreeSet::<u32>::new()];
+        for &page in pages {
+            let idx = page as usize;
+            assert!(idx < total, "quarantine page {page} out of range {total}");
+            assert!(page >= reserved, "cannot quarantine reserved page {page}");
+            assert_eq!(self.refs[idx], 0, "cannot quarantine referenced page {page}");
+            if overlay.quarantined[idx] {
+                continue;
+            }
+            let half = if parity { (page & 1) as usize } else { 0 };
+            if overlay.withheld[idx] {
+                overlay.withheld[idx] = false;
+                overlay.withheld_halves[half] -= 1;
+            } else {
+                remove_from_free[half].insert(page);
+            }
+            overlay.quarantined[idx] = true;
+            overlay.quarantined_halves[half] += 1;
+        }
+        for half in 0..2 {
+            if !remove_from_free[half].is_empty() {
+                let before = self.free[half].len();
+                self.free[half].retain(|p| !remove_from_free[half].contains(p));
+                assert_eq!(
+                    before - self.free[half].len(),
+                    remove_from_free[half].len(),
+                    "quarantine_pages expected unwithheld free page in free list"
+                );
+            }
+        }
     }
     /// Leading page indices never handed out (per half in a parity pool).
     pub fn reserved(&self) -> usize {
@@ -230,6 +410,7 @@ impl RefPagePool {
             .collect();
         for &page in &pages {
             debug_assert_eq!(self.refs[page as usize], 0);
+            debug_assert!(!self.is_withheld_or_quarantined(page));
             self.refs[page as usize] = 1;
         }
         Ok(pages)

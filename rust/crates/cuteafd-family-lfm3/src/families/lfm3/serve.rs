@@ -823,6 +823,7 @@ pub fn sidecar_owner_accounting(
         other_bytes: 0,
         pool_tokens: plan.pool_tokens,
         served_context: usize::try_from(plan.served_context()).unwrap_or(0),
+        ..Default::default()
     }
 }
 

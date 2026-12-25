@@ -45,6 +45,7 @@ pub mod vision;
 pub mod audio;
 pub mod pcm_audio;
 pub mod remote_arena;
+pub mod elastic_vmm;
 pub(crate) mod media_backings;
 pub(crate) mod vocab_head;
 #[cfg(all(test, feature = "test-support"))]
