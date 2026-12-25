@@ -30,6 +30,24 @@ fn listed(schema: &Value) -> Option<Vec<Value>> {
     Some(branches.iter().map(listed).collect::<Option<Vec<_>>>()?.concat())
 }
 
+/// `schema` with the lists of its branches cut to the values each branch
+/// admits: the JSON grammar does not look at the keywords beside a list.
+fn narrowed(schema: &Value) -> Value {
+    let mut narrow = schema.clone();
+    for key in ["anyOf", "oneOf"] {
+        let Some(branches) = narrow.get_mut(key).and_then(Value::as_array_mut) else { continue };
+        for branch in branches.iter_mut() {
+            *branch = narrowed(branch);
+            let constant = branch.get("const").map(std::slice::from_ref);
+            let Some(values) = constant.or_else(|| branch.get("enum")?.as_array().map(Vec::as_slice)) else { continue };
+            let Ok(validator) = compile_schema(branch) else { continue };
+            *branch = json!({"enum": values.iter().filter(|value| validator.is_valid(value)).collect::<Vec<_>>()});
+        }
+        branches.retain(|branch| branch["enum"] != json!([]));
+    }
+    narrow
+}
+
 /// Whether `schema` has only a type and keywords that say nothing about text.
 fn plain(schema: &Value) -> bool {
     schema.as_object().is_none_or(|object| object.keys().all(|key| matches!(key.as_str(),
@@ -40,7 +58,7 @@ fn plain(schema: &Value) -> bool {
 
 /// The content between a parameter's tags.
 fn value(schema: &Value) -> Value {
-    let as_json = json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":schema});
+    let as_json = json!({"type":"ds41_json_schema", "strict":true, "separators":[", ", ": "], "json_schema":narrowed(schema)});
     let kinds = schema_kinds(schema, schema, 0);
     let admits = |kind| kinds.as_ref().is_none_or(|kinds| kinds.contains(kind));
     if !admits("string") {
@@ -97,9 +115,11 @@ fn value(schema: &Value) -> Value {
     if only_text {
         return text;
     }
-    // Raw `false` would be read as a boolean although only `true` is listed.
-    let words = branches.iter().filter_map(listed).flatten().collect::<Vec<_>>();
-    if words.contains(&json!(true)) != words.contains(&json!(false)) {
+    // A raw word of JSON may be read as a value that no branch admits.
+    let Ok(validator) = compile_schema(schema) else { return as_json };
+    let admitted = |word: &&str| parameter_value(word, Some(schema)).ok()
+        .and_then(|read| serde_json::from_str(read.get()).ok()).is_some_and(|value: Value| validator.is_valid(&value));
+    if !["true", "false", "null"].iter().all(admitted) {
         return as_json;
     }
     // Raw text must not start like a value of another admitted kind.

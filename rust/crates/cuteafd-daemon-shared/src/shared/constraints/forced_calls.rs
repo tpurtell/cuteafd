@@ -528,6 +528,7 @@ async fn qwen4_text_and_other_values_stay_apart() -> Result<()> {
         (json!({"anyOf": [{"type": "string"}, {"type": "string", "enum": [true, false, "x"]}]}), vec![("\"x\"", some(json!("x"))),
             ("\"red\"", some(json!("red"))), ("\"false\"", some(json!("false"))), ("false", None), ("true", None)]),
         (json!({"anyOf": [{"type": "string"}, {"type": "string", "enum": [null, "x"]}]}), vec![("\"null\"", some(json!("null"))), ("null", None)]),
+        (json!({"anyOf": [{"type": "string"}, {"type": "string", "const": true}]}), vec![("\"true\"", some(json!("true"))), ("true", None)]),
         (json!({"anyOf": [{"type": "string"}, {"type": "boolean"}]}), vec![("red", some(json!("red"))), ("false", some(json!(false)))]),
         (json!({"anyOf": [{"enum": ["a", "b"]}, {"type": "null"}]}), vec![("a", some(json!("a"))), ("null", some(Value::Null)), ("c", None)]),
         (json!({"type": "string", "pattern": "^[A-Z]{2}\\d+$"}), vec![("AB12", some(json!("AB12"))), ("ab", None)]),
