@@ -188,8 +188,8 @@ impl<'a> DenseEngine<'a> {
     }
 
     /// Build-time and cross-family check: validate every dense Qwen (`qwen35_*`,
-    /// `qwen38_*`) non-`_live` program present in `manifest` against the runtime
-    /// packed inventory across all exported weight/KV variants.
+    /// `qwen38_*`) program against the packed inventory, including complete
+    /// decode-only banks when present. Older manifests have no M128 bank.
     pub fn validate_manifest_packing_inventory(manifest: &serde_json::Value) -> Result<()> {
         use cuteafd_core::GqaRowServingLayout;
         use cuteafd_loader_qwen3_5::placement::families::qwen3_5::native_program_names;
@@ -211,11 +211,12 @@ impl<'a> DenseEngine<'a> {
         for prefix in ["qwen35", "qwen38"] {
             let ns = format!("{prefix}_");
             let present: BTreeSet<&str> = names.iter().copied()
-                .filter(|name| name.starts_with(&ns) && !name.ends_with("_live"))
+                .filter(|name| name.starts_with(&ns))
                 .collect();
             if present.is_empty() {
                 continue;
             }
+            let wide = present.iter().any(|name| name.ends_with("_m128") || name.ends_with("_m128_live"));
             let mut classified = BTreeSet::new();
             let fp8_modes: &[bool] = if present.contains(format!("{prefix}_ffn_fp8_m4096").as_str()) {
                 &[false, true]
@@ -236,7 +237,21 @@ impl<'a> DenseEngine<'a> {
                     }
                     let inv = Self::packed_inventory_for(prefix, fp8, layout, &required)?;
                     classified.extend(inv.into_iter().map(|(name, _)| name));
+                    // These are sequence-local decode programs. Keep them out of
+                    // coordinator_packed_cap, including the M128 FFN.
+                    if wide && layout.bms_layout().is_none() && (!fp8 || prefix == "qwen38") {
+                        for op in qwen3_5::wide_decode_ops(fp8) {
+                            let name = qwen3_5::native_program_name(prefix, op, 128, layout, fp8);
+                            if op == "full_gqa" {
+                                classified.insert(format!("{name}_live"));
+                            }
+                            classified.insert(name);
+                        }
+                    }
                 }
+            }
+            for name in &classified {
+                ensure!(present.contains(name.as_str()), "Qwen3.5 missing packed program {name}");
             }
             let extra: Vec<&str> = present.iter().copied()
                 .filter(|name| !classified.contains(*name))
@@ -1292,6 +1307,49 @@ fn coordinator_packed_inventory_accepts_i4mr_while_loader_public_validator_enfor
                 .unwrap_err();
             assert!(uncert_err.to_string().contains("not supported yet"), "{prefix} uncertified: {uncert_err}");
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn wide_decode_packing_requires_exact_and_live_readers() -> Result<()> {
+    use cuteafd_core::GqaRowServingLayout::{Bf16, Fp8, I8, I8I4, I4};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    for prefix in ["qwen35", "qwen38"] {
+        let mut names = BTreeSet::new();
+        for kv in [Bf16, Fp8, I8, I8I4, I4] {
+            names.extend(qwen3_5::native_program_names(prefix, kv, false));
+            if prefix == "qwen38" {
+                names.extend(qwen3_5::native_program_names(prefix, kv, true));
+            }
+        }
+        let check = |names: &BTreeSet<String>| {
+            let programs = names.iter().map(|name| json!({"name": name})).collect::<Vec<_>>();
+            DenseEngine::validate_manifest_packing_inventory(&json!({"programs": programs}))
+        };
+        check(&names)?;
+        let mut wide = vec!["gdn", "gdn_commit", "attn_o", "ffn", "full_gqa", "full_gqa_kv_fp8",
+            "full_gqa_kv_i8", "full_gqa_kv_i8_i4", "full_gqa_kv_i4"];
+        if prefix == "qwen38" {
+            wide.extend(["gdn_fp8", "attn_projection_fp8", "attn_o_fp8", "ffn_fp8"]);
+        }
+        for op in wide {
+            names.insert(format!("{prefix}_{op}_m128"));
+            if op.starts_with("full_gqa") {
+                names.insert(format!("{prefix}_{op}_m128_live"));
+            }
+        }
+        check(&names)?;
+        for name in names.iter().filter(|n| n.contains("_m128")) {
+            let mut missing = names.clone();
+            missing.remove(name);
+            assert!(check(&missing).unwrap_err().to_string().contains(name));
+        }
+        names.insert(format!("{prefix}_full_gqa_kv_i4mr_m128_live"));
+        assert!(check(&names).is_err());
     }
     Ok(())
 }

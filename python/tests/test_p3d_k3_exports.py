@@ -75,6 +75,7 @@ def modules(monkeypatch):
              QWEN35_9B=Geometry("qwen35", 16, 4), QWEN38_27B=Geometry("qwen38", 24, 4),
              INKLING2_SMALL=Geometry("inkling2", 48, 8), INKLING2_MINI=Geometry("mini", 24, 8))
     integration.cuteafd = c
+    c.qwen_dense_fp8 = stub(prefix + ".qwen_dense_fp8")
     for name in ("FLASH", "PRO", "GLM53", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO"):
         setattr(c, name, Geometry(name, 128, 8))
     c.qwen4_attention = stub(prefix + ".qwen4_attention",
@@ -224,7 +225,8 @@ def test_build_worklist_contains_native_kv_for_selected_geometries(modules, monk
     _, new = exporter.build_worklist(exporter.parse_args(raw), props)
     native = m.programs(geometry.split(","), 64, 4096)
     assert native
-    assert [row[:4] for row in new[-len(native):]] == [row[:4] for row in native]
+    narrow = [row for row in new if not (row[0] in ("qwen35", "qwen38") and "_m128" in row[1])]
+    assert [row[:4] for row in narrow[-len(native):]] == [row[:4] for row in native]
     assert len({exporter.program_stem(*row[:3]) for row in new}) == len(new)
 
 
@@ -668,3 +670,61 @@ def test_minimax_rht128_i4mr_pages_export_only_on_s2_pin_without_duplicate_seale
     # Zero cross-family leakage.
     assert not any("i4mr" in r[1] for r in m.programs(("qwen4",), 64, 4096))
 
+
+def test_dense_wide_gqa_preserves_stock_and_split_recipe(modules, monkeypatch):
+    _, exporter, c, _ = modules
+    monkeypatch.setattr(exporter, "draft_bf16_shapes", lambda: {})
+    for name in ("native_attention_bf16_f32_shapes", "native_attention_programs",
+                 "native_attention_prefill_programs"):
+        monkeypatch.setattr(exporter, name, lambda: [])
+    monkeypatch.setattr(c.qwen_dense, "compile_qwen_dense_full_gqa_aot",
+                        lambda g, *, max_rows, max_splits, kv_format="bf16", split_chunk=0,
+                        decode=None, live_rows=False:
+                        (g.name, max_rows, max_splits, kv_format, split_chunk, decode, live_rows))
+    fp8_ops = {"gdn", "attn_projection", "attn_o", "ffn"}
+    native = SimpleNamespace()
+    for op in fp8_ops:
+        name = "projection" if op == "attn_projection" else op
+        setattr(native, f"compile_qwen_dense_{name}_fp8_aot",
+                lambda g, op=op, **kwargs: (g.name, op, kwargs))
+    monkeypatch.setattr(c, "qwen_dense_fp8", native, raising=False)
+    raw = ["--geometry", "qwen35,qwen38", "--output-dir", "/unused"]
+    props = SimpleNamespace(major=12, minor=0)
+    monkeypatch.setenv("CUTEAFD_BUILD_KIND", "release")
+    _, wide = exporter.build_worklist(exporter.parse_args(raw), props)
+    extra = [row for row in wide if "_m128" in row[1]]
+    assert wide[-len(extra):] == extra
+    _, diagnostic = exporter.build_worklist(exporter.parse_args([*raw, "--prefill-rows", "128"]), props)
+    assert not any(row[1].endswith("_m128_live") for row in diagnostic)
+    assert len({row[:2] for row in diagnostic}) == len(diagnostic)
+    readers = {exporter.program_stem(*row[:3]): row[4]() for row in extra if row[2] == "full_gqa"}
+    assert len(readers) == 20 and len(extra) == 32
+    assert {row[1] for row in extra[-4:]} == {f"{op}_fp8_m128" for op in fp8_ops}
+    for family, stem, op, params, compile_op in extra[-4:]:
+        assert family == "qwen38" and stem == f"{op}_fp8_m128"
+        assert params == {"max_rows": 128, "decode": True, "fp8_weights": "only"}
+        assert compile_op() == ("qwen38", op, {"max_rows": 128, "decode": True})
+    extra = extra[:-4]
+    for op in ("gdn", "gdn_commit", "attn_o", "ffn"):
+        monkeypatch.setattr(c.qwen_dense, f"compile_qwen_dense_{op}_aot",
+                            lambda g, **kwargs: (g.name, kwargs), raising=False)
+    for family, stem, op, params, compile_op in extra:
+        if op == "full_gqa":
+            continue
+        assert stem == f"{op}_m128" and params["max_rows"] == 128
+        geometry, kwargs = compile_op()
+        assert geometry == family
+        if op == "gdn_commit":
+            assert kwargs == {"replay_rows": 128}
+        elif op == "gdn":
+            assert kwargs["decode"] is True and kwargs["max_rows"] == 128
+            assert str(kwargs["norm_dtype"]) == params["norm_dtype"]
+        else:
+            assert kwargs == {"max_rows": 128}
+    for family in ("qwen35", "qwen38"):
+        for fmt in ("bf16", "fp8", "i8", "i8:i4", "i4"):
+            tag = "" if fmt == "bf16" else "_kv_" + fmt.replace(":", "_")
+            split = family == "qwen38" and fmt == "i8"
+            for live in (False, True):
+                name = f"{family}_full_gqa{tag}_m128" + ("_live" if live else "")
+                assert readers[name] == (family, 128, 32 if split else 1, fmt, 512 if split else 0, True, live)
