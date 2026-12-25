@@ -1044,6 +1044,10 @@ struct RoundTrip {
     unjudged: Option<String>,
 }
 
+/// The token limit explains a difference only where the reply ends: its last tokens may merge differently, and
+/// the template closes or drops what was open. Where this many tokens in a row come back later, the reply goes on.
+const GOES_ON: usize = 8;
+
 impl RoundTrip {
     /// The last token of a reply is never run, so no cache holds it. Unless the token limit `cut` the
     /// reply, that is a stop token, and a template may end the turn with another one. `parts` is set for
@@ -1054,6 +1058,8 @@ impl RoundTrip {
         let prompt_same = common(prompt, &next.prompt_ids);
         let reply_same = common(reply, &next.prompt_ids[prompt_same..]);
         let needed = if cut { reply.len() } else { reply.len().saturating_sub(1) };
+        let ended = |wrote: &[u32], rendered: &[u32]| cut
+            && !wrote.windows(GOES_ON).any(|run| rendered.windows(GOES_ON).any(|other| run == other));
         // All of the reasoning may be missing, and the markers around it, but nothing of the visible answer.
         let turn = [prompt, reply].concat();
         let from = common(&turn, &next.prompt_ids);
@@ -1061,7 +1067,10 @@ impl RoundTrip {
             if from > prompt.len() + reasoning.start { return None; }
             let goes_on = |end: usize| (reasoning.end..=answer.start).find(|&at| next.prompt_ids[from..].starts_with(&reply[at..end]));
             let Some(at) = goes_on(answer.end.max(needed)) else {
-                return (cut && goes_on(answer.start + 1).is_some()).then_some(Returned::Cut);
+                return goes_on(answer.start + 1).filter(|at| {
+                    let same = common(&reply[*at..], &next.prompt_ids[from..]);
+                    ended(&reply[at + same..], &next.prompt_ids[from + same..])
+                }).map(|_| Returned::Cut);
             };
             let known = (from.saturating_sub(prompt.len())..reasoning.start).chain(reasoning.end..at).all(|i| markers[i]);
             Some(if known { Returned::Unreasoned } else { Returned::Unjudged })
@@ -1078,7 +1087,8 @@ impl RoundTrip {
         } else if matches!(unreasoned, Some(Ok(Returned::Unreasoned))) {
             if caching && from >= prompt.len() && next.cached_tokens < prompt.len() { Returned::Uncached }
             else { Returned::Unreasoned }
-        } else if cut && (prompt_same == prompt.len() || reply_same > 0) || matches!(unreasoned, Some(Ok(Returned::Cut))) { Returned::Cut }
+        } else if ended(&reply[reply_same..], &next.prompt_ids[prompt_same + reply_same..])
+            || matches!(unreasoned, Some(Ok(Returned::Cut))) { Returned::Cut }
         else if unjudged.is_some() { Returned::Unjudged } else { Returned::Changed };
         let ids = |ids: &[u32], from: usize| ids[from..].iter().take(4).copied().collect();
         Self { returned, prompt_tokens: prompt.len(), reply_tokens: reply.len(), prompt_same, reply_same,
@@ -1123,8 +1133,10 @@ fn round_trip(run: &Run<'_>, mut body: Value, first: &Chat, after: Vec<Value>) -
     if !honoured(written) || !honoured(next) { return Ok(None); }
     let caching = run.setting("prefix-cache-entries") != Some("0");
     let cut = first.timing.finish_reason.as_deref() == Some("length");
-    // Every template keeps the reasoning of a turn that is still calling tools.
-    let parts = (first.tool_calls.is_empty() && !first.reasoning.trim().is_empty()).then(|| {
+    // Every template keeps the reasoning of a turn that is still calling tools. A cut inside the reasoning leaves
+    // no answer to find.
+    let unanswered = cut && first.content.trim().is_empty();
+    let parts = (first.tool_calls.is_empty() && !first.reasoning.trim().is_empty() && !unanswered).then(|| {
         let snapshot = run.info.configuration.snapshot.as_deref().context("the server names no snapshot to read its tokenizer from")?;
         let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot.as_ref()).context("no tokenizer to find the answer with")?;
         Parts::find(&written.generated, &first.reasoning, &first.content, |ids| Ok(tokenizer.decode_ids(ids, false)?.text),
@@ -1152,6 +1164,8 @@ fn template(run: &mut Run<'_>, check: &mut Check) -> Result<()> {
     let mut trips = Vec::new();
     let (mut summary, thought) = if run.client.configuration.supports_tools == Some(false) {
         body["max_tokens"] = json!(16);
+        // A server may refuse these for their own sake.
+        for key in ["tool_choice", "thinking", "reasoning_effort"] { body.as_object_mut().expect("object").remove(key); }
         let refused = match run.client.chat(body, Some(quality_diagnostic_probe())) {
             Ok(_) => false,
             Err(error) => match error.downcast_ref::<crate::client::UpstreamHttpError>() {
@@ -1890,6 +1904,11 @@ mod tests {
         assert_eq!(unprobed.status, CheckStatus::Info, "{}", unprobed.summary);
         let bodies = server.join().unwrap();
         assert_eq!((bodies[0]["max_tokens"].as_u64(), bodies[2]["max_tokens"].as_u64()), (Some(2048), Some(2048)));
+        // Only the tools can be what the server refuses.
+        let mut keys: Vec<_> = bodies[1].as_object().unwrap().keys().map(String::as_str)
+            .filter(|key| ["tools", "tool_choice", "thinking", "reasoning_effort"].contains(key)).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["tools"]);
     }
 
     /// What the scripted model and its server do with a reply.
@@ -1901,6 +1920,8 @@ mod tests {
         Split,
         /// The answer stops at the token limit inside a tool call, which the server drops.
         CutCall,
+        /// The reasoning, split like `Split`, stops at the token limit before any answer.
+        CutThought,
         /// The template leaves the opening of a new answer out of earlier ones.
         Reopened,
         /// The template leaves out the reasoning of an earlier answer without a tool call.
@@ -1976,15 +1997,20 @@ mod tests {
                     let text = "Cold air sinks.\n\nHeat leaves.\n\nDone";
                     let mut reply = tokens(text);
                     match script {
-                        Script::Split => reply = reply.into_iter().flat_map(|id| if id == STOP_BREAK { vec![46, 10, 10] }
+                        Script::Split | Script::CutThought => reply = reply.into_iter().flat_map(|id| if id == STOP_BREAK { vec![46, 10, 10] }
                             else { vec![id] }).collect(),
                         Script::CutCall => reply.extend([400, 401, 402]),
                         _ => {}
                     }
-                    if script != Script::CutCall { reply.push(END); }
+                    let cut = matches!(script, Script::CutCall | Script::CutThought);
+                    if !cut { reply.push(END); }
                     if script == Script::Unreasoned { reply.splice(..0, tokens("Cold.")); }
-                    let reasoning = if script == Script::Unreasoned { "Cold." } else { "" };
-                    (json!({"reasoning_content": reasoning, "content": text}), if script == Script::CutCall { "length" } else { "stop" }, reply)
+                    let (reasoning, content) = match script {
+                        Script::Unreasoned => ("Cold.", text),
+                        Script::CutThought => (text, ""),
+                        _ => ("", text),
+                    };
+                    (json!({"reasoning_content": reasoning, "content": content}), if cut { "length" } else { "stop" }, reply)
                 };
                 let cached = if script == Script::Uncached { 0 } else {
                     written.iter().zip(&prompt).take_while(|(a, b)| a == b).count().min(written.len().saturating_sub(1))
@@ -2126,6 +2152,45 @@ mod tests {
     }
 
     #[test]
+    fn template_excuses_a_cut_reply_only_at_its_end() {
+        use Returned::{Changed, Cut};
+        let (think, close, gap, other) = (302, 303, 304, 90);
+        let judge = |reply: &[u32], next: &[&[u32]], parts: Option<Result<Parts>>| {
+            let first = ProbeRecord { prompt_ids: vec![1, 2, think], generated: reply.into(), ..ProbeRecord::default() };
+            RoundTrip::judge(&first, &ProbeRecord { prompt_ids: next.concat(), cached_tokens: 3, ..ProbeRecord::default() }, true, true, parts).returned
+        };
+        let text: Vec<u32> = (20..40).collect();
+        let (first, middle) = ([&[other][..], &text[1..]].concat(), [&text[..9], &[other], &text[10..]].concat());
+        let last = [&text[..18], &[other]].concat();
+        let (open, end) = (&[1, 2, think][..], &[END, 5][..]);
+
+        // One text, an answer without reasoning or an unfinished reasoning, which the template closes.
+        for tail in [end, &[close, gap, END, 5]] {
+            for (back, returned) in [(&first, Changed), (&middle, Changed), (&last, Cut)] {
+                assert_eq!(judge(&text, &[open, back, tail], None), returned, "{back:?}, {tail:?}");
+            }
+        }
+        // The template drops the unfinished reasoning, with a closed block, the opening alone, or no opening.
+        for next in [&[1, 2, think, close, gap, END, 5][..], &[1, 2, think, END, 5], &[1, 2, END, 5]] {
+            assert_eq!(judge(&text, &[next], None), Cut, "{next:?}");
+        }
+        // The server drops an open tool call, however long.
+        let called = [&text[..], &(400..430).collect::<Vec<_>>()[..]].concat();
+        for (back, returned) in [(&text, Cut), (&first, Changed), (&middle, Changed)] {
+            assert_eq!(judge(&called, &[open, back, end], None), returned, "{back:?}");
+        }
+        // The template drops the finished reasoning before a cut answer.
+        let reply = [&[7, 8, 9, close, gap][..], &text[..]].concat();
+        let answer = words(&text).unwrap();
+        for (back, returned) in [(&first, Changed), (&middle, Changed), (&last, Cut)] {
+            for before in [&[1, 2, think, close, gap][..], &[1, 2]] {
+                let parts = parts(&reply, "w7 w8 w9", &answer).unwrap();
+                assert_eq!(judge(&reply, &[before, back, end], Some(Ok(parts))), returned, "{before:?}, {back:?}");
+            }
+        }
+    }
+
+    #[test]
     fn template_does_not_judge_an_answer_it_cannot_find() {
         let record = |prompt_ids: &[u32], generated: &[u32]| ProbeRecord { prompt_ids: prompt_ids.into(),
             generated: generated.into(), cached_tokens: 3, ..ProbeRecord::default() };
@@ -2145,7 +2210,7 @@ mod tests {
 
     #[test]
     fn template_judges_cut_replies_reopened_answers_and_lost_caches() {
-        for (script, returned, status) in [(Script::CutCall, "cut", CheckStatus::Info),
+        for (script, returned, status) in [(Script::CutCall, "cut", CheckStatus::Info), (Script::CutThought, "changed", CheckStatus::Fail),
             (Script::Reopened, "reopened", CheckStatus::Pass), (Script::Uncached, "uncached", CheckStatus::Fail)] {
             let (check, _) = scripted_template(script, "hy4_flash");
             assert_eq!((check.status, &check.metrics["paragraphs"]["returned"]), (status, &json!(returned)), "{}", check.summary);
