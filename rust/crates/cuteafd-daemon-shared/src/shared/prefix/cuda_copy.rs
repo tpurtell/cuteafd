@@ -5,7 +5,8 @@
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::memory_ledger::{self, MeasuredOwner, Space};
 use cuteafd_ffi::{CopyMechanism, CudaRuntime, CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
-use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
+pub use cuteafd_hostcache::copy::Stream;
+use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
 use std::collections::VecDeque;
 use std::ffi::c_void;

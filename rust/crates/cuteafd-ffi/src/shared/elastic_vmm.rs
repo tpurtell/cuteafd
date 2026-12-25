@@ -398,13 +398,10 @@ pub trait ElasticVmmDriver {
     fn abandon_pool(&mut self);
 }
 
-/// Production CUDA Driver VMM elastic KV slab pool backed by `libcuteafd_native.so`.
-///
-/// Physical slabs are recorded once in `memory_ledger` (each primary KV plane under `kv_tag`,
-/// plus the single `slab_bytes` `dummy_zero_handle` under `dummy_tag`); pre-reserved sidecar VAs
-/// charge 0 extra physical VRAM while Cold.
-pub struct NativeElasticVmmPool<'a> {
-    library: &'a NativeLibrary,
+/// Shared internal state for [`NativeElasticVmmPool`] and [`OwnedNativeElasticVmmPool`]
+/// so borrowed and `Arc`-owned wrappers stay 100% identical across `lend`, `reclaim`,
+/// `is_slot_faulted`, `abandon_pool`, `destroy_pool`, and `Drop`.
+struct RawNativeElasticVmmPool {
     raw: *mut CuteafdElasticVmmPoolOpaque,
     device_id: i32,
     slab_bytes: usize,
@@ -417,9 +414,9 @@ pub struct NativeElasticVmmPool<'a> {
     abandoned: bool,
 }
 
-impl<'a> NativeElasticVmmPool<'a> {
-    pub fn create(
-        library: &'a NativeLibrary,
+impl RawNativeElasticVmmPool {
+    fn create(
+        library: &NativeLibrary,
         device: i32,
         plane_bytes: &[usize],
         slab_bytes: usize,
@@ -476,7 +473,7 @@ impl<'a> NativeElasticVmmPool<'a> {
             fn drop(&mut self) {
                 if !self.raw.is_null() {
                     // SAFETY: `self.raw` was allocated by `cuteafd_elastic_vmm_create` and has not
-                    // been transferred into a live `NativeElasticVmmPool`.
+                    // been transferred into a live pool wrapper.
                     unsafe {
                         let _ = (self.destroy_fn)(self.raw);
                     }
@@ -538,7 +535,6 @@ impl<'a> NativeElasticVmmPool<'a> {
 
         let slabs_per_plane = plane_bytes.iter().map(|&b| b / slab_bytes).collect();
         Ok(Self {
-            library,
             raw: raw_guard.into_raw(),
             device_id: device,
             slab_bytes,
@@ -552,26 +548,14 @@ impl<'a> NativeElasticVmmPool<'a> {
         })
     }
 
-    pub fn is_abandoned(&self) -> bool {
-        self.abandoned
-    }
-
-    pub fn kv_buffers(&self) -> &[CuteafdDeviceBuffer] {
-        &self.kv_bufs
-    }
-
-    pub fn dummy_va(&self) -> u64 {
-        self.dummy_va
-    }
-
-    pub fn set_dummy_fill_for_test(
+    fn set_dummy_fill_for_test(
         &mut self,
+        library: &NativeLibrary,
         byte_value: u8,
         stream: *mut c_void,
     ) -> std::result::Result<(), ElasticVmmError> {
         let f = unsafe {
-            *self
-                .library
+            *library
                 .lib
                 .get::<SetDummyFillFn>(b"cuteafd_elastic_vmm_set_dummy_fill_for_test")
                 .map_err(|e| ElasticVmmError::Native {
@@ -581,22 +565,22 @@ impl<'a> NativeElasticVmmPool<'a> {
         };
         let status = unsafe { f(self.raw, byte_value, stream) };
         check_native_status(
-            self.library,
+            library,
             "cuteafd_elastic_vmm_set_dummy_fill_for_test",
             status,
         )
     }
 
-    pub fn set_fault_inject_for_test(
+    fn set_fault_inject_for_test(
         &mut self,
+        library: &NativeLibrary,
         primary_step: Option<VmmStep>,
         primary_nth_call: u32,
         rollback_step: Option<VmmStep>,
         rollback_nth_call: u32,
     ) -> std::result::Result<(), ElasticVmmError> {
         let f = unsafe {
-            *self
-                .library
+            *library
                 .lib
                 .get::<SetFaultInjectFn>(b"cuteafd_elastic_vmm_set_fault_inject_for_test")
                 .map_err(|e| ElasticVmmError::Native {
@@ -614,38 +598,20 @@ impl<'a> NativeElasticVmmPool<'a> {
             )
         };
         check_native_status(
-            self.library,
+            library,
             "cuteafd_elastic_vmm_set_fault_inject_for_test",
             status,
         )
     }
-}
-
-impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
-    fn device_id(&self) -> i32 {
-        self.device_id
-    }
-
-    fn slab_bytes(&self) -> usize {
-        self.slab_bytes
-    }
-
-    fn plane_count(&self) -> usize {
-        self.kv_bufs.len()
-    }
-
-    fn slabs_in_plane(&self, plane: usize) -> usize {
-        self.slabs_per_plane[plane]
-    }
 
     fn reserve_sidecar(
         &mut self,
+        library: &NativeLibrary,
         slot_id: u32,
         slot_bytes: usize,
     ) -> std::result::Result<CuteafdDeviceBuffer, ElasticVmmError> {
         let f = unsafe {
-            *self
-                .library
+            *library
                 .lib
                 .get::<ReserveSidecarFn>(b"cuteafd_elastic_vmm_reserve_sidecar")
                 .map_err(|e| ElasticVmmError::Native {
@@ -655,12 +621,13 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
         };
         let mut buf = CuteafdDeviceBuffer::default();
         let status = unsafe { f(self.raw, slot_id, slot_bytes, &mut buf) };
-        check_native_status(self.library, "cuteafd_elastic_vmm_reserve_sidecar", status)?;
+        check_native_status(library, "cuteafd_elastic_vmm_reserve_sidecar", status)?;
         Ok(buf)
     }
 
     fn lend(
         &mut self,
+        library: &NativeLibrary,
         slot_id: u32,
         slabs: &[SlabId],
         fence_streams: &[*mut c_void],
@@ -668,8 +635,7 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
         flags: ElasticVmmFlags,
     ) -> std::result::Result<(), ElasticVmmError> {
         let f = unsafe {
-            *self
-                .library
+            *library
                 .lib
                 .get::<LendFn>(b"cuteafd_elastic_vmm_lend")
                 .map_err(|e| ElasticVmmError::Native {
@@ -689,7 +655,7 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
                 flags.0,
             )
         };
-        match check_native_status(self.library, "cuteafd_elastic_vmm_lend", status) {
+        match check_native_status(library, "cuteafd_elastic_vmm_lend", status) {
             Ok(()) => {
                 self.slot_lent_slabs.insert(slot_id, slabs.to_vec());
                 Ok(())
@@ -712,7 +678,7 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
                     .iter()
                     .copied()
                     // An unreadable or non-KvRw state is treated as quarantined (fail closed).
-                    .filter(|&id| !matches!(self.slab_state(id), Ok(SlabState::KvRw)))
+                    .filter(|&id| !matches!(self.slab_state(library, id), Ok(SlabState::KvRw)))
                     .collect();
                 if !quarantined_slabs.is_empty() {
                     self.faulted_slots.insert(slot_id);
@@ -734,14 +700,14 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
 
     fn reclaim(
         &mut self,
+        library: &NativeLibrary,
         slot_id: u32,
         fence_streams: &[*mut c_void],
         zero_scrub_stream: *mut c_void,
         flags: ElasticVmmFlags,
     ) -> std::result::Result<(), ElasticVmmError> {
         let f = unsafe {
-            *self
-                .library
+            *library
                 .lib
                 .get::<ReclaimFn>(b"cuteafd_elastic_vmm_reclaim")
                 .map_err(|e| ElasticVmmError::Native {
@@ -759,7 +725,7 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
                 flags.0,
             )
         };
-        match check_native_status(self.library, "cuteafd_elastic_vmm_reclaim", status) {
+        match check_native_status(library, "cuteafd_elastic_vmm_reclaim", status) {
             Ok(()) => {
                 self.slot_lent_slabs.remove(&slot_id);
                 Ok(())
@@ -784,7 +750,7 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
                 let all_still_lent = !slabs.is_empty()
                     && slabs
                         .iter()
-                        .all(|&id| matches!(self.slab_state(id), Ok(SlabState::SidecarRw)));
+                        .all(|&id| matches!(self.slab_state(library, id), Ok(SlabState::SidecarRw)));
                 let quarantined_slabs = if all_still_lent {
                     // Pre-op fence failure before any VMM unmap; slot still owns its lent slabs.
                     Vec::new()
@@ -794,7 +760,7 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
                         .iter()
                         .copied()
                         // An unreadable or non-KvRw state is treated as quarantined (fail closed).
-                        .filter(|&id| !matches!(self.slab_state(id), Ok(SlabState::KvRw)))
+                        .filter(|&id| !matches!(self.slab_state(library, id), Ok(SlabState::KvRw)))
                         .collect();
                     if !q.is_empty() {
                         self.faulted_slots.insert(slot_id);
@@ -818,11 +784,11 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
 
     fn verify_no_kv_va_holes(
         &self,
+        library: &NativeLibrary,
         flags: ElasticVmmFlags,
     ) -> std::result::Result<(), ElasticVmmError> {
         let f = unsafe {
-            *self
-                .library
+            *library
                 .lib
                 .get::<VerifyHolesFn>(b"cuteafd_elastic_vmm_verify_no_kv_va_holes")
                 .map_err(|e| ElasticVmmError::Native {
@@ -832,16 +798,19 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
         };
         let status = unsafe { f(self.raw, flags.0) };
         check_native_status(
-            self.library,
+            library,
             "cuteafd_elastic_vmm_verify_no_kv_va_holes",
             status,
         )
     }
 
-    fn slab_state(&self, id: SlabId) -> std::result::Result<SlabState, ElasticVmmError> {
+    fn slab_state(
+        &self,
+        library: &NativeLibrary,
+        id: SlabId,
+    ) -> std::result::Result<SlabState, ElasticVmmError> {
         let f = unsafe {
-            *self
-                .library
+            *library
                 .lib
                 .get::<SlabStateFn>(b"cuteafd_elastic_vmm_slab_state")
                 .map_err(|e| ElasticVmmError::Native {
@@ -851,18 +820,14 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
         };
         let mut raw_state = 0i32;
         let status = unsafe { f(self.raw, id.plane, id.slab, &mut raw_state) };
-        check_native_status(self.library, "cuteafd_elastic_vmm_slab_state", status)?;
+        check_native_status(library, "cuteafd_elastic_vmm_slab_state", status)?;
         SlabState::from_raw(raw_state).map_err(|e| ElasticVmmError::Native {
             status: crate::CUTEAFD_STATUS_INTERNAL_ERROR,
             detail: e.to_string(),
         })
     }
 
-    fn is_slot_faulted(&self, slot_id: u32) -> bool {
-        self.faulted_slots.contains(&slot_id)
-    }
-
-    fn destroy_pool(&mut self) -> std::result::Result<(), ElasticVmmError> {
+    fn destroy_pool(&mut self, library: &NativeLibrary) -> std::result::Result<(), ElasticVmmError> {
         if self.destroyed || self.raw.is_null() {
             self.destroyed = true;
             return Ok(());
@@ -875,8 +840,7 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
         let pending_dummy =
             (self.dummy_va != 0).then(|| memory_ledger::begin_free(self.dummy_va as usize));
         let destroy_fn = unsafe {
-            *self
-                .library
+            *library
                 .lib
                 .get::<DestroyFn>(b"cuteafd_elastic_vmm_destroy")
                 .map_err(|e| ElasticVmmError::Native {
@@ -903,7 +867,7 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
             if let Some(d) = pending_dummy {
                 d.restore();
             }
-            check_native_status(self.library, "cuteafd_elastic_vmm_destroy", status)
+            check_native_status(library, "cuteafd_elastic_vmm_destroy", status)
         }
     }
 
@@ -916,10 +880,324 @@ impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
     }
 }
 
+/// Production CUDA Driver VMM elastic KV slab pool backed by `libcuteafd_native.so`.
+///
+/// Physical slabs are recorded once in `memory_ledger` (each primary KV plane under `kv_tag`,
+/// plus the single `slab_bytes` `dummy_zero_handle` under `dummy_tag`); pre-reserved sidecar VAs
+/// charge 0 extra physical VRAM while Cold.
+pub struct NativeElasticVmmPool<'a> {
+    library: &'a NativeLibrary,
+    inner: RawNativeElasticVmmPool,
+}
+
+impl<'a> NativeElasticVmmPool<'a> {
+    pub fn create(
+        library: &'a NativeLibrary,
+        device: i32,
+        plane_bytes: &[usize],
+        slab_bytes: usize,
+        zero_init_stream: *mut c_void,
+        kv_tag: memory_ledger::Tag,
+        dummy_tag: memory_ledger::Tag,
+    ) -> std::result::Result<Self, ElasticVmmError> {
+        let inner = RawNativeElasticVmmPool::create(
+            library,
+            device,
+            plane_bytes,
+            slab_bytes,
+            zero_init_stream,
+            kv_tag,
+            dummy_tag,
+        )?;
+        Ok(Self { library, inner })
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.inner.abandoned
+    }
+
+    pub fn kv_buffers(&self) -> &[CuteafdDeviceBuffer] {
+        &self.inner.kv_bufs
+    }
+
+    pub fn dummy_va(&self) -> u64 {
+        self.inner.dummy_va
+    }
+
+    pub fn set_dummy_fill_for_test(
+        &mut self,
+        byte_value: u8,
+        stream: *mut c_void,
+    ) -> std::result::Result<(), ElasticVmmError> {
+        self.inner
+            .set_dummy_fill_for_test(self.library, byte_value, stream)
+    }
+
+    pub fn set_fault_inject_for_test(
+        &mut self,
+        primary_step: Option<VmmStep>,
+        primary_nth_call: u32,
+        rollback_step: Option<VmmStep>,
+        rollback_nth_call: u32,
+    ) -> std::result::Result<(), ElasticVmmError> {
+        self.inner.set_fault_inject_for_test(
+            self.library,
+            primary_step,
+            primary_nth_call,
+            rollback_step,
+            rollback_nth_call,
+        )
+    }
+}
+
+impl ElasticVmmDriver for NativeElasticVmmPool<'_> {
+    fn device_id(&self) -> i32 {
+        self.inner.device_id
+    }
+
+    fn slab_bytes(&self) -> usize {
+        self.inner.slab_bytes
+    }
+
+    fn plane_count(&self) -> usize {
+        self.inner.kv_bufs.len()
+    }
+
+    fn slabs_in_plane(&self, plane: usize) -> usize {
+        self.inner.slabs_per_plane[plane]
+    }
+
+    fn reserve_sidecar(
+        &mut self,
+        slot_id: u32,
+        slot_bytes: usize,
+    ) -> std::result::Result<CuteafdDeviceBuffer, ElasticVmmError> {
+        self.inner
+            .reserve_sidecar(self.library, slot_id, slot_bytes)
+    }
+
+    fn lend(
+        &mut self,
+        slot_id: u32,
+        slabs: &[SlabId],
+        fence_streams: &[*mut c_void],
+        zero_scrub_stream: *mut c_void,
+        flags: ElasticVmmFlags,
+    ) -> std::result::Result<(), ElasticVmmError> {
+        self.inner.lend(
+            self.library,
+            slot_id,
+            slabs,
+            fence_streams,
+            zero_scrub_stream,
+            flags,
+        )
+    }
+
+    fn reclaim(
+        &mut self,
+        slot_id: u32,
+        fence_streams: &[*mut c_void],
+        zero_scrub_stream: *mut c_void,
+        flags: ElasticVmmFlags,
+    ) -> std::result::Result<(), ElasticVmmError> {
+        self.inner.reclaim(
+            self.library,
+            slot_id,
+            fence_streams,
+            zero_scrub_stream,
+            flags,
+        )
+    }
+
+    fn verify_no_kv_va_holes(
+        &self,
+        flags: ElasticVmmFlags,
+    ) -> std::result::Result<(), ElasticVmmError> {
+        self.inner.verify_no_kv_va_holes(self.library, flags)
+    }
+
+    fn slab_state(&self, id: SlabId) -> std::result::Result<SlabState, ElasticVmmError> {
+        self.inner.slab_state(self.library, id)
+    }
+
+    fn is_slot_faulted(&self, slot_id: u32) -> bool {
+        self.inner.faulted_slots.contains(&slot_id)
+    }
+
+    fn destroy_pool(&mut self) -> std::result::Result<(), ElasticVmmError> {
+        self.inner.destroy_pool(self.library)
+    }
+
+    fn abandon_pool(&mut self) {
+        self.inner.abandon_pool();
+    }
+}
+
 impl Drop for NativeElasticVmmPool<'_> {
     fn drop(&mut self) {
-        if !self.abandoned {
-            let _ = self.destroy_pool();
+        if !self.inner.abandoned {
+            let _ = self.inner.destroy_pool(self.library);
+        }
+    }
+}
+
+/// `'static` `Arc<NativeLibrary>`-owned variant of [`NativeElasticVmmPool`] so a primary engine's
+/// `ElasticVmmCoordinator` can be installed directly as a `Box<dyn SlabReclaimer>` inside
+/// `PrefixCache` without any lifetime casts or unsafe transmutation.
+pub struct OwnedNativeElasticVmmPool {
+    library: std::sync::Arc<NativeLibrary>,
+    inner: RawNativeElasticVmmPool,
+}
+
+impl OwnedNativeElasticVmmPool {
+    pub fn create(
+        library: std::sync::Arc<NativeLibrary>,
+        device: i32,
+        plane_bytes: &[usize],
+        slab_bytes: usize,
+        zero_init_stream: *mut c_void,
+        kv_tag: memory_ledger::Tag,
+        dummy_tag: memory_ledger::Tag,
+    ) -> std::result::Result<Self, ElasticVmmError> {
+        let inner = RawNativeElasticVmmPool::create(
+            &library,
+            device,
+            plane_bytes,
+            slab_bytes,
+            zero_init_stream,
+            kv_tag,
+            dummy_tag,
+        )?;
+        Ok(Self { library, inner })
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.inner.abandoned
+    }
+
+    pub fn kv_buffers(&self) -> &[CuteafdDeviceBuffer] {
+        &self.inner.kv_bufs
+    }
+
+    pub fn dummy_va(&self) -> u64 {
+        self.inner.dummy_va
+    }
+
+    pub fn set_dummy_fill_for_test(
+        &mut self,
+        byte_value: u8,
+        stream: *mut c_void,
+    ) -> std::result::Result<(), ElasticVmmError> {
+        self.inner
+            .set_dummy_fill_for_test(&self.library, byte_value, stream)
+    }
+
+    pub fn set_fault_inject_for_test(
+        &mut self,
+        primary_step: Option<VmmStep>,
+        primary_nth_call: u32,
+        rollback_step: Option<VmmStep>,
+        rollback_nth_call: u32,
+    ) -> std::result::Result<(), ElasticVmmError> {
+        self.inner.set_fault_inject_for_test(
+            &self.library,
+            primary_step,
+            primary_nth_call,
+            rollback_step,
+            rollback_nth_call,
+        )
+    }
+}
+
+impl ElasticVmmDriver for OwnedNativeElasticVmmPool {
+    fn device_id(&self) -> i32 {
+        self.inner.device_id
+    }
+
+    fn slab_bytes(&self) -> usize {
+        self.inner.slab_bytes
+    }
+
+    fn plane_count(&self) -> usize {
+        self.inner.kv_bufs.len()
+    }
+
+    fn slabs_in_plane(&self, plane: usize) -> usize {
+        self.inner.slabs_per_plane[plane]
+    }
+
+    fn reserve_sidecar(
+        &mut self,
+        slot_id: u32,
+        slot_bytes: usize,
+    ) -> std::result::Result<CuteafdDeviceBuffer, ElasticVmmError> {
+        self.inner
+            .reserve_sidecar(&self.library, slot_id, slot_bytes)
+    }
+
+    fn lend(
+        &mut self,
+        slot_id: u32,
+        slabs: &[SlabId],
+        fence_streams: &[*mut c_void],
+        zero_scrub_stream: *mut c_void,
+        flags: ElasticVmmFlags,
+    ) -> std::result::Result<(), ElasticVmmError> {
+        self.inner.lend(
+            &self.library,
+            slot_id,
+            slabs,
+            fence_streams,
+            zero_scrub_stream,
+            flags,
+        )
+    }
+
+    fn reclaim(
+        &mut self,
+        slot_id: u32,
+        fence_streams: &[*mut c_void],
+        zero_scrub_stream: *mut c_void,
+        flags: ElasticVmmFlags,
+    ) -> std::result::Result<(), ElasticVmmError> {
+        self.inner.reclaim(
+            &self.library,
+            slot_id,
+            fence_streams,
+            zero_scrub_stream,
+            flags,
+        )
+    }
+
+    fn verify_no_kv_va_holes(
+        &self,
+        flags: ElasticVmmFlags,
+    ) -> std::result::Result<(), ElasticVmmError> {
+        self.inner.verify_no_kv_va_holes(&self.library, flags)
+    }
+
+    fn slab_state(&self, id: SlabId) -> std::result::Result<SlabState, ElasticVmmError> {
+        self.inner.slab_state(&self.library, id)
+    }
+
+    fn is_slot_faulted(&self, slot_id: u32) -> bool {
+        self.inner.faulted_slots.contains(&slot_id)
+    }
+
+    fn destroy_pool(&mut self) -> std::result::Result<(), ElasticVmmError> {
+        self.inner.destroy_pool(&self.library)
+    }
+
+    fn abandon_pool(&mut self) {
+        self.inner.abandon_pool();
+    }
+}
+
+impl Drop for OwnedNativeElasticVmmPool {
+    fn drop(&mut self) {
+        if !self.inner.abandoned {
+            let _ = self.inner.destroy_pool(&self.library);
         }
     }
 }

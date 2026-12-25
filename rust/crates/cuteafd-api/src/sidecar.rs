@@ -924,7 +924,7 @@ async fn handle_model_post(
             let headers_snapshot = parts.headers.clone();
             let requested_owned = requested_model.to_owned();
             let req = Request::from_parts(parts, Body::from(bytes));
-            let response = entry
+            let mut response = entry
                 .router
                 .clone()
                 .oneshot(req)
@@ -941,6 +941,21 @@ async fn handle_model_post(
                     .reason()
                     .unwrap_or_else(|| "sidecar unavailable".into());
                 return sidecar_unavailable_response(path, &headers_snapshot, &requested_owned, &reason);
+            }
+            // Fail-closed HTTP 503 + Retry-After: 1 on elastic sidecar cold-wake
+            // stage timeout or KV-pressure preemption (never falling through to primary).
+            if response.status() == StatusCode::SERVICE_UNAVAILABLE
+                && !response.headers().contains_key(header::RETRY_AFTER)
+            {
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            } else if response.status().as_u16() == 529 && path.starts_with("/v1/messages") {
+                if !response.headers().contains_key(header::RETRY_AFTER) {
+                    response
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                }
             }
             return response;
         }

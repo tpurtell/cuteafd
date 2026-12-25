@@ -138,6 +138,9 @@ pub struct Allocation<'a> {
     aligned: Option<AlignedBacking>,
     weight_id: Option<(String, super::MemoryKind)>,
     arena_registration: Option<cuteafd_ffi::memory_ledger::fault::ArenaRegistration>,
+    /// True when the underlying device memory is owned externally (e.g. `NativeElasticVmmPool`)
+    /// so `Allocation::drop` must NOT call `free_device_buffer`.
+    external: bool,
 }
 
 /// The process's borrowed carveout, for the first Spark routed-expert arena
@@ -169,7 +172,28 @@ impl<'a> Allocation<'a> {
     pub fn new(device: Device<'a>, bytes: usize, tag: super::Tag) -> Result<Self> {
         let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
         let buffer = device.run(|| device.library.alloc_device_buffer(bytes, tag))?;
-        Ok(Self { device, buffer, backing: None, aligned: None, weight_id: None, arena_registration: None })
+        Ok(Self { device, buffer, backing: None, aligned: None, weight_id: None, arena_registration: None, external: false })
+    }
+
+    /// Borrow an externally owned device buffer (e.g., a CUDA Driver VMM elastic plane or
+    /// pre-reserved `sidecar_va` arena owned by `NativeElasticVmmPool`). `Allocation::view`
+    /// works identically, and `Drop` does NOT invoke `cudaFree`.
+    pub fn borrowed_external(device: Device<'a>, buffer: CuteafdDeviceBuffer) -> Result<Self> {
+        ensure!(
+            buffer.device_id == device.id && !buffer.ptr.is_null() && buffer.bytes > 0,
+            "external device allocation buffer is null, empty, or on wrong device (expected {}, got {})",
+            device.id,
+            buffer.device_id
+        );
+        Ok(Self {
+            device,
+            buffer,
+            backing: None,
+            aligned: None,
+            weight_id: None,
+            arena_registration: None,
+            external: true,
+        })
     }
 
     /// 64 KiB-aligned device allocation on `device` holding `tag` (#898 / #28352, #29156):
@@ -209,6 +233,7 @@ impl<'a> Allocation<'a> {
             aligned: Some(AlignedBacking { raw, logical_bytes }),
             weight_id: None,
             arena_registration: None,
+            external: false,
         })
     }
 
@@ -249,6 +274,7 @@ impl<'a> Allocation<'a> {
             aligned: Some(AlignedBacking { raw, logical_bytes }),
             weight_id: None,
             arena_registration: None,
+            external: false,
         })
     }
 
@@ -310,7 +336,7 @@ impl<'a> Allocation<'a> {
                             carveout_bytes = lease.bytes(), tail_bytes = tail,
                             attic_version = %lease.version, "expert weight arena backed by the GB10 display carveout");
                         cuteafd_ffi::attic::retain(lease);
-                        Self { device, buffer, backing: None, aligned: None, weight_id: None, arena_registration: None }
+                        Self { device, buffer, backing: None, aligned: None, weight_id: None, arena_registration: None, external: false }
                     }
                     Err(error) => {
                         tracing::warn!(arena = id, %error, "spark-attic: mapping the display carveout failed; running without it");
@@ -347,12 +373,12 @@ impl<'a> Allocation<'a> {
             .ok_or_else(|| anyhow::anyhow!("device allocation view address overflow"))?;
         ensure!(address % 256 == 0, "weight arena view requires 256-byte alignment");
         Ok(Self { device: owner.device, buffer: CuteafdDeviceBuffer {
-            ptr: address as *mut std::ffi::c_void, bytes, ..owner.buffer }, backing: Some(owner.clone()), aligned: None, weight_id: None, arena_registration: None })
+            ptr: address as *mut std::ffi::c_void, bytes, ..owner.buffer }, backing: Some(owner.clone()), aligned: None, weight_id: None, arena_registration: None, external: owner.external })
     }
 }
 impl Drop for Allocation<'_> {
     fn drop(&mut self) {
-        if self.backing.is_some() { return; }
+        if self.backing.is_some() || self.external { return; }
         if self.device.library.is_quarantined_after_failed_drain() {
             // Match legacy allocations: cudaFree may wait on unproved work.
             return;

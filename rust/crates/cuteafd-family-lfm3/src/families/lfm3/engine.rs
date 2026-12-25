@@ -43,6 +43,99 @@ pub struct Capacity {
     pub context: usize,
 }
 
+/// Fixed 64 KiB-aligned sub-region layout partitioning `sidecar_va["lfm3"]` into weights,
+/// KV/conv/SWA/marks, workspace (incl. RoPE + constant planes), and FP32 logits so sidecar
+/// virtual addresses NEVER move across evict/wake cycles (`0` graph recaptures).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElasticArenaSlices {
+    pub weights: Range<usize>,
+    pub kv_paged: Range<usize>,
+    pub kv_live: Range<usize>,
+    pub kv_marks: Option<Range<usize>>,
+    pub workspace: Range<usize>,
+    pub logits: Range<usize>,
+    pub active_weights_bytes: u64,
+    pub active_kv_bytes: u64,
+    pub active_workspace_bytes: u64,
+    pub slot_bytes: usize,
+}
+
+impl ElasticArenaSlices {
+    const SLICE_ALIGN: usize = 64 << 10; // 64 KiB (satisfies both 256 B & 64 KiB arena alignment)
+
+    pub fn compute(
+        weights_bytes: usize,
+        kv_paged_bytes: usize,
+        kv_live_bytes: usize,
+        kv_marks_bytes: usize,
+        workspace_bytes: usize,
+        logits_bytes: usize,
+        slab_bytes: usize,
+    ) -> Result<Self> {
+        ensure!(
+            slab_bytes >= cuteafd_engine::elastic::MIN_SLAB_BYTES
+                && slab_bytes % cuteafd_engine::elastic::MIN_SLAB_BYTES == 0,
+            "LFM3 elastic slab_bytes ({slab_bytes}) must be a positive multiple of 16 MiB"
+        );
+        ensure!(
+            weights_bytes > 0 && kv_paged_bytes > 0 && kv_live_bytes > 0 && workspace_bytes > 0 && logits_bytes > 0,
+            "LFM3 elastic arena sub-region must be non-empty"
+        );
+        let align = |v: usize| -> Result<usize> {
+            v.checked_add(Self::SLICE_ALIGN - 1)
+                .map(|n| n & !(Self::SLICE_ALIGN - 1))
+                .context("LFM3 elastic slice alignment overflow")
+        };
+        let mut cursor = 0usize;
+        let take = |cursor: &mut usize, len: usize| -> Result<Range<usize>> {
+            let start = align(*cursor)?;
+            let end = start
+                .checked_add(len)
+                .context("LFM3 elastic arena extent overflow")?;
+            *cursor = end;
+            Ok(start..end)
+        };
+        let weights = take(&mut cursor, weights_bytes)?;
+        let kv_start = align(cursor)?;
+        let kv_paged = take(&mut cursor, kv_paged_bytes)?;
+        let kv_live = take(&mut cursor, kv_live_bytes)?;
+        let kv_marks = (kv_marks_bytes > 0)
+            .then(|| take(&mut cursor, kv_marks_bytes))
+            .transpose()?;
+        let kv_end = cursor;
+        let ws_start = align(cursor)?;
+        let workspace = take(&mut cursor, workspace_bytes)?;
+        let logits = take(&mut cursor, logits_bytes)?;
+        let ws_end = cursor;
+        let slot_bytes = ws_end
+            .checked_add(slab_bytes - 1)
+            .map(|n| (n / slab_bytes) * slab_bytes)
+            .context("LFM3 elastic slot_bytes rounding overflow")?;
+        // Include tiny inter-slice alignment padding inside each bucket so
+        // active_weights + active_kv + active_workspace + slab_rounding_slack == slot_bytes cleanly!
+        let active_weights_bytes = kv_start as u64;
+        let active_kv_bytes = (ws_start - kv_start) as u64;
+        let active_workspace_bytes = (ws_end - ws_start) as u64;
+        ensure!(
+            active_weights_bytes + active_kv_bytes + active_workspace_bytes <= slot_bytes as u64
+                && kv_end <= ws_start,
+            "LFM3 elastic arena accounting invariant mismatch"
+        );
+        Ok(Self {
+            weights,
+            kv_paged,
+            kv_live,
+            kv_marks,
+            workspace,
+            logits,
+            active_weights_bytes,
+            active_kv_bytes,
+            active_workspace_bytes,
+            slot_bytes,
+        })
+    }
+}
+
 /// TP2 partial-sum receive slots, alternating per reduction. Before a rank
 /// pushes into the peer's slot S again, it has waited for the peer's push of
 /// slot 1 - S, which the peer queued after its add read slot S. No reverse
@@ -386,6 +479,124 @@ impl<'a> Engine<'a> {
             None
         };
         Self::finish_open(ranks, cap, live, sealer)
+    }
+
+    /// Open a single-GPU elastic VMM LFM3 sidecar engine bound to fixed offsets inside the
+    /// permanently VA-invariant `sidecar_va` buffer (`0 B` physical VRAM while `Cold`).
+    ///
+    /// Performs ZERO GPU memory reads/writes to `sidecar_va` while `Cold`; callers MUST stream
+    /// weights and invoke [`Self::reinit_persistent_state`] under `LaunchGate(Waking)` before
+    /// promoting the sidecar to `Resident`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_elastic_cold(
+        programs: &Programs<'a>,
+        checkpoint: &Checkpoint,
+        device_id: i32,
+        formats: KvFormats,
+        cap: &Capacity,
+        sidecar_va: B,
+        slices: &ElasticArenaSlices,
+        weights_layout: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
+    ) -> Result<Self> {
+        ensure!(
+            formats.full.bms_layout().is_none(),
+            "LFM3 elastic VMM sidecar requires non-BMS full KV format"
+        );
+        ensure!(
+            sidecar_va.device_id == device_id
+                && !sidecar_va.ptr.is_null()
+                && sidecar_va.bytes >= slices.slot_bytes,
+            "LFM3 elastic sidecar_va buffer mismatch (device={}, bytes={}, need={})",
+            sidecar_va.device_id,
+            sidecar_va.bytes,
+            slices.slot_bytes
+        );
+        let library = programs.library();
+        let cfg = Config::parse(checkpoint)?;
+        let device = Device {
+            library,
+            id: device_id,
+        };
+        let (kernels, scratch) = device.run(|| {
+            RankPrograms::load(programs, 1, formats, cap.rows, cap.context)
+        })?;
+        let cache_layout = CacheLayout::new(&cfg, formats, 1, cap.rows, cap.pages, cap.sequences)?;
+        let ws_layout = cuteafd_loader_lfm3::families::lfm3::workspace::workspace_layout(
+            0,
+            1,
+            cap.rows,
+            cap.context,
+            cap.head_rows,
+            formats,
+            scratch,
+        )?;
+        let va_root = Rc::new(Allocation::borrowed_external(device, sidecar_va)?);
+        let view_slice = |r: &Range<usize>| -> Result<Rc<Allocation<'a>>> {
+            Ok(Rc::new(Allocation::view(&va_root, r.start, r.len())?))
+        };
+        let stream = Rc::new(Stream::new(device)?);
+        let weights = Weights::from_external_backing(
+            device,
+            view_slice(&slices.weights)?,
+            weights_layout,
+        )?
+        .target(&cfg)?;
+        let cache = Rc::new(Cache::from_external_backings(
+            cache_layout,
+            view_slice(&slices.kv_paged)?,
+            view_slice(&slices.kv_live)?,
+            slices.kv_marks.as_ref().map(view_slice).transpose()?,
+            cap.marks,
+        )?);
+        let work = Workspace::from_external_backing(
+            &stream,
+            view_slice(&slices.workspace)?,
+            1,
+            cap.rows,
+            cap.context,
+            cap.head_rows,
+            ws_layout,
+            false, // Cold: do NOT touch unmapped sidecar_va until Waking!
+        )?;
+        let rank = Rank {
+            stream,
+            cache,
+            work,
+            weights,
+            programs: kernels,
+            index: 0,
+        };
+        rank.validate_full_attention_scratch()?;
+        let logits = Allocation::view(&va_root, slices.logits.start, slices.logits.len())?;
+        Ok(Self {
+            terminal: Cell::new(TerminalState::Active),
+            resources: std::mem::ManuallyDrop::new(EngineResources {
+                graphs: None,
+                sealer: None,
+                exchange: None,
+                reduce_slots: ReduceSlots::default(),
+                gathered: None,
+                head_ack: Cell::new(false),
+                logits,
+                graph_coverage: LaunchCoverage::new(),
+                live: false,
+                ranks: vec![rank],
+            }),
+        })
+    }
+
+    /// Reinitialize every persistent constant plane (`workspace.rs:154-166` `ids` zero +
+    /// `probabilities` `1.0f32`, `rank.rs:319-340` `global_cos/sin` & `sliding_cos/sin` RoPE
+    /// tables) AND zero sidecar KV/conv/SWA/marks buffers on rank 0's stream.
+    ///
+    /// MUST be called under `LaunchGate(Waking)` and drained before `Waking -> Resident`!
+    pub fn reinit_persistent_state(&self, cfg: &Config) -> Result<()> {
+        for rank in &self.ranks {
+            rank.work.init_constants(&rank.stream)?;
+            rank.initialize_rope(cfg)?;
+            rank.cache.zero_buffers_async(&rank.stream)?;
+        }
+        Ok(())
     }
 
     /// Private eager rank construction after actual BMS modules have been
@@ -2419,5 +2630,97 @@ mod prepared_seal_boundary_tests {
         assert!(unit.find("scope.seal_commit()").unwrap() > unit.find("e.head_inner").unwrap());
         assert!(unit.find("scope.finish()?").unwrap() < unit.find("e.drain_ranks()?").unwrap());
         assert!(!include_str!("rank.rs").contains("ProgramSealer::new"));
+    }
+}
+
+#[cfg(test)]
+mod elastic_arena_tests {
+    use super::ElasticArenaSlices;
+    use anyhow::Result;
+    use cuteafd_engine::elastic::{LaunchGate, LaunchKind};
+
+    #[test]
+    fn elastic_arena_slices_align_and_conserve_exact_slot_bytes() -> Result<()> {
+        let slab = 16usize << 20;
+        let slices = ElasticArenaSlices::compute(
+            1_745 * (1 << 20) + 123,
+            792 * (1 << 20) + 4_096,
+            16 * (1 << 20) + 77,
+            8 * (1 << 20),
+            120 * (1 << 20) + 333,
+            40 * (1 << 20) + 512,
+            slab,
+        )?;
+        assert_eq!(slices.slot_bytes % slab, 0);
+        for start in [
+            slices.weights.start,
+            slices.kv_paged.start,
+            slices.kv_live.start,
+            slices.kv_marks.as_ref().unwrap().start,
+            slices.workspace.start,
+            slices.logits.start,
+        ] {
+            assert_eq!(start % ElasticArenaSlices::SLICE_ALIGN, 0);
+        }
+        // Regions must be strictly disjoint and fit within `slot_bytes`.
+        assert!(slices.weights.end <= slices.kv_paged.start);
+        assert!(slices.kv_paged.end <= slices.kv_live.start);
+        assert!(slices.kv_live.end <= slices.kv_marks.as_ref().unwrap().start);
+        assert!(slices.kv_marks.as_ref().unwrap().end <= slices.workspace.start);
+        assert!(slices.workspace.end <= slices.logits.start);
+        assert!(slices.logits.end <= slices.slot_bytes);
+        // Exact conservation: active buckets + slab_rounding_slack == slot_bytes.
+        let sum = slices.active_weights_bytes
+            + slices.active_kv_bytes
+            + slices.active_workspace_bytes;
+        assert!(sum <= slices.slot_bytes as u64);
+        assert!((slices.slot_bytes as u64) - sum < slab as u64);
+
+        // Refuses < 16 MiB slabs and empty regions.
+        assert!(ElasticArenaSlices::compute(1024, 1024, 1024, 0, 1024, 1024, 2 << 20).is_err());
+        assert!(ElasticArenaSlices::compute(0, 1024, 1024, 0, 1024, 1024, slab).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn elastic_lfm3_persistent_state_reinit_and_cold_zero_touch_contract() {
+        let engine_src = include_str!("engine.rs");
+        let reinit = engine_src
+            .split("pub fn reinit_persistent_state(")
+            .nth(1)
+            .unwrap()
+            .split("\n    pub fn ")
+            .next()
+            .unwrap();
+        // Persistent constant preservation: both `workspace.rs:154-166` (`init_constants`)
+        // AND `rank.rs:319-340` (`initialize_rope`) plus zeroing KV/conv/SWA buffers MUST run!
+        assert!(reinit.contains("init_constants"));
+        assert!(reinit.contains("initialize_rope"));
+        assert!(reinit.contains("zero_buffers_async"));
+
+        // `open_elastic_cold` must pass `init_device_now = false` to workspace (0 GPU touches while Cold).
+        let cold = engine_src
+            .split("pub fn open_elastic_cold(")
+            .nth(1)
+            .unwrap()
+            .split("pub fn reinit_persistent_state(")
+            .next()
+            .unwrap();
+        assert!(cold.contains("Workspace::from_external_backing"));
+        assert!(cold.contains("false"));
+        assert!(!cold.contains("initialize_rope"));
+
+        // `LaunchGate` protects both Waking H2D/reinit and steady-state Inference against stale generations.
+        let gate = std::sync::Arc::new(LaunchGate::new());
+        assert!(gate.try_enter(1, LaunchKind::Waking).is_err());
+        let g = 1u64;
+        gate.open_for_waking(g).unwrap();
+        assert!(gate.try_enter(g, LaunchKind::Waking).is_ok());
+        assert!(gate.try_enter(g, LaunchKind::Inference).is_err());
+        gate.promote_to_resident(g).unwrap();
+        assert!(gate.try_enter(g, LaunchKind::Inference).is_ok());
+        assert!(gate.try_enter(g + 1, LaunchKind::Inference).is_err());
+        gate.close_and_drain(std::time::Duration::from_secs(1)).unwrap();
+        assert!(gate.try_enter(g, LaunchKind::Inference).is_err());
     }
 }

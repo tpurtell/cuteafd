@@ -9,14 +9,197 @@ use crate::shared::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_engine::elastic::{LaunchGate, LaunchKind};
+use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary, PinnedBytes};
 use cuteafd_loader_lfm3::{families::lfm3::weights::RankWeights, families::lfm3::Config, families::lfm3::ModelWeights};
-use cuteafd_loader_placement::{plan::Checkpoint, shared::dense_read::MountLoad};
+use cuteafd_loader_placement::{plan::Checkpoint, serving_capacity::WeightArenaLayout, shared::dense_read::MountLoad};
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// Default H2D chunk size for elastic sidecar weight uploads (32 MiB per chunk, yielding
+/// ~57.8 GB/s on SM120 while letting `LaunchGate` preempt between chunks).
+pub const ELASTIC_H2D_CHUNK_BYTES: usize = 32 << 20;
+
+/// Pinned host mirror of LFM3's packed rank-0 weights (`Space::Pinned`, tagged
+/// `sidecar/lfm3/host-weights`). Loaded once at startup and streamed into `sidecar_va["lfm3"]`
+/// in 32 MiB chunks under a generation-bound `LaunchGate` guard on each cold wake.
+pub struct PinnedWeightMirror {
+    layout: WeightArenaLayout,
+    pinned: PinnedBytes,
+}
+
+impl PinnedWeightMirror {
+    /// Compute LFM3's exact packed weight arena layout from checkpoint headers on CPU (0 GPU memory).
+    pub fn plan_layout(checkpoint: &Checkpoint, rank: usize, world: usize) -> Result<WeightArenaLayout> {
+        let cfg = Config::parse(checkpoint)?;
+        let native = ModelWeights::open(&cfg, checkpoint)?.rank_weights(checkpoint, rank, world)?;
+        Ok(native.arena)
+    }
+
+    /// Load LFM3's packed weights ONCE from checkpoint shards into a pinned host mirror
+    /// (`Space::Pinned`, `sidecar/lfm3/host-weights`) and enforce FC1 `w1`/`w3` `input_scale`
+    /// bitwise equality on CPU.
+    pub fn load(
+        library: &NativeLibrary,
+        checkpoint: &Checkpoint,
+        rank: usize,
+        world: usize,
+    ) -> Result<Self> {
+        let cfg = Config::parse(checkpoint)?;
+        let RankWeights {
+            sources,
+            slices,
+            arena: layout,
+        } = ModelWeights::open(&cfg, checkpoint)?.rank_weights(checkpoint, rank, world)?;
+        let mut pinned = library.pinned_bytes(
+            layout.bytes(),
+            crate::shared::memory::Tag::weights("sidecar/lfm3/host-weights"),
+        )?;
+        let dst = pinned.bytes_mut();
+        for (name, members) in sources {
+            let view = layout
+                .view(&name)
+                .with_context(|| format!("missing LFM3 arena view {name}"))?;
+            let view_start = view.offset();
+            let extent = view.bytes();
+            let mut at = 0usize;
+            for member in members {
+                for span in &slices[&member] {
+                    let rect = Rect::tensor(
+                        checkpoint,
+                        &member,
+                        Some(span.rows.clone()),
+                        Some(span.columns.clone()),
+                    )?;
+                    ensure!(
+                        span.stride == rect.row_bytes,
+                        "{member}: checkpoint stride changed"
+                    );
+                    let size = rect.bytes();
+                    rect.read(&mut dst[view_start + at..view_start + at + size])?;
+                    at += size;
+                }
+            }
+            ensure!(
+                at == extent,
+                "{name}: mounted sources ({at} B) do not cover resident pinned view ({extent} B)"
+            );
+        }
+        // Calibrated FC1 quantizes its input once for gate and up. Enforce bitwise identity on CPU.
+        for layer in 0..cfg.layer_types.len() {
+            let r1 = Rect::tensor(
+                checkpoint,
+                &format!("model.layers.{layer}.feed_forward.w1.input_scale"),
+                None,
+                None,
+            )?;
+            let r3 = Rect::tensor(
+                checkpoint,
+                &format!("model.layers.{layer}.feed_forward.w3.input_scale"),
+                None,
+                None,
+            )?;
+            ensure!(
+                r1.bytes() == 4 && r3.bytes() == 4,
+                "LFM3 layer {layer} w1/w3 input_scale must be 4 bytes"
+            );
+            let mut b1 = [0u8; 4];
+            let mut b3 = [0u8; 4];
+            r1.read(&mut b1)?;
+            r3.read(&mut b3)?;
+            ensure!(
+                b1 == b3,
+                "LFM3 layer {layer} w1/w3 input_scale mismatch ({b1:?} != {b3:?})"
+            );
+        }
+        Ok(Self { layout, pinned })
+    }
+
+    pub fn layout(&self) -> &WeightArenaLayout {
+        &self.layout
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.layout.bytes()
+    }
+
+    /// Stream the pinned weight mirror into `dst_base` inside `sidecar_va["lfm3"]` in
+    /// `chunk_bytes` (default 32 MiB) chunks on `stream`, acquiring a fresh generation-bound
+    /// `LaunchGate::try_enter(expected_gen, LaunchKind::Waking)` guard for EVERY chunk!
+    pub fn upload_chunked_under_gate(
+        &self,
+        library: &NativeLibrary,
+        device_id: i32,
+        dst_base: CuteafdDeviceBuffer,
+        stream: *mut c_void,
+        gate: &Arc<LaunchGate>,
+        expected_gen: u64,
+        chunk_bytes: usize,
+    ) -> Result<()> {
+        let total = self.layout.bytes();
+        ensure!(
+            dst_base.device_id == device_id
+                && !dst_base.ptr.is_null()
+                && dst_base.bytes >= total
+                && chunk_bytes > 0,
+            "invalid LFM3 elastic H2D upload target (dst_bytes={}, total={total}, chunk={chunk_bytes})",
+            dst_base.bytes
+        );
+        let src_host = self.pinned.buffer();
+        ensure!(
+            !src_host.ptr.is_null() && src_host.bytes >= total,
+            "LFM3 pinned weight mirror buffer smaller than layout ({} < {total})",
+            src_host.bytes
+        );
+        let mut offset = 0usize;
+        while offset < total {
+            let len = (total - offset).min(chunk_bytes);
+            // Register-first-then-check generation-bound guard per 32 MiB chunk (`claude #4679 B2`).
+            let _guard = gate
+                .try_enter(expected_gen, LaunchKind::Waking)
+                .map_err(|e| anyhow::anyhow!("LFM3 H2D chunk aborted by LaunchGate: {e}"))?;
+            let src_chunk = CuteafdHostBuffer {
+                ptr: (src_host.ptr as usize + offset) as *mut c_void,
+                bytes: len,
+                flags: src_host.flags,
+            };
+            let dst_chunk = CuteafdDeviceBuffer {
+                ptr: (dst_base.ptr as usize + offset) as *mut c_void,
+                bytes: len,
+                ..dst_base
+            };
+            // SAFETY: `_guard` prevents `cuMemUnmap(sidecar_va)` while this async H2D memcpy
+            // is enqueued, `self.pinned` outlives the fenced wake stream, and bounds were verified.
+            unsafe {
+                library.copy_host_buffer_h2d_async(dst_chunk, src_chunk, len, stream)?;
+            }
+            offset += len;
+        }
+        Ok(())
+    }
+}
 
 pub struct Weights<'a> {
     arena: DeviceWeightArena<'a>,
 }
 
 impl<'a> Weights<'a> {
+    /// Construct LFM3 weight views over a fixed slice of `sidecar_va["lfm3"]` with ZERO GPU
+    /// allocations and ZERO GPU memory touches while `Cold`.
+    pub fn from_external_backing(
+        device: Device<'a>,
+        backing: Rc<Allocation<'a>>,
+        layout: WeightArenaLayout,
+    ) -> Result<Self> {
+        let arena = DeviceWeightArena::from_external_backing(
+            device,
+            backing,
+            layout,
+            ArenaTag::weights("lfm3/target"),
+        )?;
+        Ok(Self { arena })
+    }
     pub fn get(&self, name: &str) -> Result<Allocation<'a>> {
         let view = self
             .arena

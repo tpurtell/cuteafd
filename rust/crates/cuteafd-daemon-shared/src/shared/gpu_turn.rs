@@ -368,6 +368,20 @@ impl<'a> SchedulerMedia<'a> {
             None => Ok(receive.blocking_recv()),
         }
     }
+
+    /// Block on an arbitrary idle-wait future (such as `tokio::select!` combining primary
+    /// requests with elastic VMM sidecar wake notifications), yielding the optional `GpuTurn`
+    /// only when a paired local vision tower is active (zero `GpuTurn` on 1-GPU text serving).
+    pub fn receive_select<R>(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        fut: impl std::future::Future<Output = R>,
+    ) -> Result<R, MediaStalled> {
+        match &self.turn {
+            Some(turn) => runtime.block_on(turn.idle(fut)),
+            None => Ok(runtime.block_on(fut)),
+        }
+    }
 }
 
 static PROCESS_PAIRED_TURN: Mutex<Option<Arc<GpuTurn>>> = Mutex::new(None);

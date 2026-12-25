@@ -165,6 +165,7 @@ pub enum CoordinatorError {
 struct ManagedSidecar {
     spec: SidecarSlotSpec,
     gate: Arc<LaunchGate>,
+    va: cuteafd_ffi::CuteafdDeviceBuffer,
     residency_generation: u64,
     active_requests: usize,
     last_active_at: Option<Instant>,
@@ -258,6 +259,15 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
         &mut self,
         spec: SidecarSlotSpec,
     ) -> Result<Arc<LaunchGate>, CoordinatorError> {
+        self.register_sidecar_with_va(spec).map(|(gate, _)| gate)
+    }
+
+    /// Reserve a permanent VA-invariant sidecar slot (`0 B` physical VRAM while `Cold`),
+    /// returning both its generation-bound [`LaunchGate`] and the reserved `sidecar_va` buffer.
+    pub fn register_sidecar_with_va(
+        &mut self,
+        spec: SidecarSlotSpec,
+    ) -> Result<(Arc<LaunchGate>, cuteafd_ffi::CuteafdDeviceBuffer), CoordinatorError> {
         let _ = spec.slab_rounding_slack_bytes()?;
         if spec.slot_bytes == 0 || spec.slot_bytes % self.driver.slab_bytes() != 0 {
             return Err(CoordinatorError::InvalidSpec(format!(
@@ -273,7 +283,8 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
                 spec.slot_id
             )));
         }
-        self.driver
+        let va = self
+            .driver
             .reserve_sidecar(spec.slot_id, spec.slot_bytes)
             .map_err(|e| CoordinatorError::InvalidSpec(e.to_string()))?;
         let gate = Arc::new(LaunchGate::new());
@@ -283,13 +294,22 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
             ManagedSidecar {
                 spec,
                 gate: Arc::clone(&gate),
+                va,
                 residency_generation: 0,
                 active_requests: 0,
                 last_active_at: None,
                 state: SidecarSlotState::Cold,
             },
         );
-        Ok(gate)
+        Ok((gate, va))
+    }
+
+    pub fn sidecar_va(&self, slot_id: u32) -> Option<cuteafd_ffi::CuteafdDeviceBuffer> {
+        self.sidecars.get(&slot_id).map(|s| s.va)
+    }
+
+    pub fn sidecar_spec(&self, slot_id: u32) -> Option<&SidecarSlotSpec> {
+        self.sidecars.get(&slot_id).map(|s| &s.spec)
     }
 
     pub fn slot_ids(&self) -> Vec<u32> {
@@ -313,15 +333,36 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
             .sidecars
             .get_mut(&slot_id)
             .ok_or(CoordinatorError::UnknownSlot(slot_id))?;
+        let prev = slot.active_requests;
         slot.active_requests = count;
-        slot.last_active_at = Some(now);
+        if count > 0 || prev > 0 {
+            slot.last_active_at = Some(now);
+        }
         if let SidecarSlotState::Resident {
             active_requests,
             last_active_at,
             ..
         } = &mut slot.state
         {
+            let prev_state = *active_requests;
             *active_requests = count;
+            if count > 0 || prev_state > 0 {
+                *last_active_at = now;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record completed or observed request activity on `slot_id` (e.g. a fast request that
+    /// started and completed between primary idle polls) without resetting `last_active_at`
+    /// during quiescent idle ticks.
+    pub fn note_activity(&mut self, slot_id: u32, now: Instant) -> Result<(), CoordinatorError> {
+        let slot = self
+            .sidecars
+            .get_mut(&slot_id)
+            .ok_or(CoordinatorError::UnknownSlot(slot_id))?;
+        slot.last_active_at = Some(now);
+        if let SidecarSlotState::Resident { last_active_at, .. } = &mut slot.state {
             *last_active_at = now;
         }
         Ok(())
@@ -585,7 +626,6 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
                 }
                 SidecarSlotState::Quiescing { generation, slabs }
                 | SidecarSlotState::Evicting { generation, slabs } => {
-                    (*slabs).clone();
                     (slabs.clone(), *generation, Arc::clone(&slot.gate))
                 }
             }

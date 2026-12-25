@@ -453,6 +453,11 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.reclaimer.as_deref()
     }
 
+    /// True while any asynchronous prefix capture copy is still pending completion.
+    pub fn has_pending_captures(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Execute `f` with simultaneous mutable access to the page pool and the installed
     /// [`SlabReclaimer`] (for primary scheduler thread lend/reclaim/quarantine operations).
     pub fn with_pool_and_reclaimer<R>(
@@ -463,6 +468,57 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let out = f(&mut self.pool, reclaimer.as_deref_mut());
         self.reclaimer = reclaimer;
         out
+    }
+
+    /// Evict one cold retained prefix snapshot (host-mirrored entries first, then LRU device-only)
+    /// to help free contiguous elastic VMM slab groups during a sidecar wake, while respecting
+    /// `min_retained_pages` (`SIDECAR_PREFIX_FLOOR`). Returns `Ok(true)` if an entry was evicted.
+    pub fn evict_one_cold_prefix_for_elastic<F: PrefixFamily<M>>(
+        &mut self,
+        family: &F,
+        min_retained_pages: usize,
+    ) -> Result<bool, PrefixError> {
+        let retained_pages: std::collections::BTreeSet<u32> = self
+            .entries
+            .values()
+            .flat_map(|e| e.pages.iter().chain(e.mark_pages()).copied())
+            .collect();
+        if retained_pages.len() <= min_retained_pages {
+            return Ok(false);
+        }
+        let frees = family.eviction() == Eviction::FreesPages;
+        let victim = self
+            .filtered_victim(None, frees, true)
+            .or_else(|| if frees { self.freeing_victim(None) } else { self.victim(None) });
+        let Some(id) = victim else {
+            return Ok(false);
+        };
+        self.evict(family, id)?;
+        Ok(true)
+    }
+
+    /// Release an evicted sidecar request's pages back to the CPU page pool without touching GPU.
+    pub fn pool_mut_release_evicted(&mut self, pages: &[u32]) {
+        self.pool.release(pages);
+    }
+
+    /// Reset all device-only retained entries on CPU after an elastic sidecar's KV backing has
+    /// been evicted (`Cold`), without issuing any GPU calls or touching unmapped device memory.
+    pub fn clear_for_evicted_sidecar(&mut self) {
+        let ids: Vec<EntryId> = self.entries.keys().copied().collect();
+        for id in ids {
+            if let Some(entry) = self.entries.remove(&id) {
+                self.retained.bank_mut(entry.kind).remove_exact(&entry.tokens);
+                self.pool.release(&entry.pages);
+                if let Some(Mark::Slot(slot)) = entry.mark {
+                    self.arena.give_back(slot);
+                } else if let Some(Mark::Pages(pages)) = entry.mark {
+                    self.pool.release(&pages);
+                }
+            }
+        }
+        self.pending.clear();
+        self.dirty = false;
     }
 
     /// The session the last admission restored from, if it restored.

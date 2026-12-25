@@ -116,6 +116,43 @@ impl<'a> Workspace<'a> {
         layout: WeightArenaLayout,
     ) -> Result<Self> {
         let arena = DeviceArena::new(stream.device, layout, ArenaTag::workspace("lfm3/workspace"))?;
+        Self::finish_with_arena(stream, ranks, rows, context, head_rows, arena, true)
+    }
+
+    /// Construct an LFM3 workspace over a fixed slice inside `sidecar_va["lfm3"]` (zero GPU
+    /// allocation). When `init_device_now == false` (elastic `Cold` boot), reserves ordered H2D
+    /// pinned staging keyed by the invariant VA pointers without touching GPU memory; callers
+    /// MUST invoke [`Self::init_constants`] (alongside `Rank::initialize_rope`) under `LaunchGate`
+    /// before transitioning `Waking -> Resident`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_external_backing(
+        stream: &Stream<'a>,
+        backing: std::rc::Rc<crate::shared::memory::device::Allocation<'a>>,
+        ranks: usize,
+        rows: usize,
+        context: usize,
+        head_rows: usize,
+        layout: WeightArenaLayout,
+        init_device_now: bool,
+    ) -> Result<Self> {
+        let arena = DeviceArena::from_external_backing(
+            stream.device,
+            backing,
+            layout,
+            ArenaTag::workspace("lfm3/workspace"),
+        )?;
+        Self::finish_with_arena(stream, ranks, rows, context, head_rows, arena, init_device_now)
+    }
+
+    fn finish_with_arena(
+        stream: &Stream<'a>,
+        ranks: usize,
+        rows: usize,
+        context: usize,
+        head_rows: usize,
+        arena: DeviceArena<'a, ReadWrite>,
+        init_device_now: bool,
+    ) -> Result<Self> {
         let plane = |name: &str| -> Result<B> {
             let bytes = arena
                 .layout()
@@ -134,7 +171,9 @@ impl<'a> Workspace<'a> {
         stream.device.run(|| {
             for name in ORDERED_UPLOADS {
                 let destination = plane(name)?;
-                // SAFETY: the admitted arena and this stream outlive every ordered upload.
+                // SAFETY: the admitted arena (or VA-invariant elastic arena) and this stream
+                // outlive every ordered upload. `reserve_h2d_ordered` only allocates pinned
+                // host staging and never dereferences GPU memory.
                 unsafe {
                     stream
                         .device
@@ -151,22 +190,9 @@ impl<'a> Workspace<'a> {
                         .reserve_h2d_ordered(destination, stream.raw)?
                 };
             }
-            // SAFETY: these immutable constants occupy distinct admitted device planes. The ordered copies
-            // finish consuming their temporary host inputs before returning.
-            unsafe {
-                stream
-                    .device
-                    .library
-                    .cuda_zero_bytes_async(ids, ids.bytes, stream.raw)?;
-                stream.device.library.copy_h2d_ordered(
-                    probabilities,
-                    &1f32.to_le_bytes().repeat(rows),
-                    stream.raw,
-                )?;
-            }
             Ok(())
         })?;
-        Ok(Self {
+        let ws = Self {
             capacity: rows,
             context,
             heads: 16 / ranks,
@@ -198,6 +224,32 @@ impl<'a> Workspace<'a> {
             bms_staging_slots,
             step_header: plane(STEP_HEADER_PLANE)?,
             _arena: arena,
+        };
+        if init_device_now {
+            ws.init_constants(stream)?;
+        }
+        Ok(ws)
+    }
+
+    /// Initialize LFM3's immutable workspace constant planes (`expert_ids` = 0 and
+    /// `probabilities` = `1.0f32` across `capacity` rows; `workspace.rs:154-166`).
+    /// Run at normal boot AND on every elastic VMM `Waking -> Resident` transition under `LaunchGate`.
+    pub fn init_constants(&self, stream: &Stream<'a>) -> Result<()> {
+        stream.device.run(|| {
+            // SAFETY: these immutable constants occupy distinct admitted device planes. The ordered copies
+            // finish consuming their temporary host inputs before returning.
+            unsafe {
+                stream
+                    .device
+                    .library
+                    .cuda_zero_bytes_async(self.ids, self.ids.bytes, stream.raw)?;
+                stream.device.library.copy_h2d_reserved(
+                    self.probabilities,
+                    &1f32.to_le_bytes().repeat(self.capacity),
+                    stream.raw,
+                )?;
+            }
+            Ok(())
         })
     }
 

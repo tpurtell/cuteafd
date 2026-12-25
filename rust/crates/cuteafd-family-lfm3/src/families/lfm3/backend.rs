@@ -5,11 +5,14 @@ use super::{
     engine::{BmsRunner, Engine},
     prefix::{Placement, Prefix},
     storage::CacheLayout,
+    weights::{PinnedWeightMirror, ELASTIC_H2D_CHUNK_BYTES},
 };
 use crate::shared::{
     bms_kernels::SealPrograms,
     bms_seal::{BmsPageSealer, BmsSeal, SealSite},
     decode_graph::device::Cycle,
+    elastic_vmm::{ElasticVmmConfig, SidecarWakeSender},
+    memory::device::Stream,
     prefill_packing::{Limits, MemberOutcome, PackingMode},
     prefill_pipeline::UnitSegment,
     prefix::{HostCopyEngine, PrefixArgs, Toggle},
@@ -24,10 +27,16 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{
+    elastic::{GatePhase, LaunchGate, LaunchGuard, LaunchKind},
     media::{EmbeddingCache, EncodeJob, MediaKeys, RequestMedia},
     prefix::{PrefixCache, PrefixConfig, PrefixFamily, RefPagePool},
 };
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
+use cuteafd_loader_lfm3::families::lfm3::Config;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{cell::RefCell, collections::HashSet, ops::Range, path::Path, rc::Rc};
 
 fn validate_member_append(
@@ -201,6 +210,213 @@ impl scheduler::DraftState for TargetOnly {
     fn close(&mut self, _: u32) {}
 }
 
+/// Elastic VMM wake/reinit/LaunchGate controller attached to an in-process LFM3 sidecar
+/// `Runtime` when `ELASTIC_VMM=on` (`None` when `ELASTIC_VMM=off` -> zero overhead).
+pub struct ElasticLfm3Controller<'a> {
+    pub slot_id: u32,
+    pub launch_gate: Arc<LaunchGate>,
+    pub wake_tx: SidecarWakeSender,
+    pub config: ElasticVmmConfig,
+    pub active_requests: Arc<AtomicUsize>,
+    pub activity_seq: Arc<AtomicU64>,
+    pub mirror: PinnedWeightMirror,
+    pub weights_va: CuteafdDeviceBuffer,
+    pub h2d_stream: Rc<Stream<'a>>,
+    pub cfg: Config,
+    pub decode_rows: usize,
+    pub decode_graphs: bool,
+    pub stop_flag: Arc<AtomicBool>,
+    pub stop_notify: Arc<tokio::sync::Notify>,
+    graphs_prewarmed: Cell<bool>,
+    wait_rt: tokio::runtime::Runtime,
+}
+
+impl<'a> ElasticLfm3Controller<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        slot_id: u32,
+        launch_gate: Arc<LaunchGate>,
+        wake_tx: SidecarWakeSender,
+        config: ElasticVmmConfig,
+        active_requests: Arc<AtomicUsize>,
+        activity_seq: Arc<AtomicU64>,
+        mirror: PinnedWeightMirror,
+        weights_va: CuteafdDeviceBuffer,
+        h2d_stream: Rc<Stream<'a>>,
+        cfg: Config,
+        decode_rows: usize,
+        decode_graphs: bool,
+        stop_flag: Arc<AtomicBool>,
+        stop_notify: Arc<tokio::sync::Notify>,
+    ) -> Result<Self> {
+        let wait_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .context("creating LFM3 elastic wake wait runtime")?;
+        Ok(Self {
+            slot_id,
+            launch_gate,
+            wake_tx,
+            config,
+            active_requests,
+            activity_seq,
+            mirror,
+            weights_va,
+            h2d_stream,
+            cfg,
+            decode_rows,
+            decode_graphs,
+            stop_flag,
+            stop_notify,
+            graphs_prewarmed: Cell::new(false),
+            wait_rt,
+        })
+    }
+
+    /// Ensure `sidecar_va["lfm3"]` is `Resident` within `SIDECAR_STAGE_TIMEOUT_MS`:
+    /// - Fast path: already `Resident` -> immediate `Ok(())`.
+    /// - `Faulted`: immediate fail-closed `Err` (HTTP 503).
+    /// - `Cold`/`Closing`: sends `SidecarWakeEvent::WakeRequest`, waits up to deadline, streams
+    ///   weights in 32 MiB chunks under `LaunchGate(Waking)`, runs `reinit_persistent_state()`
+    ///   (`ids` zero + `probabilities` 1.0f32 + RoPE tables + zero KV/conv/SWA) under
+    ///   `LaunchGate(Waking)`, optionally prewarms decode graphs ONCE on wake #1, drains streams,
+    ///   sends `UploadComplete`, and waits for `GatePhase::Resident` promotion!
+    pub fn ensure_resident(
+        &self,
+        engine: &Engine<'a>,
+        cache: &mut PrefixCache<HostCopyEngine<'a>>,
+    ) -> std::result::Result<(), String> {
+        match self.launch_gate.phase() {
+            GatePhase::Resident => return Ok(()),
+            GatePhase::Faulted => {
+                return Err("LFM3 elastic sidecar is permanently faulted".into());
+            }
+            _ => {}
+        }
+
+        // Evicted or cold: drop any stale CPU prefix entries before staging fresh KV.
+        cache.clear_for_evicted_sidecar();
+
+        let timeout = Duration::from_millis(self.config.stage_timeout_ms);
+        let deadline = Instant::now() + timeout;
+        let reply_rx = self
+            .wake_tx
+            .request_wake(self.slot_id)
+            .map_err(|e| format!("LFM3 elastic sidecar wake request failed: {e}"))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "LFM3 elastic sidecar stage wake timed out after {} ms",
+                self.config.stage_timeout_ms
+            ));
+        }
+        let gen = self
+            .wait_rt
+            .block_on(async { tokio::time::timeout(remaining, reply_rx).await })
+            .map_err(|_| {
+                format!(
+                    "LFM3 elastic sidecar stage wake timed out after {} ms",
+                    self.config.stage_timeout_ms
+                )
+            })?
+            .map_err(|_| "LFM3 elastic sidecar wake reply dropped".to_string())?
+            .map_err(|e| format!("LFM3 elastic sidecar wake refused: {e}"))?;
+
+        if self.launch_gate.phase() == GatePhase::Resident
+            && self.launch_gate.generation() == gen
+        {
+            return Ok(());
+        }
+
+        // Perform 32 MiB chunked H2D upload + persistent constant/RoPE reinit + KV zeroing
+        // strictly under generation-bound `LaunchGate(Waking)` guards!
+        let library = engine.ranks[0].stream.device.library;
+        let device_id = engine.ranks[0].stream.device.id;
+        let stage_res: Result<()> = (|| {
+            self.mirror.upload_chunked_under_gate(
+                library,
+                device_id,
+                self.weights_va,
+                self.h2d_stream.raw,
+                &self.launch_gate,
+                gen,
+                ELASTIC_H2D_CHUNK_BYTES,
+            )?;
+            self.h2d_stream.drain()?;
+
+            // Reinitialize workspace constants (`ids`, `probabilities`), RoPE tables, and zero KV.
+            {
+                let _guard = self
+                    .launch_gate
+                    .try_enter(gen, LaunchKind::Waking)
+                    .map_err(|e| anyhow::anyhow!("LFM3 reinit_persistent_state preempted: {e}"))?;
+                engine.reinit_persistent_state(&self.cfg)?;
+            }
+
+            // One-time decode graph prewarm on wake #1 ONLY (invariant sidecar_va -> 0 recaptures
+            // across all subsequent wakes #2..#N!), followed by re-zeroing KV/conv/SWA scratch.
+            if self.decode_graphs && !self.graphs_prewarmed.get() {
+                {
+                    let _guard = self
+                        .launch_gate
+                        .try_enter(gen, LaunchKind::Waking)
+                        .map_err(|e| anyhow::anyhow!("LFM3 one-time graph prewarm preempted: {e}"))?;
+                    engine.prewarm_graphs(self.decode_rows)?;
+                    engine.ranks[0].cache.zero_buffers_async(&engine.ranks[0].stream)?;
+                }
+                self.graphs_prewarmed.set(true);
+            }
+
+            engine.ranks[0].stream.drain()?;
+            Ok(())
+        })();
+
+        match stage_res {
+            Ok(()) => {
+                self.wake_tx
+                    .notify_upload_complete(self.slot_id, gen, Ok(()))
+                    .map_err(|e| format!("LFM3 upload completion notify failed: {e}"))?;
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let _ = self
+                    .wake_tx
+                    .notify_upload_complete(self.slot_id, gen, Err(msg.clone()));
+                return Err(format!("LFM3 elastic sidecar wake staging failed: {msg}"));
+            }
+        }
+
+        // Wait bounded up to overall `SIDECAR_STAGE_TIMEOUT_MS` deadline for scheduler promotion.
+        loop {
+            let phase = self.launch_gate.phase();
+            let cur_gen = self.launch_gate.generation();
+            if phase == GatePhase::Resident && cur_gen == gen {
+                return Ok(());
+            }
+            if phase == GatePhase::Faulted {
+                return Err("LFM3 elastic sidecar faulted during wake promotion".into());
+            }
+            if cur_gen > gen {
+                return Err("LFM3 elastic sidecar wake preempted by urgent primary KV pressure".into());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "LFM3 elastic sidecar promotion timed out after {} ms",
+                    self.config.stage_timeout_ms
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+    }
+
+    pub fn enter_inference(&self) -> std::result::Result<LaunchGuard, String> {
+        let gen = self.launch_gate.generation();
+        self.launch_gate
+            .try_enter(gen, LaunchKind::Inference)
+            .map_err(|e| format!("LFM3 elastic sidecar evicted or unavailable: {e}"))
+    }
+}
+
 pub struct Runtime<'a> {
     pub engine: Engine<'a>,
     decode_rows: usize,
@@ -208,6 +424,7 @@ pub struct Runtime<'a> {
     host: Option<cuteafd_hostcache::config::Config>,
     profile: RefCell<[f64; 2]>,
     packing: PackingMode,
+    elastic: Option<ElasticLfm3Controller<'a>>,
 }
 impl BmsPageSealer for Runtime<'_> {
     fn seal(&self, site: SealSite, seals: &[BmsSeal]) -> Result<()> {
@@ -251,7 +468,24 @@ impl<'a> Runtime<'a> {
             host,
             profile: RefCell::new([0.0; 2]),
             packing,
+            elastic: None,
         })
+    }
+
+    /// Attach the opt-in elastic VMM controller (`ELASTIC_VMM=on` sidecar mode only).
+    pub fn with_elastic_controller(mut self, controller: ElasticLfm3Controller<'a>) -> Self {
+        self.elastic = Some(controller);
+        self
+    }
+
+    fn enter_elastic_inference(&self) -> Result<Option<LaunchGuard>> {
+        match &self.elastic {
+            Some(ctrl) => ctrl
+                .enter_inference()
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("{e}")),
+            None => Ok(None),
+        }
     }
 
     fn packed(
@@ -295,6 +529,7 @@ impl<'a> Runtime<'a> {
         pool: &RefPagePool,
         cycle: Option<Cycle>,
     ) -> Result<Option<DeviceLogits>> {
+        let _elastic_guard = self.enter_elastic_inference()?;
         if self.engine.bms() {
             for (p, tokens) in members.iter() {
                 ensure!(
@@ -351,6 +586,7 @@ impl<'a> Runtime<'a> {
         scoring: Option<probe::ScoringRows<'_>>,
         pool: &RefPagePool,
     ) -> Result<Option<probe::ScoreLogits>> {
+        let _elastic_guard = self.enter_elastic_inference()?;
         let base = &self.engine.ranks[0];
         let plan = plan_prefill_append(
             base.cache.layout.pages,
@@ -806,6 +1042,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
         pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
+        let _elastic_guard = self.enter_elastic_inference()?;
         ensure!(
             sequences
                 .iter()
@@ -891,6 +1128,40 @@ impl<'a> Backend<'a> for Runtime<'a> {
         _: bool,
     ) -> Result<()> {
         Ok(())
+    }
+    fn prepare_request_for_elastic_sidecar(
+        &self,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+        _family: &Self::Prefix,
+    ) -> std::result::Result<(), String> {
+        match &self.elastic {
+            Some(ctrl) => {
+                ctrl.activity_seq.fetch_add(1, Ordering::Release);
+                ctrl.ensure_resident(&self.engine, cache)
+            }
+            None => Ok(()),
+        }
+    }
+    fn enter_step_gate(&self) -> std::result::Result<Option<LaunchGuard>, String> {
+        match &self.elastic {
+            Some(ctrl) => ctrl.enter_inference().map(Some),
+            None => Ok(None),
+        }
+    }
+    fn on_active_requests_changed(&self, active_count: usize) {
+        if let Some(ctrl) = &self.elastic {
+            let prev = ctrl.active_requests.swap(active_count, Ordering::AcqRel);
+            if active_count > 0 || prev > 0 {
+                ctrl.activity_seq.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+    fn elastic_sidecar_stop_signal(
+        &self,
+    ) -> Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)> {
+        self.elastic
+            .as_ref()
+            .map(|ctrl| (Arc::clone(&ctrl.stop_flag), Arc::clone(&ctrl.stop_notify)))
     }
 }
 

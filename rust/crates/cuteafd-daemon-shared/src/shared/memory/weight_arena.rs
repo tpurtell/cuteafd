@@ -40,6 +40,36 @@ impl<'a, C: arena_class::Class> DeviceArena<'a, C> {
         }
         Ok(Self { layout, allocation, tag })
     }
+
+    /// Construct a [`DeviceArena`] over a pre-allocated external backing slice (e.g. a fixed
+    /// offset slice inside an elastic VMM `sidecar_va` arena). Performs zero GPU allocations and
+    /// zero GPU memory touches while `Cold`.
+    pub fn from_external_backing(
+        device: Device<'a>,
+        allocation: std::rc::Rc<Allocation<'a>>,
+        layout: cuteafd_loader_placement::serving_capacity::WeightArenaLayout,
+        tag: ArenaTag<C>,
+    ) -> Result<Self> {
+        ensure!(
+            allocation.device.id == device.id
+                && allocation.buffer.device_id == device.id
+                && std::ptr::eq(allocation.device.library, device.library),
+            "external arena backing belongs to a different device or library"
+        );
+        ensure!(
+            allocation.buffer.bytes >= layout.view_bytes(),
+            "external arena backing ({} B) smaller than required layout view_bytes ({} B)",
+            allocation.buffer.bytes,
+            layout.view_bytes()
+        );
+        let align = layout.base_align().max(256);
+        ensure!(
+            (allocation.buffer.ptr as usize) % align == 0,
+            "external arena backing ptr {:p} is not {align}-byte aligned",
+            allocation.buffer.ptr
+        );
+        Ok(Self { layout, allocation, tag })
+    }
     /// The one tag every view of this arena carries.
     pub fn tag(&self) -> Tag { self.tag.tag() }
     pub fn layout(&self) -> &cuteafd_loader_placement::serving_capacity::WeightArenaLayout { &self.layout }

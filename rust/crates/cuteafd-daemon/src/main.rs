@@ -276,33 +276,39 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
     Ok(())
 }
 
-/// Extract opt-in in-process sidecar configuration from any serving command.
-/// Matches `Commands` exhaustively so adding a new serve command automatically
-/// wires in-process sidecar support and `--gateway` validation.
-fn command_api_args(command: &Commands) -> Option<(&shared::api::ApiArgs, bool)> {
+/// Extract opt-in in-process sidecar configuration, family ID, and host-cache placement
+/// from any serving command. Matches `Commands` exhaustively so adding a new serve command
+/// automatically wires in-process sidecar, elastic VMM allowlist, and `--gateway` validation.
+fn command_api_args(
+    command: &Commands,
+) -> Option<(
+    &shared::api::ApiArgs,
+    &'static str,
+    cuteafd_core::remote_arena::HostCachePlacementMode,
+)> {
     match command {
-        Commands::ServeNative(args) => Some((&args.api, false)),
-        Commands::ServeDsv4(args) => Some((&args.api, false)),
-        Commands::ServeGlm(args) => Some((&args.api, false)),
-        Commands::ServeGlmf(args) => Some((&args.api, false)),
-        Commands::ServeGlm54(args) => Some((&args.api, false)),
-        Commands::ServeMimo(args) => Some((&args.api, false)),
-        Commands::ServeQwen4(args) => Some((&args.api, false)),
-        Commands::ServeQwen35(args) => Some((&args.api, false)),
-        Commands::ServeKimi(args) => Some((&args.api, false)),
-        Commands::ServeStep5(args) => Some((&args.api, false)),
-        Commands::ServeMinimax(args) => Some((&args.api, false)),
-        Commands::ServeMuseGlimmer(args) => Some((&args.api, false)),
-        Commands::ServeMuse(args) => Some((&args.api, false)),
-        Commands::ServeErgo(args) => Some((&args.api, false)),
-        Commands::ServeLing3(args) => Some((&args.api, false)),
-        Commands::ServeNemoChonk(args) => Some((&args.api, false)),
-        Commands::ServeErnie55f(args) => Some((&args.api, false)),
-        Commands::ServeInkling2(args) => Some((&args.api, false)),
-        Commands::ServeInkling2Mini(args) => Some((&args.api, false)),
-        Commands::ServeHy4f(args) => Some((&args.api, false)),
-        Commands::ServeHy4(args) => Some((&args.api, false)),
-        Commands::ServeLfm3(args) => Some((&args.api, true)),
+        Commands::ServeNative(args) => Some((&args.api, "deepseek_v41", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeDsv4(args) => Some((&args.api, "deepseek_v4", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeGlm(args) => Some((&args.api, "glm5", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeGlmf(args) => Some((&args.api, "glm5_flash", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeGlm54(args) => Some((&args.api, "glm54", args.engine.prefix.host_cache_placement.into_mode())),
+        Commands::ServeMimo(args) => Some((&args.api, "mimo_v2", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeQwen4(args) => Some((&args.api, "qwen4", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeQwen35(args) => Some((&args.api, "qwen3_5", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeKimi(args) => Some((&args.api, "kimi_k3", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeStep5(args) => Some((&args.api, "step5", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeMinimax(args) => Some((&args.api, "minimax_m3", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeMuseGlimmer(args) => Some((&args.api, "muse_glimmer", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeMuse(args) => Some((&args.api, "muse_spark", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeErgo(args) => Some((&args.api, "ergo", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeLing3(args) => Some((&args.api, "ling3", args.engine.prefix.host_cache_placement.into_mode())),
+        Commands::ServeNemoChonk(args) => Some((&args.api, "nemochonk", args.engine.prefix.host_cache_placement.into_mode())),
+        Commands::ServeErnie55f(args) => Some((&args.api, "ernie55_flash", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeInkling2(args) => Some((&args.api, "inkling2", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeInkling2Mini(args) => Some((&args.api, "inkling2_mini", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeHy4f(args) => Some((&args.api, "hy4_flash", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeHy4(args) => Some((&args.api, "hy4", args.prefix.host_cache_placement.into_mode())),
+        Commands::ServeLfm3(args) => Some((&args.api, "lfm3", args.prefix.host_cache_placement.into_mode())),
         Commands::Gateway(_)
         | Commands::Usage(_)
         | Commands::Doctor(_)
@@ -900,11 +906,11 @@ mod media_defaults_tests {
                 "claude-haiku-*",
             ])?
             .command;
-            let (api, is_lfm3) =
+            let (api, family, host_placement) =
                 super::command_api_args(&cmd).expect("serve command exposes api/sidecar args");
-            assert!(!is_lfm3);
+            assert_ne!(family, "lfm3");
             assert!(api.sidecar.enabled());
-            api.validate_sidecar_cpu(is_lfm3)?;
+            api.validate_sidecar_cpu_for_family(family, host_placement)?;
         }
 
         let gateway_off = super::cli::Cli::try_parse_from([
@@ -920,9 +926,9 @@ mod media_defaults_tests {
             "/lfm3",
         ])?
         .command;
-        let (api_off, is_lfm3_off) = super::command_api_args(&gateway_off).unwrap();
+        let (api_off, family_off, host_off) = super::command_api_args(&gateway_off).unwrap();
         assert!(
-            api_off.validate_sidecar_cpu(is_lfm3_off).is_err(),
+            api_off.validate_sidecar_cpu_for_family(family_off, host_off).is_err(),
             "--gateway off must refuse attaching an LFM3 sidecar"
         );
 
@@ -937,10 +943,10 @@ mod media_defaults_tests {
             "/lfm3",
         ])?
         .command;
-        let (api, is_lfm3) = super::command_api_args(&lfm3_cmd).unwrap();
-        assert!(is_lfm3);
+        let (api, family, host) = super::command_api_args(&lfm3_cmd).unwrap();
+        assert_eq!(family, "lfm3");
         assert!(
-            api.validate_sidecar_cpu(is_lfm3).is_err(),
+            api.validate_sidecar_cpu_for_family(family, host).is_err(),
             "serve-lfm3 must refuse attaching an LFM3 sidecar"
         );
 
@@ -955,12 +961,12 @@ mod media_defaults_tests {
             "/asr",
         ])?
         .command;
-        let (asr_api, asr_is_lfm3) = super::command_api_args(&asr_cmd).unwrap();
-        assert!(!asr_is_lfm3);
+        let (asr_api, asr_family, asr_host) = super::command_api_args(&asr_cmd).unwrap();
+        assert_ne!(asr_family, "lfm3");
         assert!(asr_api.sidecar.asr_enabled());
         assert_eq!(asr_api.sidecar.asr_pool_tokens, 8_192);
         assert_eq!(asr_api.sidecar.asr_max_new_tokens, 4_096);
-        asr_api.validate_sidecar_cpu(asr_is_lfm3)?;
+        asr_api.validate_sidecar_cpu_for_family(asr_family, asr_host)?;
 
         // Paired-RTX detection enables shared GpuTurn ONLY on 2-GPU primaries.
         let v41_1gpu = super::cli::Cli::try_parse_from([
@@ -1003,10 +1009,10 @@ mod media_defaults_tests {
         }
 
         // Process-level CUDA_MODULE_LOADING=EAGER enforcement (Review #4739 Important 3 &
-        // Review #4745): gated strictly on parsed serving commands with an enabled sidecar via
-        // `command_api_args(&command)`, so non-serving commands (`doctor`, `gateway`, `plan`,
-        // `usage`, goldens) are untouched even with inherited `CUTEAFD_SIDECAR_*` +
-        // `CUDA_MODULE_LOADING=LAZY`.
+        // Review #4745): gated strictly on parsed serving commands with an enabled sidecar
+        // (or admitted `ELASTIC_VMM=on`) via `command_api_args(&command)`, so non-serving
+        // commands (`doctor`, `gateway`, `plan`, `usage`, goldens) are untouched even with
+        // inherited `CUTEAFD_SIDECAR_*` + `CUDA_MODULE_LOADING=LAZY`.
         let no_env = |_: &str| None;
         let lazy_env = |k: &str| (k == "CUDA_MODULE_LOADING").then(|| "LAZY".to_owned());
         let eager_env = |k: &str| (k == "CUDA_MODULE_LOADING").then(|| "EAGER".to_owned());
@@ -1050,6 +1056,14 @@ mod media_defaults_tests {
             vec![
                 "cuteafd", "serve-lfm3", "--snapshot", "/model", "--native-lib", "/native.so",
                 "--sidecar-tts-snapshot", "/tts",
+            ],
+            vec![
+                "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--elastic-vmm", "on",
+            ],
+            vec![
+                "cuteafd", "serve-qwen4", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--sidecar-lfm3-snapshot", "/lfm3", "--elastic-vmm", "on",
             ],
         ] {
             let cmd = super::cli::Cli::try_parse_from(&argv)?.command;
@@ -1158,6 +1172,80 @@ mod media_defaults_tests {
                 "{rel} must delegate to shared qwen::scheduler ({needle})"
             );
         }
+
+        // ELASTIC_VMM=on admits ONLY serve-qwen4 and refuses every other family fail-closed!
+        let qwen_elastic = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-qwen4",
+            "--snapshot",
+            "/model",
+            "--native-lib",
+            "/native.so",
+            "--sidecar-lfm3-snapshot",
+            "/lfm3",
+            "--elastic-vmm",
+            "on",
+            "--elastic-vmm-slab-mib",
+            "16",
+            "--sidecar-prefix-floor",
+            "0.25",
+            "--sidecar-stage-timeout-ms",
+            "2000",
+            "--elastic-vmm-min-dwell-ms",
+            "5000",
+            "--elastic-vmm-idle-evict-ms",
+            "60000",
+        ])?
+        .command;
+        let (qapi, qfam, qhost) = super::command_api_args(&qwen_elastic).unwrap();
+        assert!(qapi.sidecar.elastic_vmm_enabled());
+        qapi.sidecar
+            .validate_cpu_for_family(qfam, qhost, "Linux version 6.14.0-generic")?;
+
+        for refused_sub in ["serve-mimo", "serve-glm", "serve-glmf", "serve-hy4f", "serve-native", "serve-dsv4", "serve-lfm3"] {
+            let cmd = super::cli::Cli::try_parse_from([
+                "cuteafd",
+                refused_sub,
+                "--snapshot",
+                "/model",
+                "--native-lib",
+                "/native.so",
+                "--elastic-vmm",
+                "on",
+            ])?
+            .command;
+            let (rapi, rfam, rhost) = super::command_api_args(&cmd).unwrap();
+            let err = rapi
+                .sidecar
+                .validate_cpu_for_family(rfam, rhost, "Linux version 6.14.0-generic")
+                .expect_err(&format!("{refused_sub} must fail closed on --elastic-vmm on"));
+            assert!(
+                err.to_string().contains("allowlist"),
+                "{refused_sub}: expected allowlist refusal, got {err}"
+            );
+        }
+
+        // ELASTIC_VMM_SLAB_MIB < 16 fails closed!
+        let bad_slab = super::cli::Cli::try_parse_from([
+            "cuteafd",
+            "serve-qwen4",
+            "--snapshot",
+            "/model",
+            "--native-lib",
+            "/native.so",
+            "--elastic-vmm",
+            "on",
+            "--elastic-vmm-slab-mib",
+            "2",
+        ])?
+        .command;
+        let (sapi, sfam, shost) = super::command_api_args(&bad_slab).unwrap();
+        assert!(
+            sapi.sidecar
+                .validate_cpu_for_family(sfam, shost, "Linux version 6.14.0-generic")
+                .is_err(),
+            "--elastic-vmm-slab-mib 2 must fail closed"
+        );
         Ok(())
     }
 
@@ -1201,7 +1289,7 @@ mod media_defaults_tests {
             argv.extend_from_slice(&tp2_flags);
             let matches = super::commands::family::command().try_get_matches_from(argv)?;
             let cli = super::Cli::from_arg_matches(&matches)?;
-            let (api, _) = super::command_api_args(&cli.command).expect("serve command has api args");
+            let (api, _, _) = super::command_api_args(&cli.command).expect("serve command has api args");
             let err = super::validate_sidecar_topology(&api.sidecar, &matches)
                 .expect_err(&format!("{sub} with {tp2_flags:?} must refuse --sidecar-asr-snapshot"));
             let msg = format!("{err:#}");
@@ -1241,7 +1329,7 @@ mod media_defaults_tests {
         ] {
             let matches = super::commands::family::command().try_get_matches_from(argv)?;
             let cli = super::Cli::from_arg_matches(&matches)?;
-            let (api, _) = super::command_api_args(&cli.command).expect("serve command has api args");
+            let (api, _, _) = super::command_api_args(&cli.command).expect("serve command has api args");
             super::validate_sidecar_topology(&api.sidecar, &matches)?;
         }
 
@@ -1263,10 +1351,10 @@ mod media_defaults_tests {
             "gpt-4o-mini-tts",
         ])?
         .command;
-        let (api_both, is_lfm3_both) = super::command_api_args(&both_cmd).unwrap();
+        let (api_both, family_both, host_both) = super::command_api_args(&both_cmd).unwrap();
         assert!(api_both.sidecar.lfm3_enabled());
         assert!(api_both.sidecar.tts_enabled());
-        api_both.validate_sidecar_cpu(is_lfm3_both)?;
+        api_both.validate_sidecar_cpu_for_family(family_both, host_both)?;
 
         let tts_on_lfm3 = super::cli::Cli::try_parse_from([
             "cuteafd",
@@ -1279,9 +1367,9 @@ mod media_defaults_tests {
             "/tts",
         ])?
         .command;
-        let (api_tol, is_lfm3_tol) = super::command_api_args(&tts_on_lfm3).unwrap();
-        assert!(is_lfm3_tol);
-        api_tol.validate_sidecar_cpu(is_lfm3_tol)?;
+        let (api_tol, family_tol, host_tol) = super::command_api_args(&tts_on_lfm3).unwrap();
+        assert_eq!(family_tol, "lfm3");
+        api_tol.validate_sidecar_cpu_for_family(family_tol, host_tol)?;
 
         let bad_voice = super::cli::Cli::try_parse_from([
             "cuteafd",
@@ -1296,8 +1384,8 @@ mod media_defaults_tests {
             "nonexistent",
         ])?
         .command;
-        let (api_bad, is_lfm3_bad) = super::command_api_args(&bad_voice).unwrap();
-        assert!(api_bad.validate_sidecar_cpu(is_lfm3_bad).is_err());
+        let (api_bad, family_bad, host_bad) = super::command_api_args(&bad_voice).unwrap();
+        assert!(api_bad.validate_sidecar_cpu_for_family(family_bad, host_bad).is_err());
         Ok(())
     }
 
@@ -1785,7 +1873,7 @@ fn parse_startup_cli() -> Result<Option<ParsedStartup>> {
 /// Fail closed when `--sidecar-tts-snapshot` is requested on a 2-card paired-RTX
 /// primary whose custom scheduler does not yet coordinate via `GpuTurn`.
 fn validate_sidecar_tts_tp2_support(command: &Commands) -> Result<()> {
-    let Some((api, _)) = command_api_args(command) else {
+    let Some((api, _, _)) = command_api_args(command) else {
         return Ok(());
     };
     if !api.sidecar.tts_enabled() {
@@ -1820,10 +1908,11 @@ fn resolve_sidecar_cuda_module_loading(
 ) -> Result<SidecarCudaLoadingAction> {
     let enabled = matches!(
         command_api_args(command),
-        Some((api, is_lfm3))
-            if (!is_lfm3 && api.sidecar.lfm3_enabled())
+        Some((api, family, _))
+            if (family != "lfm3" && api.sidecar.lfm3_enabled())
                 || api.sidecar.asr_enabled()
                 || api.sidecar.tts_enabled()
+                || (family == "qwen4" && api.sidecar.elastic_vmm_enabled())
     );
     if !enabled {
         return Ok(SidecarCudaLoadingAction::NotApplicable);
@@ -1882,6 +1971,11 @@ fn validate_sidecar_topology(
             "in-process Qwen3-ASR sidecar (--sidecar-asr-snapshot) is currently restricted to single-GPU (1xRTX) primary launches; 2-card TP2 launches are refused until shared TP2 GpuTurn fairness and full-family scheduler coverage land (follow-up #1572)"
         );
     }
+    if sidecar.elastic_vmm_enabled() && command_is_multi_rtx(matches) {
+        anyhow::bail!(
+            "--elastic-vmm on requires a single discrete RTX PRO 6000 GPU; 2-card TP2 launches (PageOwners::Parity) are refused"
+        );
+    }
     Ok(())
 }
 
@@ -1911,8 +2005,8 @@ fn main() -> Result<()> {
         return Ok(());
     };
     validate_command_host_cache_placement(&parsed.command)?;
-    if let Some((api, is_lfm3)) = command_api_args(&parsed.command) {
-        api.validate_sidecar_cpu(is_lfm3)?;
+    if let Some((api, family, host_placement)) = command_api_args(&parsed.command) {
+        api.validate_sidecar_cpu_for_family(family, host_placement)?;
         validate_sidecar_topology(&api.sidecar, &parsed.matches)?;
         validate_sidecar_tts_tp2_support(&parsed.command)?;
     }
@@ -2086,28 +2180,35 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         }
         _ => {}
     }
-    // Opt-in in-process sidecars (LFM3, Qwen3-ASR, and/or Qwen3-TTS) boot BEFORE
-    // the primary family loads so all engines share one CUDA context and primary
-    // pre-weight admission sees every sidecar's exact resident VRAM footprint
-    // (off by default -> zero overhead).
+    // Opt-in in-process sidecars (LFM3, Qwen3-ASR, and/or Qwen3-TTS):
+    // - Static mode (`ELASTIC_VMM=off`, default, plus static ASR/TTS): boot BEFORE the primary
+    //   family loads so all engines share one CUDA context and primary pre-weight admission sees
+    //   every sidecar's exact resident VRAM footprint (off by default -> zero overhead).
+    // - Track 5 elastic VMM (`ELASTIC_VMM=on`, `Qwen4` ONLY): prepares LFM3's fixed-offset virtual
+    //   arena plan and pinned host weight mirror budget on CPU (0 B VRAM allocated), handing it to
+    //   `serve-qwen4` so `Qwen4` owns `NativeElasticVmmPool`, reserves `sidecar_va["lfm3"]`,
+    //   spawns LFM3 on its independent thread, and executes deterministic bounded shutdown on exit.
     let mut _sidecar_turn_guard = None;
     let mut _sidecar_lfm3_runtime = None;
     let mut _sidecar_asr_runtime = None;
     let mut _sidecar_tts_runtime = None;
     let mut _sidecar_registration = None;
-    if let Some((api, primary_is_lfm3)) = command_api_args(&command) {
+    let mut _elastic_plan_guard = None;
+    if let Some((api, family, host_placement)) = command_api_args(&command) {
         let sidecar = &api.sidecar;
-        if sidecar.enabled() {
-            api.validate_sidecar_cpu(primary_is_lfm3)?;
+        if sidecar.enabled() || sidecar.elastic_vmm_enabled() {
+            api.validate_sidecar_cpu_for_family(family, host_placement)?;
             validate_sidecar_topology(sidecar, &matches)?;
             validate_sidecar_tts_tp2_support(&command)?;
             let loading = std::env::var("CUDA_MODULE_LOADING").unwrap_or_default();
             anyhow::ensure!(
                 loading.trim().eq_ignore_ascii_case("EAGER"),
-                "in-process sidecar requires CUDA_MODULE_LOADING=EAGER (got {:?}); \
+                "in-process sidecar / elastic VMM requires CUDA_MODULE_LOADING=EAGER (got {:?}); \
                  unset CUDA_MODULE_LOADING or set CUDA_MODULE_LOADING=EAGER",
                 loading
             );
+        }
+        if sidecar.enabled() {
             let sub_matches = matches.subcommand().map(|(_, sub)| sub);
             let native_lib = sub_matches
                 .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("native_lib").ok().flatten().cloned())
@@ -2130,11 +2231,22 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                     native_lib.clone(),
                     manifest,
                     default_device,
-                )?
-                .with_gpu_turn(gpu_turn.clone());
-                let running = families::lfm3::serve::spawn_in_process_sidecar(spec).await?;
-                entries.push(running.entry());
-                _sidecar_lfm3_runtime = Some(running);
+                )?;
+                if sidecar.elastic_vmm_enabled() {
+                    let plan = families::lfm3::serve::prepare_elastic_sidecar_plan(
+                        spec,
+                        sidecar.elastic_vmm_config(),
+                    )?;
+                    _elastic_plan_guard =
+                        Some(shared::elastic_vmm::install_elastic_sidecar_plans(vec![plan]));
+                } else {
+                    let running = families::lfm3::serve::spawn_in_process_sidecar(
+                        spec.with_gpu_turn(gpu_turn.clone()),
+                    )
+                    .await?;
+                    entries.push(running.entry());
+                    _sidecar_lfm3_runtime = Some(running);
+                }
             }
             if sidecar.asr_enabled() {
                 let spec = shared::qwen3_asr::InProcessAsrSidecarSpec::from_args(

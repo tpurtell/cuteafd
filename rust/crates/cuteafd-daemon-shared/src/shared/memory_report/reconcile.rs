@@ -196,6 +196,107 @@ pub fn record_sidecar_owners(accounting: SidecarOwnerAccounting) -> Result<Sidec
     Ok(SidecarMemoryTelemetryGuard { device, sidecar, token })
 }
 
+/// Update live named device owners in place under an existing [`SidecarMemoryTelemetryGuard`]
+/// (e.g. across elastic VMM `Cold <-> Waking <-> Resident <-> Faulted` transitions) with zero
+/// drop/re-register gap. Enforces the exact same `other_bytes == 0` and checked-sum contracts.
+pub fn update_sidecar_owners(
+    guard: &SidecarMemoryTelemetryGuard,
+    accounting: SidecarOwnerAccounting,
+) -> Result<()> {
+    ensure!(
+        accounting.device == guard.device && accounting.sidecar == guard.sidecar,
+        "sidecar accounting update identity ({}, {}) differs from guard ({}, {})",
+        accounting.device,
+        accounting.sidecar,
+        guard.device,
+        guard.sidecar
+    );
+    ensure!(
+        accounting.other_bytes == 0,
+        "sidecar {} carries forbidden nonzero other_bytes ({})",
+        accounting.sidecar,
+        accounting.other_bytes
+    );
+    if accounting.elastic_vmm {
+        ensure!(
+            accounting.weights_bytes == 0
+                && accounting.kv_bytes == 0
+                && accounting.workspace_bytes == 0,
+            "elastic VMM sidecar {} must report borrowed_* buckets rather than static weights/kv/workspace",
+            accounting.sidecar
+        );
+        ensure!(
+            accounting.borrowed_plus_quarantined_bytes().is_some(),
+            "elastic VMM sidecar {} borrowed + quarantined byte sum overflowed u64",
+            accounting.sidecar
+        );
+        ensure!(
+            accounting.static_graph_and_const_bytes >= accounting.graphs_bytes,
+            "elastic VMM sidecar {} static_graph_and_const_bytes ({}) < graphs_bytes ({})",
+            accounting.sidecar,
+            accounting.static_graph_and_const_bytes,
+            accounting.graphs_bytes
+        );
+    }
+    let mut map = sidecar_owners().lock().unwrap_or_else(|e| e.into_inner());
+    let key = (guard.device, guard.sidecar.clone());
+    if let Some(entry) = map.get_mut(&key) {
+        if entry.token == guard.token {
+            entry.accounting = accounting;
+        }
+    }
+    Ok(())
+}
+
+/// Adjust the published `device.rtx{device_index}.kv_bytes` breakdown in `memory_ledger::fault`
+/// inputs by `delta_bytes` when elastic VMM trims primary KV planes down to a slab multiple,
+/// preserving exact 0-byte reconciliation against measured `cudaMemGetInfo` VRAM.
+pub fn adjust_elastic_primary_kv_bytes(device_index: usize, delta_bytes: i64) {
+    if delta_bytes == 0 {
+        return;
+    }
+    let mut inputs = memory_ledger::fault::inputs();
+    let Some(obj) = inputs.as_object_mut() else {
+        return;
+    };
+    let key = format!("device.rtx{device_index}");
+    let Some(dev) = obj.get_mut(&key).and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(current) = dev.get("kv_bytes").and_then(Value::as_u64) else {
+        return;
+    };
+    let adjusted = if delta_bytes >= 0 {
+        current.saturating_add(delta_bytes as u64)
+    } else {
+        current.saturating_sub(delta_bytes.unsigned_abs())
+    };
+    dev.insert("kv_bytes".into(), json!(adjusted));
+    memory_ledger::fault::set_inputs(inputs);
+}
+
+/// Record a named SM120 `CUDA_MODULE_LOADING=EAGER` BLAS device initialization reserve
+/// delta on `device.rtx{device_index}.reserve` when elastic VMM runs with EAGER module
+/// loading (leaving `ELASTIC_VMM=off` and `other_bytes == 0` untouched).
+pub fn add_elastic_named_reserve(device_index: usize, name: &str, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let mut inputs = memory_ledger::fault::inputs();
+    let Some(obj) = inputs.as_object_mut() else {
+        return;
+    };
+    let key = format!("device.rtx{device_index}");
+    let Some(dev) = obj.get_mut(&key).and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(reserve) = dev.get_mut("reserve").and_then(Value::as_array_mut) else {
+        return;
+    };
+    reserve.push(json!({"name": name, "bytes": bytes}));
+    memory_ledger::fault::set_inputs(inputs);
+}
+
 /// Snapshot of registered pinned host weight mirrors (`sidecar/<id>/host-weights`) for
 /// `/v1/stats` host accounting.
 pub fn sidecar_host_mirrors_snapshot() -> Value {

@@ -1,0 +1,1072 @@
+//! `Qwen4` elastic VMM KV-plane adapter, primary scheduler-thread wake/evict/idle pump,
+//! debug/test page-table lent-page assertion (`claude #4676/#4679 B4`), live `/v1/stats`
+//! telemetry, and deterministic bounded shutdown (`#1290` Track 5 PR 5b).
+//!
+//! Zero overhead and zero behavior change when `ELASTIC_VMM=off`.
+
+use super::engine::UNIT_PAGES;
+use crate::shared::elastic_vmm::{
+    deterministic_bounded_shutdown, publish_elastic_vmm_stats,
+    registered_largest_sidecar_slot_bytes, registered_sidecar_host_mirrors,
+    sidecar_wake_channel, take_elastic_sidecar_plans, validate_elastic_vmm_startup,
+    CoordinatorError, ElasticSidecarBinding, ElasticSidecarHandle, ElasticSidecarPlan,
+    ElasticVmmConfig, ElasticVmmCoordinator, EvictOutcome, RealSidecarStreamFence,
+    SidecarSlotState, SidecarStreamRegistry, SidecarWakeError, SidecarWakeEvent,
+    SidecarWakeReceiver, SidecarWakeSender, StartupGuardInputs, WakeCompletionDisposition,
+};
+use crate::shared::memory::device::{Device, Stream};
+use crate::shared::memory::Tag;
+use crate::shared::memory_report::reconcile::{
+    record_sidecar_owners, update_sidecar_owners, SidecarMemoryTelemetryGuard,
+};
+use crate::shared::prefix::budget::host_memory;
+use crate::shared::prefix::HostCopyEngine;
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::remote_arena::HostCachePlacementMode;
+use cuteafd_engine::elastic::SlabMap;
+use cuteafd_engine::prefix::{PageOwners, PrefixCache, PrefixFamily, SlabReclaimer};
+use cuteafd_ffi::elastic_vmm::{
+    probe_elastic_vmm, ElasticVmmFlags, OwnedNativeElasticVmmPool,
+};
+use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
+use serde_json::json;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Startup parameters passed into `Qwen4Engine` when `ELASTIC_VMM=on`.
+#[derive(Clone)]
+pub struct Qwen4ElasticSetup {
+    pub library: Arc<NativeLibrary>,
+    pub config: ElasticVmmConfig,
+    pub host_cache_placement: HostCachePlacementMode,
+}
+
+/// 16 MiB-aligned elastic KV plane geometry computed without exceeding the admitted KV budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElasticPlaneGeometry {
+    pub slabs_per_plane: usize,
+    pub plane_bytes: usize,
+    pub unit_record_bytes: usize,
+    pub effective_pool_pages: usize,
+    pub effective_pages: usize,
+}
+
+/// Calibrated SM120 RTX PRO 6000 (CUDA 13.2) extra cuBLAS/cuBLASLt module residency when
+/// `CUDA_MODULE_LOADING=EAGER` is active above the 2 MiB `LAZY` BLAS initialization budget
+/// (measured `+256,516,096 B` at `ready`; `244 MiB = 255,852,544 B`, `< 1 MiB` residual).
+pub const ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES: usize = 244 << 20;
+
+/// Extra static VRAM bytes required for cuBLAS/cuBLASLt EAGER module loading when
+/// `CUDA_MODULE_LOADING=EAGER` is active in an elastic VMM coordinator process.
+pub fn elastic_eager_blas_extra_bytes() -> usize {
+    if std::env::var("CUDA_MODULE_LOADING")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("eager"))
+    {
+        ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES
+    } else {
+        0
+    }
+}
+
+/// Align uniform per-layer Qwen4 KV record planes to exact `slab_bytes` multiples while reserving
+/// `slab_bytes` for `dummy_zero_handle` plus `extra_static_reserve_bytes` (sidecar static graph
+/// reserves + EAGER BLAS residency) inside the admitted primary KV budget so enabling
+/// `ELASTIC_VMM=on` never overshoots admitted VRAM or starves CUDA graph caches.
+pub fn align_elastic_plane_geometry(
+    pages: usize,
+    kv_page_bytes: usize,
+    n_elastic_planes: usize,
+    slab_bytes: usize,
+    extra_static_reserve_bytes: usize,
+) -> Result<ElasticPlaneGeometry> {
+    ensure!(
+        n_elastic_planes > 0,
+        "ELASTIC_VMM=on requires at least one full-attention KV plane on the elastic device"
+    );
+    ensure!(
+        slab_bytes >= cuteafd_engine::elastic::MIN_SLAB_BYTES
+            && slab_bytes % cuteafd_engine::elastic::MIN_SLAB_BYTES == 0,
+        "ELASTIC_VMM slab_bytes ({slab_bytes}) must be a positive multiple of 16 MiB"
+    );
+    ensure!(
+        pages >= UNIT_PAGES && pages % UNIT_PAGES == 0 && kv_page_bytes > 0,
+        "invalid Qwen4 KV geometry (pages={pages}, kv_page_bytes={kv_page_bytes})"
+    );
+    let unit_record_bytes = UNIT_PAGES
+        .checked_mul(kv_page_bytes)
+        .context("Qwen4 elastic unit_record_bytes overflow")?;
+    let pool_pages = pages / UNIT_PAGES;
+    let raw_per_plane = pages
+        .checked_mul(kv_page_bytes)
+        .context("Qwen4 elastic per-plane bytes overflow")?;
+    let total_raw = raw_per_plane
+        .checked_mul(n_elastic_planes)
+        .context("Qwen4 elastic total KV bytes overflow")?;
+    let plane_group_bytes = n_elastic_planes
+        .checked_mul(slab_bytes)
+        .context("Qwen4 elastic slab-group bytes overflow")?;
+    let reserved_from_kv = slab_bytes.saturating_add(extra_static_reserve_bytes);
+    let slabs_per_plane = total_raw.saturating_sub(reserved_from_kv) / plane_group_bytes;
+    ensure!(
+        slabs_per_plane >= 2,
+        "ELASTIC_VMM=on refused: Qwen4 KV budget ({total_raw} B across {n_elastic_planes} planes) yields only {slabs_per_plane} slabs/plane (need >= 2 because slab 0 is permanently pinned)"
+    );
+    let plane_bytes = slabs_per_plane
+        .checked_mul(slab_bytes)
+        .context("Qwen4 elastic plane_bytes overflow")?;
+    let effective_pool_pages = (plane_bytes / unit_record_bytes).min(pool_pages);
+    ensure!(
+        effective_pool_pages >= 2,
+        "ELASTIC_VMM=on refused: aligned plane ({plane_bytes} B) holds fewer than 2 allocation units ({unit_record_bytes} B/unit)"
+    );
+    let effective_pages = effective_pool_pages
+        .checked_mul(UNIT_PAGES)
+        .context("Qwen4 elastic effective_pages overflow")?;
+    Ok(ElasticPlaneGeometry {
+        slabs_per_plane,
+        plane_bytes,
+        unit_record_bytes,
+        effective_pool_pages,
+        effective_pages,
+    })
+}
+
+/// Test-only deliberate stray-read negative test modes for `claude #4676/#4679 B4` qualification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrayReadTestMode {
+    /// Inject a lent unit into a synthetic copy checked by `assert_no_lent_pages_in_tables`,
+    /// proving the debug/test page-table assertion catches stray lent-page references.
+    AssertCheck,
+    /// Substitute a lent page index into the GPU page table once a slab is lent (bypassing the
+    /// CPU assertion), proving `TEST_UNMAPPED_LENT_TRAP` faults and `0xFF` dummy corrupts logits.
+    GpuRead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElasticTestHooks {
+    pub assert_page_table: bool,
+    pub dummy_fill: Option<u8>,
+    pub unmapped_lent_trap: bool,
+    pub stray_read_mode: Option<StrayReadTestMode>,
+}
+
+impl ElasticTestHooks {
+    pub fn from_env() -> Result<Self> {
+        let assert_page_table = cfg!(debug_assertions)
+            || std::env::var("CUTEAFD_ELASTIC_VMM_ASSERT_PAGE_TABLE")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"));
+        let dummy_fill = match std::env::var("CUTEAFD_ELASTIC_VMM_TEST_DUMMY_FILL") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let s = raw.trim();
+                let byte = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    u8::from_str_radix(hex, 16)
+                        .with_context(|| format!("invalid hex CUTEAFD_ELASTIC_VMM_TEST_DUMMY_FILL={raw:?}"))?
+                } else {
+                    s.parse::<u8>()
+                        .with_context(|| format!("invalid byte CUTEAFD_ELASTIC_VMM_TEST_DUMMY_FILL={raw:?}"))?
+                };
+                tracing::warn!(
+                    dummy_fill = format!("0x{byte:02x}"),
+                    "TEST-ONLY CUTEAFD_ELASTIC_VMM_TEST_DUMMY_FILL active (not for production serving)"
+                );
+                Some(byte)
+            }
+            _ => None,
+        };
+        let unmapped_lent_trap = std::env::var("CUTEAFD_ELASTIC_VMM_TEST_UNMAPPED_LENT_TRAP")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"));
+        if unmapped_lent_trap {
+            tracing::warn!(
+                "TEST-ONLY CUTEAFD_ELASTIC_VMM_TEST_UNMAPPED_LENT_TRAP active (lent primary KV VAs intentionally unmapped)"
+            );
+        }
+        let stray_read_mode = match std::env::var("CUTEAFD_ELASTIC_VMM_TEST_STRAY_READ_MODE") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let mode = match raw.trim().to_ascii_lowercase().as_str() {
+                    "assert_check" => StrayReadTestMode::AssertCheck,
+                    "gpu_read" => StrayReadTestMode::GpuRead,
+                    other => bail!(
+                        "invalid CUTEAFD_ELASTIC_VMM_TEST_STRAY_READ_MODE={other:?} (expected 'assert_check' or 'gpu_read')"
+                    ),
+                };
+                tracing::warn!(
+                    ?mode,
+                    "TEST-ONLY CUTEAFD_ELASTIC_VMM_TEST_STRAY_READ_MODE active (deliberate negative test)"
+                );
+                Some(mode)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            assert_page_table,
+            dummy_fill,
+            unmapped_lent_trap,
+            stray_read_mode,
+        })
+    }
+}
+
+/// Pure page-table validator checking that no live record-page or pool-page entry references a
+/// currently withheld/lent or permanently quarantined unit in `slab_map` (`claude #4676 B4`).
+pub fn assert_no_lent_pages_in_tables(
+    slab_map: &SlabMap,
+    page_table: &[i32],
+    pool_table: &[i32],
+) -> Result<()> {
+    for &page in page_table {
+        if page < 0 {
+            continue;
+        }
+        let unit = (page as usize) / UNIT_PAGES;
+        if unit < slab_map.total_pages() {
+            let withheld = slab_map.withheld_groups_for_page(unit);
+            let quarantined = slab_map.quarantined_groups_for_page(unit);
+            if withheld > 0 || quarantined > 0 {
+                bail!(
+                    "ELASTIC_VMM_PAGE_TABLE_VIOLATION: live page_table entry {page} (unit {unit}) names withheld/lent or quarantined KV page (withheld_groups={withheld}, quarantined_groups={quarantined})"
+                );
+            }
+        }
+    }
+    for &pool_page in pool_table {
+        if pool_page < 0 {
+            continue;
+        }
+        let unit = pool_page as usize;
+        if unit < slab_map.total_pages() {
+            let withheld = slab_map.withheld_groups_for_page(unit);
+            let quarantined = slab_map.quarantined_groups_for_page(unit);
+            if withheld > 0 || quarantined > 0 {
+                bail!(
+                    "ELASTIC_VMM_PAGE_TABLE_VIOLATION: live pool_table entry {pool_page} (unit {unit}) names withheld/lent or quarantined KV page (withheld_groups={withheld}, quarantined_groups={quarantined})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+type Coordinator = ElasticVmmCoordinator<OwnedNativeElasticVmmPool, RealSidecarStreamFence>;
+
+#[derive(Default)]
+struct ElasticCounters {
+    wakes_total: u64,
+    evicts_total: u64,
+    preempts_total: u64,
+    timeouts_total: u64,
+    faults_total: u64,
+    page_table_checks_passed: u64,
+    page_table_violations: u64,
+    cold_prefix_evictions_for_wake: u64,
+}
+
+/// Primary engine-owned elastic VMM state on `Qwen4Engine<'a>`.
+///
+/// Exclusively driven on the primary scheduler thread (zero `GpuTurn` used on 1-GPU hosts).
+pub struct Qwen4ElasticVmmState<'a> {
+    config: ElasticVmmConfig,
+    device_id: i32,
+    family: String,
+    _zero_scrub_stream: Rc<Stream<'a>>,
+    coordinator: Rc<RefCell<Coordinator>>,
+    wake_rx: RefCell<SidecarWakeReceiver>,
+    wake_tx: SidecarWakeSender,
+    stream_registry: SidecarStreamRegistry,
+    pending_plans: RefCell<Vec<ElasticSidecarPlan>>,
+    sidecars: RefCell<Vec<ElasticSidecarHandle>>,
+    last_activity_seq: RefCell<BTreeMap<u32, u64>>,
+    telemetry_guards: RefCell<Vec<(u32, SidecarMemoryTelemetryGuard)>>,
+    test_hooks: ElasticTestHooks,
+    stray_read_injected: Cell<bool>,
+    last_published_checks: Cell<u64>,
+    shut_down: Cell<bool>,
+    counters: RefCell<ElasticCounters>,
+}
+
+impl<'a> Qwen4ElasticVmmState<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        setup: &Qwen4ElasticSetup,
+        device: Device<'a>,
+        family: &str,
+        n_elastic_planes: usize,
+        geometry: ElasticPlaneGeometry,
+        primary_fence_streams: Vec<*mut c_void>,
+    ) -> Result<(Self, Vec<CuteafdDeviceBuffer>)> {
+        let test_hooks = ElasticTestHooks::from_env()?;
+        let slab_bytes = setup.config.slab_bytes();
+        let device_info = setup.library.cuda_device_info(device.id)?;
+        let probe = probe_elastic_vmm(&setup.library, device.id, slab_bytes)?;
+        let host = host_memory()?;
+        let sidecar_host_mirrors = registered_sidecar_host_mirrors();
+        let largest_sidecar_slot_bytes = registered_largest_sidecar_slot_bytes();
+
+        let plane_page_bytes = vec![geometry.unit_record_bytes; n_elastic_planes];
+        let plane_bytes = vec![geometry.plane_bytes; n_elastic_planes];
+
+        // Fail-closed startup guard enforcing WSL, RTX 5090, GB10, family allowlist, TP2 Parity,
+        // Spark RDMA, uniform page_bytes, driver capability, lendable KV capacity, and host RAM.
+        validate_elastic_vmm_startup(&StartupGuardInputs {
+            config: setup.config,
+            proc_version: crate::shared::elastic_vmm::read_proc_version()
+                .map_err(|_| crate::shared::elastic_vmm::StartupGuardError::UnverifiableHostKernel)?,
+            device_info,
+            family: family.to_string(),
+            page_owners: PageOwners::Uniform,
+            host_cache_placement: setup.host_cache_placement,
+            spark_rdma_active: setup.host_cache_placement == HostCachePlacementMode::Spark,
+            plane_page_bytes: plane_page_bytes.clone(),
+            plane_bytes: plane_bytes.clone(),
+            total_pages: geometry.effective_pool_pages,
+            reserved_pages: 0,
+            probe,
+            largest_sidecar_slot_bytes,
+            host_memory: host,
+            host_headroom_bytes: 0,
+            sidecar_host_mirrors,
+        })?;
+
+        let zero_scrub_stream = Rc::new(Stream::new(device)?);
+        let mut vmm_pool = OwnedNativeElasticVmmPool::create(
+            Arc::clone(&setup.library),
+            device.id,
+            &plane_bytes,
+            slab_bytes,
+            zero_scrub_stream.raw,
+            Tag::kv("qwen4/kv-arena"),
+            Tag::kv("elastic-vmm/dummy-zero"),
+        )?;
+        if let Some(fill) = test_hooks.dummy_fill {
+            vmm_pool.set_dummy_fill_for_test(fill, zero_scrub_stream.raw)?;
+        }
+        let kv_buffers = vmm_pool.kv_buffers().to_vec();
+
+        let slab_map = SlabMap::new(
+            &plane_page_bytes,
+            &plane_bytes,
+            slab_bytes,
+            geometry.effective_pool_pages,
+            0,
+        )?;
+        let stream_registry = SidecarStreamRegistry::new();
+        let fence = RealSidecarStreamFence::new(
+            Arc::clone(&setup.library),
+            device.id,
+            stream_registry.clone(),
+        );
+        let mut coordinator = ElasticVmmCoordinator::new(setup.config, vmm_pool, slab_map, fence);
+        coordinator.set_streams(primary_fence_streams, zero_scrub_stream.raw);
+        if test_hooks.unmapped_lent_trap {
+            coordinator.set_flags(ElasticVmmFlags::TEST_UNMAPPED_LENT_TRAP);
+        }
+
+        let (wake_tx, wake_rx) = sidecar_wake_channel();
+        let pending_plans = take_elastic_sidecar_plans();
+
+        let state = Self {
+            config: setup.config,
+            device_id: device.id,
+            family: family.to_string(),
+            _zero_scrub_stream: zero_scrub_stream,
+            coordinator: Rc::new(RefCell::new(coordinator)),
+            wake_rx: RefCell::new(wake_rx),
+            wake_tx,
+            stream_registry,
+            pending_plans: RefCell::new(pending_plans),
+            sidecars: RefCell::new(Vec::new()),
+            last_activity_seq: RefCell::new(BTreeMap::new()),
+            telemetry_guards: RefCell::new(Vec::new()),
+            test_hooks,
+            stray_read_injected: Cell::new(false),
+            last_published_checks: Cell::new(0),
+            shut_down: Cell::new(false),
+            counters: RefCell::new(ElasticCounters::default()),
+        };
+        state.publish_stats();
+        Ok((state, kv_buffers))
+    }
+
+    /// Reserve invariant `sidecar_va` slots, spawn independent-thread elastic sidecars, and
+    /// register their Cold memory accounting. Called AFTER Qwen4 finishes all device allocations
+    /// and decode-graph prewarm so sidecar `DeviceCache` attach baselines start at 0 B.
+    pub fn spawn_sidecars(&self) -> Result<()> {
+        let plans = std::mem::take(&mut *self.pending_plans.borrow_mut());
+        if plans.is_empty() {
+            return Ok(());
+        }
+        let mut coord = self.coordinator.borrow_mut();
+        let mut sidecars = self.sidecars.borrow_mut();
+        let mut guards = self.telemetry_guards.borrow_mut();
+        let mut seqs = self.last_activity_seq.borrow_mut();
+        for plan in plans {
+            ensure!(
+                plan.device == self.device_id,
+                "elastic sidecar {} targets logical device {}, but Qwen4 elastic VMM pool lives on device {}",
+                plan.sidecar_id,
+                plan.device,
+                self.device_id
+            );
+            let slot_id = plan.slot_id;
+            let (launch_gate, sidecar_va) = coord.register_sidecar_with_va(plan.spec)?;
+            let active_requests = Arc::new(AtomicUsize::new(0));
+            let activity_seq = Arc::new(AtomicU64::new(0));
+            let handle = (plan.spawn)(ElasticSidecarBinding {
+                slot_id,
+                sidecar_va,
+                launch_gate,
+                wake_tx: self.wake_tx.clone(),
+                config: self.config,
+                active_requests: Arc::clone(&active_requests),
+                activity_seq: Arc::clone(&activity_seq),
+                stream_registry: self.stream_registry.clone(),
+            })?;
+            let accounting = coord.sidecar_accounting(slot_id)?;
+            let guard = record_sidecar_owners(accounting)?;
+            guards.push((slot_id, guard));
+            seqs.insert(slot_id, 0);
+            sidecars.push(handle);
+        }
+        drop(seqs);
+        drop(guards);
+        drop(sidecars);
+        drop(coord);
+        self.publish_stats();
+        Ok(())
+    }
+
+    /// Return a `'static` `Box<dyn SlabReclaimer>` handle sharing this coordinator with `PrefixCache`.
+    pub fn reclaimer_box(&self) -> Box<dyn SlabReclaimer> {
+        Box::new(Rc::clone(&self.coordinator))
+    }
+
+    /// Wakeup `Notify` polled inside the primary scheduler's idle `tokio::select!` loop.
+    pub fn wakeup_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.wake_rx.borrow().wakeup_notify()
+    }
+
+    pub fn idle_poll_interval(&self) -> Duration {
+        if self.config.idle_evict_ms == 0 {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_millis((self.config.idle_evict_ms / 4).clamp(250, 2_000))
+        }
+    }
+
+    /// Sidecar HTTP/API entries to mount on the primary server (`install_process_sidecars`).
+    pub fn sidecar_entries(&self) -> Vec<cuteafd_api::sidecar::SidecarEntry> {
+        self.sidecars
+            .borrow()
+            .iter()
+            .map(|h| h.entry.clone())
+            .collect()
+    }
+
+    /// Validate live page tables before any Qwen4 decode/prefill GPU launch (`claude #4676 B4`).
+    /// Returns `Ok(Some((patched_pages, patched_pools)))` ONLY in the test-only
+    /// `CUTEAFD_ELASTIC_VMM_TEST_STRAY_READ_MODE=gpu_read` negative test mode.
+    pub fn check_launch_page_tables(
+        &self,
+        page_table: &[i32],
+        pool_table: &[i32],
+        is_decode: bool,
+    ) -> Result<Option<(Vec<i32>, Vec<i32>)>> {
+        let coord = self.coordinator.borrow();
+        let slab_map = coord.slab_map();
+
+        // Optional test-only deliberate stray-read negative test (proves harness catches real reads).
+        if let Some(mode) = self.test_hooks.stray_read_mode {
+            if !self.stray_read_injected.get() {
+                // Pick an INTERIOR lent unit (never a border unit whose page 0 still sits in a
+                // mapped neighbor slab) so all 4 record pages lie strictly inside an unmapped slab.
+                let total = slab_map.total_pages();
+                let interior_lent_unit = (1..total.saturating_sub(1))
+                    .find(|&u| {
+                        slab_map.withheld_groups_for_page(u - 1) > 0
+                            && slab_map.withheld_groups_for_page(u) > 0
+                            && slab_map.withheld_groups_for_page(u + 1) > 0
+                    })
+                    .or_else(|| {
+                        (0..total)
+                            .rev()
+                            .find(|&u| slab_map.withheld_groups_for_page(u) > 0)
+                    });
+                if let Some(lent_unit) = interior_lent_unit {
+                    match mode {
+                        StrayReadTestMode::AssertCheck => {
+                            self.stray_read_injected.set(true);
+                            let bad_page = (lent_unit * UNIT_PAGES) as i32;
+                            let mut bad_pages = page_table.to_vec();
+                            if bad_pages.is_empty() {
+                                bad_pages.push(bad_page);
+                            } else {
+                                bad_pages[0] = bad_page;
+                            }
+                            let res = assert_no_lent_pages_in_tables(slab_map, &bad_pages, pool_table);
+                            if res.is_err() {
+                                self.counters.borrow_mut().page_table_violations += 1;
+                                drop(coord);
+                                self.publish_stats();
+                            }
+                            return res.map(|()| None);
+                        }
+                        StrayReadTestMode::GpuRead => {
+                            // Inject on decode (when sparse_gqa reads `page_table` directly from GPU)
+                            // overwriting every valid page entry with an interior unmapped lent page.
+                            if is_decode && !page_table.is_empty() {
+                                self.stray_read_injected.set(true);
+                                let bad_page = (lent_unit * UNIT_PAGES) as i32;
+                                let mut patched_pages = page_table.to_vec();
+                                for p in &mut patched_pages {
+                                    if *p >= 0 {
+                                        *p = bad_page;
+                                    }
+                                }
+                                let mut patched_pools = pool_table.to_vec();
+                                for q in &mut patched_pools {
+                                    if *q >= 0 {
+                                        *q = lent_unit as i32;
+                                    }
+                                }
+                                tracing::warn!(
+                                    lent_unit,
+                                    bad_page,
+                                    "TEST-ONLY stray-read negative test injected interior unmapped lent page into decode GPU page table"
+                                );
+                                return Ok(Some((patched_pages, patched_pools)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.test_hooks.assert_page_table {
+            match assert_no_lent_pages_in_tables(slab_map, page_table, pool_table) {
+                Ok(()) => {
+                    self.counters.borrow_mut().page_table_checks_passed += 1;
+                }
+                Err(err) => {
+                    self.counters.borrow_mut().page_table_violations += 1;
+                    drop(coord);
+                    self.publish_stats();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn sync_all_primary_streams(
+        cache: &mut PrefixCache<HostCopyEngine<'_>, super::prefix::Frontier>,
+        family: &super::prefix::Qwen4Prefix<'_, '_>,
+    ) -> Result<()> {
+        family
+            .drain()
+            .map_err(|e| anyhow::anyhow!("Qwen4 elastic VMM primary PrefixCopies drain failed: {e}"))?;
+        if let Some(host) = cache.host_engine_mut() {
+            host.synchronize(crate::shared::prefix::cuda_copy::Stream::Store)?;
+            host.synchronize(crate::shared::prefix::cuda_copy::Stream::Restore)?;
+        }
+        Ok(())
+    }
+
+    fn sync_sidecar_accounting_and_stats(&self) {
+        let coord = self.coordinator.borrow();
+        let guards = self.telemetry_guards.borrow();
+        for (slot_id, guard) in guards.iter() {
+            if let Ok(accounting) = coord.sidecar_accounting(*slot_id) {
+                if let Err(err) = update_sidecar_owners(guard, accounting) {
+                    tracing::error!(slot_id, %err, "failed to update live elastic sidecar accounting");
+                }
+            }
+        }
+        drop(guards);
+        drop(coord);
+        self.publish_stats();
+    }
+
+    /// Poll `SidecarWakeChannel` + idle evictions on the primary scheduler thread.
+    /// Called strictly between complete primary step submissions AND inside the idle receive loop.
+    pub fn poll_events(
+        &self,
+        cache: &mut PrefixCache<HostCopyEngine<'_>, super::prefix::Frontier>,
+        family: &super::prefix::Qwen4Prefix<'_, '_>,
+    ) -> Result<()> {
+        if self.shut_down.get() {
+            return Ok(());
+        }
+        let now = Instant::now();
+
+        // Sync live sidecar active request counts & fast-request activity sequences into coordinator.
+        {
+            let sidecars = self.sidecars.borrow();
+            let mut seqs = self.last_activity_seq.borrow_mut();
+            let mut coord = self.coordinator.borrow_mut();
+            for handle in sidecars.iter() {
+                let seq = handle.activity_seq.load(Ordering::Acquire);
+                let prev_seq = seqs.get(&handle.slot_id).copied().unwrap_or(0);
+                if seq != prev_seq {
+                    seqs.insert(handle.slot_id, seq);
+                    let _ = coord.note_activity(handle.slot_id, now);
+                }
+                let active = handle.active_requests.load(Ordering::Acquire);
+                let _ = coord.set_active_requests(handle.slot_id, active, now);
+            }
+        }
+
+        let events = self.wake_rx.borrow_mut().try_drain();
+        let mut changed = false;
+
+        for event in events {
+            match event {
+                SidecarWakeEvent::WakeRequest { slot_id, reply } => {
+                    changed = true;
+                    // Complete primary stream fence BEFORE lending slabs:
+                    // (a) PrefixCopies::drain() (compute + prefix copy streams),
+                    // (b) HostCopyEngine::synchronize(Store | Restore).
+                    if cache.has_pending_captures() {
+                        let _ = reply.send(Err(SidecarWakeError::Preempted { slot_id }));
+                        continue;
+                    }
+                    if let Err(err) = Self::sync_all_primary_streams(cache, family) {
+                        tracing::error!(slot_id, %err, "primary stream fence failed before elastic lend");
+                        self.counters.borrow_mut().faults_total += 1;
+                        let _ = reply.send(Err(SidecarWakeError::Faulted {
+                            slot_id,
+                            reason: err.to_string(),
+                        }));
+                        continue;
+                    }
+                    let min_retained_pages = ((cache.pool().capacity() as f64)
+                        * self.config.prefix_floor)
+                        .ceil() as usize;
+                    let wake_result = loop {
+                        let attempt = cache.with_pool_and_reclaimer(|pool, _| {
+                            self.coordinator.borrow_mut().begin_wake(slot_id, pool, now)
+                        });
+                        match attempt {
+                            Ok(gen) => {
+                                self.counters.borrow_mut().wakes_total += 1;
+                                break Ok(gen);
+                            }
+                            Err(CoordinatorError::Wake(SidecarWakeError::InsufficientRoom {
+                                ..
+                            })) => {
+                                // Evict cold prefix entries above SIDECAR_PREFIX_FLOOR to free
+                                // contiguous 16 MiB slab groups for the waking sidecar.
+                                match cache
+                                    .evict_one_cold_prefix_for_elastic(family, min_retained_pages)
+                                {
+                                    Ok(true) => {
+                                        self.counters.borrow_mut().cold_prefix_evictions_for_wake +=
+                                            1;
+                                        if let Err(err) = Self::sync_all_primary_streams(cache, family)
+                                        {
+                                            break Err(SidecarWakeError::Faulted {
+                                                slot_id,
+                                                reason: err.to_string(),
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                    Ok(false) => {
+                                        break Err(SidecarWakeError::InsufficientRoom { slot_id });
+                                    }
+                                    Err(err) => {
+                                        break Err(SidecarWakeError::Faulted {
+                                            slot_id,
+                                            reason: err.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                            Err(CoordinatorError::PrimaryFailStop(msg)) => {
+                                self.counters.borrow_mut().faults_total += 1;
+                                let _ = reply.send(Err(SidecarWakeError::Faulted {
+                                    slot_id,
+                                    reason: msg.clone(),
+                                }));
+                                self.sync_sidecar_accounting_and_stats();
+                                bail!("FATAL elastic VMM primary fail-stop: {msg}");
+                            }
+                            Err(CoordinatorError::Wake(wake_err)) => {
+                                if matches!(wake_err, SidecarWakeError::Faulted { .. }) {
+                                    self.counters.borrow_mut().faults_total += 1;
+                                }
+                                break Err(wake_err);
+                            }
+                            Err(err) => {
+                                self.counters.borrow_mut().faults_total += 1;
+                                break Err(SidecarWakeError::Faulted {
+                                    slot_id,
+                                    reason: err.to_string(),
+                                });
+                            }
+                        }
+                    };
+                    let _ = reply.send(wake_result);
+                }
+                SidecarWakeEvent::UploadComplete {
+                    slot_id,
+                    generation,
+                    outcome,
+                } => {
+                    changed = true;
+                    let res = cache.with_pool_and_reclaimer(|pool, _| {
+                        self.coordinator
+                            .borrow_mut()
+                            .complete_wake(slot_id, generation, outcome, pool, now)
+                    });
+                    match res {
+                        Ok(WakeCompletionDisposition::PromotedResident { generation }) => {
+                            tracing::info!(slot_id, generation, "elastic sidecar promoted Resident");
+                        }
+                        Ok(WakeCompletionDisposition::StaleIgnored { expected, got }) => {
+                            tracing::debug!(
+                                slot_id,
+                                expected,
+                                got,
+                                "ignored stale elastic sidecar UploadComplete"
+                            );
+                        }
+                        Ok(WakeCompletionDisposition::UploadFailedReclaimed { reason }) => {
+                            self.counters.borrow_mut().evicts_total += 1;
+                            tracing::warn!(
+                                slot_id,
+                                %reason,
+                                "elastic sidecar wake upload failed; slabs cleanly reclaimed"
+                            );
+                        }
+                        Ok(WakeCompletionDisposition::UploadFailedQuarantined { reason }) => {
+                            self.counters.borrow_mut().faults_total += 1;
+                            tracing::error!(
+                                slot_id,
+                                %reason,
+                                "elastic sidecar wake upload cleanup faulted; slabs quarantined"
+                            );
+                        }
+                        Err(CoordinatorError::PrimaryFailStop(msg)) => {
+                            self.counters.borrow_mut().faults_total += 1;
+                            self.sync_sidecar_accounting_and_stats();
+                            bail!("FATAL elastic VMM primary fail-stop: {msg}");
+                        }
+                        Err(err) => {
+                            tracing::error!(slot_id, %err, "elastic sidecar complete_wake error");
+                        }
+                    }
+                }
+                SidecarWakeEvent::IdleEvictTick { now: tick_now } => {
+                    let outcomes = cache.with_pool_and_reclaimer(|pool, _| {
+                        self.coordinator.borrow_mut().poll_idle_evicts(pool, tick_now)
+                    });
+                    match outcomes {
+                        Ok(list) => {
+                            for (_, outcome) in list {
+                                if matches!(
+                                    outcome,
+                                    EvictOutcome::Reclaimed { .. }
+                                        | EvictOutcome::FaultedAndQuarantined { .. }
+                                ) {
+                                    changed = true;
+                                    self.counters.borrow_mut().evicts_total += 1;
+                                }
+                            }
+                        }
+                        Err(CoordinatorError::PrimaryFailStop(msg)) => {
+                            self.counters.borrow_mut().faults_total += 1;
+                            self.sync_sidecar_accounting_and_stats();
+                            bail!("FATAL elastic VMM primary fail-stop: {msg}");
+                        }
+                        Err(err) => {
+                            tracing::error!(%err, "elastic VMM idle evict error");
+                        }
+                    }
+                }
+                SidecarWakeEvent::Shutdown { reply } => {
+                    let _ = self.shutdown(cache, family);
+                    let _ = reply.send(());
+                    return Ok(());
+                }
+            }
+        }
+
+        // Also opportunistically check idle evictions on every poll cycle.
+        let idle_res = cache.with_pool_and_reclaimer(|pool, _| {
+            self.coordinator.borrow_mut().poll_idle_evicts(pool, now)
+        });
+        match idle_res {
+            Ok(list) => {
+                for (_, outcome) in list {
+                    if matches!(
+                        outcome,
+                        EvictOutcome::Reclaimed { .. } | EvictOutcome::FaultedAndQuarantined { .. }
+                    ) {
+                        changed = true;
+                        self.counters.borrow_mut().evicts_total += 1;
+                    }
+                }
+            }
+            Err(CoordinatorError::PrimaryFailStop(msg)) => {
+                self.counters.borrow_mut().faults_total += 1;
+                self.sync_sidecar_accounting_and_stats();
+                bail!("FATAL elastic VMM primary fail-stop: {msg}");
+            }
+            Err(err) => {
+                tracing::error!(%err, "elastic VMM poll_idle_evicts error");
+            }
+        }
+
+        let checks_now = self.counters.borrow().page_table_checks_passed;
+        if checks_now != self.last_published_checks.get() {
+            self.last_published_checks.set(checks_now);
+            changed = true;
+        }
+
+        if changed || self.coordinator.borrow().is_primary_fail_stopped() {
+            self.sync_sidecar_accounting_and_stats();
+        }
+        if self.coordinator.borrow().is_primary_fail_stopped() {
+            bail!("FATAL elastic VMM primary engine fail-stopped on KV VA hole invariant");
+        }
+        Ok(())
+    }
+
+    /// Execute deterministic 5-step bounded shutdown (`claude #4676 I9`, `#4679`).
+    pub fn shutdown(
+        &self,
+        cache: &mut PrefixCache<HostCopyEngine<'_>, super::prefix::Frontier>,
+        family: &super::prefix::Qwen4Prefix<'_, '_>,
+    ) -> Result<()> {
+        if self.shut_down.replace(true) {
+            return Ok(());
+        }
+        cache.set_reclaimer(None);
+        let handles = std::mem::take(&mut *self.sidecars.borrow_mut());
+        let threads: Vec<_> = handles.into_iter().map(|h| h.thread).collect();
+        let report = cache.with_pool_and_reclaimer(|pool, _| {
+            let mut coord = self.coordinator.borrow_mut();
+            deterministic_bounded_shutdown(
+                &mut coord,
+                pool,
+                threads,
+                Duration::from_millis(250),
+                Duration::from_secs(5),
+                || {
+                    family
+                        .drain()
+                        .map_err(|e| format!("primary PrefixCopies drain failed: {e}"))
+                },
+            )
+        });
+        for slot_id in &report.joined_sidecars {
+            self.stream_registry.clear_slot(*slot_id);
+        }
+        self.telemetry_guards.borrow_mut().clear();
+        publish_elastic_vmm_stats(None);
+        tracing::info!(
+            joined = ?report.joined_sidecars,
+            unjoined = ?report.unjoined_sidecars,
+            reclaimed = ?report.reclaimed_sidecars,
+            quarantined_slabs = report.quarantined_slabs,
+            pool_destroyed = report.pool_destroyed,
+            primary_fail_stopped = report.primary_fail_stopped,
+            elapsed_ms = report.elapsed.as_millis() as u64,
+            "Qwen4 elastic VMM deterministic bounded shutdown complete"
+        );
+        Ok(())
+    }
+
+    /// Publish live `/v1/stats["elastic_vmm"]` telemetry snapshot.
+    pub fn publish_stats(&self) {
+        let coord = self.coordinator.borrow();
+        let slab_map = coord.slab_map();
+        let counters = self.counters.borrow();
+        let mut slots = Vec::new();
+        for slot_id in coord.slot_ids() {
+            let state_label = match coord.sidecar_state(slot_id) {
+                Some(SidecarSlotState::Cold) => "cold",
+                Some(SidecarSlotState::Waking { .. }) => "waking",
+                Some(SidecarSlotState::Resident { .. }) => "resident",
+                Some(SidecarSlotState::Quiescing { .. }) => "quiescing",
+                Some(SidecarSlotState::Evicting { .. }) => "evicting",
+                Some(SidecarSlotState::Faulted { .. }) => "faulted",
+                None => "unknown",
+            };
+            let active_requests = match coord.sidecar_state(slot_id) {
+                Some(SidecarSlotState::Resident { active_requests, .. }) => *active_requests,
+                _ => 0,
+            };
+            let accounting = coord.sidecar_accounting(slot_id).ok();
+            slots.push(json!({
+                "slot_id": slot_id,
+                "sidecar_id": coord.sidecar_spec(slot_id).map(|s| s.sidecar_id.as_str()).unwrap_or("unknown"),
+                "state": state_label,
+                "generation": coord.residency_generation(slot_id).unwrap_or(0),
+                "active_requests": active_requests,
+                "lent_bytes": slab_map.lent_bytes_for_sidecar(slot_id),
+                "accounting": accounting,
+            }));
+        }
+        let lent_pages = slab_map.lent_reclaimable_halves()[0];
+        let quarantined_pages = slab_map.quarantined_pages_halves()[0];
+        let total_kv = slab_map.total_physical_kv_bytes();
+        let quarantined_bytes = slab_map.quarantined_slab_bytes();
+        let total_lent_bytes: u64 = coord
+            .slot_ids()
+            .into_iter()
+            .map(|id| slab_map.lent_bytes_for_sidecar(id))
+            .sum();
+        let primary_active_kv_bytes = total_kv
+            .checked_sub(total_lent_bytes.saturating_add(quarantined_bytes));
+        publish_elastic_vmm_stats(Some(json!({
+            "enabled": true,
+            "family": self.family,
+            "device": self.device_id,
+            "slab_bytes": slab_map.slab_bytes(),
+            "planes": slab_map.planes(),
+            "slabs_per_plane": slab_map.slabs_per_plane(),
+            "total_physical_kv_bytes": total_kv,
+            "primary_active_kv_bytes": primary_active_kv_bytes,
+            "lent_bytes": total_lent_bytes,
+            "quarantined_bytes": quarantined_bytes,
+            "lent_reclaimable_pages": lent_pages,
+            "quarantined_pages": quarantined_pages,
+            "primary_fail_stopped": coord.is_primary_fail_stopped(),
+            "assert_page_table": self.test_hooks.assert_page_table,
+            "config": self.config,
+            "counters": {
+                "wakes_total": counters.wakes_total,
+                "evicts_total": counters.evicts_total,
+                "preempts_total": counters.preempts_total,
+                "timeouts_total": counters.timeouts_total,
+                "faults_total": counters.faults_total,
+                "cold_prefix_evictions_for_wake": counters.cold_prefix_evictions_for_wake,
+                "page_table_checks_passed": counters.page_table_checks_passed,
+                "page_table_violations": counters.page_table_violations,
+            },
+            "host_mirrors": crate::shared::memory_report::reconcile::sidecar_host_mirrors_snapshot(),
+            "slots": slots,
+        })));
+    }
+}
+
+impl Drop for Qwen4ElasticVmmState<'_> {
+    fn drop(&mut self) {
+        if self.shut_down.replace(true) {
+            return;
+        }
+        // Fallback bounded teardown when engine drops outside normal scheduler exit.
+        let _ = self.wake_tx.request_shutdown();
+        let handles = std::mem::take(&mut *self.sidecars.borrow_mut());
+        let threads: Vec<_> = handles.into_iter().map(|h| h.thread).collect();
+        let mut dummy_pool = cuteafd_engine::prefix::RefPagePool::new(
+            self.coordinator.borrow().slab_map().total_pages(),
+            super::engine::UNIT_ROWS,
+        );
+        let mut coord = self.coordinator.borrow_mut();
+        let report = deterministic_bounded_shutdown(
+            &mut coord,
+            &mut dummy_pool,
+            threads,
+            Duration::from_millis(250),
+            Duration::from_secs(5),
+            || Ok(()),
+        );
+        for slot_id in &report.joined_sidecars {
+            self.stream_registry.clear_slot(*slot_id);
+        }
+        self.telemetry_guards.borrow_mut().clear();
+        publish_elastic_vmm_stats(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_elastic_plane_geometry_keeps_total_within_admitted_kv_budget() -> Result<()> {
+        let slab = 16usize << 20;
+        let kv_page_bytes = 64 * 1040; // FP8 Qwen4 record page = 66,560 B
+        let n_planes = 10;
+        let pages = 20_480; // 5,120 units * 4 = 20,480 pages (~1.3 GiB/plane -> ~13 GiB total)
+        let geom = align_elastic_plane_geometry(pages, kv_page_bytes, n_planes, slab, 0)?;
+        assert_eq!(geom.plane_bytes % slab, 0);
+        assert!(geom.slabs_per_plane >= 2);
+        assert_eq!(geom.effective_pages, geom.effective_pool_pages * UNIT_PAGES);
+        assert!(geom.effective_pool_pages * geom.unit_record_bytes <= geom.plane_bytes);
+        // Total physical VMM bytes (planes + 16 MiB dummy) must never exceed admitted raw records!
+        let total_vmm = n_planes * geom.plane_bytes + slab;
+        let total_admitted = n_planes * pages * kv_page_bytes;
+        assert!(
+            total_vmm <= total_admitted,
+            "total_vmm ({total_vmm}) exceeded admitted ({total_admitted})"
+        );
+        // Reserving extra static sidecar + EAGER BLAS headroom leaves >= that much room inside total_admitted.
+        let extra = (122usize << 20) + (244usize << 20);
+        let geom_extra = align_elastic_plane_geometry(pages, kv_page_bytes, n_planes, slab, extra)?;
+        assert!(n_planes * geom_extra.plane_bytes + slab + extra <= total_admitted);
+        // Tiny budget yielding < 2 slabs/plane fails closed (slab 0 pinned).
+        assert!(align_elastic_plane_geometry(64, kv_page_bytes, n_planes, slab, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn page_table_assertion_accepts_live_and_slab0_and_catches_lent_or_quarantined_units() -> Result<()> {
+        let slab = 16usize << 20;
+        let unit_bytes = UNIT_PAGES * 64 * 1040; // 266,240 B/unit (63.01 units/slab -> border page 63!)
+        let slabs_per_plane = 4;
+        let plane_bytes = slabs_per_plane * slab;
+        let total_pages = plane_bytes / unit_bytes;
+        let mut map = SlabMap::new(&[unit_bytes; 2], &[plane_bytes; 2], slab, total_pages, 0)?;
+        let mut pool = cuteafd_engine::prefix::RefPagePool::new(total_pages, super::super::engine::UNIT_ROWS);
+
+        // Before lending: slab 0 (unit 0 / padded 0) and high units pass cleanly.
+        assert_no_lent_pages_in_tables(&map, &[0, 4, 8, (total_pages - 1) as i32 * 4], &[0, 1, 2])?;
+
+        // Lend slab group 3 (highest group) to slot 0.
+        let lent_pages_range = map.pages_in_group(3);
+        let lent_unit = lent_pages_range.start;
+        map.commit_lend(0, &[(0, 3), (1, 3)], &mut pool)?;
+
+        // Slab 0 padded entries (page 0, unit 0) MUST still pass!
+        assert_no_lent_pages_in_tables(&map, &[0, 0, 4, -1], &[0, 1])?;
+
+        // Any live page_table entry pointing into lent_unit MUST fail loudly!
+        let bad_page = (lent_unit * UNIT_PAGES) as i32;
+        let err = assert_no_lent_pages_in_tables(&map, &[0, bad_page], &[0]).unwrap_err();
+        assert!(err.to_string().contains("ELASTIC_VMM_PAGE_TABLE_VIOLATION"), "{err}");
+
+        // Any live pool_table entry pointing into lent_unit MUST fail loudly!
+        let err = assert_no_lent_pages_in_tables(&map, &[0, 4], &[0, lent_unit as i32]).unwrap_err();
+        assert!(err.to_string().contains("ELASTIC_VMM_PAGE_TABLE_VIOLATION"), "{err}");
+
+        // Reclaim slab group 3 -> lent_unit passes again!
+        map.commit_reclaim(0, &[(0, 3), (1, 3)], &mut pool)?;
+        assert_no_lent_pages_in_tables(&map, &[0, bad_page], &[0, lent_unit as i32])?;
+
+        // Quarantine slab group 2 -> its units MUST fail permanently!
+        let q_unit = map.pages_in_group(2).start;
+        map.quarantine_slabs(&[(0, 2)], &mut pool)?;
+        let err = assert_no_lent_pages_in_tables(&map, &[(q_unit * UNIT_PAGES) as i32], &[0]).unwrap_err();
+        assert!(err.to_string().contains("ELASTIC_VMM_PAGE_TABLE_VIOLATION"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn elastic_test_hooks_default_clean_and_verify_stray_read_modes() -> Result<()> {
+        let default_hooks = ElasticTestHooks::from_env()?;
+        assert!(!default_hooks.unmapped_lent_trap);
+        assert!(default_hooks.dummy_fill.is_none());
+        assert!(default_hooks.stray_read_mode.is_none());
+        assert_eq!(default_hooks.assert_page_table, cfg!(debug_assertions));
+        // Ensure `ELASTIC_VMM=off` default config disables elastic VMM completely.
+        assert!(!ElasticVmmConfig::default().enabled);
+        Ok(())
+    }
+}
