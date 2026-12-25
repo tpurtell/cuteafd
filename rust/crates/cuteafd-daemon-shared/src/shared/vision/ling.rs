@@ -59,36 +59,81 @@ impl TowerSpec {
     }
 }
 
-/// A single owner turn covers every grid, including an unpaired tail.
+/// Each grid gets its own owner turn, including an unpaired tail.
 /// Move the decoded buffer into the queue without a second THWC copy.
 pub(super) struct ClipJob {
-    rgb: Vec<u8>,
+    rgb: Arc<Vec<u8>>,
     frames_hw: [usize; 3],
     lut: Box<[f32; 768]>,
     pub(super) output: Vec<u16>,
 }
 
 impl ClipJob {
-    pub(super) fn encode(mut self, runtime: &mut VitRuntime) -> Result<Vec<u16>> {
-        runtime.native.encode_ling_video_into(
-            &self.rgb,
-            self.frames_hw,
-            &self.lut,
-            &mut self.output,
+    pub(super) fn encode(
+        mut self,
+        runtime: Option<&mut VitRuntime>,
+        cancelled: &AtomicBool,
+        elapsed: &AtomicU64,
+        reacquire: impl FnMut() -> bool,
+        healthy: &AtomicBool,
+    ) -> Result<Vec<u16>> {
+        let runtime = runtime
+            .ok_or_else(|| VisionError::Unsupported("vision encoder is not loaded".into()))?;
+        run_grids(
+            self.frames_hw[0],
+            cancelled,
+            elapsed,
+            healthy,
+            reacquire,
+            |grid| {
+                runtime.native.encode_ling_video_grid_into(
+                    &self.rgb,
+                    self.frames_hw,
+                    &self.lut,
+                    &mut self.output,
+                    grid,
+                )?;
+                Ok(())
+            },
         )?;
         Ok(self.output)
     }
+}
+
+fn run_grids(
+    frames: usize,
+    cancelled: &AtomicBool,
+    elapsed: &AtomicU64,
+    healthy: &AtomicBool,
+    mut reacquire: impl FnMut() -> bool,
+    mut encode: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    for grid in 0..frames.div_ceil(2) {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(VisionError::Cancelled);
+        }
+        if (grid != 0 && !reacquire()) || !healthy.load(Ordering::Acquire) {
+            return Err(VisionError::Unavailable);
+        }
+        encode_live(cancelled, elapsed, || encode(grid))?;
+    }
+    Ok(())
 }
 
 impl EncoderService {
     /// Unpadded RGB8 THWC, original frame count and H/W in 16px patches.
     pub fn submit_ling_clip(
         &self,
-        rgb: Vec<u8>,
+        rgb: Arc<Vec<u8>>,
         frames_hw: [usize; 3],
         lut: [f32; 768],
         output: Vec<u16>,
     ) -> Result<EncoderTicket> {
+        if !(1..=32).contains(&frames_hw[0]) {
+            return Err(VisionError::Unsupported(
+                "Ling V1 requires 1..=32 frames".into(),
+            ));
+        }
         self.submit_job(EncoderJob::LingClip(ClipJob {
             rgb,
             frames_hw,
@@ -98,10 +143,122 @@ impl EncoderService {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl EncoderService {
+    /// Keep the real bounded queue, but let CPU tests deliver saved projections
+    /// deterministically and observe queued cancellation without racing a thread.
+    pub fn clip_queue_for_test() -> (Self, impl Fn(Result<Vec<u16>>) -> (Arc<Vec<u8>>, bool)) {
+        let (queue, jobs) = mpsc::sync_channel::<Work>(2);
+        let (stop, stopped) = mpsc::channel();
+        let owner = thread::spawn(move || {
+            let _ = stopped.recv();
+        });
+        let service = Self {
+            queue: Some(queue),
+            owner: Some(Arc::new(push::OwnerThread::new(owner, stop))),
+            ledger: Default::default(),
+            audio_ledger: None,
+            audio_geometry: None,
+            healthy: Arc::new(AtomicBool::new(true)),
+            turn: None,
+            batch: false,
+        };
+        (service, move |result| {
+            let work = jobs.try_recv().expect("missing queued clip");
+            let EncoderJob::LingClip(job) = work.job else {
+                panic!("expected a clip")
+            };
+            let cancelled = work.cancelled.load(Ordering::Acquire);
+            if !cancelled {
+                work.reply.send(result).unwrap();
+            }
+            (job.rgb, cancelled)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+
+    #[test]
+    fn clip_yields_and_checks_cancellation_before_each_grid() {
+        let elapsed = AtomicU64::new(0);
+        let healthy = AtomicBool::new(true);
+        let cancelled = AtomicBool::new(false);
+        let mut calls = Vec::new();
+        let mut turns = 0;
+        let result = run_grids(
+            5,
+            &cancelled,
+            &elapsed,
+            &healthy,
+            || {
+                turns += 1;
+                cancelled.store(true, Ordering::Release);
+                true
+            },
+            |grid| {
+                calls.push(grid);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(VisionError::Cancelled)));
+        assert_eq!((turns, calls.as_slice()), (1, &[0][..]));
+        cancelled.store(false, Ordering::Release);
+        calls.clear();
+        let result = run_grids(
+            3,
+            &cancelled,
+            &elapsed,
+            &healthy,
+            || false,
+            |grid| {
+                calls.push(grid);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(VisionError::Unavailable)));
+        assert_eq!(calls, [0]);
+        calls.clear();
+        run_grids(
+            5,
+            &cancelled,
+            &elapsed,
+            &healthy,
+            || {
+                turns += 1;
+                true
+            },
+            |grid| {
+                calls.push(grid);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, [0, 1, 2]);
+        assert_eq!(turns, 3);
+    }
+
+    #[test]
+    fn clip_on_audio_only_owner_is_nonterminal() {
+        let job = ClipJob {
+            rgb: Arc::default(),
+            frames_hw: [1, 2, 2],
+            lut: Box::new([0.; 768]),
+            output: Vec::new(),
+        };
+        let result = job.encode(
+            None,
+            &AtomicBool::new(false),
+            &AtomicU64::new(0),
+            || unreachable!(),
+            &AtomicBool::new(true),
+        );
+        assert!(matches!(result, Err(VisionError::Unsupported(_))));
+        assert!(!terminal_encode_failure(&result));
+    }
 
     #[test]
     fn ling_processor_requires_official_still_image_contract() -> anyhow::Result<()> {

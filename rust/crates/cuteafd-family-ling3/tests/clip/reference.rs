@@ -114,7 +114,7 @@ pub(super) fn run_native(case: Case) -> Result<(Reference, EncodedClip)> {
         .submit_video(
             &service,
             &case.template,
-            case.rgb,
+            case.rgb.into(),
             r.frames_hw,
             &r.timestamps,
             r.tokens.len(),

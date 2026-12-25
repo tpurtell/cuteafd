@@ -783,7 +783,7 @@ fn encode_live<T>(cancelled: &AtomicBool, encode_ns: &AtomicU64, encode: impl Fn
     if cancelled.load(Ordering::Acquire) { return Err(VisionError::Cancelled); }
     let started = std::time::Instant::now();
     let result = encode();
-    encode_ns.store(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64, Ordering::Release);
+    encode_ns.fetch_add(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64, Ordering::Release);
     result.and_then(|output| if cancelled.load(Ordering::Acquire) { Err(VisionError::Cancelled) } else { Ok(output) })
 }
 
@@ -947,34 +947,38 @@ impl EncoderService {
                         let _ = work.reply.send(Err(VisionError::Cancelled));
                         continue;
                     }
-                    let turn = turn.as_deref().map(crate::shared::gpu_turn::GpuTurn::media);
+                    let acquire = || turn.as_deref().map(crate::shared::gpu_turn::GpuTurn::media);
+                    let mut guard = acquire();
                     // The native owners unwind before the turn if an encode fails or panics.
                     let (mut vision, mut audio) = (runtime.take(), audio_runtime.take());
                     let _panic_health = OwnerPanicHealth(&owner_health);
-                    let result = if turn.as_ref().is_some_and(|turn| turn.closed) {
+                    let result = if guard.as_ref().is_some_and(|turn| turn.closed) {
                         Err(VisionError::Unavailable)
                     } else {
-                        encode_live(&work.cancelled, &work.encode_ns, || match work.job {
-                            EncoderJob::Vision(mut job) => match vision.as_mut() {
+                        match work.job {
+                            EncoderJob::LingClip(job) => job.encode(vision.as_mut(), &work.cancelled, &work.encode_ns, || {
+                                // Only between drained grids. Keep the guard outside
+                                // both native owners for terminal errors and unwinding.
+                                drop(guard.take());
+                                guard = acquire();
+                                !guard.as_ref().is_some_and(|turn| turn.closed)
+                            }, &owner_health),
+                            EncoderJob::Vision(mut job) => encode_live(&work.cancelled, &work.encode_ns, || match vision.as_mut() {
                                 Some(runtime) => match job.pixels {
                                     Some(pixels) => runtime.native.encode_pixels_into(&job.rgb,job.grid,pixels,&job.lut,&mut job.output).map_err(VisionError::from),
                                     None => runtime.encode_into(&job.rgb,job.grid,&job.lut,&mut job.output),
                                 }.map(|()| job.output),
                                 None => Err(VisionError::Unsupported("vision encoder is not loaded".into())),
-                            },
-                            EncoderJob::LingClip(job) => match vision.as_mut() {
-                                Some(runtime) => job.encode(runtime),
-                                None => Err(VisionError::Unsupported("vision encoder is not loaded".into())),
-                            },
-                            EncoderJob::VisionBatch(jobs) => match vision.as_mut() {
+                            }),
+                            EncoderJob::VisionBatch(jobs) => encode_live(&work.cancelled, &work.encode_ns, || match vision.as_mut() {
                                 Some(runtime) => runtime.encode_batch(jobs),
                                 None => Err(VisionError::Unsupported("vision encoder is not loaded".into())),
-                            },
-                            EncoderJob::Audio(job) => match audio.as_mut() {
+                            }),
+                            EncoderJob::Audio(job) => encode_live(&work.cancelled, &work.encode_ns, || match audio.as_mut() {
                                 Some(runtime) => runtime.encode(job),
                                 None => Err(VisionError::Unsupported("audio encoder is not loaded".into())),
-                            },
-                        })
+                            }),
+                        }
                     };
                     if let Err(ref error) = result {
                         tracing::debug!(%error, "media job failed");

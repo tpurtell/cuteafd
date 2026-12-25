@@ -8,7 +8,7 @@ use std::time::Instant;
 /// Owned unpadded frames for StillProcessor::submit_video.
 pub struct SampledClip {
     sample: VideoSampling,
-    rgb: Vec<u8>,
+    rgb: std::sync::Arc<Vec<u8>>,
     hw: [usize; 2],
 }
 
@@ -66,25 +66,25 @@ impl SampledClip {
         })?;
         Ok(Self {
             sample,
-            rgb,
+            rgb: rgb.into(),
             hw: [h as usize, w as usize],
         })
     }
 
-    /// Transfer the decoded buffer directly to the shared encoder owner.
+    /// Share the decoded buffer so queue pressure can be retried without decoding again.
     pub fn submit(
-        self,
+        &self,
         processor: &super::StillProcessor,
         service: &super::EncoderService,
         template: &[u32],
         context: usize,
     ) -> Result<super::PendingClip> {
-        let shape = self.clip()?.frames_hw;
+        let frames_hw = self.clip()?.frames_hw;
         processor.submit_video(
             service,
             template,
-            self.rgb,
-            shape,
+            self.rgb.clone(),
+            frames_hw,
             &self.sample.timestamps,
             context,
         )
@@ -161,6 +161,18 @@ mod tests {
             assert_eq!(clip.frames_hw, [indices.len(), 192, 256]);
             assert_eq!(clip.timestamps, &[0., 0.5, 1., 1.5][..indices.len()]);
             assert_eq!(format!("{:x}", Sha256::digest(clip.rgb)), digest, "{name}");
+            if let Some(snapshot) = std::env::var_os("CUTEAFD_LING_VISION_SNAPSHOT") {
+                let root = Path::new(&snapshot);
+                let revision = root.file_name().unwrap().to_str().unwrap();
+                let (processor, _) = super::super::StillProcessor::load(root, revision, 120, 64)?;
+                let template = cuteafd_loader_io::cached_tokenizer(root)?
+                    .encode_ids("<|video_start|><|video_pad|><|video_end|>")?;
+                let (service, reply) = super::super::EncoderService::clip_queue_for_test();
+                let pending = sampled.submit(&processor, &service, &template, 256)?;
+                drop(pending);
+                let (queued, cancelled) = reply(Err(crate::shared::vision::VisionError::Cancelled));
+                assert!(cancelled && std::sync::Arc::ptr_eq(&queued, &sampled.rgb));
+            }
             limits.decoded_bytes = extent - 1;
             let refused = SampledClip::decode(bytes, &limits, deadline)
                 .err()

@@ -33,7 +33,7 @@ fn vendor_clip_contract() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires one reserved SM120, paired vision library, official snapshot and vendor clip"]
+#[ignore = "requires one reserved SM120, full native runtime with paired vision and d72 attention, official snapshot and vendor clip"]
 fn paired_clip_matches_vendor() -> Result<()> {
     let case = Case::load(None)?;
     ensure!(
