@@ -117,6 +117,23 @@ pub struct DeploymentSpec<'a> {
     pub report: &'a PlanReport,
 }
 
+/// Probe decode binaries only. Short prefill steps also use the decode ladder.
+/// The worker checks the separate prefill exports and workspace before mounting weights.
+fn fitq_spark_layouts(report: &PlanReport, ranks: usize) -> Result<Vec<String>> {
+    use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
+    let decode = report.exl3_decode.as_ref().map_or(Policy::Exact, |decision| decision.decode.routed);
+    let layouts = if decode == Policy::Int8 {
+        let rows = u64::from(report.decode_rows).max(report.prefill_unit_rows.unwrap_or_default());
+        RoutedPrograms::int8_decode_capacities(usize::try_from(rows)?)
+            .iter().copied().map(RoutedPrograms::int8_decode_export).collect::<Vec<_>>()
+    } else {
+        vec!["m1".to_owned()]
+    };
+    Ok((0..ranks).flat_map(|rank| layouts.iter().map(move |layout| {
+        format!("tp{ranks}-rank{rank}/{layout}")
+    })).collect())
+}
+
 impl<'a> DeploymentSpec<'a> {
     pub fn from_report(report: &'a PlanReport, options: &'a DeploymentOptions) -> Result<Self> {
         Self::build(report, options, None)
@@ -209,11 +226,7 @@ impl<'a> DeploymentSpec<'a> {
                             format!("native FITQ 2.0 Spark deployment requires an exl3-* package, got {package:?}")
                         })?;
                         let root = format!("exl3/exl3-{pkg_family}-{tiers}");
-                        // GLM-5.4's experts run in INT8 only: their packages have no 16-bit program, so no plain m1.
-                        let smallest = if pkg_family == "glm" { "m1-a8-decode" } else { "m1" };
-                        let layouts = (0..ranks)
-                            .map(|rank| format!("tp{ranks}-rank{rank}/{smallest}"))
-                            .collect();
+                        let layouts = fitq_spark_layouts(report, ranks)?;
                         spark_packages.insert(root, layouts);
                         continue;
                     }
@@ -392,6 +405,25 @@ mod tests {
             solved_spark_expert_layers: None,
             tp2_dflash: None,
         }
+    }
+
+    #[test]
+    fn fitq_spark_layouts_follow_the_routed_decision() -> Result<()> {
+        use cuteafd_loader_placement::plan::fitq_decode::{Decision, Request};
+        let mut report = minimal_report("nemochonk", 2);
+        let exact = ["tp2-rank0/m1", "tp2-rank1/m1"];
+        assert_eq!(fitq_spark_layouts(&report, 2)?, exact);
+        report.exl3_decode = Some(Decision { decode: Request::CORE_INT8.opt_in(), why_exact: None });
+        assert_eq!(fitq_spark_layouts(&report, 2)?, exact);
+        report.exl3_decode = Some(Decision { decode: Request::INT8.opt_in(), why_exact: None });
+        report.decode_rows = 1;
+        assert_eq!(fitq_spark_layouts(&report, 1)?, ["tp1-rank0/m1-a8-decode"]);
+        report.prefill_unit_rows = Some(256);
+        assert_eq!(fitq_spark_layouts(&report, 2)?, [
+            "tp2-rank0/m1-a8-decode", "tp2-rank0/m16-a8-decode", "tp2-rank0/m64-a8-decode",
+            "tp2-rank1/m1-a8-decode", "tp2-rank1/m16-a8-decode", "tp2-rank1/m64-a8-decode",
+        ]);
+        Ok(())
     }
 
     #[test]

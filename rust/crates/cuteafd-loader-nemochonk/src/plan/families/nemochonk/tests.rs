@@ -3182,7 +3182,7 @@ mod mc_mul1_tests {
                 Err(recipe::ServingRefusal::Exl3SparkReplies)
             );
         }
-        let executions = recipe::spark_executions_for(&flash_cfg, &backend, 64, 2752, 3).unwrap();
+        let executions = recipe::spark_executions_for(&flash_cfg, &backend, 64, 2752, 3, fitq_prefill::Policy::Exact).unwrap();
         let geometry = recipe::geometry(&flash_cfg);
         assert!(geometry.exl3_bf16_input());
         assert!(!cuteafd_loader_plan::plan::layout::spark_slots::exl3_has_segments(
@@ -3212,6 +3212,7 @@ mod mc_mul1_tests {
             .collect();
         let from_manifests = workspace::spark_exl3_workspace_from_manifests(
             &flash_cfg, &manifests, 3584, 2, false, &executions,
+            fitq_prefill::Policy::Exact,
         )
         .unwrap();
         assert_eq!(cat_ws, from_manifests);
@@ -3249,7 +3250,7 @@ mod mc_mul1_tests {
         assert_eq!(cat_ws, expected_exact);
 
         // 2. Offline pre-export fallback also skips segments and charges ONE BF16 input buffer + routes.
-        let offline = workspace::spark_exl3_workspace(&flash_cfg, 3584, &executions, &pair_backend()).unwrap();
+        let offline = workspace::spark_exl3_workspace(&flash_cfg, 3584, &executions, &pair_backend(), fitq_prefill::Policy::Exact).unwrap();
         assert_eq!(offline.pinned_bytes, expected_exact.pinned_bytes);
 
         // 3. BudgetedPlanInput with workspace_manifest uses the exact package owners in placement.
@@ -5044,6 +5045,7 @@ mod fitq2_native_tests {
                     64,
                     prefill_rows,
                     prefill_waves,
+                    fitq_decode.routed,
                 )?;
                 let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
                     unreachable!("FITQ 2.0 routed backend");
@@ -5055,6 +5057,8 @@ mod fitq2_native_tests {
                     sparks,
                     &executions,
                     opts.fitq_prefill,
+                    fitq_decode,
+                    None,
                     inv.a8_block,
                     Some(mpath),
                 )
@@ -5732,6 +5736,7 @@ mod fitq2_native_tests {
             64,
             2752,
             3,
+            fitq_prefill::Policy::Exact,
         )
         .unwrap();
         assert!(
@@ -5742,6 +5747,8 @@ mod fitq2_native_tests {
                 2,
                 &execs,
                 fitq_prefill::Request::Auto,
+                cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
+                None,
                 Some(A8Block::Default),
                 Some(&programs_stale),
             )
@@ -7865,6 +7872,7 @@ mod fitq2_native_tests {
             64,
             2752,
             3,
+            fitq_prefill::Policy::Exact,
         )
         .unwrap();
 
@@ -7960,6 +7968,8 @@ mod fitq2_native_tests {
                     2,
                     &executions,
                     fitq_prefill::Request::Auto,
+                    cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
+                    None,
                     Some(cat.a8_block),
                     Some(&bad_manifest),
                 )
@@ -8027,6 +8037,8 @@ mod fitq2_native_tests {
                     2,
                     &executions,
                     fitq_prefill::Request::Auto,
+                    cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
+                    None,
                     Some(cat.a8_block),
                     Some(&seg_manifest),
                 )
@@ -8576,8 +8588,8 @@ mod fitq2_native_tests {
         assert_eq!(m80.workspace, 776);
 
         // 2. Exact `#31631` live `ostrich.log` receipt (`1xRTX + 2 Sparks`, `m80 + m2752`, 3 waves).
-        let exec_live = recipe::spark_executions_for(&flash_cfg, &backend, 64, 2752, 3).unwrap();
-        let ws_live = workspace::spark_exl3_workspace(&flash_cfg, 3584, &exec_live, &pair_backend()).unwrap();
+        let exec_live = recipe::spark_executions_for(&flash_cfg, &backend, 64, 2752, 3, fitq_prefill::Policy::Exact).unwrap();
+        let ws_live = workspace::spark_exl3_workspace(&flash_cfg, 3584, &exec_live, &pair_backend(), fitq_prefill::Policy::Exact).unwrap();
         assert_eq!(
             (ws_live.device_bytes, ws_live.pinned_bytes),
             (542_408_928, 665_600),
@@ -8586,7 +8598,7 @@ mod fitq2_native_tests {
         // Verify decode (`20,705,964 B`) and prefill (`521,702,964 B`) owners separately via
         // `SparkExecutions::admit` (using m1+m16+m80 for decode=64 and m1..m2752 for prefill=2752).
         let decode_twice = SparkExecutions::admit(&[64], 64, 64, 1, &EXL3_CAPACITIES).unwrap();
-        let dec_twice_ws = workspace::spark_exl3_workspace(&flash_cfg, 3584, &decode_twice, &pair_backend()).unwrap();
+        let dec_twice_ws = workspace::spark_exl3_workspace(&flash_cfg, 3584, &decode_twice, &pair_backend(), fitq_prefill::Policy::Exact).unwrap();
         assert_eq!(dec_twice_ws.device_bytes, 2 * 20_705_964);
         assert_eq!(dec_twice_ws.pinned_bytes, 2 * 5_120);
         let prefill_only_device = ws_live.device_bytes - 20_705_964;
@@ -8631,7 +8643,7 @@ mod fitq2_native_tests {
                     )
                     .unwrap();
                     let offline =
-                        workspace::spark_exl3_workspace(cfg, width as u32, &exec, &pair_backend()).unwrap();
+                        workspace::spark_exl3_workspace(cfg, width as u32, &exec, &pair_backend(), fitq_prefill::Policy::Exact).unwrap();
                     let exact = workspace::spark_exl3_workspace_from_manifests(
                         cfg,
                         &manifests,
@@ -8639,6 +8651,7 @@ mod fitq2_native_tests {
                         world,
                         false,
                         &exec,
+                        fitq_prefill::Policy::Exact,
                     )
                     .unwrap();
                     assert_eq!(
@@ -8657,10 +8670,11 @@ mod fitq2_native_tests {
                                 decode_rows,
                                 unit_rows,
                                 waves,
+                                fitq_prefill::Policy::Exact,
                             )
                             .unwrap();
                             let offline =
-                                workspace::spark_exl3_workspace(cfg, width as u32, &exec, &pair_backend()).unwrap();
+                                workspace::spark_exl3_workspace(cfg, width as u32, &exec, &pair_backend(), fitq_prefill::Policy::Exact).unwrap();
                             let exact = workspace::spark_exl3_workspace_from_manifests(
                                 cfg,
                                 &manifests,
@@ -8668,6 +8682,7 @@ mod fitq2_native_tests {
                                 world,
                                 false,
                                 &exec,
+                                fitq_prefill::Policy::Exact,
                             )
                             .unwrap();
                             assert_eq!(
@@ -9029,8 +9044,7 @@ mod fitq2_native_tests {
         assert!(recipe::check_fitq2_decode(core_int8, snap, &paired_backend, false, false, None, None, 64, 0).is_err());
         assert!(recipe::check_fitq2_decode(core_int8, snap, &crate::families::nemochonk::weights::RoutedBackend::Mxfp4, false, false, None, None, 64, 0).is_err());
 
-        // Combined `int8` (`core:int8,rtx:int8`): accepted on paired FITQ 2.0 RTX-only (0 Sparks,
-        // DECODE_ROWS <= 64, non-fq5), and enforces every routed gate as well.
+        // Combined INT8 enforces the same row, block and tier requirements on both targets.
         assert_eq!(
             recipe::check_fitq2_decode(
                 full_int8, snap, &paired_backend, true, false, Some(&fitq_tiers), Some(A8Block::Default), 64, 0
@@ -9038,24 +9052,45 @@ mod fitq2_native_tests {
             .unwrap(),
             full_int8.opt_in()
         );
-        assert!(recipe::check_fitq2_decode(full_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 64, 1).is_err());
+        assert!(recipe::check_fitq2_decode(full_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 64, 1).is_ok());
         assert!(recipe::check_fitq2_decode(full_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 128, 0).is_err());
         assert!(recipe::check_fitq2_decode(full_int8, snap, &paired_backend, true, true, None, Some(A8Block::Default), 64, 0).is_err());
         assert!(recipe::check_fitq2_decode(full_int8, snap, &paired_backend, true, false, Some(SlotClass::L.menu()), Some(A8Block::Default), 64, 0).is_err());
         assert!(recipe::check_fitq2_decode(full_int8, snap, &fq5_backend, true, false, None, Some(A8Block::Default), 64, 0).is_err());
-        // Sparks (including a vision-only Spark), DECODE_ROWS > 64, slot packages (trunk OR MTP),
-        // fq5 trunk/MTP, incompatible a8_block, non-FITQ2 all refuse.
-        let spark_err = recipe::check_fitq2_decode(
-            rtx_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 64, 1,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            spark_err.contains("0 Sparks")
-                && spark_err.contains("vision-only")
-                && !spark_err.contains("run every layer on the RTX cards"),
-            "unexpected Spark refusal: {spark_err}"
-        );
+        for request in [rtx_int8, full_int8] {
+            let check = |backend, block, rows, mtp| recipe::check_fitq2_decode(
+                request, snap, backend, true, false, mtp, block, rows, 2,
+            );
+            let block = Some(A8Block::Block(128));
+            assert_eq!(check(&paired_backend, block, 64, Some(&fitq_tiers)).unwrap(), request.opt_in());
+            assert!(check(&paired_backend, block, 65, None).is_err());
+            let missing = check(&paired_backend, None, 64, None).unwrap_err();
+            assert!(missing.is::<fitq_decode::NoInt8>(), "{missing:#}");
+            assert!(missing.to_string().contains("activation block contract"), "{missing:#}");
+            // Some(Default) means the native manifest omits the field and uses K128.
+            assert_eq!(check(&paired_backend, Some(A8Block::Default), 64, None).unwrap(), request.opt_in());
+            assert!(check(&paired_backend, Some(A8Block::Block(64)), 64, None).is_err());
+            assert!(check(&fq5_backend, block, 64, None).is_err());
+            assert!(check(&paired_backend, block, 64, Some(&fq5_tiers)).is_err());
+            assert!(check(&paired_backend, block, 64, Some(SlotClass::L.menu())).is_err());
+        }
+        let ladder = |rows| recipe::spark_executions_for(
+            &flash_cfg, &paired_backend, 64, rows, 1, fitq_prefill::Policy::Int8,
+        ).unwrap();
+        // The installed-workspace probe must reject unsupported active draft
+        // experts even on a separated coordinator with no local Spark bank.
+        for (draft, why) in [(SlotClass::L.menu(), "slot-package"), (&fq5_tiers[..], "fq5")] {
+            let error = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
+                &flash_cfg, Exl3Codebook::FitqF32, &fitq_tiers, 2, &ladder(128),
+                fitq_prefill::Request::Auto, rtx_int8.opt_in(), Some(draft), Some(A8Block::Default), None,
+            ).unwrap_err();
+            assert!(error.to_string().contains(why), "{error:#}");
+        }
+        for (unit, cover) in [(64, 64), (65, 256), (128, 256), (2752, 2752)] {
+            let exec = ladder(unit);
+            assert_eq!(exec.decode[0].compiled_capacity, 64);
+            assert_eq!(exec.prefill.compiled_capacity, cover);
+        }
         assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, true, false, None, Some(A8Block::Default), 128, 0).is_err());
         assert!(recipe::check_fitq2_decode(rtx_int8, snap, &paired_backend, true, true, None, Some(A8Block::Default), 64, 0).is_err());
         // Paired trunk + slot MTP drafter must be refused even when caller passes is_slot_package=false.
@@ -9335,6 +9370,7 @@ mod fitq2_native_tests {
                 .plan(&make_plan_opts(rtx, 0, complete_manifest.clone(), rtx_int8))
                 .unwrap();
             assert!(plan_int8.executable(), "rtx={rtx} rtx:int8 hints={:?}", plan_int8.hints);
+            assert_eq!(plan_int8.exl3_decode.as_ref().unwrap().decode, rtx_int8);
             // Full plan() must also size the MTP scratch from m64-a8-decode (strictly < exact m80).
             let mtp_scratch = |plan: &cuteafd_loader_plan::plan::PlanReport| -> u64 {
                 plan.memory_layout

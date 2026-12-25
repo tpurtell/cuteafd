@@ -526,8 +526,8 @@ mod tests {
         // 4. Opt-in `EXL3_DECODE` (#1115 routed + #1148 stacked dense core):
         //    - `auto` remains `exact`.
         //    - `core:int8` accepted across 1x/2x RTX, Sparks (`--peers`), `DECODE_ROWS=128`, and slot MTP.
-        //    - `rtx:int8` and `int8` accepted on paired FITQ 2.0 RTX-only (`DECODE_ROWS<=64`, 0 Sparks),
-        //      and refuse Sparks, `DECODE_ROWS=128`, and slot MTP.
+        //    - `rtx:int8` and `int8` accepted on paired FITQ 2.0 with or without Sparks (`DECODE_ROWS<=64`),
+        //      and refuse `DECODE_ROWS=128` and slot MTP.
         let (res_auto, _) = checked(&parse_serve(flash_dir.path(), &[]), &flash_input, &flash_cfg).unwrap();
         assert_eq!(res_auto.fitq_decode.to_string(), "exact");
 
@@ -547,6 +547,8 @@ mod tests {
             ("core:int8 2x RTX", flash_dir.path(), &flash_input, &flash_cfg, &["--split-device", "1", "--exl3-decode", "core:int8"][..], "core:int8,rtx:exact"),
             ("core:int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "core:int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..], "core:int8,rtx:exact"),
             ("core:int8 DECODE_ROWS=128", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "core:int8", "--max-sequences", "32", "--decode-rows", "128"][..], "core:int8,rtx:exact"),
+            ("int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..], "int8"),
+            ("rtx:int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "rtx:int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..], "core:exact,rtx:int8"),
             ("int8 1x RTX paired", nano_dir.path(), &nano_input, &nano_cfg, &["--exl3-decode", "int8"][..], "int8"),
             ("int8 2x RTX paired", flash_dir.path(), &flash_input, &flash_cfg, &["--split-device", "1", "--exl3-decode", "int8"][..], "int8"),
         ] {
@@ -557,9 +559,7 @@ mod tests {
 
         for refused_args in [
             &["--exl3-decode", "rtx:int8", "--max-sequences", "32", "--decode-rows", "128"][..],
-            &["--exl3-decode", "rtx:int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..],
             &["--exl3-decode", "int8", "--max-sequences", "32", "--decode-rows", "128"][..],
-            &["--exl3-decode", "int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..],
         ] {
             let err = checked(
                 &parse_serve(flash_dir.path(), refused_args),

@@ -2,6 +2,7 @@
 //! step workspaces. Every allocation has one named owner charged once (`other_bytes == 0`).
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, ProjectionScratchLayout};
+use cuteafd_loader_placement::plan::fitq_decode;
 use std::collections::BTreeMap;
 
 use super::cache::{checked_align, product, GdpLayout, PAGE_ROWS};
@@ -1507,12 +1508,15 @@ pub fn spark_exl3_workspace_from_manifests(
     world: usize,
     compact: bool,
     executions: &cuteafd_core::SparkExecutions,
+    programs: impl Into<fitq_decode::RoutedPrograms>,
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    let programs = programs.into();
+    programs.check_spark_executions(executions)?;
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     executions
         .workspace_bytes(|extent| {
-            let capacities = policy.capacities(extent.capacity as usize)?;
+            let capacities = programs.capacities(policy, extent.capacity as usize)?;
             let selected = capacities
                 .iter()
                 .map(|&cap| {
@@ -1659,6 +1663,8 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     sparks: usize,
     executions: &cuteafd_core::SparkExecutions,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    decode: fitq_decode::Decode,
+    active_mtp_tiers: Option<&[usize]>,
     a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
     manifest: Option<&std::path::Path>,
 ) -> Result<Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>> {
@@ -1669,6 +1675,16 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     let policy = crate::placement::families::nemochonk::check_fitq2_prefill(
         requested, &routed, a8_block,
     )?;
+    let programs = fitq_decode::RoutedPrograms { prefill: policy, decode: decode.routed, c6_decode: false };
+    programs.check_spark_executions(executions)?;
+    if decode.routed == fitq_decode::Policy::Int8 {
+        crate::placement::families::nemochonk::check_fitq2_decode(
+            decode.into(), std::path::Path::new("nemochonk"), &routed,
+            codebook == cuteafd_loader_io::Exl3Codebook::FitqF32, false,
+            active_mtp_tiers, a8_block, executions.decode.iter().map(|lane| lane.capacity).max().unwrap_or(1) as usize,
+            sparks,
+        )?;
+    }
     let Some(family) = crate::plan::families::nemochonk::exl3_package_family(cfg) else {
         return Ok(None);
     };
@@ -1697,17 +1713,7 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     }
     let geom = crate::placement::families::nemochonk::geometry(cfg);
     let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geom);
-    let mut caps = std::collections::BTreeSet::new();
-    let _ = executions.workspace_bytes(|extent| {
-        for cap in row_policy.capacities(extent.capacity as usize)? {
-            caps.insert(cap);
-        }
-        Ok::<_, anyhow::Error>(cuteafd_core::OwnerBytes {
-            scratch: 0,
-            io: 0,
-            pinned_staging: 0,
-        })
-    })?;
+    let caps = programs.capacities(row_policy, executions.capacity() as usize)?;
     let mut workspaces = Vec::with_capacity(sparks);
     for rank in 0..sparks {
         let layout = recipe
@@ -1733,12 +1739,12 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
         let mut rank_tile_order = None;
         let mut manifests = Vec::with_capacity(caps.len());
         for &cap in &caps {
-            let cap_dir = layout_dir.join(policy.routed_export(cap));
+            let cap_dir = layout_dir.join(programs.export(cap));
             let path = cap_dir.join("v41_exl3.json");
             let doc: serde_json::Value = cuteafd_loader_io::read_json_file(&path)
                 .with_context(|| format!("reading NemoChonk SM121 FITQ 2.0 manifest {}", path.display()))?;
             if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
-                super::fitq2::verify_fitq2_routed_manifest(
+                super::fitq2::verify_fitq2_routed_manifest_for(
                     &doc,
                     cfg,
                     tiers,
@@ -1746,6 +1752,8 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
                     Some([12, 1]),
                     a8_block,
                     requested,
+                    decode,
+                    Some(cap),
                 )
                 .with_context(|| format!("verifying {}", path.display()))?;
                 let order = super::fitq2::parse_fitq2_routed_layout(&doc)
@@ -1762,8 +1770,8 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
             }
             let is_a8 = cuteafd_loader_placement::plan::fitq_prefill::manifest_a8(&doc)?;
             ensure!(
-                is_a8 == policy.routed_a8(cap),
-                "{}: manifest activations a8={is_a8} differs from resolved policy {policy} for m{cap}",
+                is_a8 == (programs.a8_decode(cap) || policy.routed_a8(cap)),
+                "{}: manifest activations a8={is_a8} differs from resolved programs {programs:?} for m{cap}",
                 path.display()
             );
             manifests.push(doc);
@@ -1775,6 +1783,7 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
             sparks,
             false,
             executions,
+            programs,
         )?);
     }
     Ok(Some(workspaces))
@@ -1798,14 +1807,17 @@ pub fn spark_exl3_workspace(
     spark_width: u32,
     executions: &cuteafd_core::SparkExecutions,
     backend: &super::weights::RoutedBackend,
+    decode: fitq_decode::Policy,
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    let programs = fitq_decode::RoutedPrograms { decode, ..fitq_decode::Policy::Exact.into() };
+    programs.check_spark_executions(executions)?;
     let recipe = Exl3Recipe::of(backend);
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let width = u64::from(spark_width);
     executions
         .workspace_bytes(|extent| {
-            let capacities = policy.capacities(extent.capacity as usize)?;
+            let capacities = programs.capacities(policy, extent.capacity as usize)?;
             let scratch = ungated_exl3_scratch_bytes(
                 cfg,
                 width,

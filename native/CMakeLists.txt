@@ -85,7 +85,7 @@ set(CUTEAFD_GENERIC_SPARK_COUNTS "" CACHE STRING
 option(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT "Use experimental single-row FP32 vocabulary projection" OFF)
 option(CUTEAFD_HY4F_LIVE_CORE "Add live-row Hy4-Flash m80 route, core and sum programs" OFF)
 set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54" CACHE STRING
-  "Families whose FITQ INT8 decode programs SM120 builds export (semicolon list, default: every supported FITQ 2.0 family): qwen4moe's and glmf's dense core and routed experts, hy4f's dense core and slot-package routed experts, the dense core of glimmer and nemochonk, and the dense core + paired routed experts of nemochonk_nano and nemochonk_flash; empty exports none")
+  "Families whose FITQ INT8 decode programs SM120 and SM121 builds export (semicolon list, default: every supported FITQ 2.0 family): qwen4moe's and glmf's dense core and routed experts, hy4f's dense core and slot-package routed experts, the dense core of glimmer and nemochonk, and the dense core + paired routed experts of nemochonk_nano and nemochonk_flash; empty exports none")
 set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer hy4f glm54)
 foreach(family IN LISTS CUTEAFD_FITQ_A8_DECODE)
   if(NOT family IN_LIST fitq_a8_decode_families)

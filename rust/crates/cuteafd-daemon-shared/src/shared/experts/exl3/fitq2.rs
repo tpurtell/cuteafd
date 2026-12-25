@@ -43,6 +43,7 @@ pub use cuteafd_loader_placement::formats::fitq2::routed_layout_name;
 /// package menu omits fq5 even when a layer uses it. Paired plans can also
 /// include an empty sibling tier absent from the checkpoint records.
 pub(crate) fn check_spark_decode_tiers(
+    geometry: cuteafd_core::ExpertGeometry,
     view: &CheckpointView,
     programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
     package_tiers: impl IntoIterator<Item = usize>,
@@ -50,6 +51,8 @@ pub(crate) fn check_spark_decode_tiers(
     if !programs.decode.routed() {
         return Ok(());
     }
+    ensure!(geometry != cuteafd_core::ExpertGeometry::HY4_FLASH,
+        "Hy4-flash Spark experts have no INT8 decode programs");
     let mut tiers: BTreeSet<_> = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?
         .into_values().flatten().collect();
     tiers.extend(package_tiers);

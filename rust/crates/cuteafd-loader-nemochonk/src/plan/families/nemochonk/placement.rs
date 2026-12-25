@@ -402,7 +402,7 @@ fn solve(
 
     let mtp = opts.native_mtp_layers > 0 && model.has_mtp();
     let inv = inventory(model, input, gpus, sparks)?;
-    if opts.fitq_decode.int8() {
+    let active_mtp_tiers = if opts.fitq_decode.int8() {
         let is_fitq2 = fitq2::is_fitq2_checkpoint(input.checkpoint());
         let (is_slot_package, mtp_tiers) = if is_fitq2 {
             let view = input.checkpoint().view.as_ref().context(
@@ -430,7 +430,10 @@ fn solve(
             usize::try_from(decode_rows)?,
             sparks,
         )?;
-    }
+        mtp_tiers
+    } else {
+        None
+    };
     let kv = opts.nemochonk_kv;
 
     let ceiling = cfg.max_position_embeddings as u64;
@@ -508,6 +511,7 @@ fn solve(
             decode_rows,
             shape.rows,
             shape.waves,
+            opts.fitq_decode.opt_in().routed,
         )?;
         if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
             let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
@@ -520,6 +524,8 @@ fn solve(
                 sparks,
                 &executions,
                 opts.fitq_prefill,
+                opts.fitq_decode.opt_in(),
+                active_mtp_tiers.as_deref(),
                 inv.a8_block,
                 opts.workspace_manifest.as_deref(),
             )?
@@ -981,6 +987,7 @@ pub(super) fn solve_fitq2(
             decode_rows,
             shape.rows,
             shape.waves,
+            effective_decode.routed,
         )?;
         let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
             unreachable!("FITQ 2.0 routed backend is always Exl3(FitqF32)")
@@ -992,6 +999,8 @@ pub(super) fn solve_fitq2(
             sparks,
             &executions,
             effective_prefill,
+            effective_decode,
+            (mtp && catalog.mtp_routed_is_fitq2).then(|| catalog.routed_manifest.draft_decoder_tiers()),
             inv.a8_block,
             manifest_path,
         )?

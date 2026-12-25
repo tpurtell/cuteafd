@@ -265,15 +265,33 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-q-a8")
   endif()
-  # The paired routed INT8 decode kernel has no fq5 or fq5p5 form; the slot kernel has one in class X (#1193). Slot
-  # packages of NemoChonk wait on paired 2x RTX whole-step measurements, and pairs of Hy4-flash have no engine path.
-  # The Sparks have it for glm (GLM-5.4) alone, whose experts decode in no other way; the other families' wait on #1105.
-  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
-     AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "glm"
-          OR (CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE AND CUTEAFD_EXL3_ROLE STREQUAL "coordinator"
-              AND ((tier_count GREATER 2 AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|hy4f)$")
-                   OR (tier_count EQUAL 2 AND NOT CUTEAFD_EXL3_GEOMETRY STREQUAL "hy4f"
-                       AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)")))))
+  # GLM-5.4 has only INT8 experts. Other families opt in by geometry and role.
+  set(export_fitq_decode OFF)
+  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq")
+    if(CUTEAFD_EXL3_GEOMETRY STREQUAL "glm")
+      set(export_fitq_decode ON)
+    elseif(CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE)
+      set(has_fq5_or_fq5p5 OFF)
+      if(1035 IN_LIST CUTEAFD_EXL3_FAMILY_TIERS OR 10355 IN_LIST CUTEAFD_EXL3_FAMILY_TIERS)
+        set(has_fq5_or_fq5p5 ON)
+      endif()
+      if(tier_count EQUAL 2)
+        # Paired decode has no fq5 or fq5p5 form.
+        if(CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|nemochonk_nano|nemochonk_flash)$"
+           AND NOT has_fq5_or_fq5p5)
+          set(export_fitq_decode ON)
+        endif()
+      elseif(tier_count GREATER 2)
+        # Class X (the only menu with fq5p5) remains coordinator-only (#1246).
+        if((CUTEAFD_EXL3_ROLE STREQUAL "coordinator" AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|hy4f)$")
+           OR (CUTEAFD_EXL3_ROLE STREQUAL "spark" AND NOT has_fq5_or_fq5p5
+               AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|nemochonk_nano|nemochonk_flash)$"))
+          set(export_fitq_decode ON)
+        endif()
+      endif()
+    endif()
+  endif()
+  if(export_fitq_decode)
     list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-a8-decode)
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-a8-decode")
   endif()
