@@ -15,7 +15,6 @@ Covers:
 from __future__ import annotations
 
 import json
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -81,7 +80,8 @@ def _extract_serve_argv(result: subprocess.CompletedProcess[str], serve_cmd: str
         None,
     )
     assert launch is not None, result.stderr
-    return shlex.split(launch)
+    # The sandbox prints raw arguments joined with spaces. Preserve embedded JSON quotes.
+    return launch.split()
 
 
 # --- coordinator-gpus.py sidecar-admit --kind tts ----------------------------
@@ -109,7 +109,8 @@ def test_tts_admit_succeeds_with_exact_pr1_estimate(tmp_path: Path) -> None:
     assert data["logical_device"] == 0
     assert data["gpu_uuid"] == FAKE_GPU_UUIDS[0]
     # 2,268,872,960 B weights + 474,284,032 B KV + 102,811,648 B workspace = 2,845,968,640 B (2.651 GiB)
-    assert data["estimated_bytes"] == 2_845_968_640
+    assert data["estimated_bytes"] == sum(data["owner_bytes"].values()) == 2_845_968_640
+    assert data["owner_bytes"]["graphs"] == 0
     assert data["remaining_primary_kv_bytes"] == 60 * GIB
 
 
@@ -312,6 +313,9 @@ def test_opt_in_tts_sidecar_forwards_flags_and_bind_mount(tmp_path: Path) -> Non
     assert argv[argv.index("--sidecar-tts-snapshot") + 1] == str(snap)
     assert argv[argv.index("--sidecar-tts-model-id") + 1] == "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
     assert argv[argv.index("--sidecar-tts-device") + 1] == "0"
+    owners = json.loads(argv[argv.index("--sidecar-tts-owner-bytes") + 1])
+    assert set(owners) == {"weights", "kv", "workspace", "graphs"}
+    assert sum(owners.values()) == 2_845_968_640
     assert argv[argv.index("--sidecar-tts-default-voice") + 1] == "eric"
     assert argv[argv.index("--sidecar-tts-alias") + 1] == "qwen3-tts,tts-1,tts-1-hd"
     assert f"{snap}:{snap}:ro" in argv
