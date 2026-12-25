@@ -50,6 +50,7 @@ _GPU_LOCK_RE = re.compile(r'^gpu([0-9]+)$')
 PROPAGATED_ENV_KEYS = (
     'CUTEAFD_HW_LOCKS_HELD',
     'PEERSWARM_LOCKS_HELD',
+    'PEERSWARM_RESOURCE_TICKET',
     'PEERSWARM_SPARK_HOSTS',
     'PEERSWARM_GPU_DEVICES',
     'PEERSWARM_GPU_LOCKS',
@@ -322,6 +323,20 @@ def extract_grant_env(
     env_map = grant_data.get('env') if isinstance(grant_data.get('env'), Mapping) else {}
     pool_grants = grant_data.get('pool_grants') if isinstance(grant_data.get('pool_grants'), Mapping) else {}
 
+    # 0. PEERSWARM_RESOURCE_TICKET
+    ticket_val: str | None = None
+    for key in ('ticket_seq', 'ticket', 'seq'):
+        cand = grant_data.get(key)
+        if cand is not None:
+            raw_t = str(cand).strip()
+            if raw_t.isdigit() and int(raw_t) > 0:
+                ticket_val = str(int(raw_t))
+                break
+    if ticket_val is None:
+        raw_env_t = str(env_map.get('PEERSWARM_RESOURCE_TICKET') or source.get('PEERSWARM_RESOURCE_TICKET') or '').strip()
+        if raw_env_t.isdigit() and int(raw_env_t) > 0:
+            ticket_val = raw_env_t
+
     # 1. PEERSWARM_LOCKS_HELD / CUTEAFD_HW_LOCKS_HELD
     raw_locks_held = grant_data.get('locks_held')
     if isinstance(raw_locks_held, list) and all(isinstance(x, str) and x.strip() for x in raw_locks_held):
@@ -397,13 +412,16 @@ def extract_grant_env(
             if _GPU_LOCK_RE.fullmatch(tok):
                 _add_gpu(tok)
 
-    return {
+    result = {
         'CUTEAFD_HW_LOCKS_HELD': merged_locks,
         'PEERSWARM_LOCKS_HELD': merged_locks,
         'PEERSWARM_SPARK_HOSTS': ','.join(spark_hosts),
         'PEERSWARM_GPU_DEVICES': ','.join(gpu_devices),
         'PEERSWARM_GPU_LOCKS': ','.join(gpu_locks),
     }
+    if ticket_val is not None:
+        result['PEERSWARM_RESOURCE_TICKET'] = ticket_val
+    return result
 
 
 def _launch_identity_dir(env: Mapping[str, str] | None = None) -> Path:

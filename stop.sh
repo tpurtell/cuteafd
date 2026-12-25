@@ -70,6 +70,7 @@ echo "== stopping CUTEAFD release services =="
 echo "  Spark cleanup hosts: $(release_stop_hosts | paste -sd, -)"
 failed=0
 RELEASE_UNMANAGED_ALL=0
+RELEASE_STOP_SKIPPED_FOREIGN=()
 if ((stop_all && !${RELEASE_MANAGED_LEASE:-0})); then
   RELEASE_UNMANAGED_ALL=1
 fi
@@ -84,4 +85,8 @@ release_stop_services \
 ((failed == 0)) ||
   release_die "one or more CUTEAFD services or containers could not be stopped"
 release_clear_launch_identity "${INSTANCE:-}"
-echo "CUTEAFD release and WIP services are stopped."
+if ((${#RELEASE_STOP_SKIPPED_FOREIGN[@]} > 0)); then
+  echo "CUTEAFD release and WIP services for this instance are stopped; left other running container(s)/process(es) untouched: ${RELEASE_STOP_SKIPPED_FOREIGN[*]}"
+else
+  echo "CUTEAFD release and WIP services are stopped."
+fi

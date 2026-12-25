@@ -91,6 +91,7 @@ def test_hold_ready_file_env_propagation_and_restore(tmp_path, monkeypatch):
         assert g == v30_grant
         assert os.environ['PEERSWARM_LOCKS_HELD'] == 'emu,kiwi,gpu1'
         assert os.environ['CUTEAFD_HW_LOCKS_HELD'] == 'emu,kiwi,gpu1'
+        assert os.environ['PEERSWARM_RESOURCE_TICKET'] == '77'
         assert os.environ['PEERSWARM_SPARK_HOSTS'] == 'emu,kiwi'
         assert os.environ['PEERSWARM_GPU_DEVICES'] == '1'
         assert os.environ['PEERSWARM_GPU_LOCKS'] == 'gpu1'

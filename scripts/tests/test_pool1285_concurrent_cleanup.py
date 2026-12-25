@@ -1401,16 +1401,20 @@ def test_kakapo_build_slot_beside_serving_job_is_not_treated_as_serving_spark(tm
 
 
 def test_non_serving_release_load_config_succeeds_under_cpu_and_maxq_leases(tmp_path):
-    """Claude #6 (B4 / OCR #12): Non-serving scripts (`build.sh`, `wip.sh`, `cuteafd-dev.sh`) calling
-    `release_load_config "$cfg"` (default `launch` mode) succeed under `--locks build` and
-    `--locks maxq` without requiring a GPU or blanking SPARK_0..5_HOST, while `serve` mode fails closed."""
+    """Claude #6 (B4 / OCR #12) + Bonus #2: Non-serving scripts (`build.sh`, `wip.sh`) AND
+    `release_load_config "$cfg"` (default `launch` mode) AND `run.sh --dry-run` succeed under
+    `--locks build` and `--locks maxq` without requiring a GPU or blanking SPARK_0..5_HOST,
+    while `serve` mode fails closed."""
     repo, cfg, base_env, _list_c, _dlog, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    # Minimal rsync stub so build.sh --dry-run's tool check passes in the sandbox.
+    (tmp_path / "bin" / "rsync").write_text("#!/usr/bin/env bash\nexit 0\n")
+    (tmp_path / "bin" / "rsync").chmod(0o755)
     for locks in ("build", "maxq"):
         env = base_env({
             "PEERSWARM_RESOURCE_TICKET": "450",
             "PEERSWARM_LOCKS_HELD": locks,
         })
-        # Non-serving config read succeeds and preserves configured Spark hosts!
+        # 1. Non-serving release_load_config succeeds and preserves configured Spark hosts!
         r_ok = subprocess.run(
             [
                 "bash", "-euo", "pipefail", "-c",
@@ -1422,7 +1426,30 @@ def test_non_serving_release_load_config_succeeds_under_cpu_and_maxq_leases(tmp_
         assert r_ok.returncode == 0, r_ok.stderr
         assert r_ok.stdout.strip() == "ostrich,moa"
 
-        # Serving mode STILL fails closed without a leased GPU!
+        # 2. Real build.sh --dry-run succeeds under --locks build / --locks maxq!
+        r_build = subprocess.run(
+            ["bash", str(ROOT / "build.sh"), "--config", str(cfg), "--scope", "explicit", "--dry-run"],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert r_build.returncode == 0, (r_build.stdout, r_build.stderr)
+        assert "grants no coordinator GPU" not in r_build.stderr
+
+        # 3. Real wip.sh --dry-run succeeds through release_load_config under --locks build / --locks maxq!
+        r_wip = subprocess.run(
+            ["bash", str(ROOT / "wip.sh"), "--config", str(cfg), "--role", "coordinator", "--dry-run"],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert r_wip.returncode == 0, (r_wip.stdout, r_wip.stderr)
+        assert "grants no coordinator GPU" not in r_wip.stderr
+
+        # 4. Bonus #2: run.sh --dry-run succeeds under --locks build / --locks maxq without a leased GPU!
+        r_dry = subprocess.run(
+            ["bash", str(repo / "run.sh"), "--config", str(cfg), "--dry-run"],
+            cwd=repo, env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert r_dry.returncode == 0, (r_dry.stdout, r_dry.stderr)
+
+        # 5. Serving mode STILL fails closed without a leased GPU!
         r_serve = subprocess.run(
             [
                 "bash", "-euo", "pipefail", "-c",
@@ -1551,19 +1578,61 @@ def test_v41_managed_launch_failure_trap_and_auto_gpu_rules(tmp_path):
     assert r_32.returncode == 0, r_32.stderr
     assert "RTX layout: 1 GPU(s)" in r_32.stdout, r_32.stdout
 
-    # 4. OCR #7: Generic path under 2-GPU lease keeps operator_coordinator_gpus empty (no false explicit_split=1).
-    r_gen_auto = subprocess.run(
-        ["bash", str(repo / "run.sh"), "--config", str(cfg), "--dry-run"],
-        cwd=repo,
-        env=base_env({
-            "PEERSWARM_RESOURCE_TICKET": "462",
-            "PEERSWARM_LOCKS_HELD": "gpu0,gpu1",
-            "PEERSWARM_SPARK_HOSTS": "",
-            "PEERSWARM_GPU_DEVICES": "0,1",
-        }),
-        capture_output=True, text=True, timeout=60,
+    # 4. OCR #7: Generic opt-in split family (`ling3`) under a 2-GPU managed lease with unset
+    # COORDINATOR_GPUS keeps explicit_split=0 and selects 1 GPU (not 2!), while explicit
+    # COORDINATOR_GPUS=0,1 opts into 2 GPUs!
+    ling_rev = "c" * 40
+    ling_snap = hf / "hub" / "models--org--ling3-test" / "snapshots" / ling_rev
+    ling_snap.mkdir(parents=True)
+    (hf / "hub" / "models--org--ling3-test" / "refs").mkdir(parents=True)
+    (hf / "hub" / "models--org--ling3-test" / "refs" / "main").write_text(ling_rev)
+    (ling_snap / "config.json").write_text(json.dumps({
+        "model_type": "bailing_moe_v3_vl",
+        "text_config": {
+            "model_type": "bailing_hybrid",
+            "num_hidden_layers": 8,
+            "first_k_dense_replace": 2,
+            "hidden_size": 4096,
+            "vocab_size": 32000,
+        },
+    }))
+    ling_cfg = tmp_path / "ling3.config"
+    ling_cfg.write_text(
+        "\n".join([
+            "MODEL_ID=org/ling3-test",
+            f"MODEL_REVISION={ling_rev}",
+            "SPECULATOR=off",
+            "VISION=off",
+            "AUDIO=off",
+            "ADDR=0.0.0.0:8000",
+            "EXPERT_PORT=19441",
+            "COORDINATOR_DOCKER_INFERENCE=cuteafd-coordinator:test",
+            "SPARK_EXPERT_DOCKER_INFERENCE=cuteafd-spark-expert:test",
+        ]) + "\n"
     )
-    assert r_gen_auto.returncode == 0, r_gen_auto.stderr
+    ling_env = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "462",
+        "PEERSWARM_LOCKS_HELD": "gpu0,gpu1",
+        "PEERSWARM_SPARK_HOSTS": "",
+        "PEERSWARM_GPU_DEVICES": "0,1",
+        "FAKE_FAMILY": "ling3",
+    })
+    r_ling_auto = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(ling_cfg), "--dry-run"],
+        cwd=repo, env=ling_env, capture_output=True, text=True, timeout=60,
+    )
+    assert r_ling_auto.returncode == 0, r_ling_auto.stderr
+    assert "note: ling3 head split is opt-in" in r_ling_auto.stderr, r_ling_auto.stderr
+    plan_auto = json.loads(r_ling_auto.stdout.strip().splitlines()[-1])
+    assert plan_auto["rtx"] == 1 and plan_auto["rtx_gpus"] == 1, plan_auto
+
+    r_ling_explicit = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(ling_cfg), "--set", "COORDINATOR_GPUS=0,1", "--dry-run"],
+        cwd=repo, env=ling_env, capture_output=True, text=True, timeout=60,
+    )
+    assert r_ling_explicit.returncode == 0, r_ling_explicit.stderr
+    plan_explicit = json.loads(r_ling_explicit.stdout.strip().splitlines()[-1])
+    assert plan_explicit["rtx"] == 2 and plan_explicit["rtx_gpus"] == 2, plan_explicit
 
 
 def test_r2_ocr_and_harness_regressions(tmp_path, monkeypatch):
@@ -1743,3 +1812,237 @@ def test_r2_ocr_and_harness_regressions(tmp_path, monkeypatch):
     )
     assert r_unm_stop.returncode == 0, r_unm_stop.stderr
     assert "kill -TERM 999998" in kill_log.read_text()
+
+
+# ---------------------------------------------------------------------------
+# 6. R3 Hardening Tests (Claude #4652: M1, M2, M3, M4 + idle WIP + Bonus #3)
+# ---------------------------------------------------------------------------
+
+def test_m1_two_servers_inside_same_lease_never_kill_each_other(tmp_path):
+    """M1: Two servers running inside ONE shared parent lease (gpu0,gpu1 + ostrich,dodo,emu,kiwi):
+    launching, --restart-ing, and stop.sh-ing server B (gpu1 + emu,kiwi, INSTANCE=srv-b)
+    NEVER touches server A (gpu0 + ostrich,dodo, INSTANCE=srv-a)."""
+    repo, cfg, base_env, list_containers, _dlog, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    shared_lease_env = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "500",
+        "PEERSWARM_LOCKS_HELD": "gpu0,gpu1,ostrich,dodo,emu,kiwi",
+        "PEERSWARM_GPU_DEVICES": "0,1",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo,emu,kiwi",
+    })
+    cfg_a = tmp_path / "srv-a.config"
+    cfg_a.write_text(
+        cfg.read_text()
+        + "INSTANCE=srv-a\nCOORDINATOR_GPUS=0\nRTX_GPUS=1\nSPARK_HOSTS=ostrich,dodo\n"
+        + "ADDR=0.0.0.0:19101\nEXPERT_PORT=20200\n"
+    )
+    cfg_b = tmp_path / "srv-b.config"
+    cfg_b.write_text(
+        cfg.read_text()
+        + "INSTANCE=srv-b\nCOORDINATOR_GPUS=1\nRTX_GPUS=1\nSPARK_HOSTS=emu,kiwi\n"
+        + "ADDR=0.0.0.0:19102\nEXPERT_PORT=20400\n"
+    )
+
+    # Launch Server A, then launch Server B inside the exact same lease!
+    ra = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_a)],
+                        cwd=repo, env=shared_lease_env, capture_output=True, text=True, timeout=60)
+    assert ra.returncode == 0, ra.stderr
+    rb = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_b)],
+                        cwd=repo, env=shared_lease_env, capture_output=True, text=True, timeout=60)
+    assert rb.returncode == 0, rb.stderr
+
+    def assert_a_intact():
+        live = list_containers()
+        assert "cuteafd-coordinator-srv-a" in live.get("raptor", set())
+        assert "cuteafd-spark-expert-ostrich-20200" in live.get("ostrich", set())
+        assert "cuteafd-spark-expert-dodo-20200" in live.get("dodo", set())
+
+    assert_a_intact()
+    assert "cuteafd-coordinator-srv-b" in list_containers().get("raptor", set())
+
+    # --restart on Server B sweeps ONLY gpu1 + emu,kiwi -> Server A survives untouched!
+    rb_restart = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_b), "--restart"],
+                                cwd=repo, env=shared_lease_env, capture_output=True, text=True, timeout=60)
+    assert rb_restart.returncode == 0, rb_restart.stderr
+    assert_a_intact()
+    assert "cuteafd-coordinator-srv-b" in list_containers().get("raptor", set())
+
+    # stop.sh on Server B (explicit INSTANCE=srv-b) stops ONLY Server B -> Server A survives untouched!
+    sb = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(cfg_b)],
+                        cwd=repo, env=shared_lease_env, capture_output=True, text=True, timeout=60)
+    assert sb.returncode == 0, sb.stderr
+    assert_a_intact()
+    assert "cuteafd-coordinator-srv-b" not in list_containers().get("raptor", set())
+    assert "emu" not in list_containers() and "kiwi" not in list_containers()
+
+
+def test_m2_m3_unmanaged_same_instance_refuses_leased_coordinators_and_any_peerswarm_label(tmp_path):
+    """M2 + M3: Without a PeerSwarm lock, BOTH `stop.sh` and `run.sh --restart` (even WITHOUT `--all`)
+    refuse to remove a container carrying io.peerswarm.ticket_seq OR io.peerswarm.gpu_devices OR
+    io.peerswarm.spark_host; unmanaged `--all` skips and lists them cleanly."""
+    repo, cfg, base_env, list_containers, _dlog, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    named_cfg = tmp_path / "named.config"
+    named_cfg.write_text(cfg.read_text() + "INSTANCE=team-leased\n")
+
+    # Seed a PeerSwarm-leased coordinator carrying ticket_seq + gpu_devices, plus a worker carrying ONLY spark_host (no ticket_seq).
+    for host, name, labels in (
+        ("raptor", "cuteafd-coordinator-team-leased", {"io.peerswarm.ticket_seq": "505", "io.peerswarm.gpu_devices": "0"}),
+        ("raptor", "cuteafd-coordinator-gpu-only-label", {"io.peerswarm.gpu_devices": "1"}),
+        ("ostrich", "cuteafd-spark-expert-ostrich-25000", {"io.peerswarm.spark_host": "ostrich"}),
+    ):
+        d = tmp_path / "cluster-state" / "containers" / host
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(json.dumps({"name": name, "id": f"cid-{name}", "running": True, "labels": labels}))
+
+    env_unmanaged = base_env()
+    # 1. Unmanaged stop.sh (NO --all) with same INSTANCE refuses and leaves leased coordinator running!
+    s_unm = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(named_cfg)],
+                           cwd=repo, env=env_unmanaged, capture_output=True, text=True, timeout=60)
+    assert s_unm.returncode != 0
+    assert "refusing to stop PeerSwarm-leased container cuteafd-coordinator-team-leased" in s_unm.stderr
+    assert "cuteafd-coordinator-team-leased" in list_containers().get("raptor", set())
+
+    # 2. Unmanaged run.sh --restart (NO --all) with same INSTANCE refuses and leaves leased coordinator running!
+    r_unm = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(named_cfg), "--restart", "--set", "SPARK_COUNT=0"],
+                           cwd=repo, env=env_unmanaged, capture_output=True, text=True, timeout=60)
+    assert r_unm.returncode != 0
+    assert "owned by a PeerSwarm lease" in r_unm.stderr
+    assert "cuteafd-coordinator-team-leased" in list_containers().get("raptor", set())
+
+    # 3. Container with ONLY io.peerswarm.gpu_devices (no ticket_seq) is ALSO refused by unmanaged stop.sh & skipped by --all!
+    gpu_label_cfg = tmp_path / "gpu-only-label.config"
+    gpu_label_cfg.write_text(cfg.read_text() + "INSTANCE=gpu-only-label\n")
+    s_gpu = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(gpu_label_cfg)],
+                           cwd=repo, env=env_unmanaged, capture_output=True, text=True, timeout=60)
+    assert s_gpu.returncode != 0
+    assert "gpus=1" in s_gpu.stderr
+    assert "cuteafd-coordinator-gpu-only-label" in list_containers().get("raptor", set())
+
+    # 4. Unmanaged stop.sh --all skips containers carrying ONLY spark_host / gpu_devices and reports them!
+    s_all = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(gpu_label_cfg), "--all"],
+                           cwd=repo, env=env_unmanaged, capture_output=True, text=True, timeout=60)
+    assert s_all.returncode == 0, s_all.stderr
+    assert "cuteafd-coordinator-gpu-only-label" in list_containers().get("raptor", set())
+    assert "cuteafd-spark-expert-ostrich-25000" in list_containers().get("ostrich", set())
+    assert "left other running container(s)/process(es) untouched" in s_all.stdout
+
+
+def test_m4_non_restart_refuses_prior_ticket_workers_and_idle_wip_survives_sweep(tmp_path):
+    """M4 + Required Test #3: Managed launch WITHOUT --restart refuses when a prior ticket left
+    serving workers running on a leased Spark (both generic & V4.1), while --restart cleans the
+    prior worker and preserves an idle persistent `cuteafd-spark-expert-wip` container on that Spark."""
+    repo, cfg, base_env, list_containers, _dlog, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    env_t510 = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "510",
+        "PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo",
+        "PEERSWARM_GPU_DEVICES": "0",
+    })
+    env_t511 = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "511",
+        "PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo",
+        "PEERSWARM_GPU_DEVICES": "0",
+    })
+    # Seed idle persistent WIP container on leased Spark `ostrich` (running=False -> idle!).
+    od = tmp_path / "cluster-state" / "containers" / "ostrich"
+    od.mkdir(parents=True, exist_ok=True)
+    wip_file = od / "cuteafd-spark-expert-wip"
+    wip_file.write_text(json.dumps({
+        "name": "cuteafd-spark-expert-wip", "id": "cid-ostrich-wip", "running": False, "labels": {},
+    }))
+
+    # Ticket 510 starts and leaves workers behind on ostrich & dodo.
+    assert subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg)],
+                          cwd=repo, env=env_t510, capture_output=True, text=True, timeout=60).returncode == 0
+    assert "cuteafd-spark-expert-ostrich-42000" in list_containers().get("ostrich", set())
+
+    # M4 (generic): Ticket 511 WITHOUT --restart refuses cleanly instead of starting beside ticket 510's worker!
+    r_refuse = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg)],
+                              cwd=repo, env=env_t511, capture_output=True, text=True, timeout=60)
+    assert r_refuse.returncode != 0
+    assert "already has serving worker container(s)" in r_refuse.stderr
+    assert "use --restart" in r_refuse.stderr
+    assert "cuteafd-coordinator-ps-t511" not in list_containers().get("raptor", set())
+
+    # Ticket 511 WITH --restart sweeps ticket 510's workers & coordinator, starts 511, AND preserves idle WIP container!
+    r_ok = subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg), "--restart"],
+                          cwd=repo, env=env_t511, capture_output=True, text=True, timeout=60)
+    assert r_ok.returncode == 0, r_ok.stderr
+    live = list_containers()
+    assert live.get("raptor") == {"cuteafd-coordinator-ps-t511"}
+    assert "cuteafd-spark-expert-ostrich-42000" not in live.get("ostrich", set())
+    assert "cuteafd-spark-expert-ostrich-42200" in live.get("ostrich", set())
+    assert wip_file.is_file(), "idle persistent cuteafd-spark-expert-wip must survive leftover sweep!"
+
+    # stop.sh leftover sweep ALSO preserves the idle persistent WIP container!
+    s_ok = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(cfg)],
+                          cwd=repo, env=env_t511, capture_output=True, text=True, timeout=60)
+    assert s_ok.returncode == 0, s_ok.stderr
+    assert list_containers() == {}
+    assert wip_file.is_file(), "idle persistent cuteafd-spark-expert-wip must survive stop.sh leftover sweep!"
+
+    # M4 (V4.1): Seed a prior worker on ostrich -> V4.1 launch WITHOUT --restart refuses cleanly!
+    hf = tmp_path / "hf"
+    rev = "d" * 40
+    snap = hf / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash" / "snapshots" / rev
+    snap.mkdir(parents=True)
+    (hf / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash" / "refs").mkdir(parents=True)
+    (hf / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash" / "refs" / "main").write_text(rev)
+    (snap / "config.json").write_text(json.dumps({
+        "model_type": "deepseek_v41",
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "num_hidden_layers": 4,
+    }))
+    v41_cfg = tmp_path / "v41-m4.config"
+    v41_cfg.write_text(
+        "\n".join([
+            "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash",
+            f"MODEL_REVISION={rev}",
+            "SPECULATOR=off", "VISION=off", "AUDIO=off",
+            "ADDR=0.0.0.0:8000", "EXPERT_PORT=19441",
+            "SPARK_0_HOST=ostrich", "SPARK_1_HOST=dodo",
+            "SPARK_0_LANE_A=10.55.0.1", "SPARK_1_LANE_A=10.55.0.2",
+            "COORDINATOR_DOCKER_INFERENCE=cuteafd-coordinator:test",
+            "SPARK_EXPERT_DOCKER_INFERENCE=cuteafd-spark-expert:test",
+        ]) + "\n"
+    )
+    (od / "cuteafd-spark-expert-ostrich-42000").write_text(json.dumps({
+        "name": "cuteafd-spark-expert-ostrich-42000", "id": "cid-old-v41", "running": True,
+        "labels": {"io.peerswarm.ticket_seq": "510", "io.peerswarm.spark_host": "ostrich"},
+    }))
+    r_v41_refuse = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(v41_cfg)],
+        cwd=repo, env={**env_t511, "FAKE_FAMILY": "deepseek_v41"},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert r_v41_refuse.returncode != 0
+    assert "already has serving worker container(s)" in r_v41_refuse.stderr
+    assert "use --restart" in r_v41_refuse.stderr
+
+
+def test_bonus3_stop_sh_names_foreign_api_port_owner(tmp_path):
+    """Bonus #3: When another instance's container still owns the API port, stop.sh prints a
+    clear message naming it instead of claiming everything is stopped."""
+    repo, cfg, base_env, _list_c, _dlog, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    # Pre-seed an unrelated container owning port 8000 with pid 424242.
+    rd = tmp_path / "cluster-state" / "containers" / "raptor"
+    rd.mkdir(parents=True, exist_ok=True)
+    (rd / "cuteafd-coordinator-other").write_text(json.dumps({
+        "name": "cuteafd-coordinator-other", "id": "cid-other", "running": True, "pid": 424242, "labels": {},
+    }))
+    (tmp_path / "bin" / "ss").write_text(
+        '#!/usr/bin/env bash\necho \'LISTEN 0 128 0.0.0.0:8000 0.0.0.0:* users:(("cuteafd",pid=424242,fd=7))\'\n'
+    )
+    (tmp_path / "bin" / "ss").chmod(0o755)
+    (tmp_path / "bin" / "ps").write_text('#!/usr/bin/env bash\necho "cuteafd coordinator serve-glmf"\n')
+    (tmp_path / "bin" / "ps").chmod(0o755)
+    own_cfg = tmp_path / "own.config"
+    own_cfg.write_text(cfg.read_text() + "INSTANCE=mine\nSPARK_COUNT=0\n")
+    res = subprocess.run(
+        ["bash", str(repo / "stop.sh"), "--config", str(own_cfg)],
+        cwd=repo, env=base_env(), capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "cuteafd-coordinator-other" in res.stdout
+    assert "left other running container(s)/process(es) untouched" in res.stdout
+    assert "CUTEAFD release and WIP services are stopped." not in res.stdout
