@@ -950,12 +950,15 @@ mod tests {
             cache.tick();
             cache.release(&family, &placement.units)?;
             if bms {
+                // tick released the staging mark. Only the pages remain on device.
+                assert_eq!(cache.stats().marks_on_host, 1);
                 engine.reset_cold_state()?;
                 family.poison_open_slot(placement.slot)?;
                 let hit = cache.admit(&family, &tokens, 132, false, build)?;
                 assert_eq!(hit.resume, tokens.len());
-                assert!(hit.source.as_ref().is_some_and(|source| !source.host));
-                assert_eq!(family.live_digest(&hit.placement)?, digest, "device mark restore");
+                assert!(hit.source.as_ref().is_some_and(|source| source.host));
+                assert_eq!(cache.stats().host_promotions, 0);
+                assert_eq!(family.live_digest(&hit.placement)?, digest, "resident pages and host mark");
                 cache.release(&family, &hit.placement.units)?;
                 family.poison_open_slot(placement.slot)?;
             }
@@ -967,6 +970,7 @@ mod tests {
             let hit = cache.admit(&family, &tokens, 132, false, build)?;
             assert_eq!(hit.resume, tokens.len());
             assert!(hit.source.as_ref().is_some_and(|source| source.host));
+            assert_eq!(cache.stats().host_promotions, 1);
             assert_eq!(family.page_images(&hit.placement)?, scratch, "both ranks: actual prefill index keys/scales and MLA restore exactly");
             assert_eq!(family.live_digest(&hit.placement)?, digest, "actual prefill recurrent state and index/MLA cache bytes");
             cache.release(&family, &hit.placement.units)?;
@@ -982,8 +986,21 @@ mod tests {
             let mut fresh = fresh.placement;
             engine.prefill_packed(&mut [(&mut fresh, &tokens)], cache.pool(), &mut |_, _| Ok(Ok(())))?;
             assert_eq!(family.page_images(&fresh)?, scratch, "scratch prefill index/MLA determinism on each owner");
-            if bms { assert_eq!(family.live_digest(&fresh)?, digest, "BMS scratch prefill determinism"); }
+            if bms {
+                assert_eq!(family.live_digest(&fresh)?, digest, "BMS scratch prefill determinism");
+                // With no host tier the captured mark must stay on device.
+                assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &fresh, After::from_logits(&[1., 2.], true))?);
+            }
             cache.release(&family, &fresh.units)?;
+            if bms {
+                engine.reset_cold_state()?;
+                family.poison_open_slot(fresh.slot)?;
+                let hit = cache.admit(&family, &tokens, 132, false, build)?;
+                assert_eq!(hit.resume, tokens.len());
+                assert!(hit.source.as_ref().is_some_and(|source| !source.host));
+                assert_eq!(family.live_digest(&hit.placement)?, digest, "device mark restore");
+                cache.release(&family, &hit.placement.units)?;
+            }
             cache.clear(&family)?;
             Ok(())
         })
