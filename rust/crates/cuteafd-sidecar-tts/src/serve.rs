@@ -3350,15 +3350,21 @@ mod tests {
             "active waiter while boot is gated must be JoinTurn, not a media waiter"
         );
 
+        let (sched_entered_tx, sched_entered_rx) = oneshot::channel::<()>();
         let (sched_tx, mut sched_rx) = oneshot::channel::<()>();
         let turn_for_sched = turn.clone();
         let sched_task = tokio::task::spawn_blocking(move || {
+            let _ = sched_entered_tx.send(());
             let sched = turn_for_sched
                 .scheduler()
                 .expect("scheduler permit must succeed after join reservation releases");
             let _ = sched_tx.send(());
             drop(sched);
         });
+        tokio::time::timeout(Duration::from_secs(5), sched_entered_rx)
+            .await
+            .expect("blocking task must start before asserting GpuTurn::scheduler() is blocked")
+            .unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(40), &mut sched_rx)
                 .await
