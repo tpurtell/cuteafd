@@ -448,6 +448,8 @@ impl Family<'_> {
             let end = wire.find(mode.reasoning).context("no reasoning")? + mode.reasoning.len();
             end + self.text(&self.tokenizer.encode_ids(&wire[end..])?[..1]).len()
         };
+        // Qwen 3.x's template puts a line break behind the reasoning, which the parser keeps.
+        let reasoning = self.send(&mode.body, Some(&reply)).await?.1["reasoning_content"].clone();
         let text = wire.find(free).map(|at| at..=at + free.len()).context("no text argument")?;
         let mut found = Vec::new();
         for (at, char) in wire.char_indices().filter(|(at, _)| *at >= start && !text.contains(at)).chain([(wire.len(), 'x')]) {
@@ -460,7 +462,7 @@ impl Family<'_> {
                 if let Err(error) = self.round_trip(&mode.body, &ids).await {
                     if let Ok((_, parsed)) = self.send(&mode.body, Some(&ids)).await {
                         let arguments = arguments(&parsed);
-                        if parsed["reasoning_content"].as_str().unwrap_or_default() != mode.reasoning
+                        if parsed["reasoning_content"] != reasoning
                             || arguments.first().is_some_and(|(_, value)| value["text"] != free) { continue; }
                     }
                     found.push(format!("the grammar allows {:?}: {error:#}", &changed[start..]));
