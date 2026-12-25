@@ -62,8 +62,9 @@ def steps(rows):
     return out
 
 
-def write(folder, files, numbered=steps):
+def write(folder, files, numbered=steps, kept=TOPK):
     folder.mkdir(exist_ok=True)
+    (folder / "manifest.jsonl").write_text(json.dumps({"from": kept}) + "\n")
     for layer, rows in files.items():
         second = layer in compare.SECOND
         width = TOPK + (WINDOW if second else 0)
@@ -234,9 +235,12 @@ def test_rows_behind_another_answer_are_not_compared(case, capsys, monkeypatch, 
     assert compare.main() == (2 if other else 0)
     out = capsys.readouterr().out
     assert ("NOT COMPARED" in out and "INCOMPLETE" in out and "EQUAL" not in out) if other else "EQUAL up to rounding" in out
-    # An answer that ends before the text does, and a request with another prompt.
+    # An answer that ends before the text does, and a request with another prompt: nothing to compare, which is no fault of the lists.
     assert compare.compare(dump, reference, allowed, served=served[:parting])[0][0]["rows"] == parting - TOPK
-    assert any("so nothing from 64 on can be compared" in fault for fault in compare.compare(dump, reference, allowed, served=[7] + served[1:])[1])
+    lines, faults = compare.compare(dump, reference, allowed, served=[7] + served[1:])
+    assert not faults and all(line["rows"] == 0 and len(line["other"]) == TOKENS - TOPK and "matching" not in line for line in lines)
+    (folder / "tokens.json").write_text(json.dumps([7] + served[1:]))
+    assert compare.main() == 2 and "INCOMPLETE: no row was compared" in capsys.readouterr().out
 
 
 def test_accepted_drafts_are_compared_and_rejected_ones_are_not(case):
@@ -253,9 +257,48 @@ def test_accepted_drafts_are_compared_and_rejected_ones_are_not(case):
 
 def test_settled_rows():
     steps, positions = np.array([0] * 9 + [1] * 4 + [2] * 2 + [3] * 3), np.array([*range(9), *range(9, 13), 11, 12, 12, 13, 14])
-    assert compare.settled(steps, positions).tolist() == [True] * 9 + [True, True, False, False] + [True, False] + [True, False, False]
+    assert compare.settled(steps, positions, 0).tolist() == [True] * 9 + [True, True, False, False] + [True, False] + [True, False, False]
     # More rows than a decode step can have are a prompt's.
-    assert compare.settled(np.zeros(9, int), np.arange(9)).all() and compare.settled(np.zeros(8, int), np.arange(8)).sum() == 1
+    assert compare.settled(np.zeros(9, int), np.arange(9), 0).all() and compare.settled(np.zeros(8, int), np.arange(8), 0).sum() == 1
+    # A step that begins with the first row that is kept may have begun before it, unless it is a prompt's or nothing can be before it.
+    assert not compare.settled(np.zeros(3, int), np.arange(64, 67), 64).any() and compare.settled(np.zeros(3, int), np.arange(64, 67), 63).sum() == 1
+    assert compare.settled(np.zeros(9, int), np.arange(64, 73), 64).all()
+    # The step after it settles what comes before its own first row, whether it is clipped itself or not.
+    assert compare.settled(np.array([0, 0, 0, 1, 1]), np.array([64, 65, 66, 65, 66]), 64).tolist() == [True, False, False, True, False]
+    assert not compare.settled(np.array([0, 0, 1, 1]), np.array([64, 65, 64, 65]), 64).any()
+
+
+def test_a_step_that_the_dump_has_clipped(tmp_path):
+    """The one that codex found. The dump keeps rows from 64 on. A decode step over 63 and 64 leaves only the draft in the files."""
+    values = {layer: value[:1] for layer, value in scores(1).items()}
+    reference = tmp_path / "short.npz"
+    np.savez(reference, first=TOPK, tokens=np.arange(TOPK + 1), layers=np.array(KNOWN), **{f"scores{k}": values[k][:, :TOPK + 1] for k in KNOWN})
+    allowed, right = dict(all=0.147, row=0.390), {layer: rows[:1] for layer, rows in lists(scores(1)).items()}
+    # The lists of a rejected draft. At 64 there is one token to leave out, so another one is.
+    wrong = {layer: [(TOPK, np.setdiff1d(np.arange(TOPK + 1), [(np.setdiff1d(np.arange(TOPK + 1), right[layer][0][1]) + 7) % TOPK]))] for layer in right if layer not in compare.SECOND}
+    last = 2 * np.arange(TOPK + 1 - WINDOW, TOPK + 1) + 1
+    wrong |= {layer: [(TOPK, np.sort(np.concatenate([2 * wrong[source][0][1], last])))] for layer, source in compare.sources().items() if layer in compare.SECOND}
+    each = lambda rows: list(range(len(rows)))
+    # Nothing behind it: nobody knows whether the draft was accepted.
+    lines, faults = compare.compare(write(tmp_path / "alone", wrong, each), reference, allowed)
+    assert not faults and all(line["drafts"] == [TOPK] and line["rows"] == 0 for line in lines)
+    # Rejected and run again from the same position: that is still one request, and the last step may be clipped as well.
+    lines, faults = compare.compare(write(tmp_path / "again", {layer: wrong[layer] + right[layer] for layer in wrong}, each), reference, allowed)
+    assert not faults and all(line["drafts"] == [TOPK] for line in lines)
+
+
+def test_a_retry_at_the_first_row_that_is_kept(case):
+    """Steps over 62 to 65 and 63 to 66, of which the files have the rows from 64 on, then 64 and the rest of the text."""
+    folder, reference, allowed, files = case
+    wrong = lists(scores(2))
+    number = lambda rows: [0, 0, 1, 1, 1, *range(2, len(rows) - 3)]
+    drafts = {layer: wrong[layer][:2] + wrong[layer][:3] + rows for layer, rows in files.items()}
+    lines, faults = compare.compare(write(folder / "retry", drafts, number), reference, allowed)
+    assert not faults and all(line["rows"] == TOKENS - TOPK for line in lines)
+    # The same steps where nothing was clipped are another request, and so is a prompt that begins there again.
+    assert any("more than one request" in fault for fault in compare.compare(write(folder / "whole", drafts, number, kept=TOPK - 1), reference, allowed)[1])
+    prompt = {layer: rows[:2] + rows for layer, rows in files.items()}
+    assert any("more than one request" in fault for fault in compare.compare(write(folder / "prompt", prompt, lambda rows: [0, 0, *[1] * (len(rows) - 2)]), reference, allowed)[1])
 
 
 def test_limits_that_a_wrong_list_would_meet_are_refused(tmp_path):

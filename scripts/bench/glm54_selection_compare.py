@@ -29,6 +29,8 @@ no such reference. They are NOT COMPARED, neither right nor wrong, and the resul
 * Drafts of the very last step. Rows of a decode step behind its first one are drafts, and the step after it begins with the
   first row that was not accepted: all before that are the answer's tokens, and what was taken back counts as it was run again.
   Behind the last step nothing says which drafts were accepted. Ask for a few tokens more than the text has, and there are none.
+  The dump leaves out rows before CUTEAFD_DIAG_SELECTION_DUMP_FROM, also inside of a step. So a decode step that begins right there
+  may have lost its first row, and all of its rows count as drafts.
 * Rows from the first token on where the server has answered something else than the reference's text. The files hold no tokens.
   --tokens takes those of the request, the prompt and the whole answer, as a list. Without it both are taken to be the same.
 
@@ -164,7 +166,18 @@ def broken(file, second) -> list[tuple[str, int]]:
     return [(what, rows) for what, rows in ((what, positions[rows]) for what, rows in found.items()) if len(rows)]
 
 
-def one_request(steps, positions, start) -> list[str]:
+def recorded_from(dump) -> int:
+    """The first position that the dump keeps. What a step has before it is not in the files."""
+    with open(Path(dump) / "manifest.jsonl") as file:
+        return int(json.loads(file.readline())["from"])
+
+
+def clipped(first, rows, kept) -> np.ndarray:
+    """Which steps may have had rows before ``kept``, the first position that is recorded: decode steps that begin right there."""
+    return (first == kept) & (rows <= DECODE_ROWS) & (kept > 0)
+
+
+def one_request(steps, positions, start, kept) -> list[str]:
     """Why these rows, in the order in which they ran, are not those of one request that begins at ``start``."""
     faults = []
     same = steps[1:] == steps[:-1]
@@ -172,8 +185,10 @@ def one_request(steps, positions, start) -> list[str]:
         faults.append("a step has rows that do not follow each other, or a step is missing")
     begins = np.flatnonzero(np.r_[True, ~same])
     first, last = positions[begins], positions[np.r_[begins[1:] - 1, len(positions) - 1]]
+    # Several steps can begin with the first row that is kept, if each of them began before it.
+    cut = clipped(first, last - first + 1, kept)
     # The next step may only take drafts back: rows of a decode step, and not its first one.
-    again = (first[1:] <= first[:-1]) | (first[1:] <= last[:-1]) & (last[:-1] - first[:-1] >= DECODE_ROWS)
+    again = (first[1:] <= first[:-1]) & ~(cut[1:] & cut[:-1]) | (first[1:] <= last[:-1]) & (last[:-1] - first[:-1] >= DECODE_ROWS)
     gap = first[1:] > last[:-1] + 1
     if again.any():
         faults.append(f"position {first[1:][again][0]} is run after a step with {first[:-1][again][0]} to {last[:-1][again][0]}, which can't be a rejected draft: more than one request, or not in order. "
@@ -185,12 +200,12 @@ def one_request(steps, positions, start) -> list[str]:
     return faults
 
 
-def settled(steps, positions) -> np.ndarray:
+def settled(steps, positions, kept) -> np.ndarray:
     """Which of these rows, in the order in which they ran, had a token of the request as input and not a draft that was or may have been rejected."""
     begins = np.flatnonzero(np.r_[True, steps[1:] != steps[:-1]])
     first, rows = positions[begins], np.diff(np.r_[begins, len(positions)])
     # A step begins with the first row that the one before has not settled. More rows than a decode step can have are a prompt's.
-    until = np.r_[first[1:], first[-1] + (rows[-1] if rows[-1] > DECODE_ROWS else 1)]
+    until = np.r_[first[1:], first[-1] + (rows[-1] if rows[-1] > DECODE_ROWS else 0 if clipped(first, rows, kept)[-1] else 1)]
     return positions < np.repeat(until, rows)
 
 
@@ -210,9 +225,7 @@ def compare(dump, reference, allowed, *, start=None, since=None, served=None) ->
     served = tokens if served is None else np.asarray(served)
     same = np.r_[served[:len(tokens)] == tokens[:len(served)], False]
     parting = int(np.argmin(same))
-    if parting <= first:
-        faults.append(f"the request has other tokens than the reference's text from position {parting} on, so nothing from {first} on can be compared")
-    runs, sure = {}, {}
+    runs, sure, kept = {}, {}, recorded_from(dump)
     for layer in sorted(found & set(wanted)):
         file, second = read_layer(Path(dump) / f"layer-{layer:03}.bin"), layer in SECOND
         header = dict(layer=layer, source=wanted[layer], heads=2 if second else 1, unit_tokens=1, width=TOPK + (WINDOW if second else 0))
@@ -232,7 +245,7 @@ def compare(dump, reference, allowed, *, start=None, since=None, served=None) ->
         if gone:
             faults.append(f"layer {layer}: {len(gone)} rows are missing, the first at position {gone[0]}")
             continue
-        known = settled(*runs[layer])
+        known = settled(*runs[layer], kept)
         sure[layer] = np.array([known[last[int(position)] - skip] for position in positions])
         files[layer] = np.zeros((len(positions), len(tokens)), bool)
         for own, position in zip(files[layer], positions):
@@ -248,7 +261,7 @@ def compare(dump, reference, allowed, *, start=None, since=None, served=None) ->
         if others:
             faults.append(f"layers {others} have run other rows than the others, or in another order or other steps")
         for steps, at in {(steps.tobytes(), at.tobytes()): (steps, at) for steps, at in runs.values()}.values():
-            faults.extend(one_request(steps, at, first) if len(at) else ["nothing was run since the mark"])
+            faults.extend(one_request(steps, at, first, kept) if len(at) else ["nothing was run since the mark"])
     for layer, own in files.items():
         source, sound = wanted[layer], sure[layer] & (positions < parting)
         line = dict(layer=layer, part=part(layer), source=source, rows=int(sound.sum()), other=[int(p) for p in positions[positions >= parting]],
@@ -275,7 +288,7 @@ def compare(dump, reference, allowed, *, start=None, since=None, served=None) ->
                 if allowed is not None and not line[key] <= allowed[key]:
                     faults.append(f"layer {layer} ({part(layer)}): misses {line[key]:.3f} of a chance list {what}, allowed {allowed[key]:.3f}")
         lines.append(line)
-    if not any("matching" in line for line in lines):
+    if not any("matching" in line or line["drafts"] or line["other"] for line in lines):
         faults.append("no list could be compared with the reference")
     return lines, faults
 
@@ -305,7 +318,7 @@ def report(lines, faults, allowed) -> None:
     print(f"second pass: {sum(line.get('as_selected', False) for line in second)} of {len(SECOND)} layers have exactly the list of the first pass")
     for fault in faults:
         print("WRONG:", fault)
-    print("DIFFERENT" if faults else f"INCOMPLETE: nothing wrong in the rows that were compared, and {len(left)} rows were not" if left else "HARD CHECKS PASSED, the choice of the tokens is not judged" if allowed is None else "EQUAL up to rounding")
+    print("DIFFERENT" if faults else f"INCOMPLETE: {'nothing wrong in the rows that were compared' if known else 'no row was compared'}, and {len(left)} rows were not" if left else "HARD CHECKS PASSED, the choice of the tokens is not judged" if allowed is None else "EQUAL up to rounding")
 
 
 def main() -> int:

@@ -166,7 +166,8 @@ wrong, and the result is then incomplete (exit 2):
 
 - Drafts of the request's last step, because no later step shows which of them were accepted. Ask for a few tokens more than the
   text has, and there are none. In every other step the next one shows it: accepted drafts are compared, and rejected ones
-  count as they were run again.
+  count as they were run again. `CUTEAFD_DIAG_SELECTION_DUMP_FROM` also cuts inside of a step, so if a request's last step is a decode step
+  that begins right there, its first row may be a draft as well, and none of its rows is compared.
 - Rows from the first token on where the server's answer differs from the reference's text. `--tokens` is a JSON list of the request's
   tokens, prompt and answer. The files don't hold them, so without it the script assumes the same text and says so.
 
