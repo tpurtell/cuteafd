@@ -73,6 +73,7 @@ pub fn tts_sidecar_owner_accounting(
         pool_tokens: u64::from(max_talker_positions),
         served_context: max_talker_positions as usize,
         pre_primary_baseline_bytes,
+        pre_primary_cublas_initialized: true,
         ..Default::default()
     }
 }

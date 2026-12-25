@@ -887,6 +887,7 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
             dummy_zero_slab_bytes: dummy_bytes,
             host_weights_mirror_bytes: slot.spec.host_weights_mirror_bytes,
             pre_primary_baseline_bytes: 0,
+            pre_primary_cublas_initialized: false,
         })
     }
 

@@ -73,6 +73,58 @@ pub fn elastic_eager_blas_extra_bytes() -> usize {
     }
 }
 
+/// Trim whole Qwen4 KV allocation units (`UNIT_PAGES = 4` record pages + `1` index pool page)
+/// when `ELASTIC_VMM=off` runs under `CUDA_MODULE_LOADING=EAGER` (e.g. static in-process LFM3
+/// sidecar) so the `244 MiB` SM120 EAGER cuBLAS/cuBLASLt load fits inside admitted VRAM and
+/// reconciles cleanly against `memory_reconciliation`.
+pub fn trim_static_eager_blas_pages(
+    pages: usize,
+    kv_page_bytes: usize,
+    mtp_kv_page_bytes: usize,
+    index_pool_page_bytes: usize,
+    rank_planes: &[(usize, usize, bool)],
+    need_ranks: &[usize],
+    eager_blas_extra: usize,
+) -> Result<usize> {
+    if eager_blas_extra == 0 || need_ranks.is_empty() {
+        return Ok(pages);
+    }
+    ensure!(
+        pages >= UNIT_PAGES && pages % UNIT_PAGES == 0 && kv_page_bytes > 0,
+        "invalid Qwen4 KV geometry for EAGER BLAS trim (pages={pages}, kv_page_bytes={kv_page_bytes})"
+    );
+    let unit_kv_bytes = UNIT_PAGES
+        .checked_mul(kv_page_bytes)
+        .and_then(|v| v.checked_add(index_pool_page_bytes))
+        .ok_or_else(|| anyhow::anyhow!("Qwen4 EAGER BLAS unit byte overflow"))?;
+    let unit_mtp_bytes = UNIT_PAGES
+        .checked_mul(mtp_kv_page_bytes)
+        .and_then(|v| v.checked_add(index_pool_page_bytes))
+        .ok_or_else(|| anyhow::anyhow!("Qwen4 EAGER BLAS MTP unit byte overflow"))?;
+    let mut max_trim_units = 0usize;
+    for &(owner, n_full, has_mtp) in rank_planes {
+        if !need_ranks.contains(&owner) {
+            continue;
+        }
+        let mut rank_unit_bytes = n_full
+            .checked_mul(unit_kv_bytes)
+            .ok_or_else(|| anyhow::anyhow!("Qwen4 EAGER BLAS rank unit byte overflow"))?;
+        if has_mtp {
+            rank_unit_bytes = rank_unit_bytes
+                .checked_add(unit_mtp_bytes)
+                .ok_or_else(|| anyhow::anyhow!("Qwen4 EAGER BLAS rank+MTP unit byte overflow"))?;
+        }
+        if rank_unit_bytes > 0 {
+            max_trim_units = max_trim_units.max(eager_blas_extra.div_ceil(rank_unit_bytes));
+        }
+    }
+    let trim_pages = max_trim_units.saturating_mul(UNIT_PAGES);
+    if trim_pages == 0 || pages <= trim_pages {
+        return Ok(pages);
+    }
+    Ok(pages - trim_pages)
+}
+
 /// Align uniform per-layer Qwen4 KV record planes to exact `slab_bytes` multiples while reserving
 /// `slab_bytes` for `dummy_zero_handle` plus `extra_static_reserve_bytes` (sidecar static graph
 /// reserves + EAGER BLAS residency) inside the admitted primary KV budget so enabling
@@ -1355,6 +1407,47 @@ mod tests {
             "dropping a duplicate wake receiver on an already-Resident slot must not evict it"
         );
         assert_eq!(coord.slab_map().lent_bytes_for_sidecar(0), slot_bytes as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn trim_static_eager_blas_pages_reserves_244mib_on_unit_boundary() -> Result<()> {
+        // Representative Qwen4-35B-A3B FP8 single-RTX geometry: 10 full-attention planes,
+        // 65,536 B KV page, 16,384 B index pool page, 77,600 pages (~19,400 units).
+        let kv_page = 65_536usize;
+        let idx_pool_page = 16_384usize;
+        let orig_pages = 77_600usize;
+        let trimmed = trim_static_eager_blas_pages(
+            orig_pages,
+            kv_page,
+            kv_page,
+            idx_pool_page,
+            &[(0, 10, false)],
+            &[0],
+            ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES,
+        )?;
+        assert_eq!(trimmed % UNIT_PAGES, 0);
+        assert!(trimmed < orig_pages);
+        let freed_units = (orig_pages - trimmed) / UNIT_PAGES;
+        let unit_bytes = 10 * (UNIT_PAGES * kv_page + idx_pool_page);
+        let freed_bytes = freed_units * unit_bytes;
+        assert!(
+            freed_bytes >= ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES,
+            "freed {freed_bytes} B < 244 MiB ({ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES} B)"
+        );
+        assert!(
+            freed_bytes - ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES < unit_bytes,
+            "trim must not exceed one extra allocation unit ({unit_bytes} B)"
+        );
+        // No-op when need_ranks is empty or eager_blas_extra == 0.
+        assert_eq!(
+            trim_static_eager_blas_pages(orig_pages, kv_page, kv_page, idx_pool_page, &[(0, 10, false)], &[], ELASTIC_SM120_EAGER_BLAS_EXTRA_BYTES)?,
+            orig_pages
+        );
+        assert_eq!(
+            trim_static_eager_blas_pages(orig_pages, kv_page, kv_page, idx_pool_page, &[(0, 10, false)], &[0], 0)?,
+            orig_pages
+        );
         Ok(())
     }
 }

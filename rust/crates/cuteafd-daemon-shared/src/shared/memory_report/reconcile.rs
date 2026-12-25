@@ -59,6 +59,13 @@ pub struct SidecarOwnerAccounting {
     /// so `reconcile` never double-counts pre-primary static sidecars. Always `0` for elastic VMM.
     #[serde(default)]
     pub pre_primary_baseline_bytes: u64,
+    /// Whether this pre-primary static sidecar already initialized cuBLAS/cuBLASLt on `device`
+    /// before the primary engine sampled `"sampled baseline"` (e.g. Qwen3-ASR / Qwen3-TTS).
+    /// When `true`, any SM120 `CUDA_MODULE_LOADING=EAGER` cuBLAS module residency is already
+    /// contained inside `"sampled baseline"`; pure-CuTe static sidecars (e.g. LFM3) leave this
+    /// `false` so the primary engine budgets and reconciles the EAGER cuBLAS delta once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_primary_cublas_initialized: bool,
 }
 
 impl SidecarOwnerAccounting {
@@ -282,9 +289,58 @@ pub fn adjust_elastic_primary_kv_bytes(device_index: usize, delta_bytes: i64) {
     memory_ledger::fault::set_inputs(inputs);
 }
 
+/// Named SM120 `CUDA_MODULE_LOADING=EAGER` cuBLAS/cuBLASLt device initialization reserve label.
+pub const EAGER_BLAS_INIT_RESERVE_NAME: &str = "BLAS device initialization (CUDA_MODULE_LOADING=EAGER)";
+
+/// Returns `true` when `device.rtx{device_index}` priced SM120 `LAZY` `"BLAS device initialization"`,
+/// has not yet recorded [`EAGER_BLAS_INIT_RESERVE_NAME`], and no pre-primary static sidecar on
+/// `cuda_device_id` already initialized cuBLAS/cuBLASLt before the primary engine sampled
+/// `"sampled baseline"`.
+pub fn device_needs_eager_blas_reserve(device_index: usize, cuda_device_id: i32) -> bool {
+    let inputs = memory_ledger::fault::inputs();
+    inputs_need_eager_blas_reserve(&inputs, device_index, cuda_device_id)
+}
+
+fn inputs_need_eager_blas_reserve(inputs: &Value, device_index: usize, cuda_device_id: i32) -> bool {
+    let key = format!("device.rtx{device_index}");
+    let Some(reserve) = inputs
+        .get(&key)
+        .and_then(|dev| dev.get("reserve"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut has_lazy_blas_init = false;
+    for entry in reserve {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name == EAGER_BLAS_INIT_RESERVE_NAME || name.contains("CUDA_MODULE_LOADING=EAGER") {
+            return false;
+        }
+        if name.starts_with("BLAS device initialization")
+            && entry.get("bytes").and_then(Value::as_u64).unwrap_or(0) > 0
+        {
+            has_lazy_blas_init = true;
+        }
+    }
+    if !has_lazy_blas_init {
+        return false;
+    }
+    let map = sidecar_owners().lock().unwrap_or_else(|e| e.into_inner());
+    let cublas_already_in_baseline = map.values().any(|entry| {
+        let a = &entry.accounting;
+        a.device == cuda_device_id
+            && !a.elastic_vmm
+            && a.pre_primary_baseline_bytes > 0
+            && a.pre_primary_cublas_initialized
+    });
+    !cublas_already_in_baseline
+}
+
 /// Record a named SM120 `CUDA_MODULE_LOADING=EAGER` BLAS device initialization reserve
-/// delta on `device.rtx{device_index}.reserve` when elastic VMM runs with EAGER module
-/// loading (leaving `ELASTIC_VMM=off` and `other_bytes == 0` untouched).
+/// delta on `device.rtx{device_index}.reserve` when the process runs with EAGER module
+/// loading (leaving `LAZY` launches and `other_bytes == 0` untouched).
 pub fn add_elastic_named_reserve(device_index: usize, name: &str, bytes: u64) {
     if bytes == 0 {
         return;
@@ -5169,6 +5225,66 @@ mod tests {
             Some(pre[1] - sc_total - vis_total)
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn device_needs_eager_blas_reserve_handles_static_lfm3_vs_asr_tts_and_mc() -> Result<()> {
+        let dev = 94i32;
+        let fp8_inputs = json!({
+            "device.rtx0": {
+                "reserve": [
+                    {"name": "BLAS device initialization", "bytes": 2u64 << 20},
+                    {"name": "sampled baseline", "bytes": 680u64 << 20}
+                ]
+            }
+        });
+        let mc_inputs = json!({
+            "device.rtx0": {
+                "reserve": [
+                    {"name": "sampled baseline", "bytes": 680u64 << 20}
+                ]
+            }
+        });
+        let already_recorded_inputs = json!({
+            "device.rtx0": {
+                "reserve": [
+                    {"name": "BLAS device initialization", "bytes": 2u64 << 20},
+                    {"name": EAGER_BLAS_INIT_RESERVE_NAME, "bytes": 244u64 << 20}
+                ]
+            }
+        });
+
+        // MC checkpoint with 0 B BLAS reserve never receives EAGER BLAS reserve.
+        assert!(!inputs_need_eager_blas_reserve(&mc_inputs, 0, dev));
+        // Already-recorded reserve is idempotent.
+        assert!(!inputs_need_eager_blas_reserve(&already_recorded_inputs, 0, dev));
+        // FP8 primary with pure-CuTe static LFM3 (`pre_primary_cublas_initialized=false`) needs it!
+        let _g_lfm3 = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "lfm3".into(),
+            device: dev,
+            weights_bytes: 1800 << 20,
+            kv_bytes: 512 << 20,
+            workspace_bytes: 256 << 20,
+            pre_primary_baseline_bytes: (1800 + 512 + 256) << 20,
+            pre_primary_cublas_initialized: false,
+            ..Default::default()
+        })?;
+        assert!(inputs_need_eager_blas_reserve(&fp8_inputs, 0, dev));
+
+        // Co-resident pre-primary Qwen3-ASR (`pre_primary_cublas_initialized=true`) already paid
+        // EAGER cuBLAS init inside `"sampled baseline"`, so primary must not double-charge.
+        let _g_asr = record_sidecar_owners(SidecarOwnerAccounting {
+            sidecar: "qwen3-asr".into(),
+            device: dev,
+            weights_bytes: 1200 << 20,
+            kv_bytes: 128 << 20,
+            workspace_bytes: 128 << 20,
+            pre_primary_baseline_bytes: (1200 + 128 + 128) << 20,
+            pre_primary_cublas_initialized: true,
+            ..Default::default()
+        })?;
+        assert!(!inputs_need_eager_blas_reserve(&fp8_inputs, 0, dev));
         Ok(())
     }
 }

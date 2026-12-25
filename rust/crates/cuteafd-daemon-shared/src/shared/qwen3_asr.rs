@@ -791,6 +791,7 @@ pub fn asr_sidecar_owner_accounting(
         pool_tokens: u64::from(pool_tokens),
         served_context: pool_tokens as usize,
         pre_primary_baseline_bytes,
+        pre_primary_cublas_initialized: true,
         ..Default::default()
     }
 }

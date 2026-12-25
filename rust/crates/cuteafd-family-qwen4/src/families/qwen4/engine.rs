@@ -2202,7 +2202,14 @@ impl<'a> Qwen4Engine<'a> {
             let static_sidecar_reserve =
                 usize::try_from(crate::shared::elastic_vmm::registered_static_sidecar_reserve_bytes())
                     .context("elastic static sidecar reserve overflow")?;
-            let eager_blas_extra = super::elastic::elastic_eager_blas_extra_bytes();
+            let eager_blas_extra = if crate::shared::memory_report::reconcile::device_needs_eager_blas_reserve(
+                elastic_owner,
+                elastic_dev.id,
+            ) {
+                super::elastic::elastic_eager_blas_extra_bytes()
+            } else {
+                0
+            };
             let geom = super::elastic::align_elastic_plane_geometry(
                 pages,
                 kv_width.page,
@@ -2233,7 +2240,7 @@ impl<'a> Qwen4Engine<'a> {
             if eager_blas_extra > 0 {
                 crate::shared::memory_report::reconcile::add_elastic_named_reserve(
                     elastic_owner,
-                    "BLAS device initialization (CUDA_MODULE_LOADING=EAGER)",
+                    crate::shared::memory_report::reconcile::EAGER_BLAS_INIT_RESERVE_NAME,
                     eager_blas_extra as u64,
                 );
             }
@@ -2249,6 +2256,88 @@ impl<'a> Qwen4Engine<'a> {
             elastic_vmm = Some(state);
             elastic_kv_iter = Some(kv_bufs.into_iter());
             elastic_device_id = Some(elastic_dev.id);
+        } else {
+            // Static in-process sidecars (e.g. `SIDECAR_LFM3=... ELASTIC_VMM=off`) also run the
+            // coordinator under `CUDA_MODULE_LOADING=EAGER`. Pure-CuTe sidecars like LFM3 do not
+            // initialize cuBLAS before primary baseline sampling, so primary Qwen4 pays the ~244 MiB
+            // SM120 EAGER cuBLAS/cuBLASLt module delta above the 2 MiB LAZY allowance. Trim primary
+            // KV cleanly and record the exact named reserve so `memory_reconciliation` stays exact.
+            let raw_eager_blas_extra = super::elastic::elastic_eager_blas_extra_bytes();
+            if raw_eager_blas_extra > 0 {
+                let need_ranks: Vec<usize> = ranks
+                    .iter()
+                    .enumerate()
+                    .filter(|(owner, (dev, _, _))| {
+                        crate::shared::memory_report::reconcile::device_needs_eager_blas_reserve(
+                            *owner,
+                            dev.id,
+                        )
+                    })
+                    .map(|(owner, _)| owner)
+                    .collect();
+                if !need_ranks.is_empty() {
+                    let rank_planes: Vec<(usize, usize, bool)> = (0..ranks.len())
+                        .map(|owner| {
+                            let n_full = weights
+                                .layers
+                                .iter()
+                                .enumerate()
+                                .map(|(global, layer)| (owners[global], layer))
+                                .chain(weights.peer_layers.iter().map(|layer| (1usize, layer)))
+                                .filter(|(layer_owner, layer)| {
+                                    *layer_owner == owner && layer.attention == Qwen4Attention::Full
+                                })
+                                .count();
+                            let has_mtp = owner == 0 && weights.mtp.is_some();
+                            (owner, n_full, has_mtp)
+                        })
+                        .collect();
+                    let orig_pages = pages;
+                    let orig_pool_pages = pool_pages;
+                    let trimmed_pages = super::elastic::trim_static_eager_blas_pages(
+                        pages,
+                        kv_width.page,
+                        mtp_kv_width.page,
+                        PAGE_ROWS * INDEX_DIM_BYTES,
+                        &rank_planes,
+                        &need_ranks,
+                        raw_eager_blas_extra,
+                    )?;
+                    if trimmed_pages < orig_pages {
+                        pages = trimmed_pages;
+                        pool_pages = pages / UNIT_PAGES;
+                        max_context = max_context.min(pages * PAGE_ROWS);
+                        let (orig_rec, orig_pool) =
+                            record_arena_bytes(orig_pages, orig_pool_pages, kv_width.page)?;
+                        let (new_rec, new_pool) =
+                            record_arena_bytes(pages, pool_pages, kv_width.page)?;
+                        let (orig_mtp_rec, orig_mtp_pool) =
+                            record_arena_bytes(orig_pages, orig_pool_pages, mtp_kv_width.page)?;
+                        let (new_mtp_rec, new_mtp_pool) =
+                            record_arena_bytes(pages, pool_pages, mtp_kv_width.page)?;
+                        for &(owner, n_full, has_mtp) in &rank_planes {
+                            let mut orig_total = n_full * (orig_rec + orig_pool);
+                            let mut new_total = n_full * (new_rec + new_pool);
+                            if has_mtp {
+                                orig_total += orig_mtp_rec + orig_mtp_pool;
+                                new_total += new_mtp_rec + new_mtp_pool;
+                            }
+                            let kv_delta = (new_total as i64) - (orig_total as i64);
+                            crate::shared::memory_report::reconcile::adjust_elastic_primary_kv_bytes(
+                                owner,
+                                kv_delta,
+                            );
+                        }
+                    }
+                    for owner in need_ranks {
+                        crate::shared::memory_report::reconcile::add_elastic_named_reserve(
+                            owner,
+                            crate::shared::memory_report::reconcile::EAGER_BLAS_INIT_RESERVE_NAME,
+                            raw_eager_blas_extra as u64,
+                        );
+                    }
+                }
+            }
         }
 
         let (mut kv, mut index) = (Vec::new(), Vec::new());
