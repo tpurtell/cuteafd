@@ -24,6 +24,45 @@ cleanup_wip_ephemeral_dirs() {
   done
   wip_ephemeral_dirs=()
 }
+_startup_pid_running() {
+  local pid="$1" stat_line="" state=""
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [[ -r "/proc/$pid/stat" ]]; then
+    stat_line="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
+    state="${stat_line##*) }"
+    state="${state%% *}"
+    [[ "$state" != Z && "$state" != X ]] || return 1
+  fi
+  return 0
+}
+drain_worker_start_pids() {
+  local deadline=$((SECONDS + 30))
+  local pid any_alive
+  while ((${#@} > 0)); do
+    any_alive=0
+    for pid in "$@"; do
+      if _startup_pid_running "$pid"; then
+        any_alive=1
+        break
+      fi
+    done
+    ((any_alive)) || break
+    if ((SECONDS >= deadline)); then
+      for pid in "$@"; do
+        ! _startup_pid_running "$pid" || kill -TERM "$pid" 2>/dev/null || true
+      done
+      sleep 0.2
+      for pid in "$@"; do
+        ! _startup_pid_running "$pid" || kill -KILL "$pid" 2>/dev/null || true
+      done
+      break
+    fi
+    sleep 0.1
+  done
+  for pid in "$@"; do
+    wait "$pid" 2>/dev/null || true
+  done
+}
 trap cleanup_wip_ephemeral_dirs EXIT
 trap 'cleanup_wip_ephemeral_dirs; trap - INT; kill -INT $$' INT
 trap 'cleanup_wip_ephemeral_dirs; trap - TERM; kill -TERM $$' TERM
@@ -1473,11 +1512,16 @@ for i in "${spark_worker_ranks[@]}"; do
 done
 
 v41_saved_identity=0
+v41_worker_start_pids=()
 v41_started_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-v41-started-XXXXXX")"
 v41_coordinator_cidfile="$v41_started_dir/coordinator.cid"
 wip_ephemeral_dirs+=("$v41_started_dir")
 cleanup() {
   local cid="" i
+  if ((${#v41_worker_start_pids[@]} > 0)); then
+    drain_worker_start_pids "${v41_worker_start_pids[@]}"
+    v41_worker_start_pids=()
+  fi
   if [[ -s "$v41_coordinator_cidfile" ]]; then
     cid="$(tr -d '[:space:]' <"$v41_coordinator_cidfile" 2>/dev/null || true)"
     if [[ -n "$cid" && "$cid" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
@@ -1497,8 +1541,8 @@ cleanup() {
   cleanup_wip_ephemeral_dirs
 }
 trap cleanup EXIT
-trap 'cleanup; trap - INT; kill -INT $$' INT
-trap 'cleanup; trap - TERM; kill -TERM $$' TERM
+trap 'cleanup; trap - EXIT; trap - INT; kill -INT $$' INT
+trap 'cleanup; trap - EXIT; trap - TERM; kill -TERM $$' TERM
 release_managed_docker_labels "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT" "$gpu_index_csv"
 v41_launched_sparks=()
 for i in "${spark_worker_ranks[@]}"; do v41_launched_sparks+=("${hosts[$i]}"); done
@@ -1658,7 +1702,8 @@ if [[ -n "${CUTEAFD_TEST_POST_PROBE_BARRIER_DIR:-}" ]]; then
     release_die "post-probe barrier aborted by caller"
 fi
 echo "== starting native Spark experts =="
-pids=()
+release_configure_ssh_transport
+v41_worker_start_pids=()
 for i in "${spark_worker_ranks[@]}"; do
   host="${hosts[$i]}"; remote="${spark_prefix}-${host}-${EXPERT_PORT}"
   # ssh joins its arguments into one remote command line, which drops empty
@@ -1692,8 +1737,7 @@ for i in "${spark_worker_ranks[@]}"; do
   # SPARK_MEMORY_CAP / SPARK_RESERVE: the worker's global memory flags, always
   # the last segment, behind their own sentinel.
   [[ -z "${spark_memory_args[*]-}" ]] || remote_args+=(--memory-args "${spark_memory_args[@]}")
-  (
-    release_ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); export -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args; HF_HOME=$(printf %q "$hf_home") CUTEAFD_SITE_HUB=$site_hub CUTEAFD_NAMESPACE_ROOT=$(printf %q "$namespace_root") CUTEAFD_REMOTE_CACHE_ROOT=$(release_remote_cache_root) bash -s -- $(printf '%q ' "${remote_args[@]}")" >"$v41_started_dir/rank-${i}-${host}.cid" <<'REMOTE'
+  ssh ${release_ssh_opts[@]+"${release_ssh_opts[@]}"} "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); export -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args; HF_HOME=$(printf %q "$hf_home") CUTEAFD_SITE_HUB=$site_hub CUTEAFD_NAMESPACE_ROOT=$(printf %q "$namespace_root") CUTEAFD_REMOTE_CACHE_ROOT=$(release_remote_cache_root) bash -s -- $(printf '%q ' "${remote_args[@]}")" >"$v41_started_dir/rank-${i}-${host}.cid" <<'REMOTE' &
 set -euo pipefail
 namespace_root="${CUTEAFD_NAMESPACE_ROOT:-/mnt/sparknest}"
 image="$1"; name="$2"; rank="$3"; budget="$4"; port="$5"; snapshot_rel="$6"; fingerprint="$7"; world="$8"
@@ -1760,20 +1804,32 @@ expert_args=(--rank "$rank" --device-budget-bytes "$budget")
 [[ "${17}" != 1 ]] || expert_args=(--rank "$rank" --world "$world" --device-budget-bytes "$budget" --listen "0.0.0.0:$port")
 cid_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-worker-cid-XXXXXX")"
 cid_file="$cid_dir/cid"
+rm_started_cid() {
+  if [[ -s "$cid_file" ]]; then
+    local _c
+    _c="$(tr -d '[:space:]' <"$cid_file" 2>/dev/null || true)"
+    [[ -z "$_c" ]] || docker rm -f "$_c" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$cid_dir"
+}
 trap 'rm -rf "$cid_dir"' EXIT
-trap 'if [[ -s "$cid_file" ]]; then _c="$(tr -d "[:space:]" <"$cid_file" 2>/dev/null || true)"; [[ -z "$_c" ]] || docker rm -f "$_c" >/dev/null 2>&1 || true; fi; rm -rf "$cid_dir"; exit 143' HUP INT TERM
+trap 'rm_started_cid; exit 143' HUP INT TERM
+trap 'rm_started_cid; exit 141' PIPE
 run_rc=0
 docker run -d --cidfile "$cid_file" "${RELEASE_SERVING_ARGS[@]}" --name "$name" --restart no "${CUTEAFD_CDI_ARGS[@]}" --network host --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband -e "CUTEAFD_RELEASE_CONFIG_SHA256=$fingerprint" -e "RUST_LOG=$rust_log" "${rdma_args[@]}" "${wip_args[@]}" ${profile_args[@]+"${profile_args[@]}"} "${worker_mounts[@]}" "$image" ${profile_wrapper[@]+"${profile_wrapper[@]}"} cuteafd ${memory_args[@]+"${memory_args[@]}"} expertd-native --snapshot "$worker_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so "${expert_args[@]}" "${encoder_args[@]}" >/dev/null || run_rc=$?
 if [[ -s "$cid_file" ]]; then
-  printf 'CUTEAFD_CID=%s\n' "$(tr -d '[:space:]' <"$cid_file")"
+  if ! printf 'CUTEAFD_CID=%s\n' "$(tr -d '[:space:]' <"$cid_file")"; then
+    rm_started_cid
+    exit 141
+  fi
 fi
 exit "$run_rc"
 REMOTE
-  ) &
-  pids+=("$!")
+  v41_worker_start_pids+=("$!")
 done
 v41_worker_start_failed=0
-for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || v41_worker_start_failed=1; done
+for pid in ${v41_worker_start_pids[@]+"${v41_worker_start_pids[@]}"}; do wait "$pid" || v41_worker_start_failed=1; done
+v41_worker_start_pids=()
 ((v41_worker_start_failed == 0)) || exit 1
 release_managed_docker_labels "${INSTANCE:-}" "$ADDR" "$EXPERT_PORT" "$gpu_index_csv"
 
@@ -4666,11 +4722,16 @@ if command -v ss >/dev/null 2>&1; then
   done
 fi
 generic_saved_identity=0
+generic_worker_start_pids=()
 generic_started_dir="$(mktemp -d "${TMPDIR:-/tmp}/cuteafd-started-XXXXXX")"
 generic_coordinator_cidfile="$generic_started_dir/coordinator.cid"
 wip_ephemeral_dirs+=("$generic_started_dir")
 generic_startup_cleanup() {
   local cid="" _rk _h
+  if ((${#generic_worker_start_pids[@]} > 0)); then
+    drain_worker_start_pids "${generic_worker_start_pids[@]}"
+    generic_worker_start_pids=()
+  fi
   if [[ -s "$generic_coordinator_cidfile" ]]; then
     cid="$(tr -d '[:space:]' <"$generic_coordinator_cidfile" 2>/dev/null || true)"
     if [[ -n "$cid" && "$cid" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
@@ -4692,9 +4753,8 @@ generic_startup_cleanup() {
   cleanup_wip_ephemeral_dirs
 }
 trap generic_startup_cleanup EXIT
-trap 'generic_startup_cleanup; trap - INT; kill -INT $$' INT
-trap 'generic_startup_cleanup; trap - TERM; kill -TERM $$' TERM
-worker_pids=()
+trap 'generic_startup_cleanup; trap - EXIT; trap - INT; kill -INT $$' INT
+trap 'generic_startup_cleanup; trap - EXIT; trap - TERM; kill -TERM $$' TERM
 for rank in "${spark_worker_ranks[@]}"; do
   host="$(get "SPARK_${rank}_HOST")"
   encoder_args=""
@@ -4740,17 +4800,16 @@ for rank in "${spark_worker_ranks[@]}"; do
   release_managed_docker_labels "$instance" "$addr" "$port" "" "$host"
   worker_managed_labels_str=""
   ((${#RELEASE_MANAGED_LABELS[@]} == 0)) || worker_managed_labels_str=" $(printf '%q ' "${RELEASE_MANAGED_LABELS[@]}")"
-  (
-    ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; _cid_dir=\$(mktemp -d \"\${TMPDIR:-/tmp}/cuteafd-worker-cid-XXXXXX\"); _cid_file=\"\$_cid_dir/cid\"; trap 'rm -rf \"\$_cid_dir\"' EXIT; trap 'if [[ -s \"\$_cid_file\" ]]; then _c=\$(tr -d \"[:space:]\" <\"\$_cid_file\" 2>/dev/null || true); [[ -z \"\$_c\" ]] || docker rm -f \"\$_c\" >/dev/null 2>&1 || true; fi; rm -rf \"\$_cid_dir\"; exit 143' HUP INT TERM; _run_rc=0; ${worker_prep}docker run -d --cidfile \"\$_cid_file\" --name cuteafd-spark-expert-$host-$port --restart no${worker_managed_labels_str} \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
-      --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $rank_wip_worker_args $device_map_env$worker_profile \
-      \"\${RELEASE_HUB_MOUNTS[@]}\" '$spark_image' \
-      ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$RELEASE_HUB_SNAPSHOT\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so \
-      $expert_args $encoder_args >/dev/null || _run_rc=\$?; if [[ -s \"\$_cid_file\" ]]; then printf 'CUTEAFD_CID=%s\\n' \"\$(tr -d '[:space:]' <\"\$_cid_file\")\"; fi; exit \"\$_run_rc\"" >"$generic_started_dir/rank-${rank}-${host}.cid"
-  ) &
-  worker_pids+=("$!")
+  ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; _cid_dir=\$(mktemp -d \"\${TMPDIR:-/tmp}/cuteafd-worker-cid-XXXXXX\"); _cid_file=\"\$_cid_dir/cid\"; _rm_cid() { if [[ -s \"\$_cid_file\" ]]; then local _c; _c=\$(tr -d \"[:space:]\" <\"\$_cid_file\" 2>/dev/null || true); [[ -z \"\$_c\" ]] || docker rm -f \"\$_c\" >/dev/null 2>&1 || true; fi; rm -rf \"\$_cid_dir\"; }; trap 'rm -rf \"\$_cid_dir\"' EXIT; trap '_rm_cid; exit 143' HUP INT TERM; trap '_rm_cid; exit 141' PIPE; _run_rc=0; ${worker_prep}docker run -d --cidfile \"\$_cid_file\" --name cuteafd-spark-expert-$host-$port --restart no${worker_managed_labels_str} \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
+    --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $rank_wip_worker_args $device_map_env$worker_profile \
+    \"\${RELEASE_HUB_MOUNTS[@]}\" '$spark_image' \
+    ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$RELEASE_HUB_SNAPSHOT\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so \
+    $expert_args $encoder_args >/dev/null || _run_rc=\$?; if [[ -s \"\$_cid_file\" ]]; then if ! printf 'CUTEAFD_CID=%s\\n' \"\$(tr -d '[:space:]' <\"\$_cid_file\")\"; then _rm_cid; exit 141; fi; fi; exit \"\$_run_rc\"" >"$generic_started_dir/rank-${rank}-${host}.cid" &
+  generic_worker_start_pids+=("$!")
 done
 generic_worker_start_failed=0
-for pid in ${worker_pids[@]+"${worker_pids[@]}"}; do wait "$pid" || generic_worker_start_failed=1; done
+for pid in ${generic_worker_start_pids[@]+"${generic_worker_start_pids[@]}"}; do wait "$pid" || generic_worker_start_failed=1; done
+generic_worker_start_pids=()
 ((generic_worker_start_failed == 0)) || exit 1
 for rank in "${spark_worker_ranks[@]}"; do
   host="$(get "SPARK_${rank}_HOST")"

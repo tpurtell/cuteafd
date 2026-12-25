@@ -22,9 +22,11 @@ import inspect
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -61,7 +63,7 @@ def _load_mod(name: str, path: Path):
 
 FAKE_CLUSTER_DOCKER = r'''#!/usr/bin/env python3
 """Stateful fake docker CLI for concurrent launch/restart/stop isolation tests."""
-import json, os, pathlib, re, sys, uuid
+import json, os, pathlib, re, sys, time, uuid
 
 state_root = pathlib.Path(os.environ["FAKE_CLUSTER_STATE"])
 host = os.environ.get("FAKE_DOCKER_HOST", "raptor")
@@ -338,6 +340,14 @@ if args[0] == "run":
     if (host_dir / name).is_file():
         print(f"Error response from daemon: Conflict. The container name \"/{name}\" is already in use.", file=sys.stderr)
         sys.exit(125)
+    inflight_dir = os.environ.get("FAKE_DOCKER_INFLIGHT_MARKER_DIR", "")
+    if inflight_dir and host != "raptor":
+        mdir = pathlib.Path(inflight_dir)
+        mdir.mkdir(parents=True, exist_ok=True)
+        (mdir / f"{host}.entered").write_text(f"{os.getpid()}\n")
+        deadline = time.monotonic() + 15.0
+        while not (mdir / "release").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
     labels = {}
     i = 1
     while i < len(args):
@@ -396,6 +406,20 @@ if [[ "${remote_cmd[0]}" == "bash" && "${remote_cmd[1]:-}" == "-s" ]]; then
   shift_args=("${remote_cmd[@]:2}")
   [[ "${shift_args[0]:-}" != "--" ]] || shift_args=("${shift_args[@]:1}")
   exec bash -s -- "${shift_args[@]}"
+fi
+if [[ -n "${FAKE_SSH_DROP_PIPE_HOST:-}" && "$host" == "$FAKE_SSH_DROP_PIPE_HOST" ]] && \
+   [[ "${remote_cmd[*]}" == *"--cidfile"* || "${remote_cmd[*]}" == *"CUTEAFD_REMOTE_CACHE_ROOT="* ]]; then
+  exec python3 -c '
+import os, signal, subprocess, sys
+mode = os.environ.get("FAKE_SSH_DROP_PIPE_MODE", "dfl")
+r, w = os.pipe()
+os.close(r)
+def _sigpipe():
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN if mode == "ign" else signal.SIG_DFL)
+p = subprocess.Popen(["bash", "-c", sys.argv[1]], stdout=w, preexec_fn=_sigpipe)
+os.close(w)
+sys.exit(p.wait())
+' "${remote_cmd[*]}"
 fi
 exec bash -c "${remote_cmd[*]}"
 '''
@@ -2684,3 +2708,126 @@ def test_p1b_startup_trap_removes_by_cidfile_container_id_not_name(tmp_path, fam
     assert live_conflict.get("raptor") == {winner_name}
     assert json.loads((tmp_path / "cluster-state" / "containers" / "raptor" / winner_name).read_text())["id"] == "f" * 64
     assert "ostrich" not in live_conflict and "dodo" not in live_conflict
+
+
+@pytest.mark.parametrize("family_mode", ["generic", "v41"])
+def test_p1b_term_during_inflight_worker_start_waits_and_removes_by_cid(tmp_path, family_mode):
+    """Claude #42803 Case 1:
+    Sending SIGTERM to run.sh while Spark `docker run -d --cidfile` calls are actively in flight
+    must make local startup cleanup wait for those ssh children to finish/return their container
+    IDs, remove every created worker by exact 64-hex container ID, and leave 0 containers running."""
+    repo, cfg, base_env, list_containers, docker_log, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    if family_mode == "v41":
+        run_cfg = _stage_v41_fixture(tmp_path)
+        extra_family = {"FAKE_FAMILY": "deepseek_v41"}
+    else:
+        run_cfg = cfg
+        extra_family = {"FAKE_FAMILY": "glm5_flash"}
+
+    barrier = tmp_path / "inflight-barrier"
+    env = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "581",
+        "PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo",
+        "PEERSWARM_GPU_DEVICES": "0",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo",
+        "FAKE_DOCKER_INFLIGHT_MARKER_DIR": str(barrier),
+        **extra_family,
+    })
+
+    docker_log.write_text("")
+    proc = subprocess.Popen(
+        ["bash", str(repo / "run.sh"), "--config", str(run_cfg),
+         "--set", "INSTANCE=term-race", "--set", "ADDR=0.0.0.0:19711", "--set", "EXPERT_PORT=24800"],
+        cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        # Wait deterministically until BOTH Spark docker runs are actively in flight.
+        deadline = time.monotonic() + 30.0
+        while not ((barrier / "ostrich.entered").exists() and (barrier / "dodo.entered").exists()):
+            assert proc.poll() is None, f"run.sh exited early: {proc.communicate()}"
+            assert time.monotonic() < deadline, "timed out waiting for in-flight Spark docker runs"
+            time.sleep(0.05)
+
+        assert list_containers() == {}
+        # Send SIGTERM strictly to run.sh's PID (NOT the process group!).
+        os.kill(proc.pid, signal.SIGTERM)
+        # Confirm local cleanup waits for the in-flight ssh children instead of exiting immediately.
+        time.sleep(0.25)
+        assert proc.poll() is None, "cleanup exited before in-flight Spark ssh children finished!"
+
+        # Release both in-flight Spark docker runs so they finish creating their containers & cidfiles.
+        (barrier / "release").write_text("go\n")
+        _out, err = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            (barrier / "release").write_text("go\n")
+            proc.kill()
+            proc.wait(timeout=10)
+
+    assert proc.returncode != 0
+    assert list_containers() == {}, f"leaked containers after SIGTERM during worker start: {list_containers()} stderr={err}"
+    log_lines = docker_log.read_text().splitlines()
+    worker_runs = [ln for ln in log_lines if "docker run -d " in ln and (ln.startswith("ostrich:") or ln.startswith("dodo:"))]
+    assert len(worker_runs) == 2, worker_runs
+    for ln in worker_runs:
+        toks = ln.split()
+        cf = Path(toks[toks.index("--cidfile") + 1])
+        assert not cf.exists() and not cf.parent.exists(), f"leaked remote cidfile dir: {cf}"
+    rm_lines = [ln for ln in log_lines if "docker rm -f " in ln]
+    rm_hosts = {ln.split(":", 1)[0] for ln in rm_lines}
+    assert rm_hosts == {"ostrich", "dodo"}, rm_lines
+    for ln in rm_lines:
+        target = ln.rsplit(" ", 1)[-1]
+        assert re.fullmatch(r"[0-9a-f]{64}", target), f"expected 64-hex cid rm, got: {ln}"
+        assert "cuteafd-" not in ln, f"must not rm by container name: {ln}"
+
+
+@pytest.mark.parametrize("family_mode", ["generic", "v41"])
+@pytest.mark.parametrize("sigpipe_mode", ["dfl", "ign"])
+def test_p1b_remote_worker_sigpipe_removes_container_by_cid(tmp_path, family_mode, sigpipe_mode):
+    """Claude #42803 Case 2:
+    When remote stdout closes before `printf CUTEAFD_CID=` executes (SSH drop with no TTY ->
+    SIGPIPE in 'dfl' mode or EPIPE in 'ign' mode), the remote PIPE/write-error handler removes
+    the newly created container by container ID and leaves 0 containers running."""
+    repo, cfg, base_env, list_containers, docker_log, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    if family_mode == "v41":
+        run_cfg = _stage_v41_fixture(tmp_path)
+        extra_family = {"FAKE_FAMILY": "deepseek_v41"}
+    else:
+        run_cfg = cfg
+        extra_family = {"FAKE_FAMILY": "glm5_flash"}
+
+    env = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "582",
+        "PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo",
+        "PEERSWARM_GPU_DEVICES": "0",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo",
+        "FAKE_SSH_DROP_PIPE_HOST": "ostrich",
+        "FAKE_SSH_DROP_PIPE_MODE": sigpipe_mode,
+        **extra_family,
+    })
+
+    docker_log.write_text("")
+    res = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(run_cfg),
+         "--set", "INSTANCE=pipe-drop", "--set", "ADDR=0.0.0.0:19712", "--set", "EXPERT_PORT=25000"],
+        cwd=repo, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode != 0
+    assert list_containers() == {}, f"leaked container after remote SIGPIPE ({sigpipe_mode}): {list_containers()}"
+    log_lines = docker_log.read_text().splitlines()
+    ostrich_runs = [ln for ln in log_lines if ln.startswith("ostrich: docker run -d ")]
+    ostrich_rms = [ln for ln in log_lines if ln.startswith("ostrich: docker rm -f ")]
+    dodo_rms = [ln for ln in log_lines if ln.startswith("dodo: docker rm -f ")]
+    assert len(ostrich_runs) == 1, log_lines
+    assert len(ostrich_rms) == 1, log_lines
+    assert len(dodo_rms) == 1, log_lines
+    for ln in (*ostrich_rms, *dodo_rms):
+        target = ln.rsplit(" ", 1)[-1]
+        assert re.fullmatch(r"[0-9a-f]{64}", target), f"expected 64-hex cid rm, got: {ln}"
+        assert "cuteafd-" not in ln, f"must not rm by container name: {ln}"
+    # Verify remote temp cidfile dirs were cleaned up too.
+    for ln in [l for l in log_lines if "docker run -d " in l]:
+        toks = ln.split()
+        cf = Path(toks[toks.index("--cidfile") + 1])
+        assert not cf.exists() and not cf.parent.exists(), f"leaked cidfile dir: {cf}"
