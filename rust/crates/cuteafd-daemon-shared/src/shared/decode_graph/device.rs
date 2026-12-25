@@ -1377,6 +1377,52 @@ pub(super) fn observe_device_sampled_for_test(
     observe_device_sampled(device, sample)
 }
 
+/// A spanning executable has one ticket, but instantiate/upload can allocate
+/// driver backing on either rank. Only bracket that operation during serialized
+/// startup. Never settle the peer's local tickets or sample inside recording.
+pub(super) struct PeerUpload {
+    device: i32,
+    cache: SharedCache,
+    before: u64,
+}
+
+impl PeerUpload {
+    pub(super) fn begin(library: &cuteafd_ffi::NativeLibrary, device: i32) -> Option<Self> {
+        let cache = existing_cache(device)?;
+        let (free, total, tracked, rounding, unclaimed) = memory_sample(library, device)
+            .inspect_err(|error| tracing::warn!(%error, device, "cannot sample peer before graph upload")).ok()?;
+        Some(Self { device, cache, before: untracked(free, total, tracked, rounding, unclaimed) })
+    }
+
+    pub(super) fn finish(self, library: &cuteafd_ffi::NativeLibrary) {
+        match memory_sample(library, self.device) {
+            Ok(sample) => self.cache.lock().unwrap_or_else(|p| p.into_inner()).charge_peer_upload(self.before, sample),
+            Err(error) => tracing::warn!(%error, device = self.device, "cannot sample peer after graph upload"),
+        }
+    }
+}
+
+impl DeviceCache {
+    pub(super) fn startup_peer(&self) -> Option<i32> {
+        super::census::startup_peer(self.device)
+    }
+
+    fn charge_peer_upload(&mut self, before: u64,
+        (free, total, tracked, rounding, unclaimed): (u64, u64, u64, u64, u64)) {
+        let delta = untracked(free, total, tracked, rounding, unclaimed).saturating_sub(before);
+        if delta == 0 { return }
+        let (growth, level) = self.observer.observe(free, total, tracked, rounding, unclaimed);
+        self.level = Some(level);
+        self.sample_physical(free, tracked);
+        // Exclude both earlier unrelated growth and reuse below a prior peak.
+        let bytes = growth.min(delta);
+        if bytes > 0 {
+            self.account_growth(bytes, None);
+            tracing::info!(target: "cuteafd::memory", device = self.device, bytes, "spanning graph peer upload");
+        }
+    }
+}
+
 /// Observe once per physical device, even when several banks or lanes completed.
 /// Call only at a completed submission boundary, never within a peer segment.
 pub fn observe_device(library: &cuteafd_ffi::NativeLibrary, device: i32) -> anyhow::Result<()> {
@@ -3599,11 +3645,15 @@ impl DeviceCache {
         self.pending_bytes = self.pending_bytes.saturating_sub(settled_bytes);
         self.unmeasured = self.records.values().any(|r| r.pending_capture);
         if !self.unmeasured { self.pending_growth = 0; self.captured_since_observation = false; }
+        self.account_growth(bytes, completed);
+        settled_info
+    }
+
+    fn account_growth(&mut self, bytes: u64, completed: Option<u64>) {
         let credited = bytes.min(self.failed_measurement_credit);
         self.failed_measurement_credit -= credited;
         self.charged = self.charged.saturating_add(bytes - credited);
         self.apply_soft_pressure(bytes, completed);
-        settled_info
     }
 
     pub fn destroyed(&mut self, ids: &[u64], measurement: ReleaseMeasurement) {
@@ -6973,6 +7023,22 @@ mod observer_tests {
                 record.stats.capture_bytes.expect("startup capture measured")).sum::<u64>(), cache.charged);
             assert_eq!(cache.snapshot().cycles[&Cycle::Other].captures, 3);
         }
+    }
+
+    #[test]
+    fn peer_upload_charges_only_new_untracked_growth_inside_upload() {
+        let mut cache = test_cache(-8812, 64 << 20);
+        cache.observer.observe(900, 1000, 0, 0, 0);
+        // 20 B already present, 40 B ledger-owned, 10 B new driver backing.
+        cache.charge_peer_upload(120, (830, 1000, 20, 15, 5));
+        assert_eq!(cache.charged, 10);
+        assert_eq!(cache.observer.observe(830, 1000, 20, 15, 5).0, 0);
+        cache.charge_peer_upload(100, (830, 1000, 20, 15, 5));
+        assert_eq!(cache.charged, 10, "return to peak");
+        cache.charge_peer_upload(130, (820, 1000, 30, 15, 5));
+        assert_eq!(cache.charged, 10, "tracked growth");
+        cache.charge_peer_upload(130, (815, 1000, 30, 15, 5));
+        assert_eq!(cache.charged, 15);
     }
 
     #[test]
