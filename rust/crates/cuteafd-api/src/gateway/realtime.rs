@@ -593,6 +593,7 @@ async fn serve(
                             create_response,
                             &settings,
                             None,
+                            false,
                         )
                         .await,
                     );
@@ -697,6 +698,7 @@ impl Connection {
         create_response: bool,
         settings: &audio::Settings,
         event_id: Option<&str>,
+        deferred_replay: bool,
     ) -> Vec<Value> {
         if self.will_spawn_transcription(settings)
             && (!self.pending_vad_commits.is_empty()
@@ -717,7 +719,9 @@ impl Connection {
             Ok(e) => e,
             Err(e) => return vec![protocol::error(e, event_id, None)],
         };
-        if create_response && !self.transcription {
+        let suppress_for_implicit_pending =
+            deferred_replay && self.pending_response.as_ref().is_some_and(|p| !p.explicit_input);
+        if create_response && !self.transcription && !suppress_for_implicit_pending {
             match self.start_or_queue_response(&json!({}), true).await {
                 Ok(e) => events.extend(e),
                 Err(e) => events.push(protocol::error(e, event_id, None)),
@@ -731,6 +735,7 @@ impl Connection {
         activities: Vec<audio::Activity>,
         settings: &audio::Settings,
         event_id: Option<&str>,
+        deferred_replay: bool,
     ) -> Vec<Value> {
         let mut events = vec![];
         let create_response = settings.vad.as_ref().is_some_and(|v| v.create_response);
@@ -761,6 +766,7 @@ impl Connection {
                             create_response,
                             settings,
                             event_id,
+                            deferred_replay,
                         )
                         .await,
                     );
@@ -807,7 +813,10 @@ impl Connection {
         if available > 0 && (settings.vad.is_some() || self.audio.has_deferred_stop()) {
             let (activities, _) = self.audio.drain_ready_vad(&settings, available);
             if !activities.is_empty() {
-                events.extend(self.handle_vad_activities(activities, &settings, None).await);
+                events.extend(
+                    self.handle_vad_activities(activities, &settings, None, true)
+                        .await,
+                );
             }
         }
         if self.idle.is_none() {
@@ -1388,7 +1397,7 @@ impl Connection {
                 }
                 let event_id = event.get("event_id").and_then(Value::as_str);
                 let events = self
-                    .handle_vad_activities(activities, &settings, event_id)
+                    .handle_vad_activities(activities, &settings, event_id, false)
                     .await;
                 if !self.audio.speaking()
                     && self.active.is_none()

@@ -4384,4 +4384,61 @@ async fn server_vad_drain_gates_implicit_response_and_rearms_idle_timer() {
         conn.idle.is_some(),
         "drain_pending_vad_commits must restore idle timer when connection returns to idle"
     );
+
+    // Direct check that draining a deferred stop with create_response=true while an implicit
+    // pending_response already exists commits the audio cleanly without emitting a spurious
+    // "conversation already has an active response" error.
+    let mut cfg_defer = protocol::defaults("served-model", false, false);
+    cfg_defer["audio"]["input"]["turn_detection"] = json!({
+        "type": "server_vad",
+        "threshold": 0.5,
+        "prefix_padding_ms": 300,
+        "silence_duration_ms": 500,
+        "create_response": true,
+        "interrupt_response": false
+    });
+    let defer_settings = audio::settings(&cfg_defer, false).unwrap();
+    let gw_defer = Arc::new(Gateway::new(
+        Arc::new(Scripted::default()),
+        ModelMap::single("served-model"),
+    ));
+    let sess_defer = gw_defer.sessions.create("sess_defer_replay");
+    let mut conn_defer = Connection {
+        gateway: gw_defer,
+        session: sess_defer,
+        config: cfg_defer,
+        beta: false,
+        transcription: false,
+        conversation_id: "conv_defer_replay".into(),
+        tape: Default::default(),
+        audio: Default::default(),
+        active: None,
+        cancel: None,
+        idle: None,
+        usage: None,
+        turn_usage: None,
+        next_generation_id: 0,
+        transcriptions: Default::default(),
+        transcription_states: Default::default(),
+        pending_vad_commits: Default::default(),
+        pending_response: Some(super::PendingResponse {
+            id: "resp_pending_implicit".into(),
+            overrides: json!({}),
+            required_transcriptions: vec![("existing".into(), 0)],
+            explicit_input: false,
+            from_vad: false,
+        }),
+        poll_cursor: 0,
+    };
+    let (_, paused) = conn_defer
+        .audio
+        .append_with_limit(&STANDARD.encode(&utterance), &defer_settings, 0)
+        .unwrap();
+    assert!(paused && conn_defer.audio.has_deferred_stop());
+    let replayed = conn_defer.drain_pending_vad_commits().await;
+    assert!(replayed.iter().any(|e| e["type"] == "input_audio_buffer.committed"));
+    assert!(
+        !replayed.iter().any(|e| e["type"] == "error"),
+        "deferred replay with implicit pending_response must not emit spurious error: {replayed:?}"
+    );
 }
