@@ -1474,7 +1474,7 @@ mod tests {
                 let mut state = compiler.matcher(spec).unwrap();
                 let prefix = if thinking {"reason<|close|>think<|sep|><|open|>response<|sep|>"} else {""};
                 let wire = if required {
-                    format!("{prefix}<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"lookup\" index=\"1\"<|sep|><|open|>json type=\"object\"<|sep|>{{\"x\":\"a\"}}<|close|>json<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>")
+                    format!("{prefix}<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"lookup\" index=\"1\"<|sep|><|open|>argument key=\"x\" type=\"string\"<|sep|>a<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>")
                 } else { format!("{prefix}{{\"ok\":true}}<|close|>response<|sep|><|close|>message<|sep|>") };
                 for (at, byte) in wire.bytes().enumerate() {
                     state.accept((byte-32) as u32).unwrap_or_else(|e| panic!("thinking={thinking} required={required} byte {at}: {e:#}"));
@@ -1482,14 +1482,14 @@ mod tests {
                 assert!(state.matcher.is_completed().unwrap());
                 state.accept(95).unwrap();
                 // Optional assisted tools may follow visible response text too.
-                let calls = format!("{prefix}I will look it up.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"lookup\" index=\"1\"<|sep|><|open|>json type=\"object\"<|sep|>{{\"x\":\"a\"}}<|close|>json<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>");
+                let calls = format!("{prefix}I will look it up.<|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool=\"lookup\" index=\"1\"<|sep|><|open|>argument key=\"x\" type=\"string\"<|sep|>a<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>");
                 let mut with_response = compiler.matcher(spec).unwrap();
                 for byte in calls.bytes() { with_response.accept((byte-32) as u32).unwrap(); }
                 assert!(with_response.matcher.is_completed().unwrap());
                 with_response.accept(95).unwrap();
                 // Schema remains active after the entire multi-token reasoning gate.
                 let mut invalid = compiler.matcher(spec).unwrap();
-                let bad = if required { wire.replace("\"a\"", "\"b\"") }
+                let bad = if required { wire.replace("<|sep|>a<|close|>", "<|sep|>b<|close|>") }
                     else { wire.replace("{\"ok\":true}", "not-json") };
                 assert!(bad.bytes().any(|byte| invalid.accept((byte-32) as u32).is_err()));
                 task.abort();
@@ -1708,8 +1708,8 @@ mod tests {
             assert!(request.stop_token_ids.contains(&95) && !request.stop_token_ids.contains(&98));
             let mut compiler = Compiler::with_vocab(&library, tokenizer.clone(), 111, vec![95]);
             let spec = request.constraint.as_ref().expect("strict tools are constrained");
-            for wire in ["[THINK]plan[/THINK][TOOL_CALLS]lookup[ARGS]{\"x\":\"a\"}[TOOL_CALLS]lookup[ARGS]{\"x\":\"a\"}",
-                "[TOOL_CALLS]lookup[ARGS]{\"x\":\"a\"}"] {
+            for wire in ["[THINK]plan[/THINK][TOOL_CALLS]lookup[ARGS]{\"x\": \"a\"}[TOOL_CALLS]lookup[ARGS]{\"x\": \"a\"}",
+                "[TOOL_CALLS]lookup[ARGS]{\"x\": \"a\"}"] {
                 let mut state = compiler.matcher(spec).unwrap();
                 for (at, id) in token(wire).into_iter().enumerate() {
                     state.accept(id).unwrap_or_else(|e| panic!("required={required} {wire} token {at}: {e:#}"));
@@ -1719,7 +1719,7 @@ mod tests {
             }
             // Arguments stay schema-checked; plain answers only pass when calls are optional.
             let mut invalid = compiler.matcher(spec).unwrap();
-            assert!(token("[TOOL_CALLS]lookup[ARGS]{\"x\":\"b\"}").into_iter().any(|id| invalid.accept(id).is_err()));
+            assert!(token("[TOOL_CALLS]lookup[ARGS]{\"x\": \"b\"}").into_iter().any(|id| invalid.accept(id).is_err()));
             let mut plain = compiler.matcher(spec).unwrap();
             let plain_ok = token("[THINK]p[/THINK]Done.").into_iter().all(|id| plain.accept(id).is_ok())
                 && plain.accept(95).is_ok();

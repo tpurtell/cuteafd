@@ -148,7 +148,7 @@ fn malformed_and_truncated_native_output_return_typed_errors_without_calls() {
 fn constraints_use_only_inkling_channels_and_json_arguments() {
     use crate::openai::{constraints::inkling_response_constraint, tools::{ToolConstraints, ToolSyntax}};
     use deepseek_recipe_core::tools::ToolChoice;
-    let constraints = ToolConstraints::new(&[tool()], ToolChoice::Auto, true, true, true, ToolSyntax::InklingJson).unwrap().unwrap();
+    let constraints = ToolConstraints::new(&[tool()], ToolChoice::Auto, true, true, true, ToolSyntax::InklingJson { sort_nested: true }).unwrap().unwrap();
     let wire = inkling_response_constraint(None, Some(&constraints)).unwrap().unwrap().0;
     assert!(wire.contains("<|content_invoke_tool_json|>"));
     assert!(wire.contains("<|content_thinking|>"));
@@ -220,7 +220,7 @@ fn strict_parameterless_tool_schema_still_requires_object_arguments() {
     use crate::openai::tools::{ToolConstraints, ToolSyntax};
     use deepseek_recipe_core::tools::ToolChoice;
     let mut empty = tool(); empty.parameters = json!({}); empty.strict = Some(true);
-    let constraints = ToolConstraints::new(&[empty], ToolChoice::Auto, true, true, true, ToolSyntax::InklingJson).unwrap().unwrap();
+    let constraints = ToolConstraints::new(&[empty], ToolChoice::Auto, true, true, true, ToolSyntax::InklingJson { sort_nested: true }).unwrap().unwrap();
     let schema = &constraints.format.as_ref().unwrap()["tags"][0]["content"]["json_schema"];
     let validator = jsonschema::JSONSchema::compile(schema).unwrap();
     assert!(validator.is_valid(&json!({"name":"read_file", "args":{}})));

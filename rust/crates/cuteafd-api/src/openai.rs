@@ -1483,7 +1483,7 @@ fn build_shielded(
             Some((Templated::Muse(_), _, _)) => tools::ToolSyntax::MuseAtem,
             Some((Templated::Mistral(_), _, _)) => tools::ToolSyntax::MistralCalls,
             Some((Templated::MiniMax(_), _, _)) => tools::ToolSyntax::MiniMaxXml,
-            Some((Templated::Inkling(_), _, _)) => tools::ToolSyntax::InklingJson,
+            Some((Templated::Inkling(encoding), _, _)) => tools::ToolSyntax::InklingJson { sort_nested: encoding.sorts_nested() },
             Some((Templated::Hy4Flash(encoding), _, _)) => tools::ToolSyntax::Hy4Xml(encoding.tokens().tools),
             Some((Templated::Ernie55Flash(_), _, _)) => tools::ToolSyntax::ErnieXml,
             Some((Templated::Ergo(_), _, _)) => tools::ToolSyntax::ErgoJson,

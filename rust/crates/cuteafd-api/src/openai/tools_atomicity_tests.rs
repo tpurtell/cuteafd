@@ -347,7 +347,7 @@ fn grammar_outcome_classifies_constrained_unconstrained_and_fallback_across_all_
         ToolSyntax::MuseAtem,
         ToolSyntax::MistralCalls,
         ToolSyntax::Dsml,
-        ToolSyntax::InklingJson,
+        ToolSyntax::InklingJson { sort_nested: true },
         ToolSyntax::MiniMaxXml,
     ] {
         let unconstrained = ToolConstraints::new(&[tool.clone()], ToolChoice::Auto, false, true, false, syntax)

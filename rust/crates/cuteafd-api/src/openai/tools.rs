@@ -44,7 +44,7 @@ pub(super) enum ToolSyntax {
     /// with the line breaks of the checkpoint's own template.
     QwenXml(super::chat::qwen4::CallForm),
     Qwen4Moe,
-    /// Kimi XTML; assisted decoding uses its native JSON-object call form.
+    /// Kimi XTML, one typed `<|open|>argument` per argument.
     KimiXtml,
     /// Muse `<atem:function_calls>` in a tool-addressed message
     /// (`muse_tool_schema`, the project's native atem parameter grammar).
@@ -54,7 +54,7 @@ pub(super) enum ToolSyntax {
     /// MiniMax namespaced recursive XML; never another family's grammar.
     MiniMaxXml,
     /// Inkling native channel containing {name, args}.
-    InklingJson,
+    InklingJson { sort_nested: bool },
     /// Ergo <ctrl3>{"name":...,"arguments":{...}}<ctrl4>, repeated calls.
     ErgoJson,
     /// Hy4 / Hy4-flash `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>k</arg_key:opensource><arg_value:opensource>v</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`
@@ -306,19 +306,19 @@ impl ToolConstraints {
                         json!({"type":"object"})
                     } else { schema };
                     json!({"type":"tag", "begin":"<ctrl3>",
-                        "content":{"type":"ds41_json_schema", "strict":true, "json_schema":{
+                        "content":{"type":"ds41_json_schema", "strict":true, "separators":[",", ":"], "json_schema":{
                             "type":"object", "properties":{"name":{"const":tool.name}, "arguments":args},
                             "required":["name","arguments"], "additionalProperties":false}},
                         "end":"<ctrl4>"})
                 }
-                ToolSyntax::InklingJson => {
+                ToolSyntax::InklingJson { sort_nested } => {
                     // xgrammar v0.2.3 widens multi-branch allOf to any JSON.
                     // Explicit parameter schemas are already validated as objects;
                     // only the absent-parameters {} default needs its native type.
-                    let args = if schema.get("type").is_none() { json!({"type":"object"}) } else { schema };
+                    let args = if schema.get("type").is_none() { json!({"type":"object"}) } else { sorted_properties(&schema, sort_nested) };
                     json!({"type":"tag",
                         "begin":format!("<|message_model|>{}<|content_invoke_tool_json|>", tool.name),
-                        "content":{"type":"ds41_json_schema", "strict":true, "json_schema":{
+                        "content":{"type":"ds41_json_schema", "strict":true, "separators":[",", ":"], "json_schema":{
                             "type":"object", "properties":{"name":{"const":tool.name}, "args":args},
                             "required":["name", "args"], "additionalProperties":false}},
                         "end":"<|end_message|>"})
@@ -331,9 +331,8 @@ impl ToolConstraints {
                     "begin":format!("<|open|>call tool=\"{}\" index=\"", tool.name.replace('&', "&amp;").replace('"', "&quot;")),
                     "content":{"type":"sequence", "elements":[
                         {"type":"regex", "pattern":"[1-9][0-9]*"},
-                        {"type":"const_string", "value":"\"<|sep|><|open|>json type=\"object\"<|sep|>"},
-                        {"type":"ds41_json_schema", "strict":strict, "json_schema":schema},
-                        {"type":"const_string", "value":"<|close|>json<|sep|>"}]},
+                        {"type":"const_string", "value":"\"<|sep|>"},
+                        {"type":"template_tool_schema", "style":"kimi", "strict":strict, "json_schema":schema}]},
                     "end":"<|close|>call<|sep|>"}),
                 ToolSyntax::Dsml => json!({"type":"tag", "begin":format!("<｜DSML｜ invoke name=\"{}\">\n", tool.name),
                     "content":{"type":"ds41_tool_schema", "strict":strict, "json_schema":schema},
@@ -364,7 +363,7 @@ impl ToolConstraints {
                 }
                 // The JSON object closes the call: the next call, or the end of the turn, follows it.
                 ToolSyntax::MistralCalls => json!({"type":"tag", "begin":format!("[TOOL_CALLS]{}[ARGS]", tool.name),
-                    "content":{"type":"ds41_json_schema", "strict":strict, "json_schema":schema}, "end":""}),
+                    "content":{"type":"ds41_json_schema", "strict":strict, "separators":[", ", ": "], "json_schema":schema}, "end":""}),
                 ToolSyntax::Qwen4Moe if constrained => {
                     let built = super::chat::qwen4_moe::grammar::function(&tool.name, &tool.parameters)?;
                     if !built.constrained {
@@ -397,7 +396,7 @@ impl ToolConstraints {
                 json!({"type":"triggered_tags", "triggers":["<ctrl3>"], "tags":tags, "at_least_one":false,
                     "stop_after_first":!parallel}),
             ),
-            ToolSyntax::InklingJson => {
+            ToolSyntax::InklingJson { .. } => {
                 let calls = json!({"type":"tags_with_separator", "tags":tags, "separator":"",
                     "at_least_one":true, "stop_after_first":!parallel});
                 (calls.clone(), calls)
@@ -1618,7 +1617,7 @@ mod tests {
             },
             TextFamilyCase {
                 name: "inkling2",
-                syntax: ToolSyntax::InklingJson,
+                syntax: ToolSyntax::InklingJson { sort_nested: true },
                 valid_call: "<|message_model|><|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"city\":\"NYC\"}}<|end_message|>",
                 post_stop_calls: "<|message_model|><|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"city\":\"LA\"}}<|end_message|><|message_model|><|content_invoke_tool_json|>{\"name\":\"bogus\",\"args\":{}}<|end_message|><|message_model|><|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"city\":123}}<|end_message|>",
                 inline_stop_marker: Some(super::super::chat::inkling2::EOS),
