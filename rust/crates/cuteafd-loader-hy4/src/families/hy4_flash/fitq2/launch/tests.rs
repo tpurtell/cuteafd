@@ -74,7 +74,8 @@ fn every_layout_has_a_plan_that_starts() -> Result<()> {
             assert_eq!((deployment.family, deployment.executable, deployment.spark_expert_world, deployment.decode_rows),
                 ("hy4_flash", true, sparks, 64), "{layout:?}");
             let package = format!("exl3/{}", package_name(Catalog::open(view)?.routed_programs()?));
-            let layouts: Vec<_> = (0..sparks).map(|rank| format!("tp{sparks}-rank{rank}/m1")).collect();
+            let layouts: Vec<_> = (0..sparks).flat_map(|rank| [1, 16, 64].map(|rows| format!("tp{sparks}-rank{rank}/m{rows}-a8-decode")))
+                .collect();
             assert!(layouts.iter().all(|layout| installed().programs.with_file_name(&package).join(layout).is_dir()), "{package} {layouts:?}");
             let want = if sparks == 0 { Default::default() } else { BTreeMap::from([(package, layouts)]) };
             assert_eq!(deployment.artifact_requirements.spark_packages, want);
@@ -209,14 +210,13 @@ fn the_core_and_the_experts_decode_in_int8_where_each_has_the_programs() -> Resu
     let view = &installed().view;
     let ask = |value: &'static str| move |_: &mut PlanOptions, options: &mut LayoutOptions| options.fitq_decode = value.parse().unwrap();
     let core = Decode { core: Policy::Int8, routed: Policy::Exact };
+    let on_sparks = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(1));
     for layout in [[1, 0], [1, 2], [2, 0]] {
         let scratch = |report: &PlanReport| report.memory_layout.as_ref().unwrap().devices[..layout[0]].iter().map(|card| card.items.iter()
             .filter(|item| item.group.contains("native compact-core scratch")).map(|item| item.bytes).sum::<u64>()).collect::<Vec<_>>();
         let [auto, exact, int8] = ["auto", "exact", "core:int8"].map(|value| plan(view, layout, ask(value)));
         let (auto, exact, int8) = (auto?, exact?, int8?);
-        // The experts on Sparks have no INT8 decode; the core beside them does.
-        let best = if layout[1] == 0 { Decision { decode: Decode::INT8, why_exact: None } } else {
-            Decision { decode: core, why_exact: Some("this launch has experts on Sparks, which have no int8 decode path".into()) } };
+        let best = Decision { decode: Decode::INT8, why_exact: None };
         for (report, decision) in [(&auto, best.clone()), (&exact, Decision { decode: Decode::EXACT, why_exact: None }),
             (&int8, Decision { decode: core, why_exact: None })] {
             assert!(report.fits && report.executable(), "{layout:?}: {:?}", report.hints);
@@ -233,27 +233,27 @@ fn the_core_and_the_experts_decode_in_int8_where_each_has_the_programs() -> Resu
         assert_eq!(scratch(&int8), bound, "{layout:?}");
         assert_ne!(scratch(&int8), scratch(&exact), "{layout:?}");
     }
-    // The experts too, or alone, on cards that hold every layer.
+    // The experts too, or alone, on cards and on Sparks.
     for (value, decode) in [("int8", Decode::INT8), ("rtx:int8", Decode { routed: Policy::Int8, ..Decode::EXACT })] {
         for layout in [[1, 0], [2, 0]] {
             let report = plan(view, layout, ask(value))?;
             assert!(report.fits && report.executable(), "{value} {layout:?}: {:?}", report.hints);
             assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{value} {layout:?}");
         }
-        // Beside Sparks, the experts all go on the card; a launch that keeps some on the Sparks is refused by name.
-        let report = plan(view, [1, 2], ask(value))?;
-        assert!(report.executable() && report.spark_expert_world() == 0, "{value}: {:?}", report.hints);
-        assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{value}");
-        let error = why(plan(view, [1, 2], |options, layout| {
-            ask(value)(options, layout);
-            layout.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(1));
-        }));
-        assert!(error.contains("experts on Sparks, which have no int8 decode path"), "{value}: {error}");
-        let error = why(plan(view, [1, 0], |options, layout| {
-            ask(value)(options, layout);
-            (options.decode_rows, layout.decode_rows) = (Some(128), 128);
-        }));
-        assert!(error.contains("DECODE_ROWS is 128 and the int8 decode programs of the routed experts stop at 64 rows"), "{value}: {error}");
+        for sparks in [1, 2, 4] {
+            let report = plan(view, [1, sparks], |options, layout| { ask(value)(options, layout); layout.onboard = on_sparks; })?;
+            assert!(report.executable() && report.spark_expert_world() == sparks, "{value}: {:?}", report.hints);
+            assert_eq!(report.exl3_decode, Some(Decision { decode, why_exact: None }), "{value}, {sparks} Sparks");
+        }
+        for (sparks, rows) in [(0, 65), (0, 128), (2, 65), (2, 128)] {
+            let error = why(plan(view, [1, sparks], |options, layout| {
+                ask(value)(options, layout);
+                (options.decode_rows, layout.decode_rows) = (Some(rows), rows);
+                if sparks > 0 { layout.onboard = on_sparks; }
+            }));
+            assert!(error.contains(&format!("DECODE_ROWS is {rows} and the int8 decode programs of the routed experts stop at 64 rows")),
+                "{value}, {sparks} Sparks: {error}");
+        }
     }
     use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::BucketsMode;
     let buckets = |value: &'static str| plan(view, [1, 0], move |plan, options| {
@@ -324,6 +324,80 @@ fn the_core_and_the_experts_decode_in_int8_where_each_has_the_programs() -> Resu
         assert!(error.contains("linear_gate.weight: no INT8 decode program for") && error.contains("only some of the INT8 decode programs"), "{value}: {error}");
     }
     assert!(with("exact", "PART.json")?.executable());
+    Ok(())
+}
+
+/// Builds from before #1246 have the INT8 decode programs of the cards but not of the Sparks. They start in INT8 with
+/// every expert on the cards, and refuse a layout that keeps some on the Sparks.
+#[test]
+fn a_build_without_the_sparks_int8_decode_plans_on_the_cards() -> Result<()> {
+    use cuteafd_loader_placement::{placement::OnboardSetting::{self, All, Layers}, plan::fitq_decode::{Decision, Decode}};
+    let view = &installed().view;
+    let dir = tempfile::tempdir()?;
+    let package = package_name(Catalog::open(view)?.routed_programs()?);
+    let exl3 = installed().programs.with_file_name("exl3").join(&package);
+    for entry in std::fs::read_dir(&exl3)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().unwrap();
+        let left_out: &[&str] = if name.starts_with("rtx-") { &[] } else { &["m1", "m16", "m64"] };
+        assert_eq!(without_int8_experts(&entry.path(), &dir.path().join("exl3").join(&package).join(&name), left_out)?, left_out.len());
+    }
+    std::fs::copy(&installed().programs, dir.path().join("PROGRAMS.json"))?;
+    let plan = |sparks, value: &'static str, onboard: Option<OnboardSetting>| plan(view, [1, sparks], |_, options| {
+        options.fitq_decode = value.parse().unwrap();
+        options.onboard = onboard;
+        options.workspace_manifest = Some(dir.path().join("PROGRAMS.json"));
+    });
+    let int8 = Some(Decision { decode: Decode::INT8, why_exact: None });
+    for value in ["auto", "int8"] {
+        for (sparks, onboard) in [(0, None), (2, Some(All)), (1, None), (2, None), (4, None)] {
+            let report = plan(sparks, value, onboard)?;
+            assert!(report.fits && report.executable(), "{value} {sparks}: {:?}", report.hints);
+            assert_eq!((report.spark_expert_world(), &report.exl3_decode), (0, &int8), "{value} {sparks}");
+            // The plan says so where it leaves out Sparks that were offered.
+            let notes = &report.memory_layout.as_ref().unwrap().notes;
+            let told = notes.iter().any(|note| note.contains("the layout with Sparks is refused") && note.contains("-a8-decode"));
+            assert!(told || sparks == 0 || onboard.is_some(), "{value} {sparks}: {notes:?}");
+        }
+        for sparks in [1, 2, 4] {
+            let error = why(plan(sparks, value, Some(Layers(1))));
+            assert!(error.contains("expert layers are on Sparks") && error.contains(&format!("tp{sparks}-rank0/m1-a8-decode"))
+                && error.contains("Rebuild the Sparks' package"), "{value} {sparks}: {error}");
+        }
+    }
+    let report = plan(2, "core:int8,rtx:exact", Some(Layers(1)))?;
+    assert!(report.executable() && report.spark_expert_world() == 2, "{:?}", report.hints);
+    Ok(())
+}
+
+/// INT8 decode changes one item of a Spark's plan, that of its executions, by what the exported files say: m64 for m80 in
+/// the decode lane, and no m80 or m128 in the prefill lane of 2752 rows. The sums were made outside this code.
+#[test]
+fn a_sparks_int8_decode_scratch_is_charged_once() -> Result<()> {
+    let view = &installed().view;
+    for (sparks, exact, int8) in [(1, [26_488_044, 133_145_892], [22_452_972, 121_639_388]),
+        (2, [20_589_804, 90_924_324], [17_734_380, 82_563_548]), (4, [17_640_684, 70_165_796], [15_375_084, 63_377_884])] {
+        let less = exact.iter().sum::<u64>() - int8.iter().sum::<u64>();
+        let charges = |decode: &'static str| -> Result<Vec<Vec<(String, u64)>>> {
+            let report = plan(view, [1, sparks], |_, options| {
+                options.fitq_decode = decode.parse().unwrap();
+                options.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(1));
+            })?;
+            assert!(report.executable() && report.spark_expert_world() == sparks, "{:?}", report.hints);
+            assert_eq!((report.prefill_unit_rows, report.decode_rows), (Some(2752), 64));
+            Ok(report.memory_layout.as_ref().unwrap().devices[1..].iter()
+                .map(|spark| spark.items.iter().map(|item| (item.group.clone(), item.bytes)).collect()).collect())
+        };
+        let (int8, exact) = (charges("auto")?, charges("core:int8,rtx:exact")?);
+        assert_eq!((int8.len(), exact.len()), (sparks, sparks));
+        for (int8, exact) in int8.iter().zip(&exact) {
+            let changed: Vec<_> = int8.iter().zip(exact).filter(|(int8, exact)| int8 != exact).collect();
+            assert_eq!(changed.len(), 1, "{sparks} Sparks: {changed:?}");
+            let ((name, int8), (_, exact)) = changed[0];
+            assert!(name.contains("execution owners"), "{name}");
+            assert_eq!(exact - int8, less, "{sparks} Sparks");
+        }
+    }
     Ok(())
 }
 

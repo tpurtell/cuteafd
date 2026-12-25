@@ -378,7 +378,7 @@ fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32,
     static RECORDED: std::sync::OnceLock<RecordedExports> = std::sync::OnceLock::new();
     let recorded = RECORDED.get_or_init(recorded_exports);
     let a8_decode = kernel == SlotKernel::A8Decode;
-    if a8_decode && (spark || capacity > 64) { return None; }
+    if a8_decode && capacity > 64 { return None; }
     let dtype = |name: &str| if name.contains("scratch") { "torch.float32" } else { "torch.float16" };
     let buffers = if a8_decode {
         // The buffers of the 16-bit decode, which the recipe gives for every recorded capacity.

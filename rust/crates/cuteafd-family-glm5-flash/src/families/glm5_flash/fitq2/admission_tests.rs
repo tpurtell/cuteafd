@@ -1307,7 +1307,7 @@ fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
 /// X's program; with class H's own, it is refused by name.
 #[test]
 fn glmf_fitq2_slot_experts_decode_in_int8_with_the_installed_programs() -> Result<()> {
-    use crate::shared::experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_a8_decode, write_rtx_slot_package};
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_package, write_slot_a8_decode};
     use cuteafd_core::ExpertGeometry;
     use cuteafd_loader_io::formats::fitq2::slots::SlotClass::{self, H, L, M, X};
     use cuteafd_loader_placement::{
@@ -1355,7 +1355,7 @@ fn glmf_fitq2_slot_experts_decode_in_int8_with_the_installed_programs() -> Resul
                 }
                 let missing = format!("{:#}", admit(64).err().context("admitted without INT8 programs")?);
                 assert!(missing.contains("m1-a8-decode"), "{label}: {missing}");
-                write_rtx_slot_a8_decode(root.path(), geometry, tp, [package, program], order)?;
+                write_slot_a8_decode(root.path(), geometry, tp, [package, program], order, false)?;
                 if let Some(says) = refused {
                     let error = admit(64).err().context("admitted a code without a body")?;
                     assert!(error.chain().any(|cause| cause.is::<NoInt8>()) && format!("{error:#}").contains(says),
