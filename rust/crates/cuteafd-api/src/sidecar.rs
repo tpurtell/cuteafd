@@ -308,7 +308,11 @@ impl SidecarEntry {
                     "strict_tools": false,
                 },
                 "sample_rate": crate::speech::SPEECH_SAMPLE_RATE,
-                "response_formats": ["wav", "pcm", "g711_ulaw", "g711_alaw"],
+                "response_formats": ["wav", "pcm", "g711_ulaw", "g711_alaw", "flac", "mp3", "opus", "aac"],
+                "response_format_sample_rates": {
+                    "wav": 24000, "pcm": 24000, "g711_ulaw": 8000, "g711_alaw": 8000,
+                    "flac": 24000, "mp3": 24000, "opus": 48000, "aac": 24000
+                },
                 "max_input_chars": crate::speech::SPEECH_MAX_INPUT_CHARS,
                 "voices": voices,
                 "languages": languages,
@@ -2989,7 +2993,7 @@ mod tests {
 
         // 3. Strict 400 validation across unsupported formats, speed, empty, >4096, instructions, sse.
         for bad in [
-            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "mp3"}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "wma"}),
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.25}),
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.0000005}),
             json!({"model": "qwen3-tts", "input": "   ", "voice": "vivian"}),
@@ -3062,6 +3066,17 @@ mod tests {
             assert_eq!(entry["role"], "sidecar_tts");
             assert_eq!(entry["capabilities"]["speech"], true);
             assert_eq!(entry["sample_rate"], 24_000);
+            let formats = entry["response_formats"].as_array().unwrap();
+            assert_eq!(formats.len(), 8);
+            for format in ["wav", "pcm", "g711_ulaw", "g711_alaw", "flac", "mp3", "opus", "aac"] {
+                assert!(formats.contains(&json!(format)));
+                let hz = match format {
+                    "g711_ulaw" | "g711_alaw" => 8000,
+                    "opus" => 48000,
+                    _ => 24000,
+                };
+                assert_eq!(entry["response_format_sample_rates"][format], hz);
+            }
         }
 
         // 6. Faulted TTS returns 503 sidecar_unavailable while primary /health stays 200 and LLM routes work!

@@ -5,8 +5,7 @@
 //!   exact header byte lengths); `pcm` (raw 24 kHz mono s16le) streams chunks
 //!   incrementally over HTTP as each sentence/segment finishes decoding.
 //! - Raw g711_ulaw and g711_alaw stream 8 kHz mono bytes.
-//! - Explicit HTTP `400 invalid_request_error` for unsupported formats
-//!   (`mp3`, `opus`, `aac`, `flac`), `speed != 1.0`,
+//! - Explicit HTTP `400 invalid_request_error` for unsupported formats, `speed != 1.0`,
 //!   empty/whitespace `input`, `input.chars().count() > 4096`, non-empty
 //!   `instructions`, or `stream_format == "sse"`.
 //! - Faulted TTS sidecars fail closed with HTTP `503 sidecar_unavailable`
@@ -33,6 +32,8 @@ use crate::{
     usage::{Details, UsageHandle},
 };
 
+mod compressed;
+pub use compressed::Compression;
 mod encoder;
 pub use encoder::{SpeechEncoder, G711};
 
@@ -47,11 +48,13 @@ pub enum SpeechFormat {
     Wav,
     Pcm,
     G711(G711),
+    Compressed(Compression),
 }
 
 impl SpeechFormat {
     pub const fn content_type(self) -> &'static str {
         match self {
+            Self::Compressed(codec) => codec.spec().1,
             Self::Wav => "audio/wav",
             Self::Pcm => "audio/pcm",
             Self::G711(G711::Ulaw) => "audio/pcmu",
@@ -61,6 +64,7 @@ impl SpeechFormat {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Compressed(codec) => codec.spec().0,
             Self::Wav => "wav",
             Self::Pcm => "pcm",
             Self::G711(G711::Ulaw) => "g711_ulaw",
@@ -176,6 +180,10 @@ pub fn validate_speech_request(req: SpeechRequest) -> Result<ValidatedSpeechRequ
     let response_format = match req.response_format.as_deref() {
         None => SpeechFormat::Wav,
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "flac" => SpeechFormat::Compressed(Compression::Flac),
+            "mp3" => SpeechFormat::Compressed(Compression::Mp3),
+            "opus" => SpeechFormat::Compressed(Compression::Opus),
+            "aac" => SpeechFormat::Compressed(Compression::Aac),
             "wav" => SpeechFormat::Wav,
             "pcm" => SpeechFormat::Pcm,
             "g711_ulaw" => SpeechFormat::G711(G711::Ulaw),
@@ -184,7 +192,7 @@ pub fn validate_speech_request(req: SpeechRequest) -> Result<ValidatedSpeechRequ
                 return Err(SpeechError::BadRequest {
                     param: "response_format",
                     message: format!(
-                        "unsupported response_format '{other}'; supported formats are 'wav' (24 kHz mono PCM16), 'pcm' (raw 24 kHz s16le), 'g711_ulaw' and 'g711_alaw' (8 kHz mono)"
+                        "unsupported response_format '{other}'; supported formats are 'flac', 'mp3', 'opus', 'aac', 'wav' (24 kHz mono PCM16), 'pcm' (raw 24 kHz s16le), 'g711_ulaw' and 'g711_alaw' (8 kHz mono)"
                     ),
                 });
             }
@@ -493,7 +501,7 @@ async fn handle_speech(
         u.details(Details {
             model_requested: Some(requested_model.clone()),
             model_served: Some(state.model_id.clone()),
-            stream: format != SpeechFormat::Wav,
+            stream: matches!(format, SpeechFormat::Pcm | SpeechFormat::G711(_)),
             n_audio: Some(1),
             ..Default::default()
         });
@@ -512,6 +520,22 @@ async fn handle_speech(
     }
 
     match format {
+        SpeechFormat::Compressed(codec) => {
+            let mut guard = StreamUsageGuard::new(usage.map(|u| u.0));
+            match compressed::synthesize(state.backend.as_ref(), validated, codec, &mut guard).await {
+                Ok(bytes) => {
+                    guard.finish_ok();
+                    ([
+                        (header::CONTENT_TYPE, format.content_type()),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ], bytes).into_response()
+                }
+                Err(err) => {
+                    guard.finish_err("speech");
+                    speech_error_response(err, &state, &headers, &requested_model, None)
+                }
+            }
+        }
         SpeechFormat::Wav => match state.backend.synthesize(validated).await {
             Ok(output) => {
                 if let Some(axum::Extension(u)) = &usage {
@@ -695,7 +719,7 @@ mod tests {
 
     #[test]
     fn validation_rejects_unsupported_formats_speed_empty_long_instructions_and_sse() {
-        for fmt in ["mp3", "opus", "aac", "flac", "ogg"] {
+        for fmt in ["ogg", "wma"] {
             let err = validate_speech_request(req_with(|r| r.response_format = Some(fmt.into())))
                 .unwrap_err();
             assert!(
