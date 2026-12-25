@@ -937,89 +937,153 @@ mod media_defaults_tests {
 
     #[test]
     fn sidecar_tts_cuda_module_loading_defaults_eager_and_refuses_lazy() -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        for (case, env_snap) in [("no_env", None), ("with_env", Some("/tts"))] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "media_defaults_tests::sidecar_tts_cuda_module_loading_env_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("CUTEAFD_TTS_LOADING_TEST_CASE", case);
+            match env_snap {
+                Some(path) => {
+                    cmd.env("CUTEAFD_SIDECAR_TTS_SNAPSHOT", path);
+                }
+                None => {
+                    cmd.env_remove("CUTEAFD_SIDECAR_TTS_SNAPSHOT");
+                }
+            }
+            let out = cmd.output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "child case {case} failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "subprocess helper invoked by sidecar_tts_cuda_module_loading_defaults_eager_and_refuses_lazy"]
+    fn sidecar_tts_cuda_module_loading_env_child() -> anyhow::Result<()> {
         use clap::Parser;
         use std::ffi::OsStr;
 
         let parse_cmd = |argv: &[&str]| -> anyhow::Result<super::cli::Commands> {
             Ok(super::cli::Cli::try_parse_from(argv)?.command)
         };
+        let case = std::env::var("CUTEAFD_TTS_LOADING_TEST_CASE")
+            .unwrap_or_else(|_| "no_env".to_owned());
 
-        // Unset CUDA_MODULE_LOADING with --sidecar-tts-snapshot sets EAGER.
-        let mut set_to = None;
-        let cmd_tts = parse_cmd(&[
-            "cuteafd",
-            "serve-glmf",
-            "--snapshot",
-            "/model",
-            "--native-lib",
-            "/native.so",
-            "--sidecar-tts-snapshot",
-            "/tts",
-        ])?;
-        super::configure_sidecar_tts_cuda_module_loading(&cmd_tts, None, |k, v| {
-            set_to = Some((k.to_owned(), v.to_owned()))
-        })?;
-        assert_eq!(set_to, Some(("CUDA_MODULE_LOADING".into(), "EAGER".into())));
+        match case.as_str() {
+            "no_env" => {
+                let cmd_tts = parse_cmd(&[
+                    "cuteafd",
+                    "serve-glmf",
+                    "--snapshot",
+                    "/model",
+                    "--native-lib",
+                    "/native.so",
+                    "--sidecar-tts-snapshot",
+                    "/tts",
+                ])?;
+                let mut set_to = None;
+                super::configure_sidecar_tts_cuda_module_loading(&cmd_tts, None, |k, v| {
+                    set_to = Some((k.to_owned(), v.to_owned()))
+                })?;
+                assert_eq!(set_to, Some(("CUDA_MODULE_LOADING".into(), "EAGER".into())));
 
-        // Empty CUDA_MODULE_LOADING sets EAGER.
-        let mut set_empty = None;
-        super::configure_sidecar_tts_cuda_module_loading(
-            &cmd_tts,
-            Some(OsStr::new("")),
-            |k, v| set_empty = Some((k.to_owned(), v.to_owned())),
-        )?;
-        assert_eq!(set_empty, Some(("CUDA_MODULE_LOADING".into(), "EAGER".into())));
+                let mut set_empty = None;
+                super::configure_sidecar_tts_cuda_module_loading(
+                    &cmd_tts,
+                    Some(OsStr::new("")),
+                    |k, v| set_empty = Some((k.to_owned(), v.to_owned())),
+                )?;
+                assert_eq!(set_empty, Some(("CUDA_MODULE_LOADING".into(), "EAGER".into())));
 
-        // Already EAGER is a no-op.
-        let mut called = false;
-        super::configure_sidecar_tts_cuda_module_loading(
-            &cmd_tts,
-            Some(OsStr::new("EAGER")),
-            |_, _| called = true,
-        )?;
-        assert!(!called);
+                let mut called = false;
+                super::configure_sidecar_tts_cuda_module_loading(
+                    &cmd_tts,
+                    Some(OsStr::new("EAGER")),
+                    |_, _| called = true,
+                )?;
+                assert!(!called);
 
-        // Explicit LAZY or unknown value fails closed when TTS is enabled on the command.
-        for loading in ["LAZY", "lazy", "bogus"] {
-            let err = super::configure_sidecar_tts_cuda_module_loading(
-                &cmd_tts,
-                Some(OsStr::new(loading)),
-                |_, _| panic!("must not mutate env on refusal"),
-            )
-            .unwrap_err();
-            assert!(
-                format!("{err:#}").contains("CUDA_MODULE_LOADING=EAGER"),
-                "unexpected error: {err:#}"
-            );
-        }
+                for loading in ["LAZY", "lazy", "bogus"] {
+                    let err = super::configure_sidecar_tts_cuda_module_loading(
+                        &cmd_tts,
+                        Some(OsStr::new(loading)),
+                        |_, _| panic!("must not mutate env on refusal"),
+                    )
+                    .unwrap_err();
+                    assert!(
+                        format!("{err:#}").contains("CUDA_MODULE_LOADING=EAGER"),
+                        "unexpected error: {err:#}"
+                    );
+                }
 
-        // Without TTS enabled on a serve command, or on excluded non-serving commands like
-        // `doctor` and `gateway` (even if an env var were inherited), LAZY is untouched and allowed.
-        for argv in [
-            vec![
-                "cuteafd",
-                "serve-glmf",
-                "--snapshot",
-                "/model",
-                "--native-lib",
-                "/native.so",
-            ],
-            vec!["cuteafd", "doctor"],
-            vec![
-                "cuteafd",
-                "gateway",
-                "--model",
-                "test",
-                "--upstream-url",
-                "http://127.0.0.1:8080",
-            ],
-        ] {
-            let cmd = parse_cmd(&argv)?;
-            super::configure_sidecar_tts_cuda_module_loading(
-                &cmd,
-                Some(OsStr::new("LAZY")),
-                |_, _| panic!("must not mutate env when TTS is inactive or command excludes API args"),
-            )?;
+                // Without CLI flag or env var, serve-glmf leaves LAZY untouched.
+                let cmd_plain = parse_cmd(&[
+                    "cuteafd",
+                    "serve-glmf",
+                    "--snapshot",
+                    "/model",
+                    "--native-lib",
+                    "/native.so",
+                ])?;
+                super::configure_sidecar_tts_cuda_module_loading(
+                    &cmd_plain,
+                    Some(OsStr::new("LAZY")),
+                    |_, _| panic!("must not mutate env when TTS is inactive"),
+                )?;
+            }
+            "with_env" => {
+                // Inherited CUTEAFD_SIDECAR_TTS_SNAPSHOT activates TTS on serve-glmf (sets EAGER / refuses LAZY).
+                let cmd_env_serve = parse_cmd(&[
+                    "cuteafd",
+                    "serve-glmf",
+                    "--snapshot",
+                    "/model",
+                    "--native-lib",
+                    "/native.so",
+                ])?;
+                let mut set_env_to = None;
+                super::configure_sidecar_tts_cuda_module_loading(&cmd_env_serve, None, |k, v| {
+                    set_env_to = Some((k.to_owned(), v.to_owned()))
+                })?;
+                assert_eq!(set_env_to, Some(("CUDA_MODULE_LOADING".into(), "EAGER".into())));
+                assert!(super::configure_sidecar_tts_cuda_module_loading(
+                    &cmd_env_serve,
+                    Some(OsStr::new("LAZY")),
+                    |_, _| panic!("must not mutate env on refusal"),
+                )
+                .is_err());
+
+                // Excluded non-serving commands ignore inherited CUTEAFD_SIDECAR_TTS_SNAPSHOT even with LAZY.
+                for argv in [
+                    vec!["cuteafd", "doctor"],
+                    vec![
+                        "cuteafd",
+                        "gateway",
+                        "--model",
+                        "test",
+                        "--upstream-url",
+                        "http://127.0.0.1:8080",
+                    ],
+                ] {
+                    let cmd = parse_cmd(&argv)?;
+                    super::configure_sidecar_tts_cuda_module_loading(
+                        &cmd,
+                        Some(OsStr::new("LAZY")),
+                        |_, _| panic!("must not mutate env on excluded command {argv:?}"),
+                    )?;
+                }
+            }
+            other => anyhow::bail!("unexpected test case {other}"),
         }
         Ok(())
     }
