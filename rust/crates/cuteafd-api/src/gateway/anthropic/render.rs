@@ -32,6 +32,7 @@ struct Slot {
 pub(super) struct Renderer {
     id: String,
     model: String,
+    show_thinking: bool,
     slots: Vec<Slot>,
     active: Option<usize>,
     tools: HashMap<usize, usize>,
@@ -39,10 +40,11 @@ pub(super) struct Renderer {
     stop: Option<StopReason>,
 }
 impl Renderer {
-    pub fn new(model: String) -> Self {
+    pub fn new(model: String, show_thinking: bool) -> Self {
         Self {
             id: format!("msg_{}", uuid::Uuid::new_v4().simple()),
             model,
+            show_thinking,
             slots: Vec::new(),
             active: None,
             tools: HashMap::new(),
@@ -132,6 +134,11 @@ impl Renderer {
                         json!({"type":"thinking","thinking":"","signature":""}),
                         &mut frames,
                     ));
+                }
+                // Keep the block and any backend signature. A local signature
+                // covers exactly the text the client can replay (empty here).
+                if !self.show_thinking {
+                    return Ok(frames);
                 }
                 let i = self.active.unwrap();
                 if let Block::Thinking {

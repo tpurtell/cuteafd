@@ -169,6 +169,40 @@ fn fold(events: &[Value]) -> Value {
 }
 
 #[tokio::test]
+async fn omitted_thinking_keeps_signatures_and_usage_in_json_and_sse() {
+    for kind in ["enabled", "adaptive", "between_tools", "disabled"] {
+        let script = vec![
+            TurnEvent::ReasoningDelta { text: "private plan".into() },
+            TurnEvent::ReasoningDelta { text: "private details".into() },
+            TurnEvent::ReasoningSignature { signature: "upstream".into() },
+            text("answer"),
+            usage_event(5, 0, 0, 8, 6),
+            done(StopReason::EndTurn),
+        ];
+        let (app, _) = router(vec![script.clone(), script]);
+        for stream in [false, true] {
+            let mut value = prompt(stream);
+            value["thinking"] = json!({"type":kind,"display":"omitted"});
+            let (status, _, body) = wire(app.clone(), request(value)).await;
+            assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+            assert!(!body.contains("private"));
+            assert!(!body.contains("thinking_delta"));
+            let message = if stream {
+                fold(&frames(&body))
+            } else {
+                serde_json::from_str(&body).unwrap()
+            };
+            assert_eq!(message["content"], json!([
+                {"type":"thinking","thinking":"","signature":"upstream"},
+                {"type":"text","text":"answer"}
+            ]));
+            assert_eq!(message["usage"]["output_tokens"], 8);
+            assert_eq!(message["usage"]["output_tokens_details"]["thinking_tokens"], 6);
+        }
+    }
+}
+
+#[tokio::test]
 async fn thinking_signature_and_parallel_tools_round_trip() {
     let script = vec![
         TurnEvent::ReasoningDelta {
@@ -1152,6 +1186,7 @@ impl gateway::SearchProvider for Search {
 #[tokio::test]
 async fn hosted_search_loop_and_round_trip() {
     let first = vec![
+        TurnEvent::ReasoningDelta { text: "search plan".into() },
         text("searching"),
         TurnEvent::ToolCallStart {
             index: 0,
@@ -1173,15 +1208,20 @@ async fn hosted_search_loop_and_round_trip() {
         Gateway::new(Arc::new(backend.clone()), models).with_search(Arc::new(Search)),
     ));
     let mut value = prompt(true);
+    value["thinking"] = json!({"type":"adaptive","display":"omitted"});
     value["tools"] = json!([{"type":"web_search_20250305","name":"web_search"}]);
     let (status, _, body) = wire(app, request(value)).await;
     assert_eq!(status, StatusCode::OK);
     let result = fold(&frames(&body));
-    assert_eq!(result["content"][1]["type"], "server_tool_use");
-    assert_eq!(result["content"][2]["type"], "web_search_tool_result");
+    assert!(!body.contains("search plan"));
+    assert_eq!(result["content"][0]["signature"], super::render::thinking_signature(""));
+    assert_eq!(result["content"][1]["text"], "searching");
+    assert!(backend.turns()[1].items.iter().any(|item| matches!(item, Item::Reasoning { text, .. } if text == "search plan")));
+    assert_eq!(result["content"][2]["type"], "server_tool_use");
+    assert_eq!(result["content"][3]["type"], "web_search_tool_result");
     assert_eq!(
-        result["content"][1]["id"],
-        result["content"][2]["tool_use_id"]
+        result["content"][2]["id"],
+        result["content"][3]["tool_use_id"]
     );
     assert_eq!(result["usage"]["server_tool_use"]["web_search_requests"], 1);
     let value = json!({"model":"m","messages":[{"role":"assistant","content":result["content"]}]});
@@ -1192,7 +1232,7 @@ async fn hosted_search_loop_and_round_trip() {
 
 #[test]
 fn hosted_error_and_backend_signature() {
-    let mut r = super::render::Renderer::new("m".into());
+    let mut r = super::render::Renderer::new("m".into(), true);
     r.push(TurnEvent::ReasoningDelta { text: "r".into() })
         .unwrap();
     r.push(TurnEvent::ReasoningSignature {

@@ -1855,6 +1855,28 @@ async fn unrequested_thinking_comes_back_with_the_next_request(stream: bool) {
 }
 
 #[tokio::test]
+async fn omitted_between_tools_thinking_is_empty_on_replay() {
+    let profile = structured_profiles().into_iter().find(|profile| profile.id == "test-step5").unwrap();
+    let (app, worker) = serve(profile, None, vec!["\nPlan.\n</think>Answer."], false);
+    let mut request = claude_code_request("medium");
+    request["thinking"] = json!({"type":"between_tools","display":"omitted"});
+    request["stream"] = json!(false);
+    let (status, text) = post(&app, "/v1/messages", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let content = serde_json::from_str::<Value>(&text).unwrap()["content"].clone();
+    assert_eq!(content[0]["thinking"], "");
+    assert!(!content[0]["signature"].as_str().unwrap().is_empty());
+    assert_eq!(content[1]["text"], "Answer.");
+    request["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":content}), json!({"role":"user","content":"next"})]);
+    let (status, text) = post(&app, "/v1/messages", request).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let prompts = worker.prompts.lock().unwrap();
+    assert!(prompts[1].contains("Answer."));
+    assert!(!prompts[1].contains("Plan."));
+}
+
+#[tokio::test]
 async fn unrequested_thinking_comes_back_with_the_next_request_as_json() {
     unrequested_thinking_comes_back_with_the_next_request(false).await;
 }

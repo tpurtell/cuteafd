@@ -115,6 +115,10 @@ reports only that server's status, without the numbers.
   Step-5, Mistral and MiniMax cannot turn it off, nor can Muse when the request
   has tools: they run at `low` instead and return their thinking as blocks, and
   only an explicit `"thinking": {"type": "disabled"}` gets a 400.
+- With `"display": "omitted"` inside `thinking`, JSON and streaming responses
+  keep the thinking block and signature but leave its text empty. Usage still
+  counts thinking tokens. Local signatures cannot restore omitted text, so
+  replaying that response on the next turn can shorten the cached prefix.
 - A PDF or another document the server cannot read becomes a short note to the
   model that says so; the rest of the conversation runs.
 - Mistral models take a system message right after an answer or a tool result too: an empty user turn goes in front of it, the order their template allows.

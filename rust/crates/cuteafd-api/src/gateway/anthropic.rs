@@ -70,7 +70,7 @@ async fn messages(
         let (mut turn, streaming) = request::parse(&raw, true)?;
         super::driver::account_request(&mut turn, usage.clone(), &raw, streaming);
         turn.tape = tape;
-        let model = turn.requested_model.clone();
+        let renderer = render::Renderer::new(turn.requested_model.clone(), turn.reasoning.return_text);
         let stream = if turn.max_output_tokens == Some(0) {
             // Cache-prewarm requests must not send an unsupported zero output
             // limit upstream. Counting is local/backend-dependent, not generation.
@@ -94,14 +94,13 @@ async fn messages(
                 gateway.run(turn).await?
             }
         };
-        Ok::<_, GatewayError>((model, streaming, stream))
+        Ok::<_, GatewayError>((renderer, streaming, stream))
     }
     .await;
-    let (model, streaming, mut stream) = match result {
+    let (mut renderer, streaming, mut stream) = match result {
         Ok(result) => result,
         Err(error) => return with_request_id(error.anthropic_response()),
     };
-    let mut renderer = render::Renderer::new(model);
     if !streaming {
         while let Some(event) = stream.next().await {
             match event.and_then(|event| renderer.push(event)) {
