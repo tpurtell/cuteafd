@@ -59,7 +59,9 @@ PACKAGE_DIRS = tuple(map(Path, ('/usr/bin', '/usr/sbin', '/usr/lib', '/usr/libex
 GC_AGENT = 'scripts/lib/cache_gc_host_agent.py'
 GC_MULTIHOST = 'scripts/lib/cache_gc_multihost.py'
 # Retire each exact baseline once all deployed checkouts have rolled.
-# #1182 changed only the agent. #1138 also changed the multihost collector.
+# #1285 changed only the multihost collector. #1182 changed only the agent.
+# #1138 changed both.
+PRE_1285_GC_MULTIHOST_SHA = '08024e65bd0986df9f97fa81a3740bf29075a529be84922209b074e1cbad8b5d'
 POST_1182_GC_AGENT_SHA = 'b44234febc933e32138b061b5d7d89e8d2d30b3478f29ec74e3997a3f928a8b2'
 PREVIOUS_GC_AGENT_SHA = 'd8d1a29188a3a555c50109e7ef5406d2caa591e3945fec88eb2865d2ced75c68'
 PRE_1138_GC_MULTIHOST_SHA = 'e5832474ce50b3255702eeccbf8b39422c226799b3a1335d8c01425c7f1669f3'
@@ -67,7 +69,7 @@ PRE_1138_GC_AGENT_SHA = '46d8d864ee8bd8fcf32a45616aa62477457d513a99a3eb377f9637a
 GC_SCRIPTS = {
     'scripts/dev/cache-gc': 'e70b4fb28024278e00eeb2ebba2b3a1bc99afe1b4fdcc96e170765ecf09cbd26',
     'scripts/dev/prune-placement-inputs': '36ada459272220996d7a32c52d6ede10bf7b8e257bfa78ec2b8c259c20107442',
-    GC_MULTIHOST: '08024e65bd0986df9f97fa81a3740bf29075a529be84922209b074e1cbad8b5d',
+    GC_MULTIHOST: 'c239bac9da68738107d71f2bd9d3d34cddadd6f3d012fd968ba3cc33da0b22ee',
     GC_AGENT: 'b94351cee105a7bb63a79cd7bca6570c82c0f14f5db6d9fd1d27d660aacfb5ea',
 }
 
@@ -79,8 +81,9 @@ GC_FILES = {**GC_SCRIPTS, PARITY_MANIFEST: '7ec6d3d436622c88c86f2f7a2ebfdc76e0a4
 def protected_gc(files):
     return files in (
         GC_FILES,
-        {**GC_FILES, GC_AGENT: POST_1182_GC_AGENT_SHA},
-        {**GC_FILES, GC_AGENT: PREVIOUS_GC_AGENT_SHA},
+        {**GC_FILES, GC_MULTIHOST: PRE_1285_GC_MULTIHOST_SHA},
+        {**GC_FILES, GC_AGENT: POST_1182_GC_AGENT_SHA, GC_MULTIHOST: PRE_1285_GC_MULTIHOST_SHA},
+        {**GC_FILES, GC_AGENT: PREVIOUS_GC_AGENT_SHA, GC_MULTIHOST: PRE_1285_GC_MULTIHOST_SHA},
         {**GC_FILES, GC_AGENT: PRE_1138_GC_AGENT_SHA, GC_MULTIHOST: PRE_1138_GC_MULTIHOST_SHA},
     )
 
