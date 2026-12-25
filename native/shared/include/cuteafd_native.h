@@ -37,6 +37,8 @@ cuteafd_status_t cuteafd_xgrammar_matcher_fill_bitmask(
     char* error, size_t error_bytes);
 cuteafd_status_t cuteafd_xgrammar_matcher_accept_token(
     void* matcher, uint32_t token_id, int* out_accepted, char* error, size_t error_bytes);
+cuteafd_status_t cuteafd_xgrammar_matcher_rollback(
+    void* matcher, size_t num_tokens, char* error, size_t error_bytes);
 cuteafd_status_t cuteafd_xgrammar_matcher_is_completed(
     const void* matcher, int* out_completed, char* error, size_t error_bytes);
 

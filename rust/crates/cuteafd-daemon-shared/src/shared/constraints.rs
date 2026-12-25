@@ -1,12 +1,510 @@
 use crate::shared::token_io::ScoreRows;
 use anyhow::{ensure, Result};
 use cuteafd_api::openai::{NativeConstraint, NativeFailure};
+pub use cuteafd_core::{TruncatedSource, TruncationReason};
 use cuteafd_ffi::{NativeLibrary, CuteafdXGrammarCompiler, CuteafdXGrammarGrammar,
     CuteafdXGrammarMatcher, CUTEAFD_XGRAMMAR_STRUCTURAL_TAG};
-use std::{collections::{HashMap, VecDeque}, path::PathBuf, sync::Arc};
+use serde::Serialize;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
 /// The tokenizer's stop token, the only stop id the grammar compiler is given.
 const STOP_TOKEN: u32 = 1;
+
+/// High-level grammar category for Phase 0 telemetry (`SPECULATION_TRACE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrammarKind {
+    #[default]
+    None,
+    JsonSchema,
+    ToolCall,
+}
+
+/// Generation phase for Phase 0 telemetry (`SPECULATION_TRACE`), separating
+/// free-text reasoning from constrained post-reasoning output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationPhase {
+    Reasoning,
+    #[default]
+    Answer,
+}
+
+/// Outcome of truncating a speculative draft sequence against a request grammar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TruncationReport {
+    /// Drafts kept after truncation (excluding the emitted anchor).
+    pub kept_drafts: usize,
+    /// Drafts present before truncation (excluding the emitted anchor).
+    pub raw_drafts: usize,
+    /// First 0-based draft index rejected by the grammar, if any.
+    pub truncated_at: Option<usize>,
+    /// Why truncation occurred (`None` when all drafts survived; `ShadowError` on shadow fallback).
+    pub reason: TruncationReason,
+}
+
+impl TruncationReport {
+    #[inline]
+    pub const fn unchanged(drafts: usize) -> Self {
+        Self {
+            kept_drafts: drafts,
+            raw_drafts: drafts,
+            truncated_at: None,
+            reason: TruncationReason::None,
+        }
+    }
+}
+
+/// If `mask` allows exactly one token ID in `0..vocab`, return that token ID.
+/// Trailing padding bits at or above `vocab` are ignored.
+pub fn single_allowed_token(mask: &[u32], vocab: usize) -> Option<u32> {
+    if vocab == 0 {
+        return None;
+    }
+    let full_words = vocab / 32;
+    let rem = vocab % 32;
+    let total_words = vocab.div_ceil(32);
+    let mut found: Option<u32> = None;
+    for (word_idx, &raw) in mask.iter().take(total_words).enumerate() {
+        let word = if word_idx == full_words && rem != 0 {
+            raw & ((1u32 << rem) - 1)
+        } else {
+            raw
+        };
+        if word == 0 {
+            continue;
+        }
+        if word & (word - 1) != 0 || found.is_some() {
+            return None;
+        }
+        found = Some((word_idx * 32 + word.trailing_zeros() as usize) as u32);
+    }
+    found
+}
+
+/// Count emitted tokens in a verification round where the raw grammar mask
+/// forced a single token (`single_allowed_token(mask, vocab) == Some(tok)`)
+/// AND the drafter had NOT already proposed `tok` at that row position.
+pub fn count_forced_unaccepted_tokens(
+    forced_per_row: &[Option<u32>],
+    raw_proposal: &[u32],
+    emitted: &[u32],
+) -> usize {
+    emitted
+        .iter()
+        .enumerate()
+        .filter(|&(j, &tok)| {
+            forced_per_row.get(j).copied().flatten() == Some(tok)
+                && raw_proposal.get(j).copied() != Some(tok)
+        })
+        .count()
+}
+
+/// Per-request metadata captured before target emissions advance grammar or capacity state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoundMemberMeta {
+    pub grammar_kind: GrammarKind,
+    pub in_reasoning: bool,
+    pub phase: GenerationPhase,
+    pub remaining_capacity: usize,
+}
+
+impl RoundMemberMeta {
+    #[inline]
+    pub fn capture(constraint: Option<&State<'_>>, remaining_capacity: usize) -> Self {
+        match constraint {
+            Some(c) => Self {
+                grammar_kind: c.grammar_kind(),
+                in_reasoning: c.in_reasoning(),
+                phase: c.phase(),
+                remaining_capacity,
+            },
+            None => Self {
+                grammar_kind: GrammarKind::None,
+                in_reasoning: false,
+                phase: GenerationPhase::Answer,
+                remaining_capacity,
+            },
+        }
+    }
+}
+
+/// Per-request constrained decoding telemetry for one verification round (`SPECULATION_TRACE`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ConstrainedMemberTrace {
+    pub id: u64,
+    pub grammar_kind: GrammarKind,
+    pub stop_ids: Vec<u32>,
+    pub min_tokens: usize,
+    pub ignore_eos: bool,
+    pub remaining_capacity: usize,
+    pub in_reasoning: bool,
+    pub phase: GenerationPhase,
+    pub raw_draft_len: usize,
+    pub verified_draft_len: usize,
+    pub accepted_drafts: usize,
+    pub truncation_reason: TruncationReason,
+    pub grammar_truncated_at: Option<usize>,
+    pub grammar_truncated_source: TruncatedSource,
+    pub all_masks_none: bool,
+    pub forced_unaccepted_tokens: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct ConstrainedRoundRecord {
+    r#type: &'static str,
+    family: &'static str,
+    lane: usize,
+    requests: Vec<ConstrainedMemberTrace>,
+}
+
+static CONSTRAINED_ROUNDS: AtomicU64 = AtomicU64::new(0);
+static GRAMMAR_TRUNCATED_ROUNDS: AtomicU64 = AtomicU64::new(0);
+static STOP_TRUNCATED_ROUNDS: AtomicU64 = AtomicU64::new(0);
+static ALL_MASKS_NONE_ROUNDS: AtomicU64 = AtomicU64::new(0);
+static FORCED_UNACCEPTED_TOKENS: AtomicU64 = AtomicU64::new(0);
+
+/// Record cheap per-member Phase 0 counters for `/v1/stats` (no-op for unconstrained requests).
+#[inline]
+pub fn record_round_stats(
+    constrained: bool,
+    reason: TruncationReason,
+    all_masks_none: bool,
+    forced_unaccepted: usize,
+) {
+    if !constrained {
+        return;
+    }
+    CONSTRAINED_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    match reason {
+        TruncationReason::GrammarViolation => {
+            GRAMMAR_TRUNCATED_ROUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+        TruncationReason::StopToken => {
+            STOP_TRUNCATED_ROUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+        TruncationReason::None | TruncationReason::Terminated | TruncationReason::ShadowError => {}
+    }
+    if all_masks_none {
+        ALL_MASKS_NONE_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    }
+    if forced_unaccepted > 0 {
+        FORCED_UNACCEPTED_TOKENS.fetch_add(forced_unaccepted as u64, Ordering::Relaxed);
+    }
+}
+
+/// Snapshot of lifetime constrained-speculation counters for `/v1/stats`.
+///
+/// NOTE: `grammar_truncated_rounds` counts **all** grammar-violation truncations
+/// across every draft position, source (`neural` and `copy`), and generation
+/// phase (`reasoning` and `answer`). It CANNOT be used alone for the Phase 2b
+/// gate; use `SPECULATION_TRACE` `constrained_round` records filtered to
+/// `grammar_truncated_at == Some(0)`, `grammar_truncated_source == "neural"`,
+/// and `phase == "answer"`.
+pub fn stats_snapshot() -> serde_json::Value {
+    serde_json::json!({
+        "constrained_rounds": CONSTRAINED_ROUNDS.load(Ordering::Relaxed),
+        "grammar_truncated_rounds": GRAMMAR_TRUNCATED_ROUNDS.load(Ordering::Relaxed),
+        "stop_truncated_rounds": STOP_TRUNCATED_ROUNDS.load(Ordering::Relaxed),
+        "all_masks_none_rounds": ALL_MASKS_NONE_ROUNDS.load(Ordering::Relaxed),
+        "forced_unaccepted_tokens": FORCED_UNACCEPTED_TOKENS.load(Ordering::Relaxed),
+    })
+}
+
+/// Write a `constrained_round` record to `CUTEAFD_SPECULATION_TRACE` (call only when trace is active).
+pub fn emit_round_trace(
+    trace: &crate::shared::speculation_trace::Trace,
+    family: &'static str,
+    lane: usize,
+    requests: Vec<ConstrainedMemberTrace>,
+) {
+    let record = ConstrainedRoundRecord {
+        r#type: "constrained_round",
+        family,
+        lane,
+        requests,
+    };
+    if let Err(error) = trace.write(record) {
+        tracing::warn!(%error, family, "constrained speculation trace write failed");
+    }
+}
+
+/// Tracks whether a constrained request is currently inside its reasoning prefix
+/// versus the constrained answer/tool section.
+#[derive(Clone, Debug, Default)]
+struct ReasoningTracker {
+    in_reasoning: bool,
+    open_token: Option<u32>,
+    close_token: Option<u32>,
+    open_seq: Vec<u32>,
+    close_seqs: Vec<Vec<u32>>,
+    recent: VecDeque<u32>,
+    max_seq_len: usize,
+}
+
+impl ReasoningTracker {
+    fn observe(&mut self, token: u32) {
+        if self.open_token == Some(token) {
+            self.in_reasoning = true;
+        }
+        if self.close_token == Some(token) {
+            self.in_reasoning = false;
+        }
+        if self.max_seq_len > 0 {
+            if self.recent.len() == self.max_seq_len {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(token);
+            if !self.open_seq.is_empty() && Self::ends_with(&self.recent, &self.open_seq) {
+                self.in_reasoning = true;
+            }
+            if self.close_seqs.iter().any(|seq| Self::ends_with(&self.recent, seq)) {
+                self.in_reasoning = false;
+            }
+        }
+    }
+
+    fn ends_with(recent: &VecDeque<u32>, needle: &[u32]) -> bool {
+        if needle.is_empty() || recent.len() < needle.len() {
+            return false;
+        }
+        let skip = recent.len() - needle.len();
+        recent.iter().skip(skip).copied().eq(needle.iter().copied())
+    }
+}
+
+fn has_token_delimited_tool_tag(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(|v| v.as_str()) == Some("tag")
+                && map
+                    .get("begin")
+                    .and_then(|v| v.get("type"))
+                    .and_then(|v| v.as_str())
+                    == Some("token")
+            {
+                return true;
+            }
+            map.values().any(has_token_delimited_tool_tag)
+        }
+        serde_json::Value::Array(arr) => arr.iter().any(has_token_delimited_tool_tag),
+        _ => false,
+    }
+}
+
+fn classify_grammar_kind(spec: &NativeConstraint) -> GrammarKind {
+    let text = &spec.0;
+    if text.contains("\"triggered_tags\"")
+        || text.contains("\"token_triggered_tags\"")
+        || text.contains("\"tags_with_separator\"")
+        || text.contains("\"ds41_tool_schema\"")
+        || text.contains("\"muse_tool_schema\"")
+        || text.contains("\"minimax_tool_schema\"")
+        || text.contains("<tool_call>")
+        || text.contains("<function=")
+        || text.contains("<tool_calls:opensource>")
+        || text.contains("<tool_call:opensource>")
+        || text.contains("<ernie:tool_call>")
+        || text.contains("<invoke name=")
+        || text.contains("<ctrl3>")
+        || text.contains("[TOOL_CALLS]")
+        || text.contains("<|content_invoke_tool_json|>")
+        || text.contains("<|open|>tools<|sep|>")
+        || text.contains("<atem:function_calls>")
+        || text.contains("<｜DSML｜")
+        || text.contains("]<]minimax[>[")
+        || text.contains("<minimax:tool_call>")
+    {
+        return GrammarKind::ToolCall;
+    }
+    // Required token-delimited tool grammars (Qwen4-MoE and Hy4 XML) wrap calls
+    // in `{"type":"tag","begin":{"type":"token",...}}`, which plain response
+    // formats (`json_schema`, `json_object`, `regex`) never emit.
+    if text.contains("\"tag\"")
+        && text.contains("\"token\"")
+        && serde_json::from_str::<serde_json::Value>(text)
+            .is_ok_and(|root| has_token_delimited_tool_tag(&root))
+    {
+        return GrammarKind::ToolCall;
+    }
+    GrammarKind::JsonSchema
+}
+
+fn extract_reasoning_tracker(
+    spec: &NativeConstraint,
+    tokenizer: Option<&cuteafd_loader_io::LoadedTokenizer>,
+) -> ReasoningTracker {
+    let mut tracker = ReasoningTracker::default();
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&spec.0) else {
+        return tracker;
+    };
+    let Some(format) = root.get("format") else {
+        return tracker;
+    };
+    let Some(elements) = format
+        .get("type")
+        .and_then(|v| v.as_str())
+        .filter(|&t| t == "sequence")
+        .and_then(|_| format.get("elements"))
+        .and_then(|v| v.as_array())
+    else {
+        return tracker;
+    };
+    let token_id = |v: &serde_json::Value| -> Option<u32> {
+        (v.get("type").and_then(|t| t.as_str()) == Some("token"))
+            .then(|| v.get("token").and_then(|t| t.as_u64()).and_then(|t| u32::try_from(t).ok()))
+            .flatten()
+    };
+
+    // Case 1: response_constraint with ReasoningClose -> [any_text|any_tokens, {type: token, token: id}, content]
+    if elements.len() >= 2 {
+        let first_type = elements[0].get("type").and_then(|v| v.as_str());
+        if matches!(first_type, Some("any_text" | "any_tokens")) {
+            if let Some(close_id) = token_id(&elements[1]) {
+                tracker.in_reasoning = true;
+                tracker.close_token = Some(close_id);
+                return tracker;
+            }
+            // Case 2: ling_response_constraint -> [any_text, sequence/or containing {type: token, token: think_close}]
+            let find_first_token = |node: &serde_json::Value| -> Option<u32> {
+                if let Some(id) = token_id(node) {
+                    return Some(id);
+                }
+                if let Some(arr) = node.get("elements").and_then(|v| v.as_array()) {
+                    for el in arr {
+                        if let Some(id) = token_id(el) {
+                            return Some(id);
+                        }
+                        if let Some(inner) = el.get("elements").and_then(|v| v.as_array()) {
+                            if let Some(id) = inner.first().and_then(token_id) {
+                                return Some(id);
+                            }
+                        }
+                    }
+                }
+                None
+            };
+            if let Some(close_id) = find_first_token(&elements[1]) {
+                tracker.in_reasoning = true;
+                tracker.close_token = Some(close_id);
+                // Also track any excluded string triggers (e.g. Ling implicit tool call close).
+                if let Some(tok) = tokenizer {
+                    if let Some(excludes) = elements[0].get("excludes").and_then(|v| v.as_array()) {
+                        for ex in excludes.iter().filter_map(|v| v.as_str()) {
+                            if let Ok(ids) = tok.encode_ids(ex) {
+                                if !ids.is_empty() {
+                                    tracker.max_seq_len = tracker.max_seq_len.max(ids.len());
+                                    tracker.close_seqs.push(ids);
+                                }
+                            }
+                        }
+                    }
+                }
+                return tracker;
+            }
+            // Case 3: kimi_response_constraint with thinking=true -> [any_text(excludes: ["<|close|>think<|sep|>"]), tag]
+            if let Some(excludes) = elements[0].get("excludes").and_then(|v| v.as_array()) {
+                if excludes.iter().any(|v| v.as_str() == Some("<|close|>think<|sep|>")) {
+                    tracker.in_reasoning = true;
+                    if let Some(tok) = tokenizer {
+                        if let Ok(ids) = tok.encode_ids("<|close|>think<|sep|>") {
+                            if !ids.is_empty() {
+                                tracker.max_seq_len = tracker.max_seq_len.max(ids.len());
+                                tracker.close_seqs.push(ids);
+                            }
+                        }
+                    }
+                    return tracker;
+                }
+            }
+        }
+        // Case 4: mistral / minimax optional token-delimited reasoning
+        if first_type == Some("optional") {
+            if let Some(content) = elements[0].get("content") {
+                if content.get("type").and_then(|v| v.as_str()) == Some("sequence") {
+                    if let Some(inner) = content.get("elements").and_then(|v| v.as_array()) {
+                        if inner.len() == 3 {
+                            if let (Some(open), Some(close)) = (token_id(&inner[0]), token_id(&inner[2])) {
+                                tracker.open_token = Some(open);
+                                tracker.close_token = Some(close);
+                                return tracker;
+                            }
+                        }
+                    }
+                } else if content.get("type").and_then(|v| v.as_str()) == Some("or") {
+                    if let Some(branches) = content.get("elements").and_then(|v| v.as_array()) {
+                        let close = branches.iter().find_map(token_id);
+                        let open = branches.iter().find_map(|b| {
+                            b.get("elements")
+                                .and_then(|v| v.as_array())
+                                .and_then(|arr| arr.first())
+                                .and_then(token_id)
+                        });
+                        if open.is_some() || close.is_some() {
+                            tracker.open_token = open;
+                            tracker.close_token = close;
+                            return tracker;
+                        }
+                    }
+                }
+            }
+        }
+        // Case 5: muse_response_constraint -> elements[0] starts with " to=self<|message|>"
+        if first_type == Some("sequence") {
+            if let Some(inner) = elements[0].get("elements").and_then(|v| v.as_array()) {
+                let starts_self = inner
+                    .first()
+                    .and_then(|v| v.get("value"))
+                    .and_then(|v| v.as_str())
+                    == Some(" to=self<|message|>");
+                if starts_self {
+                    tracker.in_reasoning = true;
+                    if let Some(tok) = tokenizer {
+                        if let Ok(ids) = tok.encode_ids("<|eom|>") {
+                            if !ids.is_empty() {
+                                tracker.max_seq_len = tracker.max_seq_len.max(ids.len());
+                                tracker.close_seqs.push(ids);
+                            }
+                        }
+                    }
+                    return tracker;
+                }
+            }
+        }
+        // Case 6: inkling_response_constraint -> elements[0] is star of thinking tag
+        if first_type == Some("star") {
+            if let Some(begin) = elements[0]
+                .get("content")
+                .and_then(|v| v.get("begin"))
+                .and_then(|v| v.as_str())
+            {
+                if begin.contains("<|content_thinking|>") {
+                    if let Some(tok) = tokenizer {
+                        if let (Ok(open), Ok(close)) =
+                            (tok.encode_ids("<|content_thinking|>"), tok.encode_ids("<|end_message|>"))
+                        {
+                            if !open.is_empty() && !close.is_empty() {
+                                tracker.max_seq_len = open.len().max(close.len());
+                                tracker.open_seq = open;
+                                tracker.close_seqs.push(close);
+                            }
+                        }
+                    }
+                    return tracker;
+                }
+            }
+        }
+    }
+    tracker
+}
 
 pub struct Compiler<'a> {
     library: &'a NativeLibrary,
@@ -46,18 +544,24 @@ impl<'a> Compiler<'a> {
         };
         self.order.retain(|key| key != spec);
         self.order.push_back(spec.clone());
-        Ok(State { matcher: Matcher::Native(grammar.matcher()?), mask: vec![0; self.vocab.div_ceil(32)], stops: self.stops.clone(),
-            terminated: false })
+        let loaded_tok = load_grammar_tokenizer(&self.tokenizer).ok();
+        let kind = classify_grammar_kind(spec);
+        let reasoning = extract_reasoning_tracker(spec, loaded_tok.as_deref());
+        Ok(State::from_native(grammar.matcher()?, self.vocab, self.stops.clone(), kind, reasoning))
+    }
+}
+
+fn load_grammar_tokenizer(tokenizer: &std::path::Path) -> Result<Arc<cuteafd_loader_io::LoadedTokenizer>> {
+    if tokenizer.file_name().is_some_and(|name| name == "tokenizer.json") {
+        let snapshot = tokenizer.parent().ok_or_else(|| anyhow::anyhow!("grammar tokenizer has no parent"))?;
+        cuteafd_loader_io::cached_tokenizer(snapshot)
+    } else {
+        Ok(Arc::new(cuteafd_loader_io::LoadedTokenizer::from_file(tokenizer)?))
     }
 }
 
 fn grammar_tokenizer_json(tokenizer: &std::path::Path) -> Result<String> {
-    if tokenizer.file_name().is_some_and(|name| name == "tokenizer.json") {
-        let snapshot = tokenizer.parent().ok_or_else(|| anyhow::anyhow!("grammar tokenizer has no parent"))?;
-        cuteafd_loader_io::cached_tokenizer(snapshot)?.grammar_tokenizer_json()
-    } else {
-        cuteafd_loader_io::LoadedTokenizer::from_file(tokenizer)?.grammar_tokenizer_json()
-    }
+    load_grammar_tokenizer(tokenizer)?.grammar_tokenizer_json()
 }
 
 /// Collect one mask per row, honouring each row's `needs_mask`.
@@ -87,11 +591,18 @@ struct ScriptedMatcher {
     sequence: Vec<u32>,
     stops: Vec<u32>,
     pos: usize,
+    /// Keeps stop acceptance sticky across rollback in tests so callers are
+    /// verified to pre-exclude stop tokens defensively before any speculative
+    /// `accept_token` (even though our vendored XGrammar build clears
+    /// `stop_token_is_accepted_` inside `EarleyParser::PopLastStates`).
+    stop_accepted: bool,
+    history: Vec<usize>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl ScriptedMatcher {
     fn fill_bitmask(&mut self, mask: &mut [u32]) -> Result<bool> {
+        ensure!(!self.stop_accepted, "scripted matcher fill_bitmask after stop accepted");
         mask.fill(0);
         if let Some(&token) = self.sequence.get(self.pos) {
             if let Some(word) = mask.get_mut(token as usize / 32) {
@@ -108,14 +619,46 @@ impl ScriptedMatcher {
     }
 
     fn accept_token(&mut self, token: u32) -> Result<bool> {
+        if self.stop_accepted {
+            return Ok(false);
+        }
+        if self.stops.contains(&token) {
+            if self.pos >= self.sequence.len() {
+                self.stop_accepted = true;
+                self.history.push(self.pos);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if let Some(&expected) = self.sequence.get(self.pos) {
             if token == expected {
+                self.history.push(self.pos);
                 self.pos += 1;
                 return Ok(true);
             }
             return Ok(false);
         }
-        Ok(self.stops.contains(&token))
+        Ok(false)
+    }
+
+    fn rollback(&mut self, num_tokens: usize) -> Result<()> {
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        ensure!(
+            num_tokens <= self.history.len(),
+            "scripted matcher rollback {num_tokens} exceeds history {}",
+            self.history.len()
+        );
+        for _ in 0..num_tokens {
+            self.pos = self.history.pop().expect("checked length");
+        }
+        // Intentionally leaves `stop_accepted` sticky in the test double so
+        // tests catch any speculative path that forgets stop-token pre-exclusion
+        // (our vendored XGrammar clears `stop_token_is_accepted_` in
+        // `EarleyParser::PopLastStates`, but stop tokens must still never enter
+        // speculative `accept_token`).
+        Ok(())
     }
 }
 
@@ -142,6 +685,14 @@ impl<'a> Matcher<'a> {
         }
     }
 
+    fn rollback(&mut self, num_tokens: usize) -> Result<()> {
+        match self {
+            Self::Native(m) => m.rollback(num_tokens),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Scripted(m) => m.rollback(num_tokens),
+        }
+    }
+
     fn fork(&self) -> Result<Self> {
         match self {
             Self::Native(m) => Ok(Self::Native(m.fork()?)),
@@ -159,15 +710,176 @@ impl<'a> Matcher<'a> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ShadowFaultKind {
+    #[default]
+    None,
+    Fork,
+    Accept,
+    FillBitmask,
+    Rollback,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ShadowFault {
+    kind: ShadowFaultKind,
+    remaining: u8,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ShadowFault {
+    const NONE: Self = Self { kind: ShadowFaultKind::None, remaining: 0 };
+    const fn times(kind: ShadowFaultKind, remaining: u8) -> Self { Self { kind, remaining } }
+}
+
+/// RAII rollback & poison-on-error guard for the persistent speculative shadow
+/// matcher. Tracks every accepted speculative token and rolls them back on
+/// `finish()`. Any native error (or unwind before `finish()`) poisons and
+/// immediately drops the shadow matcher so stale state can never be reused.
+struct ShadowGuard<'s, 'a> {
+    slot: std::cell::RefMut<'s, Option<Matcher<'a>>>,
+    steps: usize,
+    poisoned: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    fault: &'s std::cell::Cell<ShadowFault>,
+}
+
+impl<'s, 'a> ShadowGuard<'s, 'a> {
+    #[cfg(any(test, feature = "test-support"))]
+    fn take_fault(&self, kind: ShadowFaultKind) -> Result<()> {
+        let current = self.fault.get();
+        if current.kind == kind && current.remaining > 0 {
+            let next = if current.remaining == u8::MAX {
+                current
+            } else if current.remaining == 1 {
+                ShadowFault::NONE
+            } else {
+                ShadowFault::times(kind, current.remaining - 1)
+            };
+            self.fault.set(next);
+            anyhow::bail!("injected shadow fault: {kind:?}");
+        }
+        Ok(())
+    }
+
+    fn accept_token(&mut self, token: u32) -> Result<bool> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Err(err) = self.take_fault(ShadowFaultKind::Accept) {
+            self.poisoned = true;
+            *self.slot = None;
+            return Err(err);
+        }
+        let matcher = self.slot.as_mut().ok_or_else(|| anyhow::anyhow!("shadow matcher unavailable"))?;
+        match matcher.accept_token(token) {
+            Ok(true) => {
+                self.steps += 1;
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(error) => {
+                self.poisoned = true;
+                *self.slot = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn fill_bitmask(&mut self, mask: &mut [u32]) -> Result<bool> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Err(err) = self.take_fault(ShadowFaultKind::FillBitmask) {
+            self.poisoned = true;
+            *self.slot = None;
+            return Err(err);
+        }
+        let matcher = self.slot.as_mut().ok_or_else(|| anyhow::anyhow!("shadow matcher unavailable"))?;
+        match matcher.fill_bitmask(mask) {
+            Ok(needs) => Ok(needs),
+            Err(error) => {
+                self.poisoned = true;
+                *self.slot = None;
+                Err(error)
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if self.poisoned {
+            *self.slot = None;
+            self.steps = 0;
+            return Ok(());
+        }
+        let steps = self.steps;
+        self.steps = 0;
+        if steps > 0 {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Err(err) = self.take_fault(ShadowFaultKind::Rollback) {
+                *self.slot = None;
+                return Err(err);
+            }
+            if let Some(matcher) = self.slot.as_mut() {
+                if let Err(error) = matcher.rollback(steps) {
+                    *self.slot = None;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ShadowGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.poisoned || self.steps > 0 {
+            *self.slot = None;
+        }
+    }
+}
+
 pub struct State<'a> {
+    /// Authoritative matcher: advances ONLY on committed emissions (`accept()`).
     matcher: Matcher<'a>,
+    /// Persistent lazily-forked shadow matcher for O(1) speculative rollback.
+    /// Kept in lockstep with `matcher` on `accept()`, and poisoned/dropped
+    /// immediately on any speculative mutation, fill, or rollback error.
+    shadow: RefCell<Option<Matcher<'a>>>,
     mask: Vec<u32>,
+    vocab: usize,
     stops: Vec<u32>,
+    kind: GrammarKind,
+    reasoning: ReasoningTracker,
     /// The grammar accepted one of its stop tokens. XGrammar then refuses
     /// every further mask and token, so the request ends here: callers finish
     /// it (`terminated`), and any mask asked for meanwhile admits only stops.
     terminated: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    shadow_fault: std::cell::Cell<ShadowFault>,
 }
+
+impl<'a> State<'a> {
+    fn from_native(
+        matcher: CuteafdXGrammarMatcher<'a>,
+        vocab: usize,
+        stops: Vec<u32>,
+        kind: GrammarKind,
+        reasoning: ReasoningTracker,
+    ) -> Self {
+        Self {
+            matcher: Matcher::Native(matcher),
+            shadow: RefCell::new(None),
+            mask: vec![0; vocab.div_ceil(32)],
+            vocab,
+            stops,
+            kind,
+            reasoning,
+            terminated: false,
+            #[cfg(any(test, feature = "test-support"))]
+            shadow_fault: std::cell::Cell::new(ShadowFault::NONE),
+        }
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl State<'static> {
     /// Pure-CPU scripted grammar state for scheduler unit tests: requires
@@ -176,17 +888,100 @@ impl State<'static> {
     #[doc(hidden)]
     pub fn scripted_for_test(vocab: usize, stops: Vec<u32>, sequence: Vec<u32>) -> Self {
         Self {
-            matcher: Matcher::Scripted(ScriptedMatcher { sequence, stops: stops.clone(), pos: 0 }),
+            matcher: Matcher::Scripted(ScriptedMatcher {
+                sequence,
+                stops: stops.clone(),
+                pos: 0,
+                stop_accepted: false,
+                history: Vec::new(),
+            }),
+            shadow: RefCell::new(None),
             mask: vec![0; vocab.div_ceil(32)],
+            vocab,
             stops,
+            kind: GrammarKind::JsonSchema,
+            reasoning: ReasoningTracker::default(),
             terminated: false,
+            #[cfg(any(test, feature = "test-support"))]
+            shadow_fault: std::cell::Cell::new(ShadowFault::NONE),
         }
     }
+
+    #[doc(hidden)]
+    pub fn with_reasoning_close_for_test(mut self, close_token: u32) -> Self {
+        self.reasoning.in_reasoning = true;
+        self.reasoning.close_token = Some(close_token);
+        self
+    }
+
+    /// Inject a persistent `fill_bitmask` fault that outlives the single fresh-fork
+    /// retry in `branch_masks`, for per-request isolation tests in family crates.
+    #[doc(hidden)]
+    pub fn inject_persistent_mask_fault_for_test(&self) {
+        self.shadow_fault.set(ShadowFault::times(ShadowFaultKind::FillBitmask, u8::MAX));
+    }
 }
-impl State<'_> {
+impl<'a> State<'a> {
     /// True once the grammar accepted a stop token: the request is complete.
     pub fn terminated(&self) -> bool {
         self.terminated
+    }
+    pub fn grammar_kind(&self) -> GrammarKind {
+        self.kind
+    }
+    pub fn in_reasoning(&self) -> bool {
+        self.reasoning.in_reasoning
+    }
+    pub fn phase(&self) -> GenerationPhase {
+        if self.reasoning.in_reasoning {
+            GenerationPhase::Reasoning
+        } else {
+            GenerationPhase::Answer
+        }
+    }
+    pub fn stops(&self) -> &[u32] {
+        &self.stops
+    }
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+    #[cfg(test)]
+    fn has_shadow(&self) -> bool {
+        self.shadow.borrow().is_some()
+    }
+    #[cfg(test)]
+    fn inject_shadow_fault(&self, kind: ShadowFaultKind, remaining: u8) {
+        self.shadow_fault.set(ShadowFault::times(kind, remaining));
+    }
+    /// Open the persistent shadow matcher (lazily forking from the untouched
+    /// authoritative matcher if absent) wrapped in an RAII rollback guard.
+    fn open_shadow(&self) -> Result<ShadowGuard<'_, 'a>> {
+        let mut slot = self.shadow.borrow_mut();
+        if slot.is_none() {
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let current = self.shadow_fault.get();
+                if current.kind == ShadowFaultKind::Fork && current.remaining > 0 {
+                    let next = if current.remaining == u8::MAX {
+                        current
+                    } else if current.remaining == 1 {
+                        ShadowFault::NONE
+                    } else {
+                        ShadowFault::times(ShadowFaultKind::Fork, current.remaining - 1)
+                    };
+                    self.shadow_fault.set(next);
+                    anyhow::bail!("injected shadow fault: Fork");
+                }
+            }
+            *slot = Some(self.matcher.fork()?);
+        }
+        Ok(ShadowGuard {
+            slot,
+            steps: 0,
+            poisoned: false,
+            #[cfg(any(test, feature = "test-support"))]
+            fault: &self.shadow_fault,
+        })
     }
     /// A mask that admits only the grammar's stop tokens.
     fn stop_only(&self) -> Vec<u32> {
@@ -205,16 +1000,171 @@ impl State<'_> {
         }
         Ok(if self.matcher.fill_bitmask(&mut self.mask)? { Some(&self.mask) } else { None })
     }
-    /// Commits an emitted token. Accepting a stop token terminates the grammar;
-    /// a further stop is a no-op, any other token after it is an error.
+    /// Commits an emitted token to the authoritative matcher and advances any
+    /// live shadow matcher in lockstep. Accepting a stop token terminates the
+    /// grammar and drops the shadow; a shadow error drops only the shadow
+    /// without failing the committed authoritative transition.
     pub fn accept(&mut self, token: u32) -> Result<()> {
         if self.terminated {
             ensure!(self.stops.contains(&token), "token {token} after the request grammar ended");
+            *self.shadow.get_mut() = None;
             return Ok(());
         }
         ensure!(self.matcher.accept_token(token)?, "emitted token violates request grammar");
         self.terminated = self.stops.contains(&token);
+        self.reasoning.observe(token);
+        if self.terminated {
+            *self.shadow.get_mut() = None;
+        } else if let Some(shadow) = self.shadow.get_mut().as_mut() {
+            #[cfg(any(test, feature = "test-support"))]
+            let injected = {
+                let current = self.shadow_fault.get();
+                if current.kind == ShadowFaultKind::Accept && current.remaining > 0 {
+                    let next = if current.remaining == u8::MAX {
+                        current
+                    } else if current.remaining == 1 {
+                        ShadowFault::NONE
+                    } else {
+                        ShadowFault::times(ShadowFaultKind::Accept, current.remaining - 1)
+                    };
+                    self.shadow_fault.set(next);
+                    Some(anyhow::anyhow!("injected shadow fault: Accept"))
+                } else {
+                    None
+                }
+            };
+            #[cfg(not(any(test, feature = "test-support")))]
+            let injected: Option<anyhow::Error> = None;
+            let res = match injected {
+                Some(err) => Err(err),
+                None => shadow.accept_token(token),
+            };
+            match res {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(token, "grammar shadow diverged on committed accept; discarding shadow");
+                    *self.shadow.get_mut() = None;
+                }
+                Err(error) => {
+                    tracing::warn!(token, "grammar shadow accept failed; discarding shadow: {error:#}");
+                    *self.shadow.get_mut() = None;
+                }
+            }
+        }
         Ok(())
+    }
+    /// Speculatively evaluate `drafts` (excluding the emitted anchor) against
+    /// the persistent shadow matcher and return `(kept_count, reason)`.
+    /// Stop tokens are pre-excluded defensively BEFORE any speculative
+    /// `accept_token` call (even though our vendored XGrammar clears
+    /// `stop_token_is_accepted_` on rollback, drafted stop tokens are never
+    /// verified speculatively).
+    fn check_drafts_prefix(&self, drafts: &[u32]) -> Result<(usize, TruncationReason)> {
+        let mut guard = self.open_shadow()?;
+        let mut outcome: Result<(usize, TruncationReason)> = Ok((drafts.len(), TruncationReason::None));
+        for (index, &tok) in drafts.iter().enumerate() {
+            if self.stops.contains(&tok) {
+                outcome = Ok((index, TruncationReason::StopToken));
+                break;
+            }
+            match guard.accept_token(tok) {
+                Ok(true) => {}
+                Ok(false) => {
+                    outcome = Ok((index, TruncationReason::GrammarViolation));
+                    break;
+                }
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+        }
+        let rollback = guard.finish();
+        outcome.and_then(|res| rollback.map(|()| res))
+    }
+    /// Truncate `drafts` (draft tokens only, excluding the emitted anchor) to
+    /// the longest prefix accepted by the grammar.
+    ///
+    /// Drafts only speed decoding up: on any shadow matcher error (accept,
+    /// fork, or rollback), the shadow is immediately poisoned and discarded,
+    /// `drafts` is cleared (verifying the anchor alone), and a clean report is
+    /// returned without failing the request so the next round lazily forks a
+    /// fresh shadow from the untouched authoritative matcher.
+    pub fn truncate_drafts(&self, drafts: &mut Vec<u32>) -> TruncationReport {
+        let raw_drafts = drafts.len();
+        if raw_drafts == 0 {
+            return TruncationReport::unchanged(0);
+        }
+        if self.terminated {
+            drafts.clear();
+            return TruncationReport {
+                kept_drafts: 0,
+                raw_drafts,
+                truncated_at: Some(0),
+                reason: TruncationReason::Terminated,
+            };
+        }
+        match self.check_drafts_prefix(drafts) {
+            Ok((kept, reason)) => {
+                drafts.truncate(kept);
+                TruncationReport {
+                    kept_drafts: kept,
+                    raw_drafts,
+                    truncated_at: (kept < raw_drafts).then_some(kept),
+                    reason,
+                }
+            }
+            Err(error) => {
+                tracing::warn!("grammar draft check failed, verifying the anchor alone: {error:#}");
+                drafts.clear();
+                TruncationReport {
+                    kept_drafts: 0,
+                    raw_drafts,
+                    truncated_at: Some(0),
+                    reason: TruncationReason::ShadowError,
+                }
+            }
+        }
+    }
+    /// Keep the drafts in `input` (`[anchor, draft_0, ...]`) that the grammar
+    /// accepts, stopping at the first it rejects, and return the truncation
+    /// report. Infallible: shadow errors poison/drop the shadow and keep only
+    /// the anchor.
+    pub fn truncate_proposal_report(&self, input: &mut Vec<u32>) -> TruncationReport {
+        let raw_drafts = input.len().saturating_sub(1);
+        if raw_drafts == 0 {
+            return TruncationReport::unchanged(0);
+        }
+        if self.terminated {
+            input.truncate(1);
+            return TruncationReport {
+                kept_drafts: 0,
+                raw_drafts,
+                truncated_at: Some(0),
+                reason: TruncationReason::Terminated,
+            };
+        }
+        match self.check_drafts_prefix(&input[1..]) {
+            Ok((kept, reason)) => {
+                input.truncate(1 + kept);
+                TruncationReport {
+                    kept_drafts: kept,
+                    raw_drafts,
+                    truncated_at: (kept < raw_drafts).then_some(kept),
+                    reason,
+                }
+            }
+            Err(error) => {
+                tracing::warn!("grammar draft check failed, verifying the anchor alone: {error:#}");
+                input.truncate(1);
+                TruncationReport {
+                    kept_drafts: 0,
+                    raw_drafts,
+                    truncated_at: Some(0),
+                    reason: TruncationReason::ShadowError,
+                }
+            }
+        }
     }
     /// Keep the drafts the grammar accepts, stopping at the first it rejects.
     ///
@@ -226,48 +1176,90 @@ impl State<'_> {
     /// (any of the compiler's stops) is never verified; the target emits the
     /// stop token itself.
     ///
-    /// Drafts only speed decoding up: a grammar error here keeps the anchor
-    /// alone instead of failing the request (or, worse, its whole batch).
+    /// Drafts only speed decoding up: a grammar error here poisons and drops
+    /// the shadow matcher and keeps the anchor alone instead of failing the
+    /// request (or, worse, its whole batch).
     pub fn truncate_proposal(&self, input: &mut Vec<u32>) -> Result<()> {
-        if self.terminated {
-            input.truncate(1);
-            return Ok(());
-        }
-        let kept = (|| -> Result<usize> {
-            let mut branch = self.matcher.fork()?;
-            for index in 1..input.len() {
-                if self.stops.contains(&input[index]) || !branch.accept_token(input[index])? {
-                    return Ok(index);
-                }
-            }
-            Ok(input.len())
-        })();
-        input.truncate(kept.unwrap_or_else(|error| {
-            tracing::warn!("grammar draft check failed, verifying the anchor alone: {error:#}");
-            1
-        }));
+        let _ = self.truncate_proposal_report(input);
         Ok(())
     }
     /// The first `rows` masks along a verification round's hypothetical
     /// prefix: row 0 is the mask *before* any draft is accepted; row
-    /// `index > 0` first accepts `input[index]` into a private fork. A
-    /// terminated grammar (its anchor was a stop) admits only stops.
+    /// `index > 0` first accepts `input[index]` into the persistent shadow
+    /// matcher and rolls back on exit. A terminated grammar (its anchor was a
+    /// stop) admits only stops.
     fn branch_masks(&self, input: &[u32], rows: usize) -> Result<Vec<Option<Vec<u32>>>> {
         ensure!(!input.is_empty(), "grammar mask request has no emitted anchor");
         ensure!(rows <= input.len(), "grammar mask row is outside the verification round");
         if self.terminated {
             return Ok(vec![Some(self.stop_only()); rows]);
         }
-        let mut branch = self.matcher.fork()?;
-        collect_row_masks(rows, self.mask.len(), |index, mask| {
-            // The authoritative state already contains input[0], the emitted
-            // anchor. Each later row follows the preceding legal draft token.
-            if index > 0 {
-                ensure!(!self.stops.contains(&input[index]), "stop token in verification draft");
-                ensure!(branch.accept_token(input[index])?, "illegal verification draft token");
+        enum AttemptErr {
+            /// Genuine grammar/contract rejection (stop token or illegal draft
+            /// that slipped past truncation): fail immediately without retry.
+            Rejected(anyhow::Error),
+            /// Shadow native error (fork, accept_token, or fill_bitmask): the
+            /// shadow has been poisoned & dropped; eligible for one fresh-fork
+            /// retry from the untouched authoritative matcher.
+            Shadow(anyhow::Error),
+        }
+        let attempt = || -> std::result::Result<Vec<Option<Vec<u32>>>, AttemptErr> {
+            let mut guard = self.open_shadow().map_err(AttemptErr::Shadow)?;
+            let mut rejected = false;
+            let masks = collect_row_masks(rows, self.mask.len(), |index, mask| {
+                // The authoritative state already contains input[0], the emitted
+                // anchor. Each later row follows the preceding legal draft token.
+                if index > 0 {
+                    // Defensive stop-token pre-exclusion: stop tokens are never
+                    // verified speculatively (even though our vendored XGrammar
+                    // clears `stop_token_is_accepted_` on rollback).
+                    if self.stops.contains(&input[index]) {
+                        rejected = true;
+                        anyhow::bail!("stop token in verification draft");
+                    }
+                    if !guard.accept_token(input[index])? {
+                        rejected = true;
+                        anyhow::bail!("illegal verification draft token");
+                    }
+                }
+                guard.fill_bitmask(mask)
+            });
+            match masks {
+                Ok(collected) => {
+                    // All masks are already built and valid, and the authoritative
+                    // matcher is untouched. If ONLY the trailing shadow rollback
+                    // fails, `guard.finish()` has already poisoned & dropped the
+                    // shadow; warn and return the valid masks.
+                    if let Err(error) = guard.finish() {
+                        tracing::warn!(
+                            "grammar shadow rollback failed after building verification masks; \
+                             discarded shadow and keeping valid masks: {error:#}"
+                        );
+                    }
+                    Ok(collected)
+                }
+                Err(error) if rejected => {
+                    let _ = guard.finish();
+                    Err(AttemptErr::Rejected(error))
+                }
+                Err(error) => Err(AttemptErr::Shadow(error)),
             }
-            branch.fill_bitmask(mask)
-        })
+        };
+        match attempt() {
+            Ok(masks) => Ok(masks),
+            Err(AttemptErr::Rejected(error)) => Err(error),
+            Err(AttemptErr::Shadow(first_error)) => {
+                // Shadow was poisoned and dropped on error. Lazily fork a fresh
+                // shadow from the untouched authoritative matcher and retry ONCE.
+                tracing::warn!(
+                    "grammar shadow verification mask build failed; retrying once on fresh fork: {first_error:#}"
+                );
+                match attempt() {
+                    Ok(masks) => Ok(masks),
+                    Err(AttemptErr::Rejected(error)) | Err(AttemptErr::Shadow(error)) => Err(error),
+                }
+            }
+        }
     }
     /// The packed grammar mask of **one** row of a verification round, or
     /// `None` when the grammar allows every token at that row.
@@ -1690,7 +2682,7 @@ mod tests {
         let mut matcher = grammar.matcher().unwrap();
         // The committed anchor `{` (token 1) is already in the authoritative state.
         assert!(matcher.accept_token(1).unwrap(), "the anchor must be an allowed token");
-        let mut state = State { matcher: Matcher::Native(matcher), mask: vec![0u32; 1], stops: vec![6], terminated: false };
+        let mut state = State::from_native(matcher, 8, vec![6], GrammarKind::JsonSchema, ReasoningTracker::default());
         let before = state.mask().unwrap().map(<[u32]>::to_vec);
 
         // Hypothetical draft prefix: anchor, space, "x", colon.
@@ -1742,7 +2734,7 @@ mod tests {
         let mut matcher = grammar.matcher().unwrap();
         assert!(matcher.accept_token(7).unwrap(), "free text accepts the anchor");
         assert!(matcher.is_completed().unwrap(), "free text is completable, the case that used to drop drafts");
-        let state = State { matcher: Matcher::Native(matcher), mask: vec![0u32; 1], stops: vec![6], terminated: false };
+        let state = State::from_native(matcher, 8, vec![6], GrammarKind::ToolCall, ReasoningTracker::default());
         let truncated = |proposal: &[u32]| { let mut input = proposal.to_vec(); state.truncate_proposal(&mut input).unwrap(); input };
         assert_eq!(truncated(&[7, 2, 3, 7, 2]), [7, 2, 3, 7, 2], "free-text drafts are all kept");
         assert_eq!(truncated(&[7, 2, 1, 4, 5, 7]), [7, 2, 1, 4, 5], "drafts continue through the tag, then stop after it");
@@ -1756,7 +2748,7 @@ mod tests {
         // The anchor (the closing brace) is already in the authoritative state.
         for token in [1, 2, 3, 4, 5] { assert!(matcher.accept_token(token).unwrap()); }
         assert!(matcher.is_completed().unwrap());
-        let state = State { matcher: Matcher::Native(matcher), mask: vec![0u32; 1], stops: vec![6], terminated: false };
+        let state = State::from_native(matcher, 8, vec![6], GrammarKind::JsonSchema, ReasoningTracker::default());
         let truncated = |proposal: &[u32]| { let mut input = proposal.to_vec(); state.truncate_proposal(&mut input).unwrap(); input };
         assert_eq!(truncated(&[5, 6, 1]), [5], "after the closing brace no draft is verified");
         assert_eq!(truncated(&[5, 1, 2]), [5], "a token past the completed value is rejected");
@@ -1899,5 +2891,584 @@ mod tests {
         assert_eq!(batch.rows.len(), 4);
         assert!(batch.rows[2..].iter().all(|row| row.mask.is_some()), "the sibling keeps its grammar");
         assert_eq!(batch.rows.iter().map(|row| row.position).collect::<Vec<_>>(), [10, 11, 20, 21]);
+    }
+
+    #[test]
+    fn single_allowed_token_handles_empty_single_multi_and_padding_bits() {
+        assert_eq!(single_allowed_token(&[], 0), None);
+        assert_eq!(single_allowed_token(&[0, 0], 64), None);
+        // Single bit in word 0.
+        assert_eq!(single_allowed_token(&[1 << 5, 0], 64), Some(5));
+        // Single bit in word 1.
+        assert_eq!(single_allowed_token(&[0, 1 << 3], 64), Some(35));
+        // Two bits in same word -> None.
+        assert_eq!(single_allowed_token(&[(1 << 1) | (1 << 5), 0], 64), None);
+        // Two bits across words -> None.
+        assert_eq!(single_allowed_token(&[1 << 1, 1 << 3], 64), None);
+        // Padding bits >= vocab in final word must be ignored (vocab = 37 -> rem = 5,
+        // bits 5..32 of word 1 are out-of-vocab padding).
+        let word1_with_padding = (1u32 << 3) | (!0u32 << 5);
+        assert_eq!(single_allowed_token(&[0, word1_with_padding], 37), Some(35));
+        // Only padding bits set -> None.
+        assert_eq!(single_allowed_token(&[0, !0u32 << 5], 37), None);
+        // Extra trailing words past ceil(vocab/32) are ignored.
+        assert_eq!(single_allowed_token(&[1 << 2, 1 << 0], 32), Some(2));
+    }
+
+    #[test]
+    fn count_forced_unaccepted_tokens_excludes_already_drafted_tokens() {
+        let forced = [Some(10), None, Some(30)];
+        // Forced token 10 NOT drafted (drafter proposed 99), target emits [10] -> counts 1.
+        assert_eq!(count_forced_unaccepted_tokens(&forced, &[99, 20, 30], &[10]), 1);
+        // Forced tokens 10 and 30 ALREADY proposed and accepted -> counts 0.
+        assert_eq!(count_forced_unaccepted_tokens(&forced, &[10, 20, 30], &[10, 20, 30]), 0);
+        // Bonus forced token at row 2 beyond raw_proposal length -> counts 1.
+        assert_eq!(count_forced_unaccepted_tokens(&forced, &[10, 20], &[10, 20, 30]), 1);
+        // Empty raw proposal (no drafts) -> both forced tokens counted.
+        assert_eq!(count_forced_unaccepted_tokens(&forced, &[], &[10, 20, 30]), 2);
+        // Unconstrained rows -> always 0.
+        assert_eq!(count_forced_unaccepted_tokens(&[None, None], &[1, 2], &[1, 2]), 0);
+    }
+
+    /// Persistent shadow matcher + `Rollback(n)` must be bit-identical to a
+    /// fresh `Fork()` reference across random accept/reject/stop trajectories
+    /// on real compiled XGrammar schemas (JSON schema AND triggered-tag tool schema).
+    #[test]
+    fn shadow_matcher_rollback_matches_fork_reference_across_random_trajectories() {
+        let Some(path) = std::env::var_os("CUTEAFD_NATIVE_LIB") else {
+            eprintln!("skipping: CUTEAFD_NATIVE_LIB is not set");
+            return;
+        };
+        let library = unsafe { NativeLibrary::load(path).unwrap() };
+        let tokenizer = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
+            .join("../../../native/tests/fixtures/xgrammar_tiny_tokenizer.json");
+        // Tiny vocab: 1 `{`, 2 `"x"`, 3 `:`, 4 `"a"`, 5 `}`, 6 <eos>, 7 space.
+        let mut compiler = Compiler::with_vocab(&library, tokenizer, 8, vec![6]);
+
+        let schemas = [
+            // Strict JSON schema
+            NativeConstraint(serde_json::json!({
+                "type": "structural_tag",
+                "format": {
+                    "type": "ds41_json_schema",
+                    "strict": true,
+                    "json_schema": {
+                        "type": "object",
+                        "properties": { "x": { "type": "string" } },
+                        "required": ["x"],
+                        "additionalProperties": false
+                    }
+                }
+            }).to_string()),
+            // Triggered-tag tool schema (always completable in free text)
+            NativeConstraint(r#"{"type":"structural_tag","format":{"type":"triggered_tags","triggers":["{"],"tags":[{"type":"tag","begin":"{","content":{"type":"const_string","value":"\"a\""},"end":"}"}],"at_least_one":false,"stop_after_first":true}}"#.to_string()),
+        ];
+
+        // Deterministic xorshift64 PRNG.
+        let mut seed = 0x1289_cafe_beef_0001u64;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        // Reference implementation using fresh Fork() on every call (pre-Phase-1 oracle).
+        let ref_truncate = |matcher: &Matcher<'_>, stops: &[u32], drafts: &[u32]| -> (usize, TruncationReason) {
+            let mut fork = matcher.fork().unwrap();
+            for (idx, &tok) in drafts.iter().enumerate() {
+                if stops.contains(&tok) {
+                    return (idx, TruncationReason::StopToken);
+                }
+                if !fork.accept_token(tok).unwrap() {
+                    return (idx, TruncationReason::GrammarViolation);
+                }
+            }
+            (drafts.len(), TruncationReason::None)
+        };
+        let ref_masks = |matcher: &Matcher<'_>, stops: &[u32], input: &[u32]| -> Vec<Option<Vec<u32>>> {
+            let mut fork = matcher.fork().unwrap();
+            collect_row_masks(input.len(), 1, |index, mask| {
+                if index > 0 {
+                    assert!(!stops.contains(&input[index]));
+                    assert!(fork.accept_token(input[index]).unwrap());
+                }
+                fork.fill_bitmask(mask)
+            }).unwrap()
+        };
+
+        for (schema_idx, spec) in schemas.iter().enumerate() {
+            let mut state = compiler.matcher(spec).unwrap();
+            let mut ref_matcher = state.matcher.fork().unwrap();
+            let stops = state.stops().to_vec();
+            assert!(!state.has_shadow(), "shadow must initialize lazily");
+
+            // Emit an initial legal anchor token.
+            let mut anchor_mask = vec![0u32; 1];
+            ref_matcher.fill_bitmask(&mut anchor_mask).unwrap();
+            let first = (0u32..8).find(|&t| !stops.contains(&t) && (anchor_mask[0] & (1 << t)) != 0).unwrap();
+            state.accept(first).unwrap();
+            assert!(ref_matcher.accept_token(first).unwrap());
+            let mut anchor = first;
+
+            for step in 0..24 {
+                // Probe 8 random draft sequences of length 1..=6 before advancing authoritative state.
+                for _ in 0..8 {
+                    let len = 1 + (next_u64() as usize % 6);
+                    let raw: Vec<u32> = (0..len).map(|_| (next_u64() % 8) as u32).collect();
+                    let (ref_kept, ref_reason) = ref_truncate(&ref_matcher, &stops, &raw);
+                    let mut drafts = raw.clone();
+                    let report = state.truncate_drafts(&mut drafts);
+                    assert_eq!(report.kept_drafts, ref_kept, "schema {schema_idx} step {step} raw={raw:?}");
+                    assert_eq!(report.reason, ref_reason, "schema {schema_idx} step {step} raw={raw:?}");
+                    assert_eq!(drafts.as_slice(), &raw[..ref_kept]);
+                    assert!(state.has_shadow(), "persistent shadow should remain alive across clean rollbacks");
+
+                    let input: Vec<u32> = std::iter::once(anchor).chain(drafts.iter().copied()).collect();
+                    let expected_masks = ref_masks(&ref_matcher, &stops, &input);
+                    let got_masks = state.prepare_verification_masks(&input).unwrap();
+                    assert_eq!(got_masks, expected_masks, "schema {schema_idx} step {step} input={input:?}");
+                    for (row, exp) in expected_masks.iter().enumerate() {
+                        assert_eq!(state.prepare_verification_mask_row(&input, row).unwrap(), *exp);
+                    }
+                }
+
+                // Advance authoritative state by one legal non-stop token if available, else stop.
+                let mut cur_mask = vec![0u32; 1];
+                let needs = ref_matcher.fill_bitmask(&mut cur_mask).unwrap();
+                let legal_non_stops: Vec<u32> = (0u32..8)
+                    .filter(|&t| !stops.contains(&t) && (!needs || (cur_mask[0] & (1 << t)) != 0))
+                    .collect();
+                let Some(&next_tok) = legal_non_stops.get(next_u64() as usize % legal_non_stops.len().max(1)) else {
+                    // Only stop token remains: verify stop-only mask matches, then accept stop and end.
+                    let expected_stop = ref_masks(&ref_matcher, &stops, &[anchor]);
+                    assert_eq!(state.prepare_verification_masks(&[anchor]).unwrap(), expected_stop);
+                    state.accept(stops[0]).unwrap();
+                    assert!(state.terminated());
+                    assert!(!state.has_shadow(), "shadow must drop on termination");
+                    break;
+                };
+                state.accept(next_tok).unwrap();
+                assert!(ref_matcher.accept_token(next_tok).unwrap());
+                anchor = next_tok;
+                // Authoritative mask stays bit-identical to reference.
+                let mut ref_after = vec![0u32; 1];
+                let ref_needs = ref_matcher.fill_bitmask(&mut ref_after).unwrap();
+                assert_eq!(state.mask().unwrap().map(<[u32]>::to_vec), ref_needs.then_some(ref_after));
+            }
+        }
+    }
+
+    /// Stop-token pre-exclusion (`codex #4641 B1`) including stop-only masks
+    /// under `ignore_eos = true` and `min_tokens` not yet met: `AcceptToken(stop)`
+    /// is NEVER called on the shadow matcher, so `stop_token_is_accepted_` is
+    /// never set and subsequent mask fills remain valid.
+    #[test]
+    fn stop_token_pre_exclusion_survives_stop_only_masks_under_ignore_eos_and_min_tokens() {
+        // Part 1: ScriptedMatcher (always runs, even without CUTEAFD_NATIVE_LIB).
+        let run_stop_only_checks = |state: &mut State<'_>, anchor: u32, stop: u32, non_stop: u32, vocab: usize| {
+            let stop_bit = 1u32 << (stop % 32);
+            let stop_word = stop as usize / 32;
+            for policy in [
+                cuteafd_core::StopPolicy { ignore_eos: true, min_tokens: 0 },
+                cuteafd_core::StopPolicy { ignore_eos: false, min_tokens: 10 },
+            ] {
+                // Draft starting with stop token -> pre-excluded BEFORE shadow AcceptToken.
+                let mut drafts = vec![stop, non_stop];
+                let report = state.truncate_drafts(&mut drafts);
+                assert!(drafts.is_empty());
+                assert_eq!(report.reason, TruncationReason::StopToken);
+                assert_eq!(report.truncated_at, Some(0));
+                assert!(state.has_shadow(), "shadow stays healthy because stop was pre-excluded");
+
+                // Immediately fill mask on shadow -> must NOT fail with stop_token_is_accepted_!
+                let masks = state.prepare_verification_masks(&[anchor]).unwrap();
+                let raw_mask = masks[0].as_ref().expect("stop-only mask");
+                assert_eq!(single_allowed_token(raw_mask, vocab), Some(stop));
+                assert_ne!(raw_mask[stop_word] & stop_bit, 0);
+
+                // StopPolicy::apply_logit_mask under min_tokens preserves stop-only mask instead of emptying it.
+                let combined = policy.apply_logit_mask(Some(raw_mask.clone()), vocab, &[stop], 0).unwrap();
+                assert_eq!(combined, *raw_mask);
+
+                // Even an untruncated caller passing `[anchor, stop]` into prepare_verification_masks
+                // rejects stop BEFORE AcceptToken so shadow remains healthy for subsequent rounds!
+                let err = state.prepare_verification_masks(&[anchor, stop]).unwrap_err();
+                assert!(err.to_string().contains("stop token in verification draft"));
+                let masks_after = state.prepare_verification_masks(&[anchor]).unwrap();
+                assert_eq!(masks_after, masks, "shadow must remain usable after rejecting untruncated stop");
+
+                // Non-stop draft at stop-only state -> rejected cleanly as GrammarViolation.
+                let mut bad_drafts = vec![non_stop, stop];
+                let bad_report = state.truncate_drafts(&mut bad_drafts);
+                assert!(bad_drafts.is_empty());
+                assert_eq!(bad_report.reason, TruncationReason::GrammarViolation);
+                assert_eq!(bad_report.truncated_at, Some(0));
+                assert_eq!(state.prepare_verification_masks(&[anchor]).unwrap(), masks);
+            }
+        };
+
+        let mut scripted = State::scripted_for_test(8, vec![6], vec![1]);
+        scripted.accept(1).unwrap(); // Now in stop-only state (only stop=6 allowed).
+        run_stop_only_checks(&mut scripted, 1, 6, 2, 8);
+
+        // Part 2: Real compiled XGrammar schema when CUTEAFD_NATIVE_LIB is set.
+        if let Some(path) = std::env::var_os("CUTEAFD_NATIVE_LIB") {
+            let library = unsafe { NativeLibrary::load(path).unwrap() };
+            let tokenizer = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
+                .join("../../../native/tests/fixtures/xgrammar_tiny_tokenizer.json");
+            let mut compiler = Compiler::with_vocab(&library, tokenizer, 8, vec![6]);
+            let spec = NativeConstraint(serde_json::json!({
+                "type": "structural_tag",
+                "format": {
+                    "type": "ds41_json_schema",
+                    "strict": true,
+                    "json_schema": {
+                        "type": "object",
+                        "properties": { "x": { "type": "string" } },
+                        "required": ["x"],
+                        "additionalProperties": false
+                    }
+                }
+            }).to_string());
+            let mut native = compiler.matcher(&spec).unwrap();
+            for tok in [1u32, 2, 3, 4, 5] {
+                native.accept(tok).unwrap();
+            }
+            assert!(!native.terminated());
+            run_stop_only_checks(&mut native, 5, 6, 7, 8);
+        }
+    }
+
+    /// Native error injection (`claude #4640 I4`, `codex #4641 I1`, `claude #4644 #1`, `claude #4654`):
+    /// (a) truncation shadow error (accept or rollback) poisons & drops shadow, keeps anchor
+    ///     with `TruncationReason::ShadowError` without failing the request, and next round recovers;
+    /// (b) committed `accept()` shadow error drops shadow without failing authoritative accept;
+    /// (c) verification trailing `RollbackOnce` drops shadow and STILL returns `Ok(masks)`;
+    /// (d) transient verification shadow error (`AcceptOnce`, `FillBitmaskOnce`) drops shadow,
+    ///     retries ONCE on a fresh fork from the untouched authoritative matcher, and returns `Ok(masks)`;
+    /// (e) persistent verification shadow error (fails retry too) drops shadow and isolates/fails
+    ///     ONLY the affected request while sibling requests continue uninterrupted;
+    /// (f) genuine illegal draft token fails immediately without retrying away the rejection.
+    #[test]
+    fn native_error_injection_poisons_and_discards_shadow_with_per_request_isolation() {
+        fn exercise<'a>(
+            mut make_pair: impl FnMut() -> (State<'a>, State<'a>),
+            anchor: u32,
+            valid_draft: u32,
+            valid_next: u32,
+            illegal_draft: u32,
+        ) {
+            // (a) Truncation shadow error on AcceptOnce and RollbackOnce:
+            for kind in [ShadowFaultKind::Accept, ShadowFaultKind::Rollback] {
+                let (mut state, _) = make_pair();
+                state.accept(anchor).unwrap();
+                let expected_masks = state.prepare_verification_masks(&[anchor, valid_draft]).unwrap();
+                assert!(state.has_shadow());
+
+                state.inject_shadow_fault(kind, 1);
+                let mut drafts = vec![valid_draft];
+                let report = state.truncate_drafts(&mut drafts);
+                assert!(drafts.is_empty(), "{kind:?}: truncation error must keep anchor alone");
+                assert_eq!(report.kept_drafts, 0);
+                assert_eq!(
+                    report.reason,
+                    TruncationReason::ShadowError,
+                    "{kind:?}: shadow truncation fallback must report ShadowError (not GrammarViolation or None)"
+                );
+                assert!(!state.has_shadow(), "{kind:?}: shadow must be poisoned and immediately dropped");
+
+                // Next round recovers cleanly by lazily re-forking from untouched authoritative matcher.
+                let mut next_drafts = vec![valid_draft];
+                let recovered = state.truncate_drafts(&mut next_drafts);
+                assert_eq!(next_drafts, vec![valid_draft], "{kind:?}: fresh shadow must accept legal draft");
+                assert_eq!(recovered.reason, TruncationReason::None);
+                assert!(state.has_shadow());
+                assert_eq!(state.prepare_verification_masks(&[anchor, valid_draft]).unwrap(), expected_masks);
+            }
+
+            // (b) Committed accept() shadow error drops only shadow; authoritative advances cleanly.
+            {
+                let (mut state, mut reference) = make_pair();
+                state.accept(anchor).unwrap();
+                reference.accept(anchor).unwrap();
+                let _ = state.prepare_verification_masks(&[anchor]).unwrap();
+                assert!(state.has_shadow());
+
+                state.inject_shadow_fault(ShadowFaultKind::Accept, 1);
+                state.accept(valid_draft).unwrap();
+                reference.accept(valid_draft).unwrap();
+                assert!(!state.has_shadow(), "failed shadow accept must discard shadow without failing authoritative");
+                assert_eq!(
+                    state.prepare_verification_masks(&[valid_draft, valid_next]).unwrap(),
+                    reference.prepare_verification_masks(&[valid_draft, valid_next]).unwrap(),
+                    "re-forked shadow must match advanced authoritative matcher"
+                );
+            }
+
+            // (c) Trailing RollbackOnce after building all masks drops shadow and returns Ok(masks).
+            {
+                let (mut state, mut reference) = make_pair();
+                state.accept(anchor).unwrap();
+                reference.accept(anchor).unwrap();
+                let expected = reference.prepare_verification_masks(&[anchor, valid_draft]).unwrap();
+                let _ = state.prepare_verification_masks(&[anchor]).unwrap();
+                assert!(state.has_shadow());
+
+                state.inject_shadow_fault(ShadowFaultKind::Rollback, 1);
+                let got = state.prepare_verification_masks(&[anchor, valid_draft]).unwrap();
+                assert_eq!(got, expected, "RollbackOnce must return valid built masks");
+                assert!(!state.has_shadow(), "RollbackOnce must poison and drop the shadow");
+                // Subsequent round lazily re-forks cleanly from untouched authoritative matcher.
+                assert_eq!(state.prepare_verification_masks(&[anchor, valid_draft]).unwrap(), expected);
+                assert!(state.has_shadow());
+            }
+
+            // (d) Transient AcceptOnce / FillBitmaskOnce drops shadow, retries ONCE on fresh fork, and succeeds.
+            for kind in [ShadowFaultKind::Accept, ShadowFaultKind::FillBitmask] {
+                let (mut state, mut reference) = make_pair();
+                state.accept(anchor).unwrap();
+                reference.accept(anchor).unwrap();
+                let expected = reference.prepare_verification_masks(&[anchor, valid_draft]).unwrap();
+                let _ = state.prepare_verification_masks(&[anchor]).unwrap();
+                assert!(state.has_shadow());
+
+                state.inject_shadow_fault(kind, 1);
+                let got = state.prepare_verification_masks(&[anchor, valid_draft]).unwrap();
+                assert_eq!(got, expected, "{kind:?} once must recover via single fresh-fork retry");
+                assert!(state.has_shadow(), "{kind:?} once retry leaves a clean fresh shadow");
+            }
+
+            // (e) Persistent shadow failure (fails both initial attempt AND retry) drops shadow
+            //     and isolates ONLY the broken request while sibling survives unaffected.
+            for kind in [ShadowFaultKind::FillBitmask, ShadowFaultKind::Accept, ShadowFaultKind::Fork] {
+                let (mut broken, mut healthy) = make_pair();
+                broken.accept(anchor).unwrap();
+                healthy.accept(anchor).unwrap();
+                if kind != ShadowFaultKind::Fork {
+                    let _ = broken.prepare_verification_masks(&[anchor]).unwrap();
+                    assert!(broken.has_shadow());
+                }
+
+                broken.inject_shadow_fault(kind, 2);
+                let mut batch = crate::shared::token_io::TracedSelectBatch::new(true);
+                let sampling = cuteafd_core::TargetSamplingParams::greedy();
+                let err = batch.push_sequence_isolated_with_stop(
+                    sampling,
+                    Some(&broken),
+                    &[anchor, valid_draft],
+                    10,
+                    8,
+                    &[6],
+                    1,
+                    cuteafd_core::StopPolicy::default(),
+                );
+                assert!(err.is_some(), "{kind:?} persistent: must fail affected request after retry");
+                assert!(!broken.has_shadow(), "{kind:?} persistent: broken shadow must be poisoned and dropped");
+                assert!(batch.batch.rows[..2].iter().all(|r| r.mask.is_none()), "failed request keeps unmasked placeholder rows");
+
+                let sibling_err = batch.push_sequence_isolated_with_stop(
+                    sampling,
+                    Some(&healthy),
+                    &[anchor, valid_draft],
+                    20,
+                    8,
+                    &[6],
+                    1,
+                    cuteafd_core::StopPolicy::default(),
+                );
+                assert!(sibling_err.is_none(), "{kind:?} persistent: healthy sibling must survive unaffected");
+                assert!(batch.batch.rows[2..].iter().all(|r| r.mask.is_some()), "healthy sibling retains grammar masks");
+            }
+
+            // (f) Genuine illegal verification draft token fails immediately without retrying away rejection.
+            {
+                let (mut state, _) = make_pair();
+                state.accept(anchor).unwrap();
+                let err = state.prepare_verification_masks(&[anchor, illegal_draft]);
+                assert!(err.is_err(), "illegal verification draft must always return Err");
+            }
+        }
+
+        // Always run against ScriptedMatcher.
+        exercise(
+            || {
+                (
+                    State::scripted_for_test(8, vec![6], vec![1, 2, 3]),
+                    State::scripted_for_test(8, vec![6], vec![1, 2, 3]),
+                )
+            },
+            1,
+            2,
+            3,
+            5,
+        );
+
+        // Also run against REAL compiled XGrammar matcher when CUTEAFD_NATIVE_LIB is available.
+        if let Some(path) = std::env::var_os("CUTEAFD_NATIVE_LIB") {
+            let library = unsafe { NativeLibrary::load(path).unwrap() };
+            let tokenizer = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
+                .join("../../../native/tests/fixtures/xgrammar_tiny_tokenizer.json");
+            let mut compiler = Compiler::with_vocab(&library, tokenizer, 8, vec![6]);
+            let spec = NativeConstraint(serde_json::json!({
+                "type": "structural_tag",
+                "format": {
+                    "type": "ds41_json_schema",
+                    "strict": true,
+                    "json_schema": {
+                        "type": "object",
+                        "properties": { "x": { "type": "string" } },
+                        "required": ["x"],
+                        "additionalProperties": false
+                    }
+                }
+            }).to_string());
+            exercise(
+                || (compiler.matcher(&spec).unwrap(), compiler.matcher(&spec).unwrap()),
+                1,
+                2,
+                3,
+                5,
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_phase_tracker_classifies_grammar_kind_and_transitions_reasoning_to_answer() {
+        let json_with_think = NativeConstraint(serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    { "type": "any_text", "excludes": ["</think>"] },
+                    { "type": "token", "token": 42 },
+                    { "type": "ds41_json_schema", "strict": true, "json_schema": { "type": "object" } }
+                ]
+            }
+        }).to_string());
+        assert_eq!(classify_grammar_kind(&json_with_think), GrammarKind::JsonSchema);
+        let mut tracker = extract_reasoning_tracker(&json_with_think, None);
+        assert!(tracker.in_reasoning);
+        tracker.observe(7);
+        assert!(tracker.in_reasoning);
+        tracker.observe(42);
+        assert!(!tracker.in_reasoning, "think close token must flip reasoning -> answer");
+
+        let tool_spec = NativeConstraint(serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "triggered_tags",
+                "triggers": ["<tool_call>"],
+                "tags": []
+            }
+        }).to_string());
+        assert_eq!(classify_grammar_kind(&tool_spec), GrammarKind::ToolCall);
+        let tool_tracker = extract_reasoning_tracker(&tool_spec, None);
+        assert!(!tool_tracker.in_reasoning);
+
+        // Qwen4-MoE optional (`token_triggered_tags`) and required (token-delimited `<function=`).
+        let qwen4_moe_optional = NativeConstraint(serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "token_triggered_tags",
+                "trigger_tokens": [151657],
+                "tags": [{
+                    "type": "tag",
+                    "begin": { "type": "token", "token": 151657 },
+                    "end": { "type": "token", "token": 151658 },
+                    "content": { "type": "or", "elements": [{
+                        "type": "sequence",
+                        "elements": [{ "type": "const_string", "value": "\n<function=lookup>\n" }]
+                    }] }
+                }],
+                "at_least_one": false,
+                "stop_after_first": false
+            }
+        }).to_string());
+        assert_eq!(classify_grammar_kind(&qwen4_moe_optional), GrammarKind::ToolCall);
+
+        let qwen4_moe_required = NativeConstraint(serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "tag",
+                "begin": { "type": "token", "token": 151657 },
+                "end": { "type": "token", "token": 151658 },
+                "content": {
+                    "type": "or",
+                    "elements": [{
+                        "type": "sequence",
+                        "elements": [{ "type": "const_string", "value": "\n<function=lookup>\n" }]
+                    }]
+                }
+            }
+        }).to_string());
+        assert_eq!(classify_grammar_kind(&qwen4_moe_required), GrammarKind::ToolCall);
+
+        // Hy4 optional (`<tool_calls:opensource>`) and required (token-delimited tags only).
+        let hy4_optional = NativeConstraint(serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    { "type": "any_text", "excludes": ["<tool_calls:opensource>", "<tool_call:opensource>"] },
+                    {
+                        "type": "optional",
+                        "content": {
+                            "type": "tag",
+                            "begin": { "type": "token", "token": 200035 },
+                            "content": {
+                                "type": "tag",
+                                "begin": { "type": "token", "token": 200033 },
+                                "content": { "type": "const_string", "value": "get_weather" },
+                                "end": { "type": "token", "token": 200034 }
+                            },
+                            "end": { "type": "token", "token": 200036 }
+                        }
+                    }
+                ]
+            }
+        }).to_string());
+        assert_eq!(classify_grammar_kind(&hy4_optional), GrammarKind::ToolCall);
+
+        let hy4_required = NativeConstraint(serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "tag",
+                "begin": { "type": "token", "token": 200035 },
+                "content": {
+                    "type": "tag",
+                    "begin": { "type": "token", "token": 200033 },
+                    "content": {
+                        "type": "sequence",
+                        "elements": [
+                            { "type": "const_string", "value": "get_weather" },
+                            {
+                                "type": "star",
+                                "content": {
+                                    "type": "sequence",
+                                    "elements": [
+                                        { "type": "tag", "begin": { "type": "token", "token": 200037 }, "content": { "type": "regex", "pattern": "[^<]+" }, "end": { "type": "token", "token": 200038 } },
+                                        { "type": "tag", "begin": { "type": "token", "token": 200039 }, "content": { "type": "regex", "pattern": "[^<]*" }, "end": { "type": "token", "token": 200040 } }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                    "end": { "type": "token", "token": 200034 }
+                },
+                "end": { "type": "token", "token": 200036 }
+            }
+        }).to_string());
+        assert_eq!(classify_grammar_kind(&hy4_required), GrammarKind::ToolCall);
+
+        let mut scripted = State::scripted_for_test(64, vec![6], vec![10, 42, 11])
+            .with_reasoning_close_for_test(42);
+        assert!(scripted.in_reasoning());
+        assert_eq!(scripted.phase(), GenerationPhase::Reasoning);
+        scripted.accept(10).unwrap();
+        assert!(scripted.in_reasoning());
+        scripted.accept(42).unwrap();
+        assert!(!scripted.in_reasoning());
+        assert_eq!(scripted.phase(), GenerationPhase::Answer);
     }
 }

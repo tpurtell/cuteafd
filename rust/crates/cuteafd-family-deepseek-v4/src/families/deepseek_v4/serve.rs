@@ -459,8 +459,9 @@ fn finish_row_status(request: &mut Active<'_>, token: Result<u32>, eos: u32, log
 /// drafts. A sequence whose grammar fails gets its error (and unmasked rows):
 /// it fails alone, never the batch.
 fn select_rows(selector: &mut TokenSelector<'_>, logits: &crate::shared::token_io::DeviceLogits, active: &[Active<'_>],
-    sequences: &[Vec<u32>], starts: &[usize], eos: u32) -> Result<(Vec<RowResult>, Vec<Option<String>>)> {
-    let mut batch = SelectBatch::default();
+    sequences: &[Vec<u32>], starts: &[usize], eos: u32, want_forced_trace: bool)
+    -> Result<(Vec<RowResult>, Vec<Option<String>>, Vec<bool>, Vec<Vec<Option<u32>>>)> {
+    let mut batch = crate::shared::token_io::TracedSelectBatch::new(want_forced_trace);
     let poisoned = active.iter().zip(sequences).zip(starts).map(|((a, rows), &start)| {
         let stops = effective_stops(eos, &a.job.stop_token_ids);
         batch.push_sequence_isolated_with_stop(
@@ -468,7 +469,13 @@ fn select_rows(selector: &mut TokenSelector<'_>, logits: &crate::shared::token_i
             logits.vocab, &stops, a.generated, a.job.stop_policy(),
         )
     }).collect();
-    Ok((selector.select(logits, &batch)?, poisoned))
+    let raw_all_masks_none = (0..sequences.len()).map(|i| batch.raw_all_masks_none(i)).collect();
+    let raw_forced = if want_forced_trace {
+        (0..sequences.len()).map(|i| batch.raw_forced_tokens(i).to_vec()).collect()
+    } else {
+        Vec::new()
+    };
+    Ok((selector.select(logits, &batch.batch)?, poisoned, raw_all_masks_none, raw_forced))
 }
 
 /// Whether a row's outcome left the next draft unjudged. A selected mismatch
@@ -547,32 +554,41 @@ fn speculative_step(
             drafts[i] = proposal[..rooms[i]].to_vec();
         }
     }
-    // Cut each draft to its plan, extend agreeing ones with a history copy, fit the row budget.
-    {
+    let round_meta: Vec<_> = active.iter().map(|a| {
+        let remaining = a.job.max_tokens.saturating_sub(a.generated)
+            .min(a.capacity.saturating_sub(a.placement.len));
+        crate::shared::constraints::RoundMemberMeta::capture(a.constraint.as_ref(), remaining)
+    }).collect();
+    // Cut each draft to its plan, extend agreeing ones with a history copy,
+    // truncate against request grammars before settlement, then fit the row budget.
+    let shaped_round = {
         let mut shaped: Vec<_> = active.iter().zip(drafts.iter_mut()).map(|(a, tokens)| Proposal {
-            id: a.ticket.id(), tokens, head: None, history: &a.history, greedy: a.job.sampling.is_greedy() }).collect();
-        shared.shape(&mut shaped, engine.verify_rows);
-    }
-    let sequences: Vec<Vec<u32>> = active.iter().zip(&drafts).map(|(a, proposal)| {
-        let mut rows: Vec<u32> = std::iter::once(a.next).chain(proposal.iter().copied()).collect();
-        if let Some(state) = a.constraint.as_ref() { state.truncate_proposal(&mut rows)?; }
-        ensure!(!rows.is_empty(), "grammar removed V4 verifier anchor");
-        Ok(rows)
-    }).collect::<Result<_>>()?;
+            id: a.ticket.id(), tokens, head: None, history: &a.history, greedy: a.job.sampling.is_greedy(),
+            constraint: a.constraint.as_ref(),
+        }).collect();
+        shared.shape(&mut shaped, engine.verify_rows)
+    };
+    let sequences: Vec<Vec<u32>> = active.iter().zip(&drafts)
+        .map(|(a, proposal)| std::iter::once(a.next).chain(proposal.iter().copied()).collect())
+        .collect();
     let total_rows: usize = sequences.iter().map(Vec::len).sum();
     ensure!(total_rows <= engine.verify_rows, "shared V4 verifier budget exceeded");
     let lengths: Vec<_> = sequences.iter().map(|rows| rows.len() - 1).collect();
     let starts: Vec<usize> = active.iter().map(|a| a.placement.len).collect();
+    let before: Vec<usize> = active.iter().map(|a| a.history.len()).collect();
     let round_starts = starts.clone();
+    let trace = history::replay_trace();
+    let want_forced_trace = trace.is_some();
     let mut rows: Vec<(&mut Placement, &[u32])> = active.iter_mut().zip(&sequences)
         .map(|(a, tokens)| (&mut a.placement, tokens.as_slice())).collect();
     let timer = Instant::now();
     let verified = engine.verify_device(&mut rows, transports, runtime).and_then(|logits| {
-        let (selected, poisoned) = select_rows(selector, &logits, active, &sequences, &starts, eos)?;
+        let (selected, poisoned, raw_all_masks_none, raw_forced) =
+            select_rows(selector, &logits, active, &sequences, &starts, eos, want_forced_trace)?;
         crate::shared::spark_waves::healthy()?;
-        Ok((logits, selected, poisoned))
+        Ok((logits, selected, poisoned, raw_all_masks_none, raw_forced))
     });
-    let (logits, selected, mut poisoned) = verified?;
+    let (logits, selected, mut poisoned, raw_all_masks_none, raw_forced) = verified?;
     shape.verify_us = console::us(timer);
     shape.verified = lengths;
     let mut offset = 0;
@@ -604,7 +620,51 @@ fn speculative_step(
     shared.observe_timed(&outcomes, Some(history::RoundTiming { lane: 0,
         round_us: round_started.elapsed().as_micros() as u64, draft_us: shape.draft_us as u64,
         verify_us: shape.verify_us as u64, context: round_starts }));
-    shape.drafts = sequences.iter().map(|rows| rows[1..].to_vec()).collect();
+    let mut trace_members = trace.map(|_| Vec::with_capacity(active.len()));
+    for (i, request) in active.iter().enumerate() {
+        let emitted = &request.history[before[i]..];
+        let verified_draft_len = sequences[i].len() - 1;
+        let forced_unaccepted = if want_forced_trace {
+            crate::shared::constraints::count_forced_unaccepted_tokens(
+                raw_forced.get(i).map_or(&[], Vec::as_slice),
+                &shaped_round.pre_truncation[i],
+                emitted,
+            )
+        } else {
+            0
+        };
+        crate::shared::constraints::record_round_stats(
+            round_meta[i].grammar_kind != crate::shared::constraints::GrammarKind::None,
+            shaped_round.truncations[i].reason,
+            raw_all_masks_none[i],
+            forced_unaccepted,
+        );
+        if let Some(members) = trace_members.as_mut() {
+            members.push(crate::shared::constraints::ConstrainedMemberTrace {
+                id: request.ticket.id(),
+                grammar_kind: round_meta[i].grammar_kind,
+                stop_ids: effective_stops(eos, &request.job.stop_token_ids),
+                min_tokens: request.job.min_tokens,
+                ignore_eos: request.job.ignore_eos,
+                remaining_capacity: round_meta[i].remaining_capacity,
+                in_reasoning: round_meta[i].in_reasoning,
+                phase: round_meta[i].phase,
+                raw_draft_len: shaped_round.raw_draft_len[i],
+                verified_draft_len,
+                accepted_drafts: emitted.len().saturating_sub(1).min(verified_draft_len),
+                truncation_reason: shaped_round.truncations[i].reason,
+                grammar_truncated_at: shaped_round.truncations[i].truncated_at,
+                grammar_truncated_source: shaped_round.truncated_sources[i],
+                all_masks_none: raw_all_masks_none[i],
+                forced_unaccepted_tokens: forced_unaccepted,
+            });
+        }
+    }
+    if let (Some(trace), Some(members)) = (trace, trace_members) {
+        crate::shared::constraints::emit_round_trace(trace, "deepseek_v4", 0, members);
+    }
+    // Report pre-truncation proposals to console::Step::member (never post-truncation slices).
+    shape.drafts = shaped_round.pre_truncation;
     Ok(finished)
 }
 
@@ -784,8 +844,8 @@ fn schedule(
     let (family, mut cache) = prefix_cache(engine, prefix, host_config)?;
     let markers = crate::shared::prefix::marker_ids(&loaded.snapshot, &MESSAGE_STARTS)?;
     let mut states: Vec<usize> = (0..engine.shape.sequences).rev().collect();
-    let mut grammars = crate::shared::constraints::Compiler::new(
-        &loaded.library, loaded.snapshot.join("tokenizer.json"), engine.cfg.vocab_size);
+    let mut grammars = crate::shared::constraints::Compiler::with_vocab(
+        &loaded.library, loaded.snapshot.join("tokenizer.json"), engine.cfg.vocab_size, vec![eos]);
     let mut active: Vec<Active<'_>> = Vec::new();
     // Decoding requests waiting for KV units: they keep their state slot and units, skip rounds.
     let mut stalled: Vec<Active<'_>> = Vec::new();
@@ -1204,21 +1264,72 @@ async fn decode_round(lease: LaneLease<'_>, engine: &super::engine::Engine<'_>, 
         speculative_step(engine, active, shared, &mut lane.rounds, eos,
             transports, runtime, selector, caching, &mut shape)
     } else {
+        let round_meta: Vec<_> = active.iter().map(|a| {
+            let remaining = a.job.max_tokens.saturating_sub(a.generated)
+                .min(a.capacity.saturating_sub(a.placement.len));
+            crate::shared::constraints::RoundMemberMeta::capture(a.constraint.as_ref(), remaining)
+        }).collect();
+        let trace = history::replay_trace();
+        let want_forced_trace = trace.is_some();
         let sequences: Vec<Vec<u32>> = active.iter().map(|a| vec![a.next]).collect();
         let starts: Vec<usize> = active.iter().map(|a| a.placement.len).collect();
         let mut rows: Vec<(&mut Placement, u32)> = active.iter_mut().map(|a| (&mut a.placement, a.next)).collect();
         let timer = Instant::now();
         engine.decode_device(&mut rows, transports.first_mut(), runtime).and_then(|logits| {
-            let (selected, mut poisoned) = select_rows(selector, &logits, active, &sequences, &starts, eos)?;
+            let (selected, mut poisoned, raw_all_masks_none, raw_forced) =
+                select_rows(selector, &logits, active, &sequences, &starts, eos, want_forced_trace)?;
             crate::shared::spark_waves::healthy()?;
             shape.verify_us = console::us(timer);
-            Ok(active.iter_mut().zip(&selected).enumerate().map(|(row, (request, selected))| {
+            let done: Vec<bool> = active.iter_mut().zip(&selected).enumerate().map(|(row, (request, selected))| {
                 let token = match poisoned[row].take() {
                     Some(error) => Err(anyhow::anyhow!(error)),
                     None => take(request.constraint.as_mut(), selected),
                 };
                 finish_row(request, token, eos, &logits, row, caching, engine.library)
-            }).collect::<Vec<bool>>())
+            }).collect();
+            let mut trace_members = trace.map(|_| Vec::with_capacity(active.len()));
+            for (i, request) in active.iter().enumerate() {
+                let emitted = &request.history[before[i]..];
+                let forced_unaccepted = if want_forced_trace {
+                    crate::shared::constraints::count_forced_unaccepted_tokens(
+                        raw_forced.get(i).map_or(&[], Vec::as_slice),
+                        &[],
+                        emitted,
+                    )
+                } else {
+                    0
+                };
+                crate::shared::constraints::record_round_stats(
+                    round_meta[i].grammar_kind != crate::shared::constraints::GrammarKind::None,
+                    crate::shared::constraints::TruncationReason::None,
+                    raw_all_masks_none[i],
+                    forced_unaccepted,
+                );
+                if let Some(members) = trace_members.as_mut() {
+                    members.push(crate::shared::constraints::ConstrainedMemberTrace {
+                        id: request.ticket.id(),
+                        grammar_kind: round_meta[i].grammar_kind,
+                        stop_ids: effective_stops(eos, &request.job.stop_token_ids),
+                        min_tokens: request.job.min_tokens,
+                        ignore_eos: request.job.ignore_eos,
+                        remaining_capacity: round_meta[i].remaining_capacity,
+                        in_reasoning: round_meta[i].in_reasoning,
+                        phase: round_meta[i].phase,
+                        raw_draft_len: 0,
+                        verified_draft_len: 0,
+                        accepted_drafts: 0,
+                        truncation_reason: crate::shared::constraints::TruncationReason::None,
+                        grammar_truncated_at: None,
+                        grammar_truncated_source: crate::shared::constraints::TruncatedSource::None,
+                        all_masks_none: raw_all_masks_none[i],
+                        forced_unaccepted_tokens: forced_unaccepted,
+                    });
+                }
+            }
+            if let (Some(trace), Some(members)) = (trace, trace_members) {
+                crate::shared::constraints::emit_round_trace(trace, "deepseek_v4", lease.index(), members);
+            }
+            Ok(done)
         })
     };
     let finished = match step {
@@ -1350,5 +1461,232 @@ mod prefill_step_tests {
             p.placement.len = p.plan.chunks[p.chunks];
             p.chunks += 1;
         });
+    }
+}
+
+#[cfg(test)]
+mod constrained_spec_tests {
+    use super::*;
+
+    const VOCAB: usize = 16;
+
+    fn byte_tokenizer() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let vocab: serde_json::Map<String, serde_json::Value> = (0..VOCAB)
+            .map(|id| (((b'a' + id as u8) as char).to_string(), serde_json::json!(id)))
+            .collect();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            serde_json::json!({
+                "version": "1.0",
+                "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "a" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn make_active(
+        dir: &tempfile::TempDir,
+        id: u64,
+        sampling: cuteafd_core::TargetSamplingParams,
+        max_tokens: usize,
+        ignore_eos: bool,
+        min_tokens: usize,
+        stop_token_ids: Vec<u32>,
+        constraint: Option<crate::shared::constraints::State<'static>>,
+    ) -> (Active<'static>, mpsc::UnboundedReceiver<Result<InferenceChunk, NativeFailure>>) {
+        let (events, rx) = mpsc::unbounded_channel();
+        let job = NativeRequest {
+            prefill_timing: None,
+            prompt: String::new(),
+            literal_spans: Vec::new(),
+            constraint: None,
+            images: Vec::new(),
+            image_groups: Vec::new(),
+            media: Vec::new(),
+            audio: Vec::new(),
+            max_tokens,
+            ignore_eos,
+            min_tokens,
+            sampling,
+            stop_token_ids,
+            events,
+            probe: None,
+            usage: None,
+            prefix_cache_source: Default::default(),
+            finish_detail: Default::default(),
+        };
+        let loop_abort = crate::shared::loop_abort::LoopAbortConfig { run: 0, copies: 8, fast_span: 0, fast_copies: 8 }
+            .guard(job.finish_detail.clone(), 1);
+        let lease = cuteafd_engine::reserve::KvReserve::new(
+            cuteafd_engine::reserve::ReserveConfig::new(16_384, 0, -1, 1_000_000).unwrap(),
+            1,
+        )
+        .lease(0, 64, 1, usize::MAX)
+        .unwrap();
+        let decoder = cuteafd_loader_io::streaming_token_decoder(dir.path(), false).unwrap();
+        let mut placement = Placement::new(id as usize, vec![0]);
+        placement.len = 4;
+        (
+            Active {
+                job,
+                constraint,
+                placement,
+                capacity: 256,
+                lease,
+                next: 2,
+                history: vec![2; 4],
+                turn: None,
+                decoder,
+                generated: 0,
+                draft_calls: 0,
+                buffered: 0,
+                started: Instant::now(),
+                ticket: console::Ticket::new(id, 0, None),
+                loop_abort,
+                looped: false,
+            },
+            rx,
+        )
+    }
+
+    fn row_logits(slot: usize, pos: usize) -> Vec<f32> {
+        let mut logits = vec![-10.0f32; VOCAB];
+        let top = (slot * 5 + pos * 3) % VOCAB;
+        logits[top] = 6.0;
+        logits[(top + 1) % VOCAB] = 5.3;
+        logits[(top + 2) % VOCAB] = 4.7;
+        for t in 0..VOCAB {
+            logits[t] = logits[t].max(2.0 + ((slot + pos + t) % 5) as f32 * 0.2);
+        }
+        logits
+    }
+
+    #[test]
+    fn deepseek_v4_constrained_spec_matches_decode_bitwise_and_uses_vocab_eos_and_pre_truncation_telemetry() {
+        // 1. Verify Compiler::with_vocab(..., vec![eos]) and pre-truncation shape.drafts wiring.
+        let src = include_str!("serve.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        assert!(!code.contains("constraints::Compiler::new("), "DeepSeek V4 must not hardcode Compiler::new EOS=1");
+        assert!(code.contains("constraints::Compiler::with_vocab(") && code.contains("vec![eos]"));
+        assert!(code.contains("shape.drafts = shaped_round.pre_truncation;"));
+
+        // 2. Full greedy + sampled bitwise spec == decode C4 mixed matrix with non-1 EOS (eos = 15!).
+        let dir = byte_tokenizer();
+        let eos = 15u32;
+        let sampled = cuteafd_core::TargetSamplingParams::new(0.8, 0.9, Some(40), 0.05, 1289).unwrap();
+
+        let run_c4 = |sampling: cuteafd_core::TargetSamplingParams, drafts_on: bool| -> Vec<(Vec<u32>, InferenceFinishReason, bool)> {
+            let mut active = Vec::new();
+            let mut rxs = Vec::new();
+            let specs = [
+                (12, false, 0, vec![eos], Some(crate::shared::constraints::State::scripted_for_test(VOCAB, vec![eos], vec![5, 7, 9, 11]).with_reasoning_close_for_test(5))),
+                (10, true, 4, vec![eos], Some(crate::shared::constraints::State::scripted_for_test(VOCAB, vec![eos], vec![4]))),
+                (10, false, 3, vec![eos], None),
+                (10, false, 0, vec![eos], None),
+            ];
+            for (slot, (max_t, ign, min_t, stops, constraint)) in specs.into_iter().enumerate() {
+                let (req, rx) = make_active(&dir, slot as u64 + 1, sampling, max_t, ign, min_t, stops, constraint);
+                active.push(req);
+                rxs.push(rx);
+            }
+            let mut policy = drafts_on.then(|| DraftPolicy::new(Default::default(), 4, cuteafd_core::HeadScore::None));
+            let mut done_flags = vec![false; 4];
+
+            for round in 0..32usize {
+                let live: Vec<usize> = (0..4).filter(|&i| !done_flags[i]).collect();
+                if live.is_empty() { break; }
+                let mut drafts: Vec<Vec<u32>> = live.iter().map(|&i| {
+                    if !drafts_on { return Vec::new(); }
+                    let pos = active[i].placement.len;
+                    match (i, round % 3) {
+                        (0, 0) => vec![14, 7, 9, 11], // k = 0 grammar collapse
+                        (0, _) => vec![5, 7, 9, 11][active[i].generated.min(4)..].to_vec(),
+                        (1, _) if active[i].constraint.is_some() => vec![4, eos, 3, 2], // stop pre-exclusion
+                        _ => (0..4).map(|k| ((i * 5 + (pos + k + 1) * 3) % VOCAB) as u32).collect(),
+                    }
+                }).collect();
+
+                let shaped_round = if let Some(policy) = policy.as_mut() {
+                    let reqs: Vec<_> = live.iter().map(|&i| (active[i].ticket.id(), active[i].job.max_tokens.saturating_sub(active[i].generated + 1))).collect();
+                    let _ = policy.plan(&reqs, 10); // tight verify_rows budget
+                    let mut props: Vec<_> = live.iter().zip(drafts.iter_mut()).map(|(&i, tokens)| Proposal {
+                        id: active[i].ticket.id(), tokens, head: None, history: &active[i].history,
+                        greedy: active[i].job.sampling.is_greedy(), constraint: active[i].constraint.as_ref(),
+                    }).collect();
+                    policy.shape(&mut props, 10)
+                } else {
+                    crate::shared::draft::history::ShapedRound::empty(live.len())
+                };
+
+                let sequences: Vec<Vec<u32>> = live.iter().zip(&drafts)
+                    .map(|(&i, p)| std::iter::once(active[i].next).chain(p.iter().copied()).collect()).collect();
+                if drafts_on && round == 0 {
+                    assert!(shaped_round.pre_truncation[0].len() > sequences[0].len() - 1,
+                        "pre_truncation must keep raw drafted length for tally.member");
+                }
+
+                let mut batch = crate::shared::token_io::TracedSelectBatch::new(true);
+                for (&i, rows) in live.iter().zip(&sequences) {
+                    let a = &active[i];
+                    let stops = effective_stops(eos, &a.job.stop_token_ids);
+                    let err = batch.push_sequence_isolated_with_stop(
+                        a.job.sampling, a.constraint.as_ref(), rows, a.placement.len as u64 + 1,
+                        VOCAB, &stops, a.generated, a.job.stop_policy(),
+                    );
+                    assert!(err.is_none(), "unexpected grammar error: {err:?}");
+                }
+
+                let mut row_idx = 0usize;
+                let mut outcomes = Vec::new();
+                for (&i, rows) in live.iter().zip(&sequences) {
+                    let start = active[i].placement.len;
+                    let mut done = false;
+                    let mut censored = false;
+                    for j in 0..rows.len() {
+                        active[i].placement.len = start + j + 1;
+                        let sel_row = &batch.batch.rows[row_idx + j];
+                        let logits = row_logits(i, start + j + 1);
+                        let selected = sel_row.sampling.select_token(&logits, sel_row.mask.as_deref(), sel_row.position)
+                            .map(|t| crate::shared::token_io::Selected { token: t as u32, logprob: None });
+                        let token = take(active[i].constraint.as_mut(), &selected);
+                        let kept = token.as_ref().ok().copied();
+                        done = token.and_then(|t| active[i].emit(t, eos)).unwrap();
+                        censored = round_censored(done, false, j + 1, rows, kept);
+                        if done || rows.get(j + 1) != kept.as_ref() { break; }
+                    }
+                    let committed = active[i].placement.len - start;
+                    outcomes.push(history::outcome(active[i].ticket.id(), rows.len(), committed, censored));
+                    if done { done_flags[i] = true; }
+                    row_idx += rows.len();
+                }
+                if let Some(policy) = policy.as_mut() {
+                    policy.observe_timed(&outcomes, None);
+                    for &i in &live { if done_flags[i] { policy.release(active[i].ticket.id()); } }
+                }
+            }
+
+            active.into_iter().zip(rxs).map(|(a, mut rx)| {
+                let mut reason = None;
+                while let Ok(ev) = rx.try_recv() {
+                    if let InferenceChunk::Finish { finish_reason } = ev.unwrap() { reason = Some(finish_reason); }
+                }
+                (a.history[4..].to_vec(), reason.unwrap(), a.constraint.is_some())
+            }).collect()
+        };
+
+        for (label, sampling) in [("greedy", cuteafd_core::TargetSamplingParams::greedy()), ("sampled", sampled)] {
+            let off = run_c4(sampling, false);
+            let on = run_c4(sampling, true);
+            assert_eq!(on, off, "deepseek_v4 C4 mixed constrained batch {label}: drafts ON != drafts OFF");
+            assert_eq!(on[0].0, vec![5, 7, 9, 11, eos]);
+            assert_eq!(on[0].1, InferenceFinishReason::Stop);
+            assert_eq!(&on[1].0[..2], &[4, eos]);
+            assert_eq!(on[1].0.len(), 10);
+            assert_eq!(on[1].1, InferenceFinishReason::Length);
+            assert!(!on[1].2);
+        }
     }
 }

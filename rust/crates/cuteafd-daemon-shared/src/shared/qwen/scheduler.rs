@@ -1967,38 +1967,45 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     let trace_copy = trace.as_ref().map(|_| active.iter().zip(&proposals).map(|(a, p)|
         crate::shared::draft::copy::trace_window(&a.history, p.len() + crate::shared::draft::copy::COPY_EXTENSION))
         .collect::<Vec<_>>());
-    // Cut each proposal to its plan, extend agreeing ones with a history copy, fit the row budget.
-    let mut neural_lengths = match shared.as_mut() {
+    let round_meta: Vec<_> = active.iter().map(|a| {
+        let remaining = a.job.max_tokens.saturating_sub(a.generated)
+            .min(a.capacity.saturating_sub(a.placement.len()));
+        crate::shared::constraints::RoundMemberMeta::capture(a.constraint.as_ref(), remaining)
+    }).collect();
+    // Cut each proposal to its plan, extend agreeing ones with a history copy,
+    // truncate against request grammars before settlement, then fit the row budget.
+    let shaped_round = match shared.as_mut() {
         Some(policy) => {
             let mut shaped: Vec<_> = active.iter().zip(proposals.iter_mut()).map(|(a, tokens)| Proposal {
                 id: a.ticket.id(), tokens, head: engine.draft_head(&a.draft), history: &a.history,
-                greedy: a.job.sampling.is_greedy() }).collect();
+                greedy: a.job.sampling.is_greedy(), constraint: a.constraint.as_ref(),
+            }).collect();
             policy.shape_with_padding(&mut shaped, geometry.decode_rows, per_sequence, |rows|
                 engine.verify_explore_bucket(rows))
         }
-        None => vec![0; active.len()],
+        None => crate::shared::draft::history::ShapedRound::truncate_without_policy(
+            &mut proposals,
+            active.iter().map(|a| a.constraint.as_ref()),
+        ),
     };
+    let mut neural_lengths = shaped_round.neural;
     // The BMS page clamp, after the policy cut: drafted and copied tokens alike end in the anchor's page.
     for ((a, tokens), neural) in active.iter().zip(proposals.iter_mut()).zip(neural_lengths.iter_mut()) {
         let cap = DraftLength::page_clamp(bms, a.placement.len());
         tokens.truncate(cap);
         *neural = (*neural).min(cap);
     }
-    let sequences: Vec<Vec<u32>> = active.iter().zip(&proposals).map(|(a, drafted)| {
-        let mut rows: Vec<u32> = std::iter::once(a.next).chain(drafted.iter().copied()).collect();
-        // Drafts the grammar rejects could never be kept: verify none of them.
-        if let Some(state) = a.constraint.as_ref() {
-            state.truncate_proposal(&mut rows)?;
-        }
-        Ok(rows)
-    }).collect::<Result<_>>()?;
-    let mut sequences: Vec<Vec<u32>> = sequences;
+    let mut sequences: Vec<Vec<u32>> = active.iter().zip(&proposals)
+        .map(|(a, drafted)| std::iter::once(a.next).chain(drafted.iter().copied()).collect())
+        .collect();
     let step_rows: usize = sequences.iter().map(Vec::len).sum();
     let shape_rows = engine.verify_row_shape(step_rows, sequences.len());
     if shape_rows < step_rows {
         anyhow::ensure!(shape_rows >= sequences.len(), "verify row shape {shape_rows} below {} anchors", sequences.len());
         trim_copy_rows(&mut sequences, shape_rows);
-        for (rows, neural) in sequences.iter().zip(neural_lengths.iter_mut()) { *neural = (*neural).min(rows.len() - 1); }
+    }
+    for (rows, neural) in sequences.iter().zip(neural_lengths.iter_mut()) {
+        *neural = (*neural).min(rows.len() - 1);
     }
     // Boundary 2: replace pending hints only with a complete verify batch.
     // The full draft batch includes the anchors; the prior hint may not have started.
@@ -2017,21 +2024,28 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         .map(|(a, s)| (&mut a.placement, s.as_slice())).collect();
     lane.steps += 1;
     let timer = Instant::now();
+    let want_forced_trace = trace.is_some();
+    let mut raw_all_masks_none = vec![true; sequences.len()];
+    let mut raw_forced: Vec<Vec<Option<u32>>> = Vec::new();
     // Probed and unprobed rows share this one served (graphed) step: a probe
     // only reads its rows' logits back after the step, on the step's stream.
     let step = engine.verify_device(&mut rows, spec, cache.pool())
         .and_then(|logits| logits.context("decode needs every layer"))
         .and_then(|logits| {
             // Each row draws at the position after it, masked along its sequence's drafts.
-            let mut batch = SelectBatch::default();
+            let mut batch = crate::shared::token_io::TracedSelectBatch::new(want_forced_trace);
             for (i, ((a, rows), &start)) in active.iter().zip(&sequences).zip(&starts).enumerate() {
                 // A grammar failure fails that sequence alone, after the step.
                 poisoned[i] = batch.push_sequence_isolated_with_stop(
                     a.job.sampling, a.constraint.as_ref(), rows, start as u64 + 1,
                     geometry.vocab_size, &a.job.stop_token_ids, a.generated, a.job.stop_policy(),
                 );
+                raw_all_masks_none[i] = batch.raw_all_masks_none(i);
             }
-            Ok((selector.select(&logits, &batch)?, logits))
+            if want_forced_trace {
+                raw_forced = (0..sequences.len()).map(|i| batch.raw_forced_tokens(i).to_vec()).collect();
+            }
+            Ok((selector.select(&logits, &batch.batch)?, logits))
         });
     let elapsed = timer.elapsed().as_secs_f64();
     lane.stats.record(tokens.len(), engine.verify_bucket_rows(tokens.len(), spec), spec, 1e3 * elapsed);
@@ -2136,7 +2150,24 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             verify_us: (1e6 * elapsed) as u64, context: starts.clone() }));
     }
     for (i, request) in active.iter().enumerate() {
-        tally.member(&request.ticket, &proposals[i], sequences[i].len() - 1, &request.history[before[i]..],
+        let emitted = &request.history[before[i]..];
+        let verified_len = sequences[i].len() - 1;
+        let forced_unaccepted = if want_forced_trace {
+            crate::shared::constraints::count_forced_unaccepted_tokens(
+                raw_forced.get(i).map_or(&[], Vec::as_slice),
+                &shaped_round.pre_truncation[i],
+                emitted,
+            )
+        } else {
+            0
+        };
+        crate::shared::constraints::record_round_stats(
+            round_meta[i].grammar_kind != crate::shared::constraints::GrammarKind::None,
+            shaped_round.truncations[i].reason,
+            raw_all_masks_none[i],
+            forced_unaccepted,
+        );
+        tally.member(&request.ticket, &shaped_round.pre_truncation[i], verified_len, emitted,
             request.constraint.is_some(), finished[i]);
     }
     tally.end(|| {
@@ -2146,6 +2177,35 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             ("gpu", gpu(0)), ("experts", gpu(1))]
     });
     if let Some(trace) = trace.as_mut() {
+        let constrained_requests: Vec<_> = active.iter().enumerate().map(|(i, request)| {
+            let emitted = &request.history[before[i]..];
+            let verified_draft_len = sequences[i].len() - 1;
+            let accepted_drafts = emitted.len().saturating_sub(1).min(verified_draft_len);
+            let forced_unaccepted_tokens = crate::shared::constraints::count_forced_unaccepted_tokens(
+                raw_forced.get(i).map_or(&[], Vec::as_slice),
+                &shaped_round.pre_truncation[i],
+                emitted,
+            );
+            crate::shared::constraints::ConstrainedMemberTrace {
+                id: request.ticket.id(),
+                grammar_kind: round_meta[i].grammar_kind,
+                stop_ids: request.job.stop_token_ids.clone(),
+                min_tokens: request.job.min_tokens,
+                ignore_eos: request.job.ignore_eos,
+                remaining_capacity: round_meta[i].remaining_capacity,
+                in_reasoning: round_meta[i].in_reasoning,
+                phase: round_meta[i].phase,
+                raw_draft_len: shaped_round.raw_draft_len[i],
+                verified_draft_len,
+                accepted_drafts,
+                truncation_reason: shaped_round.truncations[i].reason,
+                grammar_truncated_at: shaped_round.truncations[i].truncated_at,
+                grammar_truncated_source: shaped_round.truncated_sources[i],
+                all_masks_none: raw_all_masks_none[i],
+                forced_unaccepted_tokens,
+            }
+        }).collect();
+        crate::shared::constraints::emit_round_trace(&trace.0, geometry.family, lease.index(), constrained_requests);
         let contexts: Vec<Vec<usize>> = starts.iter().zip(&sequences)
             .map(|(&start, rows)| (1..=rows.len()).map(|offset| start + offset).collect()).collect();
         trace.cycle(crate::shared::speculation_trace::record! {rows: tokens.len(), seqs: sequences.len(),
@@ -3879,6 +3939,219 @@ mod probed_decode_tests {
             assert_eq!(req.generated, 2, "must abort immediately on the disconnect token without looping to max_tokens");
         }
 
+        Ok(())
+    }
+
+    /// Full §6.1 Phase 1 bitwise `spec == decode` constrained matrix on the shared Qwen
+    /// scheduler (covering all 17 shared-scheduler families):
+    /// - greedy (T = 0) AND stochastic (T = 0.8, top_p = 0.9, top_k = 40, min_p = 0.05, fixed seed)
+    /// - accept-0, partial-accept, full-accept + bonus, k = 0 collapse
+    /// - min_tokens / ignore_eos + stop-only masks
+    /// - mixed constrained + unconstrained C4 batch under a tight decode_rows budget
+    /// - neural_lengths clamping on grammar truncation without trim_copy_rows
+    /// - pre-truncation telemetry + SPECULATION_TRACE `constrained_round` fields.
+    #[test]
+    fn shared_scheduler_constrained_spec_matches_decode_bitwise_greedy_sampled_mixed_c4_and_trace() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 64 * VOCAB * 4, Tag::workspace("test/head-c4"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        let sampled = cuteafd_core::TargetSamplingParams::new(0.8, 0.9, Some(40), 0.05, 1289).unwrap();
+
+        let run_c4_batch = |sampling: cuteafd_core::TargetSamplingParams,
+                            drafts_on: bool,
+                            trace_path: Option<&Path>|
+         -> Result<Vec<(Vec<u32>, InferenceFinishReason, bool)>> {
+            let engine = Engine {
+                hint_events: RefCell::default(),
+                exact_row_graphs: true, // decode_rows = 64, slots = 4
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                served: Cell::new(0),
+                eager: Cell::new(0),
+                packed: RefCell::default(),
+                sealer: None,
+                rounds: RefCell::default(),
+                poison: Cell::new(None),
+            };
+            let geometry = engine.geometry();
+            let family = Family::default();
+            let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(
+                family.layout(),
+                PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+                None,
+            )?;
+            let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, geometry.decode_rows)?;
+
+            // C4 mixed batch:
+            // slot 0: constrained (reasoning close at 5 -> strict answer [2, 4, 1], stop=6), normal stop
+            //         forces k=0 collapse / partial accept / full accept depending on draft vs grammar!
+            // slot 1: constrained stop-only under ignore_eos=true + min_tokens=4 (drops grammar after stop=6, continues unconstrained!)
+            // slot 2: unconstrained with min_tokens=3 + stop=6 (tests mixed unconstrained sibling)
+            // slot 3: unconstrained normal stop=7
+            let mut active = Vec::new();
+            let mut receivers = Vec::new();
+            for slot in 0..4i32 {
+                let (mut req, rx) = request(&dir, slot, None);
+                req.job.sampling = sampling;
+                req.job.max_tokens = 12;
+                req.job.stop_token_ids = if slot == 3 { vec![7] } else { vec![6] };
+                match slot {
+                    0 => {
+                        req.constraint = Some(
+                            crate::shared::constraints::State::scripted_for_test(VOCAB, vec![6], vec![5, 2, 4, 1])
+                                .with_reasoning_close_for_test(5),
+                        );
+                    }
+                    1 => {
+                        req.job.ignore_eos = true;
+                        req.job.min_tokens = 4;
+                        req.constraint = Some(crate::shared::constraints::State::scripted_for_test(
+                            VOCAB,
+                            vec![6],
+                            vec![3],
+                        ));
+                    }
+                    2 => {
+                        req.job.min_tokens = 3;
+                    }
+                    _ => {}
+                }
+                active.push(req);
+                receivers.push(rx);
+            }
+
+            let mut policy = drafts_on.then(|| {
+                Policy::new(DraftLength { draft_length: Some(3), ..Default::default() }, 3, cuteafd_core::HeadScore::None)
+            });
+            let drafts = if drafts_on { Drafts::Neural { depth: 3 } } else { Drafts::None };
+            let lanes = crate::shared::serve::lanes::LaneSet::default();
+            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+            let mut lane = DecodeLane {
+                steps: 0,
+                verify_s: 0.0,
+                timing: DraftTiming::default(),
+                stats: VerifyStats::new(geometry.decode_rows),
+            };
+            let mut free = Vec::new();
+            let mut trace = trace_path
+                .map(|p| Ok::<_, anyhow::Error>(Trace(crate::shared::speculation_trace::Trace::open_path_for_test(p)?)))
+                .transpose()?;
+            let mut outputs: Vec<Option<(Vec<u32>, bool)>> = vec![None; 4];
+
+            for _ in 0..64 {
+                if active.is_empty() {
+                    break;
+                }
+                let finished = runtime.block_on(lanes.run_one(|lease| {
+                    decode_round(
+                        lease, &engine, &geometry, drafts, &mut lane, &mut active, &mut policy,
+                        &mut selector, &mut cache, &family, &mut free, &mut trace, Instant::now(), false,
+                    )
+                }))?
+                .context("decode_round failed")?;
+                let mut i = 0;
+                active.retain(|req| {
+                    let done = finished[i];
+                    i += 1;
+                    if done {
+                        outputs[req.placement.slot as usize] = Some((req.history[4..].to_vec(), req.constraint.is_some()));
+                        if let Some(p) = policy.as_mut() {
+                            p.release(req.ticket.id());
+                        }
+                    }
+                    !done
+                });
+            }
+            drop(trace);
+
+            let mut results = Vec::with_capacity(4);
+            for (slot, mut rx) in receivers.into_iter().enumerate() {
+                let (tokens, constraint_rem) = outputs[slot].take().expect("request must finish");
+                let mut finish_reason = None;
+                while let Ok(ev) = rx.try_recv() {
+                    if let InferenceChunk::Finish { finish_reason: r } = ev.expect("no request error") {
+                        finish_reason = Some(r);
+                    }
+                }
+                results.push((tokens, finish_reason.expect("finish reason"), constraint_rem));
+            }
+            Ok(results)
+        };
+
+        for (label, sampling) in [("greedy", cuteafd_core::TargetSamplingParams::greedy()), ("sampled", sampled)] {
+            let trace_dir = tempfile::tempdir()?;
+            let trace_file = trace_dir.path().join(format!("qwen-{label}.jsonl"));
+            let off = run_c4_batch(sampling, false, None)?;
+            let on = run_c4_batch(sampling, true, Some(&trace_file))?;
+            assert_eq!(on, off, "qwen C4 mixed constrained batch {label}: drafts ON != drafts OFF");
+            // Slot 0 followed strict scripted grammar [5, 2, 4, 1, 6] and stopped!
+            assert_eq!(on[0].0, vec![5, 2, 4, 1, 6], "{label} slot 0 must obey grammar");
+            assert_eq!(on[0].1, InferenceFinishReason::Stop);
+            // Slot 1 hit stop-only grammar under ignore_eos + min_tokens -> dropped grammar & continued to max_tokens!
+            assert_eq!(on[1].0[..2], [3, 6], "{label} slot 1 must emit [3, 6] then continue unconstrained");
+            assert_eq!(on[1].0.len(), 12);
+            assert_eq!(on[1].1, InferenceFinishReason::Length);
+            assert!(!on[1].2, "slot 1 grammar must be dropped after suppressed stop");
+
+            // Verify trace file: neural_lengths <= depths (clamped!) AND constrained_round records carry all Phase 0 fields!
+            let raw = std::fs::read_to_string(&trace_file)?;
+            let mut saw_constrained_round = false;
+            let mut saw_reasoning_phase = false;
+            let mut saw_answer_phase = false;
+            let mut saw_grammar_violation = false;
+            let mut saw_forced_unaccepted = false;
+            for line in raw.lines() {
+                let v: serde_json::Value = serde_json::from_str(line)?;
+                if v.get("neural_lengths").is_some() && v.get("depths").is_some() {
+                    let nl = v["neural_lengths"].as_array().unwrap();
+                    let dp = v["depths"].as_array().unwrap();
+                    for (n, d) in nl.iter().zip(dp) {
+                        assert!(
+                            n.as_u64().unwrap() <= d.as_u64().unwrap(),
+                            "{label}: neural_length {n} exceeded verified depth {d} after grammar truncation"
+                        );
+                    }
+                }
+                if v.get("type").and_then(|t| t.as_str()) == Some("constrained_round") {
+                    saw_constrained_round = true;
+                    for req in v["requests"].as_array().unwrap() {
+                        for field in [
+                            "id", "grammar_kind", "stop_ids", "min_tokens", "ignore_eos",
+                            "remaining_capacity", "in_reasoning", "phase", "raw_draft_len",
+                            "verified_draft_len", "accepted_drafts", "truncation_reason",
+                            "grammar_truncated_at", "grammar_truncated_source",
+                            "all_masks_none", "forced_unaccepted_tokens",
+                        ] {
+                            assert!(req.get(field).is_some(), "missing field {field} in constrained_round");
+                        }
+                        if req["id"] == 0 {
+                            if req["phase"] == "reasoning" { saw_reasoning_phase = true; }
+                            if req["phase"] == "answer" { saw_answer_phase = true; }
+                            if req["truncation_reason"] == "grammar_violation" {
+                                saw_grammar_violation = true;
+                                assert_eq!(req["grammar_truncated_source"], "neural");
+                                assert!(req["raw_draft_len"].as_u64().unwrap() > req["verified_draft_len"].as_u64().unwrap());
+                            }
+                            if req["forced_unaccepted_tokens"].as_u64().unwrap() > 0 {
+                                saw_forced_unaccepted = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(saw_constrained_round, "{label}: expected constrained_round trace records");
+            assert!(saw_reasoning_phase && saw_answer_phase, "{label}: expected reasoning -> answer transition");
+            assert!(saw_grammar_violation, "{label}: expected GrammarViolation truncation trace");
+            assert!(saw_forced_unaccepted, "{label}: expected forced_unaccepted_tokens > 0");
+        }
         Ok(())
     }
 }

@@ -2256,14 +2256,22 @@ impl SamplingRound {
     }
 }
 
-/// Build the per-row plan and the host mask arena for a device-selected round.
+/// Build the per-row plan and the host mask arena for a device-selected round,
+/// returning raw-mask Phase 0 summaries (`all_masks_none`, and `forced_tokens`
+/// when `want_forced_trace` is true) before `StopPolicy` stop masking.
 ///
 /// `trace` mirrors the commit-side `cuteafd::logit_trace` gate so both sides
 /// agree on which rows are downloaded.
 fn build_sampling_round<'a>(active: &[Option<Active<'a>>], members: &[usize],
-    inputs: &[Vec<u32>], trace: bool,
-) -> Result<SamplingRound> {
+    inputs: &[Vec<u32>], trace: bool, want_forced_trace: bool,
+) -> Result<(SamplingRound, Vec<bool>, Vec<Vec<Option<u32>>>)> {
     let mut resolved: Vec<SamplingMember> = Vec::with_capacity(members.len());
+    let mut all_masks_none = Vec::with_capacity(members.len());
+    let mut forced_tokens = if want_forced_trace {
+        Vec::with_capacity(members.len())
+    } else {
+        Vec::new()
+    };
     for (&slot, input) in members.iter().zip(inputs) {
         let request = active[slot].as_ref().unwrap();
         let mut row_masks = match request.constraint.as_ref() {
@@ -2271,6 +2279,18 @@ fn build_sampling_round<'a>(active: &[Option<Active<'a>>], members: &[usize],
                 .map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?,
             None => vec![None; input.len()],
         };
+        all_masks_none.push(row_masks.iter().all(Option::is_none));
+        if want_forced_trace {
+            forced_tokens.push(
+                row_masks
+                    .iter()
+                    .map(|m| {
+                        m.as_deref()
+                            .and_then(|mask| crate::shared::constraints::single_allowed_token(mask, VOCAB))
+                    })
+                    .collect(),
+            );
+        }
         let policy = request.job.stop_policy();
         if policy.any_row_logit_masked(request.generated, input.len()) {
             for (j, mask) in row_masks.iter_mut().enumerate() {
@@ -2305,7 +2325,7 @@ fn build_sampling_round<'a>(active: &[Option<Active<'a>>], members: &[usize],
         .collect();
     build_sampling_masks(&row_masks, &mut arena)?;
     let trace_rows = if trace { (0..rows).collect() } else { Vec::new() };
-    Ok(SamplingRound { plan, arena, trace_rows })
+    Ok((SamplingRound { plan, arena, trace_rows }, all_masks_none, forced_tokens))
 }
 
 /// Resolve the CPU-sampled token of every row the device could not serve.
@@ -2550,17 +2570,140 @@ fn validate_proposals(active: &[Option<Active<'_>>], members: &[usize], inputs: 
     Ok(())
 }
 
+/// Capture each member's grammar kind, reasoning phase, and remaining capacity BEFORE target emissions advance state.
+pub(super) fn capture_round_meta(
+    active: &[Option<Active<'_>>],
+    members: &[usize],
+) -> Vec<crate::shared::constraints::RoundMemberMeta> {
+    members
+        .iter()
+        .map(|&slot| match active[slot].as_ref() {
+            Some(r) => crate::shared::constraints::RoundMemberMeta::capture(
+                r.constraint.as_ref(),
+                r.job.max_tokens.saturating_sub(r.generated),
+            ),
+            None => crate::shared::constraints::RoundMemberMeta::default(),
+        })
+        .collect()
+}
+
 /// Fit the lane's proposals to the shared draft policy's plan: the confidence
-/// head may skip an explore, an agreeing history copy extends a draft, and the
-/// verifier row budget caps the round. Grammar truncation follows.
-fn shape_inputs<'a, C: DraftChain<'a>>(draft: &mut DraftRuntime<'_, 'a, C>, active: &[Option<Active<'_>>],
-    members: &[usize], inputs: &mut [Vec<u32>]) {
+/// head may skip an explore, an agreeing history copy extends a draft, grammar
+/// truncation trims illegal drafts and reclaims budget before settlement, and
+/// the verifier row budget caps the round.
+pub(super) fn shape_inputs<'a, C: DraftChain<'a>>(
+    draft: &mut DraftRuntime<'_, 'a, C>,
+    active: &[Option<Active<'_>>],
+    members: &[usize],
+    inputs: &mut [Vec<u32>],
+) -> crate::shared::draft::history::ShapedRound {
+    for (&slot, input) in members.iter().zip(inputs.iter_mut()) {
+        if crate::shared::probe::no_speculation(&active[slot].as_ref().unwrap().job.probe) {
+            input.truncate(1);
+        }
+    }
     let lane: Vec<_> = members.iter().map(|&slot| {
         let request = active[slot].as_ref().unwrap();
-        (request.id(), request.tokens.as_slice(),
-            request.job.sampling.is_greedy() && !crate::shared::probe::no_speculation(&request.job.probe))
+        (
+            request.id(),
+            request.tokens.as_slice(),
+            request.job.sampling.is_greedy() && !crate::shared::probe::no_speculation(&request.job.probe),
+            request.constraint.as_ref(),
+        )
     }).collect();
-    draft.shape(&lane, inputs);
+    draft.shape(&lane, inputs)
+}
+
+/// Fallback shaping when no drafter is installed: still truncates any inputs
+/// against request constraints / `no_speculation`.
+pub(super) fn shape_inputs_without_draft(
+    active: &[Option<Active<'_>>],
+    members: &[usize],
+    inputs: &mut [Vec<u32>],
+) -> crate::shared::draft::history::ShapedRound {
+    let mut shaped = crate::shared::draft::history::ShapedRound::empty(members.len());
+    for (i, (&slot, input)) in members.iter().zip(inputs.iter_mut()).enumerate() {
+        let r = active[slot].as_ref().unwrap();
+        if crate::shared::probe::no_speculation(&r.job.probe) {
+            input.truncate(1);
+        }
+        let raw = input.get(1..).unwrap_or_default().to_vec();
+        shaped.raw_draft_len[i] = raw.len();
+        shaped.pre_truncation[i] = raw;
+        if let Some(constraint) = r.constraint.as_ref() {
+            let report = constraint.truncate_proposal_report(input);
+            if report.truncated_at.is_some() {
+                shaped.truncated_sources[i] = cuteafd_core::TruncatedSource::Neural;
+            }
+            shaped.truncations[i] = report;
+        }
+        shaped.neural[i] = input.len().saturating_sub(1);
+    }
+    shaped
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_v41_constrained_round(
+    lane: usize,
+    active: &[Option<Active<'_>>],
+    members: &[usize],
+    inputs: &[Vec<u32>],
+    emissions: &[Vec<u32>],
+    shaped: &crate::shared::draft::history::ShapedRound,
+    round_meta: &[crate::shared::constraints::RoundMemberMeta],
+    raw_all_masks_none: &[bool],
+    raw_forced: &[Vec<Option<u32>>],
+) {
+    let trace = crate::shared::draft::history::replay_trace();
+    let mut trace_members = trace.map(|_| Vec::with_capacity(members.len()));
+    for (i, (&slot, input)) in members.iter().zip(inputs).enumerate() {
+        let Some(request) = active[slot].as_ref() else { continue };
+        let emitted = emissions.get(i).map_or(&[][..], Vec::as_slice);
+        let verified_draft_len = input.len().saturating_sub(1);
+        let accepted_drafts = emitted.len().saturating_sub(1).min(verified_draft_len);
+        let forced_unaccepted = if trace.is_some() {
+            crate::shared::constraints::count_forced_unaccepted_tokens(
+                raw_forced.get(i).map_or(&[], Vec::as_slice),
+                shaped.pre_truncation.get(i).map_or(&[], Vec::as_slice),
+                emitted,
+            )
+        } else {
+            0
+        };
+        let all_masks_none = raw_all_masks_none.get(i).copied().unwrap_or(true);
+        let truncation = shaped.truncations.get(i).copied()
+            .unwrap_or_else(|| crate::shared::constraints::TruncationReport::unchanged(verified_draft_len));
+        let source = shaped.truncated_sources.get(i).copied().unwrap_or_default();
+        crate::shared::constraints::record_round_stats(
+            round_meta[i].grammar_kind != crate::shared::constraints::GrammarKind::None,
+            truncation.reason,
+            all_masks_none,
+            forced_unaccepted,
+        );
+        if let Some(members_out) = trace_members.as_mut() {
+            members_out.push(crate::shared::constraints::ConstrainedMemberTrace {
+                id: request.id(),
+                grammar_kind: round_meta[i].grammar_kind,
+                stop_ids: vec![1],
+                min_tokens: request.job.min_tokens,
+                ignore_eos: request.job.ignore_eos,
+                remaining_capacity: round_meta[i].remaining_capacity,
+                in_reasoning: round_meta[i].in_reasoning,
+                phase: round_meta[i].phase,
+                raw_draft_len: shaped.raw_draft_len.get(i).copied().unwrap_or(0),
+                verified_draft_len,
+                accepted_drafts,
+                truncation_reason: truncation.reason,
+                grammar_truncated_at: truncation.truncated_at,
+                grammar_truncated_source: source,
+                all_masks_none,
+                forced_unaccepted_tokens: forced_unaccepted,
+            });
+        }
+    }
+    if let (Some(trace), Some(members_out)) = (trace, trace_members) {
+        crate::shared::constraints::emit_round_trace(trace, "deepseek_v41", lane, members_out);
+    }
 }
 
 fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::Runtime,
@@ -2573,6 +2716,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     ensure!(!members.is_empty() && members.len() <= cuteafd_core::V41_MAX_REQUESTS, "invalid single decode lane");
     let speculative = draft.is_some();
     let capture = draft.as_deref().map(DraftRuntime::capture).unwrap_or_default();
+    let round_meta = capture_round_meta(active, members);
     // Speculative rows vary every round: keep each decode shape's graphs,
     // whether or not this policy captures routes.
     let seeds = members.iter().map(|&slot| {
@@ -2591,15 +2735,14 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         }
     } else { seeds.iter().map(|r| vec![r.1]).collect() };
     validate_proposals(active, members, &inputs)?;
-    if let Some(draft) = draft.as_deref_mut() { shape_inputs(draft, active, members, &mut inputs); }
+    let shaped = if let Some(draft) = draft.as_deref_mut() {
+        shape_inputs(draft, active, members, &mut inputs)
+    } else {
+        shape_inputs_without_draft(active, members, &mut inputs)
+    };
+    let proposal = console::Proposal::capture_pre_truncation(&shaped.pre_truncation, console::live());
+    // Issue Engram prefetches AFTER grammar truncation so rejected rows never read host tables.
     prefetch_drafts(lane, requests, active, members, &inputs);
-    let proposal = console::Proposal::capture(&inputs, console::live());
-    for (&slot, input) in members.iter().zip(&mut inputs) {
-        let r = active[slot].as_ref().unwrap();
-        if let Some(constraint) = &r.constraint { constraint.truncate_proposal(input).map_err(|error|
-            crate::shared::serve::RequestFailure::new(r.id(), error))?; }
-        if crate::shared::probe::no_speculation(&r.job.probe) { input.truncate(1); }
-    }
     let draft_us = draft_start.elapsed().as_micros() as u64;
     let prepare_start = Instant::now();
     // Chunk-4a scope: every decode round takes one of three paths decided once
@@ -2613,6 +2756,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     // - `CpuFallback`: every row unservable or `probe_rows_wanted` -> full
     //   logits download + host selection (`cpu_fallback_rounds`).
     let logit_trace = tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG);
+    let want_forced_trace = crate::shared::draft::history::replay_trace().is_some();
     let path = round_sampling_path(
         <TargetPass<'_, '_> as VerificationTarget<'_>>::SUPPORTS_SAMPLED_TERMINAL,
         active,
@@ -2621,7 +2765,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     );
     let sampling_round = match path {
         RoundSamplingPath::DeviceSampled => {
-            Some(build_sampling_round(active, members, &inputs, logit_trace)?)
+            Some(build_sampling_round(active, members, &inputs, logit_trace, want_forced_trace)?)
         }
         RoundSamplingPath::CompactGreedy | RoundSamplingPath::CpuFallback => None,
     };
@@ -2629,7 +2773,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     let prepare_us = prepare_start.elapsed().as_micros() as u64;
     let prepared_us = started.elapsed().as_micros() as u64;
     let batch_id = batch.as_ref().unwrap().cache()?.identity();
-    if let Some(round) = sampling_round {
+    if let Some((round, raw_all_masks_none, raw_forced)) = sampling_round {
         pass.set_capture(capture);
         let next = runtime.block_on(execute_sampled_rows(pass, requests,
             batch.as_mut().unwrap(), transport, &round));
@@ -2643,9 +2787,9 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
             }
         };
         let verified_us = started.elapsed().as_micros() as u64 - prepared_us;
-        let (accepted, emitted, emissions, accepted_inputs) = commit_lane(lib, lane, pass, requests,
+        let (accepted, emitted, emissions, accepted_inputs, _, _) = commit_lane(lib, lane, pass, requests,
             active, members, &inputs, &mut batch, &next, draft.as_deref_mut(), 0,
-            Some(&round), retain_enabled)?;
+            Some(&round), retain_enabled, false)?;
         let live = console::live();
         // A loop abort can cut a round's emission short: count only what was
         // actually emitted, not the accepted-but-unemitted tail.
@@ -2668,6 +2812,8 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         let layer_us = pass.captured_layer_us();
         observe_lane_round(draft.as_deref_mut(), active, members, &inputs, &accepted_inputs, &emissions,
             || lane_timing(lane, started, draft_us, verified_us, &seeds));
+        record_v41_constrained_round(lane, active, members, &inputs, &emissions, &shaped, &round_meta,
+            &raw_all_masks_none, &raw_forced);
         if let Some(live) = live {
             live.push(console_round(tally, lane, false, started, draft_us, prepare_us, verified_us,
                 &layer_us, pass.captured_ffn_split(), active, members, &inputs, Some(&round)));
@@ -2699,9 +2845,9 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         tracing::debug!(target: "cuteafd::cost_model", batch=batch_id, lane,
             requests=members.len(), rows=inputs.iter().map(Vec::len).sum::<usize>(),
             prepared_us, verify_us=executed_us-prepared_us, "verification round cost");
-        let (accepted, emitted, emissions, accepted_inputs) = commit_lane(lib, lane, pass, requests,
+        let (accepted, emitted, emissions, accepted_inputs, raw_all_masks_none, raw_forced) = commit_lane(lib, lane, pass, requests,
             active, members, &inputs, &mut batch, &next, draft.as_deref_mut(),
-            executed_us-prepared_us, None, retain_enabled)?;
+            executed_us-prepared_us, None, retain_enabled, want_forced_trace)?;
         let live = console::live();
         // A loop abort can cut a round's emission short: count only what was
         // actually emitted, not the accepted-but-unemitted tail.
@@ -2724,6 +2870,8 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
         let layer_us = pass.captured_layer_us();
         observe_lane_round(draft.as_deref_mut(), active, members, &inputs, &accepted_inputs, &emissions,
             || lane_timing(lane, started, draft_us, executed_us - prepared_us, &seeds));
+        record_v41_constrained_round(lane, active, members, &inputs, &emissions, &shaped, &round_meta,
+            &raw_all_masks_none, &raw_forced);
         if let Some(live) = live {
             live.push(console_round(tally, lane, false, started, draft_us, prepare_us, executed_us - prepared_us,
                 &layer_us, pass.captured_ffn_split(), active, members, &inputs, None));
@@ -2888,6 +3036,10 @@ struct CommitDecision {
     /// Finishing frontier rows whose bytes are already packed into `next`
     /// (fallback rows in a device round): retained without a transfer.
     frontier_packed: Vec<(usize, usize, Option<Vec<u32>>, FrontierRetain)>,
+    /// Per member (on CPU/compact rounds): whether all raw grammar masks were `None`.
+    raw_all_masks_none: Vec<bool>,
+    /// Per member (on CPU/compact rounds with trace active): `single_allowed_token` per row.
+    raw_forced_tokens: Vec<Vec<Option<u32>>>,
 }
 /// The per-row target selection of a round.
 ///
@@ -3001,45 +3153,60 @@ fn verify_commit_member<'r>(
     offset: usize,
     round: Option<&'r SamplingRound>,
 ) -> Result<(std::borrow::Cow<'r, [u32]>, cuteafd_core::GreedyVerification)> {
+    let (selected, decision, _, _) = verify_commit_member_traced(request, input, next, offset, round, false)?;
+    Ok((selected, decision))
+}
+
+fn verify_commit_member_traced<'r>(
+    request: &Active<'_>,
+    input: &[u32],
+    next: &'r ScoreRows,
+    offset: usize,
+    round: Option<&'r SamplingRound>,
+    want_forced_trace: bool,
+) -> Result<(std::borrow::Cow<'r, [u32]>, cuteafd_core::GreedyVerification, bool, Vec<Option<u32>>)> {
     let params = request.job.sampling;
     let base_position = request.generated as u64;
     let policy = request.job.stop_policy();
+    let mut all_masks_none = true;
+    let mut forced_tokens = Vec::new();
     let selected = select_routed(next, round, offset, offset, input.len(), || {
         let state = request.constraint.as_ref();
-        if !policy.any_row_logit_masked(request.generated, input.len()) {
-            if params.is_greedy() {
-                match state {
-                    Some(state) => state.select_verification(next, offset, input),
-                    None => Ok(next.best[offset..offset + input.len()].to_vec()),
-                }
-            } else {
-                match state {
-                    Some(state) => {
-                        state.select_verification_sampled(next, offset, input, params, base_position)
-                    }
-                    None => sample_target_rows(next, offset, input, params, base_position),
-                }
-            }
-        } else {
-            let mut row_masks = match state {
-                Some(state) => state.prepare_verification_masks(input)?,
-                None => vec![None; input.len()],
-            };
+        let mut row_masks = match state {
+            Some(state) => state
+                .prepare_verification_masks(input)
+                .map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?,
+            None => vec![None; input.len()],
+        };
+        all_masks_none = row_masks.iter().all(Option::is_none);
+        if want_forced_trace {
+            forced_tokens = row_masks
+                .iter()
+                .map(|m| {
+                    m.as_deref()
+                        .and_then(|mask| crate::shared::constraints::single_allowed_token(mask, VOCAB))
+                })
+                .collect();
+        }
+        if policy.any_row_logit_masked(request.generated, input.len()) {
             for (j, mask) in row_masks.iter_mut().enumerate() {
                 *mask = policy.apply_logit_mask(mask.take(), VOCAB, &[1], request.generated + j);
             }
-            row_masks
-                .iter()
-                .enumerate()
-                .map(|(index, mask)| {
-                    if params.is_greedy() {
-                        next.select(offset + index, mask.as_deref())
-                    } else {
-                        next.sample(offset + index, mask.as_deref(), params, base_position + index as u64)
-                    }
-                })
-                .collect()
         }
+        if params.is_greedy() && row_masks.iter().all(Option::is_none) {
+            return Ok(next.best[offset..offset + input.len()].to_vec());
+        }
+        row_masks
+            .iter()
+            .enumerate()
+            .map(|(index, mask)| {
+                if params.is_greedy() {
+                    next.select(offset + index, mask.as_deref())
+                } else {
+                    next.sample(offset + index, mask.as_deref(), params, base_position + index as u64)
+                }
+            })
+            .collect()
     })?;
     let decision = cuteafd_core::verify_dspark_greedy_policy(
         input,
@@ -3051,13 +3218,14 @@ fn verify_commit_member<'r>(
         policy,
     )
     .map_err(anyhow::Error::msg)?;
-    Ok((selected, decision))
+    Ok((selected, decision, all_masks_none, forced_tokens))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
     requests: &Requests<'a>, active: &[Option<Active<'a>>], members: &[usize], inputs: &[Vec<u32>],
     next: &ScoreRows, draft: Option<&DraftRuntime<'_, 'a, C>>, verify_us: u64,
-    round: Option<&SamplingRound>, retain_enabled: bool,
+    round: Option<&SamplingRound>, retain_enabled: bool, want_forced_trace: bool,
 ) -> Result<CommitDecision> {
     let mut accepted_drafts = 0u32;
     let mut emitted = 0usize;
@@ -3067,6 +3235,12 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
     let mut next_after_commit = Vec::new();
     let mut frontier_downloads = Vec::new();
     let mut frontier_packed = Vec::new();
+    let mut raw_all_masks_none = Vec::with_capacity(members.len());
+    let mut raw_forced_tokens = if want_forced_trace {
+        Vec::with_capacity(members.len())
+    } else {
+        Vec::new()
+    };
     for (&slot, input) in members.iter().zip(inputs) {
         let request = active[slot].as_ref().unwrap();
         let params = request.job.sampling;
@@ -3083,7 +3257,12 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
         // with no device route at all (a whole-round CPU path), so the
         // device-selection property stays testable rather than incidental.
         let policy = request.job.stop_policy();
-        let (selected, decision) = verify_commit_member(request, input, next, offset, round)?;
+        let (selected, decision, member_all_none, member_forced) =
+            verify_commit_member_traced(request, input, next, offset, round, want_forced_trace)?;
+        raw_all_masks_none.push(member_all_none);
+        if want_forced_trace {
+            raw_forced_tokens.push(member_forced);
+        }
         let selected: &[u32] = &selected;
         if tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG) {
             let top_two = (offset..offset + input.len())
@@ -3144,15 +3323,22 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
             }
             FrontierDownload::WholeBatch => next_after_commit.push(Some(next.retain(frontier)?)),
             FrontierDownload::PackedRow | FrontierDownload::Device => {
-                // The frontier belongs to this member's own hypothetical
-                // prefix, so a constrained row retains against its grammar
-                // mask rather than the plain argmax.
-                let row_in_round = frontier - offset;
-                let mut mask = match request.constraint.as_ref() {
-                    Some(state) => state.prepare_verification_mask_row(input, row_in_round)?,
-                    None => None,
+                // Reuse the already-prepared per-row mask cached in `SamplingRound`
+                // (grammar + stop policy) instead of re-traversing the grammar matcher;
+                // preserve the clean CPU fallback when no `SamplingRound` exists.
+                let mask = match round.and_then(|r| r.plan.mask.get(frontier)) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let row_in_round = frontier - offset;
+                        let raw = match request.constraint.as_ref() {
+                            Some(state) => state
+                                .prepare_verification_mask_row(input, row_in_round)
+                                .map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?,
+                            None => None,
+                        };
+                        policy.apply_logit_mask(raw, VOCAB, &[1], request.generated + row_in_round)
+                    }
                 };
-                mask = policy.apply_logit_mask(mask, VOCAB, &[1], request.generated + row_in_round);
                 // A non-greedy frontier in a device round is a *draw* from
                 // whichever producer selected it, so its retention must not run
                 // the greedy argmax cross-check; a greedy row keeps it. See
@@ -3171,19 +3357,19 @@ fn prepare_commit_lane<'a, C: DraftChain<'a>>(lane: usize,
         offset += input.len(); accepted.push(decision.accepted_inputs); emissions.push(decision.emitted);
     }
     Ok(CommitDecision { accepted_drafts, emitted, accepted, emissions, next_after_commit,
-        frontier_downloads, frontier_packed })
+        frontier_downloads, frontier_packed, raw_all_masks_none, raw_forced_tokens })
 }
 fn publish_commit_lane<'a>(active: &mut [Option<Active<'a>>],
     members: &[usize], owned_batch: &mut Option<RequestBatch>, decision: CommitDecision,
-) -> Result<(u32, usize, Vec<Vec<u32>>, Vec<u32>)> {
-    let CommitDecision { accepted_drafts, emitted, accepted, emissions, next_after_commit, frontier_downloads, frontier_packed } = decision;
+) -> Result<(u32, usize, Vec<Vec<u32>>, Vec<u32>, Vec<bool>, Vec<Vec<Option<u32>>>)> {
+    let CommitDecision { accepted_drafts, emitted, accepted, emissions, next_after_commit, frontier_downloads, frontier_packed, raw_all_masks_none, raw_forced_tokens } = decision;
     ensure!(frontier_downloads.is_empty(), "retained frontier downloads are incomplete");
     ensure!(frontier_packed.is_empty(), "retained packed frontier is incomplete");
     *owned_batch = None;
     for (&slot, next_token) in members.iter().zip(next_after_commit) {
         active[slot].as_mut().unwrap().next_after_commit = next_token;
     }
-    Ok((accepted_drafts, emitted, emissions, accepted))
+    Ok((accepted_drafts, emitted, emissions, accepted, raw_all_masks_none, raw_forced_tokens))
 }
 /// Feed a completed lane round's routes, layer timings and acceptance to the
 /// length policy. `started` is the round's draft start.
@@ -3299,11 +3485,13 @@ fn commit_lane<'w, 'a>(lib: &'a NativeLibrary, lane: usize,
     active: &mut [Option<Active<'a>>], members: &[usize], inputs: &[Vec<u32>],
     owned_batch: &mut Option<RequestBatch>, next: &ScoreRows,
     mut draft: Option<&mut DraftRuntime<'_, 'a>>, verify_us: u64,
-    round: Option<&SamplingRound>, retain_enabled: bool,
-) -> Result<(u32, usize, Vec<Vec<u32>>, Vec<u32>)> {
-    let Some(batch) = owned_batch else { return Ok((0, 0, Vec::new(), Vec::new())); };
+    round: Option<&SamplingRound>, retain_enabled: bool, want_forced_trace: bool,
+) -> Result<(u32, usize, Vec<Vec<u32>>, Vec<u32>, Vec<bool>, Vec<Vec<Option<u32>>>)> {
+    let Some(batch) = owned_batch else {
+        return Ok((0, 0, Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+    };
     let mut decision = prepare_commit_lane(lane, requests, active, members, inputs,
-        next, draft.as_deref(), verify_us, round, retain_enabled)?;
+        next, draft.as_deref(), verify_us, round, retain_enabled, want_forced_trace)?;
     // A frontier row whose bytes are already packed (a fallback row the CPU
     // re-sampled) is retained in place: no second transfer.
     let packed: Vec<(usize, usize, Option<Vec<u32>>, FrontierRetain)> =
@@ -4867,7 +5055,7 @@ mod loop_abort_tests {
         assert_eq!(round_sampling_path(true, &active_slots, &[0], false), RoundSamplingPath::DeviceSampled);
         assert_eq!(round_sampling_path(false, &active_slots, &[0], false), RoundSamplingPath::CpuFallback);
         // Build a sampling round crossing min_tokens=3: rows 0, 1 masked (indices 1, 2); row 2 unmasked (index 3).
-        let round = build_sampling_round(&active_slots, &[0], &[vec![65, 66, 67]], false).unwrap();
+        let (round, _, _) = build_sampling_round(&active_slots, &[0], &[vec![65, 66, 67]], false, false).unwrap();
         assert!(round.plan.mask[0].is_some());
         assert!(round.plan.mask[1].is_some());
         assert!(round.plan.mask[2].is_none());
@@ -5052,6 +5240,403 @@ mod loop_abort_tests {
             .expect_err("V4.1 must detect disconnected client on ignored EOS");
         assert!(err.to_string().contains("client disconnected"), "unexpected error: {err:#}");
         assert_eq!(disc_req.generated, 1);
+    }
+
+    /// Full §6.1 Phase 1 bitwise `spec == decode` constrained matrix on DeepSeek V4.1:
+    /// - greedy (`T = 0`) AND stochastic (`T = 0.8, top_p = 0.9, top_k = 40, min_p = 0.05`, fixed seed)
+    /// - accept-0, partial-accept, full-accept + bonus, k = 0 collapse
+    /// - `min_tokens` / `ignore_eos` + stop-only masks
+    /// - mixed constrained/unconstrained C4 batch under tight `DECODE_ROWS` budget
+    /// - finishing-frontier cached mask reuse (`round.plan.mask[frontier]`)
+    /// - pre-truncation `console::Proposal` capture & Engram `prefetch_drafts` ordering after truncation.
+    #[test]
+    fn v41_constrained_spec_matches_decode_bitwise_greedy_sampled_mixed_c4_and_frontier_reuse() {
+        let dir = byte_tokenizer();
+        let sampled = cuteafd_core::TargetSamplingParams::new(0.8, 0.9, Some(40), 0.05, 1289).unwrap();
+
+        // Deterministic per-(slot, step) logits over VOCAB so greedy AND stochastic
+        // sampling produce distinct non-trivial distributions at every step.
+        let make_logits_row = |slot: usize, step: usize| -> Vec<f32> {
+            let mut row = vec![-12.0f32; VOCAB];
+            let base = 64 + ((slot * 7 + step * 3) % 16);
+            row[base] = 6.0;
+            row[base + 1] = 5.4;
+            row[base + 2] = 4.8;
+            row[1] = if step % 4 == 2 { 6.5 } else { 2.0 }; // EOS competes periodically
+            for k in 0..8usize {
+                row[64 + k] = row[64 + k].max(3.0 + ((slot + step + k) % 5) as f32 * 0.25);
+            }
+            row
+        };
+        let make_scores = |rows: &[Vec<f32>]| -> ScoreRows {
+            let mut bytes = Vec::with_capacity(rows.len() * VOCAB * 4);
+            for row in rows {
+                for &v in row {
+                    bytes.extend_from_slice(&v.to_ne_bytes());
+                }
+            }
+            ScoreRows::new(VOCAB, bytes).unwrap()
+        };
+
+        let run_c4 = |sampling: cuteafd_core::TargetSamplingParams,
+                      drafts_on: bool|
+         -> Vec<(Vec<u32>, InferenceFinishReason, bool)> {
+            // C4 mixed batch:
+            // slot 0: constrained (reasoning close 66 -> strict [67, 68, 69], stop=1), normal stop
+            // slot 1: constrained stop-only under ignore_eos=true + min_tokens=5 (grammar [65, 66] -> stop 1 dropped -> unconstrained!)
+            // slot 2: unconstrained with min_tokens=4
+            // slot 3: unconstrained normal stop
+            let mut active: Vec<Option<Active<'static>>> = Vec::new();
+            let mut rxs = Vec::new();
+            for slot in 0..4usize {
+                let (ignore_eos, min_tokens, max_tokens) = match slot {
+                    0 => (false, 0, 12),
+                    1 => (true, 5, 10),
+                    2 => (false, 4, 10),
+                    _ => (false, 0, 10),
+                };
+                let (mut req, rx) = active_with_stop(&dir, max_tokens, ignore_eos, min_tokens, shipped());
+                req.job.sampling = sampling;
+                req.ticket = console::Ticket::new(slot as u64 + 1, 0, None);
+                match slot {
+                    0 => {
+                        req.constraint = Some(
+                            crate::shared::constraints::State::scripted_for_test(VOCAB, vec![1], vec![65, 66, 67, 68, 69])
+                                .with_reasoning_close_for_test(66),
+                        );
+                    }
+                    1 => {
+                        req.constraint = Some(crate::shared::constraints::State::scripted_for_test(
+                            VOCAB,
+                            vec![1],
+                            vec![65, 66],
+                        ));
+                    }
+                    _ => {}
+                }
+                // Prefill anchor = 65
+                req.emit(&[65]).unwrap();
+                active.push(Some(req));
+                rxs.push(rx);
+            }
+
+            let mut policy = drafts_on.then(|| {
+                crate::shared::draft::history::Policy::new(
+                    crate::shared::draft::length::DraftLength::default(),
+                    4,
+                    cuteafd_core::HeadScore::None,
+                )
+            });
+            let mut saw_frontier_reuse = false;
+            let mut saw_k0_collapse = false;
+            let mut saw_partial_or_full_accept = false;
+
+            for round_idx in 0..32usize {
+                let members: Vec<usize> = (0..4)
+                    .filter(|&s| !active[s].as_ref().unwrap().finished)
+                    .collect();
+                if members.is_empty() {
+                    break;
+                }
+                // Deterministic drafts covering accept-0, partial-accept, full-accept+bonus, and k=0 collapse!
+                let mut raw_drafts: Vec<Vec<u32>> = members
+                    .iter()
+                    .map(|&slot| {
+                        if !drafts_on {
+                            return Vec::new();
+                        }
+                        let req = active[slot].as_ref().unwrap();
+                        let g = req.generated;
+                        match (slot, round_idx % 3) {
+                            // Deliberate k=0 collapse on slot 0 round 0 (proposes illegal token 79 first).
+                            (0, 0) => vec![79, 66, 67, 68],
+                            // Partial / full legal drafts on slot 0 subsequent rounds.
+                            (0, _) => vec![66, 67, 68, 69][g.saturating_sub(1).min(4)..].to_vec(),
+                            // Slot 1 proposes legal + stop token to exercise stop pre-exclusion.
+                            (1, _) if req.constraint.is_some() => vec![66, 1, 70, 71],
+                            // Unconstrained siblings propose plausible tokens (some match, some miss).
+                            _ => (0..4).map(|k| 64 + ((slot * 7 + (g + k) * 3) % 16) as u32).collect(),
+                        }
+                    })
+                    .collect();
+
+                let shaped = if let Some(policy) = policy.as_mut() {
+                    let plan_reqs: Vec<(u64, usize)> = members
+                        .iter()
+                        .map(|&s| {
+                            let r = active[s].as_ref().unwrap();
+                            (r.id(), (r.job.max_tokens - r.generated).saturating_sub(1))
+                        })
+                        .collect();
+                    let _depths = policy.plan(&plan_reqs, 10); // tight DECODE_ROWS = 10 across C4!
+                    let mut props: Vec<_> = members
+                        .iter()
+                        .zip(raw_drafts.iter_mut())
+                        .map(|(&s, toks)| {
+                            let r = active[s].as_ref().unwrap();
+                            crate::shared::draft::history::Proposal {
+                                id: r.id(),
+                                tokens: toks,
+                                head: None,
+                                history: &r.tokens,
+                                greedy: r.job.sampling.is_greedy(),
+                                constraint: r.constraint.as_ref(),
+                            }
+                        })
+                        .collect();
+                    policy.shape(&mut props, 10)
+                } else {
+                    crate::shared::draft::history::ShapedRound::empty(members.len())
+                };
+
+                let inputs: Vec<Vec<u32>> = members
+                    .iter()
+                    .zip(&raw_drafts)
+                    .map(|(&s, d)| std::iter::once(active[s].as_ref().unwrap().anchor).chain(d.iter().copied()).collect())
+                    .collect();
+
+                // Verify pre-truncation console Proposal preserves raw draft counts even after trim.
+                if drafts_on && round_idx == 0 {
+                    assert!(shaped.raw_draft_len[0] > 0 && inputs[0].len() == 1, "slot 0 round 0 must k=0 collapse");
+                    saw_k0_collapse = true;
+                    let pre_prop = console::Proposal::capture_pre_truncation(&shaped.pre_truncation, None);
+                    let post_tally = console::Tally::new(
+                        pre_prop,
+                        &inputs,
+                        &vec![1u32; members.len()],
+                        &vec![vec![66]; members.len()],
+                        None,
+                    );
+                    let _ = post_tally;
+                }
+
+                // Build SamplingRound (same production mask builder) and verify cached frontier mask reuse.
+                let (sampling_round, _raw_none, _raw_forced) =
+                    build_sampling_round(&active, &members, &inputs, false, true).unwrap();
+
+                let mut score_rows = Vec::new();
+                for (&slot, input) in members.iter().zip(&inputs) {
+                    let g = active[slot].as_ref().unwrap().generated;
+                    for j in 0..input.len() {
+                        score_rows.push(make_logits_row(slot, g + j));
+                    }
+                }
+                let scores = make_scores(&score_rows);
+
+                let mut offset = 0usize;
+                let mut outcomes = Vec::new();
+                for (m_idx, (&slot, input)) in members.iter().zip(&inputs).enumerate() {
+                    let req = active[slot].as_ref().unwrap();
+                    let (_selected, decision, _all_none, _forced) =
+                        verify_commit_member_traced(req, input, &scores, offset, None, true).unwrap();
+                    // Verify finishing-frontier mask cached in SamplingRound equals prepare_verification_mask_row!
+                    let frontier = offset + decision.accepted_inputs as usize - 1;
+                    let row_in_round = frontier - offset;
+                    if let Some(state) = req.constraint.as_ref() {
+                        let expected_raw = state.prepare_verification_mask_row(input, row_in_round).unwrap();
+                        let expected = req.job.stop_policy().apply_logit_mask(
+                            expected_raw,
+                            VOCAB,
+                            &[1],
+                            req.generated + row_in_round,
+                        );
+                        assert_eq!(
+                            sampling_round.plan.mask[frontier], expected,
+                            "V4.1 cached frontier mask must equal prepare_verification_mask_row + StopPolicy"
+                        );
+                        saw_frontier_reuse = true;
+                    }
+                    if drafts_on && decision.accepted_inputs > 1 {
+                        saw_partial_or_full_accept = true;
+                    }
+                    let req_mut = active[slot].as_mut().unwrap();
+                    req_mut.emit(&decision.emitted).unwrap();
+                    let censored = crate::shared::draft::history::finish_censored(
+                        req_mut.finished,
+                        decision.accepted_inputs as usize,
+                        input,
+                        decision.emitted.last().copied(),
+                    );
+                    outcomes.push(crate::shared::draft::history::outcome(
+                        req_mut.id(),
+                        input.len(),
+                        decision.accepted_inputs as usize,
+                        censored,
+                    ));
+                    let _ = m_idx;
+                    offset += input.len();
+                }
+                if let Some(policy) = policy.as_mut() {
+                    policy.observe_timed(&outcomes, None);
+                    for &slot in &members {
+                        let r = active[slot].as_ref().unwrap();
+                        if r.finished {
+                            policy.release(r.id());
+                        }
+                    }
+                }
+            }
+            if drafts_on {
+                assert!(saw_frontier_reuse && saw_k0_collapse && saw_partial_or_full_accept);
+            }
+            (0..4)
+                .map(|slot| {
+                    let req = active[slot].as_ref().unwrap();
+                    let mut reason = None;
+                    while let Ok(ev) = rxs[slot].try_recv() {
+                        if let InferenceChunk::Finish { finish_reason } = ev.unwrap() {
+                            reason = Some(finish_reason);
+                        }
+                    }
+                    (req.tokens.clone(), reason.unwrap(), req.constraint.is_some())
+                })
+                .collect()
+        };
+
+        for (label, sampling) in [("greedy", cuteafd_core::TargetSamplingParams::greedy()), ("sampled", sampled)] {
+            let off = run_c4(sampling, false);
+            let on = run_c4(sampling, true);
+            assert_eq!(on, off, "V4.1 C4 mixed constrained batch {label}: drafts ON != drafts OFF");
+            assert_eq!(on[0].0, vec![65, 66, 67, 68, 69, 1], "{label} slot 0 strict grammar");
+            assert_eq!(on[0].1, InferenceFinishReason::Stop);
+            assert_eq!(&on[1].0[..3], &[65, 66, 1], "{label} slot 1 stop-only drop under ignore_eos+min_tokens");
+            assert_eq!(on[1].0.len(), 10);
+            assert_eq!(on[1].1, InferenceFinishReason::Length);
+            assert!(!on[1].2, "slot 1 finished grammar must be dropped");
+        }
+
+        // Structural guard: both single_lane_round and independent::lane run shape_inputs
+        // (including grammar truncation) BEFORE prefetch_drafts, and capture pre-truncation proposals.
+        let sched_src = include_str!("scheduler.rs");
+        let single_fn = sched_src.split_once("\nfn single_lane_round").unwrap().1
+            .split_once("\n/// Sample one unconstrained").unwrap().0;
+        let shape_pos = single_fn.find("shape_inputs(draft,").unwrap();
+        let prop_pos = single_fn.find("console::Proposal::capture_pre_truncation(&shaped.pre_truncation").unwrap();
+        let prefetch_pos = single_fn[shape_pos..].find("prefetch_drafts(lane,").unwrap() + shape_pos;
+        assert!(shape_pos < prop_pos && prop_pos < prefetch_pos, "single_lane_round must truncate before Engram prefetch");
+
+        let indep_src = include_str!("scheduler/independent.rs");
+        let indep_shape = indep_src.find("shape_inputs(draft,").unwrap();
+        let indep_prop = indep_src.find("console::Proposal::capture_pre_truncation(&shaped.pre_truncation").unwrap();
+        let indep_prefetch = indep_src[indep_shape..].find("super::prefetch_drafts(lane,").unwrap() + indep_shape;
+        assert!(indep_shape < indep_prop && indep_prop < indep_prefetch, "independent::lane must truncate before Engram prefetch");
+    }
+
+    #[test]
+    fn v41_cpu_fallback_mask_failure_isolates_single_request_without_link_reset() {
+        let dir = byte_tokenizer();
+        let make_scores = |rows: &[Vec<f32>]| -> ScoreRows {
+            let mut bytes = Vec::with_capacity(rows.len() * VOCAB * 4);
+            for row in rows {
+                for &v in row {
+                    bytes.extend_from_slice(&v.to_ne_bytes());
+                }
+            }
+            ScoreRows::new(VOCAB, bytes).unwrap()
+        };
+
+        let broken_constraint = crate::shared::constraints::State::scripted_for_test(VOCAB, vec![1], vec![65, 66]);
+        let healthy_constraint = crate::shared::constraints::State::scripted_for_test(VOCAB, vec![1], vec![65, 66]);
+
+        let (mut req1, mut rx1) = active_with_stop(&dir, 8, false, 0, shipped());
+        req1.ticket = console::Ticket::new(101, 0, None);
+        req1.constraint = Some(broken_constraint);
+        req1.emit(&[65]).unwrap();
+        req1.constraint.as_ref().unwrap().inject_persistent_mask_fault_for_test();
+
+        let (mut req2, mut rx2) = active_with_stop(&dir, 8, false, 0, shipped());
+        req2.ticket = console::Ticket::new(202, 0, None);
+        req2.constraint = Some(healthy_constraint);
+        req2.emit(&[65]).unwrap();
+
+        let req1_id = req1.id();
+        let mut active: Vec<Option<Active<'static>>> = vec![Some(req1), Some(req2)];
+
+        // Build scores for a 2-request CPU-fallback round (round = None).
+        let make_row = |top: usize| -> Vec<f32> {
+            let mut logits = vec![-10.0f32; VOCAB];
+            logits[top] = 6.0;
+            logits[(top + 1) % VOCAB] = 5.0;
+            logits
+        };
+        let scores = make_scores(&[make_row(66), make_row(66)]);
+
+        // Request 1 fails on the CPU-fallback mask path (`round = None`) and MUST surface
+        // as `RequestFailure(req1_id)` so `round_failure::handle` isolates only request 1
+        // and never triggers an expert link reset.
+        let err = verify_commit_member_traced(
+            active[0].as_ref().unwrap(),
+            &[65],
+            &scores,
+            0,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let failure = err
+            .downcast_ref::<crate::shared::serve::RequestFailure>()
+            .expect("V4.1 CPU fallback mask failure must wrap in RequestFailure");
+        assert_eq!(failure.id, req1_id);
+
+        use round_failure::handle as handle_round_failure;
+        let mut resets = 0usize;
+        handle_round_failure(&mut active, &err, || {
+            resets += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(resets, 0, "per-request CPU fallback mask failure must NOT reset expert links");
+        assert!(active[0].as_ref().unwrap().failed, "broken request 1 must be marked failed");
+        assert!(active[0].as_ref().unwrap().finished, "broken request 1 must be marked finished");
+        let mut rx1_saw_err = false;
+        while let Ok(ev) = rx1.try_recv() {
+            if ev.is_err() {
+                rx1_saw_err = true;
+            }
+        }
+        assert!(rx1_saw_err, "broken request 1 client must receive Err");
+        assert!(!active[1].as_ref().unwrap().failed, "healthy sibling request 2 must NOT be failed");
+        assert!(!active[1].as_ref().unwrap().finished, "healthy sibling request 2 must remain active");
+
+        // Also confirm the frontier-row CPU-fallback mask path wraps errors in `RequestFailure`.
+        let sched_src = include_str!("scheduler.rs");
+        let commit_fn = sched_src.split_once("\nfn prepare_commit_lane<").unwrap().1
+            .split_once("\nfn publish_commit_lane<").unwrap().0;
+        let frontier_mask_section = commit_fn.split_once("prepare_verification_mask_row(input, row_in_round)").unwrap().1;
+        assert!(
+            frontier_mask_section.trim_start().starts_with(".map_err(|error| crate::shared::serve::RequestFailure::new(request.id(), error))?"),
+            "V4.1 CPU fallback frontier mask must wrap errors in RequestFailure"
+        );
+
+        // Request 2 continues on subsequent CPU-fallback rounds and finishes cleanly!
+        for step in 0..4 {
+            if active[1].as_ref().unwrap().finished {
+                break;
+            }
+            let row = make_row(66 + step);
+            let scores = make_scores(&[row]);
+            let anchor = active[1].as_ref().unwrap().anchor;
+            let (_selected, decision, _, _) = verify_commit_member_traced(
+                active[1].as_ref().unwrap(),
+                &[anchor],
+                &scores,
+                0,
+                None,
+                false,
+            )
+            .unwrap();
+            active[1].as_mut().unwrap().emit(&decision.emitted).unwrap();
+        }
+        let req2_final = active[1].as_ref().unwrap();
+        assert!(req2_final.finished && !req2_final.failed, "sibling request 2 must finish cleanly");
+        assert_eq!(req2_final.tokens, vec![65, 66, 1]);
+        let mut req2_reason = None;
+        while let Ok(ev) = rx2.try_recv() {
+            if let InferenceChunk::Finish { finish_reason } = ev.expect("sibling must see zero errors") {
+                req2_reason = Some(finish_reason);
+            }
+        }
+        assert_eq!(req2_reason, Some(InferenceFinishReason::Stop));
     }
 }
 

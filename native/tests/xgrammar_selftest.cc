@@ -92,6 +92,35 @@ int main() {
   void* forked = nullptr;
   assert(cuteafd_xgrammar_matcher_fork(matcher, &forked, error, sizeof(error)) ==
          CUTEAFD_STATUS_OK);
+  // Rollback restores state bit-identically to before speculative accepts.
+  assert(cuteafd_xgrammar_matcher_rollback(forked, 0, error, sizeof(error)) ==
+         CUTEAFD_STATUS_OK);
+  assert(cuteafd_xgrammar_matcher_rollback(forked, 3, error, sizeof(error)) ==
+         CUTEAFD_STATUS_OK);
+  completed = 1;
+  assert(cuteafd_xgrammar_matcher_is_completed(
+             forked, &completed, error, sizeof(error)) == CUTEAFD_STATUS_OK);
+  assert(completed == 0);
+  uint32_t rolled_mask[1] = {};
+  assert(cuteafd_xgrammar_matcher_fill_bitmask(
+             forked, rolled_mask, 1, &needs_mask, error, sizeof(error)) == CUTEAFD_STATUS_OK);
+  assert(Allows(rolled_mask, 3));
+  assert(!Allows(rolled_mask, 5));
+  for (const uint32_t token : {3U, 4U, 5U}) {
+    accepted = 0;
+    assert(cuteafd_xgrammar_matcher_accept_token(
+               forked, token, &accepted, error, sizeof(error)) == CUTEAFD_STATUS_OK);
+    assert(accepted != 0);
+  }
+  completed = 0;
+  assert(cuteafd_xgrammar_matcher_is_completed(
+             forked, &completed, error, sizeof(error)) == CUTEAFD_STATUS_OK);
+  assert(completed != 0);
+  // Rolling back past saved history returns an internal error cleanly instead of aborting.
+  assert(cuteafd_xgrammar_matcher_rollback(forked, 99, error, sizeof(error)) ==
+         CUTEAFD_STATUS_INTERNAL_ERROR);
+  assert(cuteafd_xgrammar_matcher_rollback(nullptr, 1, error, sizeof(error)) ==
+         CUTEAFD_STATUS_INVALID_ARGUMENT);
   assert(cuteafd_xgrammar_matcher_destroy(forked) == CUTEAFD_STATUS_OK);
   assert(cuteafd_xgrammar_matcher_destroy(matcher) == CUTEAFD_STATUS_OK);
   assert(cuteafd_xgrammar_grammar_destroy(grammar) == CUTEAFD_STATUS_OK);

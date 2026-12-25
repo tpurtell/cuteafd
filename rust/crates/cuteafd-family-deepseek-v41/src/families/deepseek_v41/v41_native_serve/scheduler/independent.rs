@@ -263,23 +263,21 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 tokio::task::yield_now().await;
             } };
             let mut inputs = drafted;
+            let round_meta = super::capture_round_meta(&active.borrow(), &members);
             validate_proposals(&active.borrow(), &members, &inputs)?;
-            if let Some(draft) = draft.borrow_mut().as_deref_mut() {
-                shape_inputs(draft, &active.borrow(), &members, &mut inputs);
-            }
+            let shaped = if let Some(draft) = draft.borrow_mut().as_deref_mut() {
+                shape_inputs(draft, &active.borrow(), &members, &mut inputs)
+            } else {
+                super::shape_inputs_without_draft(&active.borrow(), &members, &mut inputs)
+            };
+            let proposal = console::Proposal::capture_pre_truncation(&shaped.pre_truncation, console::live());
+            // Issue Engram prefetches AFTER grammar truncation so rejected rows never read host tables.
             super::prefetch_drafts(lane, &requests.borrow(), &active.borrow(), &members, &inputs);
-            let proposal = console::Proposal::capture(&inputs, console::live());
             let shared = active.borrow().iter().flatten().any(|r| r.lane() != lane);
             let (inputs, mut batch, capture) = {
                 let active = active.borrow();
                 let mut requests = requests.borrow_mut();
-                let mut draft = draft.borrow_mut();
-                for (&slot, input) in members.iter().zip(&mut inputs) {
-                    let r = active[slot].as_ref().unwrap();
-                    if let Some(constraint) = &r.constraint { constraint.truncate_proposal(input).map_err(|error|
-                            crate::shared::serve::RequestFailure::new(r.id(), error))?; }
-                    if crate::shared::probe::no_speculation(&r.job.probe) { input.truncate(1); }
-                }
+                let draft = draft.borrow();
                 let batch = prepare_decode_lane(&mut requests, &active, &members, &inputs, draft.is_some())?;
                 (inputs, Some(batch), draft.as_deref().map(DraftRuntime::capture).unwrap_or_default())
             };
@@ -300,6 +298,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 let batch_id = current.cache()?.identity();
                 let selected: Vec<_> = (0..current.cache()?.positions().len()).collect();
                 let logit_trace = tracing::enabled!(target: "cuteafd::logit_trace", tracing::Level::DEBUG);
+                let want_forced_trace = crate::shared::draft::history::replay_trace().is_some();
                 let path = round_sampling_path(
                     P::SUPPORTS_SAMPLED_TERMINAL,
                     &active.borrow(),
@@ -313,6 +312,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 // terminal with per-row fallback, and only `CpuFallback`
                 // downloads full logits and increments `cpu_fallback_rounds`.
                 let mut round = None;
+                let mut sampled_raw_none: Option<Vec<bool>> = None;
+                let mut sampled_raw_forced: Option<Vec<Vec<Option<u32>>>> = None;
                 let next = match path {
                     RoundSamplingPath::CompactGreedy => {
                         let greedy = unsafe { pass.execute_shared_greedy(requests, current, transport, 0, &selected).await? };
@@ -323,10 +324,13 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                         ScoreRows::from_greedy(scores::VOCAB, greedy)?
                     }
                     RoundSamplingPath::DeviceSampled => {
-                        let built = build_sampling_round(&active.borrow(), &members, &inputs, logit_trace)?;
+                        let (built, raw_none, raw_forced) =
+                            build_sampling_round(&active.borrow(), &members, &inputs, logit_trace, want_forced_trace)?;
                         let scored = execute_shared_sampled_rows(pass, requests, current,
                             transport, &built).await?;
                         round = Some(built);
+                        sampled_raw_none = Some(raw_none);
+                        sampled_raw_forced = Some(raw_forced);
                         scored
                     }
                     RoundSamplingPath::CpuFallback => {
@@ -342,7 +346,7 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 let retain_enabled = prefixes.borrow().turn_bank_enabled();
                 let mut decision = prepare_commit_lane(lane, &requests.borrow(),
                     &active.borrow(), &members, &inputs, &next, draft.borrow().as_deref(),
-                    verify_us, round.as_ref(), retain_enabled)?;
+                    verify_us, round.as_ref(), retain_enabled, round.is_none() && want_forced_trace)?;
                 // A frontier row whose bytes are already packed (a fallback row
                 // the CPU re-sampled) is retained in place: the pre-chunk-4b
                 // code downloaded it here a second time even though it was
@@ -375,8 +379,10 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                         decide_us=t.duration_since(started).as_micros() as u64 - prepared_us - verify_us,
                         "independent lane commit");
                 }
-                let (accepted, emitted, emissions, accepted_inputs) = publish_commit_lane(&mut active.borrow_mut(),
-                    &members, &mut batch, decision)?;
+                let (accepted, emitted, emissions, accepted_inputs, cpu_raw_none, cpu_raw_forced) =
+                    publish_commit_lane(&mut active.borrow_mut(), &members, &mut batch, decision)?;
+                let raw_all_masks_none = sampled_raw_none.unwrap_or(cpu_raw_none);
+                let raw_forced = sampled_raw_forced.unwrap_or(cpu_raw_forced);
                 let live = console::live();
                 // A loop abort can cut a round's emission short: count only what
                 // was actually emitted, not the accepted-but-unemitted tail.
@@ -420,6 +426,8 @@ async fn lane<'a, P: VerificationTarget<'a>, C: DraftChain<'a>>(lease: LaneLease
                 let layer_us = pass.captured_layer_us();
                 observe_lane_round(draft.borrow_mut().as_deref_mut(), &active.borrow(), &members, &inputs,
                     &accepted_inputs, &emissions, || lane_timing(lane, started, draft_us, verify_us, &drafting));
+                super::record_v41_constrained_round(lane, &active.borrow(), &members, &inputs, &emissions,
+                    &shaped, &round_meta, &raw_all_masks_none, &raw_forced);
                 if let Some(live) = live {
                     let active = active.borrow();
                     live.push(console_round(tally, lane, shared, started, draft_us,

@@ -134,6 +134,28 @@ pub enum Track {
     Copy,
 }
 
+/// Why a speculative draft proposal was truncated by the request grammar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TruncationReason {
+    #[default]
+    None,
+    StopToken,
+    GrammarViolation,
+    Terminated,
+    ShadowError,
+}
+
+/// Which draft source held the first grammar-rejected position before settlement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TruncatedSource {
+    #[default]
+    None,
+    Neural,
+    Copy,
+}
+
 /// One planned position as the policy saw it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct PositionTrace {
@@ -174,6 +196,9 @@ pub struct RequestTrace {
     pub proposed: usize,
     pub accepted_drafts: usize,
     pub censored: bool,
+    pub truncation_reason: TruncationReason,
+    pub grammar_truncated_at: Option<usize>,
+    pub grammar_truncated_source: TruncatedSource,
     pub positions: Vec<PositionTrace>,
 }
 
@@ -320,6 +345,19 @@ struct Planned {
     server_reached: u32,
 }
 
+/// Grammar truncation recorded before budget settlement.
+#[derive(Clone, Copy, Debug)]
+struct GrammarTruncation {
+    /// 0-based overall draft index (across `[neural..., copy...]`) that was rejected.
+    position: usize,
+    /// Track (`NEURAL` or `COPY`) containing `position`.
+    track: usize,
+    /// 0-based index within `track`.
+    track_pos: usize,
+    source: TruncatedSource,
+    reason: TruncationReason,
+}
+
 /// A request's plan between `plan` and `observe`.
 #[derive(Clone, Debug, Default)]
 struct Pending {
@@ -329,6 +367,7 @@ struct Pending {
     planned: [Vec<Planned>; 2],
     granted: [usize; 2],
     head: Vec<f32>,
+    grammar_truncation: Option<GrammarTruncation>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -647,6 +686,51 @@ impl DraftHistory {
         count
     }
 
+    /// Atomically clamp `id`'s pending plan (`keep`, `granted`, `planned`,
+    /// `head`, and saved copy suffixes) to `kept_len` total drafts after grammar
+    /// truncation and BEFORE budget settlement (`settle` / `settle_with_padding`),
+    /// so freed `DECODE_ROWS` immediately redistribute to sibling requests and
+    /// rejected explores never consume sibling capacity.
+    ///
+    /// Returns which draft source (`neural`, `copy`, or `none`) held the first
+    /// rejected token before settlement.
+    pub fn trim_grammar_truncated(
+        &mut self,
+        id: u64,
+        kept_len: usize,
+        reason: TruncationReason,
+    ) -> TruncatedSource {
+        let Some(pending) = self.requests.get_mut(&id).and_then(|request| request.pending.as_mut()) else {
+            return TruncatedSource::None;
+        };
+        let pre_neural = pending.granted[NEURAL];
+        let pre_copy = pending.granted[COPY];
+        let pre_total = pre_neural + pre_copy;
+        if kept_len >= pre_total {
+            return TruncatedSource::None;
+        }
+        let (source, track, track_pos) = if kept_len < pre_neural {
+            (TruncatedSource::Neural, NEURAL, kept_len)
+        } else {
+            (TruncatedSource::Copy, COPY, kept_len - pre_neural)
+        };
+        let new_neural = kept_len.min(pre_neural);
+        let new_copy = kept_len.saturating_sub(new_neural).min(pre_copy);
+        pending.granted = [new_neural, new_copy];
+        pending.planned[NEURAL].truncate(new_neural);
+        pending.planned[COPY].truncate(new_copy);
+        pending.head.truncate(new_neural);
+        pending.keep = pending.keep.min(new_neural);
+        pending.grammar_truncation = Some(GrammarTruncation {
+            position: kept_len,
+            track,
+            track_pos,
+            source,
+            reason,
+        });
+        source
+    }
+
     /// Settle kept drafts, then add one scored stop if the verifier has room.
     /// Prefer the least recently judged position/score bins;
     /// among equally stale bins, prefer stops closest to the keep cut.
@@ -787,7 +871,26 @@ impl DraftHistory {
             if let Some(bucket) = self.stats.length_histogram.get_mut(proposed) { *bucket += 1; }
             if request.rounds.len() == REQUEST_WINDOW { request.rounds.pop_front(); }
             request.completed_rounds = request.completed_rounds.saturating_add(1);
-            request.rounds.push_back(Round { reached: reached.map(|n| n as u8), accepted: kept.map(|n| n as u8) });
+            let mut req_reached = reached;
+            if let Some(trunc) = pending.grammar_truncation {
+                // Record a mid-generation GrammarViolation as a miss ONLY when
+                // generation actually reached the truncation boundary (all kept
+                // drafts accepted and round not censored), and ONLY inside this
+                // request's own REQUEST_WINDOW so server-wide / Platt estimates
+                // for unconstrained requests are never polluted. Benign StopToken
+                // and Terminated truncations are never penalized.
+                if trunc.reason == TruncationReason::GrammarViolation
+                    && !outcome.censored
+                    && proposed == trunc.position
+                    && accepted == trunc.position
+                {
+                    req_reached[trunc.track] = req_reached[trunc.track].max(trunc.track_pos + 1);
+                }
+            }
+            request.rounds.push_back(Round {
+                reached: req_reached.map(|n| n.min(u8::MAX as usize) as u8),
+                accepted: kept.map(|n| n.min(u8::MAX as usize) as u8),
+            });
             if trace {
                 let mut positions = Vec::with_capacity(proposed);
                 for (track, label) in [(NEURAL, Track::Neural), (COPY, Track::Copy)] {
@@ -804,7 +907,11 @@ impl DraftHistory {
                 }
                 requests.push(RequestTrace { id: outcome.id, request_id: None, room: pending.room, keep: pending.keep,
                     neural: pending.granted[NEURAL], copy: pending.granted[COPY],
-                    proposed, accepted_drafts: accepted, censored: outcome.censored, positions });
+                    proposed, accepted_drafts: accepted, censored: outcome.censored,
+                    truncation_reason: pending.grammar_truncation.map_or(TruncationReason::None, |t| t.reason),
+                    grammar_truncated_at: pending.grammar_truncation.map(|t| t.position),
+                    grammar_truncated_source: pending.grammar_truncation.map_or(TruncatedSource::None, |t| t.source),
+                    positions });
             }
             self.requests.insert(outcome.id, request);
         }
@@ -1458,5 +1565,147 @@ mod tests {
         assert_eq!((value["rounds"].as_u64(), value["short_rounds"].as_u64()), (Some(5), Some(0)));
         assert_eq!(value["short_share"], 0.);
         assert_eq!(snapshot["short_share"], 0.);
+    }
+
+    #[test]
+    fn trim_grammar_truncated_reclaims_rejected_explore_and_saved_copy_under_tight_budget() {
+        // Scored drafter with copy extension: both requests keep 2 neural + 1 explore + 1 cold copy.
+        let spec = DrafterSpec { block: 4, head: HeadScore::Logit, copy: 4 };
+        let mut policy = DraftHistory::new(spec, DraftControl::History);
+        assert_eq!(policy.plan(&[(1, 8), (2, 8)], 64), [4, 4]);
+        // Request 1: pos 0,1 kept (logit 8), pos 2 is explore stop (logit -4), plus 1 copy token.
+        assert_eq!(policy.refine(1, 4, Some(&[8., 8., -4., -8.])), 3);
+        assert_eq!(policy.extend_copy(1, 4), 1);
+        // Request 2: pos 0,1 kept (logit 8), pos 2 is explore stop (logit -4), plus 1 copy token.
+        assert_eq!(policy.refine(2, 4, Some(&[8., 8., -4., -8.])), 3);
+        assert_eq!(policy.extend_copy(2, 4), 1);
+
+        // Grammar rejects request 1's explore position (index 2): must drop explore AND copy suffix.
+        assert_eq!(
+            policy.trim_grammar_truncated(1, 2, TruncationReason::GrammarViolation),
+            TruncatedSource::Neural
+        );
+        // Tight DECODE_ROWS = 8 (2 anchors + 6 draft rows):
+        // Req 1 wants 2 (no explore, no copy); Req 2 wants 2 kept + 1 explore + 1 copy = 4.
+        // Without trimming, Req 1's older id (1 < 2) would have stolen the single explore slot!
+        let granted = policy.settle_with_padding(&[1, 2], 8, |_| None);
+        assert_eq!(granted, [2, 4], "sibling must win freed explore + copy rows immediately");
+        let trace = policy.observe(&[outcome(1, 2, 2), outcome(2, 4, 4)], true).unwrap();
+        assert_eq!(trace.requests[0].truncation_reason, TruncationReason::GrammarViolation);
+        assert_eq!(trace.requests[0].grammar_truncated_at, Some(2));
+        assert_eq!(trace.requests[0].grammar_truncated_source, TruncatedSource::Neural);
+        assert_eq!(trace.requests[1].truncation_reason, TruncationReason::None);
+        assert_eq!(trace.requests[1].grammar_truncated_at, None);
+        assert_eq!(trace.requests[1].grammar_truncated_source, TruncatedSource::None);
+
+        // Next round: grammar rejects request 1 at position 0 (all drafts + copy gone).
+        // Tight DECODE_ROWS = 6 (2 anchors + 4 draft rows): ALL 4 draft rows go to sibling 2.
+        assert_eq!(policy.plan(&[(1, 8), (2, 8)], 64), [4, 4]);
+        assert_eq!(policy.refine(1, 4, Some(&[8., 8., 8., 8.])), 4);
+        assert!(policy.extend_copy(1, 4) >= 1);
+        assert_eq!(policy.refine(2, 4, Some(&[8., 8., 8., 8.])), 4);
+        assert_eq!(policy.trim_grammar_truncated(1, 0, TruncationReason::GrammarViolation), TruncatedSource::Neural);
+        assert_eq!(policy.settle_with_padding(&[1, 2], 6, |_| None), [0, 4]);
+        policy.observe(&[outcome(1, 0, 0), outcome(2, 4, 4)], false);
+
+        // Truncation inside the copy suffix clamps saved copy before settle_with_padding.
+        // Warm copy track for request 2 while giving Platt[2] a matching negative example
+        // on request 3 so `-4.0` stays below `round_cut` as an explore stop.
+        for _ in 0..8 {
+            policy.plan(&[(2, 16), (3, 4)], 64);
+            let n2 = policy.refine(2, 4, Some(&[8., 8., 8., 8.]));
+            let c2 = policy.extend_copy(2, 8);
+            let n3 = policy.refine(3, 4, Some(&[8., 8., -4., -8.]));
+            let g = policy.settle_with_padding(&[2, 3], 64, |_| None);
+            assert_eq!(g[0], n2 + c2);
+            assert_eq!(g[1], n3);
+            policy.observe(&[outcome(2, g[0], g[0]), outcome(3, g[1], 2)], false);
+        }
+        policy.plan(&[(2, 16)], 64);
+        assert_eq!(policy.refine(2, 4, Some(&[8., 8., -4., -8.])), 3);
+        let full_copy = policy.extend_copy(2, 8);
+        assert!(full_copy >= 3, "warmed copy should propose >= 3 tokens, got {full_copy}");
+        // Keep neural (3) + 1 copy token = 4 total; reject copy index 1 (overall index 4).
+        assert_eq!(
+            policy.trim_grammar_truncated(2, 4, TruncationReason::GrammarViolation),
+            TruncatedSource::Copy
+        );
+        let granted = policy.settle_with_padding(&[2], 64, |_| None);
+        assert_eq!(granted, [4], "saved copy suffix must be clamped to 1 before explore grant");
+        let trace = policy.observe(&[outcome(2, 4, 4)], true).unwrap();
+        assert_eq!(trace.requests[0].grammar_truncated_at, Some(4));
+        assert_eq!(trace.requests[0].grammar_truncated_source, TruncatedSource::Copy);
+    }
+
+    #[test]
+    fn grammar_violation_accounts_request_locally_only_when_reached_and_stop_token_never_penalizes() {
+        let mut policy = policy(4);
+        // Repeated k = 0 GrammarViolation shrinks unscored request 1's depth to 1,
+        // without polluting server-wide estimates for unconstrained request 2.
+        for _ in 0..FADE_ROUNDS {
+            let planned = policy.plan(&[(1, 4)], 64);
+            assert_eq!(planned, [4]);
+            assert_eq!(policy.trim_grammar_truncated(1, 0, TruncationReason::GrammarViolation), TruncatedSource::Neural);
+            assert_eq!(policy.settle(&[1], 64), [0]);
+            policy.observe(&[outcome(1, 0, 0)], false);
+        }
+        assert_eq!(policy.plan(&[(1, 4)], 64), [1], "repeated k=0 grammar misses must shrink request depth");
+        assert_eq!(policy.stats().position_reached[0], 0, "grammar misses must not pollute global stats");
+        assert_eq!(policy.probability(99, 0), NEURAL_COLD_RATE, "unconstrained siblings stay unpolluted");
+        policy.observe(&[outcome(1, 1, 1)], false);
+
+        // Benign StopToken truncation does NOT penalize a warmed request's acceptance or depth.
+        for _ in 0..FADE_ROUNDS {
+            assert_eq!(policy.plan(&[(2, 4)], 64), [4]);
+            policy.observe(&[outcome(2, 4, 4)], false);
+        }
+        assert_eq!(policy.requests[&2].counts(NEURAL, 0), (3, 3));
+        for _ in 0..3 {
+            assert_eq!(policy.plan(&[(2, 4)], 64), [4]);
+            assert_eq!(policy.trim_grammar_truncated(2, 0, TruncationReason::StopToken), TruncatedSource::Neural);
+            assert_eq!(policy.settle(&[2], 64), [0]);
+            policy.observe(&[outcome(2, 0, 0)], false);
+        }
+        assert_eq!(policy.requests[&2].counts(NEURAL, 0), (3, 3), "StopToken must not record any miss");
+        assert_eq!(policy.plan(&[(2, 4)], 64), [4], "StopToken must not shrink planned depth");
+        policy.observe(&[outcome(2, 4, 4)], false);
+
+        // Partial acceptance (target rejects pos 1 before reaching grammar violation at pos 3):
+        // must NOT charge a miss at pos 3!
+        let mut p_partial = self::policy(5);
+        assert_eq!(p_partial.plan(&[(10, 5)], 64), [5]);
+        assert_eq!(p_partial.trim_grammar_truncated(10, 3, TruncationReason::GrammarViolation), TruncatedSource::Neural);
+        assert_eq!(p_partial.settle(&[10], 64), [3]);
+        p_partial.observe(&[outcome(10, 3, 1)], false);
+        assert_eq!(p_partial.requests[&10].counts(NEURAL, 0), (1, 1));
+        assert_eq!(p_partial.requests[&10].counts(NEURAL, 1), (0, 1));
+        assert_eq!(p_partial.requests[&10].counts(NEURAL, 2), (0, 0));
+        assert_eq!(p_partial.requests[&10].counts(NEURAL, 3), (0, 0), "unreached violation at pos 3 must not be charged");
+
+        // Full acceptance reaching pos 2 (kept=2, accepted=2, !censored): charges pos 2 locally only!
+        let mut p_full = self::policy(5);
+        assert_eq!(p_full.plan(&[(11, 5)], 64), [5]);
+        assert_eq!(p_full.trim_grammar_truncated(11, 2, TruncationReason::GrammarViolation), TruncatedSource::Neural);
+        assert_eq!(p_full.settle(&[11], 64), [2]);
+        p_full.observe(&[outcome(11, 2, 2)], false);
+        assert_eq!(p_full.requests[&11].counts(NEURAL, 2), (0, 1), "reached violation at pos 2 charged locally");
+        assert_eq!(p_full.stats().position_reached[2], 0, "server-wide pos 2 must remain untouched");
+
+        // Censored round at k = 0 does NOT charge a miss.
+        let mut p_censored = self::policy(5);
+        assert_eq!(p_censored.plan(&[(12, 5)], 64), [5]);
+        assert_eq!(p_censored.trim_grammar_truncated(12, 0, TruncationReason::GrammarViolation), TruncatedSource::Neural);
+        assert_eq!(p_censored.settle(&[12], 64), [0]);
+        p_censored.observe(&[DraftOutcome { id: 12, proposed: 0, accepted: 0, censored: true }], false);
+        assert_eq!(p_censored.requests[&12].counts(NEURAL, 0), (0, 0), "censored round must not charge a miss");
+
+        // Budget-cut below truncation (kept=3, settled to 1, accepted=1): pos 3 not reached -> no charge!
+        let mut p_budget = self::policy(5);
+        assert_eq!(p_budget.plan(&[(13, 5), (14, 5)], 64), [5, 5]);
+        assert_eq!(p_budget.trim_grammar_truncated(13, 3, TruncationReason::GrammarViolation), TruncatedSource::Neural);
+        // Tight budget 4 -> 2 anchors + 2 drafts -> request 13 gets 1, request 14 gets 1.
+        assert_eq!(p_budget.settle(&[13, 14], 4), [1, 1]);
+        p_budget.observe(&[outcome(13, 1, 1), outcome(14, 1, 1)], false);
+        assert_eq!(p_budget.requests[&13].counts(NEURAL, 3), (0, 0), "budget-cut before pos 3 must not charge pos 3");
     }
 }
