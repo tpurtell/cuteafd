@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import sys
@@ -11,18 +11,20 @@ import sys
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "python/reference"))
 import layer_major
+from families import hy4_common
 from families.hy4_flash import model, sources
 
-CONFIG_SHA256 = "a59ea10f98683e83c6515e340c85e24eb2e48c91d75af491ed3d6e88c3bc1b3c"
-INDEX_SHA256 = "0cd31d2ffceb989e4d465d0c80be5731f6941dbf434ad84506e30930fa02e192"
 REL_LIMIT = 1e-4
+# Two experts whose scores (0 to 1) differ by less than this are tied: rounding alone picks the winner.
+TIED_SCORES = 1e-6
 
 
-def expected_source_identity(_runtime=None):
-    return {"checkpoint": sources.CHECKPOINT, "revision": sources.REVISION,
+def expected_source_identity(_runtime=None, *, revision=sources.REVISION):
+    checkpoint, config_sha256, index_sha256 = sources.CHECKPOINTS[revision]
+    return {"checkpoint": checkpoint, "revision": revision,
             "transformers_revision": sources.TRANSFORMERS_REVISION,
             "transformers_files": sources.TRANSFORMERS_FILES,
-            "config_sha256": CONFIG_SHA256, "index_sha256": INDEX_SHA256,
+            "config_sha256": config_sha256, "index_sha256": index_sha256,
             "model_sha256": layer_major.digest(model.__file__), "golden_sha256": layer_major.digest(__file__),
             "sources_sha256": layer_major.digest(sources.__file__),
             "layer_major_sha256": layer_major.digest(layer_major.__file__)}
@@ -53,9 +55,10 @@ class Family:
 
     def __init__(self, snapshot, device):
         snapshot = Path(snapshot)
-        if (snapshot.name != sources.REVISION or layer_major.digest(snapshot / "config.json") != CONFIG_SHA256
-                or layer_major.digest(snapshot / "model.safetensors.index.json") != INDEX_SHA256):
+        found = tuple(layer_major.digest(snapshot / n) for n in ("config.json", "model.safetensors.index.json"))
+        if snapshot.name not in sources.CHECKPOINTS or found != sources.CHECKPOINTS[snapshot.name][1:]:
             raise ValueError("Hy4 oracle requires the pinned original BF16 snapshot")
+        self.revision = snapshot.name
         self.raw_config = json.loads((snapshot / "config.json").read_bytes())
         self.config = model.Config.parse(self.raw_config)
         self.layers = self.config.num_hidden_layers
@@ -76,8 +79,10 @@ class Family:
             self.rotary = hf.HYV4FlashRotaryEmbedding(c)
 
     configure = staticmethod(model.configure_f32)
-    provenance = staticmethod(expected_source_identity)
     observe = staticmethod(layer_major.no_observation)
+
+    def provenance(self):
+        return expected_source_identity(revision=self.revision)
 
     def tensors(self, index):
         return model.tensor_contract(self.config, index)
@@ -186,8 +191,6 @@ class Family:
         return nullcontext()
 
     def official_geometry(self):
-        from contextlib import contextmanager
-
         @contextmanager
         def select():
             self.official_mode = True
@@ -301,13 +304,48 @@ class Family:
         gates = {"gates": {"upstream_preflight": self.upstream_preflight}} if self is not None and self.upstream_preflight else {}
         return {**gates,"reference": "Independent Hy4-flash layer-major IEEE F32 text reference",
                 "source_identity_provider": "families.hy4_flash.golden",
-                "root_arithmetic": sources.ROOT_ARITHMETIC}
+                "root_arithmetic": sources.ROOT_ARITHMETIC if self is None or self.config.engram_fp8_embedding
+                else sources.EXACT_ROWS_ARITHMETIC}
 
 
 def rel_l2(actual, expected):
     if not actual.isfinite().all() or not expected.isfinite().all():
         return float("inf")
     return float((actual - expected).norm() / expected.norm().clamp_min(1e-30))
+
+
+@contextmanager
+def official_ties(module, ties):
+    """While the independent stream runs, resolve ties for the last expert place as the official router did.
+
+    Appends the score gap of every tie to `ties`. Any other difference in the chosen experts stays and fails parity.
+    """
+    import torch
+    own = model.routing
+    chosen = module["official_experts"]
+
+    def routing(x, w, c):
+        ids, probs = own(x, w, c)
+        scores, choice = hy4_common.routing_scores(x, w, c)
+        # Equal minima alone can hide a missing high-scoring expert. Every
+        # exchanged expert must lie at the cutoff, in either direction.
+        match = ids[:, :, None] == chosen[:, None, :]
+        own_scores = choice.gather(1, ids)
+        cutoff = own_scores.amin(-1, keepdim=True)
+        exchanged = torch.cat((own_scores, choice.gather(1, chosen)), dim=1)
+        shared = torch.cat((match.any(2), match.any(1)), dim=1)
+        gap = (exchanged - cutoff).abs().masked_fill(shared, 0.0).amax(-1)
+        tied = (~shared).any(-1) & (gap < TIED_SCORES)
+        ties.extend(gap[tied].tolist())
+        follow = torch.full_like(choice, -torch.inf).scatter(1, chosen, choice.gather(1, chosen))
+        other_ids, other_probs = hy4_common.native_routes(scores, follow, c)
+        return torch.where(tied[:, None], other_ids, ids), torch.where(tied[:, None], other_probs, probs)
+
+    model.routing = routing
+    try:
+        yield
+    finally:
+        model.routing = own
 
 
 def preflight(family, snapshot, out):
@@ -332,18 +370,25 @@ def preflight(family, snapshot, out):
     for index in range(family.layers):
         family.begin_layer_memory()
         module = family.load_layer(index)
-        local = []
+        local, ties = [], []
+        routed = family.config.mlp_layer_types[index] != "dense"
+        if routed:
+            family.official_layer(module, index).mlp.gate.register_forward_hook(
+                lambda _gate, _args, out: module.update(official_experts=out[2]))
         for j, ids in enumerate(tokens):
             golden_input = native[j]
             native[j] = family.official_forward(module, index, golden_input, ids)
-            same = model.layer_forward(golden_input[0], ids, module["weights"], family.config, index).unsqueeze(0)
+            with official_ties(module, ties) if routed else nullcontext():
+                same = model.layer_forward(golden_input[0], ids, module["weights"], family.config, index).unsqueeze(0)
+                adapted[j] = model.layer_forward(adapted[j][0], ids, module["weights"], family.config, index).unsqueeze(0)
             local.append(rel_l2(same, native[j]))
-            adapted[j] = model.layer_forward(adapted[j][0], ids, module["weights"], family.config, index).unsqueeze(0)
         evidence = {"layer": index, "same_input_relative_l2": local,
-                    "trajectory_relative_l2": [rel_l2(a, n) for a, n in zip(adapted, native)]}
+                    "trajectory_relative_l2": [rel_l2(a, n) for a, n in zip(adapted, native)],
+                    "expert_tie_score_gaps": ties}
         if index == 0:
             g = family.official_forward(module, index, long_hidden, long_tokens)
-            h = model.layer_forward(long_hidden[0], long_tokens, module["weights"], family.config, index).unsqueeze(0)
+            with official_ties(module, ties) if routed else nullcontext():
+                h = model.layer_forward(long_hidden[0], long_tokens, module["weights"], family.config, index).unsqueeze(0)
             evidence["active_indexer_relative_l2"] = rel_l2(h, g)
             del g, h, long_hidden
         checks.append(evidence)
@@ -362,7 +407,7 @@ def preflight(family, snapshot, out):
                 layer_major.atomic_json(out, {"passed": False, "relative_l2_max": REL_LIMIT, "layers": checks,
                                               "truncated_logit_relative_l2": truncated})
                 raise ValueError(f"Hy4 upstream truncated forward fails F32 parity: {truncated}")
-        print(f"Hy4 preflight layer {index + 1}/{family.layers}: {max(local):.3e}", flush=True)
+        print(f"Hy4 preflight layer {index + 1}/{family.layers}: {max(local):.3e}, {len(ties)} expert ties", flush=True)
     family.load_final()
     full = [rel_l2(family.final(a[0]).to(family.device), family.official_final(n[0])) for a, n in zip(adapted, native)]
     family.release_final()

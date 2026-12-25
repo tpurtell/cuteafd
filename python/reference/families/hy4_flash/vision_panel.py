@@ -26,8 +26,8 @@ sys.path.insert(0, str(ROOT / "python/reference"))
 from fidelity_windows import SET_SCHEMA, bucket, canonical, set_hash, validate_set  # noqa: E402
 from fidelity_media import prepared_span  # noqa: E402
 import hy4_flash_media as media  # noqa: E402
+from families.hy4_flash.sources import CHECKPOINTS  # noqa: E402
 
-CHECKPOINT, REVISION = "tencent/Hy4-flash", "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959"
 # (window id, fixture index in generate-media-fixtures, canvas (w, h), question, answer)
 WINDOWS = [
     ("img512", 2, (512, 512), "What does the terminal screenshot report? Answer briefly.",
@@ -112,10 +112,19 @@ def served_span(probe, model, data, grid, length):
     return prepared_span(spans[0])
 
 
+def panel_checkpoint(snapshot):
+    pin = CHECKPOINTS.get(snapshot.name)
+    if pin is None or pin[1:] != tuple(hashlib.sha256((snapshot / name).read_bytes()).hexdigest()
+                                      for name in ("config.json", "model.safetensors.index.json")):
+        raise ValueError("Hy4 vision panel requires a pinned original BF16 snapshot")
+    return pin[0]
+
+
 def build(snapshot, out, probe):
     from PIL import Image
     from tokenizers import Tokenizer
     snapshot, out = Path(snapshot), Path(out)
+    checkpoint = panel_checkpoint(snapshot)
     tokenizer = Tokenizer.from_file(str(snapshot / "tokenizer.json"))
     chat = template(snapshot)
     fixtures = render_fixtures(out)
@@ -145,7 +154,7 @@ def build(snapshot, out, probe):
             raise ValueError("chat template image placeholder differs from start/pad/end")
         tokens = full_ids[:marker] + [media.IMAGE_ID] * length + full_ids[marker + 1:]
         score_from = len(prompt_ids) + length - 1
-        served = served_span(probe, CHECKPOINT, (out / fixtures[wid]["path"]).read_bytes(), grid, length)
+        served = served_span(probe, checkpoint, (out / fixtures[wid]["path"]).read_bytes(), grid, length)
         span = {"kind": "image", "start": marker, "len": length, "grid": grid, "key": served["key"],
                 "identity": served["identity"],
                 "fixture": {"path": fixtures[wid]["path"], "sha256": fixtures[wid]["sha256"]}}
@@ -160,10 +169,10 @@ def build(snapshot, out, probe):
                     "roles": ["ctx"] * len(prompt_ids) + ["gen"] * (len(tokens) - len(prompt_ids)),
                     "score_from": len(prompt_ids), "provenance": {"question": question, "answer": answer}})
     sha = lambda name: hashlib.sha256((snapshot / name).read_bytes()).hexdigest()
-    manifest = {"schema": SET_SCHEMA, "family": "hy4_flash", "checkpoint": CHECKPOINT, "model": CHECKPOINT,
+    manifest = {"schema": SET_SCHEMA, "family": "hy4_flash", "checkpoint": checkpoint, "model": checkpoint,
                 "version": "vision-panel-v1", "image_processor": media.processor_contract(),
                 "tokenizer_sha256": sha("tokenizer.json"),
-                "reference_snapshot": {"checkpoint": CHECKPOINT, "snapshot_revision": REVISION,
+                "reference_snapshot": {"checkpoint": checkpoint, "snapshot_revision": snapshot.name,
                                        "config_sha256": sha("config.json"), "tokenizer_sha256": sha("tokenizer.json")},
                 "generation_arm": {"text_source": "fixed teacher-forced answers", "chat_template_sha256":
                                    sha("chat_template.jinja"), "reasoning_effort": "no_think"},
@@ -184,7 +193,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--snapshot", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--server", required=True, help="live Hy4 server (served as tencent/Hy4-flash) for prepared keys")
+    p.add_argument("--server", required=True, help="live Hy4 server serving the snapshot checkpoint ID for prepared keys")
     p.add_argument("--bench-token-file", type=Path, required=True)
     a = p.parse_args()
     manifest = build(a.snapshot, a.out, probe_client(a.server, a.bench_token_file.read_text().strip()))

@@ -99,6 +99,11 @@ def expected_source_pins(meta, source=None):
         return None
     runtime = {key: value for key, value in meta['source_pin'].items()
                if key.endswith('_source_sha256')}
+    if provider == "families.hy4_flash.golden":
+        revision = meta["snapshot_identity"]["snapshot_revision"]
+        if revision not in module.sources.CHECKPOINTS:
+            raise ValueError("unknown Hy4-flash snapshot revision")
+        return identity(runtime, revision=revision)
     return identity(runtime)
 
 
