@@ -229,7 +229,18 @@ int32_t cuteafd_tts_decode_codes(void* owner,
                                  uint64_t max_samples);
 
 /* Teacher-forced oracle entrypoints executing the exact production Talker and
- * Code Predictor forward paths and copying F32 logits + past_hidden to host. */
+ * Code Predictor forward paths and copying F32 logits + past_hidden to host.
+ *
+ * Strict sequencing contract:
+ * - `cuteafd_tts_talker_prefill_oracle` initializes Talker KV positions
+ *   `0 .. (*out_prefill_len - 1)` and sets the owner's next valid step
+ *   position to `*out_prefill_len`.
+ * - `cuteafd_tts_talker_step_oracle` MUST only be called after a successful
+ *   `cuteafd_tts_talker_prefill_oracle` on the same `owner` (with no
+ *   intervening `cuteafd_tts_synthesize_piece` or failed prefill/step), and
+ *   `position` MUST advance consecutively (`*out_prefill_len`,
+ *   `*out_prefill_len + 1`, ...). Calls before prefill or with non-consecutive
+ *   positions fail closed with `cudaErrorInvalidValue`. */
 int32_t cuteafd_tts_talker_prefill_oracle(void* owner,
                                           const cuteafd_tts_piece_input* input,
                                           float* out_logits_f32,     /* [3072] */

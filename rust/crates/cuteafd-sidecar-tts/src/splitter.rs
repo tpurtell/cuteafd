@@ -45,41 +45,40 @@ pub fn split_text_into_pieces(input: &str, max_chars: usize) -> Vec<String> {
         return vec![trimmed.to_owned()];
     }
 
-    let raw_sentences = split_sentences(trimmed);
+    let raw_spans = split_sentence_spans(trimmed);
     let mut pieces = Vec::new();
-    let mut current = String::new();
-    let mut current_chars = 0usize;
+    let mut cur_range: Option<(usize, usize)> = None;
 
-    let flush = |cur: &mut String, cur_chars: &mut usize, out: &mut Vec<String>| {
-        let s = cur.trim();
-        if !s.is_empty() {
-            out.push(s.to_owned());
+    let flush = |range: &mut Option<(usize, usize)>, out: &mut Vec<String>| {
+        if let Some((start, end)) = range.take() {
+            let s = trimmed[start..end].trim();
+            if !s.is_empty() {
+                out.push(s.to_owned());
+            }
         }
-        cur.clear();
-        *cur_chars = 0;
     };
 
-    for sentence in raw_sentences {
-        let s = sentence.trim();
-        if s.is_empty() {
-            continue;
-        }
+    for (s_start, s_end) in raw_spans {
+        let s = &trimmed[s_start..s_end];
         let s_chars = s.chars().count();
         if s_chars <= max_chars {
-            if current_chars == 0 {
-                current.push_str(s);
-                current_chars = s_chars;
-            } else if current_chars + 1 + s_chars <= max_chars {
-                current.push(' ');
-                current.push_str(s);
-                current_chars += 1 + s_chars;
-            } else {
-                flush(&mut current, &mut current_chars, &mut pieces);
-                current.push_str(s);
-                current_chars = s_chars;
+            match cur_range {
+                None => {
+                    cur_range = Some((s_start, s_end));
+                }
+                Some((cs, _ce)) => {
+                    // Preserve the exact original separator between adjacent spans
+                    // (e.g. zero-width separator on CJK or internal punctuation, or original whitespace).
+                    if trimmed[cs..s_end].chars().count() <= max_chars {
+                        cur_range = Some((cs, s_end));
+                    } else {
+                        flush(&mut cur_range, &mut pieces);
+                        cur_range = Some((s_start, s_end));
+                    }
+                }
             }
         } else {
-            flush(&mut current, &mut current_chars, &mut pieces);
+            flush(&mut cur_range, &mut pieces);
             for sub in split_long_sentence(s, max_chars) {
                 let sub_t = sub.trim();
                 if !sub_t.is_empty() {
@@ -88,24 +87,38 @@ pub fn split_text_into_pieces(input: &str, max_chars: usize) -> Vec<String> {
             }
         }
     }
-    flush(&mut current, &mut current_chars, &mut pieces);
+    flush(&mut cur_range, &mut pieces);
     pieces
 }
 
-fn split_sentences(text: &str) -> Vec<String> {
+fn trim_span_bounds(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let slice = &text[start..end];
+    let trimmed_start = slice.trim_start();
+    if trimmed_start.is_empty() {
+        return None;
+    }
+    let lead = slice.len() - trimmed_start.len();
+    let trimmed_both = trimmed_start.trim_end();
+    let s = start + lead;
+    let e = s + trimmed_both.len();
+    Some((s, e))
+}
+
+fn split_sentence_spans(text: &str) -> Vec<(usize, usize)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
 
     while i < chars.len() {
-        let (byte_idx, c) = chars[i];
+        let (_byte_idx, c) = chars[i];
         if is_sentence_terminator(c) {
-            // Avoid splitting decimal numbers like "3.14" or "v2.0"
+            // Avoid splitting decimal numbers ("3.14"), version strings ("v2.0"),
+            // or internal domain/identifier periods ("example.com").
             if c == '.' && i > 0 && i + 1 < chars.len() {
                 let prev = chars[i - 1].1;
                 let next = chars[i + 1].1;
-                if prev.is_ascii_digit() && next.is_ascii_digit() {
+                if prev.is_ascii_alphanumeric() && next.is_ascii_alphanumeric() {
                     i += 1;
                     continue;
                 }
@@ -125,22 +138,19 @@ fn split_sentences(text: &str) -> Vec<String> {
             } else {
                 text.len()
             };
-            let slice = text[start..end_byte].trim();
-            if !slice.is_empty() {
-                out.push(slice.to_owned());
+            if let Some(span) = trim_span_bounds(text, start, end_byte) {
+                out.push(span);
             }
             start = end_byte;
             i = end_i;
             continue;
         }
-        let _ = byte_idx;
         i += 1;
     }
 
     if start < text.len() {
-        let tail = text[start..].trim();
-        if !tail.is_empty() {
-            out.push(tail.to_owned());
+        if let Some(span) = trim_span_bounds(text, start, text.len()) {
+            out.push(span);
         }
     }
     out
@@ -256,5 +266,52 @@ mod tests {
         assert_eq!(dense_pieces[0].chars().count(), 220);
         assert_eq!(dense_pieces[1].chars().count(), 220);
         assert_eq!(dense_pieces[2].chars().count(), 60);
+    }
+
+    #[test]
+    fn preserves_internal_periods_and_original_separators_in_long_inputs() {
+        // Internal periods like example.com and sub.domain.org must never become "example. com".
+        let s1 = "Check https://api.example.com and docs.sub.domain.org for full v2.0 release notes.";
+        let s2 = "The second sentence adds enough length so the overall input crosses the 220-character splitting threshold.";
+        let s3 = "The third sentence confirms merging keeps exact separators without inserting spaces where none existed.";
+        let combined = format!("{s1} {s2} {s3}");
+        assert!(combined.chars().count() > MAX_PIECE_CHARS);
+        let pieces = split_text_into_pieces(&combined, MAX_PIECE_CHARS);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces[0].contains("https://api.example.com"), "got {:?}", pieces[0]);
+        assert!(pieces[0].contains("docs.sub.domain.org"), "got {:?}", pieces[0]);
+        assert!(!pieces[0].contains("example. com"), "got {:?}", pieces[0]);
+        assert_eq!(pieces[0], format!("{s1} {s2}"));
+        assert_eq!(pieces[1], s3);
+
+        // Zero-whitespace boundaries (e.g. "Alpha!Beta" or CJK "你好。世界") must keep their
+        // original zero-width separator when merged into the same piece.
+        let no_space_long = format!(
+            "Alpha!Beta?Gamma. {} {} {}",
+            "Padding sentence one ensures total length crosses two hundred twenty characters cleanly.",
+            "Padding sentence two ensures a second piece is emitted after the first piece fills up.",
+            "Padding sentence three confirms the multi-piece path actually ran across boundaries."
+        );
+        assert!(no_space_long.chars().count() > MAX_PIECE_CHARS);
+        let no_space_pieces = split_text_into_pieces(&no_space_long, MAX_PIECE_CHARS);
+        assert!(no_space_pieces.len() >= 2);
+        assert!(
+            no_space_pieces[0].starts_with("Alpha!Beta?Gamma."),
+            "zero-width separator was corrupted: {:?}",
+            no_space_pieces[0]
+        );
+
+        let cjk_merged = format!(
+            "你好。世界！{}。{}",
+            "今天天气很好我们去公园散步吧".repeat(10),
+            "明天还会继续出太阳我们再去爬山".repeat(10)
+        );
+        let cjk_pieces = split_text_into_pieces(&cjk_merged, MAX_PIECE_CHARS);
+        assert!(cjk_pieces.len() >= 2);
+        assert!(
+            cjk_pieces[0].starts_with("你好。世界！"),
+            "CJK merge must not inject ASCII spaces: {:?}",
+            cjk_pieces[0]
+        );
     }
 }

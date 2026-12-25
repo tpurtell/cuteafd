@@ -290,6 +290,7 @@ def test_default_off_emits_zero_tts_sidecar_flags(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     argv = _extract_serve_argv(result, "serve-glmf")
     assert not any(arg.startswith("--sidecar-tts") for arg in argv), argv
+    assert "CUDA_MODULE_LOADING=EAGER" not in argv, argv
 
 
 def test_opt_in_tts_sidecar_forwards_flags_and_bind_mount(tmp_path: Path) -> None:
@@ -314,6 +315,7 @@ def test_opt_in_tts_sidecar_forwards_flags_and_bind_mount(tmp_path: Path) -> Non
     assert argv[argv.index("--sidecar-tts-default-voice") + 1] == "eric"
     assert argv[argv.index("--sidecar-tts-alias") + 1] == "qwen3-tts,tts-1,tts-1-hd"
     assert f"{snap}:{snap}:ro" in argv
+    assert "CUDA_MODULE_LOADING=EAGER" in argv, argv
 
 
 def test_tts_sidecar_allowed_alongside_primary_lfm3(tmp_path: Path) -> None:
@@ -329,6 +331,7 @@ def test_tts_sidecar_allowed_alongside_primary_lfm3(tmp_path: Path) -> None:
     argv = _extract_serve_argv(res, "serve-lfm3")
     assert argv[argv.index("--sidecar-tts-snapshot") + 1] == str(snap)
     assert argv[argv.index("--sidecar-tts-default-voice") + 1] == "vivian"
+    assert "CUDA_MODULE_LOADING=EAGER" in argv, argv
 
 
 def test_tts_and_lfm3_sidecars_coexist_on_glmf_and_v41_fingerprint(tmp_path: Path) -> None:
@@ -386,6 +389,7 @@ def test_tts_and_lfm3_sidecars_coexist_on_glmf_and_v41_fingerprint(tmp_path: Pat
     assert on_argv[on_argv.index("--sidecar-lfm3-snapshot") + 1] == str(lfm3_snap)
     assert on_argv[on_argv.index("--sidecar-tts-snapshot") + 1] == str(tts_snap)
     assert on_argv[on_argv.index("--sidecar-tts-alias") + 1] == "qwen3-tts,tts-1"
+    assert "CUDA_MODULE_LOADING=EAGER" in on_argv, on_argv
     off_fp = next(a for a in off_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
     on_fp = next(a for a in on_argv if "CUTEAFD_RELEASE_CONFIG_SHA256=" in a)
     assert off_fp != on_fp
@@ -412,3 +416,37 @@ def test_combined_lfm3_and_tts_refused_when_cumulative_headroom_insufficient(tmp
     assert result.returncode == 2, result.stderr
     assert "insufficient VRAM headroom for in-process Qwen3-TTS sidecar" in result.stderr
     assert "docker run -d" not in result.stderr
+
+
+def test_pinned_tts_admitted_before_auto_lfm3_on_two_gpus(tmp_path: Path) -> None:
+    lfm3_snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    tts_snap = _make_fake_tts_snapshot(tmp_path / "tts-snap")
+    # Two 96 GiB GPUs, each with 90 GiB fixed primary owners -> 6 GiB headroom per GPU.
+    # Either sidecar fits alone on either GPU (~2.83 GiB LFM3 or ~2.65 GiB TTS, leaving
+    # >= 1.5 GiB primary KV floor), but neither GPU can host BOTH together (~0.52 GiB left).
+    # With SIDECAR_LFM3_GPU=auto and SIDECAR_TTS_GPU=rtx:0, pinned TTS MUST admit first on
+    # logical GPU 0 so automatic LFM3 lands cleanly on logical GPU 1!
+    sparks = "SPARK_COUNT=4\n" + "".join(
+        f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
+    )
+    res = _family_launch_result(
+        tmp_path,
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        (
+            "MODEL_REVISION=\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+            + sparks
+            + f"SIDECAR_LFM3={lfm3_snap}\n"
+            + "SIDECAR_LFM3_GPU=auto\n"
+            + f"SIDECAR_TTS={tts_snap}\n"
+            + "SIDECAR_TTS_GPU=rtx:0\n"
+        ),
+        physical_gpus=(0, 1),
+        gpu_free_mib=96 << 10,
+        plan_rtx_bytes=90 * GIB,
+        extra_args=("--wip", "sidecar"),
+    )
+    assert res.returncode == 0, res.stderr
+    argv = _extract_serve_argv(res, "serve-native")
+    assert argv[argv.index("--sidecar-tts-device") + 1] == "0", argv
+    assert argv[argv.index("--sidecar-lfm3-device") + 1] == "1", argv

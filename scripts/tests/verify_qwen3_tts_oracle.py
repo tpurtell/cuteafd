@@ -1581,7 +1581,9 @@ def run_decoder_oracle(session: NativeTtsSession, device: str, num_frames: int =
 
     m = metrics(nat_f32, ref_f32)
     ref_i16 = np.clip(np.rint(np.clip(ref_f32, -1.0, 1.0) * 32767.0), -32768.0, 32767.0).astype(np.int16)
+    expected_nat_i16 = np.clip(np.rint(np.clip(nat_f32, -1.0, 1.0) * 32767.0), -32768.0, 32767.0).astype(np.int16)
     max_i16_diff = int(np.max(np.abs(nat_i16.astype(np.int32) - ref_i16.astype(np.int32))))
+    max_pcm16_conv_lsb_diff = int(np.max(np.abs(nat_i16.astype(np.int32) - expected_nat_i16.astype(np.int32))))
 
     summary = {
         "frames": num_frames,
@@ -1591,6 +1593,7 @@ def run_decoder_oracle(session: NativeTtsSession, device: str, num_frames: int =
         "max_abs": m["max_abs"],
         "rmse": m["rmse"],
         "max_pcm16_lsb_diff": max_i16_diff,
+        "max_pcm16_conv_lsb_diff": max_pcm16_conv_lsb_diff,
         "native_ms": round(nat_ms, 2),
         "torch_f32_ms": round(torch_ms, 2),
     }
@@ -1632,6 +1635,11 @@ def run_decoder_oracle(session: NativeTtsSession, device: str, num_frames: int =
     assert m["snr_db"] >= 60.0, f"Decoder SNR < 60 dB: {m['snr_db']:.2f}"
     assert m["cosine"] >= 0.99999, f"Decoder cosine < 0.99999: {m['cosine']:.8f}"
     assert m["max_abs"] <= 5e-4, f"Decoder max_abs > 5e-4: {m['max_abs']:.6e}"
+    assert max_pcm16_conv_lsb_diff <= 1, (
+        f"Decoder PCM16 conversion mismatch vs round(clamp(nat_f32,-1,1)*32767): "
+        f"max_lsb_diff={max_pcm16_conv_lsb_diff} > 1"
+    )
+    assert max_i16_diff <= 20, f"Decoder PCM16 vs Torch F32 oracle diff > 20 LSB: {max_i16_diff}"
     return summary
 
 
@@ -1707,10 +1715,39 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
     )
     assert rc == 0 and int(tok_out.item()) == CODEC_EOS_ID, f"frame 2 expected EOS {CODEC_EOS_ID}, got {tok_out.item()}"
 
-    # Subcode sampler (no rep penalty)
+    # Subcode sampler (no rep penalty) + fallback top_p / top_k > 128 + invalid-param rejection
     sub_logits = torch.randn((2048,), device=dev, dtype=torch.float32)
     rc = lib.cuteafd_cuda_tts_sample_subcode(sub_logits.data_ptr(), tok_out.data_ptr(), 2048, 0, 1, 1, 0.9, 50, 1.0, 12345, None)
     assert rc == 0 and 0 <= int(tok_out.item()) < 2048
+
+    # Verify top_k=0 + top_p=0.5 enforces nucleus filtering (never samples tail tokens)
+    nuc_logits = torch.full((2048,), -2.0, device=dev, dtype=torch.float32)
+    nuc_logits[17] = 10.0
+    nuc_logits[19] = 9.9
+    for seed in range(1, 33):
+        rc = lib.cuteafd_cuda_tts_sample_subcode(
+            nuc_logits.data_ptr(), tok_out.data_ptr(), 2048, 0, 1, 1, 1.0, 0, 0.5, seed, None
+        )
+        assert rc == 0 and int(tok_out.item()) in (17, 19), (
+            f"top_k=0 top_p=0.5 leaked tail token {tok_out.item()}"
+        )
+    # Verify top_k=200 (>128) strictly restricts to the top 200 tokens
+    tk200_logits = torch.full((2048,), 0.0, device=dev, dtype=torch.float32)
+    tk200_logits[:200] = 0.05
+    for seed in range(1, 33):
+        rc = lib.cuteafd_cuda_tts_sample_subcode(
+            tk200_logits.data_ptr(), tok_out.data_ptr(), 2048, 0, 1, 1, 1.0, 200, 1.0, seed, None
+        )
+        assert rc == 0 and 0 <= int(tok_out.item()) < 200, (
+            f"top_k=200 leaked out-of-top-k token {tok_out.item()}"
+        )
+    # Invalid top_p rejected cleanly
+    assert lib.cuteafd_cuda_tts_sample_subcode(
+        nuc_logits.data_ptr(), tok_out.data_ptr(), 2048, 0, 1, 1, 1.0, 0, 0.0, 1, None
+    ) != 0
+    assert lib.cuteafd_cuda_tts_sample_subcode(
+        nuc_logits.data_ptr(), tok_out.data_ptr(), 2048, 0, 1, 1, 1.0, 0, 1.5, 1, None
+    ) != 0
 
     # 5. SnakeBeta + clamp_pcm16
     sx = torch.randn((64, 96), device=dev, dtype=torch.float32).contiguous()
@@ -1725,13 +1762,96 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
     rc = lib.cuteafd_cuda_tts_clamp_pcm16_f32(wav_in.data_ptr(), wav_f.data_ptr(), wav_i.data_ptr(), 1920, None)
     assert rc == 0
     torch.cuda.synchronize()
+    wav_f_np = wav_f.cpu().numpy()
+    wav_i_np = wav_i.cpu().numpy()
+    wav_exp_i = np.clip(np.rint(np.clip(wav_f_np, -1.0, 1.0) * 32767.0), -32768.0, 32767.0).astype(np.int16)
+    assert int(np.max(np.abs(wav_i_np.astype(np.int32) - wav_exp_i.astype(np.int32)))) <= 1
 
-    # 6. Full owner lifecycle + short synthesize + decode
+    # 6. Full owner lifecycle + prefill input checks + oracle sequencing + short synthesize
     with NativeTtsSession(lib, snapshot, device_idx) as sess:
         tok = load_text_tokenizer(snapshot)
         text_ids = tok.encode("Hello.", add_special_tokens=False)
         _, meta = resolve_voice_and_language("vivian", "english")
         inp, _keep = make_piece_input(text_ids, meta)
+
+        # 6a. Talker step oracle BEFORE prefill must fail closed
+        dummy_codes = (ctypes.c_int32 * 16)(*([10] * 16))
+        out_lg = np.empty(3072, dtype=np.float32)
+        out_hid = np.empty(1024, dtype=np.float32)
+        assert lib.cuteafd_tts_talker_step_oracle(
+            sess.owner, dummy_codes, 0,
+            out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ) != 0, "talker_step_oracle before prefill must fail"
+
+        # 6b. Malformed prefill inputs (u32 wrap, null text_ids, OOB codec IDs) fail before enqueueing
+        bad_wrap = TtsPieceInput()
+        ctypes.memmove(ctypes.byref(bad_wrap), ctypes.byref(inp), ctypes.sizeof(TtsPieceInput))
+        bad_wrap.text_len = 0xFFFFFFFF
+        prefill_len_out = ctypes.c_uint32(0)
+        assert lib.cuteafd_tts_talker_prefill_oracle(
+            sess.owner, ctypes.byref(bad_wrap),
+            out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.byref(prefill_len_out),
+        ) != 0, "u32-wrapping text_len must fail"
+
+        bad_null = TtsPieceInput()
+        ctypes.memmove(ctypes.byref(bad_null), ctypes.byref(inp), ctypes.sizeof(TtsPieceInput))
+        bad_null.text_ids = None
+        bad_null.text_len = 4
+        assert lib.cuteafd_tts_talker_prefill_oracle(
+            sess.owner, ctypes.byref(bad_null),
+            out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.byref(prefill_len_out),
+        ) != 0, "null text_ids with text_len > 0 must fail"
+
+        bad_meta = TtsPieceInput()
+        ctypes.memmove(ctypes.byref(bad_meta), ctypes.byref(inp), ctypes.sizeof(TtsPieceInput))
+        bad_meta.meta_codec_ids[0] = 3072
+        assert lib.cuteafd_tts_talker_prefill_oracle(
+            sess.owner, ctypes.byref(bad_meta),
+            out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.byref(prefill_len_out),
+        ) != 0, "OOB meta_codec_id must fail"
+
+        bad_pad = TtsPieceInput()
+        ctypes.memmove(ctypes.byref(bad_pad), ctypes.byref(inp), ctypes.sizeof(TtsPieceInput))
+        bad_pad.codec_pad_id = -1
+        assert lib.cuteafd_tts_talker_prefill_oracle(
+            sess.owner, ctypes.byref(bad_pad),
+            out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.byref(prefill_len_out),
+        ) != 0, "OOB codec_pad_id must fail"
+
+        # 6c. Valid prefill -> skipped position fails, consecutive position succeeds, repeated position fails
+        rc = lib.cuteafd_tts_talker_prefill_oracle(
+            sess.owner, ctypes.byref(inp),
+            out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.byref(prefill_len_out),
+        )
+        assert rc == 0 and prefill_len_out.value > 0
+        plen = int(prefill_len_out.value)
+        assert lib.cuteafd_tts_talker_step_oracle(
+            sess.owner, dummy_codes, plen + 1,
+            out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ) != 0, "skipped talker step position must fail"
+        assert lib.cuteafd_tts_talker_step_oracle(
+            sess.owner, dummy_codes, plen,
+            out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ) == 0, "consecutive talker step position must succeed"
+        assert lib.cuteafd_tts_talker_step_oracle(
+            sess.owner, dummy_codes, plen,
+            out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ) != 0, "reused talker step position must fail"
+
         samp = TtsSamplingParams(
             do_sample=0, temperature=0.0, top_k=50, top_p=1.0, repetition_penalty=1.05,
             subtalker_do_sample=0, subtalker_temperature=0.0, subtalker_top_k=50, subtalker_top_p=1.0,
@@ -1748,6 +1868,12 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
         )
         rc = lib.cuteafd_tts_synthesize_piece(sess.owner, ctypes.byref(inp), ctypes.byref(samp), ctypes.byref(out_struct))
         assert rc == 0 and out_struct.out_num_frames > 0
+        # synthesize_piece invalidates oracle step sequence
+        assert lib.cuteafd_tts_talker_step_oracle(
+            sess.owner, dummy_codes, plen + 1,
+            out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ) != 0, "talker_step_oracle after synthesize_piece must fail"
     print("[memcheck] all standalone CUDA kernels + full engine lifecycle passed cleanly!")
 
 

@@ -462,6 +462,9 @@ pub fn required_cpu(spec: &TtsSpec) -> Result<TtsLedger, TtsError> {
 pub struct NativeTts {
     _library: Arc<Library>,
     owner: *mut c_void,
+    max_decode_frames: u32,
+    max_prefill_tokens: u32,
+    max_talker_positions: u32,
     upload: UploadFn,
     commit: CommitFn,
     ledger_fn: LedgerFn,
@@ -471,7 +474,84 @@ pub struct NativeTts {
     _thread: PhantomData<Rc<()>>,
 }
 
+/// Pure-CPU pre-allocation validation for [`NativeTts::synthesize_piece`].
+fn validate_synthesize_piece_limits(
+    max_decode_frames: u32,
+    max_prefill_tokens: u32,
+    max_talker_positions: u32,
+    meta_codec_len: usize,
+    text_len: usize,
+    max_frames: u32,
+) -> Result<usize, TtsError> {
+    if meta_codec_len == 0 || meta_codec_len > 8 {
+        return Err(TtsError::InvalidInput("meta_codec_ids length must be 1..=8"));
+    }
+    if max_frames == 0 || max_frames > max_decode_frames {
+        return Err(TtsError::InvalidInput(
+            "sampling.max_frames must be in 1..=max_decode_frames",
+        ));
+    }
+    let prefill_len = 6usize
+        .checked_add(meta_codec_len)
+        .and_then(|v| v.checked_add(text_len))
+        .ok_or(TtsError::InvalidInput("prefill token length overflow"))?;
+    if prefill_len > max_prefill_tokens as usize {
+        return Err(TtsError::InvalidInput(
+            "prefill token length exceeds max_prefill_tokens",
+        ));
+    }
+    let total_positions = prefill_len
+        .checked_add(max_frames as usize)
+        .ok_or(TtsError::InvalidInput("talker position count overflow"))?;
+    if total_positions > max_talker_positions as usize {
+        return Err(TtsError::InvalidInput(
+            "prefill_len + max_frames exceeds max_talker_positions",
+        ));
+    }
+    u32::try_from(text_len).map_err(|_| TtsError::InvalidInput("text_len exceeds u32"))?;
+    (max_frames as usize)
+        .checked_mul(TTS_SAMPLES_PER_FRAME)
+        .ok_or(TtsError::InvalidInput("max_samples overflow"))
+}
+
+/// Pure-CPU pre-allocation validation for [`NativeTts::decode_codes_f32`].
+/// Checks the slice-derived frame count against `max_decode_frames` BEFORE
+/// narrowing `usize -> u32` or allocating host buffers.
+fn validate_decode_frames(
+    codes_len: usize,
+    max_decode_frames: u32,
+) -> Result<(u32, usize), TtsError> {
+    if codes_len == 0 || codes_len % TTS_NUM_CODE_GROUPS != 0 {
+        return Err(TtsError::InvalidInput(
+            "codes length must be a positive multiple of 16",
+        ));
+    }
+    let num_frames_usize = codes_len / TTS_NUM_CODE_GROUPS;
+    if num_frames_usize > max_decode_frames as usize {
+        return Err(TtsError::InvalidInput(
+            "decode frame count exceeds owner max_decode_frames",
+        ));
+    }
+    let num_frames = u32::try_from(num_frames_usize)
+        .map_err(|_| TtsError::InvalidInput("decode frame count exceeds u32"))?;
+    let samples = num_frames_usize
+        .checked_mul(TTS_SAMPLES_PER_FRAME)
+        .ok_or(TtsError::InvalidInput("decode output sample count overflow"))?;
+    Ok((num_frames, samples))
+}
+
 impl NativeTts {
+    pub fn max_decode_frames(&self) -> u32 {
+        self.max_decode_frames
+    }
+
+    pub fn max_prefill_tokens(&self) -> u32 {
+        self.max_prefill_tokens
+    }
+
+    pub fn max_talker_positions(&self) -> u32 {
+        self.max_talker_positions
+    }
     /// Query exact 256B-aligned runtime memory requirements via `cuteafd_tts_required`.
     pub fn required(path: &Path, spec: &TtsSpec) -> Result<TtsLedger, TtsError> {
         // SAFETY: versioned C ABI (`CUTEAFD_TTS_ABI == 1`), CPU-only, no CUDA context.
@@ -513,6 +593,9 @@ impl NativeTts {
             Ok(Self {
                 _library: library,
                 owner,
+                max_decode_frames: spec.max_decode_frames,
+                max_prefill_tokens: spec.max_prefill_tokens,
+                max_talker_positions: spec.max_talker_positions,
                 upload,
                 commit,
                 ledger_fn,
@@ -558,15 +641,17 @@ impl NativeTts {
         codec_eos_id: i32,
         sampling: &TtsSamplingParams,
     ) -> Result<(Vec<i16>, u32, bool), TtsError> {
-        if meta_codec_ids.is_empty() || meta_codec_ids.len() > 8 {
-            return Err(TtsError::InvalidInput("meta_codec_ids length must be 1..=8"));
-        }
+        let max_samples = validate_synthesize_piece_limits(
+            self.max_decode_frames,
+            self.max_prefill_tokens,
+            self.max_talker_positions,
+            meta_codec_ids.len(),
+            text_ids.len(),
+            sampling.max_frames,
+        )?;
         let mut meta_buf = [0i32; 8];
         meta_buf[..meta_codec_ids.len()].copy_from_slice(meta_codec_ids);
 
-        let max_samples = (sampling.max_frames as usize)
-            .checked_mul(TTS_SAMPLES_PER_FRAME)
-            .ok_or(TtsError::InvalidInput("max_samples overflow"))?;
         let mut pcm = vec![0i16; max_samples];
 
         let raw_in = TtsPieceInputRaw {
@@ -603,11 +688,7 @@ impl NativeTts {
     }
 
     pub fn decode_codes_f32(&mut self, codes: &[i32]) -> Result<Vec<f32>, TtsError> {
-        if codes.is_empty() || codes.len() % TTS_NUM_CODE_GROUPS != 0 {
-            return Err(TtsError::InvalidInput("codes length must be a positive multiple of 16"));
-        }
-        let num_frames = (codes.len() / TTS_NUM_CODE_GROUPS) as u32;
-        let samples = (num_frames as usize) * TTS_SAMPLES_PER_FRAME;
+        let (num_frames, samples) = validate_decode_frames(codes.len(), self.max_decode_frames)?;
         let mut out = vec![0.0f32; samples];
         // SAFETY: `codes` and `out` are valid for the exact frame/sample extents.
         unsafe {
@@ -668,5 +749,57 @@ mod tests {
         assert_eq!(ledger.kv_bytes, 474_284_032);
         assert_eq!(ledger.workspace_bytes, 102_811_648);
         assert_eq!(total, 2_845_968_640);
+    }
+
+    #[test]
+    fn preallocation_frame_limits_reject_oversized_and_wrapping_requests_before_allocating() {
+        // synthesize_piece rejects 0, max_decode_frames + 1, u32::MAX, and oversized prefill BEFORE allocating!
+        assert_eq!(
+            validate_synthesize_piece_limits(512, 512, 4096, 5, 10, 512).unwrap(),
+            512 * TTS_SAMPLES_PER_FRAME
+        );
+        assert!(matches!(
+            validate_synthesize_piece_limits(512, 512, 4096, 5, 10, 0),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_synthesize_piece_limits(512, 512, 4096, 5, 10, 513),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_synthesize_piece_limits(512, 512, 4096, 5, 10, u32::MAX),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_synthesize_piece_limits(512, 512, 4096, 5, 502, 10),
+            Err(TtsError::InvalidInput(_))
+        ));
+
+        // decode_codes_f32 rejects 0, non-multiples, > max_decode_frames, and u32-wrapping lengths BEFORE narrowing!
+        assert_eq!(
+            validate_decode_frames(512 * TTS_NUM_CODE_GROUPS, 512).unwrap(),
+            (512, 512 * TTS_SAMPLES_PER_FRAME)
+        );
+        assert!(matches!(
+            validate_decode_frames(0, 512),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_decode_frames(15, 512),
+            Err(TtsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_decode_frames(513 * TTS_NUM_CODE_GROUPS, 512),
+            Err(TtsError::InvalidInput(_))
+        ));
+        #[cfg(target_pointer_width = "64")]
+        {
+            // (u32::MAX + 1) frames would narrow to 0 as u32 if checked after truncation!
+            let wrapping_codes_len = ((u32::MAX as usize) + 1) * TTS_NUM_CODE_GROUPS;
+            assert!(matches!(
+                validate_decode_frames(wrapping_codes_len, 512),
+                Err(TtsError::InvalidInput(_))
+            ));
+        }
     }
 }

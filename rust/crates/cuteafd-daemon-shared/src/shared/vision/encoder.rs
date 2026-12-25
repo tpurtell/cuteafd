@@ -180,6 +180,7 @@ impl Encoder {
             Self::Local(client) => client.gpu_turn(),
             _ => None,
         }
+        .or_else(crate::shared::gpu_turn::process_gpu_turn)
     }
 
     pub fn health_handle(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {

@@ -264,8 +264,44 @@ impl<'a> SchedulerMedia<'a> {
     }
 }
 
+static PROCESS_GPU_TURN: std::sync::OnceLock<Mutex<Option<Arc<GpuTurn>>>> =
+    std::sync::OnceLock::new();
+
+/// RAII guard clearing the process-wide paired-RTX [`GpuTurn`] on drop.
+pub struct ProcessGpuTurnGuard;
+
+impl Drop for ProcessGpuTurnGuard {
+    fn drop(&mut self) {
+        if let Some(cell) = PROCESS_GPU_TURN.get() {
+            *cell.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
+/// Register a process-wide [`GpuTurn`] shared between in-process sidecars,
+/// local media encoders, and the primary TP2 scheduler.
+pub fn install_process_gpu_turn(turn: Arc<GpuTurn>) -> ProcessGpuTurnGuard {
+    let mut guard = PROCESS_GPU_TURN
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(turn);
+    ProcessGpuTurnGuard
+}
+
+/// Return the process-wide paired-RTX [`GpuTurn`], if one was installed for
+/// an in-process sidecar on a 2-card TP2 coordinator.
+pub fn process_gpu_turn() -> Option<Arc<GpuTurn>> {
+    PROCESS_GPU_TURN
+        .get()
+        .and_then(|cell| cell.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
 pub fn paired_turn(paired: bool) -> Option<Arc<GpuTurn>> {
-    paired.then(|| Arc::new(GpuTurn::new()))
+    if !paired {
+        return None;
+    }
+    process_gpu_turn().or_else(|| Some(Arc::new(GpuTurn::new())))
 }
 
 #[cfg(test)]
@@ -412,5 +448,18 @@ mod tests {
             "late completion must not hide a stall"
         );
         assert!(turn.media().closed, "a stalled turn stays terminal");
+    }
+
+    #[test]
+    fn process_gpu_turn_is_shared_with_paired_turn_and_clears_on_drop() {
+        assert!(process_gpu_turn().is_none());
+        let turn = Arc::new(GpuTurn::new());
+        {
+            let _guard = install_process_gpu_turn(turn.clone());
+            let shared = paired_turn(true).expect("paired turn");
+            assert!(Arc::ptr_eq(&shared, &turn));
+            assert!(paired_turn(false).is_none());
+        }
+        assert!(process_gpu_turn().is_none());
     }
 }

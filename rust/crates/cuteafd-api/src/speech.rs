@@ -15,7 +15,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{rejection::BytesRejection, DefaultBodyLimit, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
+    gateway::{ErrorKind, GatewayError},
     openai::health::HealthWitness,
     sidecar::sidecar_unavailable_response,
     usage::{Details, UsageHandle},
@@ -32,6 +33,9 @@ use crate::{
 
 pub const SPEECH_SAMPLE_RATE: u32 = 24_000;
 pub const SPEECH_MAX_INPUT_CHARS: usize = 4096;
+/// Explicit shared body size limit enforced uniformly by both the pre-endpoint
+/// sidecar middleware and the nested `/v1/audio/speech` router.
+pub const SPEECH_MAX_BODY_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeechFormat {
@@ -143,7 +147,7 @@ pub fn validate_speech_request(req: SpeechRequest) -> Result<ValidatedSpeechRequ
         },
     };
     if let Some(speed) = req.speed {
-        if !speed.is_finite() || (speed - 1.0).abs() > 1e-6 {
+        if speed != 1.0 {
             return Err(SpeechError::BadRequest {
                 param: "speed",
                 message: format!(
@@ -289,6 +293,7 @@ pub fn router(
     };
     Router::new()
         .route("/v1/audio/speech", post(handle_speech))
+        .layer(DefaultBodyLimit::max(SPEECH_MAX_BODY_BYTES))
         .with_state(state)
 }
 
@@ -296,8 +301,24 @@ async fn handle_speech(
     State(state): State<SpeechState>,
     headers: HeaderMap,
     usage: Option<axum::Extension<UsageHandle>>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    let body = match body {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return GatewayError::new(
+                    ErrorKind::RequestTooLarge,
+                    format!("request body exceeds {SPEECH_MAX_BODY_BYTES} byte limit"),
+                )
+                .openai_response();
+            }
+            return speech_invalid_request(
+                None,
+                format!("failed to read request body for /v1/audio/speech: {}", err.body_text()),
+            );
+        }
+    };
     let parsed: SpeechRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(err) => {
@@ -459,7 +480,7 @@ mod tests {
             let err = validate_speech_request(req_with(|r| r.response_format = Some(fmt.into()))).unwrap_err();
             assert!(matches!(err, SpeechError::BadRequest { param: "response_format", .. }), "fmt={fmt}");
         }
-        for bad_speed in [0.5, 1.25, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+        for bad_speed in [0.5, 1.25, 0.0, -1.0, 1.0000005, 0.9999995, f64::NAN, f64::INFINITY] {
             let err = validate_speech_request(req_with(|r| r.speed = Some(bad_speed))).unwrap_err();
             assert!(matches!(err, SpeechError::BadRequest { param: "speed", .. }), "speed={bad_speed}");
         }
@@ -481,5 +502,100 @@ mod tests {
 
         let err = validate_speech_request(req_with(|r| r.stream_format = Some("sse".into()))).unwrap_err();
         assert!(matches!(err, SpeechError::BadRequest { param: "stream_format", .. }));
+    }
+
+    struct NoopSpeechBackend;
+
+    impl SpeechBackend for NoopSpeechBackend {
+        fn synthesize(&self, _request: ValidatedSpeechRequest) -> SpeechFuture {
+            Box::pin(async {
+                Ok(SpeechOutput {
+                    pcm_i16: vec![0, 1],
+                    sample_rate: SPEECH_SAMPLE_RATE,
+                    text_tokens: 1,
+                    codec_frames: 1,
+                    hit_max_frames: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_router_returns_json_413_on_oversized_body_and_400_on_near_unity_speed() {
+        use axum::{body::{to_bytes, Body}, http::Request};
+        use tower::ServiceExt;
+
+        let app = router(
+            "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice".into(),
+            Arc::new(NoopSpeechBackend),
+            HealthWitness(Arc::new(|| None)),
+        );
+
+        // Near-unity speed (1.0000005) must return JSON 400 invalid_request_error.
+        let near_speed_body =
+            serde_json::to_vec(&json!({"model": "qwen3-tts", "input": "Hi", "speed": 1.0000005}))
+                .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(near_speed_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let parsed: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(parsed["error"]["type"], "invalid_request_error");
+        assert_eq!(parsed["error"]["param"], "speed");
+
+        // Oversized body (> SPEECH_MAX_BODY_BYTES) must return JSON 413 (never Axum plain text).
+        let huge = format!(
+            r#"{{"model":"qwen3-tts","input":"{}"}}"#,
+            "a".repeat(SPEECH_MAX_BODY_BYTES + 128)
+        );
+        let resp_413 = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(huge))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let ct = resp_413
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("application/json"), "expected JSON 413, got content-type={ct:?}");
+        let parsed_413: Value =
+            serde_json::from_slice(&to_bytes(resp_413.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert!(parsed_413["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&SPEECH_MAX_BODY_BYTES.to_string()));
+
+        // Body within SPEECH_MAX_BODY_BYTES whose input exceeds 4096 chars returns JSON 400.
+        let long_input = format!(r#"{{"model":"qwen3-tts","input":"{}"}}"#, "b".repeat(8192));
+        let resp_400 = app
+            .oneshot(
+                Request::post("/v1/audio/speech")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(long_input))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_400.status(), StatusCode::BAD_REQUEST);
+        let parsed_400: Value =
+            serde_json::from_slice(&to_bytes(resp_400.into_body(), 1 << 20).await.unwrap())
+                .unwrap();
+        assert_eq!(parsed_400["error"]["param"], "input");
     }
 }

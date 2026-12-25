@@ -835,7 +835,8 @@ async fn handle_model_post(
 
 async fn handle_audio_speech_post(state: &SidecarMiddlewareState, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let bytes = match to_bytes(body, state.max_body_bytes).await {
+    let speech_body_limit = state.max_body_bytes.min(crate::speech::SPEECH_MAX_BODY_BYTES);
+    let bytes = match to_bytes(body, speech_body_limit).await {
         Ok(bytes) => bytes,
         Err(_) => {
             return protocol_error_response(
@@ -843,7 +844,7 @@ async fn handle_audio_speech_post(state: &SidecarMiddlewareState, request: Reque
                 &parts.headers,
                 GatewayError::new(
                     ErrorKind::RequestTooLarge,
-                    format!("request body exceeds {} byte limit", state.max_body_bytes),
+                    format!("request body exceeds {speech_body_limit} byte limit"),
                 ),
             );
         }
@@ -2231,6 +2232,7 @@ mod tests {
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "g711_ulaw"}),
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "g711_alaw"}),
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.25}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.0000005}),
             json!({"model": "qwen3-tts", "input": "   ", "voice": "vivian"}),
             json!({"model": "qwen3-tts", "input": "x".repeat(4097), "voice": "vivian"}),
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "instructions": "whisper"}),
@@ -2248,6 +2250,23 @@ mod tests {
             assert_eq!(body["error"]["type"], "invalid_request_error");
         }
         assert_eq!(tts_calls.load(Ordering::SeqCst), 2);
+
+        // 3b. Oversized speech body (> SPEECH_MAX_BODY_BYTES) returns JSON 413 consistently
+        // at the shared middleware + speech router limit (never Axum plain-text 413).
+        let huge_speech = HttpRequest::post("/v1/audio/speech")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"model":"qwen3-tts","input":"{}"}}"#,
+                "x".repeat(crate::speech::SPEECH_MAX_BODY_BYTES + 256)
+            )))
+            .unwrap();
+        let resp_413 = app.clone().oneshot(huge_speech).await.unwrap();
+        assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body_413 = json_body(resp_413).await;
+        assert!(body_413["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&crate::speech::SPEECH_MAX_BODY_BYTES.to_string()));
 
         // 4. Chat/Messages/Responses naming the TTS model MUST return 400 and NEVER invoke primary!
         for (uri, payload) in [

@@ -425,6 +425,78 @@ impl Qwen3TtsConfig {
             !t.spk_id.is_empty(),
             "CustomVoice checkpoint must declare non-empty talker_config.spk_id"
         );
+        let codec_vocab = i32::try_from(t.vocab_size).context("talker vocab_size exceeds i32")?;
+        for (name, id) in [
+            ("codec_pad_id", t.codec_pad_id),
+            ("codec_bos_id", t.codec_bos_id),
+            ("codec_eos_token_id", t.codec_eos_token_id),
+            ("codec_think_id", t.codec_think_id),
+            ("codec_nothink_id", t.codec_nothink_id),
+            ("codec_think_bos_id", t.codec_think_bos_id),
+            ("codec_think_eos_id", t.codec_think_eos_id),
+        ] {
+            ensure!(
+                (0..codec_vocab).contains(&id),
+                "talker_config.{name} ({id}) must be in 0..{codec_vocab}"
+            );
+        }
+        for (speaker, &id) in &t.spk_id {
+            ensure!(
+                (0..codec_vocab).contains(&id),
+                "talker_config.spk_id[{speaker:?}] ({id}) must be in 0..{codec_vocab}"
+            );
+        }
+        for (language, &id) in &t.codec_language_id {
+            ensure!(
+                (0..codec_vocab).contains(&id),
+                "talker_config.codec_language_id[{language:?}] ({id}) must be in 0..{codec_vocab}"
+            );
+        }
+        let text_vocab =
+            i32::try_from(t.text_vocab_size).context("talker text_vocab_size exceeds i32")?;
+        for (name, id) in [
+            ("assistant_token_id", r.assistant_token_id),
+            ("im_start_token_id", r.im_start_token_id),
+            ("im_end_token_id", r.im_end_token_id),
+            ("tts_bos_token_id", r.tts_bos_token_id),
+            ("tts_eos_token_id", r.tts_eos_token_id),
+            ("tts_pad_token_id", r.tts_pad_token_id),
+        ] {
+            ensure!(
+                (0..text_vocab).contains(&id),
+                "{name} ({id}) must be in 0..{text_vocab}"
+            );
+        }
+        let g = &self.generation;
+        ensure!(
+            g.repetition_penalty.is_finite() && g.repetition_penalty > 0.0,
+            "generation.repetition_penalty ({}) must be finite and > 0",
+            g.repetition_penalty
+        );
+        if g.do_sample {
+            ensure!(
+                g.temperature.is_finite() && g.temperature >= 0.0,
+                "generation.temperature ({}) must be finite and >= 0",
+                g.temperature
+            );
+            ensure!(
+                g.top_p.is_finite() && g.top_p > 0.0 && g.top_p <= 1.0,
+                "generation.top_p ({}) must be in (0, 1]",
+                g.top_p
+            );
+        }
+        if g.subtalker_dosample {
+            ensure!(
+                g.subtalker_temperature.is_finite() && g.subtalker_temperature >= 0.0,
+                "generation.subtalker_temperature ({}) must be finite and >= 0",
+                g.subtalker_temperature
+            );
+            ensure!(
+                g.subtalker_top_p.is_finite() && g.subtalker_top_p > 0.0 && g.subtalker_top_p <= 1.0,
+                "generation.subtalker_top_p ({}) must be in (0, 1]",
+                g.subtalker_top_p
+            );
+        }
         Ok(())
     }
 
@@ -613,5 +685,53 @@ mod tests {
         // Unknown voice & unknown language fail cleanly
         assert!(cfg.resolve_voice_and_language(Some("not_a_voice"), None, "vivian").is_err());
         assert!(cfg.resolve_voice_and_language(Some("vivian"), Some("klingon"), "vivian").is_err());
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_codec_special_speaker_and_language_ids() {
+        let base = Qwen3TtsConfig::custom_voice_0b6_default();
+        base.validate().unwrap();
+        let oob_values = [-1i32, 3072i32, 9999i32];
+
+        for bad in oob_values {
+            let mut c = base.clone();
+            c.root.talker_config.codec_pad_id = bad;
+            assert!(c.validate().is_err(), "codec_pad_id={bad}");
+
+            let mut c = base.clone();
+            c.root.talker_config.codec_bos_id = bad;
+            assert!(c.validate().is_err(), "codec_bos_id={bad}");
+
+            let mut c = base.clone();
+            c.root.talker_config.codec_eos_token_id = bad;
+            assert!(c.validate().is_err(), "codec_eos_token_id={bad}");
+
+            let mut c = base.clone();
+            c.root.talker_config.codec_think_id = bad;
+            assert!(c.validate().is_err(), "codec_think_id={bad}");
+
+            let mut c = base.clone();
+            c.root.talker_config.codec_nothink_id = bad;
+            assert!(c.validate().is_err(), "codec_nothink_id={bad}");
+
+            let mut c = base.clone();
+            c.root.talker_config.codec_think_bos_id = bad;
+            assert!(c.validate().is_err(), "codec_think_bos_id={bad}");
+
+            let mut c = base.clone();
+            c.root.talker_config.codec_think_eos_id = bad;
+            assert!(c.validate().is_err(), "codec_think_eos_id={bad}");
+
+            let mut c = base.clone();
+            c.root.talker_config.spk_id.insert("vivian".into(), bad);
+            assert!(c.validate().is_err(), "spk_id={bad}");
+
+            let mut c = base.clone();
+            c.root
+                .talker_config
+                .codec_language_id
+                .insert("english".into(), bad);
+            assert!(c.validate().is_err(), "codec_language_id={bad}");
+        }
     }
 }

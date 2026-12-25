@@ -1167,6 +1167,7 @@ async fn run() -> Result<()> {
     let mut _sidecar_lfm3_runtime = None;
     let mut _sidecar_tts_runtime = None;
     let mut _sidecar_registration = None;
+    let mut _sidecar_gpu_turn = None;
     if let Some((api, is_lfm3)) = command_api_args(&command) {
         let sidecar = &api.sidecar;
         if sidecar.enabled() {
@@ -1181,6 +1182,17 @@ async fn run() -> Result<()> {
             let default_device = sub_matches
                 .and_then(|sub| sub.try_get_one::<i32>("device").ok().flatten().copied())
                 .unwrap_or(0);
+            let paired_rtx = matches!(&command, Commands::ServeNative(args) if args.rtx_gpus > 1)
+                || sub_matches
+                    .and_then(|sub| sub.try_get_one::<i32>("split_device").ok().flatten().copied())
+                    .is_some();
+            let shared_turn = if paired_rtx && sidecar.tts_enabled() {
+                let turn = std::sync::Arc::new(shared::gpu_turn::GpuTurn::new());
+                _sidecar_gpu_turn = Some(shared::gpu_turn::install_process_gpu_turn(turn.clone()));
+                Some(turn)
+            } else {
+                None
+            };
             let mut entries = Vec::new();
             if sidecar.lfm3_enabled() {
                 let spec = families::lfm3::serve::InProcessSidecarSpec::from_args(
@@ -1198,7 +1210,8 @@ async fn run() -> Result<()> {
                     sidecar,
                     native_lib,
                     default_device,
-                )?;
+                )?
+                .with_gpu_turn(shared_turn);
                 let running = cuteafd_sidecar_tts::serve::spawn_in_process_tts_sidecar(spec).await?;
                 entries.push(running.entry());
                 _sidecar_tts_runtime = Some(running);

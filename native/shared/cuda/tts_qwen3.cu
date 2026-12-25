@@ -546,7 +546,7 @@ __global__ void tts_assemble_prefill_bf16_kernel(
   }
 
   float val = tts_bf16_to_f32(projected_text[static_cast<int64_t>(text_row) * dim + col]);
-  if (codec_id >= 0) {
+  if (codec_id >= 0 && codec_id < kTalkerVocab) {
     val += tts_bf16_to_f32(codec_table[static_cast<int64_t>(codec_id) * dim + col]);
   }
   out_embeds[idx] = tts_f32_to_bf16(val);
@@ -602,6 +602,7 @@ __global__ void tts_sample_kernel(
   constexpr int kMaxTopK = 128;
 
   __shared__ float s_logits[kMaxVocab];
+  __shared__ int32_t s_order[kMaxVocab];
   __shared__ float s_max_val[kThreads];
   __shared__ int32_t s_max_idx[kThreads];
   __shared__ float s_cand_val[kMaxTopK];
@@ -738,27 +739,97 @@ __global__ void tts_sample_kernel(
     return;
   }
 
-  // Fallback for large top_k (> 128) or top_k == 0 (full vocab softmax)
+  // General path for large top_k (> 128) or top_k == 0: honors BOTH top_k and top_p exactly.
   float max_v;
   int32_t max_i;
   block_argmax(max_v, max_i);
   if (tid == 0) {
     int32_t chosen = (max_i < vocab_size) ? max_i : 0;
     if (isfinite(max_v)) {
-      double sum = 0.0;
+      int n_finite = 0;
       for (int v = 0; v < vocab_size; ++v) {
         if (isfinite(s_logits[v])) {
-          sum += exp(static_cast<double>(s_logits[v] - max_v));
+          s_order[n_finite++] = v;
         }
       }
-      const uint64_t counter = static_cast<uint64_t>(frame_idx) * 16ULL + codebook_idx;
-      const double u = tts_splitmix64_uniform(utterance_seed, counter) * sum;
-      double acc = 0.0;
-      for (int v = 0; v < vocab_size; ++v) {
-        if (isfinite(s_logits[v])) {
-          acc += exp(static_cast<double>(s_logits[v] - max_v));
+      const bool use_top_p = (top_p > 0.0f && top_p < 1.0f);
+      if (n_finite > 0 && k >= n_finite && !use_top_p) {
+        double sum = 0.0;
+        for (int i = 0; i < n_finite; ++i) {
+          sum += exp(static_cast<double>(s_logits[s_order[i]] - max_v));
+        }
+        const uint64_t counter = static_cast<uint64_t>(frame_idx) * 16ULL + codebook_idx;
+        const double u = tts_splitmix64_uniform(utterance_seed, counter) * sum;
+        double acc = 0.0;
+        chosen = s_order[n_finite - 1];
+        for (int i = 0; i < n_finite; ++i) {
+          acc += exp(static_cast<double>(s_logits[s_order[i]] - max_v));
           if (u < acc) {
-            chosen = v;
+            chosen = s_order[i];
+            break;
+          }
+        }
+      } else if (n_finite > 0) {
+        // In-place iterative min-heap heapsort into descending (logit, -id) order.
+        auto is_worse = [&](int32_t a, int32_t b) {
+          const float va = s_logits[a];
+          const float vb = s_logits[b];
+          return (va < vb) || (va == vb && a > b);
+        };
+        auto sift_down = [&](int start, int len) {
+          int root = start;
+          while (true) {
+            const int left = root * 2 + 1;
+            if (left >= len) break;
+            int worst = root;
+            if (is_worse(s_order[left], s_order[worst])) worst = left;
+            const int right = left + 1;
+            if (right < len && is_worse(s_order[right], s_order[worst])) worst = right;
+            if (worst == root) break;
+            const int32_t tmp = s_order[root];
+            s_order[root] = s_order[worst];
+            s_order[worst] = tmp;
+            root = worst;
+          }
+        };
+        for (int start = (n_finite - 2) / 2; start >= 0; --start) {
+          sift_down(start, n_finite);
+        }
+        for (int end = n_finite - 1; end > 0; --end) {
+          const int32_t tmp = s_order[0];
+          s_order[0] = s_order[end];
+          s_order[end] = tmp;
+          sift_down(0, end);
+        }
+
+        int keep = (k < n_finite) ? k : n_finite;
+        const float top_v = s_logits[s_order[0]];
+        double sum = 0.0;
+        for (int i = 0; i < keep; ++i) {
+          sum += exp(static_cast<double>(s_logits[s_order[i]] - top_v));
+        }
+        if (use_top_p && sum > 0.0) {
+          double cum = 0.0;
+          int p_keep = 1;
+          for (int i = 0; i < keep; ++i) {
+            cum += exp(static_cast<double>(s_logits[s_order[i]] - top_v)) / sum;
+            p_keep = i + 1;
+            if (cum >= static_cast<double>(top_p)) break;
+          }
+          keep = p_keep;
+          sum = 0.0;
+          for (int i = 0; i < keep; ++i) {
+            sum += exp(static_cast<double>(s_logits[s_order[i]] - top_v));
+          }
+        }
+        const uint64_t counter = static_cast<uint64_t>(frame_idx) * 16ULL + codebook_idx;
+        const double u = tts_splitmix64_uniform(utterance_seed, counter) * sum;
+        double acc = 0.0;
+        chosen = s_order[keep - 1];
+        for (int i = 0; i < keep; ++i) {
+          acc += exp(static_cast<double>(s_logits[s_order[i]] - top_v));
+          if (u < acc) {
+            chosen = s_order[i];
             break;
           }
         }
@@ -895,6 +966,8 @@ __global__ void tts_layernorm_f32_kernel(const float* x, const float* w, const f
   float sum = 0.0f;
   for (int32_t i = threadIdx.x; i < dim; i += blockDim.x) sum += x[base + i];
   __shared__ float s_buf[8];
+  __shared__ float s_mean;
+  __shared__ float s_inv;
   sum = tts_warp_sum(sum);
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -904,10 +977,10 @@ __global__ void tts_layernorm_f32_kernel(const float* x, const float* w, const f
     const int nwarps = blockDim.x >> 5;
     float t = (lane < nwarps) ? s_buf[lane] : 0.0f;
     t = tts_warp_sum(t);
-    if (lane == 0) s_buf[0] = t / static_cast<float>(dim);
+    if (lane == 0) s_mean = t / static_cast<float>(dim);
   }
   __syncthreads();
-  const float mean = s_buf[0];
+  const float mean = s_mean;
 
   float var = 0.0f;
   for (int32_t i = threadIdx.x; i < dim; i += blockDim.x) {
@@ -921,10 +994,10 @@ __global__ void tts_layernorm_f32_kernel(const float* x, const float* w, const f
     const int nwarps = blockDim.x >> 5;
     float t = (lane < nwarps) ? s_buf[lane] : 0.0f;
     t = tts_warp_sum(t);
-    if (lane == 0) s_buf[0] = rsqrtf(t / static_cast<float>(dim) + eps);
+    if (lane == 0) s_inv = rsqrtf(t / static_cast<float>(dim) + eps);
   }
   __syncthreads();
-  const float inv = s_buf[0];
+  const float inv = s_inv;
   for (int32_t i = threadIdx.x; i < dim; i += blockDim.x) {
     out[base + i] = (x[base + i] - mean) * inv * w[i] + b[i];
   }
@@ -1009,6 +1082,7 @@ struct TtsOwner {
   int device = 0;
   bool weights_committed = false;
   bool faulted = false;
+  int32_t next_valid_talker_pos = -1;  // -1 until talker_prefill_oracle succeeds
   cudaStream_t stream = nullptr;
   std::shared_ptr<cuteafd::BlasOwner> blas_owner;
   cublasHandle_t blas = nullptr;
@@ -1483,12 +1557,70 @@ int32_t run_qwen3_bf16_layers(TtsOwner* o,
   return static_cast<int32_t>(err);
 }
 
+inline bool valid_sampling_scalars(uint32_t do_sample, float temperature, float top_p,
+                                   float repetition_penalty) {
+  if (!std::isfinite(repetition_penalty) || repetition_penalty <= 0.0f) return false;
+  if (do_sample != 0) {
+    if (!std::isfinite(temperature) || temperature < 0.0f) return false;
+    if (!std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f) return false;
+  }
+  return true;
+}
+
+inline bool valid_frame_codes(const int32_t* frame_codes) {
+  if (frame_codes == nullptr) return false;
+  if (frame_codes[0] < 0 || frame_codes[0] >= kTalkerVocab) return false;
+  for (int k = 1; k < CUTEAFD_TTS_NUM_CODE_GROUPS; ++k) {
+    if (frame_codes[k] < 0 || frame_codes[k] >= kCpVocab) return false;
+  }
+  return true;
+}
+
+// Validate Talker prefill inputs completely before enqueueing any copies or kernels.
+int32_t validate_prefill_input(const TtsOwner* o, const cuteafd_tts_piece_input* in,
+                               uint32_t* out_prefill_len) {
+  if (in == nullptr) return cudaErrorInvalidValue;
+  if (in->meta_codec_len == 0 || in->meta_codec_len > 8) return cudaErrorInvalidValue;
+  if (in->text_len > 0 && in->text_ids == nullptr) return cudaErrorInvalidValue;
+
+  const uint64_t total_len =
+      6ULL + static_cast<uint64_t>(in->meta_codec_len) + static_cast<uint64_t>(in->text_len);
+  if (total_len > static_cast<uint64_t>(o->spec.max_prefill_tokens)) {
+    return cudaErrorInvalidValue;
+  }
+  if (in->codec_pad_id < 0 || in->codec_pad_id >= kTalkerVocab ||
+      in->codec_bos_id < 0 || in->codec_bos_id >= kTalkerVocab ||
+      in->codec_eos_id < 0 || in->codec_eos_id >= kTalkerVocab) {
+    return cudaErrorInvalidValue;
+  }
+  for (uint32_t i = 0; i < in->meta_codec_len; ++i) {
+    if (in->meta_codec_ids[i] < 0 || in->meta_codec_ids[i] >= kTalkerVocab) {
+      return cudaErrorInvalidValue;
+    }
+  }
+  if (in->tts_bos_id < 0 || in->tts_bos_id >= kTextVocab ||
+      in->tts_eos_id < 0 || in->tts_eos_id >= kTextVocab ||
+      in->tts_pad_id < 0 || in->tts_pad_id >= kTextVocab ||
+      in->role_ids[0] < 0 || in->role_ids[0] >= kTextVocab ||
+      in->role_ids[1] < 0 || in->role_ids[1] >= kTextVocab ||
+      in->role_ids[2] < 0 || in->role_ids[2] >= kTextVocab) {
+    return cudaErrorInvalidValue;
+  }
+  for (uint32_t i = 0; i < in->text_len; ++i) {
+    if (in->text_ids[i] < 0 || in->text_ids[i] >= kTextVocab) {
+      return cudaErrorInvalidValue;
+    }
+  }
+  if (out_prefill_len) *out_prefill_len = static_cast<uint32_t>(total_len);
+  return 0;
+}
+
 // Run Talker prefill (non_streaming_mode=True). Saves last hidden -> o->t_past_hidden,
 // tts_pad_embed -> o->t_tts_pad_embed, and writes logits -> o->t_logits_f32[3072].
 int32_t run_talker_prefill(TtsOwner* o, const cuteafd_tts_piece_input* in, uint32_t* out_prefill_len) {
-  if (in->meta_codec_len == 0 || in->meta_codec_len > 8) return cudaErrorInvalidValue;
-  const uint32_t prefill_len = 6 + in->meta_codec_len + in->text_len;
-  if (prefill_len > o->spec.max_prefill_tokens) return cudaErrorInvalidValue;
+  uint32_t prefill_len = 0;
+  int32_t valid_err = validate_prefill_input(o, in, &prefill_len);
+  if (valid_err != 0) return valid_err;
 
   // Build host list of text IDs to project via ResizeMLP:
   // [tts_bos, tts_eos, tts_pad, role[0..2], text[0..text_len-1]]
@@ -2083,6 +2215,20 @@ extern "C" int32_t cuteafd_tts_synthesize_piece(void* owner,
   if (sampling->max_frames == 0 || sampling->max_frames > o->spec.max_decode_frames) {
     return cudaErrorInvalidValue;
   }
+  if (!valid_sampling_scalars(sampling->do_sample, sampling->temperature, sampling->top_p,
+                              sampling->repetition_penalty) ||
+      !valid_sampling_scalars(sampling->subtalker_do_sample, sampling->subtalker_temperature,
+                              sampling->subtalker_top_p, 1.0f)) {
+    return cudaErrorInvalidValue;
+  }
+  uint32_t checked_prefill_len = 0;
+  if (validate_prefill_input(o, input, &checked_prefill_len) != 0) {
+    return cudaErrorInvalidValue;
+  }
+  if (static_cast<uint64_t>(checked_prefill_len) + static_cast<uint64_t>(sampling->max_frames) >
+      static_cast<uint64_t>(o->spec.max_talker_positions)) {
+    return cudaErrorInvalidValue;
+  }
   if ((output->out_pcm_i16 || output->out_pcm_f32) &&
       output->max_samples < uint64_t(sampling->max_frames) * CUTEAFD_TTS_SAMPLES_PER_FRAME) {
     return cudaErrorInvalidValue;
@@ -2096,6 +2242,9 @@ extern "C" int32_t cuteafd_tts_synthesize_piece(void* owner,
     if (e) return e;
   }
 
+  // Synthesis overwrites the Talker KV cache and tts_pad embedding, invalidating
+  // any earlier talker_prefill_oracle step sequence.
+  o->next_valid_talker_pos = -1;
   output->out_num_frames = 0;
   output->out_hit_max_frames = 0;
 
@@ -2278,7 +2427,9 @@ extern "C" int32_t cuteafd_tts_decode_codes(void* owner,
       cudaMemcpyHostToDevice, o->stream));
   if (e) return drain_stream(o, e);
 
-  return run_decoder_f32(o, num_frames, out_pcm_f32, out_pcm_i16);
+  e = run_decoder_f32(o, num_frames, out_pcm_f32, out_pcm_i16);
+  if (e) return drain_stream(o, e);
+  return 0;
 }
 
 extern "C" int32_t cuteafd_tts_talker_prefill_oracle(void* owner,
@@ -2291,6 +2442,10 @@ extern "C" int32_t cuteafd_tts_talker_prefill_oracle(void* owner,
   }
   auto* o = static_cast<TtsOwner*>(owner);
   if (o->faulted || !o->weights_committed) return cudaErrorInvalidValue;
+  uint32_t checked_prefill_len = 0;
+  if (validate_prefill_input(o, input, &checked_prefill_len) != 0) {
+    return cudaErrorInvalidValue;
+  }
 
   int cur = -1;
   int32_t e = static_cast<int32_t>(cudaGetDevice(&cur));
@@ -2300,7 +2455,9 @@ extern "C" int32_t cuteafd_tts_talker_prefill_oracle(void* owner,
     if (e) return e;
   }
 
-  e = run_talker_prefill(o, input, out_prefill_len);
+  o->next_valid_talker_pos = -1;
+  uint32_t prefill_len = 0;
+  e = run_talker_prefill(o, input, &prefill_len);
   if (e) return drain_stream(o, e);
 
   tts_bf16_to_f32_kernel<<<(kTalkerHidden + 255) / 256, 256, 0, o->stream>>>(
@@ -2312,7 +2469,11 @@ extern "C" int32_t cuteafd_tts_talker_prefill_oracle(void* owner,
   e = static_cast<int32_t>(cudaMemcpyAsync(
       out_past_hidden_f32, o->d_wav_f32, size_t(kTalkerHidden) * sizeof(float),
       cudaMemcpyDeviceToHost, o->stream));
-  return drain_stream(o, e);
+  e = drain_stream(o, e);
+  if (e) return e;
+  *out_prefill_len = prefill_len;
+  o->next_valid_talker_pos = static_cast<int32_t>(prefill_len);
+  return 0;
 }
 
 extern "C" int32_t cuteafd_tts_talker_step_oracle(void* owner,
@@ -2324,7 +2485,11 @@ extern "C" int32_t cuteafd_tts_talker_step_oracle(void* owner,
     return cudaErrorInvalidValue;
   }
   auto* o = static_cast<TtsOwner*>(owner);
-  if (o->faulted || !o->weights_committed || position >= o->spec.max_talker_positions) {
+  if (o->faulted || !o->weights_committed ||
+      o->next_valid_talker_pos < 0 ||
+      position != static_cast<uint32_t>(o->next_valid_talker_pos) ||
+      position >= o->spec.max_talker_positions ||
+      !valid_frame_codes(frame_codes)) {
     return cudaErrorInvalidValue;
   }
 
@@ -2336,6 +2501,7 @@ extern "C" int32_t cuteafd_tts_talker_step_oracle(void* owner,
     if (e) return e;
   }
 
+  o->next_valid_talker_pos = -1;
   e = static_cast<int32_t>(cudaMemcpyAsync(
       o->t_step_codes, frame_codes, CUTEAFD_TTS_NUM_CODE_GROUPS * sizeof(int32_t),
       cudaMemcpyHostToDevice, o->stream));
@@ -2373,7 +2539,10 @@ extern "C" int32_t cuteafd_tts_talker_step_oracle(void* owner,
   e = static_cast<int32_t>(cudaMemcpyAsync(
       out_past_hidden_f32, o->d_wav_f32, size_t(kTalkerHidden) * sizeof(float),
       cudaMemcpyDeviceToHost, o->stream));
-  return drain_stream(o, e);
+  e = drain_stream(o, e);
+  if (e) return e;
+  o->next_valid_talker_pos = static_cast<int32_t>(position + 1);
+  return 0;
 }
 
 extern "C" int32_t cuteafd_tts_code_predictor_oracle(void* owner,
@@ -2384,7 +2553,9 @@ extern "C" int32_t cuteafd_tts_code_predictor_oracle(void* owner,
     return cudaErrorInvalidValue;
   }
   auto* o = static_cast<TtsOwner*>(owner);
-  if (o->faulted || !o->weights_committed) return cudaErrorInvalidValue;
+  if (o->faulted || !o->weights_committed || !valid_frame_codes(frame_codes)) {
+    return cudaErrorInvalidValue;
+  }
 
   int cur = -1;
   int32_t e = static_cast<int32_t>(cudaGetDevice(&cur));
@@ -2522,7 +2693,8 @@ extern "C" int32_t cuteafd_cuda_tts_sample_codebook0(
     uint32_t min_new_tokens, float repetition_penalty,
     uint32_t do_sample, float temperature, uint32_t top_k, float top_p,
     uint64_t utterance_seed, void* stream) {
-  if (!logits_f32 || !out_token || vocab_size <= 0 || vocab_size > 3072) {
+  if (!logits_f32 || !out_token || vocab_size <= 0 || vocab_size > 3072 ||
+      !valid_sampling_scalars(do_sample, temperature, top_p, repetition_penalty)) {
     return cudaErrorInvalidValue;
   }
   tts_sample_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
@@ -2538,7 +2710,8 @@ extern "C" int32_t cuteafd_cuda_tts_sample_subcode(
     uint32_t do_sample, float temperature, uint32_t top_k, float top_p,
     uint64_t utterance_seed, void* stream) {
   if (!logits_f32 || !out_token || vocab_size <= 0 || vocab_size > 3072 ||
-      codebook_idx == 0 || codebook_idx >= CUTEAFD_TTS_NUM_CODE_GROUPS) {
+      codebook_idx == 0 || codebook_idx >= CUTEAFD_TTS_NUM_CODE_GROUPS ||
+      !valid_sampling_scalars(do_sample, temperature, top_p, 1.0f)) {
     return cudaErrorInvalidValue;
   }
   tts_sample_kernel<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(

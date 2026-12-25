@@ -55,13 +55,74 @@ pub struct Qwen3TtsWeightPlan {
     pub omitted_encoder_bytes: u64,
 }
 
-fn align256(n: u64) -> u64 {
-    (n + (ALIGN - 1)) & !(ALIGN - 1)
+fn align256_checked(n: u64) -> Result<u64> {
+    let sum = n
+        .checked_add(ALIGN - 1)
+        .context("256B alignment arithmetic overflow")?;
+    Ok(sum & !(ALIGN - 1))
 }
 
-/// Read the JSON tensor table and data start offset from a `.safetensors` file.
+/// Validate safetensors tensor byte ranges using checked arithmetic:
+/// every range must satisfy `start <= end`, absolute offsets must not overflow,
+/// ranges must not overlap, and when `file_len` is provided every range must
+/// fit within `[data_start, file_len]`.
+pub fn validate_safetensors_layout(
+    path: &Path,
+    data_start: u64,
+    file_len: Option<u64>,
+    hdr: &BTreeMap<String, SafetensorMeta>,
+) -> Result<()> {
+    if let Some(flen) = file_len {
+        ensure!(
+            data_start <= flen,
+            "safetensors data start offset {data_start} exceeds file size {flen} in {}",
+            path.display()
+        );
+    }
+    let mut ranges: Vec<(u64, u64, &str)> = Vec::with_capacity(hdr.len());
+    for (name, meta) in hdr {
+        let [rel_start, rel_end] = meta.data_offsets;
+        ensure!(
+            rel_start <= rel_end,
+            "invalid safetensors data_offsets [{rel_start}, {rel_end}) for tensor {name:?} in {}",
+            path.display()
+        );
+        let abs_start = data_start.checked_add(rel_start).with_context(|| {
+            format!("safetensors start offset overflow for tensor {name:?} in {}", path.display())
+        })?;
+        let abs_end = data_start.checked_add(rel_end).with_context(|| {
+            format!("safetensors end offset overflow for tensor {name:?} in {}", path.display())
+        })?;
+        if let Some(flen) = file_len {
+            ensure!(
+                abs_end <= flen,
+                "safetensors tensor {name:?} range [{abs_start}, {abs_end}) exceeds file size {flen} in {}",
+                path.display()
+            );
+        }
+        ranges.push((abs_start, abs_end, name.as_str()));
+    }
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
+    for pair in ranges.windows(2) {
+        let (prev_start, prev_end, prev_name) = pair[0];
+        let (cur_start, cur_end, cur_name) = pair[1];
+        ensure!(
+            cur_start >= prev_end,
+            "overlapping safetensors byte ranges in {}: {prev_name:?} [{prev_start}, {prev_end}) overlaps {cur_name:?} [{cur_start}, {cur_end})",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Read the JSON tensor table and data start offset from a `.safetensors` file,
+/// validating non-overlapping byte ranges against the actual file length.
 pub fn read_safetensors_header(path: &Path) -> Result<(u64, BTreeMap<String, SafetensorMeta>)> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("reading metadata for {}", path.display()))?
+        .len();
     let mut len_buf = [0u8; 8];
     file.read_exact(&mut len_buf)
         .with_context(|| format!("reading safetensors header length from {}", path.display()))?;
@@ -69,6 +130,14 @@ pub fn read_safetensors_header(path: &Path) -> Result<(u64, BTreeMap<String, Saf
     ensure!(
         header_len > 0 && header_len <= (64 << 20),
         "invalid safetensors header length {header_len} in {}",
+        path.display()
+    );
+    let data_start = 8u64
+        .checked_add(header_len)
+        .context("safetensors header length overflow")?;
+    ensure!(
+        data_start <= file_len,
+        "safetensors header length {header_len} exceeds file size {file_len} in {}",
         path.display()
     );
     let mut raw = vec![0u8; header_len as usize];
@@ -83,7 +152,8 @@ pub fn read_safetensors_header(path: &Path) -> Result<(u64, BTreeMap<String, Saf
             .with_context(|| format!("parsing tensor entry {name:?} in {}", path.display()))?;
         out.insert(name, meta);
     }
-    Ok((8 + header_len, out))
+    validate_safetensors_layout(path, data_start, Some(file_len), &out)?;
+    Ok((data_start, out))
 }
 
 /// Build the validated 256B-aligned static arena plan from `model.safetensors`
@@ -105,6 +175,9 @@ pub fn build_weight_plan_from_headers(
     tok_base: u64,
     tok_hdr: &BTreeMap<String, SafetensorMeta>,
 ) -> Result<Qwen3TtsWeightPlan> {
+    validate_safetensors_layout(main_path, main_base, None, main_hdr)?;
+    validate_safetensors_layout(tok_path, tok_base, None, tok_hdr)?;
+
     let mut spec = TtsSpec::default();
     let mut uploads = Vec::with_capacity(EXPECTED_TOTAL_TENSORS);
     let mut cursor = 0u64;
@@ -115,7 +188,13 @@ pub fn build_weight_plan_from_headers(
     for (name, meta) in tok_hdr {
         if name.starts_with("encoder.") {
             omitted_encoder_tensors += 1;
-            omitted_encoder_bytes += meta.data_offsets[1].saturating_sub(meta.data_offsets[0]);
+            omitted_encoder_bytes = omitted_encoder_bytes
+                .checked_add(
+                    meta.data_offsets[1]
+                        .checked_sub(meta.data_offsets[0])
+                        .context("invalid encoder tensor data_offsets")?,
+                )
+                .context("omitted encoder byte count overflow")?;
         }
     }
 
@@ -155,13 +234,23 @@ pub fn build_weight_plan_from_headers(
             actual_bytes == expected_bytes,
             "tensor {name:?} has {actual_bytes} bytes, expected {expected_bytes}"
         );
+        let file_data_offset = base
+            .checked_add(meta.data_offsets[0])
+            .with_context(|| format!("start offset overflow for tensor {name:?}"))?;
+        let _file_data_end = base
+            .checked_add(meta.data_offsets[1])
+            .with_context(|| format!("end offset overflow for tensor {name:?}"))?;
         let arena_offset = cursor;
-        cursor += align256(actual_bytes);
-        total_payload_bytes += actual_bytes;
+        cursor = cursor
+            .checked_add(align256_checked(actual_bytes)?)
+            .context("weight arena size overflow")?;
+        total_payload_bytes = total_payload_bytes
+            .checked_add(actual_bytes)
+            .context("total weight payload size overflow")?;
         uploads.push(TensorUploadEntry {
             file: file.to_path_buf(),
             tensor_name: name.to_owned(),
-            file_data_offset: base + meta.data_offsets[0],
+            file_data_offset,
             byte_len: actual_bytes,
             arena_offset,
         });
@@ -597,5 +686,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn weight_plan_rejects_overlapping_tensor_byte_ranges_and_offset_overflow() {
+        let (mut main, tok) = build_synthetic_headers();
+        // Force talker.model.norm.weight to overlap talker.codec_head.weight by 2 bytes.
+        let head_end = main["talker.codec_head.weight"].data_offsets[1];
+        let norm_len = main["talker.model.norm.weight"].data_offsets[1]
+            - main["talker.model.norm.weight"].data_offsets[0];
+        main.get_mut("talker.model.norm.weight").unwrap().data_offsets =
+            [head_end - 2, head_end - 2 + norm_len];
+
+        let err = build_weight_plan_from_headers(
+            Path::new("/tmp/model.safetensors"),
+            128,
+            &main,
+            Path::new("/tmp/speech_tokenizer/model.safetensors"),
+            128,
+            &tok,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("overlapping safetensors byte ranges"),
+            "unexpected error: {err:#}"
+        );
+
+        // Checked arithmetic rejects base + data_offsets overflow.
+        let (clean_main, clean_tok) = build_synthetic_headers();
+        let overflow_err = build_weight_plan_from_headers(
+            Path::new("/tmp/model.safetensors"),
+            u64::MAX - 8,
+            &clean_main,
+            Path::new("/tmp/speech_tokenizer/model.safetensors"),
+            128,
+            &clean_tok,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{overflow_err:#}").contains("overflow"),
+            "unexpected error: {overflow_err:#}"
+        );
+    }
+
+    #[test]
+    fn safetensors_header_rejects_eof_truncation_and_file_overlaps() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_shard = |name: &str, hdr_json: &str, payload_len: usize| -> PathBuf {
+            let p = dir.path().join(name);
+            let mut f = File::create(&p).unwrap();
+            let hdr_bytes = hdr_json.as_bytes();
+            f.write_all(&(hdr_bytes.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(hdr_bytes).unwrap();
+            f.write_all(&vec![0u8; payload_len]).unwrap();
+            p
+        };
+
+        let valid_hdr = r#"{"a":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},"b":{"dtype":"F32","shape":[4],"data_offsets":[16,32]}}"#;
+        let ok_path = write_shard("ok.safetensors", valid_hdr, 32);
+        let (base, map) = read_safetensors_header(&ok_path).unwrap();
+        assert_eq!(base, 8 + valid_hdr.len() as u64);
+        assert_eq!(map.len(), 2);
+
+        // 1 byte short of declared EOF -> must fail before any GPU arena allocation.
+        let trunc_path = write_shard("truncated.safetensors", valid_hdr, 31);
+        let trunc_err = read_safetensors_header(&trunc_path).unwrap_err();
+        assert!(
+            format!("{trunc_err:#}").contains("exceeds file size"),
+            "unexpected truncation error: {trunc_err:#}"
+        );
+
+        // Overlapping ranges in file header -> must fail before any GPU arena allocation.
+        let overlap_hdr = r#"{"a":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},"b":{"dtype":"F32","shape":[4],"data_offsets":[12,28]}}"#;
+        let overlap_path = write_shard("overlap.safetensors", overlap_hdr, 32);
+        let overlap_err = read_safetensors_header(&overlap_path).unwrap_err();
+        assert!(
+            format!("{overlap_err:#}").contains("overlapping safetensors byte ranges"),
+            "unexpected overlap error: {overlap_err:#}"
+        );
     }
 }

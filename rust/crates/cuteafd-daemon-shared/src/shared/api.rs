@@ -278,8 +278,8 @@ impl SidecarArgs {
             let aliases = self.resolved_tts_aliases(&canonical)?;
             if let Some((lfm3_id, lfm3_aliases)) = &lfm3_tokens {
                 anyhow::ensure!(
-                    lfm3_id != &canonical,
-                    "sidecar TTS model_id {:?} collides with sidecar LFM3 model_id",
+                    lfm3_id != &canonical && !lfm3_aliases.contains(&canonical),
+                    "sidecar TTS model_id {:?} collides with sidecar LFM3",
                     canonical
                 );
                 for alias in &aliases {
@@ -1253,5 +1253,46 @@ mod tests {
         off_no_sidecar.gateway = "off".into();
         off_no_sidecar.validate_sidecar_cpu(false).unwrap();
         assert!(off_no_sidecar.load().is_ok());
+    }
+
+    #[test]
+    fn sidecar_tts_canonical_id_colliding_with_lfm3_alias_is_rejected_at_cpu_preflight() {
+        // Default LFM3 alias "lfm3" collides with --sidecar-tts-model-id lfm3.
+        let collides_default = SidecarArgs {
+            lfm3_snapshot: Some(PathBuf::from("/fixture/lfm3")),
+            tts_snapshot: Some(PathBuf::from("/fixture/tts")),
+            tts_model_id: Some("lfm3".into()),
+            ..Default::default()
+        };
+        let err = collides_default.validate_cpu(false).unwrap_err().to_string();
+        assert!(err.contains("collides with sidecar LFM3"), "unexpected error: {err}");
+
+        // Custom LFM3 alias collides with --sidecar-tts-model-id fast.
+        let collides_custom = SidecarArgs {
+            lfm3_snapshot: Some(PathBuf::from("/fixture/lfm3")),
+            lfm3_aliases: vec!["fast".into()],
+            tts_snapshot: Some(PathBuf::from("/fixture/tts")),
+            tts_model_id: Some("fast".into()),
+            ..Default::default()
+        };
+        let err = collides_custom.validate_cpu(false).unwrap_err().to_string();
+        assert!(err.contains("collides with sidecar LFM3"), "unexpected error: {err}");
+
+        // Converse: LFM3 canonical ID colliding with a default TTS alias.
+        let collides_converse = SidecarArgs {
+            lfm3_snapshot: Some(PathBuf::from("/fixture/lfm3")),
+            lfm3_model_id: Some("qwen3-tts".into()),
+            tts_snapshot: Some(PathBuf::from("/fixture/tts")),
+            ..Default::default()
+        };
+        assert!(collides_converse.validate_cpu(false).is_err());
+
+        // Non-colliding pair passes cleanly.
+        let valid_pair = SidecarArgs {
+            lfm3_snapshot: Some(PathBuf::from("/fixture/lfm3")),
+            tts_snapshot: Some(PathBuf::from("/fixture/tts")),
+            ..Default::default()
+        };
+        valid_pair.validate_cpu(false).unwrap();
     }
 }

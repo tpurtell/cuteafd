@@ -97,6 +97,7 @@ impl Encoder {
             Self::Split { image, audio } => image.gpu_turn().or_else(|| audio.gpu_turn()),
             _ => None,
         }
+        .or_else(crate::shared::gpu_turn::process_gpu_turn)
     }
 }
 
