@@ -3973,6 +3973,9 @@ pub(super) mod tests {
                 planned_vision_bytes: None,
                 planned_native_ledger_bytes: None,
                 planned_blas_bytes: None,
+                planned_sidecar_bytes: None,
+                planned_sidecar_native_ledger_bytes: None,
+                planned_sidecar_blas_bytes: None,
                 source: format!("spark{rank}"),
             })
             .collect();

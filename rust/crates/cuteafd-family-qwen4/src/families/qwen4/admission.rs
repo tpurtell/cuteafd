@@ -1188,6 +1188,7 @@ mod tests {
                 admitted_free_bytes: pre0, sampled_free_bytes: pre0,
                 pre_media_free_bytes: None, media_reserved_bytes: 0,
                 planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark0".into(),
             },
             PreweightRankWitness {
@@ -1198,6 +1199,7 @@ mod tests {
                 pre_media_free_bytes: Some(pre1), media_reserved_bytes: native,
                 planned_vision_bytes: Some(m_plan), planned_native_ledger_bytes: Some(native),
                 planned_blas_bytes: Some(blas),
+                planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark1".into(),
             },
         ];

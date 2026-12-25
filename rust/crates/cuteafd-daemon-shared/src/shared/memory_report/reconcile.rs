@@ -907,11 +907,24 @@ pub fn expectation_from_provenance(
     if rtx_ranks == 0 && spark_ranks == 0 && malformed_provenance.is_empty() {
         return None;
     }
-    // Derive media ranks from `spark_preweight` post-media witnesses so `validate_serving_encoder`
-    // independently cross-checks `serving_encoder.spark_ranks` against actual post-media witnesses.
+    // Derive media and sidecar ranks from `spark_preweight` post-media witnesses.
+    // A sidecar-only witness (`planned_sidecar_bytes` present, `planned_vision_bytes` absent)
+    // is NOT a vision `serving_encoder` rank (e.g. `Qwen4 FITQ 2` hosting a Spark sidecar).
+    let sidecar_spark_ranks = spark_preweight
+        .iter()
+        .filter(|w| {
+            w.get("phase").and_then(Value::as_str) == Some("post_media_preweight")
+                && w.get("planned_sidecar_bytes").is_some_and(|v| !v.is_null())
+        })
+        .filter_map(|w| w.get("rank").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()))
+        .collect::<BTreeSet<usize>>();
     let media_spark_ranks = spark_preweight
         .iter()
-        .filter(|w| w.get("phase").and_then(Value::as_str) == Some("post_media_preweight"))
+        .filter(|w| {
+            w.get("phase").and_then(Value::as_str) == Some("post_media_preweight")
+                && (w.get("planned_vision_bytes").is_some_and(|v| !v.is_null())
+                    || w.get("planned_sidecar_bytes").is_none_or(Value::is_null))
+        })
         .filter_map(|w| w.get("rank").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()))
         .collect::<BTreeSet<usize>>();
     // Read expected Spark worker sessions strictly from the independent `bound_spark_sessions`
@@ -946,6 +959,7 @@ pub fn expectation_from_provenance(
         rtx_ranks,
         spark_ranks,
         media_spark_ranks,
+        sidecar_spark_ranks,
         expected_spark_sessions,
         malformed_provenance,
         require_first_request,
@@ -1120,6 +1134,7 @@ pub struct QualificationExpectation {
     pub rtx_ranks: usize,
     pub spark_ranks: usize,
     pub media_spark_ranks: BTreeSet<usize>,
+    pub sidecar_spark_ranks: BTreeSet<usize>,
     /// Optional expected Spark worker session IDs (`0..spark_ranks`) from the independent
     /// `bound_spark_sessions` provenance field (`SparkPreweight::sessions()`, bound onto
     /// `WorkerSelection`) on the live path or externally injected in tests. When `Some`,
@@ -1155,7 +1170,10 @@ pub struct SparkRankQualification {
     pub interval1_media_consumed_bytes: Option<i128>,
     /// Interval 1 (selected media ranks only): exact `QwenEncoders` planned media bytes.
     pub interval1_planned_vision_bytes: Option<u64>,
-    /// Interval 1 (selected media ranks only): `admitted_free_bytes - planned_vision_bytes`.
+    /// Interval 1 (selected sidecar ranks only): exact planned SM121 sidecar bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval1_planned_sidecar_bytes: Option<u64>,
+    /// Interval 1 (selected media/sidecar ranks): effective expert free after planned owners.
     pub interval1_effective_expert_free_bytes: Option<u64>,
     /// Interval 2 (all Spark ranks): signed `worker_baseline - witness_reference_free`
     /// (`witness.sampled_free_bytes` on post-media ranks; `witness.admitted_free_bytes`
@@ -1374,6 +1392,14 @@ pub fn qualify_snapshot(
         if rank >= expected.spark_ranks {
             violations.push(format!(
                 "media Spark rank {rank} outside expected spark_ranks {}",
+                expected.spark_ranks
+            ));
+        }
+    }
+    for &rank in &expected.sidecar_spark_ranks {
+        if rank >= expected.spark_ranks {
+            violations.push(format!(
+                "sidecar Spark rank {rank} outside expected spark_ranks {}",
                 expected.spark_ranks
             ));
         }
@@ -1600,8 +1626,9 @@ pub fn qualify_snapshot(
                 && pw_pinned_delta == Some(0)
                 && pw_rss_delta.is_some_and(|v| i128::from(v).abs() <= bound);
             let is_media = expected.media_spark_ranks.contains(&rank);
+            let is_sidecar = expected.sidecar_spark_ranks.contains(&rank);
 
-            if !is_media {
+            if !is_media && !is_sidecar {
                 // Ordinary PreMediaPreweight rank (#335 §11.1 contract).
                 if witness.phase != "pre_media_preweight" {
                     violations.push(format!(
@@ -1614,6 +1641,9 @@ pub fn qualify_snapshot(
                     || witness.planned_vision_bytes.is_some()
                     || witness.planned_native_ledger_bytes.is_some()
                     || witness.planned_blas_bytes.is_some()
+                    || witness.planned_sidecar_bytes.is_some()
+                    || witness.planned_sidecar_native_ledger_bytes.is_some()
+                    || witness.planned_sidecar_blas_bytes.is_some()
                 {
                     violations.push(format!("{name} non-media rank carries unexpected media witness fields"));
                 }
@@ -1664,6 +1694,7 @@ pub fn qualify_snapshot(
                     post_media: false,
                     interval1_media_consumed_bytes: None,
                     interval1_planned_vision_bytes: None,
+                    interval1_planned_sidecar_bytes: None,
                     interval1_effective_expert_free_bytes: None,
                     interval2_baseline_drift_bytes: baseline_drift,
                     interval2_baseline_drift_enforced: baseline_drift_enforced,
@@ -1674,10 +1705,10 @@ pub fn qualify_snapshot(
                     interval2_expert_delta_enforced: enforce_expert_delta,
                 });
             } else {
-                // Selected PostMediaPreweight rank (RFC I1 two-interval contract).
+                // Selected PostMediaPreweight rank (media, sidecar, or both: RFC I1 two-interval contract).
                 if witness.phase != "post_media_preweight" {
                     violations.push(format!(
-                        "{name} is a selected media rank, but witness reported phase {:?} (expected post_media_preweight)",
+                        "{name} is a selected media/sidecar rank, but witness reported phase {:?} (expected post_media_preweight)",
                         witness.phase
                     ));
                 }
@@ -1688,38 +1719,97 @@ pub fn qualify_snapshot(
                         None
                     }
                 };
-                let planned_vision = match witness.planned_vision_bytes {
-                    Some(v) => Some(v),
-                    None => {
-                        violations.push(format!("{name} post-media witness missing planned_vision_bytes"));
-                        None
+                let (planned_vision, planned_native, planned_blas) = if is_media {
+                    let pv = match witness.planned_vision_bytes {
+                        Some(v) => Some(v),
+                        None => {
+                            violations.push(format!("{name} post-media witness missing planned_vision_bytes"));
+                            None
+                        }
+                    };
+                    let pn = match witness.planned_native_ledger_bytes {
+                        Some(v) => Some(v),
+                        None => {
+                            violations.push(format!("{name} post-media witness missing planned_native_ledger_bytes"));
+                            None
+                        }
+                    };
+                    let pb = match witness.planned_blas_bytes {
+                        Some(v) => Some(v),
+                        None => {
+                            violations.push(format!("{name} post-media witness missing planned_blas_bytes"));
+                            None
+                        }
+                    };
+                    (pv, pn, pb)
+                } else {
+                    if witness.planned_vision_bytes.is_some()
+                        || witness.planned_native_ledger_bytes.is_some()
+                        || witness.planned_blas_bytes.is_some()
+                    {
+                        violations.push(format!("{name} sidecar-only rank carries unexpected vision witness fields"));
                     }
+                    (Some(0), Some(0), Some(0))
                 };
-                let planned_native = match witness.planned_native_ledger_bytes {
-                    Some(v) => Some(v),
-                    None => {
-                        violations.push(format!("{name} post-media witness missing planned_native_ledger_bytes"));
-                        None
+                let (planned_sidecar, planned_sidecar_native, planned_sidecar_blas) = if is_sidecar {
+                    let ps = match witness.planned_sidecar_bytes {
+                        Some(v) => Some(v),
+                        None => {
+                            violations.push(format!("{name} post-sidecar witness missing planned_sidecar_bytes"));
+                            None
+                        }
+                    };
+                    let psn = match witness.planned_sidecar_native_ledger_bytes {
+                        Some(v) => Some(v),
+                        None => {
+                            violations.push(format!("{name} post-sidecar witness missing planned_sidecar_native_ledger_bytes"));
+                            None
+                        }
+                    };
+                    let psb = match witness.planned_sidecar_blas_bytes {
+                        Some(v) => Some(v),
+                        None => {
+                            violations.push(format!("{name} post-sidecar witness missing planned_sidecar_blas_bytes"));
+                            None
+                        }
+                    };
+                    (ps, psn, psb)
+                } else {
+                    if witness.planned_sidecar_bytes.is_some()
+                        || witness.planned_sidecar_native_ledger_bytes.is_some()
+                        || witness.planned_sidecar_blas_bytes.is_some()
+                    {
+                        violations.push(format!("{name} media-only rank carries unexpected sidecar witness fields"));
                     }
-                };
-                let planned_blas = match witness.planned_blas_bytes {
-                    Some(v) => Some(v),
-                    None => {
-                        violations.push(format!("{name} post-media witness missing planned_blas_bytes"));
-                        None
-                    }
+                    (Some(0), Some(0), Some(0))
                 };
                 let post_media = witness.sampled_free_bytes;
                 let baseline_drift = i128::from(worker_baseline) - i128::from(post_media);
-                let (Some(pre_media), Some(planned_vision), Some(planned_native), Some(planned_blas)) =
-                    (pre_media, planned_vision, planned_native, planned_blas)
+                let (
+                    Some(pre_media),
+                    Some(planned_vision),
+                    Some(planned_native),
+                    Some(planned_blas),
+                    Some(planned_sidecar),
+                    Some(planned_sidecar_native),
+                    Some(planned_sidecar_blas),
+                ) = (
+                    pre_media,
+                    planned_vision,
+                    planned_native,
+                    planned_blas,
+                    planned_sidecar,
+                    planned_sidecar_native,
+                    planned_sidecar_blas,
+                )
                 else {
                     qualified_sparks.push(SparkRankQualification {
                         rank,
                         session_id: witness.session_id,
                         post_media: true,
                         interval1_media_consumed_bytes: None,
-                        interval1_planned_vision_bytes: planned_vision,
+                        interval1_planned_vision_bytes: is_media.then_some(planned_vision).flatten(),
+                        interval1_planned_sidecar_bytes: is_sidecar.then_some(planned_sidecar).flatten(),
                         interval1_effective_expert_free_bytes: None,
                         interval2_baseline_drift_bytes: baseline_drift,
                         interval2_baseline_drift_enforced: false,
@@ -1743,34 +1833,60 @@ pub fn qualify_snapshot(
                         witness.physical_bytes
                     ));
                 }
-                if !(planned_vision > 0
-                    && planned_native > 0
-                    && planned_blas > 0
-                    && planned_native.checked_add(planned_blas) == Some(planned_vision))
+                if is_media
+                    && !(planned_vision > 0
+                        && planned_native > 0
+                        && planned_blas > 0
+                        && planned_native.checked_add(planned_blas) == Some(planned_vision))
                 {
                     violations.push(format!(
                         "{name} post-media planned owners invalid (native={planned_native}, blas={planned_blas}, total={planned_vision})"
                     ));
                 }
-                if witness.media_reserved_bytes < planned_native || witness.media_reserved_bytes > planned_vision {
+                if is_sidecar
+                    && !(planned_sidecar > 0
+                        && planned_sidecar_native > 0
+                        && planned_sidecar_native
+                            .checked_add(planned_sidecar_blas)
+                            .is_some_and(|min_tot| planned_sidecar >= min_tot))
+                {
                     violations.push(format!(
-                        "{name} media_reserved_bytes ({}) outside planned media owner envelope [{planned_native}, {planned_vision}]",
+                        "{name} post-sidecar planned owners invalid (native={planned_sidecar_native}, blas={planned_sidecar_blas}, total={planned_sidecar})"
+                    ));
+                }
+                let total_planned_native = planned_native.saturating_add(planned_sidecar_native);
+                let total_planned = planned_vision.saturating_add(planned_sidecar);
+                if witness.media_reserved_bytes < total_planned_native || witness.media_reserved_bytes > total_planned {
+                    violations.push(format!(
+                        "{name} media_reserved_bytes ({}) outside planned media/sidecar owner envelope [{total_planned_native}, {total_planned}]",
                         witness.media_reserved_bytes
                     ));
                 }
 
-                // Interval 1: pre-media -> post-media (media tower owners + exact admission reconciliation).
-                let expected_admitted = pre_media.min(post_media.saturating_add(planned_vision));
-                if witness.admitted_free_bytes != expected_admitted {
-                    violations.push(format!(
-                        "{name} Interval 1 admitted_free_bytes ({}) differs from min(pre_media={pre_media}, post_media+M_plan={})",
-                        witness.admitted_free_bytes,
-                        post_media.saturating_add(planned_vision)
-                    ));
+                // Interval 1: pre-media -> post-media/sidecar owners + exact admission reconciliation.
+                // Sidecars are NOT charged by primary family solvers, so `admitted_free_bytes`
+                // deducts `planned_sidecar` from `pre_media` and adds back only `planned_vision`.
+                match pre_media.checked_sub(planned_sidecar) {
+                    Some(pre_after_sidecar) => {
+                        let expected_admitted =
+                            pre_after_sidecar.min(post_media.saturating_add(planned_vision));
+                        if witness.admitted_free_bytes != expected_admitted {
+                            violations.push(format!(
+                                "{name} Interval 1 admitted_free_bytes ({}) differs from min(pre_media-M_sidecar={pre_after_sidecar}, post_media+M_vision={})",
+                                witness.admitted_free_bytes,
+                                post_media.saturating_add(planned_vision)
+                            ));
+                        }
+                    }
+                    None => {
+                        violations.push(format!(
+                            "{name} Interval 1 pre_media ({pre_media}) smaller than planned_sidecar ({planned_sidecar})"
+                        ));
+                    }
                 }
                 let effective_expert_free = match witness.admitted_free_bytes.checked_sub(planned_vision) {
                     Some(eff) => {
-                        if eff > pre_media.saturating_sub(planned_vision) || eff > post_media {
+                        if eff > pre_media.saturating_sub(total_planned) || eff > post_media {
                             violations.push(format!(
                                 "{name} Interval 1 effective expert free ({eff}) violates pre/post bounds"
                             ));
@@ -1786,19 +1902,19 @@ pub fn qualify_snapshot(
                     }
                 };
                 let media_consumed = i128::from(pre_media) - i128::from(post_media);
-                if media_consumed > i128::from(planned_vision) + bound {
+                if media_consumed > i128::from(total_planned) + bound {
                     violations.push(format!(
-                        "{name} Interval 1 observed media consumption ({media_consumed}) exceeds planned media ({planned_vision}) + bound ({bound})"
+                        "{name} Interval 1 observed media/sidecar consumption ({media_consumed}) exceeds planned ({total_planned}) + bound ({bound})"
                     ));
                 }
                 if media_consumed < i128::from(witness.media_reserved_bytes) - bound {
                     violations.push(format!(
-                        "{name} Interval 1 observed media consumption ({media_consumed}) falls short of reported media_reserved_bytes ({}) beyond bound ({bound})",
+                        "{name} Interval 1 observed media/sidecar consumption ({media_consumed}) falls short of reported media_reserved_bytes ({}) beyond bound ({bound})",
                         witness.media_reserved_bytes
                     ));
                 }
 
-                // Interval 2: post-media worker baseline -> ready (like phase to like phase; NEVER compare against F_admit).
+                // Interval 2: post-media worker baseline -> ready (like phase to like phase; NEVER compare against pre-media ceiling).
                 if worker_baseline == 0 || worker_baseline >= witness.physical_bytes {
                     violations.push(format!(
                         "{name} Interval 2 worker post-media baseline ({worker_baseline}) out of physical bounds (0, {})",
@@ -1814,15 +1930,16 @@ pub fn qualify_snapshot(
                 }
                 // Even when `same_pid_quiet` attributes GB10 host-wide `MemAvailable` shift to
                 // external processes while `#1568` is unresolved, a post-media worker baseline
-                // that collides with the pre-media / `F_admit` envelope (`>= admitted_free_bytes - bound`)
-                // ALWAYS fails closed as phase confusion (never compare post-media baseline against pre-media `F_admit`).
+                // that collides with the pre-media / `F_admit` envelope ALWAYS fails closed as
+                // phase confusion. On sidecar-only ranks (`!is_media`), `admitted_free_bytes <= post_media`,
+                // so the pre-media ceiling is `pre_media` directly.
                 let baseline_drift_enforced = enforce_expert_delta || !same_pid_quiet;
+                let phase_confusion_ceiling = if is_media { witness.admitted_free_bytes } else { pre_media };
                 let post_media_phase_confused = baseline_drift > bound
-                    && i128::from(worker_baseline) >= i128::from(witness.admitted_free_bytes) - bound;
+                    && i128::from(worker_baseline) >= i128::from(phase_confusion_ceiling) - bound;
                 if post_media_phase_confused {
                     violations.push(format!(
-                        "{name} Interval 2 worker post-media baseline ({worker_baseline}) collides with pre-media/admitted_free_bytes ({}) instead of witness post_media_free ({post_media}) (drift={baseline_drift}, bound={bound}, same_pid_quiet={same_pid_quiet})",
-                        witness.admitted_free_bytes
+                        "{name} Interval 2 worker post-media baseline ({worker_baseline}) collides with pre-media ceiling ({phase_confusion_ceiling}) instead of witness post_media_free ({post_media}) (drift={baseline_drift}, bound={bound}, same_pid_quiet={same_pid_quiet})"
                     ));
                 } else if baseline_drift_enforced {
                     if baseline_drift > bound {
@@ -1854,7 +1971,8 @@ pub fn qualify_snapshot(
                     session_id: witness.session_id,
                     post_media: true,
                     interval1_media_consumed_bytes: Some(media_consumed),
-                    interval1_planned_vision_bytes: Some(planned_vision),
+                    interval1_planned_vision_bytes: is_media.then_some(planned_vision),
+                    interval1_planned_sidecar_bytes: is_sidecar.then_some(planned_sidecar),
                     interval1_effective_expert_free_bytes: effective_expert_free,
                     interval2_baseline_drift_bytes: baseline_drift,
                     interval2_baseline_drift_enforced: baseline_drift_enforced,
@@ -2402,6 +2520,7 @@ mod tests {
                     pre_media_free_bytes: (spark0_phase == "post_media_preweight").then_some(pre_free[0]),
                     media_reserved_bytes: if spark0_phase == "post_media_preweight" { native } else { 0 },
                     planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark0".into(),
                 },
                 PreweightRankWitness {
@@ -2411,6 +2530,7 @@ mod tests {
                     admitted_free_bytes: pre_free[1], sampled_free_bytes: pre_free[1],
                     pre_media_free_bytes: None, media_reserved_bytes: 0,
                     planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark1".into(),
                 },
                 PreweightRankWitness {
@@ -2423,6 +2543,7 @@ mod tests {
                     planned_vision_bytes: (spark2_phase == "post_media_preweight").then_some(m_plan),
                     planned_native_ledger_bytes: (spark2_phase == "post_media_preweight").then_some(native),
                     planned_blas_bytes: (spark2_phase == "post_media_preweight").then_some(blas),
+                    planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark2".into(),
                 },
             ];
@@ -2505,6 +2626,7 @@ mod tests {
             rtx_ranks: 1,
             spark_ranks: 3,
             media_spark_ranks: BTreeSet::from([2]),
+            sidecar_spark_ranks: BTreeSet::new(),
             expected_spark_sessions: Some(vec![0x1001, 0x1002, 0x1003]),
             malformed_provenance: Vec::new(),
             require_first_request: true,
@@ -2840,6 +2962,7 @@ mod tests {
                     admitted_free_bytes: spark0_admitted, sampled_free_bytes: pre[0],
                     pre_media_free_bytes: None, media_reserved_bytes: 0,
                     planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark0".into(),
                 },
                 PreweightRankWitness {
@@ -2850,6 +2973,7 @@ mod tests {
                     pre_media_free_bytes: Some(pre[1]), media_reserved_bytes: native,
                     planned_vision_bytes: Some(m_plan), planned_native_ledger_bytes: Some(native),
                     planned_blas_bytes: Some(blas),
+                    planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark1".into(),
                 },
             ];
@@ -2924,6 +3048,7 @@ mod tests {
             rtx_ranks: 1,
             spark_ranks: 2,
             media_spark_ranks: BTreeSet::from([1]),
+            sidecar_spark_ranks: BTreeSet::new(),
             expected_spark_sessions: Some(vec![0x2001, 0x2002]),
             malformed_provenance: Vec::new(),
             require_first_request: false,
@@ -3165,6 +3290,7 @@ mod tests {
                 admitted_free_bytes: pre[0], sampled_free_bytes: pre[0],
                 pre_media_free_bytes: None, media_reserved_bytes: 0,
                 planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark0".into(),
             },
             PreweightRankWitness {
@@ -3175,6 +3301,7 @@ mod tests {
                 pre_media_free_bytes: Some(pre[1]), media_reserved_bytes: native,
                 planned_vision_bytes: Some(m_plan), planned_native_ledger_bytes: Some(native),
                 planned_blas_bytes: Some(blas),
+                planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark1".into(),
             },
         ];
@@ -4133,5 +4260,225 @@ mod tests {
         assert!(row["graph_measurement_unavailable_reason"].is_string());
         assert!(row["sidecar_owners"][0]["graphs_resident_bytes"].is_null());
         drop(guard);
+    }
+
+    #[test]
+    fn sidecar_only_and_combined_media_sidecar_ranks_qualify_and_fail_closed() -> Result<()> {
+        use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
+        let gb10 = 130_594_156_544u64;
+        let bound = DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES;
+        let sc_native = 2_625_000_000u64;
+        let sc_blas = 226_183_168u64;
+        let sc_total = 2_941_000_000u64;
+        let pre = [120u64 << 30, 121 << 30];
+
+        let build_sidecar_only = |drop: u64, base_override: Option<u64>, reserved: u64, spark_other: u64| -> Value {
+            let post1 = pre[1] - drop;
+            let admitted1 = (pre[1] - sc_total).min(post1);
+            let witnesses = vec![
+                PreweightRankWitness {
+                    rank: 0, session_id: 0x7001, arch: "sm_121".into(),
+                    physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                    phase: "pre_media_preweight".into(),
+                    admitted_free_bytes: pre[0], sampled_free_bytes: pre[0],
+                    pre_media_free_bytes: None, media_reserved_bytes: 0,
+                    planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
+                    source: "spark0".into(),
+                },
+                PreweightRankWitness {
+                    rank: 1, session_id: 0x7002, arch: "sm_121".into(),
+                    physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                    phase: "post_media_preweight".into(),
+                    admitted_free_bytes: admitted1, sampled_free_bytes: post1,
+                    pre_media_free_bytes: Some(pre[1]), media_reserved_bytes: reserved,
+                    planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    planned_sidecar_bytes: Some(sc_total),
+                    planned_sidecar_native_ledger_bytes: Some(sc_native),
+                    planned_sidecar_blas_bytes: Some(sc_blas),
+                    source: "spark1".into(),
+                },
+            ];
+            let provenance = json!({
+                "schema_version": 1,
+                "family": "qwen4_moe",
+                "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+                "spark_world": 2,
+                "bound_spark_sessions": [0x7001u64, 0x7002u64],
+                "spark_preweight": witnesses,
+                "serving_encoder": Value::Null,
+            });
+            let rtx_owners = DeviceBreakdown {
+                device: "rtx0".into(), cap_bytes: 96 << 30, weights_bytes: 12 << 30,
+                workspace_bytes: 2 << 30, kv_bytes: 8 << 30, other_bytes: 0,
+                reserve_overridden: false,
+                reserve: vec![ReserveComponent { name: "release padding".into(), bytes: 512 << 20 }],
+            };
+            let mut inputs = json!({
+                "memory_reconciliation_provenance": provenance,
+                "device.rtx0": rtx_owners,
+            });
+            let mut worker_samples = BTreeMap::new();
+            for rank in 0..2usize {
+                let owners = DeviceBreakdown {
+                    device: format!("spark{rank}"), cap_bytes: gb10, weights_bytes: 10 << 30,
+                    workspace_bytes: 1 << 30, kv_bytes: 0, other_bytes: if rank == 1 { spark_other } else { 0 },
+                    reserve_overridden: false, reserve: vec![],
+                };
+                inputs[format!("device.spark{rank}")] = json!(owners);
+                let base = if rank == 1 { base_override.unwrap_or(post1) } else { pre[0] };
+                let ready_free = base - (11u64 << 30);
+                worker_samples.insert(rank as u32, json!({
+                    "owners": owners,
+                    "owner_ledger": {"mapped_ring_bytes": 0},
+                    "admission_sample": {"total_bytes": gb10, "free_bytes": ready_free},
+                    "physical_sample": {
+                        "cuda_used_bytes": gb10 - ready_free,
+                        "baseline_allocatable_free_bytes": base,
+                        "endpoint_rings_allocated": true,
+                        "worker_session_id": 0x7001u64 + (rank as u64),
+                    }
+                }));
+            }
+            let rtx_free = ((96u64 << 30) - (22u64 << 30)) as usize;
+            let ready = capture_with("ready", &inputs, &worker_samples,
+                &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+                &|_, _| Some((0, 0))).unwrap();
+            json!({"schema_version": 1, "ready": ready, "first_request": null})
+        };
+
+        // 1. Sidecar-only rank (Qwen4 FITQ 2 / no vision encoder): `expectation_from_provenance`
+        //    classifies rank 1 as sidecar-only (not vision media), so `serving_encoder: null` PASSES.
+        let lazy_snap = build_sidecar_only(sc_native, None, sc_native, 0);
+        let expect = expectation_from_provenance(
+            &lazy_snap["ready"]["devices"][1]["provenance"]["coordinator"],
+            false,
+        ).unwrap();
+        assert!(expect.media_spark_ranks.is_empty());
+        assert_eq!(expect.sidecar_spark_ranks, BTreeSet::from([1]));
+        let report = qualify_snapshot(&lazy_snap, &expect)?;
+        assert!(report.passed);
+        assert_eq!(report.spark_ranks[1].interval1_planned_vision_bytes, None);
+        assert_eq!(report.spark_ranks[1].interval1_planned_sidecar_bytes, Some(sc_total));
+        assert_eq!(report.spark_ranks[1].interval1_effective_expert_free_bytes, Some(pre[1] - sc_total));
+
+        // Eager drop PASSES too.
+        let eager_snap = build_sidecar_only(sc_total, None, sc_native, 0);
+        qualify_snapshot(&eager_snap, &expect)?;
+
+        // Excess Interval 1 drop, under-reservation, phase confusion (baseline jumping back up to
+        // pre_media even when same-PID quiet), and nonzero `other_bytes` all FAIL CLOSED.
+        assert!(qualify_snapshot(&build_sidecar_only(sc_total + bound + 1, None, sc_native, 0), &expect).is_err());
+        assert!(qualify_snapshot(&build_sidecar_only(sc_native, None, sc_native - 1, 0), &expect).is_err());
+        assert!(qualify_snapshot(&build_sidecar_only(sc_native, None, sc_native, 1), &expect).is_err());
+        let mut phase_confused = build_sidecar_only(sc_native, Some(pre[1]), sc_native, 0);
+        for row in phase_confused["ready"]["devices"].as_array_mut().unwrap() {
+            if row["device"] == "spark1" {
+                row["preweight_to_baseline_device_delta_bytes"] = json!(0);
+                row["preweight_to_baseline_pinned_delta_bytes"] = json!(0);
+                row["preweight_to_baseline_rss_delta_bytes"] = json!(0);
+            }
+        }
+        assert!(qualify_snapshot(&phase_confused, &expect).is_err());
+
+        // 2. Combined vision + sidecar on rank 1: `expectation_from_provenance` includes rank 1 in
+        //    BOTH `media_spark_ranks` and `sidecar_spark_ranks`, validating `serving_encoder` and
+        //    reconciling `admitted_free = min(pre - M_sidecar, post + M_vision)`.
+        let vis_native = 2_500_000_000u64;
+        let vis_blas = 230_000_000u64;
+        let vis_total = vis_native + vis_blas;
+        let combined_post1 = pre[1] - vis_native - sc_native;
+        let combined_admitted1 = (pre[1] - sc_total).min(combined_post1.saturating_add(vis_total));
+        assert_eq!(combined_admitted1, pre[1] - sc_total);
+        let combined_witnesses = vec![
+            PreweightRankWitness {
+                rank: 0, session_id: 0x7101, arch: "sm_121".into(),
+                physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                phase: "pre_media_preweight".into(),
+                admitted_free_bytes: pre[0], sampled_free_bytes: pre[0],
+                pre_media_free_bytes: None, media_reserved_bytes: 0,
+                planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
+                source: "spark0".into(),
+            },
+            PreweightRankWitness {
+                rank: 1, session_id: 0x7102, arch: "sm_121".into(),
+                physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                phase: "post_media_preweight".into(),
+                admitted_free_bytes: combined_admitted1, sampled_free_bytes: combined_post1,
+                pre_media_free_bytes: Some(pre[1]), media_reserved_bytes: vis_native + sc_native,
+                planned_vision_bytes: Some(vis_total), planned_native_ledger_bytes: Some(vis_native),
+                planned_blas_bytes: Some(vis_blas),
+                planned_sidecar_bytes: Some(sc_total),
+                planned_sidecar_native_ledger_bytes: Some(sc_native),
+                planned_sidecar_blas_bytes: Some(sc_blas),
+                source: "spark1".into(),
+            },
+        ];
+        let combined_prov = json!({
+            "schema_version": 1,
+            "family": "qwen4_moe",
+            "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+            "spark_world": 2,
+            "bound_spark_sessions": [0x7101u64, 0x7102u64],
+            "spark_preweight": combined_witnesses,
+            "serving_encoder": {
+                "kind": {"spark": 1},
+                "spark_ranks": [1],
+            },
+        });
+        let rtx_owners = DeviceBreakdown {
+            device: "rtx0".into(), cap_bytes: 96 << 30, weights_bytes: 12 << 30,
+            workspace_bytes: 2 << 30, kv_bytes: 8 << 30, other_bytes: 0,
+            reserve_overridden: false,
+            reserve: vec![ReserveComponent { name: "release padding".into(), bytes: 512 << 20 }],
+        };
+        let mut combined_inputs = json!({
+            "memory_reconciliation_provenance": combined_prov,
+            "device.rtx0": rtx_owners,
+        });
+        let mut combined_workers = BTreeMap::new();
+        for rank in 0..2usize {
+            let owners = DeviceBreakdown {
+                device: format!("spark{rank}"), cap_bytes: gb10, weights_bytes: 10 << 30,
+                workspace_bytes: 1 << 30, kv_bytes: 0, other_bytes: 0,
+                reserve_overridden: false, reserve: vec![],
+            };
+            combined_inputs[format!("device.spark{rank}")] = json!(owners);
+            let base = if rank == 1 { combined_post1 } else { pre[0] };
+            let ready_free = base - (11u64 << 30);
+            combined_workers.insert(rank as u32, json!({
+                "owners": owners,
+                "owner_ledger": {"mapped_ring_bytes": 0},
+                "admission_sample": {"total_bytes": gb10, "free_bytes": ready_free},
+                "physical_sample": {
+                    "cuda_used_bytes": gb10 - ready_free,
+                    "baseline_allocatable_free_bytes": base,
+                    "endpoint_rings_allocated": true,
+                    "worker_session_id": 0x7101u64 + (rank as u64),
+                }
+            }));
+        }
+        let rtx_free = ((96u64 << 30) - (22u64 << 30)) as usize;
+        let combined_ready = capture_with("ready", &combined_inputs, &combined_workers,
+            &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+            &|_, _| Some((0, 0))).unwrap();
+        let combined_snap = json!({"schema_version": 1, "ready": combined_ready, "first_request": null});
+        let combined_expect = expectation_from_provenance(
+            &combined_snap["ready"]["devices"][1]["provenance"]["coordinator"],
+            false,
+        ).unwrap();
+        assert_eq!(combined_expect.media_spark_ranks, BTreeSet::from([1]));
+        assert_eq!(combined_expect.sidecar_spark_ranks, BTreeSet::from([1]));
+        let combined_report = qualify_snapshot(&combined_snap, &combined_expect)?;
+        assert!(combined_report.passed);
+        assert_eq!(combined_report.spark_ranks[1].interval1_planned_vision_bytes, Some(vis_total));
+        assert_eq!(combined_report.spark_ranks[1].interval1_planned_sidecar_bytes, Some(sc_total));
+        assert_eq!(
+            combined_report.spark_ranks[1].interval1_effective_expert_free_bytes,
+            Some(pre[1] - sc_total - vis_total)
+        );
+
+        Ok(())
     }
 }

@@ -84,6 +84,89 @@ pub fn serving_bytes_for(expert_ranks: usize) -> Vec<u64> {
 }
 
 static LIVE: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+static SIDECAR_DEDUCTIONS: OnceLock<Vec<u64>> = OnceLock::new();
+
+fn install_deductions_into(cell: &OnceLock<Vec<u64>>, per_rank_bytes: &[u64]) -> Result<()> {
+    anyhow::ensure!(
+        per_rank_bytes.len() <= 8,
+        "Spark sidecar deductions support at most 8 ranks, got {}",
+        per_rank_bytes.len()
+    );
+    if let Some(current) = cell.get() {
+        anyhow::ensure!(
+            current.as_slice() == per_rank_bytes,
+            "Spark sidecar deductions already installed with different bytes (installed={current:?}, requested={per_rank_bytes:?})"
+        );
+        return Ok(());
+    }
+    let owned = per_rank_bytes.to_vec();
+    match cell.set(owned) {
+        Ok(()) => Ok(()),
+        Err(requested) => {
+            let current = cell.get().expect("Spark sidecar deductions installed");
+            anyhow::ensure!(
+                *current == requested,
+                "Spark sidecar deductions already installed with different bytes (installed={current:?}, requested={requested:?})"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Install per-rank SM121 Spark sidecar memory deductions once at coordinator startup.
+///
+/// Deductions are applied strictly to each rank's ordinary `available` (`MemAvailable`)
+/// capacity via `checked_sub` and NEVER touch the expert-only display `carveout`.
+/// Re-installing identical bytes is idempotent; conflicting values fail closed.
+pub fn install_sidecar_deductions(per_rank_bytes: &[u64]) -> Result<()> {
+    install_deductions_into(&SIDECAR_DEDUCTIONS, per_rank_bytes)
+}
+
+/// Installed sidecar memory deduction for physical Spark `rank` (`0` when unset or out of range).
+pub fn sidecar_deduction_for_rank(rank: usize) -> u64 {
+    SIDECAR_DEDUCTIONS
+        .get()
+        .and_then(|deductions| deductions.get(rank).copied())
+        .unwrap_or(0)
+}
+
+fn installed_sidecar_deductions() -> &'static [u64] {
+    SIDECAR_DEDUCTIONS.get().map_or(&[], Vec::as_slice)
+}
+
+fn apply_sidecar_deduction(
+    rank: usize,
+    (available, carveout): (u64, u64),
+    deduction: u64,
+) -> Result<(u64, u64)> {
+    if deduction == 0 {
+        return Ok((available, carveout));
+    }
+    let remaining = available.checked_sub(deduction).with_context(|| {
+        format!(
+            "Spark rank {rank} sidecar deduction ({deduction} B) exceeds available memory ({available} B; carveout {carveout} B is reserved for routed experts)"
+        )
+    })?;
+    Ok((remaining, carveout))
+}
+
+/// Apply per-rank sidecar deductions strictly to `available`, never touching `carveout`.
+pub(crate) fn apply_sidecar_deductions_to_parts(
+    parts: Vec<(u64, u64)>,
+    deductions: &[u64],
+) -> Result<Vec<(u64, u64)>> {
+    if deductions.is_empty() {
+        return Ok(parts);
+    }
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(rank, pair)| {
+            let deduction = deductions.get(rank).copied().unwrap_or(0);
+            apply_sidecar_deduction(rank, pair, deduction)
+        })
+        .collect()
+}
 
 fn effective_parts((available, carveout): (u64, u64), rank: usize, expert_ranks: usize) -> (u64, u64) {
     let carveout = if rank < expert_ranks && cuteafd_ffi_attic_enabled() { carveout } else { 0 };
@@ -177,6 +260,100 @@ pub fn install_samples(samples: &str) -> Result<()> {
     LIVE.set(bytes).map_err(|_| anyhow::anyhow!("Spark samples already installed"))
 }
 
+fn live_parts_for_with(
+    live: Option<&[(u64, u64)]>,
+    deductions: &[u64],
+    ranks: usize,
+    expert_ranks: usize,
+) -> Result<Option<Vec<(u64, u64)>>> {
+    live.map(|bytes| {
+        anyhow::ensure!(
+            bytes.len() >= ranks,
+            "missing live Spark rank measurement: need {ranks}, have {}",
+            bytes.len()
+        );
+        let parts = bytes[..ranks]
+            .iter()
+            .enumerate()
+            .map(|(rank, parts)| effective_parts(*parts, rank, expert_ranks))
+            .collect();
+        apply_sidecar_deductions_to_parts(parts, deductions)
+    })
+    .transpose()
+}
+
+fn live_bytes_for_with(
+    live: Option<&[(u64, u64)]>,
+    deductions: &[u64],
+    ranks: usize,
+    expert_ranks: usize,
+) -> Result<Option<Vec<u64>>> {
+    Ok(live_parts_for_with(live, deductions, ranks, expert_ranks)?.map(|parts| {
+        parts
+            .into_iter()
+            .map(|(available, carveout)| available.saturating_add(carveout))
+            .collect()
+    }))
+}
+
+fn runtime_parts_with(
+    peers: &[String],
+    explicit_cap: Option<u64>,
+    live: Option<&[(u64, u64)]>,
+    deductions: &[u64],
+) -> Result<Vec<(u64, u64)>> {
+    if let Some(bytes) = explicit_cap {
+        return apply_sidecar_deductions_to_parts(vec![(bytes, 0); peers.len()], deductions);
+    }
+    if let Some(parts) = live_parts_for_with(live, deductions, peers.len(), peers.len())? {
+        // `live_parts_for_with` already applied `deductions` exactly once.
+        return Ok(parts);
+    }
+    let parts = peers
+        .iter()
+        .map(|peer| census_parts(peer))
+        .collect::<Result<Vec<_>>>()?;
+    apply_sidecar_deductions_to_parts(parts, deductions)
+}
+
+fn runtime_bytes_with(
+    peers: &[String],
+    explicit_cap: Option<u64>,
+    live: Option<&[(u64, u64)]>,
+    deductions: &[u64],
+) -> Result<Vec<u64>> {
+    Ok(runtime_parts_with(peers, explicit_cap, live, deductions)?
+        .into_iter()
+        .map(|(available, carveout)| available.saturating_add(carveout))
+        .collect())
+}
+
+fn runtime_physical_bytes_with(
+    peers: &[String],
+    ranks: usize,
+    explicit_cap: Option<u64>,
+    live: Option<&[(u64, u64)]>,
+    deductions: &[u64],
+) -> Result<Vec<u64>> {
+    if let Some(bytes) = explicit_cap {
+        return Ok(apply_sidecar_deductions_to_parts(vec![(bytes, 0); ranks], deductions)?
+            .into_iter()
+            .map(|(available, _)| available)
+            .collect());
+    }
+    if let Some(bytes) = live_bytes_for_with(live, deductions, ranks, peers.len().min(ranks))? {
+        // `live_bytes_for_with` already applied `deductions` exactly once.
+        return Ok(bytes);
+    }
+    anyhow::ensure!(
+        peers.len() >= ranks,
+        "missing host identity for physical Spark rank {}",
+        peers.len()
+    );
+    // `runtime_bytes_with` applies `deductions` exactly once on the census fallback path.
+    runtime_bytes_with(&peers[..ranks], None, None, deductions)
+}
+
 /// Live capacities of the first `ranks` physical ranks, all of them expert ranks.
 pub fn live_bytes(ranks: usize) -> Result<Option<Vec<u64>>> { live_bytes_for(ranks, ranks) }
 
@@ -186,17 +363,22 @@ pub fn live_parts(ranks: usize) -> Result<Option<Vec<(u64, u64)>>> { live_parts_
 /// Live `(MemAvailable, carveout)` parts of `ranks` physical ranks, the first `expert_ranks`
 /// credited the carveout while enabled.
 pub fn live_parts_for(ranks: usize, expert_ranks: usize) -> Result<Option<Vec<(u64, u64)>>> {
-    LIVE.get().map(|bytes| {
-        anyhow::ensure!(bytes.len() >= ranks, "missing live Spark rank measurement: need {ranks}, have {}", bytes.len());
-        Ok(bytes[..ranks].iter().enumerate().map(|(rank, parts)| effective_parts(*parts, rank, expert_ranks)).collect())
-    }).transpose()
+    live_parts_for_with(
+        LIVE.get().map(Vec::as_slice),
+        installed_sidecar_deductions(),
+        ranks,
+        expert_ranks,
+    )
 }
 
 /// Live capacities of `ranks` physical ranks, the first `expert_ranks` credited the carveout.
 pub fn live_bytes_for(ranks: usize, expert_ranks: usize) -> Result<Option<Vec<u64>>> {
-    Ok(live_parts_for(ranks, expert_ranks)?.map(|parts| {
-        parts.into_iter().map(|(available, carveout)| available.saturating_add(carveout)).collect()
-    }))
+    live_bytes_for_with(
+        LIVE.get().map(Vec::as_slice),
+        installed_sidecar_deductions(),
+        ranks,
+        expert_ranks,
+    )
 }
 
 pub fn apply_rank_budgets(budgets: &mut [crate::placement::planner::Budget], bytes: &[u64]) -> Result<()> {
@@ -215,12 +397,14 @@ pub fn apply_rank_budgets(budgets: &mut [crate::placement::planner::Budget], byt
 
 /// Resolve every physical role; non-expert ranks require a live sample or endpoint identity.
 pub fn runtime_physical_bytes(peers: &[String], ranks: usize) -> Result<Vec<u64>> {
-    if let Some(bytes) = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap {
-        return Ok(vec![bytes; ranks]);
-    }
-    if let Some(bytes) = live_bytes_for(ranks, peers.len().min(ranks))? { return Ok(bytes); }
-    anyhow::ensure!(peers.len() >= ranks, "missing host identity for physical Spark rank {}", peers.len());
-    runtime_bytes(&peers[..ranks])
+    let explicit = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap;
+    runtime_physical_bytes_with(
+        peers,
+        ranks,
+        explicit,
+        LIVE.get().map(Vec::as_slice),
+        installed_sidecar_deductions(),
+    )
 }
 
 /// Per-rank `(MemAvailable, carveout)` parts for runtime coordinators.
@@ -229,16 +413,23 @@ pub fn runtime_physical_bytes(peers: &[String], ranks: usize) -> Result<Vec<u64>
 /// explicit caps are never double-credited with GB10 display carveout.
 pub fn runtime_parts(peers: &[String]) -> Result<Vec<(u64, u64)>> {
     let explicit = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap;
-    if let Some(bytes) = explicit { return Ok(vec![(bytes, 0); peers.len()]); }
-    if let Some(parts) = live_parts(peers.len())? { return Ok(parts); }
-    peers.iter().map(|peer| census_parts(peer)).collect()
+    runtime_parts_with(
+        peers,
+        explicit,
+        LIVE.get().map(Vec::as_slice),
+        installed_sidecar_deductions(),
+    )
 }
 
 /// Runtime coordinators consume the same measured capacities as their launch plan.
 pub fn runtime_bytes(peers: &[String]) -> Result<Vec<u64>> {
-    Ok(runtime_parts(peers)?.into_iter()
-        .map(|(available, carveout)| available.saturating_add(carveout))
-        .collect())
+    let explicit = cuteafd_core::memory_policy::MemoryPolicy::current().spark_cap;
+    runtime_bytes_with(
+        peers,
+        explicit,
+        LIVE.get().map(Vec::as_slice),
+        installed_sidecar_deductions(),
+    )
 }
 
 #[cfg(test)]
@@ -347,5 +538,145 @@ mod tests {
             .scoped(|| runtime_bytes(&peers).unwrap()),
             vec![cap, cap]
         );
+    }
+
+    #[test]
+    fn sidecar_deductions_apply_once_strictly_to_available_across_all_runtime_paths() {
+        let peers = vec!["ostrich:19441".to_owned(), "dodo:19441".to_owned()];
+        let live = [
+            (100u64 << 30, 2_143_289_344),
+            (110u64 << 30, 2_143_289_344),
+            (115u64 << 30, 2_143_289_344),
+        ];
+        let asr = 2_941_000_000u64;
+        let tts = 3_116_000_000u64;
+        let lfm = 3_043_000_000u64;
+        let deductions = [asr, 0, tts];
+        let cap = 64u64 << 30;
+
+        // 1. Unset / zero deductions are bit-for-bit identical to baseline across all 3 paths.
+        assert_eq!(sidecar_deduction_for_rank(0), 0);
+        assert_eq!(sidecar_deduction_for_rank(99), 0);
+        let census_base = vec![census_parts("ostrich").unwrap(), census_parts("dodo").unwrap()];
+        for zero in [&[][..], &[0, 0][..]] {
+            assert_eq!(runtime_parts_with(&peers, None, None, zero).unwrap(), census_base);
+            assert_eq!(
+                runtime_parts_with(&peers, None, Some(&live), zero).unwrap(),
+                vec![live[0], live[1]]
+            );
+            assert_eq!(
+                runtime_parts_with(&peers, Some(cap), Some(&live), zero).unwrap(),
+                vec![(cap, 0), (cap, 0)]
+            );
+            assert_eq!(
+                runtime_physical_bytes_with(&peers, 3, None, Some(&live), zero).unwrap(),
+                vec![live[0].0 + live[0].1, live[1].0 + live[1].1, live[2].0]
+            );
+        }
+
+        // 2. V4.1 path (`runtime_parts`): live, census, and `spark_cap` deduct ONCE strictly from `available`,
+        //    preserving `carveout` untouched.
+        let parts_live = runtime_parts_with(&peers, None, Some(&live), &deductions).unwrap();
+        assert_eq!(parts_live, vec![(live[0].0 - asr, live[0].1), (live[1].0, live[1].1)]);
+
+        let parts_census = runtime_parts_with(&peers, None, None, &deductions).unwrap();
+        assert_eq!(
+            parts_census,
+            vec![(census_base[0].0 - asr, census_base[0].1), census_base[1]]
+        );
+
+        let parts_cap = runtime_parts_with(&peers, Some(cap), Some(&live), &deductions).unwrap();
+        assert_eq!(parts_cap, vec![(cap - asr, 0), (cap, 0)]);
+
+        // 3. Hy4-flash / Ergo / ERNIE / Inkling2 / MiniMax / Muse / Step5 path (`runtime_bytes`):
+        //    inherits from `runtime_parts` with EXACTLY ONE deduction.
+        assert_eq!(
+            runtime_bytes_with(&peers, None, Some(&live), &deductions).unwrap(),
+            vec![(live[0].0 - asr) + live[0].1, live[1].0 + live[1].1]
+        );
+        assert_eq!(
+            runtime_bytes_with(&peers, None, None, &deductions).unwrap(),
+            vec![(census_base[0].0 - asr) + census_base[0].1, census_base[1].0 + census_base[1].1]
+        );
+        assert_eq!(
+            runtime_bytes_with(&peers, Some(cap), Some(&live), &deductions).unwrap(),
+            vec![cap - asr, cap]
+        );
+
+        // 4. GLM-Flash / Qwen4 path (`runtime_physical_bytes`):
+        //    live (including non-expert rank 2 with carveout=0), census, and `spark_cap` ALL deduct ONCE.
+        assert_eq!(
+            runtime_physical_bytes_with(&peers, 3, None, Some(&live), &deductions).unwrap(),
+            vec![
+                (live[0].0 - asr) + live[0].1,
+                live[1].0 + live[1].1,
+                live[2].0 - tts, // non-expert rank: carveout=0, sidecar deducted once
+            ]
+        );
+        assert_eq!(
+            runtime_physical_bytes_with(&peers, 2, None, None, &deductions).unwrap(),
+            vec![(census_base[0].0 - asr) + census_base[0].1, census_base[1].0 + census_base[1].1]
+        );
+        assert_eq!(
+            runtime_physical_bytes_with(&peers, 3, Some(cap), Some(&live), &[asr, lfm, tts]).unwrap(),
+            vec![cap - asr, cap - lfm, cap - tts]
+        );
+        // Empty expert peers with 0 physical ranks returns empty cleanly even with deductions present.
+        assert_eq!(runtime_parts_with(&[], None, Some(&live), &deductions).unwrap(), Vec::<(u64, u64)>::new());
+        assert_eq!(runtime_physical_bytes_with(&[], 0, Some(cap), Some(&live), &deductions).unwrap(), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn sidecar_deduction_exceeding_available_fails_closed_without_stealing_carveout() {
+        let avail = 2u64 << 30;
+        let carveout = 2_143_289_344u64; // ~2 GiB
+        let deduction = avail + (512 << 20); // > available, even though available + carveout >= deduction!
+        assert!(avail + carveout >= deduction);
+
+        let err = apply_sidecar_deductions_to_parts(vec![(avail, carveout)], &[deduction])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Spark rank 0")
+                && err.contains(&deduction.to_string())
+                && err.contains(&avail.to_string())
+                && err.contains(&carveout.to_string()),
+            "unexpected diagnostic: {err}"
+        );
+
+        let live = [(avail, carveout)];
+        let peers = vec!["ostrich:19441".to_owned()];
+        assert!(live_parts_for_with(Some(&live), &[deduction], 1, 1).is_err());
+        assert!(live_bytes_for_with(Some(&live), &[deduction], 1, 1).is_err());
+        assert!(runtime_parts_with(&peers, None, Some(&live), &[deduction]).is_err());
+        assert!(runtime_bytes_with(&peers, None, Some(&live), &[deduction]).is_err());
+        assert!(runtime_physical_bytes_with(&peers, 1, None, Some(&live), &[deduction]).is_err());
+        // Explicit spark_cap also fails closed if deduction exceeds cap.
+        assert!(runtime_parts_with(&peers, Some(avail), None, &[deduction]).is_err());
+        assert!(runtime_physical_bytes_with(&peers, 1, Some(avail), None, &[deduction]).is_err());
+        // Exact boundary deduction == available leaves available = 0 and carveout intact.
+        assert_eq!(
+            apply_sidecar_deductions_to_parts(vec![(avail, carveout)], &[avail]).unwrap(),
+            vec![(0, carveout)]
+        );
+    }
+
+    #[test]
+    fn install_sidecar_deductions_is_idempotent_and_fails_closed_on_conflict_or_overflow() {
+        let cell = OnceLock::new();
+        // >8 ranks fails closed before installing.
+        assert!(install_deductions_into(&cell, &[0; 9]).is_err());
+        assert!(cell.get().is_none());
+
+        let initial = [2_941_000_000u64, 0, 3_116_000_000];
+        install_deductions_into(&cell, &initial).unwrap();
+        // Exact repeat is idempotent.
+        install_deductions_into(&cell, &initial).unwrap();
+        // Any value or length change fails closed.
+        let err = install_deductions_into(&cell, &[2_941_000_000, 1, 3_116_000_000])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already installed with different bytes"), "{err}");
+        assert!(install_deductions_into(&cell, &[2_941_000_000, 0]).is_err());
     }
 }
