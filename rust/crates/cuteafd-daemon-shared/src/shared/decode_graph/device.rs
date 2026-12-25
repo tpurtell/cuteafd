@@ -7056,10 +7056,11 @@ mod observer_tests {
 
     #[test]
     fn peer_upload_preserves_pending_local_capture_growth_until_settlement() {
-        let mut cache = test_cache(-8813, 64 << 20);
-        cache.observer.observe(900, 1000, 0, 0, 0);
-        cache.event_completion = true;
-        let Miss::Capture(id) = cache.miss(key(1), site(Preference::Capture), None, false) else { panic!() };
+        let controller = attached(-8813);
+        controller.lock().unwrap().event_completion = true;
+        pending(&controller);
+        let mut cache = controller.lock().unwrap();
+        let id = cache.next_id;
         assert!(cache.completed_capture(id));
         // 20 B already grown by the local capture, then 10 B on upload.
         cache.charge_peer_upload(120, (870, 1000, 0, 0, 0));
@@ -7073,6 +7074,31 @@ mod observer_tests {
         assert_eq!(cache.records[&id].stats.capture_bytes, Some(25));
         assert_eq!(cache.charged, 35);
         assert_eq!(cache.observer.observe(865, 1000, 0, 0, 0).0, 0);
+    }
+
+    #[test]
+    fn canceled_local_capture_retains_physical_growth_once_across_peer_upload() {
+        let device = -8814;
+        let controller = attached(device);
+        controller.lock().unwrap().event_completion = true;
+        pending(&controller);
+        {
+            let mut cache = controller.lock().unwrap();
+            let id = cache.next_id;
+            cache.charge_peer_upload(120, (870, 1000, 0, 0, 0));
+            cache.cancel_capture(id);
+            assert_eq!(cache.charged, 10);
+            assert!(!cache.records.contains_key(&id));
+        }
+        // Cancellation removes the owner but does not release driver backing.
+        observe_device_sampled(device, || Ok((870, 1000, 0, 0, 0))).unwrap();
+        assert_eq!(controller.lock().unwrap().charged, 30);
+        pending(&controller);
+        observe_device_sampled(device, || Ok((865, 1000, 0, 0, 0))).unwrap();
+        let cache = controller.lock().unwrap();
+        assert_eq!(cache.charged, 35);
+        assert_eq!(cache.records[&cache.next_id].stats.capture_bytes, Some(5));
+        assert_eq!(cache.observer.pending_local_growth, 0);
     }
 
     #[test]
