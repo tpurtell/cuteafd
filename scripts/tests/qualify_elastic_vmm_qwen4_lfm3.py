@@ -1129,7 +1129,11 @@ def main() -> int:
         _, st_ab0 = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=args.api_key)
         th0 = sample_thermal(args.base_url, args.api_key)
         from_s = th0.get("now_s")
-        traces = [query_completion(args.base_url, item, api_key=args.api_key) for item in sched]
+        # Run 3 passes (~10-12s per arm) so steady-state decode dominates over any single
+        # 0.25s prefill power-cap sample blip and thermal interval coverage exceeds 10s.
+        traces: list[CompletionTrace] = []
+        for _ in range(3):
+            traces.extend(query_completion(args.base_url, item, api_key=args.api_key) for item in sched)
         th1 = sample_thermal(
             args.base_url, args.api_key,
             from_s=float(from_s) if from_s is not None else None,
@@ -1158,7 +1162,10 @@ def main() -> int:
             "primary_captures_after": _sum_ab_captures(st_ab1.get("graph_cache")),
             "sidecar_captures_before": _sum_ab_captures(((st_ab0.get("sidecars") or {}).get("lfm3") or {}).get("graph_cache")),
             "sidecar_captures_after": _sum_ab_captures(((st_ab1.get("sidecars") or {}).get("lfm3") or {}).get("graph_cache")),
-            "text_hashes": {t.prompt_id: hashlib.sha256(t.text.encode()).hexdigest() for t in traces},
+            "text_hashes": {
+                f"pass{i // len(sched)}_{t.prompt_id}": hashlib.sha256(t.text.encode()).hexdigest()
+                for i, t in enumerate(traces)
+            },
             "non_empty_texts": all(len(t.text) > 0 for t in traces),
             "thermal": asdict(diff_thermal(th0, th1)),
         }
