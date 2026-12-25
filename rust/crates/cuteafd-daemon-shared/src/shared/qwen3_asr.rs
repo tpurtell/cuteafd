@@ -1679,18 +1679,18 @@ pub fn run_single_transcription_pcm<A: AsrAudioOps, D: AsrDecoderOps<A>>(
     }
 
     let run_result = catch_unwind(AssertUnwindSafe(|| {
-        let compute_start_ms = current_epoch_ms();
-        let t_enc = Instant::now();
-        let encoded = {
+        let (encoded, compute_start_ms, encode_ms) = {
             let _turn = acquire_gpu_turn(gpu_turn)?;
             if is_cancelled() {
                 return Err(AsrRunError::Cancelled(CancelPhase::Queued));
             }
-            audio
+            let compute_start_ms = current_epoch_ms();
+            let t_enc = Instant::now();
+            let encoded = audio
                 .encode_audio(pcm_16k)
-                .map_err(|e| classify_native_error("AuT encode", e))?
+                .map_err(|e| classify_native_error("AuT encode", e))?;
+            (encoded, compute_start_ms, t_enc.elapsed().as_secs_f64() * 1000.0)
         };
-        let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
         let actual_audio_tokens = A::encoded_token_count(&encoded);
         if actual_audio_tokens != plan.audio_tokens {
             return Err(AsrRunError::Recoverable(format!(

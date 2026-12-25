@@ -1272,17 +1272,20 @@ impl SidecarRpcClient {
         op: u16,
         payload_len: usize,
     ) -> std::result::Result<TcpStream, SidecarRpcClientError> {
-        self.connect_and_auth_with_timeout(op, payload_len, self.connect_timeout)
-            .await
+        self.connect_and_auth_until(
+            op,
+            payload_len,
+            tokio::time::Instant::now() + self.connect_timeout,
+        )
+        .await
     }
 
-    async fn connect_and_auth_with_timeout(
+    async fn connect_and_auth_until(
         &self,
         op: u16,
         payload_len: usize,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
     ) -> std::result::Result<TcpStream, SidecarRpcClientError> {
-        let deadline = tokio::time::Instant::now() + timeout;
         let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(self.addr))
             .await
             .map_err(|_| {
@@ -1342,9 +1345,17 @@ impl SidecarRpcClient {
         stream: &mut TcpStream,
         timeout: Option<Duration>,
     ) -> std::result::Result<(u16, Vec<u8>), SidecarRpcClientError> {
+        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+        Self::read_response_until(stream, deadline).await
+    }
+
+    async fn read_response_until(
+        stream: &mut TcpStream,
+        deadline: Option<tokio::time::Instant>,
+    ) -> std::result::Result<(u16, Vec<u8>), SidecarRpcClientError> {
         let mut hdr = [0u8; RESPONSE_HEADER_LEN];
-        let hdr_res = match timeout {
-            Some(t) => tokio::time::timeout(t, stream.read_exact(&mut hdr))
+        let hdr_res = match deadline {
+            Some(d) => tokio::time::timeout_at(d, stream.read_exact(&mut hdr))
                 .await
                 .map_err(|_| {
                     SidecarRpcClientError::Transport("CAFDSC03 response header timeout".into())
@@ -1364,8 +1375,8 @@ impl SidecarRpcClient {
         }
         let mut payload = vec![0u8; len];
         if len > 0 {
-            let body_res = match timeout {
-                Some(t) => tokio::time::timeout(t, stream.read_exact(&mut payload))
+            let body_res = match deadline {
+                Some(d) => tokio::time::timeout_at(d, stream.read_exact(&mut payload))
                     .await
                     .map_err(|_| {
                         SidecarRpcClientError::Transport("CAFDSC03 response body timeout".into())
@@ -1404,22 +1415,15 @@ impl SidecarRpcClient {
         self.probe_with_timeout(Duration::from_secs(10)).await
     }
 
-    /// Authenticated `PROBE` bounded by a single wall-clock `timeout` across connect, auth, and reply.
+    /// Authenticated `PROBE` bounded by a single wall-clock `timeout` across connect, auth,
+    /// flush, response header, and response body.
     pub async fn probe_with_timeout(
         &self,
         timeout: Duration,
     ) -> std::result::Result<SidecarProbeResponse, SidecarRpcClientError> {
-        let deadline = Instant::now() + timeout;
-        let mut stream = self
-            .connect_and_auth_with_timeout(OP_PROBE, 0, timeout)
-            .await?;
-        let remaining_flush = deadline.saturating_duration_since(Instant::now());
-        if remaining_flush.is_zero() {
-            return Err(SidecarRpcClientError::Transport(
-                "CAFDSC03 PROBE deadline elapsed before flush".into(),
-            ));
-        }
-        tokio::time::timeout(remaining_flush, stream.flush())
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut stream = self.connect_and_auth_until(OP_PROBE, 0, deadline).await?;
+        tokio::time::timeout_at(deadline, stream.flush())
             .await
             .map_err(|_| {
                 SidecarRpcClientError::Transport("CAFDSC03 PROBE flush timeout".into())
@@ -1427,13 +1431,7 @@ impl SidecarRpcClient {
             .map_err(|e| {
                 SidecarRpcClientError::Transport(format!("flushing PROBE request: {e}"))
             })?;
-        let remaining_read = deadline.saturating_duration_since(Instant::now());
-        if remaining_read.is_zero() {
-            return Err(SidecarRpcClientError::Transport(
-                "CAFDSC03 PROBE response header timeout".into(),
-            ));
-        }
-        let (status, payload) = Self::read_response(&mut stream, Some(remaining_read)).await?;
+        let (status, payload) = Self::read_response_until(&mut stream, Some(deadline)).await?;
         if status != STATUS_OK {
             return Err(Self::decode_error(status, &payload));
         }
@@ -1887,9 +1885,13 @@ mod tests {
         raw.flush().await?;
         // Wait for server compute entry (with bounded timeout so regressions never hang)
         // before half-closing so the EOF cancel is deterministic!
-        tokio::time::timeout(Duration::from_secs(5), hold_entered.notified())
+        if tokio::time::timeout(Duration::from_secs(5), hold_entered.notified())
             .await
-            .expect("timed out waiting for mock compute entry");
+            .is_err()
+        {
+            hold.store(false, Ordering::Release);
+            panic!("timed out waiting for mock compute entry");
+        }
         raw.shutdown().await?;
         let (status, _) = SidecarRpcClient::read_response(&mut raw, Some(Duration::from_secs(5))).await?;
         assert_eq!(status, STATUS_CANCELLED);
@@ -2055,9 +2057,14 @@ mod tests {
                     )
                     .await
             });
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            if tokio::time::timeout(Duration::from_secs(5), entered.notified())
                 .await
-                .expect("timed out waiting for encode entry");
+                .is_err()
+            {
+                release.store(true, Ordering::Release);
+                req.abort();
+                panic!("timed out waiting for encode entry");
+            }
             // Drop client while inside AuT encode!
             req.abort();
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2098,9 +2105,14 @@ mod tests {
                     )
                     .await
             });
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            if tokio::time::timeout(Duration::from_secs(5), entered.notified())
                 .await
-                .expect("timed out waiting for prefill entry");
+                .is_err()
+            {
+                release.store(true, Ordering::Release);
+                req.abort();
+                panic!("timed out waiting for prefill entry");
+            }
             req.abort();
             tokio::time::sleep(Duration::from_millis(20)).await;
             release.store(true, Ordering::Release);
@@ -2140,9 +2152,14 @@ mod tests {
                     )
                     .await
             });
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            if tokio::time::timeout(Duration::from_secs(5), entered.notified())
                 .await
-                .expect("timed out waiting for decode step entry");
+                .is_err()
+            {
+                release.store(true, Ordering::Release);
+                req.abort();
+                panic!("timed out waiting for decode step entry");
+            }
             req.abort();
             tokio::time::sleep(Duration::from_millis(20)).await;
             release.store(true, Ordering::Release);
@@ -2412,6 +2429,54 @@ mod tests {
         raw.write_all(&hdr).await?;
         let mut trailing = Vec::new();
         assert_eq!(raw.read_to_end(&mut trailing).await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_with_timeout_enforces_single_deadline_across_header_and_body() -> Result<()> {
+        let (secret, plan_hash, _plan_hex) = test_secret_and_hash();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let slow_addr = listener.local_addr()?;
+
+        // Mock server answers auth immediately, sleeps 140 ms (under the 220 ms total budget),
+        // writes the 6-byte response header on time, then stalls another 160 ms before the body.
+        // Under a single absolute deadline (220 ms), header + body MUST time out at ~220 ms
+        // rather than getting a fresh 220 ms timer for the body (~300+ ms)!
+        let mock_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut greeting = [0u8; SERVER_GREETING_LEN];
+                greeting[0..8].copy_from_slice(SIDECAR_RPC_MAGIC);
+                let _ = sock.write_all(&greeting).await;
+                let mut client_hdr = [0u8; CLIENT_HEADER_LEN];
+                if sock.read_exact(&mut client_hdr).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(140)).await;
+                    let mut resp_hdr = [0u8; RESPONSE_HEADER_LEN];
+                    resp_hdr[0..2].copy_from_slice(&STATUS_OK.to_le_bytes());
+                    resp_hdr[2..6].copy_from_slice(&64u32.to_le_bytes());
+                    let _ = sock.write_all(&resp_hdr).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    let _ = sock.write_all(&[b'x'; 64]).await;
+                }
+            }
+        });
+
+        let client = SidecarRpcClient::new(slow_addr, secret, plan_hash);
+        let started = Instant::now();
+        let err = client
+            .probe_with_timeout(Duration::from_millis(220))
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, SidecarRpcClientError::Transport(ref m) if m.contains("response body timeout")),
+            "expected response body timeout under shared deadline, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(320),
+            "expected single shared 220 ms deadline (not two separate timers), elapsed={elapsed:?}"
+        );
+        let _ = mock_server.await;
         Ok(())
     }
 }

@@ -2972,6 +2972,28 @@ release_sidecar_auth_dir_for_local_container() {
   fi
 }
 
+release_rm_local_container_and_auth() {
+  local container="$1" sidecar_auth_dir=""
+  sidecar_auth_dir="$(release_sidecar_auth_dir_for_local_container "$container")"
+  docker rm -f "$container" >/dev/null 2>&1 || return $?
+  if [[ -n "$sidecar_auth_dir" ]]; then
+    rm -rf -- "$sidecar_auth_dir" 2>/dev/null || true
+  fi
+}
+
+release_rm_remote_container_and_auth() {
+  local host="$1" container="$2"
+  release_ssh "$host" bash -s -- "$container" <<'REMOTE'
+set -euo pipefail
+container="$1"
+sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$container" 2>/dev/null || true)"
+docker rm -f "$container" >/dev/null 2>&1 || exit $?
+if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
+  rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
+fi
+REMOTE
+}
+
 release_stop_local_container() {
   local container="$1"
   if ! docker container inspect "$container" >/dev/null 2>&1; then
@@ -3010,7 +3032,7 @@ release_stop_local_container() {
   else
     echo "  coordinator: removing stopped $container"
   fi
-  docker rm -f "$container" >/dev/null
+  docker rm -f "$container" >/dev/null || return $?
   if [[ -n "$sidecar_auth_dir" ]]; then
     rm -rf -- "$sidecar_auth_dir" 2>/dev/null || true
   fi
@@ -3208,7 +3230,7 @@ for container in "$release_c" "$legacy_c"; do
   else
     echo "  $host: removing stopped $container"
   fi
-  docker rm -f "$container" >/dev/null
+  docker rm -f "$container" >/dev/null || exit $?
   if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
     rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
   fi
@@ -3251,7 +3273,7 @@ for container in $ids; do
   else
     echo "  $host: removing stopped $container"
   fi
-  docker rm -f "$container" >/dev/null
+  docker rm -f "$container" >/dev/null || exit $?
   if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
     rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
   fi
@@ -3317,7 +3339,7 @@ for c in $ids; do
   [[ "$tseq" != "<no value>" ]] || tseq=""
   if [[ -n "$my_ticket" && "$tseq" == "$my_ticket" ]]; then
     sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$c" 2>/dev/null || true)"
-    docker rm -f "$c" >/dev/null
+    docker rm -f "$c" >/dev/null || exit $?
     if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
       rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
     fi
@@ -3334,7 +3356,7 @@ set -euo pipefail
 ids="$(docker ps -a --format '{{.Names}}' --filter 'name=^cuteafd-spark-expert-.+-[0-9]+$' 2>/dev/null | grep -vE '^cuteafd-spark-expert-wip($|-)' || true)"
 for c in $ids; do
   sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$c" 2>/dev/null || true)"
-  docker rm -f "$c" >/dev/null
+  docker rm -f "$c" >/dev/null || exit $?
   if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
     rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
   fi
@@ -3362,7 +3384,7 @@ for c in $ids; do
     echo "  $host: skipping PeerSwarm-leased container $c ($desc)"
   else
     sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$c" 2>/dev/null || true)"
-    docker rm -f "$c" >/dev/null
+    docker rm -f "$c" >/dev/null || exit $?
     if [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
       rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
     fi

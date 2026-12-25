@@ -281,6 +281,16 @@ def evaluate_standalone_sm121(
     )
 
 
+def _valid_compute_window(win: tuple[float, float] | None) -> bool:
+    return (
+        win is not None
+        and len(win) == 2
+        and math.isfinite(win[0])
+        and math.isfinite(win[1])
+        and win[1] > win[0]
+    )
+
+
 def evaluate_contention_arms(
     baseline: ArmMetrics,
     loaded_idle: ArmMetrics,
@@ -319,11 +329,7 @@ def evaluate_contention_arms(
             f"live_300s arm had failed ASR request(s) "
             f"(503={live_300s.asr_requests_503}, failed={live_300s.asr_requests_failed})"
         )
-    if (
-        live_300s.asr_compute_window_ms is None
-        or len(live_300s.asr_compute_window_ms) != 2
-        or live_300s.asr_compute_window_ms[1] <= live_300s.asr_compute_window_ms[0]
-    ):
+    if not _valid_compute_window(live_300s.asr_compute_window_ms):
         failures.append(
             "live_300s arm missing valid server-side Spark ASR compute window timestamps"
         )
@@ -453,15 +459,25 @@ def parse_sse_decode_steps(
             return [], 0, False, f"unexpected non-object SSE payload: {type(chunk).__name__}"
         if chunk.get("error") is not None:
             return [], 0, False, f"in-stream SSE error payload: {chunk['error']}"
-        choices = chunk.get("choices") or []
+        raw_choices = chunk.get("choices")
+        if raw_choices is None:
+            choices: list[Any] = []
+        elif isinstance(raw_choices, list):
+            choices = raw_choices
+        else:
+            return [], 0, False, f"malformed SSE choices field: {type(raw_choices).__name__}"
         has_token_delta = False
         for choice in choices:
             if not isinstance(choice, dict):
-                continue
+                return [], 0, False, f"malformed SSE choice entry: {type(choice).__name__}"
             if choice.get("error") is not None or choice.get("finish_reason") == "error":
                 return [], 0, False, f"in-stream SSE choice error: {choice}"
-            delta = choice.get("delta") or {}
-            if delta.get("content") or delta.get("reasoning_content"):
+            raw_delta = choice.get("delta")
+            if raw_delta is None:
+                continue
+            if not isinstance(raw_delta, dict):
+                return [], 0, False, f"malformed SSE delta field: {type(raw_delta).__name__}"
+            if raw_delta.get("content") or raw_delta.get("reasoning_content"):
                 has_token_delta = True
                 break
         if not has_token_delta:
@@ -488,13 +504,13 @@ def select_overlap_step_latencies(
     by returning `[]`."""
     if overlap_window is None:
         return [] if require_window else [ms for _, _, ms in step_samples]
-    win_start, win_end = overlap_window
-    if win_end <= win_start:
+    if not _valid_compute_window(overlap_window):
         return []
+    win_start, win_end = overlap_window
     return [
         ms
         for start_ms, end_ms, ms in step_samples
-        if win_start <= start_ms and end_ms <= win_end
+        if win_start < start_ms and end_ms < win_end
     ]
 
 
@@ -716,8 +732,7 @@ def arm_succeeded(arm_name: str, metrics: ArmMetrics) -> bool:
             metrics.asr_requests_ok >= 1
             and metrics.asr_requests_503 == 0
             and metrics.asr_requests_failed == 0
-            and metrics.asr_compute_window_ms is not None
-            and metrics.asr_compute_window_ms[1] > metrics.asr_compute_window_ms[0]
+            and _valid_compute_window(metrics.asr_compute_window_ms)
             and metrics.overlap_step_count >= 1
         )
     return True
@@ -807,15 +822,29 @@ def run_self_test() -> int:
     # p99 over the confirmed overlap window catches the exact 45 ms stall and ignores the
     # 250 ms TTFT, the pre-overlap 80 ms spike, AND both straddling 90 ms / 95 ms boundary steps!
     assert abs(compute_p99(overlap_ms) - 45.0) < 1e-6, compute_p99(overlap_ms)
+    # Exact boundary equality on EITHER end MUST BE EXCLUDED (strict interior only)!
+    boundary_steps = [
+        (asr_compute_start, asr_compute_start + 50.0, 50.0),  # touches left boundary
+        (asr_compute_end - 60.0, asr_compute_end, 60.0),      # touches right boundary
+        (asr_compute_start, asr_compute_end, 70.0),           # touches both boundaries
+        (asr_compute_start + 1.0, asr_compute_end - 1.0, 15.0),  # strictly interior
+    ]
+    assert select_overlap_step_latencies(
+        boundary_steps, (asr_compute_start, asr_compute_end), require_window=True
+    ) == [15.0]
     # Missing server compute window with require_window=True MUST fail closed with []!
     assert select_overlap_step_latencies(parsed_steps, None, require_window=True) == []
+    assert select_overlap_step_latencies(
+        boundary_steps, (float("nan"), asr_compute_end), require_window=True
+    ) == []
     assert _parse_server_compute_window_headers({}) is None
     assert _parse_server_compute_window_headers({
         "X-Cuteafd-Asr-Compute-Start-Ms": "1700000001000",
         "X-Cuteafd-Asr-Compute-End-Ms": "1700000002500",
     }) == (1700000001000.0, 1700000002500.0)
 
-    # 3b. Truncated SSE stream (missing `data: [DONE]`) and in-stream `"error"` MUST FAIL CLOSED!
+    # 3b. Truncated SSE stream (missing `data: [DONE]`), in-stream `"error"`, AND malformed
+    #     nested JSON frames (`choices: 1`, `delta: "text"`) MUST FAIL CLOSED without crashing!
     truncated_steps, _, trunc_ok, trunc_err = parse_sse_decode_steps(sse_lines[:-1])
     assert not trunc_ok and truncated_steps == [] and trunc_err and "[DONE]" in trunc_err
     errored_lines = sse_lines[:-1] + [
@@ -824,6 +853,16 @@ def run_self_test() -> int:
     ]
     err_steps, _, err_ok, err_msg = parse_sse_decode_steps(errored_lines)
     assert not err_ok and err_steps == [] and err_msg and "kv_exhausted" in err_msg
+    bad_choices_steps, _, bad_choices_ok, bad_choices_msg = parse_sse_decode_steps([
+        (cur_epoch, cur_mono, 'data: {"choices": 1}'),
+        (cur_epoch + 10.0, cur_mono + 0.010, "data: [DONE]"),
+    ])
+    assert not bad_choices_ok and bad_choices_steps == [] and bad_choices_msg and "choices" in bad_choices_msg
+    bad_delta_steps, _, bad_delta_ok, bad_delta_msg = parse_sse_decode_steps([
+        (cur_epoch, cur_mono, 'data: {"choices": [{"delta": "text"}]}'),
+        (cur_epoch + 10.0, cur_mono + 0.010, "data: [DONE]"),
+    ])
+    assert not bad_delta_ok and bad_delta_steps == [] and bad_delta_msg and "delta" in bad_delta_msg
 
     # 4. 3-arm unthrottled contention evaluation using exact emitted CLI arm names (`baseline`,
     #    `loaded_idle`, `live_300s`), 0 B RTX KV delta, separate wire/drain, and fault isolation.
@@ -950,6 +989,33 @@ def run_self_test() -> int:
         assert dup_report["verdict"] == "FAIL"
         assert any("slot 'baseline' received mismatched arm 'live_300s'" in f for f in dup_report["failures"])
         assert any("slot 'loaded_idle' received mismatched arm 'live_300s'" in f for f in dup_report["failures"])
+
+        # Non-finite JSON compute windows (NaN / Infinity) MUST FAIL CLOSED in `--mode qualify`!
+        for bad_name, bad_win_json in [
+            ("nan", "[NaN, 1700000001000.0]"),
+            ("inf", "[1700000000000.0, Infinity]"),
+        ]:
+            p_bad_win = td_path / f"live_{bad_name}.json"
+            p_bad_out = td_path / f"qualify_{bad_name}_out.json"
+            live_payload = json.dumps({"mode": "contention_arm", "metrics": asdict(live_300s)})
+            live_payload = live_payload.replace(
+                json.dumps(list(live_300s.asr_compute_window_ms)),
+                bad_win_json,
+            )
+            p_bad_win.write_text(live_payload)
+            rc_bad_win = main([
+                "--mode", "qualify",
+                "--baseline-json", str(p_base),
+                "--loaded-idle-json", str(p_idle),
+                "--live-300s-json", str(p_bad_win),
+                "--cancel-json", str(p_cancel),
+                "--fault-json", str(p_fault),
+                "--output-json", str(p_bad_out),
+            ], quiet=True)
+            assert rc_bad_win == 1, f"expected non-finite compute window ({bad_name}) to fail"
+            bad_win_rep = json.loads(p_bad_out.read_text())
+            assert bad_win_rep["verdict"] == "FAIL"
+            assert any("compute window" in f for f in bad_win_rep["failures"])
 
     # 7. Short WAV synthesis sanity check (1.0 s -> 16,000 samples * 2 B + 44 B header).
     wav_1s = synthesize_wav_bytes(duration_s=1.0, sample_rate=16_000)

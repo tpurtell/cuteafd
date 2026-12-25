@@ -4708,7 +4708,7 @@ audio_encoder_hash=""
       if [[ -n "$_c_lease" ]]; then
         release_die "$coordinator_name is owned by a PeerSwarm lease ($_c_lease); use a distinct INSTANCE or stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)"
       fi
-      docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
+      release_rm_local_container_and_auth "$coordinator_name" || true
     fi
     for ((rank = 0; rank < ranks; rank++)); do
       host="$(get "SPARK_${rank}_HOST")"
@@ -5182,7 +5182,7 @@ if [[ "$restart" == 1 ]]; then
       echo "  coordinator: skipping PeerSwarm-leased container $coordinator_name ($_c_lease)"
       release_die "$coordinator_name is owned by a PeerSwarm lease ($_c_lease); use a distinct INSTANCE or stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)"
     fi
-    docker rm -f "$coordinator_name" >/dev/null 2>&1 || true
+    release_rm_local_container_and_auth "$coordinator_name" || true
   fi
   if [[ -z "${restart_stopped:-}" && -n "$previous_csv" ]] && { ((!RELEASE_MANAGED_LEASE)) || ((${#RELEASE_LEASE_SPARKS[@]} > 0)); }; then
     IFS=, read -r -a previous_peers <<<"$previous_csv"
@@ -5192,7 +5192,7 @@ if [[ "$restart" == 1 ]]; then
       for peer in "${previous_peers[@]}"; do
         old_port="${peer##*:}"
         if [[ "${peer%:*}" == "$lane" && "$old_port" =~ ^[0-9]+$ ]]; then
-          ssh "$host" "docker rm -f cuteafd-spark-expert-$host-$old_port >/dev/null 2>&1 || true"
+          release_stop_remote_containers "$host" "cuteafd-spark-expert-$host-$old_port" "cuteafd-phase0-tcp-expertd-$host-$old_port" || true
         fi
       done
     done
@@ -5209,7 +5209,10 @@ for c in $ids; do
   tseq="$(docker inspect -f '{{index .Config.Labels "io.peerswarm.ticket_seq"}}' "$c" 2>/dev/null || true)"
   [[ "$tseq" != "<no value>" ]] || tseq=""
   if [[ -n "$my_ticket" && "$tseq" == "$my_ticket" ]]; then
-    docker rm -f "$c" >/dev/null 2>&1 || true
+    sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$c" 2>/dev/null || true)"
+    if docker rm -f "$c" >/dev/null 2>&1 && [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
+      rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
+    fi
   else
     echo "  $host: skipping shared-seed container $c (ticket=${tseq:-none})"
   fi
@@ -5224,7 +5227,7 @@ REMOTE
         host="$(get "SPARK_${rank}_HOST")"
         if release_host_allowed_by_lease "$host"; then
           if release_is_lan_seed "$host"; then
-            ssh "$host" "docker rm -f cuteafd-spark-expert-$host-$port >/dev/null 2>&1 || true"
+            release_rm_remote_container_and_auth "$host" "cuteafd-spark-expert-$host-$port" || true
           else
             release_stop_remote_leased_workers "$host" "${instance:-default}"
           fi
@@ -5254,7 +5257,10 @@ for c in $ids; do
     desc="$(printf '%s' "${tseq:+ticket=$tseq}" "${cgpus:+ gpus=$cgpus}" "${cspark:+ spark=$cspark}" | sed 's/^ //; s/ /,/g')"
     echo "  $host: skipping PeerSwarm-leased container $c ($desc)"
   else
-    docker rm -f "$c" >/dev/null 2>&1 || true
+    sidecar_auth_src="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/cuteafd/sidecar/auth.key"}}{{.Source}}{{end}}{{end}}' "$c" 2>/dev/null || true)"
+    if docker rm -f "$c" >/dev/null 2>&1 && [[ "$sidecar_auth_src" =~ ^(/tmp/cuteafd-sidecar-auth-[0-9a-f]{32})/auth\.key$ ]]; then
+      rm -rf -- "${BASH_REMATCH[1]}" 2>/dev/null || true
+    fi
   fi
 done
 REMOTE
@@ -5263,7 +5269,12 @@ REMOTE
           m=\$(docker inspect -f '{{index .Config.Labels \"io.peerswarm.ticket_seq\"}}|{{index .Config.Labels \"io.peerswarm.gpu_devices\"}}|{{index .Config.Labels \"io.peerswarm.spark_host\"}}' \"\$c\" 2>/dev/null || true); \
           case \"\$m\" in *'|'*'|'*) IFS='|' read -r t g s <<<\"\$m\"; [ \"\$t\" != '<no value>' ] || t=''; [ \"\$g\" != '<no value>' ] || g=''; [ \"\$s\" != '<no value>' ] || s=''; \
           if [ -n \"\$t\$g\$s\" ]; then echo \"  $host: refusing to stop PeerSwarm-leased container \$c (ticket=\${t:-none},gpus=\${g:-none},spark=\${s:-none}) from an unmanaged shell; stop it under its lease (or if the ticket is gone, acquire a new lease on the same cards/Sparks and run stop.sh without INSTANCE)\" >&2; exit 1; fi ;; esac; \
-          docker rm -f cuteafd-spark-expert-$host-$port >/dev/null 2>&1 || true" ||
+          a=\$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/run/cuteafd/sidecar/auth.key\"}}{{.Source}}{{end}}{{end}}' \"\$c\" 2>/dev/null || true); \
+          if docker rm -f cuteafd-spark-expert-$host-$port >/dev/null 2>&1; then \
+            case \"\$a\" in /tmp/cuteafd-sidecar-auth-*/auth.key) \
+              d=\"\${a%/auth.key}\"; b=\"\${d#/tmp/cuteafd-sidecar-auth-}\"; \
+              if [ \"\${#b}\" -eq 32 ] && [ -z \"\${b//[0-9a-f]/}\" ]; then rm -rf -- \"\$d\" 2>/dev/null || true; fi ;; esac; \
+          fi" ||
           release_die "$host: refused to remove PeerSwarm-leased container cuteafd-spark-expert-$host-$port from an unmanaged shell"
       fi
     done

@@ -849,6 +849,81 @@ def test_sidecar_asr_remote_auth_persists_for_container_lifetime_and_cleans_on_f
     assert stop_local.returncode == 0, stop_local.stderr
     assert not local_auth_file.parent.exists(), "release_stop_local_container did not delete local auth dir"
 
+    # 2b. R3 Finding #8: if `docker rm -f` FAILS (even when caller invokes under `||`,
+    #     which disables errexit!), `release_stop_local_container` MUST return nonzero AND
+    #     preserve the bind-mount auth directory for the still-existing container!
+    guarded_dir = tmp_path / "cuteafd-sidecar-auth.guarded"
+    guarded_dir.mkdir(mode=0o700)
+    guarded_file = guarded_dir / "auth.key"
+    guarded_file.write_text("1" * 64)
+    (fake_bin / "docker").write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ \"$1\" == container && \"$2\" == inspect ]]; then exit 0; fi\n"
+        "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then\n"
+        "  case \"$3\" in\n"
+        "    *'/run/cuteafd/sidecar/auth.key'*) printf '%s\\n' \"$FAKE_AUTH_SRC\" ;;\n"
+        "    *'State.Running'*) printf 'false\\n' ;;\n"
+        "    *) printf '' ;;\n"
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [[ \"$1\" == rm ]]; then exit 1; fi\n"
+        "exit 0\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+    stop_fail = subprocess.run(
+        [
+            "bash", "-lc",
+            f"set -euo pipefail; source {shlex.quote(str(COMMON))}; rc=0; "
+            "release_stop_local_container test-coord || rc=$?; echo \"RC=$rc\"",
+        ],
+        capture_output=True,
+        text=True,
+        env={**teardown_env, "FAKE_AUTH_SRC": str(guarded_file)},
+        timeout=30,
+    )
+    assert "RC=1" in stop_fail.stdout, stop_fail.stdout + stop_fail.stderr
+    assert guarded_file.is_file(), "failed docker rm -f deleted auth key of still-existing container!"
+
+    # Restore working stub docker for remote teardown test below.
+    (fake_bin / "docker").write_text(
+        "#!/usr/bin/env bash\n"
+        f"echo \"docker $*\" >> {shlex.quote(str(rm_log))}\n"
+        "if [[ \"$1\" == container && \"$2\" == inspect ]]; then exit 0; fi\n"
+        "if [[ \"$1\" == inspect && \"$2\" == -f ]]; then\n"
+        "  case \"$3\" in\n"
+        "    *'/run/cuteafd/sidecar/auth.key'*) printf '%s\\n' \"$FAKE_AUTH_SRC\" ;;\n"
+        "    *'State.Running'*) printf 'false\\n' ;;\n"
+        "    *) printf '' ;;\n"
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    (fake_bin / "docker").chmod(0o755)
+
+    # 2c. R3 Finding #7: unmanaged generic `--restart` routes coordinator & Spark worker
+    #     replacement through auth-aware teardown (inspecting `/run/cuteafd/sidecar/auth.key`)
+    #     instead of raw `docker rm -f`!
+    restart_res = _family_launch_result(
+        tmp_path / "auth-run-restart",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        cfg,
+        physical_gpus=(0,),
+        restart=True,
+        extra_env={"TMPDIR": str(auth_tmp1)},
+    )
+    assert restart_res.returncode == 0, restart_res.stderr
+    assert any(
+        "/run/cuteafd/sidecar/auth.key" in l and "cuteafd-coordinator" in l
+        for l in restart_res.stderr.splitlines()
+    ), f"unmanaged --restart did not inspect coordinator auth mount: {restart_res.stderr}"
+    assert any(
+        "/run/cuteafd/sidecar/auth.key" in l and "cuteafd-spark-expert-h0-9100" in l
+        for l in restart_res.stderr.splitlines()
+    ), f"unmanaged --restart did not clean remote Spark auth mount: {restart_res.stderr}"
+
     # Remote teardown cleans up `/tmp/cuteafd-sidecar-auth-<32hex>` when present!
     remote_dir_path = Path(fake_remote_dir)
     remote_dir_path.mkdir(mode=0o700, exist_ok=True)
