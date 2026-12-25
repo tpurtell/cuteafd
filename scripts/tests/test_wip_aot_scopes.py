@@ -617,10 +617,11 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monk
             monkeypatch.setenv(key, f"fq4;{code}")
             assert wip.config_scopes(card)[0] == family
     monkeypatch.delenv(key)
-    # Only this family may leave the head unrotated.
+    # The output rotation exception is specific to supported heads.
     for label, family, name in (
         ("core", "hy4_flash", "model.layers.0.self_attn.linear_gate.weight"),
         ("expert", "hy4_flash", "model.layers.1.mlp.experts.0.down_proj.weight"),
+        ("glmf-core", "glm5_flash", "model.language_model.layers.0.self_attn.q_proj.weight"),
         ("other-family", "qwen4_moe", "lm_head.weight"),
     ):
         snap = _write_fitq2_snapshot(tmp_path / f"unrotated-{label}", family=family, routed_codes=("fq2",))
@@ -848,6 +849,30 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
         for bad_tp in bad_worlds:
             with pytest.raises(ValueError, match="even H128 world"):
                 wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(bad_tp)})
+
+
+def test_fitq2_glmf_decoded_head_preserves_routed_scopes(tmp_path: Path) -> None:
+    wip = _load_module("wip_aot_scopes_glmf_head", SCRIPT)
+    snap = _write_fitq2_snapshot(
+        tmp_path, family="glm5_flash", routed_codes=("fq3", "fq3p5", "fq4", "fq4p5"),
+        glmf_draft_codes=("fq4",),
+    )
+    card = {"MODEL_ID": str(snap), "RTX_GPUS": "2", "SPARK_COUNT": "0"}
+    expected = wip.config_scopes(card)
+    path = snap / "fitq_manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    name = manifest["meta"]["names"]["head"]
+    head = _fitq2_packed_record(name, "fq6", [154880, 4096], -1, "head", "HEAD.in.lm_head")
+    manifest["tensors"][name] = head
+    head["rot_out"] = 1
+    del head["parts"]["out_signs"]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert wip.config_scopes(card) == expected
+
+    head["rot_out"] = 128
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="out_signs"):
+        wip.config_scopes(card)
 
 
 def test_fitq2_glmf_nextn_is_an_independent_rtx_bank(tmp_path: Path) -> None:
