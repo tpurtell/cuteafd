@@ -931,8 +931,6 @@ def main() -> int:
         _, st0 = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=args.api_key)
         wake_ms: list[float] = []
         lfm3_parity_failures = 0
-        recaptures_before = None
-        vram_after_wake1: int | None = None
         gpu_index = parse_config_gpu_index(args.config)
         def _sum_captures(cache_list: Any) -> int:
             total = 0
@@ -940,8 +938,33 @@ def main() -> int:
                 for c in (entry.get("cycles") or {}).values():
                     total += int(c.get("captures") or 0)
             return total
+        def _sum_evictions(cache_list: Any) -> int:
+            total = 0
+            for entry in (cache_list or []):
+                for c in (entry.get("cycles") or {}).values():
+                    total += int(c.get("evictions") or 0)
+            return total
 
-        for cycle in range(args.cycles):
+        # Warmup 5 full wake/evict cycles so both LFM3's lazy decode graphs and Qwen4's lazy
+        # DFlash2 adaptive draft-length shapes settle before snapshotting steady-state VRAM and
+        # graph-capture baselines for the 100 measured churn cycles.
+        warmup_cycles = 5 if args.cycles >= 10 else 1
+        for _ in range(warmup_cycles):
+            _ = query_completion(args.base_url, sched[1], api_key=args.api_key)
+            _ = query_completion(args.base_url, sched[0], api_key=args.api_key)
+            time.sleep(2.2)
+
+        _, st1 = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=args.api_key)
+        recaptures_before = {
+            "primary": st1.get("graph_cache"),
+            "sidecars": st1.get("sidecars"),
+        }
+        vram_after_wake1 = sample_gpu_vram_bytes(gpu_index)
+        counters_before = ((st1.get("elastic_vmm") or {}).get("counters") or {})
+        wakes_before = int(counters_before.get("wakes_total") or 0)
+        evicts_before = int(counters_before.get("evicts_total") or 0)
+
+        for _ in range(args.cycles):
             tr_sidecar = query_completion(args.base_url, sched[1], api_key=args.api_key)
             wake_ms.append(tr_sidecar.latency_ms)
             if lfm3_golden_baseline is not None and not compare_traces_bitwise(lfm3_golden_baseline, tr_sidecar).matched:
@@ -949,15 +972,6 @@ def main() -> int:
             # Primary step + wait for idle evict window to force real Cold->Waking->Resident->Cold cycles.
             _ = query_completion(args.base_url, sched[0], api_key=args.api_key)
             time.sleep(2.2)
-            if cycle == 0:
-                # Sample AFTER cycle 0 completes (both LFM3 wake #1 and Qwen4 first-request lazy
-                # decode graph capture finished, and post-evict Cold state matches vram_end).
-                _, st1 = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=args.api_key)
-                recaptures_before = {
-                    "primary": st1.get("graph_cache"),
-                    "sidecars": st1.get("sidecars"),
-                }
-                vram_after_wake1 = sample_gpu_vram_bytes(gpu_index)
         vram_end = sample_gpu_vram_bytes(gpu_index)
         vram_drift_bytes = (
             abs(vram_end - vram_after_wake1)
@@ -969,37 +983,46 @@ def main() -> int:
         counters_end = ((st_end.get("elastic_vmm") or {}).get("counters") or {})
         wakes_total = int(counters_end.get("wakes_total") or 0)
         evicts_total = int(counters_end.get("evicts_total") or 0)
-        if wakes_total < args.cycles:
-            churn_errs.append(f"expected >= {args.cycles} real cold wakes, observed wakes_total={wakes_total}")
-        if evicts_total < max(1, args.cycles - 1):
-            churn_errs.append(f"expected >= {max(1, args.cycles - 1)} real idle evicts, observed evicts_total={evicts_total}")
+        wakes_measured = wakes_total - wakes_before
+        evicts_measured = evicts_total - evicts_before
+        if wakes_measured < args.cycles:
+            churn_errs.append(f"expected >= {args.cycles} measured cold wakes, observed {wakes_measured} (total={wakes_total})")
+        if evicts_measured < max(1, args.cycles - 1):
+            churn_errs.append(f"expected >= {max(1, args.cycles - 1)} measured idle evicts, observed {evicts_measured} (total={evicts_total})")
         if vram_drift_bytes > MAX_VRAM_DRIFT_BYTES:
             churn_errs.append(f"VRAM drift {vram_drift_bytes} B exceeds {MAX_VRAM_DRIFT_BYTES} B cap")
         pri_cap_before = _sum_captures((recaptures_before or {}).get("primary"))
         pri_cap_end = _sum_captures(st_end.get("graph_cache"))
+        pri_evict_end = _sum_evictions(st_end.get("graph_cache"))
         sc_cap_before = _sum_captures((((recaptures_before or {}).get("sidecars") or {}).get("lfm3") or {}).get("graph_cache"))
         sc_cap_end = _sum_captures(((st_end.get("sidecars") or {}).get("lfm3") or {}).get("graph_cache"))
+        sc_evict_end = _sum_evictions(((st_end.get("sidecars") or {}).get("lfm3") or {}).get("graph_cache"))
         primary_recaptures = max(0, pri_cap_end - pri_cap_before)
         sidecar_recaptures = max(0, sc_cap_end - sc_cap_before)
-        if primary_recaptures != 0:
-            churn_errs.append(f"primary CUDA graph recaptures={primary_recaptures} (before={pri_cap_before}, end={pri_cap_end})")
-        if sidecar_recaptures != 0:
-            churn_errs.append(f"sidecar CUDA graph recaptures={sidecar_recaptures} (before={sc_cap_before}, end={sc_cap_end})")
+        if primary_recaptures != 0 or pri_evict_end != 0:
+            churn_errs.append(f"primary CUDA graph recaptures={primary_recaptures} evictions={pri_evict_end} (before={pri_cap_before}, end={pri_cap_end})")
+        if sidecar_recaptures != 0 or sc_evict_end != 0:
+            churn_errs.append(f"sidecar CUDA graph recaptures={sidecar_recaptures} evictions={sc_evict_end} (before={sc_cap_before}, end={sc_cap_end})")
         shutdown_s = stop_server(args.config, args.wip)
         ordered_w = sorted(wake_ms)
         report["phase2_churn"] = {
+            "warmup_cycles": warmup_cycles,
             "cycles": args.cycles,
             "wakes_total": wakes_total,
             "evicts_total": evicts_total,
-            "vram_after_wake1_bytes": vram_after_wake1,
+            "wakes_measured": wakes_measured,
+            "evicts_measured": evicts_measured,
+            "vram_after_warmup_bytes": vram_after_wake1,
             "vram_end_bytes": vram_end,
             "vram_drift_bytes": vram_drift_bytes,
-            "primary_captures_after_wake1": pri_cap_before,
+            "primary_captures_after_warmup": pri_cap_before,
             "primary_captures_end": pri_cap_end,
             "primary_recaptures": primary_recaptures,
-            "sidecar_captures_after_wake1": sc_cap_before,
+            "primary_graph_evictions": pri_evict_end,
+            "sidecar_captures_after_warmup": sc_cap_before,
             "sidecar_captures_end": sc_cap_end,
             "sidecar_recaptures": sidecar_recaptures,
+            "sidecar_graph_evictions": sc_evict_end,
             "wake_p50_ms": statistics.median(ordered_w) if ordered_w else 0.0,
             "wake_p95_ms": ordered_w[min(len(ordered_w) - 1, int(math.ceil(0.95 * len(ordered_w))) - 1)] if ordered_w else 0.0,
             "wake_p99_ms": ordered_w[min(len(ordered_w) - 1, int(math.ceil(0.99 * len(ordered_w))) - 1)] if ordered_w else 0.0,
@@ -1068,8 +1091,11 @@ def main() -> int:
             messages=[{"role": "user", "content": ("Warmup long calibration paragraph with distinct tokens. " * 260) + "Summarize."}],
             max_tokens=128, seed=102, top_logprobs=0,
         )
-        # Untimed warmup batch (warms primary Qwen4 lazy decode/verify graphs across short+long + resident LFM3 graphs).
+        # Untimed warmup batch (warms primary Qwen4 lazy decode/verify graphs across short+long,
+        # seeds p0_prefix_seed so prefix-cache hit rate is exercised identically in both arms,
+        # and warms resident LFM3 graphs).
         _ = query_completion(args.base_url, warm_short, api_key=args.api_key)
+        _ = query_completion(args.base_url, sched[0], api_key=args.api_key)
         _ = query_completion(args.base_url, sched[1], api_key=args.api_key)
         _ = query_completion(args.base_url, warm_long, api_key=args.api_key)
         _, st_ab0 = http_json(f"{args.base_url.rstrip('/')}/v1/stats", api_key=args.api_key)
