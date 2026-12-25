@@ -149,7 +149,7 @@ server can write its lists to files, and a script compares them with the referen
 ```bash
 CUTEAFD_DIAG_SELECTION_DUMP=/abs/empty/dir CUTEAFD_DIAG_SELECTION_DUMP_FROM=2048 ./run.sh --wip SLOT   # mount the folder
 scripts/bench/glm54_selection_compare.py mark /abs/empty/dir > MARK.json                                # before every request
-scripts/bench/glm54_selection_compare.py compare /abs/empty/dir REFERENCE.npz --inputs same --since MARK.json
+scripts/bench/glm54_selection_compare.py compare /abs/empty/dir REFERENCE.npz --inputs same --since MARK.json --tokens TOKENS.json
 ```
 
 [options.md](../options.md) says what the files hold. The variable is off by default, and then nothing is read back and
@@ -159,8 +159,17 @@ with drafts on. Send one request at a time, because the files don't say whose ro
 **Every request needs a mark of its own**, made while the server has nothing else to do. The files are only ever added to, and
 a row that was run again, as after a rejected draft, counts as it was run last; without a fresh mark that could be another
 request's row. After a hit in the prefix cache, or when a cancelled request is asked again, `--from` has to be the first
-position that the request has computed itself, if that is above 2,048. Ask for a few tokens more than the text has, because
-drafts of the very last step are not run again.
+position that the request has computed itself, if that is above 2,048.
+
+**A list is only compared with a reference for the same input.** Rows without one are reported as not compared, neither right nor
+wrong, and the result is then incomplete (exit 2):
+
+- Drafts of the request's last step, because no later step shows which of them were accepted. Ask for a few tokens more than the
+  text has, and there are none. In every other step the next one shows it: accepted drafts are compared, and rejected ones
+  count as they were run again. `CUTEAFD_DIAG_SELECTION_DUMP_FROM` also cuts inside of a step, so if a request's last step is a decode step
+  that begins right there, its first row may be a draft as well, and none of its rows is compared.
+- Rows from the first token on where the server's answer differs from the reference's text. `--tokens` is a JSON list of the request's
+  tokens, prompt and answer. The files don't hold them, so without it the script assumes the same text and says so.
 
 **Hard checks** need no reference, allow no difference and always decide:
 
@@ -219,8 +228,11 @@ is said of these three pairs, not of every token next to a cut: in FP64 the stor
 The first limits for this were a gap of about 1e-6, once absolute and once relative to the row's largest score. Both were too
 tight: the two tokens of layer 22 have scores of -143, where one FP32 step is already 1.5e-5.
 
-**Status, 2026-12-25:** tested on the CPU only, with the real engine on stand-in kernels: one card with `fp8` and `i4m` KV, two
-cards with `fp8`. No server has written its lists yet.
+**Status, 2026-12-25:** tested on the CPU with the real engine on stand-in kernels: one card with `fp8` and `i4m` KV, two cards with
+`fp8`. One server, two cards and four Sparks with the package of known tokens, has written the lists of a prompt of 3,177 tokens. In the
+three first-pass and prelude layers with weights they miss at most 0.085 over all rows and 0.193 in one row, and in the prompt every list of the second
+pass is the first pass's. The run then stopped in its first decode step, because the dump took the rows of the other card's window pages, which are
+empty on purpose, for a mistake. That is fixed. The second pass in decode on two cards and a request from the prefix cache have not been seen on a server yet.
 
 ## What has run on hardware
 

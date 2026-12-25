@@ -78,6 +78,8 @@ pub struct Slots {
     pub width: usize,
     /// Pages from this one on belong to the window.
     pub first_window: usize,
+    /// Rows of the window that a row of the second pass reads, itself included.
+    pub window: usize,
     /// Two GPUs hold every other page each, and the list of a row is what both read together. Otherwise every GPU reads all of it.
     pub shared: bool,
 }
@@ -100,6 +102,12 @@ pub fn rows(tables: &[StepTables], read: &[Read], slots: Slots, second: bool, wa
                 let sorted = |ids: &[i32]| { let mut ids = ids.to_vec(); ids.sort_unstable(); ids };
                 ensure!(sorted(&ids) == sorted(&other), "GPU 0 and GPU {gpu} have selected different tokens for position {position}");
             }
+            if slots.shared && second {
+                let mut window = ids.iter().filter(|&&id| id % 2 == 1).map(|&id| id as u64 / 2).collect::<Vec<_>>();
+                window.sort_unstable();
+                let wanted = (position + 1).saturating_sub(slots.window as u64)..=position;
+                ensure!(window.iter().copied().eq(wanted.clone()), "the GPUs together read {} rows of the window of position {position}, not each of {wanted:?} once", window.len());
+            }
             out.push(Row { position, frontier: i32::try_from(position + 1)?, ids });
         }
     }
@@ -112,10 +120,19 @@ fn tokens(tables: &StepTables, shape: &Shape, row: usize, read: &Read, slots: Sl
     let length = usize::try_from(read.lengths[row]).ok().filter(|&length| length <= slots.width)
         .with_context(|| format!("a list of {} entries in a row of {}", read.lengths[row], slots.width))?;
     let list = &read.indices[row * slots.width..][..length];
-    ensure!(list.iter().all(|&slot| slot >= 0), "an empty slot among the first {length}");
-    let (window, history): (Vec<i32>, Vec<i32>) = list.iter().partition(|&&slot| slot as usize / PAGE_ROWS >= slots.first_window);
-    ensure!(second || window.is_empty(), "{} rows of a window that this layer does not have", window.len());
     let own = |table: Table, entries| table_row(table, entries, row - shape.first);
+    // A list of the second pass ends with the rows of the window in order. One whose page is on the other GPU keeps its place and is empty.
+    let end = usize::try_from(tables.positions[row])? + 1;
+    let last = if second && part.is_some() { slots.window.min(end) } else { 0 };
+    let (chosen, recent) = list.split_at(length.checked_sub(last).with_context(|| format!("{length} entries, and {last} of them for the window"))?);
+    ensure!(chosen.iter().all(|&slot| slot >= 0), "an empty slot among the first {}", chosen.len());
+    for (token, &slot) in (end - last..end).zip(recent) {
+        let here = own(shape.window, &tables.window_table)[token / PAGE_ROWS % shape.window.width] >= 0;
+        ensure!(here || slot < 0, "slot {slot} for row {token} of the window, whose page is on the other GPU");
+        ensure!(!here || slot >= 0, "an empty slot for row {token} of the window, whose page is on this GPU");
+    }
+    let (window, history): (Vec<i32>, Vec<i32>) = list.iter().filter(|&&slot| slot >= 0).partition(|&&slot| slot as usize / PAGE_ROWS >= slots.first_window);
+    ensure!(second || window.is_empty(), "{} rows of a window that this layer does not have", window.len());
     // Behind the row's own pages the table of a decode step names the padding page.
     let pages = usize::try_from(tables.cache_lengths[row])?.div_ceil(PAGE_ROWS).min(shape.history.width);
     let history = logical_tokens(&history, &own(shape.history, &tables.page_table)[..pages], PAGE_ROWS)?.into_iter().map(|token| {

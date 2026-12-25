@@ -62,8 +62,9 @@ def steps(rows):
     return out
 
 
-def write(folder, files, numbered=steps):
+def write(folder, files, numbered=steps, kept=TOPK):
     folder.mkdir(exist_ok=True)
+    (folder / "manifest.jsonl").write_text(json.dumps({"from": kept}) + "\n")
     for layer, rows in files.items():
         second = layer in compare.SECOND
         width = TOPK + (WINDOW if second else 0)
@@ -189,6 +190,115 @@ def test_the_last_run_of_a_row_counts(case):
     assert any("more than one request" in fault for fault in compare.compare(dump, reference, allowed)[1])
     assert any("a mark of another folder" in fault for fault in compare.compare(dump, reference, allowed, since=dict.fromkeys(since, 10 ** 6))[1])
     assert "nothing was run since the mark" in compare.compare(dump, reference, allowed, since=compare.mark(dump))[1]
+
+
+def ended(files, wrong, last):
+    """The server stopped behind a step from ``last`` to the end of the text, whose drafts are not the text's tokens."""
+    return {layer: rows[:last + 1 - TOPK] + wrong[layer][last + 1 - TOPK:] for layer, rows in files.items()}
+
+
+@pytest.mark.parametrize("last", [192, 196, 199])
+def test_drafts_of_the_last_step_are_not_compared(case, capsys, last):
+    """The one that the first run on a server found: its drafts were held against the text's rows. They are neither wrong nor right."""
+    folder, reference, allowed, files = case
+    numbered = lambda rows: [min(position, last) - TOPK for position, _ in rows]
+    dump = write(folder / "dump", ended(files, lists(scores(2)), last), numbered)
+    lines, faults = compare.compare(dump, reference, allowed)
+    left = list(range(last + 1, TOKENS))
+    assert not faults and all(line["drafts"] == left and not line["other"] and line["rows"] == TOKENS - TOPK - len(left) for line in lines)
+    compare.report(lines, faults, allowed)
+    out = capsys.readouterr().out
+    assert ("NOT COMPARED" in out and "INCOMPLETE" in out and "EQUAL" not in out) if left else "EQUAL up to rounding" in out
+    # The hard checks take these rows as well.
+    for layer in (60, 61):
+        files[layer] = files[layer][:-1] + [(TOKENS - 1, np.sort(np.append(files[layer][-1][1][:-1], 2 * TOKENS + 1)))]
+    assert any("layer 60 (second pass): 1 rows name a token behind them" in fault for fault in compare.compare(write(folder / "dump", files, numbered), reference, allowed)[1])
+
+
+@pytest.mark.parametrize("parting", [150, 199, 200])
+def test_rows_behind_another_answer_are_not_compared(case, capsys, monkeypatch, parting):
+    """The server goes on with another token from ``parting`` on: its rows from there on have no reference, those before it have."""
+    folder, reference, allowed, files = case
+    wrong = lists(scores(2))
+    dump = write(folder / "dump", {layer: rows[:parting - TOPK] + wrong[layer][parting - TOPK:] for layer, rows in files.items()})
+    served = [*range(parting), *range(5000, 5100)]
+    lines, faults = compare.compare(dump, reference, allowed, served=served)
+    other = list(range(parting, TOKENS))
+    assert not faults and all(line["other"] == other and not line["drafts"] and line["rows"] == parting - TOPK for line in lines)
+    # Without the tokens they are held against the text, and one before the parting is judged either way.
+    assert bool(compare.compare(dump, reference, allowed)[1]) == bool(other)
+    late(files)
+    assert any("misses" in fault for fault in compare.compare(write(folder / "late", files), reference, allowed, served=served)[1])
+    (folder / "tokens.json").write_text(json.dumps(served))
+    monkeypatch.setattr(compare, "ROUNDING", allowed)
+    monkeypatch.setattr(sys, "argv", ["compare", "compare", str(dump), str(reference), "--inputs", "same", "--tokens", str(folder / "tokens.json")])
+    assert compare.main() == (2 if other else 0)
+    out = capsys.readouterr().out
+    assert ("NOT COMPARED" in out and "INCOMPLETE" in out and "EQUAL" not in out) if other else "EQUAL up to rounding" in out
+    # An answer that ends before the text does, and a request with another prompt: nothing to compare, which is no fault of the lists.
+    assert compare.compare(dump, reference, allowed, served=served[:parting])[0][0]["rows"] == parting - TOPK
+    lines, faults = compare.compare(dump, reference, allowed, served=[7] + served[1:])
+    assert not faults and all(line["rows"] == 0 and len(line["other"]) == TOKENS - TOPK and "matching" not in line for line in lines)
+    (folder / "tokens.json").write_text(json.dumps([7] + served[1:]))
+    assert compare.main() == 2 and "INCOMPLETE: no row was compared" in capsys.readouterr().out
+
+
+def test_accepted_drafts_are_compared_and_rejected_ones_are_not(case):
+    """Steps of four rows. The first draft of the step at 164 is accepted, so row 165 counts, and 166 and 167 as they are run again."""
+    folder, reference, allowed, files = case
+    wrong, at = lists(scores(2)), 164 - TOPK
+    number = lambda rows: [n if n < at else at + (n - at) // 4 if n < at + 4 else at + 1 + n - (at + 4) for n in range(len(rows))]
+    run = lambda accepted, rejected: {layer: rows[:at + 1] + accepted[layer][at + 1:at + 2] + rejected[layer][at + 2:at + 4] + rows[at + 2:] for layer, rows in files.items()}
+    good = compare.compare(write(folder / "good", run(files, wrong), number), reference, allowed)
+    assert not good[1] and all(line["rows"] == TOKENS - TOPK for line in good[0])
+    bad = compare.compare(write(folder / "bad", run(wrong, files), number), reference, allowed)[1]
+    assert bad and all("in one row" in fault or "over all rows" in fault for fault in bad)
+
+
+def test_settled_rows():
+    steps, positions = np.array([0] * 9 + [1] * 4 + [2] * 2 + [3] * 3), np.array([*range(9), *range(9, 13), 11, 12, 12, 13, 14])
+    assert compare.settled(steps, positions, 0).tolist() == [True] * 9 + [True, True, False, False] + [True, False] + [True, False, False]
+    # More rows than a decode step can have are a prompt's.
+    assert compare.settled(np.zeros(9, int), np.arange(9), 0).all() and compare.settled(np.zeros(8, int), np.arange(8), 0).sum() == 1
+    # A step that begins with the first row that is kept may have begun before it, unless it is a prompt's or nothing can be before it.
+    assert not compare.settled(np.zeros(3, int), np.arange(64, 67), 64).any() and compare.settled(np.zeros(3, int), np.arange(64, 67), 63).sum() == 1
+    assert compare.settled(np.zeros(9, int), np.arange(64, 73), 64).all()
+    # The step after it settles what comes before its own first row, whether it is clipped itself or not.
+    assert compare.settled(np.array([0, 0, 0, 1, 1]), np.array([64, 65, 66, 65, 66]), 64).tolist() == [True, False, False, True, False]
+    assert not compare.settled(np.array([0, 0, 1, 1]), np.array([64, 65, 64, 65]), 64).any()
+
+
+def test_a_step_that_the_dump_has_clipped(tmp_path):
+    """The one that codex found. The dump keeps rows from 64 on. A decode step over 63 and 64 leaves only the draft in the files."""
+    values = {layer: value[:1] for layer, value in scores(1).items()}
+    reference = tmp_path / "short.npz"
+    np.savez(reference, first=TOPK, tokens=np.arange(TOPK + 1), layers=np.array(KNOWN), **{f"scores{k}": values[k][:, :TOPK + 1] for k in KNOWN})
+    allowed, right = dict(all=0.147, row=0.390), {layer: rows[:1] for layer, rows in lists(scores(1)).items()}
+    # The lists of a rejected draft. At 64 there is one token to leave out, so another one is.
+    wrong = {layer: [(TOPK, np.setdiff1d(np.arange(TOPK + 1), [(np.setdiff1d(np.arange(TOPK + 1), right[layer][0][1]) + 7) % TOPK]))] for layer in right if layer not in compare.SECOND}
+    last = 2 * np.arange(TOPK + 1 - WINDOW, TOPK + 1) + 1
+    wrong |= {layer: [(TOPK, np.sort(np.concatenate([2 * wrong[source][0][1], last])))] for layer, source in compare.sources().items() if layer in compare.SECOND}
+    each = lambda rows: list(range(len(rows)))
+    # Nothing behind it: nobody knows whether the draft was accepted.
+    lines, faults = compare.compare(write(tmp_path / "alone", wrong, each), reference, allowed)
+    assert not faults and all(line["drafts"] == [TOPK] and line["rows"] == 0 for line in lines)
+    # Rejected and run again from the same position: that is still one request, and the last step may be clipped as well.
+    lines, faults = compare.compare(write(tmp_path / "again", {layer: wrong[layer] + right[layer] for layer in wrong}, each), reference, allowed)
+    assert not faults and all(line["drafts"] == [TOPK] for line in lines)
+
+
+def test_a_retry_at_the_first_row_that_is_kept(case):
+    """Steps over 62 to 65 and 63 to 66, of which the files have the rows from 64 on, then 64 and the rest of the text."""
+    folder, reference, allowed, files = case
+    wrong = lists(scores(2))
+    number = lambda rows: [0, 0, 1, 1, 1, *range(2, len(rows) - 3)]
+    drafts = {layer: wrong[layer][:2] + wrong[layer][:3] + rows for layer, rows in files.items()}
+    lines, faults = compare.compare(write(folder / "retry", drafts, number), reference, allowed)
+    assert not faults and all(line["rows"] == TOKENS - TOPK for line in lines)
+    # The same steps where nothing was clipped are another request, and so is a prompt that begins there again.
+    assert any("more than one request" in fault for fault in compare.compare(write(folder / "whole", drafts, number, kept=TOPK - 1), reference, allowed)[1])
+    prompt = {layer: rows[:2] + rows for layer, rows in files.items()}
+    assert any("more than one request" in fault for fault in compare.compare(write(folder / "prompt", prompt, lambda rows: [0, 0, *[1] * (len(rows) - 2)]), reference, allowed)[1])
 
 
 def test_limits_that_a_wrong_list_would_meet_are_refused(tmp_path):
