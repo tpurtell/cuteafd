@@ -1202,8 +1202,13 @@ fn validate_program_inventory_inner(cfg: &Qwen35Config, entries: &[serde_json::V
     Ok((scratch, norm.context("missing GDN precision")?))
 }
 
-/// Validate the separately exported M128 decode subset; not a linked serving
-/// inventory. Common/prefill/drafter programs and their scratch maxima remain
+/// M128 decode-only exports. BF16 projection shares the row-dynamic prefill program.
+pub fn wide_decode_ops(fp8: bool) -> impl Iterator<Item = &'static str> {
+    ["gdn_commit", "gdn", "full_gqa", "attn_o", "ffn"].into_iter()
+        .chain(fp8.then_some("attn_projection"))
+}
+
+/// Validate the M128 decode subset. Common/prefill/drafter programs and their scratch maxima remain
 /// independent inputs to eventual runtime admission. No shipping caller uses
 /// this preflight or the candidate recipe.
 pub fn validate_wide_decode_candidate(cfg: &Qwen35Config, entries: &[serde_json::Value],
@@ -1218,11 +1223,9 @@ pub fn validate_wide_decode_candidate(cfg: &Qwen35Config, entries: &[serde_json:
     ensure!(cfg.gdn.key_dim == 128 && cfg.gdn.value_dim == 128 && cfg.gdn.conv_kernel == 4,
         "dense Qwen exports require GDN128 and conv4");
     ensure!(kv.bms_layout().is_none(), "dense wide BMS is not implemented");
-    let mut ops = vec!["gdn_commit", "gdn", "full_gqa", "attn_o", "ffn"];
-    if fp8 { ops.push("attn_projection"); }
     let mut scratch = 0;
     let mut norm = None;
-    for op in ops {
+    for op in wide_decode_ops(fp8) {
         let name = native_program_name(prefix, op, width, kv, fp8);
         let mut matching = entries.iter().filter(|entry| entry["name"] == name);
         let entry = matching.next().with_context(|| format!("missing dense wide program {name}"))?;

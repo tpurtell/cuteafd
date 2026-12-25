@@ -3330,6 +3330,60 @@ def qwen4_head_split_programs(g, decode_rows: int, prefill_rows: int, max_contex
     return programs
 
 
+def qwen_dense_fp8_programs(g, rows, *, decode=None):
+    from b12x.integration.cuteafd import qwen_dense_fp8 as native
+
+    # Native inference treats rows > 64 as prefill unless explicitly overridden.
+    kwargs = {"max_rows": rows}
+    if decode is not None:
+        kwargs["decode"] = decode
+    for op, compile_fn in (
+        ("gdn", native.compile_qwen_dense_gdn_fp8_aot),
+        ("attn_projection", native.compile_qwen_dense_projection_fp8_aot),
+        ("attn_o", native.compile_qwen_dense_attn_o_fp8_aot),
+        ("ffn", native.compile_qwen_dense_ffn_fp8_aot),
+    ):
+        yield (f"{op}_fp8_m{rows}", op, {**kwargs, "fp8_weights": "only"},
+               functools.partial(compile_fn, g, **kwargs))
+
+
+def append_qwen_dense_wide_decode(work, geometries):
+    """M128 readers reuse each M64 reduction recipe and record format."""
+    from b12x.integration.cuteafd import QWEN35_9B, QWEN38_27B, qwen_dense
+    from export_b12x_p3d_k3 import INTEGER_FORMATS
+
+    import torch
+
+    compile_gqa = qwen_dense.compile_qwen_dense_full_gqa_aot
+    for family, g in (("qwen35", QWEN35_9B), ("qwen38", QWEN38_27B)):
+        if family not in geometries:
+            continue
+        # Official BF16 checkpoints. Projection, post, add and norm
+        # already have row-dynamic M4096 programs shared by both widths.
+        norm = torch.float32 if family == "qwen35" else torch.bfloat16
+        work.extend([
+            (family, "gdn_commit_m128", "gdn_commit", {"max_rows": 128, "replay_rows": 128},
+             lambda g=g: qwen_dense.compile_qwen_dense_gdn_commit_aot(g, replay_rows=128)),
+            (family, "gdn_m128", "gdn", {"max_rows": 128, "decode": True, "norm_dtype": str(norm)},
+             lambda g=g, norm=norm: qwen_dense.compile_qwen_dense_gdn_aot(
+                 g, max_rows=128, decode=True, norm_dtype=norm)),
+            (family, "attn_o_m128", "attn_o", {"max_rows": 128},
+             lambda g=g: qwen_dense.compile_qwen_dense_attn_o_aot(g, max_rows=128)),
+            (family, "ffn_m128", "ffn", {"max_rows": 128},
+             lambda g=g: qwen_dense.compile_qwen_dense_ffn_aot(g, max_rows=128)),
+        ])
+        for fmt in ("bf16", "fp8", *INTEGER_FORMATS):
+            stem = "full_gqa" + ("" if fmt == "bf16" else "_kv_" + fmt.replace(":", "_"))
+            narrow, = (params for prefix, suffix, _, params, _ in work
+                       if prefix == family and suffix == f"{stem}_m64")
+            for live in (False, True):
+                params = dict(narrow, max_rows=128, decode=True, live_rows=live)
+                suffix = f"{stem}_m128" + ("_live" if live else "")
+                work.append((family, suffix, "full_gqa", params, functools.partial(compile_gqa, g, **params)))
+    if "qwen38" in geometries:
+        work.extend(("qwen38", *item) for item in qwen_dense_fp8_programs(QWEN38_27B, 128, decode=True))
+
+
 def qwen_dense_programs(g, decode_rows: int, prefill_rows: int, max_context: int, *, norm_dtype):
     """Ordinary residual, native checkpoint projections and unrestricted full attention."""
     from b12x.integration.cuteafd import qwen_dense as dense
@@ -3360,15 +3414,7 @@ def qwen_dense_programs(g, decode_rows: int, prefill_rows: int, max_context: int
              lambda r=rows: dense.compile_qwen_dense_full_gqa_aot(g, max_rows=r, max_splits=1, kv_format="fp8")),
         ]
         if g.name == "qwen38_27b":
-            from b12x.integration.cuteafd import qwen_dense_fp8 as native
-            for op, compile_fn in [
-                ("gdn", native.compile_qwen_dense_gdn_fp8_aot),
-                ("attn_projection", native.compile_qwen_dense_projection_fp8_aot),
-                ("attn_o", native.compile_qwen_dense_attn_o_fp8_aot),
-                ("ffn", native.compile_qwen_dense_ffn_fp8_aot),
-            ]:
-                out.append((f"{op}_fp8_m{rows}", op, {"max_rows": rows, "fp8_weights": "only"},
-                            lambda r=rows, fn=compile_fn: fn(g, max_rows=r)))
+            out.extend(qwen_dense_fp8_programs(g, rows))
     return out
 
 
@@ -4690,6 +4736,11 @@ def build_worklist(args, props):
         if "glimmer" in dense_families:
             existing = {(family, suffix) for family, suffix, *_ in work}
             work += [item for item in glimmer_draft_bf16_work() if item[:2] not in existing]
+    # Append the decode bank after live discovery to preserve existing table indices.
+    # Custom row diagnostics retain their original row roles and stem names.
+    if ({"qwen35", "qwen38"}.intersection(geometries)
+            and (args.decode_rows, args.prefill_rows) == (64, 4096)):
+        append_qwen_dense_wide_decode(work, geometries)
     return manifest, work
 
 
