@@ -13,7 +13,7 @@ use crate::shared::experts::exl3::{
     execution::{Exl3Epilogue, Exl3Execution, Exl3InputFormat, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
     Exl3Weights,
 };
-use crate::shared::experts::{layer::{ExpertLayer, ExpertWeights}, rtx::ExpertInput};
+use crate::shared::experts::{layer::{ExpertLayer, ExpertWeights}, rtx::{exl3::short_prefill_index, ExpertInput}};
 use crate::shared::memory::{DeviceAllocation, Tag};
 
 /// Expert kernel scratch bound per launch capacity.
@@ -22,7 +22,7 @@ const EXPERT_SCRATCH: Tag = Tag::workspace("v4/local-experts/scratch");
 const EXPERT_OUTPUT: Tag = Tag::workspace("v4/local-experts/output");
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{
-    CuteafdDeviceBuffer, NativeLibrary, V41ExpertKernel, V41ExpertLaunchArgs, V41LocalExpertReducer,
+    expert_usage::UsagePhase, CuteafdDeviceBuffer, NativeLibrary, V41ExpertKernel, V41ExpertLaunchArgs, V41LocalExpertReducer,
     V41_EXPERT_POINTER_COUNT,
 };
 use cuteafd_loader_placement::{
@@ -608,7 +608,7 @@ impl<'a> LocalExperts<'a> {
         stream: *mut c_void,
     ) -> Result<()> {
         // SAFETY: this instance retains its private output through every queued reader.
-        unsafe { self.run_into(layer, rows, ExpertInput::Fp8K32(wire), ids, weights, shared, self.output.buffer.ptr, stream) }
+        unsafe { self.run_into(UsagePhase::Decode, layer, rows, ExpertInput::Fp8K32(wire), ids, weights, shared, self.output.buffer.ptr, stream) }
     }
 
     /// Runs layer `layer`'s experts for `rows` decode/verify rows, chunking Native MXFP4
@@ -648,6 +648,7 @@ impl<'a> LocalExperts<'a> {
             // `self.output` (sized for `max_rows >= rows`), ordered sequentially on `stream`.
             unsafe {
                 self.run_into(
+                    UsagePhase::Decode,
                     layer,
                     chunk,
                     ExpertInput::Fp8K32(wire.cast::<u8>().add(start * wire_row_bytes).cast()),
@@ -663,14 +664,14 @@ impl<'a> LocalExperts<'a> {
         Ok(())
     }
 
-    /// As `run`, reducing directly into the consumer's output instead of copying it later. `input` is the FP8 K32 wire
+    /// As `run` for a step of `phase`, reducing directly into the consumer's output instead of copying it later. `input` is the FP8 K32 wire
     /// rows.
     ///
     /// # Safety
     /// The `run` input contract applies; `out` holds `rows * hidden` BF16 elements,
     /// is disjoint from `shared`, and remains live through all queued consumers.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn run_into(&mut self, layer: LocalLayer, rows: usize, input: ExpertInput,
+    pub unsafe fn run_into(&mut self, phase: UsagePhase, layer: LocalLayer, rows: usize, input: ExpertInput,
         ids: *mut c_void, weights: *mut c_void, shared: *mut c_void, out: *mut c_void,
         stream: *mut c_void) -> Result<()> {
         let (backbone_ids, layers, stages, states, reduction_plan) = match &mut self.backend {
@@ -678,9 +679,11 @@ impl<'a> LocalExperts<'a> {
                 (ids, layers, stages, states, reduction_plan),
             Backend::Exl3 { executions, row_policy, programs, reduction_plan, stages, layers } => {
                 let index = exl3_index(layers, *stages, layer)?;
-                let required = programs.required_capacity(*row_policy, rows);
-                let selected = reduction_plan.execution_index(rows, required,
-                    executions.iter().map(|e| e.capacity()))?;
+                let capacities = executions.iter().map(|e| e.capacity());
+                let selected = match short_prefill_index(capacities.clone(), phase, rows, *programs) {
+                    Some(index) => index,
+                    None => reduction_plan.execution_index(rows, programs.required_capacity(*row_policy, rows), capacities)?,
+                };
                 let execution = &mut executions[selected];
                 let buffer = |ptr: *mut c_void, bytes: usize| CuteafdDeviceBuffer {
                     ptr, bytes, device_id: self.device, ..Default::default()

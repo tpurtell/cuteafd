@@ -46,6 +46,10 @@ explicit INT8 decode:
   slot-package routed INT8 decode waits on paired 2× RTX whole-step measurements).
 - `EXL3_DECODE=int8`: stacked dense-core INT8 + paired routed INT8 (with or without Sparks, paired
   trunk + active MTP, `DECODE_ROWS <= 64`, no `fq5` tiers).
+
+The experts always prefill at 16 bits, and beside INT8 decode (`rtx:int8` or `int8`) that includes a prompt's short last
+step, unless `PREFILL_ROWS` is 64.
+
 See [launch options](../options.md#nemochonk-nano) and
 [FITQ INT8 decode](../options.md#fitq-int8-decode).
 

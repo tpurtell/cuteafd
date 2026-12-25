@@ -1960,8 +1960,8 @@ Flash runs the same INT8 core programs at `k8-compact` and `k6-compact`; for it 
 measured.
 
 With INT8 prefill the wider programs differ among themselves as well: a prompt can get other bits in a step of up to 256
-rows than in one of 1,024. `EXL3_PREFILL=exact` removes both dependences, at lower prefill speed. Beside INT8 decode it
-does so on Qwen4 MoE, where short prefill steps then leave the INT8 decode programs; the exceptions are under
+rows than in one of 1,024. `EXL3_PREFILL=exact` removes both dependences, at lower prefill speed. Beside INT8 decode,
+short prefill steps then leave the INT8 decode programs; the exception is under
 [how a step picks its program](#fitq-int8-decode). `PREFILL_PACKING=exact` avoids the first case, because it keeps a
 short prompt out of a larger step: with FITQp K4 on 1 RTX, four prompts sent together then all got the same 64 tokens as
 alone, against none of four with the default. MCG, MUL1 and FP8 checkpoints don't have these two dependences. On Qwen4
@@ -2065,9 +2065,8 @@ the routed experts, as on Hy4-flash. GLM Flash FITQ 2.0 serving is still pending
   prefill keeps its own. The routed experts go by row count, as at 16 bits: steps of up to 64 rows run the INT8 decode
   exports, so the short last step of a prompt does too, and wider steps run the smallest prefill export that holds them
   (`m256` and up, also with `PREFILL_ROWS=128`). With 16-bit prefill (`EXL3_PREFILL=exact`, or `auto` where it resolves
-  to 16 bits) a short prefill step on Qwen4 MoE and Hy4-flash runs the 16-bit `m256` instead. With `PREFILL_ROWS=64` there is no
-  prefill export, and every prefill step runs the INT8 decode ones. NemoChonk picks by row count alone, so its short
-  prefill steps run the INT8 decode exports with 16-bit prefill too.
+  to 16 bits, as always on NemoChonk) a short prefill step runs the 16-bit `m256` instead. With `PREFILL_ROWS=64` there is no
+  prefill export, and every prefill step runs the INT8 decode ones.
 - **Stays at 16 bits:** the LM head and an external drafter.
 - **One launch for matrices with the same input:** on Qwen4 MoE, the shared expert's gate and up run together, and so
   do the attention's `q`, `k`, `v` and `index_qk`. On NemoChonk (`#1148`), every GDP layer's four ingress matrices

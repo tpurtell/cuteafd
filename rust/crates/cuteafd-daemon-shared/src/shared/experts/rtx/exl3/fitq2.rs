@@ -1065,6 +1065,51 @@ mod tests {
         Ok(())
     }
 
+    /// A step runs the programs of its phase. Only where decode is INT8 and prefill is not does the phase change what
+    /// the row count picks: short prefill steps then stay at 16 bits.
+    #[test]
+    fn a_familys_prefill_steps_run_at_the_precision_of_its_prefill() -> Result<()> {
+        use super::super::launch_index;
+        use cuteafd_ffi::expert_usage::UsagePhase;
+        for (launch, geom, prefill, decode) in [
+            ("GLM-5.4", ExpertGeometry::GLM5, Policy::Int8, Policy::Int8),
+            ("Hy4-flash", ExpertGeometry::HY4_FLASH, Policy::Int8, Policy::Int8),
+            ("Hy4-flash without INT8 prefill", ExpertGeometry::HY4_FLASH, Policy::Exact, Policy::Int8),
+            ("NemoChonk", ExpertGeometry::NEMOCHONK_NANO, Policy::Exact, Policy::Exact),
+            ("NemoChonk, EXL3_DECODE=int8", ExpertGeometry::NEMOCHONK_NANO, Policy::Exact, Policy::Int8),
+            ("GLM Flash", ExpertGeometry::GLM5_FLASH, Policy::Int8, Policy::Exact),
+            ("GLM Flash, EXL3_DECODE=int8", ExpertGeometry::GLM5_FLASH, Policy::Int8, Policy::Int8),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            write_rtx_package(tmp.path(), geom, 1, [FITQ_FQ2, FITQ_FQ3], ExpertTileOrder::InputMajor, [12, 0], "fp32", true)?;
+            fixture::write_rtx_decode(tmp.path())?;
+            let programs = RoutedPrograms { prefill, decode, c6_decode: false };
+            let ladder = Exl3RowPolicy::for_geometry(geom);
+            let capacities = programs.capacities(ladder, 1024)?;
+            let plan = Exl3ReductionPlan::new(&capacities.iter().map(|&c| tmp.path().join(programs.export(c))).collect::<Vec<_>>())?;
+            let export = |phase, rows| launch_index(capacities.iter().map(|&c| c as usize), Some(&plan), selection(programs),
+                Exl3Prefill::from(prefill), ladder, phase, rows).map(|index| programs.export(capacities[index]));
+            let wide = |capacity| format!("m{capacity}{}", if prefill == Policy::Int8 { "-a8" } else { "" });
+            for rows in 1..=1024 {
+                let by_rows = match (decode, rows) {
+                    (Policy::Int8, 1) => "m1-a8-decode".into(),
+                    (Policy::Int8, 2..=16) => "m16-a8-decode".into(),
+                    (Policy::Int8, 17..=64) => "m64-a8-decode".into(),
+                    (Policy::Exact, 1) => "m1".into(),
+                    (Policy::Exact, 2..=16) if ladder == Exl3RowPolicy::Nearest => "m16".into(),
+                    (Policy::Exact, 2..=80) => "m80".into(),
+                    (Policy::Exact, 81..=128) => "m128".into(),
+                    (_, ..=256) => wide(256),
+                    _ => wide(1024),
+                };
+                let short = decode == Policy::Int8 && prefill == Policy::Exact && rows <= 64;
+                assert_eq!(export(UsagePhase::Prefill, rows)?, if short { "m256".into() } else { by_rows.clone() }, "{launch}: {rows} rows");
+                assert_eq!(export(UsagePhase::Decode, rows)?, by_rows, "{launch}: {rows} rows");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn fitq2_rtx_workspace_validates_qwen4_nemochonk_glmf_and_rejects_mismatches() -> Result<()> {
         for (geom, tp, bits, order, with_a8) in [

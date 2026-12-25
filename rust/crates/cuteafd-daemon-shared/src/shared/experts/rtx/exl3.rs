@@ -246,10 +246,20 @@ fn select_group_rows_index(
 
 /// The execution of a prefill step whose row count alone would pick an INT8 decode program, where the launch prefills at
 /// 16 bits and the executor binds a prefill capacity ([`RoutedPrograms::short_prefill_capacity`]).
-fn short_prefill_index(mut capacities: impl Iterator<Item = usize>, phase: UsagePhase, rows: usize,
+pub(in crate::shared::experts) fn short_prefill_index(mut capacities: impl Iterator<Item = usize>, phase: UsagePhase, rows: usize,
     programs: RoutedPrograms) -> Option<usize> {
     let least = programs.short_prefill_capacity(rows).filter(|_| phase == UsagePhase::Prefill)?;
     capacities.position(|capacity| capacity >= least)
+}
+
+/// The execution of one launch of `rows` rows of a `phase` step on a lane that binds `capacities`.
+fn launch_index(capacities: impl Iterator<Item = usize> + Clone, plan: Option<&Exl3ReductionPlan>, selection: RtxSelectionPolicy,
+    prefill: Exl3Prefill, row_policy: Exl3RowPolicy, phase: UsagePhase, rows: usize) -> Result<usize> {
+    let programs = programs(selection, prefill);
+    if let Some(index) = short_prefill_index(capacities.clone(), phase, rows, programs) { return Ok(index); }
+    let required = programs.required_capacity(row_policy, rows);
+    selection.execution_index(rows, required, capacities.clone(),
+        || plan.context("missing canonical EXL3 plan")?.execution_index(rows, required, capacities))
 }
 
 fn selected_capacities(
@@ -1055,30 +1065,12 @@ impl<'a> Exl3Tp2<'a> {
     }
 
     fn execution_index(&self, phase: UsagePhase, rows: usize) -> Result<usize> {
-        let programs = programs(self.selection, self.prefill);
-        let required = programs.required_capacity(self.row_policy, rows);
         let executions = self
             .executions
             .as_ref()
             .context("uninitialized EXL3 rank")?;
-        if let Some(index) = short_prefill_index(executions.iter().map(|execution| execution.capacity()), phase, rows, programs) {
-            return Ok(index);
-        }
-        self.selection.execution_index(
-            rows,
-            required,
-            executions.iter().map(|execution| execution.capacity()),
-            || {
-                self.reduction_plan
-                    .as_ref()
-                    .context("missing canonical EXL3 plan")?
-                    .execution_index(
-                        rows,
-                        required,
-                        executions.iter().map(|execution| execution.capacity()),
-                    )
-            },
-        )
+        launch_index(executions.iter().map(|execution| execution.capacity()), self.reduction_plan.as_ref(),
+            self.selection, self.prefill, self.row_policy, phase, rows)
     }
 
     pub fn resident_bytes(&self) -> usize {

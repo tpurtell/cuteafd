@@ -1582,6 +1582,7 @@ impl<'a> NemoChonkExecution<'a> {
                     let out = unsafe {
                         self.experts.run_trunk_tp2_rank(
                             r,
+                            self.ranks[r].phase(decode).usage_phase(),
                             sublayer,
                             rows,
                             latent,
@@ -2019,6 +2020,7 @@ impl<'a> NemoChonkExecution<'a> {
                 unsafe {
                     let _ = experts.run_trunk_tp2_rank(
                         rank_idx,
+                        phase.usage_phase(),
                         sublayer,
                         rows,
                         cfg.moe.expert_latent_dim,
@@ -5173,6 +5175,10 @@ pub(super) mod tests {
         }
 
         // Prefill phase control: `run_gdp_body` in Prefill mode must NOT launch INT8 decode!
+        {
+            use cuteafd_ffi::expert_usage::UsagePhase::{Decode, Prefill};
+            assert_eq!([rank.decode.usage_phase(), rank.prefill.usage_phase()], [Decode, Prefill]);
+        }
         {
             let prefill_out = rank.units[0].rows("delta", 0, 32, d, 2)?;
             let prefill_ctx = StepCtx {

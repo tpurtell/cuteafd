@@ -923,7 +923,7 @@ impl<'a> RankRuntime<'a> {
     ) -> Result<()> {
         self.graphs.run(GraphKey::new(layer, rows, GraphSection::LocalExperts), &self.stream, || {
             self.section(None, || {
-                self.local_exl3(layer, gpus, rows, skip_routed)?;
+                self.local_exl3(layer, gpus, usage_phase, rows, skip_routed)?;
                 if record_usage {
                     self.record_expert_usage_local(usage, count_usage, skip_routed, false, layer, usage_phase, rows)?;
                 }
@@ -1689,7 +1689,7 @@ impl<'a> RankRuntime<'a> {
     /// Called inside the already-open router section. Cache hits submit no
     /// host expert work. Use the same retained header as the router.
     fn fused_exl3(&self, layer: usize, gpus: usize, batch: &ActiveBatch, skip: bool) -> Result<()> {
-        if !batch.bucketed { return self.local_exl3(layer, gpus, batch.rows, skip); }
+        if !batch.bucketed { return self.local_exl3(layer, gpus, batch.usage_phase, batch.rows, skip); }
         ensure!(!skip, "Hy4 live experts cannot run with --skip-routed-experts");
         let header = self.live.step_header().context("missing Hy4 expert header")?;
         let (rows, bucket, stream) = (batch.rows, batch.graph_rows, self.stream.raw);
@@ -1709,13 +1709,14 @@ impl<'a> RankRuntime<'a> {
         Ok(())
     }
 
-    fn local_exl3(&self, layer: usize, gpus: usize, rows: usize, skip_routed_experts: bool) -> Result<()> {
+    fn local_exl3(&self, layer: usize, gpus: usize, phase: UsagePhase, rows: usize, skip_routed_experts: bool) -> Result<()> {
         // SAFETY: all buffers live through stream drain.
         unsafe {
             if !skip_routed_experts {
                 let mut guard = self.onboarded_experts.borrow_mut();
                 if let Some(experts) = guard.as_mut() {
-                    experts.enqueue(
+                    experts.enqueue_phase(
+                        phase,
                         layer,
                         rows,
                         ExpertInput::Fp8K32(self.shared.wire_in.buffer.ptr),
@@ -6356,7 +6357,7 @@ impl<'a> Hy4Engine<'a> {
 
         self.run_moe_frontend(layer, batch, true)?;
         for r in &self.ranks {
-            r.device.run(|| r.local_exl3(layer, gpus, rows, skip_routed))?;
+            r.device.run(|| r.local_exl3(layer, gpus, usage_phase, rows, skip_routed))?;
         }
         self.finish_ffn_combine_and_post(layer, batch, true)
     }
@@ -7944,6 +7945,8 @@ mod tests {
         assert_eq!(graphed.matches("if !split_experts {\n").count(), 2);
         let local = prod.split("fn run_layer_local_ffn(").nth(1).unwrap().split("fn project_head_tile(").next().unwrap();
         assert!(local.contains("let split_experts = batch.bucketed && !self.live_experts.folds(grows);"));
+        assert!(local.contains("r.local_exl3(layer, gpus, usage_phase, rows, skip_routed)"));
+        assert!(prod.contains("self.local_exl3(layer, gpus, batch.usage_phase, batch.rows, skip)"));
         // The head and the deferred FFN finish keep exact-row keys.
         let head = prod.split("fn finish_head(").nth(1).unwrap().split("fn run_units(").next().unwrap();
         assert!(head.contains("GraphKey::with_prev_ffn(prev.layer, rows, GraphSection::Tail, true)"));

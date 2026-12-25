@@ -18,6 +18,7 @@ use cuteafd_ffi::{
         InputStep, TrellisDType, FITQ_A8_DECODE_MAX_ROWS, FITQ_A8_DECODE_STRIPED_MAX_ROWS,
     },
     draft_projection::{ProjectionOutput, ProjectionSchedule},
+    expert_usage::UsagePhase,
     native_attention::{self, Fp8Projections},
     nemochonk::{
         self, NemoChonkAddRmsNorm, NemoChonkBf16Pair, NemoChonkBf16PairProjection,
@@ -1519,6 +1520,14 @@ pub struct PhasePrograms<'a> {
 }
 
 impl<'a> PhasePrograms<'a> {
+    /// What the routed experts' steps count as.
+    pub fn usage_phase(&self) -> UsagePhase {
+        match self.mode {
+            NemoChonkMqaMode::Prefill => UsagePhase::Prefill,
+            NemoChonkMqaMode::Decode => UsagePhase::Decode,
+        }
+    }
+
     pub fn bind(
         programs: &'a Programs<'a>,
         cfg: &NemoChonkConfig,

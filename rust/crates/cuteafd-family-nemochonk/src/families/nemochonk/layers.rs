@@ -1229,7 +1229,7 @@ where
                     .run_mtp(self.rows, latent, ids, weights, self.latent_sum, self.stream)
             } else {
                 self.experts
-                    .run_trunk(layer, self.rows, latent, ids, weights, self.latent_sum, self.stream)
+                    .run_trunk(self.phase.usage_phase(), layer, self.rows, latent, ids, weights, self.latent_sum, self.stream)
             }
         }
     }
