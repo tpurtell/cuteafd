@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares the tokens that a GLM-5.4 server has attended to with those that the reference selects (#1271).
 
-  glm54_selection_compare.py compare DUMP REFERENCE.npz --inputs same|quantized [--from N] [--since MARK.json] [--json OUT]
+  glm54_selection_compare.py compare DUMP REFERENCE.npz --inputs same|quantized [--from N] [--since MARK.json] [--tokens TOKENS.json] [--json OUT]
   glm54_selection_compare.py mark DUMP > MARK.json
   glm54_selection_compare.py limits REFERENCE.npz ROUNDED.npz...
 
@@ -21,7 +21,16 @@ A row that was run more than once (a rejected draft is) counts as it was run las
 every request needs a mark of its own, made right before it while the server has nothing else to do; without a mark the request
 has to be the only one in DUMP. N has to be the first position that the request has computed itself: 2,048 for a cold prompt,
 and the number of reused tokens, if that is larger, after a hit in the prefix cache or when a cancelled request is asked again.
-Both are checked. Ask for a few tokens more than the text has: drafts of the very last step may be wrong and are not run again.
+Both are checked.
+
+A list is compared with the reference's only if its row, and all before it, had the same tokens as input. Two kinds of rows have
+no such reference. They are NOT COMPARED, neither right nor wrong, and the result is INCOMPLETE (exit 2):
+
+* Drafts of the very last step. Rows of a decode step behind its first one are drafts, and the step after it begins with the
+  first row that was not accepted: all before that are the answer's tokens, and what was taken back counts as it was run again.
+  Behind the last step nothing says which drafts were accepted. Ask for a few tokens more than the text has, and there are none.
+* Rows from the first token on where the server has answered something else than the reference's text. The files hold no tokens.
+  --tokens takes those of the request, the prompt and the whole answer, as a list. Without it both are taken to be the same.
 
 What the hard checks can't see: a wrong list that is as long as it should be and that both passes share, and a repeated step
 that was not recorded in any layer. Only the misses show those, and only --inputs same judges them.
@@ -176,8 +185,19 @@ def one_request(steps, positions, start) -> list[str]:
     return faults
 
 
-def compare(dump, reference, allowed, *, start=None, since=None) -> tuple[list[dict], list[str]]:
-    """A line per layer, and what is wrong. ``allowed``: the most misses over all rows and in one row, or None to judge no list by them."""
+def settled(steps, positions) -> np.ndarray:
+    """Which of these rows, in the order in which they ran, had a token of the request as input and not a draft that was or may have been rejected."""
+    begins = np.flatnonzero(np.r_[True, steps[1:] != steps[:-1]])
+    first, rows = positions[begins], np.diff(np.r_[begins, len(positions)])
+    # A step begins with the first row that the one before has not settled. More rows than a decode step can have are a prompt's.
+    until = np.r_[first[1:], first[-1] + (rows[-1] if rows[-1] > DECODE_ROWS else 1)]
+    return positions < np.repeat(until, rows)
+
+
+def compare(dump, reference, allowed, *, start=None, since=None, served=None) -> tuple[list[dict], list[str]]:
+    """A line per layer, and what is wrong. ``allowed``: the most misses over all rows and in one row, or None to judge no list by them.
+    ``served``: the tokens of the request, if they are known. A line's ``drafts`` and ``other`` are the positions without a reference for
+    the same input: drafts of the last step (`settled`), and rows with or behind another token."""
     first, tokens, scores = load(reference)
     first = first if start is None else start
     if not TOPK <= first < len(tokens):
@@ -186,7 +206,13 @@ def compare(dump, reference, allowed, *, start=None, since=None) -> tuple[list[d
     found = {int(path.stem[6:]) for path in Path(dump).glob("layer-*.bin")}
     if found != set(wanted):
         faults.append(f"layers missing: {sorted(set(wanted) - found)}, not expected: {sorted(found - set(wanted))}")
-    runs = {}
+    # The rows from this position on had another text as input than the reference.
+    served = tokens if served is None else np.asarray(served)
+    same = np.r_[served[:len(tokens)] == tokens[:len(served)], False]
+    parting = int(np.argmin(same))
+    if parting <= first:
+        faults.append(f"the request has other tokens than the reference's text from position {parting} on, so nothing from {first} on can be compared")
+    runs, sure = {}, {}
     for layer in sorted(found & set(wanted)):
         file, second = read_layer(Path(dump) / f"layer-{layer:03}.bin"), layer in SECOND
         header = dict(layer=layer, source=wanted[layer], heads=2 if second else 1, unit_tokens=1, width=TOPK + (WINDOW if second else 0))
@@ -206,6 +232,8 @@ def compare(dump, reference, allowed, *, start=None, since=None) -> tuple[list[d
         if gone:
             faults.append(f"layer {layer}: {len(gone)} rows are missing, the first at position {gone[0]}")
             continue
+        known = settled(*runs[layer])
+        sure[layer] = np.array([known[last[int(position)] - skip] for position in positions])
         files[layer] = np.zeros((len(positions), len(tokens)), bool)
         for own, position in zip(files[layer], positions):
             row = last[int(position)]
@@ -222,7 +250,9 @@ def compare(dump, reference, allowed, *, start=None, since=None) -> tuple[list[d
         for steps, at in {(steps.tobytes(), at.tobytes()): (steps, at) for steps, at in runs.values()}.values():
             faults.extend(one_request(steps, at, first) if len(at) else ["nothing was run since the mark"])
     for layer, own in files.items():
-        source, line = wanted[layer], dict(layer=layer, part=part(layer), source=wanted[layer])
+        source, sound = wanted[layer], sure[layer] & (positions < parting)
+        line = dict(layer=layer, part=part(layer), source=source, rows=int(sound.sum()), other=[int(p) for p in positions[positions >= parting]],
+                    drafts=[int(p) for p in positions[~sure[layer] & (positions < parting)]])
         if layer in SECOND:
             line["physical"] = layer - 28
             if source in files:
@@ -231,10 +261,10 @@ def compare(dump, reference, allowed, *, start=None, since=None) -> tuple[list[d
                 if bad.any():
                     faults.append(f"layer {layer} (second pass): {bad.sum()} rows do not have the list that layer {source} selected in the "
                                   f"first pass, the first at position {positions[bad][0]}")
-        if source in scores:
-            part_of = scores[source][first - (len(tokens) - len(scores[source])):]
-            right = chosen(part_of)
-            line |= misses(right, own, positions)
+        if source in scores and sound.any():
+            part_of = scores[source][first - (len(tokens) - len(scores[source])):][sound]
+            right, own = chosen(part_of), own[sound]
+            line |= misses(right, own, positions[sound])
             # How far from the edge the server and the reference disagree, in standard deviations of the row's scores.
             finite = np.where(np.isfinite(part_of), part_of, np.nan)
             ordered = -np.sort(-part_of, axis=-1)
@@ -264,11 +294,18 @@ def report(lines, faults, allowed) -> None:
     unknown = [line["layer"] for line in lines if "matching" not in line]
     if unknown:
         print(f"without a reference: {len(unknown)} layers, {unknown}")
+    left = set()
+    for kind, why in (("drafts", "ran as drafts of the last step, and nothing says whether they were accepted"),
+                      ("other", "had other tokens as input than the reference: the server's answer goes on differently")):
+        at = sorted({position for line in lines for position in line[kind]})
+        left.update(at)
+        if at:
+            print(f"NOT COMPARED: {len(at)} rows from position {at[0]} to {at[-1]} {why}. That is neither for nor against their lists")
     second = [line for line in lines if line["layer"] in SECOND]
     print(f"second pass: {sum(line.get('as_selected', False) for line in second)} of {len(SECOND)} layers have exactly the list of the first pass")
     for fault in faults:
         print("WRONG:", fault)
-    print("DIFFERENT" if faults else "HARD CHECKS PASSED, the choice of the tokens is not judged" if allowed is None else "EQUAL up to rounding")
+    print("DIFFERENT" if faults else f"INCOMPLETE: nothing wrong in the rows that were compared, and {len(left)} rows were not" if left else "HARD CHECKS PASSED, the choice of the tokens is not judged" if allowed is None else "EQUAL up to rounding")
 
 
 def main() -> int:
@@ -277,7 +314,7 @@ def main() -> int:
     sub = commands.add_parser("limits"); sub.add_argument("reference"); sub.add_argument("rounded", nargs="+")
     sub = commands.add_parser("mark"); sub.add_argument("dump")
     sub = commands.add_parser("compare"); sub.add_argument("dump"); sub.add_argument("reference"); sub.add_argument("--inputs", choices=["same", "quantized"], required=True)
-    sub.add_argument("--from", dest="start", type=int); sub.add_argument("--since"); sub.add_argument("--json")
+    sub.add_argument("--from", dest="start", type=int); sub.add_argument("--tokens"); sub.add_argument("--since"); sub.add_argument("--json")
     args = parser.parse_args()
     if args.command == "limits":
         print(json.dumps(limits(args.reference, args.rounded), indent=1))
@@ -287,11 +324,14 @@ def main() -> int:
         return 0
     allowed = ROUNDING if args.inputs == "same" else None
     since = json.loads(Path(args.since).read_text()) if args.since else None
-    lines, faults = compare(args.dump, args.reference, allowed, start=args.start, since=since)
+    served = json.loads(Path(args.tokens).read_text()) if args.tokens else None
+    lines, faults = compare(args.dump, args.reference, allowed, start=args.start, since=since, served=served)
+    if served is None:
+        print("ASSUMED: the server's tokens are those of the reference's text (no --tokens)")
     report(lines, faults, allowed)
     if args.json:
         Path(args.json).write_text(json.dumps(dict(lines=lines, faults=faults, inputs=args.inputs, limits=allowed), indent=1))
-    return int(bool(faults))
+    return 1 if faults else 2 if any(line["drafts"] or line["other"] for line in lines) else 0
 
 
 if __name__ == "__main__":

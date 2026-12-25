@@ -2371,7 +2371,8 @@ GLM-5.4 differs in these points:
 - A list of the second pass has up to 2,176 entries and `heads` 2: `2 * token` for a token of the first pass's list,
   `2 * token + 1` for one of the last 128 rows with the second pass's own keys and values. A token can be there twice.
 - It works on one and on two cards, with `context` attention, the only placement there. In decode each card reads its own
-  pages, and the list of a row is what both read together. In prefill both read all of it, and if their lists differ, the
+  pages, and the list of a row is what both read together. In the second pass a card leaves the window rows on the other
+  card's pages empty. Exactly those may be empty, and both cards together have to name the whole window, or the step fails. In prefill both read all of it, and if their lists differ, the
   step fails with the position.
 - `DECODE_GRAPHS=on` is refused before anything is loaded: a graph can't be read in the middle.
 - Drafts stay on. Rows of rejected drafts are recorded as well and once more when they are run again, so the last record

@@ -37,7 +37,7 @@ fn selected(sequence: usize, source: usize, position: usize) -> Vec<usize> {
 
 /// A mistake of the programs.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Mistake { None, LastRow, LastToken, ShortWindow }
+enum Mistake { None, LastRow, LastToken, ShortWindow, OwnPage, OthersPage }
 
 /// Rows of the sequences in a step: request slot, first position, rows.
 type Rows = [(usize, usize, usize)];
@@ -136,8 +136,16 @@ impl<'e, 'a> Run<'e, 'a> {
                 let shape = if tables.sequences.len() == 1 { tables.sequences[0] } else { tables.sequences[sequence] };
                 let table = &tables.window_table[shape.window.offset + (row - shape.first) * shape.window.stride..][..shape.window.width];
                 let first = (position + 1).saturating_sub(if self.mistake == Mistake::ShortWindow { 127 } else { 128 });
-                let window = (first..=position).filter_map(|token| Some(table[token / PAGE_ROWS % table.len()]).filter(|&page| page >= 0)
-                    .map(|page| page * PAGE_ROWS as i32 + (token % PAGE_ROWS) as i32));
+                // A row on the other GPU's page keeps its place and is empty.
+                let mut window = (first..=position).map(|token| match table[token / PAGE_ROWS % table.len()] {
+                    page if page < 0 => -1,
+                    page => page * PAGE_ROWS as i32 + (token % PAGE_ROWS) as i32,
+                }).collect::<Vec<_>>();
+                match self.mistake {
+                    Mistake::OwnPage => *window.iter_mut().rev().find(|slot| **slot >= 0).context("no page here")? = -1,
+                    Mistake::OthersPage => if let Some(slot) = window.iter_mut().find(|slot| **slot < 0) { *slot = topk[row * TOPK]; },
+                    _ => {}
+                }
                 let list = topk[row * TOPK..][..counts[row] as usize].iter().copied().chain(window).collect::<Vec<_>>();
                 let out = &mut slots[row * (TOPK + 128)..][..TOPK + 128];
                 out.fill(-1);
@@ -227,7 +235,7 @@ fn planted_mistakes_show_in_the_files() -> Result<()> {
         let dump = engine.selections.take().unwrap().dump;
         engine.attach_selection_dump(dump).unwrap();
     }
-    let plants: [(&str, Plant, Mistake, &str); 7] = [
+    let plants: [(&str, Plant, Mistake, &str); 9] = [
         ("the passes are swapped", |engine| points(engine, |points| for point in points.values_mut() {
             point.logical = match point.logical { 3 => 7, 7 => 3, 5 => 9, 9 => 5, other => other };
         }), Mistake::None, "layer 3"),
@@ -237,18 +245,22 @@ fn planted_mistakes_show_in_the_files() -> Result<()> {
         ("every row has the list of the one before", |_| {}, Mistake::LastRow, "layer 0"),
         ("every token is one too low", |_| {}, Mistake::LastToken, "layer 0"),
         ("the window is a row short", |_| {}, Mistake::ShortWindow, "layer 6"),
+        ("a row of the window is empty although its page is here", |_| {}, Mistake::OwnPage, "empty slot"),
+        ("a row of the window on the other GPU's page is not empty", |_| {}, Mistake::OthersPage, "whose page is on the other GPU"),
     ];
     for (gpus, kv) in CARDS {
         on_fixture(&deployment(gpus, kv)?, true, |_, _, mut engine, _| {
             let lists = [engine.lists.decode.clone(), engine.lists.prefill.clone()];
             for ((what, plant, mistake, message), decode) in plants.into_iter().flat_map(|plant| [(plant, false), (plant, true)]) {
+                // Only decode on two GPUs splits the pages.
+                if mistake == Mistake::OthersPage && (gpus == 1 || !decode) { continue; }
                 [engine.lists.decode, engine.lists.prefill] = lists.clone();
                 let temp = tempfile::tempdir()?;
                 engine.attach_selection_dump(dump(temp.path(), 0)?)?;
                 plant(&mut engine);
                 let mut run = Run { mistake, ..Run::new(&engine)? };
-                run.step(&[(0, 2500, 4)], decode)?;
-                let error = format!("{:#}", run.check(temp.path()).err().with_context(|| format!("{gpus} GPUs, {kv}, decode {decode}: nobody notices that {what}"))?);
+                // The engine refuses some of them itself.
+                let error = format!("{:#}", run.step(&[(0, 2500, 4)], decode).and_then(|()| run.check(temp.path())).err().with_context(|| format!("{gpus} GPUs, {kv}, decode {decode}: nobody notices that {what}"))?);
                 ensure!(error.contains(message), "{gpus} GPUs, {kv}, {what}: {error}");
             }
             Ok(())
@@ -337,7 +349,7 @@ fn impossible_lists_are_refused() {
     let layout = Planned { history_pages: 10, context: 640, topk: TOPK, decode_rows: 64 };
     let rope = RopePositions::default();
     let tables = [StepTables::prefill(&layout, &window, &[Span { slot: 0, pages: &[4, 2], start: 0, rows: 100, rope: &rope }]).unwrap()];
-    let slots = Slots { width: 4, first_window: 11, shared: false };
+    let slots = Slots { width: 4, first_window: 11, window: 128, shared: false };
     let of = |list: [i32; 4], length: i32, second| {
         let read = [Read { indices: list.repeat(100), lengths: vec![length; 100] }];
         rows(&tables, &read, slots, second, |position| position == 70).map(|rows| rows[0].ids.clone()).map_err(|error| format!("{error:#}"))
@@ -355,4 +367,71 @@ fn impossible_lists_are_refused() {
     assert!(rows(&both, &[read(4 * 64), read(4 * 64)], slots, false, |_| true).is_ok());
     let error = rows(&both, &[read(4 * 64), read(4 * 64 + 1)], slots, false, |_| true).unwrap_err().to_string();
     assert!(error.contains("different tokens for position 0"), "{error}");
+}
+
+/// In a decode step two GPUs have the pages in turn, and each leaves the rows of the other one's window pages empty. Exactly those may
+/// be, and together the lists have to name the whole window.
+#[test]
+fn two_gpus_leave_only_the_others_window_pages_empty() {
+    let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
+    let rope = RopePositions::default();
+    let layout = Planned { history_pages: 10, context: 640, topk: TOPK, decode_rows: 64 };
+    // Inside of a page and at both of its ends, a window that is not full yet, and one that begins inside of page 0.
+    for position in [30usize, 63, 64, 130, 191, 192, 200] {
+        let mut window = WindowPool::new(WindowPages::new(&cfg, 2), 1, 11, 8).unwrap();
+        for at in (0..position).step_by(64) {
+            window.reserve(0, at, 64.min(position - at)).unwrap();
+            window.commit(0, position.min(at + 64)).unwrap();
+        }
+        window.reserve(0, position, 1).unwrap();
+        let spans = [Span { slot: 0, pages: &[4, 7, 2, 9], start: position, rows: 1, rope: &rope }];
+        let tables = [0, 1].map(|rank| StepTables::decode(&layout, &window, &spans, 1, rank).unwrap());
+        let chosen = [3, position / 2, position].into_iter().collect::<BTreeSet<_>>();
+        let first = (position + 1).saturating_sub(128);
+        let lists = [0usize, 1].map(|gpu| {
+            let shape = tables[gpu].sequences[0];
+            let place = |page: i32, token: usize| page * PAGE_ROWS as i32 + (token % PAGE_ROWS) as i32;
+            let history = &table_row(shape.history, &tables[gpu].page_table, 0);
+            let ring = table_row(shape.window, &tables[gpu].window_table, 0);
+            let mut list = chosen.iter().filter(|&&token| token / PAGE_ROWS % 2 == gpu).map(|&token| place(history[token / PAGE_ROWS / 2], token)).collect::<Vec<_>>();
+            let head = list.len();
+            list.extend((first..=position).map(|token| match ring[token / PAGE_ROWS % ring.len()] { page if page < 0 => -1, page => place(page, token) }));
+            (head, list)
+        });
+        let of = |tables: &[StepTables], lists: &[(usize, Vec<i32>)]| {
+            let read = lists.iter().map(|(_, list)| Read { lengths: vec![list.len() as i32], indices: [&list[..], &[-1; 8]].concat() }).collect::<Vec<_>>();
+            // Both lists have the same width here, so that of the longer one with some empty entries.
+            let width = read.iter().map(|read| read.indices.len()).max().unwrap();
+            let read = read.into_iter().map(|mut read| { read.indices.resize(width, -1); read }).collect::<Vec<_>>();
+            rows(tables, &read, Slots { width, first_window: 11, window: 128, shared: true }, true, |_| true)
+                .map(|rows| rows[0].ids.iter().copied().collect::<BTreeSet<_>>()).map_err(|error| format!("{error:#}"))
+        };
+        let wanted = chosen.iter().map(|&token| 2 * token as i32).chain((first..=position).map(|token| 2 * token as i32 + 1)).collect::<BTreeSet<_>>();
+        assert_eq!(of(&tables, &lists), Ok(wanted), "position {position}");
+        let refused = |tables: &[StepTables], lists: &[(usize, Vec<i32>)], message: &str| {
+            let error = of(tables, lists).unwrap_err();
+            assert!(error.contains(message), "position {position}: {error}");
+        };
+        // The row's own page is on GPU `owner`, and its entry there is empty; the other GPU has an entry for it.
+        let owner = position / PAGE_ROWS % 2;
+        let mut wrong = lists.clone();
+        *wrong[owner].1.last_mut().unwrap() = -1;
+        refused(&tables, &wrong, "whose page is on this GPU");
+        let mut wrong = lists.clone();
+        *wrong[1 - owner].1.last_mut().unwrap() = 11 * 64;
+        refused(&tables, &wrong, "whose page is on the other GPU");
+        // Neither GPU has the page, and both leave it empty as they should.
+        let (mut bare, mut wrong) = (tables.clone(), lists.clone());
+        let shape = bare[owner].sequences[0].window;
+        bare[owner].window_table[shape.offset + position / PAGE_ROWS % shape.width] = -1;
+        let page = first.max(position / PAGE_ROWS * PAGE_ROWS);
+        let count = wrong[owner].1.len();
+        wrong[owner].1[count - (position + 1 - page)..].fill(-1);
+        refused(&bare, &wrong, "the GPUs together read");
+        // A selected token may never be empty.
+        let mut wrong = lists.clone();
+        let gpu = usize::from(wrong[0].0 == 0);
+        wrong[gpu].1[0] = -1;
+        refused(&tables, &wrong, "an empty slot among the first");
+    }
 }

@@ -343,7 +343,7 @@ impl<'a> Engine<'a> {
         let width = super::memory::row_bytes(&self.cfg, point.indices, self.gpus.len()).context("lists without a row")? / 4;
         // A prefill unit on two GPUs reads its pages from the staging buffer, at the same places on both.
         let first_window = match &self.lead().half { Some(half) if prefill => half.staging_pages, _ => self.layout.first_window_page() };
-        let slots = selection::Slots { width, first_window, shared: self.gpus.len() == 2 && !prefill };
+        let slots = selection::Slots { width, first_window, window: self.cfg.loops.window, shared: self.gpus.len() == 2 && !prefill };
         let live = frame.tables[0].live;
         let positions = frame.tables[0].positions[..live].iter().map(|&position| position as u64).collect::<Vec<_>>();
         selection_dump::record(Some(&selections.dump), point.logical, point.layout(width), &positions, || {
