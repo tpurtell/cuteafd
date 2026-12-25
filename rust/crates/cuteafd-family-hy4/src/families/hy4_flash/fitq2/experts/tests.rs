@@ -1,6 +1,6 @@
 use super::*;
 use crate::shared::{
-    experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_a8_decode, write_rtx_slot_package},
+    experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_package, write_slot_a8_decode},
     placement::fitq2_fixture::write_spark_fitq2_slot_package,
 };
 use cuteafd_core::{Exl3RowPolicy, SparkReplyFormat};
@@ -10,7 +10,6 @@ use cuteafd_loader_placement::{
     formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms},
     plan::{checkpoint::CoreView, fitq_prefill::{Policy, Request}},
 };
-use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
 use std::path::{Path, PathBuf};
 
 const ORDER: ExpertTileOrder = ExpertTileOrder::InputMajor;
@@ -41,8 +40,13 @@ impl Package {
     }
 
     fn bank(&self, programs: &Path, cards: usize, sparks: usize, rows: usize, prefill: Request) -> RoutedBank {
+        self.bank_decoding(programs, cards, sparks, rows, prefill, Policy::Exact)
+    }
+
+    fn bank_decoding(&self, programs: &Path, cards: usize, sparks: usize, rows: usize, prefill: Request, decode: Policy)
+        -> RoutedBank {
         RoutedBank::open(&self.view, &self.catalog, &RoutedRequest { programs, cards, sparks, rows, decode_rows: 64,
-            prefill, decode: Policy::Exact, prefill_reply: SparkReplyFormat::Bf16 }).unwrap()
+            prefill, decode, prefill_reply: SparkReplyFormat::Bf16 }).unwrap()
     }
 }
 
@@ -51,16 +55,17 @@ pub(in crate::families::hy4_flash::fitq2) fn write_expert_programs(root: &Path, 
     let Fitq2RoutedPrograms::Slots(slots) = routed else { panic!("Hy4-flash has slot programs only") };
     let package = root.join("exl3").join(package_name(routed));
     let caps = Exl3RowPolicy::for_geometry(GEOMETRY).capacities(rows).unwrap();
+    // The INT8 decode of a class H package is class X's.
+    let classes = [slots.class, if slots.class == SlotClass::H { SlotClass::X } else { slots.class }];
     for cards in [1, 2] {
         let layout = package.join(format!("rtx-tp{cards}"));
         write_rtx_slot_package(&layout, GEOMETRY, cards, slots.class, ORDER, [12, 0], "fp32", &caps, true, true).unwrap();
-        // The INT8 decode of a class H package is class X's.
-        let program = if slots.class == SlotClass::H { SlotClass::X } else { slots.class };
-        write_rtx_slot_a8_decode(&layout, GEOMETRY, cards, [slots.class, program], ORDER).unwrap();
+        write_slot_a8_decode(&layout, GEOMETRY, cards, classes, ORDER, false).unwrap();
     }
     for (world, rank) in [1, 2, 4].into_iter().filter(|_| sparks).flat_map(|world| (0..world).map(move |rank| (world, rank))) {
         let layout = package.join(format!("tp{world}-rank{rank}"));
         write_spark_fitq2_slot_package(&layout, GEOMETRY, world, 1, slots.class, ORDER, &caps, "bf16", true).unwrap();
+        write_slot_a8_decode(&layout, GEOMETRY, world, classes, ORDER, true).unwrap();
     }
 }
 
@@ -163,7 +168,7 @@ fn a_package_of_few_codes_runs_on_cards_and_sparks() -> Result<()> {
                 for rows in [1024, 1000] {
                     let bank = package.bank(programs, cards, sparks, rows, Request::Auto);
                     assert_eq!(bank.spark_prefill, want_spark);
-                    let admission = admit_sparks(&package.view, &package.catalog, &bank, &working(sparks), model(rows)?,
+                    let admission = admit_sparks(&package.view, &package.catalog, &bank, &working(sparks), model(&bank, rows)?,
                         &vec![110 << 30; sparks])?;
                     assert_eq!(admission.selection_for_test().fitq_prefill(), Some(want_spark));
                     assert_eq!(admission.selection_for_test().fitq_slot_class(), Some(slots.class));
@@ -178,8 +183,8 @@ fn working(sparks: usize) -> SparkWorkingSet {
     SparkWorkingSet { rtx_layers: vec![2, 3], spark_layers: LAYERS.to_vec(), spark_ranks: sparks, prefill_lanes: 1 }
 }
 
-fn model(rows: usize) -> Result<ModelAdmission> {
-    crate::families::hy4_flash::serve::spark_model(&SparkBackend::Exl3(Exl3RowPolicy::for_geometry(GEOMETRY)), rows, 64, rows as u64, 1)
+fn model(bank: &RoutedBank, rows: usize) -> Result<ModelAdmission> {
+    crate::families::hy4_flash::serve::spark_model(&bank.spark_exports()?, rows, 64, rows as u64, 1)
 }
 
 /// The admission is the same with the Sparks' layouts in this build and without them.
@@ -196,7 +201,7 @@ fn sparks_are_admitted_with_hand_computed_bytes() -> Result<()> {
                 assert_eq!(bank.sparks_installed, here);
                 assert_eq!(bank.spark_prefill, expected, "{sparks} Sparks, {prefill}");
                 let admit = |working: &SparkWorkingSet, rows, budgets: &[usize]|
-                    admit_sparks(&package.view, &package.catalog, &bank, working, model(rows)?, budgets);
+                    admit_sparks(&package.view, &package.catalog, &bank, working, model(&bank, rows)?, budgets);
                 let budgets = vec![110 << 30; sparks];
                 let admission = admit(&working(sparks), 4096, &budgets)?;
                 assert_eq!(admission.selection_for_test().fitq_prefill(), Some(expected), "{sparks} Sparks, {prefill}");
@@ -219,6 +224,47 @@ fn sparks_are_admitted_with_hand_computed_bytes() -> Result<()> {
         }
         assert_eq!(by_prefill[0], by_prefill[1], "{sparks} Sparks: auto matches int8");
         assert_ne!(by_prefill[0], by_prefill[2], "{sparks} Sparks: auto differs from exact");
+    }
+    Ok(())
+}
+
+/// The Sparks decode with class X's INT8 programs (#1246), for a mixed package and for one of a single code, beside either
+/// prefill. The admission seals both phases, and counts the same bytes with the Sparks' layouts here and without them.
+#[test]
+fn sparks_are_admitted_for_int8_decode() -> Result<()> {
+    for (name, code) in [("mixed", (|_| None) as fn(&str) -> Option<&'static str>), ("one code", fq4)] {
+        let package = package(code);
+        let (installed, remote) = (package.install("installed", true, 4096), package.install("remote", false, 4096));
+        for (sparks, prefill) in [1, 2, 4].into_iter().flat_map(|sparks| [(sparks, Request::Auto), (sparks, Request::Exact)]) {
+            let at = format!("{name}, {sparks} Sparks, prefill {prefill}");
+            let mut owners = Vec::new();
+            for (programs, decode) in [(&installed, Policy::Int8), (&remote, Policy::Int8), (&installed, Policy::Exact)] {
+                let bank = package.bank_decoding(programs, 1, sparks, 4096, prefill, decode);
+                let admission = admit_sparks(&package.view, &package.catalog, &bank, &working(sparks), model(&bank, 4096)?,
+                    &vec![110 << 30; sparks]).with_context(|| at.clone())?;
+                assert_eq!(admission.selection_for_test().fitq_programs(), Some(bank.spark_programs()), "{at}");
+                assert_eq!(bank.spark_programs(), cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+                    prefill: bank.spark_prefill, decode, c6_decode: false }, "{at}");
+                owners.push(admission.execution_owners().unwrap().to_vec());
+            }
+            assert_eq!(owners[0], owners[1], "{at}");
+            assert_ne!(owners[0], owners[2], "{at}: m64 replaces m80 for decode");
+            // Programs sized for 16 bits don't take INT8 decode lanes.
+            let (exact, int8) = (package.bank(&installed, 1, sparks, 4096, prefill),
+                package.bank_decoding(&installed, 1, sparks, 4096, prefill, Policy::Int8));
+            let error = admit_sparks(&package.view, &package.catalog, &int8, &working(sparks), model(&exact, 4096)?,
+                &vec![110 << 30; sparks]).err().context("m80 lanes were admitted")?;
+            assert!(format!("{error:#}").contains("has the wrong covering export m80"), "{at}: {error:#}");
+        }
+        // A build from before the Sparks had these programs: the server starts with every expert on the cards only.
+        let exports = installed.with_file_name("exl3").join(package_name(package.catalog.routed_programs()?));
+        std::fs::remove_dir_all(exports.join("tp2-rank1/m16-a8-decode"))?;
+        let bank = package.bank_decoding(&installed, 1, 2, 4096, Request::Auto, Policy::Int8);
+        let admit = |layers: &[usize]| admit_sparks(&package.view, &package.catalog, &bank,
+            &SparkWorkingSet { spark_layers: layers.to_vec(), ..working(2) }, model(&bank, 4096)?, &[110 << 30; 2]);
+        let error = format!("{:#}", admit(&LAYERS).err().context("a build without m16 was admitted")?);
+        assert!(error.contains("tp2-rank1/m16-a8-decode") && error.contains("Rebuild the Sparks' package"), "{name}: {error}");
+        assert!(!check_cards(&package.view, &package.catalog, &bank, &LAYERS, &[0], &[96 << 30])?.is_empty());
     }
     Ok(())
 }

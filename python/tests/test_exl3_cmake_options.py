@@ -160,11 +160,9 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(arch=arch):
                 off = commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=')
                 self.assertFalse(any('a8-decode' in line for line in off[0] + list(off[1].values())))
-                # Only coordinator builds ship class X and Hy4-flash. NemoChonk slots are Spark-only.
+                # Every class of these three, fq5 and fq5p5 included, on both roles. NemoChonk's slots are Spark-only.
                 slots = {'qwen4moe': {slot_h}, 'glmf': {slot_h, slot_x}, 'hy4f': {slot_h, slot_x}}
                 if arch == '121':
-                    del slots['hy4f']
-                    slots['glmf'].remove(slot_x)
                     slots.update(nemochonk_flash={slot_l}, nemochonk_nano={slot_l})
                 every = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash', 'hy4f')
                 for named in (every[:1], every[-1:], every):
@@ -511,8 +509,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             self.assertIn(f'--require-layout {layouts}', command)
                             self.assertNotIn('--fitq-q-a8', command)
                             self.assertEqual('--fitq-a8-decode' in command,
-                                             geometry == 'glm' or a8_decode and (
-                                                 architecture == '120' or geometry != 'hy4f' and slot_class != 'X'))
+                                             geometry == 'glm' or a8_decode)
                             self.assertEqual(slot_class == 'X', 10355 in menu)
                             self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
         for family, tag, message in (

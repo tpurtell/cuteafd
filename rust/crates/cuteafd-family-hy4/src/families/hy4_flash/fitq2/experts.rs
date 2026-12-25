@@ -74,6 +74,7 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
     let world = bank.sparks;
     ensure!(world > 0 && working.spark_ranks == world && budgets.len() == world,
         "{} Sparks and {} budgets for expert programs of {world}", working.spark_ranks, budgets.len());
+    bank.check_spark_layers(working.spark_layers.len())?;
     ensure!(model.executions.capacity() as usize == bank.rows,
         "the Sparks run batches of {} rows, and the programs were checked for {}", model.executions.capacity(), bank.rows);
     let plans = (0..world).map(|rank| {
@@ -88,7 +89,7 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
         let ranks: Vec<_> = (0..world).map(|rank| Fitq2SparkRankInput {
             plans: &plans[rank], package: &packages[rank], device_budget: budgets[rank],
         }).collect();
-        return SparkAdmission::plan_fitq2(&own, GEOMETRY, working, world, model, bank.spark_prefill, &ranks)
+        return SparkAdmission::plan_fitq2(&own, GEOMETRY, working, world, model, bank.spark_programs(), &ranks)
             .map(seal).context("Hy4-flash FITQ 2.0 experts on Sparks");
     }
     let ranks = (0..world).map(|rank| Ok(Fitq2RemoteSparkRankInput {
@@ -96,7 +97,7 @@ pub fn admit_sparks(view: &CheckpointView, catalog: &Catalog, bank: &RoutedBank,
         workspace_bound: bank.spark_workspace(rank, &model.executions)?,
         device_budget: budgets[rank],
     })).collect::<Result<Vec<_>>>()?;
-    SparkAdmission::plan_fitq2_remote_workers(&own, GEOMETRY, working, world, model, bank.spark_prefill, &ranks)
+    SparkAdmission::plan_fitq2_remote_workers(&own, GEOMETRY, working, world, model, bank.spark_programs(), &ranks)
         .map(seal).context("Hy4-flash FITQ 2.0 experts on Sparks")
 }
 

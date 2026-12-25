@@ -226,9 +226,7 @@ fn fitq2_spark_charges(
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     let ranks = launch.bank.sparks;
     let arenas = (0..ranks).map(|rank| launch.spark_arenas(rank)).collect::<anyhow::Result<Vec<_>>>()?;
-    let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::Exl3(
-        cuteafd_core::Exl3RowPolicy::for_geometry(cuteafd_core::ExpertGeometry::HY4_FLASH));
-    spark_charges(routed, ranks, prefill, decode_rows, capacity_rows, &backend.exports(),
+    spark_charges(routed, ranks, prefill, decode_rows, capacity_rows, &launch.bank.spark_exports()?,
         |_, rank, executions| launch.spark_workspace(rank, executions),
         |working, rank| Ok(arenas[rank][working.spark_layers.len()]))
 }

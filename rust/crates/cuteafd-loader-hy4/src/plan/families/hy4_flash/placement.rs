@@ -360,15 +360,20 @@ pub(super) fn layout(
     {
         return remote_memory;
     }
+    // A refused pass ends with the hint that says why.
+    let refused = (!report.placement_supported).then(|| report.hints.last().map(|hint| hint.what.clone())).flatten();
     let mut local_report = original_report;
     let mut local_options = original_options;
-    let local_memory = layout_for_experts(model, input, &mut local_report, &mut local_options, 0, available_spark_ranks);
+    let mut local_memory = layout_for_experts(model, input, &mut local_report, &mut local_options, 0, available_spark_ranks);
     let local_fits = cuteafd_loader_plan::plan::layout::layout_pass_fits(&local_report, &local_memory);
     if (!remote_fits && local_fits)
         || (remote_fits
             && local_fits
             && cuteafd_loader_plan::plan::layout::prefer_local_over_remote(&local_report, report, true))
     {
+        if let Some(why) = refused {
+            local_memory.notes.push(format!("all experts are on the cards, because the layout with Sparks is refused: {why}"));
+        }
         *report = local_report;
         *opts = local_options;
         return local_memory;
@@ -675,6 +680,11 @@ fn layout_for_experts(
     };
     let placed = admitted.placement;
     let onboarded = placed.onboard_layers;
+    if let Some(Err(error)) = launch.as_ref().map(|launch| launch.bank.check_spark_layers(model.routed().len() - onboarded)) {
+        report.refuse_placement(format!("Hy4-flash FITQ 2.0 package refused: {error:#}"),
+            "Use a build with these programs (--manifest), or keep all experts on the cards.");
+        return empty(notes);
+    }
     if let (Some(launch), Some(inventory)) = (&launch, &mut report.fitq2) {
         match launch.accounting(&inputs.targets[0], onboarded) {
             Ok(accounting) => {

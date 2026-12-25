@@ -167,5 +167,14 @@
 {"package":"pair","spark":true,"width":384,"capacity":1024,"path":"a8_prefill","bytes":[1572864,1572864,98304,6815744,16,3145728,194560,3040,4,2052,2048,16,16,2102784],"aliased":["rotation_up"]},
 {"package":"pair","spark":true,"width":384,"capacity":2048,"path":"a8_prefill","bytes":[3145728,3145728,196608,13631488,16,6291456,260096,4064,4,2052,2048,16,16,4204032],"aliased":["rotation_up"]},
 {"package":"pair","spark":true,"width":384,"capacity":2752,"path":"a8_prefill","bytes":[4227072,4227072,264192,18317312,16,8454144,391168,6112,4,2052,2048,16,16,5648640],"aliased":["rotation_up"]},
-{"package":"pair","spark":true,"width":384,"capacity":4096,"path":"a8_prefill","bytes":[6291456,6291456,393216,27262976,16,12582912,391168,6112,4,2052,2048,16,16,8406528],"aliased":["rotation_up"]}
+{"package":"pair","spark":true,"width":384,"capacity":4096,"path":"a8_prefill","bytes":[6291456,6291456,393216,27262976,16,12582912,391168,6112,4,2052,2048,16,16,8406528],"aliased":["rotation_up"]},
+{"package":"slots","spark":true,"width":1536,"capacity":1,"path":"a8_decode","bytes":[49152,49152,98304,49152,49152,3072,512,64,4,2052,2048,3145728,1572864,776],"aliased":["fc2"]},
+{"package":"slots","spark":true,"width":1536,"capacity":16,"path":"a8_decode","bytes":[786432,786432,1572864,786432,786432,49152,8192,1024,4,2052,2048,3145728,3145728,776],"aliased":["fc2"]},
+{"package":"slots","spark":true,"width":1536,"capacity":64,"path":"a8_decode","bytes":[3145728,3145728,6291456,3145728,3145728,196608,18432,2304,4,2052,2048,3145728,3145728,776],"aliased":["fc2"]},
+{"package":"slots","spark":true,"width":768,"capacity":1,"path":"a8_decode","bytes":[49152,49152,49152,24576,49152,3072,512,64,4,2052,2048,1572864,1572864,776],"aliased":["fc2"]},
+{"package":"slots","spark":true,"width":768,"capacity":16,"path":"a8_decode","bytes":[786432,786432,786432,393216,786432,49152,8192,1024,4,2052,2048,3145728,3145728,776],"aliased":["fc2"]},
+{"package":"slots","spark":true,"width":768,"capacity":64,"path":"a8_decode","bytes":[3145728,3145728,3145728,1572864,3145728,196608,18432,2304,4,2052,2048,3145728,3145728,776],"aliased":["fc2"]},
+{"package":"slots","spark":true,"width":384,"capacity":1,"path":"a8_decode","bytes":[49152,49152,24576,12288,49152,3072,512,64,4,2052,2048,786432,1572864,776],"aliased":["fc2"]},
+{"package":"slots","spark":true,"width":384,"capacity":16,"path":"a8_decode","bytes":[786432,786432,393216,196608,786432,49152,8192,1024,4,2052,2048,3145728,3145728,776],"aliased":["fc2"]},
+{"package":"slots","spark":true,"width":384,"capacity":64,"path":"a8_decode","bytes":[3145728,3145728,1572864,786432,3145728,196608,18432,2304,4,2052,2048,3145728,3145728,776],"aliased":["fc2"]}
 ]}

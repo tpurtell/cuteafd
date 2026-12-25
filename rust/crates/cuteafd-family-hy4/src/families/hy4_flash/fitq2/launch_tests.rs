@@ -3,13 +3,13 @@ use super::experts::{admit_sparks, check_cards};
 use crate::families::hy4_flash::serve::spark_model;
 use crate::shared::{placement::SparkAdmission, spark_topology};
 use anyhow::{Context, Result};
-use cuteafd_core::{memory_layout::{Category, DeviceLayout}, Exl3RowPolicy, ExpertGeometry};
+use cuteafd_core::{memory_layout::{Category, DeviceLayout}, ExpertGeometry};
 use cuteafd_loader_hy4::families::hy4_flash::fitq2::{dense::DenseRows, fixture::{self, Installed}, launch::{Launch, LaunchRequest}, Catalog};
 use cuteafd_loader_hy4::families::hy4_flash::weight_layout::target_arenas;
 use cuteafd_loader_hy4::placement::families::hy4_flash::layer_modes;
 use cuteafd_loader_placement::{placement::{AttentionPlacement, SparkWorkingSet}, plan::{checkpoint::{Checkpoint, CheckpointView, CoreView},
     fitq_decode, fitq_prefill::Request}};
-use cuteafd_loader_plan::plan::{layout::LayoutOptions, spark_executions::SparkBackend, spec::DraftOwnership, testing::SimulatedHost,
+use cuteafd_loader_plan::plan::{layout::LayoutOptions, spec::DraftOwnership, testing::SimulatedHost,
     ExpertPlacement, MediaMode, PlanInput, PlanOptions, PlanReport};
 use cuteafd_transport::worker_selection::WorkerIdentity;
 use std::sync::Arc;
@@ -52,7 +52,7 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
     let worker = |sparks| WorkerIdentity::from_view(&alone, ExpertGeometry::HY4_FLASH, spark_topology::world(sparks)?, None);
     let layouts = [[1, 0], [1, 1], [1, 2], [1, 4], [2, 0], [2, 2]].map(|layout| (layout, fitq_decode::Request::AUTO));
     let int8 = [[1, 0], [1, 2], [2, 0]].map(|layout| (layout, fitq_decode::Request::CORE_INT8));
-    let both = [[1, 0], [2, 0]].map(|layout| (layout, fitq_decode::Request::INT8));
+    let both = [[1, 0], [1, 2], [2, 0]].map(|layout| (layout, fitq_decode::Request::INT8));
     for ([gpus, sparks], decode) in layouts.into_iter().chain(int8).chain(both) {
         let at = format!("{gpus} RTX, {sparks} Sparks, decode {decode}");
         let report = plan(&installed, [gpus, sparks], decode)?;
@@ -96,8 +96,7 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
         assert_eq!(onboard == routed.len(), spark_devices.is_empty(), "{at}");
         if spark_devices.is_empty() { continue; }
         let waves = report.prefill_waves.context("no waves")?;
-        let model = || spark_model(&SparkBackend::Exl3(Exl3RowPolicy::for_geometry(ExpertGeometry::HY4_FLASH)), unit.max(64), 64,
-            unit as u64, waves);
+        let model = || spark_model(&launch.bank.spark_exports()?, unit.max(64), 64, unit as u64, waves);
         let working = SparkWorkingSet { rtx_layers: routed[..onboard].to_vec(), spark_layers: routed[onboard..].to_vec(),
             spark_ranks: sparks, prefill_lanes: 1 };
         // All that the plan counts on a Spark.

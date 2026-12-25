@@ -323,9 +323,10 @@ fn select_source(args: &ServeArgs, view: cuteafd_loader_placement::plan::checkpo
     Ok((view, no_vision))
 }
 
-/// What the coordinator sends every Spark: FP8 K32 rows in batches of up to `rows`, for the programs of `backend`.
+/// What the coordinator sends every Spark: FP8 K32 rows in batches of up to `rows`, for programs of the capacities
+/// `exports`.
 pub(super) fn spark_model(
-    backend: &cuteafd_loader_plan::plan::spark_executions::SparkBackend,
+    exports: &[u32],
     rows: usize,
     decode_rows: usize,
     prefill_rows: u64,
@@ -334,7 +335,7 @@ pub(super) fn spark_model(
     use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress};
     let executions = cuteafd_loader_plan::plan::spark_executions::admit_family(
         "hy4_flash",
-        &backend.exports(),
+        exports,
         Some(decode_rows as u32),
         prefill_rows,
         prefill_waves,
@@ -565,7 +566,7 @@ fn reconcile_runtime_inventory(
 /// own answer; without a reason, 16 bits were asked for by name.
 fn decode_default(launch: &Launch) -> Result<fitq_decode::Decode> {
     if launch.decode.fallback_reason().is_some() { return Ok(launch.decode.decode); }
-    let routed = launch.bank.auto_card_decode(&launch.view, launch.dense.rows.decode)?;
+    let routed = launch.bank.auto_decode(&launch.view, launch.dense.rows.decode)?;
     Ok(fitq_decode::Decode { core: Policy::Int8, routed })
 }
 
@@ -973,9 +974,10 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
                 };
                 use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
                 let model_adm = spark_model(
-                    &match &catalog {
-                        Some(catalog) => SparkBackend::for_catalog(catalog)?,
-                        None => SparkBackend::Exl3(cuteafd_core::Exl3RowPolicy::for_geometry(ExpertGeometry::HY4_FLASH)),
+                    &match (&launch, &catalog) {
+                        (Some(launch), _) => launch.bank.spark_exports()?,
+                        (None, Some(catalog)) => SparkBackend::for_catalog(catalog)?.exports(),
+                        (None, None) => anyhow::bail!("Hy4-flash checkpoint has no routed experts"),
                     },
                     capacity_rows,
                     decode_rows,
@@ -1441,7 +1443,7 @@ mod tests {
             rows: DenseRows { prefill: 1024, decode: 64 }, prefill, decode: Default::default(),
             buckets, prefill_reply: cuteafd_core::SparkReplyFormat::Bf16,
         });
-        let decode = "core:int8,rtx:exact";
+        let decode = "int8";
         let launch = open(Request::Auto, BucketsMode::Auto)?;
         let line = report(Some(&launch), Request::Auto, true, true, "int8", decode, Level::INFO);
         assert!(line.contains("INT8 (all rows)") && line.contains("rtx_experts=INT8 above 128 rows")
@@ -1496,7 +1498,7 @@ mod tests {
             Ok(())
         };
         check(0, 64, "int8", &["int8", "exact", "core:int8,rtx:exact", "core:exact,rtx:int8"])?;
-        check(2, 64, "core:int8,rtx:exact", &["exact", "core:int8,rtx:exact"])?;
+        check(2, 64, "int8", &["int8", "exact", "core:int8,rtx:exact"])?;
         check(0, 128, "core:int8,rtx:exact", &["exact"])?;
 
         // A build with only some of the programs refuses auto; exact starts and shows as a changed option.
