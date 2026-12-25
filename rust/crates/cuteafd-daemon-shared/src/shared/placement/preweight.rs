@@ -313,6 +313,19 @@ pub fn reconcile_sidecar_only_sample(
         );
     }
     let (pre_media_free, remaining_free_bytes) = reconcile_sidecar_only_rank(owner.rank, sample, owner)?;
+    let occupied = sample
+        .physical_bytes
+        .checked_sub(remaining_free_bytes)
+        .context("sidecar-only remaining free exceeds physical capacity")?;
+    let logical_bytes = cap.unwrap_or(sample.physical_bytes);
+    ensure!(
+        logical_bytes
+            .checked_sub(occupied)
+            .and_then(|free| free.checked_sub(reserve))
+            .is_some(),
+        "spark{} sidecar-only usage ({occupied} B) plus reserve ({reserve} B) exceeds logical memory cap ({logical_bytes} B)",
+        owner.rank
+    );
     let consumed = i128::from(pre_media_free) - i128::from(sample.free_bytes);
     let bound = i128::from(bound_bytes);
     ensure!(
@@ -327,7 +340,6 @@ pub fn reconcile_sidecar_only_sample(
         owner.rank,
         sample.media_reserved_bytes
     );
-    let logical_bytes = cap.unwrap_or(sample.physical_bytes);
     let witness = PreweightRankWitness {
         rank: owner.rank,
         session_id: sample.session_id,
@@ -1165,6 +1177,29 @@ mod tests {
         rtx.arch = "sm_120".into();
         rtx.sm_minor = 0;
         assert!(reconcile_sidecar_only_sample(&rtx, 1, &owner, 0, None, 0, bound).is_err());
+
+        // `Budget::available()` parity: occupied + reserve must not exceed `cap.unwrap_or(physical)`.
+        let occupied = valid.physical_bytes - (pre - asr_total);
+        // Exact boundary passes (reserve == remaining_free_bytes, no cap).
+        reconcile_sidecar_only_sample(&valid, 1, &owner, 0, None, pre - asr_total, bound)?;
+        // Reserve 1 byte over remaining_free_bytes fails closed.
+        let err = reconcile_sidecar_only_sample(&valid, 1, &owner, 0, None, pre - asr_total + 1, bound).unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds logical memory cap"), "{err:#}");
+        // Exact SPARK_MEMORY_CAP boundary passes (cap == occupied + reserve).
+        let small_reserve = 512 << 20;
+        reconcile_sidecar_only_sample(&valid, 1, &owner, 0, Some(occupied + small_reserve), small_reserve, bound)?;
+        // SPARK_MEMORY_CAP 1 byte below occupied + reserve fails closed.
+        let err = reconcile_sidecar_only_sample(
+            &valid,
+            1,
+            &owner,
+            0,
+            Some(occupied + small_reserve - 1),
+            small_reserve,
+            bound,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds logical memory cap"), "{err:#}");
         Ok(())
     }
 
