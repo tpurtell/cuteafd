@@ -351,6 +351,8 @@ fn build_spec(
         }
     }).collect();
 
+    let engram_rows = cfg.engram_layers.iter().filter_map(|&l| cfg.engram_rows(l)).sum::<u64>();
+    let engram_gib = engram_rows as f64 * cfg.engram_table_rows().bytes() as f64 / (1u64 << 30) as f64;
     let mut notes = vec![
         format!(
             "attention: hybrid MLA ({} DSA layers {:?} with {} heads + {}-head compressed indexer C{} top-{}/{}; \
@@ -376,10 +378,10 @@ fn build_spec(
             "Engram: 4 host-mapped {} tables at layers {:?} ({} heads x {} dims, {} total rows); storage: {}",
             cfg.engram_table_rows().label(),
             cfg.engram_layers, cfg.engram_total_heads(), cfg.engram_head_width(),
-            cfg.engram_layers.iter().filter_map(|&l| cfg.engram_rows(l)).sum::<u64>(),
+            engram_rows,
             match cfg.engram_table_rows() {
-                EngramRows::Fp8 => "engram_fp8 strided shards (61.5 GiB, bitwise-exact to BF16 roundtrip)",
-                EngramRows::Bf16 => "the checkpoint's own tensors (118.0 GiB), not rounded",
+                EngramRows::Fp8 => format!("engram_fp8 strided shards ({engram_gib:.1} GiB, bitwise-exact to BF16 roundtrip)"),
+                EngramRows::Bf16 => format!("the checkpoint's own tensors ({engram_gib:.1} GiB), not rounded"),
             },
         ),
     ];
