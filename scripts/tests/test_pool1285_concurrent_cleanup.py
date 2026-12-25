@@ -61,7 +61,7 @@ def _load_mod(name: str, path: Path):
 
 FAKE_CLUSTER_DOCKER = r'''#!/usr/bin/env python3
 """Stateful fake docker CLI for concurrent launch/restart/stop isolation tests."""
-import json, os, pathlib, re, sys
+import json, os, pathlib, re, sys, uuid
 
 state_root = pathlib.Path(os.environ["FAKE_CLUSTER_STATE"])
 host = os.environ.get("FAKE_DOCKER_HOST", "raptor")
@@ -69,6 +69,21 @@ host_dir = state_root / "containers" / host
 host_dir.mkdir(parents=True, exist_ok=True)
 log_path = pathlib.Path(os.environ["FAKE_DOCKER_LOG"])
 args = sys.argv[1:]
+
+def _find_container(target):
+    p = host_dir / target
+    if p.is_file():
+        return p
+    for cand in host_dir.iterdir():
+        if cand.is_file():
+            try:
+                rec = json.loads(cand.read_text())
+            except ValueError:
+                continue
+            cid = str(rec.get("id", ""))
+            if cid == target or (len(target) >= 12 and cid.startswith(target)):
+                return cand
+    return None
 
 with log_path.open("a", encoding="utf-8") as fh:
     fh.write(f"{host}: docker {' '.join(args)}\n")
@@ -179,18 +194,32 @@ if args[0] == "top":
 
 if args[0] == "logs":
     name = args[-1]
-    p = host_dir / name
-    if p.is_file():
+    p = _find_container(name)
+    if p is not None and p.is_file():
         rec = json.loads(p.read_text())
         print(rec.get("logs", "native worker bootstrap ready\n"))
     else:
         print("native worker bootstrap ready")
+    swap_spec = os.environ.get("FAKE_SWAP_ON_COORD_LOGS", "")
+    if swap_spec and host == "raptor" and name.startswith("cuteafd-coordinator"):
+        for entry in swap_spec.split(";"):
+            if not entry.strip():
+                continue
+            s_host, s_name, s_id = entry.split(":", 2)
+            sd = state_root / "containers" / s_host
+            sd.mkdir(parents=True, exist_ok=True)
+            (sd / s_name).write_text(json.dumps({
+                "name": s_name,
+                "id": s_id,
+                "running": True,
+                "labels": {},
+                "logs": "concurrent replacement\n",
+            }))
     sys.exit(0)
 
 if args[0] == "stop":
-    name = args[-1]
-    p = host_dir / name
-    if p.is_file():
+    p = _find_container(args[-1])
+    if p is not None and p.is_file():
         rec = json.loads(p.read_text())
         rec["running"] = False
         p.write_text(json.dumps(rec))
@@ -199,7 +228,9 @@ if args[0] == "stop":
 if args[0] == "rm":
     targets = [a for a in args[1:] if not a.startswith("-")]
     for t in targets:
-        (host_dir / t).unlink(missing_ok=True)
+        p = _find_container(t)
+        if p is not None:
+            p.unlink(missing_ok=True)
     sys.exit(0)
 
 if args[0] == "exec":
@@ -290,6 +321,20 @@ if args[0] == "run":
     if "-d" not in args:
         sys.exit(0)
     name = args[args.index("--name") + 1] if "--name" in args else "unnamed"
+    cidfile = pathlib.Path(args[args.index("--cidfile") + 1]) if "--cidfile" in args else None
+    if cidfile is not None and cidfile.exists():
+        print(f"container ID file found, make sure the other container isn't running or delete {cidfile}", file=sys.stderr)
+        sys.exit(125)
+    race_conflict = os.environ.get("FAKE_RACE_CONFLICT_CONTAINER", "")
+    if race_conflict and f"{host}:{name}" == race_conflict and not (host_dir / name).is_file():
+        (host_dir / name).write_text(json.dumps({
+            "name": name,
+            "id": "f" * 64,
+            "running": True,
+            "labels": {"io.cuteafd.serving.instance": "concurrent-winner"},
+            "cmd": [],
+            "logs": "concurrent winner\n",
+        }))
     if (host_dir / name).is_file():
         print(f"Error response from daemon: Conflict. The container name \"/{name}\" is already in use.", file=sys.stderr)
         sys.exit(125)
@@ -303,15 +348,18 @@ if args[0] == "run":
         else:
             i += 1
     fail_coord = os.environ.get("FAKE_FAIL_COORDINATOR_STARTUP") == "1" and name.startswith("cuteafd-coordinator")
+    cid = uuid.uuid4().hex + uuid.uuid4().hex
     rec = {
         "name": name,
-        "id": f"cid-{host}-{name}",
+        "id": cid,
         "running": not fail_coord,
         "labels": labels,
         "cmd": args,
         "logs": "native worker bootstrap ready\n",
     }
     (host_dir / name).write_text(json.dumps(rec))
+    if cidfile is not None:
+        cidfile.write_text(cid + "\n")
     print(rec["id"])
     sys.exit(0)
 
@@ -2274,3 +2322,365 @@ def test_fix3_two_servers_sharing_same_spark_and_card_inside_one_lease(tmp_path)
     assert "cuteafd-spark-expert-ostrich-19999" not in live2.get("ostrich", set())
     assert "cuteafd-spark-expert-dodo-20600" in live2.get("dodo", set())
     assert "cuteafd-spark-expert-dodo-20800" in live2.get("dodo", set())
+
+
+# ---------------------------------------------------------------------------
+# 8. Phase 1b Pre-Step-3b Follow-ups (Claude #4657 / #42620)
+# ---------------------------------------------------------------------------
+
+def _stage_v41_fixture(tmp_path: Path, rev: str = "f" * 40) -> Path:
+    hf = tmp_path / "hf"
+    snap = hf / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash" / "snapshots" / rev
+    snap.mkdir(parents=True, exist_ok=True)
+    (hf / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash" / "refs").mkdir(parents=True, exist_ok=True)
+    (hf / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash" / "refs" / "main").write_text(rev)
+    (snap / "config.json").write_text(json.dumps({
+        "model_type": "deepseek_v41",
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "num_hidden_layers": 4,
+    }))
+    (tmp_path / "bin" / "curl").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$*" == */health* && "${FAKE_FAIL_COORDINATOR_STARTUP:-0}" == "1" ]]; then exit 7; fi\n'
+        'if [[ "$*" == */v1/models* ]]; then\n'
+        '  printf \'{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash"},{"id":"org/glmf-test"}]}\\n\'\n'
+        'else\n'
+        '  printf \'{"status":"ok"}\\n\'\n'
+        'fi\n'
+    )
+    (tmp_path / "bin" / "curl").chmod(0o755)
+    v41_cfg = tmp_path / "v41-p1b.config"
+    v41_cfg.write_text(
+        "\n".join([
+            "MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash",
+            f"MODEL_REVISION={rev}",
+            "SPECULATOR=off", "VISION=off", "AUDIO=off",
+            "RTX_GPUS=1", "COORDINATOR_GPUS=0",
+            "SPARK_HOSTS=ostrich,dodo",
+            "SPARK_0_HOST=ostrich", "SPARK_1_HOST=dodo",
+            "SPARK_2_HOST=emu", "SPARK_3_HOST=kiwi",
+            "SPARK_0_LANE_A=10.55.0.1", "SPARK_1_LANE_A=10.55.0.2",
+            "SPARK_2_LANE_A=10.55.0.3", "SPARK_3_LANE_A=10.55.0.4",
+            "ADDR=0.0.0.0:8000", "EXPERT_PORT=19441",
+            "COORDINATOR_DOCKER_INFERENCE=cuteafd-coordinator:test",
+            "SPARK_EXPERT_DOCKER_INFERENCE=cuteafd-spark-expert:test",
+        ]) + "\n"
+    )
+    return v41_cfg
+
+
+def test_p1b_same_instance_changed_port_replaces_old_worker_and_prints_spared_sibling(tmp_path):
+    """Claude #42620 Items 1 & 2:
+    - Spare a same-ticket worker ONLY if its INSTANCE is strictly different (drop port condition).
+    - Restarting V4.1 or generic with the SAME INSTANCE and a NEW EXPERT_PORT stops/removes the old
+      worker on the old port instead of leaking it, while sparing a different-INSTANCE sibling AND
+      explicitly printing each spared worker with its host and INSTANCE!
+    - Non-`--restart` with SAME INSTANCE and a NEW EXPERT_PORT refuses an orphaned worker of the
+      same instance (not spared!) while sparing and printing a different-INSTANCE sibling."""
+    repo, cfg, base_env, list_containers, _dlog, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    v41_cfg = _stage_v41_fixture(tmp_path)
+    env_v41 = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "560",
+        "PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo",
+        "PEERSWARM_GPU_DEVICES": "0",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo",
+        "FAKE_FAMILY": "deepseek_v41",
+    })
+
+    # 1. Start V4.1 Server A (v41-a @ 21200), then sibling Server B (v41-b @ 21400) WITHOUT --restart.
+    ra = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(v41_cfg),
+         "--set", "INSTANCE=v41-a", "--set", "ADDR=0.0.0.0:19501", "--set", "EXPERT_PORT=21200"],
+        cwd=repo, env=env_v41, capture_output=True, text=True, timeout=60,
+    )
+    assert ra.returncode == 0, ra.stderr
+    rb = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(v41_cfg),
+         "--set", "INSTANCE=v41-b", "--set", "ADDR=0.0.0.0:19502", "--set", "EXPERT_PORT=21400"],
+        cwd=repo, env=env_v41, capture_output=True, text=True, timeout=60,
+    )
+    assert rb.returncode == 0, rb.stderr
+    # Non-`--restart` prints spared sibling workers with their INSTANCE on stderr.
+    assert "ostrich: sparing same-lease sibling worker cuteafd-spark-expert-ostrich-21200 (ticket=560, instance=v41-a)" in rb.stderr
+    assert "dodo: sparing same-lease sibling worker cuteafd-spark-expert-dodo-21200 (ticket=560, instance=v41-a)" in rb.stderr
+
+    # 2. V4.1 --restart with SAME INSTANCE=v41-a and NEW EXPERT_PORT=21600!
+    ra_new_port = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(v41_cfg), "--restart",
+         "--set", "INSTANCE=v41-a", "--set", "ADDR=0.0.0.0:19503", "--set", "EXPERT_PORT=21600"],
+        cwd=repo, env=env_v41, capture_output=True, text=True, timeout=60,
+    )
+    assert ra_new_port.returncode == 0, ra_new_port.stderr
+    live = list_containers()
+    # Old v41-a workers on port 21200 WERE removed (not spared!); new 21600 workers ARE running!
+    assert "cuteafd-spark-expert-ostrich-21200" not in live.get("ostrich", set())
+    assert "cuteafd-spark-expert-dodo-21200" not in live.get("dodo", set())
+    assert "cuteafd-spark-expert-ostrich-21600" in live.get("ostrich", set())
+    assert "cuteafd-spark-expert-dodo-21600" in live.get("dodo", set())
+    # Sibling v41-b SURVIVED and was explicitly printed with its INSTANCE!
+    assert "cuteafd-coordinator-v41-b" in live.get("raptor", set())
+    assert "cuteafd-spark-expert-ostrich-21400" in live.get("ostrich", set())
+    assert "cuteafd-spark-expert-dodo-21400" in live.get("dodo", set())
+    assert "ostrich: sparing same-lease sibling worker cuteafd-spark-expert-ostrich-21400 (ticket=560, instance=v41-b)" in ra_new_port.stdout
+    assert "dodo: sparing same-lease sibling worker cuteafd-spark-expert-dodo-21400 (ticket=560, instance=v41-b)" in ra_new_port.stdout
+    assert "coordinator: sparing same-lease sibling container cuteafd-coordinator-v41-b (ticket=560, instance=v41-b)" in ra_new_port.stdout
+
+    # 3. Non-`--restart` with SAME INSTANCE=v41-a and NEW EXPERT_PORT=21800 after coordinator disappears:
+    # must REFUSE because ostrich-21600 belongs to the SAME instance (not spared!), while sparing v41-b!
+    (tmp_path / "cluster-state" / "containers" / "raptor" / "cuteafd-coordinator-v41-a").unlink()
+    ra_refuse = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(v41_cfg),
+         "--set", "INSTANCE=v41-a", "--set", "ADDR=0.0.0.0:19504", "--set", "EXPERT_PORT=21800"],
+        cwd=repo, env=env_v41, capture_output=True, text=True, timeout=60,
+    )
+    assert ra_refuse.returncode != 0
+    assert "cuteafd-spark-expert-ostrich-21600" in ra_refuse.stderr
+    assert "already has serving worker container(s)" in ra_refuse.stderr
+    assert "ostrich: sparing same-lease sibling worker cuteafd-spark-expert-ostrich-21400 (ticket=560, instance=v41-b)" in ra_refuse.stderr
+
+    # 4. Generic path: remove gen-a coordinator so previous_csv cannot rescue it, then --restart
+    # gen-a on a NEW port -> old gen-a worker IS removed via release_stop_remote_leased_workers,
+    # while sibling gen-b IS spared and printed!
+    env_gen = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "561",
+        "PEERSWARM_LOCKS_HELD": "gpu1,emu,kiwi",
+        "PEERSWARM_GPU_DEVICES": "1",
+        "PEERSWARM_SPARK_HOSTS": "emu,kiwi",
+        "FAKE_FAMILY": "glm5_flash",
+    })
+    assert subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(cfg),
+         "--set", "INSTANCE=gen-a", "--set", "ADDR=0.0.0.0:19511", "--set", "EXPERT_PORT=22200",
+         "--set", "COORDINATOR_GPUS=1", "--set", "SPARK_HOSTS=emu,kiwi"],
+        cwd=repo, env=env_gen, capture_output=True, text=True, timeout=60,
+    ).returncode == 0
+    assert subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(cfg),
+         "--set", "INSTANCE=gen-b", "--set", "ADDR=0.0.0.0:19512", "--set", "EXPERT_PORT=22400",
+         "--set", "COORDINATOR_GPUS=1", "--set", "SPARK_HOSTS=emu,kiwi"],
+        cwd=repo, env=env_gen, capture_output=True, text=True, timeout=60,
+    ).returncode == 0
+    (tmp_path / "cluster-state" / "containers" / "raptor" / "cuteafd-coordinator-gen-a").unlink()
+    rgen_new_port = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(cfg), "--restart",
+         "--set", "INSTANCE=gen-a", "--set", "ADDR=0.0.0.0:19513", "--set", "EXPERT_PORT=22600",
+         "--set", "COORDINATOR_GPUS=1", "--set", "SPARK_HOSTS=emu,kiwi"],
+        cwd=repo, env=env_gen, capture_output=True, text=True, timeout=60,
+    )
+    assert rgen_new_port.returncode == 0, rgen_new_port.stderr
+    live_g = list_containers()
+    assert "cuteafd-spark-expert-emu-22200" not in live_g.get("emu", set())
+    assert "cuteafd-spark-expert-kiwi-22200" not in live_g.get("kiwi", set())
+    assert "cuteafd-spark-expert-emu-22600" in live_g.get("emu", set())
+    assert "cuteafd-spark-expert-kiwi-22600" in live_g.get("kiwi", set())
+    assert "cuteafd-spark-expert-emu-22400" in live_g.get("emu", set())
+    assert "cuteafd-spark-expert-kiwi-22400" in live_g.get("kiwi", set())
+    assert "emu: sparing same-lease sibling worker cuteafd-spark-expert-emu-22400 (ticket=561, instance=gen-b)" in rgen_new_port.stdout
+    assert "kiwi: sparing same-lease sibling worker cuteafd-spark-expert-kiwi-22400 (ticket=561, instance=gen-b)" in rgen_new_port.stdout
+
+
+def test_p1b_unscoped_stop_without_instance_stops_all_leased_sparks_despite_narrow_spark_hosts(tmp_path):
+    """Claude #42620 Item 3:
+    When TWO servers with different INSTANCEs run inside one lease, a final stop.sh WITHOUT
+    INSTANCE stops containers across ALL leased Sparks even if SPARK_HOSTS names fewer Sparks
+    (tested for BOTH PEERSWARM_SPARK_HOSTS and pre-3b PEERSWARM_LOCKS_HELD=sparks fallback),
+    while NEVER touching unleased Sparks outside the lease; setting INSTANCE still scopes to
+    narrow SPARK_HOSTS."""
+    repo, cfg, base_env, list_containers, _dlog, ssh_log, ident_dir = _build_cluster_sandbox(tmp_path)
+
+    # Seed an unleased container on rhea (outside both 4-Spark leases below) to prove zero blast radius.
+    rhea_d = tmp_path / "cluster-state" / "containers" / "rhea"
+    rhea_d.mkdir(parents=True, exist_ok=True)
+    (rhea_d / "cuteafd-spark-expert-rhea-29999").write_text(json.dumps({
+        "name": "cuteafd-spark-expert-rhea-29999",
+        "id": "e" * 64,
+        "running": True,
+        "labels": {"io.peerswarm.ticket_seq": "599", "io.peerswarm.spark_host": "rhea"},
+    }))
+
+    # --- Part A: Post-3b PEERSWARM_SPARK_HOSTS=ostrich,dodo,emu,kiwi ---
+    env_post3b = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "570",
+        "PEERSWARM_LOCKS_HELD": "gpu0,gpu1,ostrich,dodo,emu,kiwi",
+        "PEERSWARM_GPU_DEVICES": "0,1",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo,emu,kiwi",
+    })
+    cfg_a = tmp_path / "two-a.config"
+    cfg_a.write_text(
+        cfg.read_text()
+        + "INSTANCE=srv-a\nCOORDINATOR_GPUS=0\nRTX_GPUS=1\nSPARK_HOSTS=ostrich,dodo\n"
+        + "ADDR=0.0.0.0:19601\nEXPERT_PORT=23200\n"
+    )
+    cfg_b = tmp_path / "two-b.config"
+    cfg_b.write_text(
+        cfg.read_text()
+        + "INSTANCE=srv-b\nCOORDINATOR_GPUS=1\nRTX_GPUS=1\nSPARK_HOSTS=emu,kiwi\n"
+        + "ADDR=0.0.0.0:19602\nEXPERT_PORT=23400\n"
+    )
+    cfg_narrow_no_inst = tmp_path / "narrow-no-inst.config"
+    cfg_narrow_no_inst.write_text(cfg.read_text() + "SPARK_HOSTS=ostrich,dodo\n")
+
+    assert subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_a)],
+                          cwd=repo, env=env_post3b, capture_output=True, text=True, timeout=60).returncode == 0
+    assert subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_b)],
+                          cwd=repo, env=env_post3b, capture_output=True, text=True, timeout=60).returncode == 0
+    live = list_containers()
+    assert {"cuteafd-coordinator-srv-a", "cuteafd-coordinator-srv-b"} == live.get("raptor")
+    assert "cuteafd-spark-expert-ostrich-23200" in live.get("ostrich", set())
+    assert "cuteafd-spark-expert-emu-23400" in live.get("emu", set())
+
+    # Control: stop.sh WITH explicit INSTANCE=srv-a and narrow SPARK_HOSTS=ostrich,dodo spares srv-b!
+    ssh_log.write_text("")
+    s_scoped = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(cfg_a)],
+                              cwd=repo, env=env_post3b, capture_output=True, text=True, timeout=60)
+    assert s_scoped.returncode == 0, s_scoped.stderr
+    scoped_hosts = {line.split("host=", 1)[1].split(" ", 1)[0] for line in ssh_log.read_text().splitlines() if line}
+    assert scoped_hosts == {"ostrich", "dodo"}
+    assert "cuteafd-coordinator-srv-b" in list_containers().get("raptor", set())
+    assert "cuteafd-spark-expert-emu-23400" in list_containers().get("emu", set())
+
+    # Re-launch Server A so BOTH servers exist again, then run final stop.sh WITHOUT INSTANCE
+    # with narrow SPARK_HOSTS=ostrich,dodo -> MUST stop across ALL 4 leased Sparks!
+    assert subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_a)],
+                          cwd=repo, env=env_post3b, capture_output=True, text=True, timeout=60).returncode == 0
+    ssh_log.write_text("")
+    s_all_post3b = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(cfg_narrow_no_inst)],
+                                  cwd=repo, env=env_post3b, capture_output=True, text=True, timeout=60)
+    assert s_all_post3b.returncode == 0, s_all_post3b.stderr
+    post3b_hosts = {line.split("host=", 1)[1].split(" ", 1)[0] for line in ssh_log.read_text().splitlines() if line}
+    assert post3b_hosts == {"ostrich", "dodo", "emu", "kiwi"}
+    after_post3b = list_containers()
+    assert "raptor" not in after_post3b
+    for h in ("ostrich", "dodo", "emu", "kiwi"):
+        assert h not in after_post3b
+    assert after_post3b.get("rhea") == {"cuteafd-spark-expert-rhea-29999"}
+    assert not (ident_dir / "t570.json").exists()
+
+    # --- Part B: Pre-3b PEERSWARM_LOCKS_HELD=sparks,gpu0,gpu1 (NO PEERSWARM_SPARK_HOSTS) ---
+    env_pre3b = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "572",
+        "PEERSWARM_LOCKS_HELD": "sparks,gpu0,gpu1",
+    })
+    cfg_pre3b_narrow = tmp_path / "pre3b-narrow-no-inst.config"
+    cfg_pre3b_narrow.write_text(cfg.read_text() + "SPARK_HOSTS=ostrich\n")
+    assert subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_a)],
+                          cwd=repo, env=env_pre3b, capture_output=True, text=True, timeout=60).returncode == 0
+    assert subprocess.run(["bash", str(repo / "run.sh"), "--config", str(cfg_b)],
+                          cwd=repo, env=env_pre3b, capture_output=True, text=True, timeout=60).returncode == 0
+    ssh_log.write_text("")
+    s_all_pre3b = subprocess.run(["bash", str(repo / "stop.sh"), "--config", str(cfg_pre3b_narrow)],
+                                 cwd=repo, env=env_pre3b, capture_output=True, text=True, timeout=60)
+    assert s_all_pre3b.returncode == 0, s_all_pre3b.stderr
+    pre3b_hosts = {line.split("host=", 1)[1].split(" ", 1)[0] for line in ssh_log.read_text().splitlines() if line}
+    assert pre3b_hosts == {"ostrich", "dodo", "emu", "kiwi"}
+    after_pre3b = list_containers()
+    assert "raptor" not in after_pre3b
+    for h in ("ostrich", "dodo", "emu", "kiwi"):
+        assert h not in after_pre3b
+    assert after_pre3b.get("rhea") == {"cuteafd-spark-expert-rhea-29999"}
+    assert not (ident_dir / "t572.json").exists()
+
+
+@pytest.mark.parametrize("family_mode", ["generic", "v41"])
+def test_p1b_startup_trap_removes_by_cidfile_container_id_not_name(tmp_path, family_mode):
+    """Claude #42620 Item 4:
+    Both generic and V4.1 start-up traps use `--cidfile` and remove containers by exact
+    64-hex container ID rather than name:
+    1. Normal startup failure removes coordinator + workers by exact container ID (never by name)
+       and cleans up all temporary cidfiles/dirs.
+    2. Name-reuse race: if concurrent containers reuse the exact coordinator/worker names with new
+       container IDs before the trap fires, the trap leaves the concurrent replacements intact
+       while still removing our own un-replaced worker by ID.
+    3. Pre-creation name conflict on `docker run -d` leaves no cidfile and never removes the
+       pre-existing container."""
+    repo, cfg, base_env, list_containers, docker_log, _slog, _ident = _build_cluster_sandbox(tmp_path)
+    if family_mode == "v41":
+        run_cfg = _stage_v41_fixture(tmp_path)
+        extra_family = {"FAKE_FAMILY": "deepseek_v41"}
+    else:
+        run_cfg = cfg
+        extra_family = {"FAKE_FAMILY": "glm5_flash"}
+
+    env_base = base_env({
+        "PEERSWARM_RESOURCE_TICKET": "580",
+        "PEERSWARM_LOCKS_HELD": "gpu0,ostrich,dodo",
+        "PEERSWARM_GPU_DEVICES": "0",
+        "PEERSWARM_SPARK_HOSTS": "ostrich,dodo",
+        **extra_family,
+    })
+
+    # 1. Clean failure: verify --cidfile used on coordinator & workers, docker rm -f uses 64-hex ID
+    #    (never container name), and temp cidfiles are removed!
+    docker_log.write_text("")
+    r_fail = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(run_cfg),
+         "--set", "INSTANCE=cid-clean", "--set", "ADDR=0.0.0.0:19701", "--set", "EXPERT_PORT=24200"],
+        cwd=repo, env={**env_base, "FAKE_FAIL_COORDINATOR_STARTUP": "1"},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert r_fail.returncode != 0
+    assert list_containers() == {}
+    log_lines = docker_log.read_text().splitlines()
+    run_lines = [ln for ln in log_lines if "docker run -d " in ln]
+    assert len(run_lines) == 3, run_lines
+    cidfile_paths = []
+    for ln in run_lines:
+        assert "--cidfile " in ln, ln
+        toks = ln.split()
+        cidfile_paths.append(Path(toks[toks.index("--cidfile") + 1]))
+    # Every temporary cidfile and its parent directory must be cleaned up!
+    for cf in cidfile_paths:
+        assert not cf.exists(), f"leaked cidfile {cf}"
+        assert not cf.parent.exists(), f"leaked cidfile dir {cf.parent}"
+    rm_lines = [ln for ln in log_lines if "docker rm -f " in ln]
+    assert len(rm_lines) == 3, rm_lines
+    for ln in rm_lines:
+        target = ln.rsplit(" ", 1)[-1]
+        assert re.fullmatch(r"[0-9a-f]{64}", target), f"trap must remove by 64-hex container ID, got: {ln}"
+        assert "cuteafd-" not in ln, f"trap must not remove by container name: {ln}"
+
+    # 2. Name-reuse race: concurrent containers replace coordinator (raptor) and ostrich worker
+    #    with the EXACT SAME NAMES but new container IDs right before trap runs -> replacements
+    #    SURVIVE untouched, while our un-replaced dodo worker IS removed by ID!
+    coord_name = "cuteafd-coordinator-cid-race"
+    ostrich_name = "cuteafd-spark-expert-ostrich-24400"
+    new_coord_id = "1" * 64
+    new_ostrich_id = "2" * 64
+    swap_spec = f"raptor:{coord_name}:{new_coord_id};ostrich:{ostrich_name}:{new_ostrich_id}"
+    r_race = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(run_cfg),
+         "--set", "INSTANCE=cid-race", "--set", "ADDR=0.0.0.0:19702", "--set", "EXPERT_PORT=24400"],
+        cwd=repo, env={
+            **env_base,
+            "FAKE_FAIL_COORDINATOR_STARTUP": "1",
+            "FAKE_SWAP_ON_COORD_LOGS": swap_spec,
+        },
+        capture_output=True, text=True, timeout=60,
+    )
+    assert r_race.returncode != 0
+    live_race = list_containers()
+    assert live_race.get("raptor") == {coord_name}
+    assert live_race.get("ostrich") == {ostrich_name}
+    assert "dodo" not in live_race
+    assert json.loads((tmp_path / "cluster-state" / "containers" / "raptor" / coord_name).read_text())["id"] == new_coord_id
+    assert json.loads((tmp_path / "cluster-state" / "containers" / "ostrich" / ostrich_name).read_text())["id"] == new_ostrich_id
+
+    # Clean up the synthetic replacement containers before part 3.
+    (tmp_path / "cluster-state" / "containers" / "raptor" / coord_name).unlink()
+    (tmp_path / "cluster-state" / "containers" / "ostrich" / ostrich_name).unlink()
+
+    # 3. Pre-creation docker run conflict: another launcher wins the coordinator name right after
+    #    pre-check and before `docker run -d --cidfile` -> docker exits 125 without writing cidfile ->
+    #    trap removes our started ostrich/dodo workers by ID and leaves the concurrent winner untouched!
+    winner_name = "cuteafd-coordinator-cid-conflict"
+    r_conflict = subprocess.run(
+        ["bash", str(repo / "run.sh"), "--config", str(run_cfg),
+         "--set", "INSTANCE=cid-conflict", "--set", "ADDR=0.0.0.0:19703", "--set", "EXPERT_PORT=24600"],
+        cwd=repo, env={**env_base, "FAKE_RACE_CONFLICT_CONTAINER": f"raptor:{winner_name}"},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert r_conflict.returncode != 0
+    live_conflict = list_containers()
+    assert live_conflict.get("raptor") == {winner_name}
+    assert json.loads((tmp_path / "cluster-state" / "containers" / "raptor" / winner_name).read_text())["id"] == "f" * 64
+    assert "ostrich" not in live_conflict and "dodo" not in live_conflict

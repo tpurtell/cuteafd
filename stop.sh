@@ -84,7 +84,11 @@ release_stop_services \
   "$RELEASE_SPARK_CONTAINER_PREFIX" || failed=1
 ((failed == 0)) ||
   release_die "one or more CUTEAFD services or containers could not be stopped"
-release_clear_launch_identity "${INSTANCE:-}"
+if ((${RELEASE_INSTANCE_EXPLICIT:-0})); then
+  release_clear_launch_identity "${INSTANCE:-}"
+else
+  release_clear_launch_identity ""
+fi
 if ((${#RELEASE_STOP_SKIPPED_FOREIGN[@]} > 0)); then
   echo "CUTEAFD release and WIP services for this instance are stopped; left other running container(s)/process(es) untouched: ${RELEASE_STOP_SKIPPED_FOREIGN[*]}"
 else
