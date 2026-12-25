@@ -1,8 +1,10 @@
-use super::super::engram::{engram_placement, read_lookup_table, Hy4EngramTable};
+use super::super::engram::{engram_placement, read_lookup_table, Hy4EngramHasher, Hy4EngramTable, ENGRAM_HEADS};
 use super::super::engram_remote::test_fixture::write_hy4_fp8_engram_source;
 use super::super::engram_remote::{hy4_flash_column_map_for_plan, prepare_hy4_flash_engram};
 use super::test_fixture::*;
 use super::*;
+use cuteafd_loader_io::formats::mapped_table::token_table::TokenTable;
+use cuteafd_loader_io::formats::mapped_table::ReadPriority;
 use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
 use cuteafd_loader_placement::placement::planner::{Baseline, Domain, Location};
 use serde_json::{json, Value};
@@ -277,6 +279,128 @@ fn unfit_tables_of_the_package_itself_are_refused_by_name() {
         let started = CheckpointView::select(dir.path(), CoreView::Original).and_then(|view| with_source(view, None, MediaMode::Auto));
         let error = format!("{:#}", started.unwrap_err());
         assert!(error.contains(expected), "{expected}: {error}");
+    }
+}
+
+/// The rows as the card gets them.
+fn gather(table: &Hy4EngramTable, rows: &[u64]) -> Vec<u8> {
+    let mut out = vec![0; rows.len() * 192];
+    table.gather_decoded_bf16_into(rows, ReadPriority::Decode, true, &mut out).unwrap();
+    out
+}
+
+fn open_table(checkpoint: &Checkpoint, cfg: &Hy4FlashConfig, layer: usize) -> Hy4EngramTable {
+    let shares = TokenTable::shares(128, 1, 16, ENGRAM_HEADS);
+    // SAFETY: nothing writes the shards while the table is mapped.
+    unsafe { Hy4EngramTable::open(checkpoint, cfg, layer, shares) }.unwrap()
+}
+
+/// The first and last row, and the first ones that cross a 4 KiB page of the file.
+fn edge_rows(offset: u64, rows: u64) -> Vec<u64> {
+    let crossing = (0..rows).filter(|row| (offset + row * 192) / 4096 != (offset + row * 192 + 191) / 4096).take(8);
+    [0, rows - 1].into_iter().chain(crossing).collect()
+}
+
+#[test]
+fn a_model_trained_on_bf16_rows_reads_the_packages_own_tables_unrounded() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    package(dir.path(), Vit::Plain);
+    let tables = unrounded(dir.path());
+    source(other.path(), &tower_shapes());
+    // FP8 tables beside them change nothing.
+    for fp8_beside in [false, true] {
+        if fp8_beside { own_tables(dir.path(), other.path()); }
+        let alone = select(dir.path());
+        assert!(!needs_source(&alone).unwrap());
+        let error = with_source(alone.clone(), Some(other.path()), MediaMode::Auto).unwrap_err().to_string();
+        assert!(error.ends_with("takes no separate Engram tables; unset ENGRAM_MODEL_ID and ENGRAM_MODEL_REVISION"), "{error}");
+        let view = with_source(alone.clone(), None, MediaMode::Auto).unwrap();
+        assert!(view.companion().is_none() && view.replaced().is_empty());
+        assert_eq!(view.fingerprint(), alone.fingerprint());
+        let checkpoint = Checkpoint::open_view(&view).unwrap();
+        let cfg = Hy4FlashConfig::from_hf(&checkpoint.config).unwrap();
+        let placement = engram_placement(&checkpoint, &cfg).unwrap();
+        assert_eq!((placement.table_bytes, placement.preloaded_bytes, placement.mapped), (17_590 * 192, 0, 4));
+        assert_eq!(placement.reason, "Hy4-flash BF16 Engram is mmap-only");
+        for (stored, layer) in tables.iter().zip([1, 11, 21, 31]) {
+            let table = open_table(&checkpoint, &cfg, layer);
+            assert_eq!((table.rows(), table.row_bytes()), (stored.len() as u64 / 192, 192));
+            let name = super::table_name(layer);
+            let offset = checkpoint.tensors.iter().find(|tensor| tensor.meta.name == name).unwrap().meta.byte_offset;
+            let rows = edge_rows(offset, table.rows());
+            assert_eq!(rows.len(), 10);
+            let want = |shift: u64| rows.iter().flat_map(|row| {
+                let at = ((row + shift) % table.rows()) as usize * 192;
+                stored[at..at + 192].to_vec()
+            }).collect::<Vec<_>>();
+            assert_eq!(gather(&table, &rows), want(0));
+            assert_ne!(gather(&table, &rows), want(1));
+        }
+        for error in [prepare_hy4_flash_engram(&checkpoint, &cfg, 2).err().unwrap(),
+            hy4_flash_column_map_for_plan(&checkpoint, &cfg, 2).err().unwrap(),
+            super::super::engram_remote::prepare_hy4_flash_engram_from_snapshot(dir.path(), 2).err().unwrap()] {
+            assert_eq!(error.to_string(), SPARK_ENGRAM_BF16_UNSUPPORTED);
+        }
+    }
+}
+
+#[test]
+fn missing_or_misshapen_bf16_tables_are_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    package(dir.path(), Vit::Plain);
+    unrounded(dir.path());
+    let mut checkpoint = Checkpoint::open_view(&select(dir.path())).unwrap();
+    let cfg = Hy4FlashConfig::from_hf(&checkpoint.config).unwrap();
+    let own = checkpoint.tensors.iter().position(|tensor| tensor.meta.name == super::table_name(21)).unwrap();
+    let whole = checkpoint.tensors[own].clone();
+    checkpoint.tensors[own].meta.shape[0] -= 1;
+    let short = engram_placement(&checkpoint, &cfg).unwrap_err().to_string();
+    checkpoint.tensors[own] = whole;
+    checkpoint.tensors[own].meta.dtype = DType::F16;
+    let dtype = engram_placement(&checkpoint, &cfg).unwrap_err().to_string();
+    for error in [short, dtype] { assert!(error.contains("layers.21.") && error.contains("must be BF16 [5096, 96]"), "{error}"); }
+    checkpoint.tensors.remove(own);
+    assert_eq!(engram_placement(&checkpoint, &cfg).unwrap_err().to_string(), "engram_fp8_embedding is false, so the model reads \
+        its own BF16 Engram tables, but the checkpoint lacks model.layers.21.engram_layer.multi_head_embedding.embedding.weight");
+}
+
+/// The rows the F32 reference looks up (`engram_rows` and the `index_select` of `python/reference/families/hy4_flash/
+/// model.py`) for 256 tokens at each layer of the downloaded Hy4.1-flash, as SHA-256 over their F32 bytes.
+#[test]
+#[ignore = "reads the downloaded Hy4.1-flash under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+fn real_bf16_rows_equal_the_references_bit_for_bit() {
+    use sha2::{Digest, Sha256};
+    const REFERENCE: [(usize, &str); 4] = [
+        (1, "fe6c523de268a6b7d6ce9a819423314762f45aa9558b2e9ee29f37381f53ce46"),
+        (11, "2d0ef1ee7b3784b2e817b9109f321c80a9c7a001d63635bf74335ee271656145"),
+        (21, "8d46b1c42629ca6e9d3a4b08b646af06610dc9c80aa6d374d56ee2e300637251"),
+        (31, "e73eb43300cf25da240e3ab59c7bd1c60a3f82692145d21d5ede1215d82a143e"),
+    ];
+    let snapshot = Path::new(&std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").unwrap())
+        .join("hub/models--tencent--Hy4.1-flash/snapshots/0db369642c550cab91645d0c4a6bc1739da2ac0c");
+    let checkpoint = Checkpoint::open_view(&select(&snapshot)).unwrap();
+    let cfg = Hy4FlashConfig::from_hf(&checkpoint.config).unwrap();
+    assert_eq!(engram_placement(&checkpoint, &cfg).unwrap().table_bytes, 660_006_416 * 192);
+    let tokens: Vec<u32> = (0..256).map(|i| (i * 7919 + 13) % 120_818).collect();
+    let digest = |bf16: &[u8]| format!("{:x}", bf16.chunks_exact(2).fold(Sha256::new(), |hash, value| hash.chain_update([0, 0, value[0], value[1]])).finalize());
+    for (layer, reference) in REFERENCE {
+        let hasher = Hy4EngramHasher::new(&cfg, layer, read_lookup_table(&checkpoint, layer, 120_818).unwrap()).unwrap();
+        let mut rows = Vec::new();
+        hasher.hash(&mut hasher.start(), &tokens, &mut rows).unwrap();
+        let table = open_table(&checkpoint, &cfg, layer);
+        assert_eq!(digest(&gather(&table, &rows)), reference, "layer {layer}");
+        // One row off in one of the 4,096 lookups.
+        rows[4095] ^= 1;
+        assert_ne!(digest(&gather(&table, &rows)), reference, "layer {layer}");
+
+        let own = checkpoint.tensors.iter().find(|tensor| tensor.meta.name == super::table_name(layer)).unwrap();
+        let file = File::open(snapshot.join(&own.shard)).unwrap();
+        let edges = edge_rows(own.meta.byte_offset, table.rows());
+        let mut stored = vec![0; edges.len() * 192];
+        for (row, out) in edges.iter().zip(stored.chunks_exact_mut(192)) {
+            file.read_exact_at(out, own.meta.byte_offset + row * 192).unwrap();
+        }
+        assert_eq!(gather(&table, &edges), stored, "layer {layer}");
     }
 }
 

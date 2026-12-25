@@ -4796,6 +4796,20 @@ def test_hy4_flash_fitq_with_its_own_fp8_tables_starts_without_a_second_checkpoi
         assert result.returncode != 0 and error in result.stderr, result.stderr
 
 
+@pytest.mark.parametrize("quant", ["fitq", "exl3"])
+def test_hy4_flash_trained_on_bf16_rows_starts_with_its_own_tables(tmp_path: Path, quant: str) -> None:
+    """#1237: engram_fp8_embedding decides, with or without FP8 tables beside the model's own."""
+    text = {key: HY4F_FITQ_CONFIG[key] for key in ("num_hidden_layers", "mlp_layer_types")} | {"engram_fp8_embedding": False}
+    config = {"model_type": "hy_v4_flash", "text_config": text, "quantization_config": {"quant_method": quant}}
+    result = _family_launch_result(tmp_path / "own", config, "test/hy41f", HY4F_KEYS)
+    assert result.returncode == 0, result.stderr
+    assert "--engram-snapshot" not in result.stderr and "Engram tables:" not in result.stdout
+    for name, key, error in (("named", "ENGRAM_MODEL_ID=test/engram\n", "has its own Engram tables; unset ENGRAM_MODEL_ID"),
+                             ("spark", "ENGRAM_PLACEMENT=spark\n", "ENGRAM_PLACEMENT=spark is unsupported for BF16 Engram tables")):
+        result = _family_launch_result(tmp_path / name, config, "test/hy41f", HY4F_KEYS + key)
+        assert result.returncode != 0 and error in result.stderr, result.stderr
+
+
 @pytest.mark.parametrize("addendum", [{"source": {}}, {"source": {}, "engram_fp8": None}])
 def test_hy4_flash_fitq_that_lists_no_fp8_tables_takes_them_from_the_second_checkpoint(tmp_path: Path, addendum: dict) -> None:
     """The published Hy4-flash package has such an addendum; null counts as absent, as in the engine."""
@@ -4831,9 +4845,10 @@ def test_hy4_flash_keeps_the_requested_vision_when_the_plan_finds_no_tower(tmp_p
     assert (_kv_flag(serve, "--vision"), _kv_flag(serve, "--requested-vision")) == ("off", "auto")
 
 
-def test_hy4_flash_spark_engram_refusal_is_the_loaders() -> None:
+@pytest.mark.parametrize("constant", ["SPARK_ENGRAM_UNSUPPORTED", "SPARK_ENGRAM_BF16_UNSUPPORTED"])
+def test_hy4_flash_spark_engram_refusal_is_the_loaders(constant: str) -> None:
     loader = (ROOT / "rust/crates/cuteafd-loader-hy4/src/families/hy4_flash/second_source.rs").read_text()
-    text = loader.split("SPARK_ENGRAM_UNSUPPORTED: &str = \"", 1)[1].split("\";", 1)[0]
+    text = loader.split(f"{constant}: &str = \"", 1)[1].split("\";", 1)[0]
     refusal = "".join(line.lstrip() for line in text.replace("\\\n", "\n").splitlines())
     assert refusal in (ROOT / "scripts/launch/run-family.sh").read_text()
 

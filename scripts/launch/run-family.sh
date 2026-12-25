@@ -1775,12 +1775,18 @@ if [[ "$family" == qwen4_moe && ${#ring_profile_env[@]} -gt 0 ]]; then
     release_die "Spark ring overrides require a Qwen4 MoE FP8, EXL3 or FITQ checkpoint"
 fi
 if [[ "$family" == hy4_flash ]]; then
-  # A FITQ 2.0 package without FP8 Engram tables (engram_fp8 in its cuteafd.json) takes them, and an
+  # A model trained on BF16 Engram rows (engram_fp8_embedding false) reads its own tables. For any other, a
+  # FITQ 2.0 package without FP8 Engram tables (engram_fp8 in its cuteafd.json) takes them, and an
   # unencoded vision tower, from a second checkpoint (hy4_flash/second_source.rs).
   hy4f_quant="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
-    jq -r '.quantization_config.quant_method // ""' "$snapshot/$selected_config")" ||
+    jq -r 'if (.text_config // .).engram_fp8_embedding == false then "bf16-tables" else .quantization_config.quant_method // "" end' \
+    "$snapshot/$selected_config")" ||
     release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/$selected_config failed or did not answer in time"
-  if [[ "$hy4f_quant" == fitq ]]; then
+  if [[ "$hy4f_quant" == bf16-tables ]]; then
+    [[ "$(get ENGRAM_PLACEMENT auto)" != spark ]] ||
+      release_die "ENGRAM_PLACEMENT=spark is unsupported for BF16 Engram tables (engram_fp8_embedding is false); use ENGRAM_PLACEMENT=local"
+    engram_source_refuse "$model"
+  elif [[ "$hy4f_quant" == fitq ]]; then
     # One limit for finding and reading the file: both can hang on a stalled SparkNest mount.
     hy4f_tables="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" sh -c \
       '[ ! -f "$1" ] || exec jq ".engram_fp8 != null" "$1"' sh "$snapshot/cuteafd.json")" ||

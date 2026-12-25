@@ -57,15 +57,15 @@ fn name_parts(dir: &Path, shard: usize, named: impl Fn(&str) -> bool) {
         weights.insert(name.clone(), json!(shard_file));
     }
     header.remove("__fitq_shard_pad");
+    let pad = |bytes: u64, end: u64| json!({"dtype": "U8", "shape": [bytes], "data_offsets": [end, end + bytes]});
     let end = header.iter().filter(|(name, _)| *name != "__metadata__")
         .map(|(_, entry)| entry["data_offsets"][1].as_u64().unwrap()).max().unwrap();
-    // The final padding's own entry is shorter than this.
-    let offset = (serde_json::to_vec(header).unwrap().len() as u64 + 8 + 128).next_multiple_of(256);
+    // The final padding's own entry is no longer than this one.
+    header.insert("__fitq_shard_pad".into(), pad(16384, end));
+    let offset = (serde_json::to_vec(header).unwrap().len() as u64 + 8).next_multiple_of(256);
+    header.remove("__fitq_shard_pad");
     let bytes = (end + offset).next_multiple_of(16384);
-    if bytes > end + offset {
-        header.insert("__fitq_shard_pad".into(), json!({"dtype": "U8", "shape": [bytes - end - offset],
-            "data_offsets": [end, bytes - offset]}));
-    }
+    if bytes > end + offset { header.insert("__fitq_shard_pad".into(), pad(bytes - end - offset, end)); }
     let mut text = serde_json::to_vec(header).unwrap();
     text.resize(offset as usize - 8, b' ');
     let mut file = File::create(&path).unwrap();
@@ -102,6 +102,7 @@ pub fn package(dir: &Path, vit: Vit) {
     };
     generate_sparse_checkpoint(dir, 3, 42, None, &signs, &linears, &exacts);
     name_parts(dir, 0, lookup_table);
+    name_parts(dir, 1, table);
     if vit == Vit::Plain { name_parts(dir, 2, |name| name.starts_with("vit.")); }
     let mut full = config();
     full["quantization_config"] = json_file(&dir.join("config.json"))["quantization_config"].clone();
@@ -116,6 +117,25 @@ pub fn package(dir: &Path, vit: Vit) {
     }
     for (index, name) in tables.iter().enumerate() { write_own_rows(dir, name, ROWS[index], |row| row); }
     encoded_from(dir, "synthetic/hy4-flash", &"a".repeat(40));
+}
+
+/// Make `package` one of a model trained on BF16 rows, with other values in every table row. Returns the tables.
+pub fn unrounded(dir: &Path) -> Vec<Vec<u8>> {
+    let mut config = json_file(&dir.join("config.json"));
+    config["text_config"]["engram_fp8_embedding"] = json!(false);
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    let view = select(dir);
+    let shard = File::options().write(true).open(dir.join(TABLE_SHARD)).unwrap();
+    [1u32, 11, 21, 31].into_iter().zip(ROWS).map(|(layer, rows)| {
+        let part = &view.fitq2().unwrap().records[&format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight")].parts["data"];
+        // Finite values of both signs, with more digits than FP8 keeps.
+        let bytes: Vec<u8> = (0..rows as u32 * 96).flat_map(|at| {
+            let mixed = (at + layer * 1_000_003).wrapping_mul(2_654_435_761);
+            (0x3c00 | (mixed >> 16) as u16 & 0x81ff).to_le_bytes()
+        }).collect();
+        shard.write_all_at(&bytes, part.byte_offset).unwrap();
+        bytes
+    }).collect()
 }
 
 /// Name the original checkpoint of a package; [`package`] names the one [`source`] declares.

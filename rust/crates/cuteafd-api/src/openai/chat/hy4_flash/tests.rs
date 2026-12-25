@@ -25,6 +25,23 @@ fn hy4_template_renders_thinking_and_no_think_modes() {
     assert!(off_prompt.ends_with("<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>"));
 }
 
+/// Hy4.1-flash's template refuses `max`, so a request for it thinks at `high`; Hy4-flash's knows it.
+#[test]
+fn max_effort_becomes_high_where_the_template_has_no_max() {
+    let hy41 = fixtures::TEMPLATE
+        .replace("not in ['max', 'high', 'no_think']", "not in ['no_think', 'high']")
+        .replace("should be no_think/high/max", "should be no_think/high");
+    assert!(!hy41.contains("max'"));
+    for (template, rendered) in [(fixtures::TEMPLATE, "max"), (hy41.as_str(), "high")] {
+        let enc = super::Hy4Encoding::new(template, super::Hy4TokenIds::hy4_flash()).unwrap();
+        for effort in ["max", "xhigh"] {
+            let body = json!({"messages": [{"role": "user", "content": "Hello"}], "reasoning_effort": effort});
+            let prompt = enc.render(&body, &Hy4PromptOptions::default()).unwrap();
+            assert!(prompt.contains(&format!("reasoning_effort:{rendered}<")), "{effort}: {prompt}");
+        }
+    }
+}
+
 #[test]
 fn hy4_template_renders_tools_and_multi_turn_tool_calls() {
     let enc = fixtures::encoding();

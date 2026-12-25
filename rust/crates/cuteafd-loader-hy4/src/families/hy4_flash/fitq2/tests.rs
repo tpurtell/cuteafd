@@ -414,6 +414,22 @@ fn gate_and_up_of_one_expert_share_their_code() {
     assert!(format!("{error:#}").contains("experts.7: gate and up have different codes"), "{error:#}");
 }
 
+/// Nothing stands in for the BF16 tables of a model trained on them.
+#[test]
+fn a_model_trained_on_bf16_rows_must_bring_its_tables() -> Result<()> {
+    let mut config = fixture::config();
+    config["text_config"]["engram_fp8_embedding"] = false.into();
+    let mut manifest = package().fitq2().unwrap().clone();
+    let catalog = Catalog::from_manifest(&config, &manifest, |_| false, true)?;
+    assert!(catalog.roles.values().any(|role| *role == Role::EngramTable));
+    let parts = catalog.components(&manifest)?;
+    assert_ne!(parts.iter().find(|part| part.component == Component::MappedTable).unwrap().status, cuteafd_loader_plan::plan::Status::Unused);
+    manifest.records.retain(|name, _| !name.contains(".multi_head_embedding."));
+    let error = Catalog::from_manifest(&config, &manifest, |_| false, true).unwrap_err().to_string();
+    assert_eq!(error, "the package lacks model.layers.1.engram_layer.multi_head_embedding.embedding.weight");
+    Ok(())
+}
+
 /// The Engram tables with their lookup tables and the vision tower may come from another checkpoint.
 #[test]
 fn another_checkpoint_can_supply_tables_and_vision() -> Result<()> {

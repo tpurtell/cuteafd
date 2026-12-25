@@ -1,4 +1,4 @@
-//! Header-admitted packed target weight arena and host-resident FP8 Engram tables
+//! Header-admitted packed target weight arena and host-resident Engram tables
 //! with earliest-possible look-ahead and background pinned staging for Hy4-flash.
 use super::fitq2::dense::DenseSource;
 use super::native::{dequant_kv_b_trellis_absorbed, load_native_core, Hy4NativeCore};
@@ -148,7 +148,7 @@ impl Hy4EngramWave {
     }
 }
 
-/// Host-resident (or Spark RemoteArena-backed) FP8 Engram state across all 4 Hy4-flash Engram
+/// Host-resident (or Spark RemoteArena-backed) Engram state across all 4 Hy4-flash Engram
 /// layers (`[1, 11, 21, 31]`): shared `TokenTable` row caches, multi-layer `Hy4EngramLookahead`,
 /// pinned prefill/decode background gather pipelines, and optional local `TableWarm`.
 pub struct Hy4EngramHost {
@@ -211,7 +211,7 @@ impl Hy4EngramHost {
         Ok(())
     }
 
-    /// Open all 4 host-mapped FP8 Engram tables (`engram-fp8-layer-*-part-*.safetensors`),
+    /// Open all 4 host-mapped Engram tables (FP8 or BF16 rows, as the config says),
     /// admit host row-cache and pinned staging memory, and start the shared look-ahead
     /// and background gather pipelines (local placement, warm off).
     ///
@@ -240,7 +240,7 @@ impl Hy4EngramHost {
         }
     }
 
-    /// Open all 4 FP8 Engram tables with optional Spark RemoteArena serving session (4
+    /// Open all 4 Engram tables with optional Spark RemoteArena serving session (4
     /// independently 2 MiB THP-rounded `RowCache`s + 4 independent `RegisteredScratchPool`s +
     /// 1,024-row per-column spot-check across all 64 columns) OR optional local `ENGRAM_WARM=on`
     /// background page-cache warming.
@@ -269,6 +269,7 @@ impl Hy4EngramHost {
             prefill_waves.max(1),
             decode_rows,
             cfg.engram_layers.len(),
+            cfg.engram_table_rows(),
         )?;
         let row_cache_bytes = shape.cache_bytes_for_placement(spark_backed) as u64;
         let engram_scratch_bytes =
@@ -326,7 +327,7 @@ impl Hy4EngramHost {
                 decode_cache_rows = shares[1],
                 spark = spark_backed,
                 engram_warm,
-                "Hy4-flash FP8 Engram host table ready"
+                "Hy4-flash Engram host table ready"
             );
             logged.push(Cell::new(table.mapped().stats().snapshot()));
             token_tables.push(Arc::clone(table.token_table()));

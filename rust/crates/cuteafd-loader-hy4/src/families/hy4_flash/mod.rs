@@ -14,7 +14,7 @@ pub mod weight_layout;
 
 pub use config::{DflyCorrection, Hy4DflyConfig, Hy4FlashConfig, Hy4VisionConfig};
 pub use engram::{
-    advance_tail, decode_fp8_row, decode_fp8_rows_to_bf16_bytes, Hy4EngramHasher,
+    advance_tail, decode_fp8_row, decode_fp8_rows_to_bf16_bytes, EngramRows, Hy4EngramHasher,
     Hy4EngramHistory, Hy4EngramLookahead, Hy4EngramShape, Hy4EngramTable,
     ENGRAM_DECODED_TOKEN_BYTES, ENGRAM_EMBED_WIDTH, ENGRAM_FP8_ROW_BYTES, ENGRAM_HEADS,
     HY4_ENGRAM_DECODE_LANES,

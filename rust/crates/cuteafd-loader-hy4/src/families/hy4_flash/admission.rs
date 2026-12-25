@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::Context as _;
 
-use crate::{families::hy4_flash::engram::engram_placement, families::hy4_flash::engram::Hy4EngramShape};
+use crate::{families::hy4_flash::engram::engram_placement, families::hy4_flash::engram::{EngramRows, Hy4EngramShape}};
 use crate::{families::hy4_flash::execution::CacheLayout, families::hy4_flash::execution::INDEX_GROUP_RECORD_BYTES, families::hy4_flash::execution::PAGE_ROWS};
 use crate::{families::hy4_flash::weight_layout::fp8_role, families::hy4_flash::weight_layout::target_arenas};
 use crate::families::hy4_flash::Hy4FlashConfig;
@@ -541,7 +541,10 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
     let engram_mapped = engram_placement(request.checkpoint, cfg).map_err(|error| {
         refused(
             format!("Hy4-flash Engram table inventory refused: {error:#}"),
-            "Provide FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json.",
+            match cfg.engram_table_rows() {
+                EngramRows::Fp8 => "Provide FP8 Engram shards (engram-fp8-layer-*-part-*.safetensors) declared in cuteafd-mc.json or cuteafd.json.",
+                EngramRows::Bf16 => "Provide the model's BF16 Engram tables (engram_layer.multi_head_embedding.embedding.weight).",
+            },
         )
     })?;
     let engram_shape = Hy4EngramShape::new(
@@ -549,6 +552,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         shape.waves as usize,
         request.decode_rows as usize,
         cfg.engram_layers.len(),
+        cfg.engram_table_rows(),
     )
     .map_err(|error| {
         refused(

@@ -127,6 +127,9 @@ All standard indexes use the original BF16 tables.
 
 ### FP8 Engram tables in a FITQ 2.0 package
 
+These are for a model trained on FP8 rows (`engram_fp8_embedding` true, Hy4-flash). The engine reads the BF16 tables of
+any other, such as Hy4.1-flash, and ignores FP8 ones.
+
 A Hy4-flash FITQ 2.0 package has its Engram tables in BF16, which the engine does not run. It can carry the FP8 tables
 too, in the same files as above and in no index, so Morrow's tools and Transformers do not read them:
 
