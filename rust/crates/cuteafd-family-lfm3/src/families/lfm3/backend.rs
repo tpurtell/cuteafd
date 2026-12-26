@@ -1303,6 +1303,9 @@ impl<'a> Backend<'a> for Runtime<'a> {
             decode_rows: self.decode_rows,
         }
     }
+    fn user_header(&self) -> Option<(&str, &str)> {
+        Some(crate::shared::prefix::CHATML_USER)
+    }
     fn library(&self) -> &'a NativeLibrary {
         self.engine.ranks[0].stream.device.library
     }

@@ -4,7 +4,7 @@ use super::{header_ids, CHATML_USER, ERNIE_USER, GLM_USER, HY4_USER, INKLING_USE
 use anyhow::{ensure, Context, Result};
 use axum::{body::Body, http::Request};
 use cuteafd_api::gateway::ModelMap;
-use cuteafd_api::openai::{self, chat::{ernie55_flash, glm5, hy4_flash, inkling2, kimi, ling3, minimax, mistral, muse, qwen4, qwen4_moe, step5}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
+use cuteafd_api::openai::{self, chat::{ernie55_flash, glm5, hy4_flash, inkling2, kimi, lfm3, ling3, minimax, mistral, muse, qwen4, qwen4_moe, step5}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
 use cuteafd_engine::prefix::first_header;
 use cuteafd_loader_io::LoadedTokenizer;
 use serde_json::{json, Value};
@@ -50,6 +50,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
     let inkling: Load = |path| Ok(ModelEncoding::Inkling(Arc::new(inkling2::InklingEncoding::from_snapshot(path)?)));
     let ernie: Load = |path| Ok(ModelEncoding::Ernie55Flash(Arc::new(ernie55_flash::ErnieEncoding::from_snapshot(path)?)));
     let minimax: Load = |path| Ok(ModelEncoding::MiniMax(Arc::new(minimax::MiniMaxEncoding::from_snapshot(path)?)));
+    let lfm3: Load = |path| Ok(ModelEncoding::Lfm3(Arc::new(lfm3::Lfm3Encoding::from_snapshot(path)?)));
     let checkpoints = [
         ("inclusionAI--Ling-3.3-flash", LING_USER, ling),
         ("tencent--Hy4-flash", HY4_USER, hy4),
@@ -73,6 +74,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         ("thinkingmachines--Inkling-2-Mini", INKLING_USER, inkling),
         ("baidu--ERNIE-5.5-Flash-Preview-BF16", ERNIE_USER, ernie),
         ("MiniMaxAI--MiniMax-M3.1-Flash", MINIMAX_USER, minimax),
+        ("LiquidAI--LFM3-1.7B", CHATML_USER, lfm3),
     ];
     for (repo, header, load) in checkpoints {
         let snapshots = Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));
