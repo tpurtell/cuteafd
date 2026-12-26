@@ -104,13 +104,12 @@ pub(crate) fn package_of(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str)
             put(at("mlp.gate.weight"), l, None, "BF16", &[cfg.experts, hidden]);
             put(at("mlp.gate.expert_bias"), l, None, "F32", &[cfg.experts]);
             for expert in 0..cfg.experts {
-                // A layer holds at most four codes; the three layers together hold all of them.
-                let code = codes[(expert % 4 + 4 * layer) % codes.len()];
+                // A layer holds at most four codes; the three layers together hold all of them. The two matrices of an
+                // expert may differ, and `gate_up` takes the signs of the shared expert.
+                let code = |at: usize| codes[(at % 4 + 4 * layer) % codes.len()];
                 let inter = cfg.moe_intermediate;
-                for name in ["gate_proj", "up_proj"] {
-                    put(at(&format!("mlp.experts.{expert}.{name}.weight")), l, Some((code, [inter, hidden], [128; 2], &signs("experts"))), "BF16", &[]);
-                }
-                put(at(&format!("mlp.experts.{expert}.down_proj.weight")), l, Some((code, [hidden, inter], [128; 2], &signs(&format!("e{expert}")))), "BF16", &[]);
+                put(at(&format!("mlp.experts.{expert}.gate_up")), l, Some((code(expert), [2 * inter, hidden], [128; 2], &signs("mlp"))), "BF16", &[]);
+                put(at(&format!("mlp.experts.{expert}.down")), l, Some((code(expert + 1), [hidden, inter], [128; 2], &signs(&format!("e{expert}")))), "BF16", &[]);
             }
         }
     }

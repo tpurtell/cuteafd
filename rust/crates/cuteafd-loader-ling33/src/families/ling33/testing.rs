@@ -92,6 +92,26 @@ pub fn dense_code_4bpw(name: &str) -> &'static str {
     LADDER[layer % LADDER.len()]
 }
 
+/// The record of the signs that matrix `name` takes its input with. Matrices with one input share it.
+fn input_signs(name: &str) -> String {
+    let stem = name.strip_suffix(".weight").unwrap_or(name);
+    if name == catalog::HEAD {
+        return "HEAD.in.lm_head".into();
+    }
+    let Some((layer, matrix)) = stem.strip_prefix(catalog::LAYERS).and_then(|rest| rest.split_once('.')) else {
+        return format!("VISION.in.{stem}");
+    };
+    let leader = match matrix {
+        "attention.k_proj" | "attention.v_proj" => "attention.q_proj",
+        "attention.kv_a_proj_with_mqa" => "attention.q_a_proj",
+        "mlp.up_proj" => "mlp.gate_proj",
+        "mlp.shared_experts.gate_proj" | "mlp.shared_experts.up_proj" => "mlp.experts.gate_up",
+        expert if expert.ends_with(".gate_up") => "mlp.experts.gate_up",
+        own => own,
+    };
+    format!("L{layer}.in.{leader}")
+}
+
 /// Write a full-size header-only stock `fitq v2.0.1` Ling-3.3-flash package into `dir`:
 /// - `model.word_embeddings.weight` as `int8row`
 /// - `lm_head.weight` as `plain8` `rot_in=128, rot_out=1` (`Kind::InputRotated`)
@@ -99,7 +119,8 @@ pub fn dense_code_4bpw(name: &str) -> &'static str {
 /// - all 111 vision matrices as `fq6` `rot_out=1` (`linear_fc2` `rot_in=16`, others `rot_in=128`, `Kind::Decoded`)
 /// - `f_proj`, `g_proj`, `b_proj`, `w_kc`, `w_vc`, `indexer.*`, conv1d, norms as `exact` BF16/F32
 /// - dense core linears using `dense_code`
-/// - all 68 × 512 routed experts using `expert_code`
+/// - all 68 × 512 routed experts as `gate_up` in the code `expert_code` gives the expert and `down` in that of the next one
+/// - the input signs that FITQ shares, by its names ([`input_signs`])
 pub fn write_stock_package(
     dir: &Path,
     dense_code: fn(&str) -> &'static str,
@@ -119,18 +140,12 @@ pub fn write_stock_package(
                 vec![PartSpec("data", dtype, shape.clone(), Vec::new())],
             )
         };
-        let (layer, group) = match tensor.role {
-            Role::Layer { layer, .. } => (layer as i64, "core"),
-            Role::Expert { layer, .. } => (layer as i64, "experts"),
-            Role::Vision => (-1, "vision"),
-            _ => (-1, "core"),
+        let layer = match tensor.role {
+            Role::Layer { layer, .. } | Role::Expert { layer, .. } => layer as i64,
+            _ => -1,
         };
         let mut ensure_sign = |k: usize, rot_in: usize| -> String {
-            let sign = if layer < 0 {
-                format!("{group}.in.k{k}.r{rot_in}")
-            } else {
-                format!("L{layer}.in.{group}.k{k}.r{rot_in}")
-            };
+            let sign = input_signs(&name);
             if signs.insert(sign.clone()) {
                 let (rec, mut parts) = signs_record(k, rot_in, (layer.max(0) as u32) * 31 + k as u32);
                 parts[0].3.clear();
@@ -170,10 +185,11 @@ pub fn write_stock_package(
                 let sign = ensure_sign(k, 128);
                 linear_extents(dense_code(&name), [n, k], [128, 128], &sign)
             }
-            (Forms::Expert, Role::Expert { expert, .. }) => {
+            (Forms::Expert, Role::Expert { expert, operand, .. }) => {
                 let [n, k] = shape[..] else { unreachable!("{name}") };
                 let sign = ensure_sign(k, 128);
-                linear_extents(expert_code(expert), [n, k], [128, 128], &sign)
+                let code = expert_code(if operand == Operand::Down { expert + 1 } else { expert });
+                linear_extents(code, [n, k], [128, 128], &sign)
             }
             (Forms::Expert, _) => unreachable!("{name}"),
         };
@@ -732,7 +748,7 @@ mod tests {
         step::StepShape,
     };
     use cuteafd_core::{DType, MlaKvLayout};
-    use cuteafd_loader_io::formats::fitq2::Bf16Rows;
+    use cuteafd_loader_io::formats::fitq2::{slots::FITQ2_CODE_LADDER, Bf16Rows};
     use cuteafd_loader_placement::formats::fitq2::verify_fitq2_ep_expert_block;
     use cuteafd_loader_placement::plan::fitq_decode;
     use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy};
@@ -764,6 +780,78 @@ mod tests {
                     && (!name.contains(".mlp.experts.") || name.contains(".mlp.experts.0."))))
     }
 
+    /// The tensors of the original checkpoint, where a routed expert has `gate_proj`, `up_proj` and `down_proj`.
+    fn official(cfg: &Ling33Config) -> BTreeMap<String, catalog::Expected> {
+        let mut out = BTreeMap::new();
+        for (name, tensor) in catalog::expected(cfg) {
+            let Role::Expert { operand, .. } = tensor.role else {
+                out.insert(name, tensor);
+                continue;
+            };
+            let expert = name.rsplit_once('.').unwrap().0;
+            let (leaves, rows): (&[&str], _) = match operand {
+                Operand::GateUp => (&["gate_proj", "up_proj"], tensor.shape[0] / 2),
+                _ => (&["down_proj"], tensor.shape[0]),
+            };
+            for leaf in leaves {
+                out.insert(format!("{expert}.{leaf}.weight"), catalog::Expected { shape: vec![rows, tensor.shape[1]], ..tensor });
+            }
+        }
+        out
+    }
+
+    /// Names, kinds, shapes, rotations and shared signs of a package that FITQ has written, against the catalog and the
+    /// package that all other tests load. The package's own bytes are 152 GB, so this is a cut of its manifest.
+    #[test]
+    fn a_package_that_fitq_wrote_has_the_records_of_the_catalog_and_of_the_test_package() {
+        let real: Value = serde_json::from_str(include_str!("fitq-records.json")).unwrap();
+        let cfg = Ling33Config::from_hf(&fitq2_config()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_stock_package(dir.path(), full_dense_ladder_code, expert_code_2bpw, |_| {});
+        let written: Value = serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();
+
+        let cut = |name: &str| match name.strip_prefix(catalog::LAYERS).and_then(|rest| rest.split_once('.')) {
+            Some((layer, rest)) => {
+                let expert = rest.strip_prefix("mlp.experts.").and_then(|rest| rest.split_once('.'));
+                ["0", "4", "7", "64"].contains(&layer) && expert.is_none_or(|(expert, _)| ["0", "511"].contains(&expert))
+            }
+            None => !name.starts_with("model.visual.blocks.") || name.starts_with("model.visual.blocks.0."),
+        };
+        let expected = catalog::expected(&cfg).into_iter().filter(|(name, _)| cut(name)).map(|(name, tensor)| (name, tensor.shape));
+        let records = real["records"].as_array().unwrap();
+        let shapes = records.iter().map(|record| (record[0].as_str().unwrap().to_owned(), serde_json::from_value(record[3].clone()).unwrap()));
+        assert_eq!(shapes.collect::<BTreeMap<String, Vec<usize>>>(), expected.collect());
+
+        for record in records {
+            let (name, ours) = (record[0].as_str().unwrap(), &written["tensors"][record[0].as_str().unwrap()]);
+            let rotation = |side: &str| ours.get(side).cloned().unwrap_or(json!(1));
+            assert_eq!(
+                (&ours["kind"], &ours["shape"], json!([rotation("rot_in"), rotation("rot_out")]), &ours["sign_in"]),
+                (&record[1], &record[3], record[4].clone(), &record[5]),
+                "{name}"
+            );
+            if record[1] == "exact" {
+                assert_eq!(ours["dtype"], record[2], "{name}");
+            }
+        }
+        for signs in real["signs"].as_array().unwrap() {
+            let ours = &written["tensors"][signs[0].as_str().unwrap()];
+            assert_eq!((&ours["n"], &ours["block"]), (&signs[1], &signs[2]), "{signs}");
+        }
+
+        // The codes of each layer's experts, from 0.75 to 3 bits: one class of programs decodes them all.
+        let ladder = BTreeMap::from(FITQ2_CODE_LADDER);
+        let layers: Vec<(String, BTreeSet<usize>)> = real["expert_codes"].as_array().unwrap().iter().zip(4..)
+            .map(|(codes, layer)| (layer.to_string(), codes.as_str().unwrap().split(' ').map(|name| ladder[name]).collect()))
+            .collect();
+        assert_eq!(layers.len(), 68);
+        let programs = Fitq2RoutedPrograms::slots(layers.iter().map(|(layer, codes)| (layer.clone(), codes)), true).unwrap();
+        assert_eq!(routed::package_name(ActivationClass::Clamp10, programs), "exl3-ling33_clamp10-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq");
+        for (layer, codes) in &layers {
+            programs.layer_tiers(codes).unwrap_or_else(|error| panic!("layer {layer}: {error:#}"));
+        }
+    }
+
     /// Checked-in 128-bit FNV-1a digest over all 114 representative non-scale `(name|dtype|shape)` entries
     /// from `inclusionAI/Ling-3.3-flash` (`dc830a57e4d00d675978946b7a48f33115a6af6c`): envelope, L0 dense KDA,
     /// L4 MoE KDA (+ expert 0), L7 Sparse CSA-MLA (+ expert 0), L64 clamp10 MoE KDA (+ expert 0), and vision.
@@ -773,7 +861,9 @@ mod tests {
     #[test]
     fn official_header_digest_names_shapes_dtypes_per_layer_kind() {
         let cfg = Ling33Config::from_hf(&official_config()).unwrap();
-        let expected = catalog::expected(&cfg);
+        // Their `gate` and `up` in one record each, as FITQ writes the experts.
+        assert_eq!(catalog::expected(&cfg).len(), 106_243 - 68 * 512);
+        let expected = official(&cfg);
         assert_eq!(expected.len(), 106_243);
         let mut lines = Vec::new();
         for (name, spec) in &expected {
@@ -797,7 +887,7 @@ mod tests {
         let digest = fnv1a_128(lines.join("\n").as_bytes());
         assert_eq!(
             digest, OFFICIAL_REPRESENTATIVE_HEADER_DIGEST,
-            "catalog::expected representative (name, dtype, shape) digest drifted from official Ling-3.3-flash"
+            "the catalog's representative (name, dtype, shape) digest drifted from official Ling-3.3-flash"
         );
     }
 
@@ -824,9 +914,9 @@ mod tests {
             .filter(|name| !name.ends_with("_scale_inv"))
             .cloned()
             .collect();
-        let expected: BTreeSet<String> = catalog::expected(&cfg).into_keys().collect();
+        let expected: BTreeSet<String> = official(&cfg).into_keys().collect();
         assert_eq!(actual.len(), 106_243);
-        assert_eq!(actual, expected, "mounted Ling-3.3-flash tensor inventory must match catalog::expected 1:1");
+        assert_eq!(actual, expected, "mounted Ling-3.3-flash tensor inventory must match the catalog 1:1");
 
         // Also read real safetensors JSON headers for the 114 representative tensors and verify exact digest.
         let selected: Vec<&String> = actual.iter().filter(|n| is_representative_official_tensor(n)).collect();

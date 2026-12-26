@@ -61,9 +61,12 @@ pub enum Operand {
     PostAttentionNorm,
     /// Attention output projection: `attention.o_proj.weight` on KDA, `attention.dense.weight` on SparseMla.
     O,
-    /// `gate`, `up` and `down` of the dense MLP (L0..3), shared expert (L4..71), or routed expert (L4..71).
+    /// `gate` and `up` of the dense MLP (L0..3) or the shared expert (L4..71).
     Gate,
     Up,
+    /// A routed expert's `gate` over its `up`, one matrix `[2 * 1280, 4096]` in one code, as FITQ writes them.
+    GateUp,
+    /// `down` of the dense MLP, the shared expert, or a routed expert.
     Down,
     Router,
     RouterBias,
@@ -229,6 +232,9 @@ pub(super) const FFN: [(Operand, &str); 3] = [
     (Operand::Down, "down_proj.weight"),
 ];
 
+/// A routed expert's two records (`fitq/format/records.py`).
+const EXPERT: [(Operand, &str); 2] = [(Operand::GateUp, "gate_up"), (Operand::Down, "down")];
+
 fn leaf(table: &[(Operand, &'static str)], operand: Operand) -> Option<&'static str> {
     table.iter().find(|(o, _)| *o == operand).map(|(_, leaf)| *leaf)
 }
@@ -377,10 +383,10 @@ fn expert_leaf(layer: usize, expert: usize, leaf: &str) -> String {
     format!("{LAYERS}{layer}.mlp.experts.{expert}.{leaf}")
 }
 
-/// The name of a routed expert's matrix (`Gate`, `Up`, or `Down`).
+/// The name of a routed expert's matrix (`GateUp` or `Down`).
 pub fn expert_tensor(layer: usize, expert: usize, operand: Operand) -> Result<String> {
-    let leaf = leaf(&FFN, operand)
-        .with_context(|| format!("a routed expert has no {operand:?}, only Gate, Up and Down"))?;
+    let leaf = leaf(&EXPERT, operand)
+        .with_context(|| format!("a routed expert has no {operand:?}, only GateUp and Down"))?;
     Ok(expert_leaf(layer, expert, leaf))
 }
 
@@ -412,7 +418,7 @@ pub fn role(cfg: &Ling33Config, name: &str) -> Option<Role> {
         if expert >= cfg.experts {
             return None;
         }
-        return Some(Role::Expert { layer, expert, operand: operand(&FFN, leaf)? });
+        return Some(Role::Expert { layer, expert, operand: operand(&EXPERT, leaf)? });
     }
     let op = operand(&COMMON_LAYER, rest)
         .or_else(|| match attn {
@@ -446,7 +452,7 @@ pub fn role_by_name(name: &str) -> Option<Role> {
     let layer: usize = layer.parse().ok()?;
     if let Some(expert_rest) = rest.strip_prefix("mlp.experts.") {
         let (expert, leaf) = expert_rest.split_once('.')?;
-        return Some(Role::Expert { layer, expert: expert.parse().ok()?, operand: operand(&FFN, leaf)? });
+        return Some(Role::Expert { layer, expert: expert.parse().ok()?, operand: operand(&EXPERT, leaf)? });
     }
     let op = operand(&COMMON_LAYER, rest)
         .or_else(|| operand(&KDA_LAYER, rest))
@@ -460,7 +466,8 @@ pub fn role_by_name(name: &str) -> Option<Role> {
     Some(Role::Layer { layer, operand: op })
 }
 
-/// Every tensor `config.json` calls for (all 106,243 non-scale tensors of `inclusionAI/Ling-3.3-flash`).
+/// Every tensor of a FITQ 2.0 package of this `config.json`: the 106,243 of `inclusionAI/Ling-3.3-flash`, with the `gate` and
+/// `up` of each routed expert in one.
 pub(super) fn expected(cfg: &Ling33Config) -> BTreeMap<String, Expected> {
     let mut out = BTreeMap::new();
     let mut add = |name: String, role, shape: &[usize], forms| {
@@ -528,11 +535,11 @@ pub(super) fn expected(cfg: &Ling33Config) -> BTreeMap<String, Expected> {
 
         if cfg.is_moe(layer) {
             for expert in 0..cfg.experts {
-                for (op, leaf) in FFN {
+                for (op, leaf) in EXPERT {
                     let shape = if op == Operand::Down {
                         [h, cfg.moe_intermediate]
                     } else {
-                        [cfg.moe_intermediate, h]
+                        [2 * cfg.moe_intermediate, h]
                     };
                     add(
                         expert_leaf(layer, expert, leaf),
