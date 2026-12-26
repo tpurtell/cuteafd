@@ -334,7 +334,7 @@ fn inputs_need_eager_blas_reserve(inputs: &Value, device_index: usize, cuda_devi
             && !a.elastic_vmm
             && a.pre_primary_baseline_bytes > 0
             && a.pre_primary_cublas_initialized
-    });
+    }) || crate::shared::elastic_vmm::device_has_pre_primary_cublas(cuda_device_id);
     !cublas_already_in_baseline
 }
 

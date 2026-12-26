@@ -33,11 +33,11 @@ pub use guards::{
     StartupGuardInputs, ELASTIC_VMM_ALLOWED_FAMILIES,
 };
 pub use runtime::{
-    elastic_vmm_stats_snapshot, install_elastic_sidecar_plans, publish_elastic_vmm_stats,
-    registered_largest_sidecar_slot_bytes, registered_sidecar_host_mirrors,
-    registered_static_sidecar_reserve_bytes, take_elastic_sidecar_plans, ElasticSidecarBinding,
-    ElasticSidecarHandle, ElasticSidecarPlan, ElasticSidecarPlanGuard, RealSidecarStreamFence,
-    SidecarStreamRegistry,
+    device_has_pre_primary_cublas, elastic_vmm_stats_snapshot, install_elastic_sidecar_plans,
+    publish_elastic_vmm_stats, registered_largest_sidecar_slot_bytes,
+    registered_sidecar_host_mirrors, registered_static_sidecar_reserve_bytes,
+    take_elastic_sidecar_plans, ElasticSidecarBinding, ElasticSidecarHandle, ElasticSidecarPlan,
+    ElasticSidecarPlanGuard, RealSidecarStreamFence, SidecarStreamRegistry,
 };
 pub use shutdown::{deterministic_bounded_shutdown, BoundedSidecarThread, ShutdownReport};
 pub use staging::{

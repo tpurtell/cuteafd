@@ -820,6 +820,46 @@ def stop_arm(cfg_path: Path, *, timeout_s: float = STOP_TIMEOUT_S) -> None:
         )
 
 
+def resolve_coordinator_container_name(cfg_path: Path, wip: str | None) -> str:
+    """Resolve the coordinator Docker container name matching `scripts/lib/release-common.sh:280`."""
+    if wip:
+        wip_inst = parse_config_value(cfg_path, "WIP_INSTANCE") or os.environ.get("WIP_INSTANCE", "")
+        return f"cuteafd-coordinator-wip-{wip_inst}" if wip_inst else "cuteafd-coordinator-wip"
+    inst = parse_config_value(cfg_path, "INSTANCE") or os.environ.get("INSTANCE", "")
+    return f"cuteafd-coordinator-{inst}" if inst else "cuteafd-coordinator"
+
+
+def capture_container_logs(
+    container_name: str,
+    *,
+    tail: int = 200,
+    save_path: Path | None = None,
+) -> str:
+    """Best-effort tail capture of coordinator container logs BEFORE teardown removes it."""
+    try:
+        proc = subprocess.run(
+            ["docker", "logs", "--tail", str(tail), container_name],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+        )
+        combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+    except Exception as exc:
+        combined = f"<failed to capture docker logs for {container_name}: {exc}>"
+    if combined:
+        if save_path is not None:
+            try:
+                save_path.parent.mkdir(parents=True, exist_ok=True)
+                save_path.write_text(combined + "\n")
+            except OSError:
+                pass
+        print(
+            f"\n=== tail({tail}) of {container_name} before teardown ===\n{combined}\n=== end container log ===\n",
+            file=sys.stderr,
+        )
+    return combined
+
+
 @contextmanager
 def managed_arm(
     cfg_path: Path,
@@ -827,8 +867,10 @@ def managed_arm(
     launch_fn: Callable[[], None],
     stop_fn: Callable[[Path], None],
     check_stopped_fn: Callable[[], None] | None = None,
+    on_error_fn: Callable[[], None] | None = None,
 ) -> Iterator[Path]:
     """Guard an arm's entire launch + run + teardown lifecycle:
+      - Invokes optional `on_error_fn()` (e.g. container log tail capture) BEFORE `stop_fn`.
       - Always invokes `stop_fn(cfg_path)` even when `launch_fn()` fails or times out partway.
       - Propagates teardown failures (`stop_fn` non-zero/timeout or lingering server) when the
         body succeeded, while never masking an earlier launch/body exception."""
@@ -838,6 +880,14 @@ def managed_arm(
         yield cfg_path
     except BaseException as exc:
         primary_exc = exc
+        if on_error_fn is not None:
+            try:
+                on_error_fn()
+            except BaseException as log_exc:
+                print(
+                    f"WARNING: diagnostic hook failed for {cfg_path.name}: {log_exc}",
+                    file=sys.stderr,
+                )
         raise
     finally:
         stop_exc: BaseException | None = None
@@ -1021,19 +1071,34 @@ def run_self_test() -> int:
         assert "stop.sh failed" in str(exc)
     assert not teardown_passed, "teardown failure must prevent marking passed=True"
 
-    # (c) Body failure + teardown failure MUST run `stop_fn` without masking the body error!
-    stop_called_on_both: list[Path] = []
+    # (c) Body failure + teardown failure MUST run `on_error_fn` BEFORE `stop_fn` without masking body error!
+    events_on_both: list[str] = []
     try:
         def _fail_stop(p: Path) -> None:
-            stop_called_on_both.append(p)
+            events_on_both.append(f"stop:{p.name}")
             raise RuntimeError("secondary stop failure")
 
-        with managed_arm(dummy_cfg, launch_fn=lambda: None, stop_fn=_fail_stop):
+        with managed_arm(
+            dummy_cfg,
+            launch_fn=lambda: None,
+            stop_fn=_fail_stop,
+            on_error_fn=lambda: events_on_both.append("capture_logs"),
+        ):
             raise ValueError("primary body failure")
         raise AssertionError("expected primary ValueError")
     except ValueError as exc:
         assert "primary body failure" in str(exc)
-    assert stop_called_on_both == [dummy_cfg]
+    assert events_on_both == ["capture_logs", "stop:dummy-elastic.config"], events_on_both
+
+    # Verify container name resolution matches `release-common.sh:280`.
+    with tempfile.TemporaryDirectory(prefix="qual-cname-") as ctmp:
+        cpath = Path(ctmp) / "arm.config"
+        cpath.write_text("WIP_INSTANCE=agy-vmm1290-p5b\n")
+        assert resolve_coordinator_container_name(cpath, "sidecar1290-vmm-audio") == (
+            "cuteafd-coordinator-wip-agy-vmm1290-p5b"
+        )
+        cpath.write_text("INSTANCE=prod1\n")
+        assert resolve_coordinator_container_name(cpath, None) == "cuteafd-coordinator-prod1"
 
     # 4. Exact `elastic.rs:1161-1215` Cold `/v1/stats` fixture check.
     phys_kv = 48_000 * MIB
@@ -1279,11 +1344,20 @@ def run_live_qualification(args: argparse.Namespace) -> int:
             coordinator_gpus=args.gpu,
             wip_instance=args.wip_instance,
         )
+        def _log_path_for(arm_label: str) -> Path | None:
+            if not args.output_json:
+                return None
+            return args.output_json.with_name(f"{args.output_json.stem}.{arm_label}.server.log")
+
         with managed_arm(
             cfg_off,
             launch_fn=lambda: launch_arm_config(cfg_off, wip=args.wip),
             stop_fn=stop_arm,
             check_stopped_fn=lambda: verify_server_stopped(base_url),
+            on_error_fn=lambda: capture_container_logs(
+                resolve_coordinator_container_name(cfg_off, args.wip),
+                save_path=_log_path_for("static-off"),
+            ),
         ):
             wait_for_health(base_url)
             st_off, stats_off = http_json(
@@ -1336,6 +1410,10 @@ def run_live_qualification(args: argparse.Namespace) -> int:
             launch_fn=lambda: launch_arm_config(cfg_on, wip=args.wip),
             stop_fn=stop_arm,
             check_stopped_fn=lambda: verify_server_stopped(base_url),
+            on_error_fn=lambda: capture_container_logs(
+                resolve_coordinator_container_name(cfg_on, args.wip),
+                save_path=_log_path_for("elastic-on"),
+            ),
         ):
             wait_for_health(base_url)
             st_cold, stats_cold = http_json(

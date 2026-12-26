@@ -358,6 +358,16 @@ fn check(code: i32) -> Result<(), TtsError> {
 
 type RequiredFn = unsafe extern "C" fn(*const TtsSpec, *mut TtsLedger) -> i32;
 type CreateFn = unsafe extern "C" fn(*const TtsSpec, i32, u64, *mut *mut c_void) -> i32;
+type CreateExternalColdFn = unsafe extern "C" fn(*const TtsSpec, i32, *mut *mut c_void) -> i32;
+type BindExternalVaFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+    *mut c_void,
+    u64,
+) -> i32;
 type CreateExternalFn = unsafe extern "C" fn(
     *const TtsSpec,
     i32,
@@ -738,6 +748,83 @@ impl NativeTts {
     /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on `device`
     /// for the lifetime of this owner, and must be physically backed (with weights uploaded
     /// and `reinit_external()` completed) before calling synthesis or decode methods.
+    /// Track 5 Elastic VMM Phase 1: create a cold external owner that initializes the
+    /// worker thread's stream and thread-local cuBLAS handle BEFORE primary baseline sampling
+    /// (allocating ZERO sidecar weights/KV/workspace arenas). Call [`bind_external_va`] once
+    /// `sidecar_va` is reserved.
+    ///
+    /// # Safety
+    /// Must be called on the dedicated TTS worker OS thread that will later invoke
+    /// `bind_external_va`, `reinit_external`, and synthesis.
+    pub unsafe fn create_external_cold(
+        path: &Path,
+        spec: &TtsSpec,
+        device: i32,
+    ) -> Result<Self, TtsError> {
+        let library = Arc::new(Library::new(crate::host_isa::native_library(path))?);
+        crate::memory_ledger::fault::install(&library);
+        let create_cold =
+            *library.get::<CreateExternalColdFn>(b"cuteafd_tts_create_external_cold")?;
+        let upload = *library.get::<UploadFn>(b"cuteafd_tts_upload")?;
+        let commit = *library.get::<CommitFn>(b"cuteafd_tts_commit_weights")?;
+        let ledger_fn = *library.get::<LedgerFn>(b"cuteafd_tts_get_ledger")?;
+        let destroy = *library.get::<DestroyFn>(b"cuteafd_tts_destroy")?;
+        let synth_piece = *library.get::<SynthPieceFn>(b"cuteafd_tts_synthesize_grouped")?;
+        let decode_codes = *library.get::<DecodeCodesFn>(b"cuteafd_tts_decode_codes")?;
+
+        let mut owner: *mut c_void = std::ptr::null_mut();
+        check(create_cold(spec, device, &mut owner))?;
+        if owner.is_null() {
+            return Err(TtsError::InvalidInput(
+                "cuteafd_tts_create_external_cold returned null owner",
+            ));
+        }
+        Ok(Self {
+            library,
+            owner,
+            max_decode_frames: spec.max_decode_frames,
+            max_prefill_tokens: spec.max_prefill_tokens,
+            max_talker_positions: spec.max_talker_positions,
+            upload,
+            commit,
+            ledger_fn,
+            destroy,
+            synth_piece,
+            decode_codes,
+            _thread: PhantomData,
+        })
+    }
+
+    /// Track 5 Elastic VMM Phase 2: bind invariant external VA arena slices onto an
+    /// already-prewarmed cold owner (`0 B` GPU allocations, zero GPU dereferences while Cold).
+    ///
+    /// # Safety
+    /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on this owner's
+    /// device for the lifetime of this owner, and must be physically backed before inference.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn bind_external_va(
+        &mut self,
+        weights_va: *mut c_void,
+        weights_bytes: u64,
+        kv_va: *mut c_void,
+        kv_bytes: u64,
+        workspace_va: *mut c_void,
+        workspace_bytes: u64,
+    ) -> Result<(), TtsError> {
+        let bind_fn = *self
+            .library
+            .get::<BindExternalVaFn>(b"cuteafd_tts_bind_external_va")?;
+        check(bind_fn(
+            self.owner,
+            weights_va,
+            weights_bytes,
+            kv_va,
+            kv_bytes,
+            workspace_va,
+            workspace_bytes,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn create_external(
         path: &Path,
