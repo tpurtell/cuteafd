@@ -78,26 +78,31 @@ impl<'a> StagingUnit<'a> {
 }
 
 /// The reads of routed projections, in plan order. A rank that owns some output tiles of every input row reads the
-/// rows in one piece, with what lies between its tiles.
+/// rows in one piece, with what lies between its tiles. Matrices that share a stored one follow each other, because
+/// their rows alternate and are read together.
 pub fn routed_units(projections: &[RoutedProjectionSource]) -> Result<Vec<StagingUnit<'_>>> {
     let mut units = Vec::with_capacity(4 * projections.len());
-    for p in projections {
-        let (rows, tiles, tile) = (&p.k_tile_range, &p.n_tile_range, p.tile_bytes);
-        let stride = p.global_shape[0] / 16;
-        ensure!(!rows.is_empty() && !tiles.is_empty() && tiles.end <= stride && rows.end <= p.global_shape[1] / 16
-            && rows.len().checked_mul(tiles.len()).and_then(|n| n.checked_mul(tile)) == Some(p.tiles_bytes),
-            "{}: invalid routed tile extent", p.record_name);
-        let start = rows.start * stride + tiles.start;
-        let end = (rows.end - 1) * stride + tiles.end;
-        let as_stored = p.tile_order == ExpertTileOrder::InputMajor && p.word_transform == RoutedWordTransform::Planar
-            && tiles.len() == stride;
-        units.push(StagingUnit::new(&p.weights_part, start * tile, (end - start) * tile,
-            if as_stored { 0 } else { p.tiles_bytes }, StagingOp::RoutedTiles(p))?);
-        units.push(StagingUnit::new(&p.s_row_part, p.s_row_range.start * 4, p.row_scales_bytes, 0, StagingOp::RoutedScales(p))?);
-        units.push(StagingUnit::new(&p.in_signs_part, 0, usize::try_from(p.in_signs_part.byte_length)?, p.input_signs_bytes,
-            StagingOp::RoutedInputSigns(p))?);
-        units.push(StagingUnit::new(&p.out_signs_part, 0, usize::try_from(p.out_signs_part.byte_length)?, p.output_signs_bytes,
-            StagingOp::RoutedOutputSigns(p))?);
+    for shared in projections.chunk_by(|a, b| a.weights_part == b.weights_part) {
+        for p in shared {
+            let (rows, tiles, tile) = (&p.k_tile_range, &p.n_tile_range, p.tile_bytes);
+            let stride = p.global_shape[0] / 16;
+            ensure!(!rows.is_empty() && !tiles.is_empty() && tiles.end <= stride && rows.end <= p.global_shape[1] / 16
+                && rows.len().checked_mul(tiles.len()).and_then(|n| n.checked_mul(tile)) == Some(p.tiles_bytes),
+                "{}: invalid routed tile extent", p.record_name);
+            let start = rows.start * stride + tiles.start;
+            let end = (rows.end - 1) * stride + tiles.end;
+            let as_stored = p.tile_order == ExpertTileOrder::InputMajor && p.word_transform == RoutedWordTransform::Planar
+                && tiles.len() == stride;
+            units.push(StagingUnit::new(&p.weights_part, start * tile, (end - start) * tile,
+                if as_stored { 0 } else { p.tiles_bytes }, StagingOp::RoutedTiles(p))?);
+        }
+        for p in shared {
+            units.push(StagingUnit::new(&p.s_row_part, p.s_row_range.start * 4, p.row_scales_bytes, 0, StagingOp::RoutedScales(p))?);
+            units.push(StagingUnit::new(&p.in_signs_part, 0, usize::try_from(p.in_signs_part.byte_length)?, p.input_signs_bytes,
+                StagingOp::RoutedInputSigns(p))?);
+            units.push(StagingUnit::new(&p.out_signs_part, 0, usize::try_from(p.out_signs_part.byte_length)?, p.output_signs_bytes,
+                StagingOp::RoutedOutputSigns(p))?);
+        }
     }
     Ok(units)
 }
@@ -173,13 +178,29 @@ pub fn exact_units(tensors: &[ExactTensorStaging]) -> Result<Vec<StagingUnit<'_>
     Ok(units)
 }
 
+/// Leading units whose file bytes overlap, and the bytes they read together. They stay in one job, so that nothing is
+/// read twice.
+fn overlapping(units: &[StagingUnit<'_>]) -> (usize, usize) {
+    let mut file = units[0].file();
+    let count = 1 + units[1..].iter().take_while(|unit| {
+        let next = unit.file();
+        let joined = unit.part.shard == units[0].part.shard && next.start < file.end && file.start < next.end;
+        if joined { file = file.start.min(next.start)..file.end.max(next.end); }
+        joined
+    }).count();
+    (count, (file.end - file.start) as usize)
+}
+
 /// The most host memory the ring takes for `units` or any part of them: every lane holds one job.
 pub fn staging_bytes(units: &[StagingUnit<'_>]) -> Result<u64> {
     let (mut all, mut largest) = (0usize, 0usize);
-    for unit in units {
-        let bytes = unit.len.checked_add(unit.out).context("FITQ 2.0 staging unit overflow")?;
+    let mut rest = units;
+    while !rest.is_empty() {
+        let (count, read) = overlapping(rest);
+        let bytes = rest[..count].iter().try_fold(read, |sum, unit| sum.checked_add(unit.out)).context("FITQ 2.0 staging unit overflow")?;
         all = all.checked_add(bytes + READ_GAP_BYTES).context("FITQ 2.0 staging overflow")?;
         largest = largest.max(bytes);
+        rest = &rest[count..];
     }
     let lane = all.min(largest.max(STAGING_JOB_BYTES));
     u64::try_from(lane.checked_mul(STAGING_LANES).context("FITQ 2.0 staging overflow")?).context("FITQ 2.0 staging overflow")
@@ -196,7 +217,7 @@ fn join<'a>(extents: &mut Vec<(&'a str, Range<u64>)>, shard: &'a str, mut file: 
     extents.push((shard, file));
 }
 
-/// Pack consecutive units into jobs of at most [`STAGING_JOB_BYTES`], or one larger unit, and lay out their reads.
+/// Pack consecutive units into jobs of at most [`STAGING_JOB_BYTES`], or one larger piece, and lay out their reads.
 pub fn staging_jobs(units: Vec<StagingUnit<'_>>) -> Vec<StagingJob<'_>> {
     fn source(extents: &[(&str, Range<u64>)]) -> usize { extents.iter().map(|(_, r)| (r.end - r.start) as usize).sum() }
     fn close<'a>(mut extents: Vec<(&'a str, Range<u64>)>, units: Vec<StagingUnit<'a>>) -> StagingJob<'a> {
@@ -219,18 +240,28 @@ pub fn staging_jobs(units: Vec<StagingUnit<'_>>) -> Vec<StagingJob<'_>> {
     }
     let mut jobs = Vec::new();
     let (mut extents, mut held, mut out) = (Vec::new(), Vec::new(), 0);
-    for unit in units {
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    while at < units.len() {
+        pieces.push(overlapping(&units[at..]).0);
+        at += pieces[pieces.len() - 1];
+    }
+    let mut units = units.into_iter();
+    for count in pieces {
+        let piece = units.by_ref().take(count).collect::<Vec<_>>();
+        let add = |extents: &mut Vec<_>| for unit in &piece { join(extents, unit.part.shard.as_str(), unit.file()); };
+        let more = piece.iter().map(|unit| unit.out).sum::<usize>();
         let mut with = extents.clone();
-        join(&mut with, unit.part.shard.as_str(), unit.file());
-        if !held.is_empty() && source(&with) + out + unit.out > STAGING_JOB_BYTES {
+        add(&mut with);
+        if !held.is_empty() && source(&with) + out + more > STAGING_JOB_BYTES {
             jobs.push(close(std::mem::take(&mut extents), std::mem::take(&mut held)));
             out = 0;
             with.clear();
-            join(&mut with, unit.part.shard.as_str(), unit.file());
+            add(&mut with);
         }
         extents = with;
-        out += unit.out;
-        held.push(unit);
+        out += more;
+        held.extend(piece);
     }
     if !held.is_empty() { jobs.push(close(extents, held)); }
     jobs
@@ -270,6 +301,15 @@ mod tests {
         }
         let jobs = staging_jobs(exact_units(&tensors[..3])?);
         assert_eq!(jobs[0].extents, [StagingExtent { shard: "model.safetensors", file: 1 << 20..(1 << 20) + 4352, at: 0 }]);
+        // Two matrices whose rows alternate in the file are read once, also when a job is full between them.
+        let mut alternating = [tensor("x", 0, 5 << 20), tensor("gate", 16 << 20, (4 << 20) - 512), tensor("up", (16 << 20) + 512, (4 << 20) - 512)];
+        for tensors in [&alternating[..], &alternating[1..]] {
+            let jobs = staging_jobs(exact_units(tensors)?);
+            assert_eq!(jobs.last().unwrap().extents, [StagingExtent { shard: "model.safetensors", file: 16 << 20..20 << 20, at: 0 }]);
+            assert_eq!(jobs.last().unwrap().units.len(), 2);
+        }
+        alternating[2].part.shard = "other.safetensors".into();
+        assert_eq!(staging_jobs(exact_units(&alternating[1..])?)[0].extents.len(), 2);
         assert_eq!(staging_bytes(&[])?, 0);
         assert!(staging_jobs(Vec::new()).is_empty());
         let mut short = tensor("short", 0, 64);
