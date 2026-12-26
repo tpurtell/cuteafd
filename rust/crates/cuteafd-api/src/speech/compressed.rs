@@ -39,14 +39,18 @@ pub(super) async fn synthesize(
     backend: &dyn SpeechBackend,
     request: ValidatedSpeechRequest,
     codec: Compression,
+    speed: f64,
     usage: &mut StreamUsageGuard,
 ) -> Result<Vec<u8>, SpeechError> {
     let _permit = SLOTS
         .try_acquire()
         .map_err(|_| SpeechError::Unavailable("speech encoders busy".into()))?;
-    let pcm = tokio::time::timeout(SYNTHESIS_TIMEOUT, collect_pcm(backend, request, usage))
-        .await
-        .map_err(|_| SpeechError::Unavailable("speech synthesis timed out".into()))??;
+    let pcm = tokio::time::timeout(
+        SYNTHESIS_TIMEOUT,
+        collect_pcm(backend, request, speed, usage),
+    )
+    .await
+    .map_err(|_| SpeechError::Unavailable("speech synthesis timed out".into()))??;
     tokio::time::timeout(Duration::from_secs(30), encode(codec, &pcm))
         .await
         .map_err(|_| SpeechError::Unavailable("speech encoding timed out".into()))?
@@ -59,6 +63,7 @@ pub(super) async fn synthesize(
 async fn collect_pcm(
     backend: &dyn SpeechBackend,
     request: ValidatedSpeechRequest,
+    speed: f64,
     usage: &mut StreamUsageGuard,
 ) -> Result<Vec<i16>, SpeechError> {
     let mut rx = backend.synthesize_stream(request).await?;
@@ -78,7 +83,13 @@ async fn collect_pcm(
     if pcm.is_empty() {
         return Err(SpeechError::Internal("empty speech output".into()));
     }
-    Ok(pcm)
+    if (pcm.len() as f64 / speed).round() > MAX_SAMPLES as f64 {
+        return Err(SpeechError::BadRequest {
+            param: "speed",
+            message: "adjusted compressed speech exceeds 10 minutes".into(),
+        });
+    }
+    Ok(Tempo::new(speed).push(pcm, true).await)
 }
 
 async fn encode(codec: Compression, samples: &[i16]) -> std::io::Result<Vec<u8>> {
@@ -223,6 +234,35 @@ mod tests {
             Ok(body.to_string().into()),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn tempo_changes_encoder_input_without_changing_usage() {
+        struct Audio;
+        impl SpeechBackend for Audio {
+            fn synthesize(&self, _: ValidatedSpeechRequest) -> SpeechFuture {
+                Box::pin(async {
+                    Ok(SpeechOutput {
+                        pcm_i16: (0..2400).collect(),
+                        sample_rate: SPEECH_SAMPLE_RATE,
+                        text_tokens: 3,
+                        codec_frames: 2,
+                        hit_max_frames: false,
+                    })
+                })
+            }
+        }
+        let request = validate_speech_request(
+            serde_json::from_value(json!({
+                "model": "tts", "input": "Hello.", "response_format": "flac", "speed": 0.5
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut usage = StreamUsageGuard::new(None);
+        let pcm = collect_pcm(&Audio, request, 0.5, &mut usage).await.unwrap();
+        assert_eq!(pcm.len(), 4800);
+        assert_eq!((usage.text_tokens, usage.codec_frames), (3, 2));
     }
 
     #[tokio::test(start_paused = true)]

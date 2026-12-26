@@ -5,7 +5,7 @@
 //!   exact header byte lengths); `pcm` (raw 24 kHz mono s16le) streams chunks
 //!   incrementally over HTTP as each sentence/segment finishes decoding.
 //! - Raw g711_ulaw and g711_alaw stream 8 kHz mono bytes.
-//! - Explicit HTTP `400 invalid_request_error` for unsupported formats, `speed != 1.0`,
+//! - Explicit HTTP `400 invalid_request_error` for unsupported formats, out-of-range speeds,
 //!   empty/whitespace `input`, `input.chars().count() > 4096`, non-empty
 //!   `instructions`, or `stream_format == "sse"`.
 //! - Faulted TTS sidecars fail closed with HTTP `503 sidecar_unavailable`
@@ -32,6 +32,8 @@ use crate::{
     usage::{Details, UsageHandle},
 };
 
+mod tempo;
+use tempo::Tempo;
 mod compressed;
 pub use compressed::Compression;
 mod encoder;
@@ -166,7 +168,7 @@ pub trait SpeechBackend: Send + Sync + 'static {
     }
 }
 
-/// Validate an incoming `/v1/audio/speech` JSON payload per PR 1 contract.
+/// Validate an incoming `/v1/audio/speech` JSON payload.
 pub fn validate_speech_request(req: SpeechRequest) -> Result<ValidatedSpeechRequest, SpeechError> {
     if req.model.trim().is_empty() {
         return Err(SpeechError::BadRequest {
@@ -211,11 +213,11 @@ pub fn validate_speech_request(req: SpeechRequest) -> Result<ValidatedSpeechRequ
         },
     };
     if let Some(speed) = req.speed {
-        if speed != 1.0 {
+        if !(0.25..=4.0).contains(&speed) {
             return Err(SpeechError::BadRequest {
                 param: "speed",
                 message: format!(
-                    "unsupported speed {speed}; Qwen3-TTS PR 1 supports only speed=1.0"
+                    "unsupported speed {speed}; expected 0.25 through 4.0"
                 ),
             });
         }
@@ -530,6 +532,8 @@ async fn handle_speech(
         });
     }
 
+    // Speed is an HTTP output transform, never part of the backend or Spark request.
+    let speed = parsed.speed.unwrap_or(1.0);
     let validated = match validate_speech_request(parsed) {
         Ok(v) => v,
         Err(err) => {
@@ -569,7 +573,7 @@ async fn handle_speech(
     match format {
         SpeechFormat::Compressed(codec) => {
             let mut guard = StreamUsageGuard::new(usage.map(|u| u.0));
-            match compressed::synthesize(state.backend.as_ref(), validated, codec, &mut guard).await {
+            match compressed::synthesize(state.backend.as_ref(), validated, codec, speed, &mut guard).await {
                 Ok(bytes) => {
                     guard.finish_ok();
                     ([
@@ -592,11 +596,12 @@ async fn handle_speech(
         }
         SpeechFormat::Wav => match state.backend.synthesize(validated).await {
             Ok(output) => {
+                let pcm = Tempo::new(speed).push(output.pcm_i16, true).await;
                 if let Some(axum::Extension(u)) = &usage {
                     u.tokens(output.text_tokens, 0, output.codec_frames, 0);
                     u.stop(if output.hit_max_frames { "length" } else { "stop" });
                 }
-                let payload = encode_wav_pcm16_mono(&output.pcm_i16, output.sample_rate);
+                let payload = encode_wav_pcm16_mono(&pcm, output.sample_rate);
                 (
                     StatusCode::OK,
                     [
@@ -668,7 +673,8 @@ async fn handle_speech(
             let body_stream = async_stream::stream! {
                 let mut guard = guard;
                 let mut encoder = SpeechEncoder::new(if let SpeechFormat::G711(law) = format { Some(law) } else { None });
-                let bytes = encoder.encode(&first.pcm_i16);
+                let mut tempo = Tempo::new(speed);
+                let bytes = encoder.encode(&tempo.push(first.pcm_i16, false).await);
                 if !bytes.is_empty() {
                     yield Ok::<Bytes, std::io::Error>(Bytes::from(bytes));
                 }
@@ -676,7 +682,7 @@ async fn handle_speech(
                     match item {
                         Ok(chunk) => {
                             guard.record_chunk(&chunk);
-                            let bytes = encoder.encode(&chunk.pcm_i16);
+                            let bytes = encoder.encode(&tempo.push(chunk.pcm_i16, false).await);
                             if !bytes.is_empty() {
                                 yield Ok(Bytes::from(bytes));
                             }
@@ -701,7 +707,8 @@ async fn handle_speech(
                         }
                     }
                 }
-                let tail = encoder.finish();
+                let mut tail = encoder.encode(&tempo.push(Vec::new(), true).await);
+                tail.extend(encoder.finish());
                 if !tail.is_empty() { yield Ok(Bytes::from(tail)); }
                 guard.finish_ok();
             };
@@ -799,7 +806,7 @@ mod tests {
                 "fmt={fmt}"
             );
         }
-        for bad_speed in [0.5, 1.25, 0.0, -1.0, 1.0000005, 0.9999995, f64::NAN, f64::INFINITY] {
+        for bad_speed in [0.249999, 4.000001, 0.0, -1.0, f64::NAN, f64::INFINITY] {
             let err = validate_speech_request(req_with(|r| r.speed = Some(bad_speed))).unwrap_err();
             assert!(matches!(err, SpeechError::BadRequest { param: "speed", .. }), "speed={bad_speed}");
         }
@@ -840,7 +847,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speech_router_returns_json_413_on_oversized_body_and_400_on_near_unity_speed() {
+    async fn speech_router_returns_json_413_on_oversized_body_and_400_on_invalid_speed() {
         use axum::{body::{to_bytes, Body}, http::Request};
         use tower::ServiceExt;
 
@@ -850,16 +857,16 @@ mod tests {
             HealthWitness(Arc::new(|| None)),
         );
 
-        // Near-unity speed (1.0000005) must return JSON 400 invalid_request_error.
-        let near_speed_body =
-            serde_json::to_vec(&json!({"model": "qwen3-tts", "input": "Hi", "speed": 1.0000005}))
+        // Out-of-range speed must return JSON 400 invalid_request_error.
+        let invalid_speed_body =
+            serde_json::to_vec(&json!({"model": "qwen3-tts", "input": "Hi", "speed": 4.001}))
                 .unwrap();
         let resp = app
             .clone()
             .oneshot(
                 Request::post("/v1/audio/speech")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(near_speed_body))
+                    .body(Body::from(invalid_speed_body))
                     .unwrap(),
             )
             .await

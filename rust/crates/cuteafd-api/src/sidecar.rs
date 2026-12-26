@@ -3542,8 +3542,8 @@ mod tests {
         // 3. Strict 400 validation across unsupported formats, speed, empty, >4096, instructions, sse.
         for bad in [
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "response_format": "wma"}),
-            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.25}),
-            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 1.0000005}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 0.24}),
+            json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "speed": 4.01}),
             json!({"model": "qwen3-tts", "input": "   ", "voice": "vivian"}),
             json!({"model": "qwen3-tts", "input": "x".repeat(4097), "voice": "vivian"}),
             json!({"model": "qwen3-tts", "input": "Hi", "voice": "vivian", "instructions": "whisper"}),
