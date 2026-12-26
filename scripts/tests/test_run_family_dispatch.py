@@ -4862,6 +4862,17 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
         assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
 
 
+@pytest.mark.parametrize("launch", [
+    pytest.param(lambda path, extra: _kimi_card_launch(path, "kimi-k3-bf16-max", extra), id="kimi_k3"),
+])
+def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
+    """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""
+    for name, key, passed in (("unset", "", "0"), ("on", "PREFIX_POINT_BOUNDARIES=auto\n", None)):
+        result = launch(tmp_path / name, key)
+        assert result.returncode == 0, result.stderr
+        assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
+
+
 def test_hy4_flash_fitq_with_its_own_fp8_tables_starts_without_a_second_checkpoint(tmp_path: Path) -> None:
     """#1237: nothing else is downloaded, and naming another source is an error."""
     own = {"engram_fp8": {"format": "fp8"}}
