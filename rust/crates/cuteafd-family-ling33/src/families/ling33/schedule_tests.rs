@@ -1,0 +1,279 @@
+//! The shared scheduler's loop over this family's backend and its prefix cache, on the CPU fixture. Requests come in through
+//! the channel that a server has. What the loop did with them is read where a server shows it: in the events of each
+//! request, in the statistics the loop publishes when it rests, and in the rows that the backend was asked to run.
+use super::{fixture::{on_cards_with, Rig, Setup}, *};
+use crate::families::ling33::{prefix::tests::{served, HOST}, tables::text_positions};
+use crate::shared::{
+    loop_abort::LoopAbortConfig,
+    prefill_share::DecodeShareArgs,
+    prefix::budget::HostBudget,
+    qwen::scheduler::{schedule, testing::{byte_tokenizer, native_request}, Backend as _, Drafts},
+    token_io::SelectPlacement,
+};
+use cuteafd_api::openai::{InferenceChunk, NativeFailure, PrefixCacheSource};
+use cuteafd_engine::media::MediaAdmission;
+use cuteafd_loader_ling33::families::ling33::Ling33Config;
+use serde_json::Value;
+use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
+use tokio::sync::mpsc;
+
+type Events = mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>;
+/// The client that goes away: its events, and the first row of the prefill call during which they are dropped.
+type Leaving = Arc<Mutex<Option<(usize, Events)>>>;
+/// First row and rows of every prefill call and decode step of one request.
+type Calls = Rc<RefCell<Vec<(usize, usize)>>>;
+
+/// Text only. It notes what every request is asked to run, in the order of their admission. The client that goes away
+/// during a prefill does so here, on the scheduler's thread, so that it is always between the same two chunks.
+struct Watched {
+    text: TextOnly,
+    requests: Rc<RefCell<Vec<Calls>>>,
+    leaving: Leaving,
+}
+
+struct Rows {
+    calls: Calls,
+    leaving: Leaving,
+}
+
+impl RowPositions for Rows {
+    fn rows(&self, start: usize, rows: usize) -> Result<Vec<i64>> {
+        self.calls.borrow_mut().push((start, rows));
+        let mut leaving = self.leaving.lock().unwrap();
+        if leaving.as_ref().is_some_and(|(at, _)| *at == start) { *leaving = None; }
+        Ok(text_positions(start, rows))
+    }
+}
+
+impl Media for Watched {
+    /// The tokenizer of the test knows single letters and takes a text without spaces for one unknown word, so the
+    /// prompt's bytes are its tokens here: what the loop makes of an answer's tokens is then that answer's text again.
+    fn prepare(&self, job: NativeRequest, _: Vec<u32>, context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+        let tokens = job.prompt.bytes().map(u32::from).collect();
+        self.text.prepare(job, tokens, context)
+    }
+    fn positions(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> {
+        let calls = Calls::default();
+        self.requests.borrow_mut().push(calls.clone());
+        Ok(Some(Rc::new(Rows { calls, leaving: self.leaving.clone() })))
+    }
+    fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+}
+
+/// What a client has of a request that ended.
+struct Reply {
+    prompt: usize,
+    /// Rows of the prompt that came from a snapshot.
+    hit: usize,
+    /// "miss", or where the snapshot or its mark came from: "device" or "host".
+    source: &'static str,
+    text: String,
+    tokens: usize,
+}
+
+struct Pending {
+    events: Events,
+    source: PrefixCacheSource,
+}
+
+impl Pending {
+    fn reply(mut self) -> Reply {
+        let mut reply = Reply { prompt: 0, hit: 0, source: "", text: String::new(), tokens: 0 };
+        while let Some(event) = self.events.blocking_recv() {
+            match event.expect("a request that the scheduler serves") {
+                InferenceChunk::Ready { prompt_usage, .. } => (reply.prompt, reply.hit) = (prompt_usage.prompt_tokens, prompt_usage.prompt_cache_hit_tokens),
+                InferenceChunk::Text { content, content_tokens } => {
+                    reply.text += &content;
+                    reply.tokens += content_tokens;
+                }
+                InferenceChunk::Token { .. } => reply.tokens += 1,
+                InferenceChunk::Finish { .. } => {
+                    reply.source = self.source.name();
+                    return reply;
+                }
+            }
+        }
+        panic!("a request ended without its last event")
+    }
+}
+
+/// The API's side of the scheduler.
+struct Client<'s> {
+    queue: mpsc::Sender<NativeRequest>,
+    stats: &'s Mutex<Value>,
+    leaving: Leaving,
+}
+
+impl Client<'_> {
+    fn send(&self, prompt: &str, max_tokens: usize) -> Pending {
+        let (request, events) = native_request(prompt, max_tokens);
+        let source = request.prefix_cache_source.clone();
+        self.queue.blocking_send(request).expect("the scheduler runs");
+        Pending { events, source }
+    }
+
+    fn ask(&self, prompt: &str, max_tokens: usize) -> Reply { self.send(prompt, max_tokens).reply() }
+
+    /// Sends `prompt` and goes away while the prefill call that starts at row `at` is prepared.
+    fn leave(&self, prompt: &str, at: usize) {
+        let (request, events) = native_request(prompt, 4);
+        *self.leaving.lock().unwrap() = Some((at, events));
+        self.queue.blocking_send(request).expect("the scheduler runs");
+    }
+
+    /// The statistics of the prefix cache once `requests` requests have ended, `parked` prefills were given up and nothing
+    /// runs. The loop publishes them before it waits for the next request.
+    fn rest(&self, requests: u64, parked: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let stats = self.stats.lock().unwrap().clone();
+            let cache = &stats["prefix_cache"];
+            if stats["requests"] == requests && stats["active"] == 0 && stats["prefilling"] == 0 && cache["parked"] == parked {
+                // No request runs, so every unit that is not free is a snapshot's.
+                assert_eq!(cache["pages_free"].as_u64().unwrap() + cache["pages_retained"].as_u64().unwrap(), cache["pages"].as_u64().unwrap(), "{cache}");
+                return cache.clone();
+            }
+            assert!(!self.queue.is_closed() && Instant::now() < deadline, "the scheduler did not come to rest after {requests} requests: {stats}");
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// Some of the cache's numbers, in the order of `names`.
+fn numbers<const N: usize>(cache: &Value, names: [&str; N]) -> [u64; N] { names.map(|name| cache[name].as_u64().unwrap_or(u64::MAX)) }
+
+/// `bytes` letters, each a token. Texts with different `salt` differ from their first letter on, and none has a capital
+/// letter: those are the model's.
+fn text(bytes: usize, salt: usize) -> String { (0..bytes).map(|n| (b'a' + ((n * 7 + salt * 3) % 26) as u8) as char).collect() }
+
+/// A small Ling-3.3-flash on one GPU of the fixture, with marks on the card and main memory for snapshots, under the shared
+/// scheduler with a cache of `entries` snapshots of each kind. `client` runs on a thread of its own, as the API does.
+/// Returns the calls of every request, in the order of admission.
+///
+/// The fixture's kernels compute nothing, so the logits are written once: row `n` of a step chooses the `n`-th capital
+/// letter. A request alone therefore answers with As, and a B is a row that shared its step with another request.
+fn serve(entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Vec<Vec<(usize, usize)>>> {
+    let leaving = Leaving::default();
+    let at_backend = leaving.clone();
+    let watched = move |cfg: &Ling33Config| Watched { text: TextOnly { vocab: cfg.vocab as u32, hidden: cfg.hidden }, requests: Rc::default(), leaving: at_backend };
+    let mut calls = Vec::new();
+    on_cards_with(Setup { gpus: 1, waves: 1, plan: |_, planned| planned }, watched, |rig: Rig<'_, Watched>| {
+        let rig = rig.with_host(HOST).with_selector()?;
+        let (backend, sizes) = (&rig.backend, rig.backend.sizes());
+        let (logits, vocab) = (backend.engine().logits()?, backend.engine().cfg.vocab);
+        let rows = (0..logits.bytes / (4 * vocab)).flat_map(|row| (0..vocab).map(move |token| if token == usize::from(b'A') + row % 26 { 1e4f32 } else { 0.0 }));
+        backend.library().copy_h2d(logits, &rows.flat_map(f32::to_le_bytes).collect::<Vec<_>>())?;
+        let args = PrefixArgs { prefix_cache_entries: entries, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
+        let (snapshot, stats) = (byte_tokenizer(), Mutex::new(Value::Null));
+        let (queue, mut receive) = mpsc::channel(8);
+        let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, sizes.slots);
+        // A reply of one letter over and over is no loop here.
+        let quiet = LoopAbortConfig { run: 0, copies: 8, fast_span: 0, fast_copies: 8 };
+        std::thread::scope(|scope| -> Result<()> {
+            let stats = &stats;
+            // The queue ends with the client, and the scheduler with the queue.
+            let client = scope.spawn(move || client(&Client { queue, stats, leaving }));
+            let served = schedule(backend, snapshot.path(), &mut receive, stats, sizes.slots, Drafts::None, Default::default(), Vec::new(),
+                DecodeShareArgs { decode_share: 0.2 }, &args, quiet, SelectPlacement::Host, &mut media, None, None, || Ok(()));
+            // A client that still waits hears that nobody serves it.
+            drop(receive);
+            let client = client.join();
+            served?;
+            if let Err(panic) = client { std::panic::resume_unwind(panic); }
+            Ok(())
+        })?;
+        calls = backend.media.requests.borrow().iter().map(|calls| calls.borrow().clone()).collect();
+        Ok(())
+    })?;
+    Ok(calls)
+}
+
+/// The decode steps of a request alone that ends after `tokens` tokens: its prompt's last row gave the first one.
+fn steps(first: usize, tokens: usize) -> Vec<(usize, usize)> { (first..first + tokens - 1).map(|row| (row, 1)).collect() }
+
+/// A cold turn, the turn that continues it, the same prompt once more, two requests at once, and a client that goes away
+/// during its prefill and comes back: each goes on where the snapshot ends that the loop took for it, runs exactly the
+/// rows behind it, and leaves no unit behind that is not a snapshot's.
+#[test]
+fn requests_go_on_from_the_snapshots_that_the_loop_takes() -> Result<()> {
+    let (first, long) = (text(300, 0), text(700, 4));
+    let calls = serve(8, |client| {
+        // Cold: a snapshot where the prompt ends, and one where the answer ends, which is one row before its last token.
+        let cold = client.ask(&first, 8);
+        assert_eq!((cold.prompt, cold.hit, cold.source, cold.tokens, cold.text.as_str()), (300, 0, "miss", 8, "AAAAAAAA"));
+        let cache = client.rest(1, 0);
+        // Three units: the prompt's first one, which the answer shares, and each one's second.
+        assert_eq!(numbers(&cache, ["lookups", "hits", "captures_prompt", "captures_turn", "entries_prompt", "entries_turn", "pages_retained"]), [1, 0, 1, 1, 1, 1, 3], "{cache}");
+        eprintln!("after the cold turn: {cache}");
+
+        // The next turn of the conversation goes on behind the answer.
+        let turn = client.ask(&format!("{first}{}{}", cold.text, text(100, 1)), 8);
+        assert_eq!((turn.prompt, turn.hit, turn.tokens), (408, 307, 8));
+        // The same prompt again: all of it is there, with the logits that give its first token.
+        let again = client.ask(&first, 8);
+        assert_eq!((again.prompt, again.hit, again.tokens, again.text.as_str()), (300, 300, 8, "AAAAAAAA"));
+        let cache = client.rest(3, 0);
+        // The repeated answer takes the place of the first one, so only the second turn's prompt and answer add a unit each.
+        assert_eq!(numbers(&cache, ["lookups", "hits", "exact_hits", "hit_tokens", "captures_prompt", "captures_turn", "entries_prompt", "entries_turn", "pages_retained"]),
+            [3, 2, 1, 607, 2, 3, 2, 2, 5], "{cache}");
+        eprintln!("after three turns: {cache}");
+
+        // Two at once: one goes on behind the first prompt, the other is new.
+        let (warm, new) = (client.send(&format!("{first}{}", text(150, 2)), 24), client.send(&text(200, 3), 24));
+        let (warm, new) = (warm.reply(), new.reply());
+        assert_eq!((warm.prompt, warm.hit, warm.tokens, new.prompt, new.hit, new.tokens), (450, 300, 24, 200, 0, 24));
+        assert!(format!("{}{}", warm.text, new.text).contains('B'), "the two requests shared no step: {} {}", warm.text, new.text);
+        let cache = client.rest(5, 0);
+        assert_eq!(numbers(&cache, ["hits", "captures_prompt", "captures_turn", "entries_prompt", "entries_turn", "pages_retained"]), [3, 4, 5, 4, 4, 9], "{cache}");
+        eprintln!("after two at once: {cache}");
+
+        // A client goes away during the second of three chunks: what was computed stays, and the client that comes back
+        // goes on behind it.
+        client.leave(&long, 256);
+        let cache = client.rest(5, 1);
+        assert_eq!(numbers(&cache, ["captures_prompt", "entries_prompt", "pages_retained"]), [5, 5, 11], "{cache}");
+        eprintln!("after a client left: {cache}");
+        let back = client.ask(&long, 4);
+        assert_eq!((back.prompt, back.hit, back.tokens), (700, 512, 4));
+        let cache = client.rest(6, 1);
+        // The cards had every unit, so nothing but marks came from main memory.
+        assert_eq!(numbers(&cache, ["lookups", "hits", "hit_tokens", "partial_hits", "restore_failures", "capture_skips", "promotions", "mark_promotions", "pages_retained"]),
+            [7, 4, 607 + 300 + 512, 0, 0, 0, 0, 4, 13], "{cache}");
+        eprintln!("at the end: {cache}");
+    })?;
+    eprintln!("calls: {calls:?}");
+    assert_eq!(calls, [
+        [vec![(0, 256), (256, 44)], steps(300, 8)].concat(),
+        [vec![(307, 101)], steps(408, 8)].concat(),
+        steps(300, 8),
+        [vec![(300, 150)], steps(450, 24)].concat(),
+        [vec![(0, 200)], steps(200, 24)].concat(),
+        vec![(0, 256), (256, 256)],
+        [vec![(512, 188)], steps(700, 4)].concat(),
+    ]);
+    Ok(())
+}
+
+/// With one snapshot of each kind on the card, a second prompt takes the place of the first one's. The first one is still
+/// in main memory, and the client that repeats it gets all of it back from there.
+#[test]
+fn a_snapshot_that_the_card_gave_up_comes_back_from_main_memory() -> Result<()> {
+    let (first, second) = (text(300, 5), text(300, 6));
+    let calls = serve(1, |client| {
+        let cold = client.ask(&first, 4);
+        assert_eq!((cold.prompt, cold.hit, cold.source), (300, 0, "miss"));
+        let other = client.ask(&second, 4);
+        assert_eq!((other.prompt, other.hit, other.source), (300, 0, "miss"));
+        let cache = client.rest(2, 0);
+        assert_eq!(numbers(&cache, ["captures_prompt", "captures_turn", "evictions", "entries_prompt", "entries_turn", "promotions", "pages_retained"]), [2, 2, 2, 1, 1, 0, 3], "{cache}");
+        eprintln!("after two prompts: {cache}");
+        let back = client.ask(&first, 4);
+        assert_eq!((back.prompt, back.hit, back.source, back.text.as_str()), (300, 300, "host", "AAAA"));
+        let cache = client.rest(3, 0);
+        assert_eq!(numbers(&cache, ["hits", "exact_hits", "host_hits", "device_hits", "promotions", "entries_prompt", "entries_turn", "pages_retained"]), [1, 1, 1, 0, 1, 1, 1, 3], "{cache}");
+        eprintln!("after the first one came back: {cache}");
+    })?;
+    let cold = [vec![(0, 256), (256, 44)], steps(300, 4)].concat();
+    assert_eq!(calls, [cold.clone(), cold, steps(300, 4)]);
+    Ok(())
+}

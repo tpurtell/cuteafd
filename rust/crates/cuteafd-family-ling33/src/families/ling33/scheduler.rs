@@ -507,3 +507,7 @@ mod tests;
 #[cfg(test)]
 #[path = "fixture_tests.rs"]
 pub(super) mod fixture;
+
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod schedule;
