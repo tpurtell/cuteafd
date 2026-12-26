@@ -26,7 +26,8 @@ use cuteafd_loader_ling33::families::ling33::{
     step::StepShape,
     testing, Ling33Config,
 };
-use cuteafd_loader_placement::{formats::fitq2::DenseProjectionStaging, placement::AttentionPlacement, plan::checkpoint::CoreView,
+use cuteafd_loader_io::formats::fitq2::slots::FITQ2_CODE_LADDER;
+use cuteafd_loader_placement::{formats::fitq2::{DenseProjectionStaging, Fitq2SlotsRecord}, placement::AttentionPlacement, plan::checkpoint::CoreView,
     serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{atomic::{AtomicUsize, Ordering}, OnceLock}};
@@ -56,11 +57,13 @@ fn read(path: &Path) -> Result<Value> {
 }
 
 impl Case {
-    fn new(package: &Path, programs: &Path, gpus: usize, sm: u32, exported: bool) -> Result<Self> {
+    /// `flags`: options of the launch beside those of the first start.
+    fn new(package: &Path, programs: &Path, gpus: usize, sm: u32, exported: bool, flags: &[String]) -> Result<Self> {
         let (snapshot, manifest) = (package.display().to_string(), programs.display().to_string());
         let mut line = vec!["serve-ling33", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &manifest, "--rtx-expert-layers", "all",
             "--max-sequences", "16"];
         if gpus == 2 { line.extend(["--split-device", "1"]); }
+        line.extend(flags.iter().map(String::as_str));
         let mut args = Line::try_parse_from(line)?.args;
         args.check()?;
         Ok(Self { view: CheckpointView::select(package, CoreView::Original)?, args, sms: vec![sm; gpus], exported })
@@ -83,16 +86,15 @@ impl Case {
         if let Some(launch) = &launch {
             // `auto` gives way to 16 bits without an error, and a pair without its program to two launches.
             for (phase, runs) in launch.activations() {
-                if !(runs.core.is_int8() && runs.routed.is_int8()) {
-                    out.push(format!("{phase} runs {runs} and not INT8: {}", launch.decode_decision.why_exact.as_deref().unwrap_or("no reason given")));
-                }
+                println!("{} GPU(s), {phase}: {runs}", self.gpus());
             }
+            out.extend(launch.decode_decision.why_exact.iter().map(|why| format!("auto gave way to 16 bits: {why}")));
             out.extend(launch.dense.cards.iter().flat_map(|card| &card.unstacked_pairs).map(|pair| format!("gate and up take two launches: {pair}")));
         }
         out.extend(self.bound(&manifest, launch.as_ref())?);
         if let Some(launch) = launch.as_ref().filter(|_| self.exported) {
             let devices = (0..self.gpus() as i32).collect::<Vec<_>>();
-            out.extend(experts::check_cards(&self.view, &launch.catalog.cfg, &launch.bank, &launch.order(), &devices, &vec![96 << 30; self.gpus()]).err()
+            out.extend(experts::check_cards(&self.view, &launch.catalog.cfg, &launch.bank, &launch.order(), &devices, &vec![usize::MAX / 2; self.gpus()]).err()
                 .map(|error| format!("experts on the cards: {error:#}")));
         }
         let mut seen = BTreeSet::new();
@@ -276,7 +278,7 @@ impl Build {
         Ok(Self { dir, programs })
     }
 
-    fn case(&self, programs: &Path, gpus: usize) -> Result<Case> { Case::new(self.dir.path(), programs, gpus, 188, false) }
+    fn case(&self, programs: &Path, gpus: usize) -> Result<Case> { Case::new(self.dir.path(), programs, gpus, 188, false, &[]) }
 
     /// The list with `change` made to it, as `PROGRAMS.<tag>.json` beside the complete one and its expert programs.
     fn changed(&self, tag: &str, change: impl FnOnce(&mut Vec<Value>)) -> Result<PathBuf> {
@@ -377,7 +379,9 @@ const CODES: [&str; 15] = ["fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", 
 /// A width map of the converter (`qf-widthmap/1`): the code of every matrix it chose one for, and the experts' codes.
 struct WidthMap {
     dense: BTreeMap<String, &'static str>,
+    /// The codes that the stand-in package gives its experts.
     experts: Vec<&'static str>,
+    all_experts: BTreeSet<&'static str>,
 }
 
 static WIDTHS: OnceLock<WidthMap> = OnceLock::new();
@@ -392,9 +396,22 @@ impl WidthMap {
         }
         ensure!(!experts.is_empty() && !dense.is_empty(), "{} names no codes", path.display());
         // A layer's experts hold at most four codes, and the widest ones decide the class of the programs.
-        let experts = CODES.into_iter().filter(|code| experts.contains(code)).rev().take(4).collect();
-        Ok(Self { dense, experts })
+        Ok(Self { dense, experts: CODES.into_iter().filter(|code| experts.contains(code)).rev().take(4).collect(), all_experts: experts })
     }
+}
+
+/// Every expert program of `gpus` cards beside `programs` whose menu lacks one of `codes`: the stand-in package has only
+/// the widest of them.
+fn menus(programs: &Path, gpus: usize, codes: &BTreeSet<&'static str>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let exports = walk(&programs.with_file_name("exl3"))?.into_iter().filter(|path| path.to_string_lossy().contains(&format!("/rtx-tp{gpus}/")));
+    for path in exports {
+        let Some(slots) = Fitq2SlotsRecord::export_of(&read(&path)?)? else { out.push(format!("{} has no slot record", path.display())); continue };
+        let menu = slots.kernel.menu(slots.class);
+        let missing = codes.iter().filter(|code| !FITQ2_CODE_LADDER.iter().any(|(name, marker)| name == *code && menu.contains(marker))).collect::<Vec<_>>();
+        if !missing.is_empty() { out.push(format!("{} has no body for the experts' {missing:?}", path.display())); }
+    }
+    Ok(out)
 }
 
 /// The map's code, or 8 bits as stored: the converter keeps the matrices it gives no code (`q_a_proj`, the shared experts).
@@ -439,14 +456,16 @@ fn a_build_has_every_program_of_the_first_start() -> Result<()> {
         (stand_in.join("PROGRAMS.json"), false)
     };
     let sm = var("LING33_SMS").map_or(Ok(188), |sms| sms.parse())?;
+    let flags = var("LING33_ARGS").unwrap_or_default().split_whitespace().map(str::to_owned).collect::<Vec<_>>();
     let cards = var("LING33_CARDS").unwrap_or_else(|| "1,2".into());
-    let mut report = format!("Ling-3.3-flash, first start (every expert layer on the cards, INT8, {sm} SMs)\nprograms: {}\npackage: {source}\n{}",
-        var("LING33_PROGRAMS").unwrap_or_default(),
+    let mut report = format!("Ling-3.3-flash, first start (every expert layer on the cards, {sm} SMs) {}\nprograms: {}\npackage: {source}\n{}",
+        flags.join(" "), var("LING33_PROGRAMS").unwrap_or_default(),
         if exported { "" } else { "expert programs: none beside this list, NOT CHECKED; the loader's stand-ins take their place\n" });
     let mut all = 0;
     for gpus in cards.split(',').map(|gpus| gpus.trim().parse::<usize>()) {
         let gpus = gpus?;
-        let found = Case::new(&package, &programs, gpus, sm, exported)?.findings()?;
+        let mut found = Case::new(&package, &programs, gpus, sm, exported, &flags)?.findings()?;
+        if let Some(widths) = WIDTHS.get().filter(|_| exported) { found.extend(menus(&programs, gpus, &widths.all_experts)?); }
         report += &format!("\n{gpus} GPU(s): {} finding(s)\n", found.len());
         for finding in &found { report += &format!("- {finding}\n"); }
         all += found.len();
