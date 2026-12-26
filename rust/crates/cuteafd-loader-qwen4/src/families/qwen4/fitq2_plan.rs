@@ -3428,7 +3428,9 @@ pub fn solve_fitq2_memory_layout_with_draft(
             );
             items.push(MemoryItem::new(
                 Category::Runtime,
-                "pre-weight occupied VRAM",
+                // Reconciliation moves pre-primary static sidecars out of this
+                // shared owner before charging their named weights, KV and workspace.
+                "sampled baseline",
                 "post-program-load sample",
                 occupied,
                 Basis::Exact,
@@ -6299,13 +6301,16 @@ mod tests {
             stale_pending, expected_pending,
             "clamping module_only to occupied must reserve exact remaining pending native code"
         );
-        let stale_occ_item = stale_mem.devices[0]
-            .items
-            .iter()
-            .find(|i| i.group == "pre-weight occupied VRAM")
-            .map(|i| i.bytes)
-            .unwrap_or(0);
-        assert_eq!(stale_occ_item + stale_pending, code_bytes);
+        // Check the owner as consumed by sidecar reconciliation, including its exact size.
+        let breakdown = cuteafd_loader_placement::placement::reserve::breakdown_allocating_layout(
+            &stale_mem.devices[0],
+            false,
+        );
+        let baseline = breakdown.reserve.iter()
+            .filter(|owner| owner.name == "sampled baseline")
+            .map(|owner| owner.bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(baseline, [stale_occupied]);
 
         // (a3) GPU_MEMORY_CAP combines cleanly with live occupied VRAM (`logical_cap - occupied`).
         let cap_bytes = offline_non_kv + (10 << 30);
