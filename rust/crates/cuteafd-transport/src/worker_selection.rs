@@ -1240,6 +1240,12 @@ fn validate_admission_response(selection: &WorkerSelection, rank: usize,
     }
 }
 
+/// The coordinator closed its admission connection, or its host reset it, before it read Ready.
+/// A type of its own, so that no other failed read or write is taken for it.
+#[derive(Debug, thiserror::Error)]
+#[error("coordinator disconnected before Ready ({0})")]
+pub struct CoordinatorGone(String);
+
 /// Refuse once the coordinator has closed its connection or its host has reset it:
 /// then nobody waits for this rank's Ready. Reads nothing and never blocks; a silent
 /// connection counts as open, because a coordinator says nothing while it loads.
@@ -1247,23 +1253,19 @@ pub fn check_coordinator(stream: &TcpStream) -> Result<()> {
     use rustix::net::{recv, RecvFlags};
     loop {
         match recv(stream, &mut [0u8][..], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
-            Ok((_, 0)) => return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe,
-                "coordinator disconnected before Ready").into()),
+            Ok((_, 0)) => return Err(CoordinatorGone("connection closed".into()).into()),
             Ok(_) | Err(rustix::io::Errno::AGAIN) => return Ok(()),
             Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => {
-                let error = std::io::Error::from(error);
-                return Err(std::io::Error::new(error.kind(),
-                    format!("coordinator disconnected before Ready: {error}")).into());
-            }
+            Err(error) => return Err(CoordinatorGone(std::io::Error::from(error).to_string()).into()),
         }
     }
 }
 
-/// Whether `error` only says that the peer closed or reset its connection.
+/// Whether an error of an operation on an admission connection only says that the peer closed or
+/// reset it. Not for a load's errors, whose reads can fail in the same way.
 pub fn is_disconnect(error: &anyhow::Error) -> bool {
     let closed = |kind| matches!(kind, std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset);
-    error.chain().any(|cause| {
+    error.is::<CoordinatorGone>() || error.chain().any(|cause| {
         cause.downcast_ref::<std::io::Error>().is_some_and(|io| closed(io.kind()))
             || cause.downcast_ref::<serde_json::Error>().and_then(|json| json.io_error_kind()).is_some_and(closed)
     })
@@ -1648,15 +1650,18 @@ fn start_model_admission_reopening(peers: &[SocketAddr], selection: &WorkerSelec
     }
     let cancel = AdmissionCancel::default();
     let deadline = Instant::now() + timeout;
-    let connected = on_every_rank(peers, vec![(); peers.len()], &cancel, |_, peer, ()|
-        Ok((connect_interruptibly(peer, deadline, &cancel, None)?, Instant::now())))?;
-    let started = on_every_rank(peers, connected, &cancel, |rank, peer, (mut stream, since)| {
-        if since.elapsed() > reopen_after {
-            drop(stream);
-            stream = connect_interruptibly(peer, deadline, &cancel, None)?;
-        }
-        send_start(stream, rank, selection, timeout, deadline, admission_timeout_ms, &cancel, None)
-    })?;
+    // No request goes out before every rank has a fresh connection: a request can't be taken back.
+    let fresh = |link: &Option<(TcpStream, Instant)>| link.as_ref().is_some_and(|(_, since)| since.elapsed() <= reopen_after);
+    let mut links: Vec<_> = peers.iter().map(|_| None).collect();
+    while !links.iter().all(fresh) {
+        links = on_every_rank(peers, links, &cancel, |_, peer, link| {
+            if fresh(&link) { return Ok(link); }
+            drop(link);
+            Ok(Some((connect_interruptibly(peer, deadline, &cancel, None)?, Instant::now())))
+        })?;
+    }
+    let started = on_every_rank(peers, links.into_iter().flatten().collect(), &cancel, |rank, _, (stream, _)|
+        send_start(stream, rank, selection, timeout, deadline, admission_timeout_ms, &cancel, None))?;
     let (streams, sent) = started.into_iter().unzip();
     Ok(PendingModelAdmission { peers: peers.to_vec(), selection: selection.clone(), streams, sent,
         timeout, attempt: READY_ATTEMPT.min(timeout), cancel })
@@ -3395,18 +3400,27 @@ mod tests {
         Ok((stream, selection))
     }
 
-    /// A selection for two ranks, a worker that listens and one that takes no connection yet: Linux's listen(0)
-    /// has one pending place, and the returned stream holds it.
-    fn one_of_two_reachable() -> Result<(WorkerSelection, TestPeerOwner, TcpListener, TcpStream)> {
-        let owner = TestPeerOwner::bind(1)?;
+    /// Linux's listen(0) has one pending place. Whoever holds it keeps every later connection waiting.
+    fn one_place() -> Result<TcpListener> {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
         socket.bind(&"127.0.0.1:0".parse::<SocketAddr>()?.into())?;
         socket.listen(0)?;
-        let full = TcpListener::from(socket);
-        let queued = TcpStream::connect_timeout(&full.local_addr()?, Duration::from_secs(1))?;
-        let selection = WorkerSelection::new(identity(), &[13])?
-            .with_model(admission_selection().model().context("model")?.clone())?;
-        Ok((selection, owner, full, queued))
+        Ok(TcpListener::from(socket))
+    }
+
+    fn take_place(listener: &TcpListener) -> Result<TcpStream> {
+        Ok(TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(1))?)
+    }
+
+    fn selection_for_two() -> Result<WorkerSelection> {
+        WorkerSelection::new(identity(), &[13])?.with_model(admission_selection().model().context("model")?.clone())
+    }
+
+    /// A selection for two ranks, a worker that listens and one that takes no connection yet.
+    fn one_of_two_reachable() -> Result<(WorkerSelection, TestPeerOwner, TcpListener, TcpStream)> {
+        let full = one_place()?;
+        let queued = take_place(&full)?;
+        Ok((selection_for_two()?, TestPeerOwner::bind(1)?, full, queued))
     }
 
     #[test]
@@ -3438,6 +3452,28 @@ mod tests {
         })?;
         drop(queued);
         Ok(())
+    }
+
+    #[test]
+    fn a_connection_that_cannot_be_opened_again_leaves_every_spark_without_a_request() -> Result<()> {
+        let selection = selection_for_two()?;
+        let (first, second) = (one_place()?, one_place()?);
+        let peers = [first.local_addr()?, second.local_addr()?];
+        let _queued = take_place(&second)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let start = scope.spawn(|| start_model_admission_reopening(&peers, &selection, Duration::from_secs(4),
+                Duration::from_millis(200)));
+            // The first Spark is connected and then takes no other connection. When the second one can
+            // be reached at last, the first one's connection is too old and can't be opened again.
+            let _old = accept_test_connection(&first, Duration::from_secs(10))?;
+            let _taken = take_place(&first)?;
+            std::thread::sleep(Duration::from_millis(400));
+            drop(second.accept()?);
+            assert!(accept_request(&second).unwrap_err().is::<NoRequest>());
+            let error = start.join().unwrap().err().context("started")?;
+            assert!(format!("{error:#}").contains(&format!("Spark rank 0 ({})", peers[0])), "{error:#}");
+            Ok(())
+        })
     }
 
     fn accept_request_after(listener: &TcpListener, meanwhile: impl FnOnce() -> Result<()>) -> Result<anyhow::Error> {

@@ -755,8 +755,7 @@ fn engram_only_push_ready_rejects_fin_after_host_commit() -> Result<()> {
     driver.shutdown(std::net::Shutdown::Write)?;
     assert_eq!(worker.peek(&mut [0u8])?, 0);
     let err = installed.acknowledge(&mut worker).expect_err("Engram Ready accepted a closed driver");
-    assert_eq!(err.downcast_ref::<std::io::Error>().map(|error| error.kind()),
-        Some(std::io::ErrorKind::BrokenPipe));
+    assert!(err.is::<super::super::CoordinatorGone>());
     assert!(err.to_string().contains("coordinator disconnected before Ready"), "{err:#}");
     drop(worker);
     assert_eq!(driver.peek(&mut [0u8])?, 0);
@@ -777,7 +776,7 @@ fn engram_live_push_and_mount_only_ready_preserve_session() -> Result<()> {
         let (gone, mut worker) = pair()?;
         gone.shutdown(std::net::Shutdown::Write)?;
         assert_eq!(worker.peek(&mut [0u8])?, 0);
-        assert!(super::super::is_disconnect(&installed.acknowledge(&mut worker).unwrap_err()));
+        assert!(installed.acknowledge(&mut worker).unwrap_err().is::<super::super::CoordinatorGone>());
         let (driver, mut worker) = pair()?;
         installed.acknowledge(&mut worker)?;
         let ready: super::super::Ready = read(&driver)?;

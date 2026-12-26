@@ -2,7 +2,7 @@
 //! The loaders ask between their parts. They are shared with the coordinator's own cards,
 //! where no watch is set and the question costs nothing.
 use anyhow::Result;
-use cuteafd_transport::worker_selection::{check_coordinator, is_disconnect};
+use cuteafd_transport::worker_selection::{check_coordinator, CoordinatorGone};
 use std::{cell::RefCell, marker::PhantomData, net::TcpStream, sync::Arc};
 
 thread_local! { static COORDINATOR: RefCell<Option<Arc<TcpStream>>> = const { RefCell::new(None) }; }
@@ -31,11 +31,10 @@ pub(crate) fn checker() -> impl Fn() -> Result<()> + Sync {
     move || stream.as_deref().map_or(Ok(()), check_coordinator)
 }
 
-/// Why a load failed: if the coordinator's going ended it, only that, without the part that was being
-/// read. Any other error stays, also when the coordinator has gone since.
+/// Why a load failed: if [`check`] ended it, only that, without the part that was being read. Any other
+/// error stays, also when the coordinator has gone since.
 pub(crate) fn cause(error: anyhow::Error) -> anyhow::Error {
-    if !is_disconnect(&error) { return error; }
-    check().err().unwrap_or(error)
+    error.downcast::<CoordinatorGone>().map_or_else(|error| error, Into::into)
 }
 
 /// Loopback workers around the shared loader: each accepts, loads and reports as `service::local::run` does.
@@ -99,7 +98,7 @@ mod tests {
         /// The worker ended because the coordinator had gone, said so in one line and holds nothing.
         fn gave_up(self) -> Result<Vec<Event>> {
             let error = self.job.join().unwrap().err().context("the worker loaded on for nobody")?;
-            ensure!(is_disconnect(&error) && format!("{error:#}").starts_with("coordinator disconnected before Ready")
+            ensure!(error.is::<CoordinatorGone>() && format!("{error:#}").starts_with("coordinator disconnected before Ready")
                 && error.chain().count() == 1, "{error:#}");
             ensure!(Arc::strong_count(&self.memory) == 1, "layers are still loaded");
             Ok(self.events.iter().collect())
@@ -209,8 +208,12 @@ mod tests {
         ensure!(worker.peek(&mut [0])? == 0);
         let _watch = LoadWatch::new(&worker)?;
         let gone = check().unwrap_err().context("layer 4").context("reading shards");
-        assert_eq!(format!("{:?}", cause(gone)).lines().next(), Some("coordinator disconnected before Ready"));
-        assert_eq!(format!("{:#}", cause(anyhow::anyhow!("no such file").context("layer 4"))), "layer 4: no such file");
+        assert_eq!(format!("{:#}", cause(gone)), "coordinator disconnected before Ready (connection closed)");
+        // A shard's read can fail in the way a closed connection does.
+        for kind in [std::io::ErrorKind::ConnectionReset, std::io::ErrorKind::BrokenPipe] {
+            let own = anyhow::Error::new(std::io::Error::new(kind, "the mount went away")).context("reading shard 4");
+            assert_eq!(format!("{:#}", cause(own)), "reading shard 4: the mount went away");
+        }
         Ok(())
     }
 

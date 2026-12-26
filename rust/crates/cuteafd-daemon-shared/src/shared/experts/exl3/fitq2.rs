@@ -1033,7 +1033,7 @@ mod tests {
             assert_eq!(mounted_spark.len(), 1);
             drop(mounted_spark);
 
-            // Without its coordinator a Spark gives the arena back before it reads a layer.
+            // Without its coordinator a Spark gives the arena back before it writes a layer.
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             drop(std::net::TcpStream::connect(listener.local_addr()?)?);
             let (worker, _) = listener.accept()?;
@@ -1042,7 +1042,7 @@ mod tests {
             let before = fixture.events()?.len();
             let error = mount_fitq2_spark_layers(device, &view, vec![(p1_spark, r1_spark)], 4096, layout.bytes() + 4096)
                 .err().context("mounted for nobody")?;
-            assert!(cuteafd_transport::worker_selection::is_disconnect(&error), "{error:#}");
+            assert!(error.is::<cuteafd_transport::worker_selection::CoordinatorGone>(), "{error:#}");
             let events = fixture.events()?[before..].to_owned();
             assert_eq!((events.matches('D').count(), events.matches('d').count()), (1, 1), "{events}");
             drop(watch);

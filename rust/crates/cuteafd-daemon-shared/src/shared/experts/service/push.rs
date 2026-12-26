@@ -1492,7 +1492,7 @@ mod engram_dispatch_tests {
             drop(coordinator);
             assert_eq!(worker.peek(&mut [0])?, 0);
             let error = load().err().context("loaded for nobody")?;
-            assert!(cuteafd_transport::worker_selection::is_disconnect(&error), "{label}: {error:#}");
+            assert!(error.is::<cuteafd_transport::worker_selection::CoordinatorGone>(), "{label}: {error:#}");
             drop(watch);
             for col in map.all_columns().filter(|c| c.rank == 0) {
                 let src = (col.row_start as usize) * rb;

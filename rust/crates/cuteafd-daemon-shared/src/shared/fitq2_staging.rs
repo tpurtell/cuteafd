@@ -951,7 +951,7 @@ mod tests {
         let mut sink = Leaving { coordinator: Some(coordinator), worker: listener.accept()?.0, written: 0 };
         let watch = crate::shared::experts::load_watch::LoadWatch::new(&sink.worker)?;
         let err = stage_routed_layer(dir.path(), plan, &mut sink).unwrap_err();
-        assert!(cuteafd_transport::worker_selection::is_disconnect(&err), "{err:#}");
+        assert!(err.is::<cuteafd_transport::worker_selection::CoordinatorGone>(), "{err:#}");
         assert!(sink.written > 0 && sink.written <= cuteafd_loader_placement::formats::fitq2_jobs::STAGING_JOB_BYTES, "{}", sink.written);
         drop(watch);
 
