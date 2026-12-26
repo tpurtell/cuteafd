@@ -6,7 +6,7 @@ use crate::families::ling33::{prefix::tests::{served, HOST}, tables::text_positi
 use crate::shared::{
     loop_abort::LoopAbortConfig,
     prefill_share::DecodeShareArgs,
-    prefix::budget::HostBudget,
+    prefix::{budget::HostBudget, PointBoundaries},
     qwen::scheduler::{schedule, testing::{byte_tokenizer, native_request}, Backend as _, Drafts},
     token_io::SelectPlacement,
 };
@@ -23,12 +23,18 @@ type Leaving = Arc<Mutex<Option<(usize, Events)>>>;
 /// First row and rows of every prefill call and decode step of one request.
 type Calls = Rc<RefCell<Vec<(usize, usize)>>>;
 
+/// The control token that opens a message in the test's tokenizer: the first id behind the bytes.
+const ROLE: u32 = 256;
+/// How a user message opens in a prompt of these tests: the control token, and what the test's tokenizer makes of the
+/// role's name, which is no word it knows.
+const USER: &str = "|?";
+
 /// The loop looks up how a message opens, so the test's tokenizer has the control token of this family's template too.
 fn snapshot() -> tempfile::TempDir {
     let dir = byte_tokenizer();
     let path = dir.path().join("tokenizer.json");
     let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    tokenizer["added_tokens"] = serde_json::json!([{"id": 256, "content": MESSAGE_STARTS[0], "single_word": false, "lstrip": false,
+    tokenizer["added_tokens"] = serde_json::json!([{"id": ROLE, "content": MESSAGE_STARTS[0], "single_word": false, "lstrip": false,
         "rstrip": false, "normalized": false, "special": true}]);
     std::fs::write(path, tokenizer.to_string()).unwrap();
     dir
@@ -59,8 +65,9 @@ impl RowPositions for Rows {
 impl Media for Watched {
     /// The tokenizer of the test knows single letters and takes a text without spaces for one unknown word, so the
     /// prompt's bytes are its tokens here: what the loop makes of an answer's tokens is then that answer's text again.
+    /// A `|` is the control token that opens a message.
     fn prepare(&self, job: NativeRequest, _: Vec<u32>, context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
-        let tokens = job.prompt.bytes().map(u32::from).collect();
+        let tokens = job.prompt.bytes().map(|byte| if byte == b'|' { ROLE } else { u32::from(byte) }).collect();
         self.text.prepare(job, tokens, context)
     }
     fn positions(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> {
@@ -163,7 +170,7 @@ fn text(bytes: usize, salt: usize) -> String { (0..bytes).map(|n| (b'a' + ((n * 
 /// The fixture's kernels compute nothing, so the logits are written once: row `n` of a step chooses the `n`-th capital
 /// letter. A request alone therefore answers with As, and a B is a row that shared its step with another request.
 fn serve(entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Vec<Vec<(usize, usize)>>> {
-    serve_on(Planned { gpus: 1, marks: MARKS, host: HOST }, entries, client)
+    serve_on(Planned { gpus: 1, marks: MARKS, host: HOST, points: None }, entries, client)
 }
 
 /// What the plan of a launch has: the cards, the marks on each, and the main memory for snapshots.
@@ -171,10 +178,12 @@ struct Planned {
     gpus: usize,
     marks: usize,
     host: u64,
+    /// `--prefix-point-boundaries`, if the launch has it.
+    points: Option<PointBoundaries>,
 }
 
 fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Vec<Vec<(usize, usize)>>> {
-    let Planned { gpus, marks, host } = planned;
+    let Planned { gpus, marks, host, points } = planned;
     let leaving = Leaving::default();
     let at_backend = leaving.clone();
     let watched = move |cfg: &Ling33Config| Watched { text: TextOnly { vocab: cfg.vocab as u32, hidden: cfg.hidden }, requests: Rc::default(), leaving: at_backend };
@@ -185,7 +194,7 @@ fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) +
         let (logits, vocab) = (backend.engine().logits()?, backend.engine().cfg.vocab);
         let rows = (0..logits.bytes / (4 * vocab)).flat_map(|row| (0..vocab).map(move |token| if token == usize::from(b'A') + row % 26 { 1e4f32 } else { 0.0 }));
         backend.library().copy_h2d(logits, &rows.flat_map(f32::to_le_bytes).collect::<Vec<_>>())?;
-        let args = PrefixArgs { prefix_cache_entries: entries, host_cache_bytes: HostBudget::Bytes(host), ..served() };
+        let args = PrefixArgs { prefix_cache_entries: entries, host_cache_bytes: HostBudget::Bytes(host), prefix_point_boundaries: points, ..served() };
         let (snapshot, stats) = (snapshot(), Mutex::new(Value::Null));
         let (queue, mut receive) = mpsc::channel(8);
         let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, sizes.slots);
@@ -306,7 +315,7 @@ fn a_snapshot_that_the_card_gave_up_comes_back_from_main_memory() -> Result<()> 
 fn a_launch_that_keeps_no_snapshots_serves_every_request_cold() -> Result<()> {
     for gpus in [1, 2] {
         let prompt = text(300, 7);
-        let calls = serve_on(Planned { gpus, marks: 0, host: 0 }, 0, |client| {
+        let calls = serve_on(Planned { gpus, marks: 0, host: 0, points: None }, 0, |client| {
             for _ in 0..2 {
                 let reply = client.ask(&prompt, 4);
                 assert_eq!((reply.prompt, reply.hit, reply.source, reply.tokens), (300, 0, "miss", 4), "{gpus} GPUs");
@@ -321,6 +330,113 @@ fn a_launch_that_keeps_no_snapshots_serves_every_request_cold() -> Result<()> {
         })?;
         let cold = |tokens| [vec![(0, 256), (256, 44)], steps(300, tokens)].concat();
         assert_eq!(calls, [cold(4), cold(4), cold(8), [vec![(0, 200)], steps(200, 8)].concat()], "{gpus} GPUs");
+    }
+    Ok(())
+}
+
+/// Two GPUs, whose vocabulary has room for the control token, and the marks that the plan gives eight snapshots of each
+/// kind: two in flight with main memory, and without it one for every snapshot and two more.
+fn shared(host: u64, points: Option<PointBoundaries>) -> Planned {
+    let marks = cuteafd_core::prefix::mark_slots_with_host(4, 8, 1, u64::MAX, host > 0) as usize;
+    Planned { gpus: 2, marks, host, points }
+}
+
+/// The prefill calls of `rows` rows from row `from` on, in units, and what is left in a last call.
+fn prefill(from: usize, rows: usize) -> Vec<(usize, usize)> { (from..from + rows).step_by(256).map(|start| (start, 256.min(from + rows - start))).collect() }
+
+/// Tools and a system prompt of 1,101 tokens, which ends off every unit, page and index block. A new conversation behind
+/// it goes on at the first user message when `--prefix-point-boundaries` asks for the snapshot there: the prefill is cut
+/// at that row, the snapshot is accepted, and the conversation that restores it runs the same calls behind it as the one
+/// that computed it. With main memory for snapshots and without. Off unless asked for, and nothing for a short system
+/// part.
+///
+/// Not here: a cut that would fall into the rows of an image. The shared plan moves it in front of the image; a test with
+/// this family's images belongs here once it serves them (#1401).
+#[test]
+fn a_new_conversation_goes_on_at_the_first_user_message() -> Result<()> {
+    const SYSTEM: usize = 1101;
+    let conversation = |system: usize, salt: usize| format!("{}{USER}{}", text(system, 9), text(200, salt));
+    let prompt = SYSTEM + USER.len() + 200;
+    for host in [HOST, 0] {
+        for points in [PointBoundaries::Auto, PointBoundaries::Last(1)] {
+            let calls = serve_on(shared(host, Some(points)), 8, |client| {
+                let first = client.ask(&conversation(SYSTEM, 1), 4);
+                assert_eq!((first.prompt, first.hit, first.source), (prompt, 0, "miss"), "{points:?}, host {host}");
+                let cache = client.rest(1, 0);
+                eprintln!("{points:?}, host {host}, after the first conversation: {cache}");
+                let other = client.ask(&conversation(SYSTEM, 2), 4);
+                assert_eq!((other.prompt, other.hit, other.source), (prompt, SYSTEM, if host > 0 { "host" } else { "device" }), "{points:?}, host {host}");
+                let again = client.ask(&conversation(SYSTEM, 1), 4);
+                assert_eq!((again.prompt, again.hit), (prompt, prompt), "{points:?}, host {host}");
+                let cache = client.rest(3, 0);
+                eprintln!("{points:?}, host {host}, after three: {cache}");
+                assert_eq!(numbers(&cache, ["lookups", "hits", "exact_hits", "hit_tokens", "restore_failures", "capture_skips", "marks_dropped"]),
+                    [3, 2, 1, (SYSTEM + prompt) as u64, 0, 0, 0], "{points:?}, host {host}: {cache}");
+            })?;
+            eprintln!("{points:?}, host {host}, calls: {calls:?}");
+            // The units are counted anew behind the cut, so both conversations run the same calls there.
+            let behind = [prefill(SYSTEM, prompt - SYSTEM), steps(prompt, 4)].concat();
+            assert_eq!(calls, [[prefill(0, SYSTEM), behind.clone()].concat(), behind, steps(prompt, 4)], "{points:?}, host {host}");
+        }
+    }
+    // Not asked for, switched off, or a system part under 1,024 tokens: the prompt is one stretch, and another conversation
+    // shares nothing with it, because a request goes on only where a snapshot ends.
+    for (points, system) in [(None, SYSTEM), (Some(PointBoundaries::Last(0)), SYSTEM), (Some(PointBoundaries::Auto), 1000)] {
+        let prompt = system + USER.len() + 200;
+        let calls = serve_on(shared(HOST, points), 8, |client| {
+            for salt in [1, 2] {
+                let reply = client.ask(&conversation(system, salt), 4);
+                assert_eq!((reply.prompt, reply.hit, reply.source), (prompt, 0, "miss"), "{points:?}, {system} tokens");
+            }
+            let cache = client.rest(2, 0);
+            assert_eq!(numbers(&cache, ["hits", "captures_prompt", "captures_turn"]), [0, 2, 2], "{points:?}, {system} tokens: {cache}");
+        })?;
+        let cold = [prefill(0, prompt), steps(prompt, 4)].concat();
+        assert_eq!(calls, [cold.clone(), cold], "{points:?}, {system} tokens");
+    }
+    Ok(())
+}
+
+/// With a number, the last messages get a snapshot each as well: a request that leaves a conversation at the start of
+/// one of its last two messages goes on there, and one that leaves it earlier at the first user message. Every such
+/// snapshot is an entry of the prompts' and has a mark, with main memory and without.
+///
+/// The units are counted anew behind the first user message only. A request that goes on at a later message runs its
+/// rows in other calls than the conversation that computed them: 102 rows in one call, where the cold run had 3 and 99.
+#[test]
+fn a_request_goes_on_at_the_start_of_one_of_the_last_messages() -> Result<()> {
+    let (system, question, answer) = (text(1101, 9), text(150, 1), text(99, 2));
+    // The first user message at row 1,101, the answer at 1,253, the second question at 1,354.
+    let turns = |question: &str, answer: &str, next: &str| format!("{system}{USER}{question}|!{answer}{USER}{next}");
+    let (first, reply, second, end) = (1101, 1253, 1354, 1456);
+    for host in [HOST, 0] {
+        let planned = shared(host, Some(PointBoundaries::Last(2)));
+        let marks = planned.marks as u64;
+        let calls = serve_on(planned, 8, |client| {
+            let whole = client.ask(&turns(&question, &answer, &text(100, 3)), 4);
+            assert_eq!((whole.prompt, whole.hit), (end, 0), "host {host}");
+            let cache = client.rest(1, 0);
+            // Three in front of messages and the prompt's own, then the answer's.
+            assert_eq!(numbers(&cache, ["captures_prompt", "captures_turn", "entries_prompt", "entries_turn"]), [4, 1, 4, 1], "host {host}: {cache}");
+            for (prompt, hit) in [(turns(&question, &answer, &text(100, 4)), second), (turns(&question, &text(99, 5), &text(100, 3)), reply),
+                (turns(&text(150, 6), &answer, &text(100, 3)), first)] {
+                let reply = client.ask(&prompt, 4);
+                assert_eq!((reply.prompt, reply.hit, reply.source), (end, hit, if host > 0 { "host" } else { "device" }), "host {host}");
+            }
+            let cache = client.rest(4, 0);
+            eprintln!("host {host}, after four: {cache}");
+            assert_eq!(numbers(&cache, ["hits", "hit_tokens", "restore_failures", "capture_skips", "marks_dropped", "marks_lost", "mark_slots"]),
+                [3, (first + reply + second) as u64, 0, 0, 0, 0, marks], "host {host}: {cache}");
+            // The eight entries of the prompts are full, two older ones made room, and every snapshot has its mark.
+            let [prompts, answers, evicted, on_cards, in_memory] = numbers(&cache, ["entries_prompt", "entries_turn", "evictions", "marks_in_use", "marks_on_host"]);
+            assert_eq!((prompts, answers, evicted), (8, 4, 2), "host {host}: {cache}");
+            assert_eq!(if host > 0 { in_memory } else { on_cards }, prompts + answers, "host {host}: {cache}");
+            assert!(on_cards <= marks, "host {host}: {cache}");
+        })?;
+        eprintln!("host {host}, calls: {calls:?}");
+        let cold = [vec![(first, reply - first), (reply, second - reply), (second, first + 256 - second), (first + 256, end - first - 256)], steps(end, 4)].concat();
+        assert_eq!(calls, [[prefill(0, first), cold.clone()].concat(), [vec![(second, end - second)], steps(end, 4)].concat(),
+            [vec![(reply, second - reply), (second, end - second)], steps(end, 4)].concat(), cold], "host {host}");
     }
     Ok(())
 }
