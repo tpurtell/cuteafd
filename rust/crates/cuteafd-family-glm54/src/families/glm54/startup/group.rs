@@ -128,6 +128,7 @@ fn price<const N: usize>(
         let location = spark_location(rank);
         charge(rank, "spark_pinned", location, push.spark_pinned_peak()?);
         charge(rank, "spark_signs", location, push.tail_bytes());
+        charge(rank, "spark_coverage", location, push.coverage_bytes(launch.view.snapshot())?);
     }
 
     let mut ranks = Vec::new();
@@ -323,7 +324,9 @@ fn install_group(planned: &Planned) -> Result<Admitted> {
                 .spark_layers(&planned.launch.view, rank, &planned.on_sparks())?;
         let plans = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
         let worker = RoutedPush::new(&plans, 0)?;
-        let extra = worker.spark_pinned_peak()? + worker.tail_bytes();
+        let extra = worker.spark_pinned_peak()?
+            + worker.tail_bytes()
+            + worker.coverage_bytes(planned.launch.view.snapshot())?;
         let id = format!("spark{rank}");
         for phase in [
             Phase::Load,
