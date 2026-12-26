@@ -30,18 +30,54 @@ pub struct Rtx<'a> {
     pub int8_codes: Vec<usize>,
 }
 
-/// Price the same physical layouts the solver will commit. The daemon owns
-/// receiver recipes; the loader owns placement and the resulting load ledger.
+/// The receiver consumes host tables and validation tails for both ranks.
+/// Each pinned transform runs after its rank's receive ring is unregistered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseReceiver {
+    pub ring: usize,
+    pub tables: usize,
+    pub pinned: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoutedReceiver {
+    pub tail: usize,
+    pub coverage: usize,
+    pub pinned: usize,
+}
+
+pub const RECEIVER_GROUP: &str = "GLM Flash FITQ push receiver";
+
+/// The two cards can be in different phases. On each card push_consumer
+/// drops the ring before Combined::done, then the dense initializer returns
+/// (dropping its scratch) before the expert set is initialized.
+pub fn receiver_charges(dense: &[DenseReceiver; 2], routed: &[RoutedReceiver; 2]) -> Vec<p::Allocation> {
+    dense.iter().zip(routed).enumerate().flat_map(|(rank, (d, r))| {
+        let charge = |name: &str, location, bytes: usize| p::Allocation::buffer(
+            format!("glmf.fitq2.push.{rank}.{name}"), location, bytes as u64,
+            p::Lifetime { first: p::Phase::Load, last: p::Phase::Load },
+            Category::Staging, RECEIVER_GROUP,
+        );
+        [
+            charge("pinned_peak", p::Location::PINNED, d.ring.max(d.pinned).max(r.pinned)),
+            charge("tables", p::Location::HOST, d.tables),
+            charge("routed_tail", p::Location::HOST, r.tail),
+            charge("routed_coverage", p::Location::HOST, r.coverage),
+        ]
+    }).filter(|a| a.bytes != 0).collect()
+}
+
+/// The daemon owns receiver recipes. The loader owns placement and the load ledger.
 pub trait PushPricing {
-    fn dense(&self, attention: AttentionPlacement, plans: &[DenseRank<'_>]) -> Result<Vec<p::Allocation>>;
-    fn routed(&self, rank: usize, layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging]) -> Result<Vec<p::Allocation>>;
+    fn dense(&self, attention: AttentionPlacement, plans: &[DenseRank<'_>]) -> Result<[DenseReceiver; 2]>;
+    fn routed(&self, layers: &[&cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging]) -> Result<RoutedReceiver>;
 }
 
 #[derive(Default)]
 struct Prefix {
     layouts: Vec<WeightArenaLayout>,
     staging: u64,
-    receivers: Vec<p::Allocation>,
+    receivers: Vec<RoutedReceiver>,
 }
 
 struct Routed {
@@ -156,7 +192,7 @@ impl Routed {
             let layout = routed_arena(layers, input.cfg.experts, false, ranks, rank, device)?;
             if let Some(price) = push {
                 prefixes.get_mut(&count).context("missing FITQ push prefix")?
-                    .receivers.extend(price.routed(rank, layers)?);
+                    .receivers.push(price.routed(layers)?);
             }
             let mut end = 0;
             let mut staging = 0;
@@ -208,7 +244,7 @@ pub(super) struct Profile<'a> {
     routed: Rc<Routed>,
     modes: Vec<LayerMode>,
     homes: Vec<Vec<DenseRank<'a>>>,
-    receivers: Option<Vec<Vec<p::Allocation>>>,
+    receivers: Option<Vec<[DenseReceiver; 2]>>,
 }
 
 impl<'a> Profile<'a> {
@@ -349,7 +385,12 @@ impl<'a> Profile<'a> {
         let prefix = self.routed.prefixes.get(&count)
             .ok_or_else(|| invalid("missing FITQ staging candidate"))?;
         if let Some(receivers) = &self.receivers {
-            return Ok(receivers[home].iter().chain(&prefix.receivers).cloned().map(component).collect());
+            // Home selects one embedding placement, never a subset of the TP2
+            // group. Both ranks receive dense and routed weights concurrently.
+            // No mounted reader, mount transient or MLA absorb buffer is created.
+            let routed = prefix.receivers.as_slice().try_into()
+                .map_err(|_| invalid("missing GLM Flash TP2 routed receiver"))?;
+            return Ok(receiver_charges(&receivers[home], routed).into_iter().map(component).collect());
         }
         let plans = &self.homes[home];
         let bytes = plans
@@ -601,8 +642,9 @@ fn admit_target<'a>(
         .and_then(|m| m.records.get(EMBEDDING))
         .is_some_and(|r| r.kind == Kind::Int8Row)
     {
-        // Load staging covers the temporary decoder. After mounting, the host
-        // row reader retains one FP32 scale per row, independent of the table's rank.
+        // Only mounted_fitq2 keeps a host row decoder and its FP32 scales.
+        // Push decodes once using the load-time tables, then pushed_bf16
+        // gathers directly from the committed device table (DeviceOnly).
         process.allocations.push(p::Allocation::buffer(
             "glmf.fitq2.embedding.scales",
             p::Location::HOST,
