@@ -50,7 +50,7 @@ Loading the real packages onto two RTX cards has not been measured.
 | --- | --- | --- | --- |
 | 1 RTX + 2 Sparks | 3 bits | 763,072 | 9 |
 | 1 RTX + 2 Sparks | 4 bits | refused: each Spark lacks memory | |
-| 1 RTX + 4 Sparks | 4 bits | 1,418,176 | 0 |
+| 1 RTX + 4 Sparks | 3 or 4 bits | 1,418,176 | 0 |
 | 2 RTX + 2 Sparks | 4 bits | 823,680 | 25 |
 | 2 RTX + 4 Sparks | 4 bits | 2,153,472 | 11 |
 
@@ -59,8 +59,30 @@ Loading the real packages onto two RTX cards has not been measured.
 - 0, 1, 3 and more than 4 Sparks are refused. The message says what helps: the package with 3-bit experts, 4 Sparks or
   a second RTX card.
 - The pool comes first, up to 2M tokens; expert layers take what is left on the cards. The looped layers go first,
-  because each of them saves two round trips to the Sparks per step. `RTX_EXPERT_LAYERS` sets their number.
+  because each of them saves two round trips to the Sparks per step. `RTX_EXPERT_LAYERS` sets their number; the pool then
+  gets what is left. With it, 9 layers on 1 RTX + 4 Sparks leave a pool of 801,280 tokens (3 bits) or 599,744 (4 bits)
+  and, calculated from the speeds below, save at most about a tenth of a step with four rows.
 - Two cards split the context (`ATTENTION_PLACEMENT=context`); `heads` and `layers` are refused.
+
+## Speed
+
+Measured on 2026-12-26, once per layout, with a **build of GLM-5.4 alone**; a build with other models can differ
+([why](#precision)). Default settings (FP8 KV, INT8, drafter and images on):
+
+| | 3 bits, 1 RTX + 2 Sparks | 3 bits, 1 RTX + 4 Sparks | 4 bits, 1 RTX + 4 Sparks |
+| --- | --- | --- | --- |
+| One request: code | 28.5 tok/s | 48.6 tok/s | 42.1 tok/s |
+| One request: prose | 25.5 tok/s | 34.3 tok/s | 32.0 tok/s |
+| One request: JSON | 42.0 tok/s | 64.4 tok/s | 53.3 tok/s |
+| 4 / 8 / 16 requests together | 43.4 / 61.7 / 80.5 tok/s | 73.6 / 96.3 / 123.2 tok/s | 54.8 / 75.7 / 97.0 tok/s |
+| Prefill of 8K tokens | 1,948 tok/s | 2,405 tok/s | 2,159 tok/s |
+| Time of a decode step, one request | 34.3 ms + 14.0 ms per row | 33.9 ms + 8.0 ms per row | 30.4 ms + 11.5 ms per row |
+
+- To compare layouts, take the step times. The answers differ a little between layouts, and with them how many drafted
+  tokens are accepted, which changes tok/s.
+- The rows of a step are one plus the drafted tokens. The step times are fitted over 46, 9 and 9 requests.
+- The card's power limit was 425 to 535 W in the first column and 425 W in the others, except for the later prefill runs
+  in the second, where it rose to 600 W; the first of them ran at 425 W and reached 2,395 tok/s.
 
 ## Start it
 
@@ -286,6 +308,7 @@ As of 2026-12-26:
 | The server on one RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, 40 GiB container with 10 GiB of host cache | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from the host cache; the card within 0.1 GiB of its plan, the Sparks within 0.6 GiB by their free memory |
 | The server on two RTX PRO 6000 and four Sparks, 4-bit package of the full size, all weights zero, images on, host cache off | loads with the vision tower on a Spark, answers a prompt of 12,013 tokens, one with an image, and one that goes on from a snapshot on the cards; both cards within 0.1 GiB of their plan. Several requests at once: not yet |
 | The server on two RTX PRO 6000 and four Sparks, 4-bit package with known tokens (weights in three layers), prompts past 2,048 tokens | selects the reference's tokens up to rounding, in both passes, in prefill and decode and from the prefix cache ([numbers](#which-tokens-the-index-selects)) |
-| The server on one RTX PRO 6000 and two Sparks, 3-bit package with the real weights | by push and through the mount with the same bits for seven fixed requests; the same output with and without the drafter in 10 of 10 cases; one request 27.9 tok/s, 16 together 81.0 tok/s, 8K prefill 1,948 tok/s; two questions about an image |
-| The server on one RTX PRO 6000 and four Sparks, 4-bit package with the real weights, images off | by push; six of six answers right and the quick quality check. Its speed, long prompts and images: not yet |
+| The server on one RTX PRO 6000 and two Sparks, 3-bit package with the real weights | by push and through the mount with the same bits for seven fixed requests; the same output with and without the drafter in 10 of 10 cases; two questions about an image; [speed](#speed) with a build of GLM-5.4 alone |
+| The server on one RTX PRO 6000 and four Sparks, 3-bit package with the real weights | by push; only its [speed](#speed) was measured, with a build of GLM-5.4 alone |
+| The server on one RTX PRO 6000 and four Sparks, 4-bit package with the real weights | by push; with images off six of six answers right and the quick quality check; with images on its [speed](#speed) with a build of GLM-5.4 alone. Long prompts and questions about an image: not yet |
 | The server on two RTX PRO 6000 with the real weights | not yet. The plan charges 12 MiB per card for what the driver takes while loading; with real weights that is measured on one card only (10 to 12 MiB) |
