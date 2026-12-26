@@ -1632,12 +1632,26 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
     input.expert_workspace = 0;
     input.tp2_workspace = [0; 2];
     let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-    let (admitted, pending) = runtime::prepare_tp2(&args, &view, input, 188, process)?;
+    let (admitted, pending) = runtime::prepare_tp2(&args, &view, input.clone(), 188, process.clone())?;
     assert_eq!(pending.reported_prefill(&args, true)?, ("exact".into(), "core:int8,rtx:exact".into()));
     let mounted = pending.mount(&cfg, &admitted, &devices)?;
     for layers in [&mounted.model.layers, &mounted.peer] {
         assert_eq!(layers.len(), cfg.layers);
         assert_eq!(layers[0].operands["attn.fn"].buffer.bytes, 24 * 4 * cfg.hidden * 4);
+    }
+    drop(mounted);
+    push::mark_namespace(dir.path())?;
+    let mut process = process;
+    process.push_required = true;
+    let (pushed, pending) = runtime::prepare_tp2(&args, &view, input, 188, process)?;
+    assert!(pending.push.is_some() && pending.workers.is_none());
+    let owners = &pushed.solved.facts.allocations;
+    assert!(!owners.iter().any(|a| a.group == "FITQ target reader"));
+    for rank in 0..2 {
+        for name in ["ring", "tables", "transform", "routed_tail", "routed_coverage", "routed_transform"] {
+            let id = format!("glmf.fitq2.push.{rank}.{name}");
+            assert_eq!(owners.iter().filter(|a| a.id == id && a.bytes > 0).count(), 1, "{id}");
+        }
     }
     Ok(())
 }
