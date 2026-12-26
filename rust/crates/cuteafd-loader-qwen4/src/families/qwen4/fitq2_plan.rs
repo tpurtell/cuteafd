@@ -9152,6 +9152,8 @@ mod tests {
                     let runs = match *label {
                         // Only the experts can't run INT8.
                         "fq5 experts" => "core:int8,rtx:exact",
+                        // Only the core can't.
+                        "two sign records" => "core:exact,rtx:int8",
                         _ if why.is_none() => "int8",
                         _ => "exact",
                     };

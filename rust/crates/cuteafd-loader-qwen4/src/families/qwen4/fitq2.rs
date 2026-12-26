@@ -2565,6 +2565,10 @@ pub fn verify_program_bank_with_draft(
                 );
                 rtx_layout.check_bank(&rtx_dir, &capacities, Policy::Exact, &mut resolved_tile_order)
                     .context("coordinator RTX layout")?;
+                // The Sparks' half comes from the same build: without INT8 experts here it has none either.
+                if topology.decode.routed == Policy::Int8 {
+                    check_int8_decode(&rtx_layout, &rtx_dir, &mut int8, &mut resolved_tile_order)?;
+                }
             }
             for rank in 0..topology.spark_ranks {
                 let part = topology.spark_partition(&catalog.geometry, rank)?;
@@ -5088,6 +5092,44 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             let shared: Vec<&String> = names.iter().filter(|name| offline["buffers"][*name]["allocation"] != **name).collect();
             assert_eq!(serde_json::json!(shared), row["aliased"], "{row}");
             assert_eq!(offline["fitq2_slots"], true);
+        }
+        Ok(())
+    }
+
+    /// #1377: the plan prices the Sparks' INT8 decode programs, which have the buffers of the 16-bit ones, as SM121
+    /// exports have them: pairs on 1 and 2 Sparks (SparkInfer bf3347ba, 64483e64) and class L on 2 (12dfcc9d).
+    #[test]
+    fn spark_int8_decode_prices_offline_as_exported() -> Result<()> {
+        let recorded: Value = serde_json::from_str(include_str!("fitq2_slot_buffers.json"))?;
+        let names: Vec<String> = serde_json::from_value(recorded["buffers"].clone())?;
+        let rows = recorded["spark_int8_decode"].as_array().context("programs")?;
+        assert_eq!(rows.len(), 9);
+        let programs = RoutedPrograms { prefill: Policy::Exact, decode: Policy::Int8, c6_decode: false };
+        let dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
+        let cfg = Qwen4Config::read(dir.path())?;
+        for row in rows {
+            let n = |key: &str| row[key].as_u64().map(|n| n as usize).with_context(|| key.to_string());
+            let (width, experts, cap) = (n("width")?, n("experts")?, n("capacity")? as u32);
+            let (routed, recipe) = if row["routed"] == "pair" {
+                (Fitq2RoutedPrograms::Paired(QWEN4_FITQ2_3BPW_PAIR), OfflineRecipe::SparkPair)
+            } else {
+                (Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: false }), OfflineRecipe::Slots { spark: true })
+            };
+            let part = Qwen4Fitq2Topology::new(1, 512 / width, 0, 40, 2752, 3, 64, MountMode::DirectMount)?.spark_partition(&cfg, 0)?;
+            assert_eq!((part.width, part.expert_count), (width, experts));
+            let offline = spark_program_manifests(routed, &part, &[cap], programs)?;
+            let [offline] = offline.as_slice() else { bail!("one manifest per capacity") };
+            let bytes: Vec<u64> = names.iter().map(|name| offline["buffers"][name]["bytes"].as_u64().unwrap()).collect();
+            assert_eq!(offline["buffers"].as_object().unwrap().len(), names.len());
+            assert_eq!(serde_json::json!(bytes), row["bytes"], "{row}");
+            let shared: Vec<&String> = names.iter().filter(|name| offline["buffers"][*name]["allocation"] != **name).collect();
+            assert_eq!(serde_json::json!(shared), row["aliased"], "{row}");
+            // The INT8 prefill recipe would charge less than the program allocates.
+            let layout = |manifest: &Value| Exl3WorkspaceLayout::from_manifests(std::slice::from_ref(manifest), false, Exl3Epilogue::Sum)?.bytes();
+            let prefill = offline_capacity_manifest(recipe, width, experts, cap, true);
+            println!("{} width {width} m{cap}: {} bytes, INT8 prefill recipe {}", row["routed"], layout(offline)?, layout(&prefill)?);
+            assert!(layout(&prefill)? < layout(offline)?, "{row}");
         }
         Ok(())
     }
