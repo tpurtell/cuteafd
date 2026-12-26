@@ -42,6 +42,24 @@ impl Drop for OwnerThread {
 #[allow(clippy::type_complexity)]
 pub struct SentRecords(Vec<(i32, usize, usize, u64, usize, Vec<(Rect, usize)>)>);
 
+/// Per-device evidence shared by a deferred tower and its dense receiver.
+/// Reading, cloning or planning records does not publish their destinations.
+#[derive(Clone)]
+pub struct Receipt {
+    pub(crate) device: i32,
+    targets: Arc<[(usize, usize)]>,
+    landed: Arc<AtomicBool>,
+}
+
+impl Receipt {
+    pub(crate) fn verify(&self, targets: &std::collections::BTreeSet<(usize, usize)>) -> Result<()> {
+        ensure!(self.targets.iter().all(|dst| targets.contains(dst)), "incomplete media destinations on GPU {}", self.device);
+        Ok(())
+    }
+
+    pub(crate) fn complete(&self) { self.landed.store(true, Ordering::Release); }
+}
+
 struct Completion {
     commit: mpsc::Sender<bool>,
     acknowledgement: mpsc::Receiver<super::Result<()>>,
@@ -96,7 +114,7 @@ impl Contribution {
                     if read.metadata.dtype == cuteafd_core::DType::Bf16 {ReadTransform::Bf16ToF32}else{ReadTransform::Direct})?;
             }
         }
-        check_destinations(&out.records, reserved)?;
+        out.records.media = check_destinations(&out.records, reserved)?;
         Ok(out)
     }
     /// [`Records`] as plain addresses: a family media thread's recorded owners
@@ -112,10 +130,10 @@ impl Contribution {
     /// `commit` releases the owner only after the family group has committed.
     pub fn recorded(records: SentRecords, commit: mpsc::Sender<bool>,
         acknowledgement: mpsc::Receiver<super::Result<()>>, thread: JoinHandle<()>) -> Result<(Self, Arc<OwnerThread>)> {
-        let records = Records { operands: records.0.into_iter().map(|(device, ptr, buffer_bytes, flags, bytes, lands)|
+        let mut records = Records { operands: records.0.into_iter().map(|(device, ptr, buffer_bytes, flags, bytes, lands)|
             Operand { device, buffer: CuteafdDeviceBuffer { ptr: ptr as *mut _, bytes: buffer_bytes, device_id: device, flags },
                 lands, bytes }).collect(), ..Default::default() };
-        check_destinations(&records, Vec::new())?;
+        records.media = check_destinations(&records, Vec::new())?;
         let owner = Arc::new(OwnerThread::new(thread, commit.clone()));
         Ok((Self { records, completions: vec![Completion { commit, acknowledgement, _owner: owner.clone() }] }, owner))
     }
@@ -126,6 +144,9 @@ impl Contribution {
     pub fn records(&self) -> Records { self.records.clone() }
     /// Invoke only after the family's existing receive has committed/drained.
     pub fn commit(mut self) -> Result<()> {
+        // Check all devices before releasing even the first owner.
+        ensure!(self.records.media.iter().all(|r| r.landed.load(Ordering::Acquire)),
+            "cannot commit media weights before all tower records have landed");
         while !self.completions.is_empty() {
             let completion = self.completions.remove(0);
             completion.commit.send(true).context("media owner disappeared before push commit")
@@ -145,7 +166,8 @@ impl Drop for Contribution {
 }
 
 /// Include native-initialized regions so push records cannot overwrite them or each other.
-fn check_destinations(records: &Records, mut ranges: Vec<(i32, usize, usize)>) -> Result<()> {
+fn check_destinations(records: &Records, mut ranges: Vec<(i32, usize, usize)>) -> Result<Vec<Receipt>> {
+    let constants = ranges.len();
     let mut add = |buffer: &CuteafdDeviceBuffer| -> Result<()> {
         let start = buffer.ptr as usize;
         let end = start.checked_add(buffer.bytes).context("media destination overflow")?;
@@ -161,10 +183,16 @@ fn check_destinations(records: &Records, mut ranges: Vec<(i32, usize, usize)>) -
             }
         }
     }
+    let mut targets = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for &(device, start, end) in &ranges[constants..] {
+        targets.entry(device).or_default().push((start, end - start));
+    }
     ranges.sort_unstable();
     ensure!(ranges.windows(2).all(|pair| pair[0].0 != pair[1].0 || pair[0].2 <= pair[1].1),
         "overlapping media destinations or native constants");
-    Ok(())
+    Ok(targets.into_iter().map(|(device, targets)| Receipt {
+        device, targets: targets.into(), landed: Arc::new(AtomicBool::new(false)),
+    }).collect())
 }
 
 /// One BF16 media vector's widen windows (one staged step each), shared by the
@@ -282,7 +310,7 @@ pub mod tests {
             library.copy_h2d(dst, bytes)?;
         }
         let records = prepare(allocation.buffer.ptr as usize)?;
-        let layout = dense::RankLayout::new(records.operands, records.steps, 0)?;
+        let layout = dense::RankLayout::new(records.operands, records.steps, 0)?.with_media(&records.media)?;
         dense::testing::replay(device, layout, snapshot, 1, 0)?;
         library.copy_d2h_quiescent(&mut actual, allocation.buffer)?;
         assert_eq!(actual.len(), mounted.len());
@@ -328,9 +356,19 @@ pub mod tests {
             [1.0,0.01],"two FP32 constants","fixture")], ling_fitq: None, family: None };
         seed_payloads(vision.reads.iter().map(|read| (read.path.as_path(), &read.metadata)));
         let constants = &vision.constants[0].bytes;
+        let skipped = Contribution::prepare(0, Some((&vision, 4096)), None, None, None)?;
+        let mut incomplete = skipped.records();
+        incomplete.steps.clear();
+        let layout = crate::shared::experts::rtx::dense::RankLayout::new(incomplete.operands, incomplete.steps, 0)?;
+        assert!(layout.with_media(&incomplete.media).is_err());
+        assert!(skipped.commit().unwrap_err().to_string().contains("before all tower records"));
+        let mut pending = Contribution::default();
         assert_replayed_arena(root.path(), &vision.load_weights()?,
-            Some((vision.native.inv_freq as usize, &constants)), |address|
-                Ok(Contribution::prepare(0, Some((&vision, address)), None, None, None)?.records()))?;
+            Some((vision.native.inv_freq as usize, &constants)), |address| {
+                pending = Contribution::prepare(0, Some((&vision, address)), None, None, None)?;
+                Ok(pending.records())
+            })?;
+        pending.commit()?;
         // The PCM branch is direct-copy-only; the full-shape ledger test above
         // already validates every real PCM source and owner. Replay a private
         // miniature of those exact records instead of a second 236 MiB buffer.
