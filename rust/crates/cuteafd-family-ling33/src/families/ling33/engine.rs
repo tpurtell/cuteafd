@@ -1,5 +1,6 @@
 //! Runs the launch list, on one GPU or on two. What needs the host, the experts or the drafter goes through [`StepHost`].
 use super::{
+    graphs::Graphs,
     layers::{Buf, Join, Op, Schedule, Shape},
     memory::{self, offset, place, Arena, Extent, Space, UPLOADED},
     owners::Owner,
@@ -10,6 +11,7 @@ use super::{
     weights::Weights,
 };
 use crate::shared::{
+    decode_graph::sections::warm_with_retry,
     launch_grid::Fp8QuantizeGrid,
     memory::{device::{Allocation, Device, Stream}, weight_arena::DeviceArena, Tag},
     peer_split::{terminal_sequence, PeerExchange, RankDevice, TerminalOwner, DIRECT},
@@ -26,9 +28,9 @@ use cuteafd_loader_ling33::families::ling33::{
     step::{pinned_tables, StepLayout},
     Ling33Config,
 };
-use cuteafd_loader_placement::{placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES,
+use cuteafd_loader_placement::{placement::{graph_reserve::Resolved, planner::SM120_ALLOCATION_GRANULARITY_BYTES},
     serving_capacity::decode_graph_buckets::{effective_zero_waste_row_buckets, zero_waste_row_bucket}};
-use std::{cell::Cell, collections::BTreeSet, ffi::c_void, ops::Range, rc::Rc};
+use std::{cell::Cell, collections::BTreeSet, ffi::c_void, ops::Range, rc::Rc, time::Instant};
 
 /// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8.
 #[derive(Debug, Clone, Copy)]
@@ -210,6 +212,10 @@ pub struct Engine<'a> {
     /// For every slot the rows that its states, convolution tails and open blocks have taken in. A snapshot of a sequence is
     /// right only where its length is this number.
     state_rows: Rc<[Cell<usize>]>,
+    /// The decode steps as CUDA graphs, if the launch runs them so ([`Self::record_graphs`]).
+    pub graphs: Option<Graphs<'a>>,
+    /// Decode steps since [`Self::take_issued`], and the seconds the host took to queue their tables and launches.
+    issued: Cell<(u64, f64)>,
     pub gpus: Vec<Gpu<'a>>,
 }
 
@@ -220,6 +226,7 @@ impl Drop for Engine<'_> {
             tracing::error!("Ling-3.3 stream did not drain: {error:#}");
             std::process::abort();
         }
+        if let Some(graphs) = &self.graphs { graphs.clear(); }
     }
 }
 
@@ -294,7 +301,7 @@ impl<'a> Engine<'a> {
             PeerExchange::new_abortable(library, [gpus[0].rank_device(), gpus[1].rank_device()], 2, rows * cfg.hidden * 2,
                 plan.decode_rows * cfg.hidden * 2)
         }).transpose()?;
-        Ok(Self { cfg, list, layout, prefill_rows: plan.prefill_rows, decode_route, halves, state_rows, gpus })
+        Ok(Self { cfg, list, layout, prefill_rows: plan.prefill_rows, decode_route, halves, state_rows, graphs: None, issued: Default::default(), gpus })
     }
 
     /// Everything allocated for it.
@@ -355,6 +362,70 @@ impl<'a> Engine<'a> {
         if self.lead().rank.kv.is_bms() { rows } else { zero_waste_row_bucket(rows, self.layout.decode_rows) }
     }
 
+    /// Runs decode steps as graphs from now on, with `reserves` of the plan by GPU; the layers `on_cards` have their experts
+    /// there. Unless that is turned off, every graph of every bucket is made now, so that no request waits for one. Rows that may
+    /// be rejected come with a drafter, which makes their graphs when it is attached (#1396).
+    pub fn record_graphs(&mut self, reserves: &[Resolved], on_cards: &BTreeSet<usize>) -> Result<()> {
+        ensure!(!self.lead().rank.kv.is_bms(), "Ling-3.3 decodes without graphs with {} KV: DECODE_GRAPHS=off", self.lead().rank.kv);
+        ensure!(self.graphs.is_none() && reserves.len() == self.gpus.len(), "graphs for {} GPUs, or twice", reserves.len());
+        self.graphs = Some(Graphs::new(self.gpus.iter().map(|gpu| &*gpu.stream), reserves, &self.list, on_cards)?);
+        if crate::shared::decode_graph::prewarm_enabled() { self.warm_buckets(false)?; }
+        Ok(())
+    }
+
+    /// Makes the graphs of every bucket, for steps whose rows are final or, with `spec`, may be rejected. A bucket that the
+    /// reserve has no room for is named in the log, and its sections run as single launches.
+    pub fn warm_buckets(&self, spec: bool) -> Result<()> {
+        let graphs = self.graphs.as_ref().context("Ling-3.3 records no graphs")?;
+        let buckets = effective_zero_waste_row_buckets(self.layout.decode_rows);
+        let incomplete = graphs.prewarm(|| warm_with_retry(buckets, |rows| self.warm(graphs, rows, spec)))?;
+        if !incomplete.is_empty() {
+            tracing::warn!(buckets = ?incomplete, spec, held = ?graphs.held(), "Ling-3.3's graph reserve has no room for the graphs of these \
+                buckets: their sections run as single launches, at the same results. GPU_GRAPH_RESERVE sets a larger reserve, DECODE_GRAPHS=off \
+                runs every step without graphs");
+        }
+        Ok(())
+    }
+
+    /// Makes the graphs of the bucket `rows`, without running anything. False: some were deferred.
+    fn warm(&self, graphs: &Graphs<'a>, rows: usize, spec: bool) -> Result<bool> {
+        // The card says how many rows count, as before a step: all of the bucket. The next step says it anew.
+        self.count_rows(rows, rows)?;
+        // No graph holds a launch that takes the widths of the tables.
+        let frame = Frame { wave: 0, route: self.decode_route, tables: StepTables::extents(rows, self.layout.strides(1), spec) };
+        let mut complete = true;
+        graphs.cycle(|| {
+            for section in &graphs.sections {
+                for gpu in &self.gpus {
+                    complete &= graphs.warm(gpu.rank.gpu, &gpu.stream, section, &frame.tables.whole(), || self.section(gpu, &frame, &section.ops))?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(complete)
+    }
+
+    /// Runs `start`, the steps before the first request, without counting them as a request's.
+    pub fn at_start<T>(&self, start: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Some(graphs) = &self.graphs else { return start() };
+        graphs.starting.set(true);
+        let done = graphs.prewarm(start);
+        graphs.starting.set(false);
+        done
+    }
+
+    /// Decode steps since the last call, and the seconds the host took to queue them: tables, launches and graphs, not the wait
+    /// for the cards. Against the time of the steps it says how much of a step the cards wait for the host.
+    pub fn take_issued(&self) -> (u64, f64) { self.issued.take() }
+
+    fn issue<T>(&self, steps: u64, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let start = Instant::now();
+        let done = work();
+        let (count, seconds) = self.issued.get();
+        self.issued.set((count + steps, seconds + start.elapsed().as_secs_f64()));
+        done
+    }
+
     /// Tells every GPU that `live` rows of the next step's `bucket` count.
     fn count_rows(&self, live: usize, bucket: usize) -> Result<()> {
         // Of all rows, then of those from the 64th on, as a step of its own.
@@ -369,9 +440,11 @@ impl<'a> Engine<'a> {
         let live = spans.iter().map(|span| span.rows).sum::<usize>();
         ensure!((1..=self.layout.decode_rows).contains(&live), "Ling-3.3 decode step of {live} rows, planned for {}", self.layout.decode_rows);
         let bucket = self.bucket(live);
-        self.count_rows(live, bucket)?;
-        // Rows that may be rejected change no state before `commit`.
-        self.begin(pool, Frame { wave: 0, route: self.decode_route, tables: StepTables::decode(&self.layout, spans, bucket, spec)? }, spans, !spec)
+        self.issue(0, || {
+            self.count_rows(live, bucket)?;
+            // Rows that may be rejected change no state before `commit`.
+            self.begin(pool, Frame { wave: 0, route: self.decode_route, tables: StepTables::decode(&self.layout, spans, bucket, spec)? }, spans, !spec)
+        })
     }
 
     /// Uploads the tables of the prefill unit in flight slot `slot`.
@@ -434,8 +507,37 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    /// Queues the launches `ops` of a step or unit, on both GPUs.
+    /// Queues the launches `ops` of a step or unit, on both GPUs. A whole decode step runs as graphs, if there are any.
     pub fn run(&self, frame: &Frame, ops: Range<usize>, host: &mut dyn StepHost) -> Result<()> {
+        let step = frame.route != Route::Prefill && ops == (0..self.list.ops.len());
+        let Some(graphs) = self.graphs.as_ref().filter(|graphs| step && !graphs.paused.get())
+            else { return self.issue(u64::from(step), || self.eager(frame, ops, host)) };
+        ensure!(graphs.cut_from == self.list.ops.len(), "Ling-3.3's launch list changed after its graphs were cut; a dump of every layer runs \
+            with DECODE_GRAPHS=off");
+        let shape = frame.tables.whole();
+        graphs.count_as(shape.spec);
+        self.issue(1, || graphs.cycle(|| {
+            let mut at = ops.start;
+            for section in &graphs.sections {
+                self.eager(frame, at..section.ops.start, host)?;
+                for gpu in &self.gpus {
+                    graphs.run(gpu.rank.gpu, &gpu.stream, section, &shape, || self.section(gpu, frame, &section.ops))
+                        .with_context(|| format!("Ling-3.3 launches {:?} on GPU {}", section.ops, gpu.rank.gpu))?;
+                }
+                at = section.ops.end;
+            }
+            self.eager(frame, at..ops.end, host)
+        }))
+    }
+
+    /// The launches `ops` on one GPU, none of which needs anyone else. A send in between is of experts on the cards, which
+    /// launches nothing.
+    fn section(&self, gpu: &Gpu<'a>, frame: &Frame, ops: &Range<usize>) -> Result<()> {
+        gpu.stream.device.run(|| ops.clone().filter(|&at| self.list.runs_on(at, gpu.rank.gpu) && !self.list.ops[at].joins())
+            .try_for_each(|at| self.local(gpu, frame, &self.list.ops[at])))
+    }
+
+    fn eager(&self, frame: &Frame, ops: Range<usize>, host: &mut dyn StepHost) -> Result<()> {
         for at in ops {
             let op = &self.list.ops[at];
             for gpu in self.gpus.iter().filter(|gpu| self.list.runs_on(at, gpu.rank.gpu)) {
