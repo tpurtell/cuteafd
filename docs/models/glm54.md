@@ -46,8 +46,8 @@ if the group cannot form or commit, without retrying through the mount. Measured
 
 | Package and layout | Way | Ready after | Experts per Spark |
 | --- | --- | --- | --- |
-| 3 bits, 1 RTX + 2 Sparks | push | 115 to 135 s | 120.9 GB in 61 to 85 s |
-| 3 bits, 1 RTX + 2 Sparks | mount | 131 s | 120.9 GB in 78 and 84 s |
+| 3 bits, 1 RTX + 2 Sparks | push | 115 to 174 s; the slower ones beside other jobs on the NVMe host | 120.9 GB in 61 to 100 s |
+| 3 bits, 1 RTX + 2 Sparks | mount | 131 to 138 s; 198 s beside other jobs on the NVMe host | 120.9 GB in 78 to 86 s; 113 and 131 s beside those jobs |
 | 4 bits, 1 RTX + 4 Sparks | push | 198 to 231 s; 317 s while builds overloaded the NVMe host | 91.9 GB in 137 s (the start of 213 s) |
 | 3 bits, 2 RTX + 4 Sparks | push | 174 s | 55.4 GB |
 | 4 bits, 2 RTX + 4 Sparks | push | 193 s | 78.4 GB |
@@ -163,8 +163,9 @@ is refused.
   first user message if at least 1,024 tokens of tools and system prompt come before it, and in front of the start of the
   answer (`PREFIX_POINT_BOUNDARIES=auto`, the default, is the same as `1`; `0` turns both off). Another question behind
   the same system prompt doesn't compute it again: with the K3 package on one RTX and two Sparks, a second session took
-  2.1 s instead of 7.3 s, and the first prompt with a new system prompt 0.56 s longer. TJ decided on these numbers that
-  it is on by default (Ask #428); [options.md](../options.md) says how they were measured and what was not.
+  2.1 s instead of 7.4 s, and the first prompt with a new system prompt about 0.5 s longer. TJ decided on the numbers
+  with two message boundaries (2.1 s instead of 7.3 s, 0.56 s longer) that it is on by default (Ask #428);
+  [options.md](../options.md) says how those were measured and what was not.
 - `PREFIX_POINT_BOUNDARIES=2` adds a snapshot in front of the last message. It helps if a long document stands in an
   earlier message and only the last question changes; recorded Claude Code sessions gained nothing from it.
 - A snapshot takes 3.5 MB on one card with FP8 KV. `PREFIX_CACHE_MARK_MIB` limits those on the cards.
@@ -209,7 +210,7 @@ the server.
 | Setting | Limit |
 | --- | --- |
 | `DECODE_ROWS` | up to 128, or 64 with `i4m` KV; the default is 64 |
-| `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. What they gain is not measured yet |
+| `DECODE_GRAPHS` | `off`; `on` runs decode steps as CUDA graphs. With the 3-bit package on one RTX and two Sparks they gained nothing measurable: 31.5 tok/s with and without for one request, 80.8 against 79.5 tok/s for 16 together, with the same answers in 13 fixed requests. One pair of starts, with different power limits in the two; other layouts are not measured. They reserve 342 MiB on the card |
 | `EMBEDDING` | `gpu` |
 | `L2_PREFETCH` | omit this key. The launcher rejects even `off` |
 | `PREFILL_PACKING` | one card only; two cards run each prompt on its own |
