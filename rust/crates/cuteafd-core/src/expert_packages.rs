@@ -23,6 +23,8 @@ pub enum ExpertPackageError {
     Twice { layer: usize, first: String, second: String },
     #[error("no expert package covers layer {layer}")]
     Uncovered { layer: usize },
+    #[error("the process runs experts of {process}, which is none of its expert packages: {packages}")]
+    Process { process: String, packages: String },
 }
 
 impl ExpertPackage {
@@ -54,6 +56,18 @@ impl ExpertPackage {
     pub fn check_cover(entries: &[Self], layers: &[usize]) -> Result<(), ExpertPackageError> {
         Self::check(entries)?;
         layers.iter().try_for_each(|&layer| Self::of(entries, layer).map(drop))
+    }
+
+    /// [`Self::check`], and `process`, the one geometry of the process ([`crate::expert_geometry`]), is exactly that of one
+    /// entry. So the others differ from it in their activation only, and a single package is held to the process's geometry
+    /// in full, as it was before there were entries. `entries` are all of the deployment's, whichever layers the caller holds:
+    /// what depends on the activation is read from a layer's entry, never from the process.
+    pub fn check_process(entries: &[Self], process: ExpertGeometry) -> Result<(), ExpertPackageError> {
+        Self::check(entries)?;
+        if entries.iter().any(|entry| entry.geometry == process) { return Ok(()); }
+        let describe = |geometry: ExpertGeometry| format!("{} {:?}", geometry.key(), geometry.activation);
+        Err(ExpertPackageError::Process { process: describe(process),
+            packages: entries.iter().map(|entry| format!("{} ({})", entry.name(), describe(entry.geometry))).collect::<Vec<_>>().join(", ") })
     }
 }
 
@@ -90,5 +104,26 @@ mod tests {
         let wider = ExpertGeometry { intermediate: 2560, ..ExpertGeometry::LING33_CLAMP10 };
         let error = ExpertPackage::check(&[twice[0].clone(), entry(wider, "wide", 65..72)]).unwrap_err().to_string();
         assert!(error.contains("wide differs from plain in more than its activation") && error.contains("i2560"), "{error}");
+    }
+
+    #[test]
+    fn the_process_geometry_is_exactly_one_entrys() {
+        let plain = entry(ExpertGeometry::LING33_UNCLAMPED, "plain", 4..64);
+        let both = [plain.clone(), entry(ExpertGeometry::LING33_CLAMP10, "clamped", 64..72)];
+        for process in [ExpertGeometry::LING33_UNCLAMPED, ExpertGeometry::LING33_CLAMP10] {
+            ExpertPackage::check_process(&both, process).unwrap();
+        }
+        // One package: any difference from the process is refused, the activation too.
+        ExpertPackage::check_process(&both[..1], ExpertGeometry::LING33_UNCLAMPED).unwrap();
+        let error = ExpertPackage::check_process(&both[..1], ExpertGeometry::LING33_CLAMP10).unwrap_err().to_string();
+        assert_eq!(error, "the process runs experts of h4096e512k8i1280l72 SiluPostClamp10, which is none of its expert packages: \
+            plain (h4096e512k8i1280l72 SiluFp32Once)");
+        // Two packages: a third activation or another size is none of them.
+        let third = ExpertGeometry { activation: crate::expert_geometry::ExpertActivation::SiluClamp10, ..ExpertGeometry::LING33_UNCLAMPED };
+        for process in [third, ExpertGeometry { layers: 71, ..ExpertGeometry::LING33_UNCLAMPED }, ExpertGeometry::GLM5_FLASH] {
+            assert!(matches!(ExpertPackage::check_process(&both, process), Err(ExpertPackageError::Process { .. })), "{}", process.key());
+        }
+        // The entries are checked first.
+        assert_eq!(ExpertPackage::check_process(&[], ExpertGeometry::LING33_UNCLAMPED), Err(ExpertPackageError::Empty));
     }
 }
