@@ -1,18 +1,19 @@
 //! Ling-3.3-flash in the prefix cache, whose pages are this family's units ([`super::pools`]). What a sequence has left
-//! behind is more than its units: recurrent states, convolution tails and open blocks. Until a snapshot holds all of them
-//! (#1399) none is taken, and every request is computed in full.
+//! behind is more than its units: recurrent states, convolution tails and open blocks. A snapshot keeps a copy of them, its
+//! mark, so a request goes on only where a snapshot ends ([`Keep`]), and from there as if it had computed every row itself.
+//! A deployment without marks takes no snapshots and computes every request in full ([`Recompute`]).
 use super::{engine::{Cache, Engine}, owners::Owner, pools::{self, IndexTable, UNIT_PAGES, UNIT_ROWS}, scheduler::{Placement, Sizes, Snapshots}};
 use crate::shared::{
     memory::{device::{Allocation, Stream}, Tag},
-    prefix::{cuda_copy::range, view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader},
+    prefix::{cuda_copy::range, view, HostCopyEngine, PrefixArgs, PrefixCopies, Reader, Toggle},
 };
-use anyhow::{ensure, Result};
-use cuteafd_core::{concurrency::AUTO_ENTRIES, prefix::OpenPageRows};
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::{concurrency::AUTO_ENTRIES, prefix::OpenPageRows, KvRecords, KvSplit, PrefixIdentity};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::{ling33::{INDEX_KEY_BYTES, INDEX_PAGE_BLOCKS, INDEX_PAGE_BYTES, INDEX_SCALE_BYTES}, CuteafdDeviceBuffer as Buffer};
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader_ling33::families::ling33::cache::{StateLayout, PAGE_ROWS};
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use cuteafd_loader_ling33::families::ling33::cache::{KdaState, StateLayout, PAGE_ROWS};
+use std::{cell::{Cell, RefCell}, collections::BTreeSet, ops::Range, rc::Rc};
 
 const NO_SNAPSHOTS: &str = "Ling-3.3-flash keeps no prefix snapshots yet (#1399)";
 
@@ -32,8 +33,8 @@ struct Card<'a> {
     layout: StateLayout,
     /// Recurrent states, convolution tails and open blocks of all slots.
     live: [Rc<Allocation<'a>>; 3],
-    /// `ling33.r{gpu}.marks`.
-    arena: Rc<Allocation<'a>>,
+    /// `ling33.r{gpu}.marks`, if the plan has marks.
+    arena: Option<Rc<Allocation<'a>>>,
     /// The engine's, which the copies are ordered against.
     _stream: Rc<Stream<'a>>,
 }
@@ -44,9 +45,10 @@ impl Card<'_> {
         let layout = &self.layout;
         // The layout would panic.
         ensure!(mark < layout.marks && slot < layout.slots, "Ling-3.3 has no prefix mark {mark} or no slot {slot} on GPU {}", layout.gpu);
+        let arena = self.arena.as_ref().context("Ling-3.3 has no prefix marks")?.buffer;
         let [recurrent, conv, tails] = self.live.each_ref().map(|owner| owner.buffer);
         let pair = |saved: Range<usize>, owner: Buffer, live: Range<usize>| -> Result<(Buffer, Buffer)> {
-            Ok((view(self.arena.buffer, saved.start, saved.len())?, view(owner, live.start, live.len())?))
+            Ok((view(arena, saved.start, saved.len())?, view(owner, live.start, live.len())?))
         };
         let states = (0..layout.kda.layers).map(|layer| pair(layout.mark_kda_state(mark, layer), recurrent, layout.slot(layer, slot)));
         let convs = (0..layout.kda.layers).map(|layer| pair(layout.mark_kda_conv(mark, layer), conv, layout.conv_slot(layer, slot)));
@@ -90,9 +92,8 @@ pub struct Cards<'a> {
 }
 
 impl<'a> Cards<'a> {
-    /// An arena of `marks` marks on every GPU of `engine`, whose states the plan has laid out for as many.
+    /// The units of `engine`, and an arena of `marks` marks on every GPU, whose states the plan has laid out for as many.
     pub fn new(engine: &Engine<'a>, marks: usize) -> Result<Self> {
-        ensure!(marks > 0, "Ling-3.3's prefix cache needs marks on the cards");
         let cards = engine.gpus.iter().map(|gpu| {
             let layout = gpu.states.layout.clone();
             ensure!(layout.marks == marks, "Ling-3.3's states are planned for {} prefix marks on GPU {}, not {marks}", layout.marks, layout.gpu);
@@ -100,8 +101,11 @@ impl<'a> Cards<'a> {
             // A page of records one behind the other, and the index page of the programs.
             ensure!(layout.bms_open_mark_bytes()? == 0 && !cache.layout.kv_cache.is_bms() && cache.layout.index_page_bytes == INDEX_PAGE_BYTES,
                 "Ling-3.3's prefix cache copies no BMS pages yet, and index pages of {INDEX_PAGE_BYTES} bytes");
-            let arena = Allocation::new(gpu.stream.device, layout.marks_bytes()?, Tag::prefix("ling33/marks"))?;
-            Ok(Card { cache, layout, live: gpu.states.saved(), arena: Rc::new(arena), _stream: gpu.stream.clone() })
+            let arena = match layout.marks_bytes()? {
+                0 => None,
+                bytes => Some(Rc::new(Allocation::new(gpu.stream.device, bytes, Tag::prefix("ling33/marks"))?)),
+            };
+            Ok(Card { cache, layout, live: gpu.states.saved(), arena, _stream: gpu.stream.clone() })
         }).collect::<Result<Vec<_>>>()?;
         let readers = engine.gpus.iter().map(|gpu| vec![Reader { device: gpu.stream.device.id, stream: gpu.stream.raw }]).collect();
         Ok(Self { copies: PrefixCopies::new(engine.lead().stream.device.library, readers)?, cards })
@@ -117,7 +121,7 @@ impl<'a> Cards<'a> {
 
     /// The arenas of the marks under the plan's names. The units are the engine's.
     pub fn owners(&self) -> Vec<Owner> {
-        self.cards.iter().map(|card| Owner::device(format!("ling33.r{}.marks", card.layout.gpu), card.arena.raw_buffer())).collect()
+        self.cards.iter().filter_map(|card| Some(Owner::device(format!("ling33.r{}.marks", card.layout.gpu), card.arena.as_ref()?.raw_buffer()))).collect()
     }
 
     /// Slot `slot`'s states, convolution tails and open blocks go into `mark`, behind the steps already queued.
@@ -158,10 +162,145 @@ impl<'a> Cards<'a> {
     /// What the host copy of `mark` is made of: one piece a GPU.
     pub fn mark_segments(&self, mark: MarkSlot) -> Result<Vec<DeviceRange>> {
         self.cards.iter().map(|card| {
-            ensure!((mark.0 as usize) < card.layout.marks, "Ling-3.3 has no prefix mark {}", mark.0);
+            let arena = card.arena.as_ref().filter(|_| (mark.0 as usize) < card.layout.marks).with_context(|| format!("Ling-3.3 has no prefix mark {}", mark.0))?;
             let place = card.layout.mark(mark.0 as usize);
-            Ok(range(view(card.arena.buffer, place.start, place.len())?))
+            Ok(range(view(arena.buffer, place.start, place.len())?))
         }).collect()
+    }
+}
+
+/// A request goes on from a snapshot only where the snapshot has its states.
+pub fn check_partial(args: &PrefixArgs) -> Result<()> {
+    ensure!(args.prefix_partial == Toggle::Off,
+        "--prefix-partial on: a Ling-3.3-flash request can only go on where a snapshot has its recurrent states; set it to off");
+    Ok(())
+}
+
+/// Ling-3.3-flash's side of the prefix cache: units shared by reference, and a mark with every snapshot.
+pub struct Kept<'a> {
+    cards: Cards<'a>,
+    layout: FamilyLayout,
+    identity: PrefixIdentity,
+    table: Rc<RefCell<IndexTable>>,
+    /// The engine's count of the rows in every slot's states.
+    state_rows: Rc<[Cell<usize>]>,
+    context: usize,
+}
+
+impl<'a> Kept<'a> {
+    /// Over the units of `engine`, with the marks that `sizes` has from the plan. `table` is the one the steps upload.
+    pub fn new(engine: &Engine<'a>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes) -> Result<Self> {
+        let cards = Cards::new(engine, sizes.marks)?;
+        let layout = FamilyLayout { page_rows: UNIT_ROWS, pages: engine.layout.units(), page_bytes: cards.unit_bytes()?, mark_bytes: cards.mark_bytes()?,
+            draft_bytes: 0, draft_page_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform,
+            open_page: OpenPageRows::NoBmsPages };
+        // A snapshot is read back only by an engine with the same records and the same precision of the states.
+        let states = &engine.lead().states.layout;
+        let schema = match states.kda.state { KdaState::F32 => "ling33_csa_kda_f32_v1", KdaState::Bf16 => "ling33_csa_kda_bf16_v1" };
+        let split = match engine.gpus.len() { 1 => KvSplit::Whole, ranks => KvSplit::Layers { ranks } };
+        let records = KvRecords::Mla { layout: states.kv_cache, latent: engine.cfg.kv_lora_rank, rope: engine.cfg.qk_rope_dim };
+        Ok(Self { cards, layout, identity: PrefixIdentity::new(schema, records).with_split(split), table, state_rows: engine.state_rows(),
+            context: sizes.context })
+    }
+
+    /// The shared cache over these units and marks. `args` have their number of entries resolved, as the plan had.
+    pub fn cache(&self, args: &PrefixArgs) -> Result<PrefixCache<HostCopyEngine<'a>, ()>> {
+        check_partial(args)?;
+        let entries = args.prefix_cache_entries;
+        ensure!(entries != AUTO_ENTRIES, "Ling-3.3's prefix cache needs the number of entries that its plan was made for");
+        ensure!(entries == 0 || self.cards.marks() > 0, "--prefix-cache-entries {entries}: Ling-3.3's plan has no prefix marks on the cards");
+        ensure!(entries == 0 || !args.host_cache_bytes.enabled(),
+            "--host-cache-bytes {}: Ling-3.3-flash keeps its snapshots on the cards only so far (#1399); set it to 0", args.host_cache_bytes);
+        let config = PrefixConfig { entries, mark_slots: self.cards.marks(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
+        Ok(PrefixCache::new(self.layout, config, None)?)
+    }
+
+    /// The arenas of the marks under the plan's names.
+    pub fn owners(&self) -> Vec<Owner> { self.cards.owners() }
+
+    fn check(&self, placement: &Placement, len: usize) -> Result<()> {
+        ensure!(placement.slot < self.state_rows.len() && len <= self.context && pools::units(len) <= placement.pages.len(),
+            "Ling-3.3 has no slot {} of {len} rows in {} units", placement.slot, placement.pages.len());
+        let mut seen = BTreeSet::new();
+        ensure!(placement.pages.iter().all(|&unit| (unit as usize) < self.layout.pages && seen.insert(unit)),
+            "Ling-3.3 slot {} has a unit twice or one past the pool", placement.slot);
+        Ok(())
+    }
+}
+
+impl PrefixFamily for Kept<'_> {
+    type Placement = Placement;
+
+    fn layout(&self) -> FamilyLayout { self.layout }
+    fn record_format(&self) -> PrefixIdentity { self.identity }
+    /// Units of the same tokens may differ with the calls that computed them, until a card shows otherwise (#1399).
+    fn host_pages_by_tokens(&self) -> bool { false }
+    /// The states exist where a call has ended, and nowhere behind it.
+    fn capture_reach(&self) -> usize { 0 }
+    fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
+    fn placement_slot(&self, placement: &Placement) -> Option<usize> { Some(placement.slot) }
+    fn commit_point(&self, placement: &Placement) -> usize { placement.len }
+
+    fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
+        // Nothing has written the new units, so no queued work looks their index pages up in another place.
+        self.table.borrow_mut().bind(placement.pages.len(), pages)?;
+        placement.pages.extend_from_slice(pages);
+        Ok(())
+    }
+
+    /// The first step of a sequence zeroes the slot's states, so a new placement needs nothing but its length.
+    fn bind(&self, placement: &mut Placement) -> Result<(), BoxError> {
+        self.check(placement, 0)?;
+        placement.len = 0;
+        Ok(())
+    }
+
+    fn discard(&self, placement: &mut Placement) -> Result<(), BoxError> {
+        placement.len = 0;
+        Ok(())
+    }
+
+    fn capture(&self, mark: MarkSlot, placement: &Placement, len: usize) -> Result<(), BoxError> {
+        self.check(placement, len)?;
+        // After rows that were final but not kept, or before a step is accepted, the states are somewhere else.
+        let states = self.state_rows[placement.slot].get();
+        if len == 0 || placement.len != len || states != len {
+            return Err(format!("a Ling-3.3 snapshot at {len} of slot {}, which ends at {} and has its states at {states}", placement.slot, placement.len).into());
+        }
+        Ok(self.cards.capture(mark, placement.slot)?)
+    }
+
+    fn restore(&self, mark: Option<MarkSlot>, placement: &mut Placement, len: usize) -> Result<(), BoxError> {
+        self.check(placement, len)?;
+        match mark {
+            Some(mark) if len > 0 => {
+                self.cards.restore(mark, placement.slot)?;
+                self.state_rows[placement.slot].set(len);
+            }
+            None if len == 0 => {}
+            _ => return Err(format!("a Ling-3.3 request goes on at {len} only from a snapshot's mark").into()),
+        }
+        placement.len = len;
+        Ok(())
+    }
+
+    fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> { Ok(self.cards.copy_unit(copy)?) }
+    fn drain(&self) -> Result<(), BoxError> { Ok(self.cards.drain()?) }
+    fn page_segments(&self, page: u32) -> Vec<DeviceRange> { self.cards.unit_segments(page).unwrap_or_default() }
+    fn mark_segments(&self, mark: MarkSlot) -> Vec<DeviceRange> { self.cards.mark_segments(mark).unwrap_or_default() }
+}
+
+/// A deployment with snapshots: as many marks on the cards as its plan has.
+pub struct Keep;
+
+impl<'a> Snapshots<'a> for Keep {
+    type Family = Kept<'a>;
+
+    fn open(&self, engine: &Engine<'a>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes, args: &PrefixArgs, _: usize)
+        -> Result<(Kept<'a>, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)> {
+        let family = Kept::new(engine, table, sizes)?;
+        let (cache, owners) = (family.cache(args)?, family.owners());
+        Ok((family, cache, owners))
     }
 }
 

@@ -11,7 +11,7 @@ use crate::families::ling33::{
     layers::{Buf, Kernel, Op, Schedule, Shape, Table, Value as Field},
     memory::row_bytes,
     pools::UNIT_PAGES,
-    prefix::{tests::served, Recompute},
+    prefix::{tests::served, Keep, Kept, Recompute},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
     weights::{mount_host_bytes, tests::{config, mounted, package_of, plan as dense_plan, Planned, BPW2, BPW4}, Weights},
 };
@@ -323,8 +323,36 @@ impl<'a> Rig<'a> {
             pool_lengths: self.table(wave, Buf::PoolLengths, rows)? })
     }
 
-    pub fn prefill(&self, request: &mut Placement, tokens: &[u32]) -> Result<()> {
-        self.backend.prefill(&mut [(request, tokens)], 1, Vec::new(), &self.pages)
+    pub fn prefill(&self, request: &mut Placement, tokens: &[u32]) -> Result<()> { self.prefill_in(&self.pages, request, tokens) }
+
+    /// A family that keeps snapshots over this engine and its cache, as a plan with `marks` marks on the cards opens them.
+    pub fn snapshots(&self, args: &PrefixArgs, marks: usize) -> Result<(Kept<'a>, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)> {
+        Keep.open(&self.backend.engine, self.backend.table.clone(), &Sizes { marks, ..self.backend.sizes }, args, SLOTS)
+    }
+
+    /// As [`Self::prefill`], in units of a prefix cache.
+    pub fn prefill_in(&self, pool: &RefPagePool, request: &mut Placement, tokens: &[u32]) -> Result<()> {
+        self.backend.prefill(&mut [(request, tokens)], 1, Vec::new(), pool)
+    }
+
+    /// One step over the next rows of every request, in units of a prefix cache.
+    pub fn step_in(&self, pool: &RefPagePool, requests: &[(&mut Placement, &[u32])], spec: bool) -> Result<DeviceLogits> {
+        self.backend.step(requests, pool, spec, false)
+    }
+
+    /// Tells the backend what became of the last step: of each request its rows there, how many of them it keeps, and
+    /// whether it ends.
+    pub fn accept_all(&self, requests: &mut [(&mut Placement, &[u32], Option<usize>, bool)], spec: bool) -> Result<()> {
+        use scheduler::Backend as _;
+        let mut drafts = requests.iter().map(|_| DraftState::default()).collect::<Vec<_>>();
+        let (mut verified, mut first_row) = (Vec::new(), 0);
+        for ((request, rows, kept, finished), seq) in requests.iter_mut().zip(&mut drafts) {
+            let start = request.len;
+            verified.push(Verified { placement: &mut **request, seq, start, history: (), rows, first_row, kept: kept.map(|rows| (rows, 0)),
+                finished: *finished, neural: false });
+            first_row += rows.len();
+        }
+        self.backend.accept(&mut verified, spec)
     }
 
     /// A step over the next rows of `request`, which a drafter proposed if `spec`.
