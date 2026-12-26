@@ -319,15 +319,13 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         }
         #[cfg(feature = "dev-glmf-fitq2")]
         if requested && eligible {
-            use super::fitq2::mtp::qualification::{Inputs, owners};
+            use super::fitq2::mtp::qualification::{Inputs, NextN};
             anyhow::ensure!(max_sequences == 1 && args.draft.is_none()
                 && args.device == 0 && args.split_device == Some(1)
                 && args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::Off,
                 "NextN qualification requires standalone TP2 C1 with decode graph buckets off");
-            // The drafter's owners are sized for what its experts decode with.
-            super::fitq2::runtime::resolve_activations(&mut args, &opened.view)?;
             let sms = crate::shared::peer_split::on_device(&opened.library, args.device, || opened.library.sm_count())?;
-            args.nextn = Some((owners(&opened.view, &opened.cfg, &args, sms.try_into()?)?, Inputs::Serving));
+            args.nextn = Some(NextN::plan(&opened.view, &opened.cfg, &args, sms.try_into()?, Inputs::Serving)?);
         }
         Ok(opened)
     }) {
@@ -943,8 +941,8 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, args: &super::EngineArgs, 
         Some(selector) => selector,
         None => TokenSelector::new(&opened.library, select, engine.cfg.vocab_size, engine.decode_rows)?,
     };
-    let mut nextn = args.nextn.map(|(bytes, _)|
-        super::fitq2::mtp::qualification::Serving::bind(engine, args, bytes)).transpose()?;
+    let mut nextn = args.nextn.map(|nextn|
+        super::fitq2::mtp::qualification::Serving::bind(engine, args, nextn)).transpose()?;
     let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::serve::GLM_MESSAGE_STARTS,
         Some(crate::shared::prefix::GLM_USER))?;
     let mut free_kda: Vec<i32> = (0..engine.slots as i32).rev().collect();

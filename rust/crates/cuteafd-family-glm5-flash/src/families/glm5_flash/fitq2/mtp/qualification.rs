@@ -57,7 +57,7 @@ fn nextn_cal_v5_plan() -> Result<()> {
     for precision in ["fp8", "bf16"] {
         let args = kit_args(&["--attention-precision", precision, "--exl3-decode", "exact"])?;
         for sms in [170, 188] {
-            owners(&view, &cfg, &args, sms)?;
+            NextN::plan(&view, &cfg, &args, sms, Inputs::Replay)?;
         }
     }
     Ok(())
@@ -71,16 +71,44 @@ fn kit_args(extra: &[&str]) -> Result<EngineArgs> {
     Ok(args)
 }
 
-pub(crate) fn owners(
+/// The bundled drafter of a launch, settled once: admission charges it and the lane binds it as it is here.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NextN {
+    pub(crate) bytes: kv::MlaBytes,
+    pub(crate) inputs: Inputs,
+    pub(crate) decode: Request,
+}
+
+impl NextN {
+    /// `args` hold what the launch asked for, not the target's answer to it.
+    pub(crate) fn plan(
+        view: &CheckpointView,
+        cfg: &GlmNextConfig,
+        args: &EngineArgs,
+        sms: u32,
+        inputs: Inputs,
+    ) -> Result<Self> {
+        let decode = Self::decode(args.fitq_decode);
+        Ok(Self { bytes: owners(view, cfg, args, sms, decode)?, inputs, decode })
+    }
+
+    /// `auto` keeps the drafter at 16 bits whatever the target runs, because the drafter's experts have a package of
+    /// their own that may lack the INT8 programs. INT8 asked for by name reaches it.
+    fn decode(asked: Request) -> Request {
+        asked.opt_in().into()
+    }
+}
+
+fn owners(
     view: &CheckpointView,
     cfg: &GlmNextConfig,
     args: &EngineArgs,
     sms: u32,
+    request: Request,
 ) -> Result<kv::MlaBytes> {
     use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::HEAD;
     use cuteafd_loader_io::formats::exl3_storage::core_width;
     let kit = args.native_lib.parent().context("kit directory")?;
-    let request = args.fitq_decode;
     let launch = select_launch(args, cfg.kv_cache)?;
     let card = launch.for_card(sms)?;
     let (ranks, draft) = plans(view)?;
@@ -262,9 +290,7 @@ pub(in crate::families::glm5_flash::fitq2) fn charge(
     kit: &std::path::Path,
     process: &mut ProcessOwners,
     cfg: &GlmNextConfig,
-    bytes: kv::MlaBytes,
-    request: Request,
-    inputs: Inputs,
+    NextN { bytes, inputs, decode }: NextN,
 ) -> Result<()> {
     use crate::families::glm5_flash::engine::SPARSE_TOPK;
     use cuteafd_loader_placement::placement::planner as p;
@@ -291,7 +317,7 @@ pub(in crate::families::glm5_flash::fitq2) fn charge(
     ] {
         add(name, device, n, Category::Drafter)?;
     }
-    let (owners, requests) = expert_requests(kit, request)?;
+    let (owners, requests) = expert_requests(kit, decode)?;
     ensure!(requests == bytes.experts);
     for (name, n) in owners {
         add(&format!("expert.{name}"), device, n, Category::Drafter)?;
@@ -303,6 +329,44 @@ pub(in crate::families::glm5_flash::fitq2) fn charge(
         ("lengths", 64 * 4),
     ] {
         add(name, p::Location::PINNED, n, Category::Staging)?;
+    }
+    Ok(())
+}
+
+/// The target decodes in INT8 under `auto`, and the drafter's package has no INT8 programs: the drafter stays at 16 bits
+/// and is charged as such. INT8 by name reaches the drafter and is refused.
+#[test]
+fn nextn_stays_at_16_bits_beside_an_int8_target() -> Result<()> {
+    use super::super::{admission_tests::checkpoint, runtime::resolve_activations};
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::{write_rtx_decode, write_rtx_package};
+    use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
+    let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    let (dir, kit) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    checkpoint(dir.path())?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let target = Exl3Codebook::FitqF32.package_name("glmf", &FITQ_FQ_TIERS);
+    for (name, tp, tiers) in [(target.as_str(), 2, FITQ_FQ_TIERS), ("exl3-glmf-k4q4k6-fitq", 1, [4, FITQ_Q4K6])] {
+        let package = kit.path().join("exl3").join(name).join(format!("rtx-tp{tp}"));
+        write_rtx_package(&package, geometry, tp, tiers, ExpertTileOrder::InputMajor, [12, 0], "fp32", true)?;
+        if tp == 2 { write_rtx_decode(&package)?; }
+    }
+    let experts = expert_requests(kit.path(), Request::EXACT)?.1;
+    for (asked, by_name) in [("auto", false), ("rtx:int8", true)] {
+        let mut args = draft_cli_tests::parse(&["--split-device", "1", "--exl3-decode", asked]);
+        args.native_lib = kit.path().join("libcuteafd_native.so");
+        let bytes = kv::MlaBytes { input: 1, records: 1, writer: 1, experts };
+        let nextn = NextN { bytes, inputs: Inputs::Serving, decode: NextN::decode(args.fitq_decode) };
+        assert_eq!(resolve_activations(&mut args, &view)?.decode.to_string(), "core:exact,rtx:int8", "{asked}");
+        let mut process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
+        let charged = charge(kit.path(), &mut process, &cfg, nextn);
+        if by_name {
+            let error = format!("{:#}", charged.expect_err("the drafter ran INT8 without its programs"));
+            assert!(error.contains("rtx-tp1") && error.contains("a8-decode"), "{error}");
+        } else {
+            charged?;
+            assert!(!process.allocations.is_empty());
+        }
     }
     Ok(())
 }
@@ -343,13 +407,12 @@ fn run_device(prefill: &str, decode: &str) -> Result<()> {
         cfg.vocab_size,
     )?;
     let prompt = tokens.get(..32).context("short golden")?;
-    let request = args.fitq_decode;
     let sms = crate::shared::peer_split::on_device(&opened.library, args.device, || {
         opened.library.sm_count()
     })?;
-    let bytes = owners(&opened.view, cfg, &args, sms.try_into()?)?;
-    args.nextn = Some((bytes, Inputs::Replay));
-    opened.with_engine(&args, |engine| replay(engine, kit, bytes, request, prompt))
+    let nextn = NextN::plan(&opened.view, cfg, &args, sms.try_into()?, Inputs::Replay)?;
+    args.nextn = Some(nextn);
+    opened.with_engine(&args, |engine| replay(engine, kit, nextn.bytes, nextn.decode, prompt))
 }
 
 #[cfg(test)]
@@ -585,7 +648,7 @@ impl<'w, 'a> Serving<'w, 'a> {
     pub(crate) fn bind(
         engine: &'w GlmfEngine<'a>,
         args: &EngineArgs,
-        bytes: kv::MlaBytes,
+        NextN { bytes, decode, .. }: NextN,
     ) -> Result<Self> {
         let weights = engine.nextn.as_ref().context("NextN missing")?;
         let stream = engine.rank_stream(0);
@@ -597,7 +660,7 @@ impl<'w, 'a> Serving<'w, 'a> {
             cfg,
         )?;
         let input =
-            InputProjection::project(weights, operands, engine.programs, 64, args.fitq_decode)?;
+            InputProjection::project(weights, operands, engine.programs, 64, decode)?;
         let package = args
             .native_lib
             .parent()

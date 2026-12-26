@@ -34,7 +34,7 @@ pub(in crate::families::glm5_flash) struct Pending<'a> {
 }
 
 /// Settle `EXL3_PREFILL` and `EXL3_DECODE` for this checkpoint and the installed programs. The answer replaces the
-/// request in `args`, and settling it again changes nothing. The bundled drafter's experts decode as the target's.
+/// request in `args`, and settling it again changes nothing.
 pub(in crate::families::glm5_flash) fn resolve_activations(
     args: &mut super::super::EngineArgs,
     view: &CheckpointView,
@@ -259,15 +259,14 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     let (admitted, plans, workers) = if world == 0 {
         let local = |process: ProcessOwners| -> Result<_> {
             #[cfg(any(test, feature = "dev-glmf-fitq2"))]
-            if let Some((bytes, inputs)) = args.nextn {
-                let decode = args.fitq_decode;
+            if let Some(nextn) = args.nextn {
                 use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
                 let mut process = process;
-                mtp::qualification::charge(args.native_lib.parent().context("missing kit")?, &mut process, cfg, bytes, decode, inputs)?;
+                mtp::qualification::charge(args.native_lib.parent().context("missing kit")?, &mut process, cfg, nextn)?;
                 let rtx = local_rtx(view, &input, &devices, &package, policy)?;
                 let (admitted, plans, draft) = admit_rtx_with_mtp(view, input, sms, rtx, process)?;
-                ensure!(decode.for_a8_block(draft.a8_block())? == decode);
-                tracing::info!(draft_bytes = draft.layout().bytes(), execution = ?bytes,
+                ensure!(nextn.decode.for_a8_block(draft.a8_block())? == nextn.decode);
+                tracing::info!(draft_bytes = draft.layout().bytes(), execution = ?nextn.bytes,
                     embedding = %embedding_home(&admitted.placement), "NextN admitted");
                 return Ok((admitted, plans));
             }

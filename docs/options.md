@@ -2041,8 +2041,9 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
     and `DECODE_ROWS` up to 128. Slot packages decode every code in INT8, `fq5` and `fq5p5` included. `auto` decodes the
     experts in INT8. If the build has none of the programs (`m1`, `m16` and `m64-a8-decode`), or they lack one of the
     experts' codes, the experts run at 16 bits, and the plan and the server log give the reason. A build with only some of
-    the programs is refused, with the names of the missing ones. The dense core stays at 16 bits under `auto`; ask for it with `int8` or `core:int8`. The experts of the bundled NextN
-    drafter (developer builds) decode as the target's. On two RTX PRO 6000
+    the programs is refused, with the names of the missing ones. The dense core stays at 16 bits under `auto`; ask for it
+    with `int8` or `core:int8`. The experts of the bundled NextN drafter (developer builds) stay at 16 bits under `auto`;
+    INT8 by name reaches them too. On two RTX PRO 6000
     (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, no drafter, 2026-12-25), INT8 experts gave a mean KL of 0.0253 on 7,500 generated
     positions (0.0246 at 16 bits) and 95.1% first choice (95.6%), and a decode step was 10 to 11% shorter.
   - **Hy4-flash:** FITQ 2.0 checkpoints on 1 or 2 RTX cards, with or without Sparks. `auto` decides on the dense core and
@@ -2068,8 +2069,8 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
   Other families refuse such a checkpoint by name. On Qwen4 MoE, Hy4-flash and GLM 5.3 Flash they have the same choices for `EXL3_DECODE`. On
   NemoChonk slot packages accept `EXL3_DECODE=core:int8` for the dense core while routed experts stay at 16 bits until
   paired 2× RTX whole-step measurements complete. A bundled MTP drafter picks its
-  programs by its own experts' codes (staying at 16 bits on Qwen4 MoE and on NemoChonk slot drafters; on GLM 5.3 Flash it
-  follows the target's experts; a paired NemoChonk FITQ 2.0 drafter beside a paired trunk follows `EXL3_DECODE=rtx:int8` or `int8`).
+  programs by its own experts' codes (staying at 16 bits on Qwen4 MoE, on NemoChonk slot drafters, and on GLM 5.3
+  Flash under `auto`; a paired NemoChonk FITQ 2.0 drafter beside a paired trunk follows `EXL3_DECODE=rtx:int8` or `int8`).
 - **Programs:** the package must carry them, and regular and WIP SM120 coordinator builds export them by default for
   every supported FITQ 2.0 family (`#1221`), as SM121 Spark builds do for the experts. `CUTEAFD_FITQ_A8_DECODE`, or `CUTEAFD_WIP_FITQ_A8_DECODE` for a WIP slot,
   names the families that get them (default `qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54`), and an

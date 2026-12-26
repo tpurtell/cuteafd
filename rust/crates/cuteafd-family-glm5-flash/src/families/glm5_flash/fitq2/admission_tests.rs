@@ -1739,6 +1739,17 @@ fn glmf_fitq2_plan_and_server_settle_decode_alike() -> Result<()> {
             assert_eq!(settle(asked, 64)?, runs(decode), "{asked}");
         }
     }
+    // One program reads the weights in another order than the others: an error of its own, not a reason for 16 bits.
+    complete(X)?;
+    let path = program(16).join("v41_exl3.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    manifest["fitq2_routed_layout"] = "option_c_n64_major".into();
+    std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+    for asked in ["auto", "int8"] {
+        let error = settle(asked, 64)?.expect_err("INT8 programs of two tile orders started");
+        assert!(error.contains("m16-a8-decode") && error.contains("tile order"), "{asked}: {error}");
+    }
+    assert_eq!(settle("exact", 64)?, runs(exact));
     // A program that can't be read is no missing one. A launch at 16 bits doesn't read it.
     complete(X)?;
     std::fs::write(program(16).join("v41_exl3.json"), "{")?;
