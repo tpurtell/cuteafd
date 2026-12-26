@@ -38,14 +38,14 @@ fn bank(package: &Package, build: &std::path::Path, cards: usize, sparks: usize)
 
 /// Replaces the card programs' records of both activations with ones that list the buffers the exporter writes.
 fn write_exported_buffers(bank: &RoutedBank) -> Result<()> {
-    ActivationClass::ALL.into_iter().try_for_each(|held| write_exported(&bank.card_dir(held), held, bank.cards, class(bank.routed),
-        bank.programs, bank.rows))
+    ActivationClass::ALL.into_iter().try_for_each(|held| write_exported(&bank.card_dir(held), held, bank.cards, false,
+        class(bank.routed), bank.programs, bank.rows))
 }
 
-/// The records of `programs` for one activation on `cards` cards, with the buffers the exporter writes.
-fn write_exported(directory: &std::path::Path, held: ActivationClass, cards: usize, class: SlotClass, programs: RoutedPrograms,
-    rows: usize) -> Result<()> {
-    write_slot_programs(directory, held.geometry(), cards, class, Default::default(), programs, false, rows)?;
+/// The records of `programs` for one activation on one of `world` cards or Sparks, with the buffers the exporter writes.
+fn write_exported(directory: &std::path::Path, held: ActivationClass, world: usize, spark: bool, class: SlotClass,
+    programs: RoutedPrograms, rows: usize) -> Result<()> {
+    write_slot_programs(directory, held.geometry(), world, class, Default::default(), programs, spark, rows)?;
     // The fixture writes every gated activation as plain SiLU.
     if held == ActivationClass::Clamp10 {
         for capacity in programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(GEOMETRY), rows)? {
@@ -158,7 +158,7 @@ pub(super) fn plan_against_cards(counts: &[usize], decode_rows: &[usize]) -> Res
         let exact = RoutedPrograms { prefill: Policy::Exact, decode: Policy::Exact, c6_decode: false };
         for held in ActivationClass::ALL {
             let directory = programs.parent().context("programs")?.join("exl3").join(package_name(held, routed)).join(format!("rtx-tp{cards}"));
-            write_exported(&directory, held, cards, class(routed), exact, ROWS)?;
+            write_exported(&directory, held, cards, false, class(routed), exact, ROWS)?;
         }
         let devices: Vec<i32> = (0..cards as i32).collect();
         for (prefill, decode) in [(Request::Auto, fitq_decode::Request::AUTO), (Request::Auto, fitq_decode::Request::EXACT),
@@ -265,6 +265,88 @@ fn a_card_runs_each_layer_on_the_programs_of_its_activation() -> Result<()> {
     Ok(())
 }
 
+/// One Spark's worker with a layer of each activation: each layer runs the programs of its own package, as a decode
+/// owner and as a prefill owner. The modules compute nothing and record what they launch.
+#[test]
+fn a_spark_runs_each_layer_on_the_programs_of_its_activation() -> Result<()> {
+    use crate::shared::experts::{execution::HostExpertExchange, exl3::{
+        execution::{Exl3Epilogue, Exl3Exports, Exl3InputFormat}, fitq2::{mount_fitq2_spark_layers, residency_for_fitq2_layer},
+        worker::Exl3Worker}};
+    use cuteafd_core::{ExecutionOwner, OwnerExtent};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_transport::{expert::{BackboneRequest, SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16}, ExpertProtocolV2Request,
+        ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor, ExpertV2Dtype, ExpertV2SourceKind};
+    if let Err(set) = cuteafd_core::set_expert_geometry(GEOMETRY) { ensure!(set == GEOMETRY, "geometry {set:?}"); }
+    let Package { view, catalog, .. } = package();
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    // A Spark: the worker binds its weights on SM121 only.
+    fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
+    library.cuda_set_device(0)?;
+    let build = tempfile::tempdir_in(fixture.directory())?;
+    let bank = bank(package(), build.path(), 1, 2)?;
+    let exports = Exl3Exports { prefill: bank.programs.prefill.into(), int8_decode: bank.programs.decode == Policy::Int8, ..Default::default() };
+    let capacities = exports.capacities(ROWS as u32)?;
+    let modules = ActivationClass::ALL.map(|held| {
+        let directory = bank.spark_dir(held, 0);
+        write_exported(&directory, held, 2, true, class(bank.routed), bank.programs, bank.rows).unwrap();
+        let directories: Vec<_> = capacities.iter().map(|&capacity| exports.directory(&directory, capacity)).collect();
+        install_cpu_slot_modules(&directories, held.geometry(), 2, class(bank.routed), 2).unwrap()
+    });
+    let packages = bank.spark_packages(&catalog.cfg, 0);
+    let workspace = Exl3Worker::plan_for_packages_with_geometry(&packages.iter().collect::<Vec<_>>(), GEOMETRY, ROWS as u32, exports,
+        Exl3Epilogue::Sum, Exl3InputFormat::Fp8K32)?;
+    let plans = bank.spark_layers(view, 0, &[63, 64])?.into_iter()
+        .map(|(layer, plan)| Ok((residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer), &plan)?, plan)))
+        .map(|staged: Result<_>| staged.map(|(residency, plan)| (plan, residency))).collect::<Result<Vec<_>>>()?;
+    let weights = std::rc::Rc::new(mount_fitq2_spark_layers(Device { library: &library, id: 0 }, view, plans, workspace, usize::MAX)?);
+    let executor = SparkWorld::canonical(2)?.topology().executor_id(0)?;
+    let wire = GEOMETRY.hidden as usize * 33 / 32;
+    let request = |layer: usize, rows: usize| -> Result<Vec<u8>> {
+        let topk = GEOMETRY.topk;
+        let mut request = ExpertProtocolV2Request::new(layer as u64, 1, layer as u32, GEOMETRY.hidden, ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            (0..rows as u32).map(|row| ExpertProtocolV2RowDescriptor { row_id: row.into(), source_kind: ExpertV2SourceKind::Prefill,
+                source_request_id: layer as u64, token_position: row.into(), route_offset: row * topk, route_count: topk }).collect(),
+            (0..rows as u32 * topk).map(|route| ExpertProtocolV2RouteEntry { row_index: route / topk, expert_id: route % topk,
+                gate_weight: 0.125 }).collect(),
+            vec![0; rows * wire])?;
+        request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+        Ok(request.encode()?)
+    };
+    let prefill = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: ROWS as u32, compiled: ROWS as u32, staging_rows: ROWS as u32,
+        buffered_units: 1 };
+    for extent in [None, Some(prefill)] {
+        let mut worker = Exl3Worker::with_packages_and_extent(&library, weights.clone(), &packages, ROWS as u32, usize::MAX, exports,
+            Exl3Epilogue::Sum, None, Exl3InputFormat::Fp8K32, extent)?;
+        let mut exchange = HostExpertExchange::new(ROWS as u32)?;
+        let mut indices = vec![0u32; ROWS];
+        for module in modules.iter().flatten() { Fixture::take_exl3_launches(module)?; }
+        for rows in [1usize, 64, 65, ROWS] {
+            for (resident, (layer, held)) in [(63usize, 0usize), (64, 1)].into_iter().enumerate() {
+                let frame = request(layer, rows)?;
+                worker.bind_layer(resident)?;
+                worker.execute_host_chunks(&BackboneRequest::parse(&frame, ROWS as u32)?, executor, &mut exchange, &mut indices, 64 << 20,
+                    |_| Ok(()))?;
+                worker.synchronize()?;
+                // As a decode owner the programs are known: the smallest that holds each launch of the request.
+                let expected: std::collections::BTreeSet<u32> = bank.programs.launches(false, rows)
+                    .map(|launch| *capacities.iter().find(|&&capacity| capacity as usize >= launch.len()).unwrap()).collect();
+                for (package, modules) in modules.iter().enumerate() {
+                    let ran: std::collections::BTreeSet<u32> = capacities.iter().zip(modules).filter_map(|(&capacity, module)|
+                        Fixture::take_exl3_launches(module).unwrap().iter().any(|launch| launch.kind == 'c').then_some(capacity)).collect();
+                    let case = format!("layer {layer}, {rows} rows, prefill owner {}, package {package}", extent.is_some());
+                    if package != held { assert!(ran.is_empty(), "{case}: {ran:?}"); }
+                    else if extent.is_none() { assert_eq!(ran, expected, "{case}"); }
+                    else { assert!(!ran.is_empty(), "{case}"); }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The Sparks are admitted with the workspace of the packages whose layers they hold, whether their programs are
 /// installed here or only on the Sparks: both packages for layers 60 to 71, the clamped one alone for 64 to 71.
 #[test]
@@ -275,6 +357,11 @@ fn sparks_are_admitted_with_the_packages_of_the_layers_they_hold() -> Result<()>
     let build = tempfile::tempdir()?;
     let installed = bank(package(), build.path(), 1, 2)?;
     assert!(installed.sparks_installed);
+    for rank in 0..2 {
+        for held in ActivationClass::ALL {
+            write_exported(&installed.spark_dir(held, rank), held, 2, true, class(installed.routed), installed.programs, installed.rows)?;
+        }
+    }
     let model = ModelAdmission::for_clients(GEOMETRY, SparkEndpoint { ring_depth: None, capacity: ROWS as u32,
         ingress: SparkIngress::Fp8K32, partial_reply_bytes: None }, cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1,
         spark_executions(ROWS, 64, 1, installed.programs)?)?;
