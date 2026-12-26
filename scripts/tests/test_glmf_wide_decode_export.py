@@ -1885,6 +1885,17 @@ def test_every_program_of_the_k6_and_bf16_cores_has_its_live_twin(exporter, monk
     assert not [name for name, p in added.items() if p.get("bits") not in (None, 6, 8)]
 
 
+def test_ling33_inventory_scope(exporter):
+    props = types.SimpleNamespace(major=12, minor=0)
+    args = exporter.parse_args(["--output-dir", ".", "--geometry", "ling33"])
+    assert exporter.validated_geometries(args, props) == ["ling33"]
+    with pytest.raises(ValueError, match="SM120"):
+        exporter.validated_geometries(args, types.SimpleNamespace(major=12, minor=1))
+    for key, value in (("prefill_rows", 64), ("prefill_rows", 128), ("decode_rows", 129)):
+        with pytest.raises(ValueError, match="reserves m64/m128"):
+            exporter.validated_geometries(types.SimpleNamespace(**{**vars(args), key: value}), props)
+
+
 def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
     """CUTEAFD_LIVE_ROW_FAMILIES replaces CUTEAFD_GLMF_LIVE_ROWS and scopes --live-rows per namespace."""
     top = (ROOT / "native/CMakeLists.txt").read_text()
@@ -1903,6 +1914,9 @@ def test_cmake_live_row_families_scoping_and_default_qualified(tmp_path):
         # ling3 (#506) exports its twins only when a build names the namespace.
         ("set(CUTEAFD_ENABLE_LING3_AOT ON)", default, "OFF", None),
         ("set(CUTEAFD_ENABLE_LING3_AOT ON)", default + ";ling3", "OFF", "ling3"),
+        ("set(CUTEAFD_ENABLE_LING33_AOT ON)", default, "OFF", None),
+        ("set(CUTEAFD_ENABLE_LING33_AOT ON)", "ling3,ling33", "OFF", "ling33"),
+        ("set(CUTEAFD_ENABLE_LING3_AOT ON)", "ling3,ling33", "OFF", "ling3"),
         ("set(CUTEAFD_ENABLE_ERNIE55F_AOT ON)", default, "OFF", "ernie55f"),
         # ergo (#651) reaches the Ergo coordinator export alone.
         ("set(CUTEAFD_ENABLE_ERGO_AOT ON)", default, "OFF", "ergo"),

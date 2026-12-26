@@ -21,6 +21,11 @@ layers on two RTX cards. `MLA_KV_CACHE` accepts `fp8` (default), `bf16`, `i8`,
 `DECODE_GRAPH_BUCKETS=on` opts into buckets. `PREFIX_PARTIAL=off` is required.
 FITQ 2.0 uses the planner's `EXL3_PREFILL=auto` and `EXL3_DECODE=auto` policies
 for INT8. `VISION=auto` requests Spark-first placement. Audio is unavailable.
+With the Ling-3.3 kernel sources, developers can opt into the SM120 coordinator
+export with `CUTEAFD_WIP_LING33_AOT=ON` or `CUTEAFD_RELEASE_LING33_AOT=ON`.
+Include `ling33` in `CUTEAFD_LIVE_ROW_FAMILIES` at CMake configure time for live
+rows. The export covers TP1 and TP2 KDA, whole MLA layers and dSpark. Expert
+banks and published FITQ configurations are still pending.
 The Ling column in the tables below describes Ling-3.2 only.
 
 For Ling development builds, run
