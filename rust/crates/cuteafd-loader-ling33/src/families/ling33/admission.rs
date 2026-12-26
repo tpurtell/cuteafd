@@ -1,7 +1,7 @@
 //! Gathers the facts of one Ling-3.3-flash launch for the shared placement solver.
 //! Both `cuteafd plan --layout` and `serve-ling33` call [`gather`], differing only in [`Cards`].
 use super::{
-    cache::{CacheLayout, MarkLayout, INDEX_RATIO, PAGE_ROWS},
+    cache::{host_cache_geometry, CacheLayout, INDEX_RATIO, PAGE_ROWS},
     launch::Launch,
     placement::{spark_links, spark_location, Admitted, Ling33Inputs, Ling33Vision, Shortfall},
     routed,
@@ -125,31 +125,18 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     let page_rows = PAGE_ROWS as u64;
     let mut pool_facts = PoolFacts::new(context, request.pool_tokens.filter(|&t| t > 0), page_rows);
     pool_facts.target = request.target_pool_tokens;
-    let mut total_page_bytes = 0u64;
     for gpu in 0..gpus {
-        let cache = CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, 1, shape.sequences)?;
-        let per_page = (cache.page_stride() + cache.index_page_stride() / INDEX_RATIO) as u64;
-        total_page_bytes += per_page;
+        let cache = CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, INDEX_RATIO, shape.sequences)?;
+        let per_page = (cache.unit_bytes()? / INDEX_RATIO) as u64;
         pool_facts.memory.push(PoolMemory { available_bytes: capacities[gpu], bytes_per_unit: per_page });
     }
     let pool = cuteafd_loader_placement::placement::prepare_pool(pool_facts.clone())
         .context("the KV pool of Ling-3.3-flash")?;
 
-    let mut total_mark_bytes = 0u64;
-    let mut max_card_mark = 0u64;
-    for gpu in 0..gpus {
-        let bytes = MarkLayout::new(cfg, gpus, gpu, launch.kv_cache, launch.kda_state)?.bytes()? as u64;
-        total_mark_bytes += bytes;
-        max_card_mark = max_card_mark.max(bytes);
-    }
+    // Host prefix cache is planned in 256-token units (4 MLA KV record pages + 1 CSA index page)
+    // and mark slots follow the shared sum-over-cards rule (`total_mark_bytes`, #45909).
     let host_cache = request.host_cache_bytes != Some(0) && request.prefix_entries > 0;
-    let geometry = cuteafd_core::prefix::HostCacheGeometry {
-        unit_rows: page_rows,
-        page_bytes: total_page_bytes,
-        mark_bytes: total_mark_bytes,
-        draft_bytes: 0,
-        draft_page_bytes: 0,
-    };
+    let geometry = host_cache_geometry(cfg, gpus, launch.kv_cache, launch.kda_state)?;
     let (host_total, host_available) = request.host;
     let quota = if !host_cache {
         0
@@ -170,7 +157,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
             cuteafd_core::prefix::mark_slots_with_host(
                 shape.sequences as u64,
                 entries,
-                max_card_mark,
+                geometry.mark_bytes,
                 request.prefix_mark_budget,
                 quota > 0,
             )

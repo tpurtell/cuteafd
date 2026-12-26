@@ -3,7 +3,7 @@ use super::{
     engine::{Engine, Frame},
     host::{Call, Host, Job, Rows},
     owners::Owner,
-    pools::IndexPool,
+    pools::{self, IndexTable, UNIT_ROWS},
     prefill::{self, Runner},
     tables::{text_positions, Kept, Span},
 };
@@ -21,7 +21,6 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia}, prefix::{PrefixCache, PrefixFamily, RefPagePool}};
 use cuteafd_ffi::NativeLibrary;
-use cuteafd_loader_ling33::families::ling33::cache::PAGE_ROWS;
 use cuteafd_loader_placement::placement::planner::ResolvedPlan;
 use std::{cell::{Cell, RefCell}, ops::Range, path::Path, rc::Rc};
 
@@ -61,10 +60,11 @@ impl Media for TextOnly {
     fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
 }
 
-/// A request's place in the caches. Its index pages are in the [`IndexPool`], by slot.
+/// A request's place in the caches.
 #[derive(Clone, Default)]
 pub struct Placement {
     pub slot: usize,
+    /// Its units ([`pools`]), which the prefix cache calls pages.
     pub pages: Vec<u32>,
     pub len: usize,
     /// Computed anew from the request on every admission, so a snapshot does not have them.
@@ -90,9 +90,9 @@ impl scheduler::Placement for Placement {
 /// blocks.
 pub trait Snapshots<'a> {
     type Family: PrefixFamily<(), Placement = Placement>;
-    /// The family and its cache for `lanes` lanes, and what it has allocated on the cards under the plan's names. `pool` is
-    /// the one the steps reserve index pages from.
-    fn open(&self, engine: &Engine<'a>, pool: Rc<RefCell<IndexPool>>, sizes: &Sizes, args: &PrefixArgs, lanes: usize)
+    /// The family and its cache for `lanes` lanes, and what it has allocated on the cards under the plan's names. `table`
+    /// is the one the steps upload: units that a request gets later are bound there.
+    fn open(&self, engine: &Engine<'a>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes, args: &PrefixArgs, lanes: usize)
         -> Result<(Self::Family, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)>;
 }
 
@@ -136,15 +136,16 @@ impl Rowset<'_> {
 struct Units<'r, 'a> {
     engine: &'r Engine<'a>,
     host: &'r mut Host<'a>,
+    table: &'r IndexTable,
     rows: &'r Rowset<'r>,
 }
 
 impl Runner for Units<'_, '_> {
     type Frame = (Frame, Job);
     fn route(&self, layer: usize) -> FfnRoute { if self.host.on_card(layer) { FfnRoute::Local } else { FfnRoute::Spark } }
-    fn begin(&mut self, unit: &Unit, pool: &IndexPool, spans: &[Span<'_>]) -> Result<Self::Frame> {
+    fn begin(&mut self, unit: &Unit, spans: &[Span<'_>]) -> Result<Self::Frame> {
         for pair in self.host.pairs() { pair.begin_unit(unit.slot, unit.index, unit.rows.len())?; }
-        Ok((self.engine.begin_prefill(unit.slot, pool, spans)?, self.rows.job(unit, false)?))
+        Ok((self.engine.begin_prefill(unit.slot, self.table, spans)?, self.rows.job(unit, false)?))
     }
     fn run(&mut self, _: &Unit, (frame, job): &mut Self::Frame, ops: Range<usize>) -> Result<()> {
         self.engine.run(frame, ops, &mut Call { engine: self.engine, host: self.host, job })
@@ -187,7 +188,7 @@ pub struct Memory {
 pub struct Backend<'a, M, X> {
     host: RefCell<Host<'a>>,
     engine: Engine<'a>,
-    pool: Rc<RefCell<IndexPool>>,
+    table: Rc<RefCell<IndexTable>>,
     media: M,
     snapshots: X,
     sizes: Sizes,
@@ -205,37 +206,24 @@ impl<M, X> Drop for Backend<'_, M, X> {
     fn drop(&mut self) { self.terminate(); }
 }
 
-/// Rows that a call appends go only to pages that no snapshot shares.
-fn check_append(placement: &Placement, rows: usize, pool: &RefPagePool) -> Result<()> {
+/// Rows that a call appends go only to units that no snapshot and no other request shares, and whose index page is in
+/// the sequence's place.
+fn check_append(placement: &Placement, rows: usize, pool: &RefPagePool, table: &IndexTable) -> Result<()> {
     ensure!(rows > 0, "a Ling-3.3 step without rows for slot {}", placement.slot);
-    for page in placement.len / PAGE_ROWS..(placement.len + rows).div_ceil(PAGE_ROWS) {
-        let id = *placement.pages.get(page).with_context(|| format!("Ling-3.3 slot {} has no page for row {}", placement.slot, page * PAGE_ROWS))?;
-        ensure!((id as usize) < pool.capacity() && pool.refs(id) == 1, "Ling-3.3 would write page {id}, which others read");
+    ensure!(pool.page_rows() == UNIT_ROWS, "Ling-3.3's cache has pages of {} rows, not units of {UNIT_ROWS}", pool.page_rows());
+    let written = placement.len / UNIT_ROWS..pools::units(placement.len + rows);
+    for unit in written.clone() {
+        let id = *placement.pages.get(unit).with_context(|| format!("Ling-3.3 slot {} has no unit for row {}", placement.slot, unit * UNIT_ROWS))?;
+        ensure!((id as usize) < pool.capacity() && pool.refs(id) == 1, "Ling-3.3 would write unit {id}, which others read");
     }
-    Ok(())
-}
-
-/// Makes room for the index keys of the next rows of every sequence (slot, first row, rows), or of none. Rows that an earlier
-/// step has run and nobody has accepted are gone.
-fn reserve(pool: &mut IndexPool, sequences: &[(usize, usize, usize)]) -> Result<()> {
-    for (n, &(slot, start, rows)) in sequences.iter().enumerate() {
-        let done = (|| {
-            if pool.len(slot)? != start { pool.commit(slot, start)?; }
-            pool.reserve(slot, start, rows)
-        })();
-        if done.is_err() {
-            for &(slot, start, _) in &sequences[..n] { pool.commit(slot, start)?; }
-            return done;
-        }
-    }
-    Ok(())
+    table.check(&placement.pages, written)
 }
 
 impl<'a, M, X> Backend<'a, M, X> {
-    /// `pool` is [`Engine::index_pool`]'s.
+    /// `table` is [`Engine::index_table`]'s.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(engine: Engine<'a>, host: Host<'a>, pool: IndexPool, media: M, snapshots: X, sizes: Sizes, memory: Memory, packing: PackingMode) -> Self {
-        Self { host: RefCell::new(host), engine, pool: Rc::new(RefCell::new(pool)), media, snapshots, sizes, memory, marks: RefCell::default(),
+    pub fn new(engine: Engine<'a>, host: Host<'a>, table: IndexTable, media: M, snapshots: X, sizes: Sizes, memory: Memory, packing: PackingMode) -> Self {
+        Self { host: RefCell::new(host), engine, table: Rc::new(RefCell::new(table)), media, snapshots, sizes, memory, marks: RefCell::default(),
             packing, pending: Cell::new(0), profile: RefCell::default(), failed: Cell::new(false) }
     }
 
@@ -295,12 +283,9 @@ impl<'a, M, X> Backend<'a, M, X> {
 
     /// Prefills one sequence, or several in one unit, and advances them.
     fn prefill(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool) -> Result<()> {
-        for (placement, tokens) in sequences.iter() { check_append(placement, tokens.len(), pool)?; }
+        let table = self.table.borrow();
+        for (placement, tokens) in sequences.iter() { check_append(placement, tokens.len(), pool, &table)?; }
         let positions = sequences.iter().map(|(placement, tokens)| placement.positions(placement.len, tokens.len())).collect::<Result<Vec<_>>>()?;
-        {
-            let mut pool = self.pool.borrow_mut();
-            for (placement, _) in sequences.iter() { if pool.len(placement.slot)? != placement.len { pool.commit(placement.slot, placement.len)?; } }
-        }
         self.guarded(|host| {
             let mut first = 0;
             let parts = sequences.iter().map(|(placement, tokens)| {
@@ -309,12 +294,11 @@ impl<'a, M, X> Backend<'a, M, X> {
                 (rows, placement.len, placement.media.as_ref())
             }).collect();
             let rows = Rowset { tokens: sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect(), parts, logit_rows, taps };
-            // Every unit takes its index pages from the pool, which grows with it.
             let spans = sequences.iter().zip(&positions).map(|((placement, tokens), positions)| Span { slot: placement.slot,
-                pages: &placement.pages, index_pages: &[], start: placement.len, rows: tokens.len(), positions }).collect::<Vec<_>>();
+                units: &placement.pages, start: placement.len, rows: tokens.len(), positions }).collect::<Vec<_>>();
             for pair in host.pairs() { pair.start_checks(false)?; }
-            prefill::run(&mut Units { engine: &self.engine, host, rows: &rows }, &self.engine.list, &mut self.pool.borrow_mut(), &spans,
-                &self.sizes.prefill, logit_rows)?;
+            prefill::run(&mut Units { engine: &self.engine, host, table: &table, rows: &rows }, &self.engine.list, &spans, &self.sizes.prefill,
+                logit_rows)?;
             host.pairs().try_for_each(|pair| pair.finish_span())
         })?;
         for (placement, tokens) in sequences { placement.len += tokens.len(); }
@@ -324,11 +308,12 @@ impl<'a, M, X> Backend<'a, M, X> {
     /// Runs one row through all layers, before any request does. Afterwards everything that steps allocate is there, and
     /// [`Self::owners`] complete.
     pub fn first_step(&self) -> Result<()> {
-        let mut pool = RefPagePool::new(self.engine.layout.history_pages, PAGE_ROWS);
-        let mut placement = Placement { pages: pool.alloc(1).context("no page for a first step")?, ..Default::default() };
+        let mut pool = RefPagePool::new(self.engine.layout.units(), UNIT_ROWS);
+        let pages = pool.alloc(1).context("no unit for a first step")?;
+        self.table.borrow_mut().bind(0, &pages)?;
+        let mut placement = Placement { pages, ..Default::default() };
         self.step(&[(&mut placement, &[0])], &pool, false, true)?;
-        self.guarded(|_| self.engine.drain())?;
-        self.pool.borrow_mut().release(placement.slot)
+        self.guarded(|_| self.engine.drain())
     }
 
     /// Everything allocated for the engine, the head, the counters of the routes and the snapshots of the prefix cache. The
@@ -340,9 +325,9 @@ impl<'a, M, X> Backend<'a, M, X> {
     /// Runs a decode step over the next rows of every sequence. `spec`: the rows may be rejected, and the sequences advance
     /// when [`scheduler::Backend::accept`] says which were not.
     fn step(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool, spec: bool, warm_up: bool) -> Result<DeviceLogits> {
-        for (placement, tokens) in sequences { check_append(placement, tokens.len(), pool)?; }
+        let table = self.table.borrow();
+        for (placement, tokens) in sequences { check_append(placement, tokens.len(), pool, &table)?; }
         let positions = sequences.iter().map(|(placement, tokens)| placement.positions(placement.len, tokens.len())).collect::<Result<Vec<_>>>()?;
-        reserve(&mut self.pool.borrow_mut(), &sequences.iter().map(|(p, tokens)| (p.slot, p.len, tokens.len())).collect::<Vec<_>>())?;
         self.guarded(|host| {
             let mut first = 0;
             let parts = sequences.iter().map(|(placement, tokens)| {
@@ -353,15 +338,13 @@ impl<'a, M, X> Backend<'a, M, X> {
             let rows = first;
             let set = Rowset { tokens: sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect(), parts, logit_rows: rows,
                 taps: if host.taps.is_some() { vec![Rows { first: 0, rows, to: 0 }] } else { Vec::new() } };
-            let index = self.pool.borrow();
-            let spans = sequences.iter().zip(&positions).map(|((placement, tokens), positions)| Ok(Span { slot: placement.slot,
-                pages: &placement.pages, index_pages: index.pages(placement.slot)?, start: placement.len, rows: tokens.len(), positions }))
-                .collect::<Result<Vec<_>>>()?;
+            let spans = sequences.iter().zip(&positions).map(|((placement, tokens), positions)| Span { slot: placement.slot,
+                units: &placement.pages, start: placement.len, rows: tokens.len(), positions }).collect::<Vec<_>>();
             let list = &self.engine.list;
             let mut job = set.job(&Unit::single(0..rows, list.layers.len()), true)?;
             job.warm_up = warm_up;
             for pair in host.pairs() { pair.begin_checks(&[rows], warm_up)?; }
-            let frame = self.engine.begin_decode(&index, &spans, spec)?;
+            let frame = self.engine.begin_decode(&table, &spans, spec)?;
             self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
             host.pairs().try_for_each(|pair| pair.finish_checks())?;
             self.pending.set(if spec { rows } else { 0 });
@@ -405,7 +388,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
 
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        let (family, cache, marks) = self.snapshots.open(&self.engine, self.pool.clone(), &self.sizes, args, lanes)?;
+        let (family, cache, marks) = self.snapshots.open(&self.engine, self.table.clone(), &self.sizes, args, lanes)?;
         self.marks.replace(marks);
         Ok((family, cache))
     }
@@ -421,15 +404,14 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
         self.media.positions(tokens, job, media)
     }
     fn placement(&self, pages: Vec<u32>, slot: i32) -> Placement {
-        let slot = slot as usize;
-        // All work that reads the last request's index pages is queued before anything of this one.
-        self.pool.borrow_mut().release(slot).expect("a slot of the scheduler");
-        Placement { slot, pages, ..Default::default() }
+        // The cache hands out units of its own pool only. All work that reads their index pages in another place is queued
+        // before anything of this request.
+        self.table.borrow_mut().bind(0, &pages).expect("units of the cache's pool");
+        Placement { slot: slot as usize, pages, ..Default::default() }
     }
     fn bind_request(&self, placement: &mut Placement, positions: Option<Rc<dyn RowPositions>>, media: RequestMedia, tokens: &[u32],
         resume: usize) -> Result<()> {
-        ensure!(resume <= tokens.len() && placement.len == resume && self.pool.borrow().len(placement.slot)? == resume,
-            "a Ling-3.3 request goes on at {resume}, and its slot at {}", placement.len);
+        ensure!(resume <= tokens.len() && placement.len == resume, "a Ling-3.3 request goes on at {resume}, and its slot at {}", placement.len);
         (placement.positions, placement.media) = (positions, Some(media));
         Ok(())
     }
@@ -470,10 +452,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     }
     fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
         let logits = self.step(sequences, pool, false, false)?;
-        for (placement, tokens) in sequences {
-            placement.len += tokens.len();
-            self.pool.borrow_mut().commit(placement.slot, placement.len)?;
-        }
+        for (placement, tokens) in sequences { placement.len += tokens.len(); }
         Ok(Some(logits))
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { self.engine.bucket(rows) }
@@ -502,15 +481,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
             kept.push(Kept { slot: seq.placement.slot, first_row: seq.first_row, rows: seq.rows.len(), kept: keep });
         }
         if speculative { self.guarded(|_| self.engine.commit(&kept, rows))?; }
-        for seq in verified {
-            seq.placement.len = seq.start + seq.kept.map_or(0, |(rows, _)| rows);
-            self.pool.borrow_mut().commit(seq.placement.slot, seq.placement.len)?;
-        }
-        Ok(())
-    }
-    fn cancel(&self, placement: &Placement) -> Result<()> {
-        let mut pool = self.pool.borrow_mut();
-        if pool.len(placement.slot)? != placement.len { pool.commit(placement.slot, placement.len)?; }
+        for seq in verified { seq.placement.len = seq.start + seq.kept.map_or(0, |(rows, _)| rows); }
         Ok(())
     }
 }
