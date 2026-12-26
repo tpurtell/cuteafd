@@ -162,6 +162,9 @@ impl Exl3WorkspaceLayout {
         }).collect()
     }
 
+    /// The device allocations behind this layout, one by one: the driver rounds each of them, not their sum.
+    pub fn requests(&self) -> Vec<u64> { self.owners.iter().map(|owner| owner.bytes).collect() }
+
     pub fn from_manifests(manifests: &[Value], fp8_k32: bool, epilogue: Exl3Epilogue) -> Result<Self, CacheGeometryError> {
         Self::from_manifests_with_align(manifests, fp8_k32, epilogue, Exl3WorkspaceAlign::Standard)
     }

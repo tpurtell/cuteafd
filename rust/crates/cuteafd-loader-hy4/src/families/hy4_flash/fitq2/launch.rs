@@ -102,7 +102,10 @@ impl Launch {
     /// What the cards allocate for the experts of the first 0, 1, 2, ... routed layers.
     pub fn card_backings(&self) -> Result<LocalPackage> {
         let layers = self.catalog.cfg.routed_layers();
-        let [scratch, output] = self.bank.card_workspace()?;
+        let [_, output] = self.bank.card_workspace()?;
+        let mut workspace: Vec<_> = self.bank.card_scratch()?.into_iter().enumerate()
+            .map(|(n, bytes)| (format!("scratch.{n}"), bytes)).collect();
+        workspace.push(("output".into(), output as u64));
         let cards = (0..self.bank.cards).map(|rank| self.bank.card_layers(&self.view, &self.catalog, rank, &layers))
             .collect::<Result<Vec<_>>>()?;
         let backings = (0..=layers.len()).map(|count| {
@@ -111,7 +114,7 @@ impl Launch {
                 gpu,
                 layers: layers[..count].to_vec(),
                 arena: rank_arena_layout(gpu as i32, "fitq2", &plans(&staged[..count]))?,
-                workspace: vec![("scratch.0".into(), scratch as u64), ("output".into(), output as u64)],
+                workspace: workspace.clone(),
                 // The engine adds the halves of two cards in its own scratch, as for every Hy4-flash checkpoint.
                 tp2_rows: None,
             })).collect()

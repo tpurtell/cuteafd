@@ -615,6 +615,17 @@ fn a_measured_start_admits_the_plan() -> Result<()> {
             let id = format!("hy4_flash.target.{gpu}.decode");
             let bytes: Vec<u64> = started.solved.facts.allocations.iter().filter(|owner| owner.id == id).map(|owner| owner.bytes).collect();
             assert_eq!(bytes, [launch.dense.cards[gpu].load_bytes as u64], "{gpus}, {sparks}");
+            // Each allocation of the experts' scratch is an owner of its own, and the driver rounds each of them.
+            let prefix = format!("hy4_flash.expert_workspace.{gpu}.");
+            let scratch: Vec<_> = started.solved.facts.allocations.iter()
+                .filter(|owner| owner.id.starts_with(&prefix) && owner.id.contains(".scratch.")).collect();
+            if !scratch.is_empty() {
+                assert_eq!(scratch.iter().map(|owner| owner.bytes).collect::<Vec<_>>(), launch.bank.card_scratch()?);
+            }
+            assert!(!scratch.is_empty() || sparks > 0, "{gpus} cards hold every expert");
+            for owner in scratch.iter().filter(|owner| owner.bytes % (2 << 20) != 0 && owner.bytes > 1 << 20) {
+                assert!(started.solved.facts.allocation_granularity.iter().any(|tail| tail.id == format!("{}.tail", owner.id)), "{}", owner.id);
+            }
         }
         // A launch for other cards, Sparks or rows is not taken.
         let mut other = launch.clone();

@@ -471,6 +471,8 @@ impl Glm54Inputs {
                 out.extend(buffer(format!("glm54.experts.{gpu}.{name}.{held}"), location, bytes, Lifetime::RESIDENT,
                     Category::Workspace, "expert programs on the card", maximum));
             }
+            out.extend(request_list_tail(&format!("glm54.experts.{gpu}.scratch.{held}"), location, Lifetime::RESIDENT,
+                self.card_experts.scratch.clone(), maximum)?);
         }
         if self.gpus() == 2 {
             // Card 0 routes and sends its choice. Units take the two slots of a wave in turn.
