@@ -10196,4 +10196,85 @@ mod fitq2_native_tests {
         assert_eq!(rtx0_owner_bytes(&nano_int8, MTP_GROUP), want_nano_int8.mtp);
         assert!(rtx0_owner_bytes(&nano_int8, MTP_GROUP) > rtx0_owner_bytes(&nano_exact, MTP_GROUP));
     }
+
+    #[test]
+    fn nemochonk_fitq2_automatic_pool_with_sampled_card_memory_does_not_double_count() {
+        use cuteafd_loader_plan::plan::card_memory::CardMemorySamples;
+        const OCCUPIED: u64 = 680_787_968;
+        let flash_dir = tempfile::tempdir().unwrap();
+        let flash_cfg = write_fitq2(
+            flash_dir.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                routed_codes: vec!["fq2p5", "fq3p5"],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let flash_view = CheckpointView::select(flash_dir.path(), CoreView::Original).unwrap();
+        let flash_cat = Fitq2Catalog::open(&flash_cfg, &flash_view, 1).unwrap();
+        let flash_input = PlanInput::open_view_with_families(&flash_view, crate::FAMILIES).unwrap();
+        let bank_dir = tempfile::tempdir().unwrap();
+        let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &flash_cfg,
+            &flash_cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![2],
+                include_mtp: true,
+                ..Default::default()
+            },
+        );
+        let mut opts = plan_options(1, 2, 16, 64);
+        opts.vision = MediaMode::Off;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.pool_tokens = None;
+        layout.spark_rank_bytes = vec![115u64 << 30; 2];
+        layout.native_mtp_layers = 3;
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.workspace_manifest = Some(manifest);
+        let total = layout.rtx_bytes[0];
+        let log = format!(
+            "runtime inventory device=0 family=\"nemochonk\" total_bytes={total} free_bytes={} context_bytes={OCCUPIED} sms=188 phase=PreWeight\n",
+            total - OCCUPIED
+        );
+        layout.card_memory_samples = Some(CardMemorySamples::parse_log("nemochonk-fitq2.log", &log).unwrap());
+        let report = flash_input.plan(&opts).unwrap();
+        assert!(report.fits && report.placement_supported, "nemochonk fitq2: {:?}", report.hints);
+        let mem = report.memory_layout.as_ref().expect("memory_layout");
+        assert!(mem.pool_tokens > 0);
+        for dev in mem.devices.iter().filter(|d| d.capacity_bytes > 0) {
+            assert!(dev.used_bytes() <= dev.capacity_bytes,
+                "nemochonk fitq2 {}: used {} > cap {}", dev.name(), dev.used_bytes(), dev.capacity_bytes);
+            assert!(dev.items.iter().all(|i| i.group != "pre-weight card occupancy"));
+        }
+    }
+}
+
+#[test]
+fn nemochonk_automatic_pool_with_sampled_card_memory_does_not_double_count() {
+    use cuteafd_loader_plan::plan::card_memory::CardMemorySamples;
+    const OCCUPIED: u64 = 680_787_968;
+    let (dir, mut opts) = concurrency_matrix_case();
+    let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let layout = opts.layout.as_mut().unwrap();
+    layout.pool_tokens = None;
+    let totals = layout.rtx_bytes.clone();
+    let log: String = totals.iter().enumerate().map(|(d, &total)| format!(
+        "runtime inventory device={d} family=\"nemochonk\" total_bytes={total} free_bytes={} context_bytes={OCCUPIED} sms=188 phase=PreWeight\n",
+        total - OCCUPIED
+    )).collect();
+    layout.card_memory_samples = Some(CardMemorySamples::parse_log("nemochonk.log", &log).unwrap());
+    let report = input.plan(&opts).unwrap();
+    assert!(report.fits && report.placement_supported, "nemochonk: {:?}", report.hints);
+    let mem = report.memory_layout.as_ref().expect("memory_layout");
+    assert!(mem.pool_tokens > 0);
+    for dev in mem.devices.iter().filter(|d| d.capacity_bytes > 0) {
+        assert!(dev.used_bytes() <= dev.capacity_bytes,
+            "nemochonk {}: used {} > cap {}", dev.name(), dev.used_bytes(), dev.capacity_bytes);
+        assert!(dev.items.iter().all(|i| i.group != "pre-weight card occupancy"));
+    }
 }

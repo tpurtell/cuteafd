@@ -2072,8 +2072,18 @@ count_args+=("${attention_precision_args[@]}")
 count_mounts=(-e "HF_HOME=$container_hf_home" ${v41_fp8_head_args[@]+"${v41_fp8_head_args[@]}"} "${namespace_mount_args[@]}"
   -v "$count_config:/run/cuteafd-plan.config:ro")
 if [[ -n "$dry_run_card_memory_sample_abs" ]]; then
+  sample_card_totals=()
+  for uuid in "${release_gpu_uuids[@]}"; do
+    if [[ "$uuid" == "$RELEASE_COORDINATOR_GPU_UUID" ]]; then
+      sample_card_totals+=("$profile_bytes")
+    else
+      card_total="$(release_cuda_total_bytes "$uuid")" || release_die "cannot query coordinator CUDA capacity"
+      sample_card_totals+=("$card_total")
+    fi
+  done
   count_mounts+=(-v "$dry_run_card_memory_sample_abs:/run/cuteafd-card-memory-sample:ro")
-  count_args+=(--card-memory-sample /run/cuteafd-card-memory-sample --card-memory-sample-label "$dry_run_card_memory_sample")
+  count_args+=(--card-memory-sample /run/cuteafd-card-memory-sample --card-memory-sample-label "$dry_run_card_memory_sample"
+    --card-memory-sample-total-bytes "$(IFS=,; echo "${sample_card_totals[*]}")")
 fi
 if [[ -n "$wip_layout" ]]; then
   count_mounts+=(-v "$wip_layout/bin:/opt/cuteafd/bin:ro" -v "$wip_layout/lib:/opt/cuteafd/lib:ro"
@@ -5213,8 +5223,18 @@ audio_encoder_hash=""
   count_args+=(--config /run/cuteafd-plan.config)
   plan_config_mounts=(-v "$plan_config:/run/cuteafd-plan.config:ro")
   if [[ -n "$dry_run_card_memory_sample_abs" ]]; then
+    sample_card_totals=()
+    for uuid in "${coordinator_uuids[@]}"; do
+      if [[ "$uuid" == "$RELEASE_COORDINATOR_GPU_UUID" ]]; then
+        sample_card_totals+=("$profile_bytes")
+      else
+        card_total="$(release_cuda_total_bytes "$uuid")" || release_die "cannot query coordinator CUDA capacity"
+        sample_card_totals+=("$card_total")
+      fi
+    done
     plan_config_mounts+=(-v "$dry_run_card_memory_sample_abs:/run/cuteafd-card-memory-sample:ro")
-    count_args+=(--card-memory-sample /run/cuteafd-card-memory-sample --card-memory-sample-label "$dry_run_card_memory_sample")
+    count_args+=(--card-memory-sample /run/cuteafd-card-memory-sample --card-memory-sample-label "$dry_run_card_memory_sample"
+      --card-memory-sample-total-bytes "$(IFS=,; echo "${sample_card_totals[*]}")")
   fi
   # Keep checkpoint paths unchanged inside the full namespace mount. The plan
   # admits under the same instrumentation the server will launch with, so a

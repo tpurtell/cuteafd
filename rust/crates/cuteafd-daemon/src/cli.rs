@@ -495,6 +495,9 @@ pub(crate) struct PlanArgs {
     /// User-facing host path to display for `--card-memory-sample` (set by containerized launchers).
     #[arg(long, hide = true, requires = "card_memory_sample")]
     pub(crate) card_memory_sample_label: Option<String>,
+    /// Selected coordinator card(s) physical CUDA total_bytes (comma-separated, set by launchers) to reject cross-card samples.
+    #[arg(long, hide = true, requires = "card_memory_sample", value_delimiter = ',')]
+    pub(crate) card_memory_sample_total_bytes: Option<Vec<u64>>,
     /// Attention placement: auto is the qualified family default (heads until decided).
     #[arg(long, default_value = "auto", value_parser = ["auto", "context", "layers", "heads"])]
     pub(crate) attention_placement: String,

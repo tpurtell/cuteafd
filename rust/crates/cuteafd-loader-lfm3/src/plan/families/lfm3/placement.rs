@@ -189,9 +189,7 @@ pub(super) fn layout(
     let mut devices = Vec::new();
     for (rank, (context_bytes, code)) in baseline.into_iter().enumerate() {
         let mut items = plan.items(p::Location::coordinator(rank as u8))?;
-        if let Some(card) = sampled.as_ref().map(|s| &s[rank]) {
-            items.push(Item::new(Category::Runtime, "pre-weight card occupancy", "sampled", card.occupied_bytes(), Basis::Calibrated));
-        } else {
+        if sampled.is_none() {
             items.push(Item::new(Category::Runtime, "CUDA context", "sm_120", context_bytes, Basis::Calibrated));
             items.push(Item::new(Category::Runtime, "selected LFM3 native modules", "sm_120", code, Basis::Estimated));
         }

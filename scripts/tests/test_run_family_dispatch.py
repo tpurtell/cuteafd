@@ -7490,8 +7490,9 @@ def test_dry_run_card_memory_sample_forwarding_host_label_and_planning_default(t
     sample = tmp_path / "earlier-start.log"
     sample.write_text("runtime inventory device=0 family=\"glm54\" total_bytes=101973491712 free_bytes=101292703744 phase=PreWeight\n")
     keys = "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n"
-    def run_dry(subdir, *extra):
-        res = _family_launch_result(tmp_path / subdir, _glm54_config(), "test/glm54-fitq2", keys,
+    def run_dry(subdir, *extra, cfg_keys=keys, cuda_total_bytes=101_970_345_984):
+        res = _family_launch_result(tmp_path / subdir, _glm54_config(), "test/glm54-fitq2", cfg_keys,
+                                    cuda_total_bytes=cuda_total_bytes,
                                     extra_args=("--wip", "glm54-test", *extra))
         lines = res.stderr.splitlines()
         return (res, next((l for l in lines if "serve-glm54 --snapshot" in l), ""),
@@ -7504,13 +7505,29 @@ def test_dry_run_card_memory_sample_forwarding_host_label_and_planning_default(t
     assert "card memory: planning tables" in plain.stderr
     assert "card_memory_sample" not in json.loads(plain.stdout.splitlines()[-1]).get("report", {})
 
-    # With --card-memory-sample: mounts file ro, forwards host path label, omits --gpu-memory-cap when unset.
+    # With --card-memory-sample: mounts file ro, forwards host path label and selected card's
+    # physical CUDA total bytes (even when GPU_MEMORY_CAP is unset) so cross-card samples fail closed.
     sampled, serve, plan = run_dry("sampled", "--dry-run", "--card-memory-sample", str(sample))
     assert sampled.returncode == 0 and not serve, sampled.stderr
     assert f"{sample.resolve()}:/run/cuteafd-card-memory-sample:ro" in plan
     assert _kv_flag(plan, "--card-memory-sample") == "/run/cuteafd-card-memory-sample"
     assert _kv_flag(plan, "--card-memory-sample-label") == str(sample)
+    assert _kv_flag(plan, "--card-memory-sample-total-bytes") == "101970345984"
     assert "--gpu-memory-cap" not in plan
+
+    # Explicit GPU_MEMORY_CAP forwards both the logical cap and the selected physical card total.
+    capped, serve, plan = run_dry("capped", "--dry-run", "--card-memory-sample", str(sample),
+                                  cfg_keys=keys + "GPU_MEMORY_CAP=80GiB\n")
+    assert capped.returncode == 0 and not serve, capped.stderr
+    assert _kv_flag(plan, "--card-memory-sample-total-bytes") == "101970345984"
+    assert _kv_flag(plan, "--gpu-memory-cap") == str(80 << 30)
+
+    # 2-GPU dry-run forwards one physical CUDA total per selected card.
+    dual, serve, plan = run_dry("dual", "--dry-run", "--card-memory-sample", str(sample),
+                                cfg_keys="RTX_GPUS=2\nSPARK_COUNT=2\nVISION=off\n",
+                                cuda_total_bytes=101_973_491_712)
+    assert dual.returncode == 0 and not serve, dual.stderr
+    assert _kv_flag(plan, "--card-memory-sample-total-bytes") == "101973491712,101973491712"
 
     # Fail closed without --dry-run or when file does not exist.
     no_dry, _, _ = run_dry("no-dry", "--card-memory-sample", str(sample))

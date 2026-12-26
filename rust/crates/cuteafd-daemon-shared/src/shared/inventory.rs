@@ -116,9 +116,7 @@ impl RuntimeInventory {
         }
         let family = cuteafd_bench::context::get().family;
         for gpu in &gpus {
-            tracing::info!(device = gpu.device, family = family.as_deref(), total_bytes = gpu.total_bytes, free_bytes = gpu.free_bytes,
-                context_bytes = gpu.context_bytes, module_bytes = gpu.module_bytes, sms = gpu.sms, arch = %gpu.arch,
-                driver = %gpu.driver, phase = ?phase, stage = phase.description(), "runtime inventory");
+            log_runtime_inventory(family.as_deref(), phase, gpu);
         }
         Ok(Self { gpus })
     }
@@ -147,6 +145,18 @@ impl RuntimeInventory {
 /// inside each family's measured module window, before admission samples.
 pub fn preload_native_modules(library: &NativeLibrary) -> Result<()> {
     library.tp2_native_initialize()
+}
+
+fn log_runtime_inventory(family: Option<&str>, phase: InventoryPhase, gpu: &RuntimeSample) {
+    tracing::info!(device = gpu.device, family, total_bytes = gpu.total_bytes, free_bytes = gpu.free_bytes,
+        context_bytes = gpu.context_bytes, module_bytes = gpu.module_bytes, sms = gpu.sms, arch = %gpu.arch,
+        driver = %gpu.driver, phase = ?phase, stage = phase.description(), "runtime inventory");
+}
+
+fn log_pending_code(device: i32, program_family: &str, experts: &str, loaded_code_bytes: u64,
+    untracked_bytes: u64, basis: cuteafd_core::memory_layout::Basis, pending_bytes: u64) {
+    tracing::info!(device, family = program_family, experts, loaded_code_bytes, untracked_bytes,
+        basis = ?basis, pending_bytes, "loaded code reserved beside admission");
 }
 
 fn after_modules<T>(device: i32, load: &mut impl FnMut(i32) -> Result<()>,
@@ -204,6 +214,90 @@ mod phase_tests {
         assert_eq!(InventoryPhase::PostLoad.module_bytes(100, 60), 0);
         assert!(InventoryPhase::PreWeight.description().contains("before weights"));
         assert!(!InventoryPhase::PostLoad.description().contains("before weights"));
+    }
+
+    #[test]
+    fn emitted_inventory_and_pending_code_logs_round_trip_through_card_memory_parser() {
+        use cuteafd_loader_placement::placement::RuntimeSample;
+        use cuteafd_loader_plan::plan::card_memory::{
+            CardMemorySampleError, CardMemorySamples, SUPPORTED_FAMILIES, resolve_for_family,
+        };
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let capture = |ansi: bool, emit: &dyn Fn()| -> String {
+            let buf = Capture::default();
+            let writer_buf = buf.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(ansi)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(move || writer_buf.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, emit);
+            let bytes = buf.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        const TOTAL: u64 = 101_973_491_712;
+        const FREE: u64 = 101_292_703_744;
+        const PENDING: u64 = 71_303_168;
+        let pre = RuntimeSample {
+            device: 0, total_bytes: TOTAL, free_bytes: FREE, context_bytes: TOTAL - FREE,
+            module_bytes: 94_371_840, sms: 188, arch: "sm_120".into(), driver: "13.2".into(),
+        };
+        let post = RuntimeSample { free_bytes: 493_092_864, module_bytes: 0, ..pre.clone() };
+
+        for ansi in [false, true] {
+            for &family in SUPPORTED_FAMILIES {
+                let text = capture(ansi, &|| {
+                    super::log_runtime_inventory(Some(family), InventoryPhase::PreWeight, &pre);
+                    if family == "glm54" {
+                        super::log_pending_code(0, family, "fitq2", 117_440_512, TOTAL - FREE,
+                            cuteafd_core::memory_layout::Basis::Formula, PENDING);
+                    }
+                    super::log_runtime_inventory(Some(family), InventoryPhase::PostLoad, &post);
+                });
+                let parsed = CardMemorySamples::parse_log("captured.log", &text)
+                    .unwrap_or_else(|e| panic!("ansi={ansi} family={family} failed: {e}\n{text}"));
+                assert_eq!(parsed.family.as_deref(), Some(family), "ansi={ansi} log:\n{text}");
+                let resolved = resolve_for_family(&parsed, family, &[TOTAL]).unwrap();
+                assert_eq!(
+                    (resolved[0].device, resolved[0].physical_bytes, resolved[0].logical_bytes,
+                     resolved[0].free_bytes, resolved[0].pending_code_bytes, resolved[0].sms),
+                    (0, TOTAL, TOTAL, FREE, (family == "glm54").then_some(PENDING), Some(188)),
+                    "ansi={ansi} family={family}"
+                );
+                let other = if family == "glm54" { "ergo" } else { "glm54" };
+                assert!(matches!(resolve_for_family(&parsed, other, &[TOTAL]),
+                    Err(CardMemorySampleError::FamilyMismatch { .. })));
+            }
+        }
+
+        // Legacy PreWeight without family= plus pending_code from another family must be rejected for glm54.
+        let other_pending = capture(false, &|| {
+            super::log_runtime_inventory(None, InventoryPhase::PreWeight, &pre);
+            super::log_pending_code(0, "qwen4", "exl3", 117_440_512, TOTAL - FREE,
+                cuteafd_core::memory_layout::Basis::Formula, PENDING);
+        });
+        let parsed_other = CardMemorySamples::parse_log("qwen4.log", &other_pending).unwrap();
+        assert_eq!(parsed_other.family.as_deref(), Some("qwen4"));
+        assert!(matches!(resolve_for_family(&parsed_other, "glm54", &[TOTAL]),
+            Err(CardMemorySampleError::FamilyMismatch { .. })));
+
+        let no_family = capture(false, &|| {
+            super::log_runtime_inventory(None, InventoryPhase::PreWeight, &pre);
+        });
+        let parsed_none = CardMemorySamples::parse_log("legacy.log", &no_family).unwrap();
+        assert_eq!(parsed_none.family, None);
+        assert!(parsed_none.warning_line().ends_with("family not recorded"));
     }
 }
 
@@ -477,8 +571,7 @@ pub fn pending_code(library: &NativeLibrary, device: i32, rank: usize, split: bo
     let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(program_family, experts,
         split, rank as u8, context, Some(programs));
     let pending = code.pending(untracked, context.context_bytes);
-    tracing::info!(device, family = program_family, experts, loaded_code_bytes = code.bytes, untracked_bytes = untracked,
-        basis = ?code.basis, pending_bytes = pending, "loaded code reserved beside admission");
+    log_pending_code(device, program_family, experts, code.bytes, untracked, code.basis, pending);
     Ok(pending)
 }
 

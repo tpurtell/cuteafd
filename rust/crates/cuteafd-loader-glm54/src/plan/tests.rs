@@ -218,6 +218,15 @@ fn sample_from_earlier_start_reproduces_37012_boundary() {
         assert!(planned.memory_layout.as_ref().unwrap().notes.iter().all(|n| !n.contains("card memory:")));
         assert!(render(&planned).contains("card memory: planning tables"));
     }
+
+    // Cross-card check: raptor GPU 1 is 3 MiB smaller (101_970_345_984 vs 101_973_491_712), so
+    // GPU 0's log must be refused by name when planning for GPU 1.
+    const GPU1_TOTAL: u64 = 101_970_345_984;
+    assert!(sample.check_selected_totals(&[101_973_491_712]).is_ok());
+    let mismatch = sample.check_selected_totals(&[GPU1_TOTAL]).unwrap_err();
+    assert!(matches!(mismatch, cuteafd_loader_plan::plan::card_memory::CardMemorySampleError::CardTotalMismatch {
+        rank: 0, sampled: 101_973_491_712, selected: GPU1_TOTAL, ..
+    }), "{mismatch}");
 }
 
 /// Feeding the exact same pre-weight sample through the server's admission inputs and through

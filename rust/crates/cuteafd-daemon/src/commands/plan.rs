@@ -52,6 +52,10 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                     samples.origin, samples.gpus.len(), args.rtx),
             });
         }
+        if let Some(selected_totals) = &args.card_memory_sample_total_bytes {
+            samples.check_selected_totals(selected_totals)
+                .map_err(|error| PlanError::InvalidOption { option: "--card-memory-sample", reason: error.to_string() })?;
+        }
         let explicit_cap = args.memory.policy().gpu_cap;
         Some(samples.gpus.iter().map(|g| explicit_cap.map_or(g.total_bytes, |cap| cap.min(g.total_bytes))).collect::<Vec<_>>())
     } else { None };
@@ -6368,6 +6372,7 @@ mod tests {
             rtx: 2,
             card_memory_sample: None,
             card_memory_sample_label: None,
+            card_memory_sample_total_bytes: None,
             pool_tokens: None,
             mla_kv_cache: None,
             gqa_kv_cache: None,
@@ -10055,11 +10060,21 @@ mod tests {
             "cuteafd", "plan", "/not-read", "--layout", "--rtx", "1",
             "--card-memory-sample", mount_path.to_str().unwrap(),
             "--card-memory-sample-label", "/host/runs/coordinator.log",
+            "--card-memory-sample-total-bytes", "101973491712",
         ]).unwrap();
         let crate::cli::Commands::Plan(parsed) = cli.command else { panic!("plan") };
         let opts = options(&parsed).unwrap();
         let sample = opts.layout.unwrap().card_memory_samples.unwrap();
         assert_eq!(sample.origin, "/host/runs/coordinator.log");
+
+        // Mismatched selected card total (e.g., raptor GPU 0 vs GPU 1 3 MiB difference) fails closed by name.
+        let mut wrong_total = parsed.clone();
+        wrong_total.card_memory_sample_total_bytes = Some(vec![101_970_345_984]);
+        let err = options(&wrong_total).unwrap_err().to_string();
+        assert!(err.contains("/host/runs/coordinator.log")
+            && err.contains("101973491712")
+            && err.contains("101970345984")
+            && !err.contains("container-mount.log"), "{err}");
 
         // Error messages show the host label instead of the container mount path.
         let mut wrong_count = parsed.clone();
