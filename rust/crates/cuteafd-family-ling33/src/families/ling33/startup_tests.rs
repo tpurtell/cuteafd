@@ -5,9 +5,9 @@ use cuteafd_loader_placement::{placement::planner::Phase, plan::checkpoint::Core
 use rustix::fs::{setxattr, XattrFlags};
 
 #[derive(Parser)]
-struct Line {
+pub(super) struct Line {
     #[command(flatten)]
-    args: EngineArgs,
+    pub(super) args: EngineArgs,
 }
 
 /// A package with the official names and sizes but no data, and the programs of a build.
@@ -55,19 +55,22 @@ fn charged(planned: &Planned, part: &str) -> u64 {
     planned.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.contains(part)).map(|owner| owner.bytes).sum()
 }
 
-/// What is not built in takes no memory: the plan of a text server has no tower, no snapshots and no host cache for them.
+/// The tower is not built in and takes no memory. Snapshots are: the plan of a text server has two marks on every card for
+/// copies on their way, and main memory for the snapshots themselves.
 #[test]
-fn a_mounted_text_launch_is_planned_without_tower_and_snapshots() -> Result<()> {
+fn a_mounted_text_launch_is_planned_without_tower_and_with_snapshots() -> Result<()> {
     let fixture = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS])?;
     let planned = fixture.planned()?;
     assert!(planned.transfer.is_none() && planned.inputs.vision.is_none());
     let sizes = planned.sizes()?;
-    assert_eq!((sizes.slots, sizes.decode_rows, sizes.context, sizes.marks), (4, 64, 131072, 0));
+    assert_eq!((sizes.slots, sizes.decode_rows, sizes.context, sizes.marks), (4, 64, 131072, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize));
     assert_eq!((sizes.prefill.rows, sizes.prefill.waves), (planned.launch.shape.prefill_rows, planned.launch.shape.waves));
     assert_eq!(planned.pages()? as u64 * PAGE_ROWS as u64, planned.admitted.placement.pool_tokens);
     assert!(planned.pages()? * PAGE_ROWS >= sizes.context);
-    assert_eq!((charged(&planned, "ling33/vision"), charged(&planned, ".marks"), charged(&planned, "host.prefix.")), (0, 0, 0));
-    assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(0));
+    let marks = planned.inputs.states.iter().map(|states| Ok(states.marks_bytes()? as u64)).sum::<Result<u64>>()?;
+    assert_eq!((charged(&planned, "ling33/vision"), charged(&planned, ".marks")), (0, marks));
+    assert!(marks > 0 && sizes.host_bytes > 0 && charged(&planned, "host.prefix.") > 0);
+    assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(sizes.host_bytes));
     // Every routed layer is on a card or on the Sparks, and the mount is charged while loading.
     let (cards, sparks) = (planned.on_cards(), planned.on_sparks());
     assert_eq!(cards.len() + sparks.len(), 68);
@@ -154,5 +157,33 @@ fn a_launch_with_sparks_is_refused_by_name() -> Result<()> {
     let planned = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS])?.planned()?;
     let error = all_on_cards(planned.launch.bank.sparks).unwrap_err().to_string();
     assert!(error.contains("does not start 2 Sparks yet") && error.contains("#1398") && error.contains("RTX_EXPERT_LAYERS=all"), "{error}");
+    Ok(())
+}
+
+/// Sparks that would hold layers are refused, and a number of them that no layout has, without the library: the path of
+/// these launches names none. Peers of a launch with every layer on the cards hold nothing and stop nothing.
+#[test]
+fn what_needs_no_card_is_refused_before_the_library_is_loaded() -> Result<()> {
+    let refusal = |flags: &[&str]| Ok::<_, anyhow::Error>(format!("{:#}", with_runtime(&Fixture::new(testing::expert_code_2bpw, flags)?.args, |_| Ok(())).unwrap_err()));
+    let three = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441";
+    assert!(refusal(&["--peers", SPARKS])?.contains("does not start 2 Sparks"));
+    assert!(refusal(&["--peers", three])?.contains("not on 3"));
+    for peers in [SPARKS, three] {
+        let error = refusal(&["--rtx-expert-layers", "all", "--peers", peers])?;
+        assert!(error.contains("/n.so") && !error.contains("Sparks"), "{error}");
+    }
+    Ok(())
+}
+
+/// A cache of no entries is no cache: no marks on the cards, no slots for them, and no main memory for copies.
+#[test]
+fn a_launch_without_prefix_cache_is_planned_without_marks_and_host_memory() -> Result<()> {
+    let fixture = Fixture::new(testing::expert_code_2bpw, &["--rtx-expert-layers", "all", "--prefix-cache-entries", "0"])?;
+    let planned = fixture.planned()?;
+    let sizes = planned.sizes()?;
+    assert_eq!((sizes.marks, sizes.host_bytes, planned.inputs.mark_slots, planned.inputs.host_prefix.quota_bytes), (0, 0, 0, 0));
+    for states in &planned.inputs.states { assert_eq!(states.marks_bytes()?, 0); }
+    assert_eq!((charged(&planned, ".marks"), charged(&planned, "host.prefix."), charged(&planned, "prefix")), (0, 0, 0));
+    assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(0));
     Ok(())
 }

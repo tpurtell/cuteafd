@@ -130,18 +130,20 @@ impl EngineArgs {
         let placed = executor_modes::LING33.check_attention(requested, gpus, gpus == 2)?;
         ensure!(gpus == 1 || placed == executor_modes::LING33.attention, "Ling-3.3 on two cards gives each MLA layer to one of them \
             (ATTENTION_PLACEMENT=layers); it has no programs for {placed}");
-        routed::check_sparks(self.peers.len())?;
         ensure!(!self.decode_graphs, "--decode-graphs: Ling-3.3-flash has no decode graphs yet (#1399); leave it out or set DECODE_GRAPHS=off");
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "Ling-3.3 keeps its embedding on the first card; use --embedding-placement gpu");
-        // Nothing drafts, encodes images or keeps snapshots yet, so the plan must not hold room for any of it.
+        // Nothing drafts or encodes images yet, so the plan must not hold room for either.
         ensure!(self.draft.is_none(), "--draft: serve-ling33 runs without a drafter until Ling-3.3-flash-dspark is built in; leave it out");
         ensure!(matches!(self.media.vision, MediaMode::Auto | MediaMode::Off),
             "--vision: serve-ling33 serves text until its vision tower is built in; set it to off or auto");
         if self.media.vision == MediaMode::Auto {
             tracing::info!("Ling-3.3's vision tower is not wired into this server yet (#1401): VISION=auto serves text only, and requests with images are refused");
         }
-        (self.media.vision, self.prefix) = (MediaMode::Off, prefix::resolve(&self.prefix)?);
+        // The plan and the cache count with the same number of snapshots.
+        prefix::check_partial(&self.prefix)?;
+        self.prefix.resolve_entries(self.max_sequences);
+        self.media.vision = MediaMode::Off;
         self.resolved_decode_rows()?;
         Ok(())
     }
@@ -203,8 +205,8 @@ mod tests {
         // `auto` leaves INT8 or 16 bits to the resolver that every FITQ family shares.
         assert_eq!((args.exl3_decode, args.exl3_prefill), (fitq_decode::Request::AUTO, "auto".parse().map_err(anyhow::Error::msg)?));
         assert!(!args.decode_graphs && args.expert_usage && args.prefill_span_rows.is_none());
-        // What is not built in yet takes no memory in the plan.
-        assert_eq!((args.media.vision, args.prefix.prefix_cache_entries), (MediaMode::Off, 0));
+        // The tower is not built in yet and takes no memory in the plan. The cache keeps the snapshots of 16 requests.
+        assert_eq!((args.media.vision, args.prefix.prefix_cache_entries), (MediaMode::Off, cuteafd_core::concurrency::prefix_entries(16) as usize));
         Ok(())
     }
 
@@ -224,7 +226,7 @@ mod tests {
             (&["--draft", "/d"][..], "--draft"),
             (&["--vision", "rtx"], "--vision"),
             (&["--vision", "spark:0"], "--vision"),
-            (&["--prefix-cache-entries", "8"], "--prefix-cache-entries 8"),
+            (&["--prefix-partial", "on"], "--prefix-partial on: a Ling-3.3-flash request can only go on where a snapshot has its recurrent states"),
             (&["--max-sequences", "65"], "requested concurrency 65"),
             (&["--max-sequences", "0"], "requested concurrency 0"),
             (&["--max-sequences", "64", "--decode-rows", "129"], "cover up to 128 rows"),
@@ -233,7 +235,6 @@ mod tests {
             (&["--split-device", "0"], "--split-device"),
             (&["--split-device", "1", "--attention-placement", "context"], "cannot run attention placement context"),
             (&["--attention-placement", "layers"], "requires two coordinator GPUs"),
-            (&["--peers", "192.0.2.1:1,192.0.2.2:1,192.0.2.3:1"], "not on 3"),
             (&["--embedding-placement", "host"], "--embedding-placement gpu"),
             (&["--decode-graphs", "true"], "no decode graphs yet (#1399)"),
         ] {

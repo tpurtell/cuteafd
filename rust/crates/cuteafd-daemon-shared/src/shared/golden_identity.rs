@@ -453,7 +453,9 @@ pub fn reuse<R: Runner>(runner: &mut R, cases: &Cases, slot: usize, report: &mut
 }
 
 /// The first `rows` rows of every prompt (17 fewer for each next one) alone, then all of them packed into one unit.
-pub fn packed<R: Packed>(runner: &mut R, cases: &Cases, rows: usize, report: &mut Report) -> Result<()> {
+/// `gated`: whether a pack must give the bits of its prompts alone. A launch whose prefill programs round by the size of
+/// a unit only reports the difference, with both sizes.
+pub fn packed<R: Packed>(runner: &mut R, cases: &Cases, rows: usize, gated: bool, report: &mut Report) -> Result<()> {
     let count = cases.prompts.len();
     ensure!(count > 1 && rows > 17 * (count - 1), "{count} prompts of up to {rows} rows are no pack");
     let head = |i: usize| cases.prompts[i].get(..rows - 17 * i).with_context(|| format!("prompt {i} has fewer than {rows} tokens"));
@@ -469,11 +471,13 @@ pub fn packed<R: Packed>(runner: &mut R, cases: &Cases, rows: usize, report: &mu
     let mut inputs = Vec::with_capacity(count);
     for (i, s) in sequences.iter_mut().enumerate() { inputs.push((s, head(i)?)); }
     let logits = runner.prefill_packed(&mut inputs)?;
+    let unit = (0..count).map(|i| rows - 17 * i).sum::<usize>();
     ensure!(logits.len() == count, "a pack of {count} prompts returned {} logits rows", logits.len());
     for (i, (s, row)) in sequences.into_iter().zip(logits).enumerate() {
         let run = Outcome { rows: vec![row], state: runner.state(&s)? };
         runner.close(s)?;
-        report.push(cases.name(format!("prompt {i} packed with {} others equals it alone", count - 1)), true, differences(&run, &alone[i]));
+        let sizes = if gated { String::new() } else { format!(" ({} rows alone, {unit} in the pack)", rows - 17 * i) };
+        report.push(cases.name(format!("prompt {i} packed with {} others equals it alone{sizes}", count - 1)), gated, differences(&run, &alone[i]));
     }
     Ok(())
 }

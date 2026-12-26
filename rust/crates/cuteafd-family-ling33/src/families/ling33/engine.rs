@@ -4,7 +4,7 @@ use super::{
     memory::{self, offset, place, Arena, Extent, Space, UPLOADED},
     owners::Owner,
     pools::{IndexTable, UNIT_PAGES},
-    programs::{Bound, Commit, CommitGrid, Rank, Route},
+    programs::{check_plan, Bound, Commit, CommitGrid, Rank, Route},
     projections::{matrix_shape, Live, Projections},
     tables::{self, Kept, Layout, Span, StepTables},
     weights::Weights,
@@ -106,9 +106,10 @@ impl<'a> Cache<'a> {
 /// What one GPU keeps of every sequence between steps, and of a step whose rows may still be rejected.
 pub struct States<'a> {
     pub layout: StateLayout,
-    recurrent: Allocation<'a>,
-    conv: Allocation<'a>,
-    tails: Allocation<'a>,
+    /// These three are what a sequence goes on from, shared with the prefix cache.
+    recurrent: Rc<Allocation<'a>>,
+    conv: Rc<Allocation<'a>>,
+    tails: Rc<Allocation<'a>>,
     replay: Allocation<'a>,
     index_replay: Allocation<'a>,
 }
@@ -116,8 +117,9 @@ pub struct States<'a> {
 impl<'a> States<'a> {
     fn new(device: Device<'a>, layout: StateLayout) -> Result<Self> {
         let owner = |bytes: usize, name| Allocation::new(device, bytes.max(16), Tag::kv(name));
-        Ok(Self { recurrent: owner(layout.kda_state_bytes()?, "ling33/kda-state")?, conv: owner(layout.kda_conv_bytes()?, "ling33/kda-conv")?,
-            tails: owner(layout.tails_bytes()?, "ling33/open-blocks")?, replay: owner(layout.kda_replay_bytes()?, "ling33/kda-replay")?,
+        let shared = |bytes: usize, name| owner(bytes, name).map(Rc::new);
+        Ok(Self { recurrent: shared(layout.kda_state_bytes()?, "ling33/kda-state")?, conv: shared(layout.kda_conv_bytes()?, "ling33/kda-conv")?,
+            tails: shared(layout.tails_bytes()?, "ling33/open-blocks")?, replay: owner(layout.kda_replay_bytes()?, "ling33/kda-replay")?,
             index_replay: owner(layout.index_replay_bytes()?, "ling33/index-replay")?, layout })
     }
 
@@ -136,14 +138,19 @@ impl<'a> States<'a> {
         Self::part(&self.tails, self.layout.tail(local, 0).start..self.layout.tail(local, slots - 1).end)
     }
 
-    /// The recurrent and the convolution state of one sequence in every KDA layer.
+    /// All that one sequence goes on from: its recurrent and its convolution state in every KDA layer, and its open block
+    /// in every MLA layer of this GPU.
     fn slot(&self, slot: usize) -> Result<Vec<Buffer>> {
-        (0..self.layout.kda.layers).flat_map(|layer| [Self::part(&self.recurrent, self.layout.slot(layer, slot)),
-            Self::part(&self.conv, self.layout.conv_slot(layer, slot))]).collect()
+        let states = (0..self.layout.kda.layers).flat_map(|layer| [Self::part(&self.recurrent, self.layout.slot(layer, slot)),
+            Self::part(&self.conv, self.layout.conv_slot(layer, slot))]);
+        states.chain((0..self.layout.mla_layers).map(|local| Self::part(&self.tails, self.layout.tail(local, slot)))).collect()
     }
 
+    /// Recurrent states, convolution tails and open blocks of all sequences, as [`StateLayout`] places them.
+    pub fn saved(&self) -> [Rc<Allocation<'a>>; 3] { [self.recurrent.clone(), self.conv.clone(), self.tails.clone()] }
+
     fn owners(&self, gpu: usize) -> Vec<Owner> {
-        [("kda.state", &self.recurrent), ("kda.conv", &self.conv), ("csa.tails", &self.tails), ("kda.replay", &self.replay),
+        [("kda.state", &*self.recurrent), ("kda.conv", &*self.conv), ("csa.tails", &*self.tails), ("kda.replay", &self.replay),
             ("csa.replay", &self.index_replay)].map(|(name, owner)| Owner::device(format!("ling33.r{gpu}.{name}"), owner.raw_buffer())).into()
     }
 }
@@ -200,6 +207,9 @@ pub struct Engine<'a> {
     decode_route: Route,
     /// Two GPUs: what they send each other.
     pub halves: Option<PeerExchange<'a>>,
+    /// For every slot the rows that its states, convolution tails and open blocks have taken in. A snapshot of a sequence is
+    /// right only where its length is this number.
+    state_rows: Rc<[Cell<usize>]>,
     pub gpus: Vec<Gpu<'a>>,
 }
 
@@ -236,7 +246,7 @@ pub struct Part<'a, 'p> {
     pub states: StateLayout,
 }
 
-fn state_dtype(state: KdaState) -> StateDtype {
+pub(super) fn state_dtype(state: KdaState) -> StateDtype {
     match state { KdaState::F32 => StateDtype::Float32, KdaState::Bf16 => StateDtype::BFloat16 }
 }
 
@@ -266,6 +276,7 @@ impl<'a> Engine<'a> {
         let list = Schedule::new(&cfg, gpus, taps);
         let rows = plan.decode_rows.max(plan.prefill_rows);
         let cache = &parts[0].cache;
+        let state_rows = (0..parts[0].states.slots).map(|_| Cell::new(0)).collect();
         ensure!(parts.iter().all(|part| (part.cache.history_pages, part.cache.index_history_pages) == (cache.history_pages, cache.index_history_pages)),
             "Ling-3.3's GPUs have different numbers of pages");
         // A unit of the prefix cache is four record pages and the index page with its number.
@@ -283,7 +294,7 @@ impl<'a> Engine<'a> {
             PeerExchange::new_abortable(library, [gpus[0].rank_device(), gpus[1].rank_device()], 2, rows * cfg.hidden * 2,
                 plan.decode_rows * cfg.hidden * 2)
         }).transpose()?;
-        Ok(Self { cfg, list, layout, prefill_rows: plan.prefill_rows, decode_route, halves, gpus })
+        Ok(Self { cfg, list, layout, prefill_rows: plan.prefill_rows, decode_route, halves, state_rows, gpus })
     }
 
     /// Everything allocated for it.
@@ -316,6 +327,9 @@ impl<'a> Engine<'a> {
 
     /// The table of index pages that fits this engine's caches.
     pub fn index_table(&self) -> Result<IndexTable> { IndexTable::new(self.layout.units(), self.layout.index_pages + 1) }
+
+    /// The engine's count of the rows in every slot's states, shared with the prefix cache, which sets it with a restore.
+    pub fn state_rows(&self) -> Rc<[Cell<usize>]> { self.state_rows.clone() }
 
     /// Prefill units that may be in flight.
     pub fn waves(&self) -> usize { self.lead().waves.len() - 1 }
@@ -356,16 +370,18 @@ impl<'a> Engine<'a> {
         ensure!((1..=self.layout.decode_rows).contains(&live), "Ling-3.3 decode step of {live} rows, planned for {}", self.layout.decode_rows);
         let bucket = self.bucket(live);
         self.count_rows(live, bucket)?;
-        self.begin(pool, Frame { wave: 0, route: self.decode_route, tables: StepTables::decode(&self.layout, spans, bucket, spec)? })
+        // Rows that may be rejected change no state before `commit`.
+        self.begin(pool, Frame { wave: 0, route: self.decode_route, tables: StepTables::decode(&self.layout, spans, bucket, spec)? }, spans, !spec)
     }
 
     /// Uploads the tables of the prefill unit in flight slot `slot`.
     pub fn begin_prefill(&self, slot: usize, pool: &IndexTable, spans: &[Span<'_>]) -> Result<Frame> {
         ensure!(spans.iter().map(|span| span.rows).sum::<usize>() <= self.prefill_rows, "Ling-3.3 prefill unit of more than {} rows", self.prefill_rows);
-        self.begin(pool, Frame { wave: 1 + slot, route: Route::Prefill, tables: StepTables::prefill(&self.layout, spans)? })
+        self.begin(pool, Frame { wave: 1 + slot, route: Route::Prefill, tables: StepTables::prefill(&self.layout, spans)? }, spans, true)
     }
 
-    fn begin(&self, pool: &IndexTable, frame: Frame) -> Result<Frame> {
+    /// `last`: the rows of `spans` are final, and the states have them once the step has run.
+    fn begin(&self, pool: &IndexTable, frame: Frame, spans: &[Span<'_>], last: bool) -> Result<Frame> {
         let tables = &frame.tables;
         ensure!(tables.sequences.len() <= self.lead().states.layout.slots, "Ling-3.3 step of {} sequences", tables.sequences.len());
         for gpu in &self.gpus {
@@ -387,6 +403,10 @@ impl<'a> Engine<'a> {
             for &slot in &tables.fresh { gpu.zero(&gpu.states.slot(slot)?)?; }
         }
         pool.uploaded();
+        for &slot in &tables.fresh { self.state_rows[slot].set(0); }
+        if last {
+            for span in spans { self.state_rows[span.slot].set(self.state_rows[span.slot].get() + span.rows); }
+        }
         Ok(frame)
     }
 
@@ -407,6 +427,9 @@ impl<'a> Engine<'a> {
             // SAFETY: the states of this GPU for `grid`, which live until `Drop` has drained the stream; the step is queued.
             gpu.stream.device.run(|| unsafe { gpu.commit.launch(pointers, grid, gpu.stream.raw) })
                 .with_context(|| format!("Ling-3.3 commit on GPU {}", gpu.rank.gpu))?;
+        }
+        for (seq, rows) in kept.iter().filter_map(|seq| Some((seq, seq.kept?))) {
+            self.state_rows[seq.slot].set(self.state_rows[seq.slot].get() + rows);
         }
         Ok(())
     }
@@ -523,12 +546,14 @@ impl<'a> Engine<'a> {
     fn send_rows(&self, n: usize, from: usize, wave: usize, buf: Buf, bytes: usize) -> Result<()> {
         let halves = self.halves.as_ref().context("Ling-3.3 exchanges nothing on one GPU")?;
         if n == from {
+            // A copy is ordered on the sender's stream only: the other GPU says when it has done with the rows that are there.
+            halves.wait(n, DIRECT)?;
             let to = self.buffer(1 - from, wave, buf)?;
-            halves.push_to(from, DIRECT, self.buffer(from, wave, buf)?.ptr, view(to, 0, bytes)?.ptr, bytes)?;
+            halves.push_to(from, DIRECT, self.buffer(from, wave, buf)?.ptr, view(to, 0, bytes)?.ptr, bytes)
         } else {
             halves.signal(n, DIRECT)?;
+            halves.wait(n, DIRECT)
         }
-        halves.wait(n, DIRECT)
     }
 
     /// The whole buffer behind an operand on GPU `n`.
@@ -557,11 +582,8 @@ impl<'a> Gpu<'a> {
         let bind = |route| device.run(|| Bound::new(programs, cfg, list, route, rank, quantize));
         let (decode, prefill) = (bind(decode_route)?, bind(Route::Prefill)?);
         let commit = device.run(|| Commit::bind(programs, decode_route, rank))?;
-        let scratch = decode.scratch_bytes().max(prefill.scratch_bytes()) as usize;
-        ensure!(scratch <= plan.programs.scratch, "Ling-3.3's programs take {scratch} bytes of scratch, the plan has {}", plan.programs.scratch);
-        let replay = states.kda.replay_layer_bytes(states.decode_capacity)?;
-        ensure!(decode.kda_replay_bytes()? == replay && commit.replay_bytes == replay && commit.replay_rows == states.decode_capacity,
-            "Ling-3.3's programs replay {} bytes a KDA layer, the plan has {replay}", commit.replay_bytes);
+        let scratch = check_plan(&decode, &prefill, &commit, plan.programs.scratch, states.kda.replay_layer_bytes(states.decode_capacity)?,
+            states.decode_capacity)?;
         ensure!(cfg.mla_layers().len() * CSA_TAIL_BYTES > 0 && cuteafd_ffi::ling33::TAIL_BYTES == CSA_TAIL_BYTES,
             "Ling-3.3's open blocks have {CSA_TAIL_BYTES} bytes in the plan");
         let extent = Extent { decode_rows: plan.decode_rows, prefill_rows: plan.prefill_rows, logit_rows: plan.logit_rows,

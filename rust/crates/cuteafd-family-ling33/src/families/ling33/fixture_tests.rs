@@ -11,7 +11,7 @@ use crate::families::ling33::{
     layers::{Buf, Kernel, Op, Schedule, Shape, Table, Value as Field},
     memory::row_bytes,
     pools::UNIT_PAGES,
-    prefix::{tests::served, Recompute},
+    prefix::{tests::on_the_cards, Keep, Kept},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
     weights::{mount_host_bytes, tests::{config, mounted, package_of, plan as dense_plan, Planned, BPW2, BPW4}, Weights},
 };
@@ -39,6 +39,8 @@ const CONTEXT: usize = 4096;
 /// Record pages.
 const PAGES: usize = 128;
 const SCRATCH: usize = 1 << 20;
+/// Prefix marks that the states are laid out for.
+pub(in crate::families::ling33) const MARKS: usize = 3;
 const RANK: Rank = rank(1, 0);
 
 const fn rank(gpus: usize, gpu: usize) -> Rank { Rank { gpus, gpu, kv: MlaKvLayout::Fp8, state: StateDtype::Float32 } }
@@ -89,7 +91,7 @@ fn empty_plan() -> planner::ResolvedPlan {
 
 /// The step's programs of the small model, as the fixture registers them: the operands and scalars of the launch list, and what
 /// the export of the official model attests for each kind of program. `replay`: bytes of a KDA layer's replay rows.
-fn step_programs(cfg: &Ling33Config, rank: Rank, replay: usize) -> Result<Vec<Value>> {
+pub(in crate::families::ling33) fn step_programs(cfg: &Ling33Config, rank: Rank, replay: usize) -> Result<Vec<Value>> {
     let official = Ling33Config::from_hf(&official_config())?;
     let receipts: Value = serde_json::from_str(include_str!("programs/receipts.json"))?;
     let receipts = receipts["programs"].as_array().context("receipts")?;
@@ -150,7 +152,7 @@ pub(in crate::families::ling33) struct Rig<'a> {
     library: &'a NativeLibrary,
     /// The registered programs, by the number a recorded launch has.
     registered: Vec<String>,
-    pub backend: Backend<'a, TextOnly, Recompute>,
+    pub backend: Backend<'a, TextOnly, Keep>,
     /// The record pages, which the prefix cache hands out in a server.
     pub pages: RefPagePool,
     /// What a mount puts into the weight arena of each GPU.
@@ -174,7 +176,7 @@ pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOn
     let cfg = package.cfg.clone();
     let shapes = (0..gpus).map(|gpu| StepShape { gpus, gpu, decode_rows: DECODE, prefill_rows: UNIT, waves, context: CONTEXT, sequences: SLOTS })
         .collect::<Vec<_>>();
-    let states = (0..gpus).map(|gpu| StateLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, KdaState::F32, SLOTS, 0, DECODE)).collect::<Result<Vec<_>>>()?;
+    let states = (0..gpus).map(|gpu| StateLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, KdaState::F32, SLOTS, MARKS, DECODE)).collect::<Result<Vec<_>>>()?;
     let mut manifest = dense_programs_of(&cfg, true);
     let entries = manifest["programs"].as_array_mut().context("programs")?;
     for entry in entries.iter_mut() {
@@ -227,9 +229,9 @@ impl<'a> Rig<'a> {
         let engine_gpus = engine.gpus.len();
         let table = engine.index_table()?;
         let sizes = Sizes { slots: SLOTS, decode_rows: DECODE, context: CONTEXT, prefill: prefill::Limits { rows: UNIT, waves, logit_rows: DECODE },
-            marks: 0 };
+            marks: MARKS, host_bytes: 0 };
         let media = TextOnly { vocab: engine.cfg.vocab as u32, hidden: engine.cfg.hidden };
-        let backend = Backend::new(engine, host, table, media, Recompute, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
+        let backend = Backend::new(engine, host, table, media, Keep, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
         let registered = entries.iter().map(|entry| entry["name"].as_str().map(str::to_owned).context("a program without a name")).collect::<Result<_>>()?;
         Ok(Self { fixture, library, registered, backend, pages: RefPagePool::new(PAGES / UNIT_PAGES, UNIT_ROWS), mounted: Vec::new() })
     }
@@ -321,8 +323,37 @@ impl<'a> Rig<'a> {
             pool_lengths: self.table(wave, Buf::PoolLengths, rows)? })
     }
 
-    pub fn prefill(&self, request: &mut Placement, tokens: &[u32]) -> Result<()> {
-        self.backend.prefill(&mut [(request, tokens)], 1, Vec::new(), &self.pages)
+    pub fn prefill(&self, request: &mut Placement, tokens: &[u32]) -> Result<()> { self.prefill_in(&self.pages, request, tokens) }
+
+    /// A family that keeps snapshots over this engine and its cache, as a plan with `marks` marks on the cards and
+    /// `host_bytes` of main memory opens them.
+    pub fn snapshots(&self, args: &PrefixArgs, marks: usize, host_bytes: u64) -> Result<(Kept<'a>, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)> {
+        Keep.open(&self.backend.engine, self.backend.table.clone(), &Sizes { marks, host_bytes, ..self.backend.sizes }, args, SLOTS)
+    }
+
+    /// As [`Self::prefill`], in units of a prefix cache.
+    pub fn prefill_in(&self, pool: &RefPagePool, request: &mut Placement, tokens: &[u32]) -> Result<()> {
+        self.backend.prefill(&mut [(request, tokens)], 1, Vec::new(), pool)
+    }
+
+    /// One step over the next rows of every request, in units of a prefix cache.
+    pub fn step_in(&self, pool: &RefPagePool, requests: &[(&mut Placement, &[u32])], spec: bool) -> Result<DeviceLogits> {
+        self.backend.step(requests, pool, spec, false)
+    }
+
+    /// Tells the backend what became of the last step: of each request its rows there, how many of them it keeps, and
+    /// whether it ends.
+    pub fn accept_all(&self, requests: &mut [(&mut Placement, &[u32], Option<usize>, bool)], spec: bool) -> Result<()> {
+        use scheduler::Backend as _;
+        let mut drafts = requests.iter().map(|_| DraftState::default()).collect::<Vec<_>>();
+        let (mut verified, mut first_row) = (Vec::new(), 0);
+        for ((request, rows, kept, finished), seq) in requests.iter_mut().zip(&mut drafts) {
+            let start = request.len;
+            verified.push(Verified { placement: &mut **request, seq, start, history: (), rows, first_row, kept: kept.map(|rows| (rows, 0)),
+                finished: *finished, neural: false });
+            first_row += rows.len();
+        }
+        self.backend.accept(&mut verified, spec)
     }
 
     /// A step over the next rows of `request`, which a drafter proposed if `spec`.
@@ -637,20 +668,18 @@ fn units_are_bound_and_rows_past_them_are_refused() -> Result<()> {
     })
 }
 
-/// A deployment without snapshots opens a cache over the engine's record pages that keeps nothing.
+/// The backend opens the cache over the engine's units, and what the cache has on the cards is among its owners from then on.
 #[test]
-fn the_engine_opens_a_cache_that_keeps_nothing() -> Result<()> {
-    on_fixture(1, |mut rig| {
+fn the_backend_opens_the_cache_and_owns_its_marks() -> Result<()> {
+    on_fixture(1, |rig| {
         use scheduler::Backend as _;
-        let (family, cache) = rig.backend.prefix_cache(&served(), SLOTS)?;
-        let layout = &rig.backend.engine.gpus[0].cache.layout;
-        assert_eq!((cache.enabled(), cache.pool().capacity(), cache.pool().page_rows()), (false, PAGES / UNIT_PAGES, UNIT_ROWS));
-        assert_eq!(family.layout().page_bytes, UNIT_PAGES * layout.page_stride() + layout.index_page_stride());
         assert!(rig.backend.owners()?.iter().all(|owner| !owner.id.contains("mark")));
-        let asked = PrefixArgs { prefix_cache_entries: 4, ..served() };
-        assert!(rig.backend.prefix_cache(&asked, SLOTS).err().is_some_and(|error| error.to_string().contains("keeps no prefix snapshots yet")));
-        rig.backend.sizes.marks = 2;
-        assert!(rig.backend.prefix_cache(&served(), SLOTS).err().is_some_and(|error| error.to_string().contains("its plan has 2 on the cards")));
+        let (family, cache) = rig.backend.prefix_cache(&on_the_cards(8), SLOTS)?;
+        let layout = &rig.backend.engine.gpus[0].cache.layout;
+        assert_eq!((cache.enabled(), cache.pool().capacity(), cache.pool().page_rows(), cache.arena().slots()), (true, PAGES / UNIT_PAGES, UNIT_ROWS, MARKS));
+        assert_eq!(family.layout().page_bytes, UNIT_PAGES * layout.page_stride() + layout.index_page_stride());
+        let marks = rig.backend.owners()?.into_iter().filter(|owner| owner.id == "ling33.r0.marks").collect::<Vec<_>>();
+        assert_eq!(marks.iter().map(|owner| owner.bytes as usize).collect::<Vec<_>>(), [rig.backend.engine.gpus[0].states.layout.marks_bytes()?]);
         Ok(())
     })
 }

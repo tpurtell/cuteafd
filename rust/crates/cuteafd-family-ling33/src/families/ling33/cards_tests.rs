@@ -2,6 +2,8 @@
 //! two exchange. The first real start is this deployment.
 use super::*;
 use crate::families::ling33::layers::Join;
+use crate::shared::peer_split::order::{self, Step, MAIN_STREAM};
+use std::collections::VecDeque;
 
 const TWO: Setup = Setup { gpus: 2, waves: 1, plan: |_, planned| planned };
 
@@ -137,4 +139,121 @@ fn the_engine_refuses_a_plan_with_other_buffers() {
     };
     let error = on_cards(Setup { gpus: 2, waves: 1, plan: swapped }, |_| Ok(())).expect_err("the MLP's gate as the KDA layer's").to_string();
     assert!(error.contains("ling33.step.1: gate has ") || error.contains("ling33.step.1: kda_gate has "), "{error}");
+}
+
+/// What the fixture took since [`Recorded::start`], by GPU in the order it was queued: a launch reads each of its operands,
+/// a copy writes the other GPU's rows. That a launch may write its operand changes nothing against the other GPU's copy.
+#[derive(Default)]
+struct Recorded {
+    queued: [Vec<Step>; 2],
+    pushes: order::Schedule,
+    events: usize,
+}
+
+impl Recorded {
+    fn start(&mut self, rig: &Rig<'_>) -> Result<()> {
+        let (fixture, library) = rig.fixture();
+        rig.backend.engine.drain()?;
+        fixture.forget_peer_operations(library)?;
+        rig.record()?;
+        self.events = fixture.events()?.len();
+        Ok(())
+    }
+
+    fn take(&mut self, rig: &Rig<'_>) -> Result<()> {
+        let (fixture, library) = rig.fixture();
+        let launched = rig.all_launched()?;
+        // The fixture keeps no more of them.
+        assert!(launched.len() < 2048);
+        let (mut launched, mut exchanged) = (launched.into_iter(), fixture.peer_operations(library)?.into_iter());
+        let gpus = &rig.backend.engine.gpus;
+        for event in fixture.events()?[self.events..].chars() {
+            if event == 'k' {
+                let launch = launched.next().context("an event without its launch")?;
+                self.queued[launch.gpu].extend(launch.pointers.iter().filter(|&&pointer| pointer != 0).map(|&pointer|
+                    Step::Read { gpu: launch.gpu, stream: MAIN_STREAM, plane: pointer..pointer + 1, what: launch.name.clone() }));
+            } else if matches!(event, 'p' | 'w' | 'c') {
+                let op = exchanged.next().context("an event without its operation")?;
+                let gpu = gpus.iter().position(|gpu| gpu.stream.raw as usize == op.stream).context("a stream of no GPU")?;
+                let steps = &mut self.queued[gpu];
+                if op.bytes > 0 {
+                    steps.push(Step::Read { gpu, stream: MAIN_STREAM, plane: op.src..op.src + op.bytes, what: "a copy".into() });
+                    steps.push(Step::Write { gpu, stream: MAIN_STREAM, plane: op.dst..op.dst + op.bytes, what: format!("a copy from GPU {gpu}") });
+                }
+                match event {
+                    'p' => {
+                        steps.push(Step::Signal { gpu, stream: MAIN_STREAM, flag: op.flag });
+                        self.pushes.push(gpu, "ling33", op.flag, "push");
+                    }
+                    'w' => {
+                        steps.push(Step::Wait { gpu, stream: MAIN_STREAM, flag: op.flag });
+                        self.pushes.wait(gpu, "ling33", op.flag, "wait");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(launched.next().is_none() && exchanged.next().is_none(), "the events are not those of the launches and copies");
+        Ok(())
+    }
+
+    /// The steps in an order in which they can run. GPU `ahead` goes on for as long as it can; the other one is late, and
+    /// takes a step only when the first has to wait for it.
+    fn run(&self, ahead: usize) -> Result<Vec<Step>> {
+        let mut queued = self.queued.clone().map(VecDeque::from);
+        let mut signals = BTreeMap::<usize, usize>::new();
+        let mut out = Vec::new();
+        loop {
+            let ready = |gpu: usize| match queued[gpu].front() {
+                Some(Step::Wait { flag, .. }) => signals.get(flag).is_some_and(|&open| open > 0),
+                step => step.is_some(),
+            };
+            let Some(gpu) = [ahead, 1 - ahead].into_iter().find(|&gpu| ready(gpu)) else { break };
+            let step = queued[gpu].pop_front().expect("ready");
+            match step {
+                Step::Signal { flag, .. } => *signals.entry(flag).or_default() += 1,
+                Step::Wait { flag, .. } => *signals.get_mut(&flag).expect("ready") -= 1,
+                _ => {}
+            }
+            out.push(step);
+        }
+        ensure!(queued.iter().all(VecDeque::is_empty), "the GPUs wait for each other at {:?} and {:?}", queued[0].front(), queued[1].front());
+        Ok(out)
+    }
+}
+
+/// No copy lands on rows that the other GPU still reads or writes, however late that one is: over a prompt of three units with
+/// two in flight, of which the third takes the buffers of the first, and over two decode steps in the same ones.
+#[test]
+fn a_copy_waits_for_the_other_gpu_to_be_done_with_its_rows() -> Result<()> {
+    on_cards(Setup { waves: 2, ..TWO }, |mut rig| {
+        let (fixture, library) = rig.fixture();
+        fixture.trace_program_launches(library)?;
+        let mut request = rig.request(0, 700)?;
+        let mut recorded = Recorded::default();
+        recorded.start(&rig)?;
+        rig.prefill(&mut request, &text(600))?;
+        recorded.take(&rig)?;
+        recorded.start(&rig)?;
+        rig.step(&mut request, &[5], false)?;
+        rig.accept(&mut request, 600, &[5], Some(1), false, false)?;
+        rig.step(&mut request, &[6], false)?;
+        recorded.take(&rig)?;
+
+        assert_eq!(order::check(&recorded.pushes), Ok(()));
+        for ahead in 0..2 {
+            let steps = recorded.run(ahead)?;
+            // Every unit and step hands over the output of an MLA layer in both directions, and the model sees who reads it.
+            for gpu in 0..2 {
+                for wave in 0..3 {
+                    let delta = rig.address_on(gpu, wave, Buf::Delta)?;
+                    let written = steps.iter().filter(|step| matches!(step, Step::Write { gpu: by, plane, .. } if *by != gpu && plane.start == delta)).count();
+                    assert_eq!(written, [2, 2, 1][wave], "GPU {gpu}, wave {wave}");
+                    assert!(steps.iter().any(|step| matches!(step, Step::Read { gpu: by, plane, .. } if *by == gpu && plane.start == delta)));
+                }
+            }
+            order::check_reuse(&steps).map_err(|error| anyhow::anyhow!("with GPU {ahead} ahead: {error}"))?;
+        }
+        Ok(())
+    })
 }
