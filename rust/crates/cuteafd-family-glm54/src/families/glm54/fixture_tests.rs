@@ -29,7 +29,7 @@ use crate::shared::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{memory_layout::MemoryKind, spark_reply::SparkReplyFormats, KV_BMS_WRITER_POINTERS, MlaBmsNames, MlaBmsProgram, MlaKvLayout, MlaSealOwner, SparkReplyFormat};
-use cuteafd_ffi::{expert_usage::UsageStorage, programs::{Programs, Scalar}, native_library_lifetime_fixture::{Fixture, RecordedProgramLaunch}, CuteafdDeviceBuffer as Buffer, NativeLibrary};
+use cuteafd_ffi::{expert_usage::UsageStorage, programs::{Programs, Scalar}, native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer as Buffer, NativeLibrary};
 use cuteafd_api::openai::probe::{Probe, ProbeSpec};
 use cuteafd_engine::prefix::{MarkSlot, PrefixFamily, RefPagePool};
 use cuteafd_loader_glm54::families::glm54::{admission::Cards, placement::Glm54Inputs, testing, GlmLoopConfig, LayerPlan};
@@ -1167,43 +1167,8 @@ fn the_first_draft_allocates_nothing() -> Result<()> {
     Ok(())
 }
 
-/// The memory of graphs is counted by GPU number for the whole process, so only one test at a time has any.
-pub(super) static GRAPHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Launches by GPU, and how many graphs were recorded.
-type Launched = ([Vec<RecordedProgramLaunch>; 2], usize);
-
-/// The program launches of a run, with each graph as what was recorded for it.
-struct Trace<'f, 'a> { fixture: &'f Fixture, library: &'a NativeLibrary, graphs: BTreeMap<i32, Vec<RecordedProgramLaunch>> }
-
-impl Trace<'_, '_> {
-    /// What `run` launches on each GPU, and how many graphs it records.
-    fn of(&mut self, run: impl FnOnce() -> Result<()>) -> Result<Launched> {
-        let (events, replays) = (self.fixture.events()?.len(), self.fixture.graph_launches(self.library)?.len());
-        self.fixture.record_program_launches(self.library)?;
-        run()?;
-        let mut launches = self.fixture.program_launches(self.library)?.into_iter();
-        let mut replays = self.fixture.graph_launches(self.library)?.split_off(replays).into_iter();
-        let (mut out, mut open, mut recorded) = ([Vec::new(), Vec::new()], None, 0);
-        for event in self.fixture.events()?[events..].chars() {
-            match event {
-                '[' => open = Some(Vec::new()),
-                ']' => {
-                    recorded += 1;
-                    self.graphs.insert(self.graphs.len() as i32 + 1, open.take().context("a graph ends without a start")?);
-                }
-                'k' => {
-                    let launch = launches.next().context("more events than launches")?;
-                    match &mut open { Some(graph) => graph.push(launch), None => out[launch.device as usize].push(launch) }
-                }
-                '!' => for launch in &self.graphs[&replays.next().context("more events than graphs")?] { out[launch.device as usize].push(launch.clone()); },
-                _ => {}
-            }
-        }
-        ensure!(launches.next().is_none() && replays.next().is_none(), "launches without an event");
-        Ok((out, recorded))
-    }
-}
+pub(super) use crate::shared::decode_graph::sections::testing::GRAPHS;
+use crate::shared::decode_graph::sections::testing::{Launched, Trace};
 
 /// What every one of `steps`, one after the other in a sequence, launches.
 fn arm<'a>(engine: &Engine<'a>, host: &mut Host<'a>, trace: &mut Trace<'_, 'a>, steps: &[(usize, bool)]) -> Result<Vec<Launched>> {
@@ -1227,7 +1192,7 @@ fn graphs_launch_what_eager_steps_do() -> Result<()> {
         on_fixture(&deployment, true, |fixture, library, mut engine, mut host| {
             fixture.trace_program_launches(library)?;
             fixture.configure_capture_nodes(library, 3)?;
-            let mut trace = Trace { fixture, library, graphs: BTreeMap::new() };
+            let mut trace = Trace::new(fixture, library);
             // Buckets of 1, 8 and 64 rows with a table of 64 pages, then with one of 128.
             let steps = [(1, true), (5, true), (7, true), (1, true), (64, true), (60, true)].into_iter().chain([(256, false); 16])
                 .chain([(6, true), (1, true), (8, true)]).collect::<Vec<_>>();
