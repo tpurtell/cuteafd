@@ -1195,7 +1195,6 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
         let mut scores = None;
         let mut draft = draft;
         for (index, cold_step) in probe.spec.cold_steps.iter().enumerate() {
-            if let Some(turn) = turn { turn.offer(|| Ok(()))?; }
             let chunk = &tokens[previous..cold_step.end];
             if index == 0 {
                 let mut times = V41PrefillTimes::default();
@@ -1203,12 +1202,9 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
                     tokens: chunk, chunk_rows, waves, job,
                     draft: draft.as_deref_mut(), hold, times: &mut times, interleaved: false,
                     last_inline_replay: None, turn };
-                scores = Some(crate::shared::prefill_share::run_to_end_yielding(
-                    &mut step,
-                    &mut V41Prefill::new(),
-                    || turn.map_or(Ok(()), |t| t.offer(|| Ok(()))),
-                )?);
+                scores = Some(crate::shared::prefill_share::run_to_end(&mut step, &mut V41Prefill::new())?);
             } else if cold_step.decode {
+                if let Some(turn) = turn { turn.offer(|| Ok(()))?; }
                 let (pass, transport) = decode_lane.as_mut()
                     .context("V4.1 cold replay decode steps need a decode lane")?;
                 let (pass, transport) = (&mut **pass, &mut **transport);
@@ -1240,11 +1236,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
     let mut times = V41PrefillTimes::default();
     let mut step = V41PrefillStep { lib, runtime, requests, prefill: prefill_slots, lease, tokens, chunk_rows, waves,
         job, draft, hold, times: &mut times, interleaved: false, last_inline_replay: None, turn };
-    crate::shared::prefill_share::run_to_end_yielding(
-        &mut step,
-        &mut V41Prefill::new(),
-        || turn.map_or(Ok(()), |t| t.offer(|| Ok(()))),
-    )
+    crate::shared::prefill_share::run_to_end(&mut step, &mut V41Prefill::new())
 }
 
 /// Rows of a decode lane's private owners: the compiled cover of the widest
@@ -1718,6 +1710,7 @@ fn prefill_continuation<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(lib: &'a Na
     let count = tokens.len().div_ceil(chunk_rows);
     prefill_target::run_steps(&job.probe, || job.events.is_closed(), 0..tokens.len(), chunk_rows, |range| {
         if let Some(turn) = turn { turn.offer(|| Ok(()))?; }
+        ensure!(!job.events.is_closed(), ClientGone);
         let (index, chunk) = (range.start / chunk_rows, &tokens[range]);
         prefill_hold(hold);
         let started = Instant::now();

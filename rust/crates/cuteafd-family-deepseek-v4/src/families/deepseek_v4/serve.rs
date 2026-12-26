@@ -866,7 +866,7 @@ fn schedule(
     crate::shared::api::run_scheduler(|| {
     loop {
         engine.require_live()?;
-        if active.is_empty() {
+        if active.is_empty() && prefills.is_empty() {
             offer()?;
         }
         if let Some(reason) = cuteafd_transport::health::failure_reason() {

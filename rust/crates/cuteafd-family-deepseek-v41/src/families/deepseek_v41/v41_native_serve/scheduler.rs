@@ -902,10 +902,6 @@ struct Round<'r, 'w, 'a, P: ServingTarget<'w, 'a>> {
 }
 
 impl<'w, 'a, P: ServingTarget<'w, 'a>> Round<'_, 'w, 'a, P> {
-    fn offer(&self) -> Result<()> {
-        self.turn.offer(|| Ok(()))
-    }
-
     /// Release a leaving prompt's KV lease and draft slot; a release error is
     /// logged, never fatal (RV3-5).
     fn release(&mut self, lease: CacheLease, id: u64) {
@@ -1151,11 +1147,15 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
     let mut prefills = finish_startup::<QueuedPrompt<'a, P::Suffix>>(&args.decode_share, ready)?;
     let result = crate::shared::api::run_scheduler(|| {
     loop {
-        if !active
+        let has_live_active = active
             .iter()
             .flatten()
-            .any(|r| !r.finished && !r.stalled && !r.job.events.is_closed())
-        {
+            .any(|r| !r.finished && !r.job.events.is_closed());
+        let has_runnable_decode = active
+            .iter()
+            .flatten()
+            .any(|r| !r.finished && !r.stalled && !r.job.events.is_closed());
+        if !has_runnable_decode && !prefills.due(has_live_active) {
             offer()?;
         }
         unsafe { // SAFETY: V4.1 graph owners borrow persistent engine storage only.
@@ -1486,19 +1486,15 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
         // A prefill round at a completed boundary (both decode lanes drained):
         // one call of each waiting prompt, or every prompt whole with share 0.
         if prefills.due(active.iter().any(Option::is_some)) {
-            offer()?;
             stall::mark(stall::Phase::Admission, active.iter().flatten().count() + prefills.len());
             let mut round = Round { lib, args, runtime, first: &mut *first, first_transport: &mut *first_transport,
                 second_transport: second_transport.as_deref_mut(), requests: &mut *requests, prefill: &mut *prefill_slots,
                 draft: draft.as_deref_mut(), prefixes: &mut prefixes, times: &mut times, active: &mut active, whole,
                 turn: &turn };
             // The packed pass runs inside the round's timed window: its time is owed too,
-            // while any wait in `offer()` for a co-resident sidecar is excluded.
+            // while each unit's own `turn.offer()` wait for a co-resident sidecar is excluded.
             let finished = prefills.round_with(turn.prefill_excluded(), &mut round, prepare_round::<P>,
-                |round, entry| {
-                    round.offer()?;
-                    queue::chunk(round, entry)
-                })?;
+                |round, entry| queue::chunk(round, entry))?;
             let mut round_error: Option<anyhow::Error> = None;
             for (entry, result) in finished {
                 if let Err(error) = result {
@@ -3754,8 +3750,9 @@ mod sampling_tests {
         let idle = &code[start..start + code[start..].find("receive.blocking_recv()").expect("the idle wait")];
         assert!(idle.contains("stats.lock()") && idle.contains("serving_stats("),
             "going idle must publish the serving stats (prefill_queue.prefilling stays stale otherwise): {idle}");
-        // Finding 1 & 2 contracts: decode-round offer() runs before cycle/decode_started/census_started,
-        // and prefill rounds pass turn.prefill_excluded() and offer per chunk.
+        // Finding 1 & 2 + Review #4844 contracts: decode-round offer() runs before
+        // cycle/decode_started/census_started, and prefill rounds pass turn.prefill_excluded()
+        // without outer pre-round or per-chunk wrapper offers (each prefill unit offers once).
         let serve = &code[code.find("pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>").unwrap()..];
         let decode_block = &serve[serve.find("let room = requests.cache().check_append_capacity").unwrap()..
             serve.find("P::decode_round(").unwrap()];
@@ -3765,10 +3762,13 @@ mod sampling_tests {
         let decode_started_at = decode_block.find("let decode_started =").expect("decode_started");
         assert!(decode_offer < census_at && decode_offer < cycle_at && decode_offer < decode_started_at,
             "decode offer() must precede census_started, cycle, and decode_started");
-        let round_call = &serve[serve.find("prefills.round_with(").unwrap()..
+        let prefill_block = &serve[serve.find("if prefills.due(").unwrap()..
             serve.find("prefills.settle(").unwrap()];
-        assert!(round_call.contains("turn.prefill_excluded()"), "round_with must exclude turn wait");
-        assert!(round_call.contains("round.offer()?;"), "round_with must offer between chunk calls");
+        assert!(prefill_block.contains("turn.prefill_excluded()"), "round_with must exclude turn wait");
+        assert!(
+            !prefill_block.contains("offer()?;") && !prefill_block.contains("round.offer()"),
+            "prefill round must not add redundant outer offers on top of unit-level offers: {prefill_block}"
+        );
     }
 
     /// Every V4.1 lane round hands the draft trace the same times its console

@@ -1147,6 +1147,13 @@ mod media_defaults_tests {
             "cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs",
             "cuteafd-daemon-shared/src/shared/qwen/scheduler.rs",
         ];
+        let strip_line_comments = |block: &str| -> String {
+            block
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         for rel in custom_loops {
             let src = std::fs::read_to_string(crates.join(rel))?;
             assert!(
@@ -1159,14 +1166,228 @@ mod media_defaults_tests {
                 !src.contains("(engine.ranks() > 1)\n            .then(crate::shared::gpu_turn::process_paired_turn)"),
                 "{rel} must attach process_paired_turn even on 1-card P2P fallback"
             );
-            // Review #4813 #1: top-of-loop offer() must be gated on idle / no active
-            // decode requests so active decode steps offer the turn once, not twice.
-            let code = src.split("\n#[cfg(test)]").next().unwrap_or(&src);
+            // Review #4813 #1 + Review #4844: structural single-offer contract across all
+            // 6 scheduler loops (top-of-loop idle/prefill gating, prefill round, pre-decode).
+            // Anchor directly on `crate::shared::api::run_scheduler(||` (never blind
+            // `split("\n#[cfg(test)]")`, which truncates files with helper tests above `serve`).
+            let is_v41 = rel.contains("deepseek_v41");
+            let is_glmf = rel.contains("glm5_flash");
+            assert_eq!(
+                src.matches("crate::shared::api::run_scheduler(||").count(),
+                1,
+                "{rel} must have exactly one production run_scheduler(|| loop"
+            );
+            let run_sched = src
+                .split_once("crate::shared::api::run_scheduler(||")
+                .unwrap_or_else(|| panic!("{rel} missing run_scheduler(||"))
+                .1;
+            let loop_body = run_sched
+                .split_once("loop {")
+                .unwrap_or_else(|| panic!("{rel} missing main loop {{"))
+                .1;
+            let prologue = strip_line_comments(
+                loop_body
+                    .split_once("cuteafd_transport::health::failure_reason()")
+                    .unwrap_or_else(|| panic!("{rel} missing health check after loop prologue"))
+                    .0,
+            );
+            assert_eq!(
+                prologue.matches("offer()?").count(),
+                1,
+                "{rel} loop prologue must contain exactly 1 top-of-loop offer()?: {prologue}"
+            );
+            let before_top_offer = prologue.split("offer()?").next().unwrap();
+            let top_guard = before_top_offer
+                .rsplit_once("if ")
+                .unwrap_or_else(|| panic!("{rel} top-of-loop offer() must be inside an `if` guard: {prologue}"))
+                .1;
+            if is_v41 {
+                assert!(
+                    prologue.contains("!r.stalled")
+                        && top_guard.contains("!has_runnable_decode")
+                        && top_guard.contains("!prefills.due("),
+                    "{rel} top-of-loop offer() must gate on both runnable decode and due prefill: {prologue}"
+                );
+            } else {
+                assert!(
+                    top_guard.contains("active.is_empty()")
+                        && top_guard.contains("prefills.is_empty()")
+                        && !prologue.contains("if active.is_empty() {"),
+                    "{rel} top-of-loop offer() must gate on active.is_empty() && prefills.is_empty(): {prologue}"
+                );
+            }
+
+            let after_prefill_start = loop_body
+                .split_once("if prefills.due(")
+                .unwrap_or_else(|| panic!("{rel} missing `if prefills.due(`"))
+                .1;
+            let (prefill_block_raw, after_settle) = after_prefill_start
+                .split_once("prefills.settle(")
+                .unwrap_or_else(|| panic!("{rel} missing `prefills.settle(`"));
+            let prefill_block = strip_line_comments(prefill_block_raw);
             assert!(
-                !code.contains("loop {\n        offer()?;")
-                    && !code.contains("loop {\n        engine.require_live()?;\n        offer()?;")
-                    && !code.contains("engine.library().check_peer_wait_timeout()?;\n        offer()?;"),
-                "{rel} must gate top-of-loop offer() on idle/no-active to prevent double offers per decode step"
+                prefill_block.contains("turn.prefill_excluded()"),
+                "{rel} prefill round must pass turn.prefill_excluded()"
+            );
+            if is_v41 {
+                assert_eq!(
+                    prefill_block.matches("offer(").count(),
+                    0,
+                    "{rel} V4.1 prefill round must not issue outer wrapper offer() calls on top of unit-level offers: {prefill_block}"
+                );
+            } else if is_glmf {
+                assert_eq!(
+                    prefill_block.matches("offer(").count(),
+                    0,
+                    "{rel} prefill round delegates chunk/group offers to prefill_chunk/prefill_group"
+                );
+                let chunk_fn = strip_line_comments(
+                    src.split_once("\nfn prefill_chunk")
+                        .expect("glmf prefill_chunk")
+                        .1
+                        .split_once("\nfn draft_context_end")
+                        .expect("glmf prefill_chunk end")
+                        .0,
+                );
+                assert_eq!(chunk_fn.matches("offer()?").count(), 1, "{rel} prefill_chunk must offer once");
+                let group_fn = strip_line_comments(
+                    src.split_once("\nfn prefill_group")
+                        .expect("glmf prefill_group")
+                        .1
+                        .split_once("\n/// Each member's outcome")
+                        .expect("glmf prefill_group end")
+                        .0,
+                );
+                assert_eq!(group_fn.matches("(cx.offer)()").count(), 1, "{rel} prefill_group must offer once");
+            } else {
+                let before_round_call = prefill_block
+                    .split("turn.prefill_excluded()")
+                    .next()
+                    .unwrap();
+                assert_eq!(
+                    before_round_call.matches("offer(").count(),
+                    0,
+                    "{rel} must not call offer() before entering prefill round: {before_round_call}"
+                );
+                assert_eq!(
+                    prefill_block.matches("offer(").count(),
+                    2,
+                    "{rel} prefill round must offer once in packed-group path and once in singleton path"
+                );
+            }
+
+            let decode_marker = if is_v41 { "P::decode_round(" } else { "lanes.run_one(" };
+            let pre_decode = strip_line_comments(
+                after_settle
+                    .split_once(decode_marker)
+                    .unwrap_or_else(|| panic!("{rel} missing {decode_marker} after prefills.settle"))
+                    .0,
+            );
+            assert_eq!(
+                pre_decode.matches("offer()?").count(),
+                1,
+                "{rel} must offer exactly once before decode submission"
+            );
+        }
+        // Review #4844: DeepSeek V4.1 unit-level single-offer contract across all prefill executors.
+        {
+            let v41_sched = std::fs::read_to_string(
+                crates.join("cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve/scheduler.rs"),
+            )?;
+            let packed_fn = strip_line_comments(
+                v41_sched
+                    .split_once("fn prefill_packed_admissions")
+                    .expect("v41 prefill_packed_admissions")
+                    .1
+                    .split_once("\n#[cfg(test)]")
+                    .expect("v41 prefill_packed_admissions end")
+                    .0,
+            );
+            assert_eq!(
+                packed_fn.matches("turn.offer(").count(),
+                1,
+                "v41 prefill_packed_admissions must offer once per packed group"
+            );
+
+            let v41_target = std::fs::read_to_string(
+                crates.join("cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve/prefill_target.rs"),
+            )?;
+            let exec_fn = strip_line_comments(
+                v41_target
+                    .split_once("fn execute_v41_unit")
+                    .expect("v41 execute_v41_unit")
+                    .1
+                    .split_once("\n/// Critical-path")
+                    .expect("v41 execute_v41_unit end")
+                    .0,
+            );
+            assert_eq!(
+                exec_fn.matches("exec.offer_turn()?;").count(),
+                2,
+                "v41 execute_v41_unit must offer once for standalone DecoderReplay and once for inline DecoderReplay"
+            );
+            let step_exec = v41_target
+                .split_once("impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep")
+                .expect("v41 V41PrefillStep V41Executor impl")
+                .1
+                .split_once("\n/// The prefill slots")
+                .expect("v41 V41PrefillStep V41Executor end")
+                .0;
+            let part_fn = strip_line_comments(
+                step_exec
+                    .split_once("fn run_encoder_part(")
+                    .expect("v41 run_encoder_part")
+                    .1
+                    .split_once("fn run_encoder_stream(")
+                    .expect("v41 run_encoder_stream")
+                    .0,
+            );
+            assert_eq!(part_fn.matches("self.offer_turn()?;").count(), 1, "v41 run_encoder_part must offer once");
+            let stream_fn = strip_line_comments(
+                step_exec
+                    .split_once("fn run_encoder_stream(")
+                    .expect("v41 run_encoder_stream")
+                    .1
+                    .split_once("fn run_decoder_replay(")
+                    .expect("v41 run_decoder_replay")
+                    .0,
+            );
+            assert_eq!(stream_fn.matches("turn.offer(").count(), 1, "v41 run_encoder_stream must offer once per call");
+
+            let v41_serve = std::fs::read_to_string(
+                crates.join("cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve.rs"),
+            )?;
+            let prefill_fn = strip_line_comments(
+                v41_serve
+                    .split_once("fn prefill<'a, P: PrefillTarget<'a>")
+                    .expect("v41 fn prefill")
+                    .1
+                    .split_once("\n/// Rows of a decode lane's")
+                    .expect("v41 fn prefill end")
+                    .0,
+            );
+            assert!(
+                !prefill_fn.contains("run_to_end_yielding("),
+                "v41 fn prefill must use run_to_end() instead of run_to_end_yielding() to avoid double-offering with unit executors"
+            );
+            assert_eq!(
+                prefill_fn.matches("turn.offer(").count(),
+                1,
+                "v41 fn prefill must offer only inside cold_step.decode (encoder/continuation units offer themselves)"
+            );
+            let cont_fn = strip_line_comments(
+                v41_serve
+                    .split_once("fn prefill_continuation<'a")
+                    .expect("v41 prefill_continuation")
+                    .1
+                    .split_once("\n#[cfg(test)]")
+                    .expect("v41 prefill_continuation end")
+                    .0,
+            );
+            assert_eq!(
+                cont_fn.matches("turn.offer(").count(),
+                1,
+                "v41 prefill_continuation must offer once per chunk"
             );
         }
         // Review #4813 #3: TTS sidecar synthesis must use `acquire_sidecar_turn`
