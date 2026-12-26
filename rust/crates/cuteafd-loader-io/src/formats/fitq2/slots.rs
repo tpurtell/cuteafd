@@ -272,8 +272,8 @@ impl SlotClass {
     /// `python/tools/lib/_fitq_aot.py`). GLM-5.4's experts run in INT8 only, so it has none of class X.
     pub const fn families(self) -> &'static [&'static str] {
         match self {
-            Self::L | Self::M | Self::H => &["glm5_flash", "qwen4_moe", "nemochonk", "hy4_flash", "glm54"],
-            Self::X => &["glm5_flash", "hy4_flash"],
+            Self::L | Self::M | Self::H => &["glm5_flash", "qwen4_moe", "nemochonk", "hy4_flash", "glm54", "ling33"],
+            Self::X => &["glm5_flash", "hy4_flash", "ling33"],
         }
     }
 
@@ -455,13 +455,13 @@ mod tests {
         assert_eq!(SlotClass::ALL.map(SlotClass::menu).into_iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
         assert!(SlotKernel::A8Decode.menu(SlotClass::X).iter().all(|code| SlotClass::H.codes().contains(code) || *code == FITQ_Q3K5P5),
             "class X's INT8 decode serves every code of a class H package");
-        for family in ["glm5_flash", "hy4_flash", "glm54", "qwen4_moe", "nemochonk"] {
+        for family in ["glm5_flash", "hy4_flash", "glm54", "qwen4_moe", "nemochonk", "ling33"] {
             assert!(SlotClass::H.check_family(family).is_ok());
             let checked = SlotClass::X.check_family(family);
-            assert_eq!(checked.is_ok(), ["glm5_flash", "hy4_flash"].contains(&family), "{family}");
+            assert_eq!(checked.is_ok(), ["glm5_flash", "hy4_flash", "ling33"].contains(&family), "{family}");
             if let Err(error) = checked {
                 assert_eq!(error.to_string(),
-                    format!("FITQ 2.0 slot class X (for fq5p5) has no {family} packages, only glm5_flash and hy4_flash"));
+                    format!("FITQ 2.0 slot class X (for fq5p5) has no {family} packages, only glm5_flash and hy4_flash and ling33"));
             }
         }
         for class in SlotClass::ALL {

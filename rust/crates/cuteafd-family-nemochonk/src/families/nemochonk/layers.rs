@@ -1839,12 +1839,13 @@ impl<'a> StepCtx<'_, 'a> {
         Ok(())
     }
 
-    /// Run one trunk block's mixer (`GDP` or `DSA Sparse MQA`) on 1 GPU, preserving pre-attention
+    /// Finish one trunk block's mixer (`GDP` or `DSA Sparse MQA`) on 1 GPU, preserving pre-attention
     /// `shortcut_in` inside `ws.plane("update")` when the block has `shortcut_moe_pos1`.
     ///
     /// # Safety
     /// All workspace, weight, state, and cache operands are valid on `self.stream`.
-    pub unsafe fn run_mixer(
+    /// `wide_read_mixer` has populated `x` on this stream.
+    pub unsafe fn finish_mixer(
         &self,
         block_idx: usize,
         gdp: Option<GdpBatch>,
@@ -1859,7 +1860,6 @@ impl<'a> StepCtx<'_, 'a> {
         // SAFETY: `delta` is a bounds-checked `[rows, dim]` view of `self.ws`; caller guarantees
         // all workspace, weight, state, and cache operands are live and ordered on `self.stream`.
         unsafe {
-            self.wide_read_mixer(block_idx)?;
             match block.mixer {
                 BlockMixer::Gdp => {
                     let b = gdp.context("GDP block missing GdpBatch")?;
@@ -2281,12 +2281,14 @@ impl<'a> StepCtx<'_, 'a> {
         }
     }
 
-    /// Split-phase prefill phase 1 (`PrefillHooks::send_experts`) on 1 GPU or rank 0 of TP2:
+    /// Split-phase prefill phase 1 on 1 GPU or rank 0 of TP2:
     /// run router + `down_proj` + `expert_input_quant` and dispatch a non-blocking latent Spark
     /// wave (`SparkIngress::Fp8K32`).
     ///
     /// When `shortcut_moe_pos1` is enabled, `routed_in` is already live in `ws.plane("update")`
-    /// from `wide_read_mixer`, so the RDMA wave departs immediately before `wide_read` / `shared`.
+    /// from `wide_read_mixer`. Dispatch reads only that input, leaving `x` for the mixer.
+    /// Routes and any staged payload copy out on this stream before the mixer reuses stage.
+    /// An in-place payload lives in the slot's separate request plane through landing.
     ///
     /// # Safety
     /// All workspace, weight, and Spark exchange operands are valid on `self.stream`.

@@ -271,6 +271,16 @@ fn probe_error(error: anyhow::Error) -> Response {
     (status, Json(json!({"error": {"message": format!("{error:#}")}}))).into_response()
 }
 
+async fn probe_batch(State(bench): State<Arc<Bench>>, headers: HeaderMap,
+    Json(batch): Json<crate::runner::ProbeBatch>) -> Response {
+    if !authorized(&bench, None, &headers) { return forbidden(); }
+    match tokio::task::spawn_blocking(move || bench.probe_batch(batch)).await {
+        Ok(Ok(chats)) => Json(chats).into_response(),
+        Ok(Err(error)) => probe_error(error),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+
 async fn probe_request(State(bench): State<Arc<Bench>>, connect: Option<ConnectInfo<SocketAddr>>, headers: HeaderMap,
     Json(request): Json<ProbeRequest>) -> Response {
     // A running panel's own media probes carry its run token.
@@ -573,6 +583,7 @@ pub fn routes(bench: Arc<Bench>) -> Router {
         .route("/bench/fabric.js", get(fabric_script))
         .route("/v1/bench/status", get(status))
         .route("/v1/bench/probe", post(probe_request))
+        .route("/v1/bench/probe-batch", post(probe_batch))
         .route("/v1/bench/prelude", post(prelude))
         .route("/v1/bench/panels", get(panels))
         .route("/v1/bench/profiles", get(profiles))
@@ -627,7 +638,7 @@ mod tests {
             let chat = call(Method::POST, "/v1/chat/completions", None).await;
             assert_eq!(chat == StatusCode::OK, key.is_none(), "keyless inference is open; a configured key guards it");
             assert_eq!(call(Method::GET, "/v1/bench/status", None).await, StatusCode::OK);
-            for (method, path) in [(Method::GET, "/v1/bench/runs"), (Method::POST, "/v1/bench/probe"), (Method::POST, "/v1/bench/prelude"), (Method::PUT, "/v1/bench/usage")] {
+            for (method, path) in [(Method::GET, "/v1/bench/runs"), (Method::POST, "/v1/bench/probe"), (Method::POST, "/v1/bench/probe-batch"), (Method::POST, "/v1/bench/prelude"), (Method::PUT, "/v1/bench/usage")] {
                 assert_eq!(call(method.clone(), path, None).await, StatusCode::FORBIDDEN, "{path} without credentials");
                 assert_ne!(call(method.clone(), path, Some(("cookie", cookie.clone()))).await, StatusCode::FORBIDDEN, "{path} with the cookie");
                 let bearer = call(method.clone(), path, Some(("authorization", "Bearer op-key".into()))).await;

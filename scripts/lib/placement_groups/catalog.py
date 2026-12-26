@@ -24,6 +24,7 @@ FAMILIES = {
     "ernie55f": ("ernie55", "ernie55f"),
     "lfm3": ("lfm3",),
     "ling3": ("ling3", "ling32"),
+    "ling33": ("ling33", "ling332", "ling33_unclamped", "ling33_clamp10"),
     "nemochonk": ("nemochonk", "nemochonk_nano"),
 }
 OWNERS = {family: owner for owner, families in FAMILIES.items() for family in families}

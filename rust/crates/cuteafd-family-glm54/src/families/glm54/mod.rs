@@ -7,6 +7,7 @@ pub mod engine;
 pub mod experts;
 pub mod golden;
 pub mod graphs;
+mod prewarm;
 pub mod host;
 pub mod media;
 pub mod memory;

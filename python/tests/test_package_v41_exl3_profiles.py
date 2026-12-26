@@ -2771,6 +2771,42 @@ class PackageProfileTests(unittest.TestCase):
                                            fitq_a8_decode=True)
                     self.caps.require_routed_fitq_a8_decode.assert_not_called()
 
+    def test_ling33_slot_packages_keep_activation_and_ep_stride(self):
+        for geometry, (activation, limit) in {
+            'ling33_unclamped': ('silu', None), 'ling33_clamp10': ('silu_post_clamp', 10.0),
+        }.items():
+            for wrong in ('mcg', 'mul1', 'fitq'):
+                with self.assertRaisesRegex(ValueError, 'slot packages'):
+                    package.check_codebook(geometry, wrong, [4, 1046])
+            self.assertEqual(list(package.fitq_slot_classes(geometry)), list('LMHX'))
+            self.assertEqual([w for w in range(1, 9) if package.even_world(geometry, w)], [1, 2, 4])
+            for role in ('coordinator', 'spark'):
+                profiles = package.build_profiles(role, geometry)
+                expected = ([(1280, 512), (640, 512), (640, 256)] if role == 'spark'
+                            else [(1280, 512), (640, 512)])
+                self.assertEqual([p[1:3] for p in profiles], expected)
+                for cls, menu in package.FITQ_SLOT_CLASSES.items():
+                    package.check_codebook(geometry, 'fitq', menu, role)
+                    self.assertEqual(package.fitq_slot_a8_decode(geometry, cls, role=role),
+                                     'X' if cls == 'H' else cls)
+                with self.subTest(geometry=geometry, role=role), tempfile.TemporaryDirectory() as root:
+                    out, manifest, _, _ = self.build_fixture(
+                        Path(root), role, package.FITQ_SLOT_CLASSES['H'], geometry=geometry,
+                        capacities=(1, 128, 2048), codebook='fitq', fitq_a8_decode=True)
+                    with patch.dict(sys.modules, {'_sparkinfer_capabilities': self.caps}):
+                        package.verify(out)
+                    for variant in manifest['variants']:
+                        rank, name = variant['directory'].split('/')
+                        meta = json.loads((out / variant['directory'] / 'v41_exl3.json').read_text())
+                        self.assertEqual((meta.get('activation', 'silu'), meta['swiglu_limit']), (activation, limit))
+                        self.assertEqual((meta['hidden'], meta['top_k']), (4096, 8))
+                        self.assertEqual(meta['experts'], 256 if rank.startswith('tp4-') else 512)
+                        self.assertEqual(meta['intermediate'], 1280 if 'tp1' in rank else 640)
+                        self.assertIn(name, ('m1', 'm128', 'm2048', 'm2048-a8',
+                                             'm1-a8-decode', 'm16-a8-decode', 'm64-a8-decode'))
+                        if name.endswith('-a8-decode'):
+                            self.assertEqual(meta['fitq2_slots']['slot_class'], 'X')
+
     def test_slot_int8_decode_support_by_role(self):
         self.assertFalse(package.fitq_slot_a8_decode('nemochonk_nano', 'H'), 'inventory uses the coordinator')
         for role in ('spark', 'coordinator'):

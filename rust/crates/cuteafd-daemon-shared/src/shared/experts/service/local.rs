@@ -4,6 +4,7 @@ use super::*;
 use cuteafd_transport::{LocalVerbsExpertConnection, ProtocolV2ExecutorResponseRef};
 use super::backend::{Execution, Weights};
 use crate::shared::experts::exl3::execution::Exl3Epilogue;
+use crate::shared::experts::load_watch::{self, LoadWatch};
 use std::{
     net::TcpListener,
     sync::{
@@ -640,6 +641,7 @@ fn settle_remote_engram_load(
             })
         }
         Err(error) => {
+            let error = load_watch::cause(error);
             let _ = cuteafd_transport::worker_selection::reject_worker_selection(stream, &error);
             Err(error)
         }
@@ -691,14 +693,14 @@ fn run_empty_selection(
                                 >,
                             >,
                         )?;
-                    ensure!(
-                        &repeated == installed.selection(),
-                        "empty worker selection is immutable until restart"
-                    );
+                    installed.require_same(&repeated)?;
                     installed.acknowledge(&mut stream)
                 })();
                 if let Err(error) = result {
-                    if error.is::<cuteafd_transport::traffic::TrafficProbeOnly>() {
+                    if error.is::<cuteafd_transport::traffic::TrafficProbeOnly>()
+                        || error.is::<cuteafd_transport::worker_selection::NoRequest>()
+                        || cuteafd_transport::worker_selection::is_disconnect(&error)
+                    {
                         return;
                     }
                     let _ = cuteafd_transport::worker_selection::reject_worker_selection(
@@ -1029,7 +1031,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         .context("media reservation exceeds Spark budget")?;
     // Media may be admitted first, but expert allocation waits for the one
     // coordinator-authoritative selection. Bootstrap-ready is not weights-ready.
-    let (listener, mut stream, selection) = {
+    let (listener, mut stream, selection, watch) = {
         let listener = TcpListener::bind(listen)?;
         listener.set_nonblocking(true)?;
         tracing::info!(
@@ -1052,7 +1054,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     config.rank,
                     config.world,
                     Some(worker_session_id),
-                    deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(30)),
+                    deadline.saturating_duration_since(Instant::now()).min(cuteafd_transport::worker_selection::REQUEST_WAIT),
                     Some(|| {
                         let (free, total) = library.cuda_allocatable_memory_info()
                             .context("query Spark allocatable pre-weight memory")?;
@@ -1106,6 +1108,9 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                     {
                         continue
                     }
+                    Err(error) if error.is::<cuteafd_transport::worker_selection::NoRequest>() => {
+                        tracing::info!(rank = config.rank, "coordinator connected but requested nothing; still waiting");
+                    }
                     Err(error) => return Err(error),
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
@@ -1127,6 +1132,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 return Err(error);
             }
         };
+        let watch = LoadWatch::new(&stream)?;
         if selection.ranges().is_empty() {
             let mut report = match (|| -> Result<cuteafd_core::ModelAdmissionResponse> {
                 library.release_sync_h2d_staging()?;
@@ -1198,6 +1204,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 }
             };
             installed.acknowledge(&mut stream)?;
+            drop(watch);
             tracing::info!(
                 rank = config.rank,
                 world = config.world,
@@ -1229,7 +1236,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
                 fatal_wake,
             );
         }
-        (listener, stream, selection)
+        (listener, stream, selection, watch)
     };
     // Every endpoint shares the sealed finite allowance, fixed before loading.
     let ring_budget = worker_ring_budget(&config, geometry)?;
@@ -1298,6 +1305,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         let _pending_carveout = PendingCarveoutGuard;
         let _memory_scope = cuteafd_ffi::memory_ledger::scope("experts/weights");
         super::push::catch_startup("weight loading", || {
+            // Before the arena: nothing is allocated for a start that is already over.
+            load_watch::check()?;
             let push = selection.push_weights().then_some(&mut stream);
             match &experts {
                 super::Experts::Catalog(catalog) => load_weights(&library, catalog, &config, &mut modules, push),
@@ -1313,6 +1322,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
     let (weights, remaining) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => {
+            let error = load_watch::cause(error);
             let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
             return Err(error);
         }
@@ -1555,6 +1565,7 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
             }
         };
         installed.acknowledge(&mut stream)?;
+        drop(watch);
         tracing::info!(
             rank = config.rank,
             world = config.world,

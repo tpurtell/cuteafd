@@ -265,7 +265,10 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
                     Tag::staging("qwen4moe/mount/unit"),
                 )
             })?;
-            arena.populate(&mut unit, |bytes, write| sources.materialize(plan, bytes, write))?;
+            arena.populate(&mut unit, |bytes, write| sources.materialize(plan, bytes, |offset, bytes| {
+                super::load_watch::check()?;
+                write(offset, bytes)
+            }))?;
         }
         let mut layers = BTreeMap::new();
         for (layer, programs) in bound {

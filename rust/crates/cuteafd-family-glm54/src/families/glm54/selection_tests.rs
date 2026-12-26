@@ -306,9 +306,9 @@ fn a_dump_and_graphs_refuse_each_other() -> Result<()> {
             let reserves = [graph_reserve::current_envelope_bytes(0, 1 << 30)?];
             let error = if dump_first {
                 engine.attach_selection_dump(dump(temp.path(), 0)?)?;
-                engine.record_graphs(&reserves)
+                engine.record_graphs(&reserves, None)
             } else {
-                engine.record_graphs(&reserves)?;
+                engine.record_graphs(&reserves, None)?;
                 engine.attach_selection_dump(dump(temp.path(), 0)?)
             }.err().context("both together")?;
             ensure!(error.to_string().contains("DECODE_GRAPHS=off"), "{error}");

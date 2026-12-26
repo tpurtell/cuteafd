@@ -632,7 +632,7 @@ _FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'glm54': 'glm', 'qwen4_moe': 'qw
 # The families whose loader binds slot packages only, also for one or two codes.
 _FITQ2_SLOT_ONLY_FAMILIES = frozenset({'glm54', 'hy4_flash'})
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
-_FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'hy4_flash': 'Hy4-flash'}
+_FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'glm54': 'GLM-5.4', 'hy4_flash': 'Hy4-flash'}
 _FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
 # The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
 _HY4F_VISION_PREFIX = 'vit.'
@@ -989,12 +989,12 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
                 code = record.get('code')
                 if not isinstance(code, str) or not code:
                     raise ValueError(f'FITQ 2.0 packed linear {name} in {manifest_path} is missing code')
-                if family in _FITQ2_DENSE_CODE_FAMILIES and not routed and code not in dense_codes:
-                    raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
-                                     f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
-                if family == 'glm54' and not routed and code != 'fq6':
-                    raise ValueError(f'GLM-5.4 core linear {name} in {manifest_path} has code {code!r}, and GLM-5.4 '
-                                     'has core programs for fq6 and plain8 only')
+                if family in _FITQ2_DENSE_CODE_FAMILIES and not routed:
+                    if code not in _FITQ2_ROUTED_MARKERS:
+                        raise ValueError(f'unsupported FITQ 2.0 core linear code {code!r} for {name} in {manifest_path}')
+                    if code not in dense_codes:
+                        raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
+                                         f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
         if not routed:
             continue
         if kind != 'packed':

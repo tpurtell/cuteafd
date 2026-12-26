@@ -805,7 +805,10 @@ mod tests {
 
     #[test]
     fn glmf_fitq2_mtp_admission() -> Result<()> {
-        for code in ["fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8", "bf16"] {
+        for code in [
+            "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
+            "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8", "bf16",
+        ] {
             check_mtp_admission(code)?;
         }
         Ok(())

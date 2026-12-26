@@ -650,6 +650,84 @@ def glm_request_replays(graph):
     return min(int(graph.get("hits", 0)), requests)
 
 
+GLM54_KEY = re.compile(r"Key \{ first: (\d+), rows: (\d+), columns: (\d+) \}")
+
+
+def glm54_identity(shape):
+    match = GLM54_KEY.fullmatch(shape)
+    if not match or int(match[2]) == 0:
+        raise ValueError(f"invalid GLM-5.4 graph key {shape!r}")
+    return tuple(map(int, match.groups()))
+
+
+def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
+    """One settled snapshot per rank of the same placement. Only table
+    readers prove stride demand. Attribute shared siblings once per row
+    bucket, including cold sections. Shares are not a reserve estimate."""
+    if (ranks not in (1, 2) or len(traces) != ranks or spark_ranks is None
+            or onboard_layers is None or min(spark_ranks, onboard_layers) < 0):
+        raise ValueError("GLM-5.4 needs --ranks 1 or 2, one trace per rank, --spark-ranks and --onboard-layers")
+    devices, hits = {}, {}
+    for trace in traces:
+        cache = trace["cache"]
+        device = cache["device"]
+        if (trace["schema_version"] != 2 or device < 0 or device in devices
+                or cache["pending_capture"] or cache["charged"] <= 0):
+            raise ValueError("GLM-5.4 needs settled schema-2 traces on distinct devices")
+        seen, shares = set(), {}
+        for graph in trace["graphs"]:
+            if graph["site"] != "glm54.decode" or graph["device"] != device or graph["spans_devices"]:
+                raise ValueError("expected an isolated GLM-5.4 decode bank")
+            key = glm54_identity(graph["shape"])
+            if key in seen:
+                raise ValueError(f"duplicate GLM-5.4 key {key}")
+            seen.add(key)
+            _, rows, columns = key
+            geometry = rows, columns
+            shares[geometry] = shares.get(geometry, 0) + (graph["capture_bytes"] or 0)
+            replays = glm_request_replays(graph)
+            if columns and replays > 0:
+                hits[geometry] = hits.get(geometry, 0) + replays
+        if not any(columns for _, columns in shares):
+            raise ValueError("missing GLM-5.4 table readers")
+        devices[device] = cache, shares
+    if not hits:
+        raise ValueError("no GLM-5.4 table reader request replays")
+    entries = [dict(rows=r, columns=c, replay_hits=hits[r, c])
+               for r, c in sorted(hits, key=lambda key: (-hits[key], key))]
+    selected = set(hits) | {(rows, 0) for rows, _ in hits}
+    arenas = []
+    for device, (cache, shares) in sorted(devices.items()):
+        # Key histories can expire. Use cumulative site counters for churn,
+        # excluding the Other cycle used by the startup capture pass.
+        cycles = cache["update_sites"]["glm54.decode"]
+        requests = [cycles[name] for name in ("decode", "verify") if name in cycles]
+        if not requests or not any(row["hits"] for row in requests):
+            raise ValueError(f"no GLM-5.4 request replay counters on device {device}")
+        counters = {name: sum(row[name] for row in requests)
+                    for name in ("hits", "misses", "captures", "evictions", "donor_rekeys", "eager_runs")}
+        arenas.append(dict(device=device, charged_bytes=cache["charged"], level_bytes=cache["level"],
+                           reserve_bytes=cache["reserve"], hard_stopped=cache["hard_stopped"],
+                           requests=counters,
+                           selected_capture_bytes=sum(shares.get(key, 0) for key in selected)))
+    return dict(ranks=ranks, spark_ranks=spark_ranks, onboard_layers=onboard_layers,
+                entries=entries, arenas=arenas)
+
+
+def merge_glm54_layout(path, row):
+    def placement(entry):
+        return entry["ranks"], entry["spark_ranks"], entry["onboard_layers"]
+
+    data = {"schema_version": 1, "family": "glm54", "layouts": []}
+    if path.exists():
+        data = json.loads(path.read_text())
+        if data.get("family") != "glm54" or data.get("schema_version") != 1:
+            raise ValueError(f"{path} is not a GLM-5.4 prewarm list")
+    others = [entry for entry in data["layouts"] if placement(entry) != placement(row)]
+    data["layouts"] = sorted(others + [row], key=placement)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
 def generate_glm5(traces, family, coverage=0.999, pin_frequency=0.9, pin_report=None, layout=None):
     prefix = SITE_PREFIX.get(family)
     if prefix is None:
@@ -2280,7 +2358,7 @@ def generate_ling3(traces, ranks):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", required=True,
-                        choices=sorted((*SITE_PREFIX, "glm5_flash", "qwen4", "qwen4_moe", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen3_5", "muse_spark", "step5", "hy4_flash", "inkling2", "ernie55_flash", "ling3")))
+                        choices=sorted((*SITE_PREFIX, "glm54", "glm5_flash", "qwen4", "qwen4_moe", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen3_5", "muse_spark", "step5", "hy4_flash", "inkling2", "ernie55_flash", "ling3")))
     parser.add_argument("--layout",
                         help="coordinator layout the trace was recorded on (glm5, mistral_large4, deepseek_v41), "
                              "or the deepseek_v4 layout key to replace in --list")
@@ -2297,9 +2375,10 @@ def main():
                         help="qwen4 / qwen4_moe only: install the generated shape into this prewarm list in place")
     parser.add_argument("--coverage", type=float, default=0.999)
     parser.add_argument("--pin-frequency", type=float, default=0.9, help="schema 1 legacy frequency threshold")
-    parser.add_argument("--ranks", type=int, help="MiMo/Kimi/Inkling/Ling physical coordinator ranks")
+    parser.add_argument("--ranks", type=int, help="GLM-5.4/MiMo/Kimi/Inkling/Ling physical coordinator ranks")
     parser.add_argument("--variant", help="checkpoint variant: MiMo program/layers (mimof-48), Kimi core (bf16 or k6)")
-    parser.add_argument("--onboard-layers", type=int, help="Muse resolved onboarded layer prefix")
+    parser.add_argument("--onboard-layers", type=int, help="GLM-5.4/Muse resolved onboarded layer prefix")
+    parser.add_argument("--spark-ranks", type=int, help="GLM-5.4 resolved Spark count (0 for local)")
     parser.add_argument("--sparks", choices=("yes", "no"), help="MiMo Spark attachment")
     args = parser.parse_args()
     report = []
@@ -2340,6 +2419,12 @@ def main():
     if (args.output is None) == (args.merge is None):
         parser.error("exactly one of --output or --merge is required")
     try:
+        if args.family == "glm54":
+            result = generate_glm54([json.loads(Path(path).read_text()) for path in args.trace],
+                                    args.ranks, args.spark_ranks, args.onboard_layers)
+            merge_glm54_layout(args.output, result)
+            print(f"GLM-5.4 {len(result['entries'])} geometries, per-device arenas {result['arenas']}")
+            return
         if args.family == "ling3":
             result = generate_ling3([json.loads(Path(path).read_text()) for path in args.trace], args.ranks)
         elif args.family == "qwen3_5":

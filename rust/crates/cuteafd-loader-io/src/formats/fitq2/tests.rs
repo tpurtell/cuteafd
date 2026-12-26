@@ -691,7 +691,20 @@ fn dense_shard_staging_matches_dense_trellis_outer_order_with_fitq2_transforms()
     let dummy_suh = vec![0u8; k * 2];
     let dummy_svh = vec![0u8; n * 2];
 
-    for marker in [2020u32, 10325, 2030, 10235, 4, FITQ_Q4K6 as u32] {
+    for marker in [
+        FITQ2_FQ0P5_MARKER,
+        FITQ2_FQ0P75_MARKER,
+        FITQ2_FQ1_MARKER,
+        FITQ2_FQ1P25_MARKER,
+        FITQ2_FQ1P5_MARKER,
+        FITQ2_FQ1P75_MARKER,
+        2020u32,
+        10325,
+        2030,
+        10235,
+        4,
+        FITQ_Q4K6 as u32,
+    ] {
         let tbytes = tile_bytes(marker as usize);
         let src = patterned_bytes(marker as u64 + 7, "U32", (k / 16) * (n / 16) * tbytes);
         let mut pre_staged = vec![0u8; src.len()];
@@ -1136,9 +1149,9 @@ fn head_decoder_and_dense_program_coverage() {
         let marker = code(name).unwrap().0;
         let host = matches!(name, "fq4" | "fq4p5" | "fq5" | "fq5p5" | "fq6");
         assert_eq!(rows::decodes(marker), host, "{name}");
-        assert_eq!(fitq_dense_code(marker as usize), host || matches!(name, "fq2" | "fq2p5" | "fq3" | "fq3p5"), "{name}");
+        assert!(fitq_dense_code(marker as usize), "{name}");
     }
-    assert!(rows::decodes(8));
+    assert!(rows::decodes(8) && fitq_dense_code(8));
 }
 
 const KV_A: &str = "model.layers.7.attention.kv_a_proj_with_mqa.weight";

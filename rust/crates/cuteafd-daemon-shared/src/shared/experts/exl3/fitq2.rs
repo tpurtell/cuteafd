@@ -1021,6 +1021,8 @@ mod tests {
 
             // Spark mount accepts spark=true cleanly.
             let r0_spark = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &p0_spark)?;
+            let p1_spark = plan_routed_layer_staging(&view, "layers.1", 2, 0, true, true, tile_order)?;
+            let r1_spark = residency_for_fitq2_layer(V41Exl3Layer::Backbone(1), &p1_spark)?;
             let mounted_spark = mount_fitq2_spark_layers(
                 device,
                 &view,
@@ -1030,6 +1032,20 @@ mod tests {
             )?;
             assert_eq!(mounted_spark.len(), 1);
             drop(mounted_spark);
+
+            // Without its coordinator a Spark gives the arena back before it writes a layer.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            drop(std::net::TcpStream::connect(listener.local_addr()?)?);
+            let (worker, _) = listener.accept()?;
+            assert_eq!(worker.peek(&mut [0])?, 0);
+            let watch = crate::shared::experts::load_watch::LoadWatch::new(&worker)?;
+            let before = fixture.events()?.len();
+            let error = mount_fitq2_spark_layers(device, &view, vec![(p1_spark, r1_spark)], 4096, layout.bytes() + 4096)
+                .err().context("mounted for nobody")?;
+            assert!(error.is::<cuteafd_transport::worker_selection::CoordinatorGone>(), "{error:#}");
+            let events = fixture.events()?[before..].to_owned();
+            assert_eq!((events.matches('D').count(), events.matches('d').count()), (1, 1), "{events}");
+            drop(watch);
             let allocs_before = fixture.events()?.matches('D').count();
 
             // Undersized budget fails closed before any device allocation.

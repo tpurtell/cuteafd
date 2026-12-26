@@ -117,8 +117,9 @@ The 95% interval of the first row's -0.11 points is -0.63 to +0.43, so that run 
 0.5 points. One request ran at 102 instead of 91 tokens per second, 16 requests at 581 instead of 510. With the bundled
 drafter (developer builds), the text is the same with drafts on and off in both modes (10 of 10). See
 [FITQ INT8 decode](../options.md#fitq-int8-decode) for row and topology limits.
-Core, head and drafter matrices may also be `fq4`, `fq4p5`, `fq5` or `fq5p5`, each in its own code, on a build with
-[`CUTEAFD_FITQ_DENSE_CODES`](../options.md#fitq-dense-core-codes).
+Core, head and drafter matrices may also be `fq0p5` through `fq5p5`, each in its own code, on a build with
+[`CUTEAFD_FITQ_DENSE_CODES`](../options.md#fitq-dense-core-codes) (`fq0p5` through `fq1p75` are CPU-tested so far;
+`fq0p5` through `fq3p5` are not decoded by the host BF16 head path).
 
 ## FITQp K4 fidelity
 

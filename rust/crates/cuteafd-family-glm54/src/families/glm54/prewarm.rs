@@ -1,0 +1,115 @@
+//! Rank-local page table widths from graph-prewarm-from-trace.py. Each entry
+//! warms a whole step on all ranks. Graphs remain adaptive, including the
+//! shared sections whose key ignores the stride.
+use super::tables::{Layout, StepTables};
+use anyhow::{ensure, Result};
+use cuteafd_loader_placement::serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct List {
+    schema_version: usize,
+    family: String,
+    layouts: Vec<Proposal>,
+}
+
+#[derive(Deserialize)]
+struct Proposal {
+    ranks: usize,
+    spark_ranks: usize,
+    onboard_layers: usize,
+    entries: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    rows: usize,
+    columns: usize,
+    replay_hits: u64,
+}
+
+pub(super) fn plan(layout: &Layout, ranks: usize, placement: Option<(usize, usize)>) -> Result<Vec<(usize, usize)>> {
+    let list: List = serde_json::from_str(include_str!("prewarm.json"))?;
+    ensure!(list.schema_version == 1 && list.family == "glm54", "unknown GLM-5.4 prewarm list");
+    let proposal = list.layouts.into_iter().find(|p| ranks == p.ranks && placement == Some((p.spark_ranks, p.onboard_layers)));
+    let entries = select(layout, ranks, proposal.map(|p| p.entries).unwrap_or_default());
+    if entries.is_empty() {
+        tracing::warn!(ranks, ?placement, "GLM-5.4 has no matching graph trace, warming minimum stride only");
+    }
+    Ok(with_baseline(layout, ranks, entries))
+}
+
+fn with_baseline(layout: &Layout, ranks: usize, entries: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    // A trace can miss short requests or entire row buckets. Warm those first.
+    let columns = StepTables::stride(layout, ranks, 1);
+    let mut shapes: Vec<_> = effective_zero_waste_row_buckets(layout.decode_rows)
+        .into_iter().map(|rows| (rows, columns)).collect();
+    for shape in entries {
+        if !shapes.contains(&shape) {
+            shapes.push(shape);
+        }
+    }
+    shapes
+}
+
+fn select(layout: &Layout, ranks: usize, entries: Vec<Entry>) -> Vec<(usize, usize)> {
+    let buckets = effective_zero_waste_row_buckets(layout.decode_rows);
+    entries.into_iter().filter_map(|entry| {
+        let Entry { rows, columns, replay_hits } = entry;
+        // Test a fixed point of the very same rounding and caps as decode.
+        // In TP2 the last rank can be one page short at the context cap.
+        if replay_hits == 0 || !buckets.contains(&rows) || columns == 0 || columns > layout.history_pages
+            || StepTables::stride(layout, ranks, columns * ranks) != columns { return None; }
+        Some((rows, columns))
+    }).collect()
+}
+
+/// A cold graph can exceed the projected capacity before the cache
+/// measures its first allocations. Retry incomplete shapes once, with the
+/// same admission policy. Graphs::warm skips sections already resident.
+pub(super) fn record(plan: Vec<(usize, usize)>, mut warm: impl FnMut(usize, usize) -> Result<bool>) -> Result<()> {
+    let mut deferred = Vec::new();
+    for (rows, columns) in plan {
+        if !warm(rows, columns)? { deferred.push((rows, columns)); }
+    }
+    for (rows, columns) in deferred {
+        if !warm(rows, columns)? {
+            tracing::warn!(rows, columns, "GLM-5.4 graph prewarm incomplete after retry");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
+
+    #[test]
+    fn measured_single_rank_and_deferred_baseline() {
+        let layout = Layout { history_pages: 2048, context: 131072, topk: 1, decode_rows: 64 };
+        let baseline = plan(&layout, 1, None).unwrap();
+        assert_eq!(plan(&layout, 1, Some((2, 8))).unwrap(), baseline);
+        let shapes = plan(&layout, 1, Some((2, 9))).unwrap();
+        assert_eq!(shapes, [baseline.as_slice(), &[(1, 512), (1, 128), (1, 256)]].concat());
+        let mut visited = Vec::new();
+        record(shapes.clone(), |rows, columns| {
+            visited.push((rows, columns));
+            Ok((rows, columns) != (1, 64))
+        }).unwrap();
+        assert_eq!(visited, [shapes.as_slice(), &[(1, 64)]].concat());
+    }
+
+    #[test]
+    fn clipped_context_and_row_buckets() {
+        let layout = Layout { history_pages: 200, context: 257 * PAGE_ROWS, topk: 1, decode_rows: 7 };
+        let entry = |rows, columns| Entry { rows, columns, replay_hits: 1 };
+        let entries = vec![entry(7, 129), entry(4, 64), entry(2, 64), entry(4, 65), entry(1, 130), entry(1, 32)];
+        assert_eq!(select(&layout, 2, entries), [(7, 129), (4, 64), (1, 32)]);
+        let partial = select(&layout, 2, vec![entry(7, 129), entry(7, 129), entry(1, 32)]);
+        assert_eq!(with_baseline(&layout, 2, partial), [(1, 32), (4, 32), (7, 32), (7, 129)]);
+        let capped = Layout { history_pages: 73, ..layout };
+        assert_eq!(select(&capped, 1, vec![entry(7, 128), entry(1, 73)]), [(1, 73)]);
+        assert_eq!(plan(&layout, 2, None).unwrap(), [(1, 32), (4, 32), (7, 32)]);
+    }
+}

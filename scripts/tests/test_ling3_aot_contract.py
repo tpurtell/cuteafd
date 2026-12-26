@@ -432,6 +432,39 @@ COORDINATOR_FFN_EXPECTED = {
 }
 
 
+def test_ling33_shared_projection_union(ling3_env, monkeypatch):
+    from live_programs import ling33
+
+    exporter, live, _ = ling3_env
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", ModuleType("_pinned_sparkinfer"))
+    monkeypatch.setattr(ling33, "programs", lambda **kw: ())
+    work = []
+    ling33.append_projections(work, lambda k, n: (k, n))
+    ctx = _context(("ling33",))
+    ling33.append_live_work(work, ctx)
+    expected = set()
+    for family, dense, shared in (("ling3", 10240, 1280), ("ling32", 5120, 640)):
+        expected.add(f"{family}_expert_input_quant")
+        for stem in ("bf16_projection_k4096_n512_f32_comp", f"post_silu_split_w{shared}_c10",
+                     f"swiglu_split_i{dense}", f"swiglu_split_i{shared}"):
+            expected.update((f"{family}_{stem}", f"{family}_{stem}_live"))
+    assert {f"{f}_{s}" for f, s, *_ in work if f != "draft_bf16"} == expected
+    exact = {fn() for f, s, _, _, fn in work if f == "draft_bf16" and not s.endswith("_live")}
+    assert {(4096, 32), (4096, 64), (4096, 576), (4096, 288), (1536, 4096), (1536, 12288)} <= exact
+    assert len(exact) == 18 and (4096, 157184) not in exact
+    expected.update(f"draft_bf16_k{k}_n{n}{suffix}" for k, n in exact for suffix in ("", "_live"))
+    assert {f"{f}_{s}" for f, s, *_ in work} == expected
+    assert len(work) == len(expected)
+    # Ling-3.2 has already supplied every shared FFN name in a combined export.
+    mixed = [item for tp in (1, 2) for item in (
+        *exporter.coordinator_ffn_programs(tp=tp), *exporter.expert_wire_programs(tp=tp))]
+    mixed += live.ling3_live_twins(mixed)
+    ling33.append_projections(mixed, lambda k, n: (k, n))
+    ling33.append_live_work(mixed, ctx)
+    names = [f"{f}_{s}" for f, s, *_ in mixed]
+    assert expected <= set(names) and len(set(names)) == len(names)
+
+
 def test_ling3_coordinator_ffn_inventory_names_params_and_live_twins(ling3_env):
     exporter, live, _ = ling3_env
     torch = sys.modules["torch"]

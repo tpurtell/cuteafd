@@ -410,6 +410,14 @@ The worker's backend export ladder (`SparkBackend::exports`, `:81`) fixes the
 covering export. An uncovered capacity is a typed `ExecutionAdmissionError`,
 not a fallback.
 
+**A start that ends while a Spark loads.** The worker stops at the next part it
+would read, exits and releases its memory. A new loader asks
+`experts::load_watch::check()` between its parts; `load_in_rank_order` and the
+FITQ 2.0 staging ring already do. The coordinator connects to every Spark before
+it sends the first request, so one that can't be reached costs the others
+nothing. After Ready a worker stays loaded
+([options.md](../options.md), "`./stop.sh`").
+
 **FIFO units and credit.** On the worker
 ([daemon/shared/experts/service/local.rs](../../rust/crates/cuteafd-daemon/src/shared/experts/service/local.rs)):
 

@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "family": "glm54",
+  "layouts": [
+    {
+      "ranks": 1,
+      "spark_ranks": 2,
+      "onboard_layers": 9,
+      "entries": [
+        {
+          "rows": 1,
+          "columns": 64,
+          "replay_hits": 585
+        },
+        {
+          "rows": 1,
+          "columns": 512,
+          "replay_hits": 551
+        },
+        {
+          "rows": 1,
+          "columns": 128,
+          "replay_hits": 266
+        },
+        {
+          "rows": 1,
+          "columns": 256,
+          "replay_hits": 266
+        }
+      ],
+      "arenas": [
+        {
+          "device": 0,
+          "charged_bytes": 224395264,
+          "level_bytes": 224395264,
+          "reserve_bytes": 358612992,
+          "hard_stopped": false,
+          "requests": {
+            "hits": 18654,
+            "misses": 92,
+            "captures": 57,
+            "evictions": 0,
+            "donor_rekeys": 0,
+            "eager_runs": 0
+          },
+          "selected_capture_bytes": 37748736
+        }
+      ]
+    }
+  ]
+}

@@ -580,7 +580,7 @@ impl<'a> Model<'a> {
         let reserves = (0..self.engine.gpus.len()).map(|gpu| graph_reserve::current_envelope_bytes(gpu, 1 << 30)).collect::<Result<Vec<_>, _>>()?;
         // The stand-in reads how many rows count while it records; a card does not.
         self.engine.poison(poisoned())?;
-        self.engine.record_graphs(&reserves)
+        self.engine.record_graphs(&reserves, None)
     }
 
     /// The same with decode steps as graphs, which must give the bits of `plain`.

@@ -1686,9 +1686,8 @@ def test_hy41_flash_fitq2_configs_pin_the_published_package(size, rtx) -> None:
 
 
 def test_glm54_configs_pin_the_published_packages() -> None:
-    """#1210: the pins here and in release-scope.py are the same, and only layouts that have run say so."""
+    """#1210: the pins here and in release-scope.py are the same, and every layout has run."""
     published = {"K3": "97ce732c66a3cae471ae1bafd055af9a95547ac1", "K4": "56c2f29778262b091d4d3301fa5a3486037de7a3"}
-    tested = ("k3-min", "k4-1rtx-4spark")
     release_scope = (ROOT / "scripts/build/release-scope.py").read_text()
     layouts = {"k3-min": ("1", "0", 2), "k4-max": ("2", "0,1", 4), "k4-1rtx-4spark": ("1", "0", 4)}
     readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
@@ -1711,7 +1710,7 @@ def test_glm54_configs_pin_the_published_packages() -> None:
             "COORDINATOR_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-coordinator:v9.0.0",
             "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:v9.0.0"}, name
         words = " ".join(text.replace("#", " ").split())
-        assert ("Tested with this layout" if size in tested else "not with this layout yet") in words, name
+        assert "Tested with this layout" in words, name
         assert revision in guide, name
         assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
         assert not [token for token in PRIVATE if token in text], name

@@ -26,7 +26,6 @@ Nothing here is a quality gate, and no weight byte is hashed.
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import math
 import os
@@ -390,10 +389,10 @@ def plain_package(adapter, plan, codebook, output):
 
 
 def _reference_module(name):
-    path = REPOSITORY / "third_party/sparkinfer/tests/_reference" / name
-    spec = importlib.util.spec_from_file_location("_mcq_" + path.stem, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    from . import fitq2_verify
+    module = fitq2_verify.load_reference_module(name)
+    if module is None:
+        raise FileNotFoundError(REPOSITORY / "third_party/sparkinfer/tests/_reference" / name)
     return module
 
 

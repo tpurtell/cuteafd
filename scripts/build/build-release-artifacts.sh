@@ -68,6 +68,8 @@ fi
 # cannot keep an earlier ON.
 case "${CUTEAFD_RELEASE_EXLR8_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_EXLR8_AOT must be ON or OFF" >&2; exit 2 ;; esac
 case "${CUTEAFD_RELEASE_LFM3_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_LFM3_AOT must be ON or OFF" >&2; exit 2 ;; esac
+ling33_aot="${CUTEAFD_RELEASE_LING33_AOT:-OFF}"
+case "$ling33_aot" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_LING33_AOT must be ON or OFF" >&2; exit 2 ;; esac
 ling3_aot="${CUTEAFD_RELEASE_LING3_AOT:-OFF}"
 case "$ling3_aot" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_LING3_AOT must be ON or OFF" >&2; exit 2 ;; esac
 case "${CUTEAFD_RELEASE_ERGO_AOT:-OFF}" in ON|OFF) ;; *) echo "CUTEAFD_RELEASE_ERGO_AOT must be ON or OFF" >&2; exit 2 ;; esac
@@ -290,6 +292,7 @@ cmake \
   -DCUTEAFD_ENABLE_DSV4_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_DSV4_AOT:-ON}" || echo OFF)" \
   -DCUTEAFD_ENABLE_GLM_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_GLM_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_GLM54_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_GLM54_AOT:-OFF}" || echo OFF)" \
+  -DCUTEAFD_ENABLE_LING33_AOT="$( [[ "$role" == coordinator ]] && echo "$ling33_aot" || echo OFF)" \
   -DCUTEAFD_CONTEXT_SPLIT_AOT="$( [[ "$role" == coordinator && ( "${CUTEAFD_RELEASE_GLM_AOT:-OFF}" == ON || "${CUTEAFD_RELEASE_GLM54_AOT:-OFF}" == ON || "${CUTEAFD_RELEASE_GLMF_AOT:-OFF}" == ON || "${CUTEAFD_RELEASE_DSV4_AOT:-ON}" == ON || "${CUTEAFD_RELEASE_ML4_AOT:-OFF}" == ON ) ]] && echo "${CUTEAFD_RELEASE_CONTEXT_SPLIT_AOT:-ON}" || echo OFF)" \
   -DCUTEAFD_ENABLE_MIMO_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_RELEASE_MIMO_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_MIMO_GEOMETRIES="$(g="${CUTEAFD_RELEASE_MIMO_GEOMETRIES:-mimo,mimo2,mimop,mimop2}"; echo "${g//,/;}")" \

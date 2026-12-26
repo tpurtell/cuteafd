@@ -2510,3 +2510,13 @@ def test_ling_census_keeps_cold_siblings_and_exact_routes(tmp_path, monkeypatch)
     document["cache"]["pending_capture"] = 1
     with pytest.raises(ValueError, match="settled"):
         MODULE.generate_ling3([document], 1)
+
+
+def test_glm54_table_keys_and_placement_requirements():
+    # Debug identity of graphs::Key. A non-reader has no stride evidence.
+    assert MODULE.glm54_identity("Key { first: 0, rows: 1, columns: 0 }") == (0, 1, 0)
+    assert MODULE.glm54_identity("Key { first: 17, rows: 8, columns: 129 }") == (17, 8, 129)
+    with pytest.raises(ValueError, match="graph key"):
+        MODULE.glm54_identity("Key { first: 17, rows: 8 }")
+    with pytest.raises(ValueError, match="one trace per rank"):
+        MODULE.generate_glm54([], 2, 0, 0)

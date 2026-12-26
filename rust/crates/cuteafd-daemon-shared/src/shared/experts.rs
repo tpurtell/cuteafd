@@ -16,6 +16,7 @@ pub mod fp8;
 pub mod qwen4_moe;
 pub mod layer;
 pub mod ling_banks;
+pub(crate) mod load_watch;
 #[cfg(any(test, feature = "test-support"))]
 pub mod ling_hw;
 pub mod local;
@@ -37,7 +38,10 @@ fn load_in_rank_order<T>(layers: &[usize], rank: usize,
     mut load: impl FnMut(usize, usize) -> anyhow::Result<T>) -> anyhow::Result<Vec<T>> {
     let order = cuteafd_loader_placement::push_load::rank_load_order(layers.len(), rank);
     let mut weights: Vec<_> = (0..layers.len()).map(|_| None).collect();
-    for index in order { weights[index] = Some(load(index, layers[index])?); }
+    for index in order {
+        load_watch::check()?;
+        weights[index] = Some(load(index, layers[index])?);
+    }
     Ok(weights.into_iter().map(|weight| weight.expect("every layer loaded once")).collect())
 }
 

@@ -118,8 +118,11 @@ impl Fitq2Stager {
                     times.reading += reading;
                     times.converting += converting;
                     times.read_bytes += jobs[index].source as u64;
+                    let writes = result?;
+                    // After the wait, so that a job read for a coordinator that has gone isn't uploaded.
+                    crate::shared::experts::load_watch::check()?;
                     let writing = Instant::now();
-                    for Write { view, offset, bytes } in result? {
+                    for Write { view, offset, bytes } in writes {
                         times.staged_bytes += bytes.len() as u64;
                         sink.write_view(&view, offset, &lane[bytes])?;
                     }
