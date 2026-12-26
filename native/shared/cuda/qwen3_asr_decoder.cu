@@ -10,6 +10,8 @@
 #include "cuteafd_qwen3_asr_decoder.h"
 #include "cuteafd_media_backings.h"
 #include "blas_owner.h"
+#include "common.h"
+#include "cuteafd_vision.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <math_constants.h>
@@ -20,8 +22,6 @@
 #include <new>
 #include <type_traits>
 #include <vector>
-
-extern "C" void cuteafd_set_last_error_message(const char* message);
 
 namespace {
 
@@ -40,35 +40,6 @@ constexpr int kMaxPrefillRows = CUTEAFD_QWEN3_ASR_DEC_MAX_PREFILL_ROWS;
 constexpr int kMaxDecodeRows = CUTEAFD_QWEN3_ASR_DEC_MAX_DECODE_ROWS;
 
 inline uint64_t align256(uint64_t n) { return (n + 255ULL) & ~255ULL; }
-
-__device__ __forceinline__ float bf16_to_f32(uint16_t value) {
-  return __uint_as_float(static_cast<uint32_t>(value) << 16);
-}
-
-__device__ __forceinline__ uint16_t f32_to_bf16(float value) {
-  const uint32_t bits = __float_as_uint(value);
-  if ((bits & 0x7fffffffu) > 0x7f800000u) {
-    return static_cast<uint16_t>((bits >> 16) | 0x0040u);
-  }
-  const uint32_t rounding_bias = 0x7fffu + ((bits >> 16) & 1u);
-  return static_cast<uint16_t>((bits + rounding_bias) >> 16);
-}
-
-__device__ __forceinline__ float sigmoid_f32(float x) {
-  if (x >= 0.0f) {
-    const float e = expf(-x);
-    return 1.0f / (1.0f + e);
-  }
-  const float e = expf(x);
-  return e / (1.0f + e);
-}
-
-cuteafd_status_t status_from_cuda_local(cudaError_t err) {
-  if (err == cudaSuccess) return CUTEAFD_STATUS_OK;
-  cuteafd_set_last_error_message(cudaGetErrorString(err));
-  return err == cudaErrorMemoryAllocation ? CUTEAFD_STATUS_ALLOCATION_FAILED
-                                          : CUTEAFD_STATUS_COPY_FAILED;
-}
 
 // --- Shared Reusable Kernel 1: Per-Head QK-RMSNorm + 1D NeoX RoPE + Paged KV Store ---
 // Grid: (rows, num_q_heads + num_kv_heads), Block: head_dim / 2 (up to 128 threads).
@@ -365,92 +336,6 @@ __global__ void gqa_bf16_paged_generic_kernel(
 
 // --- Decoder Supporting Kernels (Bitwise Batch-Invariant for Decode) ---------
 
-__global__ void rmsnorm_qwen3_bf16_kernel(
-    const uint16_t* __restrict__ x,
-    const uint16_t* __restrict__ w,
-    uint16_t* __restrict__ out,
-    int32_t rows,
-    int32_t hidden,
-    float eps) {
-  __shared__ float s_sq[256];
-  const int32_t row = static_cast<int32_t>(blockIdx.x);
-  if (row >= rows) return;
-  const int32_t tid = static_cast<int32_t>(threadIdx.x);
-  const uint16_t* rx = x + static_cast<int64_t>(row) * hidden;
-  uint16_t* ro = out + static_cast<int64_t>(row) * hidden;
-  float sq = 0.0f;
-  for (int32_t i = tid; i < hidden; i += 256) {
-    const float v = bf16_to_f32(rx[i]);
-    sq += v * v;
-  }
-  s_sq[tid] = sq;
-  __syncthreads();
-  for (int step = 128; step > 0; step >>= 1) {
-    if (tid < step) s_sq[tid] += s_sq[tid + step];
-    __syncthreads();
-  }
-  const float inv_rms = rsqrtf(s_sq[0] / static_cast<float>(hidden) + eps);
-  for (int32_t i = tid; i < hidden; i += 256) {
-    ro[i] = f32_to_bf16((bf16_to_f32(rx[i]) * inv_rms) * bf16_to_f32(w[i]));
-  }
-}
-
-__global__ void silu_mul_split_bf16_kernel(
-    const uint16_t* __restrict__ gate,
-    const uint16_t* __restrict__ up,
-    uint16_t* __restrict__ out,
-    int64_t count) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= count) return;
-  const float g = bf16_to_f32(gate[idx]);
-  const float u = bf16_to_f32(up[idx]);
-  out[idx] = f32_to_bf16(g * sigmoid_f32(g) * u);
-}
-
-__global__ void residual_add_bf16_inplace_kernel(
-    uint16_t* __restrict__ residual,
-    const uint16_t* __restrict__ delta,
-    int64_t count) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= count) return;
-  residual[idx] = f32_to_bf16(bf16_to_f32(residual[idx]) + bf16_to_f32(delta[idx]));
-}
-
-__global__ void embed_lookup_bf16_kernel(
-    const uint16_t* __restrict__ table,
-    const uint32_t* __restrict__ token_ids,
-    uint16_t* __restrict__ out,
-    int32_t rows,
-    int32_t vocab,
-    int32_t hidden) {
-  const int64_t total = static_cast<int64_t>(rows) * hidden;
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= total) return;
-  const int32_t row = static_cast<int32_t>(idx / hidden);
-  const int32_t col = static_cast<int32_t>(idx % hidden);
-  const uint32_t tid = token_ids[row];
-  out[idx] = (tid < static_cast<uint32_t>(vocab))
-      ? table[static_cast<int64_t>(tid) * hidden + col]
-      : 0;
-}
-
-__global__ void embed_inject_rows_bf16_kernel(
-    const uint16_t* __restrict__ features,
-    const uint32_t* __restrict__ indices,
-    uint16_t* __restrict__ out,
-    int32_t feature_rows,
-    int32_t rows,
-    int32_t hidden) {
-  const int32_t f = static_cast<int32_t>(blockIdx.x);
-  if (f >= feature_rows) return;
-  const uint32_t row = indices[f];
-  if (row >= static_cast<uint32_t>(rows)) return;
-  for (int32_t col = static_cast<int32_t>(threadIdx.x); col < hidden; col += blockDim.x) {
-    out[static_cast<int64_t>(row) * hidden + col] =
-        features[static_cast<int64_t>(f) * hidden + col];
-  }
-}
-
 // Row-independent vectorized BF16 warp-GEMV:
 // Grid: (ceil(N/4), rows), Block: 128 (4 warps, 1 warp per (row, out_col)).
 // Exact same instruction & reduction order for rows=1 and rows=4 -> guaranteed
@@ -739,20 +624,19 @@ int run_transformer_layers(
     DecoderOwner* o,
     int rows,
     int page_table_stride) {
-  constexpr int kThreads = 256;
   const float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
   const int64_t hidden_elems = static_cast<int64_t>(rows) * kHidden;
-  const int hidden_blocks = static_cast<int>((hidden_elems + kThreads - 1) / kThreads);
 
   for (int layer = 0; layer < kLayers; ++layer) {
     const auto& l = o->spec.layers[layer];
 
-    rmsnorm_qwen3_bf16_kernel<<<rows, kThreads, 0, o->stream>>>(
-        o->hidden, dw(o, l.input_ln_w), o->norm, rows, kHidden, o->spec.rms_eps);
-    int e = static_cast<int>(cudaGetLastError());
-    if (e) return e;
+    if (cuteafd_cuda_rmsnorm_bf16_async(
+            o->hidden, dw(o, l.input_ln_w), o->norm, rows, kHidden, o->spec.rms_eps,
+            o->stream) != CUTEAFD_STATUS_OK) {
+      return cudaErrorLaunchFailure;
+    }
 
-    e = linear_bf16(o, o->norm, l.q_w, rows, kQDim, kHidden, o->q);
+    int e = linear_bf16(o, o->norm, l.q_w, rows, kQDim, kHidden, o->q);
     if (e) return e;
     e = linear_bf16(o, o->norm, l.k_w, rows, kKvDim, kHidden, o->k);
     if (e) return e;
@@ -781,15 +665,17 @@ int run_transformer_layers(
 
     e = linear_bf16(o, o->attn_out, l.o_w, rows, kHidden, kQDim, o->proj_out);
     if (e) return e;
-    residual_add_bf16_inplace_kernel<<<hidden_blocks, kThreads, 0, o->stream>>>(
-        o->hidden, o->proj_out, hidden_elems);
-    e = static_cast<int>(cudaGetLastError());
-    if (e) return e;
+    if (cuteafd_cuda_residual_add_bf16_async(
+            o->hidden, o->proj_out, o->hidden, hidden_elems,
+            o->stream) != CUTEAFD_STATUS_OK) {
+      return cudaErrorLaunchFailure;
+    }
 
-    rmsnorm_qwen3_bf16_kernel<<<rows, kThreads, 0, o->stream>>>(
-        o->hidden, dw(o, l.post_ln_w), o->norm, rows, kHidden, o->spec.rms_eps);
-    e = static_cast<int>(cudaGetLastError());
-    if (e) return e;
+    if (cuteafd_cuda_rmsnorm_bf16_async(
+            o->hidden, dw(o, l.post_ln_w), o->norm, rows, kHidden, o->spec.rms_eps,
+            o->stream) != CUTEAFD_STATUS_OK) {
+      return cudaErrorLaunchFailure;
+    }
 
     e = linear_bf16(o, o->norm, l.gate_w, rows, kIntermediate, kHidden, o->gate);
     if (e) return e;
@@ -802,10 +688,11 @@ int run_transformer_layers(
     }
     e = linear_bf16(o, o->mlp_mid, l.down_w, rows, kHidden, kIntermediate, o->proj_out);
     if (e) return e;
-    residual_add_bf16_inplace_kernel<<<hidden_blocks, kThreads, 0, o->stream>>>(
-        o->hidden, o->proj_out, hidden_elems);
-    e = static_cast<int>(cudaGetLastError());
-    if (e) return e;
+    if (cuteafd_cuda_residual_add_bf16_async(
+            o->hidden, o->proj_out, o->hidden, hidden_elems,
+            o->stream) != CUTEAFD_STATUS_OK) {
+      return cudaErrorLaunchFailure;
+    }
   }
   return 0;
 }
@@ -897,7 +784,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_qwen3_qknorm_neox_rope_kv_store_bf16_as
       q, k_in, v_in, q_norm_w, k_norm_w, positions, page_table, k_cache, v_cache,
       rows, num_q_heads, num_kv_heads, head_dim, page_size, max_pages,
       page_table_stride, rms_eps, rope_theta);
-  return status_from_cuda_local(cudaGetLastError());
+  return status_from_cuda(cudaGetLastError());
 }
 
 extern "C" cuteafd_status_t cuteafd_cuda_gqa_bf16_paged_async(
@@ -937,26 +824,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_gqa_bf16_paged_async(
         q, k_cache, v_cache, page_table, kv_lens, out,
         rows, num_q_heads, num_kv_heads, head_dim, page_size, max_pages, page_table_stride, scale);
   }
-  return status_from_cuda_local(cudaGetLastError());
-}
-
-extern "C" cuteafd_status_t cuteafd_cuda_qwen3_silu_mul_split_bf16_async(
-    const uint16_t* gate,
-    const uint16_t* up,
-    uint16_t* out,
-    int32_t rows,
-    int32_t intermediate,
-    void* cuda_stream) {
-  if (!gate || !up || !out || rows <= 0 || intermediate <= 0) {
-    return CUTEAFD_STATUS_INVALID_ARGUMENT;
-  }
-  const int64_t total = static_cast<int64_t>(rows) * intermediate;
-  constexpr int kThreads = 256;
-  const int64_t blocks = (total + kThreads - 1) / kThreads;
-  if (blocks > 0x7fffffffLL) return CUTEAFD_STATUS_INVALID_ARGUMENT;
-  silu_mul_split_bf16_kernel<<<static_cast<int>(blocks), kThreads, 0,
-      reinterpret_cast<cudaStream_t>(cuda_stream)>>>(gate, up, out, total);
-  return status_from_cuda_local(cudaGetLastError());
+  return status_from_cuda(cudaGetLastError());
 }
 
 extern "C" cuteafd_status_t cuteafd_cuda_qwen3_argmax_f32_async(
@@ -970,7 +838,7 @@ extern "C" cuteafd_status_t cuteafd_cuda_qwen3_argmax_f32_async(
   }
   argmax_f32_kernel<<<rows, 256, 0, reinterpret_cast<cudaStream_t>(cuda_stream)>>>(
       logits, out_ids, rows, vocab);
-  return status_from_cuda_local(cudaGetLastError());
+  return status_from_cuda(cudaGetLastError());
 }
 
 // --- Public Qwen3-ASR Decoder Owner Lifecycle --------------------------------
@@ -1177,7 +1045,6 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_prefill(
   uint32_t audio_cursor = 0;
   int last_chunk_rows = 0;
   size_t chunk_idx = 0;
-  constexpr int kThreads = 256;
 
   for (uint32_t start = 0; start < seq_len; start += kMaxPrefillRows, ++chunk_idx) {
     const int rows = static_cast<int>(std::min<uint32_t>(kMaxPrefillRows, seq_len - start));
@@ -1203,21 +1070,21 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_prefill(
     }
     if (e) return drain(o, e);
 
-    const int64_t emb_elems = static_cast<int64_t>(rows) * kHidden;
-    embed_lookup_bf16_kernel<<<static_cast<int>((emb_elems + kThreads - 1) / kThreads), kThreads, 0, o->stream>>>(
-        dw(o, o->spec.embed_tokens_w), o->token_ids, o->hidden, rows, kVocab, kHidden);
-    e = static_cast<int>(cudaGetLastError());
-    if (e) return drain(o, e);
+    if (cuteafd_cuda_embedding_lookup_bf16_async(
+            dw(o, o->spec.embed_tokens_w), o->token_ids, o->hidden, rows, kVocab, kHidden,
+            o->stream) != CUTEAFD_STATUS_OK) {
+      return drain(o, cudaErrorLaunchFailure);
+    }
 
     if (inj_count > 0) {
       e = static_cast<int>(cudaMemcpyAsync(
           o->audio_inject_indices, h_inj.data() + inj_begin, inj_count * sizeof(uint32_t),
           cudaMemcpyHostToDevice, o->stream));
       if (e) return drain(o, e);
-      embed_inject_rows_bf16_kernel<<<static_cast<int>(inj_count), kThreads, 0, o->stream>>>(
+      e = cuteafd_embed_inject(
           device_audio_embeds + static_cast<int64_t>(chunk_audio_start) * kHidden,
-          o->audio_inject_indices, o->hidden, static_cast<int32_t>(inj_count), rows, kHidden);
-      e = static_cast<int>(cudaGetLastError());
+          o->audio_inject_indices, o->hidden, static_cast<int32_t>(inj_count), rows, kHidden, 1,
+          o->stream);
       if (e) return drain(o, e);
     }
 
@@ -1228,10 +1095,11 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_prefill(
 
   // Final RMSNorm + LM Head + Argmax on the final prompt row.
   const uint16_t* last_hidden = o->hidden + static_cast<int64_t>(last_chunk_rows - 1) * kHidden;
-  rmsnorm_qwen3_bf16_kernel<<<1, kThreads, 0, o->stream>>>(
-      last_hidden, dw(o, o->spec.final_norm_w), o->norm, 1, kHidden, o->spec.rms_eps);
-  e = static_cast<int>(cudaGetLastError());
-  if (e) return drain(o, e);
+  if (cuteafd_cuda_rmsnorm_bf16_async(
+          last_hidden, dw(o, o->spec.final_norm_w), o->norm, 1, kHidden, o->spec.rms_eps,
+          o->stream) != CUTEAFD_STATUS_OK) {
+    return drain(o, cudaErrorLaunchFailure);
+  }
 
   e = linear_lm_head_f32(o, o->norm, 1, o->logits_f32);
   if (e) return drain(o, e);
@@ -1342,23 +1210,22 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_prefill_chunk(
   }
   if (e) return drain(o, e);
 
-  constexpr int kThreads = 256;
   const int rows = static_cast<int>(chunk_len);
-  const int64_t emb_elems = static_cast<int64_t>(rows) * kHidden;
-  embed_lookup_bf16_kernel<<<static_cast<int>((emb_elems + kThreads - 1) / kThreads), kThreads, 0, o->stream>>>(
-      dw(o, o->spec.embed_tokens_w), o->token_ids, o->hidden, rows, kVocab, kHidden);
-  e = static_cast<int>(cudaGetLastError());
-  if (e) return drain(o, e);
+  if (cuteafd_cuda_embedding_lookup_bf16_async(
+          dw(o, o->spec.embed_tokens_w), o->token_ids, o->hidden, rows, kVocab, kHidden,
+          o->stream) != CUTEAFD_STATUS_OK) {
+    return drain(o, cudaErrorLaunchFailure);
+  }
 
   if (inj_count > 0) {
     e = static_cast<int>(cudaMemcpyAsync(
         o->audio_inject_indices, h_inj.data(), static_cast<size_t>(inj_count) * sizeof(uint32_t),
         cudaMemcpyHostToDevice, o->stream));
     if (e) return drain(o, e);
-    embed_inject_rows_bf16_kernel<<<static_cast<int>(inj_count), kThreads, 0, o->stream>>>(
+    e = cuteafd_embed_inject(
         device_audio_embeds + static_cast<int64_t>(audio_offset) * kHidden,
-        o->audio_inject_indices, o->hidden, static_cast<int32_t>(inj_count), rows, kHidden);
-    e = static_cast<int>(cudaGetLastError());
+        o->audio_inject_indices, o->hidden, static_cast<int32_t>(inj_count), rows, kHidden, 1,
+        o->stream);
     if (e) return drain(o, e);
   }
 
@@ -1367,10 +1234,11 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_prefill_chunk(
 
   if (finalize != 0) {
     const uint16_t* last_hidden = o->hidden + static_cast<int64_t>(rows - 1) * kHidden;
-    rmsnorm_qwen3_bf16_kernel<<<1, kThreads, 0, o->stream>>>(
-        last_hidden, dw(o, o->spec.final_norm_w), o->norm, 1, kHidden, o->spec.rms_eps);
-    e = static_cast<int>(cudaGetLastError());
-    if (e) return drain(o, e);
+    if (cuteafd_cuda_rmsnorm_bf16_async(
+            last_hidden, dw(o, o->spec.final_norm_w), o->norm, 1, kHidden, o->spec.rms_eps,
+            o->stream) != CUTEAFD_STATUS_OK) {
+      return drain(o, cudaErrorLaunchFailure);
+    }
 
     e = linear_lm_head_f32(o, o->norm, 1, o->logits_f32);
     if (e) return drain(o, e);
@@ -1453,20 +1321,20 @@ extern "C" int32_t cuteafd_qwen3_asr_decoder_decode_batch(
   }
   if (e) return drain(o, e);
 
-  constexpr int kThreads = 256;
-  const int64_t emb_elems = static_cast<int64_t>(rows) * kHidden;
-  embed_lookup_bf16_kernel<<<static_cast<int>((emb_elems + kThreads - 1) / kThreads), kThreads, 0, o->stream>>>(
-      dw(o, o->spec.embed_tokens_w), o->token_ids, o->hidden, rows, kVocab, kHidden);
-  e = static_cast<int>(cudaGetLastError());
-  if (e) return drain(o, e);
+  if (cuteafd_cuda_embedding_lookup_bf16_async(
+          dw(o, o->spec.embed_tokens_w), o->token_ids, o->hidden, rows, kVocab, kHidden,
+          o->stream) != CUTEAFD_STATUS_OK) {
+    return drain(o, cudaErrorLaunchFailure);
+  }
 
   e = run_transformer_layers(o, rows, static_cast<int>(page_table_stride));
   if (e) return drain(o, e);
 
-  rmsnorm_qwen3_bf16_kernel<<<rows, kThreads, 0, o->stream>>>(
-      o->hidden, dw(o, o->spec.final_norm_w), o->norm, rows, kHidden, o->spec.rms_eps);
-  e = static_cast<int>(cudaGetLastError());
-  if (e) return drain(o, e);
+  if (cuteafd_cuda_rmsnorm_bf16_async(
+          o->hidden, dw(o, o->spec.final_norm_w), o->norm, rows, kHidden, o->spec.rms_eps,
+          o->stream) != CUTEAFD_STATUS_OK) {
+    return drain(o, cudaErrorLaunchFailure);
+  }
 
   e = linear_lm_head_f32(o, o->norm, rows, o->logits_f32);
   if (e) return drain(o, e);

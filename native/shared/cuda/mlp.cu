@@ -1,4 +1,5 @@
 #include "common.h"
+#include "cuteafd_qwen3_asr_decoder.h"
 
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
@@ -102,19 +103,17 @@ __global__ void silu_gated_mlp_rows_bf16_kernel(const uint16_t* x, const uint16_
   out[idx] = f32_to_bf16(acc);
 }
 
-__global__ void silu_mul_bf16_kernel(const uint16_t* gate_up, uint16_t* out,
-                                     size_t rows, size_t intermediate) {
-  const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t total = rows * intermediate;
-  if (idx >= total) {
-    return;
-  }
-  const size_t row = idx / intermediate;
-  const size_t col = idx % intermediate;
-  const uint16_t* row_gate_up = gate_up + row * intermediate * 2;
-  const float gate = bf16_to_f32(row_gate_up[col]);
-  const float up = bf16_to_f32(row_gate_up[intermediate + col]);
-  out[idx] = f32_to_bf16(gate * sigmoid_f32(gate) * up);
+// Packed projections interleave [gate, up] per row. Separate projections
+// already share a linear index, so the split specialization needs no division.
+template <bool Split>
+__global__ void silu_mul_bf16_kernel(const uint16_t* gate, const uint16_t* up,
+                                     uint16_t* out, size_t total, size_t intermediate) {
+  const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  size_t offset = idx;
+  if constexpr (!Split) offset += (idx / intermediate) * intermediate;
+  const float g = bf16_to_f32(gate[offset]);
+  out[idx] = f32_to_bf16(g * sigmoid_f32(g) * bf16_to_f32(up[offset]));
 }
 
 __global__ void quantize_bf16_weight_nvfp4_kernel(
@@ -972,6 +971,25 @@ extern "C" cuteafd_status_t cuteafd_cuda_relu_squared_bf16_inplace_live_async(
   return status_from_cuda(cudaGetLastError());
 }
 
+extern "C" cuteafd_status_t cuteafd_cuda_qwen3_silu_mul_split_bf16_async(
+    const uint16_t* gate,
+    const uint16_t* up,
+    uint16_t* out,
+    int32_t rows,
+    int32_t intermediate,
+    void* cuda_stream) {
+  if (!gate || !up || !out || rows <= 0 || intermediate <= 0) {
+    return CUTEAFD_STATUS_INVALID_ARGUMENT;
+  }
+  const int64_t total = static_cast<int64_t>(rows) * intermediate;
+  constexpr int kThreads = 256;
+  const int64_t blocks = (total + kThreads - 1) / kThreads;
+  if (blocks > 0x7fffffffLL) return CUTEAFD_STATUS_INVALID_ARGUMENT;
+  silu_mul_bf16_kernel<true><<<static_cast<int>(blocks), kThreads, 0,
+      reinterpret_cast<cudaStream_t>(cuda_stream)>>>(gate, up, out, total, intermediate);
+  return status_from_cuda(cudaGetLastError());
+}
+
 extern "C" cuteafd_status_t cuteafd_cuda_silu_mul_bf16_async(
     const uint16_t* gate_up, uint16_t* out, size_t rows, size_t intermediate,
     void* cuda_stream) {
@@ -988,8 +1006,8 @@ extern "C" cuteafd_status_t cuteafd_cuda_silu_mul_bf16_async(
     return CUTEAFD_STATUS_INVALID_ARGUMENT;
   }
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
-  silu_mul_bf16_kernel<<<static_cast<int>(block_count), threads, 0, stream>>>(
-      gate_up, out, rows, intermediate);
+  silu_mul_bf16_kernel<false><<<static_cast<int>(block_count), threads, 0, stream>>>(
+      gate_up, gate_up + intermediate, out, total, intermediate);
   return status_from_cuda(cudaGetLastError());
 }
 

@@ -666,6 +666,7 @@ def _bind_native_lib(lib: ctypes.CDLL) -> None:
         ("cuteafd_qwen3_asr_decoder_destroy", [vp]),
         ("cuteafd_cuda_qwen3_qknorm_neox_rope_kv_store_bf16_async", [vp, vp, vp, vp, vp, vp, vp, vp, vp, i32, i32, i32, i32, i32, i32, i32, f32, f32, vp]),
         ("cuteafd_cuda_gqa_bf16_paged_async", [vp, vp, vp, vp, vp, vp, i32, i32, i32, i32, i32, i32, i32, f32, vp]),
+        ("cuteafd_cuda_silu_mul_bf16_async", [vp, vp, ctypes.c_size_t, ctypes.c_size_t, vp]),
         ("cuteafd_cuda_qwen3_silu_mul_split_bf16_async", [vp, vp, vp, i32, i32, vp]),
         ("cuteafd_cuda_qwen3_argmax_f32_async", [vp, vp, i32, i32, vp]),
     ]:
@@ -815,6 +816,16 @@ def run_guard_page_and_big_pid_checks(native_lib: Path, device: int) -> None:
             ref_f32 = (F.silu(g_t.float()) * u_t.float()).to(torch.bfloat16).float().cpu().numpy()
             max_err = float(np.max(np.abs(got_f32 - ref_f32)))
             assert max_err <= 2e-2, f"silu_mul_split numerical mismatch ({rows}, {inter}): max_err={max_err}"
+
+            # Compare raw BF16 words across both layouts, including multi-row tails.
+            packed = torch.cat((g_t, u_t), dim=1)
+            packed_out = torch.empty_like(g_t)
+            rc = lib.cuteafd_cuda_silu_mul_bf16_async(
+                packed.data_ptr(), packed_out.data_ptr(), rows, inter,
+                torch.cuda.current_stream(device).cuda_stream,
+            )
+            assert rc == 0, f"packed SiLU failed for ({rows}, {inter}): {rc}"
+            np.testing.assert_array_equal(packed_out.view(torch.uint16).cpu().numpy(), got_u16)
         finally:
             for b in (g_buf, u_buf, o_buf):
                 b.close()
