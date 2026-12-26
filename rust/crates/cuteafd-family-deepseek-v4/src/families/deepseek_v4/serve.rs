@@ -24,7 +24,7 @@ use super::metadata::SOURCE_PAGE_TOKENS;
 use crate::shared::draft::history::{self, Policy as DraftPolicy, Proposal};
 use crate::shared::token_io::{DeviceLogits, RowResult, SelectBatch, TokenSelector};
 use crate::shared::prefill_share::{Chunk, DecodeShareArgs, StepPrompt};
-use cuteafd_engine::prefix::{After, MarkArena, PointPlan, PointPolicy, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
+use cuteafd_engine::prefix::{After, MarkArena, PointPlan, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
 use anyhow::{ensure, Context, Result};
 use cuteafd_api::openai::{
     InferenceChunk, InferenceFinishReason, ModelEncoding, ModelProfile, NativeFailure,
@@ -270,7 +270,7 @@ struct Prefill<'a> {
     /// Rows restored from the prefix cache.
     resume: usize,
     /// Chunk ends (equal chunks of at most two prefill lanes) and intermediate
-    /// snapshot points (`cuteafd_engine::prefix::plan_points`).
+    /// snapshot points (`PrefixArgs::plan`).
     plan: PointPlan,
     /// Chunks prefilled so far.
     chunks: usize,
@@ -842,7 +842,8 @@ fn schedule(
     // V4's only decode lane (`LaneSupport::One`), polled on this thread.
     let lanes = LaneSet::default();
     let (family, mut cache) = prefix_cache(engine, prefix, host_config)?;
-    let markers = crate::shared::prefix::marker_ids(&loaded.snapshot, &MESSAGE_STARTS)?;
+    let starts = crate::shared::prefix::MessageStarts::load(&loaded.snapshot, &MESSAGE_STARTS,
+        Some(crate::shared::prefix::DEEPSEEK_USER))?;
     let mut states: Vec<usize> = (0..engine.shape.sequences).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &loaded.library, loaded.snapshot.join("tokenizer.json"), engine.cfg.vocab_size, vec![eos]);
@@ -1018,17 +1019,9 @@ fn schedule(
                 PointPlan::default()
             } else {
                 // Equal chunks, so no lane runs a tiny tail.
-                let remaining = tokens.len() - resume;
-                let limit = remaining.div_ceil(remaining.div_ceil(chunk_limit));
                 // A cold probe keeps the same chunk plan (identical numerics); it only skips the captures.
-                if cache.enabled() {
-                    cuteafd_engine::prefix::plan_points(resume, tokens.len(), limit,
-                        &crate::shared::prefix::boundaries(&tokens, &markers), family.capture_reach(),
-                        prefix.prefix_cache_min_tokens, prefix.points())
-                } else {
-                    cuteafd_engine::prefix::plan_points(resume, tokens.len(), limit, &[], 0, 0,
-                        PointPolicy { gap: 0, boundaries: 0, per_request: 0 })
-                }
+                prefix.plan(&starts, &tokens, resume, |rows| rows.div_ceil(rows.div_ceil(chunk_limit)),
+                    cache.enabled().then(|| family.capture_reach()), &[])
             };
             prefills.push(Prefill { job, constraint, tokens, resume, plan, chunks: 0, cancelled: false,
                 placement: admitted.placement, capacity, lease, logits, first: None, prompt_row: None,
