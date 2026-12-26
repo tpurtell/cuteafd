@@ -1654,11 +1654,21 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
     dev = f"cuda:{device_idx}"
 
     # 1. NeoX RoPE BF16 + F32
-    x_bf16 = torch.randn((19, 16, 128), device=dev, dtype=torch.bfloat16).contiguous()
-    ref_bf16 = _rope_neox(x_bf16, 7, 1_000_000.0)
-    rc = lib.cuteafd_cuda_tts_rope_neox_bf16(x_bf16.data_ptr(), 19, 16, 128, 7, 1_000_000.0, None)
-    assert rc == 0
-    assert (x_bf16.float() - ref_bf16.float()).abs().max().item() <= 2e-2
+    generator = torch.Generator(device=dev)
+    for seed in range(32):
+        generator.manual_seed(seed)
+        x_bf16 = torch.randn((19, 16, 128), device=dev, dtype=torch.bfloat16, generator=generator)
+        # The standalone kernel rotates in FP32 and rounds only the output.
+        # Passing BF16 to the checkpoint helper would also round trig and products.
+        ref_bf16 = _rope_neox(x_bf16.double(), 7, 1_000_000.0).bfloat16()
+        rc = lib.cuteafd_cuda_tts_rope_neox_bf16(x_bf16.data_ptr(), 19, 16, 128, 7, 1_000_000.0, None)
+        assert rc == 0, f"NeoX BF16 seed={seed} rc={rc}"
+        diff = (x_bf16.float() - ref_bf16.float()).abs().flatten()
+        max_abs, index = diff.max(dim=0)
+        assert max_abs.item() <= 2e-2, (
+            f"NeoX BF16 seed={seed} max_abs={max_abs.item()} > 0.02 at flat index {index.item()} "
+            f"native={x_bf16.flatten()[index].item()} reference={ref_bf16.flatten()[index].item()}"
+        )
 
     x_f32 = torch.randn((75, 16, 64), device=dev, dtype=torch.float32).contiguous()
     ref_f32 = _rope_neox(x_f32, 0, 10_000.0)
