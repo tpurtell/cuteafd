@@ -856,7 +856,7 @@ impl<'a> Exl3Worker<'a> {
             banks.verify_bound(&bound)?;
             shared.push(Self::bank_workspace(&manifests[start..])?);
         }
-        let budget = Exl3Workspace::plan_banks(&shared, &manifests, Self::BANK_INPUT, Self::BANK_EPILOGUE)?
+        let budget = Exl3Workspace::plan_banks(&manifests, Self::BANK_INPUT, Self::BANK_EPILOGUE)?
             .checked_add(compiled as usize * (Self::wire_row_bytes(Self::BANK_INPUT) + Self::topk() * 8))
             .context("Ling EXL3 worker workspace overflow")?;
         Ok(BankPlan { exports, shared, budget })
