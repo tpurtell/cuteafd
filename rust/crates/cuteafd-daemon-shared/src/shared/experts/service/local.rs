@@ -1320,6 +1320,8 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         })
     };
     if let super::Experts::Catalog(catalog) = &mut experts { catalog.finish_expert_reads(); }
+    // If the coordinator has gone, that is the reason, not the layer that was being read.
+    load_watch::check()?;
     let (weights, remaining) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => {
