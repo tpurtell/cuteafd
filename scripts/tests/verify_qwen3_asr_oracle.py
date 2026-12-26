@@ -15,7 +15,8 @@ Modes:
   --mode guard-pages  Unmapped CUDA VMM PROT_NONE guard-page checks for the four shared
                       standalone ASR CUDA kernels (qknorm_neox_rope_kv_store_bf16,
                       gqa_bf16_paged, silu_mul_split_bf16, argmax_f32) across odd/tail
-                      shapes + big-pid (> 2^31 / page_stride) 64-bit KV addressing test.
+                      shapes, staged decode GQA at 1024 and 12288 tokens,
+                      and big-pid (> 2^31 / page_stride) 64-bit KV addressing test.
                       Owner-internal kernels (audio STFT/Mel/CNN/AuT and decoder embed/
                       inject/RMSNorm/LM-head) are verified via `compute-sanitizer --tool
                       memcheck` on `--mode oracle` owner runs.
@@ -36,6 +37,7 @@ import os
 import struct
 import sys
 import wave
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -725,6 +727,68 @@ class VmmGuardedBuffer:
             self.va_base.value = 0
 
 
+def _bind_decode_gqa(lib: ctypes.CDLL):
+    staged = lib.cuteafd_qwen3_asr_decode_gqa_bf16_async
+    staged.argtypes = [ctypes.c_void_p] * 7 + [
+        ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_float, ctypes.c_void_p,
+    ]
+    staged.restype = ctypes.c_int32
+    return staged
+
+
+def _guard_decode_gqa(cuda: ctypes.CDLL, lib: ctypes.CDLL, device: int) -> None:
+    """Place the final staged row against exact page-table and length bounds."""
+    import torch
+
+    staged = _bind_decode_gqa(lib)
+    rows, h, kv, d, page = 4, DEC_Q_HEADS, DEC_KV_HEADS, DEC_HEAD_DIM, DEC_PAGE_SIZE
+    scale = 1.0 / math.sqrt(d)
+    opts = dict(device=f"cuda:{device}", dtype=torch.bfloat16)
+    stream = torch.cuda.current_stream().cuda_stream
+    q = torch.randn(rows, h, d, **opts)
+    for length in (1024, 12288):
+        stride = length // page
+        k, v = torch.randn(2, rows * stride, kv, page, d, **opts)
+        pages = torch.randperm(rows * stride, device=q.device, dtype=torch.int32)
+        # Force eager dispatch to offset all three buffers for the final row.
+        sizes = [1, length, 1023, length]
+        lengths = torch.tensor(sizes, device=q.device, dtype=torch.int32)
+        host_lengths = (ctypes.c_int32 * rows)(*sizes)
+        scores = torch.full((rows, h, 12288), float("nan"), device=q.device, dtype=torch.float32)
+        expected = torch.empty_like(q)
+        actual = torch.full_like(q, float("nan"))
+        inputs = q.data_ptr(), k.data_ptr(), v.data_ptr()
+        rc = lib.cuteafd_cuda_gqa_bf16_paged_async(
+            *inputs, pages.data_ptr(), lengths.data_ptr(), expected.data_ptr(),
+            rows, h, kv, d, page, stride, stride, scale, stream)
+        assert rc == 0, f"direct GQA failed: {rc}"
+        torch.cuda.synchronize()
+        with ExitStack() as stack:
+            def guarded(tensor):
+                buf = VmmGuardedBuffer(cuda, device, tensor.nbytes)
+                stack.callback(buf.close)
+                rc = cuda.cuMemcpyDtoD_v2(buf.ptr, tensor.data_ptr(), tensor.nbytes)
+                assert rc == 0, f"guard buffer initialization failed: {rc}"
+                return buf.ptr
+
+            table, lens, scratch = map(guarded, (pages, lengths, scores))
+            rc = staged(*inputs, table, lens, actual.data_ptr(), scratch, scores.nbytes,
+                        host_lengths, rows, stride, scale, stream)
+            assert rc == 0, f"guarded decode GQA failed: {rc}"
+            torch.cuda.synchronize()
+            rc = cuda.cuMemcpyDtoD_v2(scores.data_ptr(), scratch, scores.nbytes)
+            assert rc == 0, f"score readback failed: {rc}"
+            torch.cuda.synchronize()
+
+        assert torch.isfinite(expected).all() and torch.equal(expected.view(torch.int16), actual.view(torch.int16))
+        # The gate ABI always requires the entire allocation. At 12288 the
+        # final score touches its end. At 1024 check the unused tail as well.
+        assert torch.isfinite(scores[1::2, :, :length]).all()
+        assert torch.isnan(scores[1::2, :, length:]).all() and torch.isnan(scores[::2]).all()
+        print(f"[PASS] decode GQA VMM guards (scores, pages, lengths), bitwise parity at {length}")
+
+
 def run_stage_qk(native_lib: Path, device: int, *, timing: bool) -> None:
     """#1321, one warm batch then one matched event pair per traced C1 length.
 
@@ -740,12 +804,7 @@ def run_stage_qk(native_lib: Path, device: int, *, timing: bool) -> None:
     lib = ctypes.CDLL(str(native_lib.resolve()))
     _bind_native_lib(lib)
     baseline = lib.cuteafd_cuda_gqa_bf16_paged_async
-    staged = lib.cuteafd_qwen3_asr_decode_gqa_bf16_async
-    staged.argtypes = [ctypes.c_void_p] * 7 + [
-        ctypes.c_uint64, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32,
-        ctypes.c_float, ctypes.c_void_p,
-    ]
-    staged.restype = ctypes.c_int32
+    staged = _bind_decode_gqa(lib)
     h, kv, d, page = DEC_Q_HEADS, DEC_KV_HEADS, DEC_HEAD_DIM, DEC_PAGE_SIZE
     scale = 1.0 / math.sqrt(d)
     gate_bytes = 512 * DEC_INTERMEDIATE * 2
@@ -862,6 +921,8 @@ def run_guard_page_and_big_pid_checks(native_lib: Path, device: int) -> None:
     _bind_cuda_driver(cuda)
     lib = ctypes.CDLL(str(native_lib))
     _bind_native_lib(lib)
+
+    _guard_decode_gqa(cuda, lib, device)
 
     # 1. Guard-page check on QK-Norm + NeoX RoPE + Paged GQA across odd row counts
     for rows in (1, 3, 7, 17):
