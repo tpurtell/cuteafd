@@ -56,7 +56,7 @@ fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, host: bool) -> Re
         let prompts = (0..BATCH).map(|n| tokens.get(n * 7..n * 7 + most).map(<[u32]>::to_vec)).collect::<Option<Vec<_>>>()
             .with_context(|| format!("the checks need {} tokens, not {}", most + (BATCH - 1) * 7, tokens.len()))?;
         let cases = Cases { title: title.into(), graphs: args.engine.decode_graphs, page_rows: PAGE_ROWS, scored: SCORED,
-            cuts_must_match: false, prompts, prefill, decode, waves, decode_rows,
+            cuts_must_match: false, prompts, prefill, decode, waves, decode_rows, every_bucket: false,
             resume_at: resume_at.to_vec(), tiers: if host { vec![Tier::Device, Tier::Host] } else { vec![Tier::Device] } };
         cases.validate(true)?;
         Ok(cases)

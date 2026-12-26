@@ -17,6 +17,14 @@ fn record_graphs(rig: &mut Rig<'_>) -> Result<()> {
     rig.backend.engine.record_graphs(&reserves(gpus)?, &on_cards)
 }
 
+impl Rig<'_> {
+    /// The same launch with its decode steps as graphs. The caller holds [`GRAPHS`].
+    pub(in crate::families::ling33) fn with_graphs(mut self) -> Result<Self> {
+        record_graphs(&mut self)?;
+        Ok(self)
+    }
+}
+
 /// What every one of `steps` launches, one after the other in a new sequence: its rows, and whether they may be rejected. All
 /// of them are accepted.
 fn arm(rig: &mut Rig<'_>, trace: &mut Trace<'_, '_>, steps: &[(usize, bool)]) -> Result<Vec<Run>> {

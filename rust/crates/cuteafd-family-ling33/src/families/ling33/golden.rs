@@ -142,8 +142,8 @@ fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, same_bits: bool) 
         // Every request has a text of its own.
         let prompts = (0..BATCH).map(|n| tokens.get(n * 7..n * 7 + most).map(<[u32]>::to_vec)).collect::<Option<Vec<_>>>()
             .with_context(|| format!("the checks need {} tokens, not {}", most + (BATCH - 1) * 7, tokens.len()))?;
-        let cases = Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: same_bits, prompts, prefill, decode,
-            waves, decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
+        let cases = Cases { title: title.into(), graphs: args.engine.decode_graphs, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: same_bits, prompts, prefill,
+            decode, waves, decode_rows, every_bucket: true, resume_at: Vec::new(), tiers: vec![Tier::Device] };
         cases.validate(true)?;
         Ok(cases)
     };
@@ -178,6 +178,15 @@ struct Mounted<'r, 'a> {
     cache: Option<(Cache<'a>, Kept<'a>)>,
     /// Where a restored request has to come from.
     tier: Tier,
+}
+
+/// Runs `steps` without graphs.
+fn eagerly<T>(backend: &Served<'_>, steps: impl FnOnce() -> Result<T>) -> Result<T> {
+    let Some(graphs) = &backend.engine().graphs else { return steps() };
+    graphs.paused.set(true);
+    let done = steps();
+    graphs.paused.set(false);
+    done
 }
 
 fn rows_of(backend: &Served<'_>, logits: DeviceLogits) -> Result<Rows> {
@@ -262,7 +271,7 @@ impl Runner for Mounted<'_, '_> {
     fn step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
         let (backend, pool) = (self.backend, self.pool()?);
         let logits = match route {
-            Route::Eager => backend.score_device(s, pool)?,
+            Route::Eager => eagerly(backend, || backend.score_device(s, pool))?,
             Route::Served => {
                 let logits = backend.verify_device(s, false, pool)?;
                 self.accept(&mut s.iter_mut().map(|(placement, rows)| (&mut **placement, *rows, rows.len())).collect::<Vec<_>>(), false)?;
@@ -272,8 +281,8 @@ impl Runner for Mounted<'_, '_> {
         rows_of(backend, logits)
     }
 
-    /// This launch has no graphs.
-    fn replayed(&self) -> u64 { 0 }
+    /// How many graphs ran again.
+    fn replayed(&self) -> u64 { self.backend.engine().graphs.as_ref().map_or(0, |graphs| graphs.ran.get()[0] as u64) }
 
     fn state(&mut self, s: &Placement) -> Result<Vec<Part>> {
         // A restore copies on streams of its own, which a read on the engine's does not wait for.
@@ -595,7 +604,7 @@ mod tests {
             let tokens = (0..2000u32).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
             let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true,
                 prompts: (0..BATCH).map(|n| tokens[n * 7..n * 7 + 700].to_vec()).collect(), prefill, decode: 64, waves: sizes.prefill.waves,
-                decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
+                decode_rows: sizes.decode_rows, every_bucket: true, resume_at: Vec::new(), tiers: vec![Tier::Device] };
             let runs = [cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)];
             let mut report = Report::new("ling33-golden");
             check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(8), &runs, true, None, &mut report)?;
@@ -628,6 +637,60 @@ mod tests {
         })
     }
 
+    /// With graphs the same cases run, in the order of [`check`]: the served decode replays graphs at every bucket, the eager
+    /// one replays none, and rows that may be rejected get their graphs at their first step.
+    #[test]
+    fn every_case_runs_with_graphs() -> Result<()> {
+        let _one = crate::shared::decode_graph::sections::testing::GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+        for gpus in [1, 2] {
+            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned, marks: MARKS, sparks: &[] }, |rig| {
+                let rig = rig.with_graphs()?;
+                let sizes = rig.backend.sizes();
+                let tokens = (0..2000u32).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
+                let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: true, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true,
+                    prompts: (0..BATCH).map(|n| tokens[n * 7..n * 7 + 700].to_vec()).collect(), prefill, decode: 64, waves: sizes.prefill.waves,
+                    decode_rows: sizes.decode_rows, every_bucket: true, resume_at: Vec::new(), tiers: vec![Tier::Device] };
+                let runs = [cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)];
+                let (mut report, (fixture, library)) = (Report::new("ling33-golden"), rig.fixture());
+                let held = rig.backend.engine().graphs.as_ref().context("no graphs")?.held();
+                let args = crate::families::ling33::prefix::tests::on_the_cards(8);
+                let mut mounted = Mounted::new(&rig.backend, &args)?;
+                // The stand-in lists what two GPUs send each other, and all the cases together would fill the list.
+                let forget = |mounted: &mut Mounted<'_, '_>| -> Result<()> {
+                    mounted.cache()?.1.drain().map_err(anyhow::Error::from_boxed)?;
+                    rig.backend.engine().drain()?;
+                    fixture.forget_peer_operations(library)
+                };
+                forget(&mut mounted)?;
+                reuse(&mut mounted, &runs[0], sizes.slots - 1, &mut report)?;
+                for cases in &runs {
+                    shapes(&mut mounted, cases, &mut report)?;
+                    forget(&mut mounted)?;
+                }
+                packed(&mut mounted, &runs[0], packed_rows(sizes.prefill.rows)?, true, &mut report)?;
+                for cases in &runs { proposals(&mut mounted, cases, &mut report)?; }
+                for at in RESUME_AT {
+                    forget(&mut mounted)?;
+                    restored(&mut mounted, &runs[0], &[at], &mut report)?;
+                }
+                assert!(report.failed().is_empty(), "{gpus} GPUs: {:?}", report.failed());
+                let names = report.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>();
+                for name in ["the reference decode replays captured graphs", "a batch of 4 replays captured graphs", "eager decode equals graph decode",
+                    "decode at 4 rows per step equals one row per step", "eager decode at 48 rows per step equals graph decode",
+                    "across an index page: eager decode at 64 rows per step equals graph decode", "restore at row 257 from the device tier",
+                    "rows after a partial keep equal never having proposed the rejected ones"] {
+                    assert!(names.contains(&name), "{gpus} GPUs: {name} missing from {names:?}");
+                }
+                // Only the steps whose rows may be rejected made graphs after the start.
+                let graphs = rig.backend.engine().graphs.as_ref().context("no graphs")?;
+                let (after, ran) = (graphs.held(), graphs.ran.get());
+                assert!(after.iter().zip(&held).all(|(after, held)| after > held && after < &(2 * held)) && ran[0] > 0 && ran[2] == 0, "{gpus} GPUs: {held:?} {after:?} {ran:?}");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     /// Four prompts of `tokens` tokens, each with a text of its own.
     fn prompts(tokens: usize) -> Vec<Vec<u32>> {
         let text = (0..tokens as u32 + 21).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
@@ -637,7 +700,7 @@ mod tests {
     fn long(rig: &Rig<'_>, tokens: usize) -> Cases {
         let sizes = rig.backend.sizes();
         Cases { title: String::new(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true, prompts: prompts(tokens), prefill: 600, decode: 64,
-            waves: sizes.prefill.waves, decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: Vec::new() }
+            waves: sizes.prefill.waves, decode_rows: sizes.decode_rows, every_bucket: false, resume_at: Vec::new(), tiers: Vec::new() }
     }
 
     /// Bytes in all that a snapshot keeps, since the kernels of the fixture write none. Every slot's states get bytes of
@@ -670,7 +733,7 @@ mod tests {
                 let tokens = (0..2000u32).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
                 let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true,
                     prompts: (0..BATCH).map(|n| tokens[n * 7..n * 7 + 1300].to_vec()).collect(), prefill, decode: 64, waves: sizes.prefill.waves,
-                    decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
+                    decode_rows: sizes.decode_rows, every_bucket: false, resume_at: Vec::new(), tiers: vec![Tier::Device] };
                 let runs = [cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)];
                 let mut report = Report::new("ling33-golden");
                 check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(0), &runs, true, None, &mut report)?;

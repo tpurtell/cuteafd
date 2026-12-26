@@ -288,6 +288,9 @@ pub struct Cases {
     pub waves: usize,
     /// Decode/verify rows per step.
     pub decode_rows: usize,
+    /// Whether the decode is compared at every row bucket up to `decode_rows`, served and eager; otherwise at 8 rows and at
+    /// `decode_rows`.
+    pub every_bucket: bool,
     /// Prefix lengths to retain and restore; empty without a prefix cache.
     pub resume_at: Vec<usize>,
     pub tiers: Vec<Tier>,
@@ -396,10 +399,16 @@ pub fn shapes<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Report) -> 
     }
 
     let served = if cases.graphs { "graph" } else { "served" };
-    for (width, route, name) in [(1, Route::Eager, format!("eager decode equals {served} decode")),
-        (NARROW_ROWS, Route::Served, format!("decode at {NARROW_ROWS} rows per step equals one row per step")),
-        (cases.decode_rows, Route::Served, format!("decode at {} rows per step equals one row per step", cases.decode_rows)),
-        (cases.decode_rows, Route::Eager, format!("eager decode at {} rows per step equals {served} decode", cases.decode_rows))] {
+    let at = |width: usize| (width, Route::Served, format!("decode at {width} rows per step equals one row per step"));
+    let eager_at = |width: usize| (width, Route::Eager, format!("eager decode at {width} rows per step equals {served} decode"));
+    let mut widths = vec![(1, Route::Eager, format!("eager decode equals {served} decode"))];
+    if cases.every_bucket {
+        let buckets = crate::shared::decode_graph::effective_zero_waste_row_buckets(cases.decode_rows);
+        widths.extend(buckets.into_iter().filter(|&bucket| bucket > 1).flat_map(|bucket| [at(bucket), eager_at(bucket)]));
+    } else {
+        widths.extend([at(NARROW_ROWS), at(cases.decode_rows), eager_at(cases.decode_rows)]);
+    }
+    for (width, route, name) in widths {
         // Fewer DECODE_ROWS than that have no such step.
         if width > cases.decode_rows { continue; }
         // A wide step runs once per decode, so its graphs replay only in a later decode.

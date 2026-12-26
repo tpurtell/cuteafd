@@ -135,7 +135,7 @@ fn cases(args: &GoldenArgs, resolved: &super::options::Resolved, prefix: &Prefix
     let cases = Cases { title: String::new(), graphs: resolved.decode_graphs, page_rows: PAGE_ROWS,
         // The last two pages of rows: several units, a partial one included.
         scored: 2 * PAGE_ROWS, cuts_must_match: true, prompts, prefill: args.prompt_rows, decode, waves: usize::try_from(resolved.prefill.waves)?,
-        decode_rows: decode, resume_at: args.resume_at.clone(),
+        decode_rows: decode, every_bucket: false, resume_at: args.resume_at.clone(),
         tiers: if prefix.host_cache_bytes.enabled() { vec![Tier::Device, Tier::Host] } else { vec![Tier::Device] } };
     ensure!(!args.identity || cases.prefilled(count - 1) > 2 * PAGE_ROWS, "--prompt-rows {} is under three pages for every prompt",
         args.prompt_rows);
