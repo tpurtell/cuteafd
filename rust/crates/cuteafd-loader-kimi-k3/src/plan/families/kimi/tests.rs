@@ -1676,12 +1676,41 @@ fn unavailable_shard_diagnostics_use_kimi_trellis_index() -> anyhow::Result<()> 
     let path = dir.path().join(shard);
     std::fs::remove_file(&path)?;
     std::fs::write(path, b"TRUNCATED")?;
-    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    assert_kimi_shard_hint(dir.path(), shard, ".trellis", "header exceeds")
+}
+
+#[test]
+fn unavailable_shard_diagnostics_precede_kimi_latent_group_validation() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    testing::write_kimi_core_snapshot(dir.path(), false);
+    let index = dir.path().join("model.safetensors.index.json");
+    let mut document: Value = serde_json::from_slice(&std::fs::read(&index)?)?;
+    let map = document["weight_map"].as_object_mut().unwrap();
+    let prefix = "language_model.model.layers.11.block_sparse_moe.routed_expert_";
+    let down = format!("{prefix}down_proj.");
+    let shard = "latent-down.safetensors";
+    for (name, file) in map.iter_mut() {
+        if name.starts_with(&down) { *file = Value::from(shard); }
+    }
+    let tensor = format!("{down}trellis");
+    assert_eq!(map[&tensor], shard);
+    assert_eq!(map[&format!("{prefix}up_proj.trellis")], "model-00012.safetensors");
+    std::fs::remove_file(&index)?;
+    std::fs::write(index, serde_json::to_vec(&document)?)?;
+    assert_kimi_shard_hint(dir.path(), shard, &tensor, "absent")?;
+    std::fs::write(dir.path().join(shard), b"TRUNCATED")?;
+    assert_kimi_shard_hint(dir.path(), shard, &tensor, "header exceeds")
+}
+
+fn assert_kimi_shard_hint(root: &std::path::Path, shard: &str, tensor: &str, reason: &str) -> anyhow::Result<()> {
+    let input = PlanInput::open_with_families(root, crate::FAMILIES)?;
     let report = input.plan(&PlanOptions::default())?;
     let error = report.config_error.unwrap();
-    for part in [shard, "header exceeds", ".trellis"] {
+    for part in [shard, reason, tensor] {
         assert!(error.contains(part), "{error}");
     }
+    assert!(report.hints.iter().any(|hint| hint.what == error && hint.how.contains("readable snapshot")),
+        "{:?}", report.hints);
     assert!(report.hints.iter().all(|hint| !hint.how.contains("extend it")));
     Ok(())
 }
