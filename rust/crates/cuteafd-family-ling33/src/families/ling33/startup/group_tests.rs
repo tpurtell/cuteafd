@@ -190,7 +190,7 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
         let pushed = admit(&plan.inputs, tower)?;
         assert_eq!(pushed.inputs.weight_load.iter().filter(|owner| matches!(owner.location.device, Place::Spark(_))).count(), 3 * sparks);
         let host = pushed.inputs.weight_load.iter().filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location));
-        loads.push((host.map(|owner| owner.bytes).sum::<u64>(), ring_bytes()? as u64 + tower.staging_bytes as u64 + (5 << 20)));
+        loads.push((host.map(|owner| owner.bytes).sum::<u64>(), 2 * ring_bytes()? as u64 + tower.staging_bytes as u64 + (5 << 20)));
 
         // Later phases take more of the host than the engine's group does.
         if tower.staging_bytes == 1 << 20 { continue; }
@@ -207,7 +207,7 @@ fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: Med
     assert!(small < engine && engine < large && charged == large, "{loads:?}");
     let charged = pushed.inputs.weight_load.iter().filter(|a| [Location::HOST, Location::PINNED].contains(&a.location))
         .map(|a| a.bytes).sum::<u64>();
-    assert_eq!(charged, engine.max(tower_host_bytes(actual)?));
+    assert_eq!(charged, engine.max(tower_host_bytes(2, actual)?));
     Ok(())
 }
 

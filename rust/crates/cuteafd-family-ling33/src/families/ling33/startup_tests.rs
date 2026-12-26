@@ -61,7 +61,7 @@ fn charged(planned: &Planned, part: &str) -> u64 {
     planned.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.contains(part)).map(|owner| owner.bytes).sum()
 }
 
-/// The tower is not built in and takes no memory. Snapshots are: the plan of a text server has two marks on every card for
+/// With vision off the plan reserves no tower memory. A text server has two marks on every card for
 /// copies on their way, and main memory for the snapshots themselves.
 #[test]
 fn a_mounted_text_launch_is_planned_without_tower_and_with_snapshots() -> Result<()> {
@@ -74,7 +74,7 @@ fn a_mounted_text_launch_is_planned_without_tower_and_with_snapshots() -> Result
     assert_eq!(planned.pages()? as u64 * PAGE_ROWS as u64, planned.admitted.placement.pool_tokens);
     assert!(planned.pages()? * PAGE_ROWS >= sizes.context);
     let marks = planned.inputs.states.iter().map(|states| Ok(states.marks_bytes()? as u64)).sum::<Result<u64>>()?;
-    assert_eq!((charged(&planned, "ling33/vision"), charged(&planned, ".marks")), (0, marks));
+    assert_eq!((charged(&planned, "ling33.vision."), charged(&planned, ".marks")), (0, marks));
     assert!(marks > 0 && sizes.host_bytes > 0 && charged(&planned, "host.prefix.") > 0);
     assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(sizes.host_bytes));
     // Every routed layer is on a card or on the Sparks, and the mount is charged while loading.
@@ -193,11 +193,21 @@ fn the_still_tower_follows_the_admitted_device() -> Result<()> {
     use cuteafd_loader_plan::plan::encoder::EncoderKind;
     for cards in [1, 2] {
         for (mode, expected) in [("rtx:0", EncoderKind::Rtx { gpu: 0 }), ("auto", EncoderKind::Spark { rank: 0 })] {
-            let fixture = Fixture::on(cards, testing::expert_code_2bpw, &["--peers", SPARKS, "--vision", mode, "--rtx-expert-layers", "0"])?;
+            let mut fixture = Fixture::on(cards, testing::expert_code_2bpw, &["--peers", SPARKS, "--vision", mode, "--rtx-expert-layers", "0"])?;
+            fixture.args.media.media_cache_bytes = Some(1 << 20);
             let planned = fixture.planned()?;
-            let tower = planned.inputs.vision.context("no still tower")?;
+            assert!(charged(&planned, "ling33.vision.") > 0);
+            let tower = planned.inputs.vision.as_ref().context("no still tower")?;
             let placement = tower.admitted(&planned.admitted.solved).context("no tower placement")?;
             assert_eq!(placement.kind, expected);
+            let allocations = &planned.admitted.solved.facts.allocations;
+            let external = allocations.iter().filter(|a| a.id.starts_with(tower.weights.id())).collect::<Vec<_>>();
+            assert!(external.iter().any(|a| a.view.is_some()));
+            assert!(external.iter().any(|a| a.id.ends_with(".scratch")));
+            assert!(external.iter().any(|a| a.id.contains(".media.")));
+            for owner in external {
+                assert!(owners::is_external(owner), "missing tower receipt for {}", owner.id);
+            }
             assert_eq!(placement.admitted_bytes(), (tower.weights.bytes() + tower.scratch.bytes()) as u64);
         }
     }

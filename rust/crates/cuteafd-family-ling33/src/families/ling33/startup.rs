@@ -264,12 +264,20 @@ pub struct Runtime<'r, 'a> {
     pub(super) check_usage: &'r dyn Fn() -> Result<()>,
 }
 
+impl Planned {
+    // Serving lends the scheduler the media queue mutably, so its ready callback
+    // and the golden checks share this gate without borrowing the entire runtime.
+    pub(super) fn check_ready(&self, backend: &Backend<'_, RequestProcessor, Keep>, check_usage: &dyn Fn() -> Result<()>) -> Result<()> {
+        check_memory(backend, self.on_cards().len())?;
+        check_usage()
+    }
+}
+
 impl Runtime<'_, '_> {
     /// What has to hold before the first request: a first step runs, the launch holds exactly what was planned, and the
     /// cards have no more in use than that.
     pub fn check_ready(&self) -> Result<()> {
-        check_memory(&self.backend, self.planned.on_cards().len())?;
-        (self.check_usage)()
+        self.planned.check_ready(&self.backend, self.check_usage)
     }
 }
 
@@ -367,33 +375,27 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let transfer = planned.transfer.take();
     let to_sparks = |admission: Option<SparkAdmission>| admission.map_or(Peers::None, |admission|
         Peers::Sparks { admission, peers, tile_order: planned.launch.bank.tile_order });
-    // Keep push staging sequential with the engine, as charged by group::price.
-    let start_media = || -> Result<_> {
-        let tower = planned.inputs.vision.as_ref();
-        let Ready { push: contribution, encoder, preparer, cache_bytes } = Ready::load(
-            &args.media, view.snapshot(), &args.native_lib, &library, &ids, tower.and_then(|t| t.admitted(&solved)),
-            cuteafd_loader_io::media::ImageFamily::LingStill, tower.map_or(0, |t| t.media_cache))?;
-        if matches!(encoder, Encoder::Local(_)) {
-            push::load_alone_with_media(view.snapshot(), &devices, contribution, || Ok(()))?;
-        }
-        let still = preparer.map(|p| super::media::StillProcessor::bind_shared(view.snapshot(), p)).transpose()?;
-        let mut media = MediaAdmission::new(EmbeddingCache::new(cache_bytes), encoder, args.max_sequences);
-        media.set_encode_limits(cuteafd_loader_io::V41_MAX_IMAGES, usize::MAX);
-        Ok((still, media))
-    };
-    let ((still, media), (engine, experts)) = match transfer {
-        Some(transfer) => {
-            let images = start_media()?;
-            let owners = match transfer {
-                group::Transfer::Single(receivers) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
-                group::Transfer::Pair(receivers) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
-            };
-            (images, owners)
-        }
+    // Check the vision peers and start the admitted tower before asking any Spark to load
+    // experts. Its push staging is sequential with the engine's, as charged by group::price.
+    let tower = planned.inputs.vision.as_ref();
+    let Ready { push: contribution, encoder, preparer, cache_bytes } = Ready::load(
+        &args.media, view.snapshot(), &args.native_lib, &library, &ids, tower.and_then(|t| t.admitted(&solved)),
+        cuteafd_loader_io::media::ImageFamily::LingStill, tower.map_or(0, |t| t.media_cache))
+        .context("Ling-3.3 vision setup before loading experts (for text only use --vision off)")?;
+    // Only a local encoder contributes receivers. A remote encoder loads its own snapshot,
+    // and disabled vision has no weights, so both return an empty contribution.
+    if matches!(encoder, Encoder::Local(_)) {
+        push::load_alone_with_media(view.snapshot(), &devices, contribution, || Ok(()))?;
+    }
+    let still = preparer.map(|p| super::media::StillProcessor::bind_shared(view.snapshot(), p)).transpose()?;
+    let mut media = MediaAdmission::new(EmbeddingCache::new(cache_bytes), encoder, args.max_sequences);
+    media.set_encode_limits(cuteafd_loader_io::V41_MAX_IMAGES, usize::MAX);
+    let (engine, experts) = match transfer {
+        Some(group::Transfer::Single(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
+        Some(group::Transfer::Pair(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
         None => mounted_with_sparks(admission, peers, || {
-            let images = start_media()?;
             let engine = planned.mounted(&programs, &devices)?;
-            Ok((images, (engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?)))
+            Ok((engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?))
         })?,
     };
     let preparer = still.as_ref().map(|processor| processor.preparer());

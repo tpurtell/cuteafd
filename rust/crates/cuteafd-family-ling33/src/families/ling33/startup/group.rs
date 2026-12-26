@@ -2,12 +2,12 @@
 //! decides ([`route`]) and an error never changes it: a push that can't run ends the start.
 //!
 //! The dSpark drafter is another snapshot, with a route of its own (#1396). A vision tower on a card lands in a group of
-//! its own after the engine's weights ([`land_tower`]), so the plan charges the larger of the two groups ([`admit_transfer`]).
+//! its own before the engine's weights, so the plan charges the larger of the two groups ([`admit_transfer`]).
 use crate::families::ling33::weights_push::{Delivered, Group, Peers};
 use crate::shared::{
-    experts::rtx::{dense::HostStaging, push::{load_alone_with_media, ring_bytes, PushPolicy}},
+    experts::rtx::{dense::HostStaging, push::{ring_bytes, PushPolicy}},
     memory::{device::Device, push_fitq2::{RoutedPush, RtxSet}},
-    vision::{push::Contribution, TowerSpec},
+    vision::TowerSpec,
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Category;
@@ -103,8 +103,12 @@ impl<const N: usize> Receivers<N> {
     }
 }
 
-/// The host memory of [`land_tower`]: the ring of its one rank, which `HostStaging` never counts, and what fills from it.
-fn tower_host_bytes(staging: HostStaging) -> Result<u64> { Ok(u64::try_from(ring_bytes()? + staging.bytes()?)?) }
+/// The coordinator push registers one ring per card even if only one card holds the tower.
+fn tower_host_bytes(cards: usize, staging: HostStaging) -> Result<u64> {
+    let payload = staging.bytes()?;
+    Ok(ring_bytes()?.checked_mul(cards).and_then(|rings| rings.checked_add(payload))
+        .context("Ling-3.3 tower push staging overflow")?.try_into()?)
+}
 
 /// The receivers of one card or two.
 pub enum Transfer {
@@ -136,7 +140,7 @@ fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitte
     let mut inputs = Ling33Inputs { weight_load: receivers.charges.clone(), ..inputs.clone() };
     if let Some(vision) = &mut inputs.vision {
         if matches!(vision.admitted(&prior.solved), Some(EncoderPlacement { kind: EncoderKind::Rtx { .. }, .. })) {
-            let tower = tower_host_bytes(tower().context("Ling-3.3's plan has the vision tower on a card, and its push could not be priced")?)?;
+            let tower = tower_host_bytes(N, tower().context("Ling-3.3's plan has the vision tower on a card, and its push could not be priced")?)?;
             let engine = receivers.charges.iter().filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location))
                 .map(|owner| owner.bytes).sum::<u64>();
             if tower > engine {
@@ -160,11 +164,6 @@ pub fn register_push_planner() {
     admission::register_push_planner(|launch, inputs, prior| {
         Ok(admit_transfer(PushPolicy::Required, launch, inputs, prior)?.context("a required push was not planned")?.admitted)
     });
-}
-
-/// Fills the tower's arena by the snapshot's route and releases its owner. With a mounted snapshot the owner has read it.
-pub fn land_tower(snapshot: &Path, device: Device<'_>, tower: Contribution) -> Result<()> {
-    load_alone_with_media(snapshot, &[device], tower, || Ok(())).context("Ling-3.3's vision tower")
 }
 
 #[cfg(test)]

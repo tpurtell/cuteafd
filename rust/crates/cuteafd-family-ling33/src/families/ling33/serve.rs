@@ -52,8 +52,7 @@ fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequ
             args.loop_abort.config(), engine.token_io.token_select, &mut runtime.media, preparer.as_deref(),
             crate::shared::gpu_turn::primary_process_gpu_turn(engine.devices().len() > 1), || {
                 backend.require_live()?;
-                super::startup::check_memory(backend, runtime.planned.on_cards().len())?;
-                (runtime.check_usage)()?;
+                runtime.planned.check_ready(backend, runtime.check_usage)?;
                 memory_report::reconcile::capture("ready");
                 RuntimeInventory::measure(backend.library(), &engine.devices(), InventoryPhase::PostLoad, |_| Ok(()))?.record("ling33-serving-loaded", &[]);
                 ready.take().context("Ling-3.3 is already initialized")?.send(Ok(Ready { context, preparer: preparer.clone(), health }))

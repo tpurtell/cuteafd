@@ -174,7 +174,7 @@ def main(out, backend, pan_rgb=None):
     if visual.config._attn_implementation != "eager" or any(
         p.dtype != torch.bfloat16 for m in (visual, projector) for p in m.parameters()
     ):
-        raise ValueError("expected BF16 vendor tower and projector")
+        raise ValueError("expected eager attention configuration and BF16 vendor tower and projector")
     patch_hash = hashlib.sha256(patches.view(torch.int16).numpy().tobytes()).hexdigest()
     print(f"{backend} BF16 patches sha256={patch_hash}")
     visual.to(device)
