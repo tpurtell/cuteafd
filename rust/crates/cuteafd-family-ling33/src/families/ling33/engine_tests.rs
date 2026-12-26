@@ -1,21 +1,50 @@
 use super::*;
 use crate::families::ling33::memory::{check, spare, wanted};
-use cuteafd_loader_ling33::families::ling33::{step::StepShape, testing::official_config};
+use cuteafd_loader_ling33::families::ling33::{cache::PAGE_ROWS, step::StepShape, testing::official_config};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::collections::{BTreeMap, BTreeSet};
 
 const EXTENT: Extent = Extent { decode_rows: 128, prefill_rows: 2752, logit_rows: 128, sequences: 16, context: 1 << 20 };
 
 /// The loader's arenas of one GPU of the official model, with what the engine uses in each.
-fn planned(cfg: &Ling33Config, gpus: usize, gpu: usize) -> Vec<(Space, WeightArenaLayout, BTreeMap<&'static str, usize>)> {
-    let shape = StepShape { gpus, gpu, decode_rows: EXTENT.decode_rows, prefill_rows: EXTENT.prefill_rows, waves: 3, context: EXTENT.context,
-        sequences: EXTENT.sequences };
-    assert_eq!(shape.logit_rows(), EXTENT.logit_rows);
+fn planned_for(cfg: &Ling33Config, gpus: usize, gpu: usize, extent: &Extent) -> Vec<(Space, WeightArenaLayout, BTreeMap<&'static str, usize>)> {
+    let shape = StepShape { gpus, gpu, decode_rows: extent.decode_rows, prefill_rows: extent.prefill_rows, waves: 3, context: extent.context,
+        sequences: extent.sequences };
+    assert_eq!(shape.logit_rows(), extent.logit_rows);
     let layout = shape.layout(cfg).unwrap();
     let bufs = operands(&Schedule::new(cfg, gpus, &[]), gpu, gpus);
     std::iter::once((Space::Step, layout.step)).chain(layout.waves.into_iter().enumerate()
         .map(|(wave, (_, arena))| (if wave == 0 { Space::Decode } else { Space::Unit }, arena)))
-        .map(|(space, arena)| (space, arena, wanted(cfg, &bufs, gpus, gpu, &EXTENT, space).unwrap())).collect()
+        .map(|(space, arena)| (space, arena, wanted(cfg, &bufs, gpus, gpu, extent, space).unwrap())).collect()
+}
+
+fn planned(cfg: &Ling33Config, gpus: usize, gpu: usize) -> Vec<(Space, WeightArenaLayout, BTreeMap<&'static str, usize>)> {
+    planned_for(cfg, gpus, gpu, &EXTENT)
+}
+
+/// A context is whatever the user sets: the tables of its longest sequence fit the plan's at any length.
+#[test]
+fn a_context_that_ends_inside_a_page_is_planned_and_bound() {
+    let cfg = Ling33Config::from_hf(&official_config()).unwrap();
+    for context in [3, 257, 100_000, 131_072] {
+        let extent = Extent { context, ..EXTENT };
+        for (gpus, gpu) in [(1, 0), (2, 1)] {
+            for (space, arena, wanted) in planned_for(&cfg, gpus, gpu, &extent) {
+                check(&arena, &wanted, |name| spare(name, gpus, gpu, space)).unwrap();
+            }
+        }
+        // The widest tables that a step or a unit writes, against the bytes bound for them.
+        let wave = &planned_for(&cfg, 1, 0, &extent)[1].2;
+        let pages = (0..context.div_ceil(PAGE_ROWS) as u32).collect::<Vec<_>>();
+        let layout = Layout { history_pages: pages.len(), index_pages: pages.len(), context, decode_rows: extent.decode_rows };
+        let positions = tables::text_positions(context - 1, 1);
+        let last = Span { slot: 0, pages: &pages, index_pages: &pages, start: context - 1, rows: 1, positions: &positions };
+        let step = StepTables::decode(&layout, &[last; 128], 128, false).unwrap();
+        assert!(step.page_table.len() * 4 <= wave["page_table"] && step.pool_table.len() * 4 <= wave["pool_table"], "context {context}");
+        let unit = &planned_for(&cfg, 1, 0, &extent)[2].2;
+        let prompts = StepTables::prefill(&layout, &[last; 16]).unwrap();
+        assert!(prompts.page_table.len() * 4 <= unit["page_table"] && prompts.pool_table.len() * 4 <= unit["pool_table"], "context {context}");
+    }
 }
 
 fn fields(arena: &WeightArenaLayout) -> Vec<(String, usize)> {

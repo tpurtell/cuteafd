@@ -32,8 +32,9 @@ impl Layout {
     }
 }
 
-/// Columns of a table for the record pages, and for the index pages, of a sequence of `context` tokens.
-pub fn widest(context: usize) -> (usize, usize) { (context.div_ceil(PAGE_ROWS), pools::pages(context)) }
+/// Columns of a table for the record pages, and for the index pages, of a sequence of `context` tokens. A context without a
+/// complete block still has a column for the launches to point at.
+pub fn widest(context: usize) -> (usize, usize) { (context.div_ceil(PAGE_ROWS), pools::pages(context).max(1)) }
 
 /// Consecutive rows of one sequence in a step.
 #[derive(Clone, Copy)]
