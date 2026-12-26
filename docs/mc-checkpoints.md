@@ -340,8 +340,6 @@ and pre/post-expert roles execute (#1796).
 `wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC` is also published; compact-view
 metadata correction and K3.1 serving qualification are tracked in #2098/#1777.
 
-The non-MC Mistral publication is pinned at
-`9c354cee78cd6feddb057549b8edde6e3b319822`; its
-[min](../examples/configs/mistral-large4-exl3-k4-min.config) and
-[max](../examples/configs/mistral-large4-exl3-k4-max.config) configs select
-only `original`.
+The non-MC Mistral publication (`9c354cee78cd6feddb057549b8edde6e3b319822`)
+selects only `original`; its starting configs and active cards retired on
+2026-12-26 (#1370) while engine serving support remains.

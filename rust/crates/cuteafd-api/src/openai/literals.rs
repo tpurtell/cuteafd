@@ -2601,10 +2601,11 @@ mod tests {
             },
             FamilyCase {
                 name: "mistral",
-                snapshot: "models--mistralai--Mistral-Large-4-1T-A52B/snapshots/f12dabdc0c1e99e7f7924461a6f308859b05af4d",
-                profile: |s| ModelProfile::new("mistralai/Mistral-Large-4-1T-A52B", ModelEncoding::Mistral(Arc::new(mistral::MistralEncoding::from_snapshot(s).unwrap()))),
+                snapshot: "models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/734979ee6f2e51b194a223139ce58b00f7a6dde2",
+                profile: |s| ModelProfile::new("mistralai/NemoChonk-Nano-95B-A7B-Preview", ModelEncoding::Mistral(Arc::new(mistral::MistralEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[IMG]"],
-                output_grammar: &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"],
+                // Native Tekken v15 reserves all control-token syntax for structured fields.
+                output_grammar: &[],
                 schema_grammar: true,
                 check_extra_part_keys: false,
             },
@@ -3071,17 +3072,30 @@ mod tests {
             }
             if case.name == "mistral" {
                 let marker = "[SYSTEM_PROMPT]";
-                let replay = render(&profile, json!({"messages":[
+                let body = json!({"messages":[
                     {"role":"system","content":"real"},
                     {"role":"user","content":"hi"},
                     {"role":"assistant","reasoning_content":format!("thinking {marker}"),
                      "content":[{"type":"text","text":format!("quoted {marker} [TOOL_CALLS]unfinished")}]},
                     {"role":"user","content":"next"}
-                ]}));
+                ]});
+                // Native Tekken v15 shields [TOOL_CALLS] inside assistant text as well.
+                let replay = render(&profile, body.clone());
                 let ids = tok.encode_prompt(&replay.prompt, &replay.literal_spans).unwrap();
                 assert_eq!(replay.prompt.matches(marker).count(), 3);
+                for (token, expected) in [(marker, 1), ("[THINK]", 1), ("[/THINK]", 1), ("[TOOL_CALLS]", 0)] {
+                    assert_eq!(count_token(&ids, tok.added_token_ids(&[token])[0]), expected, "tekken {token}");
+                }
+                // Jinja-template Mistral (Large 4) keeps output-grammar markers unshielded in assistant content.
+                let jinja_profile = ModelProfile::new(
+                    "mistralai/Mistral-Large-4-1T-A52B",
+                    ModelEncoding::Mistral(Arc::new(crate::openai::chat::mistral::fixtures::encoding())),
+                ).with_tokenizer(&snap).unwrap();
+                let jinja_replay = render(&jinja_profile, body);
+                let jinja_ids = tok.encode_prompt(&jinja_replay.prompt, &jinja_replay.literal_spans).unwrap();
+                assert_eq!(jinja_replay.prompt.matches(marker).count(), 3);
                 for token in [marker, "[THINK]", "[/THINK]", "[TOOL_CALLS]"] {
-                    assert_eq!(count_token(&ids, tok.added_token_ids(&[token])[0]), 1, "{token}");
+                    assert_eq!(count_token(&jinja_ids, tok.added_token_ids(&[token])[0]), 1, "jinja {token}");
                 }
             }
         }

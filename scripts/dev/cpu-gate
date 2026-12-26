@@ -299,7 +299,6 @@ INSTALLED_PLANNERS = (
     'installed_moe_launcher_and_direct_config_resolver_parity',
     'installed_pe_min_max_plans_charge_one_native_tower_arena',
     'installed_pe_complementary_tower_placements_charge_one_arena',
-    'openai::chat::mistral::tests::served_snapshot_is_recognized_and_matches_the_fixture_when_present',
     'openai::chat::qwen4::tests::served_snapshots_match_the_fixture_when_present',
     'openai::chat::muse::tests::served_snapshot_matches_the_fixture_when_present',
     'openai::chat::glm5::tests::served_snapshot_template_matches_the_fixture_when_present',
@@ -313,7 +312,6 @@ INSTALLED_PLANNERS = (
     'installed_dense_qwen_one_and_two_rtx_publish_exact_native_owners',
     'installed_kimi_pmul_deployment_preserves_post_role_refusal',
     'commands::plan::tests::installed_kimi_min_auto_context_matches_serve_and_admitted_pool',
-    'families::glm5::weights::inventory_tests::official_ml4_native_inventory_keeps_expert_package_refusal',
     'families::glm5::weights::inventory_tests::installed_variant_weight_inventory_equals_production_requests',
     'families::glm5::weights::inventory_tests::installed_arena_cpu_inventory',
     'families::glm5::weights::inventory_tests::installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes',
@@ -339,7 +337,6 @@ MERGE_INSTALLED_PLANNERS = (
     # Every family's forced tool calls against its installed template and tokenizer (#1309).
     'shared::constraints::forced_calls::forced_calls_come_back_as_written',
     'shared::constraints::forced_calls::qwen4_text_and_other_values_stay_apart',
-    'families::glm5::weights::inventory_tests::ml4_non_native_index_query_is_refused_before_upload',
     'families::kimi_k3::admission::tests::k31_mla_and_index_cache_owners_reconcile_without_cross_cancellation',
     'families::kimi_k3::device::packing_inventory_tests::installed_kimi_programs_equal_runtime_required_packing_inventory',
     'families::hy4::records::tests::installed_bf16_and_fp8_programs_record_their_formats',

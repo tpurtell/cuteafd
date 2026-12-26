@@ -1,5 +1,11 @@
 # Mistral Large 4
 
+> **Retired 2026-12-26 (#1370):** Both `wrldsuksgo2mars/Mistral-Large-4-EXL3-K4`
+> and `mistralai/Mistral-Large-4-1T-A52B` are retired from active configs, release
+> cards, and local storage (#1343). Their starting configs are deleted and nothing
+> tests them on hardware any more; engine serving support remains, and the v9 cards
+> below are historical.
+
 Automatic KV sizing uses the shared 2M-token target on every card, including
 32 GB / RTX 5090. Placement and expert onboarding are fixed at that target;
 the pool then grows into remaining admitted memory, within native encoding
@@ -10,11 +16,9 @@ See [memory policy](../options.md#memory-and-pools).
 serves `mistralai/Mistral-Large-4-1T-A52B` with EXL3 K4 routed experts and
 the original mixed FP8/BF16 vendor core. Revision
 `9c354cee78cd6feddb057549b8edde6e3b319822` is a plain checkpoint, not MC;
-only `CORE_VIEW=original` is supported. The release images serve both examples:
-[min, 1 RTX + 5 Sparks](../../examples/configs/mistral-large4-exl3-k4-min.config)
-and [max, 2 RTX + 6 Sparks](../../examples/configs/mistral-large4-exl3-k4-max.config).
-These preserve the earlier layouts and bundled dSpark. v5.0.0 and older images
-cannot run these recipes.
+only `CORE_VIEW=original` is supported. The historical v6–v9 cards ran on
+1 RTX + 5 Sparks (min) and 2 RTX + 6 Sparks (max) with bundled dSpark. v5.0.0
+and older images cannot run this checkpoint.
 
 Core-K6 was retired on 2026-11-12; its v5 cards remain archived in the changelog.
 

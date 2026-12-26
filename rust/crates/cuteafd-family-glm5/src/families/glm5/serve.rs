@@ -1855,15 +1855,27 @@ mod chat_encoding_tests {
     fn served_checkpoints_select_their_own_chat_encoding_when_present() {
         let hub = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
             .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required")).join("hub");
-        for (snapshot, mistral) in [
-            ("models--mistralai--Mistral-Large-4-1T-A52B/snapshots/f12dabdc0c1e99e7f7924461a6f308859b05af4d", true),
-            ("models--wrldsuksgo2mars--GLM-5.3-EXL3-K4-MC/snapshots/2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e", false),
+        let ml4_dir = tempfile::tempdir().unwrap();
+        let controls = [
+            (1, "<s>"), (2, "</s>"), (3, "[INST]"), (4, "[/INST]"), (5, "[AVAILABLE_TOOLS]"),
+            (6, "[/AVAILABLE_TOOLS]"), (7, "[TOOL_RESULTS]"), (8, "[/TOOL_RESULTS]"), (9, "[TOOL_CALLS]"),
+            (17, "[SYSTEM_PROMPT]"), (18, "[/SYSTEM_PROMPT]"), (32, "[ARGS]"),
+            (34, "[THINK]"), (35, "[/THINK]"), (36, "[MODEL_SETTINGS]"), (37, "[/MODEL_SETTINGS]"),
+        ];
+        std::fs::write(ml4_dir.path().join("chat_template.jinja"),
+            cuteafd_api::openai::chat::mistral::TEMPLATE_FOR_TESTS).unwrap();
+        std::fs::write(ml4_dir.path().join("tokenizer_config.json"),
+            serde_json::json!({"bos_token": "<s>", "eos_token": "</s>"}).to_string()).unwrap();
+        std::fs::write(ml4_dir.path().join("tokenizer.json"), serde_json::json!({"added_tokens": controls.into_iter()
+            .map(|(id, content)| serde_json::json!({"id": id, "content": content, "special": true})).collect::<Vec<_>>()}).to_string()).unwrap();
+        for (label, path, mistral) in [
+            ("synthetic Mistral-Large-4", ml4_dir.path().to_path_buf(), true),
+            ("installed GLM-5.3-EXL3-K4-MC", hub.join("models--wrldsuksgo2mars--GLM-5.3-EXL3-K4-MC/snapshots/2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e"), false),
         ] {
-            let path = hub.join(snapshot);
             assert!(path.exists(), "required checkpoint missing: {}", path.display());
             let encoding = super::chat_encoding(&path, Default::default()).unwrap();
-            assert_eq!(matches!(encoding, super::ModelEncoding::Mistral(_)), mistral, "{snapshot}");
-            assert_eq!(matches!(encoding, super::ModelEncoding::Glm(_)), !mistral, "{snapshot}");
+            assert_eq!(matches!(encoding, super::ModelEncoding::Mistral(_)), mistral, "{label}");
+            assert_eq!(matches!(encoding, super::ModelEncoding::Glm(_)), !mistral, "{label}");
         }
     }
 }

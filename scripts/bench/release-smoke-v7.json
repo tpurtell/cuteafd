@@ -127,6 +127,26 @@
       "name": "v41-flash-1214-export-max",
       "family": "deepseek_v41",
       "config": "examples/configs/v41-flash-1214-max.config"
+    },
+    {
+      "name": "ml4-exl3-export-min",
+      "family": "mistral_large4",
+      "config": "scripts/lib/ml4-exl3-export.config",
+      "set": {
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "5",
+        "EXPERT_BACKEND": "spark"
+      }
+    },
+    {
+      "name": "ml4-exl3-export-max",
+      "family": "mistral_large4",
+      "config": "scripts/lib/ml4-exl3-export.config",
+      "set": {
+        "RTX_GPUS": "2",
+        "SPARK_COUNT": "6",
+        "EXPERT_BACKEND": "spark"
+      }
     }
   ],
   "entries": [
@@ -741,82 +761,6 @@
         "REPLACE-ME-spark-4",
         "REPLACE-ME-spark-5"
       ]
-    },
-    {
-      "name": "ml4-exl3-min",
-      "family": "mistral_large4",
-      "config": "examples/configs/mistral-large4-exl3-k4-min.config",
-      "gpus": [
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1",
-        "REPLACE-ME-spark-2",
-        "REPLACE-ME-spark-3",
-        "REPLACE-ME-spark-4"
-      ],
-      "set": {
-        "ADDR": "0.0.0.0:8832",
-        "EXPERT_PORT": "26400",
-        "COORDINATOR_GPUS": "1",
-        "RTX_GPUS": "1",
-        "SPARK_COUNT": "5",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v7-rc",
-        "MODEL_ID": "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4",
-        "MODEL_REVISION": "9c354cee78cd6feddb057549b8edde6e3b319822",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPARK_2_HOST": "REPLACE-ME-spark-2",
-        "SPARK_2_LANE_A": "192.0.2.3",
-        "SPARK_3_HOST": "REPLACE-ME-spark-3",
-        "SPARK_3_LANE_A": "192.0.2.4",
-        "SPARK_4_HOST": "REPLACE-ME-spark-4",
-        "SPARK_4_LANE_A": "192.0.2.5",
-        "EXPERT_BACKEND": "spark"
-      }
-    },
-    {
-      "name": "ml4-exl3-max",
-      "family": "mistral_large4",
-      "config": "examples/configs/mistral-large4-exl3-k4-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1",
-        "REPLACE-ME-spark-2",
-        "REPLACE-ME-spark-3",
-        "REPLACE-ME-spark-4",
-        "REPLACE-ME-spark-5"
-      ],
-      "set": {
-        "ADDR": "0.0.0.0:8833",
-        "EXPERT_PORT": "26600",
-        "COORDINATOR_GPUS": "0,1",
-        "RTX_GPUS": "2",
-        "SPARK_COUNT": "6",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v7-rc",
-        "MODEL_ID": "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4",
-        "MODEL_REVISION": "9c354cee78cd6feddb057549b8edde6e3b319822",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPARK_2_HOST": "REPLACE-ME-spark-2",
-        "SPARK_2_LANE_A": "192.0.2.3",
-        "SPARK_3_HOST": "REPLACE-ME-spark-3",
-        "SPARK_3_LANE_A": "192.0.2.4",
-        "SPARK_4_HOST": "REPLACE-ME-spark-4",
-        "SPARK_4_LANE_A": "192.0.2.5",
-        "SPARK_5_HOST": "REPLACE-ME-spark-5",
-        "SPARK_5_LANE_A": "192.0.2.6",
-        "EXPERT_BACKEND": "spark"
-      }
     },
     {
       "name": "minimax-m31-flash-min",
