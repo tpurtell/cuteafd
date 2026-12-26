@@ -496,3 +496,19 @@ fn public_ip(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Decode in the API's bounded blocking pool. Return the timestamped grid
+/// placeholders and their ordered pixel pairs, without starting the tower.
+pub type LingVideo = fn(&MediaPreparer, Vec<u8>, Instant) -> Result<(String, Vec<Arc<PreparedImage>>)>;
+
+impl MediaPreparer {
+    pub(super) fn prepare_ling_video(&self, url: &str, decode: LingVideo) -> Result<(String, Vec<Arc<PreparedImage>>)> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let bytes = if url.starts_with("data:") {
+            super::images::media_data_url_bytes(url, self.limits.encoded_bytes, "video/")?
+        } else {
+            self.source_bytes(url, deadline)?
+        };
+        decode(self, bytes, deadline)
+    }
+}

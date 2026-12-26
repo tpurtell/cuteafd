@@ -1073,7 +1073,7 @@ tokens, and video is refused.
 ### Ling-3.3-flash Serving
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
-alone or with 1, 2 or 4 Sparks. It is planned. So far it has served a 2-bit package on two RTX without Sparks. It serves text and still images without a drafter. With
+alone or with 1, 2 or 4 Sparks. It is planned. So far it has served a 2-bit package on two RTX without Sparks. It serves text, still images and video without a drafter. With
 `./run.sh --wip SLOT`, set `SPECULATOR=off` and `DECODE_GRAPHS=off`: the launcher's defaults ask for the dSpark drafter and
 for decode graphs, which the server refuses until it has them.
 
@@ -1095,8 +1095,13 @@ for decode graphs, which the server refuses until it has them.
 | `--embedding-placement` | `gpu` | `gpu` |
 | `--prefix-partial` | `off` | `off`: a request goes on only where a snapshot was taken |
 | `--draft` | none | refused: no drafter is built in |
-| `--vision` | `auto` | After placing the KV pool and expert layers, `auto` prefers a Spark for the bundled still-image tower, then an RTX card, and disables vision if neither fits. Use `off` for text-only starts. Direct starts with a Spark tower require `--vision-peers`, `--encoder-revision` and `--encoder-plan-hash` (supplied by the launcher). `rtx[:gpu]` or `spark[:rank]` requests a specific placement. Video and audio requests are unsupported. |
+| `--vision` | `auto` | After placing the KV pool and expert layers, `auto` prefers a Spark for the bundled vision tower, then an RTX card, and disables vision if neither fits. Use `off` for text-only starts. Direct starts with a Spark tower require `--vision-peers`, `--encoder-revision` and `--encoder-plan-hash` (supplied by the launcher). `rtx[:gpu]` or `spark[:rank]` requests a specific placement. Audio is unsupported. |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
+
+With a loaded tower, `/v1/chat/completions` accepts one `video_url` part per request, without still images.
+Provide a self-contained MP4 or WebM clip under the image fetch policy. The server needs FFmpeg and FFprobe.
+Ling samples at 2 fps up to 512 frames. Each temporal pair uses one vision grid and its mean timestamp.
+The prompt must fit the context and the uncached grids must fit the embedding budget.
 
 The experts come in two packages, layers 4 to 63 and layers 64 to 71 with their clamp; a Spark gets the programs of the
 packages whose layers it holds. A launch whose expert layers all fit on the cards starts without its Sparks and says so.
@@ -2324,7 +2329,7 @@ the trained block; causal path sampling extends it to width 8. Admission and
 startup graph inventories use the full verification width. Noncausal DFlash2
 block-8 drafters are unchanged.
 
-MiniMax and Kimi default to their bundled still-image towers (`VISION=auto`), placed
+MiniMax and Kimi default to their bundled vision towers (`VISION=auto`), placed
 Spark-first with RTX fallback by joint admission. The tower can reduce the KV
 pool below its target, but not below `KV_MIN_TOKENS`. `VISION=off` keeps text-only
 serving and rejects image chat. Dense Qwen has automatic media off. Kimi and MiniMax `plan --layout` reserve their bundled

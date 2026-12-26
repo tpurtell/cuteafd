@@ -98,7 +98,7 @@ fn started(build: &Build, gpus: usize, flags: &[&str], run: impl FnOnce(&EngineA
     let allocated = |gpu: usize| -> Result<u64> { Ok(in_use(gpu)? - measured[gpu].1) };
     // As `ready::check_usage`, whose count of allocations is that of the whole test process.
     let check_usage = || (0..gpus).try_for_each(|gpu| ready::check_sample_bounds(solved, gpu, ids[gpu], in_use(gpu)?, allocated(gpu)?));
-    let media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, args.max_sequences);
+    let media = MediaAdmission::new(EmbeddingCache::new(0), super::super::media::ClipEncoder::new(Encoder::Off, None), args.max_sequences);
     run(&args, Runtime { planned: &planned, backend, media, preparer: None, check_usage: &check_usage }, &allocated)
 }
 
