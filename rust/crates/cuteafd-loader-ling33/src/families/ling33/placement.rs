@@ -830,8 +830,7 @@ impl Ling33Inputs {
         }
 
         if self.gpus() == 2 {
-            // TP2 KDA `o_proj` and FFN `down_proj` BF16 partial exchange (2 alternating receive slots;
-            // engine sends BF16 per engine.rs:278 / GLM-5.4 :432).
+            // TP2 KDA `o_proj` and FFN `down_proj` BF16 partial exchange (2 alternating receive slots).
             let peer = PeerStorageLayout::new(2, rows * self.cfg.hidden * 2, peer_wait_diagnostics())
                 .map_err(refusal)?;
             for (name, bytes) in [
@@ -1078,13 +1077,7 @@ impl Ling33Inputs {
     }
 
     fn check(&self, request: &Request) -> Result<(), Refusal> {
-        if self.shape.sequences == 0 || self.shape.sequences > self.shape.decode_rows {
-            return Err(invalid(format!(
-                "Ling-3.3-flash concurrency ({}) exceeds decode_rows ({}) or is zero; \
-                 keep CONCURRENCY in 1..={}",
-                self.shape.sequences, self.shape.decode_rows, self.shape.decode_rows
-            )));
-        }
+        self.shape.check().map_err(refusal)?;
         let (gpus, counts) = (self.gpus(), self.routed.len() + 1);
         let by_card = [
             self.dense.cards.len(),

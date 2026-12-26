@@ -61,7 +61,7 @@ pub struct StepLayout {
 type Fields = Vec<(String, usize)>;
 
 impl StepShape {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(
             self.sequences > 0 && self.sequences <= self.decode_rows,
             "Ling-3.3-flash concurrency ({}) exceeds decode_rows ({}) or is zero; \

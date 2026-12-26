@@ -1971,14 +1971,16 @@ def muse_glimmer_manifest_ok(manifest):
     return True
 
 
-def ling33_manifest_ok(manifest, *, decode_rows: int = 64):
+def ling33_manifest_ok(manifest):
     """Seal the SM120 Ling-3.3-flash coordinator program inventory (T2 e8b8acac + shared Ling FFN/router).
 
     Requires:
     - Core KDA, CSA index producer/top-k/expand, pre-absorbed MLA Q-absorb & Gate-UV, Rank-Norm-Pack,
       fused Add+RMSNorm (H=4096), Sparse MLA prefill, and shared Ling FFN/router programs (`ling3_*` and `ling32_*`).
-    - When ``decode_rows > 64`` (e.g. 128), also requires the ``m128`` KDA, CSA index, and Sparse MLA decode
-      programs (including ``ling33_kda_core_m128_live``/``ling33_kda_commit_c_m128`` and TP2 ``ling332_*`` twins).
+    - Both ``m64`` and ``m128`` decode step programs (including ``ling33_kda_core_m128_live``,
+      ``ling33_kda_commit_c_m128``, TP2 ``ling332_*`` twins, ``ling33_index_producer_c_m128_live``,
+      ``ling33_index_topk_decode_m128_live``, and SM120 card-planned ``ling33_sparse_mla_decode_h64_fp8_m128_live``)
+      so ``DECODE_ROWS=128`` never passes seal only to fail at startup.
     - Explicit SM120 `_sm170` AND `_sm188` card plans on every non-BMS `ling33_sparse_mla_decode_*` program
       (either via `card_plans` or explicit `<base>_sm170` + `<base>_sm188` entries).
     - Zero `m128` FITQ INT8 dense decode programs (INT8 decode caps at `FITQ_A8_DECODE_MAX_ROWS = 64`).
@@ -1997,7 +1999,7 @@ def ling33_manifest_ok(manifest, *, decode_rows: int = 64):
             if (isinstance(cap, int) and cap > 64) or (isinstance(max_rows, int) and max_rows > 64):
                 return False
 
-    # Required base program names (for at least fp8 KV + FP32 KDA state at m64 on TP1 & TP2).
+    # Required base program names (for at least fp8 KV + FP32 KDA state at m64 and m128 on TP1 & TP2).
     required_exact = {
         'ling33_add_rmsnorm_h4096',
         'ling33_add_rmsnorm_h4096_live',
@@ -2005,14 +2007,20 @@ def ling33_manifest_ok(manifest, *, decode_rows: int = 64):
         'ling33_index_expand_live',
         'ling33_index_producer_c_m4096',
         'ling33_index_producer_c_m64_live',
+        'ling33_index_producer_c_m128_live',
         'ling33_index_topk_decode_m64_live',
+        'ling33_index_topk_decode_m128_live',
         'ling33_index_topk_prefill_m4096',
         'ling33_kda_commit_c_m64',
+        'ling33_kda_commit_c_m128',
         'ling33_kda_core_m4096',
         'ling33_kda_core_m64_live',
+        'ling33_kda_core_m128_live',
         'ling332_kda_commit_c_m64',
+        'ling332_kda_commit_c_m128',
         'ling332_kda_core_m4096',
         'ling332_kda_core_m64_live',
+        'ling332_kda_core_m128_live',
         'ling33_mla_gate_uv_bf16_h64_decode_live',
         'ling33_mla_gate_uv_bf16_h64_prefill',
         'ling33_mla_q_absorb_bf16_h64_decode_live',
@@ -2039,15 +2047,6 @@ def ling33_manifest_ok(manifest, *, decode_rows: int = 64):
         'ling32_swiglu_split_i640',
         'ling32_swiglu_split_i640_live',
     }
-    if decode_rows > 64:
-        required_exact.update({
-            'ling33_index_producer_c_m128_live',
-            'ling33_index_topk_decode_m128_live',
-            'ling33_kda_commit_c_m128',
-            'ling33_kda_core_m128_live',
-            'ling332_kda_commit_c_m128',
-            'ling332_kda_core_m128_live',
-        })
     if not required_exact <= set(by_name):
         return False
 
@@ -2071,9 +2070,10 @@ def ling33_manifest_ok(manifest, *, decode_rows: int = 64):
                 # Non-BMS sparse MLA decode without SM120 card plans is invalid on One-SM120-Build.
                 return False
 
-    required_decodes = {'ling33_sparse_mla_decode_h64_fp8_m64_live'}
-    if decode_rows > 64:
-        required_decodes.add('ling33_sparse_mla_decode_h64_fp8_m128_live')
+    required_decodes = {
+        'ling33_sparse_mla_decode_h64_fp8_m64_live',
+        'ling33_sparse_mla_decode_h64_fp8_m128_live',
+    }
     if not required_decodes <= set(card_planned):
         return False
     return all({170, 188} <= sms for sms in card_planned.values())
