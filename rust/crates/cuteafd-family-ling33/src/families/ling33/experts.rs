@@ -3,8 +3,7 @@
 //! in their activation and so in their package: a card loads its layers of both into one arena and runs each layer on
 //! the programs of its own package.
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::ExpertPackage;
-use cuteafd_loader_ling33::families::ling33::{routed::{ActivationClass, RoutedBank, GEOMETRY}, Ling33Config};
+use cuteafd_loader_ling33::families::ling33::{routed::{classes_for_layers, RoutedBank, GEOMETRY}, Ling33Config};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::CheckpointView, V41Exl3Layer,
 };
@@ -27,23 +26,13 @@ pub struct CardExperts {
     pub check: RtxRoutedPreflight,
 }
 
-fn class_layers(cfg: &Ling33Config, class: ActivationClass) -> Vec<usize> {
-    cfg.routed_layers().into_iter().filter(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class)).collect()
-}
-
-/// The card programs of both activations, each with all layers of the model that run them, wherever those are.
-pub fn card_packages(cfg: &Ling33Config, bank: &RoutedBank) -> Vec<ExpertPackage> {
-    ActivationClass::ALL.into_iter().map(|class| ExpertPackage { geometry: class.geometry(), package: bank.card_dir(class),
-        layers: class_layers(cfg, class) }).collect()
-}
-
 /// Check `layers` on every card against the programs, each inside its budget. What the plan counted is not compared.
 fn preflight(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank, layers: &[usize], devices: &[i32], budgets: &[usize])
     -> Result<Vec<CardExperts>> {
     ensure!(devices.len() == bank.cards && budgets.len() == bank.cards,
         "{} cards and {} budgets for expert programs of {} cards", devices.len(), budgets.len(), bank.cards);
     if layers.is_empty() { return Ok(Vec::new()); }
-    let packages = card_packages(cfg, bank);
+    let packages = bank.card_packages(cfg);
     devices.iter().zip(budgets).enumerate().map(|(rank, (&device, &budget))| {
         let layers = bank.card_layers(view, rank, layers)?;
         let check = RtxRoutedPreflight::check_packages(view, &packages, [rank, bank.cards], device, bank.rows, bank.programs,
@@ -52,12 +41,13 @@ fn preflight(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank, layer
     }).collect()
 }
 
-/// Check `layers` on every card, whose experts may take `budgets` bytes, and that they bind the workspace the plan counted.
+/// Check `layers` on every card, whose experts may take `budgets` bytes, and that they bind the workspace the plan counted:
+/// that of the packages with a layer among them.
 pub fn check_cards(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank, layers: &[usize], devices: &[i32], budgets: &[usize])
     -> Result<Vec<CardExperts>> {
     let cards = preflight(view, cfg, bank, layers, devices, budgets)?;
     if cards.is_empty() { return Ok(cards); }
-    let planned = bank.card_workspace()?;
+    let planned = bank.card_workspace_for(&classes_for_layers(cfg, layers))?;
     for (rank, card) in cards.iter().enumerate() {
         ensure!(card.check.workspace.requests == planned,
             "card {rank} binds a workspace of {:?} bytes, and the plan counted {planned:?}", card.check.workspace.requests);
@@ -112,8 +102,7 @@ pub fn admit_sparks(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank
         "{} Sparks and {} budgets for expert programs of {world}", working.spark_ranks, budgets.len());
     ensure!(model.executions.capacity() as usize == bank.rows,
         "the Sparks run batches of {} rows, and the programs were checked for {}", model.executions.capacity(), bank.rows);
-    let held: Vec<ActivationClass> = ActivationClass::ALL.into_iter()
-        .filter(|&class| class_layers(cfg, class).iter().any(|layer| working.spark_layers.contains(layer))).collect();
+    let held = classes_for_layers(cfg, &working.spark_layers);
     let class = match held[..] {
         [class] => class,
         [] => bail!("the Sparks hold none of Ling-3.3's expert layers"),
@@ -133,7 +122,7 @@ pub fn admit_sparks(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank
     }
     let ranks = (0..world).map(|rank| Ok(Fitq2RemoteSparkRankInput {
         plans: &plans[rank],
-        workspace_bound: bank.spark_workspace(rank, &model.executions)?,
+        workspace_bound: bank.spark_workspace_for(rank, &model.executions, &held)?,
         device_budget: budgets[rank],
     })).collect::<Result<Vec<_>>>()?;
     SparkAdmission::plan_fitq2_remote_workers(view, class.geometry(), working, world, model, bank.programs, &ranks)

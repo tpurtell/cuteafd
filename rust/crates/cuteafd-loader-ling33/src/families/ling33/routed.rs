@@ -343,12 +343,6 @@ impl RoutedBank {
             .collect()
     }
 
-    /// What one Spark rank's executions allocate across every activation class (`[Unclamped, Clamp10]`):
-    /// shared scratch once + private allocations of every bound package.
-    pub fn spark_workspace(&self, rank: usize, executions: &SparkExecutions) -> Result<SparkWorkspaceBytes> {
-        self.spark_workspace_for(rank, executions, &ActivationClass::ALL)
-    }
-
     /// What one Spark rank's executions allocate when binding `classes`: shared scratch once
     /// (widest class) plus the private allocations of every bound class via
     /// [`Exl3WorkspaceLayout::from_packages_with_align`].
@@ -387,11 +381,6 @@ impl RoutedBank {
         })
     }
 
-    /// What one card's expert programs allocate when binding all activation classes: `[scratch, output]`.
-    pub fn card_workspace(&self) -> Result<[usize; 2]> {
-        self.card_workspace_for(&ActivationClass::ALL)
-    }
-
     /// What one card's expert programs allocate when binding `classes`: `[scratch, output]`.
     /// Empty `classes` returns `[0, 0]`.
     pub fn card_workspace_for(&self, classes: &[ActivationClass]) -> Result<[usize; 2]> {
@@ -407,11 +396,6 @@ impl RoutedBank {
             scratch.try_into()?,
             exl3_rtx_output_bytes(self.rows as u64, GEOMETRY.hidden.into())?.try_into()?,
         ])
-    }
-
-    /// Individual scratch allocations on one card when binding all activation classes.
-    pub fn card_scratch(&self) -> Result<Vec<u64>> {
-        self.card_scratch_for(&ActivationClass::ALL)
     }
 
     /// Individual scratch allocations on one card when binding `classes`: shared scratch once

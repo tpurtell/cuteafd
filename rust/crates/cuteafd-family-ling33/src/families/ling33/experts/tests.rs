@@ -1,7 +1,8 @@
 use super::*;
+use cuteafd_core::ExpertPackage;
 use crate::shared::experts::rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs};
 use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-use cuteafd_loader_ling33::families::ling33::{catalog::Catalog, routed::{RoutedRequest, GEOMETRY}, testing};
+use cuteafd_loader_ling33::families::ling33::{catalog::Catalog, routed::{ActivationClass, RoutedRequest}, testing};
 use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
 use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_prefill::Request};
 use std::sync::OnceLock;
@@ -53,7 +54,7 @@ fn the_packages_cover_every_expert_layer_by_its_activation() -> Result<()> {
     let Package { view, catalog, .. } = package();
     let build = tempfile::tempdir()?;
     let bank = bank(package(), build.path(), 1, 0)?;
-    let packages = card_packages(&catalog.cfg, &bank);
+    let packages = bank.card_packages(&catalog.cfg);
     ExpertPackage::check_cover(&packages, &catalog.cfg.routed_layers())?;
     assert_eq!(packages.iter().map(|package| (package.geometry, package.layers.clone())).collect::<Vec<_>>(),
         [(cuteafd_core::ExpertGeometry::LING33_UNCLAMPED, (4..64).collect::<Vec<_>>()),
@@ -78,13 +79,13 @@ fn cards_with_layers_of_one_activation_bind_the_planned_bytes() -> Result<()> {
         let bank = bank(package(), build.path(), cards, 0)?;
         let devices: Vec<i32> = (0..cards as i32).collect();
         let check = |layers: &[usize], budget: usize| check_cards(view, &catalog.cfg, &bank, layers, &devices, &vec![budget; cards]);
-        let workspace: usize = bank.card_workspace()?.iter().sum();
+        let workspace: usize = bank.card_workspace_for(&[ActivationClass::Unclamped])?.iter().sum();
         let arena = check(&[4, 63], usize::MAX)?[0].check.arena_bytes;
         let checked = check(&[4, 63], arena + workspace)?;
         assert_eq!(checked.len(), cards);
         for (rank, card) in checked.iter().enumerate() {
             assert_eq!((card.check.rank, card.check.required_budget_bytes), (rank, arena + workspace));
-            assert_eq!((card.check.workspace.policy, &card.check.packages), (bank.programs, &card_packages(&catalog.cfg, &bank)));
+            assert_eq!((card.check.workspace.policy, &card.check.packages), (bank.programs, &bank.card_packages(&catalog.cfg)));
         }
         let error = format!("{:#}", check(&[4, 63], arena + workspace - 1).unwrap_err());
         assert!(error.contains("exceeds admitted budget"), "{error}");
@@ -121,7 +122,6 @@ fn cards_with_layers_of_both_activations_bind_both_packages() -> Result<()> {
 
 /// The plan counts the workspace of both packages once a card holds a layer of each.
 #[test]
-#[ignore = "#1394: T4 counts one package's workspace at every onboarded count; from layer 64 on a card binds both (#1398)"]
 fn cards_with_layers_of_both_activations_bind_the_planned_bytes() -> Result<()> {
     let Package { view, catalog, .. } = package();
     for cards in [1usize, 2] {
