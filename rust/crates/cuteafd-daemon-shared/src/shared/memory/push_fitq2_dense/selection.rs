@@ -57,7 +57,7 @@ impl Recipe {
             .fitq2_sources(view.snapshot())?;
         let parts = cuteafd_loader_placement::formats::fitq2::plan_exact_staging(view)?
             .into_iter()
-            .map(|r| ((r.part.shard.clone(), r.part.byte_offset), r.part))
+            .map(|r| ((r.part.shard.clone(), r.part.byte_offset), (r.part, r.dtype)))
             .collect::<HashMap<_, _>>();
         for (name, target) in layout.views().iter().filter(|(n, _)| !encoded.contains(*n)) {
             let Selection {
@@ -77,8 +77,12 @@ impl Recipe {
                 columns,
             } in sources
             {
+                let dtype = parts
+                    .get(&(part.shard.clone(), part.byte_offset))
+                    .filter(|(known, _)| *known == part)
+                    .map(|(_, dtype)| dtype);
                 ensure!(
-                    parts.get(&(part.shard.clone(), part.byte_offset)) == Some(&part)
+                    dtype.is_some()
                         && !rows.is_empty()
                         && !columns.is_empty()
                         && columns.end <= stride
@@ -88,6 +92,18 @@ impl Recipe {
                             .is_some_and(|end| end as u64 <= part.byte_length),
                     "invalid FITQ source for {name}"
                 );
+                if widen {
+                    ensure!(
+                        dtype == Some(&cuteafd_core::DType::Bf16),
+                        "{name}: only BF16 is widened, {} is {dtype:?}",
+                        part.tensor_name
+                    );
+                    ensure!(
+                        [stride, columns.start, columns.end].iter().all(|at| at % 2 == 0),
+                        "{name}: a slice of {} cuts BF16 values apart",
+                        part.tensor_name
+                    );
+                }
                 let source = resolve(&part)?;
                 let rect = Rect {
                     name: name.clone(),
