@@ -197,10 +197,13 @@ fn buffer(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifet
 
 /// What remains of CUDA's use once everything is loaded, after subtracting the sample before the weights, the tracked
 /// bytes and their rounding, the mapping of pinned memory, the stream slabs and, with the tower, its 64 MiB cuBLAS
-/// buffer. The slabs are not in this figure; they have their own charge below. Measured on an RTX PRO 6000 on
-/// 2026-12-26, with 4 MiB subtracted for the slabs (`cuda_stream_slab_bytes`): 10 MiB in five starts without the tower;
-/// 10, 12 and 12 MiB in three with it. It appears while the expert programs load.
-const LATE_DRIVER_BYTES: u64 = 12 << 20;
+/// buffer. The slabs are not in this figure; they have their own charge below. It appears while the expert programs load.
+/// Measured on RTX PRO 6000 cards on 2026-12-26 and 27 with real weights and 4 MiB subtracted for the slabs
+/// (`cuda_stream_slab_bytes`):
+/// - One card: 10 MiB in five starts without the tower; 8, 10, 12 and 12 MiB in four with it.
+/// - Two cards, each: 12 MiB with 3-bit and 16 MiB with 4-bit experts (#1212); 14 to 18 MiB with decode graphs on, after
+///   subtracting the graphs' memory (#1266, #1388). A run under nsys had 32 MiB; that is not charged.
+fn late_driver_bytes(gpus: usize) -> u64 { if gpus == 1 { 12 << 20 } else { 20 << 20 } }
 
 fn arena(layout: &WeightArenaLayout, location: Location, category: Category, group: &str, maximum: u64) -> Option<Component> {
     buffer(layout.id(), location, layout.bytes() as u64, Lifetime::TARGET, category, group, maximum)
@@ -452,7 +455,7 @@ impl Glm54Inputs {
         out.extend(allowance(location, self.graph_reserve[gpu].bytes, Lifetime { first: Phase::Warmup, last: Phase::Growth },
             graph_reserve::source(&format!("glm54.graphs.{gpu}")), true, maximum));
         out.extend(physical_allowance(location, self.code[gpu], "GLM-5.4 program code".into(), true, maximum));
-        out.extend(physical_allowance(location, LATE_DRIVER_BYTES, format!("glm54/driver-after-sample/gpu{gpu}"), true, maximum));
+        out.extend(physical_allowance(location, late_driver_bytes(self.gpus()), format!("glm54/driver-after-sample/gpu{gpu}"), true, maximum));
         let streams = 2 + cuteafd_loader_placement::push_load::COPY_STREAMS as u64;
         out.extend(physical_allowance(location, cuda_stream_slab_bytes(streams)?,
             format!("glm54/driver-stream-slabs/gpu{gpu} ({streams} streams)"), false, maximum));

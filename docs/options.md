@@ -1044,7 +1044,7 @@ reserve. The K4 MC checkpoint does not fit either zero-Spark RTX layout.
 ### GLM-5.4 Serving
 
 GLM-5.4 (`glm54`, `glm_loop`) runs from FITQ 2.0 packages with `./run.sh --wip SLOT` or `cuteafd serve-glm54`, on 1 or 2
-RTX PRO 6000 with 2 or 4 Sparks. Its packages have run with real weights on 1 RTX only; [its page](models/glm54.md) says what has been tested,
+RTX PRO 6000 with 2 or 4 Sparks. Both packages have run with real weights on 1 and 2 RTX; [its page](models/glm54.md) says what has been tested,
 which layouts fit and why. These settings differ from the shared ones or have a limit:
 
 | Setting | Default | Accepted |
@@ -1056,7 +1056,7 @@ which layouts fit and why. These settings differ from the shared ones or have a 
 | `MLA_KV_CACHE` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m`, `i4m:i8` on one RTX with `DECODE_GRAPHS=off` and `PREFILL_WAVES=1` (their default) |
 | `DRAFT_KV_CACHE` | `fp8` | `fp8`, `bf16`, `i8` |
 | `SPECULATOR` | `auto`: `Inferact/GLM-5.4-DFlash2` | `auto`, `dflash2`, `off` |
-| `DECODE_ROWS` | 64 | up to 64 |
+| `DECODE_ROWS` | 64 | up to 128; up to 64 with `i4m` and `i4m:i8` KV |
 | `DECODE_GRAPHS` | `off` | `off`, `on` |
 | `EXPERT_USAGE` | `on` | `on`, `off`; layers that run twice count in one row, see [its page](models/glm54.md#use-of-the-experts) |
 | `EMBEDDING` | `gpu` | `gpu` |
