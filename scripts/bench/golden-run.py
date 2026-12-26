@@ -174,9 +174,14 @@ ANSI = re.compile(r'\x1b\[[0-9;]*m')
 KEY_LINE = re.compile(r'(?i)(admission|context-only|nll sanity|prefill logits|decode logits|logits digest|top-1|agreement|mean nll|mean kl|'
                       r'resume at|resume check|vs one straight|byte-identical|rows:|verify|layer +[0-9]+: cosine|'
                       r'test result|^test |^running [0-9]+ test|'
-                      r'\berror\b|panicked|failed|refus|out of memory|golden-run:)')
+                      r'\berror\b|panicked|failed|refus|out of memory|systemd-oomd|SIGKILL|exit 137|golden-run:)')
 TEST_RESULT = re.compile(r'test result: (\w+)\. (\d+) passed; (\d+) failed')
 GPU_CHECK_EXIT = 86
+SIGKILL_EXIT = 137
+OOMD_JOURNAL_TIMEOUT_S = 5.0
+OOMD_MAX_LINES = 8
+OOMD_MAX_LINE_LEN = 500
+OOMD_NON137_LOOKBACK_S = 90.0
 # Golden flags that write files: only the arm's {out} directory is writable.
 # Diagnostic options the daemons declare with `#[arg(long, hide = true)]`: Clap's
 # --help omits them, so the help-derived schema adds them here. Booleans take no
@@ -1194,6 +1199,10 @@ def run_arm_sm121(state, name, repeat, arms):
     elif code == 0 and problem is None and state['mode'] == 'native-test':
         problem = test_verdict(out_dir / 'log')
     exit_code = code if problem is None else 124 if timed_out else code if code not in (None, 0) else 1
+    if exit_code == SIGKILL_EXIT and not timed_out:
+        oom_note = append_oom_diagnostic(out_dir / 'log', exit_code, [], timed_out=False)
+        if oom_note:
+            problem = '; '.join(filter(None, [problem, oom_note]))
     rec.update(started=started, seconds=round(time.time() - started, 1), exit=exit_code, problem=problem)
     (out_dir / 'exit').write_text(f"{rec['exit']}\n")
     (out_dir / 'argv.json').write_text(json.dumps(rec, indent=2) + '\n')
@@ -2007,12 +2016,90 @@ def run_arm(state, name, repeat, arms):
         problem = test_verdict(out_dir / 'log')
     # A problem never leaves exit 0: timeouts are 124, other failures keep a nonzero code or become 1.
     exit_code = code if problem is None else 124 if timed_out else code if code not in (None, 0) else 1
-    record.update(started=started, seconds=round(time.time() - started, 1), exit=exit_code, problem=problem,
+    finished = time.time()
+    oomd_lines = []
+    if exit_code != 0 and not timed_out:
+        since_epoch = started if exit_code == SIGKILL_EXIT else max(started, finished - OOMD_NON137_LOOKBACK_S)
+        oomd_lines = query_oomd_kills(since_epoch, finished)
+        oom_note = append_oom_diagnostic(out_dir / 'log', exit_code, oomd_lines, timed_out=False)
+        if oom_note:
+            problem = '; '.join(filter(None, [problem, oom_note]))
+    record.update(started=started, seconds=round(finished - started, 1), exit=exit_code, problem=problem,
                   power_after=governor_summary(),
                   power_samples=sampler.summary())
+    if oomd_lines:
+        record['oomd_kills'] = oomd_lines
     (out_dir / 'exit').write_text(f"{record['exit']}\n")
     (out_dir / 'argv.json').write_text(json.dumps(record, indent=2) + '\n')
     return record
+
+
+def filter_oomd_kill_lines(output, container_id=None, *, limit=OOMD_MAX_LINES):
+    """Extract bounded systemd-oomd kill lines relevant to container scopes."""
+    kills = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or 'Killed ' not in line:
+            continue
+        kills.append(line[:OOMD_MAX_LINE_LEN])
+    if not kills:
+        return []
+    if container_id:
+        prefix = container_id[:12]
+        exact = [line for line in kills if container_id in line or (len(prefix) >= 12 and prefix in line)]
+        if exact:
+            return exact[-limit:]
+    container_kills = [
+        line for line in kills
+        if 'docker-' in line or 'cuteafd-containers.slice' in line
+    ]
+    return container_kills[-limit:]
+
+
+def query_oomd_kills(since_epoch, until_epoch, *, container_id=None,
+                     journalctl_bin='journalctl', timeout=OOMD_JOURNAL_TIMEOUT_S):
+    """Best-effort bounded query for systemd-oomd container kills in [since-2s, until+5s]."""
+    since_ts = max(0, int(since_epoch) - 2)
+    until_ts = max(since_ts + 1, int(until_epoch) + 5)
+    try:
+        res = subprocess.run(
+            [journalctl_bin, '-u', 'systemd-oomd', '--since', f'@{since_ts}', '--until', f'@{until_ts}',
+             '--no-pager', '-o', 'short-iso'],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0 or not res.stdout:
+        return []
+    return filter_oomd_kill_lines(res.stdout, container_id=container_id)
+
+
+def append_oom_diagnostic(log_path, exit_code, oomd_lines, *, timed_out=False):
+    """Append exit-137 / systemd-oomd diagnostics to the arm log and stderr."""
+    if timed_out or exit_code == 0:
+        return None
+    if exit_code == SIGKILL_EXIT:
+        if oomd_lines:
+            header = 'golden-run: container exited with 137 (SIGKILL; systemd-oomd kill observed)'
+            problem = 'killed by SIGKILL (exit 137; systemd-oomd)'
+        else:
+            header = 'golden-run: container exited with 137 (SIGKILL; OOM or external kill; no matching systemd-oomd entry)'
+            problem = 'killed by SIGKILL (exit 137; OOM or external kill)'
+    elif oomd_lines:
+        header = f'golden-run: container exited with {exit_code} while systemd-oomd killed a container during this run'
+        problem = 'systemd-oomd killed a container during run'
+    else:
+        return None
+    diag_lines = [header, *(f'golden-run: systemd-oomd: {line}' for line in oomd_lines)]
+    try:
+        with open(log_path, 'a') as log:
+            for line in diag_lines:
+                log.write(line + '\n')
+    except OSError:
+        pass
+    for line in diag_lines:
+        print(line, file=sys.stderr, flush=True)
+    return problem
 
 
 def test_verdict(log):
@@ -2409,6 +2496,8 @@ def write_summary(state, records, comparisons):
         run_dir = Path(state['root']) / r['arm'] / f"r{r['repeat']}"
         lines += ['', f"## {r['arm']} r{r['repeat']} (exit {r['exit']})", '', '```',
                   *(key_lines(run_dir / 'log') or ['(no key lines)']), '```']
+        if r.get('oomd_kills'):
+            lines += ['', 'systemd-oomd:', '', '```', *r['oomd_kills'], '```']
         if r.get('workers'):
             lines += ['', f"workers (ready after {r.get('workers_ready_s', '-')} s):", '', '```',
                       *(worker_lines(run_dir / 'workers') or ['(no worker logs)']), '```']
@@ -2899,7 +2988,7 @@ def main(argv=None):
         state['timing_verdict'] = verdict
         (root / 'spark-timing.json').write_text(json.dumps(verdict, indent=2) + '\n')
         if not verdict['valid'] and not code:
-            code = 1
+            code = SIGKILL_EXIT if any(r['exit'] == SIGKILL_EXIT for r in records) else 1
     print(write_summary(state, records, comparisons))
     if code:
         return code
@@ -2907,7 +2996,7 @@ def main(argv=None):
         print('golden-run: missing preregistered native golden arm', file=sys.stderr)
         return 1
     if any(r['exit'] != 0 for r in records) or any(c.get('error') for c in comparisons):
-        return 1
+        return SIGKILL_EXIT if any(r['exit'] == SIGKILL_EXIT for r in records) else 1
     if args.require_identical and not all(c.get('byte_identical') for c in comparisons):
         print('golden-run: --require-identical: a --compare-logits pair is not byte-identical', file=sys.stderr)
         return 1
