@@ -72,7 +72,7 @@ pub struct SidecarArgs {
     /// 896.00 MiB BF16 KV supporting up to 300 s unsplit + up to 4096 output tokens).
     #[arg(long = "sidecar-asr-pool-tokens", default_value_t = 8_192)]
     pub asr_pool_tokens: u32,
-    /// Default output token cap per transcription request (1..=4096, default 4096).
+    /// Default output token cap per transcription chunk (1..=4096, default 4096).
     #[arg(long = "sidecar-asr-max-new-tokens", default_value_t = 4_096)]
     pub asr_max_new_tokens: usize,
     /// Extra model aliases or trailing-`*` patterns routed to Qwen3-ASR (repeatable,

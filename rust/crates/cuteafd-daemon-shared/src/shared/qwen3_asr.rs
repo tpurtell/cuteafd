@@ -855,6 +855,7 @@ fn merge_asr_chunks(mut outputs: Vec<TranscriptionOutput>, samples: usize) -> Tr
     if outputs.is_empty() {
         return out;
     }
+    out.language = out.language.filter(|l| !l.is_empty());
     for next in outputs {
         out.text.push_str(&next.text);
         if let Some(lang) = next.language.filter(|l| !l.is_empty()) {
@@ -5039,6 +5040,38 @@ mod tests {
         assert_eq!((out.compute_start_ms, out.compute_end_ms), (Some(1), Some(8)));
         assert!(out.truncated);
         assert_eq!(out.finish_reason, "length");
+    }
+
+    #[test]
+    fn pending_transcript_accounts_only_unfinished_work_and_omits_empty_languages() {
+        let partial = AsrUsage::default();
+        let chunk = TranscriptionOutput {
+            text: "part".into(),
+            language: Some(String::new()),
+            duration_seconds: 1.5,
+            prompt_tokens: 12,
+            output_tokens: 2,
+            truncated: true,
+            finish_reason: "length".into(),
+            compute_start_ms: None,
+            compute_end_ms: None,
+        };
+        let pending = || PendingTranscript {
+            outputs: vec![chunk.clone(), chunk.clone()],
+            partial: &partial,
+        };
+        let complete = pending().finish(48_000);
+        assert_eq!(complete.language, None);
+        assert_eq!(complete.text, "partpart");
+        assert_eq!(partial.requests.load(Ordering::Relaxed), 0);
+        drop(pending());
+        assert_eq!(partial.snapshot(), json!({
+            "requests": 1,
+            "truncated_requests": 1,
+            "prompt_tokens": 24,
+            "output_tokens": 4,
+            "audio_seconds": 3.0,
+        }));
     }
 
     #[tokio::test]

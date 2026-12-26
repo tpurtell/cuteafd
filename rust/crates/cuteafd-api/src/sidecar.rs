@@ -262,7 +262,7 @@ impl SidecarEntry {
                     "audio_transcription": true,
                     "streaming_transcription": false,
                     "timestamps": false,
-                    "max_audio_seconds": 300
+                    "max_audio_seconds": cuteafd_loader_io::media::audio::ASR_MAX_UPLOAD_SECONDS
                 },
                 "lifecycle": "active",
                 "deprecated_at": null,
@@ -2948,6 +2948,11 @@ mod tests {
         assert!(data.iter().any(|m| m["id"] == LFM3_ID && m["role"] == "sidecar_llm"));
         assert!(data.iter().any(|m| m["id"] == ASR_ID && m["role"] == "sidecar_asr" && m["context_window"] == 8192));
         assert!(data.iter().any(|m| m["id"] == "whisper-1" && m["role"] == "sidecar_asr"));
+
+        for id in [ASR_ID, "qwen3-asr", "whisper-1"] {
+            let model = data.iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(model["capabilities"]["max_audio_seconds"], 1200, "{id}");
+        }
 
         // 2. POST /v1/audio/transcriptions succeeds for canonical ID, short alias, and custom alias.
         let wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00";
