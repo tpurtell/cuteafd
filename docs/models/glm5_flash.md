@@ -98,7 +98,9 @@ a BF16 matrix on the card. The MTP drafter does not run with such a head.
 Matrices that read the same rows with equal stored signs (KDA `q`, `k` and `v`; MLA `q_a` and `kv_a`; the
 dense or shared gate and up) rotate them once in the K6 chain. The fused K8 programs rotate inside the launch
 and do not share.
-GLM Flash FITQ 2.0 placement and serving are still pending (`#1133`). Regular SM120 coordinator builds export its
+For FITQ 2.0, mount the checkpoint and set `RTX_GPUS=2`, `SPARK_COUNT=0` and `SPECULATOR=off`.
+The target uses both cards for routed experts and requires GPU embeddings and decode graphs.
+Regular SM120 coordinator builds export its
 stacked dense INT8 decode (`EXL3_DECODE=core:int8`) and routed INT8 (`rtx:int8`; or both together
 with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At
 runtime, `EXL3_DECODE=auto` stays at 16 bits until hardware qualification. See
