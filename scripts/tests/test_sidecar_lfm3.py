@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -21,7 +22,22 @@ from pathlib import Path
 import pytest
 
 from launcher_sandbox import FAKE_GPU_UUIDS, fake_gpus, fake_nvidia_smi
-from test_run_family_dispatch import LFM3_FIXTURE_CONFIG, SPLIT_CONFIGS, _family_launch_result
+from test_run_family_dispatch import (
+    LFM3_FIXTURE_CONFIG,
+    SPLIT_CONFIGS,
+    _family_launch_result as _base_family_launch_result,
+)
+
+NON_WSL_PROC_VERSION = "Linux version 6.8.0-generic"
+
+
+def _family_launch_result(
+    *args, extra_env: dict[str, str] | None = None, **kwargs
+) -> subprocess.CompletedProcess[str]:
+    env = {"CUTEAFD_TEST_PROC_VERSION": NON_WSL_PROC_VERSION}
+    if extra_env:
+        env.update(extra_env)
+    return _base_family_launch_result(*args, extra_env=env, **kwargs)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from hermetic_env import minimal_env  # noqa: E402
@@ -1011,7 +1027,13 @@ def test_run_family_sidecar_headroom_summary_is_per_device_and_elastic_recheck_d
         f'shared_sidecar_args qwen4 "{{}}" "{FAKE_GPU_UUIDS[0]}"\n'
         f'printf "SUMMARY=%s\\n" "$sidecar_summary"\n'
     )
-    res = subprocess.run(["bash", str(harness)], capture_output=True, text=True, timeout=30)
+    res = subprocess.run(
+        ["bash", str(harness)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "CUTEAFD_TEST_PROC_VERSION": NON_WSL_PROC_VERSION},
+        timeout=30,
+    )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "on logical GPU 0 via ELASTIC_VMM" in res.stdout, res.stdout
     assert "on logical GPU 1" in res.stdout and "~43008 MiB primary KV headroom left" in res.stdout, (
