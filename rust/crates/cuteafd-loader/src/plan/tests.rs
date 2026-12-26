@@ -1083,6 +1083,15 @@ fn boot_concurrency_full_plan_matrix() {
             Case { family: "ling3", label: "ling3", dir, topologies: &[(1, 2)], concurrencies: ALL_CONCURRENCIES, manifest: None, base_options: Some(options) }
         }),
         Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let options = ling33_plan_options(
+                dir.path(),
+                testing::ling33_dense_code_4bpw,
+                testing::ling33_expert_code_4bpw,
+            );
+            Case { family: "ling33", label: "ling33", dir, topologies: &[(1, 2)], concurrencies: ALL_CONCURRENCIES, manifest: None, base_options: Some(options) }
+        }),
+        Box::new(|| {
             let (dir, options) = cuteafd_loader_nemochonk::plan::families::nemochonk::tests::concurrency_matrix_case();
             Case { family: "nemochonk", label: "nemochonk", dir, topologies: &[(1, 0)], concurrencies: ALL_CONCURRENCIES, manifest: None, base_options: Some(options) }
         }),
@@ -1105,8 +1114,8 @@ fn boot_concurrency_full_plan_matrix() {
                     seen.lock().unwrap().insert(family);
                     let input = within_cpu_limit(PLAN_CPU_LIMIT, &format!("{} open", case.label),
                         || crate::plan::open(case.dir.path())).unwrap();
-                    // GLM-5.4 has FITQ 2.0 packages only, which this catalog does not describe.
-                    if !matches!(family, "qwen3_5" | "nemochonk" | "muse_glimmer" | "glm54") {
+                    // GLM-5.4 and Ling-3.3-flash have FITQ 2.0 packages only, which this catalog does not describe.
+                    if !matches!(family, "qwen3_5" | "nemochonk" | "muse_glimmer" | "glm54" | "ling33") {
                         input.expert_catalog().unwrap();
                     }
                     for &(gpus, ranks) in case.topologies.iter().take(1) {
@@ -1184,11 +1193,9 @@ fn boot_concurrency_full_plan_matrix() {
     // bound) without manufacturing a complete owner inventory or launchable fit.
     assert_kitless_qwen4_moe_concurrency_matrix();
     seen.insert("qwen4_moe");
-    // ling33 opens no checkpoint before #1394, which replaces this line with its case.
-    seen.insert("ling33");
     for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "glm54", "mimo_v2",
         "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3",
-        "ernie55_flash", "ling3", "nemochonk"] {
+        "ernie55_flash", "ling3", "ling33", "nemochonk"] {
         assert!(seen.contains(family), "missing concurrency family {family}");
     }
     for entry in family_registry::registry() {
@@ -1206,6 +1213,23 @@ fn glm54_plan_options(dir: &Path, code: fn(usize) -> &'static str) -> PlanOption
         host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
         workspace_manifest: Some(inputs.programs), glm5_drafter_snapshot: Some(inputs.drafter), ..Default::default()
     }), ..Default::default() }
+}
+
+/// Writes a header-only stock FITQ 2.0 Ling-3.3-flash package into `dir`, and returns default launch options.
+fn ling33_plan_options(
+    dir: &Path,
+    dense_code: fn(&str) -> &'static str,
+    expert_code: fn(usize) -> &'static str,
+) -> PlanOptions {
+    let programs = testing::write_ling33_planner_inputs(dir, dense_code, expert_code);
+    PlanOptions {
+        layout: Some(layout::LayoutOptions {
+            host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
+            workspace_manifest: Some(programs),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 /// Both packages on every layout, at the default and the largest concurrency and one above it.
@@ -8842,6 +8866,21 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
             }
         }),
         Box::new(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut options = ling33_plan_options(
+                dir.path(),
+                testing::ling33_dense_code_4bpw,
+                testing::ling33_expert_code_4bpw,
+            );
+            options.vision = MediaMode::Off;
+            Case {
+                // 63 FP32 KDA layers + 63 conv states + 9 CSA open tails = 273,546,000 B/mark (> 256 MiB chunk),
+                // so 1 conversation needs 3 chunks (1 KV page chunk + 2 mark chunks) = 820,638,000 B.
+                family: "ling33", label: "ling33", dir, gpus: 1, ranks: 2,
+                manifest: None, base_options: Some(options), expected_min_bytes: 820_638_000,
+            }
+        }),
+        Box::new(|| {
             let (dir, options) = cuteafd_loader_nemochonk::plan::families::nemochonk::tests::concurrency_matrix_case();
             Case {
                 family: "nemochonk", label: "nemochonk", dir, gpus: 1, ranks: 0,
@@ -9007,8 +9046,6 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
         .iter()
         .map(|f| f.id())
         .filter(|id| !matches!(*id, "dflash2" | "dspark" | "lfm3" | "inkling2" | "inkling2_mini"))
-        // ling33 opens no checkpoint before #1394, which removes this line.
-        .filter(|id| *id != "ling33")
         .collect();
     assert_eq!(seen, expected, "every serving family outside lfm3/inkling2/inkling2_mini must be covered here");
 }

@@ -347,7 +347,7 @@ mod policy_lockstep_tests {
                 LingModel::Flash32 => assert_eq!(line.unwrap(), "ling3"),
                 LingModel::Flash33 => {
                     assert_eq!(line.unwrap(), "ling33");
-                    assert!(opened.unwrap().contains("#1394"));
+                    assert!(opened.unwrap().contains("checkpoint view"));
                 }
                 LingModel::Drafter33 => {
                     assert_eq!(line.unwrap_err().to_string(), LING33_DRAFTER);

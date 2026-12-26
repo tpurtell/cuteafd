@@ -127,7 +127,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     pool_facts.target = request.target_pool_tokens;
     let mut total_page_bytes = 0u64;
     for gpu in 0..gpus {
-        let cache = CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, 1)?;
+        let cache = CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, 1, shape.sequences)?;
         let per_page = (cache.page_stride() + cache.index_page_stride() / INDEX_RATIO) as u64;
         total_page_bytes += per_page;
         pool_facts.memory.push(PoolMemory { available_bytes: capacities[gpu], bytes_per_unit: per_page });
@@ -261,7 +261,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
 
     // Mounted load host staging (T7 §1.5): all stored tensors stream through `fitq2_lanes`,
     // and decoded matrices decode sequentially (`max(fitq2_lanes, decoded_host_bytes)`).
-    let mount_bytes = launch.card_staging_bytes()?;
+    let (card_experts, mount_bytes) = launch.card_experts_and_staging()?;
     let weight_load = if mount_bytes > 0 {
         vec![Allocation::buffer(
             "ling33.mount.fitq2_lanes",
@@ -298,7 +298,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
             routed_layers: cfg.routed_layers(),
         }),
         routed: launch.order(),
-        card_experts: launch.card_experts()?,
+        card_experts,
         sparks: launch.bank.sparks,
         spark_experts: launch.spark_charges()?,
         links: spark_links(launch.bank.sparks, &shape, request.replies)?,
