@@ -142,10 +142,10 @@ fn cards_with_layers_of_both_activations_bind_the_planned_bytes() -> Result<()> 
     Ok(())
 }
 
-/// What the plan charges a card for its experts is what the card's check binds, at every count of layers taken from the
-/// front: nothing at 0, one package up to 60 layers, both from the 61st on.
-#[test]
-fn the_plan_counts_what_a_card_binds_at_every_count_of_layers() -> Result<()> {
+/// What the plan charges a card for its experts is what the card's check binds, with the first `held` layers on the
+/// cards for every `held` in `counts`, on one card and on two, at each of `decode_rows`, with INT8 throughout, 16-bit
+/// decode and 16-bit throughout.
+pub(super) fn plan_against_cards(counts: &[usize], decode_rows: &[usize]) -> Result<()> {
     use cuteafd_core::MlaKvLayout;
     use cuteafd_loader_ling33::families::ling33::{cache::KdaState, launch::{Launch, LaunchRequest}, programs::Purpose, routed::package_name};
     let dir = tempfile::tempdir()?;
@@ -161,13 +161,12 @@ fn the_plan_counts_what_a_card_binds_at_every_count_of_layers() -> Result<()> {
             write_exported(&directory, held, cards, class(routed), exact, ROWS)?;
         }
         let devices: Vec<i32> = (0..cards as i32).collect();
-        // INT8 throughout, 16-bit decode, 16-bit throughout.
         for (prefill, decode) in [(Request::Auto, fitq_decode::Request::AUTO), (Request::Auto, fitq_decode::Request::EXACT),
             (Request::Exact, fitq_decode::Request::EXACT)] {
             let int8 = [prefill != Request::Exact, decode != fitq_decode::Request::EXACT];
-            // A layer's staging does not depend on the decode rows: staged once for both.
+            // A layer's staging does not depend on the decode rows: staged once for all of them.
             let mut staged: Option<Vec<Vec<(usize, RoutedLayerStaging)>>> = None;
-            for decode_rows in [16usize, 64] {
+            for &decode_rows in decode_rows {
                 let case = format!("{cards} cards, {decode_rows} decode rows, INT8 in prefill and decode {int8:?}");
                 let launch = Launch::open(&view, catalog.clone(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs,
                     sms: &[188, 188][..cards], sparks: 0, decode_rows, prefill_rows: ROWS, waves: 1, context: 1 << 17, sequences: 4,
@@ -179,8 +178,8 @@ fn the_plan_counts_what_a_card_binds_at_every_count_of_layers() -> Result<()> {
                 assert_eq!(order, (4..72).collect::<Vec<_>>());
                 if staged.is_none() { staged = Some((0..cards).map(|rank| bank.card_layers(&view, rank, &order)).collect::<Result<_>>()?); }
                 let staged = staged.as_ref().context("staged")?;
-                let mut changes: Vec<(usize, u64)> = Vec::new();
-                for held in 1..=order.len() {
+                let mut scratches = std::collections::BTreeMap::new();
+                for &held in counts.iter().filter(|&&held| held > 0) {
                     let [scratch, output] = planned.workspace[held - 1];
                     assert_eq!(planned.scratch[held - 1].iter().sum::<u64>(), scratch, "{case}, {held} layers");
                     for rank in 0..cards {
@@ -192,13 +191,16 @@ fn the_plan_counts_what_a_card_binds_at_every_count_of_layers() -> Result<()> {
                         assert_eq!(card.check.required_budget_bytes, card.check.arena_bytes + (scratch + output) as usize,
                             "{case}, {held} layers, card {rank}");
                     }
-                    if changes.last().is_none_or(|&(_, last)| last != scratch) { changes.push((held, scratch)); }
+                    scratches.insert(held, scratch);
                 }
-                // The scratch changes once, where the second package comes in.
-                assert_eq!(changes.iter().map(|&(held, _)| held).collect::<Vec<_>>(), [1, 61], "{case}: {changes:?}");
-                // The whole check as a start runs it: no layer binds nothing, and the plan charges nothing for it.
-                assert!(check_cards(&view, cfg, bank, &[], &devices, &vec![0; cards])?.is_empty(), "{case}");
-                for held in [60, 61, 68] {
+                // One scratch up to 60 layers and a larger one from the 61st on, where the second package comes in.
+                let (one, both): (Vec<_>, Vec<_>) = scratches.iter().partition(|(&held, _)| held <= 60);
+                for group in [&one, &both] { assert!(group.windows(2).all(|pair| pair[0].1 == pair[1].1), "{case}: {scratches:?}"); }
+                if let (Some(one), Some(both)) = (one.first(), both.first()) { assert!(one.1 < both.1, "{case}: {scratches:?}"); }
+                // The whole check as a start runs it. No layer binds nothing, and the plan charges nothing for it.
+                if counts.contains(&0) { assert!(check_cards(&view, cfg, bank, &[], &devices, &vec![0; cards])?.is_empty(), "{case}"); }
+                let held = *counts.iter().max().context("no count")?;
+                if held > 0 {
                     let checked = check_cards(&view, cfg, bank, &order[..held], &devices, &vec![usize::MAX; cards])?;
                     assert_eq!(checked.iter().map(|card| card.check.workspace.requests.map(|bytes| bytes as u64)).collect::<Vec<_>>(),
                         vec![planned.workspace[held - 1]; cards], "{case}, {held} layers");
@@ -207,6 +209,13 @@ fn the_plan_counts_what_a_card_binds_at_every_count_of_layers() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Plan and cards agree on both sides of the 61st layer, where the second package comes in. Every count from 0 to 68 at
+/// 16 and 64 decode rows is the dev-tier `plan_dev_tests`.
+#[test]
+fn the_plan_counts_what_a_card_binds_around_the_second_package() -> Result<()> {
+    plan_against_cards(&[0, 1, 60, 61, 68], &[64])
 }
 
 /// One mounted card with a layer of each activation: each layer runs the programs of its own package. The modules
