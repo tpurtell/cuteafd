@@ -158,13 +158,13 @@ impl Ling3Vision {
         Ok(match config.get("vision_config").filter(|value| !value.is_null()) {
             None => None,
             Some(value) => {
-                let raw: RawVision = serde_json::from_value(value.clone()).context("Ling-3.2-flash vision_config")?;
+                let raw: RawVision = serde_json::from_value(value.clone()).context("Ling vision_config")?;
                 ensure!(raw.disable_merger_proj && raw.deepstack_visual_indexes.is_empty(),
-                    "Ling-3.2-flash's tower is the norm-only merger without DeepStack");
+                    "Ling's tower is the norm-only merger without DeepStack");
                 let merge = raw.spatial_merge_size.checked_mul(raw.spatial_merge_size)
-                    .context("Ling-3.2-flash vision spatial_merge_size overflows")?;
+                    .context("Ling vision spatial_merge_size overflows")?;
                 ensure!(raw.hidden_size.checked_mul(merge) == Some(raw.out_hidden_size),
-                    "Ling-3.2-flash merged width {} must be {} x {merge}", raw.out_hidden_size, raw.hidden_size);
+                    "Ling merged width {} must be {} x {merge}", raw.out_hidden_size, raw.hidden_size);
                 Some(Ling3Vision { depth: raw.depth, hidden: raw.hidden_size, heads: raw.num_heads,
                     intermediate: raw.intermediate_size, patch: raw.patch_size, spatial_merge: raw.spatial_merge_size,
                     temporal_patch: raw.temporal_patch_size, merged: raw.out_hidden_size,

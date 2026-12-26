@@ -211,6 +211,16 @@ impl TowerSpec {
             .flat_map(|read| push::transform_windows(&read.path, &read.metadata,read.transform))
             .chain(self.ling_fitq.iter().flat_map(|source|source.rects())).collect()
     }
+    /// Header-only price of this tower's grouped push steps. Includes the
+    /// decoder in table_bytes, just like RankLayout. Do not add it a second time.
+    pub fn push_host_staging(&self) -> anyhow::Result<crate::shared::experts::rtx::dense::HostStaging> {
+        let transforms = self.reads.iter().filter(|read| read.transform != ReadTransform::Direct)
+            .flat_map(|read| push::transform_windows(&read.path, &read.metadata, read.transform))
+            .collect::<Vec<_>>();
+        let steps = transforms.iter().map(std::slice::from_ref)
+            .chain(self.ling_fitq.iter().flat_map(|source| source.steps()));
+        crate::shared::experts::rtx::dense::HostStaging::for_steps(steps, self.decoded_host_bytes(true))
+    }
     /// Peak additional decoder workspace. The ordinary vision upload and push
     /// staging buffers are accounted for by their respective owners.
     pub fn decoded_host_bytes(&self, push: bool) -> usize {
@@ -541,7 +551,7 @@ impl TowerSpec {
                     let stride = cols * 2;
                     let block = (max_chunk_bytes / stride).min(cuteafd_loader_io::formats::fitq2::DECODE_ROWS)
                         / matrix.row_step() * matrix.row_step();
-                    if block == 0 || rows * stride != resident {
+                    if read.transform != ReadTransform::Direct || block == 0 || rows * stride != resident {
                         return Err(VisionError::Unsupported(format!("invalid Ling upload extent for {}", m.name)));
                     }
                     for start in (0..rows).step_by(block) {

@@ -767,3 +767,41 @@ fn ling33_centered_grid_and_block_zero_positions() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ling33_bind_requires_interleaved_target() -> Result<()> {
+    use cuteafd_loader_io::media::{EncoderId, ImageFamily, ProcessorConfig};
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../../cuteafd-loader/tests/fixtures/launch-families.json"
+    ))?;
+    let mut cfg = fixtures
+        .into_iter()
+        .find(|f| f["name"].as_str().unwrap().starts_with("Ling-3.3-flash @"))
+        .context("missing pinned Ling-3.3 config")?["config"]
+        .take();
+    assert!(LingMediaConfig::from_hf(&cfg)?.model == LingModel::Flash33);
+    let dir = tempfile::tempdir()?;
+    let bind = |cfg: &serde_json::Value| -> Result<StillProcessor> {
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(cfg)?)?;
+        StillProcessor::bind(
+            dir.path(),
+            MediaPreparer::for_loaded_encoder(
+                ProcessorConfig::for_family(ImageFamily::LingStill),
+                EncoderId([7; 32]),
+                4,
+            )?,
+        )
+    };
+    assert_eq!(bind(&cfg)?.policy, VideoPolicy::Flash33);
+    cfg["text_config"]["use_interleaved_frame_timestamp"] = false.into();
+    assert!(
+        bind(&cfg)
+            .err()
+            .context("accepted non-interleaved clip")?
+            .to_string()
+            .contains("requires interleaved")
+    );
+    cfg["dspark_config"] = serde_json::json!({});
+    assert!(LingMediaConfig::from_hf(&cfg).is_err());
+    Ok(())
+}

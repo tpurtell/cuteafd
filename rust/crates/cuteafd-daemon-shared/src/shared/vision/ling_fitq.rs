@@ -64,6 +64,10 @@ impl Sources {
     }
 
     fn from_manifest(root: &Path, m: &Manifest) -> Result<(Self, Catalog)> {
+        Self::with_row_limit(root, m, DECODE_ROWS)
+    }
+
+    fn with_row_limit(root: &Path, m: &Manifest, max_rows: usize) -> Result<(Self, Catalog)> {
         let mut records = BTreeMap::new();
         let mut windows = BTreeMap::new();
         let mut catalog = Catalog::new();
@@ -81,6 +85,10 @@ impl Sources {
                 catalog.insert(name.clone(), (path, meta));
                 continue;
             }
+            ensure!(
+                matches!(record.kind, Kind::Decoded { .. }),
+                "{name}: missing vision decode policy"
+            );
             let encoding = record
                 .kind
                 .encoding()
@@ -116,7 +124,7 @@ impl Sources {
             data.rows = 0..cols / 16;
             let mut blocks = Vec::new();
             let step = (STEP_BYTES.saturating_sub(sign.bytes()) / (cols * tile / 256 + 4))
-                .min(DECODE_ROWS)
+                .min(max_rows.min(DECODE_ROWS))
                 / 16
                 * 16;
             ensure!(step > 0, "{name}: no complete input-major band fits push");
@@ -184,6 +192,9 @@ impl Sources {
             .then(|| Bf16Rows::open(&self.root, &self.manifest, name))
             .transpose()
     }
+    pub(super) fn steps(&self) -> impl Iterator<Item = &[Rect]> {
+        self.windows.values().flatten().map(|w| w.rects.as_slice())
+    }
     pub(super) fn rects(&self) -> impl Iterator<Item = Rect> + '_ {
         self.windows
             .values()
@@ -235,181 +246,285 @@ impl Sources {
     }
 }
 
-#[test]
-#[ignore = "dev-tier: requires stock FITQ 2.0 reader2 cases from Ling-3.3 dc830a57"]
-fn ling33_vision_push_and_mount_match_reader2() -> Result<()> {
+#[cfg(test)]
+mod tests {
+    use super::super::{ReadTransform, TowerSpec, VisionSpec, push::Contribution};
+    use super::*;
+    use crate::shared::experts::rtx::dense::RankLayout;
     use cuteafd_loader_io::formats::fitq2::{Forms, INDEX, MANIFEST};
     use std::os::unix::fs::FileExt;
-    let root = PathBuf::from(std::env::var("CUTEAFD_LING33_VISION_CASES")?);
-    let forms = Forms {
-        decoded: &[
-            "model.layers.*.attention.kv_a_proj_with_mqa.weight",
-            "linear_proj.*.weight",
-            "model.visual.pos_embed.weight",
-            "model.visual.blocks.*.attn.proj.weight",
-            "model.visual.blocks.*.attn.qkv.weight",
-            "model.visual.blocks.*.mlp.linear_fc1.weight",
-            "model.visual.blocks.*.mlp.linear_fc2.weight",
-        ],
-        ..Default::default()
-    };
-    let mut m = Manifest::read(
-        &root,
-        forms,
-        &std::fs::read(root.join(MANIFEST))?,
-        &std::fs::read(root.join(INDEX))?,
-        None,
-    )?;
-    use super::{ReadTransform, TowerSpec, push::Contribution};
-    let snapshot = PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?)
-        .join("hub/models--inclusionAI--Ling-3.3-flash/snapshots/dc830a57e4d00d675978946b7a48f33115a6af6c");
-    let (processor, mut spec) =
-        super::ling_media::StillProcessor::load(&snapshot, "dc830a57", 120, 4096)?;
-    assert_eq!(processor.hidden(), 4096);
-    let [pad, start, end] = processor.video_markers();
-    let timestamps: Vec<_> = (0..512).map(|n| f64::from(n) / 2.).collect();
-    let (tokens, positions) =
-        processor.expand_video(&[start, pad, end], &timestamps, [512, 16, 30], 65536)?;
-    // 256 independently wrapped temporal grids of 8x15 merged cells.
-    assert_eq!(tokens.iter().filter(|&&id| id == pad).count(), 256 * 120);
-    let next = (tokens.len() - 256 * 119) as i64;
-    assert_eq!(positions.rows(tokens.len(), 1)?, [next; 3]);
-    assert!(
-        processor
-            .expand_video(&[start, pad, end], &timestamps, [512, 130, 128], usize::MAX)
-            .is_err()
-    );
-    assert_eq!(spec.native.weight_bytes, 903_927_880);
-    // Mix in a whole exact BF16 matrix with the seven genuine stock fq6 slices.
-    // Keep its original physical offset and the tower's real arena offsets.
-    let exact = "model.visual.blocks.1.attn.proj.weight";
-    let direct = spec
-        .reads
-        .iter()
-        .find(|r| r.metadata.name == exact)
-        .context("exact matrix")?;
-    m.records.insert(
-        exact.into(),
-        Record {
-            kind: Kind::Exact,
-            shape: direct.metadata.shape.clone(),
-            layer: -1,
-            role: "vision".into(),
-            shard: direct.path.to_string_lossy().into_owned(),
-            parts: BTreeMap::from([("data".into(), direct.metadata.clone())]),
-        },
-    );
-    let (source, catalog) = Sources::from_manifest(&root, &m)?;
-    assert_eq!(catalog.len(), 8);
-    let path = root.join("decoded_fp32.safetensors");
-    let header = cuteafd_loader_io::read_safetensors_metadata(&path)?;
-    let file = std::fs::File::open(path)?;
-    spec.reads
-        .retain(|r| catalog.contains_key(&r.metadata.name));
-    let mut expected = BTreeMap::new();
-    let mut mount_peak = 0;
-    for read in &mut spec.reads {
-        let name = read.metadata.name.clone();
-        let (path, meta) = &catalog[&name];
-        assert_eq!(read.transform, ReadTransform::Direct);
-        read.metadata = meta.clone();
-        read.path = path.clone();
-        let bytes: Vec<u8> = if name == exact {
-            let mut bytes = vec![0; meta.byte_length as usize];
-            std::fs::File::open(path)?.read_exact_at(&mut bytes, meta.byte_offset)?;
-            bytes
-        } else {
-            mount_peak = mount_peak.max(Bf16Rows::host_bytes(
-                &m.records[&name].kind,
-                meta.shape.as_slice().try_into()?,
-            )?);
-            let fp = header
-                .iter()
-                .find(|v| v.name == name)
-                .context("missing reference matrix")?;
-            assert_eq!(fp.shape, meta.shape);
-            let mut fp32 = vec![0; fp.byte_length as usize];
-            file.read_exact_at(&mut fp32, fp.byte_offset)?;
-            fp32.chunks_exact(4)
-                .flat_map(|v| {
-                    cuteafd_core::reply_ref::to_bf16(f32::from_le_bytes(v.try_into().unwrap()))
-                        .to_le_bytes()
-                })
-                .collect()
-        };
-        expected.insert(read.destination, bytes);
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../cuteafd-loader-io/tests/fixtures/fitq2_decoded")
     }
-    assert_eq!(expected.len(), 8);
-    spec.ling_fitq = Some(Arc::new(source));
-    assert_eq!(spec.decoded_host_bytes(false), mount_peak);
-    let mut mounted = BTreeMap::new();
-    spec.stream_weights(TowerSpec::UPLOAD_CHUNK_BYTES, |offset, bytes| {
-        if offset != spec.native.inv_freq {
-            mounted.insert(offset as usize, bytes.to_vec());
+    fn manifest(root: &Path) -> Result<Manifest> {
+        let forms = Forms {
+            decoded: &[
+                "model.layers.*.attention.kv_a_proj_with_mqa.weight",
+                "linear_proj.*.weight",
+                "model.visual.pos_embed.weight",
+                "model.visual.blocks.*.attn.proj.weight",
+                "model.visual.blocks.*.attn.qkv.weight",
+                "model.visual.blocks.*.mlp.linear_fc1.weight",
+                "model.visual.blocks.*.mlp.linear_fc2.weight",
+            ],
+            ..Default::default()
+        };
+        Manifest::read(
+            &root,
+            forms,
+            &std::fs::read(root.join(MANIFEST))?,
+            &std::fs::read(root.join(INDEX))?,
+            None,
+        )
+    }
+
+    fn reader2(root: &Path, name: &str) -> Result<Vec<u8>> {
+        let path = root.join("decoded_fp32.safetensors");
+        let header = cuteafd_loader_io::read_safetensors_metadata(&path)?;
+        let fp = header
+            .iter()
+            .find(|v| v.name == name)
+            .context("missing reference matrix")?;
+        let mut fp32 = vec![0; fp.byte_length as usize];
+        std::fs::File::open(path)?.read_exact_at(&mut fp32, fp.byte_offset)?;
+        Ok(fp32
+            .chunks_exact(4)
+            .flat_map(|v| {
+                cuteafd_core::reply_ref::to_bf16(f32::from_le_bytes(v.try_into().unwrap()))
+                    .to_le_bytes()
+            })
+            .collect())
+    }
+
+    const QKV: &str = "model.visual.blocks.0.attn.qkv.weight";
+
+    #[test]
+    fn ling33_vision_rejects_wrong_records() -> Result<()> {
+        let root = fixture();
+        let m = manifest(&root)?;
+        let sign = m.records[QKV].kind.encoding().unwrap().sign_in.to_owned();
+        for change in 0..6 {
+            let mut bad = m.clone();
+            let record = bad.records.get_mut(QKV).unwrap();
+            match change {
+                0 => {
+                    record.kind = Kind::Decoded {
+                        marker: 1046,
+                        rot_in: 128,
+                        rot_out: 64,
+                        sign_in: sign.clone(),
+                    }
+                }
+                1 => {
+                    record.kind = Kind::Decoded {
+                        marker: 8,
+                        rot_in: 128,
+                        rot_out: 1,
+                        sign_in: sign.clone(),
+                    }
+                }
+                2 => record.shape[0] = 4624,
+                3 => {
+                    bad.records.remove(&sign);
+                }
+                4 => bad.records.get_mut(&sign).unwrap().shape[0] += 16,
+                _ => {
+                    record.kind = Kind::Linear {
+                        marker: 1046,
+                        sign_in: sign.clone(),
+                    }
+                }
+            }
+            assert!(
+                Sources::from_manifest(&root, &bad).is_err(),
+                "change {change}"
+            );
         }
         Ok(())
-    })?;
-    ensure!(
-        mounted == expected,
-        "mounted mixed records differ from reader2/official BF16"
-    );
-    let address = 4096;
-    let records = Contribution::prepare(0, Some((&spec, address)), None, None, None)?.records();
-    let mut pushed = BTreeMap::new();
-    assert_eq!(records.operands.len(), 1);
-    let mut push_peak = 0;
-    let read_rect = |rect: &Rect| -> Result<Vec<u8>> {
-        let f = std::fs::File::open(&rect.path)?;
-        let mut bytes = vec![0; rect.bytes()];
-        for (r, dst) in rect
-            .rows
-            .clone()
-            .zip(bytes.chunks_exact_mut(rect.cols.len()))
-        {
-            f.read_exact_at(
-                dst,
-                rect.base + (r * rect.row_bytes + rect.cols.start) as u64,
-            )?;
-        }
-        Ok(bytes)
-    };
-    for op in &records.operands {
-        pushed.insert(op.buffer.ptr as usize - address, read_rect(&op.lands[0].0)?);
     }
-    for step in &records.steps {
-        let [
-            Job::FitqVision {
-                decoder,
-                rows,
-                dst,
-                sign_bytes,
-            },
-        ] = &step.jobs[..]
-        else {
-            anyhow::bail!("unexpected vision push job")
+
+    #[test]
+    fn ling33_vision_mixed_windows_match_reader2() -> Result<()> {
+        let root = fixture();
+        let mut m = manifest(&root)?;
+        // Exercise the reconstruction guard by retaining one more copy of the
+        // real qkv slice as a direct BF16 record, from the committed reader2 output.
+        let exact = "model.visual.blocks.1.attn.qkv.weight";
+        let data = reader2(&root, QKV)?;
+        let direct = tempfile::NamedTempFile::new()?;
+        std::fs::write(direct.path(), &data)?;
+        let shape = m.records[QKV].shape.clone();
+        let meta = SafetensorsTensorMetadata {
+            name: exact.into(),
+            dtype: DType::Bf16,
+            shape: shape.clone(),
+            byte_offset: 0,
+            byte_length: data.len() as u64,
         };
-        let parts = step
-            .rects
-            .iter()
-            .map(read_rect)
-            .collect::<Result<Vec<_>>>()?;
-        assert_eq!(parts[1].len(), *sign_bytes);
-        let mut out = vec![0; dst.bytes];
-        decoder.decode(
-            &step.rects[2].name,
-            rows.clone(),
-            &parts[0],
-            [&parts[1], &[]],
-            &parts[2],
-            &mut out,
-        )?;
-        push_peak = push_peak.max(decoder.scratch_bytes()? + out.len());
-        pushed.insert(dst.ptr as usize - address, out);
+        m.records.insert(
+            exact.into(),
+            Record {
+                kind: Kind::Exact,
+                shape,
+                layer: -1,
+                role: "vision".into(),
+                shard: direct.path().to_string_lossy().into_owned(),
+                parts: BTreeMap::from([("data".into(), meta)]),
+            },
+        );
+        parity(&root, &m, exact, 4, 16)
     }
-    assert_eq!(spec.decoded_host_bytes(true), push_peak);
-    ensure!(
-        pushed == mounted,
-        "pushed mixed records differ from mounted bytes"
-    );
-    Ok(())
+
+    #[test]
+    #[ignore = "dev-tier: requires stock FITQ 2.0 reader2 cases from Ling-3.3 dc830a57"]
+    fn ling33_vision_push_and_mount_match_reader2() -> Result<()> {
+        let root = PathBuf::from(std::env::var("CUTEAFD_LING33_VISION_CASES")?);
+        let mut m = manifest(&root)?;
+        let snapshot = PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?)
+        .join("hub/models--inclusionAI--Ling-3.3-flash/snapshots/dc830a57e4d00d675978946b7a48f33115a6af6c");
+        let (processor, spec) =
+            super::super::ling_media::StillProcessor::load(&snapshot, "dc830a57", 120, 4096)?;
+        assert_eq!(processor.hidden(), 4096);
+        let [pad, start, end] = processor.video_markers();
+        let timestamps: Vec<_> = (0..512).map(|n| f64::from(n) / 2.).collect();
+        let (tokens, positions) =
+            processor.expand_video(&[start, pad, end], &timestamps, [512, 16, 30], 65536)?;
+        // 256 independently wrapped temporal grids of 8x15 merged cells.
+        assert_eq!(tokens.iter().filter(|&&id| id == pad).count(), 256 * 120);
+        let next = (tokens.len() - 256 * 119) as i64;
+        assert_eq!(positions.rows(tokens.len(), 1)?, [next; 3]);
+        assert!(
+            processor
+                .expand_video(&[start, pad, end], &timestamps, [512, 130, 128], usize::MAX)
+                .is_err()
+        );
+        assert_eq!(spec.native.weight_bytes, 903_927_880);
+        // Mix in a whole exact BF16 matrix with the seven genuine stock fq6 slices.
+        // Keep its original physical offset and the tower's real arena offsets.
+        let exact = "model.visual.blocks.1.attn.proj.weight";
+        let direct = spec
+            .reads
+            .iter()
+            .find(|r| r.metadata.name == exact)
+            .context("exact matrix")?;
+        m.records.insert(
+            exact.into(),
+            Record {
+                kind: Kind::Exact,
+                shape: direct.metadata.shape.clone(),
+                layer: -1,
+                role: "vision".into(),
+                shard: direct.path.to_string_lossy().into_owned(),
+                parts: BTreeMap::from([("data".into(), direct.metadata.clone())]),
+            },
+        );
+
+        parity(&root, &m, exact, 8, DECODE_ROWS)
+    }
+
+    fn parity(root: &Path, m: &Manifest, exact: &str, count: usize, rows: usize) -> Result<()> {
+        let (source, catalog) = Sources::with_row_limit(root, m, rows)?;
+        assert_eq!(catalog.len(), count);
+        if rows == 16 {
+            assert_eq!(source.windows[QKV].len(), 3);
+        }
+        let mut reads = Vec::new();
+        let mut expected = Vec::new();
+        let mut mount_peak = 0;
+        for (name, (path, metadata)) in catalog {
+            let bytes = if name == exact {
+                let mut bytes = vec![0; metadata.byte_length as usize];
+                std::fs::File::open(&path)?.read_exact_at(&mut bytes, metadata.byte_offset)?;
+                bytes
+            } else {
+                mount_peak = mount_peak.max(Bf16Rows::host_bytes(
+                    &m.records[&name].kind,
+                    metadata.shape.as_slice().try_into()?,
+                )?);
+                reader2(root, &name)?
+            };
+            assert_eq!(bytes.len(), metadata.byte_length as usize);
+            reads.push(TensorRead {
+                path,
+                metadata,
+                destination: expected.len(),
+                transform: ReadTransform::Direct,
+            });
+            expected.extend(bytes);
+        }
+        // Compact just these slices; the official native arena would contain
+        // gaps of hundreds of MB between the chosen blocks and projector.
+        let mut spec = TowerSpec::from_parts(
+            VisionSpec {
+                weight_bytes: expected.len() as u64,
+                ..Default::default()
+            },
+            reads,
+        )?;
+        spec.ling_fitq = Some(Arc::new(source));
+        assert_eq!(spec.decoded_host_bytes(false), mount_peak);
+        let mut mounted = vec![0xaa; expected.len()];
+        spec.stream_weights(256 * 1024, |offset, bytes| {
+            let start = offset as usize;
+            mounted[start..start + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })?;
+        ensure!(
+            mounted == expected,
+            "mounted mixed records differ from reader2/official BF16"
+        );
+        let address = 4096;
+        let records = Contribution::prepare(0, Some((&spec, address)), None, None, None)?.records();
+        let mut pushed = vec![0x55; expected.len()];
+        assert_eq!(records.operands.len(), 1);
+        let mut push_peak = 0;
+        let read_rect = |rect: &Rect| -> Result<Vec<u8>> {
+            let f = std::fs::File::open(&rect.path)?;
+            let mut bytes = vec![0; rect.bytes()];
+            for (r, dst) in rect
+                .rows
+                .clone()
+                .zip(bytes.chunks_exact_mut(rect.cols.len()))
+            {
+                f.read_exact_at(
+                    dst,
+                    rect.base + (r * rect.row_bytes + rect.cols.start) as u64,
+                )?;
+            }
+            Ok(bytes)
+        };
+
+        for op in &records.operands {
+            let start = op.buffer.ptr as usize - address;
+            pushed[start..start + op.bytes].copy_from_slice(&read_rect(&op.lands[0].0)?);
+        }
+        for step in &records.steps {
+            let [Job::FitqVision { decoder, dst, .. }] = &step.jobs[..] else {
+                anyhow::bail!("unexpected job")
+            };
+            let parts = step
+                .rects
+                .iter()
+                .map(read_rect)
+                .collect::<Result<Vec<_>>>()?
+                .concat();
+            assert!(step.mount_load().is_err());
+            assert!(step.decode_vision(&parts[..parts.len() - 1]).is_err());
+            let out = step.decode_vision(&parts)?;
+            push_peak = push_peak.max(decoder.scratch_bytes()? + out.len());
+            let start = dst.ptr as usize - address;
+            pushed[start..start + out.len()].copy_from_slice(&out);
+        }
+        let rank = RankLayout::new(records.operands, records.steps, 0)?;
+        assert_eq!(rank.host_staging.table_bytes, push_peak);
+        assert_eq!(spec.push_host_staging()?, rank.host_staging);
+        assert_eq!(spec.decoded_host_bytes(true), push_peak);
+        ensure!(
+            pushed == mounted,
+            "pushed mixed records differ from mounted bytes"
+        );
+        Ok(())
+    }
 }

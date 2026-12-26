@@ -1401,6 +1401,46 @@ mod tests {
         assert_eq!(first.wait().unwrap(), output);
     }
 
+    #[test]
+    fn ling33_grid_refuses_invalid_frame_before_payload() {
+        for (enabled,frames,h,w) in [(true,0,2,2),(true,3,2,2),(true,2,130,128),(false,1,2,2)] {
+            let (service,_reply)=EncoderService::clip_queue_for_test();
+            let server = EncoderServer::start_vision("127.0.0.1:0".parse().unwrap(), handshake(),
+                Arc::new(service), Arc::new([0.;768]), IO, enabled).unwrap();
+            let mut wire=Wire::new(TcpStream::connect(server.address).unwrap(),IO).unwrap();
+            let hs=Handshake::Image(handshake());
+            Handshake::read(&mut wire).unwrap().compatible(&hs).unwrap();
+            hs.write(&mut wire).unwrap();
+            assert_eq!(get_u32(&mut wire).unwrap(),0);
+            let header=[ling::GRID,frames,h,w].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+            wire.write_all(&header).unwrap();
+            let result=wire.read(&mut [0u8;1]);
+            assert!(matches!(result,Ok(0)) || result.is_err_and(|e|e.kind()==std::io::ErrorKind::ConnectionReset));
+        }
+    }
+
+    #[test]
+    fn ling33_clip_skips_busy_replica_and_fails_closed_on_owner_failure() {
+        let make=|service| EncoderServer::start_vision("127.0.0.1:0".parse().unwrap(),handshake(),
+            Arc::new(service),Arc::new([0.;768]),IO,true).unwrap();
+        let (first,finish_first)=EncoderService::clip_queue_for_test();
+        let (second,finish_second)=EncoderService::clip_queue_for_test();
+        let (a,b)=(make(first),make(second));
+        let mut client=RemoteEncoder::connect(vec![a.address,b.address],handshake(),IO).unwrap();
+        let submit=|client:&mut RemoteEncoder,value|client.submit_ling_clip(Arc::new(vec![value;32*32*3]),[1,2,2],vec![0;4096]);
+        let one=submit(&mut client,1).unwrap();
+        client.round_robin=0;
+        let two=submit(&mut client,2).unwrap();
+        assert_eq!(client.round_robin,0);
+        assert!(matches!(submit(&mut client,3),Err(MediaError::QueueFull)));
+        assert_eq!(finish_second(Ok(vec![2;4096])).0[0],2);
+        assert_eq!(two.wait().unwrap()[0],2);
+        assert_eq!(finish_first(Ok(vec![1;4096])).0[0],1);
+        assert_eq!(one.wait().unwrap()[0],1);
+        client.replicas[0].failed.store(true,Ordering::Release);
+        assert!(matches!(submit(&mut client,4),Err(MediaError::Encoder(_))));
+    }
+
     fn server() -> EncoderServer {
         EncoderServer::start_backend(
             "127.0.0.1:0".parse().unwrap(),

@@ -16,6 +16,10 @@ pub struct SampledClip {
 // v1_fetch_video uses the total pixel budget per temporal pair. Its
 // floating-point maximum and minimum one-cell rounding differ from stills.
 fn canvas(policy: VideoPolicy, [width, height]: [u32; 2], frames: usize) -> Result<[u32; 2]> {
+    ensure!(
+        width > 0 && height > 0 && frames > 0,
+        "empty Ling video canvas"
+    );
     let w = f64::from(width);
     let h = f64::from(height);
     ensure!(
@@ -42,6 +46,20 @@ fn canvas(policy: VideoPolicy, [width, height]: [u32; 2], frames: usize) -> Resu
     };
     ensure!(shape[0] > 0. && shape[1] > 0., "empty Ling video canvas");
     Ok(shape.map(|n| n as u32))
+}
+
+fn admitted_canvas(
+    policy: VideoPolicy,
+    dimensions: [u32; 2],
+    frames: usize,
+    rows: usize,
+) -> Result<[u32; 2]> {
+    let [w, h] = canvas(policy, dimensions, frames)?;
+    ensure!(
+        u64::from(w / 32) * u64::from(h / 32) <= rows as u64,
+        "Ling video grid exceeds admitted tower rows"
+    );
+    Ok([w, h])
 }
 
 impl VideoPolicy {
@@ -124,11 +142,7 @@ impl SampledClip {
             reader.fps().context("Ling video requires a frame rate")?,
         )?;
         let frames = sample.indices().len();
-        let [w, h] = canvas(policy, reader.dimensions(), frames)?;
-        ensure!(
-            u64::from(w / 32) * u64::from(h / 32) <= rows as u64,
-            "Ling video grid exceeds admitted tower rows"
-        );
+        let [w, h] = admitted_canvas(policy, reader.dimensions(), frames, rows)?;
         let extent = (w as usize)
             .checked_mul(h as usize)
             .and_then(|n| n.checked_mul(frames * 3))
@@ -216,6 +230,16 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::{path::Path, process::Command, time::Duration};
+
+    #[test]
+    fn ling33_refuses_empty_or_oversize_canvas_before_decode() {
+        let p = VideoPolicy::Flash33;
+        assert!(canvas(p, [201, 1], 2).is_err());
+        assert!(canvas(p, [0, 0], 2).is_err());
+        assert!(canvas(p, [320, 180], 0).is_err());
+        assert!(admitted_canvas(p, [2048, 2048], 2, 4096).is_ok());
+        assert!(admitted_canvas(p, [2080, 2048], 2, 4096).is_err());
+    }
 
     #[test]
     fn ling33_sequence_and_temporal_budget() -> Result<()> {

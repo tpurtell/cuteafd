@@ -60,39 +60,58 @@ impl RemoteEncoder {
         {
             return Err(MediaError::Features);
         }
-        let replica = &self.replicas[self.round_robin % self.replicas.len()];
-        // A clip can be much larger than a still. Bound retained clips to one
-        // per link including the active exchange, independently of stills.
-        if Arc::strong_count(&replica.clip) > 1 {
-            return Err(MediaError::QueueFull);
+        // One failed link invalidates the peer set. Check the individual
+        // flags as well as the shared owner health during failure publication.
+        if self
+            .replicas
+            .iter()
+            .any(|r| r.failed.load(Ordering::Acquire))
+        {
+            return Err(error("Ling encoder unavailable"));
         }
         let (reply, result) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let encode_ns = Arc::new(AtomicU64::new(0));
-        let clip = Clip {
+        let mut clip = Clip {
             rgb,
             shape,
             out,
             reply,
             cancelled: cancelled.clone(),
             elapsed: encode_ns.clone(),
-            _slot: replica.clip.clone(),
+            _slot: Arc::new(()),
         };
-        replica
-            .queue
-            .as_ref()
-            .ok_or_else(|| error("Ling encoder stopped"))?
-            .try_send(Queued::Clip(clip))
-            .map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => MediaError::QueueFull,
-                mpsc::TrySendError::Disconnected(_) => error("Ling encoder unavailable"),
-            })?;
-        self.round_robin = self.round_robin.wrapping_add(1);
-        Ok(ClipTicket {
-            result,
-            cancelled,
-            encode_ns,
-        })
+        let n = self.replicas.len();
+        for offset in 0..n {
+            let idx = (self.round_robin % n + offset) % n;
+            let replica = &self.replicas[idx];
+            // One retained clip per link, including its active exchange.
+            if Arc::strong_count(&replica.clip) > 1 {
+                continue;
+            }
+            clip._slot = replica.clip.clone();
+            match replica
+                .queue
+                .as_ref()
+                .ok_or_else(|| error("Ling encoder stopped"))?
+                .try_send(Queued::Clip(clip))
+            {
+                Ok(()) => {
+                    self.round_robin = (idx + 1) % n;
+                    return Ok(ClipTicket {
+                        result,
+                        cancelled,
+                        encode_ns,
+                    });
+                }
+                Err(mpsc::TrySendError::Full(Queued::Clip(work))) => clip = work,
+                Err(mpsc::TrySendError::Full(_)) => unreachable!(),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(error("Ling encoder unavailable"));
+                }
+            }
+        }
+        Err(MediaError::QueueFull)
     }
 }
 
@@ -157,4 +176,45 @@ pub(super) fn serve(s: &mut Wire, hs: &EncoderHandshake, (service, lut): &Owner)
         s.write_all(&bytes).map_err(error)?;
     }
     Ok(())
+}
+
+#[test]
+fn ling33_cancel_mid_clip_drains_reply_before_next_opcode() {
+    let timeout = Duration::from_secs(5);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut wire = Wire::new(
+        TcpStream::connect(listener.local_addr().unwrap()).unwrap(),
+        timeout,
+    )
+    .unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let signal = cancelled.clone();
+    let server = thread::spawn(move || {
+        let mut wire = Wire::new(listener.accept().unwrap().0, timeout).unwrap();
+        for expected in [GRID, 2, 2, 2] {
+            assert_eq!(get_u32(&mut wire).unwrap(), expected);
+        }
+        wire.read_exact(&mut vec![0; 2 * 32 * 32 * 3]).unwrap();
+        signal.store(true, Ordering::Release);
+        put_u64(&mut wire, 11).unwrap();
+        wire.write_all(&[9; 8192]).unwrap();
+        // No odd tail after cancellation. A ping must follow the completed pair.
+        assert_eq!(get_u32(&mut wire).unwrap(), 0);
+        put_u32(&mut wire, 0).unwrap();
+    });
+    let (reply, result) = mpsc::sync_channel(1);
+    Clip {
+        rgb: Arc::new(vec![1; 3 * 32 * 32 * 3]),
+        shape: [3, 2, 2],
+        out: vec![0; 8192],
+        reply,
+        cancelled,
+        elapsed: Arc::new(AtomicU64::new(0)),
+        _slot: Arc::new(()),
+    }
+    .exchange(&mut wire)
+    .unwrap();
+    assert!(result.recv().is_err());
+    ping(&mut wire).unwrap();
+    server.join().unwrap();
 }
