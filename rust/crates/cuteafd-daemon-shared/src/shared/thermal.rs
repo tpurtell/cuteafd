@@ -334,6 +334,66 @@ fn stream_phase(
     (samples, StreamExit::Stopped)
 }
 
+trait NvmlSamplerDevice {
+    fn identity(&self) -> &GpuInfo;
+    fn read_sample(&self) -> Reading;
+}
+
+impl NvmlSamplerDevice for cuteafd_ffi::nvml::NvmlDevice<'_> {
+    fn identity(&self) -> &GpuInfo { &self.identity }
+    fn read_sample(&self) -> Reading { self.read() }
+}
+
+/// Align enumerated NVML devices to the currently installed thermal UUID order.
+///
+/// When a stream has already registered GPUs (`installed` non-empty), every installed UUID
+/// keeps its exact slot position with `None` for any device NVML did not enumerate, so
+/// readings from later GPUs are never shifted into an absent GPU's slot. When nothing is
+/// installed yet, selects visible NVML devices and installs them.
+fn align_nvml_slots<D: NvmlSamplerDevice>(visible: Option<&str>, devices: Vec<D>) -> Vec<Option<D>> {
+    let installed = thermal::uuids();
+    if installed.is_empty() {
+        let selected_devices: Vec<D> = devices
+            .into_iter()
+            .filter(|d| selected(visible, &d.identity().uuid, d.identity().index))
+            .collect();
+        if !selected_devices.is_empty() {
+            thermal::install(selected_devices.iter().map(|d| d.identity().clone()).collect());
+        }
+        selected_devices.into_iter().map(Some).collect()
+    } else {
+        let mut by_uuid: Vec<Option<D>> = devices.into_iter().map(Some).collect();
+        installed
+            .iter()
+            .map(|uuid| {
+                by_uuid
+                    .iter_mut()
+                    .find(|d| d.as_ref().is_some_and(|d| &d.identity().uuid == uuid))
+                    .and_then(Option::take)
+            })
+            .collect()
+    }
+}
+
+/// Sample one tick from aligned NVML device slots, emitting `None` for absent slots so each
+/// reading is attributed strictly to its own GPU UUID without recording bogus empty samples.
+fn sample_nvml_tick<D: NvmlSamplerDevice>(
+    slots: &[Option<D>],
+    t: f64,
+    tick: u32,
+    note: impl FnOnce() -> Option<Value>,
+) {
+    if !slots.iter().any(Option::is_some) { return; }
+    let readings: Vec<Option<Reading>> = slots
+        .iter()
+        .map(|slot| slot.as_ref().map(NvmlSamplerDevice::read_sample))
+        .collect();
+    thermal::push_slots(t, Source::Nvml, &readings);
+    if tick % thermal::GOVERNOR_EVERY == 0 {
+        thermal::set_note(note());
+    }
+}
+
 /// Sample NVML once per period until `poll` reports a connected stream (returned) or `stop` is set.
 fn nvml_phase(config: &Config, poll: &mut dyn FnMut() -> Option<ConnectedStream>, stop: &AtomicBool,
     role: &'static str) -> Option<ConnectedStream> {
@@ -351,28 +411,12 @@ fn nvml_phase(config: &Config, poll: &mut dyn FnMut() -> Option<ConnectedStream>
             None
         }
     }).unwrap_or_default();
-    // Keep the GPUs a stream already registered (same set, same order); else those the container names.
-    let installed = thermal::uuids();
-    let devices: Vec<_> = if installed.is_empty() {
-        devices.into_iter().filter(|d| selected(config.visible.as_deref(), &d.identity.uuid, d.identity.index)).collect()
-    } else {
-        let mut by_uuid: Vec<_> = devices.into_iter().map(Some).collect();
-        installed.iter().filter_map(|uuid| by_uuid.iter_mut()
-            .find(|d| d.as_ref().is_some_and(|d| &d.identity.uuid == uuid)).and_then(Option::take)).collect()
-    };
-    if installed.is_empty() && !devices.is_empty() {
-        thermal::install(devices.iter().map(|d| d.identity.clone()).collect());
-    }
+    let slots = align_nvml_slots(config.visible.as_deref(), devices);
     let mut tick = 0u32;
     let mut next = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if let Some(stream) = poll() { return Some(stream); }
-        let t = thermal::now_s();
-        if !devices.is_empty() {
-            let readings: Vec<_> = devices.iter().map(|d| d.read()).collect();
-            thermal::push(t, Source::Nvml, &readings);
-            if tick % thermal::GOVERNOR_EVERY == 0 { thermal::set_note(governor_note()); }
-        }
+        sample_nvml_tick(&slots, thermal::now_s(), tick, governor_note);
         tick = tick.wrapping_add(1);
         next += config.period;
         let now = Instant::now();
@@ -939,6 +983,265 @@ mod tests {
         assert_eq!(w["gpus"][0]["source"], "gpu-powerd");
         assert_eq!(w["governor_mode"], "monitor");
         assert_eq!(w["governor_name"], "gpu-powerd-monitor");
+    }
+
+    struct FakeNvmlDevice {
+        identity: GpuInfo,
+        reading: Reading,
+    }
+
+    impl NvmlSamplerDevice for FakeNvmlDevice {
+        fn identity(&self) -> &GpuInfo { &self.identity }
+        fn read_sample(&self) -> Reading { self.reading }
+    }
+
+    fn dual_gpu_stream_line(a_temp: Option<f64>, b_temp: Option<f64>) -> String {
+        let gpu = |index: u32, uuid: &str, temp: Option<f64>| {
+            let reading = match temp {
+                Some(t) => serde_json::json!({
+                    "temperature_c": t,
+                    "power_w": 250.0,
+                    "utilization_pct": 90.0,
+                    "sm_clock_mhz": 2400.0,
+                    "throttle_mask": 0
+                }),
+                None => Value::Null,
+            };
+            serde_json::json!({
+                "index": index,
+                "uuid": uuid,
+                "name": "NVIDIA RTX PRO 6000",
+                "pci": format!("0000:0{}:00.0", index + 1),
+                "cap_active": false,
+                "limit_w": null,
+                "reading": reading,
+                "plan": null
+            })
+        };
+        let mut text = serde_json::json!({
+            "version": 1,
+            "running": true,
+            "mode": "monitor",
+            "reason": "monitor",
+            "cap_active": false,
+            "budget_w": null,
+            "gpus": [gpu(0, "GPU-aaaa-1", a_temp), gpu(1, "GPU-bbbb-2", b_temp)]
+        }).to_string();
+        text.push('\n');
+        text
+    }
+
+    #[test]
+    fn align_nvml_slots_preserves_uuid_order_when_first_gpu_is_missing_or_reordered() {
+        let _ring = lock_ring();
+
+        // Startup with no stream yet and NVML seeing only GPU-B installs [GPU-B];
+        // once the stream arrives with [GPU-A, GPU-B], stream order [A, B] is restored.
+        let initial_slots = align_nvml_slots(None, vec![FakeNvmlDevice {
+            identity: GpuInfo { index: 0, uuid: "GPU-bbbb-2".into(), name: "B".into(), ..GpuInfo::default() },
+            reading: Reading { temperature_c: Some(64), ..Reading::default() },
+        }]);
+        assert_eq!(thermal::uuids(), ["GPU-bbbb-2"]);
+        sample_nvml_tick(&initial_slots, 1.0, 0, || None);
+        let msg = parse_message(&dual_gpu_stream_line(Some(70.0), Some(65.0)), None).unwrap();
+        push_stream_message(msg);
+        assert_eq!(thermal::uuids(), ["GPU-aaaa-1", "GPU-bbbb-2"]);
+        assert_eq!(thermal::current()["gpus"][0]["temperature_c"], 70);
+        assert_eq!(thermal::current()["gpus"][1]["temperature_c"], 65);
+
+        // Fresh install of [GPU-A, GPU-B] before any samples:
+        thermal::install(vec![
+            GpuInfo { index: 0, uuid: "GPU-aaaa-1".into(), name: "A".into(), ..GpuInfo::default() },
+            GpuInfo { index: 1, uuid: "GPU-bbbb-2".into(), name: "B".into(), ..GpuInfo::default() },
+        ]);
+
+        // NVML only enumerates GPU-B (first GPU absent): slot 0 stays None, slot 1 gets GPU-B.
+        let b_dev = FakeNvmlDevice {
+            identity: GpuInfo { index: 0, uuid: "GPU-bbbb-2".into(), name: "B".into(), ..GpuInfo::default() },
+            reading: Reading { temperature_c: Some(68), power_mw: Some(240_000), sm_clock_mhz: Some(2100), ..Reading::default() },
+        };
+        let slots = align_nvml_slots(None, vec![b_dev]);
+        assert_eq!(slots.len(), 2);
+        assert!(slots[0].is_none(), "missing GPU-A must occupy slot 0 as None");
+        assert_eq!(slots[1].as_ref().unwrap().identity.uuid, "GPU-bbbb-2");
+
+        sample_nvml_tick(&slots, 10.0, 0, || None);
+        let c = thermal::current();
+        assert_eq!(c["gpus"][0]["uuid"], "GPU-aaaa-1");
+        assert!(c["gpus"][0]["sampled_s"].is_null(), "absent GPU-A must not get GPU-B's sample or a blank sample");
+        assert!(c["gpus"][0]["temperature_c"].is_null());
+        assert_eq!(c["gpus"][1]["uuid"], "GPU-bbbb-2");
+        assert_eq!(c["gpus"][1]["sampled_s"].as_f64(), Some(10.0));
+        assert_eq!(c["gpus"][1]["source"], "nvml");
+        assert_eq!(c["gpus"][1]["temperature_c"], 68);
+
+        // NVML enumerates [B, A] in reversed order: slots still align to installed [A, B].
+        let slots = align_nvml_slots(None, vec![
+            FakeNvmlDevice {
+                identity: GpuInfo { index: 0, uuid: "GPU-bbbb-2".into(), name: "B".into(), ..GpuInfo::default() },
+                reading: Reading { temperature_c: Some(66), ..Reading::default() },
+            },
+            FakeNvmlDevice {
+                identity: GpuInfo { index: 1, uuid: "GPU-aaaa-1".into(), name: "A".into(), ..GpuInfo::default() },
+                reading: Reading { temperature_c: Some(71), ..Reading::default() },
+            },
+        ]);
+        sample_nvml_tick(&slots, 11.0, 1, || None);
+        let c = thermal::current();
+        assert_eq!(c["gpus"][0]["temperature_c"], 71);
+        assert_eq!(c["gpus"][1]["temperature_c"], 66);
+    }
+
+    #[test]
+    fn nvml_fallback_missing_first_gpu_preserves_slot_attribution_and_restores_stream_order() {
+        let _ring = lock_ring();
+        let tmp = TempSocketDir::new();
+        let listener = UnixListener::bind(&tmp.socket).unwrap();
+        let clock = Arc::new(FakeClock::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (fb_entered_tx, fb_entered_rx) = std::sync::mpsc::channel::<usize>();
+        let (fb_step_tx, fb_step_rx) = std::sync::mpsc::channel::<()>();
+        let (fb_done_tx, fb_done_rx) = std::sync::mpsc::channel::<bool>();
+
+        let config = Config {
+            socket: tmp.socket.clone(),
+            visible: None,
+            period: Duration::from_millis(5),
+            stall: Duration::from_secs(3),
+            null_stall: GPU_NULL_STALL,
+            reconnect_every: Duration::from_secs(2),
+            null_retry: NULL_RETRY_EVERY,
+        };
+
+        let driver = {
+            let (clock, stop) = (clock.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut entries = 0usize;
+                let mut fallback = |config: &Config, poll: &mut dyn FnMut() -> Option<ConnectedStream>| {
+                    entries += 1;
+                    fb_entered_tx.send(entries).unwrap();
+                    // NVML fallback enumerates ONLY GPU-B (first GPU-A is absent from NVML).
+                    let slots = align_nvml_slots(config.visible.as_deref(), vec![FakeNvmlDevice {
+                        identity: GpuInfo {
+                            index: 0,
+                            uuid: "GPU-bbbb-2".into(),
+                            name: "NVIDIA RTX PRO 6000".into(),
+                            ..GpuInfo::default()
+                        },
+                        reading: Reading {
+                            temperature_c: Some(68),
+                            power_mw: Some(240_000),
+                            sm_clock_mhz: Some(2100),
+                            ..Reading::default()
+                        },
+                    }]);
+                    let mut tick = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        if fb_step_rx.recv().is_err() { return None; }
+                        if stop.load(Ordering::Relaxed) { return None; }
+                        let reconnected = poll();
+                        let got_stream = reconnected.is_some();
+                        if !got_stream {
+                            sample_nvml_tick(&slots, thermal::now_s(), tick, || None);
+                            tick = tick.wrapping_add(1);
+                        }
+                        fb_done_tx.send(got_stream).unwrap();
+                        if let Some(stream) = reconnected {
+                            return Some(stream);
+                        }
+                    }
+                    None
+                };
+                run(&config, &stop, "test", &|| clock.now(), &mut fallback);
+            })
+        };
+
+        // 1. Stream starts healthy with [GPU-A (70C), GPU-B (65C)] at t = 1s.
+        let (mut initial_client, _) = listener.accept().unwrap();
+        clock.wait_reads(1); // stream_phase entry at t = 0s
+        clock.set(Duration::from_secs(1));
+        initial_client.write_all(dual_gpu_stream_line(Some(70.0), Some(65.0)).as_bytes()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while thermal::current()["gpus"][1]["temperature_c"] != 65 {
+            assert!(Instant::now() < until, "timed out waiting for initial dual-GPU stream frame");
+            std::thread::yield_now();
+        }
+        assert_eq!(thermal::uuids(), ["GPU-aaaa-1", "GPU-bbbb-2"]);
+        let a_pre_stall_sampled_s = thermal::current()["gpus"][0]["sampled_s"].as_f64().unwrap();
+
+        // 2. GPU-A goes null while GPU-B stays valid for > GPU_NULL_STALL (t = 2..=12s) -> NVML fallback.
+        for sec in 2..=12 {
+            clock.set(Duration::from_secs(sec));
+            initial_client.write_all(dual_gpu_stream_line(None, Some(66.0)).as_bytes()).unwrap();
+            clock.wait_reads(1 + sec as usize);
+        }
+        assert_eq!(fb_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        drop(initial_client);
+
+        // 3. In NVML fallback (only GPU-B enumerated): GPU-B receives 68C (nvml); GPU-A keeps its
+        //    pre-stall sample untouched (never overwritten by GPU-B or bogus empty samples).
+        clock.set(Duration::from_secs(13));
+        fb_step_tx.send(()).unwrap();
+        assert!(!fb_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let c = thermal::current();
+        assert_eq!(thermal::uuids(), ["GPU-aaaa-1", "GPU-bbbb-2"]);
+        assert_eq!(c["gpus"][0]["uuid"], "GPU-aaaa-1");
+        assert_eq!(c["gpus"][0]["source"], "gpu-powerd");
+        assert_eq!(c["gpus"][0]["temperature_c"], 70);
+        assert_eq!(c["gpus"][0]["sampled_s"].as_f64(), Some(a_pre_stall_sampled_s));
+        assert_eq!(c["gpus"][1]["uuid"], "GPU-bbbb-2");
+        assert_eq!(c["gpus"][1]["source"], "nvml");
+        assert_eq!(c["gpus"][1]["temperature_c"], 68);
+        let w = thermal::window(0.0, thermal::now_s() + 1.0);
+        assert_eq!(w["gpus"][0]["samples"], 1, "absent GPU-A must not accumulate GPU-B or blank samples");
+        assert_eq!(w["gpus"][1]["samples"], 2);
+
+        // 4. Probe while GPU-A is still null (t = 17s = 12s + 5s null_retry): stays on NVML.
+        clock.set(Duration::from_secs(17));
+        fb_step_tx.send(()).unwrap();
+        assert!(!fb_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let (mut partial_probe, _) = listener.accept().unwrap();
+        partial_probe.write_all(dual_gpu_stream_line(None, Some(66.0)).as_bytes()).unwrap();
+        clock.set(Duration::from_secs(18));
+        fb_step_tx.send(()).unwrap();
+        assert!(!fb_done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "stream with GPU-A still null must not recover prematurely");
+        drop(partial_probe);
+
+        // 5. Stream recovers with both [GPU-A (72C), GPU-B (67C)] at t = 23s (18s + 5s null_retry):
+        //    restores stream mode in exact [GPU-A, GPU-B] order with clean per-GPU history.
+        clock.set(Duration::from_secs(23));
+        fb_step_tx.send(()).unwrap();
+        assert!(!fb_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let (mut recovered_client, _) = listener.accept().unwrap();
+        recovered_client.write_all(dual_gpu_stream_line(Some(72.0), Some(67.0)).as_bytes()).unwrap();
+
+        let reads_before_recovery = clock.reads.load(Ordering::Acquire);
+        clock.set(Duration::from_secs(24));
+        fb_step_tx.send(()).unwrap();
+        assert!(fb_done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        clock.wait_reads(reads_before_recovery + 3);
+
+        assert_eq!(thermal::uuids(), ["GPU-aaaa-1", "GPU-bbbb-2"]);
+        let c = thermal::current();
+        assert_eq!(c["gpus"][0]["uuid"], "GPU-aaaa-1");
+        assert_eq!(c["gpus"][0]["source"], "gpu-powerd");
+        assert_eq!(c["gpus"][0]["temperature_c"], 72);
+        assert_eq!(c["gpus"][1]["uuid"], "GPU-bbbb-2");
+        assert_eq!(c["gpus"][1]["source"], "gpu-powerd");
+        assert_eq!(c["gpus"][1]["temperature_c"], 67);
+        let w = thermal::window(0.0, thermal::now_s() + 1.0);
+        assert_eq!(w["governor_mode"], "monitor");
+        assert_eq!(w["governor_name"], "gpu-powerd-monitor");
+        assert_eq!(w["gpus"][0]["samples"], 2, "GPU-A has only its pre-stall (70C) and post-recovery (72C) samples");
+        assert_eq!(w["gpus"][0]["temperature_c"]["mean"], 71.0);
+        assert_eq!(w["gpus"][1]["samples"], 6, "GPU-B has pre-stall (65C) + 4 NVML ticks (68C) + post-recovery (67C)");
+        assert_eq!(w["gpus"][1]["temperature_c"]["max"], 68.0);
+
+        stop.store(true, Ordering::Relaxed);
+        drop(recovered_client);
+        let _ = fb_step_tx.send(());
+        driver.join().unwrap();
     }
 
     /// Stream, then fallback when the publisher goes away, then the stream again on reconnect.
