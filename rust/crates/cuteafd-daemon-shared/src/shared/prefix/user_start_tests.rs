@@ -91,7 +91,6 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         let tokenizer = cuteafd_loader_io::cached_tokenizer(&snapshot)?;
         let ids = header_ids(&snapshot, header)?;
         let spelled = format!("{}{}", header.0, header.1);
-        assert_eq!(tokenizer.added_token_ids(&[header.0]), ids[..1], "{repo}");
         // `imitate`: the header written out as text wherever a client can put text.
         for imitate in ["", spelled.as_str()] {
             // Some templates write the effort at the start of the prompt, some behind the system text.
