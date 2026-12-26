@@ -5,9 +5,9 @@ use cuteafd_loader_placement::{placement::planner::Phase, plan::checkpoint::Core
 use rustix::fs::{setxattr, XattrFlags};
 
 #[derive(Parser)]
-struct Line {
+pub(super) struct Line {
     #[command(flatten)]
-    args: EngineArgs,
+    pub(super) args: EngineArgs,
 }
 
 /// A package with the official names and sizes but no data, and the programs of a build.
@@ -157,5 +157,33 @@ fn a_launch_with_sparks_is_refused_by_name() -> Result<()> {
     let planned = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS])?.planned()?;
     let error = all_on_cards(planned.launch.bank.sparks).unwrap_err().to_string();
     assert!(error.contains("does not start 2 Sparks yet") && error.contains("#1398") && error.contains("RTX_EXPERT_LAYERS=all"), "{error}");
+    Ok(())
+}
+
+/// Sparks that would hold layers are refused, and a number of them that no layout has, without the library: the path of
+/// these launches names none. Peers of a launch with every layer on the cards hold nothing and stop nothing.
+#[test]
+fn what_needs_no_card_is_refused_before_the_library_is_loaded() -> Result<()> {
+    let refusal = |flags: &[&str]| Ok::<_, anyhow::Error>(format!("{:#}", with_runtime(&Fixture::new(testing::expert_code_2bpw, flags)?.args, |_| Ok(())).unwrap_err()));
+    let three = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441";
+    assert!(refusal(&["--peers", SPARKS])?.contains("does not start 2 Sparks"));
+    assert!(refusal(&["--peers", three])?.contains("not on 3"));
+    for peers in [SPARKS, three] {
+        let error = refusal(&["--rtx-expert-layers", "all", "--peers", peers])?;
+        assert!(error.contains("/n.so") && !error.contains("Sparks"), "{error}");
+    }
+    Ok(())
+}
+
+/// A cache of no entries is no cache: no marks on the cards, no slots for them, and no main memory for copies.
+#[test]
+fn a_launch_without_prefix_cache_is_planned_without_marks_and_host_memory() -> Result<()> {
+    let fixture = Fixture::new(testing::expert_code_2bpw, &["--rtx-expert-layers", "all", "--prefix-cache-entries", "0"])?;
+    let planned = fixture.planned()?;
+    let sizes = planned.sizes()?;
+    assert_eq!((sizes.marks, sizes.host_bytes, planned.inputs.mark_slots, planned.inputs.host_prefix.quota_bytes), (0, 0, 0, 0));
+    for states in &planned.inputs.states { assert_eq!(states.marks_bytes()?, 0); }
+    assert_eq!((charged(&planned, ".marks"), charged(&planned, "host.prefix."), charged(&planned, "prefix")), (0, 0, 0));
+    assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(0));
     Ok(())
 }

@@ -4,7 +4,7 @@ use super::{
     memory::{self, offset, place, Arena, Extent, Space, UPLOADED},
     owners::Owner,
     pools::{IndexTable, UNIT_PAGES},
-    programs::{Bound, Commit, CommitGrid, Rank, Route},
+    programs::{check_plan, Bound, Commit, CommitGrid, Rank, Route},
     projections::{matrix_shape, Live, Projections},
     tables::{self, Kept, Layout, Span, StepTables},
     weights::Weights,
@@ -246,7 +246,7 @@ pub struct Part<'a, 'p> {
     pub states: StateLayout,
 }
 
-fn state_dtype(state: KdaState) -> StateDtype {
+pub(super) fn state_dtype(state: KdaState) -> StateDtype {
     match state { KdaState::F32 => StateDtype::Float32, KdaState::Bf16 => StateDtype::BFloat16 }
 }
 
@@ -546,12 +546,14 @@ impl<'a> Engine<'a> {
     fn send_rows(&self, n: usize, from: usize, wave: usize, buf: Buf, bytes: usize) -> Result<()> {
         let halves = self.halves.as_ref().context("Ling-3.3 exchanges nothing on one GPU")?;
         if n == from {
+            // A copy is ordered on the sender's stream only: the other GPU says when it has done with the rows that are there.
+            halves.wait(n, DIRECT)?;
             let to = self.buffer(1 - from, wave, buf)?;
-            halves.push_to(from, DIRECT, self.buffer(from, wave, buf)?.ptr, view(to, 0, bytes)?.ptr, bytes)?;
+            halves.push_to(from, DIRECT, self.buffer(from, wave, buf)?.ptr, view(to, 0, bytes)?.ptr, bytes)
         } else {
             halves.signal(n, DIRECT)?;
+            halves.wait(n, DIRECT)
         }
-        halves.wait(n, DIRECT)
     }
 
     /// The whole buffer behind an operand on GPU `n`.
@@ -580,11 +582,8 @@ impl<'a> Gpu<'a> {
         let bind = |route| device.run(|| Bound::new(programs, cfg, list, route, rank, quantize));
         let (decode, prefill) = (bind(decode_route)?, bind(Route::Prefill)?);
         let commit = device.run(|| Commit::bind(programs, decode_route, rank))?;
-        let scratch = decode.scratch_bytes().max(prefill.scratch_bytes()) as usize;
-        ensure!(scratch <= plan.programs.scratch, "Ling-3.3's programs take {scratch} bytes of scratch, the plan has {}", plan.programs.scratch);
-        let replay = states.kda.replay_layer_bytes(states.decode_capacity)?;
-        ensure!(decode.kda_replay_bytes()? == replay && commit.replay_bytes == replay && commit.replay_rows == states.decode_capacity,
-            "Ling-3.3's programs replay {} bytes a KDA layer, the plan has {replay}", commit.replay_bytes);
+        let scratch = check_plan(&decode, &prefill, &commit, plan.programs.scratch, states.kda.replay_layer_bytes(states.decode_capacity)?,
+            states.decode_capacity)?;
         ensure!(cfg.mla_layers().len() * CSA_TAIL_BYTES > 0 && cuteafd_ffi::ling33::TAIL_BYTES == CSA_TAIL_BYTES,
             "Ling-3.3's open blocks have {CSA_TAIL_BYTES} bytes in the plan");
         let extent = Extent { decode_rows: plan.decode_rows, prefill_rows: plan.prefill_rows, logit_rows: plan.logit_rows,

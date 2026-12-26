@@ -10,6 +10,7 @@
 //! prompt and behind an answer, alone and four at once. What a launch has no memory for is in the report as not run, and
 //! so is what the family refuses by design. How good the model's answers are is not its business.
 use super::{
+    dump,
     engine::Engine,
     host::{Rows as TapRows, Taps},
     layers::Buf,
@@ -31,7 +32,7 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixFamily, RefPagePool, SnapshotKind};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader_ling33::families::ling33::cache::{kda_ordinal, mla_bank, INDEX_POOLS_PER_PAGE, INDEX_RECORD_BYTES, PAGE_ROWS};
+use cuteafd_loader_ling33::families::ling33::{cache::{kda_ordinal, mla_bank, INDEX_POOLS_PER_PAGE, INDEX_RECORD_BYTES, PAGE_ROWS}, launch::Launch};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 use cuteafd_ffi::ling33::{INDEX_KEY_BYTES, INDEX_PAGE_BLOCKS, INDEX_SCALE_BYTES};
@@ -59,6 +60,8 @@ pub struct GoldenArgs {
     pub engine: EngineArgs,
     #[command(flatten)]
     pub run: RunArgs,
+    #[command(flatten)]
+    pub dump: dump::DumpArgs,
 }
 
 /// What the engine keeps of a sequence between steps, layer by layer, so that the first part that differs is where a
@@ -115,19 +118,33 @@ pub fn sequence_state(engine: &Engine<'_>, s: &Placement, mut read: impl FnMut(u
 }
 
 /// The runs of the check: a long prompt, and short ones that decode across the end of an index page.
-fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes) -> Result<[Cases; 2]> {
+/// Refuses what no launch could run, before one is loaded.
+fn check_args(args: &GoldenArgs) -> Result<()> {
+    ensure!(args.engine.max_sequences >= BATCH, "ling33-golden runs {BATCH} requests at once: --max-sequences {} is too few", args.engine.max_sequences);
+    ensure!(args.run.prompt_rows.is_none_or(|rows| rows > BEFORE_INDEX_PAGE + 64), "--prompt-rows {} is no long prompt", args.run.prompt_rows.unwrap_or(0));
+    Ok(())
+}
+
+/// Whether prefill units of different sizes give a row the same bits. With INT8 they do not: the experts run the decode
+/// programs up to 64 rows and another export for each size above, and the dense core rounds by the rows of its launch
+/// (measured on GLM-5.4, #1416). So a prompt in two calls and a pack are gated on the 16-bit routes alone.
+fn sizes_give_the_same_bits(launch: &Launch) -> bool {
+    launch.activations().iter().any(|(phase, runs)| *phase == "prefill" && !runs.core.is_int8() && !runs.routed.is_int8())
+}
+
+fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, same_bits: bool) -> Result<[Cases; 2]> {
+    check_args(args)?;
     let (waves, decode_rows, context) = (sizes.prefill.waves, sizes.decode_rows, sizes.context);
     let prompt_rows = args.run.prompt_rows.unwrap_or(sizes.prefill.rows * waves + SCORED);
-    ensure!(args.engine.max_sequences >= BATCH, "ling33-golden runs {BATCH} requests at once: --max-sequences {} is too few", args.engine.max_sequences);
-    ensure!(prompt_rows > BEFORE_INDEX_PAGE + 64, "--prompt-rows {prompt_rows} is no long prompt");
+    ensure!(prompt_rows > BEFORE_INDEX_PAGE + 64, "a prompt of {prompt_rows} rows is no long prompt");
     let decode = decode_rows.max(64);
-    let most = prompt_rows + decode;
+    let most = prompt_rows.checked_add(decode).with_context(|| format!("--prompt-rows {prompt_rows} is too many"))?;
     ensure!(most <= context, "the checks run {most} rows, and this launch serves {context}");
     let run = |title: &str, prefill: usize| -> Result<Cases> {
         // Every request has a text of its own.
         let prompts = (0..BATCH).map(|n| tokens.get(n * 7..n * 7 + most).map(<[u32]>::to_vec)).collect::<Option<Vec<_>>>()
             .with_context(|| format!("the checks need {} tokens, not {}", most + (BATCH - 1) * 7, tokens.len()))?;
-        let cases = Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true, prompts, prefill, decode,
+        let cases = Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: same_bits, prompts, prefill, decode,
             waves, decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
         cases.validate(true)?;
         Ok(cases)
@@ -334,14 +351,14 @@ impl Proposer for Mounted<'_, '_> {
 }
 
 /// Runs the cases on a launch that is ready. `runs[0]` is the long prompt.
-pub(super) fn check(backend: &Served<'_>, args: &PrefixArgs, runs: &[Cases], baseline: Option<&Report>, report: &mut Report) -> Result<()> {
+pub(super) fn check(backend: &Served<'_>, args: &PrefixArgs, runs: &[Cases], same_bits: bool, baseline: Option<&Report>, report: &mut Report) -> Result<()> {
     let sizes = backend.sizes();
     let alone = alone_rows(sizes.prefill.rows, sizes.prefill.waves)?;
     let mut mounted = Mounted::new(backend, args, alone)?;
     // First, while nothing has run in the last slot.
     reuse(&mut mounted, &runs[0], sizes.slots - 1, report)?;
     for cases in runs { shapes(&mut mounted, cases, report)?; }
-    packed(&mut mounted, &runs[0], packed_rows(sizes.prefill.rows)?, report)?;
+    packed(&mut mounted, &runs[0], packed_rows(sizes.prefill.rows)?, same_bits, report)?;
     for cases in runs { proposals(&mut mounted, cases, report)?; }
     if let Some(baseline) = baseline { report.compare(baseline); }
     restored(&mut mounted, &runs[0], &RESUME_AT, report)
@@ -414,14 +431,18 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blo
 
 fn run(mut args: GoldenArgs) -> Result<()> {
     args.engine.check()?;
+    if args.dump.dump_hidden.is_some() { return dump::run(&args.engine, &args.dump); }
+    check_args(&args)?;
     let (baseline, tokens) = (args.run.baseline()?, args.run.tokens()?);
     let mut report = Report::new("ling33-golden");
     let finished = with_runtime(&args.engine, |runtime| {
         runtime.check_ready()?;
         let (backend, sizes) = (&runtime.backend, runtime.planned.sizes()?);
         let tokens = run_tokens(tokens, sizes.context, backend.geometry().vocab_size)?;
-        let runs = plan_runs(&args, &tokens, &sizes)?;
-        check(backend, &runtime.planned.prefix(&args.engine.prefix), &runs, baseline.as_ref(), &mut report)
+        let same_bits = sizes_give_the_same_bits(&runtime.planned.launch);
+        if !same_bits { println!("ling33-golden: prefill runs INT8, so a prompt in two calls and a pack are reported, not gated; EXL3_PREFILL=exact gates them"); }
+        let runs = plan_runs(&args, &tokens, &sizes, same_bits)?;
+        check(backend, &runtime.planned.prefix(&args.engine.prefix), &runs, same_bits, baseline.as_ref(), &mut report)
     });
     args.run.finish(&report, finished)
 }
@@ -445,7 +466,7 @@ mod tests {
 
     fn planned(flags: &[&str], tokens: usize, sizes: Sizes) -> Result<[Cases; 2]> {
         let line = ["ling33-golden", "--snapshot", "/s", "--native-lib", "/n.so"];
-        plan_runs(&Line::try_parse_from(line.iter().chain(flags))?.args, &some_tokens(tokens), &sizes)
+        plan_runs(&Line::try_parse_from(line.iter().chain(flags))?.args, &some_tokens(tokens), &sizes, true)
     }
 
     /// The long prompt keeps every unit in flight and ends inside a page. The short ones end before row 256 and decode past
@@ -461,6 +482,9 @@ mod tests {
         }
         let [wide, _] = planned(&["--max-sequences", "64", "--decode-rows", "128"], 1 << 16, Sizes { decode_rows: 128, ..SIZES })?;
         assert_eq!((wide.decode, wide.decode_rows), (128, 128));
+        // With INT8 prefill a cut only reports.
+        let line = ["ling33-golden", "--snapshot", "/s", "--native-lib", "/n.so"];
+        assert!(plan_runs(&Line::try_parse_from(line)?.args, &some_tokens(1 << 16), &SIZES, false)?.iter().all(|cases| !cases.cuts_must_match));
         Ok(())
     }
 
@@ -590,7 +614,7 @@ mod tests {
                 decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
             let runs = [cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)];
             let mut report = Report::new("ling33-golden");
-            check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(8), &runs, None, &mut report)?;
+            check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(8), &runs, true, None, &mut report)?;
             assert!(report.failed().is_empty(), "{:?}", report.failed());
             let names = report.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>();
             for name in ["a sequence in a reused slot equals it in a fresh one", "prefill with 2 units in flight equals one",

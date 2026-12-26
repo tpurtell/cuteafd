@@ -4,7 +4,8 @@ use crate::shared::{dense_trellis::projections::{self as shared, Plan}, memory::
 use anyhow::Result;
 use cuteafd_ffi::programs::Programs;
 use cuteafd_loader_ling33::families::ling33::{dense::{DenseCard, DensePrecision}, Ling33Attention, Ling33Config};
-use std::ops::Deref;
+use cuteafd_ffi::dense_trellis::A8StackKey;
+use std::{collections::BTreeMap, ops::Deref};
 
 pub use shared::Live;
 
@@ -28,6 +29,27 @@ pub fn matrix_shape(cfg: &Ling33Config, layer: usize, matrix: Matrix, gpus: usiz
     }
 }
 
+fn own(schedule: &Schedule, gpu: usize) -> impl Iterator<Item = &Op> {
+    schedule.ops.iter().enumerate().filter(move |&(at, _)| schedule.runs_on(at, gpu)).map(|(_, op)| op)
+}
+
+/// Every matrix that GPU `gpu` projects, by layer.
+pub fn used(schedule: &Schedule, gpu: usize) -> Vec<(usize, Matrix)> {
+    own(schedule, gpu).flat_map(|op| match *op {
+        Op::Project { layer, matrix, .. } | Op::ProjectHalf { layer, matrix, .. } => vec![(layer, matrix)],
+        Op::ProjectStack { layer, ref matrices, .. } => matrices.iter().map(|&matrix| (layer, matrix)).collect(),
+        _ => Vec::new(),
+    }).collect()
+}
+
+/// INT8 decode of `q`, `k` and `v`, or of `gate` and `up`, in one launch: the plan has them by their first matrix.
+pub fn stacks(cfg: &Ling33Config, schedule: &Schedule, gpu: usize, card: &DenseCard) -> BTreeMap<(usize, Matrix), A8StackKey> {
+    own(schedule, gpu).filter_map(|op| {
+        let Op::ProjectStack { layer, matrices, .. } = op else { return None };
+        Some(((*layer, matrices[0]), card.stacks.get(matrix(cfg, *layer, matrices[0]).trim_end_matches(".weight"))?.clone()))
+    }).collect()
+}
+
 pub struct Projections<'a>(shared::Projections<'a, Matrix>);
 
 impl<'a> Deref for Projections<'a> {
@@ -42,20 +64,10 @@ impl<'a> Projections<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, cfg: &Ling33Config, schedule: &Schedule, weights: &Weights<'a>,
         [gpu, gpus]: [usize; 2], card: &DenseCard, precision: DensePrecision, rows: usize, buckets: &[usize]) -> Result<Self> {
-        let own = || schedule.ops.iter().enumerate().filter(|&(at, _)| schedule.runs_on(at, gpu)).map(|(_, op)| op);
-        let used = own().flat_map(|op| match *op {
-            Op::Project { layer, matrix, .. } | Op::ProjectHalf { layer, matrix, .. } => vec![(layer, matrix)],
-            Op::ProjectStack { layer, ref matrices, .. } => matrices.iter().map(|&matrix| (layer, matrix)).collect(),
-            _ => Vec::new(),
-        });
-        // INT8 decode of `q`, `k` and `v`, or of `gate` and `up`, in one launch: the plan has them by their first matrix.
-        let stacks = own().filter_map(|op| {
-            let Op::ProjectStack { layer, matrices, .. } = op else { return None };
-            Some(((*layer, matrices[0]), card.stacks.get(matrix(cfg, *layer, matrices[0]).trim_end_matches(".weight"))?.clone()))
-        }).collect();
+        let stacks = stacks(cfg, schedule, gpu, card);
         Ok(Self(shared::Projections::load(device, programs, weights, Plan {
             family: "Ling-3.3", stacked: "stacked matrices", scratch_tag: Tag::workspace("ling33/dense"), joined_tag: Tag::workspace("ling33/joined"),
-            matrices: used.map(|(layer, matrix)| ((layer, matrix), matrix_shape(cfg, layer, matrix, gpus))).collect(), stacks,
+            matrices: used(schedule, gpu).into_iter().map(|(layer, matrix)| ((layer, matrix), matrix_shape(cfg, layer, matrix, gpus))).collect(), stacks,
             scratch: card.scratch.as_ref(), joined_bytes: card.joined_bytes, prefill: precision.prefill, decode: precision.decode, gpus, rows, buckets,
         })?))
     }
