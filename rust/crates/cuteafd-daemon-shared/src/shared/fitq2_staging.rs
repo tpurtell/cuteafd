@@ -936,6 +936,25 @@ mod tests {
         let err = stage_routed_layer(dir.path(), plan, &mut Failing { left: 40, last: BTreeMap::new() }).unwrap_err();
         assert!(format!("{err:#}").contains("the card is gone"), "{err:#}");
 
+        // The coordinator of a Spark's load goes away while its first job is written: the second isn't.
+        struct Leaving { coordinator: Option<std::net::TcpStream>, worker: std::net::TcpStream, written: usize }
+        impl Fitq2ArenaSink for Leaving {
+            fn write_view(&mut self, _: &str, _: usize, bytes: &[u8]) -> Result<()> {
+                self.written += bytes.len();
+                if self.coordinator.take().is_some() { ensure!(self.worker.peek(&mut [0])? == 0); }
+                Ok(())
+            }
+            fn zero_view(&mut self, _: &str, _: usize, _: usize) -> Result<()> { Ok(()) }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let coordinator = std::net::TcpStream::connect(listener.local_addr()?)?;
+        let mut sink = Leaving { coordinator: Some(coordinator), worker: listener.accept()?.0, written: 0 };
+        let watch = crate::shared::experts::load_watch::LoadWatch::new(&sink.worker)?;
+        let err = stage_routed_layer(dir.path(), plan, &mut sink).unwrap_err();
+        assert_eq!(format!("{err:#}"), "coordinator disconnected before Ready");
+        assert!(sink.written > 0 && sink.written <= cuteafd_loader_placement::formats::fitq2_jobs::STAGING_JOB_BYTES, "{}", sink.written);
+        drop(watch);
+
         // The file ends within the matrix that is stored last. Whichever part misses bytes first in plan order is
         // named, every time.
         let victim = plan.projections.iter().map(|p| &p.weights_part).max_by_key(|p| p.byte_offset).unwrap();

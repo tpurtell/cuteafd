@@ -36,6 +36,12 @@ const READY_RETRIES: usize = 2;
 // single kernel connect timeout would otherwise outlive the admission owner.
 const CONNECT_PROBE: Duration = Duration::from_millis(200);
 
+/// How long a worker waits for the first byte of a request on an accepted connection.
+pub const REQUEST_WAIT: Duration = Duration::from_secs(30);
+/// A connection that waited longer than this for the other Sparks is opened again before the
+/// request is sent, because its worker may have stopped waiting.
+const REOPEN_AFTER: Duration = Duration::from_secs(REQUEST_WAIT.as_secs() / 2);
+
 fn check_version(actual: u64, expected: u32) -> Result<()> {
     ensure!(actual == u64::from(expected),
         "unsupported worker selection version {actual}; expected {expected}; rebuild coordinator and workers together");
@@ -832,6 +838,12 @@ pub struct WorkerSelectionRejected {
 #[error("pre-weight memory probe handled")]
 pub struct PreweightProbeOnly;
 
+/// The connection was closed or stayed silent without a request, as when a start
+/// ends because another Spark can't be reached. The worker keeps accepting.
+#[derive(Debug, thiserror::Error)]
+#[error("connection without a request")]
+pub struct NoRequest;
+
 /// Exact worker memory lifecycle boundary at which a [`PreweightMemorySample`] was taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1045,6 +1057,12 @@ where
 {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
+    match stream.peek(&mut [0]) {
+        Ok(0) => return Err(NoRequest.into()),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionReset) => return Err(NoRequest.into()),
+        _ => {}
+    }
     let value: serde_json::Value = match read(stream) {
         Ok(value) => value,
         Err(error) => {
@@ -1220,6 +1238,35 @@ fn validate_admission_response(selection: &WorkerSelection, rank: usize,
         (None, None) => Ok(()),
         _ => anyhow::bail!("ModelAdmissionResponse presence differs for rank {rank}"),
     }
+}
+
+/// Refuse once the coordinator has closed its connection or its host has reset it:
+/// then nobody waits for this rank's Ready. Reads nothing and never blocks; a silent
+/// connection counts as open, because a coordinator says nothing while it loads.
+pub fn check_coordinator(stream: &TcpStream) -> Result<()> {
+    use rustix::net::{recv, RecvFlags};
+    loop {
+        match recv(stream, &mut [0u8][..], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+            Ok((_, 0)) => return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe,
+                "coordinator disconnected before Ready").into()),
+            Ok(_) | Err(rustix::io::Errno::AGAIN) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => {
+                let error = std::io::Error::from(error);
+                return Err(std::io::Error::new(error.kind(),
+                    format!("coordinator disconnected before Ready: {error}")).into());
+            }
+        }
+    }
+}
+
+/// Whether `error` only says that the peer closed or reset its connection.
+pub fn is_disconnect(error: &anyhow::Error) -> bool {
+    let closed = |kind| matches!(kind, std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset);
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| closed(io.kind()))
+            || cause.downcast_ref::<serde_json::Error>().and_then(|json| json.io_error_kind()).is_some_and(closed)
+    })
 }
 
 pub fn reject_worker_selection(stream: &mut TcpStream, error: &anyhow::Error) -> Result<()> {
@@ -1517,7 +1564,14 @@ fn connect_and_start(peer: SocketAddr, rank: usize, selection: &WorkerSelection,
     admission_timeout_ms: u64, cancel: &AdmissionCancel,
     rank_cancel: Option<&AdmissionCancel>) -> Result<(TcpStream, usize)> {
     let deadline = Instant::now().checked_add(timeout).context("invalid coordinator admission timeout")?;
-    let mut stream = connect_interruptibly(peer, deadline, cancel, rank_cancel)?;
+    let stream = connect_interruptibly(peer, deadline, cancel, rank_cancel)?;
+    send_start(stream, rank, selection, timeout, deadline, admission_timeout_ms, cancel, rank_cancel)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_start(mut stream: TcpStream, rank: usize, selection: &WorkerSelection, timeout: Duration, deadline: Instant,
+    admission_timeout_ms: u64, cancel: &AdmissionCancel,
+    rank_cancel: Option<&AdmissionCancel>) -> Result<(TcpStream, usize)> {
     // Register before touching the socket; cancellation also interrupts Start
     // writes. Local rank cancellation lets the winning Ready stop a retry
     // without cancelling the other ranks.
@@ -1548,9 +1602,38 @@ fn connect_and_start(peer: SocketAddr, rank: usize, selection: &WorkerSelection,
     }
 }
 
-/// Send the solved selection concurrently, without waiting for worker loading.
+/// Run `job` for every rank at once. The first failure cancels the other ranks and is returned.
+fn on_every_rank<T: Send, U: Send>(peers: &[SocketAddr], inputs: Vec<T>, cancel: &AdmissionCancel,
+    job: impl Fn(usize, SocketAddr, T) -> Result<U> + Sync) -> Result<Vec<U>> {
+    std::thread::scope(|scope| {
+        let job = &job;
+        let jobs = peers.iter().zip(inputs).enumerate().map(|(rank, (&peer, input))| {
+            scope.spawn(move || cancel.run(|| job(rank, peer, input)
+                .with_context(|| format!("Spark rank {rank} ({peer}): worker selection start failed"))))
+        }).collect::<Vec<_>>();
+        let mut outputs = Vec::new();
+        let mut failure = None;
+        for job in jobs {
+            let (result, primary) = job.join().unwrap_or_else(|_| (
+                Err(anyhow::anyhow!("worker selection thread panicked")), true));
+            match result {
+                Ok(output) => outputs.push(output),
+                Err(error) => if primary || failure.is_none() { failure = Some(error); },
+            }
+        }
+        failure.map_or(Ok(outputs), Err)
+    })
+}
+
+/// Connect to every worker, then send the solved selection to all at once, without waiting
+/// for worker loading. A Spark that can't be reached so costs the others nothing.
 pub fn start_model_admission(peers: &[SocketAddr], selection: &WorkerSelection,
     timeout: Duration) -> Result<PendingModelAdmission> {
+    start_model_admission_reopening(peers, selection, timeout, REOPEN_AFTER)
+}
+
+fn start_model_admission_reopening(peers: &[SocketAddr], selection: &WorkerSelection,
+    timeout: Duration, reopen_after: Duration) -> Result<PendingModelAdmission> {
     selection.validate_handshake()?;
     let admission_timeout_ms = u64::try_from(timeout.as_millis())?;
     ensure!(admission_timeout_ms > 0
@@ -1564,26 +1647,15 @@ pub fn start_model_admission(peers: &[SocketAddr], selection: &WorkerSelection,
         if let Some(previous) = peer_selection_digest(peer)? { ensure!(previous == digest, "worker peer already sealed to another placement"); }
     }
     let cancel = AdmissionCancel::default();
-    let started = std::thread::scope(|scope| -> Result<Vec<(TcpStream, usize)>> {
-        let jobs = peers.iter().enumerate().map(|(rank, &peer)| {
-            let cancel = &cancel;
-            scope.spawn(move || cancel.run(|| {
-                connect_and_start(peer, rank, selection, timeout, admission_timeout_ms, cancel, None)
-                    .with_context(|| format!("Spark rank {rank} ({peer}): worker selection start failed"))
-            }))
-        }).collect::<Vec<_>>();
-        let mut streams = Vec::new();
-        let mut failure = None;
-        for job in jobs {
-            let (result, primary) = job.join().unwrap_or_else(|_| (
-                Err(anyhow::anyhow!("worker selection thread panicked")), true));
-            match result {
-                Ok(stream) => streams.push(stream),
-                Err(error) => if primary || failure.is_none() { failure = Some(error); },
-            }
+    let deadline = Instant::now() + timeout;
+    let connected = on_every_rank(peers, vec![(); peers.len()], &cancel, |_, peer, ()|
+        Ok((connect_interruptibly(peer, deadline, &cancel, None)?, Instant::now())))?;
+    let started = on_every_rank(peers, connected, &cancel, |rank, peer, (mut stream, since)| {
+        if since.elapsed() > reopen_after {
+            drop(stream);
+            stream = connect_interruptibly(peer, deadline, &cancel, None)?;
         }
-        if let Some(error) = failure { return Err(error); }
-        Ok(streams)
+        send_start(stream, rank, selection, timeout, deadline, admission_timeout_ms, &cancel, None)
     })?;
     let (streams, sent) = started.into_iter().unzip();
     Ok(PendingModelAdmission { peers: peers.to_vec(), selection: selection.clone(), streams, sent,
@@ -2115,44 +2187,29 @@ impl InstalledModelAdmission {
     pub fn session_id(&self) -> Option<u64> { self.session_id }
     pub fn selection(&self) -> &WorkerSelection { &self.endpoints.selection }
     pub fn acknowledge(&self, stream: &mut TcpStream) -> Result<()> {
-        // The push driver keeps its write side open through Ready. A late
-        // Commit failure can deliver our positive decision followed by FIN.
-        // TCP may still accept Ready writes after FIN, so check before the
-        // service transfers weights or a prepopulated Engram arena to its
-        // serving loop. Host-arena push is independent of expert push.
-        if self.selection().push_weights()
-            || self.selection().remote_engram().is_some_and(|engram| engram.push_host_arena)
-        {
-            use rustix::net::{recv, RecvFlags};
-            let mut byte = [0u8];
-            loop {
-                match recv(&*stream, &mut byte[..], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
-                    Ok((_, 0)) => return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe,
-                        "push coordinator disconnected before Ready").into()),
-                    Ok(_) | Err(rustix::io::Errno::AGAIN) => break,
-                    Err(rustix::io::Errno::INTR) => continue,
-                    Err(error) => return Err(std::io::Error::from(error).into()),
-                }
-            }
-        }
+        // The coordinator keeps its write side open until it has read Ready. TCP may still
+        // accept Ready writes after its FIN, so check before the service transfers weights
+        // or a prepopulated Engram arena to its serving loop.
+        check_coordinator(stream)?;
         acknowledge_model_admission_with_session(stream, self.rank, self.selection(), self.report.as_ref(), self.session_id)
     }
+    /// A worker keeps what it loaded, also after a start that failed later. It serves that selection
+    /// again, but loads no other.
+    pub fn require_same(&self, selection: &WorkerSelection) -> Result<()> {
+        ensure!(selection == self.selection(), "the worker of rank {} holds the layers of another start and loads no \
+            others: stop it on its Spark (./stop.sh stops the configured ones) and start it again", self.rank);
+        Ok(())
+    }
+
     pub(crate) fn acknowledge_repeat(&self, stream: &mut TcpStream, value: serde_json::Value) -> Result<()> {
         let start: Start = serde_json::from_value(value)?;
         ensure!(start.message == "worker_selection_start" && start.rank == self.rank
-            && &start.selection == self.selection() && start.digest == self.selection().digest()?,
-            "worker selection is immutable until restart");
+            && start.digest == start.selection.digest()?, "invalid repeated worker selection for rank {}", self.rank);
+        self.require_same(&start.selection)?;
         if let Err(error) = self.acknowledge(stream) {
             // Another Ready may have won and closed this repeated Start.
             // Only transport disconnects are benign, never a changed selection.
-            let disconnected = error.chain().any(|cause| {
-                cause.downcast_ref::<std::io::Error>().is_some_and(|io| matches!(io.kind(),
-                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset))
-                || cause.downcast_ref::<serde_json::Error>().and_then(|json| json.io_error_kind())
-                    .is_some_and(|kind| matches!(kind,
-                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset))
-            });
-            if !disconnected { return Err(error); }
+            if !is_disconnect(&error) { return Err(error); }
             tracing::debug!(%error, "Spark repeated Ready discarded by coordinator");
         }
         Ok(())
@@ -3330,6 +3387,103 @@ mod tests {
         assert_eq!(stream.read(&mut byte)?, 0);
         assert!(peer_selection_digest(peer)?.is_none());
         Ok(())
+    }
+
+    fn accept_request(listener: &TcpListener) -> Result<(TcpStream, WorkerSelection)> {
+        let stream = accept_test_connection(listener, Duration::from_secs(10))?;
+        let selection = receive_worker_selection(&stream, 0, Duration::from_secs(10))?;
+        Ok((stream, selection))
+    }
+
+    /// A selection for two ranks, a worker that listens and one that takes no connection yet: Linux's listen(0)
+    /// has one pending place, and the returned stream holds it.
+    fn one_of_two_reachable() -> Result<(WorkerSelection, TestPeerOwner, TcpListener, TcpStream)> {
+        let owner = TestPeerOwner::bind(1)?;
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+        socket.bind(&"127.0.0.1:0".parse::<SocketAddr>()?.into())?;
+        socket.listen(0)?;
+        let full = TcpListener::from(socket);
+        let queued = TcpStream::connect_timeout(&full.local_addr()?, Duration::from_secs(1))?;
+        let selection = WorkerSelection::new(identity(), &[13])?
+            .with_model(admission_selection().model().context("model")?.clone())?;
+        Ok((selection, owner, full, queued))
+    }
+
+    #[test]
+    fn an_unreachable_spark_leaves_the_others_without_a_request() -> Result<()> {
+        let (selection, owner, full, _queued) = one_of_two_reachable()?;
+        let peers = [owner.peers[0], full.local_addr()?];
+        let error = start_model_admission(&peers, &selection, Duration::from_millis(600)).err().context("started")?;
+        assert!(format!("{error:#}").contains(&format!("Spark rank 1 ({})", peers[1])), "{error:#}");
+        assert!(accept_request(&owner.listeners[0]).unwrap_err().is::<NoRequest>());
+        Ok(())
+    }
+
+    #[test]
+    fn a_connection_that_waited_long_for_another_spark_is_opened_again() -> Result<()> {
+        let (selection, owner, full, queued) = one_of_two_reachable()?;
+        let peers = [owner.peers[0], full.local_addr()?];
+        std::thread::scope(|scope| -> Result<()> {
+            let start = scope.spawn(|| start_model_admission_reopening(&peers, &selection, Duration::from_secs(30),
+                Duration::from_millis(100)));
+            // Blocks until the coordinator gives this connection up.
+            assert!(accept_request_after(&owner.listeners[0], || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(full.accept()?);
+                Ok(())
+            })?.is::<NoRequest>());
+            assert_eq!(accept_request(&owner.listeners[0])?.1, selection);
+            drop(start.join().unwrap()?);
+            Ok(())
+        })?;
+        drop(queued);
+        Ok(())
+    }
+
+    fn accept_request_after(listener: &TcpListener, meanwhile: impl FnOnce() -> Result<()>) -> Result<anyhow::Error> {
+        let stream = accept_test_connection(listener, Duration::from_secs(10))?;
+        meanwhile()?;
+        receive_worker_selection(&stream, 0, Duration::from_secs(10)).err().context("got a request")
+    }
+
+    /// A start fails after Ready, when a card or link of the coordinator fails. The worker keeps what it
+    /// loaded: it serves the same selection again and tells a start with another one what to do.
+    #[test]
+    fn after_ready_a_worker_serves_its_selection_again_and_refuses_another() -> Result<()> {
+        let selection = admission_selection();
+        let other = WorkerSelection::new(selection.identity().clone(), &[14])?
+            .with_model(selection.model().context("model")?.clone())?;
+        let installed = InstalledModelAdmission::new(0, selection.clone(), Some(admission_report(&selection)))?;
+        let owner = TestPeerOwner::bind(1)?;
+        let (listener, peer) = (&owner.listeners[0], owner.peers[0]);
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| -> Result<Vec<String>> {
+                let (mut first, _) = accept_request(listener)?;
+                installed.acknowledge(&mut first)?;
+                (0..2).map(|_| {
+                    let stream = accept_test_connection(listener, Duration::from_secs(10))?;
+                    let result = crate::LocalVerbsExpertConnection::accept_with_selection(stream, 4096, false,
+                        crate::RingBudget::new(0), Some(&installed));
+                    Ok(format!("{:#}", result.err().context("opened a link")?))
+                }).collect()
+            });
+            // Each start is a coordinator process of its own, which knows nothing of the one before.
+            let start = |selection: &WorkerSelection| -> Result<()> {
+                let result = start_model_admission(&[peer], selection, Duration::from_secs(10))?.wait();
+                seals().lock().unwrap().remove(&peer);
+                result.map(drop)
+            };
+            start(&selection)?;
+            let error = start(&other).err().context("loaded another selection")?;
+            assert!(error.is::<WorkerSelectionRejected>(), "{error:#}");
+            assert!(format!("{error:#}").contains("holds the layers of another start")
+                && format!("{error:#}").contains("./stop.sh"), "{error:#}");
+            start(&selection)?;
+            let replies = worker.join().unwrap()?;
+            assert!(replies[0].contains("holds the layers of another start"), "{replies:?}");
+            assert_eq!(replies[1], WorkerSelectionOnly.to_string());
+            Ok(())
+        })
     }
 
     #[test]

@@ -108,6 +108,7 @@ impl Fitq2Stager {
             let mut write = || -> Result<()> {
                 let mut early = BTreeMap::new();
                 for index in 0..jobs.len() {
+                    crate::shared::experts::load_watch::check()?;
                     let waited = Instant::now();
                     while !early.contains_key(&index) {
                         let (index, job) = filled.recv().context("the FITQ 2.0 staging lanes stopped")?;
