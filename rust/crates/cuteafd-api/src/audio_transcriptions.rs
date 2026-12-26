@@ -39,6 +39,28 @@ pub enum TranscriptionResponseFormat {
     Text,
 }
 
+/// Only completed inference chunks are append-only. The backend future owns
+/// the authoritative final result, including truncation and usage.
+#[derive(Debug, Clone, Default)]
+pub enum TranscriptionStream {
+    #[default]
+    Buffered,
+    Requested,
+    Active(tokio::sync::mpsc::UnboundedSender<String>),
+}
+
+impl TranscriptionStream {
+    pub fn publish_chunk(&self, text: &str) {
+        if let Self::Active(tx) = self {
+            if !text.is_empty() {
+                // At most five chunks per upload. Never stall the shared GPU
+                // worker on HTTP backpressure. Dropping the reply cancels it.
+                let _ = tx.send(text.to_owned());
+            }
+        }
+    }
+}
+
 /// Validated offline transcription request passed to the in-process ASR backend.
 #[derive(Debug, Clone)]
 pub struct TranscriptionRequest {
@@ -49,6 +71,7 @@ pub struct TranscriptionRequest {
     pub language: Option<String>,
     pub prompt: Option<String>,
     pub temperature: f32,
+    pub stream: TranscriptionStream,
     pub response_format: TranscriptionResponseFormat,
 }
 
@@ -365,6 +388,7 @@ pub fn parse_transcription_request(
     let mut language: Option<String> = None;
     let mut prompt: Option<String> = None;
     let mut temperature: f32 = 0.0;
+    let mut stream = false;
     let mut response_format = TranscriptionResponseFormat::Json;
 
     for part in parts {
@@ -459,19 +483,13 @@ pub fn parse_transcription_request(
             "stream" => {
                 let s = String::from_utf8(part.body)
                     .map_err(|_| GatewayError::invalid("stream field must be UTF-8"))?;
-                match s.trim().to_ascii_lowercase().as_str() {
-                    "" | "false" | "0" => {}
-                    "true" | "1" => {
-                        return Err(GatewayError::invalid(
-                            "stream=true SSE transcription is not supported in PR 1 (arrives in PR 3)",
-                        ));
-                    }
-                    other => {
-                        return Err(GatewayError::invalid(format!(
-                            "invalid stream value {other:?}; expected 'false'"
-                        )));
-                    }
-                }
+                stream = match s.trim().to_ascii_lowercase().as_str() {
+                    "" | "false" | "0" => false,
+                    "true" | "1" => true,
+                    other => return Err(GatewayError::invalid(format!(
+                        "invalid stream value {other:?}; expected 'true' or 'false'"
+                    ))),
+                };
             }
             _ => {
                 // Ignore unknown optional OpenAI multipart fields cleanly.
@@ -484,7 +502,11 @@ pub fn parse_transcription_request(
         file_bytes.ok_or_else(|| GatewayError::invalid("missing required 'file' field"))?;
     let format = detect_audio_format(&audio_bytes, filename.as_deref(), file_ct.as_deref())?;
 
+    if stream && response_format == TranscriptionResponseFormat::Text {
+        return Err(GatewayError::invalid("stream=true requires json or verbose_json"));
+    }
     Ok(TranscriptionRequest {
+        stream: if stream { TranscriptionStream::Requested } else { TranscriptionStream::Buffered },
         audio_bytes,
         format,
         filename,
@@ -648,48 +670,119 @@ pub fn realtime_audio_to_wav(audio: &[u8], format: &str) -> Result<Vec<u8>, Gate
     }
 }
 
-/// Execute an ASR request against `backend`, record usage metadata, and format the HTTP response.
+fn transcript_json(format: TranscriptionResponseFormat, out: &TranscriptionOutput) -> serde_json::Value {
+    let mut body = json!({ "text": out.text });
+    if format == TranscriptionResponseFormat::VerboseJson {
+        body["task"] = json!("transcribe");
+        body["language"] = json!(out.language);
+        body["duration"] = json!(out.duration_seconds);
+    }
+    if out.truncated {
+        body["truncated"] = json!(true);
+        body["finish_reason"] = json!(out.finish_reason);
+    }
+    body
+}
+
+async fn run_transcription(
+    canonical_model_id: String,
+    backend: Arc<dyn TranscriptionBackend>,
+    req: TranscriptionRequest,
+    usage: Option<UsageHandle>,
+) -> Result<TranscriptionOutput, GatewayError> {
+    let requested_model = req.model.clone();
+    let stream = matches!(req.stream, TranscriptionStream::Active(_));
+    let result = backend.transcribe(req).await;
+    if let Some(usage) = usage {
+        usage.details(Details {
+            model_requested: Some(requested_model),
+            model_served: Some(canonical_model_id.clone()),
+            stream,
+            n_audio: Some(1),
+            stop_reason: result.as_ref().ok().map(|out| out.finish_reason.clone()),
+            ..Default::default()
+        });
+        match &result {
+            Ok(out) => usage.tokens(out.prompt_tokens, 0, out.output_tokens, 0),
+            Err(err) if err.kind == ErrorKind::Overloaded => usage.engine_error("sidecar_unavailable"),
+            Err(_) if stream => usage.engine_error("transcription_failed"),
+            Err(_) => {}
+        }
+    }
+    if let Ok(out) = &result {
+        if out.truncated {
+            tracing::warn!(
+                model = canonical_model_id,
+                output_tokens = out.output_tokens,
+                finish_reason = %out.finish_reason,
+                "ASR transcription hit max_new_tokens cap; marking response truncated"
+            );
+        }
+    }
+    result
+}
+
+pub(crate) fn stream_transcription(
+    canonical_model_id: String,
+    backend: Arc<dyn TranscriptionBackend>,
+    mut req: TranscriptionRequest,
+    usage: Option<UsageHandle>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Response {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+
+    let format = req.response_format;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    req.stream = TranscriptionStream::Active(tx);
+    let frames = async_stream::stream! {
+        // The body owns admission and the backend future. Disconnect drops
+        // both, closing the worker reply or cancelling the outstanding RPC.
+        let _permit = permit;
+        let mut result = Box::pin(run_transcription(canonical_model_id, backend, req, usage));
+        let event = |body: serde_json::Value| Ok::<_, std::convert::Infallible>(
+            Event::default().data(body.to_string())
+        );
+        let delta = |text: String| event(json!({"type": "transcript.text.delta", "delta": text}));
+        let completed = loop {
+            tokio::select! {
+                Some(text) = rx.recv() => yield delta(text),
+                completed = &mut result => break completed,
+            }
+        };
+        // The last chunk can become ready in the same poll as completion.
+        while let Ok(text) = rx.try_recv() {
+            yield delta(text);
+        }
+        let body = match completed {
+            Ok(out) => {
+                let mut body = transcript_json(format, &out);
+                body["type"] = json!("transcript.text.done");
+                body
+            }
+            Err(err) => {
+                let mut body = err.openai_body();
+                body["type"] = json!("error");
+                body
+            }
+        };
+        yield event(body);
+    };
+    Sse::new(frames).keep_alive(KeepAlive::default()).into_response()
+}
+
+/// Execute a buffered ASR request.
 pub async fn execute_transcription(
     canonical_model_id: &str,
     backend: Arc<dyn TranscriptionBackend>,
     req: TranscriptionRequest,
     usage: Option<UsageHandle>,
 ) -> Response {
-    let requested_model = req.model.clone();
     let format = req.response_format;
-    match backend.transcribe(req).await {
+    match run_transcription(canonical_model_id.to_owned(), backend, req, usage).await {
         Ok(out) => {
-            if out.truncated {
-                tracing::warn!(
-                    model = canonical_model_id,
-                    output_tokens = out.output_tokens,
-                    finish_reason = %out.finish_reason,
-                    "ASR transcription hit max_new_tokens cap; marking response truncated"
-                );
-            }
-            if let Some(usage) = usage {
-                usage.details(Details {
-                    model_requested: Some(requested_model),
-                    model_served: Some(canonical_model_id.to_owned()),
-                    stream: false,
-                    n_audio: Some(1),
-                    stop_reason: Some(out.finish_reason.clone()),
-                    ..Default::default()
-                });
-                usage.tokens(out.prompt_tokens, 0, out.output_tokens, 0);
-            }
             let mut response = match format {
                 TranscriptionResponseFormat::Json | TranscriptionResponseFormat::VerboseJson => {
-                    let mut body = json!({ "text": out.text });
-                    if format == TranscriptionResponseFormat::VerboseJson {
-                        body["task"] = json!("transcribe");
-                        body["language"] = json!(out.language);
-                        body["duration"] = json!(out.duration_seconds);
-                    }
-                    if out.truncated {
-                        body["truncated"] = json!(true);
-                        body["finish_reason"] = json!(out.finish_reason);
-                    }
+                    let body = transcript_json(format, &out);
                     (StatusCode::OK, Json(body)).into_response()
                 }
                 TranscriptionResponseFormat::Text => (
@@ -724,21 +817,7 @@ pub async fn execute_transcription(
             }
             response
         }
-        Err(err) => {
-            if let Some(usage) = usage {
-                usage.details(Details {
-                    model_requested: Some(requested_model),
-                    model_served: Some(canonical_model_id.to_owned()),
-                    stream: false,
-                    n_audio: Some(1),
-                    ..Default::default()
-                });
-                if err.kind == ErrorKind::Overloaded {
-                    usage.engine_error("sidecar_unavailable");
-                }
-            }
-            err.openai_response()
-        }
+        Err(err) => err.openai_response(),
     }
 }
 
@@ -886,11 +965,11 @@ mod tests {
             ErrorKind::InvalidRequest
         );
 
-        // srt / vtt / stream=true -> 400
+        // srt / vtt / invalid stream -> 400
         for (field, val) in [
             ("response_format", b"srt".as_slice()),
             ("response_format", b"vtt".as_slice()),
-            ("stream", b"true".as_slice()),
+            ("stream", b"maybe".as_slice()),
         ] {
             let b = build_multipart(
                 boundary,

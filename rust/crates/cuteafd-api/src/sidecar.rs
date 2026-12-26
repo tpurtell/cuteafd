@@ -951,6 +951,7 @@ impl Transcriber for SidecarTranscriber {
                 language,
                 prompt,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: TranscriptionResponseFormat::Json,
             };
             let health = entry.health.clone();
@@ -1442,12 +1443,13 @@ async fn handle_audio_transcriptions_post(
         ))
         .openai_response();
     }
+    let stream = matches!(req.stream, audio_transcriptions::TranscriptionStream::Requested);
     if let Some(retry) = state.gate.as_ref().and_then(|gate| gate()) {
         if let Some(u) = &usage {
             u.details(Details {
                 model_requested: Some(req.model.clone()),
                 model_served: Some(entry.model_id.clone()),
-                stream: false,
+                stream,
                 n_audio: Some(1),
                 ..Default::default()
             });
@@ -1464,7 +1466,7 @@ async fn handle_audio_transcriptions_post(
             u.details(Details {
                 model_requested: Some(req.model.clone()),
                 model_served: Some(entry.model_id.clone()),
-                stream: false,
+                stream,
                 n_audio: Some(1),
                 ..Default::default()
             });
@@ -1485,6 +1487,11 @@ async fn handle_audio_transcriptions_post(
             "ASR backend not initialized",
         );
     };
+    if stream {
+        return audio_transcriptions::stream_transcription(
+            entry.model_id.clone(), backend, req, usage, _asr_permit,
+        );
+    }
     let response = audio_transcriptions::execute_transcription(
         &entry.model_id,
         backend,
@@ -2816,6 +2823,10 @@ mod tests {
             let truncate = self.truncate.load(Ordering::SeqCst);
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::SeqCst);
+                if req.prompt.as_deref() == Some("fail") {
+                    req.stream.publish_chunk("partial");
+                    return Err(GatewayError::invalid("bad audio"));
+                }
                 let lang = req.language.clone().unwrap_or_else(|| "English".into());
                 Ok(audio_transcriptions::TranscriptionOutput {
                     text: format!("transcribed:{lang}:{}", req.prompt.unwrap_or_default()),
@@ -3036,6 +3047,39 @@ mod tests {
             }
             assert_eq!(json_body(resp).await, expected);
         }
+        // A backend without partial results must emit just the authoritative final.
+        for fail in [false, true] {
+            asr_truncate.store(true, Ordering::SeqCst);
+            let response = app.clone().oneshot(post_multipart(
+                "/v1/audio/transcriptions",
+                "B1",
+                &[
+                    ("model", None, None, b"qwen3-asr"),
+                    ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                    ("stream", None, None, b"true"),
+                    ("response_format", None, None, b"verbose_json"),
+                    ("prompt", None, None, if fail { b"fail" } else { b"ok" }),
+                ],
+            )).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/event-stream");
+            let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+            let events: Vec<Value> = std::str::from_utf8(&bytes).unwrap().lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(|data| serde_json::from_str(data).unwrap()).collect();
+            if fail {
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0], json!({"type":"transcript.text.delta","delta":"partial"}));
+                assert_eq!(events[1]["type"], "error");
+                assert_eq!(events[1]["error"]["message"], "bad audio");
+            } else {
+                assert_eq!(events, vec![json!({
+                    "type":"transcript.text.done", "text":"transcribed:English:ok",
+                    "task":"transcribe", "language":"English", "duration":1.5,
+                    "truncated":true, "finish_reason":"length"
+                })]);
+            }
+        }
         asr_truncate.store(false, Ordering::SeqCst);
 
         // 4. Plain text response_format returns text/plain.
@@ -3126,7 +3170,7 @@ mod tests {
         impl TranscriptionBackend for BlockingAsrBackend {
             fn transcribe(
                 &self,
-                _req: audio_transcriptions::TranscriptionRequest,
+                req: audio_transcriptions::TranscriptionRequest,
             ) -> futures::future::BoxFuture<
                 'static,
                 Result<audio_transcriptions::TranscriptionOutput, GatewayError>,
@@ -3134,6 +3178,7 @@ mod tests {
                 let started = self.started.clone();
                 let release = self.release.clone();
                 Box::pin(async move {
+                    req.stream.publish_chunk("ok");
                     started.notify_one();
                     release.notified().await;
                     Ok(audio_transcriptions::TranscriptionOutput {
@@ -3206,8 +3251,25 @@ mod tests {
         // 2. Filling MAX_INFLIGHT_ASR_REQUESTS causes the next concurrent request to fail fast
         //    with HTTP 503 + Retry-After: 1 before buffering.
         let wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00";
+        // The first delta arrives while the backend is still waiting. Keep
+        // the stream open for the admission test, then cancel by dropping it.
+        use futures::StreamExt;
+        let streaming_request = || post_multipart(
+            "/v1/audio/transcriptions",
+            "B1",
+            &[
+                ("model", None, None, b"qwen3-asr"),
+                ("file", Some("clip.wav"), Some("audio/wav"), wav),
+                ("stream", None, None, b"1"),
+            ],
+        );
+        let mut stream = app.clone().oneshot(streaming_request()).await.unwrap()
+            .into_body().into_data_stream();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(std::str::from_utf8(&first).unwrap().contains("transcript.text.delta"));
+        started.notified().await;
         let mut handles = Vec::new();
-        for _ in 0..MAX_INFLIGHT_ASR_REQUESTS {
+        for _ in 1..MAX_INFLIGHT_ASR_REQUESTS {
             let app_c = app.clone();
             let req = post_multipart(
                 "/v1/audio/transcriptions",
@@ -3238,6 +3300,10 @@ mod tests {
         assert_eq!(overload_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(overload_resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
 
+        drop(stream);
+        let replacement = app.clone().oneshot(streaming_request()).await.unwrap();
+        assert_eq!(replacement.status(), StatusCode::OK);
+        drop(replacement);
         release.notify_waiters();
         for h in handles {
             assert_eq!(h.await.unwrap().status(), StatusCode::OK);
