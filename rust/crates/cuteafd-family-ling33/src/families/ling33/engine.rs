@@ -378,13 +378,11 @@ impl<'a> Engine<'a> {
     pub fn warm_buckets(&self, spec: bool) -> Result<()> {
         let graphs = self.graphs.as_ref().context("Ling-3.3 records no graphs")?;
         let buckets = effective_zero_waste_row_buckets(self.layout.decode_rows);
-        let incomplete = graphs.prewarm(|| warm_with_retry(buckets, |rows| self.warm(graphs, rows, spec)))?;
-        if !incomplete.is_empty() {
-            tracing::warn!(buckets = ?incomplete, spec, held = ?graphs.held(), "Ling-3.3's graph reserve has no room for the graphs of these \
-                buckets: their sections run as single launches, at the same results. GPU_GRAPH_RESERVE sets a larger reserve, DECODE_GRAPHS=off \
-                runs every step without graphs");
-        }
-        Ok(())
+        graphs.prewarm(|| warm_with_retry(buckets, |rows| self.warm(graphs, rows, spec), |rows| {
+            tracing::warn!(rows, spec, held = ?graphs.held(), "Ling-3.3's graph reserve has no room for every graph of this bucket: its \
+                other sections run as single launches, at the same results. GPU_GRAPH_RESERVE sets a larger reserve, DECODE_GRAPHS=off runs \
+                every step without graphs");
+        }))
     }
 
     /// Makes the graphs of the bucket `rows`, without running anything. False: some were deferred.
@@ -407,10 +405,16 @@ impl<'a> Engine<'a> {
 
     /// Runs `start`, the steps before the first request, without counting them as a request's.
     pub fn at_start<T>(&self, start: impl FnOnce() -> Result<T>) -> Result<T> {
-        let Some(graphs) = &self.graphs else { return start() };
-        graphs.starting.set(true);
-        let done = graphs.prewarm(start);
-        graphs.starting.set(false);
+        let done = match &self.graphs {
+            None => start(),
+            Some(graphs) => {
+                graphs.starting.set(true);
+                let done = graphs.prewarm(start);
+                graphs.starting.set(false);
+                done
+            }
+        };
+        self.issued.take();
         done
     }
 

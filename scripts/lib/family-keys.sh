@@ -603,6 +603,17 @@ DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES=(glm5_flash minimax_m3 deepseek_v4 deepse
 # #650: slower at C1, ling3 #506): `on` captures bucketed
 # decode graphs, auto and off keep the fixed/exact ladder outside a measured profile.
 DECODE_GRAPH_BUCKET_WIRED_FAMILIES=(lfm3 hy4_flash inkling2_mini ling3)
+# Families whose decode graphs are section graphs recorded per row bucket and nothing else
+# (glm54 #1212, ling33 #1399): auto and on say what they do, off is refused, and their
+# serve command has no switch to forward to.
+DECODE_GRAPH_BUCKET_ONLY_FAMILIES=(glm54 ling33)
+family_has_only_decode_graph_buckets() {
+  local family
+  for family in "${DECODE_GRAPH_BUCKET_ONLY_FAMILIES[@]}"; do
+    [[ "$family" != "$1" ]] || return 0
+  done
+  return 1
+}
 family_supports_decode_graph_buckets() {
   local family
   for family in "${DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES[@]}"; do
@@ -611,7 +622,8 @@ family_supports_decode_graph_buckets() {
   return 1
 }
 # Families whose serve CLI resolves DECODE_GRAPH_BUCKETS: the qualified and
-# wired families. Explicit values are forwarded. Every other family accepts
+# wired families. Explicit values are forwarded. The bucket-only families
+# accept unset/auto/on and refuse `off`; every other family accepts
 # unset/auto/off (staying on exact-row graphs) and fails closed on `on`, here
 # and in its serve command.
 family_wires_decode_graph_buckets() {
@@ -627,14 +639,19 @@ release_check_decode_graph_buckets() {
   case "$value" in
     on)
       [[ "$decode_graphs" == on ]] || release_die "DECODE_GRAPH_BUCKETS=on requires DECODE_GRAPHS=on"
-      if ! family_wires_decode_graph_buckets "$family"; then
+      if ! family_wires_decode_graph_buckets "$family" && ! family_has_only_decode_graph_buckets "$family"; then
         local qualified wired
         printf -v qualified '%s, ' "${DECODE_GRAPH_BUCKET_QUALIFIED_FAMILIES[@]}"
         printf -v wired '%s, ' "${DECODE_GRAPH_BUCKET_WIRED_FAMILIES[@]}"
         release_die "DECODE_GRAPH_BUCKETS=on is not yet qualified for $family (qualified: ${qualified%, }; wired: ${wired%, }); use auto or off"
       fi
       ;;
-    auto|off) ;;
+    off)
+      if [[ "$decode_graphs" == on ]] && family_has_only_decode_graph_buckets "$family"; then
+        release_die "DECODE_GRAPH_BUCKETS=off: $family records its decode graphs per row bucket and has no exact-row graphs; use auto or on, or DECODE_GRAPHS=off"
+      fi
+      ;;
+    auto) ;;
     *) release_die "DECODE_GRAPH_BUCKETS must be auto, on, or off" ;;
   esac
 }

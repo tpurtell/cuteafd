@@ -3,7 +3,7 @@
 //! `--family`; the remaining arguments go to that family's command, which keeps
 //! its own options (`cuteafd serve --family glm5 --help`). The per-family
 //! commands (`serve-glm`, `glm-golden`, ...) stay as hidden aliases.
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -413,8 +413,12 @@ fn resolve_with_env(
 /// A serve command that declares it resolves it itself: the qualified families and the
 /// wired ones under qualification. Every other family still accepts it through
 /// [`command`], where `auto` and `off` keep its exact-row decode graphs and
-/// [`refuse_unresolved_decode_graph_buckets`] refuses `on`.
+/// [`refuse_unresolved_decode_graph_buckets`] refuses `on`. The families of [`BUCKETS_ONLY`] record their
+/// graphs per row bucket and have nothing to choose: there `auto` and `on` say what they do and `off` is refused.
 const DECODE_GRAPH_BUCKETS: &str = "decode_graph_buckets";
+
+/// `DECODE_GRAPH_BUCKET_ONLY_FAMILIES` of the launcher.
+const BUCKETS_ONLY: [&str; 2] = ["glm54", "ling33"];
 
 fn resolves_decode_graph_buckets(serve: &clap::Command) -> bool {
     serve.get_arguments().any(|arg| arg.get_id() == DECODE_GRAPH_BUCKETS)
@@ -444,8 +448,8 @@ pub(crate) fn command() -> clap::Command {
             .long("decode-graph-buckets")
             .value_parser(clap::builder::EnumValueParser::<DecodeGraphBuckets>::new())
             .default_value("auto")
-            .help("Zero-waste decode-graph buckets: not yet qualified for this family, so auto and off \
-                keep exact-row graphs and on is refused"))
+            .help("Zero-waste decode-graph buckets, which this family does not choose: on is refused where it keeps \
+                exact-row graphs, and off where it records its graphs per row bucket (glm54)"))
     }))
 }
 
@@ -456,9 +460,13 @@ pub(crate) fn refuse_unresolved_decode_graph_buckets(matches: &clap::ArgMatches)
     let Some((name, sub)) = matches.subcommand() else { return Ok(()) };
     let Some(&(family, ..)) = FAMILIES.iter().find(|(_, serve, _)| *serve == name) else { return Ok(()) };
     let resolved = decode_graph_bucket_families();
-    if resolved.contains(&family)
-        || sub.try_get_one::<DecodeGraphBuckets>(DECODE_GRAPH_BUCKETS).ok().flatten() != Some(&DecodeGraphBuckets::On)
-    {
+    let asked = sub.try_get_one::<DecodeGraphBuckets>(DECODE_GRAPH_BUCKETS).ok().flatten();
+    if BUCKETS_ONLY.contains(&family) {
+        ensure!(asked != Some(&DecodeGraphBuckets::Off), "--decode-graph-buckets off: {family} records its decode graphs per row bucket and \
+            has no exact-row graphs; use auto or on, or --decode-graphs false");
+        return Ok(());
+    }
+    if resolved.contains(&family) || asked != Some(&DecodeGraphBuckets::On) {
         return Ok(());
     }
     bail!("--decode-graph-buckets on is not yet qualified for {family}: its serve keeps exact-row decode graphs \
@@ -596,7 +604,7 @@ mod tests {
     fn serve_refuses_decode_graph_buckets_on_where_the_family_does_not_resolve_it() {
         use crate::shared::decode_graph::DecodeGraphBuckets;
         let resolved = decode_graph_bucket_families();
-        let unresolved: Vec<_> = FAMILIES.iter().map(|(id, ..)| *id).filter(|id| !resolved.contains(id)).collect();
+        let unresolved: Vec<_> = FAMILIES.iter().map(|(id, ..)| *id).filter(|id| !resolved.contains(id) && !BUCKETS_ONLY.contains(id)).collect();
         assert!(!unresolved.is_empty() && unresolved.len() < FAMILIES.len(), "{unresolved:?}");
         for &(family, serve, _) in FAMILIES {
             let unset = command().try_get_matches_from(serve_argv(serve)).unwrap();
@@ -610,7 +618,10 @@ mod tests {
                 // The family's own arguments still parse beside the shared option.
                 crate::cli::Cli::from_arg_matches(&matches).unwrap();
                 let refused = refuse_unresolved_decode_graph_buckets(&matches);
-                if value == "on" && unresolved.contains(&family) {
+                if value == "off" && BUCKETS_ONLY.contains(&family) {
+                    let error = refused.unwrap_err().to_string();
+                    assert!(error.contains(&format!("{family} records its decode graphs per row bucket")), "{error}");
+                } else if value == "on" && unresolved.contains(&family) {
                     let error = refused.unwrap_err().to_string();
                     assert!(error.contains(&format!("--decode-graph-buckets on is not yet qualified for {family}")), "{error}");
                     assert!(error.contains(&resolved.join(", ")), "{error}");
@@ -642,6 +653,8 @@ mod tests {
             .chain(list("DECODE_GRAPH_BUCKET_WIRED_FAMILIES")).collect();
         let resolved: std::collections::BTreeSet<_> = decode_graph_bucket_families().iter().copied().collect();
         assert_eq!(resolved, launcher);
+        assert_eq!(list("DECODE_GRAPH_BUCKET_ONLY_FAMILIES"), BUCKETS_ONLY);
+        assert!(BUCKETS_ONLY.iter().all(|family| !resolved.contains(family)));
     }
 
     #[test]
