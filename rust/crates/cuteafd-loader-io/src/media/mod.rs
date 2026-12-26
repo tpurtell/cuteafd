@@ -13,6 +13,7 @@ pub use groups::{ImageFragment,ImagePromptLayout,PreparedImageGroup};
 mod muse;
 pub mod minimax;
 pub mod hy4;
+pub mod glm_video;
 pub mod muse_vision;
 pub mod perception_vision;
 mod resize;
@@ -716,7 +717,7 @@ impl ProcessorConfig {
         } else if self.family == ImageFamily::Mistral {
             Ok(mistral_resize(height, width, factor, self.max_pixels))
         } else if self.family.glm() {
-            glm_resize(height, width, factor, self.min_pixels, self.effective_max())
+            glm_resize(height, width, factor, self.min_pixels, self.effective_max(), 1)
         } else {
             qwen_resize(height, width, factor, self.min_pixels, self.effective_max())
         }
@@ -760,17 +761,17 @@ pub fn mistral_span(grid: ImageGrid, merge: u32) -> (usize, usize, usize) {
         .extent([grid.t, grid.h, grid.w]).unwrap_or((0, 0, 0))
 }
 
-fn glm_resize(height: u32, width: u32, factor: u32, min: u64, max: u64) -> Result<(u32, u32)> {
+fn glm_resize(height: u32, width: u32, factor: u32, min: u64, max: u64, pairs: u64) -> Result<(u32, u32)> {
     let align = |v: u64| v.div_ceil(u64::from(factor)) * u64::from(factor);
     let f2 = u64::from(factor).pow(2);
-    let (min, max) = (min * 2 * f2, max * 2 * f2);
+    let (min, max) = (min * f2, max * f2);
     let (mut h, mut w) = (align(u64::from(height)), align(u64::from(width)));
-    if 2 * h * w < min {
-        let scale = (min as f64 / (2.0 * f64::from(height) * f64::from(width))).sqrt();
+    if pairs * h * w < min {
+        let scale = (min as f64 / (pairs as f64 * f64::from(height) * f64::from(width))).sqrt();
         h = align((f64::from(height) * scale).ceil() as u64);
         w = align((f64::from(width) * scale).ceil() as u64);
     }
-    if 2 * h * w > max {
+    if pairs * h * w > max {
         let (mut low, mut high) = (1u64, u64::from(height));
         (h, w) = (u64::from(factor), u64::from(factor));
         while low <= high {
@@ -778,7 +779,7 @@ fn glm_resize(height: u32, width: u32, factor: u32, min: u64, max: u64) -> Resul
             let candidate_h = align(mid);
             let content_w = (f64::from(width) * mid as f64 / f64::from(height)).floor() as u64;
             let candidate_w = align(content_w.max(1));
-            if 2 * candidate_h * candidate_w <= max {
+            if pairs * candidate_h * candidate_w <= max {
                 (h, w) = (candidate_h, candidate_w);
                 low = mid + 1;
             } else {
@@ -787,6 +788,36 @@ fn glm_resize(height: u32, width: u32, factor: u32, min: u64, max: u64) -> Resul
         }
     }
     Ok((h as u32, w as u32))
+}
+
+fn glm_canvas(image: &RgbImage, width: u32, height: u32, min_area: u64, resample: Resample) -> RgbImage {
+    // The pinned PIL path resizes content without distortion and pads
+    // the aligned canvas with black before rescaling/normalization.
+    let mut scale = (f64::from(height) / f64::from(image.height))
+        .min(f64::from(width) / f64::from(image.width));
+    if u64::from(image.height) * u64::from(image.width) >= min_area
+    {
+        scale = scale.min(1.0);
+    }
+    let ch = (f64::from(image.height) * scale)
+        .floor()
+        .max(1.0)
+        .min(f64::from(height)) as u32;
+    let cw = (f64::from(image.width) * scale)
+        .floor()
+        .max(1.0)
+        .min(f64::from(width)) as u32;
+    let content = resize::resize(image, cw, ch, resample);
+    let mut data = vec![0; width as usize * height as usize * 3];
+    for y in 0..ch as usize {
+        data[y * width as usize * 3..y * width as usize * 3 + cw as usize * 3]
+            .copy_from_slice(&content.data[y * cw as usize * 3..(y + 1) * cw as usize * 3]);
+    }
+    RgbImage {
+        width,
+        height,
+        data,
+    }
 }
 
 pub trait ImageProcessor: Send + Sync {
@@ -837,34 +868,8 @@ impl ImageProcessor for ProcessorConfig {
             return Err(invalid("official resize exceeds the image token cap"));
         }
         let rgb = if self.family.glm() {
-            // The pinned PIL path resizes content without distortion and pads
-            // the aligned canvas with black before rescaling/normalization.
-            let mut scale = (f64::from(height) / f64::from(image.height))
-                .min(f64::from(width) / f64::from(image.width));
             let factor = u64::from(self.patch * self.merge);
-            if u64::from(image.height) * u64::from(image.width) >= factor * factor * self.min_pixels
-            {
-                scale = scale.min(1.0);
-            }
-            let ch = (f64::from(image.height) * scale)
-                .floor()
-                .max(1.0)
-                .min(f64::from(height)) as u32;
-            let cw = (f64::from(image.width) * scale)
-                .floor()
-                .max(1.0)
-                .min(f64::from(width)) as u32;
-            let content = resize::resize(&image, cw, ch, self.resample);
-            let mut data = vec![0; width as usize * height as usize * 3];
-            for y in 0..ch as usize {
-                data[y * width as usize * 3..y * width as usize * 3 + cw as usize * 3]
-                    .copy_from_slice(&content.data[y * cw as usize * 3..(y + 1) * cw as usize * 3]);
-            }
-            RgbImage {
-                width,
-                height,
-                data,
-            }
+            glm_canvas(&image, width, height, factor * factor * self.min_pixels, self.resample)
         } else {
             resize::resize(&image, width, height, self.resample)
         };
