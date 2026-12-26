@@ -78,8 +78,9 @@ impl<'a> StagingUnit<'a> {
 }
 
 /// The reads of routed projections, in plan order. A rank that owns some output tiles of every input row reads the
-/// rows in one piece, with what lies between its tiles. Matrices that share a stored one follow each other, because
-/// their rows alternate and are read together.
+/// rows in one piece, with what lies between its tiles: half a row is only 6 KiB for GLM-5.4, one and a half pages, so
+/// reading the halves alone takes 13 million requests per Spark and saves little through the page cache. Matrices that
+/// share a stored one follow each other, because their rows alternate and are read together.
 pub fn routed_units(projections: &[RoutedProjectionSource]) -> Result<Vec<StagingUnit<'_>>> {
     let mut units = Vec::with_capacity(4 * projections.len());
     for shared in projections.chunk_by(|a, b| a.weights_part == b.weights_part) {
@@ -191,7 +192,10 @@ fn overlapping(units: &[StagingUnit<'_>]) -> (usize, usize) {
     (count, (file.end - file.start) as usize)
 }
 
-/// The most host memory the ring takes for `units` or any part of them: every lane holds one job.
+/// The most host memory the ring takes for `units` or any part of them: every lane holds one job. A job is one piece of
+/// overlapping units or a pack of at most [`STAGING_JOB_BYTES`], and never more than everything together, so no lane
+/// outgrows `lane` below. The ring keeps its lanes from pass to pass, and each is as large as the largest job it has
+/// held. The largest result over the passes therefore covers all of them; their sum is not needed.
 pub fn staging_bytes(units: &[StagingUnit<'_>]) -> Result<u64> {
     let (mut all, mut largest) = (0usize, 0usize);
     let mut rest = units;
