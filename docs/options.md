@@ -1060,6 +1060,29 @@ Omit `L2_PREFETCH` for GLM-5.4. The launcher rejects any nonempty value, includi
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
 tokens, and video is refused.
 
+### Ling-3.3-flash Serving
+
+Ling-3.3-flash (`ling33`, planned) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, or `./run.sh --wip SLOT` with
+`SPECULATOR=off` and `DECODE_GRAPHS=off`, on 1 or 2 RTX PRO 6000. It has not run on hardware yet. The server takes these settings
+and refuses the others by name:
+
+| Setting | Default | Accepted |
+| --- | --- | --- |
+| `SPARK_COUNT` | set by the layout | 0, with `RTX_EXPERT_LAYERS=all`; the plan also places experts on 1, 2 or 4 Sparks, which the server does not start yet |
+| `ATTENTION_PLACEMENT` | `auto`: whole layers on one RTX, `layers` on two | `layers` on two RTX |
+| `EXL3_PREFILL` | `auto`: INT8 in the core and the experts | `int8`; `core:exact` runs the core in 16 bits |
+| `EXL3_DECODE` | `auto`: INT8 in the core and the experts | `int8`; `core:exact,rtx:int8` runs the core in 16 bits |
+| `MLA_KV_CACHE` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8` |
+| `--kda-state` (`serve-ling33` and `ling33-golden` only) | `f32` | `f32`, `bf16`: half the memory for the recurrent states |
+| `DECODE_ROWS` | 64 | up to 128, and at most 6 for each request that decodes at once |
+| `DECODE_GRAPHS` | `on` in the launcher | `off`; there are no decode graphs yet |
+| `SPECULATOR` | `auto`: dSpark in the launcher | `off`; the server has no drafter yet |
+| `VISION` | `auto`: text only for now | `auto`, `off` |
+| `EMBEDDING` | `gpu` | `gpu` |
+| `PREFIX_PARTIAL` | `off` | `off`: a request goes on only where a snapshot was taken |
+
+The experts have no 16-bit programs, so a setting that asks for them in 16 bits is refused.
+
 ### ERNIE 5.5 Flash
 
 ERNIE 5.5 Flash (`ernie55_flash`, `ernie5_5_moe`) serves the

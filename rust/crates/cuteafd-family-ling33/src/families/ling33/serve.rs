@@ -1,5 +1,5 @@
-//! `serve-ling33`: the OpenAI API in front of the shared scheduler. It serves text, without a drafter and without a prefix
-//! cache: every request is computed in full.
+//! `serve-ling33`: the OpenAI API in front of the shared scheduler. It serves text, without a drafter. The prefix cache
+//! keeps snapshots ([`super::prefix`]).
 use super::{options::EngineArgs, startup::with_runtime};
 use crate::shared::{
     api, console,
