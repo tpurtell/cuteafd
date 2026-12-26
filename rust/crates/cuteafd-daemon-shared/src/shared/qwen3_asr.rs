@@ -2300,6 +2300,7 @@ fn run_single_transcription(
             inject_prelaunch_alloc_failure,
             if index == 0 { prep } else { Duration::ZERO },
         )?;
+        req.stream.publish_chunk(&out.text);
         pending.outputs.push(out);
     }
     Ok(pending.finish(pcm_16k.len()))
@@ -3036,6 +3037,7 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                         Err(GatewayError::new(ErrorKind::Overloaded, reason))
                     }
                 }?;
+                req.stream.publish_chunk(&resp.text);
                 pending.outputs.push(TranscriptionOutput {
                     text: resp.text,
                     language: resp.language,
@@ -3556,6 +3558,7 @@ mod tests {
             language: None,
             prompt: None,
             temperature: 0.0,
+            stream: Default::default(),
             response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
         };
         // Fill the single queue slot with a pending job whose client later drops.
@@ -3660,6 +3663,7 @@ mod tests {
             language: lang.map(str::to_owned),
             prompt: prompt.map(str::to_owned),
             temperature: 0.0,
+            stream: Default::default(),
             response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
         };
 
@@ -3766,6 +3770,7 @@ mod tests {
             language: Some("en".into()),
             prompt: None,
             temperature: 0.0,
+            stream: Default::default(),
             response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
         };
         let prepared = prepare_asr_utterance(&tok, 8192, 4096, &req, &|| false).unwrap();
@@ -3927,6 +3932,7 @@ mod tests {
             language: None,
             prompt: None,
             temperature: 0.0,
+            stream: Default::default(),
             response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
         };
 
@@ -4178,6 +4184,7 @@ mod tests {
             language: None,
             prompt: None,
             temperature: 0.0,
+            stream: Default::default(),
             response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
         };
         let en_resp = cuteafd_api::audio_transcriptions::execute_transcription(
@@ -4211,6 +4218,7 @@ mod tests {
             language: None,
             prompt: None,
             temperature: 0.0,
+            stream: Default::default(),
             response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
         };
         let zh_resp = cuteafd_api::audio_transcriptions::execute_transcription(
@@ -4241,6 +4249,7 @@ mod tests {
             language: None,
             prompt: None,
             temperature: 0.0,
+            stream: Default::default(),
             response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
         };
         let bad_resp = cuteafd_api::audio_transcriptions::execute_transcription(
@@ -4262,6 +4271,7 @@ mod tests {
             language: Some("en".into()),
             prompt: None,
             temperature: 0.0,
+            stream: Default::default(),
             response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
         };
         let forced_resp = cuteafd_api::audio_transcriptions::execute_transcription(
@@ -4289,6 +4299,7 @@ mod tests {
                 language: Some("en".into()),
                 prompt: None,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
             },
             None,
@@ -4322,6 +4333,7 @@ mod tests {
                 language: Some("en".into()),
                 prompt: None,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
             },
             None,
@@ -4468,6 +4480,7 @@ mod tests {
                 language: None,
                 prompt: None,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
             },
             None,
@@ -4502,6 +4515,7 @@ mod tests {
                 language: None,
                 prompt: None,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
             },
             None,
@@ -4531,6 +4545,7 @@ mod tests {
                 language: None,
                 prompt: None,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
             },
             None,
@@ -4551,6 +4566,7 @@ mod tests {
                 language: Some("en".into()),
                 prompt: None,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
             },
             None,
@@ -5127,6 +5143,7 @@ mod tests {
                 language: Some("en".into()),
                 prompt: None,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
             })
             .await
@@ -5144,16 +5161,23 @@ mod tests {
             language: Some("en".into()),
             prompt: None,
             temperature: 0.0,
+            stream: Default::default(),
             response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
         };
+        let (tx, mut chunks) = tokio::sync::mpsc::unbounded_channel();
+        request.stream = cuteafd_api::audio_transcriptions::TranscriptionStream::Active(tx);
         let long = backend.transcribe(request.clone()).await.unwrap();
         let tail = last_samples.load(Ordering::Relaxed) as usize;
         assert!((ASR_MIN_PADDED_SAMPLES..=80_001).contains(&tail));
         assert_eq!(long.text, format!("transcribed:{}transcribed:{tail}", frames - tail));
+        let first = chunks.try_recv().unwrap();
+        let last = chunks.try_recv().unwrap();
+        assert_eq!(format!("{first}{last}"), long.text);
+        assert!(chunks.try_recv().is_err());
         assert_eq!(long.duration_seconds, frames as f64 / 16_000.0);
         assert_eq!((long.prompt_tokens, long.output_tokens), (80, 10));
 
-        // A recoverable second RPC failure must not publish a partial transcript
+        // A recoverable second RPC failure must not finalize a partial transcript
         // or count a successful request, but the first RPC consumed compute.
         let before = (remote.entry().stats.as_ref().unwrap())();
         assert_eq!(before["partial_usage"]["requests"], 0);
@@ -5161,6 +5185,8 @@ mod tests {
         let err = backend.transcribe(request).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::Overloaded);
         assert!(err.message.contains("tail failed"));
+        assert_eq!(chunks.try_recv().unwrap(), first);
+        assert!(chunks.try_recv().is_err());
         let after = (remote.entry().stats.as_ref().unwrap())();
         for field in ["requests", "truncated_requests", "prompt_tokens", "output_tokens", "audio_seconds"] {
             assert_eq!(before[field], after[field]);
@@ -5212,6 +5238,7 @@ mod tests {
                 language: Some("en".into()),
                 prompt: None,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
             })
             .await
@@ -5285,6 +5312,7 @@ mod tests {
                 language: None,
                 prompt: None,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
             })
             .await
@@ -5334,6 +5362,7 @@ mod tests {
                 language: None,
                 prompt: None,
                 temperature: 0.0,
+                stream: Default::default(),
                 response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
             })
             .await
