@@ -300,7 +300,7 @@ impl Bf16Rows {
     pub fn retained_scale_bytes(&self) -> usize {
         let scales = match &self.form {
             Form::Int8Row { scales, .. } => scales,
-            Form::Plain8 { s_row, .. } | Form::Packed { s_row, .. } => s_row,
+            Form::Rotated { s_row, .. } => s_row,
         };
         scales.capacity() * size_of::<f32>()
     }
