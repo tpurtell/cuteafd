@@ -1,10 +1,9 @@
 use super::*;
-use cuteafd_core::ExpertPackage;
 use crate::shared::experts::rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs};
 use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
 use cuteafd_loader_ling33::families::ling33::{catalog::Catalog, routed::{ActivationClass, RoutedRequest}, testing};
 use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
-use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_prefill::Request};
+use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode::{self, RoutedPrograms}, fitq_prefill::{Policy, Request}};
 use std::sync::OnceLock;
 
 const ROWS: usize = 256;
@@ -33,20 +32,30 @@ fn bank(package: &Package, build: &std::path::Path, cards: usize, sparks: usize)
     let programs = testing::write_routed_packages(build, routed, &[cards], &[2], true);
     let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { programs: &programs, cards, sparks, rows: ROWS,
         decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
-    for held in ActivationClass::ALL {
-        let directory = bank.card_dir(held);
-        write_slot_programs(&directory, held.geometry(), cards, class(routed), bank.tile_order, bank.programs, false, ROWS)?;
-        // The fixture writes every gated activation as plain SiLU.
-        if held == ActivationClass::Clamp10 {
-            for capacity in bank.programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(GEOMETRY), ROWS)? {
-                let record = directory.join(bank.programs.export(capacity)).join("v41_exl3.json");
-                let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&record)?)?;
-                manifest["activation"] = "silu_post_clamp".into();
-                std::fs::write(&record, serde_json::to_vec(&manifest)?)?;
-            }
+    write_exported_buffers(&bank)?;
+    Ok(bank)
+}
+
+/// Replaces the card programs' records of both activations with ones that list the buffers the exporter writes.
+fn write_exported_buffers(bank: &RoutedBank) -> Result<()> {
+    ActivationClass::ALL.into_iter().try_for_each(|held| write_exported(&bank.card_dir(held), held, bank.cards, class(bank.routed),
+        bank.programs, bank.rows))
+}
+
+/// The records of `programs` for one activation on `cards` cards, with the buffers the exporter writes.
+fn write_exported(directory: &std::path::Path, held: ActivationClass, cards: usize, class: SlotClass, programs: RoutedPrograms,
+    rows: usize) -> Result<()> {
+    write_slot_programs(directory, held.geometry(), cards, class, Default::default(), programs, false, rows)?;
+    // The fixture writes every gated activation as plain SiLU.
+    if held == ActivationClass::Clamp10 {
+        for capacity in programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(GEOMETRY), rows)? {
+            let record = directory.join(programs.export(capacity)).join("v41_exl3.json");
+            let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&record)?)?;
+            manifest["activation"] = "silu_post_clamp".into();
+            std::fs::write(&record, serde_json::to_vec(&manifest)?)?;
         }
     }
-    Ok(bank)
+    Ok(())
 }
 
 #[test]
@@ -129,6 +138,73 @@ fn cards_with_layers_of_both_activations_bind_the_planned_bytes() -> Result<()> 
         let bank = bank(package(), build.path(), cards, 0)?;
         let devices: Vec<i32> = (0..cards as i32).collect();
         check_cards(view, &catalog.cfg, &bank, &[63, 64], &devices, &vec![usize::MAX; cards])?;
+    }
+    Ok(())
+}
+
+/// What the plan charges a card for its experts is what the card's check binds, at every count of layers taken from the
+/// front: nothing at 0, one package up to 60 layers, both from the 61st on.
+#[test]
+fn the_plan_counts_what_a_card_binds_at_every_count_of_layers() -> Result<()> {
+    use cuteafd_core::MlaKvLayout;
+    use cuteafd_loader_ling33::families::ling33::{cache::KdaState, launch::{Launch, LaunchRequest}, programs::Purpose, routed::package_name};
+    let dir = tempfile::tempdir()?;
+    let programs = testing::write_planner_inputs(dir.path(), testing::dense_code_4bpw, testing::expert_code_2bpw);
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let catalog = std::sync::Arc::new(Catalog::open(&view)?);
+    let (cfg, routed) = (&catalog.cfg, catalog.routed_programs(&view)?);
+    for cards in [1usize, 2] {
+        // The planner's fixture has no 16-bit prefill programs.
+        let exact = RoutedPrograms { prefill: Policy::Exact, decode: Policy::Exact, c6_decode: false };
+        for held in ActivationClass::ALL {
+            let directory = programs.parent().context("programs")?.join("exl3").join(package_name(held, routed)).join(format!("rtx-tp{cards}"));
+            write_exported(&directory, held, cards, class(routed), exact, ROWS)?;
+        }
+        let devices: Vec<i32> = (0..cards as i32).collect();
+        // INT8 throughout, 16-bit decode, 16-bit throughout.
+        for (prefill, decode) in [(Request::Auto, fitq_decode::Request::AUTO), (Request::Auto, fitq_decode::Request::EXACT),
+            (Request::Exact, fitq_decode::Request::EXACT)] {
+            let int8 = [prefill != Request::Exact, decode != fitq_decode::Request::EXACT];
+            // A layer's staging does not depend on the decode rows: staged once for both.
+            let mut staged: Option<Vec<Vec<(usize, RoutedLayerStaging)>>> = None;
+            for decode_rows in [16usize, 64] {
+                let case = format!("{cards} cards, {decode_rows} decode rows, INT8 in prefill and decode {int8:?}");
+                let launch = Launch::open(&view, catalog.clone(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs,
+                    sms: &[188, 188][..cards], sparks: 0, decode_rows, prefill_rows: ROWS, waves: 1, context: 1 << 17, sequences: 4,
+                    kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32, prefill, decode })?;
+                let bank = &launch.bank;
+                assert_eq!(([bank.programs.prefill == Policy::Int8, bank.programs.decode == Policy::Int8], bank.rows), (int8, ROWS), "{case}");
+                write_exported_buffers(bank)?;
+                let (planned, order, packages) = (launch.card_experts()?, launch.order(), bank.card_packages(cfg));
+                assert_eq!(order, (4..72).collect::<Vec<_>>());
+                if staged.is_none() { staged = Some((0..cards).map(|rank| bank.card_layers(&view, rank, &order)).collect::<Result<_>>()?); }
+                let staged = staged.as_ref().context("staged")?;
+                let mut changes: Vec<(usize, u64)> = Vec::new();
+                for held in 1..=order.len() {
+                    let [scratch, output] = planned.workspace[held - 1];
+                    assert_eq!(planned.scratch[held - 1].iter().sum::<u64>(), scratch, "{case}, {held} layers");
+                    for rank in 0..cards {
+                        let card = check_card(&view, bank, &packages, rank, devices[rank], staged[rank][..held].to_vec(), usize::MAX)?;
+                        check_planned(cfg, bank, rank, &card).with_context(|| format!("{case}, {held} layers"))?;
+                        assert_eq!(card.check.workspace.requests.map(|bytes| bytes as u64), [scratch, output], "{case}, {held} layers, card {rank}");
+                        assert_eq!(card.check.arena_bytes, planned.arenas[rank][held - 1].bytes(), "{case}, {held} layers, card {rank}");
+                        // The budget the card needs is the plan's charge.
+                        assert_eq!(card.check.required_budget_bytes, card.check.arena_bytes + (scratch + output) as usize,
+                            "{case}, {held} layers, card {rank}");
+                    }
+                    if changes.last().is_none_or(|&(_, last)| last != scratch) { changes.push((held, scratch)); }
+                }
+                // The scratch changes once, where the second package comes in.
+                assert_eq!(changes.iter().map(|&(held, _)| held).collect::<Vec<_>>(), [1, 61], "{case}: {changes:?}");
+                // The whole check as a start runs it: no layer binds nothing, and the plan charges nothing for it.
+                assert!(check_cards(&view, cfg, bank, &[], &devices, &vec![0; cards])?.is_empty(), "{case}");
+                for held in [60, 61, 68] {
+                    let checked = check_cards(&view, cfg, bank, &order[..held], &devices, &vec![usize::MAX; cards])?;
+                    assert_eq!(checked.iter().map(|card| card.check.workspace.requests.map(|bytes| bytes as u64)).collect::<Vec<_>>(),
+                        vec![planned.workspace[held - 1]; cards], "{case}, {held} layers");
+                }
+            }
+        }
     }
     Ok(())
 }

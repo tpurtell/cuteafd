@@ -3,6 +3,7 @@
 //! in their activation and so in their package: a card loads its layers of both into one arena and runs each layer on
 //! the programs of its own package.
 use anyhow::{bail, ensure, Context, Result};
+use cuteafd_core::ExpertPackage;
 use cuteafd_loader_ling33::families::ling33::{routed::{classes_for_layers, RoutedBank, GEOMETRY}, Ling33Config};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::CheckpointView, V41Exl3Layer,
@@ -26,6 +27,22 @@ pub struct CardExperts {
     pub check: RtxRoutedPreflight,
 }
 
+/// Check the staged `layers` of card `rank` against the programs, inside `budget`.
+fn check_card(view: &CheckpointView, bank: &RoutedBank, packages: &[ExpertPackage], rank: usize, device: i32,
+    layers: Vec<(usize, RoutedLayerStaging)>, budget: usize) -> Result<CardExperts> {
+    let check = RtxRoutedPreflight::check_packages(view, packages, [rank, bank.cards], device, bank.rows, bank.programs,
+        bank.tile_order, &layers, budget)?;
+    Ok(CardExperts { layers, check })
+}
+
+/// Refuses a card that binds another workspace than the plan counted for the packages with a layer on it.
+fn check_planned(cfg: &Ling33Config, bank: &RoutedBank, rank: usize, card: &CardExperts) -> Result<()> {
+    let planned = bank.card_workspace_for(&classes_for_layers(cfg, &card.check.layer_ids))?;
+    ensure!(card.check.workspace.requests == planned,
+        "card {rank} binds a workspace of {:?} bytes, and the plan counted {planned:?}", card.check.workspace.requests);
+    Ok(())
+}
+
 /// Check `layers` on every card against the programs, each inside its budget. What the plan counted is not compared.
 fn preflight(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank, layers: &[usize], devices: &[i32], budgets: &[usize])
     -> Result<Vec<CardExperts>> {
@@ -33,25 +50,15 @@ fn preflight(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank, layer
         "{} cards and {} budgets for expert programs of {} cards", devices.len(), budgets.len(), bank.cards);
     if layers.is_empty() { return Ok(Vec::new()); }
     let packages = bank.card_packages(cfg);
-    devices.iter().zip(budgets).enumerate().map(|(rank, (&device, &budget))| {
-        let layers = bank.card_layers(view, rank, layers)?;
-        let check = RtxRoutedPreflight::check_packages(view, &packages, [rank, bank.cards], device, bank.rows, bank.programs,
-            bank.tile_order, &layers, budget)?;
-        Ok(CardExperts { layers, check })
-    }).collect()
+    devices.iter().zip(budgets).enumerate().map(|(rank, (&device, &budget))|
+        check_card(view, bank, &packages, rank, device, bank.card_layers(view, rank, layers)?, budget)).collect()
 }
 
-/// Check `layers` on every card, whose experts may take `budgets` bytes, and that they bind the workspace the plan counted:
-/// that of the packages with a layer among them.
+/// Check `layers` on every card, whose experts may take `budgets` bytes, and that they bind the workspace the plan counted.
 pub fn check_cards(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank, layers: &[usize], devices: &[i32], budgets: &[usize])
     -> Result<Vec<CardExperts>> {
     let cards = preflight(view, cfg, bank, layers, devices, budgets)?;
-    if cards.is_empty() { return Ok(cards); }
-    let planned = bank.card_workspace_for(&classes_for_layers(cfg, layers))?;
-    for (rank, card) in cards.iter().enumerate() {
-        ensure!(card.check.workspace.requests == planned,
-            "card {rank} binds a workspace of {:?} bytes, and the plan counted {planned:?}", card.check.workspace.requests);
-    }
+    for (rank, card) in cards.iter().enumerate() { check_planned(cfg, bank, rank, card)?; }
     Ok(cards)
 }
 
