@@ -1,0 +1,379 @@
+{
+  "transformers": "5.27.1",
+  "cases": [
+    {
+      "name": "reversed",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "Plan",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 0
+                }
+              },
+              "id": "a"
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 1
+                }
+              },
+              "id": "b"
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "0",
+          "tool_call_id": "b"
+        },
+        {
+          "role": "tool",
+          "content": "1",
+          "tool_call_id": "a"
+        }
+      ],
+      "kwargs": {},
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Compare<|role_end|><role>ASSISTANT</role>\n<think>Plan</think><tool_call>get\n<arg_key>n</arg_key>\n<arg_value>0</arg_value>\n</tool_call>\n<tool_call>get\n<arg_key>n</arg_key>\n<arg_value>1</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n1\n</tool_response>\n<tool_response>\n0\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "integer",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "Plan",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 0
+                }
+              },
+              "id": 0
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 1
+                }
+              },
+              "id": 1
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 2
+                }
+              },
+              "id": 2
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "0",
+          "tool_call_id": 1
+        },
+        {
+          "role": "tool",
+          "content": "1",
+          "tool_call_id": 2
+        },
+        {
+          "role": "tool",
+          "content": "2",
+          "tool_call_id": 0
+        }
+      ],
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>Compare<|role_end|><role>ASSISTANT</role>\n<think>Plan</think><tool_call>get\n<arg_key>n</arg_key>\n<arg_value>0</arg_value>\n</tool_call>\n<tool_call>get\n<arg_key>n</arg_key>\n<arg_value>1</arg_value>\n</tool_call>\n<tool_call>get\n<arg_key>n</arg_key>\n<arg_value>2</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n2\n</tool_response>\n<tool_response>\n0\n</tool_response>\n<tool_response>\n1\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think></think>"
+    },
+    {
+      "name": "missing",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "Plan",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 0
+                }
+              },
+              "id": "a"
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "0"
+        },
+        {
+          "role": "tool",
+          "content": "1",
+          "tool_call_id": "a"
+        }
+      ],
+      "kwargs": {},
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Compare<|role_end|><role>ASSISTANT</role>\n<think>Plan</think><tool_call>get\n<arg_key>n</arg_key>\n<arg_value>0</arg_value>\n</tool_call>\n<tool_call>get\n<arg_key>n</arg_key>\n<arg_value>1</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n0\n</tool_response>\n<tool_response>\n1\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "duplicate",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "Plan",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 0
+                }
+              },
+              "id": "a"
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 1
+                }
+              },
+              "id": "a"
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "0",
+          "tool_call_id": "b"
+        },
+        {
+          "role": "tool",
+          "content": "1",
+          "tool_call_id": "a"
+        }
+      ],
+      "kwargs": {},
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Compare<|role_end|><role>ASSISTANT</role>\n<think>Plan</think><tool_call>get\n<arg_key>n</arg_key>\n<arg_value>0</arg_value>\n</tool_call>\n<tool_call>get\n<arg_key>n</arg_key>\n<arg_value>1</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n0\n</tool_response>\n<tool_response>\n1\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "duplicate_result",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "Plan",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 0
+                }
+              },
+              "id": "a"
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 1
+                }
+              },
+              "id": "b"
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "0",
+          "tool_call_id": "b"
+        },
+        {
+          "role": "tool",
+          "content": "1",
+          "tool_call_id": "b"
+        }
+      ],
+      "kwargs": {},
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Compare<|role_end|><role>ASSISTANT</role>\n<think>Plan</think><tool_call>get\n<arg_key>n</arg_key>\n<arg_value>0</arg_value>\n</tool_call>\n<tool_call>get\n<arg_key>n</arg_key>\n<arg_value>1</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n0\n</tool_response>\n<tool_response>\n1\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "image",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "Plan",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 0
+                }
+              },
+              "id": "a"
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 1
+                }
+              },
+              "id": "b"
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": [
+            {
+              "type": "image"
+            },
+            {
+              "type": "text",
+              "text": "0"
+            }
+          ],
+          "tool_call_id": "b"
+        },
+        {
+          "role": "tool",
+          "content": "1",
+          "tool_call_id": "a"
+        }
+      ],
+      "kwargs": {},
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Compare<|role_end|><role>ASSISTANT</role>\n<think>Plan</think><tool_call>get\n<arg_key>n</arg_key>\n<arg_value>0</arg_value>\n</tool_call>\n<tool_call>get\n<arg_key>n</arg_key>\n<arg_value>1</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n<|vision_start|><|image_pad|><|vision_end|>0\n</tool_response>\n<tool_response>\n1\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    },
+    {
+      "name": "video",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Compare"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "Plan",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 0
+                }
+              },
+              "id": "a"
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "get",
+                "arguments": {
+                  "n": 1
+                }
+              },
+              "id": "b"
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": [
+            {
+              "type": "video"
+            },
+            {
+              "type": "text",
+              "text": "0"
+            }
+          ],
+          "tool_call_id": "b"
+        },
+        {
+          "role": "tool",
+          "content": "1",
+          "tool_call_id": "a"
+        }
+      ],
+      "kwargs": {},
+      "tools": [],
+      "prompt": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Compare<|role_end|><role>ASSISTANT</role>\n<think>Plan</think><tool_call>get\n<arg_key>n</arg_key>\n<arg_value>0</arg_value>\n</tool_call>\n<tool_call>get\n<arg_key>n</arg_key>\n<arg_value>1</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n<|video_start|><|video_pad|><|video_end|>0\n</tool_response>\n<tool_response>\n1\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+    }
+  ]
+}

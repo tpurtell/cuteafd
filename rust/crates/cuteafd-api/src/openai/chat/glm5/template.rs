@@ -30,7 +30,17 @@ impl ChatTemplate {
         env.set_lstrip_blocks(true);
         env.set_keep_trailing_newline(false);
         env.set_auto_escape_callback(|_| AutoEscape::None);
-        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.set_unknown_method_callback(|state, value, method, args| {
+            // Ling-3.3 matches parallel responses by ID. pycompat implements
+            // list.count but lacks the corresponding one-argument list.index.
+            if method == "index" && value.kind() == minijinja::ValueKind::Seq {
+                let (needle,): (&Value,) = minijinja::value::from_args(args)?;
+                return value.try_iter()?.position(|item| &item == needle)
+                    .map(Value::from)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidOperation, "value is not in list"));
+            }
+            minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
+        });
         env.add_filter("tojson", tojson);
         env.add_filter("dictsort", dictsort);
         env.add_function("raise_exception", |message: String| -> Result<Value, Error> {

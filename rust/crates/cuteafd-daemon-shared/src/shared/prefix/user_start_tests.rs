@@ -1,10 +1,10 @@
 //! Where the first user message starts in what the checkpoints' own chat templates render from
 //! real API requests (#1298). Needs the tokenizers and templates only, no weights.
-use super::{header_ids, CHATML_USER, GLM_USER, HY4_USER};
+use super::{header_ids, CHATML_USER, GLM_USER, HY4_USER, LING_USER};
 use anyhow::{ensure, Context, Result};
 use axum::{body::Body, http::Request};
 use cuteafd_api::gateway::ModelMap;
-use cuteafd_api::openai::{self, chat::{glm5, hy4_flash, qwen4}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
+use cuteafd_api::openai::{self, chat::{glm5, hy4_flash, ling3, qwen4}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
 use cuteafd_engine::prefix::first_header;
 use cuteafd_loader_io::LoadedTokenizer;
 use serde_json::{json, Value};
@@ -35,7 +35,7 @@ async fn token_ids(profile: &ModelProfile, tokenizer: &LoadedTokenizer, mut body
 #[tokio::test]
 async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()> {
     let Some(home) = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME") else { return Ok(()) };
-    for (repo, header) in [("tencent--Hy4-flash", HY4_USER), ("tencent--Hy4.1-flash", HY4_USER),
+    for (repo, header) in [("inclusionAI--Ling-3.3-flash", LING_USER), ("tencent--Hy4-flash", HY4_USER), ("tencent--Hy4.1-flash", HY4_USER),
         ("Qwen--Qwen3.5-9B", CHATML_USER), ("Qwen--Qwen3.6-27B-FP8", CHATML_USER), ("Qwen--Qwen3.8-27B-FP8", CHATML_USER),
         ("zai-org--GLM-5.3-Flash", GLM_USER), ("zai-org--GLM-5.3", GLM_USER),
         ("XiaomiMiMo--MiMo-V2.6-Flash-MOPD", CHATML_USER),
@@ -44,6 +44,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         let snapshot = std::fs::read_dir(&snapshots).with_context(|| format!("{}", snapshots.display()))?
             .next().context("no snapshot")??.path();
         let encoding = match header {
+            LING_USER => ModelEncoding::Ling3(Arc::new(ling3::LingEncoding::from_snapshot(&snapshot)?)),
             HY4_USER => ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(&snapshot)?)),
             GLM_USER => ModelEncoding::Glm(Arc::new(glm5::GlmEncoding::from_snapshot(&snapshot)?)),
             _ => ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(&snapshot)?)),
