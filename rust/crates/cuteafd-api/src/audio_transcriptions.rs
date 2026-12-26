@@ -36,6 +36,9 @@ const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
 pub enum TranscriptionResponseFormat {
     Json,
     VerboseJson,
+    VerboseJsonSegments,
+    Srt,
+    Vtt,
     Text,
 }
 
@@ -75,9 +78,18 @@ pub struct TranscriptionRequest {
     pub response_format: TranscriptionResponseFormat,
 }
 
+/// A nonempty inference chunk with times in seconds on the input audio timeline.
+#[derive(Debug, Clone)]
+pub struct TranscriptionSegment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
 /// Completed transcription output returned by an ASR backend.
 #[derive(Debug, Clone)]
 pub struct TranscriptionOutput {
+    pub segments: Vec<TranscriptionSegment>,
     pub text: String,
     pub language: Option<String>,
     pub duration_seconds: f64,
@@ -389,6 +401,7 @@ pub fn parse_transcription_request(
     let mut prompt: Option<String> = None;
     let mut temperature: f32 = 0.0;
     let mut stream = false;
+    let mut segments = false;
     let mut response_format = TranscriptionResponseFormat::Json;
 
     for part in parts {
@@ -462,23 +475,22 @@ pub fn parse_transcription_request(
                     "" | "json" => response_format = TranscriptionResponseFormat::Json,
                     "text" => response_format = TranscriptionResponseFormat::Text,
                     "verbose_json" => response_format = TranscriptionResponseFormat::VerboseJson,
-                    "srt" | "vtt" => {
-                        return Err(GatewayError::invalid(format!(
-                            "response_format '{}' requires timestamps, which are not supported yet (planned for PR 4)",
-                            s.trim()
-                        )));
-                    }
+                    "srt" => response_format = TranscriptionResponseFormat::Srt,
+                    "vtt" => response_format = TranscriptionResponseFormat::Vtt,
                     other => {
                         return Err(GatewayError::invalid(format!(
-                            "unsupported response_format {other:?}; expected 'json', 'verbose_json' or 'text'"
+                            "unsupported response_format {other:?}; expected 'json', 'verbose_json', 'srt', 'vtt' or 'text'"
                         )));
                     }
                 }
             }
             "timestamp_granularities[]" | "timestamp_granularities" => {
-                return Err(GatewayError::invalid(
-                    "timestamp_granularities[] is not supported yet (planned for forced-aligner PR 4)",
-                ));
+                if part.body.trim_ascii() != b"segment" {
+                    return Err(GatewayError::invalid(
+                        "only timestamp_granularities[]=segment is supported (inference chunks)",
+                    ));
+                }
+                segments = true;
             }
             "stream" => {
                 let s = String::from_utf8(part.body)
@@ -502,7 +514,14 @@ pub fn parse_transcription_request(
         file_bytes.ok_or_else(|| GatewayError::invalid("missing required 'file' field"))?;
     let format = detect_audio_format(&audio_bytes, filename.as_deref(), file_ct.as_deref())?;
 
-    if stream && response_format == TranscriptionResponseFormat::Text {
+    if segments {
+        if response_format != TranscriptionResponseFormat::VerboseJson {
+            return Err(GatewayError::invalid("timestamp_granularities[] requires verbose_json"));
+        }
+        response_format = TranscriptionResponseFormat::VerboseJsonSegments;
+    }
+    if stream && matches!(response_format, TranscriptionResponseFormat::Text
+        | TranscriptionResponseFormat::Srt | TranscriptionResponseFormat::Vtt) {
         return Err(GatewayError::invalid("stream=true requires json or verbose_json"));
     }
     Ok(TranscriptionRequest {
@@ -672,10 +691,15 @@ pub fn realtime_audio_to_wav(audio: &[u8], format: &str) -> Result<Vec<u8>, Gate
 
 fn transcript_json(format: TranscriptionResponseFormat, out: &TranscriptionOutput) -> serde_json::Value {
     let mut body = json!({ "text": out.text });
-    if format == TranscriptionResponseFormat::VerboseJson {
+    if matches!(format, TranscriptionResponseFormat::VerboseJson | TranscriptionResponseFormat::VerboseJsonSegments) {
         body["task"] = json!("transcribe");
         body["language"] = json!(out.language);
         body["duration"] = json!(out.duration_seconds);
+        if format == TranscriptionResponseFormat::VerboseJsonSegments {
+            body["segments"] = serde_json::Value::Array(out.segments.iter().enumerate().map(|(id, s)| {
+                json!({"id": id, "start": s.start, "end": s.end, "text": s.text})
+            }).collect());
+        }
     }
     if out.truncated {
         body["truncated"] = json!(true);
@@ -795,6 +819,36 @@ pub(crate) fn stream_transcription(
     Sse::new(frames).keep_alive(KeepAlive::default()).into_response()
 }
 
+fn subtitles(segments: &[TranscriptionSegment], vtt: bool) -> Response {
+    let timestamp = |seconds: f64| {
+        let ms = (seconds * 1000.0).round() as u64;
+        format!("{:02}:{:02}:{:02}{}{:03}", ms / 3_600_000, ms / 60_000 % 60,
+            ms / 1000 % 60, if vtt { '.' } else { ',' }, ms % 1000)
+    };
+    let (content_type, prefix) = if vtt {
+        ("text/vtt; charset=utf-8", "WEBVTT\n\n")
+    } else {
+        ("application/x-subrip; charset=utf-8", "")
+    };
+    let mut body = prefix.to_owned();
+    let mut index = 0;
+    for segment in segments {
+        // Keep model text from opening new cues or injecting subtitle markup.
+        let text = segment.text.replace(['\r', '\n', '\0'], " ");
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !vtt {
+            index += 1;
+            body.push_str(&format!("{index}\n"));
+        }
+        let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        body.push_str(&format!("{} --> {}\n{text}\n\n", timestamp(segment.start), timestamp(segment.end)));
+    }
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
 /// Execute a buffered ASR request.
 pub async fn execute_transcription(
     canonical_model_id: &str,
@@ -806,7 +860,11 @@ pub async fn execute_transcription(
     match run_transcription(canonical_model_id.to_owned(), backend, req, usage).await {
         Ok(out) => {
             let mut response = match format {
-                TranscriptionResponseFormat::Json | TranscriptionResponseFormat::VerboseJson => {
+                TranscriptionResponseFormat::Srt | TranscriptionResponseFormat::Vtt => {
+                    subtitles(&out.segments, format == TranscriptionResponseFormat::Vtt)
+                }
+                TranscriptionResponseFormat::Json | TranscriptionResponseFormat::VerboseJson
+                | TranscriptionResponseFormat::VerboseJsonSegments => {
                     let body = transcript_json(format, &out);
                     (StatusCode::OK, Json(body)).into_response()
                 }
@@ -849,6 +907,23 @@ pub async fn execute_transcription(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn subtitles_round_shared_boundaries_and_skip_blank_cues() {
+        let cue = |start, end, text: &str| TranscriptionSegment { start, end, text: text.into() };
+        let response = subtitles(&[
+            cue(0.0, 299.9999375, "first"),
+            cue(299.9999375, 599.0, "你好"),
+            cue(599.0, 880.0, " \n"),
+            cue(880.0, 1200.0, "last"),
+        ], false);
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body, concat!(
+            "1\n00:00:00,000 --> 00:05:00,000\nfirst\n\n",
+            "2\n00:05:00,000 --> 00:09:59,000\n你好\n\n",
+            "3\n00:14:40,000 --> 00:20:00,000\nlast\n\n",
+        ));
+    }
 
     fn build_multipart(boundary: &str, fields: &[(&str, Option<&str>, Option<&str>, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -976,7 +1051,7 @@ mod tests {
         assert_eq!(req.prompt.as_deref(), Some("CuteAFD"));
         assert_eq!(req.response_format, TranscriptionResponseFormat::Text);
 
-        // timestamp_granularities[] -> 400
+        // Word alignment is unavailable.
         let ts_body = build_multipart(
             boundary,
             &[
@@ -990,10 +1065,10 @@ mod tests {
             ErrorKind::InvalidRequest
         );
 
-        // srt / vtt / invalid stream -> 400
+        // Segments require verbose_json.
         for (field, val) in [
-            ("response_format", b"srt".as_slice()),
-            ("response_format", b"vtt".as_slice()),
+            ("timestamp_granularities", b"segment".as_slice()),
+            ("response_format", b"unknown".as_slice()),
             ("stream", b"maybe".as_slice()),
         ] {
             let b = build_multipart(

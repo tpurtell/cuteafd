@@ -2064,6 +2064,7 @@ mod tests {
                     )
                     .map_err(|e| GatewayError::invalid(e.to_string()))?;
                     Ok(TranscriptionOutput {
+                        segments: Vec::new(),
                         text: format!("ok:{}", pcm.len()),
                         language: req.language,
                         duration_seconds: pcm.len() as f64 / 16_000.0,

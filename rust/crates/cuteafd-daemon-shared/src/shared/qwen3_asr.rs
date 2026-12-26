@@ -28,8 +28,8 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::{
     audio_transcriptions::{
-        TranscriptionBackend, TranscriptionOutput, TranscriptionRequest, MAX_INFLIGHT_ASR_REQUESTS,
-        MAX_PROMPT_BYTES,
+        TranscriptionBackend, TranscriptionOutput, TranscriptionRequest, TranscriptionSegment,
+        MAX_INFLIGHT_ASR_REQUESTS, MAX_PROMPT_BYTES,
     },
     gateway::{ErrorKind, GatewayError},
     openai::health::HealthWitness,
@@ -963,6 +963,7 @@ fn merge_asr_chunks(mut outputs: Vec<TranscriptionOutput>, samples: usize) -> Tr
     out.language = out.language.filter(|l| !l.is_empty());
     for next in outputs {
         out.text.push_str(&next.text);
+        out.segments.extend(next.segments);
         if let Some(lang) = next.language.filter(|l| !l.is_empty()) {
             let langs = out.language.get_or_insert_with(String::new);
             if langs.rsplit(',').next() != Some(lang.as_str()) {
@@ -1251,13 +1252,29 @@ impl AsrUsage {
 // Preserve completed work on a later chunk error, cancellation or dropped RPC
 // future. Only a complete transcript contributes to successful request totals.
 struct PendingTranscript<'a> {
+    samples: usize,
     outputs: Vec<TranscriptionOutput>,
     partial: &'a AsrUsage,
 }
 
 impl PendingTranscript<'_> {
-    fn finish(mut self, samples: usize) -> TranscriptionOutput {
-        merge_asr_chunks(std::mem::take(&mut self.outputs), samples)
+    // Measure the unpadded coordinator input, including silent chunks. Neither
+    // model padding nor a remote worker's reported duration can move a cue.
+    fn push(&mut self, samples: usize, mut out: TranscriptionOutput) {
+        let start = self.samples;
+        self.samples += samples;
+        if !out.text.is_empty() {
+            out.segments.push(TranscriptionSegment {
+                start: start as f64 / f64::from(ASR_SAMPLE_RATE),
+                end: self.samples as f64 / f64::from(ASR_SAMPLE_RATE),
+                text: out.text.clone(),
+            });
+        }
+        self.outputs.push(out);
+    }
+
+    fn finish(mut self) -> TranscriptionOutput {
+        merge_asr_chunks(std::mem::take(&mut self.outputs), self.samples)
     }
 }
 
@@ -3275,6 +3292,7 @@ fn prepare_asr_pcm_utterance(
 
     if near_silent {
         return Ok(PreparedAsrUtterance::Silent(TranscriptionOutput {
+            segments: Vec::new(),
             text: String::new(),
             language: forced_lang,
             duration_seconds,
@@ -3664,6 +3682,7 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
 
         Ok((
             TranscriptionOutput {
+                segments: Vec::new(),
                 text,
                 language: detected_lang,
                 duration_seconds,
@@ -3731,7 +3750,7 @@ fn run_single_transcription(
     let pcm_16k =
         decode_audio_to_16k_mono(&req.audio_bytes, req.format).map_err(AsrRunError::Client)?;
     let prep = prep_start.elapsed();
-    let mut pending = PendingTranscript { outputs: Vec::new(), partial };
+    let mut pending = PendingTranscript { samples: 0, outputs: Vec::new(), partial };
     for (index, chunk) in asr_chunks(&pcm_16k).enumerate() {
         let (out, _timings) = run_single_transcription_pcm_with_prep(
             audio_rt,
@@ -3754,9 +3773,9 @@ fn run_single_transcription(
             if index == 0 { prep } else { Duration::ZERO },
         )?;
         req.stream.publish_chunk(&out.text);
-        pending.outputs.push(out);
+        pending.push(chunk.len(), out);
     }
-    Ok(pending.finish(pcm_16k.len()))
+    Ok(pending.finish())
 }
 
 // ============================================================================
@@ -4624,7 +4643,7 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                         )
                     })??;
 
-            let mut pending = PendingTranscript { outputs: Vec::new(), partial: &counters.partial };
+            let mut pending = PendingTranscript { samples: 0, outputs: Vec::new(), partial: &counters.partial };
             for chunk in asr_chunks(&pcm_16k) {
                 let meta = SidecarAsrRequestMeta {
                     language: req.language.clone(),
@@ -4673,7 +4692,8 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                     }
                 }?;
                 req.stream.publish_chunk(&resp.text);
-                pending.outputs.push(TranscriptionOutput {
+                pending.push(chunk.len(), TranscriptionOutput {
+                    segments: Vec::new(),
                     text: resp.text,
                     language: resp.language,
                     duration_seconds: resp.duration_seconds,
@@ -4685,7 +4705,7 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                     compute_end_ms: resp.compute_end_epoch_ms,
                 });
             }
-            let out = pending.finish(pcm_16k.len());
+            let out = pending.finish();
             counters.completed.record(std::slice::from_ref(&out));
             Ok(out)
         })
@@ -5640,6 +5660,7 @@ mod tests {
                         }
                         cuda_runs.fetch_add(1, Ordering::SeqCst);
                         Ok(TranscriptionOutput {
+                            segments: Vec::new(),
                             text: "should-not-run".into(),
                             language: None,
                             duration_seconds: 0.5,
@@ -5709,6 +5730,7 @@ mod tests {
                             return Err(AsrRunError::Cancelled(CancelPhase::Queued));
                         }
                         Ok(TranscriptionOutput {
+                            segments: Vec::new(),
                             text: "graceful transcript".into(),
                             language: Some("English".into()),
                             duration_seconds: 0.5,
@@ -6712,6 +6734,7 @@ mod tests {
     #[test]
     fn asr_merge_preserves_internal_truncation_and_language_changes() {
         let part = |text: &str, language: &str, time: u64, truncated: bool| TranscriptionOutput {
+            segments: Vec::new(),
             text: text.into(),
             language: Some(language.into()),
             duration_seconds: 1.0,
@@ -6722,12 +6745,29 @@ mod tests {
             compute_start_ms: Some(time),
             compute_end_ms: Some(time + 1),
         };
-        let out = merge_asr_chunks(vec![
+        let partial = AsrUsage::default();
+        let mut gap = PendingTranscript { samples: 0, outputs: Vec::new(), partial: &partial };
+        gap.push(16_000, part("", "", 1, false));
+        gap.push(160, part("short", "English", 2, false));
+        let after_silence = gap.finish();
+        assert_eq!(after_silence.segments.len(), 1);
+        assert_eq!(after_silence.segments[0].start, 1.0);
+        assert_eq!(after_silence.segments[0].end, 1.01);
+
+        let mut pending = PendingTranscript { samples: 0, outputs: Vec::new(), partial: &partial };
+        for (samples, chunk) in [16_001, 15_999, 16_000, 16_000].into_iter().zip([
             part("Hello", "English", 1, false),
             part("!", "English", 3, true),
             part("你好", "Chinese", 5, false),
             part("Bye", "English", 7, false),
-        ], 64_000);
+        ]) {
+            pending.push(samples, chunk);
+        }
+        let out = pending.finish();
+        assert_eq!(out.segments[0].end, 16_001.0 / 16_000.0);
+        assert_eq!(out.segments[1].start, out.segments[0].end);
+        assert_eq!(out.segments[3].end, 4.0);
+        assert_eq!(out.segments.iter().map(|s| s.text.as_str()).collect::<String>(), out.text);
         assert_eq!(out.text, "Hello!你好Bye");
         assert_eq!(out.language.as_deref(), Some("English,Chinese,English"));
         assert_eq!(out.duration_seconds, 4.0);
@@ -6741,6 +6781,7 @@ mod tests {
     fn pending_transcript_accounts_only_unfinished_work_and_omits_empty_languages() {
         let partial = AsrUsage::default();
         let chunk = TranscriptionOutput {
+            segments: Vec::new(),
             text: "part".into(),
             language: Some(String::new()),
             duration_seconds: 1.5,
@@ -6752,10 +6793,11 @@ mod tests {
             compute_end_ms: None,
         };
         let pending = || PendingTranscript {
+            samples: 48_000,
             outputs: vec![chunk.clone(), chunk.clone()],
             partial: &partial,
         };
-        let complete = pending().finish(48_000);
+        let complete = pending().finish();
         assert_eq!(complete.language, None);
         assert_eq!(complete.text, "partpart");
         assert_eq!(partial.requests.load(Ordering::Relaxed), 0);
@@ -6853,6 +6895,13 @@ mod tests {
         let first = chunks.try_recv().unwrap();
         let last = chunks.try_recv().unwrap();
         assert_eq!(format!("{first}{last}"), long.text);
+        assert_eq!(long.segments.len(), 2);
+        assert_eq!(long.segments[0].text, first);
+        assert_eq!(long.segments[1].text, last);
+        assert_eq!(long.segments[0].start, 0.0);
+        assert_eq!(long.segments[0].end, (frames - tail) as f64 / 16_000.0);
+        assert_eq!(long.segments[1].start, long.segments[0].end);
+        assert_eq!(long.segments[1].end, long.duration_seconds);
         assert!(chunks.try_recv().is_err());
         assert_eq!(long.duration_seconds, frames as f64 / 16_000.0);
         assert_eq!((long.prompt_tokens, long.output_tokens), (80, 10));
