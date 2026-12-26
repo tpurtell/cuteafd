@@ -2008,7 +2008,7 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
   - **Qwen4 MoE:** FITQ 2.0 checkpoints on 1 or 2 RTX cards, with or without 1, 2, 4 or 8 Sparks (dense core and routed
     experts, paired and slot packages, `DECODE_ROWS=64`). The experts of one launch all decode alike, on the cards and on
     the Sparks (`#1377`). Experts with `fq5` or `fq5p5` codes run at 16 bits beside an INT8 core. The plan refuses a
-    build that lacks some of the Sparks' programs and names the first missing one. A server build without the Sparks'
+    build that lacks some of the Sparks' programs and names them. A server build without the Sparks'
     programs can't check them; each Spark then checks its own at the start and refuses. `EXL3_DECODE=core:int8,rtx:exact`
     runs such a build. INT8 decode on Qwen4's Sparks has not been measured yet.
   - **Muse-Glimmer:** dense-only FITQ2-K6 checkpoints (`#1085`, `#1148`). `EXL3_DECODE=auto` defaults to dense-core
