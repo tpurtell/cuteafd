@@ -74,6 +74,7 @@ fn check_push(source: &Fitq2SparkSource, programs: RoutedPrograms) -> Result<()>
             programs == cuteafd_loader_glm54::families::glm54::routed::PROGRAMS,
             "GLM-5.4 Spark push requires INT8 prefill and decode"
         ),
+        "ling33" if source.qwen4_catalog.is_none() => {}
         family => anyhow::bail!("unsupported FITQ Spark push catalog for {family}"),
     }
     Ok(())

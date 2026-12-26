@@ -114,10 +114,11 @@ pub struct Launch {
 pub struct CardExperts {
     /// `arenas[gpu][n - 1]` holds the first `n` routed layers in rising order.
     pub arenas: Vec<Vec<WeightArenaLayout>>,
-    /// Workspace `[scratch, output]` allocated on each card once it holds at least one routed layer.
-    pub workspace: [u64; 2],
-    /// Individual scratch allocations on one card.
-    pub scratch: Vec<u64>,
+    /// `workspace[n - 1]` is `[scratch, output]` allocated on each card when holding the first `n` layers:
+    /// `1..=60` layers bind only `Unclamped` (`L4..63`), while `61..=68` bind both `Unclamped` and `Clamp10` (`L64..71`).
+    pub workspace: Vec<[u64; 2]>,
+    /// `scratch[n - 1]` is the list of individual scratch allocations on one card for `n` onboarded layers.
+    pub scratch: Vec<Vec<u64>>,
 }
 
 /// What one Spark rank allocates for its offboarded routed layers.
@@ -285,12 +286,31 @@ impl Launch {
                 .collect::<Result<Vec<_>>>()?;
             arenas.push(card_arenas);
         }
-        let [scratch, output] = self.bank.card_workspace()?;
+        // Compute per-class-set workspace once (at most 2 subsets: `[Unclamped]` for `held <= 60`,
+        // `[Unclamped, Clamp10]` for `held >= 61`) and map each `held in 1..=order.len()` to its exact bound packages.
+        let mut by_classes = std::collections::BTreeMap::<Vec<routed::ActivationClass>, ([u64; 2], Vec<u64>)>::new();
+        let mut workspace = Vec::with_capacity(order.len());
+        let mut scratch = Vec::with_capacity(order.len());
+        for held in 1..=order.len() {
+            let classes = routed::classes_for_layers(&self.catalog.cfg, &order[..held]);
+            let entry = match by_classes.get(&classes) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let [ws_scratch, ws_output] = self.bank.card_workspace_for(&classes)?;
+                    let reqs = self.bank.card_scratch_for(&classes)?;
+                    let built = ([ws_scratch as u64, ws_output as u64], reqs);
+                    by_classes.insert(classes, built.clone());
+                    built
+                }
+            };
+            workspace.push(entry.0);
+            scratch.push(entry.1);
+        }
         Ok((
             CardExperts {
                 arenas,
-                workspace: [scratch as u64, output as u64],
-                scratch: self.bank.card_scratch()?,
+                workspace,
+                scratch,
             },
             mount_bytes,
         ))
@@ -321,33 +341,42 @@ impl Launch {
         let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(sparks)?;
         let runtime =
             cuteafd_core::memory_layout::spark_runtime_reserve_bytes(0).context("Spark runtime reserve")?;
-        let ranks = (0..sparks)
-            .map(|rank| {
-                Ok((
-                    self.bank.spark_layers(&self.view, rank, &order)?,
-                    self.bank
-                        .spark_workspace(rank, &executions)?
-                        .total()
-                        .context("Spark workspace overflow")?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let staged_by_rank: Vec<_> = (0..sparks)
+            .map(|rank| self.bank.spark_layers(&self.view, rank, &order))
+            .collect::<Result<_>>()?;
+        let mut ws_cache =
+            std::collections::BTreeMap::<(usize, Vec<routed::ActivationClass>), u64>::new();
 
         (0..=order.len())
             .map(|held| {
                 if held == order.len() {
                     return Ok(vec![SparkCharge::default(); sparks]);
                 }
+                let spark_layers = &order[held..];
+                let spark_classes = routed::classes_for_layers(&self.catalog.cfg, spark_layers);
                 let working = SparkWorkingSet {
                     rtx_layers: sorted(&order[..held]),
-                    spark_layers: sorted(&order[held..]),
+                    spark_layers: sorted(spark_layers),
                     spark_ranks: sparks,
                     prefill_lanes: 1,
                 };
-                ranks
+                staged_by_rank
                     .iter()
                     .enumerate()
-                    .map(|(rank, (staged, workspace))| {
+                    .map(|(rank, staged)| {
+                        let key = (rank, spark_classes.clone());
+                        let workspace = match ws_cache.get(&key) {
+                            Some(&bytes) => bytes,
+                            None => {
+                                let bytes = self
+                                    .bank
+                                    .spark_workspace_for(rank, &executions, &spark_classes)?
+                                    .total()
+                                    .context("Spark workspace overflow")?;
+                                ws_cache.insert(key, bytes);
+                                bytes
+                            }
+                        };
                         let io = working.rank_endpoints_io(rank, routed::GEOMETRY, &[endpoint], rings)?;
                         let owners = [
                             io.intake,
@@ -355,7 +384,7 @@ impl Launch {
                             io.row_indices,
                             io.mapped_rings,
                             io.endpoint_staging,
-                            *workspace,
+                            workspace,
                         ]
                         .into_iter()
                         .try_fold(0u64, u64::checked_add)

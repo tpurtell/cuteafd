@@ -1281,8 +1281,84 @@ impl<'a> Exl3Workspace<'a> {
     /// [`Exl3WorkspaceLayout::from_packages_with_align`]: cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_packages_with_align
     pub fn plan_banks(banks: &[serde_json::Value], format: Exl3InputFormat, epilogue: Exl3Epilogue) -> Result<usize> {
         let packages: Vec<&[serde_json::Value]> = banks.iter().map(std::slice::from_ref).collect();
-        Ok(usize::try_from(cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_packages_with_align(
-            &packages, format == Exl3InputFormat::Fp8K32, epilogue, Exl3WorkspaceAlign::Standard)?.bytes()?)?)
+        Self::plan_packages(&packages, format, epilogue)
+    }
+
+    /// Total allocation payload across several expert packages sharing one lane arena: every shared
+    /// scratch buffer once at the widest package's bytes, plus the private storage of every package.
+    pub fn plan_packages(
+        packages: &[&[serde_json::Value]],
+        format: Exl3InputFormat,
+        epilogue: Exl3Epilogue,
+    ) -> Result<usize> {
+        Self::plan_packages_with_align(packages, format, epilogue, Exl3WorkspaceAlign::Standard)
+    }
+
+    pub fn plan_packages_with_align(
+        packages: &[&[serde_json::Value]],
+        format: Exl3InputFormat,
+        epilogue: Exl3Epilogue,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<usize> {
+        Ok(usize::try_from(
+            cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_packages_with_align(
+                packages,
+                format == Exl3InputFormat::Fp8K32,
+                epilogue,
+                align,
+            )?
+            .bytes()?,
+        )?)
+    }
+
+    /// Allocate the shared scratch backing (`shared.*`) for several expert packages sharing one lane.
+    pub fn with_packages(
+        library: &'a NativeLibrary,
+        packages: &[&[serde_json::Value]],
+        format: Exl3InputFormat,
+        epilogue: Exl3Epilogue,
+    ) -> Result<Rc<Self>> {
+        Self::with_packages_aligned(library, packages, format, epilogue, Exl3WorkspaceAlign::Standard)
+    }
+
+    pub fn with_packages_aligned(
+        library: &'a NativeLibrary,
+        packages: &[&[serde_json::Value]],
+        format: Exl3InputFormat,
+        epilogue: Exl3Epilogue,
+        align: Exl3WorkspaceAlign,
+    ) -> Result<Rc<Self>> {
+        let physical = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_packages_with_align(
+            packages,
+            format == Exl3InputFormat::Fp8K32,
+            epilogue,
+            align,
+        )?;
+        let mut allocations = BTreeMap::new();
+        let mut dtypes = BTreeMap::new();
+        for (name, bytes, dtype) in physical.shared_owners() {
+            let bytes = usize::try_from(bytes)?;
+            let tag = Tag::workspace("experts/exl3-shared-scratch");
+            let alloc = if align.align_buffer(name) {
+                DeviceAllocation::aligned_64k(library, bytes, tag)?
+            } else {
+                DeviceAllocation::new(library, bytes, tag)?
+            };
+            allocations.insert(name.to_owned(), alloc);
+            dtypes.insert(name.to_owned(), dtype.to_owned());
+        }
+        Ok(Rc::new(Self {
+            backing: WorkspaceBacking::Separate(allocations),
+            dtypes,
+            align,
+            serial: None,
+            output: None,
+        }))
+    }
+
+    /// Load manifests from each export directory in `directories`.
+    pub(crate) fn load_manifests(directories: &[PathBuf]) -> Result<Vec<serde_json::Value>> {
+        Self::manifests(directories)
     }
 
     pub fn new(library: &'a NativeLibrary, directories: &[PathBuf],
@@ -2295,7 +2371,37 @@ impl<'a> Exl3Execution<'a> {
     ) -> Result<Self> {
         ensure!(!modules.owner.meta.row_addresses, "EXL3 segment programs bind through with_segment_arena");
         // SAFETY: forwarded caller contract.
-        unsafe { Self::bind(library, weights, None, Rc::new(modules), epilogue, Scratch::Owned(shared)) }
+        unsafe { Self::bind(library, weights, None, None, Rc::new(modules), epilogue, Scratch::Owned(shared)) }
+    }
+
+    /// Bind one package's modules over `members` (ascending indices into `weights`) validated
+    /// against `geometry` (the entry's own activation geometry from [`cuteafd_core::ExpertPackage`],
+    /// never the process-global selection).
+    ///
+    /// # Safety
+    /// As `with_modules`; every package sharing the workspace serializes.
+    pub unsafe fn with_modules_for_layers(
+        library: &'a NativeLibrary,
+        weights: Rc<Vec<Exl3Weights<'a>>>,
+        members: Vec<usize>,
+        geometry: cuteafd_core::ExpertGeometry,
+        modules: Exl3Modules<'a>,
+        epilogue: Exl3Epilogue,
+        shared: Option<Rc<Exl3Workspace<'a>>>,
+    ) -> Result<Self> {
+        ensure!(!modules.owner.meta.row_addresses, "EXL3 segment programs bind through with_segment_arena");
+        // SAFETY: forwarded caller contract.
+        unsafe {
+            Self::bind(
+                library,
+                weights,
+                Some(members),
+                Some(geometry),
+                Rc::new(modules),
+                epilogue,
+                Scratch::Owned(shared),
+            )
+        }
     }
 
     /// One sealed class bank over `members` (ascending indices into
@@ -2310,7 +2416,7 @@ impl<'a> Exl3Execution<'a> {
         ensure!(!modules.owner.meta.row_addresses, "EXL3 class banks bind fixed decode exports only");
         ensure!(modules.owner.sealed.is_some(), "EXL3 class banks bind authenticated exports only");
         // SAFETY: forwarded caller contract.
-        unsafe { Self::bind(library, weights, Some(members), modules, Exl3Epilogue::Sum,
+        unsafe { Self::bind(library, weights, Some(members), None, modules, Exl3Epilogue::Sum,
             Scratch::Owned(Some(shared))) }
     }
 
@@ -2332,7 +2438,7 @@ impl<'a> Exl3Execution<'a> {
             .map(|(name, offset, bytes)| Ok((name.to_owned(), (usize::try_from(offset)?, usize::try_from(bytes)?))))
             .collect::<Result<BTreeMap<_, _>>>()?;
         // SAFETY: forwarded caller contract; the arena outlives every binding.
-        unsafe { Self::bind(library, weights, None, Rc::new(modules), Exl3Epilogue::Sum,
+        unsafe { Self::bind(library, weights, None, None, Rc::new(modules), Exl3Epilogue::Sum,
             Scratch::Segment { arena: SegmentArena::Owned(arena), regions, rows }) }
     }
 
@@ -2355,14 +2461,16 @@ impl<'a> Exl3Execution<'a> {
             .map(|(name, offset, bytes)| Ok((name.to_owned(), (usize::try_from(offset)?, usize::try_from(bytes)?))))
             .collect::<Result<BTreeMap<_, _>>>()?;
         // SAFETY: forwarded caller contract; the shared slab outlives every binding.
-        unsafe { Self::bind(library, weights, None, Rc::new(modules), Exl3Epilogue::Sum,
+        unsafe { Self::bind(library, weights, None, None, Rc::new(modules), Exl3Epilogue::Sum,
             Scratch::Segment { arena: SegmentArena::Shared(arena), regions, rows }) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn bind(
         library: &'a NativeLibrary,
         weights: Rc<Vec<Exl3Weights<'a>>>,
         bank: Option<Vec<usize>>,
+        explicit_geometry: Option<cuteafd_core::ExpertGeometry>,
         modules: Rc<Exl3Modules<'a>>,
         epilogue: Exl3Epilogue,
         scratch: Scratch<'a>,
@@ -2408,7 +2516,9 @@ impl<'a> Exl3Execution<'a> {
             }
             None => (0..weights.len()).collect(),
         };
-        let geometry = modules.owner.sealed.as_ref().map_or_else(cuteafd_core::expert_geometry, |sealed| sealed.0);
+        let geometry = explicit_geometry.unwrap_or_else(|| {
+            modules.owner.sealed.as_ref().map_or_else(cuteafd_core::expert_geometry, |sealed| sealed.0)
+        });
         let bound = || members.iter().map(|&index| &weights[index]);
         let lead = &weights[members[0]];
         for weight in bound() {

@@ -325,6 +325,22 @@ impl<'a> Weights<'a> {
                 }
                 let first = weights.first().context("EXL3 worker has no resident weights")?;
                 let plan = &first.layout;
+                if let Some(packages) = modules.fitq2_packages() {
+                    let packages = packages.to_vec();
+                    let execution = Exl3Worker::with_packages_and_extent(
+                        library,
+                        weights.clone(),
+                        &packages,
+                        config.capacity,
+                        remaining,
+                        config.exl3_exports(plan.codebook)?,
+                        epilogue,
+                        modules.take_fitq2_modules()?,
+                        Exl3Worker::input_format(config.model_admission.as_ref())?,
+                        Some(extent),
+                    )?;
+                    return Ok(Execution::Exl3(execution));
+                }
                 let directory = modules.exl3_directory(config, plan);
                 let execution = Exl3Worker::with_modules_and_extent(
                     library,
@@ -1004,23 +1020,31 @@ pub(super) fn exl3_execution_workspace(catalog: &OfficialV41Catalog, config: &Na
 }
 
 pub(super) fn fitq2_workspace(
-    source: &super::Fitq2SparkSource,
+    _source: &super::Fitq2SparkSource,
     config: &NativeExpertServiceConfig,
     prepared: &super::modules::Fitq2PreparedRank,
 ) -> Result<usize> {
     let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
-    let ws = spark_execution_workspace(config, |capacity, _, staging_rows, extent| {
-        let device = Exl3Worker::plan_for_extent(
-            &prepared.directory,
+    let selected_layers: Vec<usize> = prepared.staged_layers.iter().map(|(layer, _)| *layer).collect();
+    cuteafd_core::ExpertPackage::check_cover(&prepared.packages, &selected_layers)?;
+    let active: Vec<&cuteafd_core::ExpertPackage> = prepared
+        .packages
+        .iter()
+        .filter(|entry| selected_layers.iter().any(|l| entry.layers.contains(l)))
+        .collect();
+    let lead_geometry = prepared.packages[0].geometry;
+    let ws = spark_execution_workspace(config, |capacity, _, staging_rows, _| {
+        let device = Exl3Worker::plan_for_packages_with_geometry(
+            &active,
+            lead_geometry,
             capacity,
             prepared.exports,
             Exl3Epilogue::Sum,
             input_format,
-            Some(extent),
         )
         .context("FITQ 2.0 Spark worker requires matching SM121 Option-C AOT artifacts; set --exl3-aot-dir for a custom export")?;
         let staging = (staging_rows as usize)
-            .checked_mul(source.geometry.topk as usize * 8)
+            .checked_mul(lead_geometry.topk as usize * 8)
             .context("FITQ 2.0 Spark route staging overflow")?;
         Ok((device, 0, staging))
     })?;
@@ -1039,7 +1063,7 @@ pub(super) fn load_fitq2<'a>(
     }
     let workspace = fitq2_workspace(source, config, &prepared)?;
     let super::modules::Fitq2PreparedRank {
-        directory,
+        packages,
         exports: _,
         staged_layers,
         rank_plan,
@@ -1056,6 +1080,11 @@ pub(super) fn load_fitq2<'a>(
         config.device_budget
     );
     let peak = spark_admission_budget(config, resident, 0, 0, transient, workspace)?;
+    let package_summary = packages
+        .iter()
+        .map(|entry| entry.package.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     tracing::info!(
         rank = config.rank,
         world = config.world,
@@ -1067,7 +1096,7 @@ pub(super) fn load_fitq2<'a>(
         load_peak_bytes = peak.load_peak,
         serve_peak_bytes = peak.serve_peak,
         device_budget_bytes = config.device_budget,
-        package = %directory.display(),
+        package = %package_summary,
         "FITQ 2.0 Spark residency plan"
     );
     ensure!(

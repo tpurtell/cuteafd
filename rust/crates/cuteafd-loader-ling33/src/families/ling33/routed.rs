@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{
-    expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, FfnActivation, SparkExecutions,
+    expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, ExpertPackage, FfnActivation,
+    SparkExecutions,
 };
 use cuteafd_loader_io::formats::{
     exl3_storage::Exl3Codebook,
@@ -37,7 +38,7 @@ use cuteafd_loader_placement::serving_capacity::{
 use cuteafd_loader_plan::plan::{
     fitq_bank::{
         load_installed_manifests, offline_capacity_manifest, package_root_beside,
-        pkg_root_has_spark_layouts, spark_program_workspace_bound, OfflineRecipe, RoutedLayout,
+        pkg_root_has_spark_layouts, spark_packages_workspace_bound, OfflineRecipe, RoutedLayout,
         TileOrder,
     },
     spark_executions::admit_family,
@@ -100,6 +101,15 @@ impl ActivationClass {
 /// Routed FFN activation of `layer`, or `None` for dense layers `0..4`.
 pub fn activation(cfg: &Ling33Config, layer: usize) -> Option<FfnActivation> {
     cfg.activation(layer, false)
+}
+
+/// Distinct activation classes needed by `layers` (in [`ActivationClass::ALL`] order).
+/// A rank binds only the packages that actually cover at least one of its layers.
+pub fn classes_for_layers(cfg: &Ling33Config, layers: &[usize]) -> Vec<ActivationClass> {
+    ActivationClass::ALL
+        .into_iter()
+        .filter(|&class| layers.iter().any(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class)))
+        .collect()
 }
 
 /// `(ep_groups, routed_tp)` for `sparks` Spark ranks.
@@ -301,49 +311,95 @@ impl RoutedBank {
         self.package(class).join(spark_layout(self.sparks, rank))
     }
 
-    /// What one Spark rank's executions allocate: exact from installed layouts, else from the exporter recipe.
-    pub fn spark_workspace(&self, rank: usize, executions: &SparkExecutions) -> Result<SparkWorkspaceBytes> {
-        let (ep_groups, _, routed_tp, _) = spark_rank_partition(self.sparks, rank)?;
-        let mut widest: Option<SparkWorkspaceBytes> = None;
-        for class in ActivationClass::ALL {
-            let geom = class.geometry();
-            let bound = spark_program_workspace_bound(geom, executions, self.programs, |capacities| {
-                if self.sparks_installed {
-                    return load_installed_manifests(&self.spark_dir(class, rank), capacities, self.programs);
-                }
-                let rank_layout = layout(class, self.routed, ep_groups, routed_tp, true);
-                Ok(capacities
-                    .iter()
-                    .map(|&capacity| {
-                        offline_capacity_manifest(
-                            geom,
-                            OfflineRecipe::Slots { spark: true },
-                            rank_layout.width,
-                            rank_layout.experts,
-                            capacity,
-                            self.programs.slot_kernel(capacity) == SlotKernel::A8Prefill,
-                        )
-                    })
-                    .collect())
-            })?;
-            widest = Some(match widest {
-                None => bound,
-                Some(prev) => {
-                    if bound.total().unwrap_or(0) > prev.total().unwrap_or(0) {
-                        bound
-                    } else {
-                        prev
-                    }
-                }
-            });
-        }
-        widest.context("no activation class for Spark workspace")
+    /// The deployment's full list of card [`ExpertPackage`] entries (`[Unclamped(4..64), Clamp10(64..72)]`).
+    pub fn card_packages(&self, cfg: &Ling33Config) -> Vec<ExpertPackage> {
+        ActivationClass::ALL
+            .into_iter()
+            .map(|class| ExpertPackage {
+                geometry: class.geometry(),
+                package: self.card_dir(class),
+                layers: cfg
+                    .routed_layers()
+                    .into_iter()
+                    .filter(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class))
+                    .collect(),
+            })
+            .collect()
     }
 
-    /// What one card's expert programs allocate once it holds at least one layer: `[scratch, output]`.
+    /// The deployment's full list of Spark [`ExpertPackage`] entries for `rank` (`[Unclamped(4..64), Clamp10(64..72)]`).
+    pub fn spark_packages(&self, cfg: &Ling33Config, rank: usize) -> Vec<ExpertPackage> {
+        ActivationClass::ALL
+            .into_iter()
+            .map(|class| ExpertPackage {
+                geometry: class.geometry(),
+                package: self.spark_dir(class, rank),
+                layers: cfg
+                    .routed_layers()
+                    .into_iter()
+                    .filter(|&layer| ActivationClass::for_layer(cfg, layer) == Some(class))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// What one Spark rank's executions allocate across every activation class (`[Unclamped, Clamp10]`):
+    /// shared scratch once + private allocations of every bound package.
+    pub fn spark_workspace(&self, rank: usize, executions: &SparkExecutions) -> Result<SparkWorkspaceBytes> {
+        self.spark_workspace_for(rank, executions, &ActivationClass::ALL)
+    }
+
+    /// What one Spark rank's executions allocate when binding `classes`: shared scratch once
+    /// (widest class) plus the private allocations of every bound class via
+    /// [`Exl3WorkspaceLayout::from_packages_with_align`].
+    pub fn spark_workspace_for(
+        &self,
+        rank: usize,
+        executions: &SparkExecutions,
+        classes: &[ActivationClass],
+    ) -> Result<SparkWorkspaceBytes> {
+        ensure!(!classes.is_empty(), "Spark workspace requires at least one bound activation class");
+        let (ep_groups, _, routed_tp, _) = spark_rank_partition(self.sparks, rank)?;
+        spark_packages_workspace_bound(GEOMETRY, executions, self.programs, |capacities| {
+            classes
+                .iter()
+                .map(|&class| {
+                    if self.sparks_installed {
+                        return load_installed_manifests(&self.spark_dir(class, rank), capacities, self.programs);
+                    }
+                    let geom = class.geometry();
+                    let rank_layout = layout(class, self.routed, ep_groups, routed_tp, true);
+                    Ok(capacities
+                        .iter()
+                        .map(|&capacity| {
+                            offline_capacity_manifest(
+                                geom,
+                                OfflineRecipe::Slots { spark: true },
+                                rank_layout.width,
+                                rank_layout.experts,
+                                capacity,
+                                self.programs.slot_kernel(capacity) == SlotKernel::A8Prefill,
+                            )
+                        })
+                        .collect())
+                })
+                .collect()
+        })
+    }
+
+    /// What one card's expert programs allocate when binding all activation classes: `[scratch, output]`.
     pub fn card_workspace(&self) -> Result<[usize; 2]> {
+        self.card_workspace_for(&ActivationClass::ALL)
+    }
+
+    /// What one card's expert programs allocate when binding `classes`: `[scratch, output]`.
+    /// Empty `classes` returns `[0, 0]`.
+    pub fn card_workspace_for(&self, classes: &[ActivationClass]) -> Result<[usize; 2]> {
+        if classes.is_empty() {
+            return Ok([0, 0]);
+        }
         let scratch = self
-            .card_scratch()?
+            .card_scratch_for(classes)?
             .iter()
             .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
             .context("Ling-3.3-flash expert scratch overflow")?;
@@ -353,28 +409,28 @@ impl RoutedBank {
         ])
     }
 
-    /// Individual scratch allocations on one card (max over both activation classes).
+    /// Individual scratch allocations on one card when binding all activation classes.
     pub fn card_scratch(&self) -> Result<Vec<u64>> {
+        self.card_scratch_for(&ActivationClass::ALL)
+    }
+
+    /// Individual scratch allocations on one card when binding `classes`: shared scratch once
+    /// (widest class) plus private allocations of every bound class via
+    /// [`Exl3WorkspaceLayout::from_packages_with_align`].
+    pub fn card_scratch_for(&self, classes: &[ActivationClass]) -> Result<Vec<u64>> {
+        if classes.is_empty() {
+            return Ok(Vec::new());
+        }
         let capacities = self
             .programs
             .capacities(Exl3RowPolicy::for_geometry(GEOMETRY), self.rows)?;
         let align = Exl3WorkspaceAlign::for_rtx_geometry(GEOMETRY);
-        let mut best: Option<Vec<u64>> = None;
-        for class in ActivationClass::ALL {
-            let manifests = load_installed_manifests(&self.card_dir(class), &capacities, self.programs)?;
-            let reqs = Exl3WorkspaceLayout::from_manifests_with_align(
-                &manifests,
-                true,
-                Exl3Epilogue::Sum,
-                align,
-            )?
-            .requests();
-            let sum: u64 = reqs.iter().copied().sum();
-            if best.as_ref().is_none_or(|b| sum > b.iter().copied().sum::<u64>()) {
-                best = Some(reqs);
-            }
-        }
-        best.context("no activation class for card scratch")
+        let packages: Vec<Vec<serde_json::Value>> = classes
+            .iter()
+            .map(|&class| load_installed_manifests(&self.card_dir(class), &capacities, self.programs))
+            .collect::<Result<_>>()?;
+        let refs: Vec<&[serde_json::Value]> = packages.iter().map(Vec::as_slice).collect();
+        Ok(Exl3WorkspaceLayout::from_packages_with_align(&refs, true, Exl3Epilogue::Sum, align)?.requests())
     }
 
     /// Staged routed experts of `layers` on card `rank` (`EP1 x TP{cards}`).
