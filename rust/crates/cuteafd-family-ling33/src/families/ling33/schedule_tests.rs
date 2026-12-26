@@ -44,7 +44,7 @@ struct Watched {
 }
 
 struct Rows {
-    grid: Option<(crate::families::ling33::media::Positions, usize, usize)>,
+    grid: Option<(crate::families::ling33::media::Positions, usize, [usize; 2])>,
     calls: Calls,
     leaving: Leaving,
 }
@@ -54,11 +54,22 @@ impl RowPositions for Rows {
         self.calls.borrow_mut().push((start, rows));
         let mut leaving = self.leaving.lock().unwrap();
         if leaving.as_ref().is_some_and(|(at, _)| *at == start) { *leaving = None; }
-        let Some((grid, end, skipped)) = &self.grid else { return Ok(text_positions(start, rows)); };
+        let Some((grid, first, [height, width])) = &self.grid else { return Ok(text_positions(start, rows)); };
         let xyz = grid.rows(start, rows)?;
-        // After a 3.3 still, one temporal position replaces the entire grid, also on a restored decode.
-        for (row, axes) in (start..).zip(xyz.chunks_exact(3)).filter(|(row, _)| row >= end) {
-            assert_eq!(axes, [(row - skipped) as i64; 3]);
+        // Compare every requested slice with the absolute grid, even when a unit starts inside it.
+        let end = first + height * width;
+        for (row, axes) in (start..).zip(xyz.chunks_exact(3)) {
+            let expected = if row < *first {
+                [row as i64; 3]
+            } else if row < end {
+                let t = *first as i64;
+                let cell = row - first;
+                [t, t + (cell / width) as i64 - ((height - 1) / 2) as i64,
+                    t + (cell % width) as i64 - ((width - 1) / 2) as i64]
+            } else {
+                [(first + 1 + row - end) as i64; 3]
+            };
+            assert_eq!(axes, expected, "prompt or decode row {row}");
         }
         Ok(xyz)
     }
@@ -90,7 +101,11 @@ impl Media for Watched {
         use crate::families::ling33::media::{Positions, VideoPolicy};
         let grid = match media.spans() {
             [] => None,
-            [span] => Some((Positions::from_request_for(VideoPolicy::Flash33, tokens, job, media)?, span.start + span.len, span.len - 1)),
+            [span] => {
+                let shape = job.media[0].grid;
+                Some((Positions::from_request_for(VideoPolicy::Flash33, tokens, job, media)?, span.start,
+                    [shape.h as usize / 2, shape.w as usize / 2]))
+            }
             _ => bail!("expected a single still"),
         };
         Ok(Some(Rc::new(Rows { grid, calls, leaving: self.leaving.clone() })))
@@ -435,13 +450,15 @@ fn tower(delay: usize) -> Encoder {
 
 type Image = Arc<cuteafd_loader_io::media::PreparedImage>;
 
-fn pictures() -> Result<[Image; 2]> {
+fn pictures() -> Result<[Image; 2]> { ramps(95, 65) }
+
+fn ramps(width: usize, height: usize) -> Result<[Image; 2]> {
     use cuteafd_loader_io::media::{EncoderId, ImageFamily, ImageProcessor, ProcessorConfig, RgbImage};
     let processor = ProcessorConfig::for_family(ImageFamily::LingStill);
-    // Same RGB ramp and size as loader-io's ling_still_matches_bailingmm2_pil_patch_bytes.
+    // Same RGB ramp as loader-io's ling_still_matches_bailingmm2_pil_patch_bytes.
     let ramp = |offset: usize| -> Result<Image> {
-        let data = (0..95 * 65 * 3).map(|i| ((i + offset) % 251) as u8).collect();
-        Ok(Arc::new(processor.prepare_rgb(RgbImage { width: 95, height: 65, data }, EncoderId([0; 32]))?))
+        let data = (0..width * height * 3).map(|i| ((i + offset) % 251) as u8).collect();
+        Ok(Arc::new(processor.prepare_rgb(RgbImage { width: width as u32, height: height as u32, data }, EncoderId([0; 32]))?))
     };
     let images = [ramp(0)?, ramp(1)?];
     assert_ne!(images[0].key, images[1].key);
@@ -500,5 +517,45 @@ fn a_cancelled_encode_leaves_text_steps_unchanged() -> Result<()> {
     })?;
     assert_eq!(counts, (1, 1));
     assert_eq!(on, off);
+    Ok(())
+}
+
+#[test]
+fn a_still_crosses_a_prefill_unit_cold_and_after_a_text_restore() -> Result<()> {
+    let [image, _] = ramps(640, 512)?;
+    assert_eq!(image.tokens, 320);
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST };
+    let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
+        let prompt = |prefix: &str| format!("{prefix}[:]{}", text(36, 2));
+        let cold = c.picture(&prompt(&text(128, 1)), &image).reply();
+        assert_eq!((cold.hit, cold.prompt), (0, 486));
+        let prefix = text(128, 3);
+        c.ask(&prefix, 4);
+        let warm = c.picture(&prompt(&prefix), &image).reply();
+        assert_eq!((warm.hit, warm.prompt), (128, 486));
+    })?;
+    assert_eq!(counts, (2, 0));
+    // The image occupies [129, 449), so both calls split it across units.
+    assert_eq!(calls[0], [vec![(0, 256), (256, 230)], steps(486, 4)].concat());
+    assert_eq!(calls[2], [vec![(128, 256), (384, 102)], steps(486, 4)].concat());
+    Ok(())
+}
+
+#[test]
+fn a_turn_continues_after_a_still_only_if_the_image_matches() -> Result<()> {
+    let [first, other] = pictures()?;
+    let prompt = format!("{}[:]{}", text(300, 1), text(80, 2));
+    let turn = format!("{prompt}{}", text(150, 4));
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST };
+    let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
+        assert_eq!(c.picture(&prompt, &first).reply().prompt, 388);
+        let same = c.picture(&turn, &first).reply();
+        assert_eq!((same.hit, same.prompt), (388, 538));
+        let changed = c.picture(&turn, &other).reply();
+        assert_eq!((changed.hit, changed.prompt), (0, 538));
+    })?;
+    assert_eq!(counts, (2, 0));
+    assert_eq!(calls[1], [vec![(388, 150)], steps(538, 4)].concat());
+    assert_eq!(calls[2], [vec![(0, 256), (256, 256), (512, 26)], steps(538, 4)].concat());
     Ok(())
 }
