@@ -89,14 +89,7 @@ impl Fitq2Stager {
             for _ in 0..count {
                 let (done, jobs, queue, stop) = (done.clone(), &jobs, &queue, &stop);
                 scope.spawn(move || loop {
-                    // A job is only taken together with a free buffer, so the next job to write always has one.
-                    let (index, mut lane) = {
-                        let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        if stop.load(Ordering::Relaxed) || queue.1 == jobs.len() { return; }
-                        let Ok(lane) = queue.0.recv() else { return };
-                        queue.1 += 1;
-                        (queue.1 - 1, lane)
-                    };
+                    let Some((index, mut lane)) = claim(queue, stop, jobs.len()) else { return };
                     let job = &jobs[index];
                     let started = Instant::now();
                     let mut reading = Duration::ZERO;
@@ -145,6 +138,17 @@ impl Fitq2Stager {
         self.times.elapsed += started.elapsed();
         Ok(self.stats())
     }
+}
+
+/// The next of `count` jobs, together with a free buffer, so that the next job to write always has one. `None` ends
+/// the lane: no job is left, or the pass was stopped, also while the lane waited for the buffer.
+fn claim(queue: &Mutex<(mpsc::Receiver<Vec<u8>>, usize)>, stop: &AtomicBool, count: usize) -> Option<(usize, Vec<u8>)> {
+    let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.1 == count { return None; }
+    let lane = queue.0.recv().ok()?;
+    if stop.load(Ordering::Relaxed) { return None; }
+    queue.1 += 1;
+    Some((queue.1 - 1, lane))
 }
 
 fn read(snapshot: &std::path::Path, reader: &ExpertReader, job: &StagingJob<'_>, source: &mut [u8]) -> Result<()> {
@@ -301,4 +305,32 @@ fn dense_places(p: &DenseProjectionStaging, band: &Range<usize>, chunk: &Range<u
     };
     if run == distance { return vec![(first, 0..runs * run)]; }
     (0..runs).map(|i| (first + i * distance, i * run..(i + 1) * run)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lane that waits for a buffer when the pass fails takes no further job, also if a buffer still arrives.
+    #[test]
+    fn a_stopped_pass_starts_no_job() {
+        let (free, lanes) = mpsc::channel();
+        let (queue, stop) = (Mutex::new((lanes, 0)), AtomicBool::new(false));
+        free.send(vec![0; 1]).unwrap();
+        assert_eq!(claim(&queue, &stop, 3), Some((0, vec![0; 1])));
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| claim(&queue, &stop, 3));
+            // Long enough for the lane to wait in the channel. Were it slower, it would only see the stop earlier.
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::Relaxed);
+            free.send(vec![0; 1]).unwrap();
+            assert_eq!(waiting.join().unwrap(), None);
+        });
+        // A buffer that was queued before the stop, and none at all.
+        free.send(vec![0; 1]).unwrap();
+        assert_eq!(claim(&queue, &stop, 3), None);
+        drop(free);
+        assert_eq!(claim(&queue, &stop, 3), None);
+        assert_eq!(queue.into_inner().unwrap().1, 1);
+    }
 }
