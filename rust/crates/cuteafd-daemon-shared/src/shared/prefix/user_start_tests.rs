@@ -75,6 +75,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         ("baidu--ERNIE-5.5-Flash-Preview-BF16", ERNIE_USER, ernie),
         ("MiniMaxAI--MiniMax-M3.1-Flash", MINIMAX_USER, minimax),
         ("LiquidAI--LFM3-1.7B", CHATML_USER, lfm3),
+        ("tencent--Hy4", HY4_USER, hy4),
     ];
     for (repo, header, load) in checkpoints {
         let snapshots = Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));
