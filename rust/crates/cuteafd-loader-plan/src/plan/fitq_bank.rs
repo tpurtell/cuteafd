@@ -261,6 +261,34 @@ impl RoutedLayout {
             self.geometry.swiglu_limit(),
             self.geometry.key()
         );
+        let expected_activation = match self.geometry.activation() {
+            cuteafd_core::FfnActivation::SiluBf16Product { .. }
+            | cuteafd_core::FfnActivation::SiluFp32Once => "silu",
+            cuteafd_core::FfnActivation::SiluPostClampFp32Product { .. } => "silu_post_clamp",
+            cuteafd_core::FfnActivation::Situ { .. } => "situ",
+            cuteafd_core::FfnActivation::SwigluOai { .. } => "swigluoai",
+            cuteafd_core::FfnActivation::Relu2 => "relu2",
+            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
+        };
+        if let Some(activation) = manifest.get("activation").and_then(Value::as_str) {
+            ensure!(
+                activation == expected_activation,
+                "{}: activation {:?} differs from {:?} of {}",
+                path.display(),
+                activation,
+                expected_activation,
+                self.geometry.key()
+            );
+        } else if matches!(
+            self.geometry.activation(),
+            cuteafd_core::FfnActivation::SiluPostClampFp32Product { .. }
+        ) {
+            bail!(
+                "{}: {} requires explicit activation=\"{expected_activation}\" in manifest",
+                path.display(),
+                self.geometry.key()
+            );
+        }
         ensure!(
             manifest.get("compute") == Some(&serde_json::json!(expected_compute)),
             "{}: compute target {:?} != {expected_compute:?} (requires exact SM{} manifest)",

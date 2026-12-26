@@ -91,6 +91,57 @@ impl Fields<'_> {
         ensure!(list.iter().all(|&x| x == 0.0 || x == on), "Ling-3.3-flash {}{key} has an entry that is not 0 or {on}", self.0);
         Ok(list)
     }
+
+    /// `layer_group_size`: either a positive integer scalar `g` (expanding `(i + 1) % g == 0 || i + 1 == layers`
+    /// to SparseMla, else Kda, matching `configuration_bailing_moe_v3_3.py:195-225`) or a `layers`-element array
+    /// of exact integer `0` (SparseMla) / `1` (Kda) switches. Rejects floats, bools, `0`, negatives, wrong lengths,
+    /// and degenerate all-KDA or all-MLA layouts.
+    fn attention_layout(&self, key: &str, layers: usize) -> Result<Vec<Ling33Attention>> {
+        let found = self.get(key)?;
+        let attention: Vec<Ling33Attention> = if let Some(group) = found.as_u64() {
+            ensure!(group > 0, "Ling-3.3-flash {}{key} must be a positive integer, found {group}", self.0);
+            let group = usize::try_from(group)
+                .with_context(|| format!("Ling-3.3-flash {}{key} overflows usize: {group}", self.0))?;
+            (0..layers)
+                .map(|layer| {
+                    if (layer + 1) % group == 0 || layer + 1 == layers {
+                        Ling33Attention::SparseMla
+                    } else {
+                        Ling33Attention::Kda
+                    }
+                })
+                .collect()
+        } else if let Some(entries) = found.as_array() {
+            ensure!(
+                entries.len() == layers,
+                "Ling-3.3-flash {}{key} has {} entries for {layers} layers",
+                self.0,
+                entries.len()
+            );
+            entries
+                .iter()
+                .map(|entry| match entry.as_u64() {
+                    Some(1) => Ok(Ling33Attention::Kda),
+                    Some(0) => Ok(Ling33Attention::SparseMla),
+                    _ => anyhow::bail!(
+                        "Ling-3.3-flash {}{key} must contain integer 0 or 1 entries, found {entry}",
+                        self.0
+                    ),
+                })
+                .collect::<Result<_>>()?
+        } else {
+            anyhow::bail!(
+                "Ling-3.3-flash {}{key} must be a positive integer or a {layers}-element 0/1 integer array, found {found}",
+                self.0
+            );
+        };
+        ensure!(
+            attention.contains(&Ling33Attention::Kda) && attention.contains(&Ling33Attention::SparseMla),
+            "Ling-3.3-flash {}{key} must include both KDA and SparseMla layers",
+            self.0
+        );
+        Ok(attention)
+    }
 }
 
 impl Ling33Config {
@@ -143,6 +194,9 @@ impl Ling33Config {
         }))?;
 
         let layers = text.read("num_hidden_layers")?;
+        let max_position: usize = text.read("max_position_embeddings")?;
+        ensure!(max_position > 0, "Ling-3.3-flash text_config.max_position_embeddings must be positive, found {max_position}");
+        let attention = text.attention_layout("layer_group_size", layers)?;
         let first_dense = text.read("first_k_dense_replace")?;
         let [routed_limits, shared_limits] = ["expert_swiglu_limit_list", "share_expert_swiglu_limit_list"].map(|key| {
             let list = text.switches(key, layers, 10.0)?;
@@ -153,9 +207,8 @@ impl Ling33Config {
             hidden: text.read("hidden_size")?,
             vocab: text.read("vocab_size")?,
             layers,
-            max_position: text.read("max_position_embeddings")?,
-            attention: text.switches("layer_group_size", layers, 1.0)?.into_iter()
-                .map(|kda| if kda == 1.0 { Ling33Attention::Kda } else { Ling33Attention::SparseMla }).collect(),
+            max_position,
+            attention,
             first_dense,
             dense_intermediate: text.read("intermediate_size")?,
             experts: text.read("num_experts")?,
@@ -195,7 +248,17 @@ impl Ling33Config {
         (0..self.layers).filter(|&layer| self.attention[layer] == kind).collect()
     }
 
+    pub fn kda_layers(&self) -> Vec<usize> { self.layers_with(Ling33Attention::Kda) }
+    pub fn mla_layers(&self) -> Vec<usize> { self.layers_with(Ling33Attention::SparseMla) }
+    pub fn routed_layers(&self) -> Vec<usize> { (self.first_dense..self.layers).collect() }
+
     pub fn is_moe(&self, layer: usize) -> bool { (self.first_dense..self.layers).contains(&layer) }
+
+    /// Query head dimension of sparse MLA (`qk_nope_dim + qk_rope_dim`).
+    pub fn qk_head_dim(&self) -> usize { self.qk_nope_dim + self.qk_rope_dim }
+
+    /// Latent + RoPE width of sparse MLA (`kv_lora_rank + qk_rope_dim`).
+    pub fn mla_latent_dim(&self) -> usize { self.kv_lora_rank + self.qk_rope_dim }
 
     /// The blocks an indexer selects.
     pub fn index_blocks(&self) -> usize { self.index_topk / self.index_ratio }
@@ -231,6 +294,10 @@ mod tests {
             assert_eq!([geometry.hidden, geometry.experts, geometry.topk, geometry.intermediate, geometry.layers],
                 [cfg.hidden, cfg.experts, cfg.topk, cfg.moe_intermediate, cfg.layers].map(|n| n as u32));
         }
+        // Scalar integer layer_group_size = 8 expands identically to the official 72-element array.
+        let mut scalar = official_config();
+        *scalar.pointer_mut("/text_config/layer_group_size").unwrap() = json!(8);
+        assert_eq!(Ling33Config::from_hf(&scalar).unwrap(), cfg);
         // Ling-3.2-flash has the same feed-forward layers.
         let older = cuteafd_loader_ling3::families::ling3::Ling3Config::from_hf(&fixture("Ling-3.2-flash (")).unwrap();
         for layer in 0..73 {
@@ -256,8 +323,16 @@ mod tests {
             ("/text_config/index_compress_ratio", json!(8)),
             ("/text_config/num_nextn_predict_layers", json!(1)),
             ("/text_config/max_position_embeddings", json!("1M")),
-            ("/text_config/layer_group_size", json!(8)),
+            ("/text_config/max_position_embeddings", json!(0)),
+            ("/text_config/layer_group_size", json!(0)),
+            ("/text_config/layer_group_size", json!(-8)),
+            ("/text_config/layer_group_size", json!(8.0)),
+            ("/text_config/layer_group_size", json!(true)),
             ("/text_config/layer_group_size", json!([1, 0])),
+            ("/text_config/layer_group_size", json!(vec![2; 72])),
+            ("/text_config/layer_group_size", json!(vec![1; 72])),
+            ("/text_config/layer_group_size", json!(vec![0; 72])),
+            ("/text_config/layer_group_size", json!(vec![1.0; 72])),
             ("/text_config/expert_swiglu_limit_list", json!(vec![10; 72])),
             ("/text_config/share_expert_swiglu_limit_list", json!(vec![7; 72])),
         ] {

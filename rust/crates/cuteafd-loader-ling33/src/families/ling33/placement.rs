@@ -1,1 +1,1207 @@
-//! The inputs of the shared placement solver. Not built yet (#1394).
+//! Every byte a Ling-3.3-flash launch allocates, as named owners for the shared contract planner
+//! (`loader/placement/solve.rs` verbatim).
+//!
+//! Zero `"other"` scope and zero arbitrary margins: every buffer comes directly from [`CacheLayout`],
+//! [`StateLayout`], [`StepLayout`], [`DenseCore`], [`Launch`], and [`Ling33Vision`].
+use super::{
+    cache::{mla_owner, CacheLayout, KdaState, StateLayout, PAGE_ROWS},
+    catalog::{vision_arena_and_scratch, VISION_MAX_MERGED_ROWS},
+    dense::DenseCore,
+    launch::{CardExperts, SparkCharge},
+    routed::GEOMETRY,
+    step::{pinned_tables, StepLayout, StepShape},
+    Ling33Attention, Ling33Config,
+};
+use cuteafd_core::memory_layout::{Category, HostLayout, MemoryKind};
+use cuteafd_core::spark_reply::SparkReplyFormats;
+use cuteafd_core::MlaKvLayout;
+use cuteafd_loader_placement::placement::executor_modes::LING33;
+use cuteafd_loader_placement::placement::planner::*;
+use cuteafd_loader_placement::placement::{
+    bms::BmsCharges, graph_reserve, plan_hops, residual_homes, AttentionClass, AttentionPlacement,
+    ExpertHome, ExpertRange, FfnMode, HopSpec, HopStorage, LayerAssignment, LayerMode, Onboard,
+    Placement, PoolFacts, PoolLimits, PoolPolicy, PreparedSparkLink, ResidentWeights,
+    SparkEndpointOwners, SparkIntakeCandidates, TerminalHome, Tp2Range,
+};
+use cuteafd_loader_placement::serving_capacity::{
+    peer_wait_diagnostics, PackedRoutes, PeerStorageLayout, WeightArenaLayout,
+};
+use cuteafd_loader_plan::{
+    placement::still_encoder::require_spark_worker_for,
+    plan::{
+        encoder::{
+            self, EncoderGpuBudget, EncoderHardware, EncoderKind, EncoderPlacement, EncoderRequest,
+            EncoderSparkBudget,
+        },
+        MediaMode,
+    },
+};
+
+/// Ling-3.3-flash decodes on one lane.
+pub const LANES: u64 = 1;
+
+/// Provisional post-sample driver overhead (matching GLM-5.4's measured SM120 figure until W1 census).
+const LATE_DRIVER_BYTES: u64 = 12 << 20;
+
+/// Bundled `qwen3_moe_vit` + `linear_proj` still/video vision tower for the joint solver
+/// (Spark-first under `VISION=auto`, RTX fallback, or Off).
+#[derive(Debug, Clone)]
+pub struct Ling33Vision {
+    pub weights: WeightArenaLayout,
+    pub scratch: WeightArenaLayout,
+    pub candidates: Vec<EncoderPlacement>,
+    pub media_cache: u64,
+    /// Peak host decoding bytes across the 111 stock `fq6` vision matrices (`Bf16Rows::host_bytes`).
+    pub decoded_host_bytes: u64,
+}
+
+impl Ling33Vision {
+    pub fn planned(
+        mode: MediaMode,
+        replicas: usize,
+        budgets: &[Budget],
+        media_cache: u64,
+        decoded_host_bytes: u64,
+    ) -> anyhow::Result<Option<Self>> {
+        if mode == MediaMode::Off {
+            return Ok(None);
+        }
+        let (weights, scratch) = vision_arena_and_scratch(VISION_MAX_MERGED_ROWS)?;
+        let mut hardware = EncoderHardware { v41: false, gpus: Vec::new(), sparks: Vec::new() };
+        for budget in budgets {
+            for location in &budget.locations {
+                match *location {
+                    Location { device: Device::Coordinator(rank), domain: Domain::Device } => {
+                        anyhow::ensure!(
+                            usize::from(rank) == hardware.gpus.len(),
+                            "Ling-3.3 vision coordinator budgets are not rank ordered"
+                        );
+                        hardware.gpus.push(EncoderGpuBudget {
+                            free_bytes: budget.available()?,
+                            kv_target_bytes: 0,
+                        });
+                    }
+                    Location { device: Device::Spark(rank), domain: Domain::Managed } => {
+                        hardware.sparks.push(EncoderSparkBudget {
+                            rank: usize::from(rank),
+                            host: format!("spark{rank}"),
+                            idle: false,
+                            expert_bytes: 0,
+                            free_bytes: budget.available()?,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let request = EncoderRequest {
+            mode,
+            weights: weights.bytes() as u64,
+            scratch: scratch.bytes() as u64,
+            copies: replicas,
+        };
+        let mut candidates = encoder::candidates(&request, &hardware);
+        if mode == MediaMode::Auto && request.weights > 0 {
+            candidates.push(encoder::encoder_placement(MediaMode::Off, &hardware, 0, 0, 1));
+        }
+        anyhow::ensure!(!candidates.is_empty(), "Ling-3.3 vision tower has no candidate device");
+        Ok(Some(Self { weights, scratch, candidates, media_cache, decoded_host_bytes }))
+    }
+
+    pub fn extend(
+        &self,
+        variables: &mut Vec<Variable>,
+        components: &mut Vec<Component>,
+        maximum: u64,
+    ) -> Result<(), Refusal> {
+        let variable = variables.len();
+        variables.push(Variable::Encoder(encoder::solver_options(
+            self.candidates.iter().map(|tower| [tower]),
+        )));
+        for (option, placement) in self.candidates.iter().enumerate() {
+            let locations = match placement.kind {
+                EncoderKind::Off => Vec::new(),
+                EncoderKind::Rtx { gpu } => vec![Location::coordinator(
+                    u8::try_from(gpu).map_err(|_| Refusal::Overflow("encoder GPU rank"))?,
+                )],
+                EncoderKind::Spark { .. } => placement
+                    .spark_ranks()
+                    .into_iter()
+                    .map(|rank| {
+                        u8::try_from(rank)
+                            .map(|rank| Location { device: Device::Spark(rank), domain: Domain::Managed })
+                            .map_err(|_| Refusal::Overflow("encoder Spark rank"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                EncoderKind::SparkIdle { .. } => {
+                    return Err(Refusal::InvalidFact(
+                        "idle external Ling-3.3 vision encoder has no admitted budget".into(),
+                    ))
+                }
+            };
+            let mut owners = Vec::new();
+            for (copy, location) in locations.into_iter().enumerate() {
+                let backing = format!("{}.candidate{option}.copy{copy}", self.weights.id());
+                let bytes = self.weights.bytes() as u64;
+                let root = Allocation::buffer(
+                    &backing,
+                    location,
+                    bytes,
+                    Lifetime::RESIDENT,
+                    Category::Weights,
+                    cuteafd_loader_placement::media::still_tower::vision_weight_arena_label(),
+                );
+                owners.push(Component::allocation(
+                    root.clone(),
+                    ByteCurve::fixed(bytes, maximum),
+                    false,
+                    maximum,
+                ));
+                for (name, view) in self.weights.views() {
+                    let mut alias = Allocation::buffer(
+                        format!("{backing}.{name}"),
+                        location,
+                        view.bytes() as u64,
+                        Lifetime::RESIDENT,
+                        Category::Weights,
+                        "vision tensor view",
+                    );
+                    alias.view = Some(View { backing: backing.clone(), offset: view.offset() as u64 });
+                    owners.push(Component::allocation(
+                        alias,
+                        ByteCurve::fixed(view.bytes() as u64, maximum),
+                        false,
+                        maximum,
+                    ));
+                }
+                if matches!(location.device, Device::Coordinator(_)) {
+                    owners.push(Component::resident_weight(
+                        ResidentWeight::from_allocation(&root, ResidentWeights(bytes)),
+                        ByteCurve::fixed(bytes, maximum),
+                    ));
+                    if let Some(tail) = exact_owner_tail(
+                        format!("{backing}.tail"),
+                        backing.clone(),
+                        location,
+                        Lifetime::RESIDENT,
+                        vec![bytes],
+                        maximum,
+                    )? {
+                        owners.push(tail);
+                    }
+                }
+                let scratch_bytes = self.scratch.bytes() as u64;
+                let scratch = Allocation::buffer(
+                    format!("{backing}.scratch"),
+                    location,
+                    scratch_bytes,
+                    Lifetime::RESIDENT,
+                    Category::Workspace,
+                    "vision scratch",
+                );
+                owners.push(Component::allocation(
+                    scratch,
+                    ByteCurve::fixed(scratch_bytes, maximum),
+                    false,
+                    maximum,
+                ));
+                if matches!(location.device, Device::Coordinator(_)) {
+                    if let Some(tail) = exact_owner_tail(
+                        format!("{backing}.scratch.tail"),
+                        format!("{backing}.scratch"),
+                        location,
+                        Lifetime::RESIDENT,
+                        vec![scratch_bytes],
+                        maximum,
+                    )? {
+                        owners.push(tail);
+                    }
+                }
+            }
+            if placement.kind != EncoderKind::Off {
+                if self.media_cache > 0 {
+                    owners.push(Component::allocation(
+                        Allocation::buffer(
+                            format!("{}.media.{option}", self.weights.id()),
+                            Location::HOST,
+                            self.media_cache,
+                            Lifetime::TARGET,
+                            Category::Embedding,
+                            "media/embedding-cache",
+                        ),
+                        ByteCurve::fixed(self.media_cache, maximum),
+                        false,
+                        maximum,
+                    ));
+                }
+                if self.decoded_host_bytes > 0 {
+                    owners.push(Component::allocation(
+                        Allocation::buffer(
+                            format!("{}.decode.{option}", self.weights.id()),
+                            Location::HOST,
+                            self.decoded_host_bytes,
+                            Lifetime { first: Phase::Load, last: Phase::Load },
+                            Category::Staging,
+                            "vision Bf16Rows host decode",
+                        ),
+                        ByteCurve::fixed(self.decoded_host_bytes, maximum),
+                        false,
+                        maximum,
+                    ));
+                }
+            }
+            for mut owner in owners {
+                owner.activation = Activation::choice(variable, option);
+                components.push(owner);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn require_spark_worker(&self, variables: &[Variable], requires: &mut Vec<Requires>) {
+        require_spark_worker_for(&self.candidates, variables, requires);
+    }
+
+    pub fn admitted(&self, solved: &ResolvedPlan) -> Option<EncoderPlacement> {
+        solved
+            .decisions
+            .encoder
+            .and_then(|index| self.candidates.get(index).cloned())
+    }
+}
+
+/// Everything the shared placement solver needs for one Ling-3.3-flash launch.
+#[derive(Debug, Clone)]
+pub struct Ling33Inputs {
+    pub cfg: Ling33Config,
+    pub kv_cache: MlaKvLayout,
+    pub kda_state: KdaState,
+    pub shape: StepShape,
+    pub context: Context,
+    pub pool: PoolPolicy,
+    pub pool_facts: PoolFacts,
+    pub dense: DenseCore,
+    /// Maximum scratch across all non-dense step programs (T2).
+    pub program_scratch: u64,
+    pub steps: Vec<StepLayout>,
+    /// Per-card state layouts (KDA state/conv, CSA 1,680 B tails, KDA/CSA replay, marks).
+    pub states: Vec<StateLayout>,
+    pub mark_slots: usize,
+    /// Host staging allocations for loading weights (mount by default; replaced by T7 push planner).
+    pub weight_load: Vec<Allocation>,
+    pub vision: Option<Ling33Vision>,
+    /// Physical routed layers (`4..72`) in onboarding order.
+    pub routed: Vec<usize>,
+    pub card_experts: CardExperts,
+    pub sparks: usize,
+    pub spark_experts: Vec<Vec<SparkCharge>>,
+    pub links: Vec<PreparedSparkLink>,
+    pub expert_usage: Option<cuteafd_core::expert_usage::Geometry>,
+    pub code: Vec<u64>,
+    pub graph_reserve: Vec<graph_reserve::Resolved>,
+    pub host_prefix: serving::HostPrefixOwners,
+    pub budgets: Vec<Budget>,
+    pub resident_weight_limit: Option<ResidentWeights>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Admitted {
+    pub placement: Placement,
+    pub solved: ResolvedPlan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shortfall {
+    pub pool_tokens: u64,
+    pub held: usize,
+    pub missing: Vec<(String, u64)>,
+}
+
+impl std::fmt::Display for Shortfall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let missing = self.missing.iter().map(|(budget, bytes)| match *bytes as f64 / (1u64 << 20) as f64 {
+            mib if mib < 1024.0 => format!("{budget} lacks {mib:.1} MiB"),
+            mib => format!("{budget} lacks {:.1} GiB", mib / 1024.0),
+        });
+        write!(
+            f,
+            "with {} tokens of KV and {} expert layers on the cards, {}",
+            self.pool_tokens,
+            self.held,
+            missing.collect::<Vec<_>>().join(" and ")
+        )
+    }
+}
+
+fn invalid(detail: impl std::fmt::Display) -> Refusal {
+    Refusal::InvalidFact(format!("Ling-3.3-flash memory: {detail}"))
+}
+
+fn refusal(error: anyhow::Error) -> Refusal {
+    invalid(format!("{error:#}"))
+}
+
+fn buffer(
+    id: impl Into<String>,
+    location: Location,
+    bytes: u64,
+    lifetime: Lifetime,
+    category: Category,
+    group: &str,
+    maximum: u64,
+) -> Option<Component> {
+    (bytes > 0).then(|| {
+        Component::allocation(
+            Allocation::buffer(id, location, bytes, lifetime, category, group),
+            ByteCurve::fixed(bytes, maximum),
+            false,
+            maximum,
+        )
+    })
+}
+
+fn arena(
+    layout: &WeightArenaLayout,
+    location: Location,
+    category: Category,
+    group: &str,
+    maximum: u64,
+) -> Option<Component> {
+    buffer(layout.id(), location, layout.bytes() as u64, Lifetime::TARGET, category, group, maximum)
+}
+
+fn pinned(uploads: &WeightArenaLayout, group: &'static str, maximum: u64) -> Vec<Component> {
+    pinned_tables(uploads)
+        .into_iter()
+        .filter_map(|(id, _, part)| {
+            buffer(id, Location::PINNED, part.len() as u64, Lifetime::TARGET, Category::Staging, group, maximum)
+        })
+        .collect()
+}
+
+fn allowance(
+    location: Location,
+    bytes: u64,
+    lifetime: Lifetime,
+    source: String,
+    assumed: bool,
+    maximum: u64,
+) -> Option<Component> {
+    (bytes > 0).then(|| Component {
+        activation: Activation::always(),
+        bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::Allowance(Allowance { location, bytes, lifetime, source, assumed }),
+    })
+}
+
+fn physical_allowance(
+    location: Location,
+    bytes: u64,
+    source: String,
+    assumed: bool,
+    maximum: u64,
+) -> Option<Component> {
+    (bytes > 0).then(|| Component {
+        activation: Activation::always(),
+        bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance {
+            location,
+            bytes,
+            lifetime: Lifetime::RESIDENT,
+            source,
+            assumed,
+        }),
+    })
+}
+
+fn when(
+    components: impl IntoIterator<Item = Component>,
+    activation: &Activation,
+) -> impl Iterator<Item = Component> {
+    let activation = activation.clone();
+    components
+        .into_iter()
+        .map(move |component| Component { activation: activation.clone(), ..component })
+}
+
+pub fn spark_location(rank: usize) -> Location {
+    Location { device: Device::Spark(rank as u8), domain: Domain::Managed }
+}
+
+/// What the Sparks and card 0 exchange.
+pub fn spark_links(
+    sparks: usize,
+    shape: &StepShape,
+    replies: SparkReplyFormats,
+) -> Result<Vec<PreparedSparkLink>, Refusal> {
+    if sparks == 0 {
+        return Ok(Vec::new());
+    }
+    let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(sparks).map_err(invalid)?;
+    let endpoint = cuteafd_core::SparkEndpoint {
+        ring_depth: None,
+        capacity: shape.most_rows() as u32,
+        ingress: cuteafd_core::SparkIngress::Fp8K32,
+        partial_reply_bytes: None,
+    };
+    Ok(vec![PreparedSparkLink::endpoint(
+        "ling33.spark",
+        0,
+        SparkEndpointOwners { ranks: sparks, geometry: GEOMETRY, endpoint, rings },
+        shape.waves,
+        true,
+        true,
+        SparkIntakeCandidates::Probed,
+        replies.prefill(false),
+        Lifetime::TARGET,
+    )?])
+}
+
+/// Per-layer execution modes: 1 GPU owns every layer whole; 2 GPUs split KDA heads and alternate
+/// whole Sparse MLA owners with split dense/shared FFNs.
+pub fn layer_modes(cfg: &Ling33Config, gpus: usize) -> Vec<LayerMode> {
+    if gpus == 1 {
+        return vec![LayerMode::Whole { gpu: 0, ffn: FfnMode::Owner }; cfg.layers];
+    }
+    (0..cfg.layers)
+        .map(|layer| match cfg.attention[layer] {
+            Ling33Attention::Kda => LayerMode::HeadSplit,
+            Ling33Attention::SparseMla => LayerMode::Whole {
+                gpu: mla_owner(cfg, layer, gpus).expect("MLA owner") as u8,
+                ffn: FfnMode::Split,
+            },
+        })
+        .collect()
+}
+
+impl Ling33Inputs {
+    fn gpus(&self) -> usize {
+        self.shape.gpus
+    }
+
+    /// Logical tokens per pool page (`64` on both 1 and 2 GPUs: TP2 alternates whole MLA layers
+    /// across cards with zero KV replication).
+    pub const fn page_rows(&self) -> u64 {
+        PAGE_ROWS as u64
+    }
+
+    pub fn prefill(&self) -> PrefillShape {
+        PrefillShape { rows: self.shape.prefill_rows as u64, waves: self.shape.waves as u64 }
+    }
+
+    fn maximum_pages(&self) -> u64 {
+        self.pool.maximum_tokens().div_ceil(self.page_rows())
+    }
+
+    /// Cache layout of card `gpu` for `pages` pool pages.
+    pub fn cache(&self, gpu: usize, pages: usize) -> anyhow::Result<CacheLayout> {
+        CacheLayout::new(&self.cfg, self.gpus(), gpu, self.kv_cache, pages)
+    }
+
+    fn hop_spec(&self) -> HopSpec {
+        HopSpec {
+            storage: HopStorage::ReceiveSlots,
+            row_bytes: (self.cfg.hidden * 2) as u64,
+            rows: self.shape.most_rows() as u64,
+            lanes: LANES,
+            entry_gpu: 0,
+            head_gpu: 0,
+            terminal: TerminalHome::Head,
+        }
+    }
+
+    pub fn request(&self, onboard: Onboard, replies: SparkReplyFormats) -> Request {
+        Request {
+            context: self.context,
+            pool: self.pool.requested().map_or(Pin::Auto, Pin::Exact),
+            onboard: match onboard {
+                Onboard::Auto => Pin::Auto,
+                Onboard::Layers(count) => Pin::Exact(count as u64),
+            },
+            prefill: Pin::Exact(self.prefill()),
+            operation: Operation::Serving,
+            resident_weight_limit: self.resident_weight_limit,
+            spark_reply_formats: replies,
+        }
+    }
+
+    pub fn admit(&self, request: Request) -> Result<Admitted, Refusal> {
+        let solved = cuteafd_loader_placement::placement::sampled_baseline::solve_prepared(
+            request,
+            self.budgets.clone(),
+            self,
+            &self.pool,
+            "Ling-3.3-flash",
+        )?;
+        Ok(Admitted { placement: self.execution(&solved)?, solved })
+    }
+
+    pub fn shortfall(&self, request: Request) -> Result<Option<Shortfall>, Refusal> {
+        const ROOM: u64 = 1 << 44;
+        let mut wide = self.clone();
+        for budget in &mut wide.budgets {
+            budget.physical_bytes += ROOM;
+            budget.logical_bytes += ROOM;
+            if let Baseline::Sampled { free, .. } = &mut budget.baseline {
+                *free += ROOM;
+            }
+        }
+        wide.vision = wide
+            .vision
+            .filter(|vision| vision.candidates.iter().all(|home| home.kind != EncoderKind::Off));
+        let mut smallest = PoolFacts { requested: Some(self.pool.floor()), ..self.pool_facts.clone() };
+        for card in &mut smallest.memory {
+            card.available_bytes += ROOM;
+        }
+        wide.pool = cuteafd_loader_placement::placement::prepare_pool(smallest).map_err(invalid)?;
+        let missing = |held: usize| {
+            let solved = wide
+                .admit(Request {
+                    onboard: Pin::Exact(held as u64),
+                    resident_weight_limit: None,
+                    ..request.clone()
+                })?
+                .solved;
+            let mut missing = Vec::new();
+            for budget in &solved.budgets {
+                let needed = solved
+                    .phases
+                    .iter()
+                    .filter(|phase| phase.budget == budget.id)
+                    .map(|phase| phase.owned + phase.opaque)
+                    .max();
+                let bytes = (needed.unwrap_or(0) + ROOM).saturating_sub(budget.available()?);
+                if bytes > 0 {
+                    missing.push((budget.id.clone(), bytes));
+                }
+            }
+            Ok::<_, Refusal>(missing)
+        };
+        let all = self.routed.len();
+        let held = match request.onboard {
+            Pin::Exact(held) => held as usize,
+            _ if self.sparks == 0 => all,
+            _ => {
+                let (mut fits, mut full) = (0, all);
+                while full - fits > 1 {
+                    let middle = (fits + full) / 2;
+                    if missing(middle)?.iter().any(|(budget, _)| budget.starts_with("rtx")) {
+                        full = middle;
+                    } else {
+                        fits = middle;
+                    }
+                }
+                fits
+            }
+        };
+        let missing = missing(held)?;
+        Ok((!missing.is_empty()).then(|| Shortfall { pool_tokens: self.pool.floor(), held, missing }))
+    }
+
+    fn execution(&self, solved: &ResolvedPlan) -> Result<Placement, Refusal> {
+        let modes = layer_modes(&self.cfg, self.gpus());
+        if solved.decisions.attention != modes
+            || solved.decisions.prefill != self.prefill()
+            || solved.decisions.lanes != LANES
+        {
+            return Err(invalid("the solved Ling-3.3-flash launch is not the prepared one"));
+        }
+        let local = solved
+            .decisions
+            .onboard_layers
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        let count = local.len();
+        if local != self.routed[..count].iter().copied().collect() {
+            return Err(invalid("the layers on the cards are not a prefix of the onboarding order"));
+        }
+        let pair = self.gpus() == 2;
+        let peak = |gpu: usize| match count {
+            0 => 0,
+            _ => {
+                self.card_experts.arenas[gpu][count - 1].bytes() as u64
+                    + self.card_experts.workspace.iter().sum::<u64>()
+            }
+        };
+        let first = local.first().copied().unwrap_or(0);
+        let spec = self.hop_spec();
+        let attention = AttentionPlacement::Layers;
+        let placement = Placement {
+            pool_tokens: solved.pool_tokens,
+            pool_limits: PoolLimits(vec![]),
+            attention_placement: attention,
+            attention_by_kind: vec![
+                (AttentionClass::Kda, AttentionPlacement::Heads),
+                (AttentionClass::Mla, AttentionPlacement::Layers),
+            ],
+            peer_row_bytes: 0,
+            onboard_layers: count,
+            max_pool_tokens_no_onboard: None,
+            layers: modes
+                .iter()
+                .enumerate()
+                .map(|(layer, &mode)| LayerAssignment {
+                    mode,
+                    experts: match () {
+                        _ if !self.cfg.is_moe(layer) => ExpertHome::Dense,
+                        _ if !local.contains(&layer) => ExpertHome::Spark,
+                        _ if pair => ExpertHome::RtxTp2,
+                        _ => ExpertHome::RtxWhole { gpu: 0 },
+                    },
+                })
+                .collect(),
+            movables: Vec::new(),
+            expert_ranges: (0..self.gpus())
+                .map(|gpu| {
+                    if pair {
+                        ExpertRange { first: 0, layers: 0, peak_bytes: 0 }
+                    } else {
+                        ExpertRange { first, layers: count, peak_bytes: peak(gpu) }
+                    }
+                })
+                .collect(),
+            residual: residual_homes(&modes, &spec).map_err(invalid)?,
+            hops: plan_hops(&modes, &spec).map_err(invalid)?,
+            tp2: (pair && count > 0).then(|| Tp2Range {
+                first,
+                layers: count,
+                peak_bytes: [peak(0), peak(1)],
+            }),
+            draft_experts: None,
+            items: (0..self.gpus())
+                .map(|gpu| solved.items(Location::coordinator(gpu as u8)))
+                .collect::<Result<_, _>>()?,
+        };
+        LING33.check(&placement).map_err(invalid)?;
+        Ok(placement)
+    }
+
+    fn card(&self, gpu: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
+        let location = Location::coordinator(gpu as u8);
+        let rows = self.shape.most_rows();
+        let mut out = Vec::new();
+        let mut add = |id: String, location: Location, bytes: usize, category: Category, group: &str| {
+            out.extend(buffer(id, location, bytes as u64, Lifetime::TARGET, category, group, maximum));
+        };
+
+        let card = &self.dense.cards[gpu];
+        if let Some(scratch) = &card.scratch {
+            add(
+                format!("ling33.dense.{gpu}.scratch"),
+                location,
+                scratch.packed_bytes().map_err(refusal)?,
+                Category::Workspace,
+                "scratch of the encoded dense matrices",
+            );
+        }
+        if let Some(scratch) = &card.head_scratch {
+            for (name, bytes) in scratch.storage().map_err(refusal)?.owners {
+                add(
+                    format!("ling33.head.{gpu}.scratch.{}", name.replace(' ', "_")),
+                    location,
+                    bytes,
+                    Category::Workspace,
+                    "scratch of the encoded LM head",
+                );
+            }
+        }
+        add(
+            format!("ling33.dense.{gpu}.joined"),
+            location,
+            card.joined_bytes,
+            Category::Workspace,
+            "stacked dense INT8 decode outputs",
+        );
+        add(
+            format!("ling33.scratch.{gpu}"),
+            location,
+            self.program_scratch as usize,
+            Category::Workspace,
+            "scratch of KDA, CSA indexer, sparse MLA and norm programs",
+        );
+
+        // KDA recurrent + conv state, CSA open tails (1,680 B/slot), verify replay, and prefix marks.
+        let state = &self.states[gpu];
+        add(
+            format!("ling33.r{gpu}.kda.state"),
+            location,
+            state.kda_state_bytes().map_err(refusal)?,
+            Category::Kv,
+            "KDA recurrent state (CONCURRENCY slots)",
+        );
+        add(
+            format!("ling33.r{gpu}.kda.conv"),
+            location,
+            state.kda_conv_bytes().map_err(refusal)?,
+            Category::Kv,
+            "KDA short-conv state (CONCURRENCY slots)",
+        );
+        add(
+            format!("ling33.r{gpu}.csa.tails"),
+            location,
+            state.tails_bytes().map_err(refusal)?,
+            Category::Kv,
+            "CSA indexer open tails (1680 B/slot)",
+        );
+        add(
+            format!("ling33.r{gpu}.kda.replay"),
+            location,
+            state.kda_replay_bytes().map_err(refusal)?,
+            Category::Kv,
+            "KDA verify replay records",
+        );
+        add(
+            format!("ling33.r{gpu}.csa.replay"),
+            location,
+            state.index_replay_bytes().map_err(refusal)?,
+            Category::Kv,
+            "CSA index verify replay records (640 B/row)",
+        );
+        add(
+            format!("ling33.r{gpu}.marks"),
+            location,
+            state.marks_bytes().map_err(refusal)?,
+            Category::Prefix,
+            "retained prefix marks (KDA state + CSA tails)",
+        );
+
+        if self.kv_cache.is_bms() && state.mla_layers > 0 {
+            let units = (self.shape.prefill_rows * self.shape.waves) as u64;
+            let charges = BmsCharges::new(
+                state.mla_layers as u64,
+                self.shape.sequences as u64,
+                self.shape.decode_rows as u64,
+                units,
+            )
+            .map_err(invalid)?;
+            for (table, slot_rows) in ["decode", "prefill"].into_iter().zip(charges.slot_rows) {
+                add(
+                    format!("ling33.bms.{gpu}.slots.{table}.upload"),
+                    Location::PINNED,
+                    slot_rows * 4,
+                    Category::Staging,
+                    cuteafd_core::KV_BMS_STAGING_SLOTS_OWNER,
+                );
+            }
+            for (group, bytes) in charges.owners().map_err(invalid)? {
+                if group == cuteafd_core::KV_BMS_SEAL_LIST_OWNER {
+                    add(format!("ling33.bms.{gpu}.seal.history"), location, bytes as usize, Category::Kv, group);
+                    add(
+                        format!("ling33.bms.{gpu}.seal.history.upload"),
+                        Location::PINNED,
+                        bytes as usize,
+                        Category::Staging,
+                        group,
+                    );
+                    continue;
+                }
+                add(
+                    format!("ling33.bms.{gpu}.{}", group.replace(' ', "_")),
+                    location,
+                    bytes as usize,
+                    Category::Kv,
+                    group,
+                );
+            }
+        }
+
+        if self.gpus() == 2 {
+            // TP2 KDA `o_proj` and FFN `down_proj` BF16/FP32 partial exchange (2 alternating receive slots).
+            let peer = PeerStorageLayout::new(2, rows * self.cfg.hidden * 4, peer_wait_diagnostics())
+                .map_err(refusal)?;
+            for (name, bytes) in [
+                ("recv.0", peer.receive_bytes),
+                ("recv.1", peer.receive_bytes),
+                ("control", peer.control_bytes),
+                ("progress", peer.progress_bytes),
+                ("abort", 256),
+            ] {
+                add(
+                    format!("ling33.peer.{gpu}.{name}"),
+                    location,
+                    bytes,
+                    Category::Transport,
+                    "TP2 peer exchange",
+                );
+            }
+        }
+
+        let steps = &self.steps[gpu];
+        out.extend(arena(&steps.step, location, Category::Workspace, "buffers of one layer", maximum));
+        for (_, wave) in &steps.waves {
+            out.extend(arena(
+                wave,
+                location,
+                Category::Workspace,
+                "buffers of a step or unit in flight",
+                maximum,
+            ));
+        }
+        for (_, wave) in &steps.uploads {
+            out.extend(pinned(wave, "uploaded step tables", maximum));
+        }
+        out.extend(weight_arena_components(
+            &card.arena,
+            location,
+            Lifetime::RESIDENT,
+            maximum,
+            MemoryKind::Weights,
+        )?);
+        out.extend(self.pool_owners(gpu, maximum)?);
+
+        out.extend(allowance(
+            location,
+            self.graph_reserve[gpu].bytes,
+            Lifetime { first: Phase::Warmup, last: Phase::Growth },
+            graph_reserve::source(&format!("ling33.graphs.{gpu}")),
+            true,
+            maximum,
+        ));
+        out.extend(physical_allowance(
+            location,
+            self.code[gpu],
+            "Ling-3.3-flash program code".into(),
+            true,
+            maximum,
+        ));
+        out.extend(physical_allowance(
+            location,
+            LATE_DRIVER_BYTES,
+            format!("ling33/driver-after-sample/gpu{gpu}"),
+            true,
+            maximum,
+        ));
+        let streams = 3 + u64::from(self.gpus() == 2) + cuteafd_loader_placement::push_load::COPY_STREAMS as u64;
+        out.extend(physical_allowance(
+            location,
+            cuda_stream_slab_bytes(streams)?,
+            format!("ling33/driver-stream-slabs/gpu{gpu} ({streams} streams)"),
+            false,
+            maximum,
+        ));
+        Ok(out)
+    }
+
+    /// Pool-growing allocations on card `gpu`: MLA KV banks + CSA index banks (`8,448 B/page`,
+    /// 1 index page per 4 KV pages = `2,112 B` per owned MLA layer per KV page).
+    fn pool_owners(&self, gpu: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
+        let one = self.cache(gpu, 1).map_err(refusal)?;
+        if one.banks == 0 {
+            return Ok(Vec::new());
+        }
+        let kv_first = one.bytes().map_err(refusal)? as u64;
+        let kv_step = one.page_stride() as u64;
+        let idx_first = one.index_bytes().map_err(refusal)? as u64;
+        // 1 KV page = 16 CSA pools = 16 * 132 = 2,112 B per owned MLA bank (`index_page_stride / 4`).
+        let idx_step = (one.index_page_stride() / super::cache::INDEX_RATIO) as u64;
+        Ok([
+            ("kv", kv_first, kv_step, "MLA latent KV records"),
+            ("index", idx_first, idx_step, "CSA indexer keys (8448 B/page)"),
+        ]
+        .into_iter()
+        .map(|(name, first, step, group)| {
+            Component::allocation(
+                Allocation::buffer(
+                    format!("ling33.cache.{gpu}.{name}"),
+                    Location::coordinator(gpu as u8),
+                    first,
+                    Lifetime::TARGET,
+                    Category::Kv,
+                    group,
+                ),
+                ByteCurve::linear_rounded(first, step, maximum, SM120_ALLOCATION_GRANULARITY_BYTES),
+                false,
+                maximum,
+            )
+        })
+        .collect())
+    }
+
+    fn held_on_cards(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
+        let mut out = Vec::new();
+        for (gpu, arenas) in self.card_experts.arenas.iter().enumerate() {
+            let location = Location::coordinator(gpu as u8);
+            out.extend(weight_arena_components(
+                &arenas[held - 1],
+                location,
+                Lifetime::RESIDENT,
+                maximum,
+                MemoryKind::Experts,
+            )?);
+            for (name, bytes) in ["scratch", "output"].into_iter().zip(self.card_experts.workspace) {
+                out.extend(buffer(
+                    format!("ling33.experts.{gpu}.{name}.{held}"),
+                    location,
+                    bytes,
+                    Lifetime::RESIDENT,
+                    Category::Workspace,
+                    "expert programs on the card",
+                    maximum,
+                ));
+            }
+            out.extend(request_list_tail(
+                &format!("ling33.experts.{gpu}.scratch.{held}"),
+                location,
+                Lifetime::RESIDENT,
+                self.card_experts.scratch.clone(),
+                maximum,
+            )?);
+        }
+        if self.gpus() == 2 {
+            let (rows, waves) = (self.shape.most_rows(), self.shape.waves);
+            let routes = PackedRoutes::new(rows, self.cfg.topk);
+            let peer = PeerStorageLayout::new(2 * waves, routes.bytes, peer_wait_diagnostics())
+                .map_err(refusal)?;
+            for gpu in 0..2 {
+                let names = (0..2 * waves)
+                    .map(|slot| (format!("recv.{slot}"), peer.receive_bytes))
+                    .chain([
+                        ("control".into(), peer.control_bytes),
+                        ("progress".into(), peer.progress_bytes),
+                        ("abort".into(), 256),
+                    ]);
+                for (name, bytes) in names {
+                    out.extend(buffer(
+                        format!("ling33.routes.{gpu}.{name}.{held}"),
+                        Location::coordinator(gpu),
+                        bytes as u64,
+                        Lifetime::TARGET,
+                        Category::Transport,
+                        "routes sent to the second card",
+                        maximum,
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn held_on_sparks(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
+        let mut out = Vec::new();
+        for (rank, charge) in self.spark_experts[held].iter().enumerate() {
+            let location = spark_location(rank);
+            for (name, group, bytes, category) in [
+                ("experts", "routed experts", charge.experts, Category::Experts),
+                ("owners", "Spark rank I/O and execution owners", charge.owners, Category::Workspace),
+                (
+                    "startup",
+                    cuteafd_core::memory_layout::spark_runtime_reserve_group(),
+                    charge.runtime,
+                    Category::Runtime,
+                ),
+            ] {
+                out.extend(buffer(
+                    format!("ling33.spark.{rank}.{name}.{held}"),
+                    location,
+                    bytes,
+                    Lifetime::RESIDENT,
+                    category,
+                    group,
+                    maximum,
+                ));
+            }
+            out.push(Component {
+                activation: Activation::always(),
+                bytes: ByteCurve::fixed(charge.experts, maximum),
+                kind: ComponentKind::DriverPageTables {
+                    model: DriverPageTableModel::Sm121Arena,
+                    location,
+                    lifetime: Lifetime::RESIDENT,
+                    backing: format!("ling33.spark.{rank}.experts.{held}"),
+                },
+            });
+        }
+        for link in &self.links {
+            out.extend(link.components(maximum)?);
+        }
+        Ok(out)
+    }
+
+    fn check(&self, request: &Request) -> Result<(), Refusal> {
+        let (gpus, counts) = (self.gpus(), self.routed.len() + 1);
+        let by_card = [
+            self.dense.cards.len(),
+            self.steps.len(),
+            self.states.len(),
+            self.code.len(),
+            self.graph_reserve.len(),
+            self.card_experts.arenas.len(),
+        ];
+        if !matches!(gpus, 1 | 2)
+            || by_card.iter().any(|&len| len != gpus)
+            || self.card_experts.arenas.iter().any(|arenas| arenas.len() + 1 != counts)
+            || self.spark_experts.len() != counts
+            || self.spark_experts.iter().any(|ranks| ranks.len() != self.sparks)
+            || self.links.is_empty() != (self.sparks == 0)
+            || request.context.maximum != self.context.maximum
+            || self.context.maximum != self.shape.context as u64
+            || !(1..=self.shape.decode_rows).contains(&self.shape.sequences)
+            || self.maximum_pages() == 0
+        {
+            return Err(invalid("the facts of the Ling-3.3-flash launch do not belong together"));
+        }
+        Ok(())
+    }
+}
+
+impl Recipe for Ling33Inputs {
+    fn prepare(&self, request: &Request) -> Result<Contract, Refusal> {
+        self.check(request)?;
+        let maximum = self.maximum_pages();
+        let mut components = Vec::new();
+        for gpu in 0..self.gpus() {
+            components.extend(self.card(gpu, maximum)?);
+        }
+        if let Some(geometry) = &self.expert_usage {
+            components.extend(cuteafd_loader_placement::placement::expert_usage::components(
+                geometry,
+                &[0],
+                maximum,
+            )?);
+        }
+        components.extend(self.weight_load.iter().cloned().map(|owner| {
+            let bytes = ByteCurve::fixed(owner.bytes, maximum);
+            Component::allocation(owner, bytes, false, maximum)
+        }));
+        components.extend(
+            serving::ServingOwners {
+                selector: serving::SelectorOwners {
+                    location: Location::coordinator(0),
+                    capacity: self.shape.decode_rows,
+                    vocab: self.cfg.vocab,
+                    device_sampling: true,
+                },
+                prefix: self.host_prefix,
+            }
+            .components(maximum)?,
+        );
+
+        let modes = layer_modes(&self.cfg, self.gpus());
+        let spec = self.hop_spec();
+        let hops = plan_hops(&modes, &spec).map_err(invalid)?;
+        let hops = cuteafd_loader_placement::placement::hop_buffer_bytes(&hops, &spec, self.gpus())
+            .ok_or(Refusal::Overflow("Ling-3.3-flash residual hops"))?;
+        for (gpu, &bytes) in hops.iter().enumerate() {
+            components.extend(buffer(
+                format!("ling33.hops.{gpu}"),
+                Location::coordinator(gpu as u8),
+                bytes,
+                Lifetime::TARGET,
+                Category::Transport,
+                "residual stream sent between coordinator cards",
+                maximum,
+            ));
+        }
+
+        let mut variables: Vec<_> = modes
+            .iter()
+            .enumerate()
+            .map(|(layer, &mode)| Variable::Attention { layer, values: vec![mode] })
+            .collect();
+        variables.extend([Variable::Prefill(vec![self.prefill()]), Variable::Lanes(vec![LANES])]);
+        let onboard = variables.len();
+        variables.push(Variable::Onboard {
+            layers: self.routed.clone(),
+            destination: (0..self.gpus() as u8).collect(),
+            counts: (0..=self.routed.len()).collect(),
+        });
+        if self.sparks > 0 {
+            variables.push(Variable::ExpertHome {
+                layers: self.routed.clone(),
+                rank_sets: vec![(0..self.sparks as u8).collect()],
+            });
+        }
+        let mut requires = Vec::new();
+        for held in 0..=self.routed.len() {
+            if (held == self.routed.len()) != (self.sparks == 0) {
+                requires.push(Requires {
+                    when: Choice { variable: onboard, option: held },
+                    any_of: vec![],
+                });
+                continue;
+            }
+            let activation = Activation::choice(onboard, held);
+            if held > 0 {
+                components.extend(when(self.held_on_cards(held, maximum)?, &activation));
+            }
+            if self.sparks > 0 {
+                components.extend(when(self.held_on_sparks(held, maximum)?, &activation));
+            }
+        }
+        if let Some(vision) = &self.vision {
+            vision.extend(&mut variables, &mut components, maximum)?;
+            vision.require_spark_worker(&variables, &mut requires);
+        }
+        fixed_request_tails(&mut components, maximum, &[])?;
+        components.extend(pooled_small_request_selections(
+            &components,
+            &variables,
+            PhaseOrder::TARGET_THEN_DRAFT,
+            maximum,
+        )?);
+        let mut contract = Contract {
+            phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+            spark_reply_formats: (self.sparks > 0).then(|| SparkReplyFormats {
+                prefill: Some(request.spark_reply_formats.prefill(false)),
+                decode: Some(request.spark_reply_formats.decode()),
+            }),
+            resident_weight_limit: request.resident_weight_limit,
+            page_rows: self.page_rows(),
+            pool_page_multiple: 1,
+            maximum_pages: maximum,
+            gpus: self.gpus(),
+            variables,
+            requires,
+            components,
+        };
+        contract.add_driver_page_tables();
+        Ok(contract)
+    }
+}
+
+/// Share of host memory for `PlanReport::host_ledger`.
+pub fn host_ledger(solved: &ResolvedPlan, quota: u64) -> Result<HostLayout, Refusal> {
+    use cuteafd_core::memory_layout::{Basis, Item, ItemLifetime};
+    let budget = solved
+        .budgets
+        .iter()
+        .find(|budget| budget.locations.contains(&Location::HOST))
+        .ok_or_else(|| invalid("no host budget"))?;
+    let available = budget.available()?;
+    let peak = solved
+        .phases
+        .iter()
+        .filter(|phase| phase.budget == budget.id)
+        .map(|phase| phase.owned + phase.opaque)
+        .max()
+        .unwrap_or(0);
+    let mut items = solved.items(Location::HOST)?;
+    items.extend(solved.items(Location::PINNED)?);
+    items.retain(|item| item.group != "host prefix cache");
+    let ready = items.iter().map(|item| item.bytes).sum::<u64>() + quota;
+    if peak > ready {
+        items.push(
+            Item::new(
+                Category::Staging,
+                "load phase above retained host owners",
+                "",
+                peak - ready,
+                Basis::Exact,
+            )
+            .with_lifetime(ItemLifetime::ReadyResident),
+        );
+    }
+    Ok(HostLayout {
+        total_bytes: budget.physical_bytes,
+        available_bytes: available,
+        reserve_bytes: budget.headroom,
+        host_budget_bytes: quota,
+        resident_bytes: peak.saturating_sub(quota),
+        deferred_bytes: 0,
+        headroom_bytes: available.saturating_sub(peak),
+        shortfall_bytes: peak.saturating_sub(available),
+        items,
+    })
+}

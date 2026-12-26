@@ -1,1 +1,637 @@
-//! The dense core: its programs and buffers. Not built yet (#1394).
+//! The dense weights of one card, and what running its encoded and BF16 matrices takes.
+//!
+//! Both the memory planner and the engine call [`DenseCore::resolve`], so every weight region
+//! priced by placement is the exact region T7 fills and T8a binds:
+//! - `<stem>.trellis`, `.suh`, `.svh` (`DenseProjectionStaging::arena_regions()`)
+//! - `<attention>.conv_w`: FP32 `[3 * W, 4]` (`q/k/v_conv1d` joined and widened from BF16, `W = 8192 / gpus`)
+//! - `<attention>.indexer.w_ikw`: BF16 `[288, 4096]` (`wk[128] | weights_proj[32] | wk_gate[128]`)
+//! - `<attention>.w_kc_t`: BF16 `[64, 512, 128]` (load-transposed `w_kc`)
+//! - `<attention>.w_vc_t`: BF16 `[64, 128, 512]` (load-transposed `w_vc`)
+//! - `inv_freq`: FP32 `[32]` once per card (M-RoPE theta `20_000_000`)
+//! - Decoded BF16 matrices (`word_embeddings`, `lm_head` without `rot_out`, `kv_a_proj_with_mqa`):
+//!   `2 * rows * cols` on device, plus peak [`Bf16Rows::host_bytes`] tracked in `decoded_host_bytes`.
+use super::{
+    cache::mla_owner,
+    catalog::{self, core_split, Catalog, Operand, Role, Tensor},
+    programs::{lists, Twins},
+    step::StepShape,
+    Ling33Attention,
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use cuteafd_core::DType;
+use cuteafd_ffi::dense_trellis::{
+    package_a8_stack, package_a8_stack_live, validate_fitq_abi, validate_package_a8,
+    validate_package_a8_decode_live_striped, validate_package_a8_decode_striped,
+    validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS,
+};
+use cuteafd_ffi::draft_projection::validate_package_geometry as validate_bf16_geometry;
+use cuteafd_ffi::live_program_name;
+use cuteafd_loader_io::formats::{
+    dense_trellis::TrellisSide,
+    exl3_storage::{core_width, Exl3Codebook},
+};
+use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, DenseProjectionStaging};
+use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, ProjectionScratchLayout};
+use cuteafd_loader_placement::placement::AttentionPlacement;
+use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
+use cuteafd_loader_placement::plan::{
+    fitq_decode::NoInt8,
+    fitq_prefill::{self, Policy},
+};
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+use serde_json::Value;
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+
+/// Arena region suffixes for T2's load-time packed/transposed operands (filled by T7, bound by T8a).
+pub const CONV_W: &str = "conv_w";
+pub const INDEX_W_IKW: &str = "w_ikw";
+pub const W_KC_T: &str = "w_kc_t";
+pub const W_VC_T: &str = "w_vc_t";
+pub const INV_FREQ: &str = "inv_freq";
+
+/// What the encoded dense matrices run in, prefill and decode. The LM head always runs in 16 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DensePrecision {
+    pub prefill: Policy,
+    pub decode: Policy,
+}
+
+#[derive(Debug, Clone)]
+pub struct DenseCard {
+    /// Everything the card holds except routed experts and the vision tower.
+    pub arena: WeightArenaLayout,
+    /// Encoded dense matrices staged on this card (`plan_dense_staging`).
+    pub staging: Vec<DenseProjectionStaging>,
+    /// Shared scratch for all encoded dense matrices of the layers.
+    pub scratch: Option<ProjectionScratchLayout>,
+    /// Scratch for an encoded `Kind::Linear` LM head (card 0 only; `None` when head is BF16/decoded).
+    pub head_scratch: Option<ProjectionScratchLayout>,
+    /// Stacked INT8 decode bundles (`q+k+v` on KDA layers, keyed by `q_proj` stem; `gate+up` on FFN, keyed by `gate_proj` stem).
+    pub stacks: BTreeMap<String, A8StackKey>,
+    /// Joined output buffer bytes for the widest INT8 decode stack on this card.
+    pub joined_bytes: usize,
+    /// Peak host staging bytes for [`Bf16Rows`] decoding across this card's decoded matrices.
+    pub decoded_host_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DenseCore {
+    pub cards: Vec<DenseCard>,
+    /// Every dense FITQ and BF16 GEMM program bound across all cards.
+    pub programs: BTreeSet<String>,
+}
+
+fn is_head(stem: &str) -> bool {
+    Some(stem) == catalog::HEAD.strip_suffix(".weight")
+}
+
+/// Whether `gpu` of `gpus` owns `role` under Ling-3.3's layout (TP2 splits KDA heads & FFNs,
+/// alternates whole Sparse MLA layers `[7,23,39,55,71]` on GPU 0 and `[15,31,47,63]` on GPU 1,
+/// and keeps `word_embeddings`, `model.norm`, and `lm_head` on GPU 0).
+fn card_owns_role(catalog: &Catalog, role: Role, gpu: usize, gpus: usize) -> bool {
+    match role {
+        Role::Embedding | Role::FinalNorm | Role::Head => gpu == 0,
+        Role::Layer { layer, operand } => match catalog.cfg.attention[layer] {
+            Ling33Attention::SparseMla if is_mla_attention_operand(operand) => {
+                mla_owner(&catalog.cfg, layer, gpus) == Some(gpu)
+            }
+            _ => true,
+        },
+        Role::Expert { .. } | Role::Vision => false,
+    }
+}
+
+const fn is_mla_attention_operand(op: Operand) -> bool {
+    matches!(
+        op,
+        Operand::QA
+            | Operand::QANorm
+            | Operand::QB
+            | Operand::KvA
+            | Operand::KvANorm
+            | Operand::O
+            | Operand::WKc
+            | Operand::WVc
+            | Operand::HeadGate
+            | Operand::IndexQ
+            | Operand::IndexK
+            | Operand::IndexKGate
+            | Operand::IndexApe
+            | Operand::IndexKNorm
+            | Operand::IndexKNormBias
+            | Operand::IndexWeights
+    )
+}
+
+/// Local shape held by `gpu` of `gpus` for an exact or decoded tensor, or `None` if `gpu` does not own it.
+fn exact_share(catalog: &Catalog, name: &str, tensor: &Tensor, gpu: usize, gpus: usize) -> Result<Option<Vec<usize>>> {
+    if !card_owns_role(catalog, tensor.role, gpu, gpus) {
+        return Ok(None);
+    }
+    let mut shape = tensor.shape.clone();
+    if gpus == 1 {
+        return Ok(Some(shape));
+    }
+    let split = match tensor.role {
+        Role::Embedding | Role::FinalNorm | Role::Head => CoreSplit::Whole,
+        Role::Layer { layer, operand } => match (catalog.cfg.attention[layer], operand) {
+            // KDA head-split along the leading output axis on TP2 (32 heads / 4096 channels per card).
+            (
+                Ling33Attention::Kda,
+                Operand::Q
+                | Operand::K
+                | Operand::V
+                | Operand::F
+                | Operand::G
+                | Operand::B
+                | Operand::QConv
+                | Operand::KConv
+                | Operand::VConv
+                | Operand::ALog
+                | Operand::DtBias,
+            ) => CoreSplit::Output,
+            (Ling33Attention::Kda, Operand::O) => CoreSplit::Input,
+            // Dense / shared FFN TP2 split.
+            (_, Operand::Gate | Operand::Up) => CoreSplit::Output,
+            (_, Operand::Down) => CoreSplit::Input,
+            // Whole MLA owner, replicated norms (`input_layernorm`, `post_attention_layernorm`, `o_norm`), and router.
+            _ => CoreSplit::Whole,
+        },
+        Role::Expert { .. } | Role::Vision => bail!("{name} is not a dense weight"),
+    };
+    match split {
+        CoreSplit::Whole => Ok(Some(shape)),
+        CoreSplit::Output => {
+            ensure!(!shape.is_empty() && shape[0] % gpus == 0, "{name}: {gpus} cards cannot output-split {shape:?}");
+            shape[0] /= gpus;
+            Ok(Some(shape))
+        }
+        CoreSplit::Input => {
+            ensure!(shape.len() == 2 && shape[1] % gpus == 0, "{name}: {gpus} cards cannot input-split {shape:?}");
+            shape[1] /= gpus;
+            Ok(Some(shape))
+        }
+    }
+}
+
+/// Every non-expert, non-vision tensor of the catalog.
+fn dense_tensors(catalog: &Catalog) -> impl Iterator<Item = (&String, &Tensor)> {
+    catalog
+        .tensors
+        .iter()
+        .filter(|(_, tensor)| !matches!(tensor.role, Role::Expert { .. } | Role::Vision))
+}
+
+/// Program lookup key: `(K, N, sharded_side, core_width, codebook_native_name)`.
+type Key = (usize, usize, usize, usize, &'static str);
+
+fn key(staging: &DenseProjectionStaging) -> Key {
+    let (marker, [n, k]) = (staging.marker as usize, staging.local_shape);
+    let side = if staging.side == TrellisSide::Input { 2 } else { 1 };
+    (k, n, side, core_width(marker), Exl3Codebook::FitqF32.native_name(marker))
+}
+
+fn live_twin(programs: &Value, name: &str, twins: Twins) -> Result<String> {
+    let live = live_program_name(name);
+    ensure!(twins == Twins::Planned || lists(programs, |n| n == live), "no program {live}");
+    Ok(live)
+}
+
+#[derive(Debug, Clone)]
+enum LayerResolveErr {
+    NoInt8(String),
+    Fatal(String),
+}
+
+/// Validate FITQ programs for one dense matrix shape (honoring `FITQ_A8_DECODE_MAX_ROWS = 64`:
+/// `65..=128` rows run as two 64-row striped INT8 decode launches; NEVER requires `m128` INT8 decode).
+fn layer_programs(
+    programs: &Value,
+    key: Key,
+    shape: &StepShape,
+    precision: DensePrecision,
+    twins: Twins,
+) -> std::result::Result<(ProjectionScratchLayout, Vec<String>), LayerResolveErr> {
+    let fatal = |err: anyhow::Error| LayerResolveErr::Fatal(format!("{err:#}"));
+    let (k, n, side, width, book) = key;
+    let rows = shape.most_rows();
+    let mut names = validate_package_geometry_bits(programs, k, n, side, width, book, rows, TrellisDType::Bf16)
+        .map_err(|e| fatal(e.into()))?;
+    let fused = names.len() == 4;
+    let prefill = precision
+        .prefill
+        .dense()
+        .then(|| {
+            validate_package_a8(programs, k, n, side, width, book, rows)
+                .map_err(|e| fatal(e.into()))?
+                .ok_or_else(|| {
+                    LayerResolveErr::Fatal(format!(
+                        "no INT8 prefill program; {}=core:exact prefills the dense core in 16 bits",
+                        fitq_prefill::KEY
+                    ))
+                })
+        })
+        .transpose()?;
+    let decode = precision
+        .decode
+        .dense()
+        .then(|| {
+            validate_package_a8_decode_striped(programs, k, n, side, width, book, shape.decode_rows)
+                .map_err(|e| fatal(e.into()))?
+                .ok_or_else(|| {
+                    LayerResolveErr::NoInt8(format!(
+                        "this build has no INT8 dense decode program for {book} K{k} N{n} s{side}"
+                    ))
+                })
+        })
+        .transpose()?;
+    let layout = match (&prefill, &decode) {
+        (Some(prefill), Some(decode)) => ProjectionScratchLayout::for_a8_prefill_a8_decode(
+            k,
+            n,
+            shape.decode_rows,
+            rows,
+            fused,
+            book,
+            width,
+            prefill.scratch,
+            decode.scratch,
+        )
+        .map_err(fatal)?,
+        (Some(prefill), None) => ProjectionScratchLayout::for_a8_prefill_exact_decode(
+            k,
+            n,
+            shape.decode_rows,
+            rows,
+            fused,
+            book,
+            width,
+            prefill.scratch,
+        )
+        .map_err(fatal)?,
+        (None, decode) => {
+            let exact = ProjectionScratchLayout::for_exact_core(k, n, rows, fused, book, width).map_err(fatal)?;
+            match decode {
+                Some(decode) => exact.with_a8_decode(decode.scratch).map_err(fatal)?,
+                None => exact,
+            }
+        }
+    };
+    if let Some(decode) = &decode {
+        names.push(live_twin(programs, &names[2], twins).map_err(|e| LayerResolveErr::NoInt8(format!("{e:#}")))?);
+        let live_names = match twins {
+            Twins::Listed => validate_package_a8_decode_live_striped(
+                programs,
+                k,
+                n,
+                side,
+                width,
+                book,
+                shape.decode_rows,
+            )
+            .map_err(|e| fatal(e.into()))?
+            .ok_or_else(|| {
+                LayerResolveErr::NoInt8(format!(
+                    "this build has no live INT8 dense decode program for {book} K{k} N{n} s{side}"
+                ))
+            })?
+            .programs,
+            Twins::Planned => decode.programs.iter().map(|n| live_program_name(n)).collect(),
+        };
+        names.extend(live_names);
+    }
+    for bundle in prefill.into_iter().chain(decode) {
+        names.extend(bundle.programs);
+    }
+    Ok((layout, names))
+}
+
+/// Homogeneous INT8 decode stacks on one card:
+/// - KDA `q_proj` + `k_proj` + `v_proj` (3-way stack keyed by `q_proj` stem)
+/// - Dense / shared FFN `gate_proj` + `up_proj` (2-way stack keyed by `gate_proj` stem)
+fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, A8StackKey>> {
+    let by_stem: BTreeMap<&str, &DenseProjectionStaging> =
+        staging.iter().map(|s| (s.stem.as_str(), s)).collect();
+    let mut out = BTreeMap::new();
+    for (stem, first) in &by_stem {
+        if let Some(prefix) = stem.strip_suffix("gate_proj") {
+            let Some(up) = by_stem.get(format!("{prefix}up_proj").as_str()) else {
+                continue;
+            };
+            if first.marker != up.marker || first.sign_in_record != up.sign_in_record {
+                continue;
+            }
+            let (k, n, _, width, book) = key(first);
+            out.insert(
+                stem.to_string(),
+                A8StackKey::new(k, vec![n, up.local_shape[0]], width, book)
+                    .with_context(|| format!("{stem}: invalid gate+up stack"))?,
+            );
+        } else if let Some(prefix) = stem.strip_suffix("attention.q_proj") {
+            let (Some(k_proj), Some(v_proj)) = (
+                by_stem.get(format!("{prefix}attention.k_proj").as_str()),
+                by_stem.get(format!("{prefix}attention.v_proj").as_str()),
+            ) else {
+                continue;
+            };
+            if first.marker != k_proj.marker
+                || first.marker != v_proj.marker
+                || first.sign_in_record != k_proj.sign_in_record
+                || first.sign_in_record != v_proj.sign_in_record
+            {
+                continue;
+            }
+            let (k, n, _, width, book) = key(first);
+            out.insert(
+                stem.to_string(),
+                A8StackKey::new(k, vec![n, k_proj.local_shape[0], v_proj.local_shape[0]], width, book)
+                    .with_context(|| format!("{stem}: invalid q+k+v stack"))?,
+            );
+        }
+    }
+    Ok(out)
+}
+
+impl DenseCore {
+    pub fn resolve(
+        catalog: &Catalog,
+        view: &CheckpointView,
+        programs: &Value,
+        shape: &StepShape,
+        precision: DensePrecision,
+    ) -> Result<Self> {
+        Self::resolve_with(catalog, view, programs, shape, precision, Twins::Listed)
+    }
+
+    pub fn resolve_with(
+        catalog: &Catalog,
+        view: &CheckpointView,
+        programs: &Value,
+        shape: &StepShape,
+        precision: DensePrecision,
+        twins: Twins,
+    ) -> Result<Self> {
+        let gpus = shape.gpus;
+        validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
+        let mut out = Self { cards: Vec::new(), programs: BTreeSet::new() };
+        let mut found = BTreeMap::<Key, std::result::Result<ProjectionScratchLayout, LayerResolveErr>>::new();
+        let mut refused_fatal = BTreeMap::<String, String>::new();
+        let mut refused_no_int8 = BTreeMap::<String, String>::new();
+
+        for gpu in 0..gpus {
+            let mut staging = catalog.dense_staging(view, gpu, gpus, AttentionPlacement::Layers)?;
+            // Keep only matrices owned by `gpu` (card 0 owns `lm_head`; MLA layers live only on their owner card).
+            staging.retain(|matrix| {
+                let role = catalog.get(&matrix.record_name).map(|t| t.role).ok();
+                role.is_some_and(|r| card_owns_role(catalog, r, gpu, gpus))
+            });
+
+            let (mut scratch, mut head_scratch) = (None::<ProjectionScratchLayout>, None);
+            for matrix in &staging {
+                let key = key(matrix);
+                if is_head(&matrix.stem) {
+                    let rows = shape.logit_rows();
+                    match validate_package_geometry_bits(
+                        programs,
+                        key.0,
+                        key.1,
+                        key.2,
+                        key.3,
+                        key.4,
+                        rows,
+                        TrellisDType::F32,
+                    ) {
+                        Ok(names) => {
+                            head_scratch = Some(ProjectionScratchLayout::for_exact_core(
+                                key.0,
+                                key.1,
+                                rows,
+                                names.len() == 4,
+                                key.4,
+                                key.3,
+                            )?);
+                            out.programs.extend(names);
+                        }
+                        Err(error) => {
+                            refused_fatal.insert(
+                                matrix.record_name.clone(),
+                                format!("({} K{} N{}): {:#}", key.4, key.0, key.1, anyhow::Error::from(error)),
+                            );
+                        }
+                    }
+                    continue;
+                }
+                let layout = match found.entry(key) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(match layer_programs(programs, key, shape, precision, twins) {
+                        Ok((layout, names)) => {
+                            out.programs.extend(names);
+                            Ok(layout)
+                        }
+                        Err(err) => Err(err),
+                    }),
+                };
+                match (&mut scratch, layout) {
+                    (_, Err(LayerResolveErr::Fatal(error))) => {
+                        refused_fatal.insert(
+                            matrix.record_name.clone(),
+                            format!("({} K{} N{}): {error}", key.4, key.0, key.1),
+                        );
+                    }
+                    (_, Err(LayerResolveErr::NoInt8(error))) => {
+                        refused_no_int8.insert(
+                            matrix.record_name.clone(),
+                            format!("({} K{} N{}): {error}", key.4, key.0, key.1),
+                        );
+                    }
+                    (Some(scratch), Ok(layout)) => scratch.merge(layout)?,
+                    (scratch @ None, Ok(layout)) => *scratch = Some(layout.clone()),
+                }
+            }
+
+            let (mut stacked, mut joined_bytes) = (BTreeMap::new(), 0usize);
+            if let Some(scratch) = scratch.as_mut().filter(|_| precision.decode.dense()) {
+                let stacks = stacks(&staging)?;
+                let decode_rows = shape.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
+                for stack in stacks.values().collect::<BTreeSet<_>>() {
+                    let bundle = package_a8_stack(programs, stack, decode_rows)?;
+                    let named = bundle
+                        .as_ref()
+                        .map(|b| b.programs.each_ref().map(|n| live_program_name(n)));
+                    let live = match twins {
+                        Twins::Listed => package_a8_stack_live(programs, stack, decode_rows)?
+                            .map(|live| live.programs),
+                        Twins::Planned => named,
+                    };
+                    if let (Some(bundle), Some(live)) = (bundle, live) {
+                        scratch.cover_a8_decode_stack(decode_rows, stack.output(), bundle.scratch)?;
+                        joined_bytes = joined_bytes.max(shape.decode_rows * stack.output() * 2);
+                        out.programs.extend(bundle.programs.into_iter().chain(live));
+                        stacked.extend(
+                            stacks
+                                .iter()
+                                .filter(|(_, k)| *k == stack)
+                                .map(|(stem, k)| (stem.clone(), k.clone())),
+                        );
+                    }
+                    // If a stack program is absent (e.g. mixed-code or unstacked build), fall back
+                    // cleanly to the already-validated individual INT8 decode programs for each matrix.
+                }
+            }
+
+            let mut regions: Vec<(String, usize)> = staging
+                .iter()
+                .flat_map(DenseProjectionStaging::arena_regions)
+                .collect();
+            let mut decoded_names = Vec::new();
+            let mut check_bf16 = |name: &str, [n, k]: [usize; 2]| match validate_bf16_geometry(
+                programs,
+                k,
+                n,
+                shape.most_rows(),
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|program| Ok([live_twin(programs, &program, twins)?, program]))
+            {
+                Ok(found) => out.programs.extend(found),
+                Err(error) => {
+                    refused_fatal.insert(name.to_owned(), format!("(BF16 K{k} N{n}): {error:#}"));
+                }
+            };
+
+            for (name, tensor) in dense_tensors(catalog) {
+                let Some(dtype) = tensor.stored.device_dtype() else {
+                    continue;
+                };
+                let Some(share) = exact_share(catalog, name, tensor, gpu, gpus)? else {
+                    continue;
+                };
+                if tensor.stored.is_decoded() {
+                    decoded_names.push(name.as_str());
+                }
+                let element = if dtype == DType::F32 { 4 } else { 2 };
+                let bytes = share.iter().product::<usize>() * element;
+
+                match tensor.role {
+                    Role::Embedding | Role::FinalNorm | Role::Head => {
+                        regions.push((name.clone(), bytes));
+                    }
+                    // KDA conv1d: q|k|v joined and widened from BF16 to FP32 `[3 * W, 4]` under `<attention>.conv_w`.
+                    Role::Layer { operand: Operand::KConv | Operand::VConv, .. } => continue,
+                    Role::Layer { layer, operand: Operand::QConv } => {
+                        let k_conv = catalog.layer(layer, Operand::KConv)?;
+                        let v_conv = catalog.layer(layer, Operand::VConv)?;
+                        ensure!(
+                            k_conv.shape == tensor.shape && v_conv.shape == tensor.shape,
+                            "layer {layer}: KDA q/k/v conv1d shapes disagree"
+                        );
+                        let channels = share[0]; // 8192 / gpus
+                        let kernel = share[2]; // 4
+                        let prefix = name
+                            .strip_suffix("q_conv1d.weight")
+                            .with_context(|| format!("{name} is not a KDA q_conv1d weight"))?;
+                        regions.push((format!("{prefix}{CONV_W}"), 3 * channels * kernel * 4));
+                    }
+                    // Pre-absorbed MLA `w_kc` / `w_vc`: load-transposed once to `<attention>.w_kc_t` / `.w_vc_t`.
+                    Role::Layer { operand: Operand::WKc, .. } => {
+                        let prefix = name
+                            .strip_suffix("w_kc")
+                            .with_context(|| format!("{name} is not w_kc"))?;
+                        regions.push((format!("{prefix}{W_KC_T}"), bytes));
+                    }
+                    Role::Layer { operand: Operand::WVc, .. } => {
+                        let prefix = name
+                            .strip_suffix("w_vc")
+                            .with_context(|| format!("{name} is not w_vc"))?;
+                        regions.push((format!("{prefix}{W_VC_T}"), bytes));
+                    }
+                    // CSA indexer `wk[128] | weights_proj[32] | wk_gate[128]` packed into `<indexer>.w_ikw` BF16 `[288, 4096]`.
+                    Role::Layer { operand: Operand::IndexWeights | Operand::IndexKGate, .. } => continue,
+                    Role::Layer { layer, operand: Operand::IndexK } => {
+                        let weights = catalog.layer(layer, Operand::IndexWeights)?;
+                        let gate = catalog.layer(layer, Operand::IndexKGate)?;
+                        ensure!(
+                            weights.shape[1] == share[1] && gate.shape[1] == share[1],
+                            "layer {layer}: CSA indexer wk / weights_proj / wk_gate input dims disagree"
+                        );
+                        let joined = [share[0] + weights.shape[0] + gate.shape[0], share[1]];
+                        check_bf16(name, joined);
+                        let prefix = name
+                            .strip_suffix("wk.weight")
+                            .with_context(|| format!("{name} is not indexer wk.weight"))?;
+                        regions.push((format!("{prefix}{INDEX_W_IKW}"), joined[0] * joined[1] * 2));
+                    }
+                    // BF16 linear projections that run through `draft_bf16_k{K}_n{N}`.
+                    Role::Layer {
+                        operand:
+                            Operand::F
+                            | Operand::G
+                            | Operand::B
+                            | Operand::KvA
+                            | Operand::HeadGate
+                            | Operand::IndexQ,
+                        ..
+                    } => {
+                        check_bf16(name, [share[0], share[1]]);
+                        regions.push((name.clone(), bytes));
+                    }
+                    // Dense core projections left in BF16.
+                    Role::Layer { .. }
+                        if core_split(
+                            name.strip_suffix(".weight").unwrap_or(name),
+                            AttentionPlacement::Layers,
+                        )
+                        .is_some() =>
+                    {
+                        check_bf16(name, [share[0], share[1]]);
+                        regions.push((name.clone(), bytes));
+                    }
+                    // Norms, router (`mlp.gate.weight` + `expert_bias`), `A_log`, `dt_bias`, `o_norm`, `wk_gate_ape`.
+                    _ => {
+                        regions.push((name.clone(), bytes));
+                    }
+                }
+            }
+
+            // M-RoPE inverse frequencies (`FP32 [32]`, theta = 2e7), once per card.
+            regions.push((INV_FREQ.into(), (catalog.cfg.qk_rope_dim / 2) * 4));
+
+            let decoded_host_bytes = catalog.decoded_host_bytes(view, decoded_names)?;
+            out.cards.push(DenseCard {
+                arena: WeightArenaLayout::new(format!("ling33.weights.{gpu}"), regions)?,
+                staging,
+                scratch,
+                head_scratch,
+                stacks: stacked,
+                joined_bytes,
+                decoded_host_bytes,
+            });
+        }
+
+        if let Some((tensor, reason)) = refused_fatal.first_key_value() {
+            let more = if refused_fatal.len() > 1 {
+                format!(", and {} more tensors", refused_fatal.len() - 1)
+            } else {
+                String::new()
+            };
+            let markers = out
+                .cards
+                .iter()
+                .flat_map(|card| card.staging.iter().map(|m| m.marker as usize));
+            let hint = dense_codes_hint(&programs["families"]["dense_trellis_k6"], markers)
+                .map_or(String::new(), |hint| format!(". {hint}"));
+            return Err(anyhow!(
+                "the installed programs cannot run Ling-3.3-flash's dense weights: {tensor} {reason}{more}{hint}"
+            ));
+        }
+        if let Some((tensor, reason)) = refused_no_int8.first_key_value() {
+            let more = if refused_no_int8.len() > 1 {
+                format!(", and {} more tensors", refused_no_int8.len() - 1)
+            } else {
+                String::new()
+            };
+            return Err(NoInt8(format!("Ling-3.3-flash dense matrix {tensor} {reason}{more}")).into());
+        }
+        Ok(out)
+    }
+}

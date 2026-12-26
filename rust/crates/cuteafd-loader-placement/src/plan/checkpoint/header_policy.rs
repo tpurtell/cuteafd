@@ -669,7 +669,24 @@ pub fn fitq2_forms(config: &Value) -> Forms {
             Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit."), ..Forms::default() }
         }
         Some(HeaderFamily::Glm54) => Forms { int8row_embedding: true, ..Forms::default() },
-        Some(HeaderFamily::Glm5Flash | HeaderFamily::Ling33) => Forms { int8row_embedding: true, input_rotated_head: true, ..Forms::default() },
+        Some(HeaderFamily::Glm5Flash) => Forms { int8row_embedding: true, input_rotated_head: true, ..Forms::default() },
+        // Stock fitq v2.0.1 encodes kv_a (plain8 rot_in=128 rot_out=64) and the 111 vision matrices (fq6 rot_out=1);
+        // Bf16Rows decodes them to BF16 at load (#1404, Ask #425; vision patterns shared with T9 #1401).
+        Some(HeaderFamily::Ling33) => Forms {
+            int8row_embedding: true,
+            input_rotated_head: true,
+            decoded: &[
+                "model.layers.*.attention.kv_a_proj_with_mqa.weight",
+                "model.visual.pos_embed.weight",
+                "model.visual.blocks.*.attn.qkv.weight",
+                "model.visual.blocks.*.attn.proj.weight",
+                "model.visual.blocks.*.mlp.linear_fc1.weight",
+                "model.visual.blocks.*.mlp.linear_fc2.weight",
+                "linear_proj.0.weight",
+                "linear_proj.2.weight",
+            ],
+            ..Forms::default()
+        },
         _ => Forms::default(),
     }
 }
