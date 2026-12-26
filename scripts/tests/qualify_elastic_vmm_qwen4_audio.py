@@ -9,12 +9,13 @@ Verifies every `#1290` / `#1316` Track 5 audio sidecar requirement on native Lin
      - Verifies `memory_reconciliation` `other_bytes == 0`, `conserved == true`, single shared
        `dummy_zero_slab_bytes == 16 MiB`, and explicit pinned host mirrors
        (`sidecar/asr/host-weights`, `sidecar/tts/host-weights`).
-  2. **Wake, Synthesis/Transcription Correctness & Bitwise Parity vs `ELASTIC_VMM=off`**:
-     - Synthesizes deterministic speech via `POST /v1/audio/speech` (`wav` + streaming `pcm`)
-       and verifies non-silent 24 kHz mono PCM16, WAV header integrity, and matching spoken
-       transcript parity against `ELASTIC_VMM=off`.
-     - Transcribes real speech audio (from `--asr-wav` or the TTS round-trip WAV) via
-       `POST /v1/audio/transcriptions`, verifying exact transcript parity vs `ELASTIC_VMM=off`.
+  2. **Wake, Synthesis/Transcription Correctness & Parity vs `ELASTIC_VMM=off`**:
+     - Synthesizes speech via `POST /v1/audio/speech` (`wav`), strictly validates 24 kHz mono
+       PCM16 WAV structure (`wave.open`: 24 kHz, 1 channel, 16-bit, `nframes > 0`, finite
+       non-silent RMS/peak), and transcribes BOTH static baseline and every elastic cycle's
+       synthesized WAV via ASR to verify matching spoken transcripts.
+     - Separately transcribes the fixed speech input clip (`--asr-wav` or static baseline WAV)
+       via `POST /v1/audio/transcriptions`, verifying exact transcript parity vs `ELASTIC_VMM=off`.
      - Confirms live mapped-owner transition (`cold -> resident`) in `/v1/stats["elastic_vmm"]`
        (`lent_bytes == borrowed_weights + borrowed_kv + borrowed_workspace + slab_rounding_slack`)
        and `reconcile` `other_bytes == 0` while both voice sidecars are resident.
@@ -24,10 +25,11 @@ Verifies every `#1290` / `#1316` Track 5 audio sidecar requirement on native Lin
        top-level `counters.evicts_total >= 1`).
      - Re-wakes `asr` & `tts` after eviction and verifies exact reload correctness against the
        first-wake outputs and `ELASTIC_VMM=off` baseline.
-  4. **Multi-Cycle Churn & Zero Drift**:
+  4. **Multi-Cycle Churn, Guarded Lifecycle & Clean Teardown**:
      - Runs `--cycles N` wake/evict cycles alternating `Qwen3-TTS` and `Qwen3-ASR` (and
        optional `LFM3`), checking cold-wake latency (`counters.last_wake_ms`), `0` page-table
-       violations, `other_bytes == 0`, and clean bounded shutdown.
+       violations, `other_bytes == 0`, guarded partial-launch cleanup, and strict teardown
+       propagation before marking `"passed": true`.
 
 Pure-CPU self-test (no GPU touched):
     python3 scripts/tests/qualify_elastic_vmm_qwen4_audio.py --self-test
@@ -43,19 +45,24 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
+import re
 import secrets
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import wave
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUN_SH = REPO_ROOT / "run.sh"
@@ -67,6 +74,9 @@ PASS_VOICE_WAKE_P95_MS = 250.0
 PASS_VOICE_WAKE_P99_MS = 500.0
 EXPECTED_ASR_HOST_MIRROR_BYTES = 1_564_852_480
 EXPECTED_TTS_HOST_MIRROR_BYTES = 2_268_872_960
+EXPECTED_TTS_SAMPLE_RATE = 24_000
+MIN_TTS_PEAK_ABS = 500
+MIN_TTS_RMS = 100.0
 LAUNCH_TIMEOUT_S = 420.0
 STOP_TIMEOUT_S = 60.0
 
@@ -158,23 +168,28 @@ def parse_config_value(config_path: Path | None, key: str) -> str | None:
 
 
 def parse_wav_pcm16_mono(payload: bytes) -> tuple[int, list[int]]:
-    """Parse a 44-byte canonical mono PCM16 RIFF WAVE payload."""
-    if len(payload) < 44 or payload[0:4] != b"RIFF" or payload[8:12] != b"WAVE":
-        raise ValueError(f"invalid WAV header (len={len(payload)})")
-    audio_fmt, channels, sample_rate = struct.unpack_from("<HHI", payload, 20)
-    bits_per_sample = struct.unpack_from("<H", payload, 34)[0]
-    if audio_fmt != 1 or channels != 1 or bits_per_sample != 16:
-        raise ValueError(
-            f"unexpected WAV format (fmt={audio_fmt}, ch={channels}, bits={bits_per_sample})"
-        )
-    data_idx = payload.find(b"data", 36)
-    if data_idx < 0 or data_idx + 8 > len(payload):
-        raise ValueError("WAV missing data chunk")
-    data_len = struct.unpack_from("<I", payload, data_idx + 4)[0]
-    pcm_raw = payload[data_idx + 8 : data_idx + 8 + data_len]
-    if len(pcm_raw) != data_len or data_len % 2 != 0:
-        raise ValueError(f"truncated WAV PCM data ({len(pcm_raw)} != {data_len})")
-    samples = list(struct.unpack(f"<{data_len // 2}h", pcm_raw))
+    """Parse a canonical mono PCM16 RIFF WAVE payload via stdlib `wave.open`."""
+    try:
+        with wave.open(io.BytesIO(payload), "rb") as wf:
+            if wf.getcomptype() != "NONE":
+                raise ValueError(f"unsupported WAV compression {wf.getcomptype()!r}")
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sample_rate = wf.getframerate()
+            nframes = wf.getnframes()
+            if channels != 1 or sampwidth != 2:
+                raise ValueError(
+                    f"unexpected WAV format (ch={channels}, sampwidth={sampwidth})"
+                )
+            if nframes <= 0:
+                raise ValueError("WAV contains zero audio frames")
+            pcm_raw = wf.readframes(nframes)
+    except wave.Error as exc:
+        raise ValueError(f"invalid WAV payload: {exc}") from exc
+    expected_bytes = nframes * 2
+    if len(pcm_raw) != expected_bytes:
+        raise ValueError(f"truncated WAV PCM data ({len(pcm_raw)} != {expected_bytes})")
+    samples = list(struct.unpack(f"<{nframes}h", pcm_raw))
     return sample_rate, samples
 
 
@@ -184,6 +199,78 @@ def pcm_signal_stats(samples: list[int]) -> tuple[int, float]:
     peak = max(abs(s) for s in samples)
     rms = math.sqrt(sum(float(s) * float(s) for s in samples) / len(samples))
     return peak, rms
+
+
+def validate_tts_wav(
+    payload: bytes,
+    *,
+    expected_sample_rate: int = EXPECTED_TTS_SAMPLE_RATE,
+    min_peak_abs: int = MIN_TTS_PEAK_ABS,
+    min_rms: float = MIN_TTS_RMS,
+) -> tuple[int, list[int], int, float]:
+    """Strictly validate a synthesized TTS WAV payload (`24 kHz mono PCM16`, `nframes > 0`,
+    finite non-silent PCM16 RMS & peak)."""
+    sample_rate, samples = parse_wav_pcm16_mono(payload)
+    if sample_rate != expected_sample_rate:
+        raise ValueError(
+            f"unexpected TTS WAV sample rate {sample_rate} Hz (expected {expected_sample_rate} Hz)"
+        )
+    peak, rms = pcm_signal_stats(samples)
+    if not math.isfinite(rms) or rms < min_rms:
+        raise ValueError(f"TTS WAV RMS out of bounds ({rms:.2f} < {min_rms:.2f})")
+    if peak < min_peak_abs:
+        raise ValueError(f"TTS WAV peak too low / silent (peak_abs={peak} < {min_peak_abs})")
+    return sample_rate, samples, peak, rms
+
+
+def normalize_transcript(text: str) -> str:
+    """Normalize ASR transcript to ordered lowercase word tokens for speech roundtrip parity."""
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def verify_tts_roundtrip_parity(
+    tts_probe: SpeechProbeResult,
+    tts_wav: bytes,
+    tts_asr: AsrProbeResult,
+    reference_transcript: str,
+    *,
+    context_label: str = "elastic",
+) -> list[str]:
+    """Fail-closed validation of synthesized TTS WAV structure and ASR roundtrip transcript
+    parity against the static `ELASTIC_VMM=off` baseline speech transcript."""
+    errors: list[str] = []
+    if tts_probe.status != 200:
+        errors.append(
+            f"{context_label} TTS HTTP status={tts_probe.status} (error={tts_probe.error!r})"
+        )
+        return errors
+    try:
+        validate_tts_wav(tts_wav)
+    except ValueError as exc:
+        errors.append(f"{context_label} TTS WAV invalid: {exc}")
+        return errors
+    if tts_asr.status != 200:
+        errors.append(
+            f"{context_label} TTS roundtrip ASR HTTP status={tts_asr.status} "
+            f"(error={tts_asr.error!r})"
+        )
+        return errors
+    got_norm = normalize_transcript(tts_asr.text)
+    ref_norm = normalize_transcript(reference_transcript)
+    if not got_norm:
+        errors.append(
+            f"{context_label} TTS roundtrip ASR produced empty transcript (raw={tts_asr.text!r})"
+        )
+    elif not ref_norm:
+        errors.append(
+            f"reference static TTS transcript is empty (raw={reference_transcript!r})"
+        )
+    elif got_norm != ref_norm:
+        errors.append(
+            f"{context_label} TTS roundtrip transcript mismatch: "
+            f"got={tts_asr.text!r} ({got_norm!r}) vs static={reference_transcript!r} ({ref_norm!r})"
+        )
+    return errors
 
 
 def encode_wav_pcm16_mono(samples: list[int], sample_rate: int = 16_000) -> bytes:
@@ -467,8 +554,7 @@ def call_tts_wav(
         with urllib.request.urlopen(req, timeout=120.0) as resp:
             raw = resp.read()
             dt_ms = (time.perf_counter() - t0) * 1000.0
-            sr, samples = parse_wav_pcm16_mono(raw)
-            peak, rms = pcm_signal_stats(samples)
+            sr, samples, peak, rms = validate_tts_wav(raw)
             return (
                 SpeechProbeResult(
                     status=resp.status,
@@ -566,6 +652,19 @@ def wait_for_health(base_url: str, timeout_s: float = 300.0) -> None:
     raise RuntimeError(f"server at {base_url} did not become healthy within {timeout_s} s")
 
 
+def verify_server_stopped(base_url: str, *, timeout_s: float = 5.0) -> None:
+    """Confirm no lingering server continues serving `/health` after `stop.sh` completes."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"{base_url}/health", timeout=1.0) as resp:
+                _ = resp.status
+        except (urllib.error.URLError, OSError):
+            return
+        time.sleep(0.25)
+    raise RuntimeError(f"lingering server at {base_url} still responding to /health after stop.sh")
+
+
 def wait_for_slots_cold(
     base_url: str,
     api_key: str,
@@ -640,10 +739,9 @@ def build_run_sh_cmd(cfg_path: Path, wip: str | None) -> list[str]:
     return cmd
 
 
-def launch_arm(
+def write_arm_config(
     base_config: Path,
     *,
-    wip: str | None,
     port: int,
     api_key_file: Path,
     asr_spec: str,
@@ -655,7 +753,6 @@ def launch_arm(
     work_dir: Path,
     coordinator_gpus: str | None = None,
     wip_instance: str | None = None,
-    launch_timeout_s: float = LAUNCH_TIMEOUT_S,
 ) -> Path:
     cfg_path = work_dir / f"cuteafd-{'elastic' if elastic_vmm else 'static'}.config"
     cfg_text = build_arm_config_text(
@@ -672,6 +769,15 @@ def launch_arm(
         wip_instance=wip_instance,
     )
     cfg_path.write_text(cfg_text)
+    return cfg_path
+
+
+def launch_arm_config(
+    cfg_path: Path,
+    *,
+    wip: str | None,
+    launch_timeout_s: float = LAUNCH_TIMEOUT_S,
+) -> None:
     cmd = build_run_sh_cmd(cfg_path, wip)
     try:
         proc = subprocess.run(
@@ -690,12 +796,12 @@ def launch_arm(
             f"run.sh failed (rc={proc.returncode}) for {cfg_path.name}:\n"
             f"{proc.stderr[-1500:]}\n{proc.stdout[-500:]}"
         )
-    return cfg_path
 
 
 def stop_arm(cfg_path: Path, *, timeout_s: float = STOP_TIMEOUT_S) -> None:
+    """Stop an arm via `stop.sh --config <cfg_path>` and propagate any non-zero exit or timeout."""
     try:
-        subprocess.run(
+        proc = subprocess.run(
             [str(STOP_SH), "--config", str(cfg_path)],
             check=False,
             cwd=str(REPO_ROOT),
@@ -703,8 +809,52 @@ def stop_arm(cfg_path: Path, *, timeout_s: float = STOP_TIMEOUT_S) -> None:
             text=True,
             timeout=max(1.0, timeout_s),
         )
-    except subprocess.TimeoutExpired:
-        pass
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"stop.sh timed out after {timeout_s:.0f}s for {cfg_path.name}"
+        ) from exc
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"stop.sh failed (rc={proc.returncode}) for {cfg_path.name}:\n"
+            f"{proc.stderr[-1500:]}\n{proc.stdout[-500:]}"
+        )
+
+
+@contextmanager
+def managed_arm(
+    cfg_path: Path,
+    *,
+    launch_fn: Callable[[], None],
+    stop_fn: Callable[[Path], None],
+    check_stopped_fn: Callable[[], None] | None = None,
+) -> Iterator[Path]:
+    """Guard an arm's entire launch + run + teardown lifecycle:
+      - Always invokes `stop_fn(cfg_path)` even when `launch_fn()` fails or times out partway.
+      - Propagates teardown failures (`stop_fn` non-zero/timeout or lingering server) when the
+        body succeeded, while never masking an earlier launch/body exception."""
+    primary_exc: BaseException | None = None
+    try:
+        launch_fn()
+        yield cfg_path
+    except BaseException as exc:
+        primary_exc = exc
+        raise
+    finally:
+        stop_exc: BaseException | None = None
+        try:
+            stop_fn(cfg_path)
+            if check_stopped_fn is not None:
+                check_stopped_fn()
+        except BaseException as exc:
+            stop_exc = exc
+        if stop_exc is not None:
+            if primary_exc is None:
+                raise stop_exc
+            print(
+                f"WARNING: teardown failed for {cfg_path.name} while handling earlier error "
+                f"({primary_exc}): {stop_exc}",
+                file=sys.stderr,
+            )
 
 
 def resolve_api_key_file(
@@ -730,10 +880,11 @@ def resolve_api_key_file(
 
 
 def run_self_test() -> int:
-    """Pure-CPU self-test validating WAV helpers, exact `elastic.rs` JSON schema parsing,
-    reconcile conservation checks, realtime eviction events, and `release_known_key` config emission."""
-    # 1. WAV roundtrip + signal stats (non-silent synthetic multi-harmonic waveform).
-    sr = 24_000
+    """Pure-CPU self-test validating WAV validation, elastic TTS roundtrip parity, exact
+    `elastic.rs` JSON schema parsing, reconcile conservation, realtime eviction events,
+    `release_known_key` config emission, partial-launch cleanup, and teardown propagation."""
+    # 1. Strict 24 kHz mono PCM16 WAV validation + TTS roundtrip parity checks.
+    sr = EXPECTED_TTS_SAMPLE_RATE
     samples = [
         int(
             12_000 * math.sin(2.0 * math.pi * 440.0 * i / sr)
@@ -741,11 +892,55 @@ def run_self_test() -> int:
         )
         for i in range(sr // 10)
     ]
-    wav = encode_wav_pcm16_mono(samples, sr)
-    parsed_sr, parsed_samples = parse_wav_pcm16_mono(wav)
+    wav_24k = encode_wav_pcm16_mono(samples, sr)
+    parsed_sr, parsed_samples, peak, rms = validate_tts_wav(wav_24k)
     assert parsed_sr == sr and parsed_samples == samples
-    peak, rms = pcm_signal_stats(parsed_samples)
     assert peak > 10_000 and rms > 5_000.0
+
+    ref_text = "Elastic virtual memory audio verification succeeded."
+    ok_probe = SpeechProbeResult(
+        status=200,
+        wav_bytes=len(wav_24k),
+        wav_sha256=hashlib.sha256(wav_24k).hexdigest(),
+        sample_rate=sr,
+        samples=len(samples),
+        peak_abs=peak,
+        rms=rms,
+        latency_ms=42.0,
+    )
+    ok_asr = AsrProbeResult(
+        status=200,
+        text="Elastic virtual memory audio verification succeeded.",
+        language="en",
+        latency_ms=15.0,
+    )
+    assert verify_tts_roundtrip_parity(ok_probe, wav_24k, ok_asr, ref_text) == []
+
+    # Negative TTS checks:
+    # (a) Wrong sample rate (16 kHz instead of 24 kHz) MUST fail.
+    wav_16k = encode_wav_pcm16_mono(samples, 16_000)
+    errs_16k = verify_tts_roundtrip_parity(ok_probe, wav_16k, ok_asr, ref_text)
+    assert any("24000 Hz" in e for e in errs_16k), errs_16k
+
+    # (b) Corrupt/truncated WAV bytes MUST fail.
+    errs_trunc = verify_tts_roundtrip_parity(ok_probe, wav_24k[:-20], ok_asr, ref_text)
+    assert any("invalid" in e.lower() for e in errs_trunc), errs_trunc
+
+    # (c) Silent 24 kHz WAV MUST fail.
+    wav_silent = encode_wav_pcm16_mono([0] * (sr // 10), sr)
+    errs_silent = verify_tts_roundtrip_parity(ok_probe, wav_silent, ok_asr, ref_text)
+    assert any("rms" in e.lower() or "silent" in e.lower() for e in errs_silent), errs_silent
+
+    # (d) Loud corrupt 24 kHz WAV whose ASR transcript mismatches static speech MUST fail!
+    loud_corrupt_asr = AsrProbeResult(
+        status=200, text="static noise garbled output", language="en", latency_ms=15.0
+    )
+    errs_corrupt = verify_tts_roundtrip_parity(ok_probe, wav_24k, loud_corrupt_asr, ref_text)
+    assert any("transcript mismatch" in e for e in errs_corrupt), errs_corrupt
+
+    empty_asr = AsrProbeResult(status=200, text="   ", language="en", latency_ms=15.0)
+    errs_empty = verify_tts_roundtrip_parity(ok_probe, wav_24k, empty_asr, ref_text)
+    assert any("empty transcript" in e for e in errs_empty), errs_empty
 
     # 2. Validate generated `launch_arm` config text uses strictly valid `release_known_key` keys
     #    (ADDR=, API_KEY_FILE=, COORDINATOR_GPUS=, WIP_INSTANCE=; NEVER PORT= or API_KEY=).
@@ -779,20 +974,68 @@ def run_self_test() -> int:
         "SIDECAR_TTS",
     ):
         assert required_key in emitted_keys, f"missing expected key {required_key}: {emitted_keys}"
-    # Verify every emitted key is accepted by `release_known_key` in `scripts/lib/release-common.sh`.
     release_common = REPO_ROOT / "scripts" / "lib" / "release-common.sh"
     if release_common.is_file():
         check_script = (
             f'source "{release_common}"\n'
-            + "\n".join(f'release_known_key "{k}" || {{ echo "UNKNOWN:{k}"; exit 1; }}' for k in sorted(emitted_keys))
+            + "\n".join(
+                f'release_known_key "{k}" || {{ echo "UNKNOWN:{k}"; exit 1; }}'
+                for k in sorted(emitted_keys)
+            )
         )
         proc = subprocess.run(["bash", "-c", check_script], capture_output=True, text=True, timeout=15)
         assert proc.returncode == 0, f"release_known_key rejected config key: {proc.stdout} {proc.stderr}"
     run_cmd = build_run_sh_cmd(Path("/tmp/test.config"), "sidecar1290-vmm-audio")
     assert "--restart" in run_cmd and "--wip" in run_cmd
 
-    # 3. Exact `elastic.rs:1161-1215` Cold `/v1/stats` fixture check:
-    #    0 B lent VRAM, accounting.host_weights_mirror_bytes, top-level counters, other_bytes == 0.
+    # 3. Partial-launch cleanup & teardown-error propagation tests (`managed_arm`).
+    dummy_cfg = Path("/tmp/dummy-elastic.config")
+    # (a) Failed/timed-out partial launch MUST still invoke `stop_fn` and propagate launch error!
+    stopped_on_partial: list[Path] = []
+    partial_passed = False
+    try:
+        with managed_arm(
+            dummy_cfg,
+            launch_fn=lambda: (_ for _ in ()).throw(RuntimeError("run.sh timed out mid-launch")),
+            stop_fn=lambda p: stopped_on_partial.append(p),
+        ):
+            partial_passed = True
+        raise AssertionError("expected launch RuntimeError")
+    except RuntimeError as exc:
+        assert "timed out mid-launch" in str(exc)
+    assert stopped_on_partial == [dummy_cfg], "partial launch must still invoke stop_arm"
+    assert not partial_passed
+
+    # (b) Teardown failure after a passing body MUST propagate and prevent `passed = True`!
+    teardown_passed = False
+    try:
+        with managed_arm(
+            dummy_cfg,
+            launch_fn=lambda: None,
+            stop_fn=lambda _p: (_ for _ in ()).throw(RuntimeError("stop.sh failed (rc=1)")),
+        ):
+            pass
+        teardown_passed = True
+        raise AssertionError("expected stop.sh RuntimeError")
+    except RuntimeError as exc:
+        assert "stop.sh failed" in str(exc)
+    assert not teardown_passed, "teardown failure must prevent marking passed=True"
+
+    # (c) Body failure + teardown failure MUST run `stop_fn` without masking the body error!
+    stop_called_on_both: list[Path] = []
+    try:
+        def _fail_stop(p: Path) -> None:
+            stop_called_on_both.append(p)
+            raise RuntimeError("secondary stop failure")
+
+        with managed_arm(dummy_cfg, launch_fn=lambda: None, stop_fn=_fail_stop):
+            raise ValueError("primary body failure")
+        raise AssertionError("expected primary ValueError")
+    except ValueError as exc:
+        assert "primary body failure" in str(exc)
+    assert stop_called_on_both == [dummy_cfg]
+
+    # 4. Exact `elastic.rs:1161-1215` Cold `/v1/stats` fixture check.
     phys_kv = 48_000 * MIB
     asr_bw, asr_bkv, asr_bws, asr_slack = 1_564_852_480, 939_524_096, 99_793_664, 13_075_456
     asr_lent = asr_bw + asr_bkv + asr_bws + asr_slack  # 156 * 16 MiB
@@ -909,7 +1152,7 @@ def run_self_test() -> int:
     cold_counters = extract_elastic_counters(cold_stats)
     assert cold_counters is not None and cold_counters.wakes_total == 0 and cold_counters.evicts_total == 0
 
-    # 4. Exact `elastic.rs` Resident `/v1/stats` check (including top-level counters.last_wake_ms).
+    # 5. Exact `elastic.rs` Resident `/v1/stats` check (including top-level counters.last_wake_ms).
     res_stats = json.loads(json.dumps(cold_stats))
     res_stats["elastic_vmm"]["counters"]["wakes_total"] = 2
     res_stats["elastic_vmm"]["counters"]["last_wake_ms"] = 84.5
@@ -942,7 +1185,7 @@ def run_self_test() -> int:
     res_counters = extract_elastic_counters(res_stats)
     assert res_counters is not None and res_counters.wakes_total == 2 and res_counters.last_wake_ms == 84.5
 
-    # 5. Negative checks: non-zero Cold lent_bytes, Resident lent_bytes mismatch, non-zero other_bytes!
+    # 6. Negative stats checks: non-zero Cold lent_bytes, Resident lent_bytes mismatch.
     bad_cold = json.loads(json.dumps(cold_stats))
     bad_cold["elastic_vmm"]["slots"][0]["lent_bytes"] = 16 * MIB
     bad_cold_errs = verify_audio_elastic_invariants(bad_cold, expect_elastic=True)
@@ -953,7 +1196,7 @@ def run_self_test() -> int:
     bad_res_errs = verify_audio_elastic_invariants(bad_res, expect_elastic=True)
     assert any("accounting borrowed+slack" in e for e in bad_res_errs), bad_res_errs
 
-    # 6. Realtime eviction event stream validation (positive + stale-frame negative).
+    # 7. Realtime eviction event stream validation (positive + stale-frame negative).
     clean_rt = [
         {"type": "response.output_audio.delta", "response_id": "resp_1", "delta": "AAAA"},
         {
@@ -1010,7 +1253,7 @@ def run_live_qualification(args: argparse.Namespace) -> int:
     base_url = f"http://127.0.0.1:{args.port}"
     expected_sidecars = ("lfm3", "asr", "tts") if args.lfm3_snapshot else ("asr", "tts")
     report: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "wip": args.wip,
         "expected_sidecars": list(expected_sidecars),
         "cycles": args.cycles,
@@ -1021,10 +1264,9 @@ def run_live_qualification(args: argparse.Namespace) -> int:
         work = Path(tmp)
         api_key, api_key_file = resolve_api_key_file(args.config, work, args.api_key)
 
-        # Arm 1: Static ELASTIC_VMM=off baseline
-        cfg_off = launch_arm(
+        # Arm 1: Static ELASTIC_VMM=off baseline (guarded BEFORE run.sh launch!)
+        cfg_off = write_arm_config(
             args.config,
-            wip=args.wip,
             port=args.port,
             api_key_file=api_key_file,
             asr_spec=args.asr_snapshot,
@@ -1037,7 +1279,12 @@ def run_live_qualification(args: argparse.Namespace) -> int:
             coordinator_gpus=args.gpu,
             wip_instance=args.wip_instance,
         )
-        try:
+        with managed_arm(
+            cfg_off,
+            launch_fn=lambda: launch_arm_config(cfg_off, wip=args.wip),
+            stop_fn=stop_arm,
+            check_stopped_fn=lambda: verify_server_stopped(base_url),
+        ):
             wait_for_health(base_url)
             st_off, stats_off = http_json(
                 f"{base_url}/v1/stats", headers={"Authorization": f"Bearer {api_key}"}
@@ -1047,24 +1294,31 @@ def run_live_qualification(args: argparse.Namespace) -> int:
             assert not errs_off, f"ELASTIC_VMM=off invariant errors: {errs_off}"
 
             tts_off, tts_off_wav = call_tts_wav(base_url, api_key)
-            assert tts_off.status == 200 and tts_off.peak_abs > 500, asdict(tts_off)
+            assert tts_off.status == 200, asdict(tts_off)
+            validate_tts_wav(tts_off_wav)
+            tts_off_asr = call_asr_wav(base_url, api_key, tts_off_wav)
+            assert tts_off_asr.status == 200 and normalize_transcript(tts_off_asr.text), (
+                f"static TTS roundtrip ASR failed: {asdict(tts_off_asr)}"
+            )
+            static_tts_transcript = tts_off_asr.text
+
             if args.asr_wav and args.asr_wav.is_file():
                 asr_wav_bytes = args.asr_wav.read_bytes()
+                asr_off = call_asr_wav(base_url, api_key, asr_wav_bytes)
+                assert asr_off.status == 200 and asr_off.text.strip(), asdict(asr_off)
             else:
                 asr_wav_bytes = tts_off_wav
-            asr_off = call_asr_wav(base_url, api_key, asr_wav_bytes)
-            assert asr_off.status == 200 and asr_off.text.strip(), asdict(asr_off)
+                asr_off = tts_off_asr
+
             report["baseline_off"] = {
                 "tts": asdict(tts_off),
+                "tts_roundtrip_asr": asdict(tts_off_asr),
                 "asr": asdict(asr_off),
             }
-        finally:
-            stop_arm(cfg_off)
 
-        # Arm 2: ELASTIC_VMM=on qualification + multi-cycle wake/evict churn
-        cfg_on = launch_arm(
+        # Arm 2: ELASTIC_VMM=on qualification + multi-cycle wake/evict churn (guarded BEFORE launch!)
+        cfg_on = write_arm_config(
             args.config,
-            wip=args.wip,
             port=args.port,
             api_key_file=api_key_file,
             asr_spec=args.asr_snapshot,
@@ -1077,7 +1331,12 @@ def run_live_qualification(args: argparse.Namespace) -> int:
             coordinator_gpus=args.gpu,
             wip_instance=args.wip_instance,
         )
-        try:
+        with managed_arm(
+            cfg_on,
+            launch_fn=lambda: launch_arm_config(cfg_on, wip=args.wip),
+            stop_fn=stop_arm,
+            check_stopped_fn=lambda: verify_server_stopped(base_url),
+        ):
             wait_for_health(base_url)
             st_cold, stats_cold = http_json(
                 f"{base_url}/v1/stats", headers={"Authorization": f"Bearer {api_key}"}
@@ -1096,8 +1355,9 @@ def run_live_qualification(args: argparse.Namespace) -> int:
             cycle_results: list[dict[str, Any]] = []
 
             for cycle in range(args.cycles):
-                tts_on, _ = call_tts_wav(base_url, api_key)
-                assert tts_on.status == 200 and tts_on.peak_abs > 500, asdict(tts_on)
+                tts_on, tts_on_wav = call_tts_wav(base_url, api_key)
+                assert tts_on.status == 200, asdict(tts_on)
+                validate_tts_wav(tts_on_wav)
                 _, stats_after_tts = http_json(
                     f"{base_url}/v1/stats", headers={"Authorization": f"Bearer {api_key}"}
                 )
@@ -1106,10 +1366,12 @@ def run_live_qualification(args: argparse.Namespace) -> int:
                 if tts_last_wake is not None:
                     tts_wake_ms.append(tts_last_wake)
 
+                # Fixed-clip ASR parity check (exact match vs static baseline on identical input).
                 asr_on = call_asr_wav(base_url, api_key, asr_wav_bytes)
                 assert asr_on.status == 200, asdict(asr_on)
                 assert asr_on.text == asr_off.text, (
-                    f"cycle {cycle} ASR transcript drift: on={asr_on.text!r} vs off={asr_off.text!r}"
+                    f"cycle {cycle} fixed-clip ASR transcript drift: "
+                    f"on={asr_on.text!r} vs off={asr_off.text!r}"
                 )
 
                 _, stats_res = http_json(
@@ -1126,6 +1388,17 @@ def run_live_qualification(args: argparse.Namespace) -> int:
                 asr_last_wake = c_asr.last_wake_ms if c_asr else None
                 if asr_last_wake is not None:
                     asr_wake_ms.append(asr_last_wake)
+
+                # Transcribe THIS elastic cycle's synthesized TTS WAV and verify speech parity!
+                tts_on_asr = call_asr_wav(base_url, api_key, tts_on_wav)
+                tts_rt_errs = verify_tts_roundtrip_parity(
+                    tts_on,
+                    tts_on_wav,
+                    tts_on_asr,
+                    static_tts_transcript,
+                    context_label=f"elastic cycle {cycle}",
+                )
+                assert not tts_rt_errs, f"cycle {cycle} elastic TTS parity failed: {tts_rt_errs}"
 
                 # Wait for automatic idle eviction back to Cold (primary KV reclaim check!).
                 stats_reclaimed = wait_for_slots_cold(
@@ -1149,6 +1422,7 @@ def run_live_qualification(args: argparse.Namespace) -> int:
                 cycle_results.append({
                     "cycle": cycle,
                     "tts": asdict(tts_on),
+                    "tts_roundtrip_asr": asdict(tts_on_asr),
                     "asr": asdict(asr_on),
                     "asr_wake_ms": asr_last_wake,
                     "tts_wake_ms": tts_last_wake,
@@ -1161,10 +1435,9 @@ def run_live_qualification(args: argparse.Namespace) -> int:
                 "asr_wake_p95_ms": percentile(asr_wake_ms, 95.0),
                 "tts_wake_p95_ms": percentile(tts_wake_ms, 95.0),
             }
-            report["passed"] = True
-        finally:
-            stop_arm(cfg_on)
 
+    # Mark passed ONLY after ALL arms launched, verified, and tore down cleanly!
+    report["passed"] = True
     if args.output_json:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(report, indent=2) + "\n")
