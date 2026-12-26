@@ -230,18 +230,6 @@
       }
     },
     {
-      "family": "hy4_flash",
-      "checkpoint": "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC",
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-hy4-flash-exl3-min"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-exl3-max"
-      }
-    },
-    {
       "family": "hy4",
       "checkpoint": "wrldsuksgo2mars/Hy4-EXL3-K4-MC",
       "1rtx": {
@@ -765,6 +753,55 @@
       "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max",
       "release": "v9.0.0",
       "release_note": "Retired 2026-12-20 (#1033, #1030, Ask #327): 2048-wide input rotation; CuteAFD runs 128-wide FITQ input rotations only. Checkpoint configs deleted; report retained as history."
+    },
+    {
+      "name": "hy4-flash-exl3-k4-mc-min",
+      "config": "examples/configs/hy4-flash-exl3-k4-mc-min.config",
+      "report": "benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-hy4-flash-exl3-min",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-26 (#1347). See Hy4.1-flash for new deployments."
+    },
+    {
+      "name": "hy4-flash-exl3-k4-mc-k6-max",
+      "config": "examples/configs/hy4-flash-exl3-k4-mc-k6-max.config",
+      "report": "benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-exl3-max",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-26 (#1347). See Hy4.1-flash for new deployments."
+    },
+    {
+      "name": "hy4-flash-exl3-k4-mc-1rtx-1spark",
+      "config": "examples/configs/hy4-flash-exl3-k4-mc-1rtx-1spark.config",
+      "report": "benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-26 (#1347). See Hy4.1-flash for new deployments."
+    },
+    {
+      "name": "hy4-flash-exl3-k4-mc-1rtx-4spark",
+      "config": "examples/configs/hy4-flash-exl3-k4-mc-1rtx-4spark.config",
+      "report": "benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-26 (#1347). See Hy4.1-flash for new deployments."
+    },
+    {
+      "name": "hy4-flash-exl3-k4-mc-k8-max",
+      "config": "examples/configs/hy4-flash-exl3-k4-mc-k8-max.config",
+      "report": "benchmarks/hy4_flash/2026-12-04-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-exl3-max",
+      "release": "v8 dev 2026-12-04",
+      "release_note": "Retired 2026-12-26 (#1347). See Hy4.1-flash for new deployments."
+    },
+    {
+      "name": "hy4-flash-exl3-k4-mc-max",
+      "config": "examples/configs/hy4-flash-exl3-k4-mc-max.config",
+      "report": "benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-original-max",
+      "release": "v7.0.0",
+      "release_note": "Retired 2026-12-26 (#1347). See Hy4.1-flash for new deployments."
+    },
+    {
+      "name": "hy4-flash-exl3-k4-mc-fp8-max",
+      "config": "examples/configs/hy4-flash-exl3-k4-mc-fp8-max.config",
+      "report": "benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-fp8-compact-max",
+      "release": "v7.0.0",
+      "release_note": "Retired 2026-12-26 (#1347). See Hy4.1-flash for new deployments."
     }
   ],
   "supplemental": []
