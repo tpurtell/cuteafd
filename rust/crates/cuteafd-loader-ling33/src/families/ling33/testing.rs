@@ -215,11 +215,12 @@ pub fn dense_programs_of(cfg: &Ling33Config, include_a8_decode: bool) -> Value {
     use cuteafd_loader_placement::{formats::trellis_core::CoreSplit, placement::AttentionPlacement};
     const DECODE: usize = FITQ_A8_DECODE_MAX_ROWS;
 
-    let (mut encoded, mut exact, mut stacks) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut encoded, mut exact, mut stacks) =
+        (BTreeMap::<(usize, usize, usize), bool>::new(), BTreeSet::new(), BTreeSet::new());
     for (name, tensor) in catalog::expected(cfg) {
         let [n, k] = tensor.shape[..] else { continue };
         if name == catalog::HEAD {
-            encoded.insert((k, n, 1));
+            encoded.entry((k, n, 1)).or_insert(true);
             continue;
         }
         let Role::Layer { operand, .. } = tensor.role else { continue };
@@ -232,18 +233,18 @@ pub fn dense_programs_of(cfg: &Ling33Config, include_a8_decode: bool) -> Value {
                 ),
             ) {
                 (_, Some(CoreSplit::Whole)) => {
-                    encoded.insert((k, n, 1));
+                    encoded.insert((k, n, 1), false);
                     exact.insert((k, n));
                 }
                 (_, Some(CoreSplit::Output)) => {
-                    encoded.insert((k, n / gpus, 1));
+                    encoded.insert((k, n / gpus, 1), false);
                     exact.insert((k, n / gpus));
                     if operand == Operand::Gate {
                         stacks.insert((k, vec![n / gpus, n / gpus]));
                     }
                 }
                 (_, Some(CoreSplit::Input)) => {
-                    encoded.insert((k / gpus, n, gpus));
+                    encoded.insert((k / gpus, n, gpus), false);
                     exact.insert((k / gpus, n));
                 }
                 (Operand::F | Operand::G | Operand::B, None) => {
@@ -330,8 +331,7 @@ pub fn dense_programs_of(cfg: &Ling33Config, include_a8_decode: bool) -> Value {
                 "input_dtype": "bf16",
             })
         };
-        for &(k, n, side) in &encoded {
-            let head = n == cfg.vocab;
+        for (&(k, n, side), &head) in &encoded {
             let dtype = if head { "f32" } else { "bf16" };
             let native = format!("trellis_ling33_k{k}_n{n}_s{side}_{book}{suffix}");
             let input = format!("trellis_input_k{k}_bf16_fitq2");
@@ -724,7 +724,7 @@ mod tests {
             KdaState, StateLayout, CSA_REPLAY_ROW_BYTES, CSA_TAIL_BYTES, INDEX_PAGE_BYTES,
         },
         catalog::{Catalog, Stored},
-        dense::{DenseCore, DensePrecision},
+        dense::{DenseCard, DenseCore, DensePrecision},
         launch::{Launch, LaunchRequest},
         programs::{Purpose, StepPrograms, Twins},
         routed::{ep_tp, spark_rank_partition, ActivationClass, RoutedBank, RoutedRequest},
@@ -1001,7 +1001,8 @@ mod tests {
                 assert!(card.unstacked_pairs.is_empty(), "fixture provides all 2-way gate+up stacks");
             }
 
-            // Per-card byte sums of one KDA layer (L0) and alternating whole MLA layers (L7 on card 0, L15 on card 1).
+            // Pin exact per-card byte totals for one KDA layer (L0, fq2) and alternating whole MLA layers
+            // (L7 fq5p5 on card 0, L15 fq4p5 on card 1), so a matrix left unsplit on TP2 fails immediately (#4984).
             let layer_bytes = |gpu: usize, prefix: &str| -> usize {
                 core.cards[gpu]
                     .arena
@@ -1012,29 +1013,203 @@ mod tests {
                     .sum()
             };
             if gpus == 2 {
-                // KDA layer 0 splits symmetrically across card 0 and card 1.
-                let l0_c0 = layer_bytes(0, "model.layers.0.");
-                let l0_c1 = layer_bytes(1, "model.layers.0.");
-                assert_eq!(l0_c0, l0_c1, "TP2 KDA layer 0 must split symmetrically across cards 0 and 1");
-                assert!(l0_c0 > 0);
-                // MLA layer 7 attention lives whole on card 0 (0 attention bytes on card 1);
-                // MLA layer 15 attention lives whole on card 1 (0 attention bytes on card 0).
-                let l7_attn_c0 = layer_bytes(0, "model.layers.7.attention.");
-                let l7_attn_c1 = layer_bytes(1, "model.layers.7.attention.");
-                let l15_attn_c0 = layer_bytes(0, "model.layers.15.attention.");
-                let l15_attn_c1 = layer_bytes(1, "model.layers.15.attention.");
-                assert!(l7_attn_c0 > 0 && l7_attn_c1 == 0, "L7 MLA attention belongs only to card 0 ({l7_attn_c0}, {l7_attn_c1})");
-                assert!(l15_attn_c0 == 0 && l15_attn_c1 > 0, "L15 MLA attention belongs only to card 1 ({l15_attn_c0}, {l15_attn_c1})");
-                // Shared FFN + router + norms on L7 & L15 split symmetrically across both cards.
-                assert_eq!(layer_bytes(0, "model.layers.7.mlp."), layer_bytes(1, "model.layers.7.mlp."));
-                assert_eq!(layer_bytes(0, "model.layers.15.mlp."), layer_bytes(1, "model.layers.15.mlp."));
+                // L0 KDA: attention splits 168,935,936 -> 84,492,672/card; dense MLP splits 31,641,600 -> 15,841,280/card;
+                // layernorms replicate (16,384/card) -> 100,350,336 B per card.
+                assert_eq!(layer_bytes(0, "model.layers.0.attention."), 84_492_672);
+                assert_eq!(layer_bytes(1, "model.layers.0.attention."), 84_492_672);
+                assert_eq!(layer_bytes(0, "model.layers.0.mlp."), 15_841_280);
+                assert_eq!(layer_bytes(1, "model.layers.0.mlp."), 15_841_280);
+                assert_eq!(layer_bytes(0, "model.layers.0."), 100_350_336);
+                assert_eq!(layer_bytes(1, "model.layers.0."), 100_350_336);
+                // L7 MLA attention (fq5p5 + plain8 q_a + decoded kv_a + exact) lives whole on card 0 (0 on card 1);
+                // L15 MLA attention (fq4p5 + plain8 q_a + decoded kv_a + exact) lives whole on card 1 (0 on card 0).
+                assert_eq!(layer_bytes(0, "model.layers.7.attention."), 79_439_360);
+                assert_eq!(layer_bytes(1, "model.layers.7.attention."), 0);
+                assert_eq!(layer_bytes(0, "model.layers.15.attention."), 0);
+                assert_eq!(layer_bytes(1, "model.layers.15.attention."), 72_885_760);
+                // Shared FFN (plain8, split) + router (BF16+F32, replicated) = 12,110,592/card.
+                assert_eq!(layer_bytes(0, "model.layers.7.mlp."), 12_110_592);
+                assert_eq!(layer_bytes(1, "model.layers.7.mlp."), 12_110_592);
+                assert_eq!(layer_bytes(0, "model.layers.15.mlp."), 12_110_592);
+                assert_eq!(layer_bytes(1, "model.layers.15.mlp."), 12_110_592);
+                assert_eq!(layer_bytes(0, "model.layers.7."), 79_439_360 + 12_110_592 + 16_384);
+                assert_eq!(layer_bytes(1, "model.layers.7."), 12_110_592 + 16_384);
+                assert_eq!(layer_bytes(0, "model.layers.15."), 12_110_592 + 16_384);
+                assert_eq!(layer_bytes(1, "model.layers.15."), 72_885_760 + 12_110_592 + 16_384);
             } else {
-                // Single card owns all attention bytes for L0, L7, and L15.
-                assert!(layer_bytes(0, "model.layers.0.attention.") > 0);
-                assert!(layer_bytes(0, "model.layers.7.attention.") > 0);
-                assert!(layer_bytes(0, "model.layers.15.attention.") > 0);
+                // Single card owns full unsplit L0, L7, and L15 bytes.
+                assert_eq!(layer_bytes(0, "model.layers.0.attention."), 168_935_936);
+                assert_eq!(layer_bytes(0, "model.layers.0.mlp."), 31_641_600);
+                assert_eq!(layer_bytes(0, "model.layers.0."), 200_593_920);
+                assert_eq!(layer_bytes(0, "model.layers.7.attention."), 79_439_360);
+                assert_eq!(layer_bytes(0, "model.layers.7.mlp."), 19_983_872);
+                assert_eq!(layer_bytes(0, "model.layers.15.attention."), 72_885_760);
+                assert_eq!(layer_bytes(0, "model.layers.15.mlp."), 19_983_872);
             }
         }
+
+        // Missing 2-way `gate_proj+up_proj` stack program falls back cleanly (non-silent: populates
+        // `unstacked_pairs`, logs via `log_dense_stack_fallback`, and surfaces in `PlanReport::notes`, #4984).
+        let mut no_stacks = programs_json.clone();
+        no_stacks["families"]["dense_trellis_k6"]["a8_decode_stacks"] = json!([]);
+        let shape_fallback = StepShape {
+            gpus: 1,
+            gpu: 0,
+            decode_rows: 64,
+            prefill_rows: 4096,
+            waves: 1,
+            context: 32768,
+            sequences: 8,
+        };
+        let fallback_core = DenseCore::resolve(&catalog, &view, &no_stacks, &shape_fallback, precision).unwrap();
+        assert!(fallback_core.cards[0].stacks.is_empty());
+        assert!(
+            !fallback_core.cards[0].unstacked_pairs.is_empty()
+                && fallback_core.cards[0]
+                    .unstacked_pairs
+                    .iter()
+                    .all(|n| n.contains("gate_proj+up_proj") && n.contains("fell back")),
+            "expected gate_proj+up_proj fallback notes, got: {:?}",
+            fallback_core.cards[0].unstacked_pairs
+        );
+        let no_stacks_dir = tempfile::tempdir().unwrap();
+        let no_stacks_path = write_routed_packages(
+            no_stacks_dir.path(),
+            catalog.routed_programs(&view).unwrap(),
+            &[1, 2],
+            &[2],
+            true,
+        );
+        std::fs::write(&no_stacks_path, serde_json::to_vec(&no_stacks).unwrap()).unwrap();
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let plan_input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let fallback_report = plan_input
+            .plan(&PlanOptions {
+                placement: ExpertPlacement::Sparks { ranks: 2 },
+                vision: MediaMode::Off,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(SimulatedHost::raptor().host_ram),
+                    rtx_bytes: vec![96 << 30],
+                    workspace_manifest: Some(no_stacks_path),
+                    context_tokens: 32768,
+                    concurrency: 8,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(fallback_report.fits);
+        assert!(
+            fallback_report
+                .memory_layout
+                .as_ref()
+                .unwrap()
+                .notes
+                .iter()
+                .any(|n| n.contains("dense stack fallback") && n.contains("gate_proj+up_proj")),
+            "expected PlanReport::notes to mention dense stack fallback"
+        );
+    }
+
+    #[test]
+    fn dense_card_resolve_staging_small_fixture_without_catalog_and_vocab_collision() {
+        use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+        use cuteafd_loader_placement::formats::fitq2::{
+            DenseProjectionStaging, DenseTileTransform, PhysicalPart,
+        };
+
+        // Tiny synthetic config where vocab == hidden (256) so `dense_programs_of` would have
+        // misclassified `down_proj` ([256, 512]) as the LM head if it checked `n == cfg.vocab` (#45898).
+        let mut tiny_cfg = Ling33Config::from_hf(&official_config()).unwrap();
+        tiny_cfg.vocab = 256;
+        tiny_cfg.hidden = 256;
+        tiny_cfg.dense_intermediate = 512;
+        tiny_cfg.moe_intermediate = 256;
+        tiny_cfg.shared_intermediate = 256;
+        tiny_cfg.layers = 2;
+        tiny_cfg.first_dense = 1;
+        tiny_cfg.attention = vec![
+            crate::families::ling33::Ling33Attention::Kda,
+            crate::families::ling33::Ling33Attention::SparseMla,
+        ];
+        tiny_cfg.heads = 4;
+        tiny_cfg.experts = 4;
+        tiny_cfg.topk = 2;
+        tiny_cfg.n_group = 2;
+        tiny_cfg.topk_group = 1;
+        tiny_cfg.q_lora_rank = 256;
+        tiny_cfg.routed_limits = vec![0.0, 0.0];
+        tiny_cfg.shared_limits = vec![0.0, 0.0];
+        let tiny_programs = dense_programs_of(&tiny_cfg, true);
+
+        let part = || PhysicalPart {
+            shard: "tiny.safetensors".into(),
+            tensor_name: "p".into(),
+            byte_offset: 0,
+            byte_length: 0,
+        };
+        let make_staging = |stem: &str, shape: [usize; 2], sign_in: &str| DenseProjectionStaging {
+            record_name: format!("{stem}.weight"),
+            stem: stem.to_owned(),
+            marker: cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6 as u32,
+            tile_transform: DenseTileTransform::Fq6StagedOrder,
+            side: TrellisSide::Output,
+            rank: 0,
+            ranks: 1,
+            global_shape: shape,
+            local_shape: shape,
+            input_range: 0..shape[1],
+            output_bands: vec![0..shape[0]],
+            sign_in_record: sign_in.to_owned(),
+            weights_part: part(),
+            s_row_part: part(),
+            out_signs_part: part(),
+            in_signs_part: part(),
+            tile_bytes: 192,
+            tiles_bytes: shape[0] * shape[1] * 6 / 8,
+            row_scales_bytes: shape[0] * 4,
+            payload_bytes: shape[0] * shape[1] * 6 / 8 + shape[0] * 4,
+            input_signs_bytes: shape[1] * 2,
+            output_signs_bytes: shape[0] * 2,
+            resident_bytes: shape[0] * shape[1] * 6 / 8 + shape[0] * 6 + shape[1] * 2,
+            transient_staging_bytes: 0,
+        };
+        // Includes `down_proj` with `n = 256 == tiny_cfg.vocab`, plus a 2-way `gate_proj+up_proj` pair.
+        let staging = vec![
+            make_staging("model.layers.0.mlp.gate_proj", [512, 256], "L0.in.mlp"),
+            make_staging("model.layers.0.mlp.up_proj", [512, 256], "L0.in.mlp"),
+            make_staging("model.layers.0.mlp.down_proj", [256, 512], "L0.in.down"),
+        ];
+        let shape = StepShape {
+            gpus: 1,
+            gpu: 0,
+            decode_rows: 64,
+            prefill_rows: 4096,
+            waves: 1,
+            context: 4096,
+            sequences: 4,
+        };
+        let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
+        let resolved =
+            DenseCard::resolve_staging(&staging, &tiny_programs, &shape, precision, Twins::Listed).unwrap();
+        assert!(resolved.scratch.is_some());
+        assert!(resolved.head_scratch.is_none());
+        assert!(resolved.stacks.contains_key("model.layers.0.mlp.gate_proj"));
+        assert!(resolved.unstacked_pairs.is_empty());
+        assert_eq!(resolved.joined_bytes, 64 * 1024 * 2);
+        assert!(
+            resolved.programs.iter().any(|p| p.contains("k512_n256") && p.ends_with("_a8_decode")),
+            "down_proj (n == vocab == 256) must bind BF16 + INT8 decode, not lm_head F32"
+        );
+
+        // Removing the 2-way stack from `tiny_programs` surfaces `unstacked_pairs` cleanly.
+        let mut unstacked_programs = tiny_programs;
+        unstacked_programs["families"]["dense_trellis_k6"]["a8_decode_stacks"] = json!([]);
+        let fallback =
+            DenseCard::resolve_staging(&staging, &unstacked_programs, &shape, precision, Twins::Listed).unwrap();
+        assert!(fallback.stacks.is_empty());
+        assert_eq!(fallback.unstacked_pairs.len(), 1);
+        assert!(fallback.unstacked_pairs[0].contains("gate_proj+up_proj"));
     }
 
     #[test]
@@ -1550,6 +1725,40 @@ mod tests {
                     .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Spark)
                     .any(|d| d.items.iter().any(|i| i.group.contains("vision"))),
                 "{gpus}xRTX+{sparks}Sp should place vision Spark-first under VISION=auto"
+            );
+            // #4984 Finding 10: ExpertContract & DeploymentSpec name BOTH unclamped and clamp10 Spark packages.
+            let view_pkg = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let routed_progs = Catalog::open(&view_pkg).unwrap().routed_programs(&view_pkg).unwrap();
+            let unclamped_pkg = routed::package_name(ActivationClass::Unclamped, routed_progs);
+            let clamp10_pkg = routed::package_name(ActivationClass::Clamp10, routed_progs);
+            let expected_unclamped =
+                unclamped_pkg.replacen("exl3-ling33_unclamped-", "ling33_unclamped:exl3-", 1);
+            let expected_clamp10 =
+                clamp10_pkg.replacen("exl3-ling33_clamp10-", "ling33_clamp10:exl3-", 1);
+            let contract = report.experts.as_ref().expect("4bpw plan must emit ExpertContract");
+            assert_eq!(
+                contract.package,
+                format!("{expected_unclamped} + {expected_clamp10}"),
+                "ExpertContract.package must name both activation packages"
+            );
+            let deploy_opts = cuteafd_loader_plan::plan::deployment::DeploymentOptions {
+                rtx_gpus: gpus,
+                speculator: "off".into(),
+                ..Default::default()
+            };
+            let deployment =
+                cuteafd_loader_plan::plan::deployment::DeploymentSpec::from_report(&report, &deploy_opts).unwrap();
+            assert!(
+                deployment
+                    .artifact_requirements
+                    .spark_packages
+                    .contains_key(&format!("exl3/{unclamped_pkg}"))
+                    && deployment
+                        .artifact_requirements
+                        .spark_packages
+                        .contains_key(&format!("exl3/{clamp10_pkg}")),
+                "DeploymentSpec.spark_packages must require both activation packages: {:?}",
+                deployment.artifact_requirements.spark_packages.keys().collect::<Vec<_>>()
             );
         }
 

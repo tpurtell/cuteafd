@@ -220,12 +220,13 @@ impl Family for Ling33 {
 impl Model {
     fn experts(&self) -> Option<ExpertContract> {
         let view = self.view.as_ref()?;
-        let name = routed::package_name(
-            ActivationClass::Unclamped,
-            self.catalog.routed_programs(view).ok()?,
-        );
+        let routed = self.catalog.routed_programs(view).ok()?;
+        let unclamped = routed::package_name(ActivationClass::Unclamped, routed)
+            .replacen("exl3-ling33_unclamped-", "ling33_unclamped:exl3-", 1);
+        let clamp10 = routed::package_name(ActivationClass::Clamp10, routed)
+            .replacen("exl3-ling33_clamp10-", "ling33_clamp10:exl3-", 1);
         Some(ExpertContract {
-            package: name.replacen("exl3-ling33_unclamped-", "ling33_unclamped:exl3-", 1),
+            package: format!("{unclamped} + {clamp10}"),
             block: 128,
             spark_worlds: routed::SPARK_WORLDS.to_vec(),
             local: Ok("Ling-3.3-flash FITQ 2.0 routed experts on 1 card, or halved on 2 (0-Spark 2bpw)".into()),
