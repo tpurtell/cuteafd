@@ -281,10 +281,10 @@ impl Runtime<'_, '_> {
     }
 }
 
-/// Sends the admission to `peers`. A Spark that can't be reached ends the start here, before the cards load anything.
+/// Sends the admission to `peers`. A Spark that can't be reached ends the start here, before the cards load the text model. The vision tower may already be loaded.
 fn start_sparks(admission: SparkAdmission, peers: &[SocketAddr]) -> Result<crate::shared::placement::PendingSparkAdmission> {
     // Every Spark is connected before the first request goes out, and a worker whose coordinator goes stops loading.
-    admission.start(peers).with_context(|| format!("Ling-3.3 could not start its Sparks {peers:?}. Nothing was loaded on the cards, \
+    admission.start(peers).with_context(|| format!("Ling-3.3 could not start its Sparks {peers:?}. The cards have not started loading the text model, \
         and no Spark goes on loading for this start"))
 }
 
