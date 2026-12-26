@@ -22,6 +22,7 @@ type Events = mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, Native
 type Leaving = Arc<Mutex<Option<(usize, Events)>>>;
 /// First row and rows of every prefill call and decode step of one request.
 type Calls = Rc<RefCell<Vec<(usize, usize)>>>;
+type Trace = Vec<Vec<(usize, usize)>>;
 
 /// The loop looks up how a message opens, so the test's tokenizer has the control token of this family's template too.
 fn snapshot() -> tempfile::TempDir {
@@ -34,7 +35,7 @@ fn snapshot() -> tempfile::TempDir {
     dir
 }
 
-/// Text only. It notes what every request is asked to run, in the order of their admission. The client that goes away
+/// It notes what every request is asked to run, in the order of their admission. The client that goes away
 /// during a prefill does so here, on the scheduler's thread, so that it is always between the same two chunks.
 struct Watched {
     text: RequestProcessor,
@@ -43,6 +44,7 @@ struct Watched {
 }
 
 struct Rows {
+    grid: Option<(crate::families::ling33::media::Positions, usize, usize)>,
     calls: Calls,
     leaving: Leaving,
 }
@@ -52,7 +54,13 @@ impl RowPositions for Rows {
         self.calls.borrow_mut().push((start, rows));
         let mut leaving = self.leaving.lock().unwrap();
         if leaving.as_ref().is_some_and(|(at, _)| *at == start) { *leaving = None; }
-        Ok(text_positions(start, rows))
+        let Some((grid, end, skipped)) = &self.grid else { return Ok(text_positions(start, rows)); };
+        let xyz = grid.rows(start, rows)?;
+        // After a 3.3 still, one temporal position replaces the entire grid, also on a restored decode.
+        for (row, axes) in (start..).zip(xyz.chunks_exact(3)).filter(|(row, _)| row >= end) {
+            assert_eq!(axes, [(row - skipped) as i64; 3]);
+        }
+        Ok(xyz)
     }
 }
 
@@ -60,13 +68,32 @@ impl Media for Watched {
     /// The tokenizer of the test knows single letters and takes a text without spaces for one unknown word, so the
     /// prompt's bytes are its tokens here: what the loop makes of an answer's tokens is then that answer's text again.
     fn prepare(&self, job: NativeRequest, _: Vec<u32>, context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
-        let tokens = job.prompt.bytes().map(u32::from).collect();
+        let tokens: Vec<_> = job.prompt.bytes().map(u32::from).collect();
+        if let [image] = job.media.as_slice() {
+            // The fixture's byte tokenizer uses [:] as the bounded still marker.
+            let markers = cuteafd_loader_io::media::SpanExpander {
+                start: b'['.into(), placeholder: b':'.into(), end: b']'.into(), vocabulary: self.text.vocab,
+            };
+            let expanded = markers.expand(&tokens, std::slice::from_ref(image.as_ref()), context)?;
+            let keys = cuteafd_engine::media::MediaKeys::new(&expanded.tokens, self.text.vocab, &expanded.media)?;
+            let media = RequestMedia::new(expanded.media, self.text.hidden, expanded.tokens.len())?;
+            let grid = image.grid;
+            let encode = EncodeJob::image_with_pixels(image.key, [grid.t, grid.h, grid.w], image.rgb8.clone(),
+                image.pixels, image.tokens, self.text.hidden);
+            return Ok((Prompt { job, tokens: expanded.tokens, keys }, media, vec![encode]));
+        }
         self.text.prepare(job, tokens, context)
     }
-    fn positions(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> {
+    fn positions(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> {
         let calls = Calls::default();
         self.requests.borrow_mut().push(calls.clone());
-        Ok(Some(Rc::new(Rows { calls, leaving: self.leaving.clone() })))
+        use crate::families::ling33::media::{Positions, VideoPolicy};
+        let grid = match media.spans() {
+            [] => None,
+            [span] => Some((Positions::from_request_for(VideoPolicy::Flash33, tokens, job, media)?, span.start + span.len, span.len - 1)),
+            _ => bail!("expected a single still"),
+        };
+        Ok(Some(Rc::new(Rows { grid, calls, leaving: self.leaving.clone() })))
     }
     fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
 }
@@ -162,7 +189,7 @@ fn text(bytes: usize, salt: usize) -> String { (0..bytes).map(|n| (b'a' + ((n * 
 ///
 /// The fixture's kernels compute nothing, so the logits are written once: row `n` of a step chooses the `n`-th capital
 /// letter. A request alone therefore answers with As, and a B is a row that shared its step with another request.
-fn serve(entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Vec<Vec<(usize, usize)>>> {
+fn serve(entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Trace> {
     serve_on(Planned { gpus: 1, marks: MARKS, host: HOST }, entries, client)
 }
 
@@ -173,7 +200,13 @@ struct Planned {
     host: u64,
 }
 
-fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Vec<Vec<(usize, usize)>>> {
+fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) + Send) -> Result<Trace> {
+    serve_media(planned, entries, Encoder::Off, client).map(|(calls, _)| calls)
+}
+
+fn serve_media(planned: Planned, entries: usize, encoder: Encoder, client: impl FnOnce(&Client<'_>) + Send)
+    -> Result<(Trace, (usize, usize))> {
+    let mut counts = (0, 0);
     let Planned { gpus, marks, host } = planned;
     let leaving = Leaving::default();
     let at_backend = leaving.clone();
@@ -188,7 +221,7 @@ fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) +
         let args = PrefixArgs { prefix_cache_entries: entries, host_cache_bytes: HostBudget::Bytes(host), ..served() };
         let (snapshot, stats) = (snapshot(), Mutex::new(Value::Null));
         let (queue, mut receive) = mpsc::channel(8);
-        let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, sizes.slots);
+        let mut media = MediaAdmission::new(EmbeddingCache::new(0), encoder, sizes.slots);
         // A reply of one letter over and over is no loop here.
         let quiet = LoopAbortConfig { run: 0, copies: 8, fast_span: 0, fast_copies: 8 };
         std::thread::scope(|scope| -> Result<()> {
@@ -204,10 +237,14 @@ fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) +
             if let Err(panic) = client { std::panic::resume_unwind(panic); }
             Ok(())
         })?;
+        if let Encoder::Fixture(fake, _) = media.encoder() {
+            counts = (fake.submitted, fake.cancelled);
+            assert_eq!(fake.pending(), 0);
+        }
         calls = backend.media.requests.borrow().iter().map(|calls| calls.borrow().clone()).collect();
         Ok(())
     })?;
-    Ok(calls)
+    Ok((calls, counts))
 }
 
 /// The decode steps of a request alone that ends after `tokens` tokens: its prompt's last row gave the first one.
@@ -387,5 +424,81 @@ fn vendor_image_prompt_and_prefix() -> Result<()> {
     assert_eq!(without.tokens, with.tokens);
     assert_eq!(without.keys.tokens(), with.keys.tokens());
     assert!(jobs.is_empty() && processor.positions(&with.tokens, &with.job, &media)?.is_none());
+    Ok(())
+}
+
+fn tower(delay: usize) -> Encoder {
+    let mut encoder = cuteafd_engine::media::FakeEncoder::default();
+    encoder.delay_polls = delay;
+    Encoder::Fixture(encoder, Arc::new(std::sync::atomic::AtomicBool::new(true)))
+}
+
+type Image = Arc<cuteafd_loader_io::media::PreparedImage>;
+
+fn pictures() -> Result<[Image; 2]> {
+    use cuteafd_loader_io::media::{EncoderId, ImageFamily, ImageProcessor, ProcessorConfig, RgbImage};
+    let processor = ProcessorConfig::for_family(ImageFamily::LingStill);
+    // Same RGB ramp and size as loader-io's ling_still_matches_bailingmm2_pil_patch_bytes.
+    let ramp = |offset: usize| -> Result<Image> {
+        let data = (0..95 * 65 * 3).map(|i| ((i + offset) % 251) as u8).collect();
+        Ok(Arc::new(processor.prepare_rgb(RgbImage { width: 95, height: 65, data }, EncoderId([0; 32]))?))
+    };
+    let images = [ramp(0)?, ramp(1)?];
+    assert_ne!(images[0].key, images[1].key);
+    assert_eq!(images[0].tokens, images[1].tokens);
+    Ok(images)
+}
+
+impl Client<'_> {
+    fn picture(&self, prompt: &str, image: &Image) -> Pending {
+        let (mut request, events) = native_request(prompt, 4);
+        request.media.push(image.clone());
+        let source = request.prefix_cache_source.clone();
+        self.queue.blocking_send(request).expect("scheduler running");
+        Pending { events, source }
+    }
+}
+
+#[test]
+fn stills_restore_before_and_after_the_grid() -> Result<()> {
+    let [first, second] = pictures()?;
+    let prefix = text(300, 1);
+    let prompt = format!("{prefix}[:]{}", text(80, 2));
+    let n = prompt.len() + first.tokens - 1;
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST };
+    let (calls, counts) = serve_media(plan, 8, tower(0), |c| {
+        let cold = c.picture(&prompt, &first).reply();
+        assert_eq!((cold.hit, cold.prompt), (0, n));
+        let other = c.picture(&prompt, &second).reply();
+        assert_eq!((other.hit, other.prompt), (0, n));
+        let again = c.picture(&prompt, &first).reply();
+        assert_eq!((again.hit, again.prompt), (n, n));
+        let before = text(300, 3);
+        c.ask(&before, 4);
+        let warm = c.picture(&format!("{before}[:]{}", text(80, 2)), &first).reply();
+        assert_eq!((warm.hit, warm.prompt), (300, n));
+    })?;
+    // The embedding cache is disabled. Only the complete prompt hit bypasses encoding.
+    assert_eq!(counts, (3, 0));
+    assert_eq!(calls[2], steps(n, 4));
+    assert_eq!(calls[4][0].0, 300);
+    assert!(calls[4].ends_with(&steps(n, 4)));
+    Ok(())
+}
+
+#[test]
+fn a_cancelled_encode_leaves_text_steps_unchanged() -> Result<()> {
+    let [image, _] = pictures()?;
+    let plain = text(300, 5);
+    let off = serve(8, |c| { assert_eq!(c.ask(&plain, 4).text, "AAAA"); })?;
+    let plan = Planned { gpus: 1, marks: MARKS, host: HOST };
+    let (on, counts) = serve_media(plan, 8, tower(usize::MAX), |c| {
+        let pending = c.picture("[:]what", &image);
+        // The same loop can serve the text to completion while the encoder is still pending.
+        assert_eq!(c.ask(&plain, 4).text, "AAAA");
+        drop(pending);
+    })?;
+    assert_eq!(counts, (1, 1));
+    assert_eq!(on, off);
     Ok(())
 }
