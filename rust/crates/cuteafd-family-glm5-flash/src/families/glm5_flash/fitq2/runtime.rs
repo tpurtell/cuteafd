@@ -1,4 +1,4 @@
-//! Local target binding. Serving selection stays separate until checkpoint qualification.
+//! Bind the selected FITQ target to the admitted coordinator ranks.
 use super::super::weights::{GlmfLayer, GlmfWeights};
 use super::*;
 use crate::shared::{

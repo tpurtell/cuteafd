@@ -269,17 +269,20 @@ fn console_layout(args: &ServeArgs, model: &str, max_sequences: usize, speculato
 
 type VisionReady = Option<(Arc<cuteafd_api::openai::media::MediaPreparer>, Option<Arc<std::sync::atomic::AtomicBool>>)>;
 
-fn nextn_enabled(private_target: bool) -> bool {
-    cfg!(feature = "dev-glmf-fitq2") && private_target
+pub(super) fn open_serving(args: &super::EngineArgs, remote_vision: bool) -> Result<Opened> {
+    let local_target = args.local_experts && args.peers.is_none() && !args.tp2_dflash
+        && args.expert_window.is_none() && !remote_vision;
+    super::open_selected(args, local_target)
+}
+
+fn nextn_enabled(fitq_target: bool) -> bool {
+    cfg!(feature = "dev-glmf-fitq2") && fitq_target
 }
 
 #[test]
-fn nextn_requires_private_build_and_target() {
+fn nextn_requires_private_build_and_fitq_target() {
     assert!(!nextn_enabled(false));
     assert_eq!(nextn_enabled(true), cfg!(feature = "dev-glmf-fitq2"));
-    if nextn_enabled(true) {
-        assert!(cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::PRIVATE_SERVER);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,16 +301,14 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         args.prefix_marks = marks;
     }
     cuteafd_bench::context::set_resolved("prefix-marks", match args.prefix_marks { PrefixMarks::Arena => "arena", PrefixMarks::Pool => "pool" });
-    let private_target = cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::PRIVATE_SERVER
-        && args.local_experts && args.peers.is_none() && !args.tp2_dflash
-        && args.expert_window.is_none() && remote.is_none();
-    let requested = std::env::var("CUTEAFD_GLMF_NEXTN").as_deref() == Ok("1");
-    if requested && !nextn_enabled(private_target) {
-        tracing::warn!("CUTEAFD_GLMF_NEXTN ignored, requires dev-glmf-fitq2 and a private local target");
-    }
-    let opened = match super::open_selected(&args, private_target).and_then(|opened| {
+    let opened = match open_serving(&args, remote.is_some()).and_then(|opened| {
+        let requested = std::env::var("CUTEAFD_GLMF_NEXTN").as_deref() == Ok("1");
+        let eligible = nextn_enabled(opened.view.fitq2().is_some());
+        if requested && !eligible {
+            tracing::warn!("CUTEAFD_GLMF_NEXTN ignored, requires dev-glmf-fitq2 and a local FITQ target");
+        }
         #[cfg(feature = "dev-glmf-fitq2")]
-        if requested && nextn_enabled(private_target) {
+        if requested && eligible {
             use super::fitq2::mtp::qualification::{Inputs, owners};
             anyhow::ensure!(max_sequences == 1 && args.draft.is_none()
                 && args.device == 0 && args.split_device == Some(1)

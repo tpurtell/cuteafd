@@ -23,8 +23,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod mtp;
 
-/// Only qualification WIP builds may submit the staged target to the server solver.
-pub const PRIVATE_SERVER: bool = cfg!(feature = "dev-glmf-fitq2");
+/// Record the selected public launch separately from earlier private target runs.
+pub fn local_serving_warning(
+    manifest: &Manifest,
+    decode_rows: u32,
+    prefill: Request,
+    decode: cuteafd_loader_placement::plan::fitq_decode::Request,
+) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
+    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "fitq2_serving",
+        "glm5_flash",
+        format!("2xRTX+0xSpark/weights={}/rows={decode_rows}/prefill={prefill}/decode={decode}", manifest.weights_sha256),
+        "Public GLM Flash FITQ 2.0 serving awaits generated-row verification for this configuration",
+    )
+}
 
 pub fn validate_geometry(cfg: &GlmNextConfig) -> Result<()> {
     let g = cuteafd_core::ExpertGeometry::GLM5_FLASH;
@@ -1642,10 +1654,42 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "dev-glmf-fitq2")]
+    #[test]
+    fn glmf_fitq2_local_targets_reach_public_admission_but_still_require_programs() -> Result<()> {
+        use cuteafd_loader_plan::plan::{ExpertPlacement, layout::LayoutOptions, spec::DraftOwnership};
+        for (codes, abi) in [
+            (&["fq2", "fq3"][..], Fitq2RoutedAbi::Paired),
+            (&["fq2", "fq2p5", "fq3"][..], Fitq2RoutedAbi::Slots),
+            (&["fq2", "fq2p5", "fq3", "fq3p5"][..], Fitq2RoutedAbi::Slots),
+        ] {
+            let dir = tempfile::tempdir()?;
+            generate_fixture_with_codes(dir.path(), 512, 8192, 0, None, &[codes, codes], &[])?;
+            let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+            let options = PlanOptions {
+                placement: ExpertPlacement::Local,
+                draft_ownership: Some(DraftOwnership::None),
+                layout: Some(LayoutOptions {
+                    rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2],
+                    head_split: true,
+                    glmf_drafter_disabled: true,
+                    decode_graphs: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let report = input.plan(&options)?;
+            assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{:?}", report.hints);
+            assert!(report.memory_layout.is_some());
+            assert!(!report.executable() && !report.wip_launchable());
+            assert!(!report.native_serving_admitted && report.unqualified_work_warnings.is_empty());
+            assert_eq!(report.fitq2.unwrap().routed_abi, abi);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "mounted GLM Flash FITQ TP2 checkpoint and installed coordinator exports"]
-    fn glmf_fitq2_mounted_deployment_is_wip_only() -> Result<()> {
+    fn glmf_fitq2_mounted_deployment_is_public() -> Result<()> {
         use cuteafd_loader_plan::plan::{
             ExpertPlacement, MediaMode, deployment::{DeploymentOptions, DeploymentSpec},
             layout::LayoutOptions, spec::DraftOwnership, testing::BudgetedPlanInput,
@@ -1671,10 +1715,12 @@ mod tests {
             ..Default::default()
         };
         let report = input.plan_spark_count(&options, 0, Some(0))?;
-        assert!(!report.executable() && report.wip_launchable(), "{:?}", report.hints);
+        assert!(report.executable(), "{:?}", report.hints);
+        assert!(report.unqualified_work_warnings.iter().any(|w| w.area == "fitq2_serving"
+            && w.family == "glm5_flash" && w.cell.starts_with("2xRTX+0xSpark/")));
         let launch = DeploymentOptions { rtx_gpus: 2, speculator: "off".into(), ..Default::default() };
         let spec = DeploymentSpec::from_report(&report, &launch)?;
-        assert!(spec.wip_launchable && !spec.executable && spec.spark_roles.is_empty());
+        assert!(spec.executable && spec.spark_roles.is_empty());
         assert_eq!(report.onboard_layers, Some(report.spec.as_ref().unwrap().moe_layers()));
         options.layout.as_mut().unwrap().glmf_drafter_disabled = false;
         assert!(!input.plan(&options)?.wip_launchable());

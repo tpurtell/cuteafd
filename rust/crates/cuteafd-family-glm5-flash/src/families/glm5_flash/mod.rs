@@ -1794,15 +1794,17 @@ mod prefill_plan_tests {
     }
 
     #[test]
-    fn fitq2_startup_stays_private_and_requires_a_tp2_target() -> Result<()> {
+    fn fitq2_public_startup_requires_a_local_tp2_target() -> Result<()> {
         let dir = tempfile::tempdir()?;
         cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_dense_checkpoint(dir.path())?;
         let mut args = Parse::try_parse_from(["test", "--snapshot", dir.path().to_str().unwrap(),
             "--native-lib", "/native", "--split-device", "1"])?.engine;
-        let refusal = |args: &EngineArgs| super::open_selected(args, true).err().unwrap().to_string();
-        assert!(super::open(&args).err().unwrap().to_string().contains("FITQ serving is not enabled"));
+        let refusal = |args: &EngineArgs| super::serve::open_serving(args, false).err().unwrap().to_string();
+        assert!(refusal(&args).contains("full local TP2 target"));
+        args.local_experts = true;
+        assert!(super::serve::open_serving(&args, true).err().unwrap().to_string().contains("full local TP2 target"));
         args.peers = Some("127.0.0.1:1".into());
-        assert!(super::open(&args).err().unwrap().to_string().contains("FITQ serving is not enabled"));
+        assert!(refusal(&args).contains("full local TP2 target"));
         args.peers = None;
         args.draft = Some(dir.path().to_owned());
         assert!(refusal(&args).contains("TP2 target"));
@@ -2956,21 +2958,21 @@ pub fn open(args: &EngineArgs) -> Result<Opened> {
     open_selected(args, false)
 }
 
-// Only the private qualification path may select FITQ before startup is qualified.
-fn open_selected(args: &EngineArgs, qualification: bool) -> Result<Opened> {
+// Full serving and golden runs can bind a FITQ target. Standalone probes need a legacy catalog.
+fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     let view = args.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.attention.select(&args.snapshot))?;
     let mut resolved = args.clone();
     let fitq2 = view.fitq2().is_some();
     if let Some(manifest) = view.fitq2() {
-        ensure!(qualification, "GLM Flash FITQ serving is not enabled");
+        ensure!(allow_fitq2, "GLM Flash FITQ requires a full local TP2 target without Spark workers");
         ensure!(args.split_device.is_some() && args.draft.is_none() && !args.skip_experts
             && args.kda_nvfp4_gate.is_none() && args.decode_graphs,
             "GLM Flash FITQ requires a TP2 target with decode graphs");
         fitq2::runtime::resolve_activations(&mut resolved, manifest.a8)?;
         use crate::shared::experts::rtx::push::PushPolicy;
         ensure!(PushPolicy::for_snapshot(view.snapshot())? == PushPolicy::Mount,
-            "GLM Flash FITQ qualification needs a mounted checkpoint; this namespace requires push delivery");
+            "GLM Flash FITQ needs a mounted checkpoint; this namespace requires push delivery");
     }
     let format = cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::detect_view(&view)?;
     let native = format == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8;
@@ -3726,6 +3728,11 @@ impl Opened {
         cuteafd_bench::context::set_resolved("tp2-dflash", if args.tp2_dflash { "on" } else { "off" });
         let (mut admitted, admitted_host, mut fitq_pending) = admitted;
         let fitq2 = fitq_pending.is_some();
+        if let Some(manifest) = self.view.fitq2() {
+            cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::local_serving_warning(
+                manifest, args.resolved_decode_rows().try_into()?, args.fitq_prefill, args.fitq_decode,
+            ).emit();
+        }
         if let Some(receipt) = admitted.mount_load.take() { loader.dense.admit_mount(receipt)?; }
         let (placement, admitted_graphs, working, admitted_native_load, admitted_plan) =
             (&admitted.placement, &admitted.graphs, &admitted.working, &admitted.native_load, &admitted.solved);

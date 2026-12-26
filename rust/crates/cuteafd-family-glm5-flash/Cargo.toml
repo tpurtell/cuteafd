@@ -6,7 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-dev-glmf-fitq2 = ["cuteafd-loader-glm5-flash/dev-glmf-fitq2"]
+# The bundled NextN experiment only. Local FITQ targets use the standard server.
+dev-glmf-fitq2 = []
 
 [dependencies]
 anyhow.workspace = true

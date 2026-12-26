@@ -28,9 +28,6 @@ pub fn native_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::p
 fn layout_with_native(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::FamilyModel,
     input: &cuteafd_loader_plan::plan::PlanInput, options: &mut LayoutOptions,
     exlr8: Option<(&cuteafd_loader_placement::plan::exlr8::native::DenseFacts, &cuteafd_loader_placement::plan::exlr8::residency::MetadataInput)>) -> MemoryLayout {
-    if report.fitq2.is_some() {
-        report.runtime = Some(cuteafd_loader_plan::plan::RuntimeStatus::Planned);
-    }
     let physical_sparks = report.placement.spark_ranks();
     let routed = model.spec().moe_layers();
     let onboard_setting = options.resolve_onboard(routed);
@@ -129,11 +126,11 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             "GLM 5.3 Flash native EXLR8 --decode-rows > 64 is pending #435 hardware qualification (use --decode-rows <= 64)");
         let fitq = checkpoint.view.as_ref().and_then(|view| view.fitq2().map(|manifest| (view, manifest)));
         if let Some((_, manifest)) = fitq {
-            anyhow::ensure!(fitq2::PRIVATE_SERVER && ranks == 2 && physical_sparks == 0
+            anyhow::ensure!(ranks == 2 && physical_sparks == 0
                 && options.glmf_drafter_disabled && options.drafter_bytes == 0
                 && options.glmf_drafter_snapshot.is_none() && !options.tp2_dflash
                 && !options.host_embedding && options.decode_graphs && exlr8.is_none(),
-                "GLM Flash FITQ qualification requires a local TP2 target, GPU embedding and decode graphs");
+                "GLM Flash FITQ requires local TP2, SPECULATOR=off, GPU embedding and decode graphs");
             let block = manifest.a8;
             options.fitq_prefill = options.fitq_prefill.for_a8_block(block)?.for_decode_rows(decode_rows as u32)?;
             options.fitq_decode = options.fitq_decode.for_a8_block(block)?;
@@ -553,7 +550,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             process.native_load = Some(glmf::admission::NativeLoad::from_plans(&body, &vocabulary, &shared)?);
         }
         let selected = if let Some((view, _)) = fitq {
-            anyhow::ensure!(!process.push_required, "GLM Flash FITQ qualification requires a mounted checkpoint");
+            anyhow::ensure!(!process.push_required, "GLM Flash FITQ requires a mounted checkpoint");
             fitq2::admit_local(view, inputs, sms as usize, options, process)?
         } else {
             glmf::admission::prepare(&inputs, sms as usize, available.is_some(), process)?.admit()?
@@ -601,7 +598,12 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             } else {
                 "own"
             });
-            if report.fitq2.is_some() { report.native_serving_admitted = true; }
+            if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
+                report.native_serving_admitted = true;
+                let warning = fitq2::local_serving_warning(manifest, options.decode_rows, options.fitq_prefill, options.fitq_decode);
+                notes.push(warning.format());
+                report.unqualified_work_warnings.push(warning);
+            }
             report.solver_placement = Some(placed.clone());
             pool = placed.pool_tokens;
             selected = Some(working);

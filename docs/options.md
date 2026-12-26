@@ -452,6 +452,13 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 
 ## Optional performance levers
 
+For GLM 5.3 Flash FITQ 2.0, use a mounted checkpoint with `RTX_GPUS=2`,
+`SPARK_COUNT=0`, `SPECULATOR=off`, GPU embeddings and decode graphs enabled.
+The standard server checks the installed routed programs and both cards’
+memory budgets. A launch awaiting generated-row verification reports
+`[UNQUALIFIED_WORK]`. SparkNest namespaces that require push delivery cannot
+load this format yet.
+
 Developer builds with `dev-glmf-fitq2` can set `CUTEAFD_GLMF_NEXTN=1` on the
 GLM Flash FITQ2 server to test bundled NextN (off by default). Use local TP2
 on devices 0 and 1, one sequence, FP8 KV and decode graph buckets off.
