@@ -4300,6 +4300,17 @@ def test_ling33_implicit_inventory_can_step_down(tmp_path, rtx, selected):
     assert sum("cuteafd expertd-native" in line for line in lines) == selected
 
 
+@pytest.mark.parametrize("key,serve_value,plan_value", [("", "false", "off"), ("DECODE_GRAPHS=auto\n", "auto", "on"),
+                                                       ("DECODE_GRAPHS=on\n", "true", "on")])
+def test_ling33_graphs_are_off_until_asked_for(tmp_path, key, serve_value, plan_value):
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=2\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n{key}")
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert (_kv_flag(serve, "--decode-graphs"), _kv_flag(plan, "--decode-graphs")) == (serve_value, plan_value)
+
+
 def test_ling33_drafter_as_primary_refused(tmp_path):
     result = _family_launch_result(tmp_path, _ling33_config("-dspark"), "inclusionAI/Ling-3.3-flash-dspark", "")
     assert result.returncode != 0 and "the drafter of Ling-3.3-flash" in result.stderr, result.stderr

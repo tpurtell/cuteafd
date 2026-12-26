@@ -244,7 +244,7 @@ impl Planned {
 /// Runs a first step, after which everything a step allocates is there, and compares what the launch holds with its plan:
 /// nothing missing, nothing more, every size as planned. `held` layers have their experts on the cards.
 pub fn check_memory<'a, M: Media, X: Snapshots<'a>>(backend: &Backend<'a, M, X>, held: usize) -> Result<()> {
-    backend.first_step().context("Ling-3.3's first step")?;
+    backend.engine().at_start(|| backend.first_step()).context("Ling-3.3's first step")?;
     let memory = backend.memory();
     let experts = owners::experts(&memory.devices, held, |inventory| backend.host().card_receipts(inventory))?;
     owners::check([backend.owners()?, experts].concat(), Vec::new(), &memory.plan, &memory.devices)
@@ -361,7 +361,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let transfer = planned.transfer.take();
     let to_sparks = |admission: Option<SparkAdmission>| admission.map_or(Peers::None, |admission|
         Peers::Sparks { admission, peers, tile_order: planned.launch.bank.tile_order });
-    let (engine, experts) = match transfer {
+    let (mut engine, experts) = match transfer {
         Some(group::Transfer::Single(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
         Some(group::Transfer::Pair(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
         None => mounted_with_sparks(admission, peers, || {
@@ -377,6 +377,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     host.usage = planned.inputs.expert_usage.clone().map(|geometry| ExpertUsage::new(&library, geometry,
         &[UsageDevice { logical: 0, cuda: args.device }], args.expert_usage_reader.clone())).transpose()?;
     memory_report::release_load_staging(&library)?;
+    if args.decode_graphs { engine.record_graphs(&planned.inputs.graph_reserve, &host.onboard)?; }
     let (table, cfg) = (engine.index_table()?, &planned.launch.catalog.cfg);
     let media = TextOnly { vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
     let backend = Backend::new(engine, host, table, media, Keep, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);

@@ -95,8 +95,12 @@ pub struct EngineArgs {
     pub prefill_span_rows: Option<u64>,
     #[arg(long, value_enum, default_value_t)]
     pub prefill_packing: PackingMode,
-    /// Runs decode steps as CUDA graphs. They are not built yet, so only `false` is taken.
-    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    /// Runs decode steps as CUDA graphs. Off until a run on the cards has shown what they gain. `auto` turns them on where the
+    /// KV records have programs for row buckets.
+    #[arg(long = "decode-graphs", value_enum, default_value_t)]
+    pub graphs: Graphs,
+    /// What `--decode-graphs` comes to, once [`Self::check`] has settled it.
+    #[arg(skip)]
     pub decode_graphs: bool,
     /// Counts which experts the rows are routed to; `--expert-usage=false` turns that off.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
@@ -117,6 +121,15 @@ pub struct EngineArgs {
     pub token_io: TokenIoArgs,
 }
 
+/// `--decode-graphs`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Graphs {
+    #[default]
+    False,
+    Auto,
+    True,
+}
+
 impl EngineArgs {
     pub fn devices(&self) -> Vec<i32> { std::iter::once(self.device).chain(self.split_device).collect() }
 
@@ -130,7 +143,12 @@ impl EngineArgs {
         let placed = executor_modes::LING33.check_attention(requested, gpus, gpus == 2)?;
         ensure!(gpus == 1 || placed == executor_modes::LING33.attention, "Ling-3.3 on two cards gives each MLA layer to one of them \
             (ATTENTION_PLACEMENT=layers); it has no programs for {placed}");
-        ensure!(!self.decode_graphs, "--decode-graphs: Ling-3.3-flash has no decode graphs yet (#1399); leave it out or set DECODE_GRAPHS=off");
+        self.decode_graphs = match self.graphs {
+            Graphs::False => false,
+            Graphs::Auto => !self.mla_kv_cache.is_bms(),
+            Graphs::True => true,
+        };
+        launch::check_decode_graphs(self.mla_kv_cache, self.decode_graphs)?;
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "Ling-3.3 keeps its embedding on the first card; use --embedding-placement gpu");
         // Nothing drafts or encodes images yet, so the plan must not hold room for either.
@@ -211,6 +229,14 @@ mod tests {
     }
 
     #[test]
+    fn graphs_are_off_until_asked_for() -> Result<()> {
+        for (flags, on) in [(&[][..], false), (&["--decode-graphs", "false"], false), (&["--decode-graphs", "auto"], true), (&["--decode-graphs", "true"], true)] {
+            assert_eq!(checked(flags)?.decode_graphs, on, "{flags:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn the_widest_supported_launch_is_accepted() -> Result<()> {
         let args = checked(&["--max-sequences", "64", "--decode-rows", "128", "--kda-state", "bf16", "--mla-kv-cache", "i8", "--split-device", "1",
             "--peers", "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441", "--prefill-span-rows", "4096", "--prefill-waves", "2"])?;
@@ -236,7 +262,7 @@ mod tests {
             (&["--split-device", "1", "--attention-placement", "context"], "cannot run attention placement context"),
             (&["--attention-placement", "layers"], "requires two coordinator GPUs"),
             (&["--embedding-placement", "host"], "--embedding-placement gpu"),
-            (&["--decode-graphs", "true"], "no decode graphs yet (#1399)"),
+            (&["--decode-graphs", "on"], "--decode-graphs"),
         ] {
             let error = checked(flags).err().unwrap_or_else(|| panic!("{flags:?} was accepted"));
             assert!(format!("{error:#}").contains(message), "{flags:?}: {error:#}");
