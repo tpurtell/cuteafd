@@ -96,7 +96,7 @@ fn main() -> Result<()> {
     let view = CheckpointView::select(&snapshot, CoreView::Original)?;
     let manifest = view.fitq2().context("not a FITQ 2.0 package")?;
     let prefixes: BTreeSet<String> = manifest.records.keys().filter_map(|n| n.split_once(".experts.").map(|(p, _)| p.to_owned())).collect();
-    let abi = fitq2_routed_abi(&view)?;
+    let abi = if layers.is_empty() { Default::default() } else { fitq2_routed_abi(&view)? };
     let routed = layers.iter().map(|layer| {
         let prefix = prefixes.iter().find(|p| p.split('.').any(|s| s == layer) && !p.contains("mtp"))
             .with_context(|| format!("no routed layer {layer}"))?;
