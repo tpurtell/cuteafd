@@ -1,6 +1,70 @@
 //! Physical serving owners shared by family recipes. Quotas and selector
 //! placement are resolved inputs; this module never chooses admission policy.
 use super::*;
+use crate::serving_capacity::WeightArenaLayout;
+use cuteafd_core::memory_layout::HostLayout;
+
+/// Fixed-size serving owners omit empty allocations from the contract.
+pub fn buffer(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifetime, category: Category, group: &str,
+    maximum: u64) -> Option<Component> {
+    (bytes > 0).then(|| Component::allocation(Allocation::buffer(id, location, bytes, lifetime, category, group),
+        ByteCurve::fixed(bytes, maximum), false, maximum))
+}
+
+pub fn arena(layout: &WeightArenaLayout, location: Location, category: Category, group: &str, maximum: u64) -> Option<Component> {
+    buffer(layout.id(), location, layout.bytes() as u64, Lifetime::TARGET, category, group, maximum)
+}
+
+/// Preserve family-defined upload splits and owner IDs.
+pub fn pinned(tables: Vec<(String, &str, std::ops::Range<usize>)>, group: &'static str, maximum: u64) -> Vec<Component> {
+    tables
+        .into_iter()
+        .filter_map(|(id, _, part)| {
+            buffer(id, Location::PINNED, part.len() as u64, Lifetime::TARGET, Category::Staging, group, maximum)
+        })
+        .collect()
+}
+
+pub fn allowance(location: Location, bytes: u64, lifetime: Lifetime, source: String, assumed: bool, maximum: u64) -> Option<Component> {
+    (bytes > 0).then(|| Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::Allowance(Allowance { location, bytes, lifetime, source, assumed }) })
+}
+
+pub fn physical_allowance(location: Location, bytes: u64, source: String, assumed: bool, maximum: u64) -> Option<Component> {
+    (bytes > 0).then(|| Component { activation: Activation::always(), bytes: ByteCurve::fixed(bytes, maximum),
+        kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes, lifetime: Lifetime::RESIDENT, source, assumed }) })
+}
+
+/// Replace each unconditional component’s activation with the selected placement condition.
+pub fn when(components: impl IntoIterator<Item = Component>, activation: &Activation) -> impl Iterator<Item = Component> {
+    let activation = activation.clone();
+    components.into_iter().map(move |component| Component { activation: activation.clone(), ..component })
+}
+
+pub fn spark_location(rank: usize) -> Location {
+    Location { device: Device::Spark(rank as u8), domain: Domain::Managed }
+}
+
+/// Charge host and pinned owners together, replacing the prefix cache with its selected quota.
+pub fn host_ledger(solved: &ResolvedPlan, quota: u64, family: &str) -> Result<HostLayout, Refusal> {
+    use cuteafd_core::memory_layout::{Basis, Item, ItemLifetime};
+    let budget = solved.budgets.iter().find(|budget| budget.locations.contains(&Location::HOST))
+        .ok_or_else(|| Refusal::InvalidFact(format!("{family} memory: no host budget")))?;
+    let available = budget.available()?;
+    let peak = solved.phases.iter().filter(|phase| phase.budget == budget.id)
+        .map(|phase| phase.owned + phase.opaque).max().unwrap_or(0);
+    let mut items = solved.items(Location::HOST)?;
+    items.extend(solved.items(Location::PINNED)?);
+    items.retain(|item| item.group != "host prefix cache");
+    let ready = items.iter().map(|item| item.bytes).sum::<u64>() + quota;
+    if peak > ready {
+        items.push(Item::new(Category::Staging, "load phase above retained host owners", "", peak - ready, Basis::Exact)
+            .with_lifetime(ItemLifetime::ReadyResident));
+    }
+    Ok(HostLayout { total_bytes: budget.physical_bytes, available_bytes: available, reserve_bytes: budget.headroom,
+        host_budget_bytes: quota, resident_bytes: peak.saturating_sub(quota), deferred_bytes: 0,
+        headroom_bytes: available.saturating_sub(peak), shortfall_bytes: peak.saturating_sub(available), items })
+}
 
 fn startup_graph_source(id: &str) -> String { format!("startup graphs: {id}") }
 
