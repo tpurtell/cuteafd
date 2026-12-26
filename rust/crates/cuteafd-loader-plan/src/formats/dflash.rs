@@ -630,6 +630,56 @@ pub struct MlaDraftCacheLayout {
     pub margin_bytes: u64,
 }
 
+impl MlaDraftCacheLayout {
+    /// Cache admission shared by planner and runtime for any MLA drafter. Full layers admit the
+    /// selected context (blocks must end inside it); sliding layers additionally admit a private
+    /// block and page-offset slack in their virtual tables.
+    pub fn new(
+        windows: &[Option<usize>],
+        block: usize,
+        slots: usize,
+        context: usize,
+        cache_format: MlaKvLayout,
+    ) -> Result<Self> {
+        const PAGE: usize = 64;
+        if windows.is_empty() || slots == 0 || context == 0 || block == 0 {
+            return Err(unsupported("MLA draft cache windows/slots/context/block must be nonzero"));
+        }
+        let overflow = || unsupported("MLA draft cache admission overflow");
+        let record = cache_format.record_bytes() as u64;
+        let mut layers = Vec::with_capacity(windows.len());
+        let (mut cache_bytes, mut page_table_bytes, mut margin_bytes) = (0u64, 0u64, 0u64);
+        for &window in windows {
+            if window == Some(0) { return Err(unsupported("MLA draft window must be nonzero")); }
+            let retained = window.unwrap_or(context).min(context);
+            let live = match window {
+                Some(w) => w.checked_add(block).ok_or_else(overflow)?.min(context),
+                None => context,
+            };
+            let rows_per_slot = live.checked_add(PAGE - 1).ok_or_else(overflow)? / PAGE * PAGE;
+            let table_width = match window {
+                Some(_) => live.checked_add(PAGE - 1).ok_or_else(overflow)?.div_ceil(PAGE),
+                None => rows_per_slot / PAGE,
+            };
+            let total_rows = rows_per_slot.checked_mul(slots).ok_or_else(overflow)?;
+            if total_rows / PAGE > i32::MAX as usize || total_rows > i64::MAX as usize {
+                return Err(unsupported("MLA draft cache exceeds native page/row indices"));
+            }
+            let bytes = (total_rows as u64).checked_mul(record).ok_or_else(overflow)?;
+            let margin = ((rows_per_slot - retained) as u64).checked_mul(slots as u64)
+                .and_then(|n| n.checked_mul(record)).ok_or_else(overflow)?;
+            let tables = table_width.checked_mul(slots).and_then(|n| n.checked_mul(4))
+                .ok_or_else(overflow)? as u64;
+            cache_bytes = cache_bytes.checked_add(bytes).ok_or_else(overflow)?;
+            margin_bytes = margin_bytes.checked_add(margin).ok_or_else(overflow)?;
+            page_table_bytes = page_table_bytes.checked_add(tables).ok_or_else(overflow)?;
+            layers.push(MlaDraftCacheLayer { slots, context, block, page_rows: PAGE,
+                window, rows_per_slot, table_width });
+        }
+        Ok(Self { layers, cache_bytes, page_table_bytes, margin_bytes })
+    }
+}
+
 /// Immutable full-layer pool and bounded-window inventory. The target's aggregate
 /// token budget is independent of both request count and checkpoint context extent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1785,42 +1835,10 @@ impl MlaDflashConfig {
     /// selected context (blocks must end inside it); sliding layers additionally
     /// admit a private block and page-offset slack in their virtual tables.
     pub fn cache_layout(&self, slots: usize, context: usize, cache_format: MlaKvLayout) -> Result<MlaDraftCacheLayout> {
-        const PAGE: usize = 64;
         if slots == 0 || context == 0 || context > self.max_context || self.block == 0 {
             return Err(unsupported("MLA draft cache slots/context outside checkpoint extent"));
         }
-        let overflow = || unsupported("MLA draft cache admission overflow");
-        let record = cache_format.record_bytes() as u64;
-        let mut layers = Vec::with_capacity(self.windows.len());
-        let (mut cache_bytes, mut page_table_bytes, mut margin_bytes) = (0u64, 0u64, 0u64);
-        for &window in &self.windows {
-            if window == Some(0) { return Err(unsupported("MLA draft window must be nonzero")); }
-            let retained = window.unwrap_or(context).min(context);
-            let live = match window {
-                Some(w) => w.checked_add(self.block).ok_or_else(overflow)?.min(context),
-                None => context,
-            };
-            let rows_per_slot = live.checked_add(PAGE - 1).ok_or_else(overflow)? / PAGE * PAGE;
-            let table_width = match window {
-                Some(_) => live.checked_add(PAGE - 1).ok_or_else(overflow)?.div_ceil(PAGE),
-                None => rows_per_slot / PAGE,
-            };
-            let total_rows = rows_per_slot.checked_mul(slots).ok_or_else(overflow)?;
-            if total_rows / PAGE > i32::MAX as usize || total_rows > i64::MAX as usize {
-                return Err(unsupported("MLA draft cache exceeds native page/row indices"));
-            }
-            let bytes = (total_rows as u64).checked_mul(record).ok_or_else(overflow)?;
-            let margin = ((rows_per_slot - retained) as u64).checked_mul(slots as u64)
-                .and_then(|n| n.checked_mul(record)).ok_or_else(overflow)?;
-            let tables = table_width.checked_mul(slots).and_then(|n| n.checked_mul(4))
-                .ok_or_else(overflow)? as u64;
-            cache_bytes = cache_bytes.checked_add(bytes).ok_or_else(overflow)?;
-            margin_bytes = margin_bytes.checked_add(margin).ok_or_else(overflow)?;
-            page_table_bytes = page_table_bytes.checked_add(tables).ok_or_else(overflow)?;
-            layers.push(MlaDraftCacheLayer { slots, context, block: self.block, page_rows: PAGE,
-                window, rows_per_slot, table_width });
-        }
-        Ok(MlaDraftCacheLayout { layers, cache_bytes, page_table_bytes, margin_bytes })
+        MlaDraftCacheLayout::new(&self.windows, self.block, slots, context, cache_format)
     }
 
     /// Latent BF16 records only, not block/workspace/staging admission. Full

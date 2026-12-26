@@ -1,13 +1,14 @@
 //! Header-native Ling still tower and native descriptor. The required-byte
 //! query verifies the planned arenas without running CUDA. Keep serve disabled
 //! until media positions, runtime ownership and fidelity are qualified (#510).
-use super::Ling3Config;
+use super::{Ling3Config, config::Ling3Vision};
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::DType;
 use cuteafd_ffi::vision::{
     NO_VISION_OFFSET, NativeVision, TowerNorm, TowerProjector, VisionBlock, VisionSpec,
 };
 use cuteafd_loader_io::SafetensorsTensorMetadata;
+use cuteafd_loader_placement::plan::checkpoint::header_policy::{LingModel, ling_model};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -49,6 +50,47 @@ pub struct LingVisionPlan {
     /// External 4608 -> 4096 -> 4096 MLP, exact GELU, not the internal merger.
     pub projector: TowerProjector,
     pub max_output_rows: usize,
+}
+
+/// Dimensions shared by the tower and Bailing prompt processor. The text engines
+/// validate their own attention layouts separately.
+pub struct LingMediaConfig {
+    pub hidden: usize,
+    pub vocab: usize,
+    pub model: LingModel,
+    pub vision: Ling3Vision,
+}
+
+impl LingMediaConfig {
+    pub fn from_hf(config: &Value) -> Result<Self> {
+        let (hidden, vocab, model, vision) = if ling_model(config) == Some(LingModel::Flash33) {
+            let text = &config["text_config"];
+            (
+                usize::try_from(
+                    text["hidden_size"]
+                        .as_u64()
+                        .context("Ling text hidden_size")?,
+                )?,
+                usize::try_from(
+                    text["vocab_size"]
+                        .as_u64()
+                        .context("Ling text vocab_size")?,
+                )?,
+                LingModel::Flash33,
+                Ling3Vision::optional(config)?,
+            )
+        } else {
+            let cfg = Ling3Config::from_hf(config)?;
+            (cfg.hidden, cfg.vocab, LingModel::Flash32, cfg.vision)
+        };
+        let vision = vision.context("Ling checkpoint has no bundled vision tower")?;
+        Ok(Self {
+            hidden,
+            vocab,
+            model,
+            vision,
+        })
+    }
 }
 
 impl LingVisionPlan {
@@ -156,11 +198,8 @@ impl LingVisionPlan {
         headers: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>,
         max_output_rows: usize,
     ) -> Result<Self> {
-        let cfg = Ling3Config::from_hf(config)?;
-        let v = cfg
-            .vision
-            .as_ref()
-            .context("Ling checkpoint has no bundled vision tower")?;
+        let cfg = LingMediaConfig::from_hf(config)?;
+        let v = &cfg.vision;
         let raw = &config["vision_config"];
         ensure!(
             cfg.hidden == OUTPUT_WIDTH
@@ -194,7 +233,7 @@ impl LingVisionPlan {
         let mut reads = Vec::new();
         let mut regions = Vec::new();
         let mut payload = 0u64;
-        for (name, shape) in tensor_shapes() {
+        for (name, shape) in expected_tensors() {
             let metadata = by_name
                 .remove(name.as_str())
                 .with_context(|| format!("missing {name}"))?;
@@ -283,7 +322,7 @@ pub fn is_vision_tensor(name: &str) -> bool {
     name.starts_with("model.visual.") || name.starts_with("linear_proj.")
 }
 
-fn tensor_shapes() -> Vec<(String, Vec<usize>)> {
+pub fn expected_tensors() -> Vec<(String, Vec<usize>)> {
     let mut out = vec![
         (
             "model.visual.patch_embed.proj.weight".into(),
@@ -330,7 +369,7 @@ fn tensor_shapes() -> Vec<(String, Vec<usize>)> {
 /// Native scratch_qwen layout with the narrower external projector.
 /// The finite still cap bounds every product below; the arena computes all
 /// alignments and cumulative extents with checked arithmetic.
-fn tower_scratch(rows: usize) -> Result<WeightArenaLayout> {
+pub fn tower_scratch(rows: usize) -> Result<WeightArenaLayout> {
     ensure!(
         (1..=MAX_MERGED_ROWS).contains(&rows),
         "Ling still rows outside 1..={MAX_MERGED_ROWS}"

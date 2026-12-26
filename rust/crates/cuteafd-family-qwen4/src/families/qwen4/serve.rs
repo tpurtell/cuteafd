@@ -108,7 +108,7 @@ pub fn requested_vision_off(vision: cuteafd_loader_plan::plan::MediaMode, reques
     Ok(intent == MediaMode::Off)
 }
 
-pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
+pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     let _ = super::engram::validate_engram_cli(&args.engine)?;
     args.draft_length.report_inactive(args.engine.mtp > 0 || args.engine.draft.is_some());
     let snapshot: PathBuf = args.engine.snapshot.clone();
@@ -189,7 +189,7 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     cuteafd_bench::context::phase("engine loaded");
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, Duration::from_secs(25),
         hub.clone(), api.serve(profile.clone(), &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     // The ready ledger (placement gate): one report at readiness, before any request captures
     // lazy graphs or loads more code.
@@ -487,6 +487,10 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         draft: &mut Self::Draft) -> Result<()> {
         if self.block() { return super::dflash::restore(self.engine, placement, frontier, draft); }
         super::speculate::restore_pending(self.engine, placement, frontier, tokens.get(frontier).copied(), draft)
+    }
+    // Flash Next keeps the point in front of the answer by default; adding this one needs its own hardware run.
+    fn user_header(&self) -> Option<(&str, &str)> {
+        (self.engine.cfg.architecture == Qwen4Architecture::Moe).then_some(crate::shared::prefix::CHATML_USER)
     }
     // Only the MTP's canonical history is part of a snapshot; a block drafter restarts cold.
     fn open_draft_at_points(&self) -> bool { !self.block() }

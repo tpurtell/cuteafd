@@ -523,7 +523,7 @@ impl Opened {
                 let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(view_source, args.core_view)?;
                 let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
                 let admission = crate::shared::placement::SparkAdmission::plan_view(&view, geometry, Some(catalog),
-                    &working, peers.len(), super::admission::moe_exl3_spark_model(backend, rows, prefill.waves,
+                    &working, peers.len(), super::admission::moe_exl3_spark_model(&backend.exports(), rows, prefill.waves,
                         decode_rows)?, None)?;
                 let admission = if !remote.is_empty() {
                     let spark = admitted.exl3_spark.as_ref()
@@ -1221,7 +1221,7 @@ mod tests {
             let view = CheckpointView::select(snap.path(), CoreView::Original)?;
             let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(&view, cuteafd_loader_qwen4::FAMILIES)?;
             let backend = cuteafd_loader_plan::plan::spark_executions::SparkBackend::for_catalog(&catalog)?;
-            let model = super::super::admission::moe_exl3_spark_model(backend, 2752, 3, 64)?;
+            let model = super::super::admission::moe_exl3_spark_model(&backend.exports(), 2752, 3, 64)?;
             for request in [Request::Auto, Request::Exact] {
                 let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, request)?
                     .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, request)?;
@@ -1270,7 +1270,7 @@ mod tests {
             prefill_lanes: 1,
         };
         let backend = SparkBackend::for_catalog(&catalog)?;
-        let model = super::super::admission::moe_exl3_spark_model(backend, 2752, 3, 64)?;
+        let model = super::super::admission::moe_exl3_spark_model(&backend.exports(), 2752, 3, 64)?;
         let make_admission = || -> Result<crate::shared::placement::SparkAdmission> {
             crate::shared::placement::SparkAdmission::plan_view(
                 &view,

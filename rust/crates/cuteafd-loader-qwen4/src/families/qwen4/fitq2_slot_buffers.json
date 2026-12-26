@@ -82,4 +82,15 @@
   {"compute": [12, 1], "width": 128, "experts": 256, "capacity": 2752, "path": "a8_prefill", "kernel": null, "bytes": [5636096, 5636096, 352256, 3170304, 16, 11272192, 195584, 3056, 4, 1028, 1024, 16, 16, 5648640], "aliased": ["rotation_up"]},
   {"compute": [12, 1], "width": 128, "experts": 256, "capacity": 4096, "path": "a16_prefill", "kernel": null, "bytes": [134217728, 134217728, 16777216, 8388608, 134217728, 16777216, 195584, 3056, 4, 1028, 1024, 12582912, 12582912, 776], "aliased": ["rotation_up", "fc2"]},
   {"compute": [12, 1], "width": 128, "experts": 256, "capacity": 4096, "path": "a8_prefill", "kernel": null, "bytes": [8388608, 8388608, 524288, 4718592, 16, 16777216, 195584, 3056, 4, 1028, 1024, 16, 16, 8406528], "aliased": ["rotation_up"]}
+],
+ "spark_int8_decode": [
+  {"routed": "pair", "compute": [12, 1], "width": 512, "experts": 256, "capacity": 1, "bytes": [32768, 32768, 16384, 8192, 32768, 4096, 256, 32, 4, 1028, 1024, 524288, 1048576, 776], "aliased": {"fc2": "rotation_gate"}},
+  {"routed": "pair", "compute": [12, 1], "width": 512, "experts": 256, "capacity": 16, "bytes": [524288, 524288, 262144, 131072, 524288, 65536, 4096, 512, 4, 1028, 1024, 3145728, 3145728, 776], "aliased": {"fc2": "rotation_gate"}},
+  {"routed": "pair", "compute": [12, 1], "width": 512, "experts": 256, "capacity": 64, "bytes": [2097152, 2097152, 1048576, 524288, 2097152, 262144, 9216, 1152, 4, 1028, 1024, 3145728, 3145728, 776], "aliased": {"fc2": "rotation_gate"}},
+  {"routed": "pair", "compute": [12, 1], "width": 256, "experts": 256, "capacity": 1, "bytes": [32768, 32768, 8192, 4096, 32768, 4096, 256, 32, 4, 1028, 1024, 262144, 1048576, 776], "aliased": {"fc2": "rotation_gate"}},
+  {"routed": "pair", "compute": [12, 1], "width": 256, "experts": 256, "capacity": 16, "bytes": [524288, 524288, 131072, 65536, 524288, 65536, 4096, 512, 4, 1028, 1024, 3145728, 3145728, 776], "aliased": {"fc2": "rotation_gate"}},
+  {"routed": "pair", "compute": [12, 1], "width": 256, "experts": 256, "capacity": 64, "bytes": [2097152, 2097152, 524288, 262144, 2097152, 262144, 9216, 1152, 4, 1028, 1024, 3145728, 3145728, 776], "aliased": {"fc2": "rotation_gate"}},
+  {"routed": "slots", "compute": [12, 1], "width": 256, "experts": 256, "capacity": 1, "bytes": [32768, 32768, 8192, 4096, 32768, 4096, 256, 32, 4, 1028, 1024, 262144, 1048576, 776], "aliased": {"fc2": "rotation_gate"}},
+  {"routed": "slots", "compute": [12, 1], "width": 256, "experts": 256, "capacity": 16, "bytes": [524288, 524288, 131072, 65536, 524288, 65536, 4096, 512, 4, 1028, 1024, 3145728, 3145728, 776], "aliased": {"fc2": "rotation_gate"}},
+  {"routed": "slots", "compute": [12, 1], "width": 256, "experts": 256, "capacity": 64, "bytes": [2097152, 2097152, 524288, 262144, 2097152, 262144, 9216, 1152, 4, 1028, 1024, 3145728, 3145728, 776], "aliased": {"fc2": "rotation_gate"}}
 ]}

@@ -871,6 +871,43 @@ mod tests {
         Ok(())
     }
 
+    /// A layer of few matrices that are each larger than a job, then one of many small ones through the same ring: the
+    /// buffers of the first stay, and both the bytes and the planned memory still hold.
+    #[test]
+    fn a_large_layer_and_then_a_small_one_share_the_ring() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut signs = vec![("L0.in".to_owned(), 4096, 0, 0), ("L1.in".to_owned(), 1024, 1, 0)];
+        let mut linears = Vec::new();
+        for (layer, experts, [n, k]) in [(0i64, 1, [2048, 4096]), (1, 6, [1024, 1024])] {
+            for e in 0..experts {
+                let (prefix, down) = (format!("model.layers.{layer}.mlp.experts.{e}"), format!("L{layer}.{e}.down"));
+                signs.push((down.clone(), n, layer, 0));
+                for (role, shape, sign) in [("gate", [n, k], format!("L{layer}.in")), ("up", [n, k], format!("L{layer}.in")), ("down", [k, n], down)] {
+                    linears.push(lin(&format!("{prefix}.{role}_proj.weight"), layer, role, shape, "fq6", &sign, 0));
+                }
+            }
+        }
+        let signs: Vec<_> = signs.iter().map(|(n, k, l, s)| (n.as_str(), *k, *l, *s)).collect();
+        generate_custom_checkpoint(dir.path(), 1, 2, Some(Some(128)), &signs, &linears, &[]);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let plans = plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        let (large, small) = (&plans["model.layers.0.mlp"], &plans["model.layers.1.mlp"]);
+        let load = |stager: &mut Fitq2Stager, plan: &RoutedLayerStaging| -> Result<(Vec<u8>, usize)> {
+            let mut sink = HostArenaSink::new(plan.arena_layout("routed")?);
+            let stats = stager.routed_layer(plan, &mut sink)?;
+            sink.verify_complete()?;
+            Ok((sink.backing().to_vec(), stats.peak_transient_bytes))
+        };
+        let (alone, fresh) = load(&mut Fitq2Stager::new(dir.path()), small)?;
+        let mut stager = Fitq2Stager::new(dir.path());
+        let (_, first) = load(&mut stager, large)?;
+        let (after, both) = load(&mut stager, small)?;
+        assert!(after == alone, "bytes of the large layer show in the small one");
+        assert!(first > fresh && both >= first, "{first} {fresh} {both}: the buffers were not kept");
+        assert!(both as u64 <= large.transient_expert_staging_bytes.max(small.transient_expert_staging_bytes), "{both}");
+        Ok(())
+    }
+
     /// A read that fails in the middle of a file and an upload that fails both end the load, with other jobs waiting.
     #[test]
     fn failures_name_the_place_and_end_the_load() -> Result<()> {

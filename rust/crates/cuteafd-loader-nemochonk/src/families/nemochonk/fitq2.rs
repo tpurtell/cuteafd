@@ -24,7 +24,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{DType, ExpertActivation};
 use cuteafd_ffi::dense_trellis::{
     package_a8_stack, validate_fitq_abi, validate_package_a8_decode_striped, A8StackKey,
-    DenseTrellisPolicy, TrellisDType, FITQ_A8_DECODE_MAX_ROWS,
+    DenseTrellisError, DenseTrellisPolicy, TrellisDType, FITQ_A8_DECODE_MAX_ROWS,
 };
 use cuteafd_loader_io::{
     formats::{
@@ -601,8 +601,10 @@ pub fn check_stack_signs(
             })?;
             ensure!(
                 cur == first,
-                "{stem}: stacked GDP INT8 decode requires one shared sign_in across \
-                 (wq, wk, wv, wo_gate), found {cur:?} beside {first:?}"
+                fitq_decode::NoInt8(format!(
+                    "{stem}: stacked GDP INT8 decode requires one shared sign_in across \
+                     (wq, wk, wv, wo_gate), found {cur:?} beside {first:?}"
+                ))
             );
         }
     }
@@ -2604,6 +2606,179 @@ fn verify_fitq2_routed_export_artifacts(
     Ok(())
 }
 
+type DenseGeometry = (usize, usize, usize, usize, &'static str, bool);
+
+fn dense_geometries(
+    cfg: &NemoChonkConfig,
+    catalog: &Fitq2Catalog,
+    gpus: usize,
+    mtp: bool,
+) -> Result<BTreeSet<DenseGeometry>> {
+    // Collect every required rank-owned dense projection geometry across all RTX coordinator ranks.
+    let head_gpu = weights::head_rank(gpus);
+    let mut required_dense = BTreeSet::new();
+    for rank in 0..gpus {
+        for (stem, proj) in &catalog.core_projections {
+            let Some(p) = weights::part(cfg, &format!("{stem}.weight")) else {
+                continue;
+            };
+            let is_mtp = p == Part::MtpCore;
+            let is_head = stem == "output";
+            if is_mtp && (!mtp || !catalog.has_mtp) {
+                continue;
+            }
+            if !is_mtp && !weights::is_trunk_core(p) {
+                continue;
+            }
+            if is_mtp && rank != head_gpu {
+                continue;
+            }
+            let (k, n, side) = if is_mtp {
+                (proj.shape[1], proj.stored_outputs, 1usize)
+            } else {
+                let Some(sh) = weights::share_for_mode(cfg, p, gpus, catalog.core_mode)
+                else {
+                    continue;
+                };
+                match sh {
+                    Share::Whole(owner) if owner != rank => continue,
+                    Share::Whole(_) | Share::Replicated => {
+                        (proj.shape[1], proj.stored_outputs, 1usize)
+                    }
+                    Share::Split => {
+                        let wl = core::weight_layout(proj, rank, gpus)?;
+                        let side = if wl.side == TrellisSide::Input { 2 } else { 1 };
+                        (wl.shape[1], wl.shape[0], side)
+                    }
+                }
+            };
+            let width = proj.width();
+            let book = proj.codebook.native_name(proj.bits);
+            required_dense.insert((k, n, side, width, book, is_head));
+        }
+    }
+
+    Ok(required_dense)
+}
+
+impl Fitq2Catalog {
+    /// Resolve before sizing, for both the planner and a directly started server.
+    /// Each automatic part can fall back independently. Once any of its programs
+    /// exists, the normal bank verifier must accept the complete set for this launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_decode(
+        &self,
+        cfg: &NemoChonkConfig,
+        input: &cuteafd_loader_plan::plan::PlanInput,
+        request: fitq_decode::Request,
+        manifest_path: Option<&Path>,
+        gpus: usize,
+        sparks: usize,
+        rows: usize,
+        mtp: bool,
+    ) -> Result<fitq_decode::Decision> {
+        use fitq_decode::{Decode, NoInt8, Policy, Request};
+        let active_draft = mtp && self.has_mtp && self.mtp_routed_is_fitq2;
+        let draft = active_draft.then(|| self.routed_manifest.draft_decoder_tiers());
+        let slot = !self.routed.abi().is_paired()
+            || (active_draft && !self.routed_manifest.draft_fitq2_abi.is_paired());
+        let check = |decode: Decode| {
+            crate::placement::families::nemochonk::check_fitq2_decode(
+                decode.into(), &input.checkpoint().snapshot, &self.routed_backend(),
+                true, slot, draft, Some(self.a8_block), rows, sparks,
+            )
+        };
+        // Explicit choices have no fallback, even in an inventory-only check.
+        check(request.opt_in())?;
+        let bank = || -> Result<&Path> {
+            self.a8_block.require_a8().map_err(|e| NoInt8(e.to_string()))?;
+            ensure!((1..=fitq_decode::STRIPED_MAX_ROWS).contains(&rows),
+                NoInt8(format!("unsupported DECODE_ROWS={rows}")));
+            manifest_path.ok_or_else(|| NoInt8("no installed PROGRAMS.json".into()).into())
+        };
+        let (core, core_reason) = Request { routed: fitq_prefill::Mode::Exact, ..request }.resolve(|d| {
+            if d.core == Policy::Int8 && request.core == fitq_prefill::Mode::Auto {
+                let path = bank()?;
+                check_stack_signs(cfg, &self.core_sign_in)?;
+                self.check_dense_decode_bank(cfg, input.manifest(path)?.as_ref(), gpus, rows, mtp)?;
+            }
+            Ok(d.core)
+        })?;
+        let (routed, routed_reason) = Request { core: fitq_prefill::Mode::Exact, ..request }.resolve(|d| {
+            if d.routed == Policy::Int8 && request.routed == fitq_prefill::Mode::Auto {
+                let path = bank()?;
+                check(d)?;
+                self.check_routed_decode_bank(cfg, path, gpus, sparks, draft)?;
+            }
+            Ok(d.routed)
+        })?;
+        let why_exact = match (core_reason, routed_reason) {
+            (Some(a), Some(b)) if a != b => Some(format!("{a}, and for the experts, {b}")),
+            (a, b) => a.or(b),
+        };
+        Ok(fitq_decode::Decision { decode: Decode { core, routed }, why_exact })
+    }
+
+    fn check_dense_decode_bank(
+        &self,
+        cfg: &NemoChonkConfig,
+        manifest: &Value,
+        gpus: usize,
+        rows: usize,
+        mtp: bool,
+    ) -> Result<()> {
+        let family = &manifest["families"]["dense_trellis_k6"];
+        if family["abi_version"].as_u64() == Some(1) {
+            for (k, n, side, width, book, head) in dense_geometries(cfg, self, gpus, mtp)? {
+                if head { continue; }
+                match DenseTrellisPolicy::from_geometry_metadata(family, k, n, side, width, book) {
+                    Ok(policy) if policy.a8_decode.is_some() => return Ok(()),
+                    Ok(_) | Err(DenseTrellisError::MissingGeometry { .. }) => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        // A lone GDP stack also counts as a partial build. Never hide it with a fallback.
+        let width = core_width(self.core_marker as usize);
+        let book = Exl3Codebook::FitqF32.native_name(self.core_marker as usize);
+        if let Some(key) = gdp_stack_key(cfg, gpus, width, book) {
+            if package_a8_stack(manifest, &key, rows.min(FITQ_A8_DECODE_MAX_ROWS))?.is_some() {
+                return Ok(());
+            }
+        }
+        Err(fitq_decode::NoInt8("no NemoChonk dense INT8 decode programs".into()).into())
+    }
+
+    fn check_routed_decode_bank(
+        &self,
+        cfg: &NemoChonkConfig,
+        manifest: &Path,
+        gpus: usize,
+        sparks: usize,
+        draft: Option<&[usize]>,
+    ) -> Result<()> {
+        use cuteafd_loader_plan::plan::fitq_bank::{bank_a8_decode, package_root_beside};
+        let family = crate::plan::families::nemochonk::exl3_package_family(cfg)
+            .context("unknown NemoChonk routed geometry")?;
+        let root = |tiers| package_root_beside(manifest, &Exl3Codebook::FitqF32.package_name(family, tiers));
+        let trunk = root(self.routed_manifest.decoder_tiers())?;
+        let mut layouts = vec![trunk.join(format!("rtx-tp{gpus}"))];
+        if let Some(tiers) = draft {
+            layouts.push(root(tiers)?.join("rtx-tp1"));
+        }
+        // A separate SM121 build verifies the sealed policy on each remote worker.
+        if sparks > 0 && trunk.try_exists()? && pkg_root_has_spark_layouts(&trunk, sparks)? {
+            layouts.extend((0..sparks).map(|rank| trunk.join(format!("tp{sparks}-rank{rank}"))));
+        }
+        for layout in layouts {
+            if bank_a8_decode(&layout, &fitq_decode::ROUTED_CAPACITIES)?.has_any() {
+                return Ok(());
+            }
+        }
+        Err(fitq_decode::NoInt8("no NemoChonk routed INT8 decode programs".into()).into())
+    }
+}
+
 /// Verify fail-closed that `req.manifest_path` (`PROGRAMS.json`) and adjacent routed packages
 /// provide verified FITQ 2.0 C5/C6 AOT binaries (`fitq_abi == 1`, all rank-owned dense
 /// `fitq_q4k6` / `fitq_plain8` row policies + programs, and all required RTX / MTP / Spark
@@ -2692,50 +2867,7 @@ pub fn verify_fitq2_program_bank(
         );
     }
 
-    // Collect every required rank-owned dense projection geometry across all RTX coordinator ranks.
-    let head_gpu = weights::head_rank(req.rtx_gpus);
-    let mut required_dense = BTreeSet::<(usize, usize, usize, usize, &'static str, bool)>::new();
-    for rank in 0..req.rtx_gpus {
-        for (stem, proj) in &catalog.core_projections {
-            let Some(p) = weights::part(cfg, &format!("{stem}.weight")) else {
-                continue;
-            };
-            let is_mtp = p == Part::MtpCore;
-            let is_head = stem == "output";
-            if is_mtp && (!req.mtp || !catalog.has_mtp) {
-                continue;
-            }
-            if !is_mtp && !weights::is_trunk_core(p) {
-                continue;
-            }
-            if is_mtp && rank != head_gpu {
-                continue;
-            }
-            let (k, n, side) = if is_mtp {
-                (proj.shape[1], proj.stored_outputs, 1usize)
-            } else {
-                let Some(sh) = weights::share_for_mode(cfg, p, req.rtx_gpus, catalog.core_mode)
-                else {
-                    continue;
-                };
-                match sh {
-                    Share::Whole(owner) if owner != rank => continue,
-                    Share::Whole(_) | Share::Replicated => {
-                        (proj.shape[1], proj.stored_outputs, 1usize)
-                    }
-                    Share::Split => {
-                        let wl = core::weight_layout(proj, rank, req.rtx_gpus)?;
-                        let side = if wl.side == TrellisSide::Input { 2 } else { 1 };
-                        (wl.shape[1], wl.shape[0], side)
-                    }
-                }
-            };
-            let width = proj.width();
-            let book = proj.codebook.native_name(proj.bits);
-            required_dense.insert((k, n, side, width, book, is_head));
-        }
-    }
-
+    let required_dense = dense_geometries(cfg, catalog, req.rtx_gpus, req.mtp)?;
     let mut verified_dense_programs = BTreeSet::<String>::new();
     for &(k, n, side, width, book, is_head) in &required_dense {
         let mut matches = row_policies.iter().filter(|row| {

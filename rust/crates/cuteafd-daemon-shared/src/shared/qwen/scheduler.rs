@@ -116,9 +116,11 @@ pub trait Backend<'a> {
     fn max_verify_rows_per_sequence(&self) -> Option<usize> { None }
     fn message_starts(&self) -> &[&str] { &MESSAGE_STARTS }
     /// How the chat template opens a user message: its control token and the role's name.
-    /// Naming it keeps a snapshot of everything before the first one (tools and system prompt)
-    /// for other conversations. `None`: not checked for this family, nothing changes.
+    /// Naming it lets `--prefix-point-boundaries` keep a snapshot of everything before the first one
+    /// (tools and system prompt) for other conversations. `None`: not checked for this family.
     fn user_header(&self) -> Option<(&str, &str)> { None }
+    /// Whether that snapshot is on without the option. Off until it has run on the family's hardware.
+    fn shared_start_by_default(&self) -> bool { false }
     fn library(&self) -> &'a NativeLibrary;
     fn profile(&self) -> &RefCell<[f64; 2]>;
     /// Observe the scheduler's sole selector before readiness. Families whose
@@ -1850,7 +1852,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
             }
         }
-        let starts = crate::shared::prefix::MessageStarts::load(snapshot, engine.message_starts(), engine.user_header())?;
+        let starts = crate::shared::prefix::MessageStarts::load(snapshot, engine.message_starts(), engine.user_header(),
+            engine.shared_start_by_default())?;
         let grammars = crate::shared::constraints::Compiler::with_vocab(
             engine.library(), snapshot.join("tokenizer.json"), geometry.vocab_size, eos);
         let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(snapshot)?;
@@ -1938,7 +1941,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         let prompt = ready.job();
                         if cache.enabled() && !prefills.is_empty() && !ready.cold()
                             && prompt.job.probe.is_none() && prompt.keys.spans().is_empty() {
-                            if let Some(point) = prefix.shared_start(&prompt.tokens, starts.user()) {
+                            if let Some(point) = prefix.shared_start(&prompt.tokens, &starts) {
                                 // The media waiter's earlier peek can be stale after queueing.
                                 cache.tick();
                                 let resume = peek_prompt(engine, cache, neural, prompt);
@@ -2295,7 +2298,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     host = source.host, "prefix cache hit");
             }
             // A cold probe keeps the same chunk plan (identical numerics); it only skips the captures.
-            let plan = prefix.plan(&starts, &tokens, resume, geometry.prefill_rows,
+            let plan = prefix.plan(&starts, &tokens, resume, |_| geometry.prefill_rows,
                 cache.enabled().then(|| family.capture_reach()), keys.spans());
             // A whole-prompt hit brings its first token's logits: nothing to prefill.
             let logits = admitted.after.and_then(|after| after.logits).map(|logits| logits.to_vec());
@@ -4038,7 +4041,7 @@ mod probed_decode_tests {
         let mut sibling = tokens.clone();
         sibling[point] += 1;
         let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
-        let plan = cuteafd_engine::prefix::plan_shared_points(0, tokens.len(), 512, &[], Some(point),
+        let plan = cuteafd_engine::prefix::plan_shared_points(0, tokens.len(), |_| 512, &[], Some(point),
             0, 64, Default::default(), &[]);
         queue.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 0, resume: 0,
             plan, chunks: 0, failure: PrefillFailure::Local, placement: active.placement,

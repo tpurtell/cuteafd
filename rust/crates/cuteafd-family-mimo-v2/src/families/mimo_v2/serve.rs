@@ -135,7 +135,7 @@ pub(super) fn resolve_serving_capacity(engine_args: &mut super::EngineArgs, max_
     Ok(())
 }
 
-pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
+pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     super::validate_bms_decode_rows(args.engine.kv_cache, args.engine.decode_rows.as_option())?;
     {
         cuteafd_bench::context::set_resolved("prefill-scoring", "streamed");
@@ -194,7 +194,7 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     cuteafd_bench::context::phase("engine loaded");
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, Duration::from_millis(args.http_queue_wait_ms),
         hub.clone(), api.serve(profile.clone(), &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     // The ready ledger (placement gate): one report at readiness, before any request captures
     // lazy graphs or loads more code.
@@ -588,7 +588,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
     }
     let (family, cache, selector) = owners.parts();
     let starts = crate::shared::prefix::MessageStarts::load(snapshot, &crate::shared::qwen::scheduler::MESSAGE_STARTS,
-        Some(crate::shared::prefix::CHATML_USER))?;
+        Some(crate::shared::prefix::CHATML_USER), true)?;
     let mut free_rings: Vec<i32> = (0..engine.rings as i32).rev().collect();
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, snapshot.join("tokenizer.json"), engine.cfg.vocab_size, QwenEncoding::from_snapshot(snapshot)?.tokens().eos.clone());
@@ -844,7 +844,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                     host = source.host, partial = source.partial, "prefix cache hit");
             }
             // A cold probe keeps the same chunk plan (identical numerics); it only skips the captures.
-            let plan = prefix.plan(&starts, &tokens, resume, engine.prefill_capacity(),
+            let plan = prefix.plan(&starts, &tokens, resume, |_| engine.prefill_capacity(),
                 cache.enabled().then(|| family.capture_reach()), keys.spans());
             // A whole-prompt hit brings its first token's logits: nothing to prefill.
             let logits = admitted.after.and_then(|after| after.logits).map(|logits| logits.to_vec());
@@ -1960,7 +1960,7 @@ mod bms_clamp_tests {
     #[test]
     fn direct_serve_mimo_refuses_bms_decode_rows_above_64_before_loading() {
         use clap::Parser;
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for (rows_str, rows) in [("65", 65usize), ("128", 128usize)] {
             for extra in [
                 &["--gqa-kv-cache", "i8:i4mr", "--decode-rows", rows_str][..],
@@ -1971,7 +1971,8 @@ mod bms_clamp_tests {
                     .into_iter().chain(extra.iter().copied());
                 let crate::cli::Commands::ServeMimo(serve_args) = crate::cli::Cli::try_parse_from(argv).unwrap().command
                     else { unreachable!() };
-                let err = runtime.block_on(super::run_serve(serve_args)).unwrap_err();
+                let loading = runtime.block_on(crate::shared::api::LoadingListener::bind("127.0.0.1:0")).unwrap();
+                let err = runtime.block_on(super::run_serve(serve_args, loading)).unwrap_err();
                 assert_eq!(
                     err.downcast_ref::<cuteafd_core::BmsError>(),
                     Some(&cuteafd_core::BmsError::DecodeRows(rows)),

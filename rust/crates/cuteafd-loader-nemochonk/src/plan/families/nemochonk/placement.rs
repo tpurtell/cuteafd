@@ -402,37 +402,26 @@ fn solve(
 
     let mtp = opts.native_mtp_layers > 0 && model.has_mtp();
     let inv = inventory(model, input, gpus, sparks)?;
-    let active_mtp_tiers = if opts.fitq_decode.int8() {
-        let is_fitq2 = fitq2::is_fitq2_checkpoint(input.checkpoint());
-        let (is_slot_package, mtp_tiers) = if is_fitq2 {
-            let view = input.checkpoint().view.as_ref().context(
-                "NemoChonk FITQ 2.0 placement requires CheckpointView::select",
-            )?;
-            let catalog = fitq2::Fitq2Catalog::open(cfg, view, gpus)?;
-            let mtp_fitq2_active = mtp && catalog.mtp_routed_is_fitq2;
-            (
-                !catalog.routed.abi().is_paired()
-                    || (mtp_fitq2_active && !catalog.routed_manifest.draft_fitq2_abi.is_paired()),
-                mtp_fitq2_active
-                    .then(|| catalog.routed_manifest.draft_decoder_tiers().to_vec()),
-            )
-        } else {
-            (false, None)
-        };
-        recipe::check_fitq2_decode(
-            opts.fitq_decode,
-            &input.checkpoint().snapshot,
-            &inv.routed_backend,
-            is_fitq2,
-            is_slot_package,
-            mtp_tiers.as_deref(),
-            inv.a8_block,
-            usize::try_from(decode_rows)?,
-            sparks,
+    let (decode, active_mtp_tiers) = if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
+        let view = input.checkpoint().view.as_ref().context(
+            "NemoChonk FITQ 2.0 placement requires CheckpointView::select",
         )?;
-        mtp_tiers
+        let catalog = fitq2::Fitq2Catalog::open(cfg, view, gpus)?;
+        let decision = catalog.resolve_decode(
+            cfg, input, opts.fitq_decode, super::decode_manifest(Some(opts)),
+            gpus, sparks, usize::try_from(decode_rows)?, mtp,
+        )?;
+        let tiers = (mtp && catalog.mtp_routed_is_fitq2)
+            .then(|| catalog.routed_manifest.draft_decoder_tiers().to_vec());
+        let decode = decision.decode;
+        report.exl3_decode = Some(decision);
+        (decode, tiers)
     } else {
-        None
+        let decode = recipe::check_fitq2_decode(
+            opts.fitq_decode, &input.checkpoint().snapshot, &inv.routed_backend,
+            false, false, None, inv.a8_block, usize::try_from(decode_rows)?, sparks,
+        )?;
+        (decode, None)
     };
     let kv = opts.nemochonk_kv;
 
@@ -471,12 +460,18 @@ fn solve(
         "NemoChonk host retention requires {} device staging marks", prefix.marks
     );
 
-    let mut budgets: Vec<p::Budget> = opts
-        .rtx_bytes
-        .iter()
-        .enumerate()
-        .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
-        .collect();
+    let sampled = opts.measured_cards("nemochonk")?;
+    let mut budgets: Vec<p::Budget> = match &sampled {
+        Some(sampled) => sampled.iter().map(|card| cuteafd_loader_plan::plan::card_memory::sampled_coordinator_budget(
+            card.rank, card, placement::reserve::gpu("nemochonk"), "NemoChonk pre-weight card sample",
+        )).collect(),
+        None => opts
+            .rtx_bytes
+            .iter()
+            .enumerate()
+            .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
+            .collect(),
+    };
     budgets.extend((0..sparks).map(|rank| recipe::spark_budget(rank as u8, opts.spark_capacity(rank))));
     let host_headroom = placement::reserve::host(total, placement::reserve::DEFAULT_HOST_FLOOR);
     budgets.push(p::Budget {
@@ -511,7 +506,7 @@ fn solve(
             decode_rows,
             shape.rows,
             shape.waves,
-            opts.fitq_decode.opt_in().routed,
+            decode.routed,
         )?;
         if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
             let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
@@ -524,7 +519,7 @@ fn solve(
                 sparks,
                 &executions,
                 opts.fitq_prefill,
-                opts.fitq_decode.opt_in(),
+                decode,
                 active_mtp_tiers.as_deref(),
                 inv.a8_block,
                 opts.workspace_manifest.as_deref(),
@@ -567,7 +562,7 @@ fn solve(
         rtx_expert_workspace: None,
         mtp_expert_workspace: None,
         fitq_prefill: opts.fitq_prefill,
-        fitq_decode: opts.fitq_decode.opt_in(),
+        fitq_decode: decode,
         trellis_scratch: None,
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
@@ -586,18 +581,20 @@ fn solve(
     let mut devices = Vec::new();
     for gpu in 0..gpus {
         let mut items = plan.items(p::Location::coordinator(gpu as u8))?;
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA context",
-            "sm_120",
-            placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
-            Basis::Estimated,
-        ));
+        if sampled.is_none() {
+            items.push(Item::new(
+                Category::Runtime,
+                "CUDA context",
+                "sm_120",
+                placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
+                Basis::Estimated,
+            ));
+        }
         items.extend(placement::reserve::gpu_item("nemochonk"));
         devices.push(DeviceLayout {
             kind: DeviceKind::Rtx,
             index: gpu as u32,
-            capacity_bytes: opts.rtx_bytes[gpu],
+            capacity_bytes: sampled.as_ref().map_or(opts.rtx_bytes[gpu], |s| s[gpu].logical_bytes),
             worker_budget_bytes: 0,
             kv_tokens: plan.pool_tokens,
             items,
@@ -702,7 +699,7 @@ fn solve(
         vision: vision_active,
         kv,
         host_prefix: host_prefix.is_some(),
-        fitq_decode: opts.fitq_decode.opt_in(),
+        fitq_decode: decode,
     };
     report.unqualified_work_warnings.extend(cell.unmeasured());
 
@@ -945,12 +942,18 @@ pub(super) fn solve_fitq2(
         prefix.marks
     );
 
-    let mut budgets: Vec<p::Budget> = opts
-        .rtx_bytes
-        .iter()
-        .enumerate()
-        .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
-        .collect();
+    let sampled = opts.measured_cards("nemochonk")?;
+    let mut budgets: Vec<p::Budget> = match &sampled {
+        Some(sampled) => sampled.iter().map(|card| cuteafd_loader_plan::plan::card_memory::sampled_coordinator_budget(
+            card.rank, card, placement::reserve::gpu("nemochonk"), "NemoChonk pre-weight card sample",
+        )).collect(),
+        None => opts
+            .rtx_bytes
+            .iter()
+            .enumerate()
+            .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
+            .collect(),
+    };
     budgets.extend(
         (0..sparks).map(|rank| recipe::spark_budget(rank as u8, opts.spark_capacity(rank))),
     );
@@ -1102,18 +1105,20 @@ pub(super) fn solve_fitq2(
             !items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
             "NemoChonk FITQ 2.0 rtx{gpu} layout contains forbidden \"other\" bytes"
         );
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA context",
-            "sm_120",
-            placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
-            Basis::Estimated,
-        ));
+        if sampled.is_none() {
+            items.push(Item::new(
+                Category::Runtime,
+                "CUDA context",
+                "sm_120",
+                placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
+                Basis::Estimated,
+            ));
+        }
         items.extend(placement::reserve::gpu_item("nemochonk"));
         devices.push(DeviceLayout {
             kind: DeviceKind::Rtx,
             index: gpu as u32,
-            capacity_bytes: opts.rtx_bytes[gpu],
+            capacity_bytes: sampled.as_ref().map_or(opts.rtx_bytes[gpu], |s| s[gpu].logical_bytes),
             worker_budget_bytes: 0,
             kv_tokens: plan.pool_tokens,
             items,

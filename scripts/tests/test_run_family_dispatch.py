@@ -1218,6 +1218,8 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           native_fixture: Path | None = None,
                           addendum: dict | None = None,
                           stage_qwen4_dflash2: bool = True,
+                          stage_ling33_dspark: bool = False,
+                          spark_inventory: int | None = None,
                           launch_timeout: int = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess[str]:
     """Run the real run-family.sh up to its docker calls (docker/ssh/nest/curl are stubs
     that print their argv) and return what it would launch. nvidia-smi reports
@@ -1286,6 +1288,9 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
         shutil.copytree(checkpoint_source, staged, dirs_exist_ok=True, copy_function=os.link)
     if family_config.get("model_type") == "glm_moe_dsa" and not (hf / "hub/models--incoai--GLM-5.3-DFlash2").exists():
         _snapshot(hf, "incoai/GLM-5.3-DFlash2", {"architectures": ["DFlash2DraftModel"]})
+    if stage_ling33_dspark:
+        _snapshot(hf, "inclusionAI/Ling-3.3-flash-dspark", _ling33_config("-dspark"),
+                  "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
     if family_config.get("model_type") == "glm_loop":
         _snapshot(hf, "Inferact/GLM-5.4-DFlash2", {"architectures": ["DFlash2DraftModel"]},
                   "428b793910c9be5b32fe2113d88fd7c65943a44d")
@@ -1941,7 +1946,7 @@ if family == "inkling2_mini" and decode_rows > 128:
     sys.exit("inkling2_mini supports DECODE_ROWS up to 128 (missing inkling2_mini_*_m256)")
 if family == "qwen4" and decode_rows > 128:
     sys.exit("qwen4 supports DECODE_ROWS up to 128 (missing qwen4_*_m256)")
-if family in ("muse_spark", "muse_glimmer") and decode_rows > 128:
+if family in ("muse_spark", "muse_glimmer", "ling33") and decode_rows > 128:
     sys.exit(f"{family} supports DECODE_ROWS up to 128 (missing wider decode admission)")
 if family == "hy4_flash" and decode_rows > 128:
     sys.exit("hy4_flash supports DECODE_ROWS up to 128 (missing hy4f_*_m256)")
@@ -1953,7 +1958,7 @@ if family == "ergo" and decode_rows > 128:
     sys.exit("ergo supports DECODE_ROWS up to 128 (missing ergo_*_m256)")
 if family == "nemochonk" and decode_rows > 128:
     sys.exit("nemochonk supports DECODE_ROWS up to 128 (missing nemochonk_*_m256)")
-if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "muse_glimmer", "hy4_flash", "hy4", "ernie55_flash", "ergo", "nemochonk") and decode_rows > 64:
+if family not in ("deepseek_v41", "glm5_flash", "glm5", "mistral_large4", "deepseek_v4", "minimax_m3", "inkling2", "inkling2_mini", "kimi_k3", "qwen4", "muse_spark", "muse_glimmer", "hy4_flash", "hy4", "ernie55_flash", "ergo", "nemochonk", "ling33") and decode_rows > 64:
     sys.exit(f"{family} supports DECODE_ROWS up to 64 (missing {family}_*_m128)")
 if family == "kimi_k3" and decode_rows > 128:
     sys.exit("kimi_k3 supports DECODE_ROWS up to 128 (missing kimi_k3_*_m256)")
@@ -2068,8 +2073,10 @@ print(json.dumps(deployment))
 """)
     config = repo / "f.config"
     initial_count = 0 if "EXPERT_BACKEND=local" in keys else 1
-    config.write_text(f"MODEL_ID={model}\nSPARK_COUNT={initial_count}\n" + "".join(
-        f"SPARK_{rank}_HOST=h{rank}\nSPARK_{rank}_LANE_A=10.0.0.{rank + 1}\n" for rank in range(8)) + keys)
+    count_line = f"SPARK_COUNT={initial_count}\n" if spark_inventory is None else ""
+    hosts = range(8 if spark_inventory is None else spark_inventory)
+    config.write_text(f"MODEL_ID={model}\n{count_line}" + "".join(
+        f"SPARK_{rank}_HOST=h{rank}\nSPARK_{rank}_LANE_A=10.0.0.{rank + 1}\n" for rank in hosts) + keys)
     env = _launch_environment(tmp_path, {"HF_HOME": str(hf), "PATH": f"{bin_dir}:{os.environ['PATH']}",
            "STUB_PROGRAMS": str(tmp_path / "PROGRAMS.json"), "STUB_SPARK_COUNT": str(exact_count),
            "STUB_DEPLOYMENT": str(deployment_stub), "STUB_CHECKPOINT": json.dumps(family_config), "STUB_MODEL_ID": model,
@@ -4242,6 +4249,139 @@ def test_lfm3_launch_refuses_unsupported_settings(tmp_path, base, extra, message
     assert "serve-lfm3 --snapshot" not in result.stderr
 
 
+def _ling33_config(suffix=""):
+    cases = json.loads((ROOT / "rust/crates/cuteafd-loader/tests/fixtures/launch-families.json").read_text())
+    return next(case["config"] for case in cases if case["name"].startswith(f"Ling-3.3-flash{suffix} @"))
+
+
+@pytest.mark.parametrize("rtx,sparks,spec", [(1, 4, ""), (2, 0, "SPECULATOR=off\n")])
+def test_ling33_launch(tmp_path, rtx, sparks, spec):
+    result = _family_launch_result(
+        tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash",
+        f"RTX_GPUS={rtx}\nSPARK_COUNT={sparks}\n{spec}PREFILL_PACKING=exact\nPREFILL_WAVES=3\n"
+        "PREFILL_ROWS=2752\nMLA_KV_CACHE=i8\nVISION=off\n", extra_args=("--wip", "ling33-test"),
+        stage_ling33_dspark=not spec,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    for flag, value in {"--mla-kv-cache": "i8", "--prefill-rows": "2752", "--prefill-waves": "3"}.items():
+        assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value
+    assert _kv_flag(plan, "--spark-ranks") == str(sparks)
+    assert "--mtp" not in serve and "--native-mtp-layers" not in plan
+    assert "--prefill-packing exact" in serve
+    assert ("--split-device 1" in serve) == (rtx == 2)
+    assert _kv_flag(plan, "--speculator") == ("off" if spec else "dspark")
+    if not spec:
+        draft = _kv_flag(plan, "--drafter-snapshot")
+        assert draft == _kv_flag(serve, "--draft")
+        assert draft.endswith("models--inclusionAI--Ling-3.3-flash-dspark/snapshots/209b980dcb8f20f130dabf04f279fdb4ecfe6f0c")
+    else:
+        assert "--drafter-snapshot" not in plan and "--draft " not in serve
+
+
+def _ling33_launch(tmp_path, keys, **kwargs):
+    return _family_launch_result(
+        tmp_path, _ling33_config(), "inclusionAI/Ling-3.3-flash", keys,
+        extra_args=("--wip", "ling33-test"), **kwargs,
+    )
+
+
+@pytest.mark.parametrize("rtx,selected", [(1, 4), (2, 0)])
+def test_ling33_implicit_inventory_can_step_down(tmp_path, rtx, selected):
+    result = _ling33_launch(tmp_path, f"RTX_GPUS={rtx}\nSPECULATOR=off\nVISION=off\n",
+                            spark_inventory=6, preferred_ranks=selected)
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(plan, "--available-sparks") == "6"
+    assert "--spark-ranks" not in plan
+    assert sum("cuteafd expertd-native" in line for line in lines) == selected
+
+
+def test_ling33_drafter_as_primary_refused(tmp_path):
+    result = _family_launch_result(tmp_path, _ling33_config("-dspark"), "inclusionAI/Ling-3.3-flash-dspark", "")
+    assert result.returncode != 0 and "the drafter of Ling-3.3-flash" in result.stderr, result.stderr
+    assert "cuteafd plan" not in result.stderr and "serve-ling33 --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("override,model,revision", [
+    ("", "inclusionAI/Ling-3.3-flash-dspark", "209b980dcb8f20f130dabf04f279fdb4ecfe6f0c"),
+    ("SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=missing\n", "test/draft", "missing"),
+])
+def test_ling33_missing_drafter_revision(tmp_path, override, model, revision):
+    result = _ling33_launch(tmp_path, "RTX_GPUS=1\nSPARK_COUNT=1\n" + override)
+    assert result.returncode != 0, result.stderr
+    assert f"hf download {model} --revision {revision}" in result.stderr
+    assert "serve-ling33 --snapshot" not in result.stderr
+
+
+@pytest.mark.parametrize("sparks", [1, 2])
+def test_ling33_advanced_launch(tmp_path, sparks):
+    # Exercise the launcher with the stock FITQ 2.0 writer's format declaration.
+    config = _ling33_config()
+    writer = ROOT / "rust/crates/cuteafd-loader-placement/tests/fixtures/fitq2_writer_3code/config.json"
+    config["quantization_config"] = json.loads(writer.read_text())["quantization_config"]
+    result = _family_launch_result(
+        tmp_path, config, "test/ling33-fitq2", f"RTX_GPUS=2\nSPARK_COUNT={sparks}\nATTENTION_PLACEMENT=auto\n"
+        "SPECULATOR_MODEL_ID=test/draft\nSPECULATOR_MODEL_REVISION=abc\n"
+        f"VISION=auto\nVISION_REPLICAS={sparks}\nMEDIA_CACHE_BYTES=512MiB\n"
+        "PREFILL_ROWS=2048\nPREFILL_WAVES=2\nPREFILL_SPAN_ROWS=4096\n"
+        "DECODE_GRAPH_BUCKETS=auto\nDECODE_ROWS=128\nDRAFT_POLICY=clamped\n"
+        "EXL3_DECODE=auto\nEXL3_PREFILL=int8\n",
+        extra_args=("--wip", "ling33-test"), extra_env={"STUB_PLAN_EXL3_DECODE": "int8|auto: int8"},
+        encoder_plan={"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
+                      "encoder": {"kind": {"kind": "spark", "rank": 0}, "replicas": list(range(1, sparks))}},
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stderr.splitlines()
+    serve = next(line for line in lines if "serve-ling33 --snapshot" in line)
+    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(plan, "--spark-ranks") == str(sparks)
+    assert _kv_flag(plan, "--attention-placement") == "layers"
+    assert _kv_flag(plan, "--vision") == "auto"
+    draft = _kv_flag(plan, "--drafter-snapshot")
+    assert draft == _kv_flag(serve, "--draft") and draft.endswith("models--test--draft/snapshots/abc")
+    assert _kv_flag(serve, "--vision") == "spark:0"
+    assert len(_kv_flag(serve, "--vision-peers").split(",")) == sparks
+    for flag, value in {"--vision-replicas": str(sparks), "--media-cache-bytes": "512MiB",
+                        "--prefill-span-rows": "4096", "--decode-rows": "128"}.items():
+        assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
+    # Forward --decode-graph-buckets "on" once serve-ling33 declares it (#1398).
+    assert _kv_flag(plan, "--decode-graph-buckets") == "auto"
+    assert _kv_flag(serve, "--decode-graph-buckets") is None
+    assert _kv_flag(serve, "--draft-policy") == "clamped"
+    assert _kv_flag(plan, "--exl3-prefill") == "int8"
+    assert "EXL3_DECODE=auto -> int8" in result.stderr
+    assert "CUTEAFD_EXL3_DECODE=int8" in shlex.split(serve)
+    assert "CUTEAFD_EXL3_PREFILL=int8" in shlex.split(serve)
+
+
+@pytest.mark.parametrize("setting,message", [
+    ("SPECULATOR=mtp", "SPECULATOR=mtp does not apply to ling33"),
+    ("SPECULATOR=dflash2", "SPECULATOR=dflash2 does not apply to ling33"),
+    ("ATTENTION_PRECISION=fp8", "Ling-3.3 attention requires ATTENTION_PRECISION=bf16"),
+    ("AUDIO=rtx", "ling33 has no bundled audio"),
+    ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
+    ("PREFILL_WAVES=4", "PREFILL_WAVES must be 1 to 3"),
+    ("ATTENTION_PLACEMENT=context", "context is not implemented"),
+    ("RTX_GPUS=1\nATTENTION_PLACEMENT=layers", "ATTENTION_PLACEMENT=layers requires two RTX"),
+    ("RTX_GPUS=2\nATTENTION_PLACEMENT=heads", "ATTENTION_PLACEMENT=heads is unsupported"),
+    ("MLA_KV_CACHE=i4m", "is not a ling33 KV cache format"),
+    ("GQA_KV_CACHE=fp8", "GQA_KV_CACHE does not apply to ling33"),
+    ("DRAFT_KV_CACHE=fp8", "DRAFT_KV_CACHE does not apply to ling33"),
+    ("DECODE_LANES=2", "Ling supports one decode lane"),
+    ("EMBEDDING=host", "ling33 serves GPU token embeddings only"),
+    ("CORE_VIEW=k8-compact", "CORE_VIEW=k8-compact is unsupported for ling33"),
+    ("SPECULATOR_DEPTH=3", "unused configuration key: SPECULATOR_DEPTH"),
+])
+def test_ling33_refuses_unsupported_settings(tmp_path, setting, message):
+    result = _ling33_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=4\n{setting}\n", stage_ling33_dspark=True)
+    assert result.returncode == 2 and message in result.stderr, result.stderr
+    assert "serve-ling33 --snapshot" not in result.stderr
+
+
 LING_MODEL = "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4"
 LING_KEYS = "RTX_GPUS=1\nSPARK_COUNT=4\n"
 
@@ -4845,15 +4985,77 @@ def test_hy4_flash_can_turn_the_shared_start_snapshot_off(tmp_path: Path) -> Non
         assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
 
 
-@pytest.mark.parametrize("config, keys", [
-    (GLMF_FITQ_CONFIG, EXL3_PREFILL_KEYS),
-    ({"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}, EXL3_PREFILL_KEYS),
-    ({"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}, EXL3_PREFILL_KEYS),
-], ids=["glm5_flash", "mimo_v2", "glm5"])
-def test_the_shared_start_snapshot_can_be_turned_off(tmp_path: Path, config: dict, keys: str) -> None:
-    """#1304: as on Hy4-flash."""
-    for name, key, passed in (("unset", "", None), ("off", "PREFIX_POINT_BOUNDARIES=0\n", "0")):
+def test_servers_and_launcher_agree_where_the_shared_start_is_on_by_default() -> None:
+    """#1389: a server started without the launcher must not turn it on for a family that has not run it on hardware."""
+    import re
+
+    on = {path.parent.name for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/*.rs")
+          if re.search(r"fn shared_start_by_default\(&self\) -> bool \{ true \}|MessageStarts::load\([^;]*, true\)\?;", path.read_text())}
+    assert on == {"hy4_flash", "qwen3_5", "glm5_flash", "glm5", "mimo_v2"}
+    points = subprocess.run(["bash", "-c", 'source "$1"; for family in "${@:2}"; do family_prefix_points "$family"; done', "_",
+                             str(ROOT / "scripts/lib/family-keys.sh"), *sorted(on)], capture_output=True, text=True, check=True)
+    # Dense Qwen asks for one more point, which includes this one.
+    assert points.stdout.split() == ["auto", "auto", "auto", "auto", "1"]
+
+
+# None is the server's own default, which takes the snapshot in front of the first user message.
+@pytest.mark.parametrize("config, keys, default", [
+    pytest.param(GLMF_FITQ_CONFIG, EXL3_PREFILL_KEYS, None, id="glm5_flash"),
+    pytest.param({"model_type": "mimo_v2_flash", "num_hidden_layers": 2, "moe_layer_freq": [0, 1]}, EXL3_PREFILL_KEYS,
+                 None, id="mimo_v2"),
+    pytest.param({"model_type": "glm_moe_dsa", "num_hidden_layers": 4, "first_k_dense_replace": 3}, EXL3_PREFILL_KEYS,
+                 None, id="glm5"),
+])
+def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict, keys: str, default: str | None) -> None:
+    """#1304, #1389: `0` turns it off, `auto` on, unset is the family's default."""
+    for name, key, passed in (("unset", "", default), ("off", "PREFIX_POINT_BOUNDARIES=0\n", "0"),
+                              ("on", "PREFIX_POINT_BOUNDARIES=auto\n", "auto")):
         result = _family_launch_result(tmp_path / name, config, "test/shared-start", keys + key)
+        assert result.returncode == 0, result.stderr
+        assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
+
+
+@pytest.mark.parametrize("launch", [
+    pytest.param(lambda path, extra: _kimi_card_launch(path, "kimi-k3-bf16-max", extra), id="kimi_k3"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, _qwen4_moe_config(), "Qwen/Qwen4-35B-A3B-FP8",
+        QWEN_MOE_1RTX_ONE_SPARK + "VISION=off\nSPECULATOR=off\n" + extra, physical_gpus=(0,)), id="qwen4_moe"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, {"model_type": "muse_spark", "num_hidden_layers": 2, "mlp_layer_types": ["sparse"] * 2}, "test/muse",
+        "RTX_GPUS=2\nSPARK_COUNT=4\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="muse_spark"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, json.loads((ROOT / "rust/crates/cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json").read_text()), "meta-models/Muse-Glimmer-1.5-30B",
+        "SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n" + extra), id="muse_glimmer"),
+    pytest.param(lambda path, extra: _nemochonk_launch(path, extra), id="nemochonk"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, {"model_type": "step5_vl", "text_config": {
+            "model_type": "step5", "num_hidden_layers": 92, "moe_layer_list": list(range(3, 91))}}, "test/step5",
+        "RTX_GPUS=1\nSPECULATOR=off\n" + extra), id="step5"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/inkling2/fixtures/config.json").read_text()), "test/inkling2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="inkling2"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, {"model_type": "inkling2_loop", "text_config": {"num_hidden_layers": 24}}, "thinkingmachines/Inkling-2-Mini",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="inkling2_mini"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text()), "test/ernie",
+        "RTX_GPUS=1\nSPARK_COUNT=1\nSPECULATOR=off\nADDR=127.0.0.1:8000\n" + extra), id="ernie55_flash"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, {"model_type": "minimax_m3_vl", "text_config": {"num_hidden_layers": 2, "moe_layer_freq": [0, 1]}}, "MiniMaxAI/MiniMax-M3.1-Flash",
+        "SPARK_COUNT=1\nEXPERT_BACKEND=spark\nSPECULATOR=off\nVISION=off\n" + extra), id="minimax_m3"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n" + extra), id="lfm3"),
+    pytest.param(lambda path, extra: _family_launch_result(path, _KV_LANES["hy4"][0], _KV_LANES["hy4"][1], _KV_LANES["hy4"][2] + extra), id="hy4"),
+    pytest.param(lambda path, extra: _family_launch_result(
+        path, {"model_type": "deepseek_v4"}, "test/dsv4",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="deepseek_v4"),
+    pytest.param(lambda path, extra: _ergo_launch(path, "RTX_GPUS=1\nSPARK_COUNT=2\n" + extra), id="ergo"),
+])
+def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
+    """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""
+    for name, key, passed in (("unset", "", "0"), ("on", "PREFIX_POINT_BOUNDARIES=auto\n", "auto")):
+        result = launch(tmp_path / name, key)
         assert result.returncode == 0, result.stderr
         assert _kv_flag(shlex.join(_coordinator_launches(result.stderr)[0]), "--prefix-point-boundaries") == passed
 
@@ -5831,7 +6033,7 @@ def test_qwen4_and_dense_qwen_bms_kv_cache_reaches_plan_and_serve(tmp_path, fami
     serve = next(line for line in result.stderr.splitlines() if serve_marker in line)
     assert _kv_flag(plan, "--gqa-kv-cache") == setting
     assert _kv_flag(serve, "--gqa-kv-cache") == setting
-    assert _kv_flag(serve, "--prefix-point-boundaries") == (None if family == "qwen4_moe" else "1")
+    assert _kv_flag(serve, "--prefix-point-boundaries") == ("0" if family == "qwen4_moe" else "1")
 
 
 def test_qwen_chat_boundary_can_be_disabled(tmp_path):
@@ -6890,6 +7092,26 @@ def test_exact_routed_launch_rejects_before_deployment(tmp_path, launch, name, s
     assert "--deployment" not in result.stderr
 
 
+@pytest.mark.parametrize("planned,reason", [
+    ("int8", ""),
+    ("core:int8,rtx:exact", "the active MTP drafter uses a slot package"),
+])
+def test_nemochonk_auto_decode_dispatch(tmp_path, planned, reason):
+    cfg = _nemochonk_config(with_mtp=True)
+    cfg["quantization_config"] = {"quant_method": "fitq"}
+    why = f"auto: 16 bits for the experts, because {reason}" if reason else "auto: int8, which this launch can run"
+    result = _family_launch_result(
+        tmp_path, cfg, "test/nemochonk", "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n",
+        physical_gpus=(0,), root_launcher=True, extra_env={"STUB_PLAN_EXL3_DECODE": f"{planned}|{why}"},
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-nemochonk --snapshot" in line).replace("\\", "")
+    assert f"CUTEAFD_EXL3_DECODE={planned}" in serve, serve
+    assert ("CUTEAFD_EXL3_DECODE_WHY=" in serve) == bool(reason), serve
+    if reason:
+        assert f"CUTEAFD_EXL3_DECODE_WHY={reason}" in serve, serve
+
+
 @pytest.mark.parametrize("rtx_layers,waves,decode", [
     ("auto", "3", None),
     ("auto", "3", "int8"),
@@ -7464,3 +7686,53 @@ def test_glm54_rejects_explicit_l2_prefetch_before_deployment(tmp_path, value):
     result, serve, plan = _glm54_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=2\nL2_PREFETCH={value}\n")
     assert result.returncode != 0 and "unused configuration key: L2_PREFETCH" in result.stderr, result.stderr
     assert not plan and not serve and "cuteafd expertd-native" not in result.stderr
+
+
+def test_dry_run_card_memory_sample_forwarding_host_label_and_planning_default(tmp_path):
+    sample = tmp_path / "earlier-start.log"
+    sample.write_text("runtime inventory device=0 family=\"glm54\" total_bytes=101973491712 free_bytes=101292703744 phase=PreWeight\n")
+    keys = "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n"
+    def run_dry(subdir, *extra, cfg_keys=keys, cuda_total_bytes=101_970_345_984):
+        res = _family_launch_result(tmp_path / subdir, _glm54_config(), "test/glm54-fitq2", cfg_keys,
+                                    cuda_total_bytes=cuda_total_bytes,
+                                    extra_args=("--wip", "glm54-test", *extra))
+        lines = res.stderr.splitlines()
+        return (res, next((l for l in lines if "serve-glm54 --snapshot" in l), ""),
+                next((l for l in lines if "cuteafd plan" in l and "--deployment" in l), ""))
+
+    # Without --card-memory-sample: stderr prints single planning-tables line; stdout JSON untouched.
+    plain, serve, plan = run_dry("plain", "--dry-run")
+    assert plain.returncode == 0 and not serve, plain.stderr
+    assert "--card-memory-sample" not in plan
+    assert "card memory: planning tables" in plain.stderr
+    assert "card_memory_sample" not in json.loads(plain.stdout.splitlines()[-1]).get("report", {})
+
+    # With --card-memory-sample: mounts file ro, forwards host path label and selected card's
+    # physical CUDA total bytes (even when GPU_MEMORY_CAP is unset) so cross-card samples fail closed.
+    sampled, serve, plan = run_dry("sampled", "--dry-run", "--card-memory-sample", str(sample))
+    assert sampled.returncode == 0 and not serve, sampled.stderr
+    assert f"{sample.resolve()}:/run/cuteafd-card-memory-sample:ro" in plan
+    assert _kv_flag(plan, "--card-memory-sample") == "/run/cuteafd-card-memory-sample"
+    assert _kv_flag(plan, "--card-memory-sample-label") == str(sample)
+    assert _kv_flag(plan, "--card-memory-sample-total-bytes") == "101970345984"
+    assert "--gpu-memory-cap" not in plan
+
+    # Explicit GPU_MEMORY_CAP forwards both the logical cap and the selected physical card total.
+    capped, serve, plan = run_dry("capped", "--dry-run", "--card-memory-sample", str(sample),
+                                  cfg_keys=keys + "GPU_MEMORY_CAP=80GiB\n")
+    assert capped.returncode == 0 and not serve, capped.stderr
+    assert _kv_flag(plan, "--card-memory-sample-total-bytes") == "101970345984"
+    assert _kv_flag(plan, "--gpu-memory-cap") == str(80 << 30)
+
+    # 2-GPU dry-run forwards one physical CUDA total per selected card.
+    dual, serve, plan = run_dry("dual", "--dry-run", "--card-memory-sample", str(sample),
+                                cfg_keys="RTX_GPUS=2\nSPARK_COUNT=2\nVISION=off\n",
+                                cuda_total_bytes=101_973_491_712)
+    assert dual.returncode == 0 and not serve, dual.stderr
+    assert _kv_flag(plan, "--card-memory-sample-total-bytes") == "101973491712,101973491712"
+
+    # Fail closed without --dry-run or when file does not exist.
+    no_dry, _, _ = run_dry("no-dry", "--card-memory-sample", str(sample))
+    assert no_dry.returncode != 0 and "--card-memory-sample requires --dry-run" in no_dry.stderr
+    missing, _, _ = run_dry("missing", "--dry-run", "--card-memory-sample", str(tmp_path / "absent.log"))
+    assert missing.returncode != 0 and "not found or unreadable" in missing.stderr

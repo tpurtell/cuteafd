@@ -2275,7 +2275,7 @@ struct ParsedStartup {
     family_graph_policy: (bool, bool, u64),
 }
 
-fn parse_startup_cli() -> Result<Option<ParsedStartup>> {
+fn parse_startup_cli(initial: clap::ArgMatches) -> Result<Option<ParsedStartup>> {
     let parse = |matches: clap::ArgMatches| match Cli::from_arg_matches(&matches) {
         Ok(mut cli) => {
             if let Some(samples) = &cli.spark_memory_samples {
@@ -2365,7 +2365,7 @@ fn parse_startup_cli() -> Result<Option<ParsedStartup>> {
         initial_weight_budget,
         initial_graph_floor,
         initial_graph_policy,
-    ) = parse(commands::family::command().get_matches());
+    ) = parse(initial);
     let initial_transform = matches
         .try_get_one::<cuteafd_core::spark_reply::SparkReplyTransform>("spark_reply_transform")
         .ok()
@@ -2826,7 +2826,7 @@ fn main() -> Result<()> {
     // host-cache/sidecar invocations fail closed with zero side effects and
     // CUDA_MODULE_LOADING=EAGER is gated strictly on serving commands with an
     // active in-process sidecar (`command_api_args(&parsed.command)`).
-    let Some(parsed) = parse_startup_cli()? else {
+    let Some(parsed) = parse_startup_cli(commands::family::command().get_matches())? else {
         return Ok(());
     };
     validate_command_host_cache_placement(&parsed.command)?;
@@ -2854,6 +2854,23 @@ fn main() -> Result<()> {
     // Blocking CUDA workers cannot be cancelled; a stuck peer must not hang exit.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
     result
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn occupied_serve_address_precedes_model_setup() -> Result<()> {
+    let held = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = held.local_addr()?.to_string();
+    for family in ["serve-glm54", "serve-ergo", "serve-native"] {
+        let matches = commands::family::command().try_get_matches_from([
+            "cuteafd", family, "--listen", &address, "--snapshot", "/missing-model",
+            "--native-lib", "/missing-library",
+        ])?;
+        let error = run(parse_startup_cli(matches)?.unwrap()).await.unwrap_err();
+        assert!(error.to_string().contains(&address), "{family}: {error:#}");
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::AddrInUse);
+    }
+    Ok(())
 }
 
 async fn run(parsed: ParsedStartup) -> Result<()> {
@@ -2884,6 +2901,25 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
     } = parsed;
     let reply_transform = |matches: &clap::ArgMatches| matches
         .try_get_one::<cuteafd_core::spark_reply::SparkReplyTransform>("spark_reply_transform").ok().flatten().copied();
+    let weight_budget_gib = family_weight_budget.or(initial_weight_budget);
+    if let Commands::Plan(args) = &mut command {
+        args.coordinator_weight_budget_gib = weight_budget_gib;
+    } else if let Some(gib) = weight_budget_gib {
+        let bytes = cuteafd_loader_plan::plan::budget_bytes("--coordinator-weight-budget-gib", gib)?;
+        shared::memory::budget::set_resident_weight_limit(cuteafd_loader_placement::placement::ResidentWeights(bytes))?;
+    }
+    // After generic family resolution and weight-budget validation, before global
+    // one-shot setup, reading snapshot config.json, monitors, sidecars, device setup
+    // or Spark push. Clap supplies the default too, whether String or SocketAddr.
+    let listener = if command_api_args(&command).is_some() {
+        let address = matches.subcommand()
+            .and_then(|(_, args)| args.get_raw("listen")?.next()?.to_str())
+            .context("missing serve listen address")?;
+        Some(shared::api::LoadingListener::bind(address).await?)
+    } else {
+        None
+    };
+    let loading = || listener.context("serve command missing its bound listener");
     // Spanning graph sites always prewarm, so `off` is safe on every layout (#2303).
     let no_prewarm = initial_graph_policy.0 || family_graph_policy.0;
     let donor_always = initial_graph_policy.1 || family_graph_policy.1;
@@ -2959,13 +2995,6 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
     cuteafd_api::openai::media::set_preparation_policy(
         family_image_cap.or(initial_image_cap).map(|cap| cap as usize),
         family_fetch.or(initial_fetch).unwrap_or(cuteafd_api::openai::media::ImageUrlFetch::Public))?;
-    let weight_budget_gib = family_weight_budget.or(initial_weight_budget);
-    if let Commands::Plan(args) = &mut command {
-        args.coordinator_weight_budget_gib = weight_budget_gib;
-    } else if let Some(gib) = weight_budget_gib {
-        let bytes = cuteafd_loader_plan::plan::budget_bytes("--coordinator-weight-budget-gib", gib)?;
-        shared::memory::budget::set_resident_weight_limit(cuteafd_loader_placement::placement::ResidentWeights(bytes))?;
-    }
     let memory = family_budget.or(initial_budget);
     let policy = memory.policy();
     policy.validate()?;
@@ -3173,7 +3202,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         Commands::Dsv4Golden(args) => families::deepseek_v4::run_golden(args).await,
         Commands::GlmGolden(args) => families::glm5::run_golden(args).await,
         Commands::MimoGolden(args) => families::mimo_v2::run_golden(args).await,
-        Commands::ServeMimo(args) => families::mimo_v2::serve::run_serve(args).await,
+        Commands::ServeMimo(args) => families::mimo_v2::serve::run_serve(args, loading()?).await,
         Commands::GlmfGolden(args) => families::glm5_flash::run_golden(args).await,
         Commands::Qwen4Golden(args) => families::qwen4::run_golden(args).await,
         Commands::Qwen35Golden(args) => families::qwen3_5::run_golden(args).await,
@@ -3183,36 +3212,36 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         Commands::Inkling2Golden(args) => families::inkling2::golden::run_golden(args).await,
         Commands::Inkling2MiniGolden(args) => families::inkling2_mini::golden::run_golden(args).await,
         Commands::Hy4fGolden(args) => families::hy4_flash::golden::run_golden(args).await,
-        Commands::ServeHy4f(args) => families::hy4_flash::serve::run(args).await,
-        Commands::ServeLfm3(args) => families::lfm3::serve::run(args).await,
+        Commands::ServeHy4f(args) => families::hy4_flash::serve::run(args, loading()?).await,
+        Commands::ServeLfm3(args) => families::lfm3::serve::run(args, loading()?).await,
         Commands::Lfm3Golden(args) => families::lfm3::golden::run(args),
         Commands::Hy4Golden(args) => families::hy4::golden::run_golden(args).await,
-        Commands::ServeHy4(args) => families::hy4::serve::run(args).await,
-        Commands::ServeErgo(args) => families::ergo::serve::run(args).await,
-        Commands::ServeLing3(args) => families::ling3::serve::run(args).await,
+        Commands::ServeHy4(args) => families::hy4::serve::run(args, loading()?).await,
+        Commands::ServeErgo(args) => families::ergo::serve::run(args, loading()?).await,
+        Commands::ServeLing3(args) => families::ling3::serve::run(args, loading()?).await,
         Commands::Ling3Golden(args) => families::ling3::golden::run_golden(args).await,
-        Commands::ServeNemoChonk(args) => families::nemochonk::serve::run(args).await,
+        Commands::ServeNemoChonk(args) => families::nemochonk::serve::run(args, loading()?).await,
         Commands::NemoChonkGolden(args) => families::nemochonk::golden::run_golden(args).await,
         Commands::ErgoGolden(args) => families::ergo::golden::run_golden(args).await,
-        Commands::ServeErnie55f(args) => families::ernie55_flash::serve::run(args).await,
-        Commands::ServeInkling2(args) => families::inkling2::serve::run(args).await,
-        Commands::ServeInkling2Mini(args) => families::inkling2_mini::serve::run(args).await,
-        Commands::ServeMinimax(args) => families::minimax_m3::serve::run(args).await,
-        Commands::ServeKimi(args) => families::kimi_k3::serve::run(args).await,
-        Commands::ServeStep5(args) => families::step5::serve::run_serve(args).await,
-        Commands::ServeMuseGlimmer(args) => families::muse_glimmer::serve::run(args).await,
+        Commands::ServeErnie55f(args) => families::ernie55_flash::serve::run(args, loading()?).await,
+        Commands::ServeInkling2(args) => families::inkling2::serve::run(args, loading()?).await,
+        Commands::ServeInkling2Mini(args) => families::inkling2_mini::serve::run(args, loading()?).await,
+        Commands::ServeMinimax(args) => families::minimax_m3::serve::run(args, loading()?).await,
+        Commands::ServeKimi(args) => families::kimi_k3::serve::run(args, loading()?).await,
+        Commands::ServeStep5(args) => families::step5::serve::run_serve(args, loading()?).await,
+        Commands::ServeMuseGlimmer(args) => families::muse_glimmer::serve::run(args, loading()?).await,
         Commands::MuseGlimmerGolden(args) => families::muse_glimmer::golden::run(args).await,
-        Commands::ServeMuse(args) => families::muse_spark::serve::run(args).await,
+        Commands::ServeMuse(args) => families::muse_spark::serve::run(args, loading()?).await,
         Commands::MuseGolden(args) => families::muse_spark::packed_check::run(args).await,
-        Commands::ServeQwen35(args) => families::qwen3_5::serve::run_serve(args).await,
-        Commands::ServeQwen4(args) => families::qwen4::serve::run_serve(args).await,
-        Commands::ServeGlmf(args) => families::glm5_flash::serve::run_serve(args).await,
-        Commands::ServeGlm54(args) => families::glm54::serve::run(args).await,
+        Commands::ServeQwen35(args) => families::qwen3_5::serve::run_serve(args, loading()?).await,
+        Commands::ServeQwen4(args) => families::qwen4::serve::run_serve(args, loading()?).await,
+        Commands::ServeGlmf(args) => families::glm5_flash::serve::run_serve(args, loading()?).await,
+        Commands::ServeGlm54(args) => families::glm54::serve::run(args, loading()?).await,
         Commands::Glm54Golden(args) => families::glm54::golden::run_golden(args).await,
-        Commands::ServeLing33(args) => families::ling33::serve::run(args).await,
+        Commands::ServeLing33(args) => families::ling33::serve::run(args, loading()?).await,
         Commands::Ling33Golden(args) => families::ling33::golden::run_golden(args).await,
-        Commands::ServeGlm(args) => families::glm5::serve::run_serve(args).await,
-        Commands::ServeDsv4(args) => families::deepseek_v4::serve::run_serve(args).await,
+        Commands::ServeGlm(args) => families::glm5::serve::run_serve(args, loading()?).await,
+        Commands::ServeDsv4(args) => families::deepseek_v4::serve::run_serve(args, loading()?).await,
         Commands::Fabric(args) => {
             let report = cuteafd_transport::fabric::discover()?;
             let landings = shared::spark_intake::fabric_probe(args.native_lib.as_deref(), args.device,
@@ -3254,7 +3283,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             Ok(())
         }
         Commands::Expertd(args) => shared::experts::service::run(args).await,
-        Commands::ServeNative(args) => families::deepseek_v41::v41_native_serve::run(args).await,
+        Commands::ServeNative(args) => families::deepseek_v41::v41_native_serve::run(args, loading()?).await,
         Commands::Bench(args) => tokio::task::spawn_blocking(move || commands::bench::run(args)).await?,
         Commands::BenchRdma(args) => run_bench_rdma(args),
         Commands::BenchRdmaRing(args) => run_bench_rdma_ring(args),

@@ -363,6 +363,11 @@ def reference_precision(meta, panel):
         from families.hy4_flash import sources
         if meta.get("root_arithmetic") == sources.EXACT_ROWS_ARITHMETIC:
             return "BF16 checkpoint (F32 computation, exact BF16 Engram rows)"
+    if panel.get('family') == 'ling33':
+        from families.ling33.golden import ROOT_ARITHMETIC
+        if meta.get('root_arithmetic') != ROOT_ARITHMETIC:
+            raise ValueError('invalid Ling-3.3 root arithmetic')
+        return 'official FP8 block-128 release (F32 computation with BF16 M-RoPE phases)'
     if panel.get('family') == 'nemochonk':
         if meta.get('root_arithmetic') != golden_root('nemochonk'):
             raise ValueError('invalid NemoChonk Flash root arithmetic')

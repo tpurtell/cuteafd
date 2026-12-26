@@ -6,11 +6,18 @@ use cuteafd_loader_ling3::families::ling3::vision::{
 };
 
 impl TowerSpec {
-    /// Explicit qualification path for VitRuntime::load and push::Contribution.
-    /// Keep out of from_snapshot until Ling positions and serving are qualified.
+    /// Bundled Bailing tower. Ling-3.2 still requires explicit qualification.
     pub fn ling_still(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         let cfg = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
-        let mut tensors = tower_catalog_matching(snapshot, is_vision_tensor)?;
+        use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel};
+        let (source, mut tensors) = if ling_model(&cfg) == Some(LingModel::Flash33)
+            && cuteafd_loader_io::formats::fitq2::detected(&cfg) {
+            let (source, tensors) = ling_fitq::Sources::open(snapshot)
+                .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
+            (Some(Arc::new(source)), tensors)
+        } else {
+            (None, tower_catalog_matching(snapshot, is_vision_tensor)?)
+        };
         let plan = LingVisionPlan::from_headers(&cfg, tensors.values().map(|(_, m)| m), max_tokens)
             .map_err(|e| VisionError::Unsupported(format!("{e:#}")))?;
         let native = plan
@@ -55,7 +62,9 @@ impl TowerSpec {
             "f32 reciprocal pow(theta=10000,index/18)",
             "Ling still vision rotary inverse frequencies",
         );
-        Self::from_parts_with_constants(native, reads, vec![table])
+        let mut spec=Self::from_parts_with_constants(native, reads, vec![table])?;
+        spec.ling_fitq=source;
+        Ok(spec)
     }
 }
 
@@ -122,16 +131,16 @@ fn run_grids(
 
 impl EncoderService {
     /// Unpadded RGB8 THWC, original frame count and H/W in 16px patches.
-    pub fn submit_ling_clip(
+    pub(super) fn submit_ling_clip(
         &self,
         rgb: Arc<Vec<u8>>,
         frames_hw: [usize; 3],
         lut: [f32; 768],
         output: Vec<u16>,
     ) -> Result<EncoderTicket> {
-        if !(1..=32).contains(&frames_hw[0]) {
+        if !(1..=512).contains(&frames_hw[0]) {
             return Err(VisionError::Unsupported(
-                "Ling V1 requires 1..=32 frames".into(),
+                "Ling clip exceeds the 512-frame encoder limit".into(),
             ));
         }
         self.submit_job(EncoderJob::LingClip(ClipJob {
@@ -143,7 +152,7 @@ impl EncoderService {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl EncoderService {
     /// Keep the real bounded queue, but let CPU tests deliver saved projections
     /// deterministically and observe queued cancellation without racing a thread.
@@ -164,7 +173,7 @@ impl EncoderService {
             batch: false,
         };
         (service, move |result| {
-            let work = jobs.try_recv().expect("missing queued clip");
+            let work = jobs.recv_timeout(std::time::Duration::from_secs(5)).expect("missing queued clip");
             let EncoderJob::LingClip(job) = work.job else {
                 panic!("expected a clip")
             };

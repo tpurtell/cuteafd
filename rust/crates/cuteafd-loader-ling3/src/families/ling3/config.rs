@@ -153,6 +153,27 @@ fn text_config(config: &Value) -> &Value {
     config.get("text_config").filter(|value| value.is_object()).unwrap_or(config)
 }
 
+impl Ling3Vision {
+    pub(super) fn optional(config: &Value) -> Result<Option<Self>> {
+        Ok(match config.get("vision_config").filter(|value| !value.is_null()) {
+            None => None,
+            Some(value) => {
+                let raw: RawVision = serde_json::from_value(value.clone()).context("Ling vision_config")?;
+                ensure!(raw.disable_merger_proj && raw.deepstack_visual_indexes.is_empty(),
+                    "Ling's tower is the norm-only merger without DeepStack");
+                let merge = raw.spatial_merge_size.checked_mul(raw.spatial_merge_size)
+                    .context("Ling vision spatial_merge_size overflows")?;
+                ensure!(raw.hidden_size.checked_mul(merge) == Some(raw.out_hidden_size),
+                    "Ling merged width {} must be {} x {merge}", raw.out_hidden_size, raw.hidden_size);
+                Some(Ling3Vision { depth: raw.depth, hidden: raw.hidden_size, heads: raw.num_heads,
+                    intermediate: raw.intermediate_size, patch: raw.patch_size, spatial_merge: raw.spatial_merge_size,
+                    temporal_patch: raw.temporal_patch_size, merged: raw.out_hidden_size,
+                    position_embeddings: raw.num_position_embeddings })
+            }
+        })
+    }
+}
+
 impl Ling3Config {
     /// Whether `config` is a Ling-3.2-flash checkpoint (any view of it), and not Ling-3.3-flash or its drafter.
     pub fn detect(config: &Value) -> bool {
@@ -237,22 +258,7 @@ impl Ling3Config {
                 "Ling-3.2-flash {name} clamps a dense layer");
         }
 
-        let vision = match config.get("vision_config").filter(|value| !value.is_null()) {
-            None => None,
-            Some(value) => {
-                let raw: RawVision = serde_json::from_value(value.clone()).context("Ling-3.2-flash vision_config")?;
-                ensure!(raw.disable_merger_proj && raw.deepstack_visual_indexes.is_empty(),
-                    "Ling-3.2-flash's tower is the norm-only merger without DeepStack");
-                let merge = raw.spatial_merge_size.checked_mul(raw.spatial_merge_size)
-                    .context("Ling-3.2-flash vision spatial_merge_size overflows")?;
-                ensure!(raw.hidden_size.checked_mul(merge) == Some(raw.out_hidden_size),
-                    "Ling-3.2-flash merged width {} must be {} x {merge}", raw.out_hidden_size, raw.hidden_size);
-                Some(Ling3Vision { depth: raw.depth, hidden: raw.hidden_size, heads: raw.num_heads,
-                    intermediate: raw.intermediate_size, patch: raw.patch_size, spatial_merge: raw.spatial_merge_size,
-                    temporal_patch: raw.temporal_patch_size, merged: raw.out_hidden_size,
-                    position_embeddings: raw.num_position_embeddings })
-            }
-        };
+        let vision = Ling3Vision::optional(config)?;
         // The reference parser rejects tying at either level (wrapper or text_config).
         if [config, text_config(config)].iter().any(|level|
             level.get("tie_word_embeddings").and_then(Value::as_bool) == Some(true)) {

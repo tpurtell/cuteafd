@@ -74,6 +74,11 @@ impl Contribution {
                     address.checked_add(end).context("vision constants address overflow")?));
             }
             for read in &spec.reads {
+                if let Some(source)=spec.ling_fitq.as_ref() {
+                    if source.append(read,device,address,spec.native.weight_bytes as usize,&mut out.records.steps)? {
+                        continue;
+                    }
+                }
                 append(&mut out.records, device, address, spec.native.weight_bytes as usize,
                     &read.path, &read.metadata, read.destination, read.transform)?;
             }
@@ -151,7 +156,7 @@ fn check_destinations(records: &Records, mut ranges: Vec<(i32, usize, usize)>) -
     for step in &records.steps {
         for job in &step.jobs {
             match job {
-                Job::Widen { dst, .. } | Job::NarrowF32Bf16 { dst, .. } => add(dst)?,
+                Job::Widen { dst, .. } | Job::NarrowF32Bf16 { dst, .. } | Job::FitqVision { dst, .. } => add(dst)?,
                 _ => anyhow::bail!("unexpected media transform"),
             }
         }
@@ -320,7 +325,7 @@ pub mod tests {
         let vision = TowerSpec { native: cuteafd_ffi::vision::VisionSpec {
             abi_version: 2, head_dim: 8, inv_freq: 512, weight_bytes: 520, ..Default::default()
         }, reads, constants:vec![super::super::ConstantRegion::fp32("rotary.inv_freq",512,
-            [1.0,0.01],"two FP32 constants","fixture")], family: None };
+            [1.0,0.01],"two FP32 constants","fixture")], ling_fitq: None, family: None };
         seed_payloads(vision.reads.iter().map(|read| (read.path.as_path(), &read.metadata)));
         let constants = &vision.constants[0].bytes;
         assert_replayed_arena(root.path(), &vision.load_weights()?,

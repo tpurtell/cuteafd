@@ -82,6 +82,15 @@ pub fn spark_package_key(cfg: &NemoChonkConfig) -> Option<&'static str> {
     }
 }
 
+fn decode_manifest(
+    layout: Option<&cuteafd_loader_plan::plan::layout::LayoutOptions>,
+) -> Option<&std::path::Path> {
+    layout.and_then(|l| l.workspace_manifest.as_deref()).or_else(|| {
+        let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
+        path.is_file().then_some(path)
+    })
+}
+
 /// Registered Spark EXL3/FITQ package key for `cfg` (`nemochonk_{nano|flash}:exl3-k<tiers>[-mul1|-fitq]`).
 pub fn spark_exl3_package_key(
     cfg: &NemoChonkConfig,
@@ -1207,10 +1216,9 @@ impl Family for NemoChonk {
             _ => ctx.options.fitq_prefill,
         };
         let layout_decode = ctx.options.layout.as_ref().map(|l| l.fitq_decode);
-        let effective_decode = match layout_decode {
-            Some(req) if req.int8() => req,
-            _ => ctx.options.fitq_decode,
-        }.opt_in();
+        let requested_decode = layout_decode
+            .filter(|req| *req != cuteafd_loader_placement::plan::fitq_decode::Request::AUTO)
+            .unwrap_or(ctx.options.fitq_decode);
         let planned_decode_rows = ctx
             .options
             .layout
@@ -1224,26 +1232,13 @@ impl Family for NemoChonk {
             .layout
             .as_ref()
             .map_or(catalog.has_mtp, |l| l.native_mtp_layers > 0 && catalog.has_mtp);
-        let mtp_fitq2_active = planned_mtp && catalog.mtp_routed_is_fitq2;
-        let mtp_tiers = mtp_fitq2_active
-            .then(|| catalog.routed_manifest.draft_decoder_tiers());
-        let is_slot_package = !catalog.routed.abi().is_paired()
-            || (mtp_fitq2_active && !catalog.routed_manifest.draft_fitq2_abi.is_paired());
-        for req in [Some(ctx.options.fitq_decode), layout_decode]
-            .into_iter()
-            .flatten()
-        {
-            if let Err(err) = crate::placement::families::nemochonk::check_fitq2_decode(
-                req,
-                &checkpoint.snapshot,
-                &routed_backend,
-                true,
-                is_slot_package,
-                mtp_tiers,
-                Some(catalog.a8_block),
-                planned_decode_rows,
-                sparks,
-            ) {
+        let manifest_path = decode_manifest(ctx.options.layout.as_ref());
+        let decision = match catalog.resolve_decode(
+            &cfg, ctx.input, requested_decode, manifest_path.filter(|path| path.is_file()), ctx.rtx_gpus, sparks,
+            planned_decode_rows, planned_mtp,
+        ) {
+            Ok(decision) => decision,
+            Err(err) => {
                 return Ok(Some(ExecutablePlan {
                     runtime: RuntimeStatus::Planned,
                     accounting,
@@ -1260,7 +1255,8 @@ impl Family for NemoChonk {
                     deployment: base_deployment(catalog.has_mtp),
                 }));
             }
-        }
+        };
+        let effective_decode = decision.decode;
 
         let Some(layout_opts) = ctx.options.layout.as_ref().filter(|l| !l.inventory) else {
             return Ok(Some(ExecutablePlan {
@@ -1327,13 +1323,6 @@ impl Family for NemoChonk {
             });
         }
 
-        let manifest_path = layout_opts
-            .workspace_manifest
-            .as_deref()
-            .or_else(|| {
-                let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
-                path.is_file().then_some(path)
-            });
         let bank_check = match manifest_path {
             Some(path) => fitq2::verify_fitq2_program_bank(
                 &cfg,
@@ -1395,10 +1384,7 @@ impl Family for NemoChonk {
             )),
             speculator: Some(if outcome.mtp { "mtp" } else { "off" }),
             encoder: outcome.encoder,
-            exl3_decode: effective_decode.int8().then_some(cuteafd_loader_placement::plan::fitq_decode::Decision {
-                decode: effective_decode,
-                why_exact: None,
-            }),
+            exl3_decode: Some(decision),
         };
 
         if hints.is_empty() {

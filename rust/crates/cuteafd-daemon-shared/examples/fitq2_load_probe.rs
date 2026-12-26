@@ -15,7 +15,7 @@ use cuteafd_loader_placement::{
     },
     plan::checkpoint::{CheckpointView, CoreView},
 };
-use std::{collections::{BTreeMap, BTreeSet}, fs::File, os::fd::AsRawFd, path::PathBuf, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, BTreeSet}, fs::File, ops::Range, os::fd::AsRawFd, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 const WINDOW: usize = 8 << 20;
 
@@ -42,20 +42,46 @@ impl ProbeSink {
 
 impl Fitq2ArenaSink for ProbeSink {
     fn write_view(&mut self, view: &str, offset: usize, bytes: &[u8]) -> Result<()> { self.take(view, offset, bytes); Ok(()) }
-    fn zero_view(&mut self, view: &str, offset: usize, len: usize) -> Result<()> { self.take(view, offset, &vec![0; len]); Ok(()) }
+    fn zero_view(&mut self, view: &str, offset: usize, len: usize) -> Result<()> {
+        const ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+        for at in (0..len).step_by(ZEROS.len()) { self.take(view, offset + at, &ZEROS[..(len - at).min(ZEROS.len())]); }
+        Ok(())
+    }
 }
 
-/// Resident and total pages of what `jobs` read from the shards, each page once. It says nothing about the page cache of
-/// the host that serves a network mount.
-fn cached(snapshot: &std::path::Path, jobs: &[StagingJob<'_>]) -> Result<(usize, usize)> {
+fn page_size() -> Result<usize> {
     // SAFETY: no preconditions.
-    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
-    let mut read = BTreeMap::<&str, BTreeSet<usize>>::new();
+    Ok(usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?)
+}
+
+/// The pages of every shard that `jobs` read, as sorted ranges that neither overlap nor touch.
+fn pages<'a>(jobs: &[StagingJob<'a>], page: usize) -> BTreeMap<&'a str, Vec<Range<usize>>> {
+    let mut read = BTreeMap::<&str, Vec<Range<usize>>>::new();
     for extent in jobs.iter().flat_map(|job| &job.extents) {
-        read.entry(extent.shard).or_default().extend(extent.file.start as usize / page..(extent.file.end as usize).div_ceil(page));
+        read.entry(extent.shard).or_default().push(extent.file.start as usize / page..(extent.file.end as usize).div_ceil(page));
     }
-    let (mut resident, mut total) = (0, 0);
-    for (shard, read) in read {
+    for ranges in read.values_mut() {
+        ranges.sort_unstable_by_key(|r| r.start);
+        ranges.dedup_by(|next, last| {
+            let joined = next.start <= last.end;
+            if joined { last.end = last.end.max(next.end); }
+            joined
+        });
+    }
+    read
+}
+
+/// Pages of the shards in this host's page cache. It says nothing about the cache of the host that serves a network mount.
+struct Cached {
+    /// Of the pages that are read.
+    wanted: usize,
+    /// Of the other pages of the same shards. What a load adds here was read ahead for nothing.
+    other: usize,
+}
+
+fn cached(snapshot: &Path, read: &BTreeMap<&str, Vec<Range<usize>>>, page: usize) -> Result<Cached> {
+    let mut cached = Cached { wanted: 0, other: 0 };
+    for (shard, ranges) in read {
         let file = File::open(snapshot.join(shard))?;
         let len = file.metadata()?.len() as usize;
         let mut pages = vec![0u8; len.div_ceil(page)];
@@ -67,10 +93,12 @@ fn cached(snapshot: &std::path::Path, jobs: &[StagingJob<'_>]) -> Result<(usize,
             libc::munmap(map, len);
             ensure!(status == 0, "mincore {shard}");
         }
-        total += read.len();
-        resident += read.into_iter().filter(|&at| pages[at] & 1 == 1).count();
+        let resident = |pages: &[u8]| pages.iter().filter(|&&p| p & 1 == 1).count();
+        let wanted = ranges.iter().map(|r| resident(&pages[r.clone()])).sum::<usize>();
+        cached.wanted += wanted;
+        cached.other += resident(&pages) - wanted;
     }
-    Ok((resident, total))
+    Ok(cached)
 }
 
 fn main() -> Result<()> {
@@ -119,8 +147,12 @@ fn main() -> Result<()> {
     jobs.extend(staging_jobs(dense_units(&dense)?));
     jobs.extend(staging_jobs(exact_units(&exact)?));
     let largest = jobs.iter().map(StagingJob::bytes).max().unwrap_or(0);
-    let (resident, total) = cached(&snapshot, &jobs)?;
+    let extents = jobs.iter().map(|job| job.extents.len()).sum::<usize>();
+    let page = page_size()?;
+    let read = pages(&jobs, page);
     drop(jobs);
+    let total = read.values().flatten().map(Range::len).sum::<usize>();
+    let before = cached(&snapshot, &read, page)?;
     let mut sink = ProbeSink { window: vec![0; WINDOW], bytes: 0, writes: 0, copying: Duration::ZERO, digest };
     let mut stager = Fitq2Stager::new(&snapshot);
     let started = Instant::now();
@@ -130,10 +162,12 @@ fn main() -> Result<()> {
     if !exact.is_empty() { peak = peak.max(stager.exact_tensors(&exact, &mut sink)?.peak_transient_bytes); }
     let seconds = started.elapsed().as_secs_f64();
     let times = stager.times();
+    let after = cached(&snapshot, &read, page)?;
     println!("{}", serde_json::json!({
         "layers": routed.len(), "dense": dense.len(), "dense_not_loaded": skipped, "exact": exact.len(), "world": world, "rank": rank,
-        "cached_before": format!("{resident}/{total} pages"), "staged_bytes": sink.bytes, "writes": sink.writes,
-        "read_bytes": times.read_bytes, "seconds": seconds,
+        "cached_before": format!("{}/{total} pages", before.wanted), "staged_bytes": sink.bytes, "writes": sink.writes,
+        "read_bytes": times.read_bytes, "read_extents": extents, "seconds": seconds,
+        "read_ahead_bytes": after.other.saturating_sub(before.other) * page,
         "gb_per_s": sink.bytes as f64 / seconds / 1e9, "lane_read_seconds": times.reading.as_secs_f64(),
         "lane_convert_seconds": times.converting.as_secs_f64(), "wait_seconds": times.waiting.as_secs_f64(),
         "copy_seconds": sink.copying.as_secs_f64(), "peak_host_bytes": peak, "largest_job_bytes": largest, "digest": sink.digest.map(|d| format!("{d:016x}")),

@@ -19,6 +19,7 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     ops::Range,
+    os::fd::AsRawFd,
     panic::{catch_unwind, AssertUnwindSafe},
     path::PathBuf,
     sync::{atomic::{AtomicBool, Ordering}, mpsc, Mutex},
@@ -154,7 +155,13 @@ fn claim(queue: &Mutex<(mpsc::Receiver<Vec<u8>>, usize)>, stop: &AtomicBool, cou
 fn read(snapshot: &std::path::Path, reader: &ExpertReader, job: &StagingJob<'_>, source: &mut [u8]) -> Result<()> {
     let files = job.extents.iter().map(|e| {
         let path = snapshot.join(e.shard);
-        reader.open(&path).with_context(|| format!("opening FITQ 2.0 shard {}", path.display()))
+        let file = reader.open(&path).with_context(|| format!("opening FITQ 2.0 shard {}", path.display()))?;
+        // The lanes read ahead themselves. The kernel's readahead also fetches holes between the reads: in a replay of
+        // 12.07 GB of them (GLM-5.4 K3, mounted) a Spark received 13.5 to 13.7 GB, and 12.3 GB with this hint. Only a
+        // hint, so a failure is ignored.
+        // SAFETY: the descriptor is open, and only this stager's planned reads use it.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        Ok(file)
     }).collect::<Result<Vec<_>>>()?;
     let mut rest = source;
     let mut extents = Vec::with_capacity(files.len());

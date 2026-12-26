@@ -224,6 +224,10 @@ impl ScaleRepeat {
 /// One GPU transform of a step's staged bytes (byte offsets are into the staging).
 #[derive(Clone)]
 pub enum Job {
+    /// Stock Ling FITQ vision. Each window receives scales, input signs and
+    /// the corresponding input-major bands. No output rotation on the tower.
+    FitqVision { decoder: std::sync::Arc<cuteafd_loader_io::formats::fitq2::RotatedRows>,
+        rows: Range<usize>, sign_bytes: usize, dst: CuteafdDeviceBuffer },
     /// Initialize only this admitted destination slice; no source/staging owner.
     Zero { dst: CuteafdDeviceBuffer },
     /// Staged bytes `at..at + bytes` copied unchanged to `dst`.
@@ -517,6 +521,21 @@ impl Operand {
 }
 
 impl Step {
+    /// A vision window is one job, staged as row scales, signs, and input-major tiles.
+    pub(crate) fn decode_vision(&self, staged: &[u8]) -> Result<Vec<u8>> {
+        let [Job::FitqVision { decoder, rows, sign_bytes, dst }] = &self.jobs[..] else {
+            anyhow::bail!("expected one vision push job")
+        };
+        ensure!(dst.device_id == self.device && self.rects.len() == 3 && self.bytes() <= staged.len(),
+            "invalid vision push window");
+        let scale_bytes = rows.len().checked_mul(4).context("vision scale extent overflow")?;
+        let (scales, rest) = staged[..self.bytes()].split_at_checked(scale_bytes).context("vision scales")?;
+        let (signs, tiles) = rest.split_at_checked(*sign_bytes).context("vision signs")?;
+        let mut bf16 = vec![0u8; dst.bytes];
+        decoder.decode(&self.rects[2].name, rows.clone(), scales, [signs, &[]], tiles, &mut bf16)?;
+        Ok(bf16)
+    }
+
     pub fn bytes(&self) -> usize { self.rects.iter().map(Rect::bytes).sum() }
 
     pub fn mount_load(&self) -> Result<MountLoad> {
@@ -531,7 +550,7 @@ impl Step {
                 Job::ScaleCodes { .. } => crate::shared::fp8_load_quant::scale_code_table_bytes(1)?,
                 // These transforms own additional non-retained host scratch;
                 // a MountLoad receipt must not silently claim to cover it.
-                Job::ResidualGate { .. } | Job::NarrowI64I32 { .. } =>
+                Job::ResidualGate { .. } | Job::NarrowI64I32 { .. } | Job::FitqVision { .. } =>
                     anyhow::bail!("dense mount receipt does not cover this transform's host scratch"),
                 _ => 0,
             };
@@ -693,6 +712,10 @@ impl Step {
                         }
                     }
                     ensure!(status.bytes() == [0; 4], "checkpoint I64 router ID exceeds I32 range");
+                }
+                Job::FitqVision { dst, .. } => {
+                    let bf16 = self.decode_vision(staged)?;
+                    load_timing::upload(dst.bytes, || library.copy_h2d(dst, &bf16))?;
                 }
                 Job::NarrowF32Bf16 { at, bytes, dst } => {
                     ensure!(at + bytes <= staged.len() && bytes % 4 == 0 && dst.bytes >= bytes / 2,

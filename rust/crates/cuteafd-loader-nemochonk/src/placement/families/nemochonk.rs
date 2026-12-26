@@ -212,8 +212,8 @@ pub fn check_fitq2_prefill(
     Ok(policy)
 }
 
-/// Resolve and validate `EXL3_DECODE` for NemoChonk (`#1115`, `#1148`):
-/// - `auto` (default) and `exact` decode at 16 bits.
+/// Validate explicit decode choices. Automatic parts stay unset (16 bits) until
+/// `Fitq2Catalog::resolve_decode` checks active MTP tiers and installed programs.
 /// - `core:int8` (`core:int8,rtx:exact`) is accepted for native FITQ 2.0 checkpoints on 1 or 2
 ///   RTX GPUs with or without Sparks, paired or slot routed packages, any routed tiers,
 ///   `decode_rows` in `1..=128` (striped in 64-row chunks above 64), and `a8_block_size` compatible
@@ -274,12 +274,9 @@ pub fn check_fitq2_decode(
         let mtp_slot = mtp_tiers.is_some_and(is_slot_tiers);
         anyhow::ensure!(
             !is_slot_package && !routed_slot && !mtp_slot,
-            "NemoChonk FITQ 2.0 {}={request} refused: slot-package INT8 decode is deferred pending \
-             paired 2x RTX whole-step measurements (both trunk and active MTP drafter must use paired \
-             packages); set {}=core:int8 for dense-core-only INT8 decode or {}=exact",
-            fitq_decode::KEY,
-            fitq_decode::KEY,
-            fitq_decode::KEY
+            fitq_decode::NoInt8(
+                "NemoChonk has no slot-package INT8 decode for the trunk or active MTP drafter".into()
+            )
         );
         if let RoutedBackend::Exl3 { tiers, .. } = routed {
             decode.check_tiers(tiers)?;
@@ -458,7 +455,7 @@ pub struct Settings {
     pub mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
     /// `EXL3_PREFILL` request (`auto`, `int8`, `exact`); `auto` picks Spark A16 for NemoChonk.
     pub fitq_prefill: fitq_prefill::Request,
-    /// `EXL3_DECODE` selection (`exact` default; opt-in `core:int8`, `rtx:int8`, or `int8` on native FITQ 2.0).
+    /// `EXL3_DECODE` selection (resolved before sizing RTX and Spark workspaces).
     pub fitq_decode: fitq_decode::Decode,
     /// Optional per-GPU exact dense trellis body scratch overrides (`nemochonk.r{g}.trellis.scratch`).
     pub trellis_scratch: Option<Vec<u64>>,

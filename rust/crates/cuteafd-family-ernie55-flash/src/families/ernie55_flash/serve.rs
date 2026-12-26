@@ -177,7 +177,7 @@ fn device_budgets(args: &ServeArgs, precision: Option<Precision>) -> Result<(Vec
     Ok((budgets, target))
 }
 
-pub async fn run(args: ServeArgs) -> Result<()> {
+pub async fn run(args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     use cuteafd_api::openai::{ModelEncoding, ModelProfile, NativeRequest, chat::ernie55_flash::ErnieEncoding};
     let formats = args.validate()?;
     let view = args.attention.selected_view.clone().map(Ok).unwrap_or_else(|| args.attention.select(&args.snapshot))?;
@@ -279,7 +279,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     let hub = console::hub(args.console.console_text, || Ok(console_layout));
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats,
         std::time::Duration::from_secs(25), hub.clone(), api.serve(profile, &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);

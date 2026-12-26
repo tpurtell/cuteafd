@@ -231,7 +231,7 @@ pub(super) fn startup_options<'a, const RANKS: usize>(args: &'a ServeArgs,
     })
 }
 
-pub async fn run(mut args: ServeArgs) -> Result<()> {
+pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     args.draft_length.report_inactive(args.draft.is_some());
     cuteafd_core::concurrency::validate("kimi_k3", args.max_sequences as u64)?;
     args.prefix.resolve_entries(args.max_sequences as usize);
@@ -342,7 +342,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         "kimi_k3", profile.id.clone(), snapshot.clone())));
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, std::time::Duration::from_secs(25),
         hub.clone(), api.serve(profile, &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);

@@ -72,7 +72,7 @@ family_kv_caches() {
     inkling2_mini) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     mimo_v2) printf '%s\n' 'GQA_KV_CACHE i8 bf16 fp8 i8:i4 i4 i4m i8:i4m i8:i4mr' 'SWA_KV_CACHE i8 bf16 fp8' 'DRAFT_KV_CACHE i8 bf16 fp8' ;;
     # BMS pages (i4m, i4m:i8) wait for their first hardware run with the engine (#506).
-    ling3) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
+    ling3|ling33) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
     lfm3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE fp8 bf16 i8' ;;
     nemochonk) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE bf16 fp8' ;;
   esac
@@ -145,6 +145,7 @@ _family_allowed_keys() {
   registry_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   printf '%s\n' CORE_VIEW FP8_PREFILL ATTENTION_PRECISION GRAPH_PREWARM GRAPH_DONOR_ALWAYS GRAPH_DONOR_COLD_LAG
   family_kv_caches "$1" "$checkpoint_family" | cut -d' ' -f1
+  [[ -z "$(family_prefix_points "$1")" ]] || echo PREFIX_POINT_BOUNDARIES
   cat <<'EOF'
 VISION
 AUDIO
@@ -247,7 +248,6 @@ SPECULATOR_MODEL_ID
 SPECULATOR_MODEL_REVISION
 PROBE_DUMP_ROOT
 PREFIX_CACHE_MARK_MIB
-PREFIX_POINT_BOUNDARIES
 SPECULATION_TRACE
 PROFILE
 PROFILE_DIR
@@ -308,7 +308,7 @@ EOF
   # Kimi K3, Step-5 and Muse Spark (WIP slots only): the shared serve contract
   # and Spark workers, no media or family modes yet; Step-5 takes an opt-in
   # MTP depth, Muse a DFlash2 drafter and its partial-reply format.
-  if [[ "$1" == kimi_k3 || "$1" == step5 || "$1" == muse_spark || "$1" == minimax_m3 || "$1" == inkling2 || "$1" == inkling2_mini || "$1" == hy4_flash || "$1" == hy4 || "$1" == ernie55_flash || "$1" == ergo || "$1" == ling3 || "$1" == nemochonk || "$1" == glm54 ]]; then
+  if [[ "$1" == kimi_k3 || "$1" == step5 || "$1" == muse_spark || "$1" == minimax_m3 || "$1" == inkling2 || "$1" == inkling2_mini || "$1" == hy4_flash || "$1" == hy4 || "$1" == ernie55_flash || "$1" == ergo || "$1" == ling3 || "$1" == ling33 || "$1" == nemochonk || "$1" == glm54 ]]; then
     cat <<'EOF'
 ATTENTION_PLACEMENT
 SPARK_EXPERT_DOCKER_INFERENCE
@@ -356,13 +356,14 @@ EOF
     [[ "$1" != inkling2 && "$1" != inkling2_mini && "$1" != step5 && "$1" != kimi_k3 && "$1" != minimax_m3 && "$1" != hy4_flash && "$1" != hy4 && "$1" != nemochonk ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES
     [[ "$1" != inkling2 ]] || printf '%s\n' SPECULATION_TRACE DRAFT_POLICY SPECULATOR_FP8 RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
     [[ "$1" != inkling2_mini ]] || printf '%s\n' SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE DRAFT_POLICY PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
-    [[ "$1" != hy4_flash ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE PREFIX_POINT_BOUNDARIES TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH ENGRAM_PLACEMENT ENGRAM_WARM ENGRAM_MODEL_ID ENGRAM_MODEL_REVISION
+    [[ "$1" != hy4_flash ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH ENGRAM_PLACEMENT ENGRAM_WARM ENGRAM_MODEL_ID ENGRAM_MODEL_REVISION
     [[ "$1" != hy4 ]] || printf '%s\n' TP2_DFLASH SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE L2_PREFETCH
     [[ "$1" != ernie55_flash ]] || printf '%s\n' TP2_DFLASH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GRAPH_TRACE SPECULATION_TRACE
     [[ "$1" != ergo ]] || printf '%s\n' ERGO_EXPERT_ACTIVATIONS ERGO_EXPERT_INPUT ERGO_SPARK_EXL3 SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATOR_FP8 RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATION_TRACE
+    [[ "$1" != ling33 ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE VISION_REPLICAS MEDIA_CACHE_BYTES
     [[ "$1" != ling3 ]] || printf '%s\n' SPECULATOR_DEPTH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE
     [[ "$1" != nemochonk ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE SPECULATOR_DEPTH RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_PARTIAL GPU_GRAPH_RESERVE GPU_GRAPH_RESERVE_EXTRA GPU_GRAPH_RESERVE_EXTRA_CAP GRAPH_TRACE SPECULATION_TRACE
-    [[ "$1" != glm54 ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATOR_FP8 DRAFT_CONTEXT_SLOTS DRAFT_SEQUENCES SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB PREFIX_POINT_BOUNDARIES VISION_REPLICAS MEDIA_CACHE_BYTES
+    [[ "$1" != glm54 ]] || printf '%s\n' EXL3_PREFILL EXL3_DECODE SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATOR_FP8 DRAFT_CONTEXT_SLOTS DRAFT_SEQUENCES SPECULATION_TRACE RTX_EXPERT_LAYERS PREFILL_ROWS PREFILL_WAVES PREFILL_SPAN_ROWS PREFILL_PACKING PREFIX_CACHE_MARK_MIB VISION_REPLICAS MEDIA_CACHE_BYTES
     _spark_slot_keys HOST LANE_A
     return
   fi
@@ -443,7 +444,6 @@ EXPERT_USAGE
 HTTP_QUEUE_DEPTH
 HTTP_QUEUE_WAIT_MS
 MEDIA_CACHE_BYTES
-PREFIX_POINT_BOUNDARIES
 PREFILL_PACKING
 PREFILL_ROWS
 PREFILL_WAVES
@@ -474,7 +474,6 @@ SPECULATOR_MODEL_ID
 SPECULATOR_MODEL_REVISION
 MEDIA_CACHE_BYTES
 PREFIX_CACHE_MARK_MIB
-PREFIX_POINT_BOUNDARIES
 GLM5_FLASH_KDA_FP8
 GLM5_FLASH_KDA_SPLIT
 GLM5_FLASH_INDEX_CACHE
@@ -517,7 +516,6 @@ MIMO_PREFILL_CHUNK_S
 PREFILL_ROWS
 PREFILL_WAVES
 PREFIX_CACHE_MARK_MIB
-PREFIX_POINT_BOUNDARIES
 PREFIX_PARTIAL
 RTX_EXPERT_PEER
 L2_PREFETCH
@@ -534,7 +532,6 @@ GPU_GRAPH_RESERVE_EXTRA
 GPU_GRAPH_RESERVE_EXTRA_CAP
 SPARK_GRAPH_RESERVE
 GRAPH_TRACE
-PREFIX_POINT_BOUNDARIES
 PREFILL_PACKING
 QWEN_FP8_DECODE
 QWEN_FP8_HEAD
@@ -572,11 +569,27 @@ EOF
       ;;
   esac
 }
+# PREFIX_POINT_BOUNDARIES when it is unset, for the families that accept it.
+#   N: a snapshot in front of each of the last N messages, plus the one in front of the first user message
+#   auto: only the one in front of the first user message; these servers do that by themselves
+#   0: neither; for families where that snapshot has not run on hardware yet
+family_prefix_points() {
+  case "$1" in
+    # Qwen templates can remove old thinking; retain the exact frontier before
+    # the generation message, not an approximate reconstruction of that state.
+    qwen3_5|qwen4) echo 1 ;;
+    # A GLM-5.4 request goes on only where a snapshot was taken. The one in front of the last question is the end of a
+    # shared system prompt, which the next question then doesn't compute again.
+    glm54) echo 2 ;;
+    hy4_flash|glm5_flash|mimo_v2|glm5) echo auto ;;
+    kimi_k3|qwen4_moe|muse_spark|muse_glimmer|nemochonk|step5|inkling2|inkling2_mini|ernie55_flash|minimax_m3|lfm3|hy4|deepseek_v4|ergo) echo 0 ;;
+  esac
+}
 # Each shared-executor port opts in here after its serve CLI accepts the shape.
 family_prefill_mode() {
   case "$1" in
     step5|kimi_k3|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|qwen4|qwen4_moe|deepseek_v4|deepseek_v41|lfm3|muse_glimmer|ling3|nemochonk) echo units ;;
-    glm5|glm5_flash|glm54|mimo_v2|ernie55_flash|ergo) echo units-span ;;
+    glm5|glm5_flash|glm54|ling33|mimo_v2|ernie55_flash|ergo) echo units-span ;;
     *) echo legacy ;;
   esac
 }
@@ -645,9 +658,11 @@ release_prefill_shape() {
 }
 # WIP bypasses artifact readiness, never the planner's deployment guards.
 release_validate_deployment() {
-  local plan="$1" family="$2"
+  local plan="$1" family="$2" card_summary=""
   if ! jq -e --arg family "$family" --arg wip "$wip_slot" \
     '.version == 1 and .family == $family and .launch.family == $family and .spark_admission == "coordinator_authoritative" and (.executable == true or ($wip != "" and .wip_launchable == true))' <<<"$plan" >/dev/null; then
+    card_summary="$(jq -r '.report.card_memory_sample // empty' <<<"$plan" 2>/dev/null || true)"
+    [[ -z "$card_summary" ]] || echo "card memory: $card_summary" >&2
     jq -r '.report.hints[]?' <<<"$plan" >&2 || true
     release_die "invalid deployment specification"
   fi

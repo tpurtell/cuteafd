@@ -35,20 +35,19 @@ checkpoint contains the weights. Keep `PREFIX_PARTIAL=off` for exact GDP
 frontiers. Regular SM120 coordinator builds export NemoChonk's dense-core and
 paired routed INT8 decode programs by default (`nemochonk`, `nemochonk_nano`,
 and `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At runtime, native
-FITQ 2.0 checkpoints default to 16-bit decode (`EXL3_DECODE=auto`) and accept
-explicit INT8 decode:
-- `EXL3_DECODE=core:int8` (`#1148`): stacked 4-matrix GDP `(wq, wk, wv, wo_gate)`
-  + single-matrix dense-core INT8 decode (with DSA `wq -> wk -> wv` shared input-rotation
-  reuse) on 1 or 2 RTX cards with or without Sparks, paired or slot routed packages,
-  and `DECODE_ROWS <= 128` (striped in 64-row chunks above 64).
-- `EXL3_DECODE=rtx:int8` (`#1115`): paired routed experts on 1 or 2 RTX cards (with or without Sparks,
-  `DECODE_ROWS <= 128`, no `fq5` tiers; trunk and paired native FITQ 2.0 MTP;
-  slot-package routed INT8 decode waits on paired 2× RTX whole-step measurements).
-- `EXL3_DECODE=int8`: stacked dense-core INT8 + paired routed INT8 (with or without Sparks, paired
-  trunk + active MTP, `DECODE_ROWS <= 128`, no `fq5` tiers).
+FITQ 2.0 checkpoints use `EXL3_DECODE=auto` to select INT8 for the dense core and paired
+experts on RTX and Sparks. The planner checks both parts separately and explains any
+fallback to 16 bits. Use `EXL3_DECODE=exact` to run both parts at 16 bits.
 
-The experts always prefill at 16 bits, and beside INT8 decode (`rtx:int8` or `int8`) that includes a prompt's short last
-step, unless `PREFILL_ROWS` is 64: then the Sparks prefill in INT8, and so do the cards if `DECODE_ROWS` is at most 64.
+- `core:int8` selects only the dense core, including the four stacked GDP projections
+  and DSA input reuse, on one or two RTX cards with or without Sparks.
+- `rtx:int8` selects only the routed experts on RTX and Sparks. The trunk and active
+  FITQ 2.0 MTP drafter must both use paired packages without `fq5` or `fq5p5` codes.
+- `int8` requires both parts. All three INT8 selections support up to 128 decode rows
+  in stripes of at most 64.
+
+The experts prefill at 16 bits by default. With routed INT8 decode and `PREFILL_ROWS=64`,
+the Sparks prefill in INT8, as do RTX cards when `DECODE_ROWS` is at most 64.
 
 See [launch options](../options.md#nemochonk-nano) and
 [FITQ INT8 decode](../options.md#fitq-int8-decode).

@@ -5,6 +5,7 @@ use crate::plan::families::glm5_flash::fitq2::{
     DenseRank, EMBEDDING, routed_layers, routed_programs,
 };
 use anyhow::{Context, Result, ensure};
+use cuteafd_loader_io::formats::fitq2::Kind;
 use cuteafd_loader_placement::{
     formats::fitq2::{
         ExpertTileOrder, fitq2_layer_codes, plan_routed_staging_abi, rank_arena_layout, routed_slices,
@@ -555,6 +556,22 @@ fn admit_target<'a>(
         process.alternate_resident = Some(profile.resident());
         process.alternate_target_arenas = profile.layouts();
         profiles.push(profile);
+    }
+    if view
+        .fitq2()
+        .and_then(|m| m.records.get(EMBEDDING))
+        .is_some_and(|r| r.kind == Kind::Int8Row)
+    {
+        // Load staging covers the temporary decoder. After mounting, the host
+        // row reader retains one FP32 scale per row, independent of the table's rank.
+        process.allocations.push(p::Allocation::buffer(
+            "glmf.fitq2.embedding.scales",
+            p::Location::HOST,
+            (cfg.vocab_size * size_of::<f32>()) as u64,
+            p::Lifetime::TARGET,
+            Category::Embedding,
+            "FITQ host embedding scales",
+        ));
     }
     let mut admitted = prepare_targets(&input, sms, true, process, Some(&profiles))?.admit()?;
     if workspace.policy.decode == Policy::Int8 {
@@ -1209,21 +1226,26 @@ mod tests {
         Ok(())
     }
 
-    /// The solver sees an `int8row` embedding at its BF16 size, on either card.
+    /// The BF16 table stays on one card. Only `int8row` retains scales for host gathers.
     #[test]
     fn glmf_fitq2_int8row_embedding_is_admitted_as_bf16() -> Result<()> {
         use crate::plan::families::glm5_flash::fitq2::store_embedding;
+        use cuteafd_loader_io::formats::fitq2::Bf16Rows;
         const VOCAB: usize = 8192;
         let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
         for (dir, int8row) in dirs.iter().zip([false, true]) {
             generate_with_geometry(dir.path(), 512, VOCAB)?;
             store_embedding(dir.path(), int8row);
         }
+        let open = |dir: &tempfile::TempDir| PlanInput::open_with_families(dir.path(), crate::FAMILIES);
+        let sources = [open(&dirs[0])?, open(&dirs[1])?];
+        let [exact, quantized] = sources.each_ref().map(|source| source.checkpoint().view.as_ref().unwrap());
+        let reader = Bf16Rows::open(quantized.snapshot(), quantized.fitq2().unwrap(), EMBEDDING)?;
+        let retained = reader.retained_scale_bytes() as u64;
+        assert_eq!(retained, VOCAB as u64 * 4);
         let mut homes = std::collections::BTreeSet::new();
         for (ranks, loaded) in [(1, 0), (2, 0), (2, 1)] {
-            let admit = |dir: &std::path::Path| -> Result<_> {
-                let source = PlanInput::open_with_families(dir, crate::FAMILIES)?;
-                let view = source.checkpoint().view.as_ref().unwrap();
+            let admit = |view: &CheckpointView| -> Result<_> {
                 let cfg = GlmNextConfig::from_hf(&view.config()?)?;
                 let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
                 if ranks == 2 {
@@ -1248,7 +1270,7 @@ mod tests {
                 let decoded = plans.iter().map(|plan| plan.decoded().len()).collect::<Vec<_>>();
                 Ok((admitted, decoded))
             };
-            let [(bf16, none), (int8, decoded)] = [admit(dirs[0].path())?, admit(dirs[1].path())?];
+            let [(bf16, none), (int8, decoded)] = [admit(exact)?, admit(quantized)?];
             let home = usize::from(embedding_home(&int8.placement));
             homes.insert((ranks, home));
             assert!(none.iter().all(|&n| n == 0));
@@ -1260,9 +1282,21 @@ mod tests {
                     .map(|a| (a.id.clone(), a.bytes, format!("{:?}", a.location))).collect::<Vec<_>>()
             };
             assert_eq!(on_cards(&bf16), on_cards(&int8));
-            let table = int8.solved.facts.allocations.iter().filter(|a| a.category == Category::Embedding)
-                .map(|a| a.bytes).collect::<Vec<_>>();
-            assert_eq!(table, [VOCAB as u64 * 512]);
+            for (admitted, int8row) in [(&bf16, false), (&int8, true)] {
+                let (table, scales): (Vec<_>, Vec<_>) = admitted.solved.facts.allocations.iter()
+                    .filter(|a| a.category == Category::Embedding)
+                    .partition(|a| a.view.is_some());
+                assert_eq!(table.len(), 1);
+                assert_eq!(table[0].location, p::Location::coordinator(home as u8));
+                assert_eq!(table[0].bytes, VOCAB as u64 * 512);
+                assert_eq!(scales.len(), usize::from(int8row));
+                if let Some(owner) = scales.first() {
+                    assert_eq!(owner.id, "glmf.fitq2.embedding.scales");
+                    assert_eq!(owner.location, p::Location::HOST);
+                    assert_eq!(owner.lifetime, p::Lifetime::TARGET);
+                    assert_eq!(owner.bytes, retained);
+                }
+            }
         }
         assert_eq!(homes.into_iter().collect::<Vec<_>>(), [(1, 0), (2, 0), (2, 1)]);
         Ok(())

@@ -1614,3 +1614,31 @@ fn installed_ling3_vision_charges_only_the_selected_rank_and_refuses_one_byte_sh
         assert_eq!(scratch.location, expected);
     }
 }
+
+#[test]
+fn ling3_automatic_pool_with_sampled_card_memory_does_not_double_count() {
+    use cuteafd_loader_plan::plan::card_memory::CardMemorySamples;
+    const OCCUPIED: u64 = 680_787_968;
+    for (gpus, sparks) in [(1usize, 2usize), (2, 2)] {
+        let dir = tiny_snapshot(true);
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+        let mut opts = cluster(gpus, sparks);
+        let layout = opts.layout.as_mut().unwrap();
+        layout.pool_tokens = None;
+        let totals = layout.rtx_bytes.clone();
+        let log: String = (0..gpus).map(|d| format!(
+            "runtime inventory device={d} family=\"ling3\" total_bytes={} free_bytes={} context_bytes={OCCUPIED} sms=188 phase=PreWeight\n",
+            totals[d], totals[d] - OCCUPIED
+        )).collect();
+        layout.card_memory_samples = Some(CardMemorySamples::parse_log("ling3.log", &log).unwrap());
+        let report = input.plan(&opts).unwrap();
+        assert!(report.fits && report.placement_supported, "ling3 {gpus}+{sparks}: {:?}", report.hints);
+        let mem = report.memory_layout.as_ref().expect("memory_layout");
+        assert!(mem.pool_tokens > 0);
+        for dev in mem.devices.iter().filter(|d| d.capacity_bytes > 0) {
+            assert!(dev.used_bytes() <= dev.capacity_bytes,
+                "ling3 {gpus}+{sparks} {}: used {} > cap {}", dev.name(), dev.used_bytes(), dev.capacity_bytes);
+            assert!(dev.items.iter().all(|i| i.group != "pre-weight card occupancy"));
+        }
+    }
+}

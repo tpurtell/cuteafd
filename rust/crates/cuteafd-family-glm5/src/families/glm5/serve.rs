@@ -155,7 +155,7 @@ pub(super) fn resolve_decode_rows(
     Ok(verify_rows)
 }
 
-pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
+pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     args.draft_length.report_inactive(args.engine.dspark || args.engine.draft.is_some());
     let view = args.engine.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.engine.attention.select(&args.engine.snapshot))?;
@@ -222,7 +222,7 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     cuteafd_bench::context::phase("engine loaded");
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, Duration::from_millis(args.http_queue_wait_ms),
         hub.clone(), api.serve(profile.clone(), &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     // The ready ledger (placement gate): one report at readiness, before any request captures
     // lazy graphs or loads more code.
@@ -702,7 +702,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
     // Mistral Large 4 runs here too, with a chat template of its own.
     let user = (!MistralEncoding::recognizes(&opened.snapshot)?).then_some(crate::shared::prefix::GLM_USER);
     let starts = crate::shared::prefix::MessageStarts::load(&opened.snapshot,
-        &crate::shared::serve::GLM_MESSAGE_STARTS, user)?;
+        &crate::shared::serve::GLM_MESSAGE_STARTS, user, true)?;
     let mut grammars = crate::shared::constraints::Compiler::with_vocab(
         &opened.library, opened.snapshot.join("tokenizer.json"), engine.cfg.vocab_size, engine.cfg.eos_tokens.clone());
     let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(&opened.snapshot)?;
@@ -972,7 +972,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
                     host = source.host, partial = source.partial, "prefix cache hit");
             }
             // A cold probe keeps the same chunk plan (identical numerics); it only skips the captures.
-            let plan = prefix.plan(&starts, &tokens, resume, engine.prefill_capacity(),
+            let plan = prefix.plan(&starts, &tokens, resume, |_| engine.prefill_capacity(),
                 cache.enabled().then(|| family.capture_reach()), keys.spans());
             // A whole-prompt hit brings its first token's logits: nothing to prefill.
             let logits = admitted.after.and_then(|after| after.logits).map(|logits| logits.to_vec());

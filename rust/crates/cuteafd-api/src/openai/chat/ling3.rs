@@ -1,4 +1,4 @@
-//! Ling-3.2-flash chat protocol from the checkpoint's standalone Jinja template.
+//! Ling-3.2 and Ling-3.3 chat protocol from the checkpoint's standalone Jinja template.
 //! The embedded tokenizer template has a different thinking default; the
 //! official `chat_template.jinja` is authoritative. No loader/serve activation.
 use anyhow::{Context, Result, ensure};

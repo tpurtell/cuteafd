@@ -444,6 +444,7 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
             decode_rows: state.capacity.decode.rows as usize, }
     }
     fn message_starts(&self) -> &[&str] { MESSAGE_STARTS }
+    fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::MINIMAX_USER) }
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary { self.owners.storage.ranks[0].decode.borrow().stream.device.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {

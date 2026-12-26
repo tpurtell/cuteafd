@@ -91,12 +91,13 @@ fn start_view(
     let processor = spec.processor_from_snapshot(snapshot)?;
     let handshake = image_handshake(&spec, &processor, id, config.plan_hash);
     let service = EncoderService::start(spec, library, 0, ledger.total_bytes())?;
-    let server = EncoderServer::start(
+    let server = EncoderServer::start_vision(
         config.listen.parse().context("encoder listen address")?,
         handshake,
-        service,
+        std::sync::Arc::new(service),
         normalization_lut(&processor),
         Duration::from_secs(60),
+        processor.family == cuteafd_loader_io::media::ImageFamily::LingStill,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     tracing::info!(address = %server.address, sm, admitted_bytes = ledger.total_bytes(), "vision encoder ready");

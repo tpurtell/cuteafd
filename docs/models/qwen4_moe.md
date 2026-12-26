@@ -246,10 +246,11 @@ The `k6-compact` core uses `fitq_q4k6`, and `k8-compact` uses `fitq_plain8`.
 FITQ 2.0 uses FP32 row scales. Dense and routed programs declare `fitq_abi = 1`.
 Full release builds include all Qwen4 MoE FITQ 2.0 expert packages in the build registry.
 A WIP build selects the package from the checkpoint named in its config.
-With all experts on RTX, decode defaults to INT8 when the package includes INT8 decode programs.
-Packages with routed `fq5` or `fq5p5` codes lack those programs and use 16-bit decode.
-Spark experts also use 16-bit decode. Set `EXL3_DECODE=exact` to keep 16-bit decode on RTX
-([FITQ INT8 decode](../options.md#fitq-int8-decode)).
+Decode defaults to INT8 when the package includes INT8 decode programs, for the dense core and for the
+experts, on RTX and on Sparks. Experts with `fq5` or `fq5p5` codes have no such programs and decode at
+16 bits beside an INT8 core. With 2 Sparks, INT8 decode measured the same quality as 16 bits and shorter decode
+steps ([numbers](../options.md#fitq-int8-decode)); other Spark counts are unmeasured. Set `EXL3_DECODE=exact` to
+keep 16-bit decode.
 
 Every FITQ code's `suh` holds the input signs alone (+-1): FITQ stores no input-channel scales,
 and the FITQ loaders refuse any other value. INT8 prefill shares the FC1 rotation across the

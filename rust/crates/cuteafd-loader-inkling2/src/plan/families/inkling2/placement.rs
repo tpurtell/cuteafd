@@ -76,8 +76,17 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             return empty(notes);
         }
     };
-    let cards = opts.rtx_bytes.iter().map(|&bytes| cuteafd_loader_placement::placement::CoordinatorCard::planned(bytes, opts.physical_sms))
-        .collect::<Vec<_>>();
+    let sampled = match opts.measured_cards("inkling2") {
+        Ok(sampled) => sampled,
+        Err(error) => { report.refuse_placement(format!("Inkling 2 card memory sample refused: {error}"), "Pass a valid PreWeight Inkling 2 server log."); return empty(notes); }
+    };
+    let cards = match &sampled {
+        Some(sampled) => sampled.iter().map(|c| cuteafd_loader_placement::placement::CoordinatorCard {
+            physical_bytes: c.physical_bytes, logical_bytes: c.logical_bytes,
+        }).collect::<Vec<_>>(),
+        None => opts.rtx_bytes.iter().map(|&bytes| cuteafd_loader_placement::placement::CoordinatorCard::planned(bytes, opts.physical_sms))
+            .collect::<Vec<_>>(),
+    };
     let spark_bytes = opts.spark_capacities(ranks).into_iter().max().unwrap_or(0);
     let sequences = opts.resolved_concurrency("inkling2");
     let catalog = match input.expert_catalog() {
@@ -103,7 +112,13 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             opts.decode_rows as usize, &weights.targets));
     let request = FactsRequest { target_pool_tokens: opts.target_pool_tokens, vision: report.vision, vision_replicas: opts.vision_replicas,
         media_cache_bytes: opts.media_cache_bytes, checkpoint: input.checkpoint(), catalog, cfg, kv_format: opts.inkling_kv, swa_format: opts.inkling_swa_kv, drafter, manifest_path: manifest_path.as_deref(),
-        manifest, coordinator: Coordinator::Planned { cards: cards.clone() }, attention, spark_ranks: ranks,
+        manifest, coordinator: match &sampled {
+            Some(sampled) => Coordinator::Measured {
+                samples: sampled.iter().map(|c| (c.physical_bytes, c.logical_bytes, c.free_bytes)).collect(),
+                loaded_code: sampled.iter().map(|c| c.pending_code()).collect(),
+            },
+            None => Coordinator::Planned { cards: cards.clone() },
+        }, attention, spark_ranks: ranks,
         spark_bytes, prefill: shape, decode_graphs: opts.decode_graphs, decode_graph_buckets, decode_rows: opts.decode_rows, context_tokens: opts.context_tokens, pool_tokens: opts.pool_tokens, sequences,
         host, host_cache_bytes: opts.host_cache_bytes, prefix_entries: opts.prefix_entries("inkling2"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,

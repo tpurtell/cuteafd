@@ -71,10 +71,11 @@ pub struct PrefixArgs {
     pub prefix_point_gap: usize,
     /// Intermediate snapshot points at the last N message boundaries of the rendered prompt
     /// (before the generation prompt, before the last message, ...; unset = none, e.g. 2).
-    /// A family that names its user header also keeps the start of the first user message (the
-    /// end of tools and system prompt, from 1024 tokens on). An explicit 0 turns both off.
-    #[arg(long, env = "CUTEAFD_PREFIX_POINT_BOUNDARIES")]
-    pub prefix_point_boundaries: Option<usize>,
+    /// The start of the first user message (the end of tools and system prompt, from 1024 tokens
+    /// on) is a point too, if the family names its user header: with N or `auto` (that point
+    /// alone), and unset where it is the family's default. 0 turns both off.
+    #[arg(long, env = "CUTEAFD_PREFIX_POINT_BOUNDARIES", value_name = "auto|N", value_parser = parse_boundaries)]
+    pub prefix_point_boundaries: Option<PointBoundaries>,
     /// Most intermediate points per prompt: the shared start, then the deepest (0 = none).
     #[arg(long, env = "CUTEAFD_PREFIX_POINTS_PER_REQUEST", default_value_t = 4)]
     pub prefix_points_per_request: usize,
@@ -110,6 +111,20 @@ impl HostCachePlacementArg {
 pub enum Toggle {
     On,
     Off,
+}
+
+/// `--prefix-point-boundaries`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointBoundaries {
+    /// The start of the first user message alone.
+    Auto,
+    /// That one and the last N message boundaries; 0 is neither.
+    Last(usize),
+}
+
+fn parse_boundaries(text: &str) -> std::result::Result<PointBoundaries, String> {
+    if text == "auto" { return Ok(PointBoundaries::Auto); }
+    text.parse().map(PointBoundaries::Last).map_err(|_| format!("{text:?} is neither auto nor a number"))
 }
 
 /// The device mark arena's knobs for `lanes` decoding sequences ([`PrefixArgs::mark_rule`]).
@@ -149,7 +164,7 @@ impl PrefixArgs {
             host_cache_headroom_bytes: cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR,
             host_cache_min_tokens: cuteafd_core::prefix::DEFAULT_HOST_CACHE_MIN_TOKENS,
             prefix_point_gap: 0,
-            prefix_point_boundaries: Some(0),
+            prefix_point_boundaries: Some(PointBoundaries::Last(0)),
             prefix_points_per_request: 4,
             prefix_partial: Toggle::Off,
             reserve: crate::shared::kv_reserve::ReserveArgs::default(),
@@ -212,25 +227,27 @@ impl PrefixArgs {
     }
 
     pub fn points(&self) -> PointPolicy {
-        PointPolicy { gap: self.prefix_point_gap, boundaries: self.prefix_point_boundaries.unwrap_or(0),
-            per_request: self.prefix_points_per_request }
+        let boundaries = match self.prefix_point_boundaries { Some(PointBoundaries::Last(n)) => n, _ => 0 };
+        PointPolicy { gap: self.prefix_point_gap, boundaries, per_request: self.prefix_points_per_request }
     }
 
-    /// Where the first user message starts, unless `--prefix-point-boundaries 0` asks for the
-    /// prompt-end and turn-end snapshots only.
-    pub fn shared_start(&self, tokens: &[u32], user_header: &[u32]) -> Option<usize> {
-        if self.prefix_point_boundaries == Some(0) { return None; }
-        cuteafd_engine::prefix::first_header(tokens, user_header)
+    /// Where the first user message starts, if `--prefix-point-boundaries` or, unset, the family's
+    /// default asks for a snapshot there.
+    pub fn shared_start(&self, tokens: &[u32], starts: &MessageStarts) -> Option<usize> {
+        let on = self.prefix_point_boundaries.map_or(starts.shared_by_default, |points| points != PointBoundaries::Last(0));
+        if !on { return None; }
+        cuteafd_engine::prefix::first_header(tokens, &starts.user)
     }
 
     /// The prefill chunks of a prompt that goes on at `resume`, and the snapshots to take on the
     /// way. `reach` is the family's `capture_reach`, or `None` with the prefix cache off: then
     /// only the cut at the shared start stays. The other points and their cuts (dense Qwen's in
     /// front of the answer) need the cache, so results can differ.
-    pub fn plan(&self, starts: &MessageStarts, tokens: &[u32], resume: usize, rows: usize, reach: Option<usize>,
-        media: &[cuteafd_core::MediaSpan]) -> PointPlan {
-        let shared = self.shared_start(tokens, &starts.user);
-        let plan = |boundaries: &[usize], reach, policy| plan_shared_points(resume, tokens.len(), rows, boundaries,
+    /// `rows` gives the most rows per chunk for a stretch of that many rows.
+    pub fn plan(&self, starts: &MessageStarts, tokens: &[u32], resume: usize, rows: impl Fn(usize) -> usize,
+        reach: Option<usize>, media: &[cuteafd_core::MediaSpan]) -> PointPlan {
+        let shared = self.shared_start(tokens, starts);
+        let plan = |boundaries: &[usize], reach, policy| plan_shared_points(resume, tokens.len(), &rows, boundaries,
             shared, reach, self.prefix_cache_min_tokens, policy, media);
         match reach {
             Some(reach) => plan(&boundaries(tokens, &starts.any), reach, self.points()),
@@ -383,16 +400,15 @@ pub struct MessageStarts {
     any: Vec<u32>,
     /// How a user message opens ([`header_ids`]); empty for a family that doesn't name it.
     user: Vec<u32>,
+    /// Whether the first user message gets a snapshot without `--prefix-point-boundaries`: only
+    /// for families where it has run on hardware.
+    shared_by_default: bool,
 }
 
 impl MessageStarts {
-    pub fn load(snapshot: &std::path::Path, any: &[&str], user: Option<(&str, &str)>) -> Result<Self> {
+    pub fn load(snapshot: &std::path::Path, any: &[&str], user: Option<(&str, &str)>, shared_by_default: bool) -> Result<Self> {
         Ok(Self { any: marker_ids(snapshot, any)?,
-            user: user.map(|header| header_ids(snapshot, header)).transpose()?.unwrap_or_default() })
-    }
-
-    pub fn user(&self) -> &[u32] {
-        &self.user
+            user: user.map(|header| header_ids(snapshot, header)).transpose()?.unwrap_or_default(), shared_by_default })
     }
 }
 
@@ -401,21 +417,33 @@ pub fn marker_ids(snapshot: &std::path::Path, markers: &[&str]) -> Result<Vec<u3
     Ok(cuteafd_loader_io::cached_tokenizer(snapshot)?.added_token_ids(markers))
 }
 
-/// How the checkpoints' chat templates open a user message: control token, role name (GLM has a
-/// control token per role).
+/// How the checkpoints' chat templates open a user message: control token and role name, in the
+/// order they are written (GLM has a control token per role).
 pub const CHATML_USER: (&str, &str) = ("<|im_start|>", "user");
 pub const HY4_USER: (&str, &str) = ("<｜hy_start:opensource｜>", "user");
+pub const LING_USER: (&str, &str) = ("<role>", "HUMAN</role>");
+/// Without the closing quote, so that a message with a name attribute matches as well.
+pub const KIMI_USER: (&str, &str) = ("<|open|>", "message role=\"user");
+pub const MUSE_USER: (&str, &str) = ("<|start|>", "user");
+pub const MISTRAL_USER: (&str, &str) = ("[INST]", "");
+pub const INKLING_USER: (&str, &str) = ("<|message_user|>", "");
+pub const ERNIE_USER: (&str, &str) = ("<|ernie:im_start|>", "user");
+pub const MINIMAX_USER: (&str, &str) = ("]~b]", "user");
+pub const DEEPSEEK_USER: (&str, &str) = ("<｜User｜>", "");
+pub const ERGO_USER: (&str, &str) = ("User", "<ctrl0>");
 pub const GLM_USER: (&str, &str) = ("<|user|>", "");
 
-/// Token ids that open a message of `role`: the chat template's `control` token and the role's
-/// name, if any. Request text can spell the control token but never encodes to its id, so these ids
-/// only match headers the template wrote.
-pub fn header_ids(snapshot: &std::path::Path, (control, role): (&str, &str)) -> Result<Vec<u32>> {
+/// Token ids that open a message: the chat template's control token and the role's name, if any, in
+/// the order the template writes them. Request text can spell the control token but never encodes to
+/// its id, so these ids only match headers the template wrote. The control token is the first or the
+/// last of them; elsewhere, the tokenizer added something to the header.
+pub fn header_ids(snapshot: &std::path::Path, (first, second): (&str, &str)) -> Result<Vec<u32>> {
     let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot)?;
-    let ids = tokenizer.encode_ids(&format!("{control}{role}"))?;
-    let first = tokenizer.added_token_ids(&[control]);
-    anyhow::ensure!(first.len() == 1 && ids.len() > usize::from(!role.is_empty()) && ids[0] == first[0],
-        "{control:?} is not a control token of this checkpoint");
+    let ids = tokenizer.encode_ids(&format!("{first}{second}"))?;
+    let control = tokenizer.added_token_ids(&[first, second]);
+    anyhow::ensure!(control.len() == 1 && [ids.first(), ids.last()].contains(&control.first())
+        && ids.len() > usize::from(!second.is_empty()),
+        "{first:?} {second:?} is not a control token of this checkpoint and a role name");
     Ok(ids)
 }
 
@@ -467,14 +495,41 @@ mod tests {
         prefix: PrefixArgs,
     }
 
+    #[test]
+    fn a_header_starts_or_ends_with_its_control_token() -> Result<()> {
+        let load = |normalized: bool| -> Result<tempfile::TempDir> {
+            let snapshot = tempfile::tempdir()?;
+            let mut file = serde_json::json!({"version": "1.0",
+                "added_tokens": [{"id": 4, "content": "<c>", "single_word": false, "lstrip": false, "rstrip": false,
+                    "normalized": normalized, "special": true}],
+                "model": {"type": "WordLevel", "vocab": {"unknown": 0, "user": 1, "User": 2, "x": 3}, "unk_token": "unknown"}});
+            if normalized {
+                file["normalizer"] = serde_json::json!({"type": "Replace", "pattern": {"String": "<c>user"}, "content": "x<c>user"});
+            }
+            std::fs::write(snapshot.path().join("tokenizer.json"), file.to_string())?;
+            Ok(snapshot)
+        };
+        let snapshot = load(false)?;
+        let ids = |header| header_ids(snapshot.path(), header);
+        assert_eq!(ids(("<c>", "user"))?, [4, 1]);
+        assert_eq!(ids(("User", "<c>"))?, [2, 4]);
+        assert_eq!(ids(("<c>", ""))?, [4]);
+        for wrong in [("User", "user"), ("User", ""), ("<c>", "<c>"), ("<c", "user")] { assert!(ids(wrong).is_err(), "{wrong:?}"); }
+        // This tokenizer writes an x in front of the header: x, control token, role.
+        let snapshot = load(true)?;
+        assert_eq!(cuteafd_loader_io::cached_tokenizer(snapshot.path())?.encode_ids("<c>user")?, [3, 4, 1]);
+        assert!(header_ids(snapshot.path(), ("<c>", "user")).is_err());
+        Ok(())
+    }
+
     /// With the cache on or off, and wherever a prompt goes on, it is cut at the shared start.
     #[test]
     fn every_plan_cuts_at_the_first_user_message() {
         let mut tokens = vec![1; 9000];
         for (at, message) in [(0, [7, 5]), (3000, [7, 3]), (8000, [7, 5]), (8990, [7, 4])] { tokens[at..at + 2].copy_from_slice(&message); }
-        let starts = |user: &[u32]| MessageStarts { any: vec![7], user: user.to_vec() };
+        let starts = |user: &[u32]| MessageStarts { any: vec![7], user: user.to_vec(), shared_by_default: true };
         let plan = |args: &[&str], user: &[u32], resume, reach| {
-            let plan = Cli::parse_from(["serve"].iter().chain(args)).prefix.plan(&starts(user), &tokens, resume, 4096, reach, &[]);
+            let plan = Cli::parse_from(["serve"].iter().chain(args)).prefix.plan(&starts(user), &tokens, resume, |_| 4096, reach, &[]);
             (plan.chunks, plan.points)
         };
         let two = ["--prefix-point-boundaries", "2"];
@@ -536,14 +591,19 @@ mod tests {
         assert_eq!(Cli::parse_from(["serve", "--host-cache-evict-tokens", "0"]).prefix.host_cache_evict_tokens, 0);
         assert_eq!(cli.prefix.prefix_partial, Toggle::Off);
         assert_eq!(cli.prefix.points(), PointPolicy { gap: 0, boundaries: 0, per_request: 4 });
-        // The shared start needs a named header and no option; an explicit 0 turns it off.
+        // Unset, the shared start is the family's default; the option wins over it both ways.
         let tokens = [7, 5, 1, 7, 3, 2];
-        assert_eq!(cli.prefix.shared_start(&tokens, &[7, 3]), Some(3));
-        assert_eq!(cli.prefix.shared_start(&tokens, &[]), None);
-        for (boundaries, start) in [("0", None), ("1", Some(3))] {
-            let cli = Cli::parse_from(["serve", "--prefix-point-boundaries", boundaries]);
-            assert_eq!(cli.prefix.shared_start(&tokens, &[7, 3]), start);
+        let starts = |user: &[u32], shared_by_default| MessageStarts { any: vec![7], user: user.to_vec(), shared_by_default };
+        for (option, by_default, start, last) in [(None, true, Some(3), 0), (None, false, None, 0), (Some("auto"), true, Some(3), 0),
+            (Some("auto"), false, Some(3), 0), (Some("0"), true, None, 0), (Some("0"), false, None, 0),
+            (Some("1"), true, Some(3), 1), (Some("1"), false, Some(3), 1)] {
+            let args = option.map(|value| ["--prefix-point-boundaries", value]);
+            let prefix = Cli::parse_from(["serve"].into_iter().chain(args.into_iter().flatten())).prefix;
+            assert_eq!(prefix.shared_start(&tokens, &starts(&[7, 3], by_default)), start, "{option:?} {by_default}");
+            assert_eq!(prefix.shared_start(&tokens, &starts(&[], by_default)), None);
+            assert_eq!(prefix.points().boundaries, last);
         }
+        for wrong in ["on", "-1", ""] { assert!(Cli::try_parse_from(["serve", &format!("--prefix-point-boundaries={wrong}")]).is_err()); }
         let cli = Cli::parse_from(["serve", "--prefix-partial", "on", "--prefix-point-gap", "8192",
             "--prefix-point-boundaries", "2"]);
         assert_eq!(cli.prefix.points(), PointPolicy { gap: 8192, boundaries: 2, per_request: 4 });

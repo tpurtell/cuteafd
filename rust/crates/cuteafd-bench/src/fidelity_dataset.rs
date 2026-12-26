@@ -1166,7 +1166,6 @@ const LING3_ROUNDING_POINTS: [&str; 4] = ["kda_conv_round", "kda_qk_round", "mla
 fn ling3_reference_sources(provenance: &Value, manifest: &Value) -> bool {
     let source = &provenance["source_pin"];
     let definition = &provenance["reference_definition"];
-    let forward = &provenance["official_forward"];
     let sha256 = |value: &Value| value.as_str().is_some_and(|s| s.len() == 64 &&
         s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     manifest["root_checkpoint"]["id"] == LING3_ROOT
@@ -1188,7 +1187,39 @@ fn ling3_reference_sources(provenance: &Value, manifest: &Value) -> bool {
         && LING3_SGLANG_FILES.iter().all(|(path, digest)| source["sglang_files"][*path] == *digest)
         && LING3_ROUNDING_POINTS.iter().all(|name| definition["rounding_points"][*name] == "f32")
         && definition["bf16_rounding_points"] == json!([])
-        && definition["tile_geometry"]["linear_rows"] == 128
+        && ling_forward_passes(provenance)
+}
+
+fn ling33_reference_sources(provenance: &Value, manifest: &Value) -> bool {
+    const ROOT: &str = "inclusionAI/Ling-3.3-flash";
+    const REVISION: &str = "dc830a57e4d00d675978946b7a48f33115a6af6c";
+    let source = &provenance["source_pin"];
+    let definition = &provenance["reference_definition"];
+    let upstream = &source["upstream"];
+    manifest["root_checkpoint"]["id"] == ROOT
+        && manifest["root_checkpoint"]["revision"] == REVISION
+        && manifest["vocab"] == 157184
+        && provenance["source_identity_provider"] == "families.ling33.golden"
+        && source["checkpoint"] == ROOT && source["revision"] == REVISION
+        && upstream["config.json"] == provenance["snapshot_identity"]["config_sha256"]
+        && upstream["config.json"] == "07e5ab0eed549ee4bb9187ab0abb7e16e205b9ceb536d321abd2f97995095d11"
+        && upstream["model.safetensors.index.json"] == "5b10da79a7bea529433bccc164672f62c4e92c66900ded3cbcba74ceb140a7ca"
+        && upstream["modeling_bailing_moe_v3_3.py"] == "48b95205f01ce0e95516b6abfc31b387f2d5b99b2d506c8fc0a3f1a4fa10ffa2"
+        && ["numerics_source_sha256", "common_sha256", "shape_invariant_sha256", "kda_math_sha256",
+            "model_sha256", "vision_sha256", "sources_sha256", "golden_sha256", "layer_major_sha256",
+            "ling33_model_sha256", "ling33_golden_sha256"]
+            .iter().all(|key| source[*key].as_str().is_some_and(|s| s.len() == 64
+                && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))))
+        && definition["rounding_points"] == json!({"kda_conv_round": "f32", "kda_qk_round": "f32",
+            "mla_gate_round": "f32", "rope_phase_round": "bf16"})
+        && definition["bf16_rounding_points"] == json!(["rope_phase_round"])
+        && ling_forward_passes(provenance)
+}
+
+fn ling_forward_passes(provenance: &Value) -> bool {
+    let definition = &provenance["reference_definition"];
+    let forward = &provenance["official_forward"];
+    definition["tile_geometry"]["linear_rows"] == 128
         && definition["harness_commit"] == provenance["harness_commit"]
         && forward["passed"] == true
         && forward["limits"] == json!({"top1_min": 0.99, "kl_max": 0.0001, "relative_logit_l2_max": 0.01})
@@ -2185,6 +2216,8 @@ fn qualification_label_with_equivalence(qualification: &Value, manifest: &Value,
             nemochonk_reference_sources(provenance, manifest)
         } else if manifest["family"] == "glm54" {
             glm54_reference_sources(provenance, manifest)
+        } else if manifest["family"] == "ling33" {
+            ling33_reference_sources(provenance, manifest)
         } else if manifest["family"] == "ling3" {
             ling3_reference_sources(provenance, manifest)
         } else if manifest["family"] == "inkling2" {
@@ -3698,8 +3731,7 @@ mod tests {
         assert!(qualification_label(&qualification, &other).is_err());
     }
 
-    #[test]
-    fn ling3_reference_requires_vendor_pins_f32_rounding_and_strict_official_forward() {
+    fn ling3_reference_qualification() -> (Value, Value) {
         let (mut qualification, mut manifest) = kimi_reference_qualification();
         manifest["family"] = json!("ling3");
         manifest["vocab"] = json!(157184);
@@ -3733,6 +3765,64 @@ mod tests {
             "bf16_rounding_points": [], "tile_geometry": {"linear_rows": 128}, "harness_commit": "a".repeat(40)});
         provenance["official_forward"] = json!({"passed": true, "top1": 1.0, "kl": 6.1e-11, "relative_logit_l2": 2.85e-6,
             "limits": {"top1_min": 0.99, "kl_max": 0.0001, "relative_logit_l2_max": 0.01}});
+        (qualification, manifest)
+    }
+
+    #[test]
+    fn ling33_reference_requires_upstream_pins_phase_rounding_and_official_forward() {
+        let (mut qualification, mut manifest) = ling3_reference_qualification();
+        let root = "inclusionAI/Ling-3.3-flash";
+        let revision = "dc830a57e4d00d675978946b7a48f33115a6af6c";
+        let config = "07e5ab0eed549ee4bb9187ab0abb7e16e205b9ceb536d321abd2f97995095d11";
+        manifest["family"] = json!("ling33");
+        manifest["root_checkpoint"] = json!({"id": root, "revision": revision});
+        for path in ["reference_provenance", "prefix_qualification"] {
+            let identity = &mut qualification[path]["snapshot_identity"];
+            identity["checkpoint"] = json!(root);
+            identity["snapshot_revision"] = json!(revision);
+            identity["config_sha256"] = json!(config);
+        }
+        let provenance = &mut qualification["reference_provenance"];
+        provenance["source_identity_provider"] = json!("families.ling33.golden");
+        let source = &mut provenance["source_pin"];
+        for key in ["vllm_revision", "sglang_revision", "config_sha256", "index_sha256", "modeling_sha256",
+            "vllm_files", "sglang_files"] {
+            source.as_object_mut().unwrap().remove(key);
+        }
+        source["checkpoint"] = json!(root);
+        source["revision"] = json!(revision);
+        source["ling33_model_sha256"] = json!("7ef4a45b20a6d5417496c32b8bcde4e452cc61c9dee5a9e1a3803504cfeb9e14");
+        source["ling33_golden_sha256"] = json!("2d6106a555b537b2f9ebe577c1cc2e28eb8b62337b3629004b69dc6ff953e102");
+        source["upstream"] = json!({
+            "config.json": config,
+            "model.safetensors.index.json": "5b10da79a7bea529433bccc164672f62c4e92c66900ded3cbcba74ceb140a7ca",
+            "modeling_bailing_moe_v3_3.py": "48b95205f01ce0e95516b6abfc31b387f2d5b99b2d506c8fc0a3f1a4fa10ffa2"
+        });
+        let definition = &mut provenance["reference_definition"];
+        definition["rounding_points"]["rope_phase_round"] = json!("bf16");
+        definition["bf16_rounding_points"] = json!(["rope_phase_round"]);
+        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
+        for (path, value) in [
+            ("/source_pin/revision", json!(LING3_ROOT_REVISION)),
+            ("/source_pin/upstream/config.json", json!("a".repeat(64))),
+            ("/source_pin/upstream/model.safetensors.index.json", json!("a".repeat(64))),
+            ("/source_pin/upstream/modeling_bailing_moe_v3_3.py", json!("a".repeat(64))),
+            ("/reference_definition/rounding_points/rope_phase_round", json!("f32")),
+            ("/reference_definition/bf16_rounding_points", json!([])),
+            ("/official_forward/passed", json!(false)),
+            ("/official_forward/kl", json!(0.001)),
+        ] {
+            let mut changed = qualification.clone();
+            *changed["reference_provenance"].pointer_mut(path).unwrap() = value;
+            assert!(qualification_label(&changed, &manifest).is_err(), "{path}");
+        }
+        qualification["reference_provenance"]["source_pin"].as_object_mut().unwrap().remove("ling33_model_sha256");
+        assert!(qualification_label(&qualification, &manifest).is_err());
+    }
+
+    #[test]
+    fn ling3_reference_requires_vendor_pins_f32_rounding_and_strict_official_forward() {
+        let (qualification, manifest) = ling3_reference_qualification();
         assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
         for key in ["vllm_revision", "sglang_revision", "index_sha256", "modeling_sha256", "numerics_source_sha256"] {
             let mut changed = qualification.clone();

@@ -11,9 +11,13 @@ fn fixture() -> Value {
 }
 
 pub(crate) fn encoding() -> LingEncoding {
+    with_template(include_str!("fixtures/chat_template.jinja"))
+}
+
+fn with_template(template: &str) -> LingEncoding {
     let source = fixture();
     let id = |name: &str| source["markers"][name]["id"].as_u64().unwrap() as u32;
-    LingEncoding::new(include_str!("fixtures/chat_template.jinja").to_owned(),
+    LingEncoding::new(template.to_owned(),
         LingTokenIds { eos: vec![id("<|endoftext|>"), id("<|role_end|>")],
             think_close: id("</think>"), tool_call: [id("<tool_call>"), id("</tool_call>")],
             turn_markers: TURN_MARKERS.iter().map(|(name, _)| id(name)).collect() },
@@ -26,7 +30,11 @@ fn options(thinking: bool, names: Vec<String>) -> GlmPromptOptions {
 }
 
 fn compare_goldens(encoding: &LingEncoding) {
-    for case in fixture()["cases"].as_array().unwrap() {
+    compare_cases(encoding, fixture());
+}
+
+fn compare_cases(encoding: &LingEncoding, archive: Value) {
+    for case in archive["cases"].as_array().unwrap() {
         let mut body = case["kwargs"].clone();
         body["messages"] = case["messages"].clone();
         body["tools"] = case["tools"].clone();
@@ -300,4 +308,67 @@ fn stop_policy_continues_past_ling_role_and_eos_markers() {
         })
         .collect();
     assert_eq!(content, "alphaUSERbetagamma");
+}
+
+#[test]
+fn ling33_parallel_tool_responses_match_transformers() {
+    let encoding = with_template(include_str!("fixtures/ling33.jinja"));
+    compare_goldens(&encoding);
+    compare_cases(&encoding, serde_json::from_str(include_str!("fixtures/ling33.json")).unwrap());
+}
+
+#[tokio::test]
+async fn ling33_gateway_routes_render_native_turns() -> Result<()> {
+    use crate::{gateway::ModelMap, openai::{self, GatewayMount}};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let model = "inclusionAI/Ling-3.3-flash";
+    let encoding = with_template(include_str!("fixtures/ling33.jinja"));
+    let mut profile = ModelProfile::new(model, ModelEncoding::Ling3(Arc::new(encoding)));
+    profile.gateway = Some(Arc::new(GatewayMount {
+        models: ModelMap::official_names(profile.id.clone()), snapshot: None, search: None,
+        transcriber: None, synthesizer: None, gate: None, origins: Default::default(),
+    }));
+    let limits = NativeLimits::default();
+    assert_eq!(limits.output_for_prompt(1_048_575, 16)?, 1);
+    assert!(limits.output_for_prompt(1_048_576, 16).is_err());
+    assert!(limits.output_for_prompt(1_048_577, 16).is_err());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let app = openai::router_for_model(tx, limits, Arc::new(std::sync::Mutex::new(Value::Null)),
+        std::time::Duration::from_secs(10), openai::ConsoleHub::disabled(), profile);
+    let messages = json!({"model":model,"max_tokens":16,"messages":[
+        {"role":"user","content":"Compare"},
+        {"role":"assistant","content":[
+            {"type":"tool_use","id":"a","name":"get","input":{"n":0}},
+            {"type":"tool_use","id":"b","name":"get","input":{"n":1}}]},
+        {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"b","content":"second result"},
+            {"type":"tool_result","tool_use_id":"a","content":"first result"}]}]});
+    let responses = json!({"model":model,"store":false,"input":"Compare","max_output_tokens":16,
+        "tools":[{"type":"function","name":"get","strict":true,"parameters":{"type":"object",
+            "properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}],
+        "tool_choice":{"type":"function","name":"get"}});
+    for (path, body) in [("/v1/messages", messages), ("/v1/responses", responses)] {
+        let mut task = tokio::spawn(app.clone().oneshot(Request::post(path).header("content-type","application/json")
+            .body(Body::from(body.to_string()))?));
+        let request = tokio::select! {
+            request = rx.recv() => request.context("no request")?,
+            reply = &mut task => {
+                let reply = reply??;
+                anyhow::bail!("{path}: {}", String::from_utf8_lossy(&axum::body::to_bytes(reply.into_body(), 65536).await?));
+            }
+        };
+        task.abort();
+        assert!(request.prompt.contains("<role>HUMAN</role>Compare"));
+        if path == "/v1/messages" {
+            assert!(request.prompt.find("first result").unwrap() < request.prompt.find("second result").unwrap());
+        } else {
+            assert!(request.constraint.unwrap().0.contains("\"style\":\"ling\""));
+        }
+    }
+    // A plain HTTP GET must reach the WebSocket upgrade extractor.
+    let reply = app.oneshot(Request::get("/v1/realtime").body(Body::empty())?).await?;
+    assert_eq!(reply.status(), axum::http::StatusCode::BAD_REQUEST);
+    Ok(())
 }
