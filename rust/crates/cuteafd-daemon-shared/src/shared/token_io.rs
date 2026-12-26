@@ -24,9 +24,10 @@ use cuteafd_core::memory_layout::ArenaTag;
 
 pub use crate::shared::memory::EmbedPlacement;
 
-/// DFlash needs this startup constant while the target table is still only recorded.
+/// A target recorded with DFlash has no committed rows yet. A DeviceOnly target
+/// was already committed by a separate push before drafter recording began.
 pub fn draft_mask_row(embedding: &TokenEmbedding<'_>, token: u32) -> Result<Vec<u8>> {
-    if crate::shared::experts::rtx::dense::is_recording() {
+    if !matches!(embedding.rows, TableRows::DeviceOnly) && crate::shared::experts::rtx::dense::is_recording() {
         embedding.checkpoint_rows(&[token])
     } else {
         embedding.host_rows(&[token])
@@ -138,6 +139,8 @@ enum TableRows {
     Shard { source: EmbedSource, file: std::fs::File },
     /// A FITQ 2.0 `int8row` table. The checkpoint has no BF16 bytes of it.
     Decoded(Bf16Rows),
+    /// The push receiver committed the immutable device table without a local shard.
+    DeviceOnly,
 }
 
 impl TableRows {
@@ -146,6 +149,7 @@ impl TableRows {
             Self::Shard { source, file } =>
                 Ok(file.read_exact_at(out, source.offset + (rows.start * source.hidden * 2) as u64)?),
             Self::Decoded(table) => table.read_into(rows, out),
+            Self::DeviceOnly => anyhow::bail!("pushed embedding has no independent checkpoint rows"),
         }
     }
 }
@@ -309,14 +313,20 @@ impl<'a> TokenEmbedding<'a> {
     /// Bind a committed BF16 device table. Keep the shard handle for explicit
     /// host row lookups, without reading or uploading the table at startup.
     pub fn committed_bf16(source: EmbedSource, owner: crate::shared::memory::device::Allocation<'a>) -> Result<Self> {
-        let bytes = source.vocab.checked_mul(source.hidden).and_then(|n| n.checked_mul(2))
+        let mut table = Self::pushed_bf16(source.vocab, source.hidden, owner)?;
+        let file = std::fs::File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
+        table.rows = TableRows::Shard { source, file };
+        Ok(table)
+    }
+
+    /// Adopt an immutable BF16 arena view after push commit and all producer drains.
+    pub fn pushed_bf16(vocab: usize, hidden: usize, owner: crate::shared::memory::device::Allocation<'a>) -> Result<Self> {
+        let bytes = vocab.checked_mul(hidden).and_then(|n| n.checked_mul(2))
             .context("embedding extent overflow")?;
         ensure!(bytes > 0 && owner.buffer.bytes == bytes && !owner.buffer.ptr.is_null()
             && owner.buffer.device_id == owner.device.id, "invalid committed embedding");
-        let file = std::fs::File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
-        Ok(Self { library: owner.device.library, vocab: source.vocab, hidden: source.hidden,
-            rows: TableRows::Shard { source, file }, table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)),
-            row_fp8: None, host_landing: None })
+        Ok(Self { library: owner.device.library, vocab, hidden, rows: TableRows::DeviceOnly,
+            table: ResidentWeight::Device(DeviceAllocation::from_allocation(owner)), row_fp8: None, host_landing: None })
     }
 
     /// Bind an embedding already staged into a target arena. Keep checkpoint
@@ -497,7 +507,7 @@ impl<'a> TokenEmbedding<'a> {
         }
     }
 
-    /// The rows of `tokens` read from the checkpoint (BF16 `[tokens, hidden]`):
+    /// The rows of `tokens` from the checkpoint or committed table (BF16 `[tokens, hidden]`):
     /// the bytes every placement reproduces.
     pub fn host_rows(&self, tokens: &[u32]) -> Result<Vec<u8>> {
         self.check(tokens)?;
@@ -509,6 +519,16 @@ impl<'a> TokenEmbedding<'a> {
         if let Some(owner) = &self.row_fp8 {
             for (slot, &token) in out.chunks_exact_mut(row).zip(tokens) {
                 owner.embedding.host_row(self.library, token as usize, self.hidden, slot)?;
+            }
+            return Ok(out);
+        }
+        if matches!(self.rows, TableRows::DeviceOnly) {
+            let table = self.table.buffer();
+            let _device = crate::shared::memory::device::Device { library: self.library, id: table.device_id }.enter()?;
+            for (slot, &token) in out.chunks_exact_mut(row).zip(tokens) {
+                // Token bounds and the validated extent keep each read inside the drained static view.
+                let ptr = table.ptr.cast::<u8>().wrapping_add(token as usize * row).cast();
+                self.library.copy_d2h_quiescent(slot, CuteafdDeviceBuffer { ptr, bytes: row, ..table })?;
             }
             return Ok(out);
         }
@@ -534,7 +554,7 @@ impl<'a> TokenEmbedding<'a> {
                     name: source.tensor_name.clone(), path: source.path.clone(), base: source.offset,
                     row_bytes: row, rows, cols: 0..row,
                 }.read(bytes)?,
-                TableRows::Decoded(table) => table.read_into(rows, bytes)?,
+                other => other.read(rows, bytes)?,
             }
         }
         Ok(out)
@@ -658,6 +678,7 @@ impl<'a> TokenEmbedding<'a> {
     /// Compares every byte of the resident table with the shard (the
     /// embedding gate); returns the bytes compared.
     pub fn verify_resident(&self) -> Result<usize> {
+        ensure!(!matches!(self.rows, TableRows::DeviceOnly), "pushed embedding has no shard for verification");
         ensure!(self.row_fp8.is_none(), "the row-FP8 table is verified by its owner's checksummed load");
         let table = self.table.buffer();
         let row = self.hidden * 2;
@@ -2015,6 +2036,40 @@ mod tests {
             assert_eq!(actual, payload);
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn pushed_embedding_retains_its_view_and_reads_only_requested_rows() -> Result<()> {
+        use crate::shared::memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA};
+        use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_memory(&library, 1, 1 << 20)?;
+        fixture.strict_device_free(&library, true)?;
+        let device = Device { library: &library, id: 1 };
+        let layout = WeightArenaLayout::new("test/core", [("prefix".into(), 17), ("table".into(), 30)])?;
+        let arena = DeviceWeightArena::new(device, layout, TEST_ARENA)?;
+        let view = || arena.view("table", 30);
+        assert!(TokenEmbedding::pushed_bf16(4, 3, view()?).is_err());
+        assert!(TokenEmbedding::pushed_bf16(usize::MAX, 3, view()?).is_err());
+        let owner = view()?;
+        let payload = (0..30).map(|i| (i * 29 + 11) as u8).collect::<Vec<_>>();
+        device.run(|| Ok(library.copy_h2d(owner.buffer, &payload)?))?;
+        let embedding = TokenEmbedding::pushed_bf16(5, 3, owner)?;
+        drop(arena);
+        assert_eq!(embedding.host_rows(&[4, 0, 4])?, [&payload[24..], &payload[..6], &payload[24..]].concat());
+        assert_eq!(draft_mask_row(&embedding, 1)?, payload[6..12]);
+        let (mask, records) = crate::shared::experts::rtx::dense::recording(|| draft_mask_row(&embedding, 3))?;
+        assert_eq!(mask, payload[18..24]);
+        assert_eq!(records.summary(), (0, 0, 0, 0, 0, 0));
+        assert!(embedding.host_rows(&[5]).is_err());
+        assert!(embedding.checkpoint_rows(&[0]).is_err());
+        assert!(embedding.verify_resident().is_err());
+        drop(embedding);
+        assert_eq!(device.run(|| library.cuda_physical_memory_info())?.0, 1 << 20);
+        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
         Ok(())
     }
 

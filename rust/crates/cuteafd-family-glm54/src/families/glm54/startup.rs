@@ -119,6 +119,17 @@ impl Planned {
     pub fn on_cards(&self) -> Vec<usize> { self.layers(true) }
     pub fn on_sparks(&self) -> Vec<usize> { self.layers(false) }
 
+    fn prepare_transfer(&mut self, policy: push::PushPolicy, ids: &[i32]) -> Result<Option<group::Transfer>> {
+        Ok(policy.plan(|| {
+            ensure!(!self.on_sparks().is_empty(), "GLM-5.4 SparkNest push requires routed layers on Sparks");
+            match ids {
+                &[id] => self.admit_transfer([id]).map(group::Transfer::Single),
+                &[a, b] => self.admit_transfer([a, b]).map(group::Transfer::Pair),
+                _ => anyhow::bail!("GLM-5.4 requires one or two RTX devices"),
+            }
+        })?)
+    }
+
     /// Pages of every bank on each card.
     pub fn pages(&self) -> Result<usize> { Ok(usize::try_from(self.admitted.placement.pool_tokens / self.inputs.page_rows())?) }
 
@@ -223,12 +234,24 @@ pub struct Runtime<'r, 'a> {
     pub check_usage: &'r dyn Fn() -> Result<()>,
 }
 
+// The shared FITQ group commits all coordinator ranks and the active Spark ranks together.
+fn main_snapshot(snapshot: &std::path::Path, devices: &[i32], peers: usize) -> Result<push::PushPolicy> {
+    let policy = push::PushPolicy::for_snapshot(snapshot)?;
+    if policy == push::PushPolicy::Required {
+        ensure!(matches!(devices.len(), 1 | 2) && peers > 0,
+            "GLM-5.4 main snapshot {} requires SparkNest push with one or two RTX devices and active Sparks", snapshot.display());
+    }
+    Ok(policy)
+}
+
 /// Plans the launch, loads it and hands it to `run`.
 pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'r, 'a>) -> Result<T>) -> Result<T> {
     // Refused before anything is loaded.
     let selections = selection_dump::shared(ID)?;
     if selections.is_some() && args.decode_graphs { return Err(super::selection::no_graphs()); }
     let view = args.attention.selected_view.clone().map_or_else(|| args.attention.select(&args.snapshot), Ok)?;
+    let ids = args.devices();
+    let main = main_snapshot(view.snapshot(), &ids, args.peers.len())?;
     args.attention.validate_view(&view)?;
     crate::cli::publish_core_view(&view);
     cuteafd_bench::context::set_family(ID);
@@ -238,7 +261,6 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let host = mapped_preload::host_memory_before_process()?;
     // SAFETY: the build's own library. It is dropped after everything that was made with it.
     let library = Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
-    let ids = args.devices();
     let devices = ids.iter().map(|&id| Device { library: &library, id }).collect::<Vec<_>>();
     let sms = devices.iter().map(|device| device.run(|| Ok(u32::try_from(library.sm_count()?)?))).collect::<Result<Vec<_>>>()?;
     if let [first, second] = ids[..] {
@@ -257,28 +279,46 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let cards = inventory.gpus.iter().enumerate().map(|(rank, gpu)| Ok(MeasuredCard { physical: gpu.total_bytes, limit: policy.gpu_cap_bytes(gpu.total_bytes),
         free: gpu.free_bytes, pending_code: pending_code(&library, gpu.device, rank, ids.len() == 2, ID, "fitq2", &wanted)? })).collect::<Result<_>>()?;
     let sparks = match launch.bank.sparks { 0 => Vec::new(), _ => spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())? };
-    let planned = Planned::solve(args, launch, prefill, &sms, Machine { cards: Cards::Measured(cards), sparks, host }, spark_reply::requested())?;
+    let mut planned = Planned::solve(args, launch, prefill, &sms, Machine { cards: Cards::Measured(cards), sparks, host }, spark_reply::requested())?;
+    let transfer = planned.prepare_transfer(main, &ids)?;
     let solved = &planned.admitted.solved;
     planned.publish(args);
     reserve::log_plan(solved, ID);
     record(args, &inventory, &planned)?;
 
-    let (on_cards, on_sparks) = (planned.on_cards(), planned.on_sparks());
-    let checked = experts::check_cards(&view, &planned.launch.bank, &on_cards, &ids, &planned.budgets("rtx", ids.len())?)?;
-    let pending = if on_sparks.is_empty() { None } else {
-        let working = SparkWorkingSet { rtx_layers: on_cards, spark_layers: on_sparks, spark_ranks: args.peers.len(), prefill_lanes: 1 };
-        Some(experts::admit_sparks(&view, &planned.launch.bank, &working, planned.spark_model()?, &planned.budgets("spark", args.peers.len())?)?.start(&args.peers)?)
-    };
-    let remote = pending.is_some();
-    let Vision { images, admission: media, preparer, push: tower } = media::start(&args.media, &view, &args.native_lib, &library, &ids, &planned.inputs, solved)?;
-    let health = media.encoder().health_handle();
-    // The cards load while the Sparks do.
-    let (mut engine, mounted) = load_while_admitting(pending, || {
-        // A tower on a Spark or none at all brings no weights.
+    let working = SparkWorkingSet { rtx_layers: planned.on_cards(), spark_layers: planned.on_sparks(),
+        spark_ranks: args.peers.len(), prefill_lanes: 1 };
+    let remote = !working.spark_layers.is_empty();
+    let admission = remote.then(|| experts::admit_sparks(&view, &planned.launch.bank, &working,
+        planned.spark_model()?, &planned.budgets("spark", args.peers.len())?)).transpose()?;
+    let start_media = || -> Result<_> {
+        let Vision { images, admission: media, preparer, push: tower } =
+            media::start(&args.media, &view, &args.native_lib, &library, &ids, &planned.inputs, solved)?;
         if matches!(media.encoder(), Encoder::Local(_)) { push::load_alone_with_media(view.snapshot(), &devices, tower, || Ok(()))?; }
-        let engine = planned.engine(&programs, &devices)?;
-        Ok((engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?))
-    })?;
+        Ok((images, media, preparer))
+    };
+    let ((images, media, preparer), (mut engine, mounted)) = match transfer {
+        Some(transfer) => {
+            // The group starts the Sparks itself, with coordinator streams attached.
+            let admission = admission.context("GLM-5.4 push requires Spark admission")?;
+            let media = start_media()?;
+            let owners = match transfer {
+                group::Transfer::Single(rx) => planned.push_engine(rx, admission, &programs, devices.as_slice().try_into()?, &args.peers)?,
+                group::Transfer::Pair(rx) => planned.push_engine(rx, admission, &programs, devices.as_slice().try_into()?, &args.peers)?,
+            };
+            (media, owners)
+        }
+        None => {
+            let checked = experts::check_cards(&view, &planned.launch.bank, &working.rtx_layers, &ids, &planned.budgets("rtx", ids.len())?)?;
+            let pending = admission.map(|a| a.start(&args.peers)).transpose()?;
+            load_while_admitting(pending, || {
+                let media = start_media()?;
+                let engine = planned.engine(&programs, &devices)?;
+                Ok((media, (engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?)))
+            })?
+        }
+    };
+    let health = media.encoder().health_handle();
     let link = remote.then(|| planned.link(args, &library, devices[0])).transpose()?;
     let sizes = planned.sizes()?;
     let mut host = Host::new(&programs, &engine, &planned.launch.dense.cards[0], sizes.prefill.logit_rows, mounted, link)?;
@@ -322,3 +362,47 @@ fn record(args: &EngineArgs, inventory: &RuntimeInventory, planned: &Planned) ->
     }}));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::{setxattr, XattrFlags};
+
+    #[test]
+    fn all_local_placement_can_mount_but_cannot_form_a_push_group() -> Result<()> {
+        use crate::families::glm54::fixture_tests::Deployment;
+        use cuteafd_loader_plan::plan::MediaMode;
+        let mut deployment = Deployment::new(2, MediaMode::Off)?;
+        let planned = &mut deployment.planned;
+        assert!(planned.prepare_transfer(push::PushPolicy::Mount, &[0, 1])?.is_none());
+        let err = planned.prepare_transfer(push::PushPolicy::Required, &[0, 1]).err().context("accepted all-local push")?;
+        assert!(err.to_string().contains("requires routed layers on Sparks"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn main_snapshot_requires_cards_and_sparks_only_in_namespace() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let snapshot = root.path().join("model");
+        std::fs::create_dir(&snapshot)?;
+        assert_eq!(main_snapshot(&snapshot, &[0], 0)?, push::PushPolicy::Mount);
+
+        let identity = "user.sparknest.cluster";
+        setxattr(root.path(), identity, br#"{"me":"test"}"#, XattrFlags::empty())?;
+        assert_eq!(main_snapshot(&snapshot, &[0, 1], 2)?, push::PushPolicy::Required);
+        assert!(main_snapshot(&snapshot, &[0, 1], 0).is_err());
+        assert_eq!(main_snapshot(&snapshot, &[1], 2)?, push::PushPolicy::Required);
+        assert_eq!(main_snapshot(&snapshot, &[0], 4)?, push::PushPolicy::Required);
+        assert!(main_snapshot(&snapshot, &[0], 0).is_err());
+        let error = main_snapshot(&snapshot, &[0, 1, 2], 2).unwrap_err();
+        assert!(error.to_string().contains("requires SparkNest push"), "{error:#}");
+
+        setxattr(root.path(), identity, b"broken", XattrFlags::empty())?;
+        let error = main_snapshot(&snapshot, &[0, 1], 2).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(push::PushStartupError::Namespace { .. })));
+        Ok(())
+    }
+}
+
+mod group;
+pub use group::register_push_planner;

@@ -226,7 +226,9 @@ fn failed_planning_declines_peers_before_returning_a_typed_planning_error() -> R
     let peer = std::thread::spawn(move || -> Result<()> {
         let offer = cuteafd_transport::worker_selection::push::Offer { rank: 1, host: "spark".into(),
             arena_bytes: 1, placement: vec![] };
-        assert!(planned_offer(&mut second, Ok(()), Ok(offer))?.is_none());
+        let refusal = planned_offer(&mut second, Ok(()), Ok(offer)).unwrap_err();
+        assert!(matches!(refusal.downcast_ref::<PushStartupError>(),
+            Some(PushStartupError::Uncommitted(Some(cause))) if cause.contains("malformed dense records")), "{refusal:#}");
         Ok(())
     });
     let planned = Err::<(), _>(anyhow::anyhow!("malformed dense records"));
@@ -803,35 +805,50 @@ pub fn receive_pushed_sets<'a>(device: Device<'a>, catalog: Option<&cuteafd_load
     let layout = RankLayout::new(records.operands.clone(), records.steps.clone(), device.id)?
         .with_finishes(&records.finishes).with_hosts(records.host_operands.iter().filter(|h| h.device == device.id).cloned().collect())?;
     let dense_plan = layout.plan();
-    let (base, host) = (dense_plan.base, dense_plan.host_bytes);
-    let set_layout = SetLayout::plans(&tp2)?;
-    let (host_base, total) = rank_bytes(base, set_layout.logical_bytes(), host);
-    // The rank's checked plan (built twice: one copy streams from the fake source).
-    let build = || -> Result<CheckedPlan> {
-        let mut arenas = vec![0; sparks + 2];
-        arenas[rank] = total;
-        let mut builder = Builder::new(root, arenas);
-        (dense_plan.append)(&mut builder, rank as u32, host_base)?;
-        for (index, plan) in tp2.iter().enumerate() {
-            let (device, host) = set_layout.offsets(index)?;
-            plan.append_split(&mut builder, Some(catalog.context("expert replay needs the catalog")?), rank as u32,
-                base + device, base + host)?;
-        }
-        Ok(builder.finish()?)
-    };
-    let checked = build()?;
     // As plan_records: the dense destination's coverage from its own plan alone.
     let expected = crate::shared::memory::weight_arena::ExpectedCoverage::from_plan(
         &layout.checked(root, sparks + 2, rank)?, rank as u32)?;
     let dense = crate::shared::experts::rtx::dense::DenseArena::new(device, layout, expected)?;
+    receive_planned(device, catalog, root, dense_plan, dense, tp2, sparks + 2, rank)
+}
+
+/// Stream the checked FITQ plan through the same ring, transforms and commit as an RTX rank.
+pub(crate) fn receive_fitq2<'a, D: PushDestination<Delivered = ()>>(
+    device: Device<'a>, root: &std::path::Path, plan: DensePlan, dense: D,
+    experts: &CoordinatorExperts, gpus: usize, gpu: usize,
+) -> Result<crate::shared::memory::weight_arena::ReadyArena<'a>> {
+    experts.validate_ranks(gpus)?;
+    let sets = experts.plans(None, gpu)?;
+    let sparks = 2;
+    let received = receive_planned(device, None, root, plan, dense, sets, sparks + gpus, sparks + gpu)?;
+    let PushedExperts::Fitq2(ready) = single_set(received)? else { anyhow::bail!("expected FITQ delivery") };
+    Ok(ready)
+}
+
+fn receive_planned<'a, D: PushDestination<Delivered = ()>>(
+    device: Device<'a>, catalog: Option<&cuteafd_loader_placement::OfficialV41Catalog>,
+    root: &std::path::Path, dense_plan: DensePlan, dense: D, tp2: Vec<CoordinatorExpertPlan>,
+    world: usize, rank: usize,
+) -> Result<Vec<PushedExperts<'a>>> {
+    let (base, host) = (dense_plan.base, dense_plan.host_bytes);
+    let set_layout = SetLayout::plans(&tp2)?;
+    let (host_base, total) = rank_bytes(base, set_layout.logical_bytes(), host);
+    let mut arenas = vec![0; world];
+    arenas[rank] = total;
+    let mut builder = Builder::new(root, arenas);
+    (dense_plan.append)(&mut builder, rank as u32, host_base)?;
+    for (index, plan) in tp2.iter().enumerate() {
+        let (device, host) = set_layout.offsets(index)?;
+        plan.append_split(&mut builder, catalog, rank as u32, base + device, base + host)?;
+    }
+    let streamed = builder.finish()?;
     // Abstract names stay short even when the gate's NVMe fixture path is deep.
     static NEXT_SOCKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let socket = format!("@cuteafd-push-{}-{}-{gpu}", std::process::id(),
+    let socket = format!("@cuteafd-push-{}-{}-{rank}", std::process::id(),
         NEXT_SOCKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let listener = crate::shared::memory::push_testing::bind(&socket)?;
     let (mut coordinator, mut worker) = control_pair()?;
     for stream in [&coordinator, &worker] { stream.set_read_timeout(Some(Duration::from_secs(600)))?; }
-    let streamed = build()?;
     let source_root = root.to_path_buf();
     let server_socket = socket.clone();
     let server = std::thread::spawn(move || -> Result<()> {
@@ -888,10 +905,10 @@ pub fn receive_pushed_sets<'a>(device: Device<'a>, catalog: Option<&cuteafd_load
     });
     let client = PushClient::at(socket.clone(), Duration::from_secs(600))?;
     // As the group driver: the TP2 arena's own checked entries (from offset 0).
-    let tp2_checked = tp2.iter().map(|plan| plan.checked(Some(catalog.context("expert replay needs the catalog")?), root,
-        sparks + 2, rank)).collect::<Result<Vec<_>>>()?;
+    let tp2_checked = tp2.iter().map(|plan| plan.checked(catalog, root,
+        world, rank)).collect::<Result<Vec<_>>>()?;
     let tp2 = tp2.into_iter().zip(&tp2_checked).map(|(plan, checked)|
-        Ok((Some(catalog.context("expert catalog")?), plan, checked))).collect::<Result<Vec<_>>>()?;
+        (catalog, plan, checked)).collect();
     let received = receive_sets_rank(device, tp2, Some(DenseRank { destination: dense, base }), rank, &client,
         &mut worker, fixture_credentials(rank)?, 8, DEFAULT_SLOT_BYTES);
     if !server.is_finished() {
@@ -1538,6 +1555,6 @@ fn fixture_credentials(rank: usize) -> Result<Credentials> {
 
 #[test]
 fn fitq2_all_spark_routing_omits_coordinator_expert_sets() {
-    assert!(CoordinatorExperts::fitq2_sets(Vec::new()).is_none());
+    assert!(CoordinatorExperts::fitq2_sets::<2>(Vec::new()).is_none());
     assert!(CoordinatorExperts::Sets(Vec::new()).validate_ranks(2).is_err());
 }

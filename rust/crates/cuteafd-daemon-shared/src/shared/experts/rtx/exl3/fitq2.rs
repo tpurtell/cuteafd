@@ -100,6 +100,7 @@ pub(super) fn check_activation_blocks(view: &CheckpointView, policy: RoutedProgr
 /// One RTX rank's routed experts, checked against its installed programs before any GPU allocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtxRoutedPreflight {
+    pub tp: usize,
     pub rank: usize,
     pub package: PathBuf,
     pub arena_bytes: usize,
@@ -131,8 +132,8 @@ impl RtxRoutedPreflight {
         let mut residencies = Vec::with_capacity(layers.len());
         for (layer, plan) in layers {
             ensure!(
-                !plan.spark,
-                "{family} FITQ 2.0 RTX rank {rank} layer {layer} ({}) requires spark=false staging plan",
+                !plan.spark && plan.world == tp && plan.rank == rank,
+                "{family} FITQ 2.0 RTX rank {rank} layer {layer} ({}) requires matching RTX TP{tp} staging plan",
                 plan.layer_prefix
             );
             staging::verify_fitq2_layer_identity(V41Exl3Layer::Backbone(*layer), plan, Some(view))?;
@@ -153,6 +154,7 @@ impl RtxRoutedPreflight {
         );
         Ok(Self {
             rank,
+            tp,
             package,
             arena_bytes,
             workspace: RtxWorkspace { rows, policy, requests },
@@ -256,7 +258,7 @@ pub(crate) fn target_tag() -> cuteafd_core::memory_layout::ArenaTag<cuteafd_core
 }
 
 impl<'a> Exl3Tp2Weights<'a> {
-    /// Consume a committed TP2 target owner through the same checks as a mounted rank.
+    /// Consume a committed RTX target owner through the same checks as a mounted rank.
     pub fn adopt_fitq2(
         device: Device<'a>,
         geometry: ExpertGeometry,
@@ -269,7 +271,11 @@ impl<'a> Exl3Tp2Weights<'a> {
             && owner.allocation_buffer().bytes == preflight.arena_bytes,
             "FITQ committed layers or extent differ from preflight");
         let plans = layers.iter().map(|(id, p)| (V41Exl3Layer::Backbone(*id), p.clone())).collect();
-        let shard = RtxShard::Tp2 { rank: u8::try_from(preflight.rank)? };
+        let shard = match (preflight.tp, preflight.rank) {
+            (1, 0) => RtxShard::Whole,
+            (2, rank @ 0..=1) => RtxShard::Tp2 { rank: rank as u8 },
+            _ => anyhow::bail!("invalid FITQ preflight rank"),
+        };
         Self::load_fitq2_tagged(device, geometry, view, &preflight.package, shard, plans,
             preflight.workspace, preflight.required_budget_bytes, target_tag(), Some(owner))
     }

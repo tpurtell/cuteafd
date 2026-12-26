@@ -94,6 +94,8 @@ pub struct CardExperts {
     pub arenas: Vec<Vec<WeightArenaLayout>>,
     /// What the programs of one card allocate as soon as it holds a layer: scratch, and the replies.
     pub workspace: [u64; 2],
+    /// The single allocations of that scratch.
+    pub scratch: Vec<u64>,
 }
 
 /// What one Spark allocates.
@@ -160,7 +162,7 @@ impl Launch {
             (1..=staged.len()).map(|held| rank_arena_layout(gpu as i32, "fitq2", &rising(&staged[..held]))).collect()
         }).collect::<Result<_>>()?;
         let [scratch, output] = self.bank.card_workspace()?;
-        Ok(CardExperts { arenas, workspace: [scratch as u64, output as u64] })
+        Ok(CardExperts { arenas, workspace: [scratch as u64, output as u64], scratch: self.bank.card_scratch()? })
     }
 
     /// `[held][rank]`: what each Spark allocates when the cards hold the first `held` layers of [`Self::order`].
@@ -188,6 +190,15 @@ impl Launch {
                 Ok(SparkCharge { experts, owners, runtime })
             }).collect()
         }).collect()
+    }
+
+    /// Host bytes of the lanes that load any card from a mounted package, with every expert layer on the cards.
+    pub fn card_staging_bytes(&self) -> Result<u64> {
+        let order = self.order();
+        self.dense.cards.iter().enumerate().try_fold(0, |most, (rank, card)| {
+            let staged = self.bank.card_layers(&self.view, rank, &order)?;
+            Ok(most.max(resident_accounting(&[], &card.staging, &rising(&staged))?.peak_transient_staging_bytes))
+        })
     }
 
     /// Average bits of a weight in the routed experts, without scales and signs.

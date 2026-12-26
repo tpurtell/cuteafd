@@ -1,0 +1,554 @@
+//! Required-push admission and adoption for a mixed RTX and Spark launch.
+use super::*;
+use crate::families::glm54::weights::push::Group;
+use crate::shared::{
+    experts::rtx::exl3::{Exl3Tp2, Exl3Tp2Weights},
+    memory::push_fitq2::{RoutedPush, RtxSet},
+};
+use cuteafd_core::memory_layout::Category;
+use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
+use cuteafd_loader_glm54::families::glm54::placement::spark_location;
+use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Location, Phase};
+
+pub(super) enum Transfer {
+    Single(Receivers<1>),
+    Pair(Receivers<2>),
+}
+
+pub(super) struct Receivers<const N: usize> {
+    dense: [usize; N],
+    sets: Vec<[RtxSet; N]>,
+    cards: Vec<experts::CardExperts>,
+}
+
+// Each card has exactly one committed set for all its physical layers,
+// or none when the entire routed bank lives on Sparks.
+fn routed_target<'a, const N: usize>(
+    rank: usize,
+    layers: &[usize],
+    cards: &'a [experts::CardExperts],
+    owners: usize,
+) -> Result<Option<&'a experts::CardExperts>> {
+    ensure!(
+        rank < N
+            && cards.len() == if layers.is_empty() { 0 } else { N }
+            && owners == usize::from(!layers.is_empty()),
+        "GLM-5.4 rank {rank} received {owners} routed arenas for {} physical layers and {} checked cards",
+        layers.len(),
+        cards.len()
+    );
+    let card = cards.get(rank);
+    if let Some(card) = card {
+        ensure!(
+            card.check.tp == N
+                && card.check.rank == rank
+                && card.check.layer_ids == layers
+                && card
+                    .layers
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .eq(layers.iter().copied()),
+            "GLM-5.4 routed rank {rank} differs from the admitted layer set"
+        );
+    }
+    Ok(card)
+}
+
+pub fn register_push_planner() {
+    admission::register_push_planner(|launch, inputs, prior| {
+        let mut layers = inputs.routed[..prior.placement.onboard_layers].to_vec();
+        layers.sort_unstable();
+        match launch.shape.gpus {
+            1 => Ok(price::<1>(launch, inputs, prior, &layers, None)?.admitted),
+            2 => Ok(price::<2>(launch, inputs, prior, &layers, None)?.admitted),
+            _ => anyhow::bail!("GLM-5.4 push requires one or two coordinator ranks"),
+        }
+    });
+}
+
+struct Priced<const N: usize> {
+    inputs: Glm54Inputs,
+    admitted: Admitted,
+    dense: [usize; N],
+    sets: Vec<[RtxSet; N]>,
+}
+
+// The planner uses only the checkpoint headers and file metadata. Runtime
+// already checked the physical layers against installed slot programs and
+// retains the corresponding delivery sets.
+fn price<const N: usize>(
+    launch: &Launch,
+    original: &Glm54Inputs,
+    prior: &Admitted,
+    layers: &[usize],
+    cards: Option<&[experts::CardExperts]>,
+) -> Result<Priced<N>> {
+    let dense = Group::<N>::new(launch)?.demand()?;
+    let mut inputs = original.clone();
+    inputs.weight_load.clear();
+    let mut charge = |rank, name, location, bytes: usize| {
+        if bytes > 0 {
+            inputs.weight_load.push(Allocation::buffer(
+                format!("glm54.push.{rank}.{name}"),
+                location,
+                bytes as u64,
+                Lifetime {
+                    first: Phase::Load,
+                    last: Phase::Load,
+                },
+                Category::Staging,
+                "GLM-5.4 FITQ group receiver",
+            ));
+        }
+    };
+    for (rank, demand) in dense.iter().enumerate() {
+        charge(
+            rank,
+            "ring",
+            Location::PINNED,
+            DEFAULT_SLOTS * DEFAULT_SLOT_BYTES,
+        );
+        charge(
+            rank,
+            "transform",
+            Location::PINNED,
+            demand.staging.staging_bytes,
+        );
+        charge(rank, "tables", Location::HOST, demand.staging.table_bytes);
+    }
+
+    // The resident arena is already owned by held_on_sparks. The packed signs
+    // span receive and initialization, whose pinned buffers never overlap.
+    let mut remote = inputs.routed[prior.placement.onboard_layers..].to_vec();
+    remote.sort_unstable();
+    for rank in 0..inputs.sparks {
+        let staged = launch.bank.spark_layers(&launch.view, rank, &remote)?;
+        let plans = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+        let push = RoutedPush::new(&plans, 0)?;
+        let location = spark_location(rank);
+        charge(rank, "spark_pinned", location, push.spark_pinned_peak()?);
+        charge(rank, "spark_signs", location, push.tail_bytes());
+        charge(rank, "spark_coverage", location, push.coverage_bytes(launch.view.snapshot())?);
+    }
+
+    let mut ranks = Vec::new();
+    if !layers.is_empty() {
+        for rank in 0..N {
+            let staged;
+            let card = cards
+                .map(|cards| cards.get(rank).context("missing routed rank"))
+                .transpose()?;
+            let entries = if let Some(card) = card {
+                card.check
+                    .verify_mount(rank, launch.bank.rows, routed::PROGRAMS, layers)?;
+                &card.layers
+            } else {
+                staged = launch.bank.card_layers(&launch.view, rank, layers)?;
+                &staged
+            };
+            let plans = entries.iter().map(|(_, p)| p).collect::<Vec<_>>();
+            let push = RoutedPush::new(&plans, 0)?;
+            charge(rank, "routed_tail", Location::HOST, push.tail_bytes());
+            charge(
+                rank,
+                "routed_coverage",
+                Location::HOST,
+                push.coverage_bytes(launch.view.snapshot())?,
+            );
+            charge(
+                rank,
+                "routed_transform",
+                Location::PINNED,
+                push.pinned_bytes(),
+            );
+            if let Some(card) = card {
+                ranks.push(RtxSet::new(
+                    launch.view.snapshot(),
+                    plans.iter().copied().cloned().collect(),
+                    card.check.arena_bytes,
+                    push.tail_bytes(),
+                    push.pinned_bytes(),
+                )?);
+            }
+        }
+    }
+    let sets = if ranks.is_empty() {
+        vec![]
+    } else {
+        vec![
+            ranks
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("GLM-5.4 missing routed rank"))?,
+        ]
+    };
+    let mut bytes = [0; N];
+    for (rank, demand) in dense.iter().enumerate() {
+        bytes[rank] = demand.staging.bytes()?;
+    }
+    let admitted = inputs.admit(prior.solved.request.clone()).context(
+        "GLM-5.4 push staging does not fit. Check Spark capacity, free host memory or reduce HOST_CACHE_BYTES",
+    )?;
+    check_placement(prior, &admitted)?;
+
+    Ok(Priced {
+        inputs,
+        admitted,
+        dense: bytes,
+        sets,
+    })
+}
+
+fn check_placement(prior: &Admitted, admitted: &Admitted) -> Result<()> {
+    ensure!(
+        admitted.solved.decisions == prior.solved.decisions
+            && admitted.solved.pool_tokens == prior.solved.pool_tokens,
+        "GLM-5.4 push staging changed placement (RTX expert layers {} -> {}, pool tokens {} -> {}). \
+         Check Spark capacity, free host memory or reduce HOST_CACHE_BYTES, then rerun the plan before loading",
+        prior.placement.onboard_layers,
+        admitted.placement.onboard_layers,
+        prior.solved.pool_tokens,
+        admitted.solved.pool_tokens
+    );
+    Ok(())
+}
+
+impl Planned {
+    // Replay the solver with the selected receivers in place of the mount reader.
+    // A different placement would invalidate the physical layers just preflighted.
+    pub(super) fn admit_transfer<const N: usize>(&mut self, ids: [i32; N]) -> Result<Receivers<N>> {
+        let launch = &self.launch;
+        let layers = self.on_cards();
+        let cards = experts::check_cards(
+            &launch.view,
+            &launch.bank,
+            &layers,
+            &ids,
+            &self.budgets("rtx", N)?,
+        )?;
+
+        let Priced {
+            inputs,
+            admitted,
+            dense,
+            sets,
+        } = price::<N>(launch, &self.inputs, &self.admitted, &layers, Some(&cards))?;
+        self.inputs = inputs;
+        self.admitted = admitted;
+        Ok(Receivers { dense, sets, cards })
+    }
+
+    pub(super) fn push_engine<'d, const N: usize>(
+        &self,
+        transfer: Receivers<N>,
+        admission: crate::shared::placement::SparkAdmission,
+        programs: &'d cuteafd_ffi::programs::Programs<'d>,
+        devices: [Device<'d>; N],
+        peers: &[std::net::SocketAddr],
+    ) -> Result<(Engine<'d>, Vec<Option<Exl3Tp2<'d>>>)> {
+        let layers = self.on_cards();
+        let Receivers { dense, sets, cards } = transfer;
+        let launch = &self.launch;
+        let delivered = Group::<N>::new(launch)?.deliver(admission, peers, devices, dense, sets)?;
+        let mut mounted = Vec::new();
+        let mut ranks = delivered.into_iter();
+        let engine = Engine::open_with(
+            programs,
+            &devices,
+            launch,
+            self.pages()?,
+            self.taps(),
+            |rank, device, _| {
+                let delivered = ranks.next().context("missing GLM-5.4 rank")?;
+                let target = routed_target::<N>(rank, &layers, &cards, delivered.routed.len())?;
+                mounted.push(if let Some(card) = target {
+                    let owner = delivered
+                        .routed
+                        .into_iter()
+                        .next()
+                        .context("missing GLM-5.4 routed arena")?;
+                    ensure!(
+                        owner.device().id == device.id
+                            && std::ptr::eq(owner.device().library, device.library),
+                        "GLM-5.4 routed arena for rank {rank} belongs to another device"
+                    );
+                    Some(
+                        Exl3Tp2Weights::adopt_fitq2(
+                            device,
+                            routed::GEOMETRY,
+                            &launch.view,
+                            &card.check,
+                            &card.layers,
+                            owner,
+                        )?
+                        .execution()?,
+                    )
+                } else {
+                    None
+                });
+                Ok(delivered.weights)
+            },
+        )?;
+        Ok((engine, mounted))
+    }
+}
+
+#[cfg(test)]
+fn install_group(planned: &Planned) -> Result<Admitted> {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(register_push_planner);
+    let mounted =
+        admission::plan_transfer(&planned.launch, &planned.inputs, planned.admitted.clone())?;
+
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
+    use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+    use rustix::fs::{XattrFlags, setxattr};
+    let snapshot = planned.launch.view.snapshot();
+    setxattr(
+        snapshot,
+        "user.sparknest.cluster",
+        br#"{"me":"test"}"#,
+        XattrFlags::empty(),
+    )?;
+    setxattr(
+        snapshot.join("model.safetensors"),
+        "user.sparknest.hosts",
+        br#"["test"]"#,
+        XattrFlags::empty(),
+    )?;
+    let forecast = admission::plan_transfer(&planned.launch, &planned.inputs, mounted.clone())?;
+    for rank in 0..planned.inputs.sparks {
+        let staged =
+            planned
+                .launch
+                .bank
+                .spark_layers(&planned.launch.view, rank, &planned.on_sparks())?;
+        let plans = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+        let worker = RoutedPush::new(&plans, 0)?;
+        let extra = worker.spark_pinned_peak()?
+            + worker.tail_bytes()
+            + worker.coverage_bytes(planned.launch.view.snapshot())?;
+        let id = format!("spark{rank}");
+        for phase in [
+            Phase::Load,
+            Phase::PostTargetKv,
+            Phase::DraftLoad,
+            Phase::Warmup,
+            Phase::Ready,
+            Phase::Growth,
+        ] {
+            let delta = if phase == Phase::Load {
+                extra as u64
+            } else {
+                0
+            };
+            assert_eq!(
+                mounted.solved.remaining(&id, phase).unwrap(),
+                forecast.solved.remaining(&id, phase).unwrap() + delta,
+                "{id} during {phase}"
+            );
+        }
+    }
+    let bank = &planned.launch.bank;
+    let Fitq2RoutedPrograms::Slots(slots) = bank.routed else {
+        unreachable!()
+    };
+    write_slot_programs(
+        &bank.card_dir(),
+        routed::GEOMETRY,
+        bank.cards,
+        slots.class,
+        bank.tile_order,
+        routed::PROGRAMS,
+        false,
+        bank.rows,
+    )?;
+    Ok(forecast)
+}
+
+#[cfg(test)]
+fn check_forecast(forecast: &Admitted, planned: &Planned) {
+    for budget in &forecast.solved.budgets {
+        assert_eq!(
+            forecast.solved.remaining(&budget.id, Phase::Load),
+            planned.admitted.solved.remaining(&budget.id, Phase::Load)
+        );
+    }
+}
+
+#[test]
+fn single_receiver_with_drafter_and_sparks() -> Result<()> {
+    use crate::families::glm54::fixture_tests::Deployment;
+    use cuteafd_loader_plan::plan::MediaMode;
+    for (peers, layers) in [
+        ("127.0.0.1:19441,127.0.0.1:19442", "1"),
+        (
+            "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443,127.0.0.1:19444",
+            "0",
+        ),
+    ] {
+        let mut deployment = Deployment::with(
+            1,
+            MediaMode::Off,
+            |_| false,
+            &[
+                "--peers",
+                peers,
+                "--rtx-expert-layers",
+                layers,
+                "--draft",
+                "drafter",
+            ],
+        )?;
+        let planned = &mut deployment.planned;
+        let forecast = install_group(planned)?;
+        let policy = main_snapshot(
+            planned.launch.view.snapshot(),
+            &[0],
+            planned.launch.bank.sparks,
+        )?;
+        let Some(Transfer::Single(rx)) = planned.prepare_transfer(policy, &[0])? else {
+            anyhow::bail!("missing single RTX group")
+        };
+        assert_eq!(
+            planned.inputs.draft.as_ref().unwrap().drafter.home,
+            DraftHome::Gpu0
+        );
+        check_forecast(&forecast, planned);
+        let count = usize::from(layers == "1");
+        assert_eq!(rx.sets.len(), count);
+        assert_eq!(rx.cards.len(), count);
+        let target = routed_target::<1>(0, &planned.on_cards(), &rx.cards, count)?;
+        if let Some(card) = target {
+            assert!(
+                card.layers
+                    .iter()
+                    .all(|(_, p)| p.world == 1 && p.local_intermediate == p.global_intermediate)
+            );
+        }
+        let load = &planned.inputs.weight_load;
+        assert!(
+            load.iter()
+                .filter(|a| [Location::HOST, Location::PINNED].contains(&a.location))
+                .all(|a| a.id.starts_with("glm54.push.0."))
+        );
+        assert_eq!(load.iter().filter(|a| a.id.ends_with(".ring")).count(), 1);
+        assert_eq!(
+            load.iter()
+                .filter(|a| a.id.ends_with(".routed_tail"))
+                .count(),
+            count
+        );
+        assert_eq!(
+            load.iter()
+                .filter(|a| a.id.ends_with(".routed_coverage") && a.bytes > 0)
+                .count(),
+            count
+        );
+        assert!(rx.dense[0] > 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn group_charges_both_receivers_during_load() -> Result<()> {
+    use crate::families::glm54::fixture_tests::Deployment;
+    use cuteafd_loader_plan::plan::MediaMode;
+    let mut deployment = Deployment::with(
+        2,
+        MediaMode::Off,
+        |_| false,
+        &[
+            "--peers",
+            "127.0.0.1:19441,127.0.0.1:19442",
+            "--rtx-expert-layers",
+            "4",
+        ],
+    )?;
+    let planned = &mut deployment.planned;
+    let forecast = install_group(planned)?;
+    let original = planned.inputs.clone();
+    let prior = planned.admitted.clone();
+    // Through the mount, the dense reader and the FITQ staging lanes are both charged, in the plan that was solved as well.
+    let lanes = planned.launch.card_staging_bytes()?;
+    let mounted = |owners: &[Allocation]| {
+        owners
+            .iter()
+            .filter(|o| o.id.starts_with("glm54.mount."))
+            .map(|o| (o.id.clone(), o.bytes))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let charged = mounted(&original.weight_load);
+    assert!(lanes > 0 && charged["glm54.mount.fitq2-lanes"] == lanes);
+    assert!(charged["glm54.mount.source"] > 0 && charged["glm54.mount.rows"] > 0);
+    assert_eq!(mounted(&prior.solved.facts.allocations), charged);
+    let transfer = planned.admit_transfer([0, 1])?;
+    // A push has neither: its own receivers, checked below, take their place.
+    assert!(mounted(&planned.inputs.weight_load).is_empty());
+    assert!(mounted(&planned.admitted.solved.facts.allocations).is_empty());
+    check_forecast(&forecast, planned);
+    assert_eq!(transfer.sets.len(), 1);
+    let layers = planned.on_cards();
+    for rank in 0..2 {
+        assert!(routed_target::<2>(rank, &[], &[], 0)?.is_none());
+        assert!(routed_target::<2>(rank, &[], &[], 1).is_err());
+        assert!(routed_target::<2>(rank, &layers, &transfer.cards, 1)?.is_some());
+        assert!(routed_target::<2>(rank, &layers, &transfer.cards, 0).is_err());
+        assert!(routed_target::<2>(rank, &layers, &transfer.cards, 2).is_err());
+        assert!(routed_target::<2>(rank, &layers, &transfer.cards[..1], 1).is_err());
+        assert!(routed_target::<2>(rank, &layers[1..], &transfer.cards, 1).is_err());
+    }
+    let swapped = [transfer.cards[1].clone(), transfer.cards[0].clone()];
+    assert!(routed_target::<2>(0, &layers, &swapped, 1).is_err());
+    let load = &planned.inputs.weight_load;
+    for rank in 0..2 {
+        let bytes = |name| {
+            load.iter()
+                .find(|a| a.id == format!("glm54.push.{rank}.{name}"))
+                .unwrap()
+                .bytes as usize
+        };
+        assert_eq!(bytes("ring"), DEFAULT_SLOTS * DEFAULT_SLOT_BYTES);
+        assert_eq!(bytes("tables") + bytes("transform"), transfer.dense[rank]);
+        assert!(bytes("routed_coverage") > 0);
+        assert!(bytes("routed_tail") > 0 && bytes("routed_transform") > 0);
+    }
+    let mut changed = forecast.clone();
+    changed.solved.pool_tokens -= changed.solved.pool_page_rows;
+    let message = check_placement(&prior, &changed).unwrap_err().to_string();
+    assert!(
+        message.contains("pool tokens") && message.contains("HOST_CACHE_BYTES"),
+        "{message}"
+    );
+    let mut constrained = original;
+    let budget = constrained
+        .budgets
+        .iter_mut()
+        .find(|b| b.locations.contains(&Location::HOST))
+        .unwrap();
+    let remaining = |plan: &Admitted| plan.solved.remaining(&budget.id, Phase::Load).unwrap();
+    let total = |owners: &[Allocation]| {
+        owners
+            .iter()
+            .filter(|o| budget.locations.contains(&o.location))
+            .map(|o| o.bytes)
+            .sum::<u64>()
+    };
+    assert_eq!(
+        remaining(&prior) + total(&constrained.weight_load),
+        remaining(&planned.admitted) + total(load)
+    );
+    // One byte short at load. The failed replay must not publish the new owners.
+    budget.headroom += remaining(&planned.admitted) + 1;
+    assert!(admission::plan_transfer(&planned.launch, &constrained, prior.clone()).is_err());
+    planned.inputs = constrained;
+    planned.admitted = prior;
+    assert!(planned.admit_transfer([0, 1]).is_err());
+    assert!(
+        planned
+            .inputs
+            .weight_load
+            .iter()
+            .all(|o| o.id.starts_with("glm54.mount."))
+    );
+    Ok(())
+}

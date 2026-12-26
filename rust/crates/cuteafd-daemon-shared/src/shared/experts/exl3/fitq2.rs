@@ -15,7 +15,7 @@
 use super::{ArenaOwner, Exl3Weights, ExpertLoadBudget, V41Exl3Layer, V41Exl3Residency, WeightBuffer};
 use crate::shared::{
     experts::weight_layout,
-    fitq2_staging::{DeviceWeightArenaSink, Fitq2ArenaSink, routed_initial_words, stage_routed_layer},
+    fitq2_staging::{DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2Stager, routed_initial_words},
     memory::{device::Device, weight_arena::DeviceWeightArena},
 };
 use anyhow::{Context, Result, ensure};
@@ -605,9 +605,11 @@ pub(crate) fn load_fitq2_layers<'a>(
     }
     let arena = DeviceWeightArena::new(device, layout, tag)?;
     let mut sink = DeviceWeightArenaSink::new(device, &arena)?;
+    let mut stager = Fitq2Stager::new(view.snapshot());
+    // The host buffers are kept from layer to layer, so the largest plan covers them all.
+    let planned = plans.iter().map(|(p, _)| p.transient_expert_staging_bytes).max().unwrap_or(0);
     for (p, _) in &plans {
-        let stats = stage_routed_layer(
-            view.snapshot(),
+        let stats = stager.routed_layer(
             p,
             &mut LayerSink {
                 prefix: &p.layer_prefix,
@@ -615,13 +617,20 @@ pub(crate) fn load_fitq2_layers<'a>(
             },
         )?;
         ensure!(
-            stats.peak_transient_bytes as u64 <= p.transient_expert_staging_bytes,
+            stats.peak_transient_bytes as u64 <= planned,
             "{}: FITQ 2.0 transient staging peak {} exceeded planned bound {}",
             p.layer_prefix,
             stats.peak_transient_bytes,
-            p.transient_expert_staging_bytes
+            planned
         );
     }
+    let times = stager.times();
+    drop(stager);
+    tracing::info!(layers = plans.len(), staged_bytes = times.staged_bytes, read_bytes = times.read_bytes,
+        elapsed_seconds = times.elapsed.as_secs_f64(), gb_per_second = times.staged_bytes as f64 / times.elapsed.as_secs_f64().max(1e-9) / 1e9,
+        lane_read_seconds = times.reading.as_secs_f64(), lane_convert_seconds = times.converting.as_secs_f64(),
+        upload_seconds = times.uploading.as_secs_f64(), wait_seconds = times.waiting.as_secs_f64(),
+        "FITQ 2.0 expert load timeline");
     // Verify the complete upload, then reopen views that retain the arena
     // independently of the short-lived staging borrow.
     drop(sink.into_allocations()?);

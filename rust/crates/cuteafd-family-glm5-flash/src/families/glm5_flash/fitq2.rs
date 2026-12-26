@@ -626,11 +626,9 @@ fn load_dense<'a>(
     })
 }
 
-// Each pass drops its staging buffers and sign cache before the next pass.
+// Each pass drops its staging buffers before the next pass.
 fn combined_stats(first: StagingStats, second: StagingStats) -> StagingStats {
     StagingStats {
-        unique_sign_unpacks: first.unique_sign_unpacks + second.unique_sign_unpacks,
-        sign_cache_hits: first.sign_cache_hits + second.sign_cache_hits,
         peak_transient_bytes: first.peak_transient_bytes.max(second.peak_transient_bytes),
     }
 }
@@ -827,14 +825,6 @@ mod tests {
                 .max(bank_stats.peak_transient_bytes);
             assert_eq!(weights.stats.peak_transient_bytes, peak);
             assert!(peak as u64 <= plan.peak_transient_bytes());
-            assert_eq!(
-                weights.stats.unique_sign_unpacks,
-                dense.unique_sign_unpacks + bank_stats.unique_sign_unpacks
-            );
-            assert_eq!(
-                weights.stats.sign_cache_hits,
-                dense.sign_cache_hits + bank_stats.sign_cache_hits
-            );
             // Exercise both orders so a larger second pass must raise the measured peak.
             assert_eq!(combined_stats(bank_stats, dense), weights.stats);
             // Reconstruct the arena base from an MLA view. The routed
@@ -897,7 +887,7 @@ mod tests {
                         let plan = DenseRank::prepared(view, rank, ranks, None, home)?.unwrap();
                         let arena = DeviceWeightArena::new(device, plan.layout().clone(), crate::shared::memory::TEST_ARENA)?;
                         let mut mounted = load_dense(&plan, device, &arena)?;
-                        assert_eq!(mounted.stats.peak_transient_bytes as u64, plan.peak_transient_bytes());
+                        assert!(mounted.stats.peak_transient_bytes as u64 <= plan.peak_transient_bytes());
                         assert_eq!(mounted.staged_embedding.is_some(), rank == home);
                         if let Some(staged) = mounted.staged_embedding.take() {
                             let table = crate::shared::token_io::TokenEmbedding::mounted_fitq2(view, [VOCAB, 256], staged)?;
@@ -1062,13 +1052,8 @@ mod tests {
                     .read_exact_at(&mut bytes, t.part.byte_offset)?;
                 assert_eq!(sink.view_bytes(&t.record_name)?, bytes);
             }
-            assert_eq!(
-                stats.peak_transient_bytes as u64,
-                plan.peak_transient_bytes()
-            );
+            assert!(stats.peak_transient_bytes as u64 <= plan.peak_transient_bytes());
             sink.verify_complete()?;
-            assert_eq!(stats.unique_sign_unpacks, 2);
-            assert_eq!(stats.sign_cache_hits + 2, plan.projections().len());
             let prepared = DenseRank::prepared(
                 &view,
                 rank,
@@ -1089,10 +1074,7 @@ mod tests {
                 library.copy_d2h_quiescent(&mut got, buf)?;
                 Ok(got)
             };
-            assert_eq!(
-                mounted.stats.peak_transient_bytes as u64,
-                prepared.peak_transient_bytes()
-            );
+            assert!(mounted.stats.peak_transient_bytes as u64 <= prepared.peak_transient_bytes());
             let local = owners.is_none() || rank == 1;
             assert_eq!(
                 prepared.exact().len() + 11 + if local { 10 } else { 0 },

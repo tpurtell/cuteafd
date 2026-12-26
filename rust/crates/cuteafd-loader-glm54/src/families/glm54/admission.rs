@@ -175,8 +175,8 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         contexts: (0..gpus).filter_map(|gpu| launch.context_layout(gpu).transpose()).collect::<Result<_>>()?,
         mark_slots: mark_slots.try_into()?,
         // The experts, the tower and the drafter have loaders of their own.
-        mount: MountLoad::from_headers(request.checkpoint.tensors.iter().map(|tensor| &tensor.meta).filter(|header|
-            !header.name.contains(".mlp.experts.") && !header.name.starts_with(VISION) && !header.name.starts_with(&built_in)), gpus)?,
+        weight_load: MountLoad { fitq2_lanes: launch.card_staging_bytes()?, ..MountLoad::from_headers(request.checkpoint.tensors.iter().map(|tensor| &tensor.meta).filter(|header|
+            !header.name.contains(".mlp.experts.") && !header.name.starts_with(VISION) && !header.name.starts_with(&built_in)), gpus)? }.allocations("glm54.mount"),
         draft,
         vision,
         expert_usage: request.expert_usage.then(|| cuteafd_core::expert_usage::Geometry { layers: cfg.layers, experts: cfg.experts,
@@ -248,4 +248,26 @@ pub fn admit(launch: &Launch, inputs: &Glm54Inputs, onboard: Onboard, replies: S
         // What each device lacks is only an explanation: without it the refusal stands as it is.
         _ => refusal.into(),
     })
+}
+
+// The FITQ receiver lives in the serving crate, which depends on this loader.
+// Install its metadata-only pricer at daemon startup. A loader-only caller
+// cannot safely substitute mount staging for a required push.
+type PushPlanner = fn(&Launch, &Glm54Inputs, &Admitted) -> Result<Admitted>;
+static PUSH_PLANNER: std::sync::OnceLock<PushPlanner> = std::sync::OnceLock::new();
+
+pub fn register_push_planner(planner: PushPlanner) {
+    PUSH_PLANNER.set(planner).expect("GLM-5.4 push planner already registered");
+}
+
+pub fn plan_transfer(launch: &Launch, inputs: &Glm54Inputs, prior: Admitted) -> Result<Admitted> {
+    use cuteafd_loader_placement::push_load::{namespace, required_namespace};
+    let snapshot = launch.view.snapshot();
+    if required_namespace(snapshot, namespace(snapshot))?.is_none() {
+        return Ok(prior);
+    }
+    ensure!(matches!(launch.shape.gpus, 1 | 2) && inputs.sparks > 0 && prior.placement.onboard_layers < inputs.routed.len(),
+        "GLM-5.4 SparkNest push requires one or two RTX devices and routed layers on Sparks");
+    let planner = PUSH_PLANNER.get().context("GLM-5.4 SparkNest push requires the daemon FITQ planner")?;
+    planner(launch, inputs, &prior)
 }

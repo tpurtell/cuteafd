@@ -19,7 +19,7 @@ use std::path::Path;
 // Whole tiles only. The extra tile preserves the source during each permutation.
 const BLOCK: usize = 64 << 10;
 
-/// A separately retired RTX TP2 set. The coordinator and driver share the
+/// A separately retired RTX set. The coordinator and driver share the
 /// selected checkpoint metadata, never a device allocation.
 #[derive(Clone, Debug)]
 pub struct RtxSet {
@@ -37,10 +37,11 @@ impl RtxSet {
         tail_bytes: usize,
         pinned_bytes: usize,
     ) -> Result<Self> {
-        let first = layers.first().context("empty RTX FITQ TP2 set")?;
+        let first = layers.first().context("empty RTX FITQ set")?;
         ensure!(
-            !first.spark && first.world == 2 && first.rank < 2,
-            "expected an RTX FITQ TP2 set"
+            matches!(first.world, 1 | 2) && first.rank < first.world
+                && layers.iter().all(|p| !p.spark && p.world == first.world && p.rank == first.rank),
+            "expected an RTX FITQ set"
         );
         let refs = layers.iter().collect::<Vec<_>>();
         let plan = RoutedPush::new(&refs, 0)?;
@@ -56,6 +57,13 @@ impl RtxSet {
         })
     }
 
+    pub(crate) fn check_whole(&self) -> Result<()> {
+        self.check_rank(0)?;
+        ensure!(self.layers.iter().all(|p| p.world == 1 && p.intermediate_start == 0
+            && p.local_intermediate == p.global_intermediate), "FITQ whole rank requires full layers");
+        Ok(())
+    }
+
     pub(crate) fn check_pair(&self, right: &Self) -> Result<()> {
         self.check_rank(0)?;
         right.check(&self.snapshot, 1)?;
@@ -65,7 +73,8 @@ impl RtxSet {
                     .layers
                     .iter()
                     .zip(right.layers.iter())
-                    .all(|(a, b)| a.layer_prefix == b.layer_prefix
+                    .all(|(a, b)| a.world == 2 && b.world == 2
+                        && a.layer_prefix == b.layer_prefix
                         && a.abi == b.abi
                         && a.tile_order == b.tile_order
                         && a.experts == b.experts
@@ -81,8 +90,8 @@ impl RtxSet {
     }
 
     pub(super) fn check_rank(&self, gpu: usize) -> Result<()> {
-        ensure!(gpu < 2, "FITQ TP2 GPU {gpu} outside coordinator ranks");
-        let first = self.layers.first().context("empty RTX FITQ TP2 set")?;
+        ensure!(gpu < 2, "FITQ GPU {gpu} outside coordinator ranks");
+        let first = self.layers.first().context("empty RTX FITQ set")?;
         ensure!(
             first.rank == gpu,
             "FITQ set rank {} differs from coordinator GPU {gpu}",
@@ -210,6 +219,18 @@ impl<'a> RoutedPush<'a> {
         use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
         let ring = DEFAULT_SLOTS.checked_mul(DEFAULT_SLOT_BYTES).context("Spark ring overflow")?;
         Ok(ring.max(self.pinned_bytes()))
+    }
+
+    /// Each coordinator set retains its own checked destination footprint,
+    /// constructed independently at rank and offset zero before group rebasing.
+    pub fn coverage_bytes(&self, snapshot: &Path) -> Result<usize> {
+        ensure!(self.destination.rank == 0, "price a standalone FITQ set at rank zero");
+        let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
+        let extent = self.device_bytes().checked_add(self.tail_bytes())
+            .context("FITQ routed extent overflow")?;
+        let mut builder = Builder::new(&root, vec![u64::try_from(extent)?]);
+        self.append(&mut builder, snapshot)?;
+        Ok(ExpectedCoverage::from_plan(&builder.finish()?, 0)?.heap_bytes())
     }
 
     pub fn append(&self, builder: &mut Builder, snapshot: &Path) -> Result<()> {

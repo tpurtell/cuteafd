@@ -31,7 +31,39 @@ pub struct ShardFile {
     pool: Arc<rayon::ThreadPool>,
 }
 
+/// One range of [`ExpertReader::read_extents`].
+pub struct ReadExtent<'a> {
+    pub file: &'a ShardFile,
+    pub offset: u64,
+    pub destination: &'a mut [u8],
+}
+
+/// The first failed piece of [`ExpertReader::read_extents`]: which extent, and the bytes of its file.
+#[derive(Debug)]
+pub struct ReadFailure {
+    pub extent: usize,
+    pub range: std::ops::Range<u64>,
+    pub error: io::Error,
+}
+
 impl ExpertReader {
+    /// Read several ranges at once, in pieces that all reader threads share. Every read has ended when this returns,
+    /// also after an error.
+    pub fn read_extents(&self, extents: Vec<ReadExtent<'_>>) -> Result<(), ReadFailure> {
+        let Some(pool) = extents.first().map(|extent| extent.file.pool.clone()) else { return Ok(()) };
+        let pieces: Vec<_> = extents.into_iter().enumerate().flat_map(|(extent, read)| {
+            let ReadExtent { file, offset, destination } = read;
+            destination.chunks_mut(READ_CHUNK_BYTES).enumerate().map(move |(piece, bytes)|
+                (extent, file, offset.checked_add((piece * READ_CHUNK_BYTES) as u64), bytes))
+        }).collect();
+        pool.install(|| pieces.into_par_iter().filter_map(|(extent, file, offset, bytes)| {
+            let start = offset.unwrap_or(u64::MAX);
+            let result = if start.checked_add(bytes.len() as u64).is_some() { FileExt::read_exact_at(&*file.file, bytes, start) }
+                else { Err(io::Error::new(io::ErrorKind::InvalidInput, "expert read offset overflow")) };
+            result.err().map(|error| ReadFailure { extent, range: start..start.saturating_add(bytes.len() as u64), error })
+        }).min_by_key(|failure| (failure.extent, failure.range.start))).map_or(Ok(()), Err)
+    }
+
     pub fn open(&self, path: &Path) -> io::Result<ShardFile> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let file = match state.files.get(path) {
@@ -124,6 +156,16 @@ mod tests {
         let mut truncated = vec![0; 18 << 20];
         assert_eq!(a.read_exact_at(&mut truncated, 0).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(a.read_exact_at(&mut [0; 1], u64::MAX).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let (mut first, mut second) = (vec![0; 77], vec![0; (9 << 20) + 5]);
+        reader.read_extents(vec![ReadExtent { file: &a, offset: 5, destination: &mut first },
+            ReadExtent { file: &b, offset: 4096, destination: &mut second }]).map_err(|f| f.error)?;
+        assert!(first == payload[5..82] && second == payload[4096..4096 + second.len()]);
+        // Both extents fail; the first failing piece is reported.
+        let end = payload.len() as u64;
+        let failure = reader.read_extents(vec![ReadExtent { file: &a, offset: end - 7, destination: &mut first },
+            ReadExtent { file: &a, offset: u64::MAX, destination: &mut second }]).unwrap_err();
+        assert_eq!((failure.extent, failure.range, failure.error.kind()), (0, end - 7..end + 70, io::ErrorKind::UnexpectedEof));
+        assert!(reader.read_extents(Vec::new()).is_ok());
         drop((a, b));
         reader.clear();
         let state = reader.state.lock().unwrap();

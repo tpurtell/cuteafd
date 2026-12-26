@@ -166,14 +166,26 @@ fn split_head(head: &[u8], nope: usize, latent: usize, key: &mut [u8]) -> usize 
 /// cos and sin of `position * theta^(-2i / dim)` in FP32, all cosines of a position first, as for GLM-5.3.
 fn angles(cfg: &GlmLoopConfig, positions: Range<usize>) -> Vec<u8> {
     let dim = cfg.qk_rope_head_dim;
-    let frequencies = (0..dim / 2).map(|i| 1.0 / (cfg.rope_theta as f32).powf((2 * i) as f32 / dim as f32)).collect::<Vec<_>>();
-    let mut out = Vec::with_capacity(positions.len() * dim * 4);
-    for position in positions {
-        for f in &frequencies { out.extend((position as f32 * f).cos().to_le_bytes()); }
-        for f in &frequencies { out.extend((position as f32 * f).sin().to_le_bytes()); }
-    }
+    let mut out = vec![0; positions.len() * dim * 4];
+    write_angles(dim, cfg.rope_theta as f32, positions.start, &mut out);
     out
 }
+
+fn write_angles(dim: usize, theta: f32, start: usize, out: &mut [u8]) {
+    for i in 0..dim / 2 {
+        let f = 1.0 / theta.powf((2 * i) as f32 / dim as f32);
+        for (row, dst) in out.chunks_exact_mut(dim * 4).enumerate() {
+            let angle = (start + row) as f32 * f;
+            let at = i * 4;
+            dst[at..at + 4].copy_from_slice(&angle.cos().to_le_bytes());
+            let at = at + dim * 2;
+            dst[at..at + 4].copy_from_slice(&angle.sin().to_le_bytes());
+        }
+    }
+}
+
+#[path = "weights_push.rs"]
+pub mod push;
 
 /// Reads what [`fills`] lists and writes it to `sink`. `context` is the number of positions of the RoPE table.
 pub fn stage(view: &CheckpointView, cfg: &GlmLoopConfig, fills: &[Fill], context: usize, sink: &mut impl Fitq2ArenaSink) -> Result<()> {
@@ -236,10 +248,9 @@ impl<'a> Weights<'a> {
         stage(view, &catalog.cfg, &fills(catalog, view, card, gpu, gpus)?, context, &mut sink)?;
         stage_dense_projections(view.snapshot(), &card.staging, &mut sink)?;
         // Refuses a region that is not covered completely.
-        let mut exact = sink.into_allocations()?;
-        let encoded = take_dense_weights(&card.staging, &mut exact)?;
+        let exact = sink.into_allocations()?;
         let manifest = view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?;
-        let embedding = exact.remove(catalog::EMBEDDING).map(|table| {
+        Self::bind(catalog, card, gpu, exact, |table| {
             if matches!(catalog.get(catalog::EMBEDDING)?.stored, Stored::Int8Row) {
                 return TokenEmbedding::resident(Bf16Rows::open(view.snapshot(), manifest, catalog::EMBEDDING)?, table);
             }
@@ -247,7 +258,13 @@ impl<'a> Weights<'a> {
             let part = PhysicalPart::from_record(record, "data")?;
             TokenEmbedding::resident_shard(EmbedSource { path: view.snapshot().join(part.shard), offset: part.byte_offset,
                 vocab: catalog.cfg.vocab_size, hidden: catalog.cfg.hidden, snapshot: Some(view.snapshot().to_owned()), tensor_name: part.tensor_name }, table)
-        }).transpose()?;
+        })
+    }
+
+    fn bind(catalog: &Catalog, card: &DenseCard, gpu: usize, mut exact: BTreeMap<String, Allocation<'a>>,
+        bind_embedding: impl FnOnce(Allocation<'a>) -> Result<TokenEmbedding<'a>>) -> Result<Self> {
+        let encoded = take_dense_weights(&card.staging, &mut exact)?;
+        let embedding = exact.remove(catalog::EMBEDDING).map(bind_embedding).transpose()?;
         ensure!(embedding.is_some() == (gpu == 0), "GLM-5.4's embedding belongs on GPU 0");
         Ok(Self { cfg: catalog.cfg.clone(), exact, encoded, embedding })
     }

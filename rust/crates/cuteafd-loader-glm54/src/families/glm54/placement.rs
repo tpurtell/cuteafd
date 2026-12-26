@@ -138,7 +138,7 @@ pub struct Glm54Inputs {
     pub contexts: Vec<ContextLayout>,
     /// Snapshots of the window that a card keeps.
     pub mark_slots: usize,
-    pub mount: cuteafd_loader_placement::shared::dense_read::MountLoad,
+    pub weight_load: Vec<Allocation>,
     pub draft: Option<Draft>,
     pub vision: Option<StillEncoder>,
     /// The physical layers with experts, in the order they go to the cards.
@@ -174,7 +174,10 @@ pub struct Shortfall {
 
 impl std::fmt::Display for Shortfall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let missing = self.missing.iter().map(|(budget, bytes)| format!("{budget} lacks {:.1} GiB", *bytes as f64 / (1u64 << 30) as f64));
+        let missing = self.missing.iter().map(|(budget, bytes)| match *bytes as f64 / (1u64 << 20) as f64 {
+            mib if mib < 1024.0 => format!("{budget} lacks {mib:.1} MiB"),
+            mib => format!("{budget} lacks {:.1} GiB", mib / 1024.0),
+        });
         write!(f, "with {} tokens of KV and {} expert layers on the cards, {}", self.pool_tokens, self.held,
             missing.collect::<Vec<_>>().join(" and "))
     }
@@ -191,6 +194,13 @@ fn buffer(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifet
     (bytes > 0).then(|| Component::allocation(Allocation::buffer(id, location, bytes, lifetime, category, group),
         ByteCurve::fixed(bytes, maximum), false, maximum))
 }
+
+/// What remains of CUDA's use once everything is loaded, after subtracting the sample before the weights, the tracked
+/// bytes and their rounding, the mapping of pinned memory, the stream slabs and, with the tower, its 64 MiB cuBLAS
+/// buffer. The slabs are not in this figure; they have their own charge below. Measured on an RTX PRO 6000 on
+/// 2026-12-26, with 4 MiB subtracted for the slabs (`cuda_stream_slab_bytes`): 10 MiB in five starts without the tower;
+/// 10, 12 and 12 MiB in three with it. It appears while the expert programs load.
+const LATE_DRIVER_BYTES: u64 = 12 << 20;
 
 fn arena(layout: &WeightArenaLayout, location: Location, category: Category, group: &str, maximum: u64) -> Option<Component> {
     buffer(layout.id(), location, layout.bytes() as u64, Lifetime::TARGET, category, group, maximum)
@@ -442,6 +452,7 @@ impl Glm54Inputs {
         out.extend(allowance(location, self.graph_reserve[gpu].bytes, Lifetime { first: Phase::Warmup, last: Phase::Growth },
             graph_reserve::source(&format!("glm54.graphs.{gpu}")), true, maximum));
         out.extend(physical_allowance(location, self.code[gpu], "GLM-5.4 program code".into(), true, maximum));
+        out.extend(physical_allowance(location, LATE_DRIVER_BYTES, format!("glm54/driver-after-sample/gpu{gpu}"), true, maximum));
         let streams = 2 + cuteafd_loader_placement::push_load::COPY_STREAMS as u64;
         out.extend(physical_allowance(location, cuda_stream_slab_bytes(streams)?,
             format!("glm54/driver-stream-slabs/gpu{gpu} ({streams} streams)"), false, maximum));
@@ -471,6 +482,8 @@ impl Glm54Inputs {
                 out.extend(buffer(format!("glm54.experts.{gpu}.{name}.{held}"), location, bytes, Lifetime::RESIDENT,
                     Category::Workspace, "expert programs on the card", maximum));
             }
+            out.extend(request_list_tail(&format!("glm54.experts.{gpu}.scratch.{held}"), location, Lifetime::RESIDENT,
+                self.card_experts.scratch.clone(), maximum)?);
         }
         if self.gpus() == 2 {
             // Card 0 routes and sends its choice. Units take the two slots of a wave in turn.
@@ -552,7 +565,7 @@ impl Recipe for Glm54Inputs {
         if let Some(geometry) = &self.expert_usage {
             components.extend(cuteafd_loader_placement::placement::expert_usage::components(geometry, &[0], maximum)?);
         }
-        components.extend(self.mount.allocations("glm54.mount").into_iter().map(|owner| {
+        components.extend(self.weight_load.iter().cloned().map(|owner| {
             let bytes = ByteCurve::fixed(owner.bytes, maximum);
             Component::allocation(owner, bytes, false, maximum)
         }));

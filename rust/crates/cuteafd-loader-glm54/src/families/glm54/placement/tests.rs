@@ -195,6 +195,34 @@ fn every_layout_is_planned_or_refused_for_the_right_reason() {
     }
 }
 
+/// The expert programs' scratch is many allocations, and the driver rounds every one of them (#1202: 11 above 1 MiB at 3 bits, 11.8 MiB).
+#[test]
+fn the_card_pays_the_rounding_of_every_scratch_allocation() {
+    let (inputs, Admitted { placement, solved }) = admitted(Case { code: "fq3", sparks: 2, ..CASE });
+    let requests = &inputs.card_experts.scratch;
+    assert_eq!(requests.iter().sum::<u64>(), inputs.card_experts.workspace[0]);
+    let id = format!("glm54.experts.0.scratch.{}", placement.onboard_layers);
+    let tail = solved.facts.allocation_granularity.iter().find(|tail| tail.id == format!("{id}.tail")).unwrap();
+    assert_eq!(tail.backings, [GranularityBacking { backing: id, requests: requests.clone() }]);
+    let lost = |bytes: u64| rounded(bytes as usize) - bytes;
+    let large: Vec<u64> = requests.iter().copied().filter(|&bytes| bytes > SM120_SHARED_REQUEST_BYTES).collect();
+    assert!(large.len() > 1, "{requests:?}");
+    assert_eq!(tail.bytes().unwrap(), large.iter().map(|&bytes| lost(bytes)).sum::<u64>());
+    assert!(tail.bytes().unwrap() > lost(inputs.card_experts.workspace[0]));
+}
+
+/// What the driver takes after the sample is charged on every card, beside the code and the stream slabs (#1202).
+#[test]
+fn every_card_pays_what_the_driver_takes_after_the_sample() {
+    for gpus in [1, 2] {
+        let (_, Admitted { placement, .. }) = admitted(Case { code: "fq3", gpus, sparks: 2, ..CASE });
+        for (gpu, items) in placement.items.iter().enumerate() {
+            let name = format!("glm54/driver-after-sample/gpu{gpu}");
+            assert_eq!(items.iter().filter(|item| item.group == name).map(|item| item.bytes).sum::<u64>(), 12 << 20, "{items:?}");
+        }
+    }
+}
+
 /// One card and two Sparks need the package with 3-bit experts. At 4 bits both Sparks lack the same, and the card is full.
 #[test]
 fn a_launch_that_does_not_fit_says_what_each_device_lacks() {
@@ -209,6 +237,10 @@ fn a_launch_that_does_not_fit_says_what_each_device_lacks() {
     let layer = at(short.held - 1)[0].1 - short.missing[0].1;
     assert!((2_415_919_104..2_500_000_000).contains(&layer), "{layer}");
     assert!(short.to_string().contains("spark0 lacks ") && short.to_string().contains(" GiB and spark1 lacks "), "{short}");
+
+    // Little missing is said in MiB, not as "0.0 GiB".
+    let little = Shortfall { missing: vec![("rtx0".into(), 24_903_680), ("spark0".into(), 1 << 30)], ..short };
+    assert!(little.to_string().ends_with("rtx0 lacks 23.8 MiB and spark0 lacks 1.0 GiB"), "{little}");
 
     let fits = Case { code: "fq3", sparks: 2, ..CASE }.inputs();
     assert_eq!(fits.shortfall(fits.request(Onboard::Auto, SparkReplyFormats::default())).unwrap(), None);
@@ -383,7 +415,12 @@ fn receipts(solved: &ResolvedPlan, mut reported: BTreeMap<String, u64>) -> Vec<R
 #[test]
 fn the_plan_reconciles_with_what_the_engine_reports() {
     for (gpus, sparks) in [(1, 4), (2, 2)] {
-        let (inputs, Admitted { placement, solved }) = admitted(Case { gpus, sparks, plain_draft: true, ..CASE });
+        let case = Case { gpus, sparks, plain_draft: true, ..CASE };
+        let (inputs, Admitted { placement, solved }) = admitted(case);
+        // The staging lanes are host memory of the load, once for all cards.
+        let lanes = solved.facts.allocations.iter().filter(|owner| owner.id == "glm54.mount.fitq2-lanes")
+            .map(|owner| (owner.location, owner.bytes)).collect::<Vec<_>>();
+        assert_eq!(lanes, [(Location::HOST, case.launch().unwrap().card_staging_bytes().unwrap())]);
         let pages = placement.pool_tokens as usize / (64 * gpus);
         let check = |sequences: usize, rows: usize, marks: usize| {
             let cache = |pages| CacheLayout::new(&inputs.cfg, gpus, pages, sequences, rows).unwrap();

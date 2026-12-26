@@ -2356,7 +2356,7 @@ mod tests {
 
     /// Marks `root` as a SparkNest namespace (ADR-064 root identity) whose
     /// safetensors shards carry hosts, so the real push loaders plan an offer.
-    fn sparknest_namespace(root: &std::path::Path) -> Result<()> {
+    pub(super) fn sparknest_namespace(root: &std::path::Path) -> Result<()> {
         let mark = |path: &std::path::Path, name: &std::ffi::CStr, value: &[u8]| -> Result<()> {
             let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
             // SAFETY: both strings are NUL-terminated and live across the call; the

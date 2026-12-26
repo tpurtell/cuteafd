@@ -1041,13 +1041,13 @@ impl SparkAdmission {
     /// One provisional core arena, an optional packed exact arena and separately retired routed sets per GPU.
     /// Without a contract every view must be an exact record. Host budgets
     /// cover each rank’s recipe, packed tail, expected coverage and transform scratch.
-    pub fn load_fitq2_core_routed<'d>(mut self, peers: &[SocketAddr],
-        devices: [super::memory::device::Device<'d>; 2],
-        layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; 2],
+    pub fn load_fitq2_core_routed<'d, const N: usize>(mut self, peers: &[SocketAddr],
+        devices: [super::memory::device::Device<'d>; N],
+        layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
         contract: Option<super::memory::push_fitq2_dense::DenseContract<'_>>,
-        packed: Option<[super::memory::push_fitq2_dense::PackedPlan; 2]>,
-        dense_host_bytes: [usize; 2],
-        sets: Vec<[super::memory::push_fitq2::RtxSet; 2]>,
+        packed: Option<[super::memory::push_fitq2_dense::PackedPlan; N]>,
+        dense_host_bytes: [usize; N],
+        sets: Vec<[super::memory::push_fitq2::RtxSet; N]>,
         tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder)
         -> Result<Vec<super::memory::push_fitq2_exact::CoordinatorWeights<'d>>> {
         use super::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, PushPolicy, PushedExperts};
@@ -1058,8 +1058,9 @@ impl SparkAdmission {
             && self.execution_owners.is_some() && self.push_view.fitq2().is_some()
             && self.engram_load.is_none() && !self.pushes(),
             "mixed FITQ push requires active FITQ Spark admission");
-        ensure!(devices[0].id != devices[1].id && std::ptr::eq(devices[0].library, devices[1].library),
-            "FITQ TP2 needs distinct coordinator devices in one library");
+        ensure!(matches!(N, 1 | 2) && devices.windows(2).all(|d|
+            d[0].id != d[1].id && std::ptr::eq(d[0].library, d[1].library)),
+            "FITQ needs one or two distinct coordinator devices in one library");
         let snapshot = self.push_view.snapshot();
         ensure!(PushPolicy::for_snapshot(snapshot)? == PushPolicy::Required,
             "mixed FITQ push requires SparkNest");
@@ -1069,9 +1070,9 @@ impl SparkAdmission {
         // The ranks stage for both paths: INT8 decode needs the INT8 form beside a 16-bit prefill too.
         let programs = self.selection.fitq_programs().context("missing FITQ Spark program policy")?;
         let experts = CoordinatorExperts::fitq2_sets(sets);
-        let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, None, 2, experts)?;
-        let mut core = [None, None];
-        let mut exact = [None, None];
+        let (push, streams, ranks) = CoordinatorPush::prepare_view(&self.push_view, None, N, experts)?;
+        let mut core = std::array::from_fn(|_| None);
+        let mut exact = std::array::from_fn(|_| None);
         let has_exact = packed.is_some();
         enum Arenas<P, S> { Packed(P), Single(S) }
         let dense = match packed {
@@ -1088,7 +1089,7 @@ impl SparkAdmission {
                 Arenas::Packed(pair) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(pair)), || ()),
                 Arenas::Single(single) => push.receive_sets_with(devices.to_vec(), None, sparks, Some(Ok(single)), || ()),
             };
-            received?.context("FITQ TP2 group did not commit")
+            received?.context("FITQ group did not commit")
         })?;
         ensure!(received.len() == core.len(), "FITQ coordinator rank count changed");
         core.into_iter().zip(exact).zip(received).map(|((ready, exact), sets)| {
@@ -1098,7 +1099,7 @@ impl SparkAdmission {
                 .into_weights(ArenaTag::weights("fitq2/coordinator"))?;
             let routed = sets.into_iter().map(|set| match set {
                 PushedExperts::Fitq2(owner) => Ok(owner),
-                _ => anyhow::bail!("non-FITQ owner in FITQ TP2 group"),
+                _ => anyhow::bail!("non-FITQ owner in FITQ group"),
             }).collect::<Result<_>>()?;
             Ok(CoordinatorWeights { core, exact, routed })
         }).collect()

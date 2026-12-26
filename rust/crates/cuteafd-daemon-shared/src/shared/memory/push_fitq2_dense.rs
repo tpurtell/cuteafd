@@ -48,6 +48,7 @@ use std::{
 pub struct DenseContract<'a> {
     pub expected: &'a BTreeMap<String, Vec<usize>>,
     pub widths: &'static [usize],
+    pub selection: Option<&'a dyn Fn(&CheckpointView, usize, &[Projection]) -> Result<BTreeMap<String, Selection>>>,
     pub split: &'a dyn Fn(&str) -> Option<CoreSplit>,
 }
 
@@ -92,7 +93,12 @@ impl Matrix {
 mod packed;
 pub use packed::{ExactOperand, PackedPlan};
 
+#[path = "push_fitq2_dense/selection.rs"]
+mod selection;
+pub use selection::{Initializer, Selection, Slice};
+
 struct Recipe {
+    local: Vec<selection::Local>,
     fixes: Vec<packed::Fix>,
     matrices: Vec<Matrix>,
     decoder_bytes: usize,
@@ -147,6 +153,7 @@ impl Recipe {
         layout: &WeightArenaLayout,
         projections: Vec<Projection>,
         expected: Option<&BTreeMap<String, Vec<usize>>>,
+        selected: Option<BTreeMap<String, Selection>>,
     ) -> Result<Self> {
         ensure!(
             layout.bytes() == layout.view_bytes(),
@@ -325,18 +332,24 @@ impl Recipe {
                     .context("FITQ scale tail overflow")?;
             }
         }
-        let exact = exact_views(view, layout, |name| encoded.contains(name))?;
-        Ok(Self {
+        let mut recipe = Self {
+            local: Vec::new(),
             fixes: Vec::new(),
             matrices,
             decoder_bytes,
             snapshot: view.snapshot().to_owned(),
-            exact,
+            exact: Vec::new(),
             projections: transforms,
             signs,
             tail,
             pinned,
-        })
+        };
+        if let Some(selected) = selected {
+            recipe.select(view, layout, &encoded, selected)?;
+        } else {
+            recipe.exact = exact_views(view, layout, |name| encoded.contains(name))?;
+        }
+        Ok(recipe)
     }
 
     // One recipe shared by the wire plan and receiver. Count retained capacities,
@@ -346,6 +359,7 @@ impl Recipe {
             p.shard.capacity() + p.tensor_name.capacity()
         }
         size_of::<Self>()
+            + self.local_bytes()
             + self.fixes.capacity() * size_of::<packed::Fix>()
             + self.matrices.capacity() * size_of::<Matrix>()
             + self
@@ -556,6 +570,7 @@ impl Recipe {
                 r.name
             );
         }
+        for local in &self.local { local.check(&coverage)?; }
         for fix in &self.fixes {
             fix.check(&coverage)?;
         }
@@ -685,6 +700,7 @@ impl PushDestination for Receiver<'_, '_> {
                 device.run(|| device.library.copy_host_buffer_h2d(dst, window, len))
             };
             let scratch = scratch.bytes_mut();
+            for local in &recipe.local { local.run(arena, &stream, scratch, &upload)?; }
             for fix in &recipe.fixes {
                 if fix.raw > 0 {
                     let src = arena.buffer(fix.start..fix.start + fix.raw)?;
@@ -784,11 +800,12 @@ fn rank_recipe(
     view: &CheckpointView,
     layout: &WeightArenaLayout,
     rank: usize,
+    ranks: usize,
     contract: Option<&DenseContract<'_>>,
 ) -> Result<Recipe> {
     let mut projections = Vec::new();
     if let Some(c) = contract {
-        for p in plan_dense_staging(view, c.expected, c.widths, rank, 2, c.split)? {
+        for p in plan_dense_staging(view, c.expected, c.widths, rank, ranks, c.split)? {
             if p.ranks == 1
                 && p.arena_regions()
                     .iter()
@@ -799,7 +816,8 @@ fn rank_recipe(
             projections.push(p);
         }
     }
-    Recipe::new(view, layout, projections, contract.map(|c| c.expected))
+    let selected = contract.and_then(|c| c.selection).map(|f| f(view, rank, &projections)).transpose()?;
+    Recipe::new(view, layout, projections, contract.map(|c| c.expected), selected)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -809,16 +827,17 @@ pub struct DenseHostDemand {
     pub staging: HostStaging,
 }
 
-/// Retained dense host demand for concurrent TP2 ranks, excluding the transport ring.
+/// Retained dense host demand for concurrent coordinator ranks, excluding the transport ring.
 /// Preparation independently checks these bounds before constructing each receiver.
-pub fn host_demand(
+pub fn host_demand<const N: usize>(
     view: &CheckpointView,
-    layouts: &[WeightArenaLayout; 2],
+    layouts: &[WeightArenaLayout; N],
     contract: Option<&DenseContract<'_>>,
-) -> Result<[DenseHostDemand; 2]> {
-    let mut demand = [DenseHostDemand::default(); 2];
+) -> Result<[DenseHostDemand; N]> {
+    ensure!(matches!(N, 1 | 2), "FITQ requires one or two RTX ranks");
+    let mut demand = [DenseHostDemand::default(); N];
     for (rank, layout) in layouts.iter().enumerate() {
-        let recipe = rank_recipe(view, layout, rank, contract)?;
+        let recipe = rank_recipe(view, layout, rank, N, contract)?;
         let (_, _, staging) = recipe.price(layout)?;
         staging.bytes()?;
         demand[rank] = DenseHostDemand {
@@ -850,15 +869,15 @@ impl DenseHostDemand {
 
 type Pair<'a, 'd> = Combined<Receiver<'a, 'd>, Receiver<'a, 'd>>;
 
-pub(crate) fn prepare_packed<'a, 'd>(
+pub(crate) fn prepare_packed<'a, 'd, const N: usize>(
     view: &CheckpointView,
-    layouts: [WeightArenaLayout; 2],
-    packed: [PackedPlan; 2],
-    devices: [Device<'d>; 2],
+    layouts: [WeightArenaLayout; N],
+    packed: [PackedPlan; N],
+    devices: [Device<'d>; N],
     contract: Option<DenseContract<'_>>,
-    budgets: [usize; 2],
-    outputs: &'a mut [Option<ReadyArena<'d>>; 2],
-    exact: &'a mut [Option<ReadyArena<'d>>; 2],
+    budgets: [usize; N],
+    outputs: &'a mut [Option<ReadyArena<'d>>; N],
+    exact: &'a mut [Option<ReadyArena<'d>>; N],
 ) -> Result<(Vec<DensePlan>, Vec<Pair<'a, 'd>>)> {
     let mut admitted = Vec::new();
     for (rank, (layout, pack)) in layouts.into_iter().zip(packed).enumerate() {
@@ -866,7 +885,7 @@ pub(crate) fn prepare_packed<'a, 'd>(
             pack.matches_snapshot(view) && pack.layout().id() != layout.id(),
             "invalid FITQ packed arena identity"
         );
-        let recipe = rank_recipe(view, &layout, rank, contract.as_ref())?;
+        let recipe = rank_recipe(view, &layout, rank, N, contract.as_ref())?;
         let (arena, coverage, staging) = recipe.price(&layout)?;
         let demand = DenseHostDemand {
             tail: recipe.tail,
@@ -923,18 +942,18 @@ pub(crate) fn prepare_packed<'a, 'd>(
     Ok(ranks.into_iter().unzip())
 }
 
-pub(crate) fn prepare<'a, 'd>(
+pub(crate) fn prepare<'a, 'd, const N: usize>(
     view: &CheckpointView,
-    layouts: [WeightArenaLayout; 2],
-    devices: [Device<'d>; 2],
+    layouts: [WeightArenaLayout; N],
+    devices: [Device<'d>; N],
     contract: Option<DenseContract<'_>>,
-    budgets: [usize; 2],
-    outputs: &'a mut [Option<ReadyArena<'d>>; 2],
+    budgets: [usize; N],
+    outputs: &'a mut [Option<ReadyArena<'d>>; N],
 ) -> Result<(Vec<DensePlan>, Vec<Receiver<'a, 'd>>)> {
     let mut ranks = Vec::new();
     for (rank, (layout, out)) in layouts.into_iter().zip(outputs).enumerate() {
         ranks.push(
-            rank_recipe(view, &layout, rank, contract.as_ref())?.prepare(
+            rank_recipe(view, &layout, rank, N, contract.as_ref())?.prepare(
                 layout,
                 devices[rank],
                 out,
@@ -943,6 +962,109 @@ pub(crate) fn prepare<'a, 'd>(
         );
     }
     Ok(ranks.into_iter().unzip())
+}
+
+#[cfg(test)]
+fn land_receiver(
+    root: &std::path::Path,
+    device: Device<'_>,
+    layout: &WeightArenaLayout,
+    plan: &DensePlan,
+    mut receiver: Receiver<'_, '_>,
+) -> Result<()> {
+    use cuteafd_loader_placement::push_load::builder::test_helpers::land;
+    let mut builder = Builder::new(root, vec![plan.base + plan.host_bytes]);
+    (plan.append)(&mut builder, 0, plan.base)?;
+    let checked = builder.finish()?;
+    let recipe = &receiver.recipe;
+    assert_eq!(
+        plan.host_staging.table_bytes,
+        recipe.tail
+            + recipe.heap_bytes()
+            + ExpectedCoverage::from_plan(&checked, 0)?.heap_bytes()
+    );
+    let image = land(&checked, root).pop().unwrap();
+    device.run(|| {
+        device.library.copy_h2d(
+            receiver.destination(0, layout.bytes())?,
+            &image[..layout.bytes()],
+        )
+    })?;
+    for entry in checked.plan.entries.iter().rev() {
+        let pattern = &checked.plan.patterns[entry.pattern as usize];
+        for (_, dst) in pattern.runs().into_iter().rev() {
+            let at = entry.dst_base + dst;
+            if at < plan.base {
+                receiver.copied(at, pattern.run as u64)?;
+            } else {
+                receiver.copy_validation(
+                    at - plan.base + layout.bytes() as u64,
+                    &image[at as usize..at as usize + pattern.run as usize],
+                )?;
+            }
+        }
+    }
+    receiver.done()
+}
+
+/// Compare the committed dense views and a routed layer per RTX rank with mounted staging.
+#[cfg(feature = "test-support")]
+pub fn check_group_landing<const N: usize>(
+    view: &CheckpointView,
+    layouts: [WeightArenaLayout; N],
+    contract: DenseContract<'_>,
+    budgets: [usize; N],
+    routed: &[cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging; N],
+    mut mounted: impl FnMut(usize) -> Result<crate::shared::fitq2_staging::HostArenaSink>,
+) -> Result<()> {
+    use super::push_fitq2::{RoutedPush, RtxSet};
+    use crate::shared::{
+        experts::{exl3::fitq2, rtx::{exl3::fitq2::target_tag, push::{CoordinatorExperts, tests::receive_fitq2}}},
+        fitq2_staging::{HostArenaSink, stage_routed_layer},
+    };
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let devices = std::array::from_fn(|rank| Device { library: &library, id: rank as i32 });
+    let mut outputs = std::array::from_fn(|_| None);
+    let (plans, receivers) = prepare(view, layouts.clone(), devices, Some(contract), budgets, &mut outputs)?;
+    let (root, _) = namespace(view.snapshot())?;
+    let sets = routed.iter().map(|layer| {
+        let layers = [layer];
+        let push = RoutedPush::new(&layers, 0)?;
+        RtxSet::new(view.snapshot(), vec![layer.clone()].into(), push.device_bytes(), push.tail_bytes(), push.pinned_bytes())
+    }).collect::<Result<Vec<_>>>()?;
+    let experts = CoordinatorExperts::fitq2_sets::<N>(vec![sets.try_into().unwrap()]).unwrap();
+    for (rank, (plan, receiver)) in plans.into_iter().zip(receivers).enumerate() {
+        let device = devices[rank];
+        let ready = receive_fitq2(device, &root, plan, receiver, &experts, N, rank)?;
+        let layer = &routed[rank];
+        let id = fitq2::parse_fitq2_layer_prefix(&layer.layer_prefix)?;
+        let residency = fitq2::residency_for_fitq2_layer(id, layer)?;
+        let weights = fitq2::load_fitq2_layers(
+            device, view, "fitq2", target_tag(), vec![(layer.clone(), residency)], 0,
+            ready.allocation_buffer().bytes, Some(ready),
+        )?;
+        let mut oracle = HostArenaSink::new(layer.arena_layout("mounted")?);
+        stage_routed_layer(view.snapshot(), layer, &mut oracle)?;
+        oracle.verify_complete()?;
+        for (name, _) in &layer.arena_regions {
+            let expected = oracle.view_bytes(name)?;
+            let mut data = vec![0; expected.len()];
+            library.copy_d2h_quiescent(&mut data, weights[0].buffer(name)?)?;
+            ensure!(data == expected, "routed mismatch on rank {rank}/{N} in {name}");
+        }
+    }
+    for (rank, output) in outputs.into_iter().enumerate() {
+        let arena = output.context("no dense delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+        let oracle = mounted(rank)?;
+        oracle.verify_complete()?;
+        for (name, target) in layouts[rank].views() {
+            let mut data = vec![0; target.bytes()];
+            library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
+            ensure!(data == oracle.view_bytes(name)?, "dense mismatch on rank {rank}/{N} in {name}");
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -995,7 +1117,7 @@ fn real_spark_fitq2_dense() -> Result<()> {
     ] {
         let mut bad = sample.clone();
         mutate(&mut bad);
-        let err = Recipe::new(&view, &layout, vec![bad], None)
+        let err = Recipe::new(&view, &layout, vec![bad], None, None)
             .err()
             .context("accepted invalid dense geometry")?;
         ensure!(
@@ -1050,6 +1172,7 @@ fn real_spark_fitq2_dense() -> Result<()> {
             Some(DenseContract {
                 expected: &expected,
                 widths: &[6, 8],
+                selection: None,
                 split: &policy,
             })
         };
@@ -1099,39 +1222,8 @@ fn real_spark_fitq2_dense() -> Result<()> {
             budgets,
             &mut outputs,
         )?;
-        for (plan, mut receiver) in plans.iter().zip(receivers) {
-            let mut builder = Builder::new(&root, vec![plan.base + plan.host_bytes]);
-            (plan.append)(&mut builder, 0, plan.base)?;
-            let checked = builder.finish()?;
-            let recipe = &receiver.recipe;
-            assert_eq!(
-                plan.host_staging.table_bytes,
-                recipe.tail
-                    + recipe.heap_bytes()
-                    + ExpectedCoverage::from_plan(&checked, 0)?.heap_bytes()
-            );
-            let image = land(&checked, &root).pop().unwrap();
-            device.run(|| {
-                library.copy_h2d(
-                    receiver.destination(0, layout.bytes())?,
-                    &image[..layout.bytes()],
-                )
-            })?;
-            for entry in checked.plan.entries.iter().rev() {
-                let pattern = &checked.plan.patterns[entry.pattern as usize];
-                for (_, dst) in pattern.runs().into_iter().rev() {
-                    let at = entry.dst_base + dst;
-                    if at < plan.base {
-                        receiver.copied(at, pattern.run as u64)?;
-                    } else {
-                        receiver.copy_validation(
-                            at - plan.base + layout.bytes() as u64,
-                            &image[at as usize..at as usize + pattern.run as usize],
-                        )?;
-                    }
-                }
-            }
-            receiver.done()?;
+        for (plan, receiver) in plans.iter().zip(receivers) {
+            land_receiver(&root, device, &layout, plan, receiver)?;
         }
 
         // Re-deliver both ranks with a separate exact arena and an outer
@@ -1318,10 +1410,10 @@ fn real_matrix(head: bool) -> Result<()> {
     let bytes = 2 * rows * cols;
     let expected = BTreeMap::from([(name.clone(), record.shape.clone())]);
     let layout = WeightArenaLayout::new("embedding", [(name.clone(), bytes)])?;
-    let recipe = || Recipe::new(&view, &layout, vec![], Some(&expected));
-    ensure!(Recipe::new(&view, &layout, vec![], None).is_err());
+    let recipe = || Recipe::new(&view, &layout, vec![], Some(&expected), None);
+    ensure!(Recipe::new(&view, &layout, vec![], None, None).is_err());
     let short = WeightArenaLayout::new("short", [(name.clone(), bytes - 1)])?;
-    ensure!(Recipe::new(&view, &short, vec![], Some(&expected)).is_err());
+    ensure!(Recipe::new(&view, &short, vec![], Some(&expected), None).is_err());
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
     let library = fixture.load()?;
     let device = Device {

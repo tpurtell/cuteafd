@@ -72,23 +72,10 @@ impl<'v> StartupPush<'v> {
                 (0, 0, 0)
             } else {
                 let routed = RoutedPush::new(&refs, 0)?;
-                // The coordinator checks each set independently at offset zero.
-                // Rank numbering does not change the destination footprint.
-                use crate::shared::memory::weight_arena::ExpectedCoverage;
-                use cuteafd_loader_placement::push_load::{builder::Builder, namespace};
-                let snapshot = opened.view.snapshot();
-                let (root, _) = namespace(snapshot)?;
-                let extent = routed
-                    .device_bytes()
-                    .checked_add(routed.tail_bytes())
-                    .context("FITQ routed extent overflow")?;
-                let mut builder = Builder::new(&root, vec![u64::try_from(extent)?]);
-                routed.append(&mut builder, snapshot)?;
-                let coverage = ExpectedCoverage::from_plan(&builder.finish()?, 0)?;
                 (
                     routed.tail_bytes(),
                     routed.pinned_bytes(),
-                    coverage.heap_bytes(),
+                    routed.coverage_bytes(opened.view.snapshot())?,
                 )
             };
             Ok(RankHostBudget {
@@ -177,6 +164,7 @@ impl<'v> DenseAdmission<'v> {
         DenseContract {
             expected,
             widths: core::COMPACT_CORE_WIDTHS,
+            selection: None,
             split: &|_| Some(CoreSplit::Whole),
         }
     }

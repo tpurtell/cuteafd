@@ -985,7 +985,7 @@ pub mod tests {
             let before = contract(&input).unwrap();
             let mut process = admission::ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes());
             let receipt = cuteafd_loader_placement::shared::dense_read::MountLoad { pinned_source: 32 << 20,
-                full_row_cache: 64 << 20, pinned_tables: 1 << 20 };
+                full_row_cache: 64 << 20, pinned_tables: 1 << 20, ..Default::default() };
             process.mount_load = Some(receipt);
             let after = admission::prepare(&input, 188, true, process).unwrap().admit().unwrap();
             assert_eq!(before.solved.decisions, after.solved.decisions);

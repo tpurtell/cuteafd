@@ -1628,6 +1628,7 @@ pub fn generate_fixture_with_dense_codes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_loader_placement::formats::fitq2::{dense_batch_peak_transient_bytes, exact_batch_peak_transient_bytes};
     use cuteafd_loader_plan::plan::{PlanInput, PlanOptions, render};
 
     #[test]
@@ -1964,9 +1965,12 @@ mod tests {
         };
         for sparks in [0, 2] {
             let [bf16, int8] = [&bf16, &int8].map(|input| input.plan_spark_count(&opts, 2, Some(sparks)).unwrap().fitq2.unwrap());
-            let mut want = bf16.resident_accounting.unwrap();
-            want.peak_transient_staging_bytes = want.peak_transient_staging_bytes.max(HOST);
-            assert_eq!(want, int8.resident_accounting.unwrap(), "{sparks} Sparks");
+            // The staging ring depends on the matrices of a package, the rest of the accounting does not.
+            let int8_accounting = int8.resident_accounting.unwrap();
+            let staging = int8_accounting.peak_transient_staging_bytes;
+            assert!(staging >= HOST);
+            let want = cuteafd_loader_placement::formats::fitq2::ResidentAccounting { peak_transient_staging_bytes: staging, ..bf16.resident_accounting.unwrap() };
+            assert_eq!(want, int8_accounting, "{sparks} Sparks");
             let table = VOCAB as u64 * 256;
             assert_eq!(bf16.exact_bytes - int8.exact_bytes, 2 * table);
             assert_eq!(int8.dense_bytes - bf16.dense_bytes, table + 2 * VOCAB as u64);
@@ -1980,8 +1984,12 @@ mod tests {
                     assert_eq!(int8.layout().view(EMBEDDING).map(|view| view.bytes()), (rank == home).then_some(VOCAB * 512));
                     assert_eq!((bf16.decoded().len(), int8.decoded().len()), (0, usize::from(rank == home)));
                     assert_eq!(bf16.exact().len(), int8.exact().len() + int8.decoded().len());
-                    let host = if rank == home { HOST } else { 0 };
-                    assert_eq!(int8.peak_transient_bytes(), bf16.peak_transient_bytes().max(host));
+                    // Every rank is charged the lanes of its own tensors, the home rank at least the decoded table.
+                    for (plan, host) in [(&bf16, 0), (&int8, if rank == home { HOST } else { 0 })] {
+                        let lanes = dense_batch_peak_transient_bytes(plan.projections())?.max(exact_batch_peak_transient_bytes(plan.exact())?);
+                        assert!(lanes > 0);
+                        assert_eq!(plan.peak_transient_bytes(), lanes.max(host), "{ranks} cards, card {rank}, embedding on {home}");
+                    }
                 }
             }
         }
@@ -2079,9 +2087,10 @@ mod tests {
             let [bf16, plain] = [&bf16, &plain].map(|input| {
                 input.plan_spark_count(&opts, 2, Some(sparks)).unwrap().fitq2.unwrap().resident_accounting.unwrap()
             });
-            let mut want = bf16;
-            want.peak_transient_staging_bytes = want.peak_transient_staging_bytes.max(HOST);
-            assert_eq!(want, plain, "{sparks} Sparks");
+            // The staging ring depends on the matrices of a package, the rest of the accounting does not.
+            let staging = plain.peak_transient_staging_bytes;
+            assert!(staging >= HOST);
+            assert_eq!(cuteafd_loader_placement::formats::fitq2::ResidentAccounting { peak_transient_staging_bytes: staging, ..bf16 }, plain, "{sparks} Sparks");
         }
         let [bf16, plain, engine] = [&bf16, &plain, &engine].map(|input| input.checkpoint().view.as_ref().unwrap());
         assert_eq!([bf16, plain, engine].map(bf16_head), [true, true, false]);

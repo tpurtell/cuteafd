@@ -7415,7 +7415,7 @@ def test_glm54_example_configs_start_their_layout_with_the_defaults(tmp_path, na
     pairs = dict(line.split("=", 1) for line in example if line and not line.startswith("#"))
     # The package, the hosts and the images are the test's own.
     keys = {key: value for key, value in pairs.items()
-            if key != "MODEL_ID" and not key.endswith(("_HOST", "_LANE_A", "_INFERENCE"))}
+            if key not in ("MODEL_ID", "MODEL_REVISION") and not key.endswith(("_HOST", "_LANE_A", "_INFERENCE"))}
     planned = {"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
                "encoder": {"kind": {"kind": "rtx", "gpu": 0}}}
     result, serve, plan = _glm54_launch(tmp_path, "".join(f"{key}={value}\n" for key, value in keys.items()),

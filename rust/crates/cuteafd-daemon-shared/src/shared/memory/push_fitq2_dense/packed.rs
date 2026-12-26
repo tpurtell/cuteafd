@@ -74,6 +74,7 @@ impl PackedPlan {
             .map(|r| (r.record_name.clone(), r))
             .collect::<HashMap<_, _>>();
         let mut recipe = Recipe {
+            local: Vec::new(),
             snapshot: view.snapshot().to_owned(),
             exact: Vec::new(),
             fixes: Vec::new(),
