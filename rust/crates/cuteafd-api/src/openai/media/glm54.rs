@@ -1,11 +1,9 @@
 //! Decode GLM-5.4 as ordered temporal pairs. Each pair has one spatial
 //! grid and is followed by its first frame's timestamp in the prompt.
-use super::{MediaPreparer, PreparedImage, PreprocessId, video::VideoReader};
+use super::{MediaPreparer, PreparedImage, video::VideoReader};
 use anyhow::{Context, Result};
-use cuteafd_core::media::ImagePixels;
 use cuteafd_loader_io::media::ImageFamily;
 use cuteafd_loader_io::media::{ImageGrid, RgbImage, glm_video::Clip};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const RGB_PAIR_BYTES_PER_CELL: usize = 14 * 14 * 3 * 2;
@@ -63,37 +61,16 @@ impl MediaPreparer {
                 && cfg.merge == 2,
             "GLM-5.4 clip needs its own tower"
         );
-        let mut hash = Sha256::new();
-        hash.update(b"cuteafd-glm54-temporal-pair-v1");
-        hash.update(cfg.id().0);
-        let processor = PreprocessId(hash.finalize().into());
         let mut prompt = String::new();
         let mut pairs = Vec::new();
         let mut cost = *used;
         decode_pairs(reader, |grid, [first, second], stamp| {
-            let tokens = grid.h as usize * grid.w as usize / 4;
-            // The current still owner's canvas allowance covers both RGB planes.
-            anyhow::ensure!(
-                tokens * 2 <= cfg.max_image_tokens,
-                "GLM video pair exceeds tower canvas"
-            );
             cost = cost
                 .checked_add(first.data.len() * 2)
                 .filter(|&n| n <= self.limits.decoded_bytes)
                 .context("GLM video pairs exceed request budget")?;
-            let pixels = ImagePixels::full(first.width, first.height * 2);
-            let rgb8: Arc<[u8]> = [first.data, second.data].concat().into();
-            let encoder = self.encoder();
-            let key = PreparedImage::key_for_pixels(encoder, processor, grid, &rgb8, pixels)?;
-            pairs.push(Arc::new(PreparedImage {
-                key,
-                encoder,
-                processor,
-                grid,
-                rgb8,
-                pixels,
-                tokens,
-            }));
+            let rgb8 = [first.data, second.data].concat().into();
+            pairs.push(Arc::new(cfg.glm54_pair(self.encoder(), grid, rgb8)?));
             prompt.push_str("<|begin_of_image|><|image|><|end_of_image|>");
             prompt.push_str(&stamp);
             Ok(())

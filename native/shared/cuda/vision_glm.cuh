@@ -8,7 +8,11 @@ constexpr int GLM_MERGER_CHUNK=1024;
 constexpr uint32_t GLM_UNCLAMPED_SWIGLU=1;  // geometry_reserved bit
 // GLM-5.4 admits 8000 tokens. Its attention takes the row count at launch; Flash
 // keeps the program compiled for 16384 patches.
-bool glm54(const cuteafd_vision_spec& s) { return s.merger_width==6144; }
+// Keep in sync with VisionSpec::is_glm54 in cuteafd-ffi.
+bool glm54(const cuteafd_vision_spec& s) {
+  return s.abi_version==2 && s.reserved==3 && s.patch_size==14 &&
+         s.merger_width==6144 && s.output_width==6144 && s.geometry_reserved==GLM_UNCLAMPED_SWIGLU;
+}
 
 size_t scratch_glm(Owner* o, size_t max_tokens, int output_width) {
   size_t cursor=0,n=max_tokens*4;
@@ -44,7 +48,7 @@ bool valid_glm(const cuteafd_vision_spec& s) {
      s.hidden!=1024 || s.depth!=24 || s.heads!=16 || s.kv_heads!=16 || s.head_dim!=64 ||
      s.intermediate!=4096 || s.patch_size!=14 || s.output_width!=s.merger_width ||
      s.norm_eps!=1e-5f || !s.weight_bytes || s.weight_bytes>(2ULL<<30))return false;
-  if(glm54(s) ? s.geometry_reserved!=GLM_UNCLAMPED_SWIGLU || s.max_tokens>8000
+  if(glm54(s) ? s.max_tokens>8000
               : s.merger_width!=4096 || s.geometry_reserved || s.max_tokens>4096)return false;
   const size_t width=s.merger_width;
   if(!extent(s,s.patch,1024*1176*2) || !extent(s,s.patch_bias,1024*4) ||

@@ -930,8 +930,10 @@ impl PreparedImage {
             config.merge as usize,
             config.temporal as usize,
         );
-        let pair = config.family == ImageFamily::Glm54 && t == 2
-            && self.pixels.canvas == [self.grid.w.saturating_mul(config.patch), self.grid.h.saturating_mul(config.patch * 2)];
+        let pair = config.family == ImageFamily::Glm54 && self.processor == config.glm54_pair_id();
+        if pair && (t != 2 || self.pixels.canvas != glm_video::pair_canvas(self.grid)?) {
+            return Err(invalid("GLM video pair layout differs from canvas"));
+        }
         if self.grid.t != 1
             || gh == 0
             || gw == 0

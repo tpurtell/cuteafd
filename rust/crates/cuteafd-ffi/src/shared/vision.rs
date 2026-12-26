@@ -173,6 +173,16 @@ impl std::ops::Deref for VisionSpecView {
 }
 
 impl VisionSpec {
+    // Mirror glm54() in native/shared/cuda/vision_glm.cuh. Flash shares the
+    // ABI and patch geometry but uses a narrower merger and clamped SwiGLU.
+    fn is_glm54(&self) -> bool {
+        const GLM: u32 = 3;
+        const UNCLAMPED_SWIGLU: u32 = 1;
+        self.abi_version == 2 && self.reserved == GLM && self.patch_size == 14
+            && self.merger_width == 6144 && self.output_width == 6144
+            && self.geometry_reserved == UNCLAMPED_SWIGLU
+    }
+
     /// Mirrors cuteafd_vision_encode_pixels dispatch: PE and non-Hy4 generic
     /// tower paths consume source/content geometry; legacy and Hy4 (`absolute_kind == 2`)
     /// full-canvas towers take `cuteafd_vision_encode`.
@@ -548,10 +558,8 @@ impl NativeVision {
                     || spec.tower.is_some_and(|tower| tower.projection_order == 3),
                 batch: spec.tower.is_some_and(|tower| tower.projection_order == 3),
                 source_pixels: spec.supports_source_pixels(),
-                rgb_pairs: spec.abi_version == 2
-                    && ((spec.reserved == 5 && spec.geometry_reserved & 1 != 0)
-                        || (spec.reserved == 3 && spec.merger_width == 6144))
-                    && spec.patch_size == 14
+                rgb_pairs: (spec.is_glm54() || (spec.abi_version == 2 && spec.reserved == 5
+                    && spec.geometry_reserved & 1 != 0 && spec.patch_size == 14))
                     && spec.tower.is_none() && spec.perception.is_none(),
                 merge: if spec
                     .perception
@@ -1055,6 +1063,22 @@ fn validate_injection(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn glm54_temporal_identity_distinguishes_flash_and_other_towers() {
+        let spec = super::VisionSpec { abi_version: 2, reserved: 3, patch_size: 14,
+            merger_width: 6144, output_width: 6144, geometry_reserved: 1, ..Default::default() };
+        assert!(spec.is_glm54());
+        for other in [
+            super::VisionSpec { reserved: 5, ..spec.clone() },
+            super::VisionSpec { geometry_reserved: 0, ..spec.clone() },
+            super::VisionSpec { merger_width: 4096, output_width: 4096, geometry_reserved: 0, ..spec.clone() },
+            super::VisionSpec { patch_size: 16, ..spec.clone() },
+            super::VisionSpec { output_width: 4096, ..spec.clone() },
+        ] {
+            assert!(!other.is_glm54());
+        }
+    }
+
     use super::*;
     #[test]
     fn generic_tower_owner_dispatch_accepts_padded_source_geometry() {

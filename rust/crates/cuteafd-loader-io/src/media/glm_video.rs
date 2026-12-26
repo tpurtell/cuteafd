@@ -2,9 +2,71 @@
 //! Glm5NextVideoProcessor.sample_frames, smart_resize and replace_frame_token_id.
 use super::{GLM54_MAX_IMAGE_TOKENS, ImageGrid, Result, RgbImage, glm_canvas, glm_resize, invalid};
 
+use super::{EncoderId, ImageFamily, PreparedImage, PreprocessId, ProcessorConfig};
+use cuteafd_core::media::ImagePixels;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
 pub const MAX_SAMPLES: usize = 2048;
 const FACTOR: u32 = 28;
 const MIN_AREA: u64 = 16 * 28 * 28;
+
+impl ProcessorConfig {
+    /// Explicit layout discriminator carried by PreparedImage and its cache key.
+    /// The same grid with one RGB plane uses the ordinary still processor ID.
+    pub(super) fn glm54_pair_id(&self) -> PreprocessId {
+        let mut hash = Sha256::new();
+        hash.update(b"cuteafd-glm54-temporal-pair-v1");
+        hash.update(self.id().0);
+        PreprocessId(hash.finalize().into())
+    }
+
+    /// Two consecutive, complete RGB rasters for one temporal patch.
+    pub fn glm54_pair(
+        &self,
+        encoder: EncoderId,
+        grid: ImageGrid,
+        rgb8: Arc<[u8]>,
+    ) -> Result<PreparedImage> {
+        let [width, height] = pair_canvas(grid)?;
+        let tokens = grid.h as usize * grid.w as usize / 4;
+        if self.family != ImageFamily::Glm54
+            || self.temporal != 2
+            || self.patch != 14
+            || self.merge != 2
+            || tokens * 2 > self.max_image_tokens
+        {
+            return Err(invalid("GLM video pair exceeds or mismatches tower canvas"));
+        }
+        let pixels = ImagePixels::full(width, height);
+        let processor = self.glm54_pair_id();
+        let key = PreparedImage::key_for_pixels(encoder, processor, grid, &rgb8, pixels)?;
+        Ok(PreparedImage {
+            key,
+            encoder,
+            processor,
+            grid,
+            rgb8,
+            pixels,
+            tokens,
+        })
+    }
+}
+
+pub(super) fn pair_canvas(grid: ImageGrid) -> Result<[u32; 2]> {
+    if grid.t != 1 || grid.h == 0 || grid.w == 0 || grid.h % 2 != 0 || grid.w % 2 != 0 {
+        return Err(invalid("invalid GLM video pair grid"));
+    }
+    let width = grid
+        .w
+        .checked_mul(14)
+        .ok_or_else(|| invalid("GLM video pair width overflow"))?;
+    let height = grid
+        .h
+        .checked_mul(28)
+        .ok_or_else(|| invalid("GLM video pair height overflow"))?;
+    Ok([width, height])
+}
 
 /// One visual grid per consecutive pair, as in GlmLoopModel.get_video_features.
 /// The final source frame may be reused for the second half of an odd tail.
@@ -120,6 +182,26 @@ impl Clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glm_video_rejects_overflowing_pair_canvas() {
+        assert!(
+            pair_canvas(ImageGrid {
+                t: 1,
+                h: u32::MAX - 1,
+                w: 2
+            })
+            .is_err()
+        );
+        assert!(
+            pair_canvas(ImageGrid {
+                t: 1,
+                h: 2,
+                w: u32::MAX - 1
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn glm_video_torch_resize_goldens() -> Result<()> {

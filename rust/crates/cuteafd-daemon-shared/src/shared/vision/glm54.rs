@@ -72,6 +72,8 @@ impl Glm54Images {
     /// expanded ids. The returned prompt has one image token per row that the tower replaces.
     pub fn prepare(&self, mut job: NativeRequest, tokens: Vec<u32>, max_context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
         ensure!(job.audio.is_empty(), "GLM-5.4 has no audio tower");
+        ensure!(job.media.iter().all(|image| !image.rgb8.is_empty()),
+            "cannot re-encode a GLM prompt after RGB release; retry with the retained encode jobs");
         let has_video = tokens.iter().any(|id| self.video.contains(id))
             || job.media.iter().any(|i| i.grid.h.checked_mul(28) == Some(i.pixels.canvas[1]));
         let video = has_video && self.check_video(&tokens, &job)?;
@@ -91,7 +93,9 @@ impl Glm54Images {
         let jobs = images.iter().map(|image| EncodeJob::image_with_pixels(image.key, [image.grid.t, image.grid.h, image.grid.w],
             image.rgb8.clone(), image.pixels, image.tokens, self.hidden)).collect();
         if video {
-            // Jobs own the rasters until cache reconciliation or encoding.
+            // Prompt retains only keys and geometry for rope() after prefix restore.
+            // MediaWaiter owns the EncodeJobs through cache reconciliation and
+            // any retry. Never rebuild them from this stripped prompt.
             for image in &mut job.media {
                 std::sync::Arc::make_mut(image).rgb8 = Default::default();
             }
@@ -303,6 +307,15 @@ mod tests {
         tokens.push(154833);
         let binder = binder(6144);
         assert!(binder.bind(request(pairs.clone()), tokens[1..tokens.len()-1].to_vec(), 4096).is_err());
+        let (prompt, media, jobs) = binder.prepare(request(pairs.clone()), tokens.clone(), 4096)?;
+        assert!(prompt.job.media.iter().all(|image| image.rgb8.is_empty()));
+        assert!(jobs.iter().all(|job| job.validate().is_ok()));
+        binder.rope(&prompt.tokens, &prompt.job, &media)?;
+        let retry = binder.prepare(prompt.job, tokens.clone(), 4096).err().context("stripped prompt was re-encoded")?;
+        assert!(retry.to_string().contains("after RGB release"));
+        let mut mislabeled = (*pairs[0]).clone();
+        mislabeled.processor = cfg.id();
+        assert!(mislabeled.patches(&cfg).is_err());
         let bound = binder.bind(request(pairs.clone()), tokens, 4096)?;
         assert_eq!(bound.jobs.len(), 17);
         assert_eq!(bound.media.spans().len(), 17);
