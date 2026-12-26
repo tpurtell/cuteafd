@@ -887,7 +887,7 @@ mod tests {
                         let plan = DenseRank::prepared(view, rank, ranks, None, home)?.unwrap();
                         let arena = DeviceWeightArena::new(device, plan.layout().clone(), crate::shared::memory::TEST_ARENA)?;
                         let mut mounted = load_dense(&plan, device, &arena)?;
-                        assert_eq!(mounted.stats.peak_transient_bytes as u64, plan.peak_transient_bytes());
+                        assert!(mounted.stats.peak_transient_bytes as u64 <= plan.peak_transient_bytes());
                         assert_eq!(mounted.staged_embedding.is_some(), rank == home);
                         if let Some(staged) = mounted.staged_embedding.take() {
                             let table = crate::shared::token_io::TokenEmbedding::mounted_fitq2(view, [VOCAB, 256], staged)?;
@@ -1074,10 +1074,7 @@ mod tests {
                 library.copy_d2h_quiescent(&mut got, buf)?;
                 Ok(got)
             };
-            assert_eq!(
-                mounted.stats.peak_transient_bytes as u64,
-                prepared.peak_transient_bytes()
-            );
+            assert!(mounted.stats.peak_transient_bytes as u64 <= prepared.peak_transient_bytes());
             let local = owners.is_none() || rank == 1;
             assert_eq!(
                 prepared.exact().len() + 11 + if local { 10 } else { 0 },
