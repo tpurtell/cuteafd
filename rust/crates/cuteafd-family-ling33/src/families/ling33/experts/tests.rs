@@ -21,7 +21,7 @@ fn package() -> &'static Package {
     })
 }
 
-fn class(routed: Fitq2RoutedPrograms) -> SlotClass {
+pub(in crate::families::ling33) fn class(routed: Fitq2RoutedPrograms) -> SlotClass {
     let Fitq2RoutedPrograms::Slots(slots) = routed else { panic!("Ling-3.3 has slot programs only") };
     slots.class
 }

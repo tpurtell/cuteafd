@@ -11,40 +11,46 @@ pub(super) struct Line {
 }
 
 /// A package with the official names and sizes but no data, and the programs of a build.
-struct Fixture {
-    dir: tempfile::TempDir,
-    args: EngineArgs,
+pub(super) struct Fixture {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) args: EngineArgs,
 }
 
 const SPARKS: &str = "192.0.2.1:19441,192.0.2.2:19441";
 
-/// Two cards of 96 GiB, and a Spark of 115 GiB for every peer of the launch.
-fn machine(args: &EngineArgs) -> Machine {
-    Machine { cards: Cards::Planned(vec![96 << 30; args.devices().len()]), sparks: vec![115 << 30; args.peers.len()], host: (256 << 30, 240 << 30) }
+/// Cards of 96 GiB, and a Spark of 115 GiB for every peer that can hold layers.
+pub(super) fn machine(args: &EngineArgs) -> Machine {
+    Machine { cards: Cards::Planned(vec![96 << 30; args.devices().len()]), sparks: vec![115 << 30; args.onboard(68).1], host: (256 << 30, 240 << 30) }
 }
 
 impl Fixture {
-    fn new(expert_code: fn(usize) -> &'static str, flags: &[&str]) -> Result<Self> {
+    fn new(expert_code: fn(usize) -> &'static str, flags: &[&str]) -> Result<Self> { Self::on(2, expert_code, flags) }
+
+    /// On one card or two.
+    pub(super) fn on(cards: usize, expert_code: fn(usize) -> &'static str, flags: &[&str]) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let programs = testing::write_planner_inputs(dir.path(), testing::dense_code_4bpw, expert_code);
         let (snapshot, programs) = (dir.path().display().to_string(), programs.display().to_string());
-        let line = ["serve-ling33", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &programs, "--split-device", "1",
+        let line = ["serve-ling33", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &programs,
             "--max-context-tokens", "131072", "--max-sequences", "4", "--media-cache-bytes", "0"];
-        let mut args = Line::try_parse_from(line.iter().chain(flags))?.args;
+        let second: &[&str] = if cards == 2 { &["--split-device", "1"] } else { &[] };
+        let mut args = Line::try_parse_from(line.iter().chain(second).chain(flags))?.args;
         args.check()?;
         Ok(Self { dir, args })
     }
 
-    fn planned_on(&self, machine: Machine) -> Result<Planned> {
-        let view = CheckpointView::select(self.dir.path(), CoreView::Original)?;
-        let (launch, prefill) = open(&self.args, &view, &[188, 188])?;
+    pub(super) fn view(&self) -> Result<CheckpointView> { Ok(CheckpointView::select(self.dir.path(), CoreView::Original)?) }
+
+    pub(super) fn planned_on(&self, machine: Machine) -> Result<Planned> {
+        let view = self.view()?;
+        let (launch, prefill) = open(&self.args, &view, &vec![188; self.args.devices().len()])?;
         Planned::solve(&self.args, launch, prefill, machine, SparkReplyFormats::default())
     }
 
-    fn planned(&self) -> Result<Planned> { self.planned_on(machine(&self.args)) }
+    pub(super) fn planned(&self) -> Result<Planned> { self.planned_on(machine(&self.args)) }
 
     /// As SparkNest shows a snapshot that it pushes; `complete` if it has the shard too.
-    fn in_sparknest(&self, complete: bool) -> Result<()> {
+    pub(super) fn in_sparknest(&self, complete: bool) -> Result<()> {
         setxattr(self.dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
         if complete { setxattr(self.dir.path().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?; }
         Ok(())
@@ -143,7 +149,7 @@ fn the_launch_runs_what_the_options_say() -> Result<()> {
 fn the_launch_without_sparks_has_every_layer_and_a_budget_on_the_cards() -> Result<()> {
     let planned = Fixture::new(testing::expert_code_2bpw, &["--rtx-expert-layers", "all"])?.planned()?;
     assert_eq!((planned.launch.bank.sparks, planned.on_cards(), planned.on_sparks()), (0, (4..72).collect(), Vec::new()));
-    all_on_cards(planned.launch.bank.sparks)?;
+    assert!(planned.admit_sparks(&[])?.is_none());
     let budgets = budget::available(&planned.admitted.solved, "rtx", 2)?;
     assert!(budgets.len() == 2 && budgets.iter().all(|&bytes| bytes > 0 && bytes <= 96 << 30), "{budgets:?}");
     let error = budget::available(&planned.admitted.solved, "rtx", 3).unwrap_err();
@@ -151,23 +157,17 @@ fn the_launch_without_sparks_has_every_layer_and_a_budget_on_the_cards() -> Resu
     Ok(())
 }
 
-/// A launch that would leave layers to Sparks is refused before anything is loaded, with what starts instead.
-#[test]
-fn a_launch_with_sparks_is_refused_by_name() -> Result<()> {
-    let planned = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS])?.planned()?;
-    let error = all_on_cards(planned.launch.bank.sparks).unwrap_err().to_string();
-    assert!(error.contains("does not start 2 Sparks yet") && error.contains("#1398") && error.contains("RTX_EXPERT_LAYERS=all"), "{error}");
-    Ok(())
-}
-
-/// Sparks that would hold layers are refused, and a number of them that no layout has, without the library: the path of
-/// these launches names none. Peers of a launch with every layer on the cards hold nothing and stop nothing.
+/// What no layout has is refused without the library: the path of these launches names none. So is a launch whose
+/// Sparks nobody has measured. Peers of a launch with every layer on the cards hold nothing and stop nothing.
 #[test]
 fn what_needs_no_card_is_refused_before_the_library_is_loaded() -> Result<()> {
     let refusal = |flags: &[&str]| Ok::<_, anyhow::Error>(format!("{:#}", with_runtime(&Fixture::new(testing::expert_code_2bpw, flags)?.args, |_| Ok(())).unwrap_err()));
     let three = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441";
-    assert!(refusal(&["--peers", SPARKS])?.contains("does not start 2 Sparks"));
-    assert!(refusal(&["--peers", three])?.contains("not on 3"));
+    let six = format!("{three},192.0.2.4:19441,192.0.2.5:19441,192.0.2.6:19441");
+    for (peers, message) in [(three, "not on 3"), (&six, "cannot run on 6 Sparks"), (SPARKS, "needs the memory of every Spark")] {
+        let error = refusal(&["--peers", peers])?;
+        assert!(error.contains(message) && !error.contains("/n.so"), "{peers}: {error}");
+    }
     for peers in [SPARKS, three] {
         let error = refusal(&["--rtx-expert-layers", "all", "--peers", peers])?;
         assert!(error.contains("/n.so") && !error.contains("Sparks"), "{error}");
