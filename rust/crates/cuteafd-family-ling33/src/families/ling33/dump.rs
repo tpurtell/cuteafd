@@ -12,7 +12,7 @@ use super::{
     pools::{self, UNIT_ROWS},
     prefill::MIN_ROWS,
     prefix::Keep,
-    scheduler::{Backend, TextOnly},
+    scheduler::{Backend, RequestProcessor},
     startup::{with_runtime, Planned},
 };
 use crate::shared::{memory::device::Stream, memory_report::ready::hash_file, prefix::view, qwen::scheduler::Backend as _, token_io::DeviceLogits};
@@ -87,7 +87,7 @@ impl Taps for Recorder<'_> {
     }
 }
 
-type Served<'a> = Backend<'a, TextOnly, Keep>;
+type Served<'a> = Backend<'a, RequestProcessor, Keep>;
 
 /// The numbers of one file. Of every tensor the rows are the last ones of `tokens`.
 struct Dump {
