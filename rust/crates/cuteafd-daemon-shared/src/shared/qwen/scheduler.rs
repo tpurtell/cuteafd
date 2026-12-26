@@ -1903,7 +1903,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         // A timed-out peer wait skipped itself: every paired engine of this
         // process is terminal, whether or not its backend checks the record.
         engine.library().check_peer_wait_timeout()?;
-        if active.is_empty() {
+        if active.is_empty() && prefills.is_empty() {
             offer()?;
         }
         // Poll elastic VMM wake/completion/idle-evict events between complete step submissions.
@@ -6276,6 +6276,211 @@ mod probed_decode_tests {
         assert!(
             bursts >= steps / 2,
             "fairness regression: sidecar took only {bursts} bursts during {steps} active decode steps"
+        );
+        Ok(())
+    }
+
+    /// Review #4844 / Mail #43954: prefill-only rounds (`active.is_empty()`,
+    /// `!prefills.is_empty()`) must offer `GpuTurn` ONCE per prefill chunk
+    /// (not twice via both top-of-loop and per-chunk offers), while truly idle
+    /// rounds (`active.is_empty() && prefills.is_empty()`) still yield cleanly.
+    #[test]
+    fn primary_prefill_only_offers_gpu_turn_once_per_chunk_and_idle_yields_cleanly() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 240 bytes with `prefill_rows = 64` plans 4 chunks (60 tokens each).
+        // Send 3 sequential prompts with `max_tokens = 1` (pure prefill: 0 decode steps),
+        // exercising 3 * 3 = 9 inter-chunk outer-loop transitions where
+        // `active.is_empty()` is true and `!prefills.is_empty()` is true, plus
+        // truly-idle phases before, between, and after prompts.
+        const PROMPT_LEN: usize = 240;
+        const CHUNKS_PER_PROMPT: usize = 4;
+        const PROMPTS: usize = 3;
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/prefill-turn-head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        // Enable whitespace pre-tokenization so `"a ".repeat(PROMPT_LEN)` encodes to
+        // exactly `PROMPT_LEN` tokens (splitting into `CHUNKS_PER_PROMPT` prefill chunks).
+        let tok_path = dir.path().join("tokenizer.json");
+        let mut tok_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&tok_path)?)?;
+        tok_json["pre_tokenizer"] = serde_json::json!({"type": "Whitespace"});
+        std::fs::write(&tok_path, tok_json.to_string())?;
+
+        let turn = Arc::new(crate::shared::gpu_turn::GpuTurn::new());
+        let (tx, mut rx) = mpsc::channel(4);
+
+        let prefill_chunks = Arc::new(AtomicUsize::new(0));
+        let decode_steps = Arc::new(AtomicUsize::new(0));
+        let counting_prefill = Arc::new(AtomicBool::new(false));
+        let prefill_bursts = Arc::new(AtomicUsize::new(0));
+        let idle_bursts = Arc::new(AtomicUsize::new(0));
+        let stop_sidecar = Arc::new(AtomicBool::new(false));
+
+        let prefill_chunks_hook = Arc::clone(&prefill_chunks);
+        let counting_prefill_hook = Arc::clone(&counting_prefill);
+        let turn_hook = Arc::clone(&turn);
+        let decode_steps_hook = Arc::clone(&decode_steps);
+        let family_drops = Arc::new(AtomicUsize::new(0));
+        let backend = SidecarFixtureBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            family_drops,
+            on_prefill: Box::new(move || {
+                let idx = prefill_chunks_hook.fetch_add(1, Ordering::SeqCst);
+                let chunk_in_prompt = idx % CHUNKS_PER_PROMPT;
+                if chunk_in_prompt + 1 == CHUNKS_PER_PROMPT {
+                    // Stop counting BEFORE returning from the prompt's final chunk so
+                    // post-prompt idle bursts are counted separately from prefill bursts.
+                    counting_prefill_hook.store(false, Ordering::Release);
+                    return Ok(());
+                }
+                // Wait until the sidecar thread is parked on `GpuTurn::media()` so
+                // every inter-chunk `offer()` deterministically grants a burst.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !turn_hook.has_waiters() {
+                    assert!(Instant::now() < deadline, "sidecar did not queue on GpuTurn::media()");
+                    std::thread::yield_now();
+                }
+                if chunk_in_prompt == 0 {
+                    counting_prefill_hook.store(true, Ordering::Release);
+                }
+                Ok(())
+            }),
+            on_decode: Box::new(move || {
+                decode_steps_hook.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            on_poll_idle: None,
+            stop_signal: None,
+        };
+        let stats = Mutex::new(serde_json::Value::Null);
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        std::thread::scope(|scope| -> Result<()> {
+            let turn_sidecar = Arc::clone(&turn);
+            let counting_s = Arc::clone(&counting_prefill);
+            let prefill_bursts_s = Arc::clone(&prefill_bursts);
+            let idle_bursts_s = Arc::clone(&idle_bursts);
+            let stop_s = Arc::clone(&stop_sidecar);
+            let sidecar = scope.spawn(move || {
+                while !turn_sidecar.is_scheduler_attached() && !stop_s.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                while !stop_s.load(Ordering::Acquire) {
+                    let guard = turn_sidecar.media();
+                    if guard.closed {
+                        break;
+                    }
+                    if counting_s.load(Ordering::Acquire) {
+                        prefill_bursts_s.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        idle_bursts_s.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // Hold each burst briefly so a second back-to-back offer() inside
+                    // the same outer-loop prefill iteration would grant a second burst.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+
+            let driver = scope.spawn(move || -> Result<()> {
+                ready_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("scheduler did not signal ready");
+                // 1. Truly idle phase before any request: sidecar must take bursts cleanly.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while idle_bursts.load(Ordering::SeqCst) < 2 {
+                    assert!(Instant::now() < deadline, "truly idle scheduler starved sidecar before first prompt");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+
+                // 2. Run 3 sequential multi-chunk prefill-only prompts (`max_tokens = 1`).
+                let prompt_text = "a ".repeat(PROMPT_LEN);
+                for _ in 0..PROMPTS {
+                    let (req, mut ev) = make_native_request(&prompt_text, 1);
+                    tx.blocking_send(req)?;
+                    let mut emitted = 0usize;
+                    let mut seen_prompt_tokens = 0usize;
+                    while let Some(item) = ev.blocking_recv() {
+                        match item? {
+                            InferenceChunk::Ready { prompt_usage, .. } => {
+                                seen_prompt_tokens = prompt_usage.prompt_tokens;
+                            }
+                            InferenceChunk::Token { .. } => emitted += 1,
+                            InferenceChunk::Text { content_tokens, .. } => emitted += content_tokens,
+                            InferenceChunk::Finish { .. } => break,
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(seen_prompt_tokens, PROMPT_LEN, "prompt must encode to {PROMPT_LEN} tokens");
+                    assert_eq!(emitted, 1, "prefill-only prompt must emit its first token and retire");
+                }
+
+                // 3. Truly idle phase after prefill completes (tx still open): sidecar must
+                //    continue acquiring bursts cleanly without starving.
+                let after_prefill_idle = idle_bursts.load(Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while idle_bursts.load(Ordering::SeqCst) < after_prefill_idle + 2 {
+                    assert!(Instant::now() < deadline, "truly idle scheduler starved sidecar after prefill");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                drop(tx);
+                Ok(())
+            });
+
+            let res = schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                DraftLength::default(),
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(4),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                Some(Arc::clone(&turn)),
+                || {
+                    let _ = ready_tx.send(());
+                    Ok(())
+                },
+            );
+            let _ = done_tx.send(res);
+            let driver_res = driver.join().unwrap();
+            stop_sidecar.store(true, Ordering::Release);
+            sidecar.join().unwrap();
+            driver_res?;
+            done_rx.recv().unwrap()
+        })?;
+
+        assert_eq!(decode_steps.load(Ordering::SeqCst), 0, "max_tokens=1 must run prefill-only");
+        assert_eq!(
+            prefill_chunks.load(Ordering::SeqCst),
+            PROMPTS * CHUNKS_PER_PROMPT,
+            "expected {PROMPTS} prompts x {CHUNKS_PER_PROMPT} chunks"
+        );
+        let expected_inter_chunk_offers = PROMPTS * (CHUNKS_PER_PROMPT - 1);
+        let bursts = prefill_bursts.load(Ordering::SeqCst);
+        assert_eq!(
+            bursts, expected_inter_chunk_offers,
+            "prefill double-offer regression: sidecar took {bursts} bursts across {expected_inter_chunk_offers} inter-chunk transitions"
         );
         Ok(())
     }

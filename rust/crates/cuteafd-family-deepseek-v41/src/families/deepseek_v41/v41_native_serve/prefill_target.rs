@@ -278,6 +278,7 @@ fn execute_v41_unit<E: V41Executor>(
                 Ok(None)
             }
             (V41Unit::DecoderReplay, PrefillState::Encoder { .. }) => {
+                exec.offer_turn()?;
                 let PrefillState::Encoder { suffix, .. } = std::mem::replace(&mut cursor.state, PrefillState::Done) else {
                     unreachable!();
                 };
@@ -613,6 +614,8 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep
         let chunk = &self.tokens[range.clone()];
         // Every earlier unit committed: a drained boundary.
         ensure!(!self.job.events.is_closed(), super::ClientGone);
+        self.offer_turn()?;
+        ensure!(!self.job.events.is_closed(), super::ClientGone);
         prefill_hold(self.hold);
         let mut batch = self.requests.prepare(&[RequestTokens { lease: self.lease, tokens: chunk,
             image_mask: None, kind: ExpertV2SourceKind::Prefill }])?;
@@ -652,6 +655,7 @@ impl<'a, P: PrefillTarget<'a>, C: DraftChain<'a>> V41Executor for V41PrefillStep
         // wave unlanded (which would force a reset of every expert lane).
         let result = run_steps(&job.probe, || job.events.is_closed(), span.clone(), waves * self.chunk_rows, |call| {
             if let Some(turn) = turn { turn.offer(|| Ok(()))?; }
+            ensure!(!job.events.is_closed(), super::ClientGone);
             let (at, rows) = (call.start, call.len());
             ensure!(waves <= self.prefill.slots.len(), "{waves} prefill waves exceed the {} slots",
                 self.prefill.slots.len());
@@ -1714,6 +1718,161 @@ mod prefill_tests {
         assert!(err.downcast_ref::<super::ClientGone>().is_some());
         assert_eq!(cancelled.times.us_per_row, [None; 5]);
         assert!(cancelled.last_inline_replay.is_none());
+    }
+
+    /// Review #4844: every V4.1 prefill GPU unit offers `GpuTurn` once (never
+    /// skipped on standalone `DecoderReplay`, never duplicated across `ONE_CALL`
+    /// or `ChunkBudget::WHOLE`), and unit-level `SchedulerMedia::offer` waits are
+    /// excluded from `PrefillQueue::round_with` debt without any outer wrapper offer.
+    #[test]
+    fn v41_prefill_units_offer_gpu_turn_once_per_pass_and_exclude_wait() {
+        use crate::shared::gpu_turn::{GpuTurn, SchedulerMedia};
+        use crate::shared::prefill_share::{run_to_end, run_unit, Chunk, PrefillQueue};
+        use std::sync::{Arc, mpsc};
+
+        struct TurnPrompt<'a> {
+            inner: TestPrompt,
+            media: &'a SchedulerMedia<'a>,
+            offers: std::cell::Cell<usize>,
+            sidecar_on_offer: Option<Box<dyn FnMut(usize)>>,
+        }
+        impl<'a> TurnPrompt<'a> {
+            fn new(inner: TestPrompt, media: &'a SchedulerMedia<'a>) -> Self {
+                Self { inner, media, offers: std::cell::Cell::new(0), sidecar_on_offer: None }
+            }
+            fn do_offer(&mut self) -> Result<()> {
+                let n = self.offers.get() + 1;
+                self.offers.set(n);
+                if let Some(hook) = self.sidecar_on_offer.as_mut() {
+                    hook(n);
+                }
+                self.media.offer(|| Ok(()))
+            }
+        }
+        impl V41Executor for TurnPrompt<'_> {
+            type Suffix = std::rc::Rc<()>;
+            type Output = usize;
+            fn tokens_len(&self) -> usize { self.inner.tokens_len() }
+            fn probe(&self) -> &ProbeRef { self.inner.probe() }
+            fn initialize(&mut self, cursor: &mut V41Prefill<Self::Suffix>) -> Result<()> {
+                self.inner.initialize(cursor)
+            }
+            fn before_unit(&mut self, unit: &V41Unit) -> Result<()> { self.inner.before_unit(unit) }
+            fn run_encoder_part(&mut self, range: &Range<usize>, replay_chunk: bool, suffix: &mut Self::Suffix) -> Result<()> {
+                ensure!(!self.inner.closed.get(), super::ClientGone);
+                self.do_offer()?;
+                self.inner.run_encoder_part(range, replay_chunk, suffix)
+            }
+            fn run_encoder_stream(&mut self, ranges: &[Range<usize>], suffix: &mut Self::Suffix) -> Result<()> {
+                let span = ranges.first().unwrap().start..ranges.last().unwrap().end;
+                let step = self.inner.waves * self.inner.chunk_rows;
+                for start in span.clone().step_by(step) {
+                    ensure!(!self.inner.closed.get(), super::ClientGone);
+                    self.do_offer()?;
+                    let _ = start;
+                }
+                self.inner.run_encoder_stream(ranges, suffix)
+            }
+            fn run_decoder_replay(&mut self, suffix: &Self::Suffix) -> Result<usize> {
+                self.inner.run_decoder_replay(suffix)
+            }
+            fn run_continuation(&mut self, range: &Range<usize>) -> Result<usize> {
+                for start in range.clone().step_by(self.inner.chunk_rows) {
+                    ensure!(!self.inner.closed.get(), super::ClientGone);
+                    self.do_offer()?;
+                    let _ = start;
+                }
+                self.inner.run_continuation(range)
+            }
+            fn offer_turn(&mut self) -> Result<()> { self.do_offer() }
+            fn tick_inline_replay(&mut self) { self.inner.tick_inline_replay(); }
+        }
+        impl PrefillDriver for TurnPrompt<'_> {
+            type Cursor = V41Prefill<std::rc::Rc<()>>;
+            type Unit = V41Unit;
+            type Output = usize;
+            fn plan(&self, cursor: &Self::Cursor, budget: ChunkBudget) -> Result<PrefillUnit<V41Unit>> {
+                self.inner.plan(cursor, budget)
+            }
+            fn execute(&mut self, cursor: &mut Self::Cursor, unit: &PrefillUnit<V41Unit>) -> Result<Option<usize>> {
+                let (out, _) = execute_v41_unit(self, cursor, unit)?;
+                Ok(out)
+            }
+            fn observe(&mut self, _: &PrefillUnit<V41Unit>, _: Duration) {}
+            fn abort_and_drain(&mut self, _: &mut Self::Cursor) -> Result<()> { Ok(()) }
+        }
+
+        let turn = Arc::new(GpuTurn::new());
+        let media = SchedulerMedia::new(Some(&turn)).unwrap();
+
+        // 1. Standalone DecoderReplay executes offer_turn() exactly once.
+        let mut standalone = TurnPrompt::new(TestPrompt::cold(1, 20_000), &media);
+        let mut cursor = V41Prefill {
+            state: PrefillState::Encoder { suffix: standalone.inner.suffix_pool.clone(), next: 20_000, replay_end: 0, streamed: true },
+        };
+        assert_eq!(run_unit(&mut standalone, &mut cursor, ONE_CALL).unwrap(), Some(1));
+        assert_eq!(standalone.offers.get(), 1, "standalone DecoderReplay must offer exactly once");
+
+        // 2. Multi-call Stream (20,000 tokens = 3 stream calls + 1 inline DecoderReplay = 4 GPU passes):
+        //    identical 4 offers under both ONE_CALL and run_to_end(WHOLE).
+        for whole in [false, true] {
+            let mut stream = TurnPrompt::new(TestPrompt::cold(2, 20_000), &media);
+            let mut cursor = V41Prefill::new();
+            if whole {
+                assert_eq!(run_to_end(&mut stream, &mut cursor).unwrap(), 2);
+            } else {
+                while run_unit(&mut stream, &mut cursor, ONE_CALL).unwrap().is_none() {}
+            }
+            assert_eq!(stream.offers.get(), 4, "whole={whole}: 3 stream calls + 1 inline replay = 4 offers");
+        }
+
+        // 3. Single (1 encoder_part + 1 inline replay = 2 offers) and Continuation (2 chunks = 2 offers).
+        let mut single = TurnPrompt::new(TestPrompt::cold(3, 900), &media);
+        assert_eq!(run_unit(&mut single, &mut V41Prefill::new(), ONE_CALL).unwrap(), Some(3));
+        assert_eq!(single.offers.get(), 2);
+
+        let mut cont = TurnPrompt::new(TestPrompt::continuation_hit(4, 5_000, 1_000), &media);
+        assert_eq!(run_to_end(&mut cont, &mut V41Prefill::new()).unwrap(), 4);
+        assert_eq!(cont.offers.get(), 2);
+
+        // 4. PrefillQueue::round_with without any outer round.offer(): unit-level offer
+        //    grants GpuTurn::media() to a waiting sidecar and excludes the 25ms wait from debt.
+        let (tx, rx) = mpsc::channel();
+        let sidecar_handle = std::rc::Rc::new(RefCell::new(None::<std::thread::JoinHandle<()>>));
+        let sidecar_slot = std::rc::Rc::clone(&sidecar_handle);
+        let turn_for_hook = Arc::clone(&turn);
+        let mut queued_prompt = TurnPrompt::new(TestPrompt::cold(5, 20_000), &media);
+        queued_prompt.sidecar_on_offer = Some(Box::new(move |n| {
+            if n == 1 {
+                let t = Arc::clone(&turn_for_hook);
+                let tx = tx.clone();
+                *sidecar_slot.borrow_mut() = Some(std::thread::spawn(move || {
+                    let _g = t.media();
+                    std::thread::sleep(Duration::from_millis(25));
+                    tx.send("ran").unwrap();
+                }));
+                while !turn_for_hook.has_waiters() { std::thread::yield_now(); }
+            }
+        }));
+        let mut q = PrefillQueue::new(0.5);
+        q.push((queued_prompt, V41Prefill::new()));
+        let mut unit_offers = 0usize;
+        let finished = q.round_with(media.prefill_excluded(), &mut unit_offers, |_, _| Ok(()), |count, (driver, cursor)| {
+            let before = driver.offers.get();
+            let out = run_unit(driver, cursor, ONE_CALL)?;
+            *count += driver.offers.get() - before;
+            Ok(if out.is_some() { Chunk::Done } else { Chunk::More })
+        }).unwrap();
+        assert!(finished.is_empty());
+        assert_eq!(unit_offers, 1, "one non-final stream chunk must offer exactly once");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("ran"));
+        sidecar_handle.borrow_mut().take().unwrap().join().unwrap();
+        q.settle(true);
+        assert!(
+            q.decode_seconds() < 0.02,
+            "25ms unit-level sidecar wait must be excluded from decode_seconds(), got {}",
+            q.decode_seconds()
+        );
     }
 }
 

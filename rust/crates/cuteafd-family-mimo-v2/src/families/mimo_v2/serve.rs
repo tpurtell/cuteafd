@@ -617,7 +617,7 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
     // Keep admitted request owners alive until a fatal cause has reached every
     // affected client, including requests waiting for prefill or KV admission.
     let result = crate::shared::api::run_scheduler(|| { loop {
-        if active.is_empty() {
+        if active.is_empty() && prefills.is_empty() {
             offer()?;
         }
         if let Some(reason) = cuteafd_transport::health::failure_reason() {
@@ -893,7 +893,9 @@ fn schedule_inner(engine: &MimoEngine<'_>, opened: &Opened, snapshot: &std::path
                         return outcomes;
                     }
                     group.iter_mut().map(|prompt| {
-                        offer()?;
+                        if prompt.done < prompt.tokens.len() && !prompt.job.events.is_closed() {
+                            offer()?;
+                        }
                         if policy.chunk_s.is_none() { return prefill_one(engine, family, cache, selector, prompt); }
                         let rows = prompt.plan.chunks.get(prompt.chunks).copied().unwrap_or(prompt.tokens.len()) - prompt.done;
                         let clock = Instant::now();
