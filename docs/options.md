@@ -2027,7 +2027,12 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
     the Sparks (`#1377`). Experts with `fq5` or `fq5p5` codes run at 16 bits beside an INT8 core. The plan refuses a
     build that lacks some of the Sparks' programs and names them. A server build without the Sparks'
     programs goes by its own expert programs; each Spark then checks its own at the start and refuses if one is missing. `EXL3_DECODE=core:int8,rtx:exact`
-    runs such a build. INT8 decode on Qwen4's Sparks has not been measured yet.
+    runs such a build. Measured once on 1 RTX PRO 6000 and 2 Sparks (3 bpw, every expert on the Sparks, DFlash2), INT8 in
+    core and experts against 16 bits: the text is the same with and without drafts in both. On 3,072 decode positions of
+    the quick fidelity tier KL changes by +0.0001 (95% -0.0017 to +0.0021) and the first choice by +0.23 points (95%
+    -0.13 to +0.98). A decode step takes 12.7% less time at 2 to 16 rows and 15.4% less at 17 to 64 (one start each; the
+    host was busier during the 16-bit one). Other Spark counts, slot packages on Sparks, and experts split between card
+    and Sparks are unmeasured.
   - **Muse-Glimmer:** dense-only FITQ2-K6 checkpoints (`#1085`, `#1148`). `EXL3_DECODE=auto` defaults to dense-core
     INT8 decode when INT8 decode programs are installed (striped in exact 64-row chunks up to `DECODE_ROWS=128`,
     running on zero-waste bucketed `DECODE_GRAPH_BUCKETS=auto|on` decode graphs via `#1147` `*_a8_decode_live` twins
