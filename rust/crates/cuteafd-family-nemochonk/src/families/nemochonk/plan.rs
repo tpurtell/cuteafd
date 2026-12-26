@@ -211,6 +211,27 @@ enum RawItem {
     Break,
 }
 
+/// Rank 0 starts a prefill mixer. If rank 1 owns DSA, signal it before dispatch
+/// so its delta can arrive while rank 0 stages the request, as in the decode plan.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PrefillStart {
+    Mixer,
+    Spark { signal: bool },
+}
+
+pub(super) fn prefill_start(
+    cfg: &NemoChonkConfig,
+    block_idx: usize,
+    ranks: usize,
+    spark: bool,
+) -> PrefillStart {
+    if spark && cfg.moe.shortcut_moe_pos1 {
+        PrefillStart::Spark { signal: cache::dsa_owner(cfg, block_idx, ranks) == Some(1) }
+    } else {
+        PrefillStart::Mixer
+    }
+}
+
 /// Rank 0 routes and projects one Spark layer's rows and sends them. The send copies its sources in
 /// stream order, so whatever follows may reuse `stage`.
 fn push_spark_send(raw: &mut Vec<RawItem>, block: usize, sublayer: usize, from_shortcut: bool) {
@@ -1348,6 +1369,38 @@ mod tests {
                 assert_eq!(flow.logits, Some(reference_logits(&cfg, ranks, &onboarded)));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_dispatch_matches_decode_for_both_dsa_owners_and_gdp() -> Result<()> {
+        let mut covered = [false; 3];
+        for (cfg, ranks, onboard) in plan_cases() {
+            let onboarded = onboarded_first(&cfg, onboard);
+            let plan = StepPlan::build(&cfg, ranks, ranks == 2, &onboarded)?;
+            for (b, block) in cfg.blocks.iter().enumerate() {
+                let spark = matches!(block.ffn, BlockFfn::Moe { sublayer } if !onboarded(sublayer));
+                let first = plan.chunks.iter().find_map(|chunk| match chunk {
+                    StepChunk::Join(JoinOp::SparkDispatch { block, .. }) if *block == b => Some(true),
+                    StepChunk::Section(s) if s.ops.iter().any(|op| matches!(
+                        op, LocalOp::GdpBody { block, .. } | LocalOp::DsaBody { block, .. } if *block == b
+                    )) => Some(false),
+                    _ => None,
+                }).context("block without mixer or send")?;
+                match prefill_start(&cfg, b, ranks, spark) {
+                    PrefillStart::Mixer => assert!(!first),
+                    PrefillStart::Spark { signal } => {
+                        assert!(first);
+                        let owner = cache::dsa_owner(&cfg, b, ranks);
+                        assert_eq!(signal, ranks == 2 && owner == Some(1));
+                        if ranks == 2 {
+                            covered[owner.unwrap_or(2)] = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(covered, [true; 3]);
         Ok(())
     }
 

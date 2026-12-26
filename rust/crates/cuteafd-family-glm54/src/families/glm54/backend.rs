@@ -382,6 +382,11 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         ready::selector_ready(selector, &self.memory.devices, &planned)
     }
     fn message_starts(&self) -> &[&str] { &GLM_MESSAGE_STARTS }
+    fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::GLM_USER) }
+    fn shared_start_by_default(&self) -> bool { true }
+    /// A request goes on only where a snapshot was taken. This one lies in front of the answer's start, for a next
+    /// request that opens the answer differently or not at all. A second one found nothing more in recorded sessions.
+    fn boundaries_by_default(&self) -> usize { 1 }
     fn library(&self) -> &'a NativeLibrary { self.engine.lead().stream.device.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
 

@@ -708,7 +708,7 @@ fn a_server_compares_its_memory_with_the_plan() -> Result<()> {
         on_fixture(&deployment, true, |fixture, library, mut engine, host| {
             fixture.trace_program_launches(library)?;
             fixture.configure_capture_nodes(library, 3)?;
-            if args.decode_graphs { engine.record_graphs(reserves)?; }
+            if args.decode_graphs { engine.record_graphs(reserves, None)?; }
             let sizes = planned.sizes()?;
             let window = engine.window_pool(sizes.slots)?;
             let counted = counter_buffer(&host)?;
@@ -868,7 +868,7 @@ fn bms_records_run_on_the_real_buffers() -> Result<()> {
         ensure!(format!("{error:#}").contains(what), "{error:#}");
     }
     on_fixture(&with(1, &[])?, true, |_, _, mut engine, _| {
-        let error = engine.record_graphs(&[graph_reserve::current_envelope_bytes(0, GIB)?]).err().context("graphs are accepted")?;
+        let error = engine.record_graphs(&[graph_reserve::current_envelope_bytes(0, GIB)?], None).err().context("graphs are accepted")?;
         ensure!(format!("{error:#}").contains("DECODE_GRAPHS=off"), "{error:#}");
         Ok(())
     })
@@ -1234,7 +1234,7 @@ fn graphs_launch_what_eager_steps_do() -> Result<()> {
             let eager = arm(&engine, &mut host, &mut trace, &steps)?;
             ensure!(eager.iter().all(|(launches, recorded)| *recorded == 0 && launches[..gpus].iter().all(|launches| !launches.is_empty())));
             let reserves = (0..gpus).map(|gpu| graph_reserve::current_envelope_bytes(gpu, GIB)).collect::<Result<Vec<_>, _>>()?;
-            engine.record_graphs(&reserves)?;
+            engine.record_graphs(&reserves, None)?;
             let graphs = arm(&engine, &mut host, &mut trace, &steps)?;
             let recorded = graphs.iter().map(|(_, recorded)| *recorded).collect::<Vec<_>>();
             println!("{gpus} GPUs, graphs recorded by step: {recorded:?}");
@@ -1265,7 +1265,7 @@ fn graphs_can_be_made_in_advance() -> Result<()> {
         fixture.trace_program_launches(library)?;
         fixture.configure_capture_nodes(library, 3)?;
         let reserves = (0..2).map(|gpu| graph_reserve::current_envelope_bytes(gpu, GIB)).collect::<Result<Vec<_>, _>>()?;
-        engine.record_graphs(&reserves)?;
+        engine.record_graphs(&reserves, None)?;
         ensure!(fixture.graph_launches(library)?.is_empty(), "a graph ran");
         let held = engine.graphs.as_ref().context("no graphs")?.held();
         let window = RefCell::new(engine.window_pool(4)?);
