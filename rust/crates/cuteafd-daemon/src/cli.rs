@@ -489,6 +489,12 @@ pub(crate) struct PlanArgs {
     /// Coordinator GPUs for --layout (1 or 2; Qwen currently uses only the first).
     #[arg(long, default_value_t = 1)]
     pub(crate) rtx: usize,
+    /// Earlier-start server log supplying pre-weight coordinator card memory and pending code.
+    #[arg(long, conflicts_with_all = ["spark_range", "files", "fetch", "role", "file_layout", "resolve_settings_only"])]
+    pub(crate) card_memory_sample: Option<PathBuf>,
+    /// User-facing host path to display for `--card-memory-sample` (set by containerized launchers).
+    #[arg(long, hide = true, requires = "card_memory_sample")]
+    pub(crate) card_memory_sample_label: Option<String>,
     /// Attention placement: auto is the qualified family default (heads until decided).
     #[arg(long, default_value = "auto", value_parser = ["auto", "context", "layers", "heads"])]
     pub(crate) attention_placement: String,

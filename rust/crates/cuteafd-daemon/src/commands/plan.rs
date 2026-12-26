@@ -37,6 +37,25 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
     if !args.layout && args.vision_replicas != 1 {
         return Err(PlanError::InvalidOption { option: "--vision-replicas", reason: "requires --layout to describe replica inventory".into() });
     }
+    if !args.layout && args.card_memory_sample.is_some() {
+        return Err(PlanError::InvalidOption { option: "--card-memory-sample", reason: "requires --layout (or --deployment)".into() });
+    }
+    let card_memory_samples = args.card_memory_sample.as_deref().map(|path| {
+        let origin = args.card_memory_sample_label.clone().unwrap_or_else(|| path.display().to_string());
+        cuteafd_loader_plan::plan::card_memory::CardMemorySamples::from_path_with_origin(path, origin)
+    }).transpose().map_err(|error| PlanError::InvalidOption { option: "--card-memory-sample", reason: error.to_string() })?;
+    let sampled_rtx_bytes = if let Some(samples) = &card_memory_samples {
+        if samples.gpus.len() != args.rtx {
+            return Err(PlanError::InvalidOption {
+                option: "--card-memory-sample",
+                reason: format!("card memory sample '{}' has {} GPU(s), but the plan requests {} RTX GPU(s)",
+                    samples.origin, samples.gpus.len(), args.rtx),
+            });
+        }
+        let explicit_cap = args.memory.policy().gpu_cap;
+        Some(samples.gpus.iter().map(|g| explicit_cap.map_or(g.total_bytes, |cap| cap.min(g.total_bytes))).collect::<Vec<_>>())
+    } else { None };
+    let primary_coordinator_bytes = sampled_rtx_bytes.as_ref().and_then(|v| v.first().copied()).unwrap_or_else(|| coordinator_bytes(args));
     let mapped_scale_preload_bytes =
         cuteafd_loader_plan::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
     if args.engram_placement.into_mode() == cuteafd_core::remote_arena::EngramPlacementMode::Spark
@@ -77,8 +96,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         audio: args.audio,
         placement: ExpertPlacement::from_spark_ranks(args.spark_ranks.unwrap_or(args.available_sparks)),
         spark_budget_bytes: args.memory.spark_memory_cap,
-        coordinator_budget_bytes: budget_bytes("--coordinator-weight-budget-gib", cuteafd_core::launch_settings::coordinator_weight_budget(args.coordinator_weight_budget_gib, None, coordinator_bytes(args)).value)?,
-        coordinator_gpu_budget_bytes: coordinator_bytes(args),
+        coordinator_budget_bytes: budget_bytes("--coordinator-weight-budget-gib", cuteafd_core::launch_settings::coordinator_weight_budget(args.coordinator_weight_budget_gib, None, primary_coordinator_bytes).value)?,
+        coordinator_gpu_budget_bytes: primary_coordinator_bytes,
         layout: args.layout.then(|| -> Result<_, PlanError> {
             if !(1..=2).contains(&args.rtx) {
                 return Err(PlanError::InvalidOption { option: "--rtx", reason: "1 or 2 coordinator GPUs".into() });
@@ -94,7 +113,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 engram_placement: args.engram_placement.into_mode(),
                 engram_warm: args.engram_warm,
                 media_cache_bytes: args.media_cache_bytes,
-                rtx_bytes: vec![coordinator_bytes(args); args.rtx],
+                rtx_bytes: sampled_rtx_bytes.unwrap_or_else(|| vec![coordinator_bytes(args); args.rtx]),
+                card_memory_samples,
                 spark_allocation_budget_bytes: args.memory.spark_memory_cap,
                 pool_tokens: args.pool_tokens,
                 // The detected family's layouts (resolve_kv_config); every other family's stay
@@ -6346,6 +6366,8 @@ mod tests {
             require_ready,
             layout: true,
             rtx: 2,
+            card_memory_sample: None,
+            card_memory_sample_label: None,
             pool_tokens: None,
             mla_kv_cache: None,
             gqa_kv_cache: None,
@@ -10016,5 +10038,44 @@ mod tests {
         let mut mm_off_manifest = cuteafd_loader::plan::files::manifest_roles_view(&mm_view, &[mm_coord]).unwrap();
         attach_snapshots(&mut mm_off_manifest, &[mm_coord], &mm_off, &mm_view).unwrap();
         assert!(!mm_off_manifest.files.iter().any(|f| f.path.starts_with("dspark/")));
+    }
+
+    #[test]
+    fn card_memory_sample_cli_parsing_host_label_and_fail_closed() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let mount_path = dir.path().join("container-mount.log");
+        std::fs::write(&mount_path,
+            "2026-12-26T03:41:21Z INFO inv: runtime inventory device=0 family=\"glm54\" total_bytes=101973491712 free_bytes=101292703744 context_bytes=680787968 sms=188 arch=sm_120 driver=13.2 phase=PreWeight\n\
+             2026-12-26T03:41:21Z INFO inv: loaded code reserved beside admission device=0 family=\"glm54\" pending_bytes=71303168\n").unwrap();
+        let post_only = dir.path().join("postload.log");
+        std::fs::write(&post_only, "runtime inventory device=0 total_bytes=100 free_bytes=50 phase=PostLoad\n").unwrap();
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "cuteafd", "plan", "/not-read", "--layout", "--rtx", "1",
+            "--card-memory-sample", mount_path.to_str().unwrap(),
+            "--card-memory-sample-label", "/host/runs/coordinator.log",
+        ]).unwrap();
+        let crate::cli::Commands::Plan(parsed) = cli.command else { panic!("plan") };
+        let opts = options(&parsed).unwrap();
+        let sample = opts.layout.unwrap().card_memory_samples.unwrap();
+        assert_eq!(sample.origin, "/host/runs/coordinator.log");
+
+        // Error messages show the host label instead of the container mount path.
+        let mut wrong_count = parsed.clone();
+        wrong_count.rtx = 2;
+        let err = options(&wrong_count).unwrap_err().to_string();
+        assert!(err.contains("/host/runs/coordinator.log") && !err.contains("container-mount.log"), "{err}");
+
+        let mut no_layout = parsed;
+        no_layout.layout = false;
+        assert!(options(&no_layout).unwrap_err().to_string().contains("--layout"));
+
+        let mut post_args = args(std::path::Path::new("/not-read"), 1, false);
+        post_args.rtx = 1;
+        post_args.card_memory_sample = Some(post_only);
+        post_args.card_memory_sample_label = Some("/host/post.log".into());
+        let err = options(&post_args).unwrap_err().to_string();
+        assert!(err.contains("PostLoad") && err.contains("/host/post.log"), "{err}");
     }
 }

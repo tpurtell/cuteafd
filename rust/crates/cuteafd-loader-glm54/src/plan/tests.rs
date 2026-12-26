@@ -175,3 +175,121 @@ fn i4m_records_prefill_one_unit_at_a_time() {
         assert!(error.contains("_kvi4m") && !error.contains("PREFILL_WAVES"), "{error}");
     }
 }
+
+const SAMPLE_37012_LOG: &str = concat!(
+    "2026-12-26T03:41:21.637519Z  INFO cuteafd_daemon_shared::shared::inventory: runtime inventory device=0 family=\"glm54\" total_bytes=101973491712 free_bytes=101292703744 context_bytes=680787968 module_bytes=94371840 sms=188 arch=sm_120 driver=13.2 phase=PreWeight stage=\"after context and program modules, before weights\"\n",
+    "2026-12-26T03:41:21.637572Z  INFO cuteafd_daemon_shared::shared::inventory: loaded code reserved beside admission device=0 family=\"glm54\" experts=\"fitq2\" loaded_code_bytes=117440512 untracked_bytes=680787968 basis=Formula pending_bytes=71303168\n",
+);
+
+/// Exact #37012 GLM-5.4 regression (post-Wave-146 with the 12 MiB late-driver charge):
+/// sampled pre-weight card accepts 804,224 tokens and refuses 804,288 (and 804,736), while
+/// offline planning tables accept both and emit no card_memory_sample JSON/notes bloat.
+#[test]
+fn sample_from_earlier_start_reproduces_37012_boundary() {
+    use cuteafd_loader_placement::placement::OnboardSetting;
+    use cuteafd_loader_plan::plan::{card_memory::CardMemorySamples, render};
+
+    const ACCEPTED: u64 = 804_224;
+    const REFUSED: u64 = 804_288;
+    let sample = CardMemorySamples::parse_log("/host/real-37012/coordinator.log", SAMPLE_37012_LOG).unwrap();
+    let run = |pool_tokens: Option<u64>, samples: Option<CardMemorySamples>| {
+        try_plan("fq3", 1, 2, |options| {
+            let layout = options.layout.as_mut().unwrap();
+            layout.rtx_bytes = vec![101_973_491_712];
+            layout.onboard = Some(OnboardSetting::Layers(9));
+            (layout.prefill_rows, layout.prefill_waves, layout.decode_graphs, layout.expert_usage) = (2752, 3, false, true);
+            (layout.pool_tokens, layout.card_memory_samples) = (pool_tokens, samples);
+        }).unwrap()
+    };
+
+    let ok = run(Some(ACCEPTED), Some(sample.clone()));
+    assert!(ok.fits && ok.solver_placement.as_ref().unwrap().pool_tokens == ACCEPTED);
+    let summary = ok.card_memory_sample.as_deref().unwrap();
+    assert!(summary.contains("/host/real-37012/coordinator.log")
+        && summary.contains("valid only for the same build, card and settings; total 101973491712, family glm54"), "{summary}");
+    assert!(render(&ok).contains("card memory: measured from /host/real-37012/coordinator.log"));
+
+    for over in [REFUSED, 804_736] {
+        let fail = run(Some(over), Some(sample.clone()));
+        assert!(!fail.fits && refusal(&fail).contains("rtx0 lacks"), "{over}: {}", refusal(&fail));
+        let planned = run(Some(over), None);
+        assert!(planned.fits && planned.solver_placement.as_ref().unwrap().pool_tokens == over);
+        assert!(planned.card_memory_sample.is_none() && serde_json::to_value(&planned).unwrap().get("card_memory_sample").is_none());
+        assert!(planned.memory_layout.as_ref().unwrap().notes.iter().all(|n| !n.contains("card memory:")));
+        assert!(render(&planned).contains("card memory: planning tables"));
+    }
+}
+
+/// Feeding the exact same pre-weight sample through the server's admission inputs and through
+/// the dry-run planner produces identical coordinator budgets, onboard layers, and KV pool.
+#[test]
+fn same_sample_through_server_inputs_and_dry_run_gives_same_budgets_and_pool() {
+    use crate::families::glm54::{admission::{admit, gather, Cards, FactsRequest, MeasuredCard},
+        draft::{DraftHome, DraftRequest}, launch::{Launch, LaunchRequest}, programs::Purpose, Catalog};
+    use cuteafd_loader_placement::placement::{Onboard, OnboardSetting, ResidentWeights};
+    use cuteafd_loader_plan::{draft_representation::serving_draft_context_slots, plan::card_memory::CardMemorySamples};
+    use std::sync::Arc;
+
+    let tp2_log = concat!(
+        "2026-12-26T03:41:21Z INFO inv: runtime inventory device=0 family=\"glm54\" total_bytes=101973491712 free_bytes=101292703744 context_bytes=680787968 sms=188 arch=sm_120 driver=13.2 phase=PreWeight\n",
+        "2026-12-26T03:41:21Z INFO inv: runtime inventory device=1 family=\"glm54\" total_bytes=101973491712 free_bytes=101100000000 context_bytes=873491712 sms=188 arch=sm_120 driver=13.2 phase=PreWeight\n",
+        "2026-12-26T03:41:21Z INFO inv: loaded code reserved beside admission device=0 family=\"glm54\" pending_bytes=71303168\n",
+        "2026-12-26T03:41:21Z INFO inv: loaded code reserved beside admission device=1 family=\"glm54\" pending_bytes=52428800\n",
+    );
+    for (code, gpus, sparks, log, onboard) in [
+        ("fq3", 1usize, 2usize, SAMPLE_37012_LOG, Onboard::Layers(9)),
+        ("fq4", 2usize, 2usize, tp2_log, Onboard::Auto),
+    ] {
+        let sample = CardMemorySamples::parse_log("server.log", log).unwrap();
+        let dry = try_plan(code, gpus, sparks, |options| {
+            let layout = options.layout.as_mut().unwrap();
+            layout.rtx_bytes = vec![101_973_491_712; gpus];
+            layout.onboard = Some(match onboard { Onboard::Auto => OnboardSetting::Auto, Onboard::Layers(n) => OnboardSetting::Layers(n) });
+            (layout.prefill_rows, layout.prefill_waves, layout.decode_graphs, layout.expert_usage) = (2752, 3, false, true);
+            layout.card_memory_samples = Some(sample.clone());
+        }).unwrap();
+        assert!(dry.fits, "{code} {gpus}+{sparks}: {:?}", dry.hints);
+
+        let pkg = package(code);
+        let view = pkg.checkpoint.view.as_ref().unwrap();
+        let catalog = Arc::new(Catalog { cfg: pkg.catalog.cfg.clone().with_kv_cache(MlaKvLayout::Fp8), tensors: pkg.catalog.tensors.clone() });
+        let launch = Launch::open(view, catalog, &LaunchRequest {
+            purpose: Purpose::Serve, programs: &pkg.programs, sms: &vec![188; gpus], sparks,
+            decode_rows: 64, prefill_rows: 2752, waves: 3, context: pkg.catalog.cfg.max_position_embeddings,
+            sequences: 16, prefill: Default::default(), decode: Default::default(),
+        }).unwrap();
+        let dry_layout = LayoutOptions { rtx_bytes: vec![101_973_491_712; gpus], ..Default::default() };
+        let draft_sequences = usize::try_from(dry_layout.glm_draft_sequences()).unwrap();
+        let server_inputs = gather(&FactsRequest {
+            checkpoint: &pkg.checkpoint, launch: &launch,
+            cards: Cards::Measured(sample.gpus.iter().map(|g| MeasuredCard {
+                physical: g.total_bytes, limit: g.total_bytes, free: g.free_bytes, pending_code: g.pending_code_bytes.unwrap(),
+            }).collect()),
+            sparks: (0..sparks).map(|r| dry_layout.spark_capacity(r)).collect(),
+            explicit_context: false, pool_tokens: None, target_pool_tokens: None,
+            draft: Some(DraftRequest {
+                snapshot: &pkg.drafter, home: if gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 },
+                context_slots: serving_draft_context_slots(draft_sequences, 16, None), sequences: draft_sequences,
+                fp8: None, kv_cache: dry_layout.windowed_draft_format(), sms: 188,
+            }),
+            vision: MediaMode::Off, vision_replicas: 1, media_cache_bytes: None,
+            host: SimulatedHost::raptor().host_ram, host_cache_bytes: None,
+            prefix_entries: dry_layout.prefix_entries("glm54"), prefix_mark_budget: dry_layout.mimo_prefix_mark_bytes,
+            prefix_slots: None, replies: Default::default(), decode_graphs: false, expert_usage: true,
+            resident_weight_limit: Some(ResidentWeights(PlanOptions::default().coordinator_budget_bytes)),
+        }).unwrap();
+        let server = admit(&launch, &server_inputs, onboard, Default::default()).unwrap();
+
+        let dry_placed = dry.solver_placement.as_ref().unwrap();
+        assert_eq!(dry_placed.pool_tokens, server.placement.pool_tokens, "{code} {gpus}+{sparks} pool_tokens");
+        assert_eq!(dry_placed.onboard_layers, server.placement.onboard_layers, "{code} {gpus}+{sparks} onboard_layers");
+        let dry_rtx: Vec<_> = dry.memory_layout.as_ref().unwrap().devices.iter()
+            .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx).collect();
+        for gpu in 0..gpus {
+            let (server_budget, dry_budget) = (&server.solved.budgets[gpu], &dry.phase_ledger.as_ref().unwrap().budgets[gpu]);
+            assert_eq!(dry_rtx[gpu].capacity_bytes, server_budget.physical_bytes.min(server_budget.logical_bytes));
+            assert_eq!(dry_budget, server_budget);
+            assert_eq!(dry_budget.available().unwrap(), server_budget.available().unwrap());
+        }
+    }
+}

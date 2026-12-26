@@ -7464,3 +7464,36 @@ def test_glm54_rejects_explicit_l2_prefetch_before_deployment(tmp_path, value):
     result, serve, plan = _glm54_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=2\nL2_PREFETCH={value}\n")
     assert result.returncode != 0 and "unused configuration key: L2_PREFETCH" in result.stderr, result.stderr
     assert not plan and not serve and "cuteafd expertd-native" not in result.stderr
+
+
+def test_dry_run_card_memory_sample_forwarding_host_label_and_planning_default(tmp_path):
+    sample = tmp_path / "earlier-start.log"
+    sample.write_text("runtime inventory device=0 family=\"glm54\" total_bytes=101973491712 free_bytes=101292703744 phase=PreWeight\n")
+    keys = "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n"
+    def run_dry(subdir, *extra):
+        res = _family_launch_result(tmp_path / subdir, _glm54_config(), "test/glm54-fitq2", keys,
+                                    extra_args=("--wip", "glm54-test", *extra))
+        lines = res.stderr.splitlines()
+        return (res, next((l for l in lines if "serve-glm54 --snapshot" in l), ""),
+                next((l for l in lines if "cuteafd plan" in l and "--deployment" in l), ""))
+
+    # Without --card-memory-sample: stderr prints single planning-tables line; stdout JSON untouched.
+    plain, serve, plan = run_dry("plain", "--dry-run")
+    assert plain.returncode == 0 and not serve, plain.stderr
+    assert "--card-memory-sample" not in plan
+    assert "card memory: planning tables" in plain.stderr
+    assert "card_memory_sample" not in json.loads(plain.stdout.splitlines()[-1]).get("report", {})
+
+    # With --card-memory-sample: mounts file ro, forwards host path label, omits --gpu-memory-cap when unset.
+    sampled, serve, plan = run_dry("sampled", "--dry-run", "--card-memory-sample", str(sample))
+    assert sampled.returncode == 0 and not serve, sampled.stderr
+    assert f"{sample.resolve()}:/run/cuteafd-card-memory-sample:ro" in plan
+    assert _kv_flag(plan, "--card-memory-sample") == "/run/cuteafd-card-memory-sample"
+    assert _kv_flag(plan, "--card-memory-sample-label") == str(sample)
+    assert "--gpu-memory-cap" not in plan
+
+    # Fail closed without --dry-run or when file does not exist.
+    no_dry, _, _ = run_dry("no-dry", "--card-memory-sample", str(sample))
+    assert no_dry.returncode != 0 and "--card-memory-sample requires --dry-run" in no_dry.stderr
+    missing, _, _ = run_dry("missing", "--dry-run", "--card-memory-sample", str(tmp_path / "absent.log"))
+    assert missing.returncode != 0 and "not found or unreadable" in missing.stderr

@@ -645,9 +645,11 @@ release_prefill_shape() {
 }
 # WIP bypasses artifact readiness, never the planner's deployment guards.
 release_validate_deployment() {
-  local plan="$1" family="$2"
+  local plan="$1" family="$2" card_summary=""
   if ! jq -e --arg family "$family" --arg wip "$wip_slot" \
     '.version == 1 and .family == $family and .launch.family == $family and .spark_admission == "coordinator_authoritative" and (.executable == true or ($wip != "" and .wip_launchable == true))' <<<"$plan" >/dev/null; then
+    card_summary="$(jq -r '.report.card_memory_sample // empty' <<<"$plan" 2>/dev/null || true)"
+    [[ -z "$card_summary" ]] || echo "card memory: $card_summary" >&2
     jq -r '.report.hints[]?' <<<"$plan" >&2 || true
     release_die "invalid deployment specification"
   fi

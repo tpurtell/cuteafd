@@ -2186,7 +2186,9 @@ release_validate_stop_config() {
 release_resolve_coordinator_gpus() {
   local resolved index uuid pci
   local -a extra=()
-  ((${dry_run_total_capacity:-0} == 0)) || extra=(--total-capacity)
+  if ((${dry_run_total_capacity:-0} != 0)) || [[ -n "${dry_run_card_memory_sample:-}" ]]; then
+    extra=(--total-capacity)
+  fi
   resolved="$(python3 "$(dirname "${BASH_SOURCE[0]}")/coordinator-gpus.py" resolve --selectors "$1" --count "$2" ${extra[@]+"${extra[@]}"})" ||
     exit 2
   RELEASE_COORDINATOR_GPU_INDICES=() RELEASE_COORDINATOR_GPU_UUIDS=()
@@ -2208,7 +2210,9 @@ release_admit_coordinator_gpus() {
   local uuids="$1" deployment="$2"
   shift 2
   local -a extra=()
-  ((${dry_run_total_capacity:-0} == 0)) || extra=(--total-capacity)
+  if ((${dry_run_total_capacity:-0} != 0)) || [[ -n "${dry_run_card_memory_sample:-}" ]]; then
+    extra=(--total-capacity)
+  fi
   python3 "$(dirname "${BASH_SOURCE[0]}")/coordinator-gpus.py" admit --uuids "$uuids" --deployment /dev/stdin ${extra[@]+"${extra[@]}"} "$@" \
     <<<"$deployment" || exit 2
 }

@@ -1,7 +1,7 @@
 //! `cuteafd plan --layout` for GLM-5.4. It opens the same launch and gathers the same facts as the server.
 use super::ID;
 use crate::families::glm54::{
-    admission::{admit, gather, plan_transfer, Cards, FactsRequest, TooSmall},
+    admission::{admit, gather, plan_transfer, Cards, FactsRequest, MeasuredCard, TooSmall},
     draft::{self, DraftHome, DraftRequest},
     launch::{self, Launch, LaunchRequest},
     placement::{spark_location, Glm54Inputs},
@@ -86,10 +86,16 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
             options.draft_context_slots.map(usize::try_from).transpose()?),
         sequences: draft_sequences, fp8: options.glm5_draft_bf16.then_some(false), kv_cache: options.windowed_draft_format(),
         sms: *sms.last().context("a card")? as usize })).transpose()?;
+    let cards = match options.measured_cards(ID)? {
+        Some(sampled) => Cards::Measured(sampled.iter().map(|c| MeasuredCard {
+            physical: c.physical_bytes, limit: c.logical_bytes, free: c.free_bytes, pending_code: c.pending_code(),
+        }).collect()),
+        None => Cards::Planned(options.rtx_bytes.clone()),
+    };
     let inputs = gather(&FactsRequest {
         checkpoint,
         launch: &launch,
-        cards: Cards::Planned(options.rtx_bytes.clone()),
+        cards,
         sparks: (0..sparks).map(|rank| options.spark_capacity(rank)).collect(),
         explicit_context,
         pool_tokens: options.pool_tokens,
@@ -148,7 +154,8 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
         let mut items = items.clone();
         items.extend(cuteafd_loader_placement::placement::reserve::gpu_item(ID));
         notes.push(format!("rtx{gpu}: dense weights {:.2} GiB", inputs.dense.cards[gpu].arena.bytes() as f64 / GIB));
-        devices.push(DeviceLayout { kind: DeviceKind::Rtx, index: gpu as u32, capacity_bytes: options.rtx_bytes[gpu],
+        devices.push(DeviceLayout { kind: DeviceKind::Rtx, index: gpu as u32,
+            capacity_bytes: inputs.budgets[gpu].physical_bytes.min(inputs.budgets[gpu].logical_bytes),
             worker_budget_bytes: 0, items, kv_tokens: placed.pool_tokens });
     }
     for rank in 0..inputs.sparks {
