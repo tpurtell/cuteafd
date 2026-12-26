@@ -1073,7 +1073,7 @@ tokens, and video is refused.
 ### Ling-3.3-flash Serving
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
-alone or with 1, 2 or 4 Sparks. It is planned and has not run on hardware yet. It serves text, without a drafter. With
+alone or with 1, 2 or 4 Sparks. It is planned and has not run on hardware yet. It serves text and still images without a drafter. With
 `./run.sh --wip SLOT`, set `SPECULATOR=off` and `DECODE_GRAPHS=off`: the launcher's defaults ask for the dSpark drafter and
 for decode graphs, which the server refuses until it has them.
 
@@ -1095,7 +1095,7 @@ for decode graphs, which the server refuses until it has them.
 | `--embedding-placement` | `gpu` | `gpu` |
 | `--prefix-partial` | `off` | `off`: a request goes on only where a snapshot was taken |
 | `--draft` | none | refused: no drafter is built in |
-| `--vision` | `auto` | `auto`, `off`; both serve text only, and requests with images are refused |
+| `--vision` | `auto` | `auto` prefers a Spark for the bundled still-image tower, then an RTX card if it fits. `off` disables vision. `rtx[:gpu]` or `spark[:rank]` requests a specific placement. Video and audio requests are unsupported. |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
 
 The experts come in two packages, layers 4 to 63 and layers 64 to 71 with their clamp; a Spark gets the programs of the

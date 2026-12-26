@@ -65,7 +65,7 @@ fn charged(planned: &Planned, part: &str) -> u64 {
 /// copies on their way, and main memory for the snapshots themselves.
 #[test]
 fn a_mounted_text_launch_is_planned_without_tower_and_with_snapshots() -> Result<()> {
-    let fixture = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS])?;
+    let fixture = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS, "--vision", "off"])?;
     let planned = fixture.planned()?;
     assert!(planned.transfer.is_none() && planned.inputs.vision.is_none());
     let sizes = planned.sizes()?;
@@ -185,5 +185,21 @@ fn a_launch_without_prefix_cache_is_planned_without_marks_and_host_memory() -> R
     for states in &planned.inputs.states { assert_eq!(states.marks_bytes()?, 0); }
     assert_eq!((charged(&planned, ".marks"), charged(&planned, "host.prefix."), charged(&planned, "prefix")), (0, 0, 0));
     assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(0));
+    Ok(())
+}
+
+#[test]
+fn the_still_tower_follows_the_admitted_device() -> Result<()> {
+    use cuteafd_loader_plan::plan::encoder::EncoderKind;
+    for cards in [1, 2] {
+        for (mode, expected) in [("rtx:0", EncoderKind::Rtx { gpu: 0 }), ("auto", EncoderKind::Spark { rank: 0 })] {
+            let fixture = Fixture::on(cards, testing::expert_code_2bpw, &["--peers", SPARKS, "--vision", mode, "--rtx-expert-layers", "0"])?;
+            let planned = fixture.planned()?;
+            let tower = planned.inputs.vision.context("no still tower")?;
+            let placement = tower.admitted(&planned.admitted.solved).context("no tower placement")?;
+            assert_eq!(placement.kind, expected);
+            assert_eq!(placement.admitted_bytes(), (tower.weights.bytes() + tower.scratch.bytes()) as u64);
+        }
+    }
     Ok(())
 }

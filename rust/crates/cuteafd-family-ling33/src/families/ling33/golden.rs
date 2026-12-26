@@ -17,7 +17,7 @@ use super::{
     options::EngineArgs,
     pools::{self, UNIT_ROWS},
     prefix::{Keep, Kept},
-    scheduler::{Backend, DraftState, Placement, Sizes, TextOnly},
+    scheduler::{Backend, DraftState, Placement, Sizes, RequestProcessor},
     startup::with_runtime,
 };
 use crate::shared::{
@@ -166,7 +166,7 @@ impl Taps for NoDrafter {
     fn tap(&self, _: usize, _: Buffer, _: Option<Buffer>, _: TapRows) -> Result<()> { Ok(()) }
 }
 
-type Served<'a> = Backend<'a, TextOnly, Keep>;
+type Served<'a> = Backend<'a, RequestProcessor, Keep>;
 type Cache<'a> = PrefixCache<HostCopyEngine<'a>, ()>;
 
 /// The served backend with a prefix cache of its own.

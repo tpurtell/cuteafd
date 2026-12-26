@@ -151,7 +151,7 @@ pub(in crate::families::ling33) struct Launched {
     pub scalars: Vec<u64>,
 }
 
-pub(in crate::families::ling33) struct Rig<'a, M = TextOnly> {
+pub(in crate::families::ling33) struct Rig<'a, M = RequestProcessor> {
     fixture: &'a Fixture,
     library: &'a NativeLibrary,
     /// The registered programs, by the number a recorded launch has.
@@ -172,7 +172,7 @@ pub(in crate::families::ling33) fn on_fixture(waves: usize, run: impl for<'a> Fn
 /// As [`on_fixture`]. On two GPUs the core is the 2 bpw package's: encoded, with the matrices that two GPUs share by their
 /// inputs in halves.
 pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
-    on_cards_with(setup, |cfg| TextOnly { vocab: cfg.vocab as u32, hidden: cfg.hidden }, run)
+    on_cards_with(setup, |cfg| RequestProcessor { still: None, vocab: cfg.vocab as u32, hidden: cfg.hidden }, run)
 }
 
 /// As [`on_cards`], with `media` on the side of the requests' images and positions.

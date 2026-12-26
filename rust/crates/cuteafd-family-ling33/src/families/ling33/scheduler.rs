@@ -43,22 +43,38 @@ pub trait Media {
     fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia, cache: &mut EmbeddingCache, snapshot: &Path) -> Result<()>;
 }
 
-/// A server without a tower.
-pub struct TextOnly {
+impl RowPositions for super::media::Positions {
+    fn rows(&self, start: usize, rows: usize) -> Result<Vec<i64>> { self.rows(start, rows) }
+}
+
+/// The still processor is present only for an admitted encoder.
+pub struct RequestProcessor {
+    pub still: Option<super::media::StillProcessor>,
     pub vocab: u32,
     pub hidden: usize,
 }
 
-impl Media for TextOnly {
+impl Media for RequestProcessor {
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>, context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
-        ensure!(job.media.is_empty(), "this Ling-3.3 server has no vision tower");
+        if let Some(still) = &self.still {
+            return still.prepare(job, tokens, context);
+        }
+        ensure!(job.media.is_empty() && job.images.is_empty() && job.image_groups.is_empty() && job.audio.is_empty(),
+            "this Ling-3.3 server has no vision tower");
         ensure!(tokens.len() <= context, "a prompt of {} tokens in a context of {context}", tokens.len());
         let keys = cuteafd_engine::media::MediaKeys::new(&tokens, self.vocab, &[])?;
         let media = RequestMedia::new(Vec::new(), self.hidden, tokens.len())?;
         Ok((Prompt { job, tokens, keys }, media, Vec::new()))
     }
-    fn positions(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> { Ok(None) }
-    fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+    fn positions(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> {
+        if media.spans().is_empty() { return Ok(None); }
+        let processor = self.still.as_ref().context("Ling-3.3 image spans without a tower")?;
+        Ok(Some(Rc::new(processor.positions(tokens, job, media)?)))
+    }
+    fn probe_features(&self, prompt: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> {
+        ensure!(prompt.job.probe.as_ref().is_none_or(|p| !p.spec.feature_scoring()), "Ling-3.3 has no external media feature scorer");
+        Ok(())
+    }
 }
 
 /// A request's place in the caches.

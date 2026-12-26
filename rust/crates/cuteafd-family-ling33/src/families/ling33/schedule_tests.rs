@@ -37,7 +37,7 @@ fn snapshot() -> tempfile::TempDir {
 /// Text only. It notes what every request is asked to run, in the order of their admission. The client that goes away
 /// during a prefill does so here, on the scheduler's thread, so that it is always between the same two chunks.
 struct Watched {
-    text: TextOnly,
+    text: RequestProcessor,
     requests: Rc<RefCell<Vec<Calls>>>,
     leaving: Leaving,
 }
@@ -177,7 +177,7 @@ fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) +
     let Planned { gpus, marks, host } = planned;
     let leaving = Leaving::default();
     let at_backend = leaving.clone();
-    let watched = move |cfg: &Ling33Config| Watched { text: TextOnly { vocab: cfg.vocab as u32, hidden: cfg.hidden }, requests: Rc::default(), leaving: at_backend };
+    let watched = move |cfg: &Ling33Config| Watched { text: RequestProcessor { still: None, vocab: cfg.vocab as u32, hidden: cfg.hidden }, requests: Rc::default(), leaving: at_backend };
     let mut calls = Vec::new();
     on_cards_with(Setup { gpus, waves: 1, plan: |_, planned| planned, marks, sparks: &[] }, watched, |rig: Rig<'_, Watched>| {
         let rig = rig.with_host(host).with_selector()?;
@@ -322,5 +322,70 @@ fn a_launch_that_keeps_no_snapshots_serves_every_request_cold() -> Result<()> {
         let cold = |tokens| [vec![(0, 256), (256, 44)], steps(300, tokens)].concat();
         assert_eq!(calls, [cold(4), cold(4), cold(8), [vec![(0, 200)], steps(200, 8)].concat()], "{gpus} GPUs");
     }
+    Ok(())
+}
+
+/// Compare with the pinned vendor processor and template, independently of a GPU or a running server.
+#[test]
+#[ignore = "requires official Ling-3.3 snapshot and the T1 processed image case"]
+fn vendor_image_prompt_and_prefix() -> Result<()> {
+    use crate::families::ling33::media::StillProcessor;
+    use cuteafd_loader_io::media::{decode, ImageProcessor};
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+
+    let root = PathBuf::from(std::env::var("CUTEAFD_LING_VISION_SNAPSHOT")?);
+    let dir = PathBuf::from(std::env::var("CUTEAFD_LING_IMAGE_ORACLE")?);
+    let reference: Value = cuteafd_loader_io::read_json_file(&dir.join("image-provisional.json"))?;
+    let revision = "dc830a57e4d00d675978946b7a48f33115a6af6c";
+    ensure!(root.ends_with(revision));
+    let (still, _) = StillProcessor::load(&root, revision, 120, 4096)?;
+    let prep = still.preparer();
+    let plain = RequestProcessor { still: None, vocab: still.markers().vocabulary, hidden: still.hidden() };
+    let processor = RequestProcessor { still: Some(still), vocab: plain.vocab, hidden: plain.hidden };
+    let png = std::fs::read(dir.join("4729.png"))?;
+    assert_eq!(format!("{:x}", Sha256::digest(&png)), reference["png_sha256"]);
+    let image = Arc::new(prep.config().prepare_rgb(decode(&png, Default::default())?, prep.encoder())?);
+    let rendered = reference["rendered"].as_str().context("vendor template")?;
+    let tokens = cuteafd_loader_io::cached_tokenizer(&root)?.encode_ids(rendered)?;
+    let request = || {
+        let (mut job, _) = native_request(rendered, 4);
+        job.media.push(image.clone());
+        job
+    };
+    let expected: Vec<u32> = serde_json::from_value(reference["tokens"].clone())?;
+    assert!(plain.prepare(request(), tokens.clone(), expected.len()).is_err());
+    assert!(processor.prepare(request(), tokens.clone(), expected.len() - 1).is_err());
+    let (prompt, media, jobs) = processor.prepare(request(), tokens, expected.len())?;
+    assert_eq!(prompt.tokens, expected);
+    assert_eq!(jobs.len(), 1);
+    let start = reference["image_start"].as_u64().unwrap() as usize;
+    let end = reference["image_stop"].as_u64().unwrap() as usize;
+    assert_eq!(media.spans(), prompt.keys.spans());
+    let [span] = media.spans() else { bail!("expected one image"); };
+    assert_eq!((span.start, span.len, span.key), (start, end - start, image.key.into()));
+    assert_ne!(prompt.keys.tokens()[start..end], expected[start..end]);
+    assert_eq!(&prompt.keys.tokens()[end..], &expected[end..]);
+    for cut in start..end { assert_eq!(round_frontier(cut, media.spans()), start); }
+    assert_eq!(round_frontier(end, media.spans()), end);
+    let policy = cuteafd_engine::prefix::PointPolicy { gap: 32, boundaries: 4, per_request: 8 };
+    let plan = cuteafd_engine::prefix::plan_media_points(0, expected.len(), 64, &[start + 1, end - 1], 0, 1, policy, media.spans());
+    assert!(plan.points.iter().any(|&(_, row)| row == start));
+    assert!(plan.points.iter().all(|&(_, row)| row <= start || row >= end));
+    let positions = processor.positions(&expected, &prompt.job, &media)?.context("missing coordinates")?;
+    let rows = positions.rows(0, expected.len())?;
+    let mut hash = Sha256::new();
+    for axis in 0..3 {
+        for row in rows.chunks_exact(3) { hash.update(i32::try_from(row[axis])?.to_le_bytes()); }
+    }
+    assert_eq!(format!("{:x}", hash.finalize()), reference["positions_i32_sha256"]);
+    for i in (0..expected.len()).step_by(4) { assert_eq!(positions.rows(i, 1)?, rows[i*3..i*3+3]); }
+    let text = || native_request("hello", 4).0;
+    let ids = cuteafd_loader_io::cached_tokenizer(&root)?.encode_ids("hello")?;
+    let (without, _, _) = plain.prepare(text(), ids.clone(), 128)?;
+    let (with, media, jobs) = processor.prepare(text(), ids, 128)?;
+    assert_eq!(without.tokens, with.tokens);
+    assert_eq!(without.keys.tokens(), with.keys.tokens());
+    assert!(jobs.is_empty() && processor.positions(&with.tokens, &with.job, &media)?.is_none());
     Ok(())
 }

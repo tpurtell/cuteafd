@@ -10,12 +10,14 @@ use super::{
     owners,
     prefill::Limits,
     prefix::Keep,
-    scheduler::{Backend, Media, Memory, Sizes, Snapshots, TextOnly},
+    scheduler::{Backend, Media, Memory, Sizes, Snapshots, RequestProcessor},
     weights::{Card, Weights},
     weights_push::Peers,
 };
 use crate::shared::{
-    experts::rtx::exl3::Exl3Tp2,
+    experts::rtx::{exl3::Exl3Tp2, push},
+    qwen::{scheduler::Prompt, Encoder},
+    vision::still::Ready,
     inventory::{pending_code, InventoryPhase, RuntimeInventory},
     memory::{budget, device::Device, weight_arena::{DeviceWeightArena, ReadyArena}},
     memory_report,
@@ -26,6 +28,8 @@ use crate::shared::{
     spark_start,
 };
 use anyhow::{ensure, Context, Result};
+use cuteafd_api::openai::media::MediaPreparer;
+use cuteafd_engine::media::{EmbeddingCache, MediaAdmission};
 use cuteafd_bench::context::{set_resolved_with_default, ResolvedSettings};
 use cuteafd_core::{memory_layout::ArenaTag, memory_policy::MemoryPolicy, spark_reply::{self, SparkReplyFormats}};
 use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, programs::Programs, NativeLibrary};
@@ -253,9 +257,11 @@ pub fn check_memory<'a, M: Media, X: Snapshots<'a>>(backend: &Backend<'a, M, X>,
 /// A launch that is ready to run.
 pub struct Runtime<'r, 'a> {
     pub planned: &'r Planned,
-    pub backend: Backend<'a, TextOnly, Keep>,
+    pub backend: Backend<'a, RequestProcessor, Keep>,
+    pub media: MediaAdmission<Prompt, Encoder>,
+    pub preparer: Option<Arc<MediaPreparer>>,
     /// Compares the memory in use on the cards with the plan.
-    check_usage: &'r dyn Fn() -> Result<()>,
+    pub(super) check_usage: &'r dyn Fn() -> Result<()>,
 }
 
 impl Runtime<'_, '_> {
@@ -361,14 +367,36 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let transfer = planned.transfer.take();
     let to_sparks = |admission: Option<SparkAdmission>| admission.map_or(Peers::None, |admission|
         Peers::Sparks { admission, peers, tile_order: planned.launch.bank.tile_order });
-    let (engine, experts) = match transfer {
-        Some(group::Transfer::Single(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
-        Some(group::Transfer::Pair(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
+    // Keep push staging sequential with the engine, as charged by group::price.
+    let start_media = || -> Result<_> {
+        let tower = planned.inputs.vision.as_ref();
+        let Ready { push: contribution, encoder, preparer, cache_bytes } = Ready::load(
+            &args.media, view.snapshot(), &args.native_lib, &library, &ids, tower.and_then(|t| t.admitted(&solved)),
+            cuteafd_loader_io::media::ImageFamily::LingStill, tower.map_or(0, |t| t.media_cache))?;
+        if matches!(encoder, Encoder::Local(_)) {
+            push::load_alone_with_media(view.snapshot(), &devices, contribution, || Ok(()))?;
+        }
+        let still = preparer.map(|p| super::media::StillProcessor::bind_shared(view.snapshot(), p)).transpose()?;
+        let mut media = MediaAdmission::new(EmbeddingCache::new(cache_bytes), encoder, args.max_sequences);
+        media.set_encode_limits(cuteafd_loader_io::V41_MAX_IMAGES, usize::MAX);
+        Ok((still, media))
+    };
+    let ((still, media), (engine, experts)) = match transfer {
+        Some(transfer) => {
+            let images = start_media()?;
+            let owners = match transfer {
+                group::Transfer::Single(receivers) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
+                group::Transfer::Pair(receivers) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
+            };
+            (images, owners)
+        }
         None => mounted_with_sparks(admission, peers, || {
+            let images = start_media()?;
             let engine = planned.mounted(&programs, &devices)?;
-            Ok((engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?))
+            Ok((images, (engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?)))
         })?,
     };
+    let preparer = still.as_ref().map(|processor| processor.preparer());
     // Its sessions open on workers that have their experts, so it comes after the admission.
     let link = remote.then(|| planned.link(peers, &library, devices[0])).transpose()?;
     let sizes = planned.sizes()?;
@@ -378,10 +406,10 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         &[UsageDevice { logical: 0, cuda: args.device }], args.expert_usage_reader.clone())).transpose()?;
     memory_report::release_load_staging(&library)?;
     let (table, cfg) = (engine.index_table()?, &planned.launch.catalog.cfg);
-    let media = TextOnly { vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
-    let backend = Backend::new(engine, host, table, media, Keep, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
+    let processor = RequestProcessor { still, vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
+    let backend = Backend::new(engine, host, table, processor, Keep, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
     library.cuda_set_device(ids[0])?;
-    run(Runtime { planned: &planned, backend, check_usage: &|| memory_report::ready::check_usage(&library, &ids, &solved) })
+    run(Runtime { planned: &planned, backend, media, preparer, check_usage: &|| memory_report::ready::check_usage(&library, &ids, &solved) })
 }
 
 #[cfg(test)]
