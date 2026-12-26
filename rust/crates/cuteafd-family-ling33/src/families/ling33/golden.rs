@@ -14,7 +14,7 @@ use super::{
     options::EngineArgs,
     pools::{self, UNIT_ROWS},
     prefill::MIN_ROWS,
-    prefix::{Recompute, Recomputed},
+    prefix::{Keep, Kept},
     scheduler::{Backend, DraftState, Placement, Sizes, TextOnly},
     startup::with_runtime,
 };
@@ -150,12 +150,12 @@ impl Taps for NoDrafter {
     fn tap(&self, _: usize, _: Buffer, _: Option<Buffer>, _: TapRows) -> Result<()> { Ok(()) }
 }
 
-type Served<'a> = Backend<'a, TextOnly, Recompute>;
+type Served<'a> = Backend<'a, TextOnly, Keep>;
 
 /// The served backend with the pages of a prefix cache that keeps nothing.
 struct Mounted<'r, 'a> {
     backend: &'r Served<'a>,
-    family: Recomputed,
+    family: Kept<'a>,
     cache: PrefixCache<HostCopyEngine<'a>, ()>,
     /// Rows of a prefill call that is one unit.
     alone: usize,
@@ -309,7 +309,7 @@ mod tests {
         args: GoldenArgs,
     }
 
-    const SIZES: Sizes = Sizes { slots: 16, decode_rows: 64, context: 1 << 20, prefill: Limits { rows: 2752, waves: 3, logit_rows: 64 }, marks: 0 };
+    const SIZES: Sizes = Sizes { slots: 16, decode_rows: 64, context: 1 << 20, prefill: Limits { rows: 2752, waves: 3, logit_rows: 64 }, marks: 0, host_bytes: 0 };
 
     fn planned(flags: &[&str], tokens: usize, sizes: Sizes) -> Result<[Cases; 2]> {
         let line = ["ling33-golden", "--snapshot", "/s", "--native-lib", "/n.so"];
@@ -454,7 +454,7 @@ mod tests {
                 decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
             let runs = [cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)];
             let mut report = Report::new("ling33-golden");
-            check(&rig.backend, &crate::families::ling33::prefix::tests::served(), &runs, None, &mut report)?;
+            check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(8), &runs, None, &mut report)?;
             assert!(report.failed().is_empty(), "{:?}", report.failed());
             let names = report.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>();
             for name in ["a sequence in a reused slot equals it in a fresh one", "prefill with 2 units in flight equals one",

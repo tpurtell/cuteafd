@@ -9,7 +9,7 @@ use super::{
     options::EngineArgs,
     owners,
     prefill::Limits,
-    prefix::Recompute,
+    prefix::Keep,
     scheduler::{Backend, Media, Memory, Sizes, Snapshots, TextOnly},
     weights::{Card, Weights},
     weights_push::Peers,
@@ -120,7 +120,8 @@ impl Planned {
     pub fn sizes(&self) -> Result<Sizes> {
         let shape = &self.launch.shape;
         Ok(Sizes { slots: shape.sequences, decode_rows: shape.decode_rows, context: self.admitted.solved.served_context().try_into()?,
-            prefill: Limits { rows: shape.prefill_rows, waves: shape.waves, logit_rows: shape.logit_rows() }, marks: self.inputs.mark_slots })
+            prefill: Limits { rows: shape.prefill_rows, waves: shape.waves, logit_rows: shape.logit_rows() }, marks: self.inputs.mark_slots,
+            host_bytes: self.inputs.host_prefix.quota_bytes })
     }
 
     /// The options of the prefix cache with the memory that the plan gave it.
@@ -227,7 +228,7 @@ pub fn check_memory<'a, M: Media, X: Snapshots<'a>>(backend: &Backend<'a, M, X>,
 /// A launch that is ready to run.
 pub struct Runtime<'r, 'a> {
     pub planned: &'r Planned,
-    pub backend: Backend<'a, TextOnly, Recompute>,
+    pub backend: Backend<'a, TextOnly, Keep>,
     /// Compares the memory in use on the cards with the plan.
     check_usage: &'r dyn Fn() -> Result<()>,
 }
@@ -314,7 +315,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     memory_report::release_load_staging(&library)?;
     let (table, cfg) = (engine.index_table()?, &planned.launch.catalog.cfg);
     let media = TextOnly { vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
-    let backend = Backend::new(engine, host, table, media, Recompute, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
+    let backend = Backend::new(engine, host, table, media, Keep, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
     library.cuda_set_device(ids[0])?;
     run(Runtime { planned: &planned, backend, check_usage: &|| memory_report::ready::check_usage(&library, &ids, &solved) })
 }

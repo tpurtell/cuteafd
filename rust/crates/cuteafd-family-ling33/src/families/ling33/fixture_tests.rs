@@ -11,7 +11,7 @@ use crate::families::ling33::{
     layers::{Buf, Kernel, Op, Schedule, Shape, Table, Value as Field},
     memory::row_bytes,
     pools::UNIT_PAGES,
-    prefix::{tests::served, Keep, Kept, Recompute},
+    prefix::{tests::on_the_cards, Keep, Kept},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
     weights::{mount_host_bytes, tests::{config, mounted, package_of, plan as dense_plan, Planned, BPW2, BPW4}, Weights},
 };
@@ -152,7 +152,7 @@ pub(in crate::families::ling33) struct Rig<'a> {
     library: &'a NativeLibrary,
     /// The registered programs, by the number a recorded launch has.
     registered: Vec<String>,
-    pub backend: Backend<'a, TextOnly, Recompute>,
+    pub backend: Backend<'a, TextOnly, Keep>,
     /// The record pages, which the prefix cache hands out in a server.
     pub pages: RefPagePool,
     /// What a mount puts into the weight arena of each GPU.
@@ -229,9 +229,9 @@ impl<'a> Rig<'a> {
         let engine_gpus = engine.gpus.len();
         let table = engine.index_table()?;
         let sizes = Sizes { slots: SLOTS, decode_rows: DECODE, context: CONTEXT, prefill: prefill::Limits { rows: UNIT, waves, logit_rows: DECODE },
-            marks: 0, host_bytes: 0 };
+            marks: MARKS, host_bytes: 0 };
         let media = TextOnly { vocab: engine.cfg.vocab as u32, hidden: engine.cfg.hidden };
-        let backend = Backend::new(engine, host, table, media, Recompute, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
+        let backend = Backend::new(engine, host, table, media, Keep, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
         let registered = entries.iter().map(|entry| entry["name"].as_str().map(str::to_owned).context("a program without a name")).collect::<Result<_>>()?;
         Ok(Self { fixture, library, registered, backend, pages: RefPagePool::new(PAGES / UNIT_PAGES, UNIT_ROWS), mounted: Vec::new() })
     }
@@ -668,20 +668,18 @@ fn units_are_bound_and_rows_past_them_are_refused() -> Result<()> {
     })
 }
 
-/// A deployment without snapshots opens a cache over the engine's record pages that keeps nothing.
+/// The backend opens the cache over the engine's units, and what the cache has on the cards is among its owners from then on.
 #[test]
-fn the_engine_opens_a_cache_that_keeps_nothing() -> Result<()> {
-    on_fixture(1, |mut rig| {
+fn the_backend_opens_the_cache_and_owns_its_marks() -> Result<()> {
+    on_fixture(1, |rig| {
         use scheduler::Backend as _;
-        let (family, cache) = rig.backend.prefix_cache(&served(), SLOTS)?;
-        let layout = &rig.backend.engine.gpus[0].cache.layout;
-        assert_eq!((cache.enabled(), cache.pool().capacity(), cache.pool().page_rows()), (false, PAGES / UNIT_PAGES, UNIT_ROWS));
-        assert_eq!(family.layout().page_bytes, UNIT_PAGES * layout.page_stride() + layout.index_page_stride());
         assert!(rig.backend.owners()?.iter().all(|owner| !owner.id.contains("mark")));
-        let asked = PrefixArgs { prefix_cache_entries: 4, ..served() };
-        assert!(rig.backend.prefix_cache(&asked, SLOTS).err().is_some_and(|error| error.to_string().contains("keeps no prefix snapshots yet")));
-        rig.backend.sizes.marks = 2;
-        assert!(rig.backend.prefix_cache(&served(), SLOTS).err().is_some_and(|error| error.to_string().contains("its plan has 2 on the cards")));
+        let (family, cache) = rig.backend.prefix_cache(&on_the_cards(8), SLOTS)?;
+        let layout = &rig.backend.engine.gpus[0].cache.layout;
+        assert_eq!((cache.enabled(), cache.pool().capacity(), cache.pool().page_rows(), cache.arena().slots()), (true, PAGES / UNIT_PAGES, UNIT_ROWS, MARKS));
+        assert_eq!(family.layout().page_bytes, UNIT_PAGES * layout.page_stride() + layout.index_page_stride());
+        let marks = rig.backend.owners()?.into_iter().filter(|owner| owner.id == "ling33.r0.marks").collect::<Vec<_>>();
+        assert_eq!(marks.iter().map(|owner| owner.bytes as usize).collect::<Vec<_>>(), [rig.backend.engine.gpus[0].states.layout.marks_bytes()?]);
         Ok(())
     })
 }
