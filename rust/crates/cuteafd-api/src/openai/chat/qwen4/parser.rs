@@ -14,8 +14,9 @@
 //! ```
 //!
 //! Values follow vLLM's `qwen3_coder` parser: one leading and one trailing
-//! newline are stripped (MiMo's values are verbatim); a parameter whose declared schema admits a string
-//! (or has no type, or is not declared) is the raw text; other values parse as
+//! newline are stripped (MiMo's values are verbatim); a parameter whose declared schema admits only strings
+//! (or has no type, or is not declared) is the raw text; one that admits other
+//! values too reads as [`mixed_value`] says; other values parse as
 //! JSON, then `true`/`false` in any case, else stay text. Several calls may
 //! follow each other; text after the first parsed call is dropped and turn
 //! markers end the output.
@@ -46,6 +47,7 @@ use serde_json::Value;
 use crate::openai::chat::glm5::parser::GlmStop;
 use crate::openai::chat::glm5::TextParser;
 use crate::openai::chat::stream_args::{ArgStream, held_prefix, json_string_contents, name_is_readable};
+use crate::openai::schemas::{mixed_value, Declared};
 
 pub const THINK_OPEN: &str = "<think>";
 pub const THINK_CLOSE: &str = "</think>";
@@ -133,6 +135,8 @@ pub struct QwenOutputParser {
     /// The break the template writes around a value; without one, MiMo's
     /// values are verbatim.
     value_line: &'static str,
+    /// The template writes `None`, `True` and `False`.
+    python: bool,
 }
 
 impl QwenOutputParser {
@@ -158,12 +162,13 @@ impl QwenOutputParser {
         Self { options, turn_markers, verbatim: false, mode, pending: String::new(), call: None, calls: 0,
             content_started: false, held_whitespace: String::new(), stop: None,
             stream_args: ArgStream::new(stream_args), streamed: false,
-            stop_suppressed: false, saw_suppressed_stop: false, value_line: "\n" }
+            stop_suppressed: false, saw_suppressed_stop: false, value_line: "\n", python: false }
     }
 
     /// Read values as the checkpoint's template writes them.
     pub fn with_call_form(mut self, form: super::CallForm) -> Self {
         self.value_line = form.line;
+        self.python = form.style.ends_with("_python");
         self
     }
 
@@ -440,7 +445,7 @@ impl QwenOutputParser {
             let call = self.call.as_ref().expect("a call is open");
             (call.name.clone(), call.key.clone().expect("a key precedes its value"))
         };
-        let string = value_is_string(&self.options, &name, &key);
+        let string = declared(&self.options, &name, &key).is_none();
         if self.streamed && string {
             if self.pending.is_empty() { return false; }
             if !self.call.as_ref().expect("a call is open").value_leading {
@@ -503,7 +508,11 @@ impl QwenOutputParser {
         self.take(end + PARAMETER_END.len());
         let raw = raw.strip_prefix(self.value_line).unwrap_or(&raw);
         let raw = raw.strip_suffix(self.value_line).unwrap_or(raw);
-        let value = if string { Value::String(raw.to_owned()) } else { typed_value(raw) };
+        let value = match declared(&self.options, &name, &key) {
+            None => raw.into(),
+            Some(Declared::Mixed(schema, root)) => mixed_value(raw, schema, root, self.python),
+            Some(_) => typed_value(raw),
+        };
         let text = format!("{}:{}", serde_json::to_string(&key).expect("string key"),
             serde_json::to_string(&value).expect("JSON value"));
         let duplicate = self.call.as_ref().expect("a call is open")
@@ -659,38 +668,8 @@ fn typed_value(raw: &str) -> Value {
     }
 }
 
-/// Whether `tool.key`'s value is raw text: an undeclared tool or parameter, a
-/// schema without type information, or one that admits a string.
-pub fn value_is_string(options: &QwenParserOptions, tool: &str, key: &str) -> bool {
-    let Some(parameters) = options.tools.as_deref().unwrap_or_default().iter()
-        .find(|definition| definition.name == tool).map(|definition| &definition.parameters) else { return true };
-    let Some(schema) = parameters.get("properties").and_then(|properties| properties.get(key)) else { return true };
-    let schema = resolve(schema, parameters, 0);
-    let typed = ["type", "anyOf", "oneOf", "allOf", "enum", "const"].iter().any(|k| schema.get(*k).is_some());
-    !typed || accepts_string(schema, parameters, 0)
-}
-
-fn resolve<'a>(schema: &'a Value, root: &'a Value, depth: usize) -> &'a Value {
-    match schema.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix('#')) {
-        Some(pointer) if depth < 32 => root.pointer(pointer).map_or(schema, |target| resolve(target, root, depth + 1)),
-        _ => schema,
-    }
-}
-
-fn accepts_string(schema: &Value, root: &Value, depth: usize) -> bool {
-    if depth >= 32 { return false; }
-    let schema = resolve(schema, root, depth);
-    let direct = match schema.get("type") {
-        Some(Value::String(kind)) => kind == "string",
-        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind.as_str() == Some("string")),
-        _ => false,
-    };
-    direct
-        || ["anyOf", "oneOf", "allOf"].into_iter()
-            .filter_map(|key| schema.get(key).and_then(Value::as_array))
-            .flatten()
-            .any(|option| accepts_string(option, root, depth + 1))
-        || schema.get("enum").and_then(Value::as_array)
-            .is_some_and(|values| !values.is_empty() && values.iter().all(Value::is_string))
-        || schema.get("const").is_some_and(Value::is_string)
+/// How `tool.key`'s value reads; `None` for raw text, as a parameter without a declared type is.
+fn declared<'a>(options: &'a QwenParserOptions, tool: &str, key: &str) -> Option<Declared<'a>> {
+    Declared::parameter(options.tools.as_deref().unwrap_or_default(), tool, key)
+        .filter(|declared| !matches!(declared, Declared::Text | Declared::Untyped))
 }

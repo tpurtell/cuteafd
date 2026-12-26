@@ -1093,12 +1093,12 @@ API key authentication, explicitly set `ADDR=127.0.0.1:8000`. Chat tool calling,
 outputs (`response_format` JSON object, JSON schema and regex) and the gateway
 routes (`/v1/messages`, `/v1/responses`, `/v1/realtime`; `GATEWAY` defaults
 on) are supported; image and audio input are not. Arguments resolve as the
-checkpoint decoder does, so a call whose arguments match no reading or more
-than one is not a tool call. Constrained tool decoding (required or named
-`tool_choice`, strict tools, or decoding assistance) refuses with HTTP 400 a
-parameter that admits a string beside another JSON type (for example
-`["string","null"]` or a string|integer union) and root `patternProperties`
-that match a declared parameter. Any tool refuses `$id`, anchors, `$ref` other
+checkpoint decoder does, so a call whose arguments match no reading is not a
+tool call. Where a declared parameter admits a string beside another JSON type
+(for example `["string","null"]`) and the decoder gives up on `null` or `42`,
+that value counts, not the string. Constrained tool decoding (required or named
+`tool_choice`, strict tools, or decoding assistance) refuses with HTTP 400 root
+`patternProperties` that match a declared parameter. Any tool refuses `$id`, anchors, `$ref` other
 than root-level local `#/$defs/...` or `#/definitions/...`, nested definitions
 beside references, and the Draft 3/4 dialect. Use GPU embedding and
 device token selection; Spark expert replies are native FP32 (no format

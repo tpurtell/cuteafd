@@ -21,10 +21,11 @@
 //!   returns its text as content and never counts as a call; each is logged.
 //! - With no tools declared, a tool-addressed message ends the output.
 //! - Values follow the template's renderer: a parameter whose declared schema
-//!   admits a string is the raw text; other values parse as JSON (the
+//!   admits only strings is the raw text; other values parse as JSON (the
 //!   template prints booleans, null, numbers and JSON objects/arrays that way)
-//!   and stay text when they do not. Attribute names are XML-unescaped as the
-//!   template escaped them; values are left as written.
+//!   and stay text when they do not, or when the schema admits only the text.
+//!   Attribute names are XML-unescaped as the template escaped them; values
+//!   are left as written.
 //! - `<|eot|>`/`<|end_of_text|>` end the output. They are also stop tokens,
 //!   so the engine usually ends first: `finish` then closes the open message
 //!   (a tool message whose block is complete still releases).
@@ -36,9 +37,10 @@ use deepseek_recipe_core::tools::ToolDefinition;
 use serde_json::Value;
 
 use super::{END_OF_MESSAGE, END_OF_TEXT, END_OF_TURN, MESSAGE, START};
-use crate::openai::chat::glm5::parser::{accepts_string, GlmStop};
+use crate::openai::chat::glm5::parser::GlmStop;
 use crate::openai::chat::stream_args::{ArgStream, held_prefix, json_string_contents};
 use crate::openai::chat::glm5::TextParser;
+use crate::openai::schemas::{mixed_value, Declared};
 
 const CALLS: &str = "<atem:function_calls>";
 const CALLS_END: &str = "</atem:function_calls>";
@@ -472,7 +474,7 @@ impl MuseOutputParser {
                             }
                             self.stream_seen_keys.push(key.clone());
                             let tools = self.options.tools.as_deref().unwrap_or_default();
-                            let string = accepts_string(&self.stream_tool_name, &key, tools);
+                            let string = matches!(Declared::parameter(tools, &self.stream_tool_name, &key), Some(Declared::Text));
                             if string && self.stream_args_open {
                                 if self.stream_arg_count > 0 { self.stream_args.delta(",", out); }
                                 let label = format!("{}:\"", serde_json::to_string(&key).expect("string key"));
@@ -695,9 +697,11 @@ fn muse_attribute(raw: &str) -> Result<String, &'static str> {
 }
 
 fn value(tool: &str, key: &str, raw: &str, tools: &[ToolDefinition]) -> Value {
-    if accepts_string(tool, key, tools) { return Value::String(raw.to_owned()); }
-    let trimmed = raw.trim();
-    serde_json::from_str(trimmed).unwrap_or_else(|_| Value::String(raw.to_owned()))
+    match Declared::parameter(tools, tool, key) {
+        Some(Declared::Text) => raw.into(),
+        Some(Declared::Mixed(schema, root)) => mixed_value(raw, schema, root, false),
+        _ => serde_json::from_str(raw.trim()).unwrap_or_else(|_| raw.into()),
+    }
 }
 
 fn excerpt(text: &str) -> String {

@@ -28,6 +28,9 @@ encodings!(DeepseekV4, DeepseekV41, Glm, Qwen, Lfm3, Qwen4Moe, Kimi, Step5, Muse
 /// Installed checkpoints whose example config is missing or names one that is not installed.
 const FURTHER: &[&str] = &["zai-org/GLM-5.4-BF16", "inclusionAI/Ling-3.2-flash", "baidu/ERNIE-5.5-Flash-Preview-BF16", "tencent/Hy4"];
 
+/// Checkpoints whose template writes `None`, `True` and `False`.
+const PYTHON_WORDS: &[&str] = &["Qwen/Qwen3.5-9B", "stepfun-ai/Step-5-Preview"];
+
 fn encoding(model_type: &str, root: &Path) -> Result<ModelEncoding> {
     Ok(match model_type {
         "deepseek_v4" => ModelEncoding::DeepseekV4,
@@ -207,8 +210,7 @@ impl Family<'_> {
     }
 }
 
-/// `mixed`: with a parameter that is text or null, which ERNIE's grammar refuses by design.
-fn tools(strict: bool, mixed: bool) -> Value {
+fn tools(strict: bool) -> Value {
     let string = json!({"type": "string"});
     let mut tools = json!([
         {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": string,
@@ -220,7 +222,6 @@ fn tools(strict: bool, mixed: bool) -> Value {
                 "required": ["name", "floor"], "additionalProperties": false}}, "additionalProperties": false}},
         {"name": "refresh", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
     ]);
-    if !mixed { tools[1]["parameters"]["properties"].as_object_mut().expect("properties").shift_remove("note"); }
     for tool in tools.as_array_mut().expect("tools") {
         if strict { tool["strict"] = json!(true); }
         *tool = json!({"type": "function", "function": tool.take()});
@@ -265,14 +266,16 @@ const NO_GRAMMAR: &str = "no grammar for this schema";
 /// Parameters, the arguments that must arrive, and ones the grammar must refuse.
 struct Shape { parameters: Value, good: Vec<Value>, bad: Vec<Value> }
 
-/// `narrows`: this family's grammar applies the keywords beside an `enum`.
-fn shapes(narrows: bool) -> Vec<Shape> {
+/// `quotes`: this family's grammar wants quotes around text that may be read as another value.
+fn shapes(quotes: bool) -> Vec<Shape> {
     let object = |key: &str, schema: Value| json!({"type": "object", "properties": {key: schema}, "required": [key], "additionalProperties": false});
     let shape = |schema: Value, good: Vec<Value>, bad: Vec<Value>| Shape { parameters: object("k", schema),
         good: good.into_iter().map(|value| json!({"k": value})).collect(), bad: bad.into_iter().map(|value| json!({"k": value})).collect() };
     let separators = json!({"type": "string", "enum": [", ", ";", "a, b", "\", \""]});
     let colors = json!([{"const": "red"}, {"type": "string", "const": "blue"}]);
     let nullable = json!({"type": ["boolean", "null"]});
+    let string = json!({"type": "string"});
+    let odd = json!({"anyOf": [{"type": "integer"}, {"anyOf": [{"type": "string", "const": true}]}]});
     let mut shapes = vec![
         shape(separators.clone(), vec![json!(", "), json!(";"), json!("a, b"), json!("\", \"")], vec![json!(",")]),
         shape(json!({"type": "array", "items": separators}), vec![json!([", ", ";"]), json!(["\", \"", "a, b"])], vec![json!([","])]),
@@ -296,12 +299,30 @@ fn shapes(narrows: bool) -> Vec<Shape> {
         shape(json!({"oneOf": colors}), vec![json!("red"), json!("blue")], vec![json!("green")]),
         shape(json!({"anyOf": [{"enum": ["a", "b"]}, {"type": "string", "const": "c"}]}), vec![json!("b"), json!("c")], vec![json!("d")]),
         // Keywords beside a list and unions inside unions narrow the text as well.
-        shape(json!({"type": "string", "enum": ["a", "long"], "maxLength": 1}), vec![json!("a")], if narrows { vec![json!("long")] } else { vec![] }),
+        shape(json!({"type": "string", "enum": ["a", "long"], "maxLength": 1}), vec![json!("a")], vec![json!("long")]),
         shape(json!({"anyOf": [{"oneOf": colors}, {"type": "string", "pattern": "^a$"}]}), vec![], vec![json!("green")]),
         shape(json!({"anyOf": [{"type": "string"}, {"anyOf": [{"const": true}, {"type": "integer"}]}]}), vec![], vec![json!(false)]),
         // Listed values that their own branch does not admit.
-        shape(json!({"anyOf": [{"type": "string"}, {"type": "string", "enum": [true, false, "x"]}]}), vec![], if narrows { vec![json!(true), json!(false)] } else { vec![] }),
-        shape(json!({"anyOf": [{"type": "integer"}, {"anyOf": [{"type": "string", "const": true}]}]}), if narrows { vec![json!(42)] } else { vec![] }, if narrows { vec![json!(true)] } else { vec![] }),
+        shape(json!({"anyOf": [{"type": "string"}, {"type": "string", "enum": [true, false, "x"]}]}), if quotes { vec![] } else { vec![json!("x"), json!("true")] }, vec![json!(true), json!(false)]),
+        shape(odd.clone(), vec![json!(42)], vec![json!(true)]),
+        shape(json!({"type": "array", "items": odd}), vec![json!([42])], vec![json!([true])]),
+        shape(object("a", odd), vec![json!({"a": 42})], vec![json!({"a": true})]),
+        // Text or another value: what the template writes without a type comes back with the declared one.
+        shape(json!({"anyOf": [string, {"type": "null"}]}), vec![Value::Null, json!("see page 3"), json!("42"), json!("true")], vec![]),
+        shape(json!({"type": ["string", "null"]}), vec![Value::Null, json!("a\nb"), json!("Null")], vec![]),
+        shape(json!({"enum": ["celsius", null]}), vec![Value::Null, json!("celsius")], vec![json!("kelvin")]),
+        shape(json!({"type": ["string", "integer"]}), vec![json!(42), json!(-3), json!("true"), json!("rooms: 42")], vec![]),
+        shape(json!({"type": ["string", "boolean"]}), vec![json!(true), json!(false), json!("yes")], vec![]),
+        shape(json!({"anyOf": [string, {"type": "array", "items": string}]}), vec![json!(["x", "y z"]), json!([]), json!("x, y")], vec![]),
+        shape(json!({"anyOf": [string, object("a", json!({"type": "integer"}))]}), vec![json!({"a": 1}), json!("a: 1")], vec![]),
+        shape(json!({"anyOf": [string, {"const": 42}]}), vec![json!(42), json!("rooms: 42")], vec![]),
+        // The other value behind a reference, beside a long limit, and as the only text of its pattern.
+        Shape { parameters: with_note(json!({"anyOf": [string, {"$ref": "#/$defs/note"}]})),
+            good: vec![json!({"k": null}), json!({"k": "see page 3"})], bad: vec![] },
+        shape(optional_text(500), vec![Value::Null, json!(""), json!("nulls"), json!("<a<b<c<d<e"), json!("a <b> ".repeat(40))], vec![json!("x".repeat(501))]),
+        shape(json!({"anyOf": [{"type": "string", "pattern": "^null$"}, {"type": "null"}]}), vec![Value::Null], vec![json!("x")]),
+        shape(json!({"anyOf": [{"const": "null"}, {"type": "null"}]}), vec![Value::Null], vec![json!("x")]),
+        shape(json!({"enum": ["true", true, "x"]}), vec![json!(true), json!("x")], vec![json!("y")]),
         shape(json!({"type": "string", "minLength": 1}), vec![json!("a b")], vec![json!("")]),
         shape(json!({"type": "string", "pattern": "^a.*b$"}), vec![json!("a, b")], vec![json!("ba")]),
         shape(json!({"type": "string", "maxLength": 3}), vec![json!("a<b"), json!("")], vec![json!("abcd")]),
@@ -329,14 +350,25 @@ fn shapes(narrows: bool) -> Vec<Shape> {
     shapes
 }
 
+/// Parameter `k` with a definition of `note`, which is null through a union that refers to itself inside an object.
+fn with_note(schema: Value) -> Value {
+    json!({"type": "object", "properties": {"k": schema}, "required": ["k"], "additionalProperties": false, "$defs": {
+        "note": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/thread"}]},
+        "thread": {"type": "object", "properties": {"next": {"$ref": "#/$defs/note"}}, "required": ["next"], "additionalProperties": false}}})
+}
+
+fn optional_text(longest: usize) -> Value {
+    json!({"anyOf": [{"type": "string", "maxLength": longest}, {"type": "null"}]})
+}
+
 struct Mode { label: String, body: Value, reasoning: &'static str, content: &'static str }
 
-fn modes(name: &str, thinking_off: bool, mixed: bool) -> Vec<Mode> {
+fn modes(name: &str, thinking_off: bool) -> Vec<Mode> {
     let mut modes = Vec::new();
     for (thinking, strict, choice, content) in [(true, false, "required", ""), (true, true, "required", ""),
         (false, false, "required", ""), (false, true, "required", ""), (true, true, "auto", "Let me look."), (true, true, "auto", "")] {
         if !thinking && !thinking_off { continue; }
-        let mut body = json!({"model": name, "max_tokens": 2048, "temperature": 0, "tools": tools(strict, mixed),
+        let mut body = json!({"model": name, "max_tokens": 2048, "temperature": 0, "tools": tools(strict),
             "tool_choice": choice, "thinking": {"type": if thinking { "enabled" } else { "disabled" }},
             "messages": [{"role": "user", "content": "[0123456789] What is the weather in Paris right now? Use the tools."}]});
         if thinking { body["reasoning_effort"] = json!("low"); }
@@ -435,6 +467,43 @@ impl Family<'_> {
         self.same_tokens(&turn.prompt, &next, &reply)
     }
 
+    /// Where a parameter is text or null (true, false) and the template writes Python's word, JSON's word
+    /// would come back rewritten: a strict grammar must take the first and refuse the second.
+    /// `python`: whether this template writes Python's words, which it then has to do in every case.
+    async fn check_words(&mut self, mode: &Mode, python: bool) -> Result<Vec<String>> {
+        let either = |kind: &str| json!({"type": ["string", kind]});
+        let cases = [(Value::Null, either("null"), "None"), (json!(true), either("boolean"), "True"), (json!(false), either("boolean"), "False"),
+            (Value::Null, json!({"anyOf": [{"type": "string"}, {"$ref": "#/$defs/note"}]}), "None"),
+            (Value::Null, optional_text(500), "None"),
+            (Value::Null, json!({"anyOf": [{"type": "string", "pattern": "^null$"}, {"type": "null"}]}), "None"),
+            (Value::Null, json!({"anyOf": [{"const": "null"}, {"type": "null"}]}), "None"),
+            (Value::Null, json!({"enum": ["null", null]}), "None"), (json!(true), json!({"enum": ["true", true, "x"]}), "True"),
+            (json!(false), json!({"anyOf": [{"const": "false"}, {"type": "boolean"}]}), "False")];
+        let (mut seen, all, mut found) = (0, cases.len(), Vec::new());
+        for (value, schema, word) in cases {
+            let mut body = mode.body.clone();
+            body["tools"] = json!([{"type": "function", "function": {"name": "pick", "strict": true, "parameters": with_note(schema.clone())}}]);
+            let mode = Mode { label: mode.label.clone(), body, ..*mode };
+            let (turn, reply) = self.canonical(&mode, &[("pick", json!({"k": value}))]).await?;
+            let (stop, body) = reply.split_last().context("empty reply")?;
+            let mut wire = self.text(body);
+            let Some(at) = wire.rfind(word) else { continue };
+            seen += 1;
+            let grammar = turn.constraint.context("no grammar")?;
+            match self.refusal(&grammar, &reply) {
+                Ok(None) => {}
+                Ok(Some(_)) => found.push(format!("{schema}: the grammar refuses {word}")),
+                Err(error) => { found.push(format!("{schema}: {error:#}")); continue; }
+            }
+            wire.replace_range(at..at + word.len(), &value.to_string());
+            let mut ids = self.tokenizer.encode_ids(&wire)?;
+            ids.push(*stop);
+            if self.refusal(&grammar, &ids)?.is_none() { found.push(format!("{schema}: the grammar allows {value}")); }
+        }
+        if seen != if python { all } else { 0 } { found.push(format!("{seen} of {all} values written in Python's words")); }
+        Ok(found)
+    }
+
     /// Change the template's reply by one blank or quote at a time. What the
     /// grammar still accepts must come back whole as well, except inside the
     /// reasoning and the text argument `free`, which a damaged end marker extends.
@@ -448,7 +517,12 @@ impl Family<'_> {
             let end = wire.find(mode.reasoning).context("no reasoning")? + mode.reasoning.len();
             end + self.text(&self.tokenizer.encode_ids(&wire[end..])?[..1]).len()
         };
+        // Qwen 3.x's template puts a line break behind the reasoning, which the parser keeps.
+        let reasoning = self.send(&mode.body, Some(&reply)).await?.1["reasoning_content"].clone();
         let text = wire.find(free).map(|at| at..=at + free.len()).context("no text argument")?;
+        // From behind the null of `note` to the name of the next argument.
+        let note = ["null", "None"].iter().find_map(|word| Some(wire.find(word)? + word.len()))
+            .and_then(|at| Some(at..at + wire[at..].find("tags")?)).unwrap_or_default();
         let mut found = Vec::new();
         for (at, char) in wire.char_indices().filter(|(at, _)| *at >= start && !text.contains(at)).chain([(wire.len(), 'x')]) {
             let mut changes: Vec<String> = ["\n", " ", "\""].iter().map(|add| format!("{}{add}{}", &wire[..at], &wire[at..])).collect();
@@ -458,10 +532,15 @@ impl Family<'_> {
                 ids.push(*stop);
                 if self.refusal(&grammar, &ids)?.is_some() { continue; }
                 if let Err(error) = self.round_trip(&mode.body, &ids).await {
-                    if let Ok((_, parsed)) = self.send(&mode.body, Some(&ids)).await {
+                    if let Ok((turn, parsed)) = self.send(&mode.body, Some(&ids)).await {
                         let arguments = arguments(&parsed);
-                        if parsed["reasoning_content"].as_str().unwrap_or_default() != mode.reasoning
+                        if parsed["reasoning_content"] != reasoning
                             || arguments.first().is_some_and(|(_, value)| value["text"] != free) { continue; }
+                        // `null` with a broken closing tag is a longer text: it is written alike, if in other tokens.
+                        if note.contains(&at) && arguments.first().is_some_and(|(_, value)| value["note"].is_string()) {
+                            let next = self.send(&Self::next(&mode.body, &parsed), None).await?.0.prompt;
+                            if self.text(&next[self.reply_start(&turn.prompt, &next)?..]).starts_with(&self.text(&ids)) { continue; }
+                        }
                     }
                     found.push(format!("the grammar allows {:?}: {error:#}", &changed[start..]));
                 }
@@ -515,6 +594,7 @@ async fn qwen4_text_and_other_values_stay_apart() -> Result<()> {
             ("{\"a\": 1}", some(json!("{\"a\": 1}"))), ("a\n\nb </function> <parameter=x>", some(json!("a\n\nb </function> <parameter=x>")))]),
         (json!({"anyOf": [{"type": "string"}, {"type": "null"}]}), vec![("null", some(Value::Null)), ("\"null\"", some(json!("null"))),
             ("42", some(json!("42"))), ("see page 3", some(json!("see page 3")))]),
+        (optional_text(3), vec![("null", some(Value::Null)), ("\"abc\"", some(json!("abc"))), ("\"null\"", None), ("\"abcd\"", None)]),
         (json!({"type": ["string", "integer"]}), vec![("42", some(json!(42))), ("\"42\"", some(json!("42"))), ("42 rooms", None),
             ("rooms: 42", some(json!("rooms: 42"))), ("\"42 rooms\"", some(json!("42 rooms")))]),
         (json!({"type": ["string", "object"]}), vec![("{\"a\": 1}", some(json!({"a": 1}))), ("{broken", None), ("7 {a}", some(json!("7 {a}")))]),
@@ -589,12 +669,8 @@ async fn forced_calls_come_back_as_written() -> Result<()> {
         let mut family = open(&LIBRARY, &name, &root, &config, encoding)?;
         let before = failures.len();
         let refused = |body: Value| { let family = &family; async move { family.send(&body, None).await.err() } };
-        let mixed = match refused(modes(&name, thinking_off, true)[0].body.clone()).await {
-            Some(error) => { println!("  note {name}, text or null: {error:#}"); false }
-            None => true,
-        };
         let mut offered = Vec::new();
-        for mode in modes(&name, thinking_off, mixed) {
+        for mode in modes(&name, thinking_off) {
             match refused(mode.body.clone()).await {
                 Some(error) if mode.reasoning.is_empty() => println!("  note {name}, {}: {error:#}", mode.label),
                 _ => offered.push(mode),
@@ -602,26 +678,34 @@ async fn forced_calls_come_back_as_written() -> Result<()> {
         }
         for mode in &offered {
             for (label, calls) in replies() {
-                if !mixed && label == "optional text" { continue; }
                 if let Err(error) = family.check(mode, &calls).await {
                     failures.push(format!("{name}, {}, {label}: {error:#}", mode.label));
                 }
             }
-            for (key, value) in hard_texts().into_iter().flat_map(|text| [("text", json!(text)), ("tags", json!([text]))]).chain(mixed.then_some(("note", Value::Null))) {
+            for (key, value) in hard_texts().into_iter().flat_map(|text| [("text", json!(text)), ("tags", json!([text]))]) {
                 let calls = [("record", json!({key: value}))];
                 let Err(error) = family.check(mode, &calls).await else { continue };
-                let as_sent = !value.is_null() && !value.to_string().contains("<|") && !(json_text && value == "\"quoted\"");
+                let as_sent = !value.to_string().contains("<|") && !(json_text && value == "\"quoted\"");
                 let line = format!("{name}, {}, {value}: {error:#}", mode.label);
                 if as_sent && (line.contains("arrives as") || line.contains("no message")) { failures.push(line); } else { println!("  note {line}"); }
             }
         }
         for mode in offered.iter().filter(|mode| mode.body["tool_choice"] == "required"
             && mode.body["tools"][0]["function"]["strict"] == true) {
-            let calls = [("record", json!({"text": "a b", "count": 3, "done": true, "tags": ["x", "y"], "place": {"name": "z", "floor": 2}})),
+            let mut calls = [("record", json!({"text": "a b", "count": 3, "done": true, "note": null, "tags": ["x", "y"], "place": {"name": "z", "floor": 2}})),
                 ("refresh", json!({}))];
+            // MiniMax's template leaves out an argument that is null.
+            if untyped_text { calls[0].1.as_object_mut().expect("arguments").shift_remove("note"); }
             match family.check_changes(mode, &calls, "a b").await {
                 Ok(found) => failures.extend(found.into_iter().map(|f| format!("{name}, {}: {f}", mode.label))),
                 Err(error) => failures.push(format!("{name}, {}, changes: {error:#}", mode.label)),
+            }
+        }
+        if let Some(mode) = offered.iter().find(|mode| mode.body["tool_choice"] == "required"
+            && mode.body["tools"][0]["function"]["strict"] == true) {
+            match family.check_words(mode, PYTHON_WORDS.contains(&name.as_str())).await {
+                Ok(found) => failures.extend(found.into_iter().map(|f| format!("{name}, {}, words: {f}", mode.label))),
+                Err(error) => failures.push(format!("{name}, {}, words: {error:#}", mode.label)),
             }
         }
         for tool in ["", " pick", "pick\t"] {
@@ -658,8 +742,9 @@ async fn forced_calls_come_back_as_written() -> Result<()> {
                     let odd_name = parameters["properties"].get("k").is_none();
                     let allowed = line.contains(NO_GRAMMAR) || (odd_name && line.contains("refused:")) || (hard && (refused || line.contains("comes back as"))) || arguments.to_string().contains("<|")
                         || escaped_name || (json_text && value.as_str().is_some_and(|text| text.starts_with('"')))
-                        // Qwen4's grammar keeps text with a complex pattern or a format in quotes.
-                        || (json_text && refused && ["pattern", "format"].iter().any(|key| parameters["properties"]["k"].get(key).is_some()))
+                        // Qwen4's grammar keeps text with a complex pattern or a format, or with a limit beside another type, in quotes.
+                        || (json_text && refused && value.is_string() && (["pattern", "format"].iter().any(|key| parameters["properties"]["k"].get(key).is_some())
+                            || parameters["properties"]["k"]["anyOf"][0].get("maxLength").is_some()))
                         || (untyped_text && (arguments.to_string().contains("null") || parameters["properties"]["k"]["items"] == json!({})
                             || parameters["properties"]["k"]["additionalProperties"] == true));
                     if allowed { println!("  note {line}"); } else { failures.push(line); }

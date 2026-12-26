@@ -354,6 +354,7 @@ mod prefill_timing;
 pub use prefill_timing::{first_prefill, PrefillTiming};
 use prefill_timing::{ChatReceipt, Receipt};
 mod constraints;
+mod schemas;
 mod tools;
 pub mod chat;
 use chat::json_answer::JsonAnswer;

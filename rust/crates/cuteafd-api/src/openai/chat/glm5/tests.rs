@@ -623,13 +623,13 @@ fn tool_calls_are_held_until_they_close() {
     // Nothing of a call goes out before its closing tag; then its chunks are
     // the ones a string argument always streamed as.
     let mut parser = GlmOutputParser::new(options(false, Some(tools())));
-    assert_eq!(parser.push("<tool_call>write_file<arg_key>text</arg_key><arg_value>first \"quoted\" line</arg_"), vec![]);
+    assert_eq!(parser.push("<tool_call>write_file<arg_key>path</arg_key><arg_value>first \"quoted\" line</arg_"), vec![]);
     assert_eq!(parser.push("value>"), vec![]);
     assert_eq!(parser.tool_calls(), 0);
     let delta = |content: &str| OutputChunk::ToolArgumentsDelta { content: content.into() };
     assert_eq!(parser.push("</tool_call>"), vec![
         OutputChunk::ToolCall { tool_name: "write_file".into(), arguments: "{".into() },
-        delta(r#""text":""#), delta(r#"first \"quoted\" line"#), delta("\""), delta("}")]);
+        delta(r#""path":""#), delta(r#"first \"quoted\" line"#), delta("\""), delta("}")]);
     assert_eq!(parser.tool_calls(), 1);
 }
 
@@ -742,8 +742,6 @@ mod streamed_args {
                 "threshold":{"$ref":"#/$defs/cycle"}}},
             "name":{"type":"string"},"count":{"type":"integer"},"cycle":{"$ref":"#/$defs/cycle"}}});
         let declarations = vec![tool("get_weather", params)];
-        // Muse's direct-schema helper must retain its independent behavior.
-        assert!(!parser::accepts_string("get_weather", "city", &declarations));
         let parser_options = options(false, Some(declarations));
         let wire = concat!("<tool_call>get_weather<arg_key>city</arg_key><arg_value>2</arg_value>",
             "<arg_key>days</arg_key><arg_value>2</arg_value>",

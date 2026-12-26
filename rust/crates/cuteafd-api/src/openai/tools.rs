@@ -171,10 +171,6 @@ fn minimax_schema_supported(schema: &Value) -> bool {
 
 /// JSON kinds a schema admits (`None`: any), for parameters written raw or as JSON.
 pub(crate) fn schema_kinds(schema: &Value, root: &Value, depth: usize) -> Option<std::collections::BTreeSet<&'static str>> {
-    let kind = |value: &Value| match value {
-        Value::Null => "null", Value::Bool(_) => "boolean", Value::Number(_) => "number",
-        Value::String(_) => "string", Value::Array(_) => "array", Value::Object(_) => "object",
-    };
     let object = match schema {
         Value::Bool(false) => return Some(Default::default()),
         Value::Object(object) if depth < 32 => object,
@@ -183,8 +179,8 @@ pub(crate) fn schema_kinds(schema: &Value, root: &Value, depth: usize) -> Option
     if let Some(target) = object.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix('#')).and_then(|r| root.pointer(r)) {
         return schema_kinds(target, root, depth + 1);
     }
-    if let Some(value) = object.get("const") { return Some([kind(value)].into()); }
-    if let Some(values) = object.get("enum").and_then(Value::as_array) { return Some(values.iter().map(kind).collect()); }
+    if let Some(value) = object.get("const") { return Some([value_kind(value)].into()); }
+    if let Some(values) = object.get("enum").and_then(Value::as_array) { return Some(values.iter().map(value_kind).collect()); }
     match object.get("type") {
         Some(Value::String(name)) => return Some([name_kind(name)].into()),
         Some(Value::Array(names)) => return Some(names.iter().filter_map(Value::as_str).map(name_kind).collect()),
@@ -204,19 +200,15 @@ pub(crate) fn schema_kinds(schema: &Value, root: &Value, depth: usize) -> Option
     None
 }
 
+/// The JSON kind of `value`, as [`schema_kinds`] names it.
+pub(crate) fn value_kind(value: &Value) -> &'static str {
+    match value { Value::Null => "null", Value::Bool(_) => "boolean", Value::Number(_) => "number",
+        Value::String(_) => "string", Value::Array(_) => "array", Value::Object(_) => "object" }
+}
+
 fn name_kind(name: &str) -> &'static str {
     match name { "integer" | "number" => "number", "string" => "string", "boolean" => "boolean",
         "null" => "null", "array" => "array", "object" => "object", _ => "unknown" }
-}
-
-/// ERNIE writes a string parameter raw and others as JSON, and its decoder
-/// rejects a value both readings satisfy. A grammar cannot keep a string
-/// branch from spelling a JSON value, so constrained decoding refuses any
-/// declared parameter that admits a string beside another kind (or anything).
-fn ernie_unresolvable(parameters: &Value) -> Option<String> {
-    let properties = parameters.get("properties").and_then(Value::as_object)?;
-    properties.iter().find(|(_, property)| schema_kinds(property, parameters, 0)
-        .is_none_or(|kinds| kinds.contains("string") && kinds.len() > 1)).map(|(name, _)| name.clone())
 }
 
 /// A root `patternProperties` pattern that matches a declared parameter (or
@@ -321,10 +313,6 @@ impl ToolConstraints {
                     anyhow::bail!("tool {}: patternProperties {pattern:?} applies to declared parameters, which ERNIE's \
                         constrained grammar cannot express; declare those constraints on the parameters", tool.name);
                 }
-                if let Some(name) = ernie_unresolvable(&tool.parameters) {
-                    anyhow::bail!("tool {}: parameter {name} admits a string and another JSON type, which ERNIE's \
-                        decoder cannot tell apart under constrained decoding; give it one type", tool.name);
-                }
             }
             // The validator compares constant objects in key order, so it needs the template's order too.
             let parameters = match syntax {
@@ -332,8 +320,9 @@ impl ToolConstraints {
                 ToolSyntax::InklingJson { sort_nested } => sorted_properties(&tool.parameters, sort_nested),
                 _ => tool.parameters.clone(),
             };
-            let schema = if syntax == ToolSyntax::ErnieXml { ernie_grammar_schema(&parameters) }
-                else if strict || syntax == ToolSyntax::MiniMaxXml { parameters.clone() }
+            let narrow = || super::schemas::narrowed(&parameters).unwrap_or_else(|| parameters.clone());
+            let schema = if syntax == ToolSyntax::ErnieXml { ernie_grammar_schema(&narrow()) }
+                else if strict || syntax == ToolSyntax::MiniMaxXml { narrow() }
                 else { json!({"type":"object", "additionalProperties":true}) };
             let validator = if strict { Some(super::constraints::compile_schema(&parameters)
                 .with_context(|| format!("invalid parameters for tool {}", tool.name))?) } else { None };
@@ -410,7 +399,7 @@ impl ToolConstraints {
                         outcome = ToolGrammarOutcome::Fallback;
                     }
                     json!({"type":"sequence", "elements":[{"type":"const_string", "value":tool.name},
-                        hy4_arguments(&tokens, strict, &tool.parameters)]})
+                        hy4_arguments(&tokens, strict, &schema)]})
                 }
                 // The JSON object closes the call: the next call, or the end of the turn, follows it.
                 ToolSyntax::MistralCalls => json!({"type":"tag", "begin":format!("[TOOL_CALLS]{}[ARGS]", tool.name),
