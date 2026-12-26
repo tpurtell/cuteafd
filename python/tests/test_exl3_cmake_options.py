@@ -744,7 +744,7 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
     def test_the_int8_decode_exports_are_on_by_default_for_every_fitq_family(self):
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54'
+        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33'
         for option, value in (([], default_all), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glmf'], 'qwen4moe;glmf'),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glm'], None)):

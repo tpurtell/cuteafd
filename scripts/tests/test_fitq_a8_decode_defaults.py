@@ -51,8 +51,7 @@ def test_every_fitq_a8_decode_family_is_in_exporter_and_cmake_defaults(monkeypat
     dense = _load_dense_exporter(monkeypatch)
     fitq_aot = _load_module("fitq_a8_defaults_registry", ROOT / "python/tools/lib/_fitq_aot.py")
 
-    # The opt-in Ling-3.3 build adds its own INT8 and live programs inside its CMake scope.
-    assert dense.FITQ_A8_DECODE_FAMILIES == (*dense.FITQ_A8_DECODE_DEFAULT_FAMILIES, "ling33")
+    assert dense.FITQ_A8_DECODE_FAMILIES == dense.FITQ_A8_DECODE_DEFAULT_FAMILIES
     assert set(dense.A8_DECODE_STACKS) <= set(dense.FITQ_A8_DECODE_FAMILIES)
     assert set(dense.FITQ_A8_DECODE_LIVE_CONSUMERS) <= set(dense.FITQ_A8_DECODE_FAMILIES)
     assert set(dense.FITQ_DENSE_FAMILIES) <= set(dense.FITQ_A8_DECODE_FAMILIES)
@@ -80,6 +79,50 @@ def test_every_fitq_a8_decode_family_is_in_exporter_and_cmake_defaults(monkeypat
     assert release.FITQ_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_A8_DECODE_GEOMETRIES
     assert release.FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES["coordinator"]
     assert release.FITQ_ROUTED_A8_DECODE_CAPACITIES == fitq_aot.FITQ_A8_DECODE_CAPACITIES
+
+
+def test_ling33_cmake_defaults_and_explicit_overrides(tmp_path):
+    lists = CMAKE_LISTS.read_text()
+    fitq, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, re.S | re.M)
+    live, = re.findall(r'^set\(CUTEAFD_LIVE_ROW_FAMILIES .*?^  ".*?"\)\n', lists, re.S | re.M)
+    (tmp_path / "CMakeLists.txt").write_text(f"""
+cmake_minimum_required(VERSION 3.24)
+project(ling33_overrides NONE)
+{fitq}
+{live}
+set(CUTEAFD_CUDA_ARCHITECTURES 120)
+set(CUTEAFD_CONTEXT_SPLIT_AOT OFF)
+add_custom_target(cuteafd_verify_sparkinfer_source)
+include("{DSV4_CMAKE}")
+""")
+
+    def configure(name, *options, conflict=False):
+        build = tmp_path / name
+        result = subprocess.run(["cmake", "-S", str(tmp_path), "-B", str(build), *options],
+                                capture_output=True, text=True, timeout=60)
+        if conflict:
+            assert result.returncode != 0
+            assert "requires ling33 in CUTEAFD_LIVE_ROW_FAMILIES" in " ".join(result.stderr.split())
+            return
+        assert result.returncode == 0, result.stderr
+        return (build / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
+
+    switch = "-DCUTEAFD_ENABLE_LING33_AOT=ON"
+    other = "-DCUTEAFD_ENABLE_GLM54_AOT=ON"
+    assert "ling33" not in ",".join(configure("disabled", other))
+    default = configure("default", switch)
+    for key in ("--live-rows", "--dense-trellis-families", "--fitq-a8-decode-families"):
+        assert default[default.index(key) + 1] == "ling33"
+    for value in ("", "off", "none", "FALSE", "0", "glm54"):
+        configure("conflict_" + value, switch, other, "-DCUTEAFD_LIVE_ROW_FAMILIES=" + value, conflict=True)
+    exact = configure("exact", switch, "-DCUTEAFD_FITQ_A8_DECODE=")
+    assert "--fitq-a8-decode" not in exact and "--fitq-a8-decode-families" not in exact
+    assert exact[exact.index("--live-rows") + 1] == "ling33"
+    for selected in ("glm54", "ling33"):
+        args = configure(selected, switch, other, "-DCUTEAFD_FITQ_A8_DECODE=" + selected,
+                         "-DCUTEAFD_LIVE_ROW_FAMILIES=glm54,ling33")
+        assert args[args.index("--fitq-a8-decode-families") + 1] == selected
+        assert args[args.index("--live-rows") + 1] == "glm54,ling33"
 
 
 def test_wip_scripts_align_with_cmake_fitq_a8_decode_default():
@@ -123,7 +166,7 @@ eval_line() {{
   [[ "$(_wip_sorted_tokens "$effective_fitq_a8_decode")" == "$(_wip_sorted_tokens "$default_fitq_a8_decode")" || "$role" != coordinator ]] || printf 'fitq-a8-decode %s\\n' "$(_wip_sorted_tokens "$effective_fitq_a8_decode")"
 }}
 printf 'default=[%s]\\n' "$(eval_line coordinator "{expected_str}")"
-printf 'reordered=[%s]\\n' "$(eval_line coordinator "glimmer,glm54,hy4f,glmf;qwen4moe;nemochonk_flash,nemochonk_nano;nemochonk")"
+printf 'reordered=[%s]\\n' "$(eval_line coordinator "glimmer,glm54,ling33,hy4f,glmf;qwen4moe;nemochonk_flash,nemochonk_nano;nemochonk")"
 printf 'qwen_only=[%s]\\n' "$(eval_line coordinator "qwen4moe")"
 printf 'empty=[%s]\\n' "$(eval_line coordinator "")"
 printf 'expert=[%s]\\n' "$(eval_line expert "")"
@@ -309,7 +352,7 @@ def _dense_live(dense, families, header, monkeypatch, live):
     """The live twins of the exporter and the output steps added by the live namespaces."""
     with monkeypatch.context() as patch:
         patch.setattr(dense, "_probed", lambda name: True)
-        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(families)}, families, a8_families=dense.FITQ_A8_DECODE_FAMILIES, live_families=live)
+        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(families)}, families, live_families=live)
     shapes = {(k, n) for f in live for _, k, n, side in dense.FAMILY_SHAPES[f] if dense.output_dtype(k, n, side) == "bf16"}
     return {item[1] for item in work if item[1].endswith("_live")} | {
         row["output_program"] + "_live" for row in header["row_policies"]
@@ -325,7 +368,7 @@ def _build_of(dense, families, monkeypatch, codes=()):
     work = []
     if codes:
         dense.add_fitq_extra_codes(work, header, families, codes)
-    dense.add_fitq_a8_decode(work, header, families, a8_families=dense.FITQ_A8_DECODE_FAMILIES)
+    dense.add_fitq_a8_decode(work, header, families)
     names = {item[1] for item in work} | {row["output_program"] for row in header["row_policies"]}
     if live := tuple(f for f in ("glm54", "ling33") if f in families):
         names |= _dense_live(dense, families, header, monkeypatch, live)

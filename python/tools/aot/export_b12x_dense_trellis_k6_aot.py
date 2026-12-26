@@ -1139,9 +1139,9 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
 
 # FITQ INT8 decode (#1057): the kernel's row cap, which its scratch offsets follow.
 FITQ_A8_DECODE_MAX_ROWS = 64
-# The Ling-3.3 switch adds its own INT8 family while the new checkpoint is staged.
-FITQ_A8_DECODE_DEFAULT_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f", "glm54")
-FITQ_A8_DECODE_FAMILIES = (*FITQ_A8_DECODE_DEFAULT_FAMILIES, "ling33")
+# Each family's build switch controls its inclusion in the dense geometry list.
+FITQ_A8_DECODE_FAMILIES = ("qwen4moe", "glimmer", "nemochonk", "glmf", "hy4f", "glm54", "ling33")
+FITQ_A8_DECODE_DEFAULT_FAMILIES = FITQ_A8_DECODE_FAMILIES
 # An input step resets the arrival counters of one matrix, the widest with its input, and only that matrix's program takes
 # the routes that use them. Families are served in this order, those of one group together: a wider matrix of a later one
 # leaves the programs of the earlier ones as they are. A new family gets a group of its own at the end (#1258).
@@ -1224,7 +1224,7 @@ def _a8_decode_keys(families, extra):
     return keys
 
 
-def fitq_a8_decode_needs(families=FITQ_A8_DECODE_FAMILIES):
+def fitq_a8_decode_needs(families=FITQ_A8_DECODE_DEFAULT_FAMILIES):
     """What INT8 decode of each family needs of a build, whatever other families it has: family -> its matrices
     [K, N, side, bits, codebook], its stacks [K, output widths, bits, codebook] and the companions of those stacks by
     name. The release check reads it."""

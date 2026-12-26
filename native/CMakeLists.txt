@@ -84,16 +84,16 @@ set(CUTEAFD_GENERIC_SPARK_COUNTS "" CACHE STRING
   "Opt-in generic EXL3/FP8/NVFP4 Spark TP counts (1..6, semicolon list); empty preserves packaged defaults")
 option(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT "Use experimental single-row FP32 vocabulary projection" OFF)
 option(CUTEAFD_HY4F_LIVE_CORE "Add live-row Hy4-Flash m80 route, core and sum programs" OFF)
-set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54" CACHE STRING
-  "Families whose FITQ INT8 decode programs SM120 and SM121 builds export (semicolon list, default: every supported FITQ 2.0 family): qwen4moe's and glmf's dense core and routed experts, hy4f's dense core and slot-package routed experts, the dense core of glimmer and nemochonk, and the dense core + paired routed experts of nemochonk_nano and nemochonk_flash; empty exports none")
-set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer hy4f glm54)
+set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33" CACHE STRING
+  "Families whose FITQ INT8 decode programs SM120 and SM121 builds export (semicolon list, default: every supported FITQ 2.0 family): qwen4moe's and glmf's dense core and routed experts, hy4f's dense core and slot-package routed experts, the dense core of glimmer, glm54, ling33 and nemochonk, and the dense core + paired routed experts of nemochonk_nano and nemochonk_flash; empty exports none")
+set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer hy4f glm54 ling33)
 foreach(family IN LISTS CUTEAFD_FITQ_A8_DECODE)
   if(NOT family IN_LIST fitq_a8_decode_families)
     message(FATAL_ERROR "CUTEAFD_FITQ_A8_DECODE names ${family}, which has no FITQ INT8 decode programs; it takes ${fitq_a8_decode_families}")
   endif()
 endforeach()
 set(CUTEAFD_FITQ_DENSE_CODES "" CACHE STRING
-  "Extra FITQ codes (semicolon list of fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5) whose dense core programs SM120 builds of Hy4-flash and GLM Flash export besides fq6 and plain8; empty adds none")
+  "Extra FITQ codes (semicolon list of fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5) whose dense core programs SM120 builds of Hy4-flash, GLM Flash and Ling-3.3 export besides fq6 and plain8; empty adds none")
 set(fitq_dense_codes fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5)
 foreach(code IN LISTS CUTEAFD_FITQ_DENSE_CODES)
   if(NOT code IN_LIST fitq_dense_codes)
@@ -154,7 +154,7 @@ set(CUTEAFD_DSV4_DECODE_ROWS "64")  # decode program capacity (below 96 keeps mH
 set(CUTEAFD_DSV4_PREFILL_ROWS "4096")  # prefill program capacity; recipe, not cached
 set(CUTEAFD_GLMF_WIDE_DECODE_ROWS "128" CACHE STRING
   "GLM 5.3 Flash wide decode and verify program capacity (serve --decode-rows 128); 0 exports none")
-set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;glm54;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f;lfm3;hy4;hy4f;muse;ergo;inkling2;glimmer" CACHE STRING
+set(CUTEAFD_LIVE_ROW_FAMILIES "glmf;minimax;dsv4;glm;glm54;ml4;step5;mimo;qwen4;qwen4moe;kimik3;ernie55f;lfm3;hy4;hy4f;muse;ergo;inkling2;glimmer;ling33" CACHE STRING
   "Semicolon-separated coordinator namespaces that export zero-waste *_live decode programs for bucketed decode graphs (#300; default: the qualified families; empty disables)")
 set(CUTEAFD_CONTEXT_SPLIT_AOT "OFF" CACHE STRING
   "Token-split attention primitives (scored top-k, candidate merge, partial, combine, gather) for the flash/pro/glm/glmf program geometries: OFF, ON (after every other program) or ONLY")
