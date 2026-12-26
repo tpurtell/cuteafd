@@ -14,7 +14,7 @@ use cuteafd_loader_nemochonk::families::nemochonk::{config::NemoChonkConfig, wei
 use cuteafd_loader_placement::{
     formats::fp8_experts::ExpertFormat,
     placement::OnboardSetting,
-    plan::checkpoint::CheckpointView,
+    plan::{checkpoint::CheckpointView, fitq_decode},
 };
 use cuteafd_loader_plan::plan::{
     encoder::{EncoderKind, EncoderPlacement},
@@ -75,7 +75,7 @@ pub(super) fn checked(
 ) -> Result<(options::Resolved, PrefixArgs)> {
     args.engine.prefix.reject_spark_placement("NemoChonk")?;
     let checkpoint = input.checkpoint();
-    let (has_mtp, has_supported_experts, routed_backend, resolved) =
+    let (default_decode, has_supported_experts, routed_backend, resolved) =
         if let Some(view) = checkpoint.view.as_ref().filter(|v| v.fitq2().is_some()) {
             let catalog = cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog::open(
                 cfg,
@@ -83,7 +83,7 @@ pub(super) fn checked(
                 1 + usize::from(args.engine.split_device.is_some()),
             )?;
             let backend = catalog.routed_backend();
-            let resolved = options::resolve_for_checkpoint_view(
+            let mut resolved = options::resolve_for_checkpoint_view(
                 &args.engine,
                 cfg,
                 view,
@@ -91,21 +91,25 @@ pub(super) fn checked(
                 args.peers.len(),
                 &backend,
             )?;
-            let mtp_fitq2_active = resolved.mtp > 0 && catalog.mtp_routed_is_fitq2;
-            cuteafd_loader_nemochonk::placement::families::nemochonk::check_fitq2_decode(
-                resolved.fitq_decode.into(),
-                checkpoint.snapshot.as_path(),
-                &backend,
-                true,
-                !catalog.routed.abi().is_paired()
-                    || (mtp_fitq2_active && !catalog.routed_manifest.draft_fitq2_abi.is_paired()),
-                mtp_fitq2_active
-                    .then(|| catalog.routed_manifest.draft_decoder_tiers()),
-                Some(catalog.a8_block),
-                resolved.decode_rows,
-                args.peers.len(),
-            )?;
-            (catalog.has_mtp, true, backend, resolved)
+            let path = args.manifest.try_exists()?.then_some(args.manifest.as_path());
+            let resolve = |request| catalog.resolve_decode(
+                cfg, input, request, path, resolved.devices.len(), args.peers.len(),
+                resolved.decode_rows, resolved.mtp > 0,
+            );
+            let decision = resolve(args.engine.fitq_decode)?;
+            decision.log(args.engine.fitq_decode);
+            // A broken optional bank must not prevent an explicit 16-bit launch.
+            let default = if args.engine.fitq_decode == fitq_decode::Request::AUTO
+                || decision.decode == fitq_decode::Decode::INT8
+            {
+                decision.decode.into()
+            } else {
+                resolve(fitq_decode::Request::AUTO)
+                    .map(|auto| auto.decode.into())
+                    .unwrap_or(fitq_decode::Request::AUTO)
+            };
+            resolved.fitq_decode = decision.decode;
+            (default, true, backend, resolved)
         } else {
             let is_mc = checkpoint.view.as_ref().is_some_and(|v| v.is_mc());
             if let Some(rr) = checkpoint.view.as_ref().and_then(|v| v.reply_ref()) {
@@ -142,14 +146,13 @@ pub(super) fn checked(
                 args.peers.len(),
                 &routed_backend,
             )?;
-            (has_mtp, has_supported_experts, routed_backend, resolved)
+            (fitq_decode::Request::EXACT, has_supported_experts, routed_backend, resolved)
         };
-    let _ = has_mtp;
     let fitq_h128_blocks = routed_backend
         .codebook()
         .is_some_and(|c| c.is_fitq())
         .then_some(cfg.moe.expert_hidden_dim / 128);
-    resolved.publish();
+    resolved.publish(default_decode);
     args.engine.draft_length.report_inactive(resolved.mtp > 0);
     let mut prefix = args.engine.prefix.clone();
     prefix.resolve_entries(resolved.concurrency);
@@ -523,13 +526,28 @@ mod tests {
         .unwrap_err();
         assert!(rr_err.to_string().contains("MTP"), "unexpected reply_ref error: {rr_err:#}");
 
-        // 4. Opt-in `EXL3_DECODE` (#1115 routed + #1148 stacked dense core):
-        //    - `auto` remains `exact`.
+        // 4. Automatic decode checks the same program bank as the planner.
         //    - `core:int8` accepted across 1x/2x RTX, Sparks (`--peers`), `DECODE_ROWS=128`, and slot MTP.
         //    - `rtx:int8` and `int8` accepted on paired FITQ 2.0 with or without Sparks and with `DECODE_ROWS=128`,
         //      and refuse slot MTP.
-        let (res_auto, _) = checked(&parse_serve(flash_dir.path(), &[]), &flash_input, &flash_cfg).unwrap();
-        assert_eq!(res_auto.fitq_decode.to_string(), "exact");
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            add_synthetic_nemochonk_fitq2_a8_decode_exports,
+            write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
+        };
+        let bank = tempfile::tempdir().unwrap();
+        let catalog = cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog::open(
+            &flash_cfg, &flash_view, 1,
+        ).unwrap();
+        let mut auto = args_2s.clone();
+        auto.manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank.path(), &flash_cfg, &catalog,
+            &Fitq2BankFixtureOpts { rtx_worlds: vec![1], spark_worlds: vec![2], ..Default::default() },
+        );
+        assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "exact");
+        add_synthetic_nemochonk_fitq2_a8_decode_exports(bank.path(), &flash_cfg, &catalog, &[1], true);
+        assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "core:exact,rtx:int8");
+        auto.engine.fitq_decode = "exact".parse().unwrap();
+        assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "exact");
 
         let rtx_int8_1 = parse_serve(nano_dir.path(), &["--exl3-decode", "rtx:int8"]);
         let (res_rtx1, _) = checked(&rtx_int8_1, &nano_input, &nano_cfg).unwrap();

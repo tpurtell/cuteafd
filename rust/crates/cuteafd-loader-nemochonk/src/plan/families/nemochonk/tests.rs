@@ -4837,7 +4837,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     programs_json
 }
 
-/// Add synthetic SM120 paired `m{1,16,64}-a8-decode` routed exports (`activations = "a8"`,
+/// Add synthetic SM120 and installed TP2 Spark paired `m{1,16,64}-a8-decode` routed exports (`activations = "a8"`,
 /// `a8_decode = true`, no `route_block`, plus ELF64 libraries, LUT, and route manifests)
 /// alongside an existing synthetic FITQ 2.0 bank written by
 /// [`write_synthetic_nemochonk_fitq2_program_bank`].
@@ -4905,7 +4905,7 @@ pub fn add_synthetic_nemochonk_fitq2_a8_decode_exports(
                 ("fc1", width, 2usize, routed),
                 ("activated", width, 2usize, routed),
                 ("fc2", hidden, 2usize, routed),
-                ("output", hidden, 4usize, cap_usize),
+                ("output", hidden, if layout_name.starts_with("rtx-") { 4 } else { 2 }, cap_usize),
             ] {
                 doc["buffers"][name]["shape"] = json!([shape_rows, cols]);
                 doc["buffers"][name]["bytes"] = json!(shape_rows * cols * elem_bytes);
@@ -4922,6 +4922,13 @@ pub fn add_synthetic_nemochonk_fitq2_a8_decode_exports(
         let trunk_tiers = catalog.routed_manifest.decoder_tiers();
         for &rtx in rtx_worlds {
             add_layout(trunk_tiers, &format!("rtx-tp{rtx}"), inter / rtx);
+        }
+        let pkg = share.join("exl3").join(Exl3Codebook::FitqF32.package_name(family, trunk_tiers));
+        for rank in 0..2 {
+            let layout = format!("tp2-rank{rank}");
+            if pkg.join(&layout).is_dir() {
+                add_layout(trunk_tiers, &layout, inter / 2);
+            }
         }
     }
     if include_mtp
@@ -9008,7 +9015,7 @@ mod fitq2_native_tests {
             .unwrap(),
             rtx_int8.opt_in()
         );
-        // `auto` is 16 bits here, for a paired and for a slot package.
+        // Explicit-choice validation leaves automatic parts to Fitq2Catalog::resolve_decode.
         for slot_package in [false, true] {
             assert_eq!(
                 recipe::check_fitq2_decode(
@@ -9362,16 +9369,21 @@ mod fitq2_native_tests {
                 .plan(&make_plan_opts(rtx, 0, complete_manifest.clone(), fitq_decode::Decode::EXACT))
                 .unwrap();
             assert!(plan_exact.executable(), "rtx={rtx} exact hints={:?}", plan_exact.hints);
-            // `auto` plans 16 bits, with the INT8 exports installed.
+            // This build has only routed INT8. The core alone falls back.
             let mut auto = make_plan_opts(rtx, 0, complete_manifest.clone(), fitq_decode::Decode::EXACT);
             auto.fitq_decode = fitq_decode::Request::AUTO;
             auto.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::AUTO;
-            assert_eq!(input.plan(&auto).unwrap().memory_layout, plan_exact.memory_layout, "rtx={rtx}");
+            let automatic = input.plan(&auto).unwrap();
+            assert!(automatic.executable(), "{:?}", automatic.hints);
+            let decision = automatic.exl3_decode.as_ref().unwrap();
+            assert_eq!(decision.decode, rtx_int8);
+            assert!(decision.why_exact.as_ref().unwrap().contains("dense"));
             let plan_int8 = input
                 .plan(&make_plan_opts(rtx, 0, complete_manifest.clone(), rtx_int8))
                 .unwrap();
             assert!(plan_int8.executable(), "rtx={rtx} rtx:int8 hints={:?}", plan_int8.hints);
             assert_eq!(plan_int8.exl3_decode.as_ref().unwrap().decode, rtx_int8);
+            assert_eq!(automatic.memory_layout, plan_int8.memory_layout, "rtx={rtx}");
             // Full plan() must also size the MTP scratch from m64-a8-decode (strictly < exact m80).
             let mtp_scratch = |plan: &cuteafd_loader_plan::plan::PlanReport| -> u64 {
                 plan.memory_layout
@@ -9425,6 +9437,12 @@ mod fitq2_native_tests {
             let err = verify_bank(&manifest, 1, rtx_int8)
                 .expect_err(&format!("{label}: rtx:int8 must fail when m16-a8-decode is missing"));
             assert!(format!("{err:#}").contains("m16-a8-decode"), "{label}: {err:#}");
+            let mut auto = make_plan_opts(1, 0, manifest.clone(), rtx_int8);
+            auto.fitq_decode = fitq_decode::Request::AUTO;
+            auto.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::AUTO;
+            let refused = input.plan(&auto).unwrap();
+            assert!(!refused.executable());
+            assert!(refused.hints.iter().any(|h| h.what.contains("m16-a8-decode")), "{:?}", refused.hints);
             let report = input.plan(&make_plan_opts(1, 0, manifest, rtx_int8)).unwrap();
             assert!(!report.executable(), "{label}: full plan() must fail closed");
             assert!(
@@ -9482,6 +9500,14 @@ mod fitq2_native_tests {
             .plan(&make_plan_opts(1, 0, exact_manifest.clone(), fitq_decode::Decode::EXACT))
             .unwrap()
             .executable());
+        let mut auto = make_plan_opts(1, 0, exact_manifest.clone(), fitq_decode::Decode::EXACT);
+        auto.fitq_decode = fitq_decode::Request::AUTO;
+        auto.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::AUTO;
+        let fallback = input.plan(&auto).unwrap();
+        assert!(fallback.executable(), "{:?}", fallback.hints);
+        let decision = fallback.exl3_decode.unwrap();
+        assert_eq!(decision.decode, fitq_decode::Decode::EXACT);
+        assert!(decision.why_exact.unwrap().contains("routed"));
         let refused_no_a8 = input
             .plan(&make_plan_opts(1, 0, exact_manifest, rtx_int8))
             .unwrap();
@@ -9593,6 +9619,16 @@ mod fitq2_native_tests {
             .expect("paired trunk with slot MTP disabled must verify under rtx:int8");
         let plan_no_mtp = input.plan(&make_plan_opts(0, rtx_int8)).unwrap();
         assert!(plan_no_mtp.executable(), "hints={:?}", plan_no_mtp.hints);
+        for (layers, expected) in [(3, fitq_decode::Decode::EXACT), (0, rtx_int8)] {
+            let mut opts = make_plan_opts(layers, rtx_int8);
+            opts.fitq_decode = fitq_decode::Request::AUTO;
+            opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::AUTO;
+            let automatic = input.plan(&opts).unwrap();
+            assert!(automatic.executable(), "{:?}", automatic.hints);
+            let decision = automatic.exl3_decode.unwrap();
+            assert_eq!(decision.decode, expected);
+            assert_eq!(decision.why_exact.unwrap().contains("slot-package"), layers != 0);
+        }
     }
 
     #[test]
@@ -9909,6 +9945,8 @@ mod fitq2_native_tests {
             ("int8 2x RTX 64", 2, 0, 64, full_int8),
             ("int8 1x RTX 128", 1, 0, 128, full_int8),
             ("int8 2x RTX 128", 2, 0, 128, full_int8),
+            ("int8 1x RTX + 2 Sparks 64", 1, 2, 64, full_int8),
+            ("int8 1x RTX + 2 Sparks 128", 1, 2, 128, full_int8),
         ] {
             let onboard = if sparks == 0 { moe_layers } else { 0 };
             let report = verify_fitq2_program_bank(
@@ -9933,7 +9971,31 @@ mod fitq2_native_tests {
                 .plan(&make_plan_opts(rtx, sparks, decode_rows, decode))
                 .unwrap();
             assert!(plan.executable(), "{label}: hints={:?}", plan.hints);
+            if decode == full_int8 {
+                let mut opts = make_plan_opts(rtx, sparks, decode_rows, full_int8);
+                opts.fitq_decode = fitq_decode::Request::AUTO;
+                opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::AUTO;
+                let automatic = input.plan(&opts).unwrap();
+                assert!(automatic.executable(), "{label}: {:?}", automatic.hints);
+                assert_eq!(automatic.exl3_decode, plan.exl3_decode);
+                assert_eq!(automatic.exl3_decode.unwrap().decode, full_int8);
+                assert_eq!(automatic.memory_layout, plan.memory_layout, "{label}");
+            }
         }
+
+        // Missing a GDP stack is a partial build. Refuse auto and keep exact usable.
+        let mut partial: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        partial["families"]["dense_trellis_k6"]["a8_decode_stacks"] = json!([]);
+        let partial_path = manifest.with_file_name("missing-stacks.json");
+        std::fs::write(&partial_path, serde_json::to_vec(&partial).unwrap()).unwrap();
+        let mut opts = make_plan_opts(1, 0, 64, fitq_decode::Decode::EXACT);
+        opts.layout.as_mut().unwrap().workspace_manifest = Some(partial_path);
+        assert!(input.plan(&opts).unwrap().executable());
+        opts.fitq_decode = fitq_decode::Request::AUTO;
+        opts.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::AUTO;
+        let refused = input.plan(&opts).unwrap();
+        assert!(!refused.executable());
+        assert!(refused.hints.iter().any(|h| h.what.contains("stacked GDP")), "{:?}", refused.hints);
 
         // 4. Placement plan byte-charging parity (`placement/families/nemochonk.rs` target & MTP):
         //    compare exact planned `rtx0` bytes for `EXL3_DECODE=core:int8` vs `EXL3_DECODE=exact`
@@ -10008,6 +10070,14 @@ mod fitq2_native_tests {
             let plan_int8 = flash_input.plan(&make_flash_opts(core_int8)).unwrap();
             assert!(plan_exact.executable(), "Flash exact prefill={prefill_rows}: {:?}", plan_exact.hints);
             assert!(plan_int8.executable(), "Flash core:int8 prefill={prefill_rows}: {:?}", plan_int8.hints);
+
+            let mut auto = make_flash_opts(fitq_decode::Decode::EXACT);
+            auto.fitq_decode = fitq_decode::Request::AUTO;
+            auto.layout.as_mut().unwrap().fitq_decode = fitq_decode::Request::AUTO;
+            let automatic = flash_input.plan(&auto).unwrap();
+            assert!(automatic.executable(), "{:?}", automatic.hints);
+            assert_eq!(automatic.exl3_decode.as_ref().unwrap().decode, core_int8);
+            assert_eq!(automatic.memory_layout, plan_int8.memory_layout);
 
             let want_exact = workspace::trellis_scratch_bytes_for_decode(
                 &flash_cfg, &flash_compact, 0, 1, prefill_rows as usize, 64, false,
