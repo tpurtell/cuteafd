@@ -4018,7 +4018,8 @@ impl Opened {
         let mut native_push = None;
         let mut coordinator_push = None;
         let admission = if let Some(pending) = fitq_pending.as_mut() {
-            ensure!(push_policy == PushPolicy::Mount, "GLM Flash FITQ requires mounted weights");
+            ensure!(pending.push.is_some() == (push_policy == PushPolicy::Required),
+                "GLM Flash FITQ delivery policy changed after admission");
             if let Some(workers) = pending.workers.take() {
                 let peers = args.peers.as_deref().context("missing FITQ Spark peers")?
                     .split(',').map(str::parse).collect::<std::result::Result<Vec<std::net::SocketAddr>, _>>()?;

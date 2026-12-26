@@ -1,5 +1,6 @@
 //! TP2 backbone delivery uses exactly the mounted dense ranks and their solved MLA placement.
 use super::*;
+pub(super) mod group;
 use crate::shared::memory::push_fitq2_dense::{
     self, DenseContract, DenseHostDemand, Initializer, Selection, Slice,
 };
@@ -138,21 +139,41 @@ pub fn with_contract<T>(
     embedding_rank: usize,
     use_plan: impl FnOnce(&[DenseRank<'_>; 2], DenseContract<'_>, [DenseHostDemand; 2]) -> Result<T>,
 ) -> Result<T> {
-    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-    let mut expected = core::expected(&cfg);
-    expected.insert(EMBEDDING.into(), vec![cfg.vocab_size, cfg.hidden]);
     let attention = if mla_owners.is_some() {
         AttentionPlacement::Layers
     } else {
         AttentionPlacement::Heads
     };
-    let split = |stem: &str| fitq2::split(&cfg, stem, attention);
     let rank = |n| {
         DenseRank::prepared(view, n, 2, mla_owners, embedding_rank)?
             .context("empty GLM Flash FITQ rank")
     };
     let plans = [rank(0)?, rank(1)?];
-    let selection = |_: &CheckpointView, n: usize, _: &[DenseProjectionStaging]| select(&plans[n]);
+    planned(view, attention, &plans, |contract, demand| {
+        use_plan(&plans, contract, demand)
+    })
+}
+
+fn planned<T>(
+    view: &CheckpointView,
+    attention: AttentionPlacement,
+    plans: &[DenseRank<'_>; 2],
+    use_plan: impl FnOnce(DenseContract<'_>, [DenseHostDemand; 2]) -> Result<T>,
+) -> Result<T> {
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let mut expected = core::expected(&cfg);
+    expected.insert(EMBEDDING.into(), vec![cfg.vocab_size, cfg.hidden]);
+    let split = |stem: &str| fitq2::split(&cfg, stem, attention);
+    let selection = |source: &CheckpointView, n: usize, staging: &[DenseProjectionStaging]| {
+        let plan = plans.get(n).context("invalid GLM Flash push rank")?;
+        ensure!(
+            source.snapshot() == plan.snapshot()
+                && source.fingerprint() == view.fingerprint()
+                && staging == plan.projections(),
+            "GLM Flash push rank {n} differs from dense admission"
+        );
+        select(plan)
+    };
     let contract = DenseContract {
         expected: &expected,
         widths: core::NATIVE_CORE_WIDTHS,
@@ -164,7 +185,34 @@ pub fn with_contract<T>(
         &plans.each_ref().map(|p| p.layout().clone()),
         Some(&contract),
     )?;
-    use_plan(&plans, contract, demand)
+    use_plan(contract, demand)
+}
+
+#[cfg(test)]
+pub(super) fn mark_namespace(root: &std::path::Path) -> Result<()> {
+    let mark = |path: &std::path::Path, name: &std::ffi::CStr, data: &[u8]| -> Result<()> {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: both strings are NUL-terminated and data is live throughout this call.
+        let result = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                data.as_ptr().cast(),
+                data.len(),
+                0,
+            )
+        };
+        ensure!(result == 0, "setxattr: {}", std::io::Error::last_os_error());
+        Ok(())
+    };
+    mark(root, c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
+    for entry in std::fs::read_dir(root)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "safetensors") {
+            mark(&path, c"user.sparknest.hosts", b"coordinator")?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -198,28 +246,7 @@ fn glmf_dense_push_matches_mount() -> Result<()> {
                 part.3 = patterned_bytes(7, "F32", part.3.len() * 2);
             });
         }
-        let mark = |path: &std::path::Path, name: &std::ffi::CStr, data: &[u8]| -> Result<()> {
-            let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-            // SAFETY: both strings are NUL-terminated and data is live throughout this call.
-            let result = unsafe {
-                libc::setxattr(
-                    path.as_ptr(),
-                    name.as_ptr(),
-                    data.as_ptr().cast(),
-                    data.len(),
-                    0,
-                )
-            };
-            ensure!(result == 0, "setxattr: {}", std::io::Error::last_os_error());
-            Ok(())
-        };
-        mark(root, c"user.sparknest.cluster", br#"{"me":"coordinator"}"#)?;
-        for entry in std::fs::read_dir(root)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "safetensors") {
-                mark(&path, c"user.sparknest.hosts", b"coordinator")?;
-            }
-        }
+        mark_namespace(root)?;
         let view = CheckpointView::select(root, CoreView::Original)?;
         let routed = |n| {
             plan_routed_layer_staging(

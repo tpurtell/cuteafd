@@ -31,6 +31,7 @@ pub(in crate::families::glm5_flash) struct Pending<'a> {
     devices: [i32; 2],
     pub workers: Option<crate::shared::placement::SparkAdmission>,
     routing: Routing,
+    pub(in crate::families::glm5_flash) push: Option<push::group::Group<'a>>,
 }
 
 /// Settle `EXL3_PREFILL` and `EXL3_DECODE` for this checkpoint and the installed programs. The answer replaces the
@@ -244,6 +245,9 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     #[cfg(not(any(test, feature = "dev-glmf-fitq2")))]
     let draft_home = None;
 
+    let push = process.push_required.then_some(input.attention.mode);
+    ensure!(push.is_none() || (world == 0 && draft_home.is_none()),
+        "GLM Flash FITQ push requires a local target without a drafter");
     let (admitted, plans, workers) = if world == 0 {
         let local = |process: ProcessOwners| -> Result<_> {
             #[cfg(any(test, feature = "dev-glmf-fitq2"))]
@@ -257,6 +261,11 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
                 tracing::info!(draft_bytes = draft.layout().bytes(), execution = ?nextn.bytes,
                     embedding = %embedding_home(&admitted.placement), "NextN admitted");
                 return Ok((admitted, plans));
+            }
+            if push.is_some() {
+                use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_push;
+                let rtx = local_rtx(view, &input, &devices, &package, policy)?;
+                return admit_rtx_push(view, input, sms, rtx, process, &push::group::Price(view));
             }
             admit_local(view, input, sms, &devices, &package, policy, process)
         };
@@ -289,6 +298,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
             && admitted.fitq2_workspace.is_some() == !admitted.working.rtx_layers.is_empty(),
         "expected GLM Flash FITQ TP2 target"
     );
+    let push = push.map(|mode| push::group::prepare(view, &admitted, devices, &package, &plans, mode)).transpose()?;
     Ok((
         admitted,
         Pending {
@@ -300,6 +310,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
             devices,
             workers,
             routing,
+            push,
         },
     ))
 }
@@ -427,13 +438,18 @@ impl Pending<'_> {
             package,
             table_bytes,
             devices: ordinals,
+            push,
             ..
         } = self;
         ensure!(
             devices.iter().map(|device| device.id).eq(ordinals),
             "FITQ coordinator devices changed after admission"
         );
-        let (routed, target) = mount_selected(view, admitted, devices, Some(&package), &plans)?;
+        let pushed = push.is_some();
+        let (routed, target) = match push {
+            Some(group) => group.deliver(devices, &plans)?,
+            None => mount_selected(view, admitted, devices, Some(&package), &plans)?,
+        };
         let placement = &admitted.placement;
         ensure!(
             target.iter().all(|rank| rank.mtp_routed.is_none()),
@@ -451,8 +467,14 @@ impl Pending<'_> {
         let mut ranks: [DenseWeights<'a>; 2] = target
             .try_into()
             .map_err(|_| anyhow::anyhow!("missing GLM Flash TP2 ranks"))?;
-        let embedding = take_embedding(view, cfg, placement, &mut ranks)?;
         let home = usize::from(embedding_home(placement));
+        let embedding = if pushed {
+            ensure!(!ranks[1 - home].exact.contains_key(EMBEDDING), "duplicate pushed embedding");
+            let table = ranks[home].exact.remove(EMBEDDING).context("missing pushed embedding")?;
+            TokenEmbedding::pushed_bf16(cfg.vocab_size, cfg.hidden, table)?
+        } else {
+            take_embedding(view, cfg, placement, &mut ranks)?
+        };
         embedding.validate_residency(devices[home].id, table_bytes)?;
         let [mut lead, mut peer] = ranks;
         let norm = take(&mut lead, "model.language_model.norm.weight", Some(cfg.hidden * 2))?;

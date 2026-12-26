@@ -592,6 +592,16 @@ fn load_dense<'a>(
     } else {
         None
     };
+    bind_dense(plan, exact, staged_embedding, mtp_routed, stats)
+}
+
+fn bind_dense<'a>(
+    plan: &DenseRank<'_>,
+    mut exact: BTreeMap<String, Allocation<'a>>,
+    staged_embedding: Option<crate::shared::fitq2_staging::StagedView<'a>>,
+    mtp_routed: Option<DraftBank<'a>>,
+    stats: StagingStats,
+) -> Result<DenseWeights<'a>> {
     let weights = take_dense_weights(plan.projections(), &mut exact)?;
     ensure!(
         exact.len() == plan.exact().len() + plan.decoded().len() + plan.packed().len()
