@@ -1,1 +1,520 @@
-//! The lanes and their steps. Not built yet (#1398).
+//! Ling-3.3-flash under the shared scheduler, which owns admission, batching, token selection and acceptance.
+use super::{
+    engine::{Engine, Frame},
+    host::{Call, Host, Job, Rows},
+    owners::Owner,
+    pools::IndexPool,
+    prefill::{self, Runner},
+    tables::{text_positions, Kept, Span},
+};
+use crate::shared::{
+    peer_split::TerminalOwner,
+    prefill_packing::{self, Limits, MemberOutcome, PackingMode},
+    prefill_pipeline::{FfnRoute, Unit},
+    prefix::{HostCopyEngine, PrefixArgs},
+    memory_report::ready,
+    qwen::{scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified}, Encoder},
+    spark_waves,
+    token_io::{DeviceLogits, TokenSelector},
+};
+use anyhow::{bail, ensure, Context, Result};
+use cuteafd_api::openai::NativeRequest;
+use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia}, prefix::{PrefixCache, PrefixFamily, RefPagePool}};
+use cuteafd_ffi::NativeLibrary;
+use cuteafd_loader_ling33::families::ling33::cache::PAGE_ROWS;
+use cuteafd_loader_placement::placement::planner::ResolvedPlan;
+use std::{cell::{Cell, RefCell}, ops::Range, path::Path, rc::Rc};
+
+/// How the chat template opens a message.
+const MESSAGE_STARTS: [&str; 1] = ["<role>"];
+
+/// T, H and W of a request's rows. After an image a row's position is no longer its place in the sequence, so a request keeps
+/// them to its end.
+pub trait RowPositions {
+    /// Three numbers for each of the rows `start..start + rows`.
+    fn rows(&self, start: usize, rows: usize) -> Result<Vec<i64>>;
+}
+
+/// The tower's side of a request (#1401).
+pub trait Media {
+    fn prepare(&self, job: NativeRequest, tokens: Vec<u32>, context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)>;
+    /// None for a request of text alone, whose rows have their place in the sequence on all three axes.
+    fn positions(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>>;
+    fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia, cache: &mut EmbeddingCache, snapshot: &Path) -> Result<()>;
+}
+
+/// A server without a tower.
+pub struct TextOnly {
+    pub vocab: u32,
+    pub hidden: usize,
+}
+
+impl Media for TextOnly {
+    fn prepare(&self, job: NativeRequest, tokens: Vec<u32>, context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+        ensure!(job.media.is_empty(), "this Ling-3.3 server has no vision tower");
+        ensure!(tokens.len() <= context, "a prompt of {} tokens in a context of {context}", tokens.len());
+        let keys = cuteafd_engine::media::MediaKeys::new(&tokens, self.vocab, &[])?;
+        let media = RequestMedia::new(Vec::new(), self.hidden, tokens.len())?;
+        Ok((Prompt { job, tokens, keys }, media, Vec::new()))
+    }
+    fn positions(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> { Ok(None) }
+    fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+}
+
+/// A request's place in the caches. Its index pages are in the [`IndexPool`], by slot.
+#[derive(Clone, Default)]
+pub struct Placement {
+    pub slot: usize,
+    pub pages: Vec<u32>,
+    pub len: usize,
+    /// Computed anew from the request on every admission, so a snapshot does not have them.
+    pub positions: Option<Rc<dyn RowPositions>>,
+    pub media: Option<RequestMedia>,
+}
+
+impl Placement {
+    fn positions(&self, start: usize, rows: usize) -> Result<Vec<i64>> {
+        match &self.positions { Some(positions) => positions.rows(start, rows), None => Ok(text_positions(start, rows)) }
+    }
+}
+
+impl scheduler::Placement for Placement {
+    fn len(&self) -> usize { self.len }
+    fn set_len(&mut self, len: usize) { self.len = len; }
+    fn units(&self) -> &[u32] { &self.pages }
+    fn slot(&self) -> i32 { self.slot as i32 }
+    fn spans(&self) -> &[cuteafd_core::MediaSpan] { self.media.as_ref().map_or(&[], |media| media.spans()) }
+}
+
+/// The prefix cache's side of a deployment (`prefix.rs`, #1399): snapshots of records, index keys, recurrent states and open
+/// blocks.
+pub trait Snapshots<'a> {
+    type Family: PrefixFamily<(), Placement = Placement>;
+    /// The family and its cache for `lanes` lanes, and what it has allocated on the cards under the plan's names. `pool` is
+    /// the one the steps reserve index pages from.
+    fn open(&self, engine: &Engine<'a>, pool: Rc<RefCell<IndexPool>>, sizes: &Sizes, args: &PrefixArgs, lanes: usize)
+        -> Result<(Self::Family, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)>;
+}
+
+/// The rows of a prefill call.
+pub(super) struct Rowset<'r> {
+    pub(super) tokens: Vec<u32>,
+    /// By sequence: its rows in the call, the position of the first one, and its images.
+    pub(super) parts: Vec<(Range<usize>, usize, Option<&'r RequestMedia>)>,
+    /// A single sequence wants the logits of its last rows; of several, each gets its last one.
+    pub(super) logit_rows: usize,
+    pub(super) taps: Vec<Rows>,
+}
+
+/// The part of `wanted` that lies in `unit`, counted from the unit's first row.
+fn within(wanted: Rows, unit: &Range<usize>) -> Option<Rows> {
+    let (first, end) = (wanted.first.max(unit.start), (wanted.first + wanted.rows).min(unit.end));
+    (first < end).then(|| Rows { first: first - unit.start, rows: end - first, to: wanted.to + first - wanted.first })
+}
+
+impl Rowset<'_> {
+    pub(super) fn job(&self, unit: &Unit, decode: bool) -> Result<Job> {
+        let mut media = MediaChunk::default();
+        for (rows, start, images) in &self.parts {
+            let (first, end) = (rows.start.max(unit.rows.start), rows.end.min(unit.rows.end));
+            let Some(images) = images.filter(|images| first < end && !images.spans().is_empty()) else { continue };
+            let mut part = MediaChunk::default();
+            images.write_chunk(start + first - rows.start, start + end - rows.start, &mut part)?;
+            media.indices.extend(part.indices.iter().map(|row| row + (first - unit.rows.start) as u32));
+            media.features.append(&mut part.features);
+        }
+        let heads = match unit.segments.is_empty() {
+            true => within(Rows { first: self.tokens.len() - self.logit_rows, rows: self.logit_rows, to: 0 }, &unit.rows).into_iter().collect(),
+            false => unit.segments.iter().enumerate().map(|(to, segment)| Rows { first: segment.rows.end - 1, rows: 1, to }).collect(),
+        };
+        Ok(Job { decode, warm_up: false, tokens: self.tokens[unit.rows.clone()].to_vec(), media, heads, sent: None,
+            taps: self.taps.iter().filter_map(|&tap| within(tap, &unit.rows)).collect(),
+            origins: unit.reply_origins()?.map(std::sync::Arc::new) })
+    }
+}
+
+struct Units<'r, 'a> {
+    engine: &'r Engine<'a>,
+    host: &'r mut Host<'a>,
+    rows: &'r Rowset<'r>,
+}
+
+impl Runner for Units<'_, '_> {
+    type Frame = (Frame, Job);
+    fn route(&self, layer: usize) -> FfnRoute { if self.host.on_card(layer) { FfnRoute::Local } else { FfnRoute::Spark } }
+    fn begin(&mut self, unit: &Unit, pool: &IndexPool, spans: &[Span<'_>]) -> Result<Self::Frame> {
+        for pair in self.host.pairs() { pair.begin_unit(unit.slot, unit.index, unit.rows.len())?; }
+        Ok((self.engine.begin_prefill(unit.slot, pool, spans)?, self.rows.job(unit, false)?))
+    }
+    fn run(&mut self, _: &Unit, (frame, job): &mut Self::Frame, ops: Range<usize>) -> Result<()> {
+        self.engine.run(frame, ops, &mut Call { engine: self.engine, host: self.host, job })
+    }
+    fn finish(&mut self, unit: &Unit, _: Self::Frame) -> Result<()> {
+        self.host.pairs().try_for_each(|pair| pair.finish_unit(unit.slot, unit.index))
+    }
+}
+
+/// What the drafter knows of a request (#1396).
+#[derive(Default)]
+pub struct DraftState {
+    anchor: Option<u32>,
+    ready: bool,
+}
+
+impl scheduler::DraftState for DraftState {
+    fn pending_rows(&self) -> usize { usize::from(self.ready && self.anchor.is_some()) }
+    fn close(&mut self, token: u32) { self.anchor = Some(token); }
+    fn restored(&mut self, _: usize) { self.ready = false; }
+}
+
+/// The sizes the plan has fixed.
+#[derive(Debug, Clone, Copy)]
+pub struct Sizes {
+    pub slots: usize,
+    pub decode_rows: usize,
+    pub context: usize,
+    pub prefill: prefill::Limits,
+    /// Snapshots kept on the card.
+    pub marks: usize,
+}
+
+/// The memory plan of a launch, and its cards.
+pub struct Memory {
+    pub plan: ResolvedPlan,
+    pub devices: Vec<i32>,
+}
+
+pub struct Backend<'a, M, X> {
+    host: RefCell<Host<'a>>,
+    engine: Engine<'a>,
+    pool: Rc<RefCell<IndexPool>>,
+    media: M,
+    snapshots: X,
+    sizes: Sizes,
+    memory: Memory,
+    /// The snapshots of the prefix cache.
+    marks: RefCell<Vec<Owner>>,
+    packing: PackingMode,
+    /// Rows of the last step whose rows could be rejected.
+    pending: Cell<usize>,
+    profile: RefCell<[f64; 2]>,
+    failed: Cell<bool>,
+}
+
+impl<M, X> Drop for Backend<'_, M, X> {
+    fn drop(&mut self) { self.terminate(); }
+}
+
+/// Rows that a call appends go only to pages that no snapshot shares.
+fn check_append(placement: &Placement, rows: usize, pool: &RefPagePool) -> Result<()> {
+    ensure!(rows > 0, "a Ling-3.3 step without rows for slot {}", placement.slot);
+    for page in placement.len / PAGE_ROWS..(placement.len + rows).div_ceil(PAGE_ROWS) {
+        let id = *placement.pages.get(page).with_context(|| format!("Ling-3.3 slot {} has no page for row {}", placement.slot, page * PAGE_ROWS))?;
+        ensure!((id as usize) < pool.capacity() && pool.refs(id) == 1, "Ling-3.3 would write page {id}, which others read");
+    }
+    Ok(())
+}
+
+/// Makes room for the index keys of the next rows of every sequence (slot, first row, rows), or of none. Rows that an earlier
+/// step has run and nobody has accepted are gone.
+fn reserve(pool: &mut IndexPool, sequences: &[(usize, usize, usize)]) -> Result<()> {
+    for (n, &(slot, start, rows)) in sequences.iter().enumerate() {
+        let done = (|| {
+            if pool.len(slot)? != start { pool.commit(slot, start)?; }
+            pool.reserve(slot, start, rows)
+        })();
+        if done.is_err() {
+            for &(slot, start, _) in &sequences[..n] { pool.commit(slot, start)?; }
+            return done;
+        }
+    }
+    Ok(())
+}
+
+impl<'a, M, X> Backend<'a, M, X> {
+    /// `pool` is [`Engine::index_pool`]'s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(engine: Engine<'a>, host: Host<'a>, pool: IndexPool, media: M, snapshots: X, sizes: Sizes, memory: Memory, packing: PackingMode) -> Self {
+        Self { host: RefCell::new(host), engine, pool: Rc::new(RefCell::new(pool)), media, snapshots, sizes, memory, marks: RefCell::default(),
+            packing, pending: Cell::new(0), profile: RefCell::default(), failed: Cell::new(false) }
+    }
+
+    pub fn engine(&self) -> &Engine<'a> { &self.engine }
+    pub fn sizes(&self) -> Sizes { self.sizes }
+    pub fn memory(&self) -> &Memory { &self.memory }
+
+    /// The host's side, for the memory report and for whoever adds a drafter.
+    pub fn host(&self) -> std::cell::RefMut<'_, Host<'a>> { self.host.borrow_mut() }
+
+    /// A buffer of GPU `gpu`, once every step that is queued there has run.
+    pub fn read(&self, gpu: usize, buffer: cuteafd_ffi::CuteafdDeviceBuffer, out: &mut [u8]) -> Result<()> {
+        Ok(self.engine.gpus[gpu].stream.copy_d2h(out, buffer)?)
+    }
+
+    /// Stops the Sparks, waits for the GPUs and gives the link back. Nothing runs afterwards.
+    fn terminate(&self) {
+        if self.failed.replace(true) { return; }
+        let mut host = self.host.borrow_mut();
+        // A stream may wait for a reply that never comes; this releases it.
+        let mut spark = host.spark.take();
+        let others = host.pairs().map(|pair| &pair.routes as &dyn TerminalOwner).collect::<Vec<_>>();
+        let drained = self.engine.stop(&others, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
+        if drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
+        crate::shared::decode_graph::fatal_drain(drained, "Ling-3.3");
+        if let Some(spark) = &mut spark {
+            let _ = spark.terminal_drain_copies();
+            let _ = spark.terminal_release();
+        }
+    }
+
+    /// An error if anything that a step waits for has stopped. The scheduler asks before every round, and every step before it
+    /// queues anything.
+    fn check_live(&self) -> Result<()> {
+        ensure!(!self.failed.get(), "Ling-3.3 has stopped after an error");
+        if let Some(halves) = &self.engine.halves { halves.require_live()?; }
+        self.host.borrow().pairs().try_for_each(|pair| pair.routes.require_live())?;
+        spark_waves::healthy()
+    }
+
+    /// A step that broke off, by an error or a panic, may have left the card waiting for the Sparks, and states half written.
+    /// Everything stops then.
+    fn guarded<T>(&self, step: impl FnOnce(&mut Host<'a>) -> Result<T>) -> Result<T> {
+        crate::shared::experts::rtx::pair::submit(|| self.check_live(), || { self.terminate(); Ok(()) }, || {
+            let out = step(&mut self.host.borrow_mut())?;
+            spark_waves::healthy()?;
+            Ok(out)
+        })
+    }
+
+    fn logits(&self, rows: usize) -> Result<DeviceLogits> {
+        let vocab = self.engine.cfg.vocab;
+        Ok(DeviceLogits { ptr: self.engine.logits()?.ptr, rows, vocab, stride: vocab, stream: self.engine.lead().stream.raw, greedy: None })
+    }
+
+    fn drafts(&self) -> bool { self.host.borrow().taps.is_some() }
+
+    /// Prefills one sequence, or several in one unit, and advances them.
+    fn prefill(&self, sequences: &mut [(&mut Placement, &[u32])], logit_rows: usize, taps: Vec<Rows>, pool: &RefPagePool) -> Result<()> {
+        for (placement, tokens) in sequences.iter() { check_append(placement, tokens.len(), pool)?; }
+        let positions = sequences.iter().map(|(placement, tokens)| placement.positions(placement.len, tokens.len())).collect::<Result<Vec<_>>>()?;
+        {
+            let mut pool = self.pool.borrow_mut();
+            for (placement, _) in sequences.iter() { if pool.len(placement.slot)? != placement.len { pool.commit(placement.slot, placement.len)?; } }
+        }
+        self.guarded(|host| {
+            let mut first = 0;
+            let parts = sequences.iter().map(|(placement, tokens)| {
+                let rows = first..first + tokens.len();
+                first = rows.end;
+                (rows, placement.len, placement.media.as_ref())
+            }).collect();
+            let rows = Rowset { tokens: sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect(), parts, logit_rows, taps };
+            // Every unit takes its index pages from the pool, which grows with it.
+            let spans = sequences.iter().zip(&positions).map(|((placement, tokens), positions)| Span { slot: placement.slot,
+                pages: &placement.pages, index_pages: &[], start: placement.len, rows: tokens.len(), positions }).collect::<Vec<_>>();
+            for pair in host.pairs() { pair.start_checks(false)?; }
+            prefill::run(&mut Units { engine: &self.engine, host, rows: &rows }, &self.engine.list, &mut self.pool.borrow_mut(), &spans,
+                &self.sizes.prefill, logit_rows)?;
+            host.pairs().try_for_each(|pair| pair.finish_span())
+        })?;
+        for (placement, tokens) in sequences { placement.len += tokens.len(); }
+        Ok(())
+    }
+
+    /// Runs one row through all layers, before any request does. Afterwards everything that steps allocate is there, and
+    /// [`Self::owners`] complete.
+    pub fn first_step(&self) -> Result<()> {
+        let mut pool = RefPagePool::new(self.engine.layout.history_pages, PAGE_ROWS);
+        let mut placement = Placement { pages: pool.alloc(1).context("no page for a first step")?, ..Default::default() };
+        self.step(&[(&mut placement, &[0])], &pool, false, true)?;
+        self.guarded(|_| self.engine.drain())?;
+        self.pool.borrow_mut().release(placement.slot)
+    }
+
+    /// Everything allocated for the engine, the head, the counters of the routes and the snapshots of the prefix cache. The
+    /// experts on the cards are in [`Host::card_receipts`].
+    pub fn owners(&self) -> Result<Vec<Owner>> {
+        Ok([self.engine.owners()?, self.host.borrow().owners(), self.marks.borrow().clone()].concat())
+    }
+
+    /// Runs a decode step over the next rows of every sequence. `spec`: the rows may be rejected, and the sequences advance
+    /// when [`scheduler::Backend::accept`] says which were not.
+    fn step(&self, sequences: &[(&mut Placement, &[u32])], pool: &RefPagePool, spec: bool, warm_up: bool) -> Result<DeviceLogits> {
+        for (placement, tokens) in sequences { check_append(placement, tokens.len(), pool)?; }
+        let positions = sequences.iter().map(|(placement, tokens)| placement.positions(placement.len, tokens.len())).collect::<Result<Vec<_>>>()?;
+        reserve(&mut self.pool.borrow_mut(), &sequences.iter().map(|(p, tokens)| (p.slot, p.len, tokens.len())).collect::<Vec<_>>())?;
+        self.guarded(|host| {
+            let mut first = 0;
+            let parts = sequences.iter().map(|(placement, tokens)| {
+                let rows = first..first + tokens.len();
+                first = rows.end;
+                (rows, placement.len, placement.media.as_ref())
+            }).collect();
+            let rows = first;
+            let set = Rowset { tokens: sequences.iter().flat_map(|(_, tokens)| tokens.iter().copied()).collect(), parts, logit_rows: rows,
+                taps: if host.taps.is_some() { vec![Rows { first: 0, rows, to: 0 }] } else { Vec::new() } };
+            let index = self.pool.borrow();
+            let spans = sequences.iter().zip(&positions).map(|((placement, tokens), positions)| Ok(Span { slot: placement.slot,
+                pages: &placement.pages, index_pages: index.pages(placement.slot)?, start: placement.len, rows: tokens.len(), positions }))
+                .collect::<Result<Vec<_>>>()?;
+            let list = &self.engine.list;
+            let mut job = set.job(&Unit::single(0..rows, list.layers.len()), true)?;
+            job.warm_up = warm_up;
+            for pair in host.pairs() { pair.begin_checks(&[rows], warm_up)?; }
+            let frame = self.engine.begin_decode(&index, &spans, spec)?;
+            self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
+            host.pairs().try_for_each(|pair| pair.finish_checks())?;
+            self.pending.set(if spec { rows } else { 0 });
+            self.logits(rows)
+        })
+    }
+}
+
+impl<'a, M: Media, X: Snapshots<'a>> Backend<'a, M, X> {
+    /// Prefills `tokens` and hands over the logits of all of them, in parts, each with the number of its first row.
+    pub fn prefill_scored(&self, placement: &mut Placement, tokens: &[u32], pool: &RefPagePool,
+        mut each: impl FnMut(usize, DeviceLogits) -> Result<()>) -> Result<()> {
+        use scheduler::Backend as _;
+        for rows in prefill::scored_calls(tokens.len(), self.sizes.prefill.logit_rows) {
+            let first = rows.start;
+            each(first, self.prefill_device(placement, &tokens[rows.clone()], rows.len(), pool)?.context("no logits to score")?)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X> {
+    type Placement = Placement;
+    type Draft = DraftState;
+    type History = ();
+    type Coordinates = Option<Rc<dyn RowPositions>>;
+    type Encoder = Encoder;
+    type Meta = ();
+    type Prefix = X::Family;
+
+    fn geometry(&self) -> scheduler::Geometry {
+        scheduler::Geometry { family: "ling33", vocab_size: self.engine.cfg.vocab, max_context: self.sizes.context, slots: self.sizes.slots,
+            prefill_rows: self.sizes.prefill.rows * self.sizes.prefill.waves, decode_rows: self.sizes.decode_rows }
+    }
+    fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {
+        let planned = self.memory.plan.facts.allocations.iter().filter(|allocation| allocation.id.starts_with("selector.")).cloned().collect::<Vec<_>>();
+        ready::selector_ready(selector, &self.memory.devices, &planned)
+    }
+    fn message_starts(&self) -> &[&str] { &MESSAGE_STARTS }
+    fn library(&self) -> &'a NativeLibrary { self.engine.lead().stream.device.library }
+    fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+
+    fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        let (family, cache, marks) = self.snapshots.open(&self.engine, self.pool.clone(), &self.sizes, args, lanes)?;
+        self.marks.replace(marks);
+        Ok((family, cache))
+    }
+
+    fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+        self.media.prepare(job, tokens, self.sizes.context)
+    }
+    fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia, cache: &mut EmbeddingCache, snapshot: &Path) -> Result<()> {
+        self.media.probe_features(prompt, media, cache, snapshot)
+    }
+    fn coordinates(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<Option<Rc<dyn RowPositions>>> {
+        ensure!(media.prompt_len() == tokens.len(), "images for {} tokens in a prompt of {}", media.prompt_len(), tokens.len());
+        self.media.positions(tokens, job, media)
+    }
+    fn placement(&self, pages: Vec<u32>, slot: i32) -> Placement {
+        let slot = slot as usize;
+        // All work that reads the last request's index pages is queued before anything of this one.
+        self.pool.borrow_mut().release(slot).expect("a slot of the scheduler");
+        Placement { slot, pages, ..Default::default() }
+    }
+    fn bind_request(&self, placement: &mut Placement, positions: Option<Rc<dyn RowPositions>>, media: RequestMedia, tokens: &[u32],
+        resume: usize) -> Result<()> {
+        ensure!(resume <= tokens.len() && placement.len == resume && self.pool.borrow().len(placement.slot)? == resume,
+            "a Ling-3.3 request goes on at {resume}, and its slot at {}", placement.len);
+        (placement.positions, placement.media) = (positions, Some(media));
+        Ok(())
+    }
+    fn history(&self, _: &Placement) {}
+    fn require_live(&self) -> Result<()> { self.check_live() }
+
+    fn prefill_device(&self, placement: &mut Placement, tokens: &[u32], logit_rows: usize, pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
+        // Refused here, because an error inside a step stops the engine. Scoring comes in parts that fit.
+        ensure!(logit_rows <= 1 || logit_rows == tokens.len() && logit_rows <= self.sizes.prefill.logit_rows,
+            "Ling-3.3 gives the logits of the last row or of a whole call of up to {} rows, not of {logit_rows} from {}",
+            self.sizes.prefill.logit_rows, tokens.len());
+        if tokens.is_empty() { return Ok(None); }
+        self.prefill(&mut [(placement, tokens)], logit_rows, Vec::new(), pool)?;
+        (logit_rows > 0).then(|| self.logits(logit_rows)).transpose()
+    }
+    fn coordinator_packed_cap(&self) -> Result<Option<usize>> { Ok(self.packing.unattested_route_cap()) }
+    fn packed_limits(&self) -> Option<Limits> {
+        let rows = self.sizes.prefill.rows;
+        Some(Limits { rows, chunk_rows: rows, max_context: self.sizes.context, taps: None })
+    }
+    /// A unit has room for the page tables of [`Sizes::slots`] full sequences, and no more sequences than that exist.
+    fn prefill_packed(&self, sequences: &mut [PrefillSeq<'_, Placement, DraftState>], pool: &RefPagePool,
+        on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> {
+        let limits = self.checked_packed_limits()?.context("Ling-3.3 packs no prompts")?;
+        ensure!(sequences.iter().all(|seq| seq.start == seq.placement.len), "a packed Ling-3.3 prompt does not start at its end");
+        prefill_packing::plan(&sequences.iter().map(|seq| (seq.start, seq.tokens.len())).collect::<Vec<_>>(), &limits)?;
+        let members = sequences.len();
+        self.prefill(&mut sequences.iter_mut().map(|seq| (&mut *seq.placement, seq.tokens)).collect::<Vec<_>>(), 1, Vec::new(), pool)?;
+        let logits = self.logits(members)?;
+        prefill_packing::finish_members(members,
+            |n| Ok(DeviceLogits { ptr: logits.ptr.wrapping_byte_add(n * logits.stride * 4), rows: 1, ..logits }), on_logits)
+    }
+
+    fn verify_device(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool, pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
+        ensure!(!speculative || self.drafts(), "Ling-3.3 has no drafter");
+        // Without a drafter a row is final as soon as it has run; the scheduler accepts every one of them.
+        self.step(sequences, pool, speculative, false).map(Some)
+    }
+    fn score_device(&self, sequences: &mut [(&mut Placement, &[u32])], pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
+        let logits = self.step(sequences, pool, false, false)?;
+        for (placement, tokens) in sequences {
+            placement.len += tokens.len();
+            self.pool.borrow_mut().commit(placement.slot, placement.len)?;
+        }
+        Ok(Some(logits))
+    }
+    fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { self.engine.bucket(rows) }
+    fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
+        let contexts = contexts.to_vec();
+        crate::shared::speculation_trace::Deferred::new(move ||
+            serde_json::json!({"kind": "ling33_csa512x4", "rows": rows, "contexts": contexts}))
+    }
+
+    fn prefill_draft(&self, _: &Placement, _: usize, _: &[u32], _: Option<u32>, _: &mut DraftState) -> Result<()> {
+        bail!("Ling-3.3 has no drafter")
+    }
+    fn draft(&self, _: &mut [DraftSeq<'_, Placement, DraftState>], _: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+        bail!("Ling-3.3 has no drafter")
+    }
+
+    fn accept(&self, verified: &mut [Verified<'_, Placement, DraftState, ()>], speculative: bool) -> Result<()> {
+        let rows = self.pending.take();
+        ensure!(speculative == (rows > 0), "Ling-3.3 accepts rows of another kind of step than it ran");
+        let mut kept = Vec::new();
+        for seq in verified.iter() {
+            let keep = seq.kept.map(|(rows, _)| rows);
+            ensure!(keep.unwrap_or(0) <= seq.rows.len(), "{keep:?} rows kept of {}", seq.rows.len());
+            // Rows that could not be rejected have changed the states already.
+            ensure!(speculative || seq.finished || keep == Some(seq.rows.len()), "Ling-3.3 cannot take back rows of slot {}", seq.placement.slot);
+            kept.push(Kept { slot: seq.placement.slot, first_row: seq.first_row, rows: seq.rows.len(), kept: keep });
+        }
+        if speculative { self.guarded(|_| self.engine.commit(&kept, rows))?; }
+        for seq in verified {
+            seq.placement.len = seq.start + seq.kept.map_or(0, |(rows, _)| rows);
+            self.pool.borrow_mut().commit(seq.placement.slot, seq.placement.len)?;
+        }
+        Ok(())
+    }
+    fn cancel(&self, placement: &Placement) -> Result<()> {
+        let mut pool = self.pool.borrow_mut();
+        if pool.len(placement.slot)? != placement.len { pool.commit(placement.slot, placement.len)?; }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "scheduler_tests.rs"]
+mod tests;
