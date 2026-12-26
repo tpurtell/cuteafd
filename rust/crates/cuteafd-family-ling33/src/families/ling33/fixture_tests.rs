@@ -147,12 +147,12 @@ pub(in crate::families::ling33) struct Launched {
     pub scalars: Vec<u64>,
 }
 
-pub(in crate::families::ling33) struct Rig<'a> {
+pub(in crate::families::ling33) struct Rig<'a, M = TextOnly> {
     fixture: &'a Fixture,
     library: &'a NativeLibrary,
     /// The registered programs, by the number a recorded launch has.
     registered: Vec<String>,
-    pub backend: Backend<'a, TextOnly, Keep>,
+    pub backend: Backend<'a, M, Keep>,
     /// The record pages, which the prefix cache hands out in a server.
     pub pages: RefPagePool,
     /// What a mount puts into the weight arena of each GPU.
@@ -168,6 +168,12 @@ pub(in crate::families::ling33) fn on_fixture(waves: usize, run: impl for<'a> Fn
 /// As [`on_fixture`]. On two GPUs the core is the 2 bpw package's: encoded, with the matrices that two GPUs share by their
 /// inputs in halves.
 pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
+    on_cards_with(setup, |cfg| TextOnly { vocab: cfg.vocab as u32, hidden: cfg.hidden }, run)
+}
+
+/// As [`on_cards`], with `media` on the side of the requests' images and positions.
+pub(in crate::families::ling33) fn on_cards_with<M: Media>(setup: Setup, media: impl FnOnce(&Ling33Config) -> M,
+    run: impl for<'a> FnOnce(Rig<'a, M>) -> Result<()>) -> Result<()> {
     let Setup { gpus, waves, plan: alter } = setup;
     // A matrix with fewer than 8 outputs on a GPU has no program. The loader's list of test programs takes every encoded
     // matrix with as many outputs as the vocabulary for the LM head, so no other matrix may have that many.
@@ -215,25 +221,41 @@ pub(in crate::families::ling33) fn on_cards(setup: Setup, run: impl for<'a> FnOn
     let plan = Plan { precision: DensePrecision { prefill: Policy::Exact, decode: Policy::Exact }, programs: &step_programs,
         kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: UNIT, logit_rows: DECODE, context: CONTEXT };
     let engine = Engine::new(&programs, cfg, parts, plan, &[])?;
-    let mut rig = Rig::new(&fixture, &library, &programs, &entries, engine, &dense[0], waves)?;
+    let media = media(&engine.cfg);
+    let mut rig = Rig::new(&fixture, &library, &programs, &entries, engine, &dense[0], waves, media)?;
     rig.mounted = planned.iter().map(|planned| mounted(&planned.card(&package))).collect::<Result<_>>()?;
     // The rig goes before what it borrows.
     let done = run(rig);
     done
 }
 
-impl<'a> Rig<'a> {
+impl<'a, M: Media> Rig<'a, M> {
+    #[allow(clippy::too_many_arguments)]
     fn new(fixture: &'a Fixture, library: &'a NativeLibrary, programs: &'a Programs<'a>, entries: &[Value], engine: Engine<'a>, dense: &DenseCard,
-        waves: usize) -> Result<Self> {
+        waves: usize, media: M) -> Result<Self> {
         let host = Host::on_fixture(programs, &engine, dense, DECODE)?;
         let engine_gpus = engine.gpus.len();
         let table = engine.index_table()?;
         let sizes = Sizes { slots: SLOTS, decode_rows: DECODE, context: CONTEXT, prefill: prefill::Limits { rows: UNIT, waves, logit_rows: DECODE },
             marks: MARKS, host_bytes: 0 };
-        let media = TextOnly { vocab: engine.cfg.vocab as u32, hidden: engine.cfg.hidden };
         let backend = Backend::new(engine, host, table, media, Keep, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
         let registered = entries.iter().map(|entry| entry["name"].as_str().map(str::to_owned).context("a program without a name")).collect::<Result<_>>()?;
         Ok(Self { fixture, library, registered, backend, pages: RefPagePool::new(PAGES / UNIT_PAGES, UNIT_ROWS), mounted: Vec::new() })
+    }
+
+    /// The same launch with `bytes` of main memory for snapshots in its plan.
+    pub fn with_host(mut self, bytes: u64) -> Self {
+        self.backend.sizes.host_bytes = bytes;
+        self
+    }
+
+    /// The same launch with the token selector in its plan, as the scheduler allocates it and checks it before it serves.
+    /// The host selects: the fixture's kernels choose no token.
+    pub fn with_selector(mut self) -> Result<Self> {
+        use planner::serving::{SelectorOwners, ServingOwners};
+        let owners = SelectorOwners { location: planner::Location::coordinator(0), capacity: DECODE, vocab: self.backend.engine.cfg.vocab, device_sampling: false };
+        self.backend.memory.plan.facts.allocations = owners.allocations("selector", ServingOwners::LIFETIME)?;
+        Ok(self)
     }
 
     pub fn cfg(&self) -> &Ling33Config { &self.backend.engine.cfg }

@@ -5,8 +5,10 @@
 //! has left on the cards, and has a verdict of its own that names the first difference: one request and several at once,
 //! prefill units in flight and one after the other, a prompt in one call and in two, packed prompts and each alone, steps of
 //! 1, 8 and `DECODE_ROWS` rows, rows that were proposed and kept or rejected, and a slot that another sequence has used. A
-//! launch with pushed weights is compared with a mounted one through `--report` and `--baseline`. The cases that continue
-//! from a snapshot are listed as waiting for the prefix cache (#1399). How good the model's answers are is not its business.
+//! launch with pushed weights is compared with a mounted one through `--report` and `--baseline`. A request that goes on
+//! from a snapshot is compared with the one that computed the rows itself: from the cards and from main memory, behind a
+//! prompt and behind an answer, alone and four at once. What a launch has no memory for is in the report as not run, and
+//! so is what the family refuses by design. How good the model's answers are is not its business.
 use super::{
     dump,
     engine::Engine,
@@ -20,18 +22,24 @@ use super::{
     startup::with_runtime,
 };
 use crate::shared::{
-    golden_identity::{hex, packed, proposals, reuse, run_tokens, shapes, Cases, Packed, Part, Proposer, Report, Route, Rows, RunArgs, Runner, Tier},
+    golden_identity::{hex, packed, proposals, restores, restores_after_decode, restores_at_once, reuse, run_tokens, shapes, Cases, Packed, Part,
+        Proposer, Report, Route, Rows, RunArgs, Runner, Tier},
     prefill_pipeline::prefill_units,
     prefix::{view, HostCopyEngine, PrefixArgs},
     qwen::scheduler::{Backend as _, PrefillSeq, Verified},
     token_io::DeviceLogits,
 };
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_engine::prefix::PrefixCache;
+use cuteafd_engine::prefix::{After, PrefixCache, PrefixFamily, RefPagePool, SnapshotKind};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader_ling33::families::ling33::{cache::{kda_ordinal, mla_bank, INDEX_POOLS_PER_PAGE, INDEX_RECORD_BYTES, PAGE_ROWS}, launch::Launch};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
+use cuteafd_ffi::ling33::{INDEX_KEY_BYTES, INDEX_PAGE_BLOCKS, INDEX_SCALE_BYTES};
+
+// The loader counts a block's key and its scale as one record of an index page. The programs write a page's keys first and
+// the scales behind them, and that is how a sequence's part of a page is read here.
+const _: () = assert!(INDEX_RECORD_BYTES == INDEX_KEY_BYTES + INDEX_SCALE_BYTES && INDEX_POOLS_PER_PAGE == INDEX_PAGE_BLOCKS);
 
 /// Rows at the end of every prefill whose logits are compared. Not a whole page.
 const SCORED: usize = 40;
@@ -42,9 +50,9 @@ const PACKED: usize = 300;
 /// The prompts of the second run end here: their decode rows cross row 256, the end of a record page, of an index page
 /// and of a unit of the cache.
 const BEFORE_INDEX_PAGE: usize = 250;
-/// The prefix lengths of the cases that wait for the prefix cache.
-const RESUME_AT: [usize; 3] = [100, 256, 1000];
-const PREFIX_CACHE: u32 = 1399;
+/// Where snapshots are taken and requests go on from them: inside a unit of the cache, at its end, one row behind it, which
+/// is inside a block of four, and behind three units.
+const RESUME_AT: [usize; 4] = [100, 256, 257, 1000];
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct GoldenArgs {
@@ -58,8 +66,8 @@ pub struct GoldenArgs {
 
 /// What the engine keeps of a sequence between steps, layer by layer, so that the first part that differs is where a
 /// difference began: of a KDA layer the recurrent state and the convolution tail of the slot on each GPU, and of an MLA
-/// layer the open block of the slot, the records of the committed rows and the index keys of their complete blocks on the
-/// GPU that has the layer. `read` copies a buffer of a GPU once the steps queued there have run.
+/// layer the open block of the slot, the records of the committed rows and the index keys of their complete blocks, with
+/// the keys' scales, on the GPU that has the layer. `read` copies a buffer of a GPU once the steps queued there have run.
 pub fn sequence_state(engine: &Engine<'_>, s: &Placement, mut read: impl FnMut(usize, Buffer, &mut [u8]) -> Result<()>) -> Result<Vec<Part>> {
     let (cfg, slot) = (&engine.cfg, s.slot);
     let (mut parts, mut bytes) = (Vec::new(), Vec::new());
@@ -97,9 +105,10 @@ pub fn sequence_state(engine: &Engine<'_>, s: &Placement, mut read: impl FnMut(u
                 part(format!("layer {layer} records, GPU {n}"), n, engine.buffer(n, 0, Buf::Records(bank))?, &records, 0)?;
                 // A key of a block that is not complete may be a rejected row's; the row that completes the block writes it.
                 let blocks = pools::blocks(s.len);
-                let keys = (0..pools::pages(s.len)).map(|at| {
-                    let start = s.pages[at] as usize * cache.index_page_bytes;
-                    start..start + INDEX_RECORD_BYTES * INDEX_POOLS_PER_PAGE.min(blocks - at * INDEX_POOLS_PER_PAGE)
+                let keys = (0..pools::pages(s.len)).flat_map(|at| {
+                    let (start, blocks) = (s.pages[at] as usize * cache.index_page_bytes, INDEX_PAGE_BLOCKS.min(blocks - at * INDEX_PAGE_BLOCKS));
+                    let scales = start + INDEX_PAGE_BLOCKS * INDEX_KEY_BYTES;
+                    [start..start + blocks * INDEX_KEY_BYTES, scales..scales + blocks * INDEX_SCALE_BYTES]
                 }).collect::<Vec<_>>();
                 part(format!("layer {layer} index keys, GPU {n}"), n, engine.buffer(n, 0, Buf::IndexKeys(bank))?, &keys, 0)?;
             }
@@ -168,12 +177,17 @@ impl Taps for NoDrafter {
 }
 
 type Served<'a> = Backend<'a, TextOnly, Keep>;
+type Cache<'a> = PrefixCache<HostCopyEngine<'a>, ()>;
 
-/// The served backend with the pages of a prefix cache that keeps nothing.
+/// The served backend with a prefix cache of its own.
 struct Mounted<'r, 'a> {
     backend: &'r Served<'a>,
-    family: Kept<'a>,
-    cache: PrefixCache<HostCopyEngine<'a>, ()>,
+    /// The launch's options of the prefix cache, with the memory of its plan.
+    prefix: PrefixArgs,
+    /// The cache first: its copies end before the family gives up what they read.
+    cache: Option<(Cache<'a>, Kept<'a>)>,
+    /// Where a restored request has to come from.
+    tier: Tier,
     /// Rows of a prefill call that is one unit.
     alone: usize,
 }
@@ -182,7 +196,41 @@ fn rows_of(backend: &Served<'_>, logits: DeviceLogits) -> Result<Rows> {
     Ok(logits.to_host(backend.library())?.chunks_exact(logits.vocab).map(<[f32]>::to_vec).collect())
 }
 
-impl Mounted<'_, '_> {
+impl<'r, 'a> Mounted<'r, 'a> {
+    /// With the cache that the launch serves.
+    fn new(backend: &'r Served<'a>, prefix: &PrefixArgs, alone: usize) -> Result<Self> {
+        let mut mounted = Self { backend, prefix: prefix.clone(), cache: None, tier: Tier::Device, alone };
+        mounted.mount(if backend.sizes().host_bytes > 0 { Tier::Host } else { Tier::Device })?;
+        Ok(mounted)
+    }
+
+    /// A new cache that keeps its snapshots on the cards alone, or in main memory too, as the launch serves them. With
+    /// the main memory, a mark leaves the cards as soon as its copy is there, so only without it is a request sure to go
+    /// on from the cards' copy.
+    fn mount(&mut self, tier: Tier) -> Result<()> {
+        // One cache at a time owns the units and the marks.
+        if let Some((mut cache, family)) = self.cache.take() { cache.clear(&family)?; }
+        let (family, cache) = match tier {
+            Tier::Device => self.backend.prefix_cache_on_cards(&self.prefix, 1)?,
+            Tier::Host => self.backend.prefix_cache(&self.prefix, 1)?,
+        };
+        (self.tier, self.cache) = (tier, Some((cache, family)));
+        Ok(())
+    }
+
+    fn cache(&mut self) -> Result<(&mut Cache<'a>, &Kept<'a>)> {
+        let (cache, family) = self.cache.as_mut().context("ling33-golden has no prefix cache")?;
+        Ok((cache, family))
+    }
+
+    fn pool(&self) -> Result<&RefPagePool> { Ok(self.cache.as_ref().context("ling33-golden has no prefix cache")?.0.pool()) }
+
+    fn keep(&mut self, kind: SnapshotKind, s: &Placement, tokens: &[u32], last: &[f32]) -> Result<()> {
+        let (cache, family) = self.cache()?;
+        ensure!(cache.capture(family, kind, tokens, s, After::from_logits(last, true))?, "no snapshot of {} rows was kept", tokens.len());
+        Ok(())
+    }
+
     /// Tells the backend what became of the rows of the last step, as the scheduler does: of each sequence the first
     /// `keep` rows stay.
     fn accept(&self, s: &mut [(&mut Placement, &[u32], usize)], proposed: bool) -> Result<()> {
@@ -202,7 +250,8 @@ impl Runner for Mounted<'_, '_> {
 
     fn open(&mut self, slot: usize, capacity: usize) -> Result<Placement> {
         let backend = self.backend;
-        Ok(self.cache.admit_cold(&self.family, capacity, capacity, |pages| backend.placement(pages, slot as i32))?.placement)
+        let (cache, family) = self.cache()?;
+        Ok(cache.admit_cold(family, capacity, capacity, |pages| backend.placement(pages, slot as i32))?.placement)
     }
 
     /// The last rows are calls of their own in every run, so that equal prompts end in equal units. The rows before them
@@ -212,15 +261,15 @@ impl Runner for Mounted<'_, '_> {
         ensure!(waves == 1 || waves == limits.waves, "{waves} units in flight are neither one nor the launch's");
         let (before, scored) = tokens.split_at(tokens.len().saturating_sub(SCORED.max(rows)));
         let call = if waves == 1 { self.alone } else { limits.rows * limits.waves };
-        for tokens in before.chunks(call) { backend.prefill_device(s, tokens, 0, self.cache.pool())?; }
+        for tokens in before.chunks(call) { backend.prefill_device(s, tokens, 0, self.pool()?)?; }
         let mut out = Rows::new();
-        backend.prefill_scored(s, scored, self.cache.pool(), |_, logits| { out.extend(rows_of(backend, logits)?); Ok(()) })?;
+        backend.prefill_scored(s, scored, self.pool()?, |_, logits| { out.extend(rows_of(backend, logits)?); Ok(()) })?;
         ensure!(rows <= out.len(), "{rows} rows of logits wanted, {} there", out.len());
         Ok(out.split_off(out.len() - rows))
     }
 
     fn step(&mut self, s: &mut [(&mut Placement, &[u32])], route: Route) -> Result<Rows> {
-        let (backend, pool) = (self.backend, self.cache.pool());
+        let (backend, pool) = (self.backend, self.pool()?);
         let logits = match route {
             Route::Eager => backend.score_device(s, pool)?,
             Route::Served => {
@@ -236,16 +285,39 @@ impl Runner for Mounted<'_, '_> {
     fn replayed(&self) -> u64 { 0 }
 
     fn state(&mut self, s: &Placement) -> Result<Vec<Part>> {
+        // A restore copies on streams of its own, which a read on the engine's does not wait for.
+        self.cache()?.1.drain().map_err(anyhow::Error::from_boxed)?;
         sequence_state(self.backend.engine(), s, |gpu, buffer, out| self.backend.read(gpu, buffer, out))
     }
 
-    fn retain_on(&mut self, _: Tier) -> Result<()> { bail!("Ling-3.3-flash keeps no snapshots yet (#{PREFIX_CACHE})") }
-    fn retain(&mut self, _: &Placement, _: &[u32], _: &[f32]) -> Result<()> { self.retain_on(Tier::Device) }
-    fn restore(&mut self, _: usize, _: &[u32], _: usize) -> Result<(Placement, usize, Option<Vec<f32>>)> {
-        bail!("Ling-3.3-flash restores no snapshots yet (#{PREFIX_CACHE})")
+    fn retain_on(&mut self, tier: Tier) -> Result<()> { self.mount(tier) }
+    fn retain(&mut self, s: &Placement, tokens: &[u32], last: &[f32]) -> Result<()> { self.keep(SnapshotKind::Prompt, s, tokens, last) }
+    fn retain_turn(&mut self, s: &Placement, tokens: &[u32], last: &[f32]) -> Result<()> { self.keep(SnapshotKind::Turn, s, tokens, last) }
+
+    fn restore(&mut self, slot: usize, tokens: &[u32], capacity: usize) -> Result<(Placement, usize, Option<Vec<f32>>)> {
+        let (tier, backend) = (self.tier, self.backend);
+        let (cache, family) = self.cache()?;
+        // The cards give up their snapshots, each once its copy in main memory is complete, so this one comes from there.
+        if tier == Tier::Host { cache.clear(family)?; }
+        let before = cache.stats().host_promotions;
+        let admitted = cache.admit(family, tokens, capacity, true, |units| backend.placement(units, slot as i32))?;
+        let source = admitted.source.with_context(|| {
+            let stats = cache.stats();
+            format!("no snapshot to go on from ({} copies to main memory skipped, {} dropped as the cards gave theirs up)", stats.host_store_skips,
+                stats.host_evict_uncached)
+        })?;
+        // A mark alone may come from main memory while its units are still on the cards: that is no snapshot brought back.
+        let brought_back = cache.stats().host_promotions - before;
+        ensure!(source.host == (tier == Tier::Host) && brought_back == u64::from(tier == Tier::Host),
+            "the check of the {} tier got a snapshot from elsewhere ({brought_back} brought back from main memory): {source:?}", tier.name());
+        ensure!(!source.partial && source.approximate_from.is_none(), "not a request that goes on where a snapshot ends: {source:?}");
+        Ok((admitted.placement, admitted.resume, admitted.after.and_then(|after| after.logits).map(|row| row.to_vec())))
     }
 
-    fn close(&mut self, s: Placement) -> Result<()> { Ok(self.cache.release(&self.family, &s.pages)?) }
+    fn close(&mut self, s: Placement) -> Result<()> {
+        let (cache, family) = self.cache()?;
+        Ok(cache.release(family, &s.pages)?)
+    }
 }
 
 impl Packed for Mounted<'_, '_> {
@@ -255,7 +327,7 @@ impl Packed for Mounted<'_, '_> {
         let mut members = s.iter_mut().zip(&mut drafts).map(|((placement, tokens), draft)| PrefillSeq { start: placement.len,
             placement: &mut **placement, tokens, next: None, draft, neural: false }).collect::<Vec<_>>();
         let mut out = Rows::new();
-        let outcomes = backend.prefill_packed(&mut members, self.cache.pool(), &mut |_, logits| {
+        let outcomes = backend.prefill_packed(&mut members, self.pool()?, &mut |_, logits| {
             out.extend(rows_of(backend, logits)?);
             Ok(Ok(()))
         })?;
@@ -270,7 +342,7 @@ impl Proposer for Mounted<'_, '_> {
         // The launch has no drafter, and only with one may a step's rows be rejected.
         backend.host().taps = Some(Box::new(NoDrafter));
         let mut rows = s.iter_mut().map(|(placement, rows, _)| (&mut **placement, *rows)).collect::<Vec<_>>();
-        let logits = backend.verify_device(&mut rows, true, self.cache.pool())?.context("a step of proposed rows without logits")?;
+        let logits = backend.verify_device(&mut rows, true, self.pool()?)?.context("a step of proposed rows without logits")?;
         let logits = rows_of(backend, logits)?;
         self.accept(s, true)?;
         backend.host().taps = None;
@@ -281,16 +353,76 @@ impl Proposer for Mounted<'_, '_> {
 /// Runs the cases on a launch that is ready. `runs[0]` is the long prompt.
 pub(super) fn check(backend: &Served<'_>, args: &PrefixArgs, runs: &[Cases], same_bits: bool, baseline: Option<&Report>, report: &mut Report) -> Result<()> {
     let sizes = backend.sizes();
-    let (family, cache) = backend.prefix_cache(args, 1)?;
-    let mut mounted = Mounted { backend, family, cache, alone: alone_rows(sizes.prefill.rows, sizes.prefill.waves)? };
+    let alone = alone_rows(sizes.prefill.rows, sizes.prefill.waves)?;
+    let mut mounted = Mounted::new(backend, args, alone)?;
     // First, while nothing has run in the last slot.
     reuse(&mut mounted, &runs[0], sizes.slots - 1, report)?;
     for cases in runs { shapes(&mut mounted, cases, report)?; }
     packed(&mut mounted, &runs[0], packed_rows(sizes.prefill.rows)?, same_bits, report)?;
     for cases in runs { proposals(&mut mounted, cases, report)?; }
     if let Some(baseline) = baseline { report.compare(baseline); }
-    for at in RESUME_AT {
-        for tier in ["device", "host"] { report.waiting(format!("restore at row {at} from the {tier} tier"), PREFIX_CACHE); }
+    restored(&mut mounted, &runs[0], &RESUME_AT, report)
+}
+
+/// The cases that go on from a snapshot, the first prompt of `long` at each of `lengths`, from every tier the launch has.
+/// What it does not run is in the report under its name.
+fn restored(mounted: &mut Mounted<'_, '_>, long: &Cases, lengths: &[usize], report: &mut Report) -> Result<()> {
+    let (sizes, entries, shortest) = (mounted.backend.sizes(), mounted.prefix.prefix_cache_entries, mounted.prefix.prefix_cache_min_tokens);
+    let mut tiers = Vec::new();
+    for tier in [Tier::Device, Tier::Host] {
+        let why = if entries == 0 || sizes.marks == 0 {
+            format!("the launch keeps no snapshots (--prefix-cache-entries {entries}, {} marks on a card)", sizes.marks)
+        } else if tier == Tier::Host && sizes.host_bytes == 0 {
+            "the launch has no main memory for snapshots (--host-cache-bytes 0)".to_owned()
+        } else {
+            tiers.push(tier);
+            continue;
+        };
+        report.skipped(long.name(format!("restores from the {} tier", tier.name())), why);
+    }
+    let mut cases = Cases { resume_at: lengths.to_vec(), tiers, ..long.clone() };
+    let (tokens, mut fit) = (long.prompts[0].len(), Vec::new());
+    for &at in lengths {
+        let reads = cases.restore_rows(at);
+        let why = if at < shortest {
+            format!("--prefix-cache-min-tokens {shortest} keeps no snapshot that short")
+        } else if reads > tokens {
+            format!("they read {reads} tokens of the long prompt, which has {tokens}; a larger --prompt-rows runs them")
+        } else {
+            fit.push(at);
+            continue;
+        };
+        report.skipped(long.name(format!("restores at row {at}")), why);
+    }
+    cases.resume_at = fit;
+    if cases.tiers.is_empty() || cases.resume_at.is_empty() { return Ok(()); }
+    let record = mounted.backend.engine().lead().cache.layout.kv_cache;
+    restores(mounted, &cases, record, report)?;
+    restores_after_decode(mounted, &cases, record, report)?;
+    restores_at_once(mounted, &cases, report)?;
+    inside_a_snapshot(mounted, &cases, report)
+}
+
+/// A request that shares only the first half of a snapshot's rows. Ling-3.3-flash has its recurrent states where a snapshot
+/// ends and nowhere before, so the request starts cold. That is its design, and no restore that passed: the report says so.
+fn inside_a_snapshot(mounted: &mut Mounted<'_, '_>, cases: &Cases, report: &mut Report) -> Result<()> {
+    let (Some(&at), Some(&tier)) = (cases.resume_at.iter().max(), cases.tiers.first()) else { return Ok(()) };
+    let (kept, shared) = (&cases.prompts[0][..at], at / 2);
+    let leaving = [&kept[..shared], &cases.prompts[1][shared..at]].concat();
+    ensure!(leaving[shared] != kept[shared], "the first two prompts have the same token at row {shared}");
+    mounted.mount(tier)?;
+    let mut source = mounted.open(0, at)?;
+    let last = mounted.prefill(&mut source, kept, cases.waves, 1)?;
+    mounted.retain(&source, kept, &last[0])?;
+    mounted.close(source)?;
+    let backend = mounted.backend;
+    let (cache, family) = mounted.cache()?;
+    let admitted = cache.admit(family, &leaving, at, true, |units| backend.placement(units, 1))?;
+    cache.release(family, &admitted.placement.pages)?;
+    let name = cases.name(format!("a request that leaves a snapshot of {at} rows at row {shared} goes on from it"));
+    match admitted.resume {
+        0 => report.skipped(name, "by design: Ling-3.3-flash has its recurrent states only where a snapshot ends, so the request starts cold"),
+        row => report.push(name, true, vec![format!("the request went on at row {row}, where no snapshot has its states")]),
     }
     Ok(())
 }
@@ -319,8 +451,8 @@ fn run(mut args: GoldenArgs) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{
-        families::ling33::{prefill::Limits, scheduler::fixture::{on_fixture, SLOTS}},
-        shared::golden_identity::some_tokens,
+        families::ling33::{prefill::Limits, prefix::tests::{coded, fill, on_the_cards, served, write, HOST}, scheduler::fixture::{on_cards, on_fixture, Rig, Setup, MARKS, SLOTS}},
+        shared::{golden_identity::some_tokens, prefix::budget::HostBudget},
     };
     use clap::Parser;
 
@@ -437,6 +569,7 @@ mod tests {
             let (engine, library) = (rig.backend.engine(), rig.backend.library());
             let state = |s: &Placement| sequence_state(engine, s, |gpu, buffer, out| rig.backend.read(gpu, buffer, out));
             // 70 rows: a record page and six rows of the next one, and 17 complete blocks, all in unit 5.
+            const SCALES: usize = INDEX_PAGE_BLOCKS * INDEX_KEY_BYTES;
             let sequence = Placement { slot: 1, pages: vec![5, 2, 9], len: 70, ..Default::default() };
             let layer = engine.cfg.mla_layers()[1];
             let layout = &engine.gpus[0].cache.layout;
@@ -447,8 +580,11 @@ mod tests {
                 (Buf::Records(1), "records", 21 * page, true), (Buf::Records(1), "records", 21 * page + 6 * row - 1, true),
                 (Buf::Records(1), "records", 21 * page + 6 * row, false), (Buf::Records(1), "records", 22 * page, false),
                 (Buf::Records(1), "records", 8 * page, false), (Buf::Records(1), "records", 0, false),
-                (Buf::IndexKeys(1), "index keys", 5 * keys, true), (Buf::IndexKeys(1), "index keys", 5 * keys + 17 * INDEX_RECORD_BYTES - 1, true),
-                (Buf::IndexKeys(1), "index keys", 5 * keys + 17 * INDEX_RECORD_BYTES, false), (Buf::IndexKeys(1), "index keys", 2 * keys, false)] {
+                (Buf::IndexKeys(1), "index keys", 5 * keys, true), (Buf::IndexKeys(1), "index keys", 5 * keys + 17 * INDEX_KEY_BYTES - 1, true),
+                // The key of the open block, the scales of the 17 complete ones behind all 64 keys, and the open block's scale.
+                (Buf::IndexKeys(1), "index keys", 5 * keys + 17 * INDEX_KEY_BYTES, false), (Buf::IndexKeys(1), "index keys", 5 * keys + SCALES, true),
+                (Buf::IndexKeys(1), "index keys", 5 * keys + SCALES + 17 * INDEX_SCALE_BYTES - 1, true),
+                (Buf::IndexKeys(1), "index keys", 5 * keys + SCALES + 17 * INDEX_SCALE_BYTES, false), (Buf::IndexKeys(1), "index keys", 2 * keys, false)] {
                 let byte = view(engine.buffer(0, 0, buf)?, at, 1)?;
                 let mut old = [0];
                 rig.backend.read(0, byte, &mut old)?;
@@ -490,11 +626,152 @@ mod tests {
                 "sequence 2 in a batch of 4: rows after a partial keep equal never having proposed the rejected ones"] {
                 assert!(names.contains(&name), "{name} missing from {names:?}");
             }
-            let waiting = report.checks.iter().filter(|check| check.waits_for == Some(PREFIX_CACHE)).map(|check| check.name.as_str()).collect::<Vec<_>>();
-            assert_eq!(waiting.len(), 6);
-            assert!(waiting.contains(&"restore at row 256 from the host tier"), "{waiting:?}");
+            // This launch keeps its snapshots on the cards alone, and its prompts are too short for a restore at row 1,000:
+            // the restores it runs are there, and the ones it does not run are named with the reason.
+            for name in ["restore at row 100 from the device tier", "restore at row 256, the end of 16 decoded rows, from the device tier",
+                "4 restores at once at row 256 from the device tier: request 3 equals it restored alone"] {
+                assert!(names.contains(&name), "{name} missing from {names:?}");
+            }
+            let skipped = report.checks.iter().filter(|check| check.skipped).map(|check| (check.name.as_str(), check.detail.as_str())).collect::<Vec<_>>();
+            assert_eq!(skipped, [("restores from the host tier", "not run: the launch has no main memory for snapshots (--host-cache-bytes 0)"),
+                ("restores at row 1000", "not run: they read 1120 tokens of the long prompt, which has 700; a larger --prompt-rows runs them"),
+                ("a request that leaves a snapshot of 257 rows at row 128 goes on from it",
+                    "not run: by design: Ling-3.3-flash has its recurrent states only where a snapshot ends, so the request starts cold")]);
+            assert!(report.checks.iter().all(|check| check.waits_for.is_none() && (check.skipped || !check.name.contains("host tier"))));
             // The drafter's stand-in is gone again, and every page is back.
             assert!(rig.backend.host().taps.is_none());
+            Ok(())
+        })
+    }
+
+    /// Four prompts of `tokens` tokens, each with a text of its own.
+    fn prompts(tokens: usize) -> Vec<Vec<u32>> {
+        let text = (0..tokens as u32 + 21).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
+        (0..BATCH).map(|n| text[n * 7..n * 7 + tokens].to_vec()).collect()
+    }
+
+    fn long(rig: &Rig<'_>, tokens: usize) -> Cases {
+        let sizes = rig.backend.sizes();
+        Cases { title: String::new(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true, prompts: prompts(tokens), prefill: 600, decode: 64,
+            waves: sizes.prefill.waves, decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: Vec::new() }
+    }
+
+    /// Bytes in all that a snapshot keeps, since the kernels of the fixture write none. Every slot's states get bytes of
+    /// their own, so a slot that no mark was copied into is seen. Every unit gets the same bytes: rows that two requests
+    /// compute for the same tokens are then equal in whatever units they lie, as they are on a card.
+    fn fill_as_computed(rig: &Rig<'_>) -> Result<()> {
+        fill(rig)?;
+        for (gpu, card) in rig.backend.engine().gpus.iter().enumerate() {
+            let layout = &card.cache.layout;
+            for (which, buffer, unit) in [(3, card.cache.records(), pools::UNIT_PAGES * layout.page_bytes), (4, card.cache.keys(), layout.index_page_bytes)] {
+                let (mut data, pattern) = (coded(gpu, which, buffer.bytes), coded(gpu, which, unit));
+                for bank in 0..layout.banks {
+                    let units = if which == 3 { layout.bank(bank) } else { layout.index_bank(bank) };
+                    for (at, byte) in data[units].iter_mut().enumerate() { *byte = pattern[at % unit]; }
+                }
+                write(rig, gpu, buffer, &data)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The restores of a launch with main memory for snapshots, on one GPU and on two: from the cards and from main memory,
+    /// behind a prompt and behind an answer, alone and four at once, at every length. Only the requests that leave a
+    /// snapshot inside it are not run, and say that this is the family's design.
+    #[test]
+    fn requests_go_on_from_snapshots_on_the_cards_and_in_main_memory() -> Result<()> {
+        for gpus in [1, 2] {
+            on_cards(Setup { gpus, waves: 2, plan: |_, planned| planned }, |rig| {
+                let rig = rig.with_host(HOST);
+                let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
+                let mut mounted = Mounted::new(&rig.backend, &args, UNIT_ROWS)?;
+                fill_as_computed(&rig)?;
+                let (mut report, (fixture, library)) = (Report::new("ling33-golden"), rig.fixture());
+                for at in RESUME_AT {
+                    restored(&mut mounted, &long(&rig, 1300), &[at], &mut report)?;
+                    // The stand-in lists what two GPUs send each other, and all the lengths together would fill the list.
+                    mounted.cache()?.1.drain().map_err(anyhow::Error::from_boxed)?;
+                    rig.backend.engine().drain()?;
+                    fixture.forget_peer_operations(library)?;
+                }
+                assert!(report.failed().is_empty(), "{gpus} GPUs: {:?}", report.failed());
+                // Three checks behind a prompt, three behind an answer and four requests at once, at four lengths on two tiers.
+                let (run, skipped): (Vec<_>, Vec<_>) = report.checks.iter().partition(|check| !check.skipped);
+                assert!(run.len() == (3 + 3 + 4) * 4 * 2 && run.iter().all(|check| check.pass && check.gated), "{gpus} GPUs: {} checks", run.len());
+                for tier in ["device", "host"] {
+                    for name in [format!("restore at row 1000 from the {tier} tier"), format!("restore at row 257 from the {tier} tier, again after both continued"),
+                        format!("restore at row 100, the end of 16 decoded rows, from the {tier} tier, then 100 prefilled and 16 decoded rows"),
+                        format!("4 restores at once at row 1000 from the {tier} tier: request 0 equals it restored alone")] {
+                        assert!(run.iter().any(|check| check.name == name), "{name} missing");
+                    }
+                }
+                assert_eq!(skipped.iter().map(|check| (check.name.clone(), check.pass, check.gated)).collect::<Vec<_>>(),
+                    RESUME_AT.map(|at| (format!("a request that leaves a snapshot of {at} rows at row {} goes on from it", at / 2), false, false)));
+                assert!(skipped.iter().all(|check| check.detail.starts_with("not run: by design")), "{}", skipped[0].detail);
+                // Nothing is left of the cases: every unit and every mark on the cards is free again.
+                let (cache, family) = mounted.cache()?;
+                cache.clear(family)?;
+                assert_eq!((cache.pool().free(), cache.arena().free()), (cache.pool().capacity(), MARKS));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// What a launch has no memory for is not run and is in the report under its name: no snapshots at all, none in main
+    /// memory, snapshots only from a length on, and prompts too short for a restore.
+    #[test]
+    fn restores_that_a_launch_does_not_run_are_named_with_the_reason() -> Result<()> {
+        on_fixture(2, |rig| {
+            let skipped = |args: PrefixArgs, tokens: usize| -> Result<(Vec<(String, String)>, usize)> {
+                let (mut mounted, mut report) = (Mounted::new(&rig.backend, &args, UNIT_ROWS)?, Report::new("ling33-golden"));
+                restored(&mut mounted, &long(&rig, tokens), &RESUME_AT, &mut report)?;
+                assert!(report.failed().is_empty(), "{:?}", report.failed());
+                let run = report.checks.iter().filter(|check| !check.skipped).count();
+                Ok((report.checks.into_iter().filter(|check| check.skipped).map(|check| (check.name, check.detail)).collect(), run))
+            };
+            let none = "not run: the launch keeps no snapshots (--prefix-cache-entries 0, 3 marks on a card)".to_owned();
+            assert_eq!(skipped(on_the_cards(0), 1300)?, (vec![("restores from the device tier".to_owned(), none.clone()), ("restores from the host tier".to_owned(), none)], 0));
+            let (names, run) = skipped(PrefixArgs { prefix_cache_min_tokens: 200, ..on_the_cards(8) }, 500)?;
+            assert_eq!(names, [("restores from the host tier", "not run: the launch has no main memory for snapshots (--host-cache-bytes 0)"),
+                ("restores at row 100", "not run: --prefix-cache-min-tokens 200 keeps no snapshot that short"),
+                ("restores at row 1000", "not run: they read 1120 tokens of the long prompt, which has 500; a larger --prompt-rows runs them"),
+                ("a request that leaves a snapshot of 257 rows at row 128 goes on from it",
+                    "not run: by design: Ling-3.3-flash has its recurrent states only where a snapshot ends, so the request starts cold")]
+                .map(|(name, why)| (name.to_owned(), why.to_owned())));
+            assert_eq!(run, (3 + 3 + 4) * 2);
+            // Nothing fits: no case is run, and nothing is mounted for one.
+            let (names, run) = skipped(on_the_cards(8), 150)?;
+            assert_eq!((names.len(), run), (5, 0), "{names:?}");
+            Ok(())
+        })
+    }
+
+    /// A request goes on from the tier that is checked or stops the run: cards that gave their snapshot up have no copy in
+    /// main memory to bring back unless the cache keeps one there.
+    #[test]
+    fn a_request_goes_on_from_the_tier_that_is_checked_or_not_at_all() -> Result<()> {
+        on_fixture(1, |rig| {
+            let rig = rig.with_host(HOST);
+            let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
+            let mut mounted = Mounted::new(&rig.backend, &args, UNIT_ROWS)?;
+            let tokens = &prompts(400)[0];
+            for (kept_on, asked) in [(Tier::Device, Tier::Host), (Tier::Device, Tier::Device), (Tier::Host, Tier::Host)] {
+                mounted.retain_on(kept_on)?;
+                let mut source = mounted.open(0, 400)?;
+                let last = mounted.prefill(&mut source, &tokens[..300], 1, 1)?;
+                mounted.retain(&source, &tokens[..300], &last[0])?;
+                mounted.close(source)?;
+                mounted.tier = asked;
+                match mounted.restore(1, tokens, 400) {
+                    Ok((restored, rows, _)) => {
+                        assert_eq!((kept_on, rows), (asked, 300));
+                        mounted.close(restored)?;
+                    }
+                    // Cards alone have no copy in main memory to come back from.
+                    Err(error) => assert!(kept_on != asked && format!("{error:#}").contains("no snapshot to go on from"), "{error:#}"),
+                }
+            }
             Ok(())
         })
     }

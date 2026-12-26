@@ -179,7 +179,7 @@ fn installed_ling_reference_scores_its_own_rows_as_perfect() -> Result<()> {
 
 #[test]
 fn the_run_fails_on_gated_checks_and_verdicts_only() {
-    let check = |gated, pass| identity::Check { name: "cut at row 903".into(), pass, gated, detail: String::new(), waits_for: None };
+    let check = |gated, pass| identity::Check { name: "cut at row 903".into(), pass, gated, detail: String::new(), waits_for: None, skipped: false };
     let report = |checks| { let mut report = Report::new("ling3-golden"); report.checks = checks; report };
     let verdict = |pass: bool| serde_json::json!({"run": {"path_shape": "decode-shaped"}, "verdict": {"pass": pass, "reasons": ["KL"]}});
     assert!(outcome(&report(vec![check(true, true), check(false, false)]), &[verdict(true)]).is_ok());

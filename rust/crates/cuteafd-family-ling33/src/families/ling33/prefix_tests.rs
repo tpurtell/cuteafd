@@ -73,12 +73,12 @@ fn units_and_marks_are_what_the_plan_charges_and_none_overlap() -> Result<()> {
 }
 
 /// Bytes that tell which GPU, which buffer and which place they come from.
-fn coded(gpu: usize, which: usize, bytes: usize) -> Vec<u8> {
+pub(in crate::families::ling33) fn coded(gpu: usize, which: usize, bytes: usize) -> Vec<u8> {
     let salt = (3 * gpu + which) as u64 * 0x1234_5678_9ABC_DEF1;
     (1..=bytes as u64).map(|at| (at.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(salt) >> 56) as u8).collect()
 }
 
-fn write(rig: &Rig<'_>, gpu: usize, buffer: Buffer, data: &[u8]) -> Result<()> {
+pub(in crate::families::ling33) fn write(rig: &Rig<'_>, gpu: usize, buffer: Buffer, data: &[u8]) -> Result<()> {
     let stream = &rig.backend.engine().gpus[gpu].stream;
     // SAFETY: a live buffer of this GPU; the fixture has copied `data` when the call returns.
     stream.device.run(|| unsafe { stream.device.library.copy_h2d_async(buffer, data, stream.raw) })
@@ -246,7 +246,7 @@ fn buffers(card: &Gpu<'_>) -> Vec<Buffer> {
 }
 
 /// Gives all of [`buffers`] bytes of their own, as kernels that compute would have, and returns them by GPU.
-fn fill(rig: &Rig<'_>) -> Result<Vec<Vec<Vec<u8>>>> {
+pub(in crate::families::ling33) fn fill(rig: &Rig<'_>) -> Result<Vec<Vec<Vec<u8>>>> {
     rig.backend.engine().drain()?;
     rig.backend.engine().gpus.iter().enumerate().map(|(gpu, card)| buffers(card).into_iter().enumerate().map(|(which, buffer)| {
         let data = coded(gpu, which, buffer.bytes);
@@ -271,7 +271,7 @@ fn unit_places(layout: &CacheLayout, unit: u32, rows: usize) -> Vec<(usize, usiz
 }
 
 /// Main memory for copies of snapshots in the tests that keep some.
-const HOST: u64 = 1 << 30;
+pub(in crate::families::ling33) const HOST: u64 = 1 << 30;
 
 /// Slot `to` has all that slot `from` had in `first`: recurrent states, convolution tails and open blocks on every GPU.
 fn assert_slot(rig: &Rig<'_>, first: &[Vec<Vec<u8>>], found: &[Vec<Vec<u8>>], from: usize, to: usize) {

@@ -38,6 +38,10 @@ enum Fault {
     Reject,
     /// A rejected row reaches the sequence after it in the step.
     Neighbour,
+    /// The snapshot at the end of an answer misses what its last decode step left.
+    Turn,
+    /// A restore beside another restored sequence takes something of that one.
+    Crowd,
 }
 
 /// Cache state: a fold of every committed token, and the records themselves.
@@ -58,11 +62,15 @@ struct Host {
     limit: usize,
     /// Slots that a sequence has run in.
     used: std::collections::BTreeSet<usize>,
+    /// Restored sequences that are open.
+    restored: usize,
+    /// Snapshots kept at the end of an answer.
+    turns: usize,
 }
 
 impl Host {
     fn new(fault: Fault) -> Self { Self { fault, open: 0, tier: None, touched: BTreeMap::new(), replayed: 0, retained: BTreeMap::new(),
-        limit: 64, used: Default::default() } }
+        limit: 64, used: Default::default(), restored: 0, turns: 0 } }
 
     fn fold(model: &mut Model, token: u32) -> Vec<f32> {
         model.fold = model.fold.wrapping_mul(0x100_0000_01b3) ^ u64::from(token);
@@ -131,6 +139,12 @@ impl Runner for Host {
         self.retained.insert(tokens.to_vec(), (s.model.clone(), last.to_vec()));
         Ok(())
     }
+    fn retain_turn(&mut self, s: &Sequence, tokens: &[u32], last: &[f32]) -> Result<()> {
+        self.turns += 1;
+        self.retain(s, tokens, last)?;
+        if self.fault == Fault::Turn { self.retained.get_mut(tokens).context("the turn just kept")?.0.fold ^= 1; }
+        Ok(())
+    }
     fn restore(&mut self, _: usize, tokens: &[u32], capacity: usize) -> Result<(Sequence, usize, Option<Vec<f32>>)> {
         let hit = self.retained.iter().filter(|(prefix, _)| tokens.starts_with(prefix)).max_by_key(|(prefix, _)| prefix.len());
         let (_, (model, last)) = hit.context("no retained prefix")?;
@@ -142,12 +156,15 @@ impl Runner for Host {
         }
         if self.fault == Fault::LastRow { last[0] += 1.0; }
         if self.fault == Fault::Frontier { rows -= 1; }
+        if self.fault == Fault::Crowd && self.restored > 0 { model.fold ^= 1; }
         self.open += 1;
+        self.restored += 1;
         let last = (tokens.len() == model.records.len()).then_some(last);
         Ok((Sequence { model, capacity, restored: true }, rows, last))
     }
-    fn close(&mut self, _: Sequence) -> Result<()> {
+    fn close(&mut self, s: Sequence) -> Result<()> {
         self.open -= 1;
+        self.restored -= usize::from(s.restored);
         Ok(())
     }
 }
@@ -481,6 +498,7 @@ fn a_partial_keep_keeps_none_some_and_all() -> Result<()> {
         fn state(&mut self, s: &Sequence) -> Result<Vec<Part>> { self.0.state(s) }
         fn retain_on(&mut self, tier: Tier) -> Result<()> { self.0.retain_on(tier) }
         fn retain(&mut self, s: &Sequence, tokens: &[u32], last: &[f32]) -> Result<()> { self.0.retain(s, tokens, last) }
+        fn retain_turn(&mut self, s: &Sequence, tokens: &[u32], last: &[f32]) -> Result<()> { self.0.retain_turn(s, tokens, last) }
         fn restore(&mut self, slot: usize, tokens: &[u32], capacity: usize) -> Result<(Sequence, usize, Option<Vec<f32>>)> { self.0.restore(slot, tokens, capacity) }
         fn close(&mut self, s: Sequence) -> Result<()> { self.0.close(s) }
     }
@@ -494,5 +512,73 @@ fn a_partial_keep_keeps_none_some_and_all() -> Result<()> {
     proposals(&mut runner, &Cases { graphs: false, ..cases() }, &mut report)?;
     assert!(report.failed().is_empty());
     for shape in [(8, 0), (8, 3), (8, 8), (8, 7)] { assert!(runner.1.contains(&shape), "{shape:?} of {:?}", runner.1); }
+    Ok(())
+}
+
+/// The restores beyond a prompt's snapshot: at the end of an answer, and several at once.
+fn more_restores(fault: Fault) -> Result<(Report, Host)> {
+    let (mut host, mut report) = (Host::new(fault), Report::new("test"));
+    restores_after_decode(&mut host, &cases(), cuteafd_core::MlaKvLayout::Fp8, &mut report)?;
+    restores_at_once(&mut host, &cases(), &mut report)?;
+    Ok((report, host))
+}
+
+#[test]
+fn an_exact_engine_passes_the_restores_of_answers_and_of_several_at_once() -> Result<()> {
+    let (report, host) = more_restores(Fault::None)?;
+    assert_eq!((host.open, host.restored), (0, 0));
+    assert!(report.checks.iter().all(|check| check.pass && check.gated), "{:?}", report.failed());
+    // Two prefixes on two tiers: three checks behind an answer, each kept as a turn, and four requests at once.
+    assert_eq!((report.checks.len(), host.turns), ((3 + 4) * 2 * 2, 2 * 2));
+    let names = report.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>();
+    for name in ["restore at row 1000, the end of 16 decoded rows, from the device tier",
+        "restore at row 1024, the end of 16 decoded rows, from the host tier, then 100 prefilled and 16 decoded rows",
+        "4 restores at once at row 1024 from the host tier: request 3 equals it restored alone"] {
+        assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+    // A snapshot of a prompt is no turn.
+    let (mut host, mut report) = (Host::new(Fault::None), Report::new("test"));
+    restores(&mut host, &cases(), cuteafd_core::MlaKvLayout::Fp8, &mut report)?;
+    assert_eq!(host.turns, 0);
+    // The decoded rows need a prompt before them.
+    let short = Cases { resume_at: vec![16], ..cases() };
+    assert!(restores_after_decode(&mut host, &short, cuteafd_core::MlaKvLayout::Fp8, &mut report).is_err());
+    Ok(())
+}
+
+#[test]
+fn each_fault_of_answers_and_of_restores_at_once_fails_its_own_checks() -> Result<()> {
+    let (report, _) = more_restores(Fault::Turn)?;
+    let failed = report.failed();
+    // The restored copy has other bytes than the answer, at once and after both went on, and so has the next one.
+    assert_eq!(failed.len(), 3 * 2 * 2, "{failed:?}");
+    assert!(failed.iter().all(|name| name.contains("the end of 16 decoded rows")), "{failed:?}");
+    let (report, _) = more_restores(Fault::Crowd)?;
+    let expected = [Tier::Device, Tier::Host].into_iter().flat_map(|tier| [1000, 1024].into_iter().flat_map(move |at| (1..4).map(move |i|
+        format!("4 restores at once at row {at} from the {} tier: request {i} equals it restored alone", tier.name())))).collect::<Vec<_>>();
+    assert_eq!(report.failed(), expected);
+    // Neither fault is one of a prompt's snapshot restored alone.
+    for fault in [Fault::Turn, Fault::Crowd] { assert!(run(fault)?.0.failed().is_empty(), "{fault:?}"); }
+    Ok(())
+}
+
+/// A case that the launch does not run is in the report under its name with the reason, and neither passes nor fails the run.
+#[test]
+fn a_case_that_a_launch_does_not_run_is_listed_and_fails_nothing() -> Result<()> {
+    let mut report = Report::new("test");
+    report.push("a case that ran", true, Vec::new());
+    report.skipped("restores from the host tier", "the launch has no main memory for snapshots");
+    report.waiting("a case of a later ticket", 7);
+    assert!(report.failed().is_empty());
+    report.verdict()?;
+    assert_eq!(report.summary(), "test PASS: 1 checks; 1 not run, waiting for their tickets; 1 not run in this launch");
+    let skipped = &report.checks[1];
+    assert_eq!((skipped.pass, skipped.gated, skipped.skipped, skipped.waits_for), (false, false, true, None));
+    assert_eq!(skipped.detail, "not run: the launch has no main memory for snapshots");
+    assert!(!report.checks[0].skipped && !report.checks[2].skipped);
+    // The file says which is which, and a report from before this field still reads.
+    let written = serde_json::to_value(&report)?;
+    assert_eq!((written["checks"][0].get("skipped"), &written["checks"][1]["skipped"]), (None, &serde_json::json!(true)));
+    assert_eq!(serde_json::from_value::<Report>(written)?.checks, report.checks);
     Ok(())
 }
