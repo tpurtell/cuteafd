@@ -7,7 +7,7 @@
 //! the GPU that owns its records, by turns ([`Schedule::owner`]); the other one skips its launches and gets the output.
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_ling33::families::ling33::{Ling33Attention, Ling33Config};
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 /// A weight matrix that a row plane is multiplied with, in whatever form the package stores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -247,6 +247,11 @@ impl Op {
     pub fn joins(&self) -> bool {
         matches!(self, Self::SendExperts { .. } | Self::LandExperts { .. } | Self::Embed | Self::Tap { .. } | Self::Head | Self::Share
             | Self::Join { .. } | Self::Hand { .. })
+    }
+
+    /// Takes the widths of the step's tables as scalars. They grow with the longest sequence, so no graph holds such a launch.
+    pub fn reads_widths(&self) -> bool {
+        matches!(self, Self::Program { scalars, .. } if scalars.iter().any(|value| matches!(value, Value::PageStride | Value::PoolWidth | Value::PoolStride)))
     }
 
     /// Only GPU 0 has the embedding, the last norm, the head and the drafter's states.
@@ -520,12 +525,18 @@ impl Schedule {
         out
     }
 
-    /// The runs of launches between two joins, in order: what a graph can hold.
-    pub fn sections(&self) -> Vec<Range<usize>> {
+    /// Whether launch `at` is a send of experts that are on the cards: nothing is sent, and nothing is launched for it.
+    pub fn sends_nothing(&self, at: usize, on_cards: &BTreeSet<usize>) -> bool {
+        matches!(self.ops[at], Op::SendExperts { layer } if on_cards.contains(&layer))
+    }
+
+    /// What a graph can hold, in order: the runs of launches between two joins, and between the launches that take the widths of
+    /// the tables. The experts of the layers `on_cards` are not sent anywhere, so their send ends no run.
+    pub fn sections(&self, on_cards: &BTreeSet<usize>) -> Vec<Range<usize>> {
         let mut out = Vec::new();
         let mut start = 0;
         for (at, op) in self.ops.iter().enumerate() {
-            if !op.joins() { continue; }
+            if !(op.joins() && !self.sends_nothing(at, on_cards) || op.reads_widths()) { continue; }
             if start < at { out.push(start..at); }
             start = at + 1;
         }
