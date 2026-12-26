@@ -174,3 +174,16 @@ fn what_needs_no_card_is_refused_before_the_library_is_loaded() -> Result<()> {
     }
     Ok(())
 }
+
+/// A cache of no entries is no cache: no marks on the cards, no slots for them, and no main memory for copies.
+#[test]
+fn a_launch_without_prefix_cache_is_planned_without_marks_and_host_memory() -> Result<()> {
+    let fixture = Fixture::new(testing::expert_code_2bpw, &["--rtx-expert-layers", "all", "--prefix-cache-entries", "0"])?;
+    let planned = fixture.planned()?;
+    let sizes = planned.sizes()?;
+    assert_eq!((sizes.marks, sizes.host_bytes, planned.inputs.mark_slots, planned.inputs.host_prefix.quota_bytes), (0, 0, 0, 0));
+    for states in &planned.inputs.states { assert_eq!(states.marks_bytes()?, 0); }
+    assert_eq!((charged(&planned, ".marks"), charged(&planned, "host.prefix."), charged(&planned, "prefix")), (0, 0, 0));
+    assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(0));
+    Ok(())
+}
