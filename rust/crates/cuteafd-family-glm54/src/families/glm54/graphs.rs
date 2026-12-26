@@ -110,6 +110,14 @@ impl<'a> Graphs<'a> {
             narrow: Default::default() })
     }
 
+    /// Keep startup capture misses out of request telemetry.
+    pub fn prewarm(&self, record: impl FnOnce() -> Result<()>) -> Result<()> {
+        for bank in &self.banks { bank.graphs.borrow_mut().cache_cycle(Cycle::Other); }
+        let result = record();
+        for bank in &self.banks { bank.graphs.borrow_mut().cache_cycle(Cycle::Decode); }
+        result
+    }
+
     /// One decode step, whose launches `step` queues. Graphs that the cache gives up are freed in front of it, once the steps
     /// that ran them have ended.
     pub fn cycle(&self, step: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -149,11 +157,13 @@ impl<'a> Graphs<'a> {
         })
     }
 
-    /// Makes the graph of `section`, if there is room for it, and runs nothing.
-    pub fn warm(&self, n: usize, stream: &Stream<'a>, section: &Section, shape: &Shape, launches: impl FnMut() -> Result<()>) -> Result<()> {
+    /// Makes the graph without launching it. Return false only for a deferral
+    /// that may clear after the other startup shapes settle.
+    pub fn warm(&self, n: usize, stream: &Stream<'a>, section: &Section, shape: &Shape, launches: impl FnMut() -> Result<()>) -> Result<bool> {
         let (bank, key) = (&self.banks[n], Self::key(section, shape));
-        if section.launches[n] <= 2 || bank.graphs.borrow().contains(&key) { return Ok(()); }
-        stream.device.run(|| bank.record(stream, key, launches)).map(drop)
+        if section.launches[n] <= 2 || bank.graphs.borrow().contains(&key) { return Ok(true); }
+        let captured = stream.device.run(|| bank.record(stream, key, launches))?;
+        Ok(captured.is_some() || bank.refused.borrow().contains(&key))
     }
 
     /// Graphs by GPU.
