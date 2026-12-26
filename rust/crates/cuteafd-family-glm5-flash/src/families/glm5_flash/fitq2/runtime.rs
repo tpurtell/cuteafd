@@ -124,7 +124,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     view: &'a CheckpointView,
     input: GlmfInputs<'_>,
     sms: usize,
-    mut process: ProcessOwners,
+    process: ProcessOwners,
 ) -> Result<(AdmittedGlmf, Pending<'a>)> {
     use crate::shared::experts::exl3::aot_layout_directory_for;
     use cuteafd_loader_io::Exl3Codebook;
@@ -206,25 +206,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
         false,
         false,
     )?;
-    use cuteafd_loader_io::formats::fitq2::Kind;
-    use cuteafd_loader_placement::placement::planner as p;
     let table_bytes = cuteafd_loader_glm5_flash::families::glm5_flash::resident::embedding_bytes(&headers, cfg)?;
-    if view
-        .fitq2()
-        .and_then(|m| m.records.get(EMBEDDING))
-        .is_some_and(|r| r.kind == Kind::Int8Row)
-    {
-        // Load staging already includes the temporary decoder's scales. The
-        // host row reader opens after the serial mounts and retains one f32 per row.
-        process.allocations.push(p::Allocation::buffer(
-            "glmf.fitq2.embedding.scales",
-            p::Location::HOST,
-            cfg.vocab_size as u64 * 4,
-            p::Lifetime::TARGET,
-            cuteafd_core::memory_layout::Category::Embedding,
-            "FITQ host embedding scales",
-        ));
-    }
     let inventory = CoreInventory::for_decode(cfg, &headers, decode.core)?;
     inventory.check_decode_body(decode.core)?;
     let devices = [args.device, peer];

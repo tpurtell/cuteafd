@@ -271,6 +271,16 @@ impl Bf16Rows {
             .context("BF16 row buffers overflow")
     }
 
+    /// Compare admission against the scale buffer retained by an open reader.
+    #[cfg(feature = "test-support")]
+    pub fn retained_scale_bytes(&self) -> usize {
+        let scales = match &self.form {
+            Form::Int8Row { scales, .. } => scales,
+            Form::Plain8 { s_row, .. } | Form::Packed { s_row, .. } => s_row,
+        };
+        scales.capacity() * size_of::<f32>()
+    }
+
     pub fn shape(&self) -> [usize; 2] {
         [self.rows, self.cols]
     }
