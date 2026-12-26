@@ -1119,9 +1119,9 @@ units that the cards gave up come back from it.
 conversation with the same tools and system prompt goes on from there. It is taken when that part has at least 1,024
 tokens and was not restored itself. A number adds one in front of each of the last messages as well. Each is one more
 entry and one more mark, and ends a prefill call: the units are counted anew behind the first user message, so a
-conversation that restores that snapshot runs the same calls behind it as the one that computed it. Behind a snapshot
-in front of a later message the calls can differ from a cold run's, and with INT8 prefill so can the results; in front
-of a cut they can differ from a launch without it. The launcher passes `0` until this has run on hardware.
+conversation that restores that snapshot runs the same calls behind it as the one that computed it. As in every family,
+a request that goes on from any other snapshot counts its units from there, so with INT8 prefill its results can differ
+from a cold run's. The launcher passes `0` until this has run on hardware.
 
 `cuteafd ling33-golden` takes the engine options of `serve-ling33`, mounts the same launch and compares it with itself:
 one request and several at once, prefill units in flight and one after the other, packed prompts, decode steps of 1, 8
