@@ -192,7 +192,7 @@ pub(super) fn schedule<'a, B: Backend<'a, Encoder = Encoder>>(args: &ServeArgs, 
         })
 }
 
-pub async fn run(mut args: ServeArgs) -> Result<()> {
+pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     args.draft_length.report_inactive(args.draft.is_some());
     let decode_rows = args.validate()?;
     let view = args.attention.selected_view.clone().map(Ok)
@@ -245,7 +245,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
     let hub = console::hub(args.console.console_text, || Ok(console::Layout::new(FAMILY, profile.id.clone(), snapshot.clone())));
     let router = openai::router_for_model(queue, limits, stats, Duration::from_secs(25),
         hub.clone(), api.serve(profile, &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);

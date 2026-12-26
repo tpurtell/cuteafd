@@ -155,7 +155,7 @@ pub(super) fn resolve_decode_rows(
     Ok(verify_rows)
 }
 
-pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
+pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     args.draft_length.report_inactive(args.engine.dspark || args.engine.draft.is_some());
     let view = args.engine.attention.selected_view.clone().map(Ok)
         .unwrap_or_else(|| args.engine.attention.select(&args.engine.snapshot))?;
@@ -222,7 +222,7 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     cuteafd_bench::context::phase("engine loaded");
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, Duration::from_millis(args.http_queue_wait_ms),
         hub.clone(), api.serve(profile.clone(), &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     // The ready ledger (placement gate): one report at readiness, before any request captures
     // lazy graphs or loads more code.

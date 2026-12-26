@@ -274,7 +274,7 @@ fn check_listener(args: &ServeArgs) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(args: ServeArgs) -> Result<()> {
+pub async fn run(args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     check_listener(&args)?;
     let model = args
         .model_id
@@ -364,7 +364,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         hub.clone(),
         api.serve(profile, &args.snapshot)?,
     );
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);

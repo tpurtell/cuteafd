@@ -616,7 +616,7 @@ fn publish_activations(launch: Option<&Launch>, requested: Request, rtx: bool, s
     Ok(())
 }
 
-pub async fn run(mut args: ServeArgs) -> Result<()> {
+pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     ensure!(cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?.is_none(),
         "Hy4 MUL1 prefill qualification is restricted to the golden runners");
     cuteafd_core::concurrency::validate("hy4_flash", args.max_sequences as u64)?;
@@ -1356,7 +1356,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         hub.clone(),
         api.serve(profile, &snapshot)?,
     );
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);
@@ -1583,7 +1583,8 @@ mod tests {
             &["--split-device", "1", "--attention-placement", "context", "--prefill-packing", "exact"][..]] {
             let crate::cli::Commands::ServeHy4f(args) = crate::cli::Cli::try_parse_from(base.iter().chain(extra))?.command
                 else { anyhow::bail!("not serve-hy4f") };
-            let error = super::run(args).await.unwrap_err();
+            let loading = crate::shared::api::LoadingListener::bind("127.0.0.1:0").await.unwrap();
+            let error = super::run(args, loading).await.unwrap_err();
             assert!(error.to_string().contains("Hy4-flash split-K decode exports"), "{error}");
         }
         Ok(())

@@ -349,7 +349,7 @@ fn console_layout(
     layout
 }
 
-pub async fn run(mut args: Args) -> Result<()> {
+pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -> Result<()> {
     let (devices, formats, prefill, decode_rows, attention_label) = args.validate_cpu()?;
     let unit_rows = usize::try_from(prefill.unit_rows)?;
     let lanes = args.max_sequences;
@@ -684,7 +684,7 @@ pub async fn run(mut args: Args) -> Result<()> {
         hub.clone(),
         api.serve(profile, &snapshot)?,
     );
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);

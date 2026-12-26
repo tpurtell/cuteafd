@@ -108,7 +108,7 @@ pub fn requested_vision_off(vision: cuteafd_loader_plan::plan::MediaMode, reques
     Ok(intent == MediaMode::Off)
 }
 
-pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
+pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     let _ = super::engram::validate_engram_cli(&args.engine)?;
     args.draft_length.report_inactive(args.engine.mtp > 0 || args.engine.draft.is_some());
     let snapshot: PathBuf = args.engine.snapshot.clone();
@@ -189,7 +189,7 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     cuteafd_bench::context::phase("engine loaded");
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, Duration::from_secs(25),
         hub.clone(), api.serve(profile.clone(), &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     // The ready ledger (placement gate): one report at readiness, before any request captures
     // lazy graphs or loads more code.

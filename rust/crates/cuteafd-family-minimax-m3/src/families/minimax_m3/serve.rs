@@ -120,7 +120,7 @@ pub fn resolved_settings(args: &ServeArgs, decode_rows: impl ToString) -> cuteaf
         .value("gqa-kv-cache", args.kv_layout.format())
 }
 
-pub async fn run(mut args: ServeArgs) -> Result<()> {
+pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     let decode_rows = args.resolve_decode_rows()?;
     use crate::shared::qwen::scheduler::{self, Backend};
     use cuteafd_api::openai::{ModelProfile, NativeRequest};
@@ -229,7 +229,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         "minimax_m3", profile.id.clone(), snapshot.clone())));
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats,
         std::time::Duration::from_secs(25), hub.clone(), api.serve(profile, &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);
@@ -319,7 +319,7 @@ mod tests {
                 else { unreachable!() };
             args
         };
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 
         // BMS layouts (promoted i4mr and unrotated i4m / i8:i4m) refuse > 64 before snapshot/native access,
         // across both 1x and 2x RTX and regardless of concurrency.
@@ -334,7 +334,8 @@ mod tests {
                     let err = args.resolve_decode_rows().unwrap_err();
                     assert_eq!(err.downcast_ref::<cuteafd_core::BmsError>(), Some(&cuteafd_core::BmsError::DecodeRows(rows)),
                         "resolve_decode_rows({extra:?}): {err:#}");
-                    let run_err = runtime.block_on(run(args)).unwrap_err();
+                    let loading = runtime.block_on(crate::shared::api::LoadingListener::bind("127.0.0.1:0")).unwrap();
+                    let run_err = runtime.block_on(run(args, loading)).unwrap_err();
                     assert_eq!(run_err.downcast_ref::<cuteafd_core::BmsError>(), Some(&cuteafd_core::BmsError::DecodeRows(rows)),
                         "serve::run({extra:?}): {run_err:#}");
                 }

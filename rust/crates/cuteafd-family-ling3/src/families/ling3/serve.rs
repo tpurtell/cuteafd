@@ -129,7 +129,7 @@ fn check_listener(args: &ServeArgs) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(args: ServeArgs) -> Result<()> {
+pub async fn run(args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     check_listener(&args)?;
     let model = args.model_id.clone().or_else(|| cuteafd_api::openai::snapshot_model_id(&args.snapshot))
         .context("Ling snapshot needs --model-id")?;
@@ -163,7 +163,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
     let hub = crate::shared::console::hub(args.console.console_text, || Ok(layout));
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, std::time::Duration::from_secs(25),
         hub.clone(), api.serve(profile, &args.snapshot)?);
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);
