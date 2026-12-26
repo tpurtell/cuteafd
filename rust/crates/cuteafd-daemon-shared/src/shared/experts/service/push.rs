@@ -485,6 +485,7 @@ pub fn load_remote_engram_local_mount_with<T>(
         layers,
         &opened,
         worker_threads,
+        &crate::shared::experts::load_watch::checker(),
     )
     .with_context(|| {
         format!("Spark rank {rank_id} failed reading Engram shards from local/NFS mount")
@@ -1480,6 +1481,19 @@ mod engram_dispatch_tests {
                 anyhow::bail!("{label}: expected Accepted from local-mount load");
             };
             assert_eq!(delivered_bytes, map.rank_used_bytes(0).unwrap(), "{label}");
+            // The reader threads stop once the coordinator has gone.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let coordinator = std::net::TcpStream::connect(listener.local_addr()?)?;
+            let (worker, _) = listener.accept()?;
+            let watch = crate::shared::experts::load_watch::LoadWatch::new(&worker)?;
+            let load = || load_remote_engram_local_mount_with(&map, &sources, 0,
+                |bytes| Ok(HostArenaBacking::from_owned(vec![0u8; bytes])), Ok, 2);
+            load()?;
+            drop(coordinator);
+            assert_eq!(worker.peek(&mut [0])?, 0);
+            let error = load().err().context("loaded for nobody")?;
+            assert!(error.is::<cuteafd_transport::worker_selection::CoordinatorGone>(), "{label}: {error:#}");
+            drop(watch);
             for col in map.all_columns().filter(|c| c.rank == 0) {
                 let src = (col.row_start as usize) * rb;
                 let dst = col.remote_base_offset as usize;

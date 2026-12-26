@@ -1372,6 +1372,15 @@ whole-host anonymous growth cannot be attributed to this process from these logs
 `./stop.sh [--config FILE] [--all]` stops the containers for that config
 (`--all` also removes release expert workers on the configured hosts).
 
+A Spark worker whose coordinator goes away while it loads stops loading, exits
+and releases its memory. Once it has reported Ready it stays loaded, also if
+the start fails afterwards: it serves the same selection again and refuses any
+other one until it is stopped. A failed `./run.sh` removes the workers it
+started. Stop others with `./stop.sh`, or on the Spark itself if you started
+them directly (`docker rm -f CONTAINER`, or end the `expertd-native` process).
+If the coordinator's host loses power or its network, no close arrives, and the
+worker loads to the end and stays loaded.
+
 The `cuteafd` binary: `plan MODEL`, `serve` (family from `--snapshot` or
 `--family`), `golden`, `expertd`, `gateway`, `usage`, `doctor`, `fabric`,
 `bench [run|fidelity|publish|smoke|export|cancel|panels]`, `bench-rdma`,
