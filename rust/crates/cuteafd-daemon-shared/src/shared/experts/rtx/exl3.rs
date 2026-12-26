@@ -43,10 +43,8 @@ impl LanePackage {
     /// Of the deployment's `entries`, those with one of the lane's `layers`, each with its layers. An entry without a
     /// layer here binds no program and allocates nothing.
     pub(super) fn held(entries: &[cuteafd_core::ExpertPackage], layers: &[usize]) -> Vec<Self> {
-        entries.iter().filter_map(|entry| {
-            let members: Vec<usize> = (0..layers.len()).filter(|&index| entry.layers.contains(&layers[index])).collect();
-            (!members.is_empty()).then(|| Self { geometry: entry.geometry, package: entry.package.clone(), members })
-        }).collect()
+        cuteafd_core::ExpertPackage::held(entries, layers).into_iter()
+            .map(|(entry, members)| Self { geometry: entry.geometry, package: entry.package.clone(), members }).collect()
     }
 }
 

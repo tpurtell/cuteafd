@@ -982,13 +982,12 @@ impl Fitq2SparkSource {
             && self.tiers.iter().all(|code| class.menu().contains(code)),
             "FITQ 2.0 slot class {}, which the coordinator chose, does not decode this checkpoint", class.name());
         let packages = self.packages(config)?;
-        let selected = config.selected_layers.as_deref();
-        for entry in &packages {
-            if let Some(layers) = selected {
-                if !layers.iter().any(|l| entry.layers.contains(l)) {
-                    continue;
-                }
-            }
+        // Without a selection the rank holds every layer, so every package.
+        let held: Vec<&cuteafd_core::ExpertPackage> = match config.selected_layers.as_deref() {
+            Some(layers) => cuteafd_core::ExpertPackage::held(&packages, layers).into_iter().map(|(entry, _)| entry).collect(),
+            None => packages.iter().collect(),
+        };
+        for entry in held {
             ensure!(entry.package.is_dir(), "the coordinator runs the experts with FITQ 2.0 slot class {}, and this Spark's build \
                 has no such programs: {} is missing", class.name(), entry.package.display());
         }
@@ -1015,6 +1014,7 @@ impl Fitq2SparkSource {
 
     /// Secondary `ling33_clamp10` package directory for Ling-3.3-flash layers `64..72`
     /// (`silu_post_clamp(10.0)`), when using installed packages beside `config.library`.
+    #[cfg(test)]
     pub(super) fn clamp10_package_directory(
         &self,
         config: &NativeExpertServiceConfig,
@@ -1113,11 +1113,10 @@ impl Fitq2SparkSource {
     ) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
         cuteafd_core::ExpertPackage::check_cover(packages, selected_layers)?;
         let mut order: Option<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> = None;
-        for entry in packages {
-            if !selected_layers.iter().any(|l| entry.layers.contains(l)) {
-                continue;
-            }
-            let entry_order = self.validate_directory_for_geometry(config, &entry.package, entry.geometry)?;
+        for (entry, _) in cuteafd_core::ExpertPackage::held(packages, selected_layers) {
+            // Both of a deployment's packages have one geometry key: name the directory and the activation.
+            let entry_order = self.validate_directory_for_geometry(config, &entry.package, entry.geometry)
+                .with_context(|| format!("expert package {} ({:?})", entry.package.display(), entry.geometry.activation))?;
             if let Some(prev) = order {
                 ensure!(
                     prev == entry_order,
@@ -1137,6 +1136,7 @@ impl Fitq2SparkSource {
     /// Option-C `fitq2_routed_layout`, `fitq_abi == 1`, `output_dtype == "bf16"`, and
     /// no row-addressed segments, returning the single consistent `ExpertTileOrder`.
     /// For `ling33`, validates both `ling33_unclamped` (`L4..63`) and `ling33_clamp10` (`L64..71`).
+    #[cfg(test)]
     pub(super) fn validate_package_and_tile_order(
         &self,
         config: &NativeExpertServiceConfig,
@@ -1455,11 +1455,9 @@ impl Experts {
                     )?;
                     ensure!(!programs.prefill.routed() || source.family != "nemochonk",
                         "NemoChonk native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
-                    if source.family != "ling33" {
-                        crate::shared::experts::exl3::fitq2::check_spark_decode_tiers(
-                            source.geometry, &source.view, programs, source.tiers.iter().copied(),
-                        )?;
-                    }
+                    crate::shared::experts::exl3::fitq2::check_spark_decode_tiers(
+                        source.geometry, &source.view, programs, source.tiers.iter().copied(),
+                    )?;
                     if programs.staging_policy().routed() {
                         source
                             .view
@@ -4898,7 +4896,7 @@ mod fitq2_service_tests {
                         staged_layers: staged.clone(),
                         rank_plan,
                     };
-                    worker_ws.push(backend::fitq2_workspace(source, &cfg, &prepared)?);
+                    worker_ws.push(backend::fitq2_workspace(&cfg, &prepared)?);
                     staged_by_rank.push(staged.into_iter().map(|(_, p)| p).collect::<Vec<_>>());
                 }
                 let working = SparkWorkingSet {
