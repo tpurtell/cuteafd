@@ -87,10 +87,7 @@ pub fn mount<'a>(
         "expected nonempty GLM Flash FITQ Spark suffix"
     );
 
-    let plans = layers
-        .iter()
-        .map(|&layer| glmf_fitq2::plan(view, layer, ranks, rank, staging, true))
-        .collect::<Result<Vec<_>>>()?;
+    let (_, plans) = glmf_fitq2::plans(view, &layers, ranks, rank, staging, true)?;
     let refs = layers.iter().copied().zip(&plans).collect::<Vec<_>>();
     let plan = Fitq2RankPlan::new(&refs, ranks, rank, geometry.experts as usize, device_budget)?;
     let workspace = SparkAdmission::fitq2_workspace(

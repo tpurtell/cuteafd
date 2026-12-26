@@ -9,13 +9,92 @@ use super::{Exl3Tp2Weights, RtxShard, validate_layers};
 use crate::shared::{experts::exl3::glmf_fitq2 as staging, memory::device::Device};
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::{ExpertGeometry, expert_geometry};
-use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::routed_programs;
+use crate::shared::memory::{push_fitq2::RtxSet, weight_arena::ReadyArena};
+use super::fitq2::RtxRoutedPreflight;
 use cuteafd_loader_placement::{
     V41Exl3Layer,
-    formats::fitq2::RtxWorkspace,
+    formats::fitq2::{ExpertTileOrder, RoutedLayerStaging, RtxWorkspace},
     plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms, fitq_prefill::Policy},
 };
 use std::path::Path;
+
+fn rank_layers(
+    view: &CheckpointView,
+    shard: RtxShard,
+    layers: &[usize],
+    workspace: RtxWorkspace,
+) -> Result<Vec<(usize, RoutedLayerStaging)>> {
+    super::fitq2::check_activation_blocks(view, workspace.policy)?;
+    let geometry = ExpertGeometry::GLM5_FLASH;
+    ensure!(
+        geometry == expert_geometry(),
+        "native GLM Flash expert geometry required"
+    );
+    let (world, rank) = match shard {
+        RtxShard::Whole => (1, 0),
+        RtxShard::Tp2 { rank } => (2, rank),
+    };
+    validate_layers(layers, rank)?;
+    let (programs, plans) = staging::plans(
+        view, layers, world, rank as usize, workspace.policy.prefill, false,
+    )?;
+    let expected_policy = programs.rtx(workspace.policy.prefill, workspace.policy.decode);
+    ensure!(
+        workspace.policy == expected_policy,
+        "GLM Flash FITQ 2.0 routed program selection {:?} disagrees with checkpoint policy {:?}",
+        workspace.policy,
+        expected_policy
+    );
+    Ok(layers.iter().copied().zip(plans).collect())
+}
+
+/// The same physical layers drive both the delivery recipe and the execution
+/// owner. Only the shared receiver can commit the arena used by `adopt`.
+pub struct RoutedDelivery<'v> {
+    view: &'v CheckpointView,
+    device: i32,
+    check: RtxRoutedPreflight,
+    layers: Vec<(usize, RoutedLayerStaging)>,
+}
+
+impl<'v> RoutedDelivery<'v> {
+    pub fn prepare(
+        view: &'v CheckpointView,
+        device: i32,
+        package: &Path,
+        shard: RtxShard,
+        layers: &[usize],
+        workspace: RtxWorkspace,
+        budget: usize,
+    ) -> Result<Self> {
+        let layers = rank_layers(view, shard, layers, workspace)?;
+        let first = &layers.first().context("empty GLM Flash delivery")?.1;
+        let check = RtxRoutedPreflight::check(
+            view, ExpertGeometry::GLM5_FLASH, [first.rank, first.world], device,
+            package.to_owned(), workspace.rows, workspace.policy, ExpertTileOrder::InputMajor,
+            &layers, budget,
+        )?;
+        ensure!(check.workspace.requests == workspace.requests, "GLM Flash FITQ workspace changed after admission");
+        Ok(Self { view, device, check, layers })
+    }
+
+    pub fn set(&self, tail_bytes: usize, pinned_bytes: usize) -> Result<RtxSet> {
+        RtxSet::new(
+            self.view.snapshot(),
+            self.layers.iter().map(|(_, layer)| layer.clone()).collect(),
+            self.check.arena_bytes,
+            tail_bytes,
+            pinned_bytes,
+        )
+    }
+
+    pub fn adopt<'a>(self, device: Device<'a>, owner: ReadyArena<'a>) -> Result<Exl3Tp2Weights<'a>> {
+        ensure!(device.id == self.device, "GLM Flash delivery changed device");
+        Exl3Tp2Weights::adopt_fitq2(
+            device, ExpertGeometry::GLM5_FLASH, self.view, &self.check, &self.layers, owner,
+        )
+    }
+}
 
 impl<'a> Exl3Tp2Weights<'a> {
     /// Load a selected rank directly from the manifest. The returned owner uses
@@ -30,36 +109,12 @@ impl<'a> Exl3Tp2Weights<'a> {
         workspace: RtxWorkspace,
         budget: usize,
     ) -> Result<Self> {
-        super::fitq2::check_activation_blocks(view, workspace.policy)?;
-        let geometry = ExpertGeometry::GLM5_FLASH;
-        ensure!(
-            geometry == expert_geometry(),
-            "native GLM Flash expert geometry required"
-        );
-        let (world, rank) = match shard {
-            RtxShard::Whole => (1, 0),
-            RtxShard::Tp2 { rank } => (2, rank),
-        };
-        validate_layers(&layers, rank)?;
-        let programs = routed_programs(view)?
-            .context("missing GLM Flash FITQ 2.0 routed layers")?;
-        let expected_policy = programs.rtx(workspace.policy.prefill, workspace.policy.decode);
-        ensure!(
-            workspace.policy == expected_policy,
-            "GLM Flash FITQ 2.0 routed program selection {:?} disagrees with checkpoint policy {:?}",
-            workspace.policy,
-            expected_policy
-        );
-        let plans = layers
-            .iter()
-            .map(|&layer| {
-                let plan =
-                    staging::plan(view, layer, world, rank as usize, workspace.policy.prefill, false)?;
-                Ok((V41Exl3Layer::Backbone(layer), plan))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let plans = rank_layers(view, shard, &layers, workspace)?
+            .into_iter()
+            .map(|(id, plan)| (V41Exl3Layer::Backbone(id), plan))
+            .collect();
         Self::load_fitq2(
-            device, geometry, view, package, shard, plans, workspace, budget,
+            device, ExpertGeometry::GLM5_FLASH, view, package, shard, plans, workspace, budget,
         )
     }
 }
@@ -71,7 +126,6 @@ pub fn workspace_requests(
     rows: usize,
     policy: impl Into<RoutedPrograms>,
 ) -> Result<[usize; 2]> {
-    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
     let geometry = ExpertGeometry::GLM5_FLASH;
     super::fitq2::fitq2_rtx_workspace_requests(
         geometry,
