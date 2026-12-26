@@ -824,114 +824,23 @@ impl Fitq2SparkSource {
                 })
             }
             "ling33" => {
-                let meta = cuteafd_loader_placement::plan::checkpoint::header_policy::ling_routed_meta(&cfg_json)?
-                    .context("Ling-3.3-flash FITQ 2.0 config missing Ling routed metadata")?;
-                let geometry = ExpertGeometry::LING33_UNCLAMPED;
-                ensure!(
-                    meta.hidden == geometry.hidden as usize
-                        && meta.experts == geometry.experts as usize
-                        && meta.topk == geometry.topk as usize
-                        && meta.moe_intermediate == geometry.intermediate as usize
-                        && meta.layers == geometry.layers as usize
-                        && meta.first_dense == 4,
-                    "Ling-3.3-flash FITQ 2.0 config geometry differs from ExpertGeometry::LING33_UNCLAMPED"
-                );
-                for layer in meta.first_dense..meta.layers {
-                    let expected = if layer < 64 {
-                        cuteafd_core::FfnActivation::SiluFp32Once
-                    } else {
-                        cuteafd_core::FfnActivation::SiluPostClampFp32Product { limit: 10.0 }
-                    };
-                    ensure!(
-                        meta.layer_activations.get(layer) == Some(&expected),
-                        "Ling-3.3-flash FITQ 2.0 layer {layer} activation {:?} != {expected:?}",
-                        meta.layer_activations.get(layer)
-                    );
+                use cuteafd_loader_ling33::families::ling33::{catalog::{routed_prefix, Catalog}, routed};
+                let catalog = Catalog::open(view)?;
+                let layers = catalog.cfg.routed_layers();
+                // `packages` and `clamp10_package_directory` divide the layers at 64.
+                for &layer in &layers {
+                    let expected = if layer < 64 { ExpertGeometry::LING33_UNCLAMPED } else { ExpertGeometry::LING33_CLAMP10 };
+                    ensure!(catalog.cfg.geometry(layer) == Some(expected), "Ling-3.3-flash layer {layer} does not run {expected:?}");
                 }
-                let mut layer_prefixes = BTreeMap::new();
-                let mut counts_by_layer: BTreeMap<usize, usize> = BTreeMap::new();
-                let mut codes_by_layer: BTreeMap<usize, std::collections::BTreeSet<usize>> = BTreeMap::new();
-                for (name, rec) in &manifest.records {
-                    let Some(rest) = name.strip_prefix("model.layers.") else {
-                        continue;
-                    };
-                    let Some((layer_str, tail)) = rest.split_once(".mlp.experts.") else {
-                        continue;
-                    };
-                    let layer: usize = layer_str.parse().with_context(|| {
-                        format!("Ling-3.3-flash FITQ 2.0 invalid routed layer in {name:?}")
-                    })?;
-                    ensure!(
-                        (meta.first_dense..meta.layers).contains(&layer),
-                        "Ling-3.3-flash FITQ 2.0 routed layer {layer} outside {}..{}",
-                        meta.first_dense,
-                        meta.layers
-                    );
-                    let Some((exp_str, leaf)) = tail.split_once('.') else {
-                        anyhow::bail!("Ling-3.3-flash FITQ 2.0 malformed routed tensor name {name:?}");
-                    };
-                    let exp: usize = exp_str.parse().with_context(|| {
-                        format!("Ling-3.3-flash FITQ 2.0 invalid expert index in {name:?}")
-                    })?;
-                    ensure!(
-                        exp < meta.experts,
-                        "Ling-3.3-flash FITQ 2.0 routed expert {exp} >= num_experts {}",
-                        meta.experts
-                    );
-                    let (out_f, in_f) = match leaf {
-                        "gate_proj.weight" | "up_proj.weight" => (meta.moe_intermediate, meta.hidden),
-                        "down_proj.weight" => (meta.hidden, meta.moe_intermediate),
-                        other => anyhow::bail!(
-                            "Ling-3.3-flash FITQ 2.0 unexpected routed projection leaf {other:?} in {name:?}"
-                        ),
-                    };
-                    let Kind::Linear { marker, .. } = rec.kind else {
-                        anyhow::bail!(
-                            "{name}: Ling-3.3-flash FITQ 2.0 routed expert forbids non-linear storage {:?}",
-                            rec.kind
-                        );
-                    };
-                    ensure!(
-                        rec.shape == [out_f, in_f],
-                        "{name}: Ling-3.3-flash FITQ 2.0 routed shape {:?} != [{out_f}, {in_f}]",
-                        rec.shape
-                    );
-                    let bits = marker as usize;
-                    ensure!(
-                        Exl3Codebook::FitqF32.supports_routed_code(bits),
-                        "{name}: unsupported Ling-3.3-flash FITQ 2.0 routed marker {marker}"
-                    );
-                    layer_prefixes.insert(layer, format!("model.layers.{layer}.mlp"));
-                    *counts_by_layer.entry(layer).or_default() += 1;
-                    codes_by_layer.entry(layer).or_default().insert(bits);
-                }
-                let expected_layers = meta.layers - meta.first_dense;
-                ensure!(
-                    layer_prefixes.len() == expected_layers,
-                    "Ling-3.3-flash FITQ 2.0 manifest routed prefixes cover {} of {expected_layers} layers",
-                    layer_prefixes.len()
-                );
-                let expected_per_layer = meta.experts
-                    .checked_mul(3)
-                    .context("Ling-3.3-flash FITQ 2.0 expert projection count overflow")?;
-                for (&layer, &count) in &counts_by_layer {
-                    ensure!(
-                        count == expected_per_layer,
-                        "Ling-3.3-flash FITQ 2.0 layer {layer} has {count} routed projections, expected {expected_per_layer}"
-                    );
-                }
-                let programs = cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::slots(
-                    codes_by_layer.iter().map(|(&layer, codes)| (format!("model.layers.{layer}.mlp"), codes)),
-                    true,
-                )?;
+                let programs = catalog.routed_programs(view)?;
                 Ok(Self {
                     family: "ling33",
                     view: view.clone(),
-                    geometry,
-                    layer_prefixes,
+                    geometry: routed::GEOMETRY,
+                    layer_prefixes: layers.into_iter().map(|layer| (layer, routed_prefix(layer))).collect(),
                     tiers: programs.bits().to_vec(),
                     abi: programs.abi(),
-                    supported_worlds: vec![1, 2, 4],
+                    supported_worlds: routed::SPARK_WORLDS.to_vec(),
                     qwen4_catalog: None,
                 })
             }
@@ -4832,7 +4741,7 @@ mod fitq2_service_tests {
         use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
         use cuteafd_loader::plan::testing::{ling33_dense_code_4bpw, ling33_expert_code_4bpw, write_ling33_stock_package};
         use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+        use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, RoutedProjectionKind};
         use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
         use cuteafd_loader_plan::plan::spark_executions::admit_family;
 
@@ -4914,6 +4823,16 @@ mod fitq2_service_tests {
                     )?;
                     assert_eq!(layer_plan.local_intermediate, expected_width);
                     assert_eq!(layer_plan.intermediate_start, expected_tp_rank * expected_width);
+                    // FITQ writes an expert's gate over its up in one record, and each rank reads its rows of both halves.
+                    let start = expected_tp_rank * expected_width;
+                    let prefix = format!("{}.experts.{}", layer_plan.layer_prefix, expected_ep_rank * expected_experts);
+                    let read: Vec<_> = layer_plan.projections[..3].iter()
+                        .map(|p| (p.kind, p.record_name.clone(), p.global_shape, p.s_row_range.clone(), p.in_sign_range.clone())).collect();
+                    assert_eq!(read, [
+                        (RoutedProjectionKind::Gate, format!("{prefix}.gate_up"), [2560, 4096], start..start + expected_width, 0..4096),
+                        (RoutedProjectionKind::Up, format!("{prefix}.gate_up"), [2560, 4096], 1280 + start..1280 + start + expected_width, 0..4096),
+                        (RoutedProjectionKind::Down, format!("{prefix}.down"), [4096, 1280], 0..4096, start..start + expected_width),
+                    ]);
                 }
 
                 // Swapping unclamped activation into clamp10 package must fail closed.

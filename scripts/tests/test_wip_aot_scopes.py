@@ -1643,8 +1643,8 @@ def _ling33_fitq2_snapshot(
         }
     for layer in (4, 64):
         for exp, code in enumerate(routed_codes):
-            for leaf, shape in (("gate_proj", [1280, 4096]), ("up_proj", [1280, 4096]), ("down_proj", [4096, 1280])):
-                name = f"model.layers.{layer}.mlp.experts.{exp}.{leaf}.weight"
+            for leaf, shape in (("gate_up", [2560, 4096]), ("down", [4096, 1280])):
+                name = f"model.layers.{layer}.mlp.experts.{exp}.{leaf}"
                 tensors[name] = {
                     "kind": "packed", "code": code, "tile_order": "input_major", "layer": layer, "role": "experts",
                     "shape": shape, "shard": 0, "rot_in": 128, "rot_out": 128, "in_signs": "L0.in",
