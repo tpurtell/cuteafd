@@ -24,8 +24,10 @@ for INT8. `VISION=auto` requests Spark-first placement. Audio is unavailable.
 With the Ling-3.3 kernel sources, developers can opt into the SM120 coordinator
 export with `CUTEAFD_WIP_LING33_AOT=ON` or `CUTEAFD_RELEASE_LING33_AOT=ON`.
 Include `ling33` in `CUTEAFD_LIVE_ROW_FAMILIES` at CMake configure time for live
-rows. The export covers TP1 and TP2 KDA, whole MLA layers and dSpark. Expert
-banks and published FITQ configurations are still pending.
+rows. The export covers TP1 and TP2 KDA, whole MLA layers and dSpark.
+FITQ 2.0 expert packages use the same slot class for `ling33_unclamped` and
+`ling33_clamp10`. Four Sparks use two expert groups with two ranks each.
+Published FITQ configurations are pending.
 The Ling column in the tables below describes Ling-3.2 only.
 
 For Ling development builds, run

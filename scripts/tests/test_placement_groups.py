@@ -51,6 +51,24 @@ def _dense():
     return dense, families
 
 
+def test_ling33_routed_placement_matches_slot_packages():
+    from scripts.lib.placement_groups import native_packages
+
+    packager = _module("ling33_placement", "python/tools/aot/package_exl3_aot.py")
+    for geometry in packager.LING33_EXPERTS:
+        for cls, bits in packager.fitq_slot_classes(geometry).items():
+            args = {"--geometry": geometry, "--bits": ",".join(map(str, bits)),
+                    "--capacities": "1,16,80,128,256,1024,2048,2752,4096",
+                    "--role": "coordinator", "--codebook": "fitq", "--fitq-a8-decode": True}
+            name = "exl3/" + packager.package_name(geometry, bits, "fitq")
+            assert catalog.package_owner((name, "package_exl3_aot.py", ["--geometry", geometry])) == "ling33"
+            variants = list(native_packages.exl3_variants(packager, geometry, args))
+            assert {(p, width, experts) for p, _, _, width, experts, *_ in variants} == {
+                ("rtx-tp1", 1280, 512), ("rtx-tp2", 640, 512)}
+            decode = [(rows, opts["slot_class"]) for _, rows, suffix, *_, opts in variants if suffix == "-a8-decode"]
+            assert decode == [(c, "X" if cls == "H" else cls) for c in (1, 16, 64)] * 2
+
+
 def test_dense_union_and_package_owners():
     dense, families = _dense()
     dsv4 = _module("grouped_dsv4_scopes", "python/tools/aot/export_b12x_dsv4_aot.py")

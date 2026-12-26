@@ -196,7 +196,8 @@ FITQ2_OFFLINE_PACKAGES = {
 }
 # The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
 # (SPARK_WORLDS in routed.rs of Hy4-flash and GLM-5.4).
-FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4), 'glm': (2, 4)}
+LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
+FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4), 'glm': (2, 4), **{g: (1, 2, 4) for g in LING33_EXPERTS}}
 
 
 def entry_scopes(repo, entry, environ=None):
@@ -301,6 +302,9 @@ def qwen4_fitq_packages(repo):
 
 
 def fitq_worlds(packages, family):
+    if family in LING33_EXPERTS:
+        # EP2 × TP2 on four Sparks, not a four-way split of ten H128 blocks.
+        return list(FITQ_ENGINE_WORLDS[family])
     # FITQ has no compact storage. Only even splits of H128 blocks are legal.
     blocks = packages.package_entry(family, 'exl3')['intermediate'] // 128
     worlds = [world for world in packages.package_worlds(family, 'exl3') if blocks % world == 0]
@@ -397,9 +401,10 @@ def derive(repo, matrix, scope='all', environ=None):
                 continue  # Dense-only / local-only families have no Spark package.
             format = 'exl3' if kind.startswith('exl3-k') else kind
             formats = (format, 'nvfp4a4') if format == 'nvfp4' and family != 'step5' else (format,)
-            worlds = [6] if family == 'ergo' and format == 'exl3' else packages.package_worlds(family, format)
             if kind.endswith('-fitq'):
                 formats, worlds = ('fitq',), fitq_worlds(packages, family)
+            else:
+                worlds = [6] if family == 'ergo' and format == 'exl3' else packages.package_worlds(family, format)
             counts.update(f'{family}:{alias}={world}' for alias in formats
                           for world in worlds)
         result[PREFIX + 'EXPERT_FAMILIES'] = ';'.join(sorted(experts))
@@ -538,6 +543,12 @@ def requirements(repo, matrix, scope):
             programs = {'nemochonk', 'dense_trellis_k6'}
         elif family == 'lfm3':
             programs = {'lfm3'}
+        elif family == 'ling33':
+            programs = {'ling33', 'ling332', 'ling3', 'ling32', 'dense_trellis_k6'}
+            slots = fitq_slot_packages(repo, experts)
+            require({p['geometry'] for p in slots.values()} == set(LING33_EXPERTS)
+                    and len(slots) == 2 and len({tuple(p['bits']) for p in slots.values()}) == 1,
+                    'Ling-3.3 requires both activation packages with the same FITQ 2.0 slot class')
         elif family == 'ling3':
             rtx_gpus = values.get('RTX_GPUS', '1')
             require(rtx_gpus in ('1', '2', 'auto') and (count == 0 or count in LING_WORLDS),
@@ -555,6 +566,9 @@ def requirements(repo, matrix, scope):
         elif family == 'muse_spark':
             programs = {'muse', 'dense_trellis_k6', 'expert_partial'} | ({'muse2'} if dual else set())
         spark_experts = sorted(tokens(scopes['CUTEAFD_WIP_EXPERT_FAMILIES']))
+        if family == 'ling33' and count:
+            require(set(spark_experts) == experts and count in FITQ_ENGINE_WORLDS['ling33_unclamped'],
+                    'Ling-3.3 Spark experts require both coordinator packages on 1, 2 or 4 Sparks')
         spark_layouts = {item: [layout.removesuffix('/m1') for layout in scopes_module(repo).exl3_spark_layouts(item, tp)]
                          for item in spark_experts if ':exl3-' in item}
         native_spark_symbols = {}
@@ -879,7 +893,7 @@ FITQ_DENSE_A8_DECODE_INVENTORY = {'qwen4_moe': 'qwen4moe', 'glm5_flash': 'glmf',
 FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
 # The geometries whose slot packages have it too (python/tools/lib/_fitq_aot.py; this file also runs without a checkout).
 # Their INT8 decode takes fq5 and fq5p5 (slot class X), which the paired programs do not. glm has no class X.
-FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'hy4f', 'glm')
+FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'hy4f', 'glm', *LING33_EXPERTS)
 FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
 
 
