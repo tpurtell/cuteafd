@@ -4446,3 +4446,207 @@ async fn server_vad_drain_gates_implicit_response_and_rearms_idle_timer() {
         "deferred replay with implicit pending_response must not emit spurious error: {replayed:?}"
     );
 }
+
+#[tokio::test]
+async fn tts_elastic_eviction_emits_response_cancelled_and_drops_stale_generation_frames() {
+    struct EvictingThenHealthySynth {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        seen_gens: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+    impl audio::Synthesizer for EvictingThenHealthySynth {
+        fn synthesize_stream(
+            &self,
+            req: audio::SynthesisRequest,
+            mut text_rx: tokio::sync::mpsc::Receiver<String>,
+            _cancel: tokio::sync::watch::Receiver<bool>,
+        ) -> BoxFuture<'static, Result<audio::AudioChunkStream, GatewayError>> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut gens = self.seen_gens.lock().unwrap();
+            let prev_gen = gens.first().copied().unwrap_or(req.generation_id);
+            gens.push(req.generation_id);
+            drop(gens);
+            Box::pin(async move {
+                match n {
+                    0 => {
+                        // Mid-stream eviction for primary KV reclaim.
+                        let s = async_stream::try_stream! {
+                            let _ = text_rx.recv().await;
+                            yield audio::AudioChunk {
+                                generation_id: req.generation_id,
+                                seq: 0,
+                                bytes: vec![0x11u8; 480],
+                                duration_ms: 10,
+                            };
+                            Err(GatewayError::new(
+                                ErrorKind::Overloaded,
+                                "elastic tts evicted for primary KV",
+                            )
+                            .with_code("evicted_for_primary_kv"))?;
+                        };
+                        Ok(Box::pin(s) as audio::AudioChunkStream)
+                    }
+                    1 => {
+                        // Cold wake stage timeout -> sidecar_busy.
+                        Err(GatewayError::new(
+                            ErrorKind::Overloaded,
+                            "elastic tts stage timeout (500 ms)",
+                        )
+                        .with_code("sidecar_busy"))
+                    }
+                    _ => {
+                        // Recovered turn: inject a stale-generation chunk from evicted turn 0
+                        // before yielding the valid chunk for the current generation.
+                        let s = async_stream::try_stream! {
+                            let _ = text_rx.recv().await;
+                            yield audio::AudioChunk {
+                                generation_id: prev_gen,
+                                seq: 99,
+                                bytes: vec![0xEEu8; 480],
+                                duration_ms: 10,
+                            };
+                            yield audio::AudioChunk {
+                                generation_id: req.generation_id,
+                                seq: 0,
+                                bytes: vec![0x42u8; 480],
+                                duration_ms: 10,
+                            };
+                        };
+                        Ok(Box::pin(s) as audio::AudioChunkStream)
+                    }
+                }
+            })
+        }
+    }
+
+    let backend = Scripted::new(vec![
+        vec![
+            TurnEvent::TextDelta {
+                text: "evicted turn".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+        vec![
+            TurnEvent::TextDelta {
+                text: "busy turn".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+        vec![
+            TurnEvent::TextDelta {
+                text: "recovered turn".into(),
+            },
+            TurnEvent::Done {
+                stop: StopReason::EndTurn,
+            },
+        ],
+    ]);
+    let seen_gens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let synth = Arc::new(EvictingThenHealthySynth {
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        seen_gens: Arc::clone(&seen_gens),
+    });
+    let s = server_with_audio(Arc::new(backend), None, Some(synth)).await;
+    let mut c = connect(&s, false).await;
+
+    emit(
+        &mut c,
+        json!({"type":"session.update","session":{"output_modalities":["audio"],"audio":{"input":{"turn_detection":null}}}}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "session.updated");
+
+    // 1) Mid-stream elastic eviction emits `response.cancelled` with `reason: "evicted"`
+    //    and `response_generation_id`, followed by cancelled `response.done`.
+    emit(&mut c, json!({"type":"response.create"})).await;
+    let ev1 = until(&mut c, "response.done").await;
+    let cancelled = ev1
+        .iter()
+        .find(|e| e["type"] == "response.cancelled")
+        .expect("eviction must emit response.cancelled");
+    assert_eq!(cancelled["reason"], "evicted");
+    let evicted_gen = cancelled["response_generation_id"]
+        .as_u64()
+        .expect("response_generation_id");
+    assert_eq!(evicted_gen, seen_gens.lock().unwrap()[0]);
+    let done1 = ev1.last().unwrap();
+    assert_eq!(done1["response"]["status"], "cancelled");
+    assert_eq!(done1["response"]["status_details"]["reason"], "evicted");
+
+    // 2) Stage timeout emits `error` with `code: "sidecar_busy"` + failed `response.done`.
+    emit(&mut c, json!({"type":"response.create"})).await;
+    let ev2 = until(&mut c, "response.done").await;
+    assert!(ev2
+        .iter()
+        .any(|e| e["type"] == "error" && e["error"]["code"] == "sidecar_busy"));
+    assert_eq!(ev2.last().unwrap()["response"]["status"], "failed");
+    assert_eq!(
+        ev2.last().unwrap()["response"]["status_details"]["error"]["code"],
+        "sidecar_busy"
+    );
+
+    // 3) Recovered turn strictly advances generation_id and drops stale-generation audio frames.
+    emit(&mut c, json!({"type":"response.create"})).await;
+    let ev3 = until(&mut c, "response.done").await;
+    assert_eq!(ev3.last().unwrap()["response"]["status"], "completed");
+    let deltas: Vec<Vec<u8>> = ev3
+        .iter()
+        .filter(|e| e["type"] == "response.output_audio.delta")
+        .map(|e| STANDARD.decode(e["delta"].as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        deltas,
+        vec![vec![0x42u8; 480]],
+        "stale audio frame from evicted generation must be dropped"
+    );
+    let gens = seen_gens.lock().unwrap().clone();
+    assert_eq!(gens.len(), 3);
+    assert!(
+        gens[0] < gens[1] && gens[1] < gens[2],
+        "generation_id must strictly advance across eviction and busy errors: {gens:?}"
+    );
+}
+
+#[tokio::test]
+async fn asr_elastic_sidecar_busy_propagates_code_in_realtime_transcription_failed() {
+    struct BusyTranscriber;
+    impl audio::Transcriber for BusyTranscriber {
+        fn transcribe_stream(
+            &self,
+            _req: audio::TranscriptionRequest,
+        ) -> BoxFuture<'static, Result<audio::TranscriptStream, GatewayError>> {
+            Box::pin(async {
+                Err(GatewayError::new(
+                    ErrorKind::Overloaded,
+                    "elastic asr stage timeout (500 ms)",
+                )
+                .with_code("sidecar_busy"))
+            })
+        }
+    }
+
+    let backend = Scripted::default();
+    let s = server_with_audio(Arc::new(backend), Some(Arc::new(BusyTranscriber)), None).await;
+    let mut c = connect(&s, false).await;
+
+    emit(
+        &mut c,
+        json!({"type":"session.update","session":{"audio":{"input":{"turn_detection":null,"transcription":{"model":"qwen3-asr"}}}}}),
+    )
+    .await;
+    assert_eq!(recv(&mut c).await["type"], "session.updated");
+
+    let pcm = vec![0x10u8; 4800];
+    emit(
+        &mut c,
+        json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(&pcm)}),
+    )
+    .await;
+    emit(&mut c, json!({"type":"input_audio_buffer.commit"})).await;
+    let events = until(&mut c, "conversation.item.input_audio_transcription.failed").await;
+    let failed = events.last().unwrap();
+    assert_eq!(failed["error"]["code"], "sidecar_busy");
+}

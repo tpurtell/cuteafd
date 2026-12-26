@@ -721,7 +721,14 @@ fn run_transcription(
                     usage.stop(&out.finish_reason);
                     usage.tokens(out.prompt_tokens, 0, out.output_tokens, 0);
                 }
-                Err(err) if err.kind == ErrorKind::Overloaded => usage.engine_error("sidecar_unavailable"),
+                Err(err) if err.kind == ErrorKind::Overloaded => {
+                    let code = match err.code.as_deref() {
+                        Some("sidecar_busy") => "sidecar_busy",
+                        Some("evicted_for_primary_kv") => "evicted_for_primary_kv",
+                        _ => "sidecar_unavailable",
+                    };
+                    usage.engine_error(code);
+                }
                 Err(_) if stream => usage.engine_error("transcription_failed"),
                 Err(_) => {}
             }

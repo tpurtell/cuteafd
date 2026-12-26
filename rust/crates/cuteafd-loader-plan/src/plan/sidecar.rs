@@ -687,7 +687,6 @@ struct MutableSparkState {
 struct MutableRtxState {
     budget: SidecarRtxBudget,
     remaining_free: u64,
-    remaining_elastic: u64,
 }
 
 /// Deterministic two-step greedy placement solver for enabled sidecars (RFC §3.2).
@@ -761,11 +760,9 @@ pub fn solve_sidecar_placement(
         .cloned()
         .map(|b| {
             let remaining_free = b.free_bytes;
-            let remaining_elastic = b.elastic_vmm_headroom_bytes;
             MutableRtxState {
                 budget: b,
                 remaining_free,
-                remaining_elastic,
             }
         })
         .collect();
@@ -862,8 +859,11 @@ pub fn solve_sidecar_placement(
                         req.kind.label(),
                     )
                 })?;
-            if gpu.budget.elastic_vmm_eligible && gpu.remaining_elastic >= needed {
-                gpu.remaining_elastic -= needed;
+            // Multiple elastic sidecars (`LFM3` + `ASR` + `TTS`) share the same lendable
+            // `ElasticVmmPool` headroom (0 B physical VRAM while `Cold`, LRU time-sharing
+            // when total slots exceed headroom), so admission checks `headroom >= needed`
+            // without deducting `needed` from `remaining_free` or blocking coexisting slots.
+            if gpu.budget.elastic_vmm_eligible && gpu.budget.elastic_vmm_headroom_bytes >= needed {
                 entries.push(SidecarPlacementEntry {
                     sidecar: req.kind,
                     model_id: req.model_id.clone(),
@@ -920,15 +920,15 @@ pub fn solve_sidecar_placement(
             return Ok(());
         }
 
-        // Unpinned RTX selection: prefer Track 5 ElasticVmmPool if eligible, else
+        // Unpinned RTX selection: prefer Track 5 ElasticVmmPool if eligible (shared lendable
+        // pool: requires `headroom >= needed` without deducting across time-shared slots), else
         // `VISION=auto`'s exact RTX rule (full primary KV target holds, picking the
         // device with largest remaining headroom above `kv_target_bytes`, device index tie-break).
         if let Some(idx) = rtxs
             .iter()
-            .position(|g| g.budget.elastic_vmm_eligible && g.remaining_elastic >= needed)
+            .position(|g| g.budget.elastic_vmm_eligible && g.budget.elastic_vmm_headroom_bytes >= needed)
         {
             let dev = rtxs[idx].budget.device;
-            rtxs[idx].remaining_elastic -= needed;
             entries.push(SidecarPlacementEntry {
                 sidecar: req.kind,
                 model_id: req.model_id.clone(),
@@ -1546,6 +1546,75 @@ mod tests {
                 "unexpected error for rank {bad_rank}: {err}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn elastic_vmm_admits_lfm3_asr_and_tts_sharing_headroom_above_largest_slot() -> Result<()> {
+        let lfm3 = SidecarRequest::lfm3(
+            "LiquidAI/LFM3-1.7B-NVFP4",
+            "/snap/lfm3",
+            SidecarGpuOverride::Auto,
+            131_072,
+            LFM3_NATIVE_LEDGER_BYTES,
+        );
+        let asr = SidecarRequest::asr(
+            "Qwen/Qwen3-ASR-0.6B",
+            "/snap/asr",
+            SidecarGpuOverride::Auto,
+            8_192,
+            4_096,
+        )?;
+        let tts = SidecarRequest::tts(
+            "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+            "/snap/tts",
+            SidecarGpuOverride::Auto,
+        );
+        // 4 GiB lendable headroom is > largest slot (~2.71 GiB TTS) and < sum (~7.2 GiB):
+        // all 3 elastic sidecars must be admitted on rtx:0 with elastic_vmm=true and 0 B KV delta!
+        let hw = SidecarPlacementHardware {
+            sparks: vec![],
+            rtx: vec![SidecarRtxBudget {
+                device: 0,
+                free_bytes: 10 * GIB,
+                kv_target_bytes: 10 * GIB,
+                elastic_vmm_eligible: true,
+                elastic_vmm_headroom_bytes: 4 * GIB,
+            }],
+            sidecar_port: 9103,
+        };
+        let plan = solve_sidecar_placement(SidecarDevicePolicy::Rtx, &[lfm3, asr, tts], &hw)?;
+        assert_eq!(plan.entries.len(), 3);
+        for entry in &plan.entries {
+            assert_eq!(
+                entry.placement,
+                SidecarLocation::Rtx {
+                    device: 0,
+                    elastic_vmm: true,
+                },
+                "{entry:?}"
+            );
+            assert_eq!(entry.primary_kv_delta_bytes, 0);
+        }
+
+        // If elastic headroom is below TTS (~2.65 GiB), TTS fails closed while free == kv_target.
+        let tight_hw = SidecarPlacementHardware {
+            sparks: vec![],
+            rtx: vec![SidecarRtxBudget {
+                device: 0,
+                free_bytes: 10 * GIB,
+                kv_target_bytes: 10 * GIB,
+                elastic_vmm_eligible: true,
+                elastic_vmm_headroom_bytes: 2 * GIB,
+            }],
+            sidecar_port: 9103,
+        };
+        let tts_only = SidecarRequest::tts(
+            "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+            "/snap/tts",
+            SidecarGpuOverride::Auto,
+        );
+        assert!(solve_sidecar_placement(SidecarDevicePolicy::Rtx, &[tts_only], &tight_hw).is_err());
         Ok(())
     }
 }

@@ -198,6 +198,19 @@ int32_t cuteafd_tts_required(const cuteafd_tts_spec* spec, cuteafd_tts_ledger* o
 int32_t cuteafd_tts_create(const cuteafd_tts_spec* spec, int32_t device,
                            uint64_t admitted_bytes, void** out_owner);
 
+/* Track 5 Elastic VMM: bind Qwen3-TTS onto pre-reserved invariant external VAs
+ * (`weights_va`, `kv_va`, `workspace_va` inside `sidecar_va`) with ZERO GPU
+ * allocations and ZERO GPU dereferences while Cold. */
+int32_t cuteafd_tts_create_external(const cuteafd_tts_spec* spec, int32_t device,
+                                    void* weights_va, uint64_t weights_bytes,
+                                    void* kv_va, uint64_t kv_bytes,
+                                    void* workspace_va, uint64_t workspace_bytes,
+                                    void** out_owner);
+
+int32_t cuteafd_tts_stream(void* owner, void** out_stream);
+int32_t cuteafd_tts_invalidate_external(void* owner);
+int32_t cuteafd_tts_reinit_external(void* owner);
+
 /* Upload a contiguous chunk into the static weight arena (sequential or
  * random 256B-aligned offset within [0, weight_bytes]). */
 int32_t cuteafd_tts_upload(void* owner, uint64_t offset, const void* data, uint64_t bytes);

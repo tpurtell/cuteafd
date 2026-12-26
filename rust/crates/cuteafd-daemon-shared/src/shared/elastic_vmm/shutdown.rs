@@ -55,6 +55,12 @@ impl BoundedSidecarThread {
         f();
     }
 
+    /// Signal stop and join with a bounded timeout (used when aborting a half-booted sidecar).
+    pub fn stop_and_join(mut self, timeout: Duration) -> bool {
+        self.signal_stop();
+        self.join_bounded(timeout)
+    }
+
     fn join_bounded(&mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let (mu, cv) = &*self.done;

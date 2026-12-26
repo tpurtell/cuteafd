@@ -63,7 +63,7 @@ use crate::{
         MAX_PIECE_CHARS,
     },
     tokenizer::{NonStreamingPrompt, Qwen3TtsTokenizer},
-    weights::{build_weight_plan, upload_weights},
+    weights::{build_weight_plan, pack_weights_into_slice, upload_weights},
 };
 
 const QUEUE_CAPACITY: usize = 64;
@@ -528,6 +528,12 @@ pub(crate) fn speech_error_to_gateway(err: SpeechError) -> GatewayError {
         }
         SpeechError::Unavailable(reason) => {
             GatewayError::new(ErrorKind::Overloaded, reason).with_code("sidecar_unavailable")
+        }
+        SpeechError::Busy(reason) => {
+            GatewayError::new(ErrorKind::Overloaded, reason).with_code("sidecar_busy")
+        }
+        SpeechError::Evicted(reason) => {
+            GatewayError::new(ErrorKind::Overloaded, reason).with_code("evicted_for_primary_kv")
         }
         SpeechError::Internal(msg) => GatewayError::upstream(msg),
     }
@@ -1059,6 +1065,644 @@ struct WorkerBootOutput<E: TtsPieceEngine> {
     accounting: SidecarOwnerAccounting,
     omitted_encoder_tensors: usize,
     omitted_encoder_mib: u64,
+}
+
+/// Exact invariant-VA byte layout of `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` inside
+/// `sidecar_va["tts"]` (`[weights | kv | workspace | slab_slack]`, all 256 B aligned).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TtsElasticArenaSlices {
+    pub weights: std::ops::Range<usize>,
+    pub kv: std::ops::Range<usize>,
+    pub workspace: std::ops::Range<usize>,
+    pub active_weights_bytes: u64,
+    pub active_kv_bytes: u64,
+    pub active_workspace_bytes: u64,
+    pub slot_bytes: usize,
+    pub slab_rounding_slack_bytes: u64,
+}
+
+impl TtsElasticArenaSlices {
+    pub fn compute(ledger: &TtsLedger, slab_bytes: usize) -> Result<Self> {
+        ensure!(
+            slab_bytes > 0 && slab_bytes % 256 == 0,
+            "TTS elastic slab_bytes ({slab_bytes}) must be a positive multiple of 256 B"
+        );
+        ensure!(
+            ledger.graphs_bytes == 0 && ledger.other_bytes == 0,
+            "TTS elastic ledger expects zero graphs/other bytes: {ledger:?}"
+        );
+        let w = usize::try_from(ledger.weights_bytes).context("tts weights_bytes overflow")?;
+        let kv = usize::try_from(ledger.kv_bytes).context("tts kv_bytes overflow")?;
+        let ws = usize::try_from(ledger.workspace_bytes).context("tts workspace_bytes overflow")?;
+        for (label, len) in [("weights", w), ("kv", kv), ("workspace", ws)] {
+            ensure!(
+                len > 0 && len % 256 == 0,
+                "TTS elastic slice {label} ({len} B) must be a positive multiple of 256 B"
+            );
+        }
+        let weights = 0..w;
+        let kv_end = w.checked_add(kv).context("tts kv VA end overflow")?;
+        let kv_range = w..kv_end;
+        let ws_end = kv_end.checked_add(ws).context("tts workspace VA end overflow")?;
+        let workspace = kv_end..ws_end;
+        let slot_bytes = ws_end
+            .checked_add(slab_bytes - 1)
+            .context("tts slot_bytes alignment overflow")?
+            / slab_bytes
+            * slab_bytes;
+        let slab_rounding_slack_bytes = (slot_bytes - ws_end) as u64;
+        debug_assert_eq!(
+            ledger.weights_bytes + ledger.kv_bytes + ledger.workspace_bytes + slab_rounding_slack_bytes,
+            slot_bytes as u64
+        );
+        Ok(Self {
+            weights,
+            kv: kv_range,
+            workspace,
+            active_weights_bytes: ledger.weights_bytes,
+            active_kv_bytes: ledger.kv_bytes,
+            active_workspace_bytes: ledger.workspace_bytes,
+            slot_bytes,
+            slab_rounding_slack_bytes,
+        })
+    }
+
+    pub fn slice_va(
+        base: cuteafd_ffi::CuteafdDeviceBuffer,
+        range: &std::ops::Range<usize>,
+    ) -> Result<cuteafd_ffi::CuteafdDeviceBuffer> {
+        ensure!(
+            !base.ptr.is_null() && range.end <= base.bytes,
+            "TTS elastic VA slice {:?} exceeds sidecar_va extent {}",
+            range,
+            base.bytes
+        );
+        Ok(cuteafd_ffi::CuteafdDeviceBuffer {
+            ptr: (base.ptr as usize + range.start) as *mut std::ffi::c_void,
+            bytes: range.len(),
+            ..base
+        })
+    }
+}
+
+/// Prepare an elastic VMM in-process `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` sidecar plan
+/// purely on CPU (`0 B` physical GPU VRAM while `Cold`!). Computes exact `sidecar_va["tts"]`
+/// slices across all three arenas (`weights`, `kv`, `workspace`), pinned host mirror bytes
+/// (`sidecar/tts/host-weights`), and `SidecarSlotSpec`.
+pub fn prepare_elastic_tts_sidecar_plan(
+    spec: InProcessTtsSidecarSpec,
+    elastic_cfg: cuteafd_daemon_shared::shared::elastic_vmm::ElasticVmmConfig,
+) -> Result<cuteafd_daemon_shared::shared::elastic_vmm::ElasticSidecarPlan> {
+    use cuteafd_daemon_shared::shared::elastic_vmm::{
+        drain_streams_bounded, wait_stream_bounded, BoundedSidecarThread, ElasticSidecarBinding,
+        ElasticSidecarHandle, ElasticSidecarPlan, ElasticStageError, ElasticVoiceWakeController,
+        LaunchKind, PinnedHostWeightMirror, SidecarHostMirror, SidecarPriority, SidecarSlotSpec,
+        ELASTIC_H2D_CHUNK_BYTES, ELASTIC_RETIRE_DRAIN_TIMEOUT, ELASTIC_SLOT_TTS,
+    };
+
+    elastic_cfg.validate()?;
+    let config = Arc::new(Qwen3TtsConfig::from_snapshot(&spec.snapshot)?);
+    let tokenizer = Arc::new(Qwen3TtsTokenizer::from_snapshot(&spec.snapshot)?);
+    let weight_plan = build_weight_plan(&spec.snapshot)?;
+
+    let plan_ledger = required_cpu(&weight_plan.spec)?;
+    if let Some(admission) = &spec.launcher_owner_bytes {
+        check_owners(admission, &plan_ledger, "launcher")?;
+    }
+    let admitted = owner_bytes(&plan_ledger)?;
+    let slices = TtsElasticArenaSlices::compute(&plan_ledger, elastic_cfg.slab_bytes())?;
+    let host_mirror_bytes = slices.active_weights_bytes;
+
+    let slot_spec = SidecarSlotSpec {
+        slot_id: ELASTIC_SLOT_TTS,
+        sidecar_id: "tts".into(),
+        priority: SidecarPriority::VoiceRealtime,
+        slot_bytes: slices.slot_bytes,
+        active_weights_bytes: slices.active_weights_bytes,
+        active_kv_bytes: slices.active_kv_bytes,
+        active_workspace_bytes: slices.active_workspace_bytes,
+        static_graph_and_const_bytes: 0,
+        graphs_bytes: 0,
+        graphs_resident_bytes: Some((0, 0)),
+        graph_namespace: None,
+        pool_tokens: u64::from(weight_plan.spec.max_talker_positions),
+        served_context: weight_plan.spec.max_talker_positions as usize,
+        host_weights_mirror_bytes: host_mirror_bytes,
+    };
+    let device = spec.device;
+    let host_mirror_spec = SidecarHostMirror {
+        sidecar_id: "tts".into(),
+        bytes: host_mirror_bytes,
+    };
+    let omitted_encoder_tensors = weight_plan.omitted_encoder_tensors;
+    let omitted_encoder_mib = weight_plan.omitted_encoder_bytes / (1 << 20);
+
+    let spawn = Box::new(move |binding: ElasticSidecarBinding| -> Result<ElasticSidecarHandle> {
+        ensure!(
+            binding.slot_id == ELASTIC_SLOT_TTS,
+            "unexpected elastic slot_id {} for Qwen3-TTS sidecar",
+            binding.slot_id
+        );
+        ensure!(
+            !binding.sidecar_va.ptr.is_null() && binding.sidecar_va.bytes >= slices.slot_bytes,
+            "elastic sidecar_va too small for Qwen3-TTS ({} < {})",
+            binding.sidecar_va.bytes,
+            slices.slot_bytes
+        );
+
+        let health = EngineHealth::new();
+        let totals = Arc::new(EngineTotals::new());
+        let utterances_total = Arc::new(AtomicU64::new(0));
+        let frames_total = Arc::new(AtomicU64::new(0));
+        let truncations_total = Arc::new(AtomicU64::new(0));
+        let queue = Arc::new(TtsWorkQueue::new(QUEUE_CAPACITY));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(usize, usize)>>();
+
+        let worker_queue = Arc::clone(&queue);
+        let worker_config = Arc::clone(&config);
+        let worker_health = health.clone();
+        let worker_totals = Arc::clone(&totals);
+        let worker_utterances = Arc::clone(&utterances_total);
+        let worker_frames = Arc::clone(&frames_total);
+        let worker_truncations = Arc::clone(&truncations_total);
+        let worker_stop_flag = Arc::clone(&stop_flag);
+        let worker_stop_notify = Arc::clone(&stop_notify);
+        let boot = spec.clone();
+        let slices_worker = slices.clone();
+
+        let slot_id = binding.slot_id;
+        let sidecar_va_addr = binding.sidecar_va.ptr as usize;
+        let sidecar_va_bytes = binding.sidecar_va.bytes;
+        let sidecar_va_device_id = binding.sidecar_va.device_id;
+        let sidecar_va_flags = binding.sidecar_va.flags;
+        let launch_gate = Arc::clone(&binding.launch_gate);
+        let wake_tx = binding.wake_tx.clone();
+        let stage_timeout_ms = binding.config.voice_stage_timeout_ms;
+        let active_requests = Arc::clone(&binding.active_requests);
+        let activity_seq = Arc::clone(&binding.activity_seq);
+        let stream_registry = binding.stream_registry.clone();
+
+        let active_requests_handle = Arc::clone(&binding.active_requests);
+        let activity_seq_handle = Arc::clone(&binding.activity_seq);
+
+        let stop_flag_for_stop = Arc::clone(&stop_flag);
+        let stop_notify_for_stop = Arc::clone(&stop_notify);
+        let queue_for_stop = Arc::clone(&queue);
+        let thread = BoundedSidecarThread::spawn(
+            slot_id,
+            move || {
+                stop_flag_for_stop.store(true, Ordering::Release);
+                stop_notify_for_stop.notify_waiters();
+                queue_for_stop.close_and_drain();
+            },
+            move || {
+                let _health_scope = scope_engine_health(worker_health.clone());
+                let _console_scope = console::scope_sidecar(worker_totals.clone());
+                let _ledger_owner = cuteafd_ffi::memory_ledger::owner("sidecar/tts");
+                let mut exit_guard = WorkerExitGuard {
+                    health: worker_health.clone(),
+                    queue: worker_queue.clone(),
+                    clean_exit: false,
+                };
+
+                let boot_res = (|| -> Result<_> {
+                    // SAFETY: NativeLibrary stays alive until all registered streams retire
+                    // cleanly (or is quarantined on fault/timeout).
+                    let library =
+                        Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&boot.native_lib)? });
+                    library.cuda_set_device(boot.device)?;
+                    let gpu = library.cuda_device_info(boot.device)?;
+                    ensure!(
+                        gpu.cuda_available != 0
+                            && gpu.integrated == 0
+                            && (gpu.compute_capability_major, gpu.compute_capability_minor)
+                                == (12, 0),
+                        "ELASTIC_VMM=on Qwen3-TTS requires a discrete SM120 RTX GPU (device {}: sm={}.{}, integrated={})",
+                        boot.device,
+                        gpu.compute_capability_major,
+                        gpu.compute_capability_minor,
+                        gpu.integrated
+                    );
+
+                    let required_ledger = NativeTts::required(&boot.native_lib, &weight_plan.spec)?;
+                    check_owners(&admitted, &required_ledger, "native plan")?;
+
+                    // 1. Allocate pinned host mirror (`sidecar/tts/host-weights`) and pack
+                    //    all 673 validated tensors directly from disk (0 B VRAM!).
+                    let mut host_mirror = PinnedHostWeightMirror::alloc_zeroed(
+                        &library,
+                        slices_worker.weights.len(),
+                        "sidecar/tts/host-weights",
+                    )?;
+                    pack_weights_into_slice(&weight_plan, host_mirror.bytes_mut())?;
+                    let tts_spec = weight_plan.spec;
+                    drop(weight_plan);
+
+                    // 2. Bind all three invariant external VA arenas (0 B VRAM while Cold!).
+                    let sidecar_va = cuteafd_ffi::CuteafdDeviceBuffer {
+                        ptr: sidecar_va_addr as *mut std::ffi::c_void,
+                        bytes: sidecar_va_bytes,
+                        device_id: sidecar_va_device_id,
+                        flags: sidecar_va_flags,
+                    };
+                    let weights_va =
+                        TtsElasticArenaSlices::slice_va(sidecar_va, &slices_worker.weights)?;
+                    let kv_va = TtsElasticArenaSlices::slice_va(sidecar_va, &slices_worker.kv)?;
+                    let workspace_va =
+                        TtsElasticArenaSlices::slice_va(sidecar_va, &slices_worker.workspace)?;
+
+                    // SAFETY: `weights_va`, `kv_va`, and `workspace_va` are verified disjoint
+                    // 256 B-aligned slices inside the permanently reserved invariant
+                    // `sidecar_va["tts"]` managed by `OwnedNativeElasticVmmPool`, and every
+                    // GPU access is guarded by `LaunchGate` + `RealSidecarStreamFence`.
+                    let tts = unsafe {
+                        NativeTts::create_external(
+                            &boot.native_lib,
+                            &tts_spec,
+                            boot.device,
+                            weights_va.ptr,
+                            weights_va.bytes as u64,
+                            kv_va.ptr,
+                            kv_va.bytes as u64,
+                            workspace_va.ptr,
+                            workspace_va.bytes as u64,
+                        )
+                    }
+                    .map_err(anyhow::Error::from)?;
+                    let max_prefill = tts.max_prefill_tokens() as usize;
+                    let max_talker = tts.max_talker_positions() as usize;
+
+                    let tts_stream = tts.stream().map_err(anyhow::Error::from)?;
+                    let h2d_stream =
+                        library.cuda_stream_create_named("sidecar/tts/h2d")?;
+                    stream_registry.register_streams(slot_id, &[tts_stream, h2d_stream]);
+
+                    let controller = ElasticVoiceWakeController::new(
+                        slot_id,
+                        "tts",
+                        Arc::clone(&launch_gate),
+                        wake_tx.clone(),
+                        stage_timeout_ms,
+                        Arc::clone(&active_requests),
+                        Arc::clone(&activity_seq),
+                        Arc::clone(&worker_stop_flag),
+                        Arc::clone(&worker_stop_notify),
+                    )?;
+
+                    Ok((
+                        library,
+                        ManuallyDrop::new(host_mirror),
+                        ManuallyDrop::new(tts),
+                        weights_va,
+                        tts_stream,
+                        h2d_stream,
+                        controller,
+                        max_prefill,
+                        max_talker,
+                    ))
+                })();
+
+                let (
+                    library,
+                    mut host_mirror,
+                    mut tts,
+                    weights_va,
+                    tts_stream,
+                    h2d_stream,
+                    controller,
+                    max_prefill,
+                    max_talker,
+                ) = match boot_res {
+                    Ok(state) => state,
+                    Err(err) => {
+                        let reason = format!("elastic Qwen3-TTS boot failed: {err:#}");
+                        worker_health.record_failure(reason.clone());
+                        stream_registry.mark_faulted(slot_id, reason);
+                        exit_guard.clean_exit = true;
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                if ready_tx.send(Ok((max_prefill, max_talker))).is_err() {
+                    let _ = stream_registry.retire_drained(slot_id, || {
+                        drain_streams_bounded(
+                            &library,
+                            boot.device,
+                            &[tts_stream, h2d_stream],
+                            ELASTIC_RETIRE_DRAIN_TIMEOUT,
+                            "qwen3-tts-elastic-abort",
+                        )
+                    });
+                    unsafe {
+                        ManuallyDrop::drop(&mut tts);
+                        let _ = library.cuda_stream_destroy(h2d_stream);
+                        ManuallyDrop::drop(&mut host_mirror);
+                    }
+                    drop(library);
+                    exit_guard.clean_exit = true;
+                    return;
+                }
+
+                tracing::info!(
+                    sidecar = "tts",
+                    elastic_vmm = true,
+                    model_id = %boot.model_id,
+                    device = boot.device,
+                    default_voice = %boot.default_voice,
+                    slot_mib = slices_worker.slot_bytes / (1 << 20),
+                    host_mirror_mib = slices_worker.active_weights_bytes / (1 << 20),
+                    omitted_encoder_tensors,
+                    omitted_encoder_mib,
+                    "elastic VMM Qwen3-TTS sidecar ready (Cold, 0 B physical VRAM)"
+                );
+
+                let mut faulted = false;
+                while let Some(task) = worker_queue.pop_blocking() {
+                    if worker_stop_flag.load(Ordering::Acquire) {
+                        if !task.chunk_tx.is_closed() {
+                            send_terminal_error(
+                                &task.chunk_tx,
+                                SpeechError::Unavailable("qwen3-tts sidecar shutting down".into()),
+                            );
+                        }
+                        break;
+                    }
+                    if task.cancelled.load(Ordering::Acquire) || task.chunk_tx.is_closed() {
+                        continue;
+                    }
+                    if let Some(reason) = worker_health.reason() {
+                        send_terminal_error(&task.chunk_tx, SpeechError::Unavailable(reason));
+                        continue;
+                    }
+
+                    let _active_guard = controller.begin_request();
+                    let wake_res = controller.ensure_resident_with(|wake_gen, deadline| {
+                        tts.invalidate_external()
+                            .map_err(anyhow::Error::from)
+                            .context("invalidating external Qwen3-TTS state")?;
+                        host_mirror.upload_chunked_under_gate(
+                            &library,
+                            boot.device,
+                            weights_va,
+                            h2d_stream,
+                            controller.launch_gate(),
+                            wake_gen,
+                            ELASTIC_H2D_CHUNK_BYTES,
+                            deadline,
+                            controller.stop_flag(),
+                        )?;
+                        wait_stream_bounded(
+                            &library,
+                            boot.device,
+                            h2d_stream,
+                            deadline,
+                            controller.stop_flag(),
+                            "tts-h2d-weights",
+                        )?;
+                        {
+                            let _g = controller
+                                .launch_gate()
+                                .try_enter(wake_gen, LaunchKind::Waking)
+                                .map_err(|e| {
+                                    anyhow::anyhow!("tts reinit preempted by LaunchGate: {e}")
+                                })?;
+                            tts.reinit_external()
+                                .map_err(anyhow::Error::from)
+                                .context("reinitializing external Qwen3-TTS runtime")?;
+                        }
+                        wait_stream_bounded(
+                            &library,
+                            boot.device,
+                            tts_stream,
+                            deadline,
+                            controller.stop_flag(),
+                            "tts-reinit",
+                        )?;
+                        Ok(())
+                    });
+
+                    let pinned_gen = match wake_res {
+                        Ok(gen) => gen,
+                        Err(ElasticStageError::BusyTimeout(msg)) => {
+                            send_terminal_error(&task.chunk_tx, SpeechError::Busy(msg));
+                            continue;
+                        }
+                        Err(ElasticStageError::Evicted(msg)) => {
+                            send_terminal_error(&task.chunk_tx, SpeechError::Evicted(msg));
+                            continue;
+                        }
+                        Err(ElasticStageError::Faulted(msg)) => {
+                            faulted = true;
+                            worker_health.record_failure(msg.clone());
+                            stream_registry.mark_faulted(slot_id, msg.clone());
+                            send_terminal_error(&task.chunk_tx, SpeechError::Unavailable(msg));
+                            break;
+                        }
+                        Err(
+                            ElasticStageError::ShuttingDown(msg)
+                            | ElasticStageError::StagingFailed(msg),
+                        ) => {
+                            send_terminal_error(&task.chunk_tx, SpeechError::Unavailable(msg));
+                            continue;
+                        }
+                    };
+
+                    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let gate_faulted = std::cell::Cell::new(false);
+                        let _ = run_piece_task_with_runner(
+                            &worker_config,
+                            &task,
+                            None,
+                            &worker_queue.shutting_down,
+                            || worker_stop_flag.load(Ordering::Acquire),
+                            &worker_health,
+                            &worker_totals,
+                            &worker_utterances,
+                            &worker_frames,
+                            &worker_truncations,
+                            |prompt, sampling, checkpoint| {
+                                let r = &worker_config.root;
+                                let tc = &r.talker_config;
+                                tts.synthesize_piece_with_gate(
+                                    prompt.role_ids,
+                                    &prompt.meta_codec_ids,
+                                    &prompt.text_ids,
+                                    r.tts_bos_token_id,
+                                    r.tts_eos_token_id,
+                                    r.tts_pad_token_id,
+                                    tc.codec_pad_id,
+                                    tc.codec_bos_id,
+                                    tc.codec_eos_token_id,
+                                    sampling,
+                                    checkpoint,
+                                    &mut || match controller.enter_inference(pinned_gen) {
+                                        Ok(guard) => Ok(guard),
+                                        Err(ElasticStageError::Faulted(msg)) => {
+                                            gate_faulted.set(true);
+                                            Err(msg)
+                                        }
+                                        Err(other) => Err(other.to_string()),
+                                    },
+                                )
+                            },
+                        );
+                        gate_faulted.get()
+                    }));
+
+                    match panic_res {
+                        Ok(true) => {
+                            faulted = true;
+                            let reason =
+                                "elastic Qwen3-TTS LaunchGate permanently faulted".to_owned();
+                            worker_health.record_failure(reason.clone());
+                            stream_registry.mark_faulted(slot_id, reason);
+                            break;
+                        }
+                        Ok(false) => {
+                            if !worker_health.is_healthy() {
+                                faulted = true;
+                                let reason = worker_health
+                                    .reason()
+                                    .unwrap_or_else(|| "elastic Qwen3-TTS faulted".into());
+                                stream_registry.mark_faulted(slot_id, reason);
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            faulted = true;
+                            let reason =
+                                "elastic qwen3-tts sidecar worker panicked during synthesis"
+                                    .to_owned();
+                            tracing::error!(%reason);
+                            worker_health.record_failure(reason.clone());
+                            stream_registry.mark_faulted(slot_id, reason.clone());
+                            send_terminal_error(&task.chunk_tx, SpeechError::Unavailable(reason));
+                            break;
+                        }
+                    }
+                }
+
+                // Bounded retirement: synchronize [tts_stream, h2d_stream] before drop.
+                if !faulted && worker_health.is_healthy() {
+                    if let Err(err) = stream_registry.retire_drained(slot_id, || {
+                        drain_streams_bounded(
+                            &library,
+                            boot.device,
+                            &[tts_stream, h2d_stream],
+                            ELASTIC_RETIRE_DRAIN_TIMEOUT,
+                            "qwen3-tts-elastic-retire",
+                        )
+                    }) {
+                        faulted = true;
+                        tracing::error!(
+                            %err,
+                            "elastic Qwen3-TTS stream retirement drain failed; quarantining storage"
+                        );
+                    }
+                } else {
+                    let reason = worker_health
+                        .reason()
+                        .unwrap_or_else(|| "elastic Qwen3-TTS faulted".into());
+                    stream_registry.mark_faulted(slot_id, reason);
+                }
+
+                if faulted || !worker_health.is_healthy() {
+                    library.quarantine_module_after_failed_drain();
+                    tracing::error!(
+                        "quarantining elastic Qwen3-TTS GPU storage and native library after fault"
+                    );
+                } else {
+                    // SAFETY: all registered streams drained cleanly and engine is healthy.
+                    unsafe {
+                        ManuallyDrop::drop(&mut tts);
+                        let _ = library.cuda_stream_destroy(h2d_stream);
+                        ManuallyDrop::drop(&mut host_mirror);
+                    }
+                    drop(library);
+                }
+                exit_guard.clean_exit = true;
+            },
+        );
+
+        let (max_prefill_tokens, max_talker_positions) = match ready_rx.recv() {
+            Ok(Ok(caps)) => caps,
+            Ok(Err(err)) => {
+                let _ = thread.stop_and_join(Duration::from_secs(2));
+                return Err(err).context("initializing elastic in-process Qwen3-TTS sidecar");
+            }
+            Err(_) => {
+                let _ = thread.stop_and_join(Duration::from_secs(2));
+                anyhow::bail!("elastic in-process Qwen3-TTS sidecar worker exited during startup");
+            }
+        };
+
+        let client = TtsEngineClient(Arc::new(TtsEngineInner {
+            queue,
+            config: Arc::clone(&config),
+            tokenizer: Arc::clone(&tokenizer),
+            default_voice: spec.default_voice.clone(),
+            max_prefill_tokens,
+            max_talker_positions,
+            health: health.clone(),
+            utterances_total: Arc::clone(&utterances_total),
+            next_seed: AtomicU64::new(1),
+        }));
+
+        let stats_totals = Arc::clone(&totals);
+        let stats_device = spec.device;
+        let stats_provider: Arc<dyn Fn() -> serde_json::Value + Send + Sync> = Arc::new(move || {
+            let mem = sidecar_owners_snapshot("tts");
+            json!({
+                "sidecar": "tts",
+                "elastic_vmm": true,
+                "placement": "rtx",
+                "rank_or_device": format!("rtx:{stats_device}"),
+                "reason": "in-process elastic VMM RTX sidecar",
+                "memory": mem,
+                "utterances_total": utterances_total.load(Ordering::Relaxed),
+                "frames_generated_total": frames_total.load(Ordering::Relaxed),
+                "max_frames_truncations_total": truncations_total.load(Ordering::Relaxed),
+                "totals": stats_totals.snapshot(),
+            })
+        });
+
+        let speech_backend: Arc<dyn SpeechBackend> = Arc::new(client.clone());
+        let realtime_synthesizer: Arc<dyn Synthesizer> = Arc::new(client.clone());
+        let entry = SidecarEntry::from_tts_engine(
+            spec.model_id.clone(),
+            spec.aliases.clone(),
+            health.witness(),
+            config.advertised_voices(),
+            config.advertised_languages(),
+            speech_backend,
+            Some(stats_provider),
+        )
+        .with_tts_synthesizer(realtime_synthesizer);
+
+        Ok(ElasticSidecarHandle {
+            slot_id,
+            sidecar_id: "tts".into(),
+            entry,
+            health,
+            active_requests: active_requests_handle,
+            activity_seq: activity_seq_handle,
+            thread,
+        })
+    });
+
+    Ok(ElasticSidecarPlan {
+        slot_id: ELASTIC_SLOT_TTS,
+        sidecar_id: "tts".into(),
+        priority: SidecarPriority::VoiceRealtime,
+        device,
+        spec: slot_spec,
+        host_mirror: host_mirror_spec,
+        spawn,
+    })
 }
 
 /// Boot the in-process Qwen3-TTS-12Hz-0.6B-CustomVoice sidecar on its dedicated
@@ -1768,6 +2412,12 @@ fn run_piece_task_with_runner(
                     param: "input",
                     message: format!("invalid Qwen3-TTS synthesis input: {msg}"),
                 });
+                break;
+            }
+            Err(TtsError::Evicted(msg)) => {
+                // Elastic VMM preemption for urgent primary KV reclaim: keep
+                // EngineHealth healthy so subsequent requests cleanly reload.
+                task_err = Some(SpeechError::Evicted(msg));
                 break;
             }
             Err(other) => {
@@ -3860,5 +4510,112 @@ mod tests {
         assert_eq!(snap["kv_bytes"], ledger.kv_bytes);
         assert_eq!(snap["workspace_bytes"], ledger.workspace_bytes);
         drop(guard);
+    }
+
+    #[test]
+    fn elastic_tts_arena_slices_conserve_exact_three_arenas_and_slack() {
+        let ledger = required_cpu(&cuteafd_ffi::tts::TtsSpec {
+            weight_bytes: cuteafd_ffi::tts::QWEN3_TTS_WEIGHT_BYTES,
+            ..Default::default()
+        })
+        .unwrap();
+        let slab = 16usize << 20;
+        let slices = TtsElasticArenaSlices::compute(&ledger, slab).unwrap();
+        assert_eq!(slices.weights.start, 0);
+        assert_eq!(slices.weights.end, slices.kv.start);
+        assert_eq!(slices.kv.end, slices.workspace.start);
+        assert_eq!(slices.active_weights_bytes, 2_268_872_960);
+        assert_eq!(slices.active_kv_bytes, 474_284_032);
+        assert_eq!(slices.active_workspace_bytes, 102_811_648);
+        assert_eq!(slices.slot_bytes, 170 * slab);
+        assert_eq!(slices.slab_rounding_slack_bytes, 6_158_080);
+        assert_eq!(
+            slices.active_weights_bytes
+                + slices.active_kv_bytes
+                + slices.active_workspace_bytes
+                + slices.slab_rounding_slack_bytes,
+            slices.slot_bytes as u64
+        );
+    }
+
+    #[test]
+    fn elastic_tts_mid_piece_eviction_returns_evicted_without_faulting_health_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        write_byte_fallback_test_tokenizer(dir.path());
+        let config = Qwen3TtsConfig::custom_voice_0b6_default();
+        let tokenizer = Qwen3TtsTokenizer::from_snapshot(dir.path()).unwrap();
+        let health = EngineHealth::new();
+        let totals = EngineTotals::new();
+        let utterances = AtomicU64::new(0);
+        let frames = AtomicU64::new(0);
+        let truncations = AtomicU64::new(0);
+        let req = ValidatedSpeechRequest {
+            model: "qwen3-tts".into(),
+            input: "Hello elastic world.".into(),
+            voice: Some("vivian".into()),
+            response_format: SpeechFormat::Wav,
+            language: Some("english".into()),
+        };
+
+        // 1. Mid-piece eviction returns SpeechError::Evicted AND keeps EngineHealth healthy!
+        let err = synthesize_utterance_with_runner(
+            &config,
+            &tokenizer,
+            "vivian",
+            &req,
+            1,
+            512,
+            4096,
+            None,
+            || false,
+            &health,
+            &totals,
+            &utterances,
+            &frames,
+            &truncations,
+            |_prompt, _sampling| Err(TtsError::Evicted("tts preempted for primary KV".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SpeechError::Evicted(_)), "{err:?}");
+        assert!(
+            health.is_healthy(),
+            "elastic eviction must NOT poison TTS EngineHealth"
+        );
+        let gw_evicted = speech_error_to_gateway(err);
+        assert_eq!(gw_evicted.code.as_deref(), Some("evicted_for_primary_kv"));
+        assert_eq!(gw_evicted.kind, ErrorKind::Overloaded);
+
+        // 2. Stage timeout maps cleanly to GatewayError code "sidecar_busy".
+        let gw_busy = speech_error_to_gateway(SpeechError::Busy("stage timeout".into()));
+        assert_eq!(gw_busy.code.as_deref(), Some("sidecar_busy"));
+        assert_eq!(gw_busy.kind, ErrorKind::Overloaded);
+
+        // 3. Subsequent utterance reloads & succeeds cleanly!
+        let ok = synthesize_utterance_with_runner(
+            &config,
+            &tokenizer,
+            "vivian",
+            &req,
+            2,
+            512,
+            4096,
+            None,
+            || false,
+            &health,
+            &totals,
+            &utterances,
+            &frames,
+            &truncations,
+            |_prompt, _sampling| {
+                Ok((
+                    vec![100i16; cuteafd_ffi::tts::TTS_SAMPLES_PER_FRAME * 2],
+                    2,
+                    false,
+                ))
+            },
+        )
+        .expect("reloaded utterance after eviction must succeed");
+        assert_eq!(ok.codec_frames, 2);
+        assert!(health.is_healthy());
     }
 }

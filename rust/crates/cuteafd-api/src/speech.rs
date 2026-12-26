@@ -132,6 +132,8 @@ impl SpeechChunk {
 pub enum SpeechError {
     BadRequest { param: &'static str, message: String },
     Unavailable(String),
+    Busy(String),
+    Evicted(String),
     Internal(String),
 }
 
@@ -359,6 +361,29 @@ pub fn router(
         .with_state(state)
 }
 
+fn speech_elastic_503_response(
+    requested_model: &str,
+    code: &'static str,
+    reason: &str,
+) -> Response {
+    let message = crate::error::bounded_error_detail(&format!(
+        "sidecar model '{requested_model}' is unavailable: {reason}"
+    ));
+    let body = json!({
+        "error": {
+            "message": message,
+            "type": "server_error",
+            "param": "model",
+            "code": code,
+        }
+    });
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    response
+}
+
 fn speech_error_response(
     err: SpeechError,
     state: &SpeechState,
@@ -373,6 +398,18 @@ fn speech_error_response(
                 u.engine_error("sidecar_unavailable");
             }
             sidecar_unavailable_response("/v1/audio/speech", headers, requested_model, &reason)
+        }
+        SpeechError::Busy(reason) => {
+            if let Some(u) = usage {
+                u.engine_error("sidecar_busy");
+            }
+            speech_elastic_503_response(requested_model, "sidecar_busy", &reason)
+        }
+        SpeechError::Evicted(reason) => {
+            if let Some(u) = usage {
+                u.engine_error("evicted_for_primary_kv");
+            }
+            speech_elastic_503_response(requested_model, "evicted_for_primary_kv", &reason)
         }
         SpeechError::Internal(msg) => {
             if let Some(reason) = state.health.reason() {
@@ -541,7 +578,14 @@ async fn handle_speech(
                     ], bytes).into_response()
                 }
                 Err(err) => {
-                    guard.finish_err("speech");
+                    let code = match &err {
+                        SpeechError::Busy(_) => "sidecar_busy",
+                        SpeechError::Evicted(_) => "evicted_for_primary_kv",
+                        SpeechError::Unavailable(_) => "sidecar_unavailable",
+                        SpeechError::BadRequest { .. } => "invalid_request",
+                        SpeechError::Internal(_) => "speech",
+                    };
+                    guard.finish_err(code);
                     speech_error_response(err, &state, &headers, &requested_model, None)
                 }
             }
@@ -640,6 +684,8 @@ async fn handle_speech(
                         Err(err) => {
                             let (code, detail) = match err {
                                 SpeechError::Unavailable(reason) => ("sidecar_unavailable", reason),
+                                SpeechError::Busy(reason) => ("sidecar_busy", reason),
+                                SpeechError::Evicted(reason) => ("evicted_for_primary_kv", reason),
                                 SpeechError::BadRequest { message, .. } => ("invalid_request", message),
                                 SpeechError::Internal(msg) => {
                                     if let Some(reason) = health.reason() {
@@ -1226,5 +1272,65 @@ mod tests {
         assert_eq!(records[0].tokens_in, Some(7));
         assert_eq!(records[0].tokens_out, Some(3));
         assert_eq!(records[0].stop_reason.as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn elastic_busy_and_evicted_errors_return_503_with_retry_after_and_exact_code() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        struct ElasticFailBackend(SpeechError);
+        impl SpeechBackend for ElasticFailBackend {
+            fn synthesize(&self, _req: ValidatedSpeechRequest) -> SpeechFuture {
+                let err = self.0.clone();
+                Box::pin(async move { Err(err) })
+            }
+        }
+
+        for (err, expected_code) in [
+            (
+                SpeechError::Busy("voice stage timeout (500 ms)".into()),
+                "sidecar_busy",
+            ),
+            (
+                SpeechError::Evicted("evicted for primary KV reclaim".into()),
+                "evicted_for_primary_kv",
+            ),
+        ] {
+            let app = router(
+                "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice".into(),
+                Arc::new(ElasticFailBackend(err)),
+                HealthWitness(Arc::new(|| None)),
+            );
+            let resp = app
+                .oneshot(
+                    Request::post("/v1/audio/speech")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "model": "qwen3-tts",
+                                "input": "Hello world.",
+                                "response_format": "wav",
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                resp.headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["error"]["code"], expected_code);
+            assert_eq!(payload["error"]["type"], "server_error");
+        }
     }
 }
