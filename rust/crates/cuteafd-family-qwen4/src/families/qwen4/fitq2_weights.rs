@@ -32,7 +32,7 @@ use cuteafd_core::{memory_layout::ArenaTag, DType, SparkReplyFormat};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        dense_batch_peak_transient_bytes, dense_staging_arena_layout, resident_accounting,
+        dense_batch_peak_transient_bytes, dense_staging_arena_layout, exact_batch_peak_transient_bytes, resident_accounting,
         DenseProjectionStaging, ExactTensorStaging, PhysicalPart, ResidentAccounting,
         RoutedLayerStaging, EXACT_STREAM_CHUNK_BYTES,
     },
@@ -226,14 +226,6 @@ pub fn spark_rank_arena_layouts(
     build_spark_rank_arena_layouts(rank, &sp)
 }
 
-fn planned_exact_transient_bytes(exacts: &[ExactTensorStaging]) -> u64 {
-    exacts
-        .iter()
-        .map(|t| t.part.byte_length.min(EXACT_STREAM_CHUNK_BYTES as u64))
-        .max()
-        .unwrap_or(0)
-}
-
 /// Completed pure-CPU [`HostArenaSink`] staging result for one Qwen4 MoE RTX coordinator rank.
 pub struct StagedQwen4Fitq2RtxHost {
     pub rank: usize,
@@ -271,7 +263,7 @@ pub fn stage_rtx_rank_to_host(
             let mut sink = HostArenaSink::new(layout);
             let peak = stage_exact_tensors(snapshot, rp.exact, &mut sink)?;
             sink.verify_complete()?;
-            let bound = planned_exact_transient_bytes(rp.exact);
+            let bound = exact_batch_peak_transient_bytes(rp.exact)?;
             ensure!(
                 peak as u64 <= bound,
                 "RTX rank {rank} exact staging transient peak ({peak}) exceeded planned bound ({bound})"
@@ -668,7 +660,7 @@ pub fn stage_rtx_rank_to_device_arenas<'a>(
             let mut sink = DeviceWeightArenaSink::new(device, arena)?;
             let peak = stage_exact_tensors(snapshot, rp.exact, &mut sink)?;
             let allocs = sink.into_allocations()?;
-            let bound = planned_exact_transient_bytes(rp.exact);
+            let bound = exact_batch_peak_transient_bytes(rp.exact)?;
             ensure!(
                 peak as u64 <= bound,
                 "RTX rank {rank} exact device upload transient peak ({peak}) exceeded planned bound ({bound})"
@@ -1798,7 +1790,6 @@ mod tests {
 
                 for rank in 0..rtx {
                     let staged = stage_rtx_rank_to_host(dir.path(), &plan, rank)?;
-                    assert!(staged.dense_stats.sign_cache_hits > 0, "{label} rtx={rtx} rank={rank}");
                     assert_dense_host_matches_oracle(&plan, rank, &staged, &raw_parts)?;
                     if let Some(exact_sink) = &staged.exact_sink {
                         for t in &plan.rtx_exact[rank] {

@@ -16,7 +16,7 @@ pub use transform::{
     stage_tile_words_into, tile_needs_fq4_interleave, tile_needs_fq6_interleave,
     tile_word_transform, unpack_signs_f16, unpack_signs_f16_into, unpack_signs_f16_range_into,
     unstage_fq4_tile_bytes, unstage_fq4_tiles_into, unstage_fq6_tile_bytes, unstage_fq6_tiles_into,
-    untile_plain8_into, validate_sign_bitset, Fitq2TransformError, SignUnpackCache,
+    untile_plain8_into, validate_sign_bitset, Fitq2TransformError,
     TileWordTransform, FITQ2_FQ0P5_MARKER, FITQ2_FQ0P75_MARKER, FITQ2_FQ1P25_MARKER,
     FITQ2_FQ1P5_MARKER, FITQ2_FQ1P75_MARKER, FITQ2_FQ1_MARKER, FITQ2_FQ4_STAGED_ORDER,
     FITQ2_FQ4_TILE_BYTES, FITQ2_FQ4_TILE_WORDS, FITQ2_FQ6_STAGED_ORDER, FITQ2_FQ6_TILE_BYTES,
