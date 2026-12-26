@@ -852,7 +852,10 @@ impl NativeTts {
     ///
     /// # Safety
     /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on this owner's
-    /// device for the lifetime of this owner, and must be physically backed before inference.
+    /// device for the lifetime of this owner. Before calling [`reinit_external`] or any
+    /// inference method, the caller must physically back the VMM slabs behind these VAs, keep
+    /// them mapped through the bounded stream fence (and all subsequent kernel launches), and
+    /// guard launches and unmaps via the slot's `LaunchGate`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn bind_external_va(
         &mut self,
@@ -886,8 +889,10 @@ impl NativeTts {
     ///
     /// # Safety
     /// All three VAs must remain valid, 256-byte aligned CUDA virtual addresses on `device`
-    /// for the lifetime of this owner, and must be physically backed (with weights uploaded
-    /// and `reinit_external()` completed) before calling synthesis or decode methods.
+    /// for the lifetime of this owner. Before calling [`reinit_external`], the caller must
+    /// physically back the VMM slabs behind these VAs and keep them mapped through the bounded
+    /// stream fence (and through every synthesis/decode launch, guarded by the slot's
+    /// `LaunchGate` with weights uploaded and `reinit_external()` completed).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn create_external(
         path: &Path,
@@ -966,6 +971,10 @@ impl NativeTts {
         }
     }
 
+    /// Re-initialize transient KV/workspace arenas on the bound external VAs after wake H2D
+    /// staging. Relies on the `unsafe` external-VA contract from [`bind_external_va`] /
+    /// [`create_external`]: VMM slabs must already be physically backed, remain mapped through
+    /// the caller's bounded stream fence, and be serialized against eviction via `LaunchGate`.
     pub fn reinit_external(&mut self) -> Result<(), TtsError> {
         validate_external_reinit_op(self.external_backing, self.va_bound)?;
         // SAFETY: live bound external-backed owner with mapped slabs under LaunchGate(Waking).
