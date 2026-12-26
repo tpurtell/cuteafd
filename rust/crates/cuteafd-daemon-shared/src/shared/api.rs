@@ -1226,6 +1226,27 @@ async fn serve_http_until(listener: tokio::net::TcpListener, router: axum::Route
     }
 }
 
+/// A server from the moment its engine is ready: `open` makes the router and binds the port, and HTTP is served until
+/// shutdown. However that ends, also with an error of `open` or of HTTP, the scheduler's worker is joined before this
+/// returns, so that the engine lets go of its cards and Sparks in order. The worker ends when its queue closes: `open`
+/// owns every sender of it.
+pub async fn serve_ready<F>(worker: tokio::task::JoinHandle<anyhow::Result<()>>, family: &str, open: impl FnOnce() -> F) -> anyhow::Result<()>
+where F: std::future::Future<Output = anyhow::Result<(tokio::net::TcpListener, axum::Router)>> {
+    let mut worker = Some(worker);
+    let served = async {
+        let (listener, router) = open().await?;
+        cuteafd_bench::ready(&listener);
+        crate::shared::memory_report::log("ready");
+        tokio::select! {
+            served = serve_http(listener, router, family) => Ok(served?),
+            _ = watch_scheduler(&mut worker) => unreachable!(),
+        }
+    }.await;
+    let joined = finish_scheduler(&mut worker, family).await;
+    // What ended the server says more than what its worker made of that.
+    served.and(joined)
+}
+
 /// Only called after the listener stops: a broken peer must not prevent trace drain.
 pub async fn finish_scheduler(worker: &mut Option<tokio::task::JoinHandle<anyhow::Result<()>>>, family: &str) -> anyhow::Result<()> {
     let Some(worker) = worker.take() else { return Ok(()) };
@@ -1499,6 +1520,27 @@ mod tests {
         let abort = worker.abort_handle();
         finish_scheduler_with_timeout(worker, "stuck fixture", std::time::Duration::from_millis(1)).await.unwrap();
         abort.abort();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_open_still_joins_its_scheduler() {
+        for worker_fails in [false, true] {
+            let (queue, mut receive) = tokio::sync::mpsc::channel::<()>(1);
+            let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = ended.clone();
+            let worker = tokio::spawn(async move {
+                while receive.recv().await.is_some() {}
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                anyhow::ensure!(!worker_fails, "the engine broke as well");
+                Ok(())
+            });
+            let error = serve_ready(worker, "fixture", || async move {
+                let _queue = queue;
+                anyhow::bail!("the port is taken")
+            }).await.unwrap_err();
+            assert!(ended.load(std::sync::atomic::Ordering::SeqCst), "returned before the worker ended");
+            assert_eq!(error.to_string(), "the port is taken");
+        }
     }
 
     #[test]

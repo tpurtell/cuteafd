@@ -78,16 +78,10 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         })
     });
     let context = rx.await.context("the Ling-3.3 worker ended before it was ready")??;
-    let limits = args.engine.prefix.reserve.limits(context)?;
-    let hub = console::hub(args.console.console_text, || Ok(console::Layout::new(ID, profile.id.clone(), snapshot.clone())));
-    let router = router_for_model(queue, limits, stats, Duration::from_secs(25), hub.clone(), api.serve(profile, &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
-    cuteafd_bench::ready(&listener);
-    memory_report::log("ready");
-    let mut worker = Some(worker);
-    tokio::select! {
-        served = api::serve_http(listener, api.app(router, hub), ID) => served?,
-        _ = api::watch_scheduler(&mut worker) => unreachable!(),
-    }
-    api::finish_scheduler(&mut worker, ID).await
+    api::serve_ready(worker, ID, || async move {
+        let limits = args.engine.prefix.reserve.limits(context)?;
+        let hub = console::hub(args.console.console_text, || Ok(console::Layout::new(ID, profile.id.clone(), snapshot.clone())));
+        let router = router_for_model(queue, limits, stats, Duration::from_secs(25), hub.clone(), api.serve(profile, &snapshot)?);
+        Ok((tokio::net::TcpListener::bind(&args.listen).await?, api.app(router, hub)))
+    }).await
 }
