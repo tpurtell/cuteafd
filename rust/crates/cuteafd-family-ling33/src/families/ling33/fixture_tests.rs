@@ -150,7 +150,7 @@ pub(in crate::families::ling33) fn on_fixture(waves: usize, run: impl for<'a> Fn
     let arena = DeviceWeightArena::new(device, planned.arena.clone(), TEST_ARENA)?;
     let weights = Weights::load(device, &card, &arena, mount_host_bytes(&card)?)?;
     let dense = DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), scratch: None, head_scratch: None,
-        stacks: BTreeMap::new(), joined_bytes: 0, decoded_host_bytes: 0, exact_mount_host_bytes: 0 };
+        stacks: BTreeMap::new(), unstacked_pairs: Vec::new(), joined_bytes: 0, decoded_host_bytes: 0, exact_mount_host_bytes: 0 };
     let step_programs = StepPrograms { names: BTreeSet::new(), binaries: Vec::new(), scratch: SCRATCH };
     let part = Part { device, weights, card: &dense, step: shape.layout(&cfg)?,
         cache: CacheLayout::new(&cfg, 1, 0, MlaKvLayout::Fp8, PAGES, SLOTS)?, states };

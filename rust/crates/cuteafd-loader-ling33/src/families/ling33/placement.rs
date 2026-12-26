@@ -217,6 +217,23 @@ impl Ling33Vision {
                         owners.push(tail);
                     }
                 }
+                if matches!(location.device, Device::Spark(_)) && self.decoded_host_bytes > 0 {
+                    // Remote Spark vision workers run `TowerSpec::from_snapshot` and decode `fq6`
+                    // weights on that Spark's unified memory, not on the coordinator host (#45770).
+                    owners.push(Component::allocation(
+                        Allocation::buffer(
+                            format!("{backing}.decode"),
+                            location,
+                            self.decoded_host_bytes,
+                            Lifetime { first: Phase::Load, last: Phase::Load },
+                            Category::Staging,
+                            "vision Bf16Rows host decode",
+                        ),
+                        ByteCurve::fixed(self.decoded_host_bytes, maximum),
+                        false,
+                        maximum,
+                    ));
+                }
             }
             if placement.kind != EncoderKind::Off {
                 if self.media_cache > 0 {
@@ -234,7 +251,7 @@ impl Ling33Vision {
                         maximum,
                     ));
                 }
-                if self.decoded_host_bytes > 0 {
+                if matches!(placement.kind, EncoderKind::Rtx { .. }) && self.decoded_host_bytes > 0 {
                     owners.push(Component::allocation(
                         Allocation::buffer(
                             format!("{}.decode.{option}", self.weights.id()),
@@ -627,7 +644,7 @@ impl Ling33Inputs {
             0 => 0,
             _ => {
                 self.card_experts.arenas[gpu][count - 1].bytes() as u64
-                    + self.card_experts.workspace.iter().sum::<u64>()
+                    + self.card_experts.workspace[count - 1].iter().sum::<u64>()
             }
         };
         let first = local.first().copied().unwrap_or(0);
@@ -813,8 +830,9 @@ impl Ling33Inputs {
         }
 
         if self.gpus() == 2 {
-            // TP2 KDA `o_proj` and FFN `down_proj` BF16/FP32 partial exchange (2 alternating receive slots).
-            let peer = PeerStorageLayout::new(2, rows * self.cfg.hidden * 4, peer_wait_diagnostics())
+            // TP2 KDA `o_proj` and FFN `down_proj` BF16 partial exchange (2 alternating receive slots;
+            // engine sends BF16 per engine.rs:278 / GLM-5.4 :432).
+            let peer = PeerStorageLayout::new(2, rows * self.cfg.hidden * 2, peer_wait_diagnostics())
                 .map_err(refusal)?;
             for (name, bytes) in [
                 ("recv.0", peer.receive_bytes),
@@ -970,7 +988,7 @@ impl Ling33Inputs {
                 maximum,
                 MemoryKind::Experts,
             )?);
-            for (name, bytes) in ["scratch", "output"].into_iter().zip(self.card_experts.workspace) {
+            for (name, bytes) in ["scratch", "output"].into_iter().zip(self.card_experts.workspace[held - 1]) {
                 out.extend(buffer(
                     format!("ling33.experts.{gpu}.{name}.{held}"),
                     location,
@@ -985,7 +1003,7 @@ impl Ling33Inputs {
                 &format!("ling33.experts.{gpu}.scratch.{held}"),
                 location,
                 Lifetime::RESIDENT,
-                self.card_experts.scratch.clone(),
+                self.card_experts.scratch[held - 1].clone(),
                 maximum,
             )?);
         }
@@ -1060,6 +1078,13 @@ impl Ling33Inputs {
     }
 
     fn check(&self, request: &Request) -> Result<(), Refusal> {
+        if self.shape.sequences == 0 || self.shape.sequences > self.shape.decode_rows {
+            return Err(invalid(format!(
+                "Ling-3.3-flash concurrency ({}) exceeds decode_rows ({}) or is zero; \
+                 keep CONCURRENCY in 1..={}",
+                self.shape.sequences, self.shape.decode_rows, self.shape.decode_rows
+            )));
+        }
         let (gpus, counts) = (self.gpus(), self.routed.len() + 1);
         let by_card = [
             self.dense.cards.len(),
@@ -1072,12 +1097,13 @@ impl Ling33Inputs {
         if !matches!(gpus, 1 | 2)
             || by_card.iter().any(|&len| len != gpus)
             || self.card_experts.arenas.iter().any(|arenas| arenas.len() + 1 != counts)
+            || self.card_experts.workspace.len() + 1 != counts
+            || self.card_experts.scratch.len() + 1 != counts
             || self.spark_experts.len() != counts
             || self.spark_experts.iter().any(|ranks| ranks.len() != self.sparks)
             || self.links.is_empty() != (self.sparks == 0)
             || request.context.maximum != self.context.maximum
             || self.context.maximum != self.shape.context as u64
-            || !(1..=self.shape.decode_rows).contains(&self.shape.sequences)
             || self.maximum_pages() == 0
         {
             return Err(invalid("the facts of the Ling-3.3-flash launch do not belong together"));
@@ -1119,21 +1145,7 @@ impl Recipe for Ling33Inputs {
         );
 
         let modes = layer_modes(&self.cfg, self.gpus());
-        let spec = self.hop_spec();
-        let hops = plan_hops(&modes, &spec).map_err(invalid)?;
-        let hops = cuteafd_loader_placement::placement::hop_buffer_bytes(&hops, &spec, self.gpus())
-            .ok_or(Refusal::Overflow("Ling-3.3-flash residual hops"))?;
-        for (gpu, &bytes) in hops.iter().enumerate() {
-            components.extend(buffer(
-                format!("ling33.hops.{gpu}"),
-                Location::coordinator(gpu as u8),
-                bytes,
-                Lifetime::TARGET,
-                Category::Transport,
-                "residual stream sent between coordinator cards",
-                maximum,
-            ));
-        }
+        // Engine copies residual slices straight via peer `push_to` (no dedicated `ling33.hops.{gpu}` buffers).
 
         let mut variables: Vec<_> = modes
             .iter()

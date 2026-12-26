@@ -180,7 +180,6 @@ pub fn wanted(cfg: &Ling33Config, bufs: &BTreeSet<Buf>, gpus: usize, gpu: usize,
 /// What the plan has and the engine leaves alone (#1394): each goes from here when the loader drops it.
 pub fn spare(name: &str, gpus: usize, gpu: usize, space: Space) -> bool {
     match name {
-        "half" => gpus == 1,
         "step_header" => space == Space::Unit,
         "ids" | "select" => gpu > 0,
         _ => false,

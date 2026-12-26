@@ -63,13 +63,20 @@ type Fields = Vec<(String, usize)>;
 impl StepShape {
     fn check(&self) -> Result<()> {
         ensure!(
+            self.sequences > 0 && self.sequences <= self.decode_rows,
+            "Ling-3.3-flash concurrency ({}) exceeds decode_rows ({}) or is zero; \
+             keep CONCURRENCY in 1..={}",
+            self.sequences,
+            self.decode_rows,
+            self.decode_rows
+        );
+        ensure!(
             matches!(self.gpus, 1 | 2)
                 && self.gpu < self.gpus
                 && (1..=128).contains(&self.decode_rows)
                 && (1..=4096).contains(&self.prefill_rows)
                 && self.waves > 0
-                && self.context > 0
-                && self.sequences > 0,
+                && self.context > 0,
             "invalid Ling-3.3-flash step shape {self:?}"
         );
         Ok(())
@@ -187,9 +194,9 @@ impl StepShape {
         add("activated", inter * 2);
         add("router_logits", cfg.experts * 4);
 
-        // Residual / TP2 partial buffer (`half` on both 1 and 2 GPUs; FP32 `reduction` on TP2).
-        add("half", cfg.hidden * 2);
+        // TP2 partial & FP32 reduction buffers (`half` and `reduction` exist on 2 cards only).
         if self.gpus == 2 {
+            add("half", cfg.hidden * 2);
             add("reduction", cfg.hidden * 4);
         }
         if self.lead() {

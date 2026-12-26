@@ -1971,12 +1971,14 @@ def muse_glimmer_manifest_ok(manifest):
     return True
 
 
-def ling33_manifest_ok(manifest):
+def ling33_manifest_ok(manifest, *, decode_rows: int = 64):
     """Seal the SM120 Ling-3.3-flash coordinator program inventory (T2 e8b8acac + shared Ling FFN/router).
 
     Requires:
     - Core KDA, CSA index producer/top-k/expand, pre-absorbed MLA Q-absorb & Gate-UV, Rank-Norm-Pack,
       fused Add+RMSNorm (H=4096), Sparse MLA prefill, and shared Ling FFN/router programs (`ling3_*` and `ling32_*`).
+    - When ``decode_rows > 64`` (e.g. 128), also requires the ``m128`` KDA, CSA index, and Sparse MLA decode
+      programs (including ``ling33_kda_core_m128_live``/``ling33_kda_commit_c_m128`` and TP2 ``ling332_*`` twins).
     - Explicit SM120 `_sm170` AND `_sm188` card plans on every non-BMS `ling33_sparse_mla_decode_*` program
       (either via `card_plans` or explicit `<base>_sm170` + `<base>_sm188` entries).
     - Zero `m128` FITQ INT8 dense decode programs (INT8 decode caps at `FITQ_A8_DECODE_MAX_ROWS = 64`).
@@ -2037,6 +2039,15 @@ def ling33_manifest_ok(manifest):
         'ling32_swiglu_split_i640',
         'ling32_swiglu_split_i640_live',
     }
+    if decode_rows > 64:
+        required_exact.update({
+            'ling33_index_producer_c_m128_live',
+            'ling33_index_topk_decode_m128_live',
+            'ling33_kda_commit_c_m128',
+            'ling33_kda_core_m128_live',
+            'ling332_kda_commit_c_m128',
+            'ling332_kda_core_m128_live',
+        })
     if not required_exact <= set(by_name):
         return False
 
@@ -2060,8 +2071,10 @@ def ling33_manifest_ok(manifest):
                 # Non-BMS sparse MLA decode without SM120 card plans is invalid on One-SM120-Build.
                 return False
 
-    required_decode = 'ling33_sparse_mla_decode_h64_fp8_m64_live'
-    if required_decode not in card_planned:
+    required_decodes = {'ling33_sparse_mla_decode_h64_fp8_m64_live'}
+    if decode_rows > 64:
+        required_decodes.add('ling33_sparse_mla_decode_h64_fp8_m128_live')
+    if not required_decodes <= set(card_planned):
         return False
     return all({170, 188} <= sms for sms in card_planned.values())
 
