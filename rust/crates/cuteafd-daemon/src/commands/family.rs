@@ -462,8 +462,11 @@ pub(crate) fn refuse_unresolved_decode_graph_buckets(matches: &clap::ArgMatches)
     let resolved = decode_graph_bucket_families();
     let asked = sub.try_get_one::<DecodeGraphBuckets>(DECODE_GRAPH_BUCKETS).ok().flatten();
     if BUCKETS_ONLY.contains(&family) {
-        ensure!(asked != Some(&DecodeGraphBuckets::Off), "--decode-graph-buckets off: {family} records its decode graphs per row bucket and \
-            has no exact-row graphs; use auto or on, or --decode-graphs false");
+        // As `release_check_decode_graph_buckets` of the launcher: both say something only of graphs that are recorded.
+        let graphs = sub.try_get_one::<bool>("decode_graphs").ok().flatten().copied().unwrap_or(false);
+        ensure!(graphs || asked != Some(&DecodeGraphBuckets::On), "--decode-graph-buckets on requires --decode-graphs true");
+        ensure!(!graphs || asked != Some(&DecodeGraphBuckets::Off), "--decode-graph-buckets off: {family} records its decode graphs per row \
+            bucket and has no exact-row graphs; use auto or on, or --decode-graphs false");
         return Ok(());
     }
     if resolved.contains(&family) || asked != Some(&DecodeGraphBuckets::On) {
@@ -618,9 +621,20 @@ mod tests {
                 // The family's own arguments still parse beside the shared option.
                 crate::cli::Cli::from_arg_matches(&matches).unwrap();
                 let refused = refuse_unresolved_decode_graph_buckets(&matches);
-                if value == "off" && BUCKETS_ONLY.contains(&family) {
-                    let error = refused.unwrap_err().to_string();
-                    assert!(error.contains(&format!("{family} records its decode graphs per row bucket")), "{error}");
+                if BUCKETS_ONLY.contains(&family) {
+                    // Without graphs, their default, only `on` is refused; with them only `off`.
+                    let without = refused.map_err(|error| error.to_string());
+                    assert_eq!(without.is_err(), value == "on", "{serve} {value}: {without:?}");
+                    assert!(without.err().is_none_or(|error| error.contains("on requires --decode-graphs true")), "{serve} {value}");
+                    argv.extend(["--decode-graphs", "true"]);
+                    let with_graphs = refuse_unresolved_decode_graph_buckets(&command().try_get_matches_from(&argv).unwrap());
+                    match value {
+                        "off" => {
+                            let error = with_graphs.unwrap_err().to_string();
+                            assert!(error.contains(&format!("{family} records its decode graphs per row bucket")), "{error}");
+                        }
+                        _ => with_graphs.unwrap_or_else(|error| panic!("{serve} {value} with graphs: {error}")),
+                    }
                 } else if value == "on" && unresolved.contains(&family) {
                     let error = refused.unwrap_err().to_string();
                     assert!(error.contains(&format!("--decode-graph-buckets on is not yet qualified for {family}")), "{error}");
