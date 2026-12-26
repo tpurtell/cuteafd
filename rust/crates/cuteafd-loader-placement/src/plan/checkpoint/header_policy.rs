@@ -623,10 +623,10 @@ pub fn fitq2_forms(config: &Value) -> Forms {
     match detect_header_family(config) {
         // The vision tower always runs unencoded, from the checkpoint that also has the FP8 Engram tables (#1155).
         Some(HeaderFamily::Hy4Flash) => {
-            Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit.") }
+            Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit."), ..Forms::default() }
         }
         Some(HeaderFamily::Glm54) => Forms { int8row_embedding: true, ..Forms::default() },
-        Some(HeaderFamily::Glm5Flash) => Forms { int8row_embedding: true, input_rotated_head: true, unused: None },
+        Some(HeaderFamily::Glm5Flash) => Forms { int8row_embedding: true, input_rotated_head: true, ..Forms::default() },
         _ => Forms::default(),
     }
 }
@@ -674,7 +674,7 @@ mod tests {
             }
         }
         let glm_flash = json!({"architectures":["Glm5NextForConditionalGeneration"]});
-        assert_eq!(fitq2_forms(&glm_flash), Forms { int8row_embedding: true, input_rotated_head: true, unused: None });
+        assert_eq!(fitq2_forms(&glm_flash), Forms { int8row_embedding: true, input_rotated_head: true, ..Forms::default() });
         for (form, reason) in &FORMS[2..] {
             let error = format!("{:#}", open(&glm_flash, Some(form)).err().unwrap());
             assert!(error.contains(form) && error.contains(reason), "{form}: {error}");

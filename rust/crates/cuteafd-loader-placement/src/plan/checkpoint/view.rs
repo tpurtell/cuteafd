@@ -232,11 +232,17 @@ fn select_codec_and_manifest(
 
 impl CheckpointView {
     pub fn select(snapshot: &Path, mode: CoreView) -> Result<Self> {
-        Self::select_recipe(snapshot, mode, FP8_RECIPE, None)
+        Self::select_recipe(snapshot, mode, FP8_RECIPE, None, super::header_policy::fitq2_forms)
+    }
+
+    /// The view of an engine that takes `forms`, for tests of what no family has yet.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn select_with_forms(snapshot: &Path, forms: fitq2::Forms) -> Result<Self> {
+        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, None, |_| forms)
     }
 
     pub fn select_with_manifest(snapshot: &Path, mode: CoreView, exlr8_manifest: Option<&str>) -> Result<Self> {
-        Self::select_recipe(snapshot, mode, FP8_RECIPE, exlr8_manifest)
+        Self::select_recipe(snapshot, mode, FP8_RECIPE, exlr8_manifest, super::header_policy::fitq2_forms)
     }
 
     /// Read only the selected view's config metadata (`cuteafd-mc.json` when present, plus the
@@ -280,7 +286,8 @@ impl CheckpointView {
         })
     }
 
-    fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str, exlr8_manifest: Option<&str>) -> Result<Self> {
+    fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str, exlr8_manifest: Option<&str>,
+        forms: impl Fn(&Value) -> fitq2::Forms) -> Result<Self> {
         let (mc, config_name, config_bytes, config) = read_selected_config(snapshot, mode)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
         let (hybrid_codec, exlr8_v4_manifest) = select_codec_and_manifest(
@@ -366,7 +373,7 @@ impl CheckpointView {
                 bind(fitq2::ADDENDUM, bytes);
                 metadata_files.push(fitq2::ADDENDUM.to_owned());
             }
-            let parsed = fitq2::Manifest::read(snapshot, super::header_policy::fitq2_forms(&config), &manifest, &index, extra.as_deref())?;
+            let parsed = fitq2::Manifest::read(snapshot, forms(&config), &manifest, &index, extra.as_deref())?;
             let weights = parsed.records.values().flat_map(|r| r.parts.values()
                 .map(|part| (part.name.clone(), r.shard.clone()))).collect();
             fitq2 = Some(Arc::new(parsed));

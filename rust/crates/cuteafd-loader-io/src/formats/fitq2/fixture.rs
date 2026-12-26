@@ -782,7 +782,7 @@ pub fn int8row_record(shape: [usize; 2], scales: &[u16], u8s: Vec<u8>) -> (Value
 }
 
 /// Every form of [`generate_every_form`]'s package.
-pub const EVERY_FORM: Forms = Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit.") };
+pub const EVERY_FORM: Forms = Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit."), decoded: &[] };
 
 /// Read a package folder.
 pub fn open_package(dir: &Path, forms: Forms) -> Result<Manifest> {

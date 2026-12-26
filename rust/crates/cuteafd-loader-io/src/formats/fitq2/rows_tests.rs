@@ -171,8 +171,8 @@ fn head_rows_match_the_reference_decoder() {
         let out = all(&source);
         let manifest = open_package(dir.path(), EVERY_FORM).unwrap();
         let record = &manifest.records[HEAD];
-        let Kind::InputRotated { marker, sign_in } = &record.kind else { panic!() };
-        let decoder = RotatedRows::new(*marker, 256).unwrap();
+        let encoding = record.kind.encoding().unwrap();
+        let decoder = RotatedRows::new(encoding, [DECODE_ROWS + 128, 256]).unwrap();
         let read_part = |r: &Record, field: &str| {
             let part = &r.parts[field];
             let mut bytes = vec![0; part.byte_length as usize];
@@ -180,11 +180,11 @@ fn head_rows_match_the_reference_decoder() {
             bytes
         };
         let mut scales = read_part(record, "s_row");
-        let signs = read_part(&manifest.records[sign_in], "bits");
+        let signs = read_part(&manifest.records[encoding.sign_in], "bits");
         let data = read_part(record, if name == "plain8" { "u8" } else { "streams" });
         let mut delivered = vec![0; out.len()];
         let mut decode = |s: &[u8], bits: &[u8], input: &[u8]| {
-            decoder.decode(HEAD, DECODE_ROWS..DECODE_ROWS + 128, s, bits, input, &mut delivered)
+            decoder.decode(HEAD, DECODE_ROWS..DECODE_ROWS + 128, s, [bits, &[]], input, &mut delivered)
         };
         assert!(decode(&scales[..511], &signs, &data).is_err());
         assert!(decode(&scales, &signs[..31], &data).is_err());
@@ -276,8 +276,13 @@ fn host_bytes_cover_opening_and_decoding() {
     let head = |marker, rows| Bf16Rows::host_bytes(&Kind::InputRotated { marker, sign_in: "s".into() }, [rows, 4096]).unwrap();
     assert_eq!(head(8, 154_880), 154_880 * 4 + 4096 + 16_384 * 4096 * 3 + 16 * 4096 * 8);
     assert_eq!(head(1046, 154_880), 154_880 * 4 + 4096 + 16_384 * 4096 / 2 * 7 + 16 * 16 * 4096 * 8);
-    let tall = Bf16Rows::host_bytes(&Kind::InputRotated { marker: 8, sign_in: "s".into() }, [1 << 20, 16]).unwrap();
-    assert_eq!(tall, (1 << 20) * 12 + 16); // reading the scales takes more
+    let tall = Bf16Rows::host_bytes(&Kind::InputRotated { marker: 8, sign_in: "s".into() }, [1 << 20, 128]).unwrap();
+    assert_eq!(tall, (1 << 20) * 12 + 128); // reading the scales takes more
+    // 64 outputs rotated together: 64 FP64 rows per thread, and a flag per output too.
+    let decoded = |marker, shape, rot_in, rot_out| Bf16Rows::host_bytes(
+        &Kind::Decoded { marker, rot_in, rot_out, sign_in: "s".into() }, shape).unwrap();
+    assert_eq!(decoded(8, [576, 4096], 128, 64), 576 * 4 + 4096 + 576 + 576 * 4096 * 3 + 16 * 64 * 4096 * 8);
+    assert_eq!(decoded(1046, [1152, 4304], 16, 1), 1152 * 4 + 4304 + 1152 * 4304 / 2 * 7 + 16 * 16 * 4304 * 8);
     assert!(Bf16Rows::host_bytes(&Kind::InputRotated { marker: 2030, sign_in: "s".into() }, [128, 128]).is_err());
     assert!(Bf16Rows::host_bytes(&Kind::Exact, [128, 128]).is_err());
 }
@@ -351,4 +356,170 @@ fn linear_outputs_refuse_shapes_without_whole_blocks() {
         let error = linear_outputs(dir.path(), "fq6", shape, [21, 22], &vec![1.0; inputs]).unwrap_err().to_string();
         assert!(error.contains("inputs for a"), "{shape:?}: {error}");
     }
+}
+
+const KV_A: &str = "model.layers.15.attention.kv_a_proj_with_mqa.weight";
+const FC2: &str = "model.visual.blocks.0.mlp.linear_fc2.weight";
+/// What a family with these two parts names.
+const DECODED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, unused: None, decoded: &[
+    "model.layers.*.attention.kv_a_proj_with_mqa.weight",
+    "model.visual.pos_embed.weight",
+    "model.visual.blocks.*.attn.qkv.weight",
+    "model.visual.blocks.*.attn.proj.weight",
+    "model.visual.blocks.*.mlp.linear_fc1.weight",
+    "model.visual.blocks.*.mlp.linear_fc2.weight",
+    "linear_proj.*.weight",
+] };
+
+/// Bytes of one stored part.
+fn stored(dir: &Path, record: &Record, field: &str) -> Vec<u8> {
+    let part = &record.parts[field];
+    let mut bytes = vec![0; part.byte_length as usize];
+    File::open(dir.join(&record.shard)).unwrap().read_exact_at(&mut bytes, part.byte_offset).unwrap();
+    bytes
+}
+
+/// A matrix with the given rotations: `kv_a` for `plain8`, else a matrix of the vision tower.
+fn rotated(code: &str, shape: [usize; 2], blocks: [usize; 2]) -> (tempfile::TempDir, Manifest, &'static str) {
+    let (dir, name) = (tempfile::tempdir().unwrap(), if code == "plain8" { KV_A } else { FC2 });
+    write_package(dir.path(), json!({}), vec![("in", -1, signs_record(shape[1], blocks[0], 21)),
+        (name, -1, linear_record(code, shape, blocks, "in", 22))], |_| {});
+    let manifest = open_package(dir.path(), DECODED).unwrap();
+    (dir, manifest, name)
+}
+
+/// Real parts of Ling-3.3-flash, encoded and decoded by FITQ's own code (`fixtures/fitq2_decoded/make_cases.py`).
+#[test]
+fn decoded_matrices_match_fitqs_reader() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fitq2_decoded");
+    let manifest = open_package(&dir, DECODED).unwrap();
+    let reference = std::fs::read(dir.join("decoded_fp32.safetensors")).unwrap();
+    let start = 8 + u64::from_le_bytes(reference[..8].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&reference[8..start]).unwrap();
+    let mut cases = Vec::new();
+    for (name, record) in &manifest.records {
+        let Some(Encoding { marker, rot_in, rot_out, .. }) = record.kind.encoding() else { continue };
+        let source = Bf16Rows::open(&dir, &manifest, name).unwrap();
+        let [from, to] = [0, 1].map(|i| start + header[name.as_str()]["data_offsets"][i].as_u64().unwrap() as usize);
+        assert_eq!(header[name.as_str()]["shape"], json!(source.shape()));
+        let want: Vec<u16> = reference[from..to].chunks_exact(4)
+            .map(|b| to_bf16(f32::from_le_bytes(b.try_into().unwrap()))).collect();
+        assert!(bf16(&all(&source)) == want, "{name}");
+        cases.push((name.rsplit('.').nth(1).unwrap(), marker, rot_in, rot_out));
+    }
+    assert_eq!(cases, [("kv_a_proj_with_mqa", 8, 128, 64), ("qkv", 1046, 128, 1), ("linear_fc1", 1046, 128, 1),
+        ("linear_fc2", 1046, 16, 1)]);
+}
+
+/// Every pair of block sizes, against `diag(s_out) H_out W~ H_in diag(s_in)` summed up term by term.
+#[test]
+fn both_rotations_match_their_definition() {
+    let (rows, cols) = (128, 256);
+    let sign = |seed: u32, i: usize| if payload_word(seed, i as u32 / 32) >> (i % 32) & 1 == 1 { -1.0 } else { 1.0 };
+    let hadamard = |i: usize, j: usize, block: usize|
+        if (i & j).count_ones() % 2 == 0 { 1.0 } else { -1.0 } / (block as f64).sqrt();
+    let stored: Vec<f64> = (0..rows * cols).map(|i| f64::from(payload_scale(i / cols)
+        * (f32::from((payload_word(22, i as u32 / 4) >> (8 * (i % 4))) as u8) - 128.0))).collect();
+    for blocks in [[16, 1], [128, 1], [16, 64], [128, 64]] {
+        let [rot_in, rot_out] = blocks;
+        let half: Vec<f64> = (0..rows * cols).map(|i| {
+            let (row, k) = (i / cols, i % cols);
+            let sum: f64 = (0..rot_in).map(|j| stored[row * cols + k / rot_in * rot_in + j] * hadamard(k % rot_in, j, rot_in)).sum();
+            sum * sign(21, k)
+        }).collect();
+        let (dir, manifest, name) = rotated("plain8", [rows, cols], blocks);
+        let found = bf16(&all(&Bf16Rows::open(dir.path(), &manifest, name).unwrap()));
+        for (i, found) in found.into_iter().enumerate() {
+            let (row, k) = (i / cols, i % cols);
+            let sum: f64 = (0..rot_out).map(|j| half[(row / rot_out * rot_out + j) * cols + k] * hadamard(row % rot_out, j, rot_out)).sum();
+            let want = if rot_out > 1 { sum * sign(23, row) } else { sum };
+            let error = (f64::from(f32::from_bits(u32::from(found) << 16)) - want).abs();
+            assert!(error <= want.abs() / 256.0 + 1e-6, "{blocks:?} row {row} input {k}: {want}, error {error}");
+        }
+    }
+}
+
+/// Any split into whole rotation blocks gives the bytes of one pass, in the mounted reader, on several threads, and in
+/// the decoder of the push receiver. A split inside a block is refused.
+#[test]
+fn decoded_ranges_threads_and_delivered_blocks_agree() {
+    let rows = DECODE_ROWS + 192;
+    for (code, shape, blocks) in [("plain8", [rows, 128], [128, 64]), ("fq6", [rows, 144], [16, 1]),
+        ("fq6", [rows, 128], [128, 64]), ("plain8", [rows, 48], [16, 1])] {
+        let (dir, manifest, name) = rotated(code, shape, blocks);
+        let source = Bf16Rows::open(dir.path(), &manifest, name).unwrap();
+        let (whole, width, step) = (all(&source), shape[1] * 2, source.row_step());
+        assert_eq!(step, blocks[1].max(if code == "plain8" { 1 } else { 16 }));
+        for range in [0..64, 64..rows, DECODE_ROWS - 64..DECODE_ROWS + 64, rows..rows] {
+            assert!(read(&source, range.clone()).unwrap() == whole[range.start * width..range.end * width], "{code} {range:?}");
+        }
+        if step > 1 {
+            for range in [0..step / 2, step / 2..step, step / 2..step + step / 2] {
+                assert!(read(&source, range).unwrap_err().to_string().contains("invalid rows"));
+            }
+        }
+        let mut threads = vec![0; whole.len()];
+        std::thread::scope(|scope| for (index, out) in threads.chunks_mut(192 * width).enumerate() {
+            let source = &source;
+            scope.spawn(move || source.read_into(index * 192..index * 192 + out.len() / width, out).unwrap());
+        });
+        assert!(threads == whole, "{code} {blocks:?}: threads");
+
+        let record = &manifest.records[name];
+        let decoder = RotatedRows::new(record.kind.encoding().unwrap(), shape).unwrap();
+        let signs = [stored(dir.path(), &manifest.records["in"], "bits"),
+            if blocks[1] > 1 { stored(dir.path(), record, "out_signs") } else { Vec::new() }];
+        let (scales, data) = (stored(dir.path(), record, "s_row"), stored(dir.path(), record, decoder.field()));
+        for range in [0..DECODE_ROWS, DECODE_ROWS..rows] {
+            let run = decoder.encoded_bytes(range.len()).unwrap();
+            let block: Vec<u8> = match decoder.tile_bytes() {
+                None => data[range.start * shape[1]..][..run].to_vec(),
+                Some(tile) => (0..shape[1] / 16).flat_map(|column| {
+                    let at = (column * rows / 16 + range.start / 16) * tile;
+                    data[at..at + range.len() / 16 * tile].iter().copied()
+                }).collect(),
+            };
+            let mut out = vec![0; range.len() * width];
+            let scales = &scales[4 * range.start..4 * range.end];
+            decoder.decode(name, range.clone(), scales, signs.each_ref().map(Vec::as_slice), &block, &mut out).unwrap();
+            assert!(out == whole[range.start * width..range.end * width], "{code} {blocks:?}: delivered {range:?}");
+            for missing in 0..2 {
+                if blocks[missing] == 1 { continue; }
+                let mut signs = signs.each_ref().map(Vec::as_slice);
+                signs[missing] = &[];
+                let error = format!("{:#}", decoder.decode(name, range.clone(), scales, signs, &block, &mut out).unwrap_err());
+                assert!(error.contains(name) && error.contains(["input signs", "output signs"][missing]), "{error}");
+            }
+        }
+    }
+}
+
+/// Time of one Ling-3.3-flash vision tower and its nine `kv_a` matrices: `--ignored --nocapture` in a release build.
+#[test]
+#[ignore = "writes 0.4 GB and measures"]
+fn ling33_decode_time() {
+    let mut shapes = vec![("fq6", [4096, 4608], [128, 1], 1), ("fq6", [4096, 4096], [128, 1], 1), ("fq6", [2304, 1152], [128, 1], 1)];
+    shapes.extend([("fq6", [1152, 1152], [128, 1], 27), ("fq6", [3456, 1152], [128, 1], 27), ("fq6", [4304, 1152], [128, 1], 27),
+        ("fq6", [1152, 4304], [16, 1], 27), ("plain8", [576, 4096], [128, 64], 9)]);
+    let (mut one, mut many) = ([0.0; 2], [0.0; 2]);
+    for (code, shape, blocks, count) in shapes {
+        let (dir, manifest, name) = rotated(code, shape, blocks);
+        let mut out = vec![0u8; shape[0] * shape[1] * 2];
+        let part = usize::from(code == "plain8");
+        for (threads, total) in [(1, &mut one), (DECODE_THREADS, &mut many)] {
+            let start = std::time::Instant::now();
+            for _ in 0..count {
+                let source = Bf16Rows::open(dir.path(), &manifest, name).unwrap();
+                // As `fitq2_staging::decode_bf16_rows` shares the rows out.
+                let share = if threads == 1 { shape[0] } else { DECODE_ROWS };
+                std::thread::scope(|scope| for (index, out) in out.chunks_mut(share * shape[1] * 2).enumerate() {
+                    let source = &source;
+                    scope.spawn(move || source.read_into(index * share..index * share + out.len() / shape[1] / 2, out).unwrap());
+                });
+            }
+            total[part] += start.elapsed().as_secs_f64();
+        }
+        println!("{code} {shape:?} x {count} done");
+    }
+    println!("vision, kv_a: {one:.3?} s on one thread, {many:.3?} s as staged");
 }

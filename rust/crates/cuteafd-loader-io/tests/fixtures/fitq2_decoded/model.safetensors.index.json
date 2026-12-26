@@ -1,0 +1,23 @@
+{
+  "metadata": {
+    "format": "fitq",
+    "tile_order": "input_major",
+    "total_size": 36780,
+    "version": "2.0"
+  },
+  "weight_map": {
+    "L15.in.attention.q_a_proj.signs": "model.safetensors",
+    "VISION.in.model.visual.blocks.0.attn.qkv.signs": "model.safetensors",
+    "VISION.in.model.visual.blocks.0.mlp.linear_fc1.signs": "model.safetensors",
+    "VISION.in.model.visual.blocks.0.mlp.linear_fc2.signs": "model.safetensors",
+    "model.layers.15.attention.kv_a_proj_with_mqa.weight.out_signs": "model.safetensors",
+    "model.layers.15.attention.kv_a_proj_with_mqa.weight.q": "model.safetensors",
+    "model.layers.15.attention.kv_a_proj_with_mqa.weight.s_row": "model.safetensors",
+    "model.visual.blocks.0.attn.qkv.weight.s_row": "model.safetensors",
+    "model.visual.blocks.0.attn.qkv.weight.streams": "model.safetensors",
+    "model.visual.blocks.0.mlp.linear_fc1.weight.s_row": "model.safetensors",
+    "model.visual.blocks.0.mlp.linear_fc1.weight.streams": "model.safetensors",
+    "model.visual.blocks.0.mlp.linear_fc2.weight.s_row": "model.safetensors",
+    "model.visual.blocks.0.mlp.linear_fc2.weight.streams": "model.safetensors"
+  }
+}

@@ -639,7 +639,7 @@ pub fn stage_routed_layer_to_device_arena<'a>(
     })
 }
 
-/// Decode `range` of a vocabulary matrix on the host and upload it to `destination`, which holds exactly those rows.
+/// Decode `range` of a matrix on the host and upload it to `destination`, which holds exactly those rows.
 pub fn upload_bf16_rows(device: Device<'_>, rows: &Bf16Rows, range: Range<usize>, destination: CuteafdDeviceBuffer)
     -> Result<()> {
     let row_bytes = rows.shape()[1] * 2;
@@ -651,7 +651,7 @@ pub fn upload_bf16_rows(device: Device<'_>, rows: &Bf16Rows, range: Range<usize>
     })
 }
 
-/// Decode a whole vocabulary matrix on the host into its arena view.
+/// Decode a whole matrix on the host into its arena view.
 pub fn stage_bf16_rows(rows: &Bf16Rows, view: &str, sink: &mut dyn Fitq2ArenaSink) -> Result<()> {
     decode_bf16_rows(rows, 0..rows.shape()[0], |offset, bytes| sink.write_view(view, offset, bytes))
 }

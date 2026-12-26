@@ -181,7 +181,7 @@ pub fn components<'a>(
         };
         add(record);
         let format = match &record.kind {
-            Kind::Linear { marker, sign_in } | Kind::InputRotated { marker, sign_in } => {
+            Kind::Linear { marker, sign_in } | Kind::InputRotated { marker, sign_in } | Kind::Decoded { marker, sign_in, .. } => {
                 if signs.insert(sign_in) { add(&manifest.records[sign_in]); }
                 format!("FITQ {}", code_name(*marker))
             }
@@ -551,7 +551,8 @@ fn inventory(
         .records
         .iter()
         .filter_map(|(name, r)| match &r.kind {
-            Kind::Linear { sign_in, .. } | Kind::InputRotated { sign_in, .. } if !mtp(name, count) => Some(sign_in),
+            Kind::Linear { sign_in, .. } | Kind::InputRotated { sign_in, .. } | Kind::Decoded { sign_in, .. }
+                if !mtp(name, count) => Some(sign_in),
             _ => None,
         })
         .collect::<BTreeSet<_>>();
@@ -562,7 +563,7 @@ fn inventory(
             _ if mtp(name, count) => &mut inventory.inactive_bytes,
             Kind::Exact => &mut inventory.exact_bytes,
             Kind::Linear { .. } if routed(name) => &mut inventory.routed_bytes,
-            Kind::Linear { .. } | Kind::InputRotated { .. } | Kind::Int8Row => &mut inventory.dense_bytes,
+            Kind::Linear { .. } | Kind::InputRotated { .. } | Kind::Decoded { .. } | Kind::Int8Row => &mut inventory.dense_bytes,
             Kind::Unused => &mut inventory.inactive_bytes,
         };
         for part in r.parts.values() {

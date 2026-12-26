@@ -17,7 +17,7 @@ use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     fitq2::{
-        Bf16Rows, DECODE_ROWS, Kind, RotatedRows, fitq2_marker_tile_bytes,
+        Bf16Rows, DECODE_ROWS, Kind, Record, RotatedRows, fitq2_marker_tile_bytes,
         retile_plain8_tile_from_rows, stage_tile_words_into, unpack_signs_f16_range_into,
     },
 };
@@ -61,7 +61,8 @@ struct Signs {
 
 // Each block lands in the prefix of its own contiguous BF16 output extent.
 struct Matrix {
-    rotated: Option<(RotatedRows, Range<usize>)>,
+    /// The decoder with the packed signs of the inputs and the outputs, empty without an output rotation.
+    rotated: Option<(RotatedRows, [Range<usize>; 2])>,
     name: String,
     data: PhysicalPart,
     scales: PhysicalPart,
@@ -237,7 +238,7 @@ impl Recipe {
         if let Some(expected) = expected {
             let records = &view.fitq2().context("missing FITQ manifest")?.records;
             for (name, record) in records {
-                if !matches!(record.kind, Kind::Int8Row | Kind::InputRotated { .. }) {
+                if record.kind != Kind::Int8Row && record.kind.encoding().is_none() {
                     continue;
                 }
                 let Some(target) = layout.view(name) else {
@@ -256,52 +257,40 @@ impl Recipe {
                 );
                 let block = rows.min(DECODE_ROWS);
                 let (rotated, packed, input, field, scale, width) =
-                    if let Kind::InputRotated { marker, sign_in } = &record.kind {
-                        let decoder = RotatedRows::new(*marker, cols)?;
-                        let sign = records.get(sign_in).context("missing head signs")?;
-                        let part = PhysicalPart::from_record(sign, "bits")?;
-                        ensure!(
-                            sign.kind == Kind::Signs
-                                && sign.shape == [cols]
-                                && part.byte_length == (cols / 8) as u64,
-                            "{name}: invalid head signs"
-                        );
-                        let packed_signs = if let Some(sign) = signs.iter().find(|s| {
-                            s.part.shard == part.shard
-                                && s.part.byte_offset == part.byte_offset
-                                && s.part.byte_length == part.byte_length
-                        }) {
-                            ensure!(sign.total == cols, "inconsistent FITQ sign identity");
-                            sign.packed.clone()
-                        } else {
-                            let start = tail;
-                            tail = tail
-                                .checked_add(cols / 8)
+                    if let Some(encoding) = record.kind.encoding() {
+                        let decoder = RotatedRows::new(encoding, [rows, cols]).with_context(|| name.clone())?;
+                        // Packed signs in the tail, shared with the encoded matrices that link to the same record.
+                        let mut packed_signs = |record: &Record, field, total: usize| -> Result<Range<usize>> {
+                            let part = PhysicalPart::from_record(record, field)?;
+                            ensure!(
+                                part.byte_length == 4 * total.div_ceil(32) as u64,
+                                "{name}: invalid {field}"
+                            );
+                            if let Some(sign) = signs.iter().find(|s| {
+                                s.part.shard == part.shard
+                                    && s.part.byte_offset == part.byte_offset
+                                    && s.part.byte_length == part.byte_length
+                            }) {
+                                ensure!(sign.total == total, "inconsistent FITQ sign identity");
+                                return Ok(sign.packed.clone());
+                            }
+                            let packed = tail..tail
+                                .checked_add(4 * total.div_ceil(32))
                                 .context("FITQ sign tail overflow")?;
-                            signs.push(Signs {
-                                part,
-                                total: cols,
-                                packed: start..tail,
-                                writes: vec![],
-                            });
-                            start..tail
+                            tail = packed.end;
+                            signs.push(Signs { part, total, packed: packed.clone(), writes: vec![] });
+                            Ok(packed)
                         };
+                        let link = encoding.sign_in;
+                        let sign = records.get(link).with_context(|| format!("{name}: missing {link}"))?;
+                        ensure!(sign.kind == Kind::Signs && sign.shape == [cols], "{name}: invalid {link}");
+                        let inputs = packed_signs(sign, "bits", cols)?;
+                        let outputs = if encoding.rot_out > 1 { packed_signs(record, "out_signs", rows)? } else { 0..0 };
                         let packed = decoder.encoded_bytes(rows)?;
                         let input = decoder.encoded_bytes(block)?;
-                        let field = if decoder.tile_bytes().is_some() {
-                            "streams"
-                        } else {
-                            "u8"
-                        };
-                        decoder_bytes = decoder_bytes.max(decoder.scratch_bytes(rows)?);
-                        (
-                            Some((decoder, packed_signs)),
-                            packed,
-                            input,
-                            field,
-                            "s_row",
-                            4,
-                        )
+                        let field = decoder.field();
+                        decoder_bytes = decoder_bytes.max(decoder.scratch_bytes()?);
+                        (Some((decoder, [inputs, outputs])), packed, input, field, "s_row", 4)
                     } else {
                         (None, values, block * cols, "u8", "scale", 2)
                     };
@@ -726,7 +715,7 @@ impl PushDestination for Receiver<'_, '_> {
                             &e.name,
                             rows.clone(),
                             &scales[4 * rows.start..4 * rows.end],
-                            &arena.validation()[signs.clone()],
+                            signs.each_ref().map(|signs| &arena.validation()[signs.clone()]),
                             input,
                             output,
                         )?;
@@ -980,6 +969,7 @@ fn land_receiver(
     assert_eq!(
         plan.host_staging.table_bytes,
         recipe.tail
+            + recipe.decoder_bytes
             + recipe.heap_bytes()
             + ExpectedCoverage::from_plan(&checked, 0)?.heap_bytes()
     );
@@ -1371,6 +1361,93 @@ fn real_spark_fitq2_dense() -> Result<()> {
                     .collect::<Vec<_>>()
             );
         }
+    }
+    Ok(())
+}
+
+/// Matrices that a family decodes while loading arrive as the mounted loader writes them: `kv_a` with output blocks of
+/// 64, which shares its input signs with an encoded `q_a`, and one of the vision tower with input blocks of 16, both taller
+/// than one block of rows. Another one of the tower, which the family names as well, is stored as BF16.
+#[test]
+fn pushed_decoded_matrices_match_mounted() -> Result<()> {
+    use crate::shared::fitq2_staging::{HostArenaSink, stage_bf16_rows, stage_dense_projections, stage_exact_tensors};
+    use cuteafd_loader_io::formats::fitq2::{
+        Forms,
+        fixture::{PartSpec, linear_record, patterned_bytes, signs_record, write_package},
+    };
+    use cuteafd_loader_placement::formats::fitq2::plan_exact_staging;
+    const Q_A: &str = "model.layers.0.attention.q_a_proj";
+    const KV_A: &str = "model.layers.0.attention.kv_a_proj_with_mqa.weight";
+    const FC2: &str = "model.visual.blocks.0.mlp.linear_fc2.weight";
+    const EXACT_FC2: &str = "model.visual.blocks.1.mlp.linear_fc2.weight";
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let device = Device { library: &library, id: 0 };
+    let dir = tempfile::tempdir_in(fixture.directory())?;
+    let snapshot = dir.path();
+    let (kv_a, fc2) = ([DECODE_ROWS + 192, 256], [DECODE_ROWS + 48, 144]);
+    write_package(snapshot, serde_json::json!({"num_hidden_layers": 1}), vec![
+        ("L0.in", 0, signs_record(256, 128, 11)),
+        (&format!("{Q_A}.weight"), 0, linear_record("fq6", [128, 256], [128, 128], "L0.in", 12)),
+        (KV_A, 0, linear_record("plain8", kv_a, [128, 64], "L0.in", 13)),
+        ("VISION.in", -1, signs_record(144, 16, 15)),
+        (FC2, -1, linear_record("fq6", fc2, [16, 1], "VISION.in", 16)),
+        (EXACT_FC2, -1, (serde_json::json!({"kind":"exact","dtype":"BF16","role":"vision","shape":fc2}),
+            vec![PartSpec("data", "BF16", fc2.to_vec(), patterned_bytes(17, "BF16", 2 * fc2[0] * fc2[1]))])),
+    ], |_| {});
+    for (path, name, value) in [(snapshot.to_owned(), c"user.sparknest.cluster", &br#"{"me":"coordinator"}"#[..]),
+        (snapshot.join("model.safetensors"), c"user.sparknest.hosts", b"coordinator")] {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: both strings end in NUL, and the value is one live buffer of this length.
+        let status = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+        ensure!(status == 0, "setxattr: {}", std::io::Error::last_os_error());
+    }
+    let view = CheckpointView::select_with_forms(snapshot, Forms {
+        decoded: &["model.layers.*.attention.kv_a_proj_with_mqa.weight", "model.visual.blocks.*.mlp.linear_fc2.weight"],
+        ..Forms::default()
+    })?;
+    let manifest = view.fitq2().context("manifest")?;
+    let expected = manifest.records.iter().map(|(name, record)| (name.clone(), record.shape.clone())).collect();
+    let split = |stem: &str| (stem == Q_A).then_some(CoreSplit::Whole);
+    let staging = plan_dense_staging(&view, &expected, &[6, 8], 0, 1, split)?;
+    let mut regions = staging.iter().flat_map(Projection::arena_regions).collect::<Vec<_>>();
+    regions.extend([(KV_A.to_owned(), 2 * kv_a[0] * kv_a[1]), (FC2.to_owned(), 2 * fc2[0] * fc2[1]),
+        (EXACT_FC2.to_owned(), 2 * fc2[0] * fc2[1])]);
+    let layout = WeightArenaLayout::new("decoded", regions)?;
+
+    let mut mounted = HostArenaSink::new(layout.clone());
+    stage_dense_projections(snapshot, &staging, &mut mounted)?;
+    for name in [KV_A, FC2, EXACT_FC2] {
+        if manifest.records[name].kind.encoding().is_some() {
+            stage_bf16_rows(&Bf16Rows::open(snapshot, manifest, name)?, name, &mut mounted)?;
+        }
+    }
+    let exact = plan_exact_staging(&view)?;
+    ensure!(exact.iter().map(|tensor| tensor.record_name.as_str()).eq([EXACT_FC2]));
+    stage_exact_tensors(snapshot, &exact, &mut mounted)?;
+    mounted.verify_complete()?;
+
+    let contract = || DenseContract { expected: &expected, widths: &[6, 8], selection: None, split: &split };
+    let [demand] = host_demand(&view, std::slice::from_ref(&layout).try_into()?, Some(&contract()))?;
+    let budget = demand.staging.bytes()?;
+    let refused = prepare(&view, [layout.clone()], [device], Some(contract()), [budget - 1], &mut [None]).err()
+        .context("a smaller budget was accepted")?;
+    ensure!(refused.to_string() == "FITQ dense host admission exceeded");
+    let mut outputs = [None];
+    let (plans, receivers) = prepare(&view, [layout.clone()], [device], Some(contract()), [budget], &mut outputs)?;
+    let (root, _) = namespace(snapshot)?;
+    for (plan, receiver) in plans.iter().zip(receivers) {
+        // One copy of the shared input signs, the output signs of both layer matrices, and the row scales.
+        ensure!(receiver.recipe.signs.len() == 4 && plan.host_bytes as usize
+            == 256 / 8 + 128 / 8 + kv_a[0] / 8 + (144usize.div_ceil(32) * 4) + 4 * (kv_a[0] + fc2[0]));
+        land_receiver(&root, device, &layout, plan, receiver)?;
+    }
+    let [output] = outputs;
+    let arena = output.context("no delivery")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+    for (name, target) in layout.views() {
+        let mut data = vec![0; target.bytes()];
+        library.copy_d2h_quiescent(&mut data, arena.view(name, target.bytes())?.buffer)?;
+        ensure!(data == mounted.view_bytes(name)?, "{name} differs");
     }
     Ok(())
 }
