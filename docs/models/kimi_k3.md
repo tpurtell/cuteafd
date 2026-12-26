@@ -1,7 +1,11 @@
 # Kimi K3
 
+Use [Kimi K3.1 Pro](#kimi-k31-pro) for new runs. The original Kimi K3 package
+`Kimi-K3-EXL3-K2-Core-K6` is retired from qualification and remains available on
+Hugging Face; its cards below are historical. Serving support remains.
+
 The v9 card set retires K3 Core-K6 (its v8.0.0 2 RTX + 6 Sparks card moves to
-Retired; serving support remains) and carries Kimi K3.1: `Kimi-K3.1-Pro-EXL3-K2-MC`
+Retired) and carries Kimi K3.1: `Kimi-K3.1-Pro-EXL3-K2-MC`
 (K6 compact for v9 on 1 and 2 RTX + 6 Sparks; v7/v8 cards used K8 compact) plus the 1.5 bpw `pmul1x-f16` checkpoints
 below. The v7 release dropped the original, K6 compact and FP8 compact comparison
 (TJ 2026-11-28); its last cards stay pinned in the
@@ -27,8 +31,8 @@ decode throughput. Larger KV pools can use the freed GPU1 headroom.
 Set `TP2_DFLASH=off` to keep the draft on GPU1; direct CLI users can pass
 `--tp2-dflash false`. Single-GPU or non-DFlash2 configurations default off.
 
-Starting config (replace the REPLACE-ME Spark hosts and the 192.0.2.x RoCE
-addresses): [max](../../examples/configs/kimi-k3-exl3-k6-max.config).
+Retired starting config, kept for the historical cards:
+[max](../../examples/configs/kimi-k3-exl3-k6-max.config).
 
 ## Kimi K3.1 Pro
 

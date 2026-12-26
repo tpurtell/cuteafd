@@ -1320,7 +1320,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    #[ignore = "sealed K3 compact, two RTX, six Spark workers and the immutable quick panel"]
+    #[ignore = "manual archive check, install retired Kimi-K3-EXL3-K2-Core-K6@1a28050d29; needs two RTX, six Spark workers and the immutable quick panel"]
     fn k3_integer_wide_solo_vs_eager() -> Result<()> {
         use clap::Parser;
         use std::env::var;

@@ -215,7 +215,7 @@ fn metrics_and_required_matrix() -> Result<()> {
 fn k31_context_multirow_verify_matches_sequential() -> Result<()> { run_checkpoint(true) }
 
 #[test]
-#[ignore = "requires K3 K6 checkpoint, two RTX GPUs and sealed WIP programs"]
+#[ignore = "manual archive check, install retired Kimi-K3-EXL3-K2-Core-K6@1a28050d29; needs two RTX GPUs and sealed WIP programs"]
 fn k3_context_packed_prefill_matches_sequential() -> Result<()> { run_checkpoint(false) }
 
 fn run_checkpoint(k31: bool) -> Result<()> {
