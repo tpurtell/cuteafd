@@ -627,6 +627,10 @@ fn a_measured_start_admits_the_plan() -> Result<()> {
                 assert!(started.solved.facts.allocation_granularity.iter().any(|tail| tail.id == format!("{}.tail", owner.id)), "{}", owner.id);
             }
         }
+        // The staging lanes are host memory of the load, once for all cards.
+        let lanes: Vec<_> = started.solved.facts.allocations.iter().filter(|owner| owner.id.ends_with(".fitq2-lanes"))
+            .map(|owner| (owner.location, owner.bytes)).collect();
+        assert_eq!(lanes, [(cuteafd_loader_placement::placement::planner::Location::HOST, launch.card_staging_bytes()?)], "{gpus}, {sparks}");
         // A launch for other cards, Sparks or rows is not taken.
         let mut other = launch.clone();
         other.dense.rows.decode = 128;

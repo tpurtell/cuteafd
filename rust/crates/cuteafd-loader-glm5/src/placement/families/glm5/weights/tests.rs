@@ -101,7 +101,7 @@ fn native_attention_mount_separates_native_and_converted_read_owners() -> Result
         fp8: false, rank: 0, ranks: 2, split: CoreSplit::Input };
     let bf16 = native_attention_mount(&layout, [6144, 16384], false)?;
     assert_eq!(bf16, MountLoad { pinned_source: STEP_BYTES as u64,
-        full_row_cache: (2 * STEP_BYTES) as u64, pinned_tables: 0 });
+        full_row_cache: (2 * STEP_BYTES) as u64, pinned_tables: 0, ..Default::default() });
     layout.fp8 = true;
     let fp8 = native_attention_mount(&layout, [6144, 16384], false)?;
     assert_eq!(fp8, bf16);

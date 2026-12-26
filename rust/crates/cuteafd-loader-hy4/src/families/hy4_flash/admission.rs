@@ -647,13 +647,19 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         headroom: host_headroom,
     });
 
-    let target_mount_load = super::weight_layout::target_mount_load(
+    let mut target_mount_load = super::weight_layout::target_mount_load(
         request.checkpoint, parts,
     )
         .map_err(|error| refused(
             format!("Hy4-flash dense load staging refused: {error:#}"),
             "Check dense tensor header extents.",
         ))?;
+    if let Experts::Fitq2(launch) = &request.experts {
+        target_mount_load.fitq2_lanes = launch.card_staging_bytes().map_err(|error| refused(
+            format!("Hy4-flash FITQ 2.0 load staging refused: {error:#}"),
+            "Check the package's tensor extents.",
+        ))?;
+    }
 
     let context_split = modes.iter().any(|m| *m == LayerMode::ContextSplit);
     let draft_tp = request.dfly2.then_some(if request.tp2_dflash { 2 } else { 1 });

@@ -1735,7 +1735,7 @@ mod window_tests {
             row_bytes: 32768, rows: 0..2048, cols: 0..16384 };
         let buffer = CuteafdDeviceBuffer { bytes: 32 << 20, device_id: 0, ..Default::default() };
         let operand = Operand { device: 0, buffer, lands: vec![(rect.clone(), 0)], bytes: 32 << 20 };
-        let expected = MountLoad { pinned_source: 32 << 20, full_row_cache: 64 << 20, pinned_tables: 0 };
+        let expected = MountLoad { pinned_source: 32 << 20, full_row_cache: 64 << 20, pinned_tables: 0, ..Default::default() };
         assert_eq!(operand.mount_load()?, expected);
         let step = Step { device: 0, rects: vec![rect], jobs: vec![Job::Quant {
             rows: 0..2048, pitch: 8192, col0: 0, cols: 8192,

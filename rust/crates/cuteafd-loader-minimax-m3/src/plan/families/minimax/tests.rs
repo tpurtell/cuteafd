@@ -770,7 +770,7 @@ fn installed_minimax_headers_match_native_contract() {
         &checkpoint, &model.cfg, 1, &vec![0; model.cfg.layers]).unwrap();
     let load = weights[0].mount_load(&checkpoint).unwrap();
     assert_eq!(load, cuteafd_loader_placement::shared::dense_read::MountLoad {
-        pinned_source: cuteafd_loader_placement::shared::dense_read::STEP_BYTES as u64, full_row_cache: 0, pinned_tables: 0 });
+        pinned_source: cuteafd_loader_placement::shared::dense_read::STEP_BYTES as u64, full_row_cache: 0, pinned_tables: 0, ..Default::default() });
     assert_eq!(weights[0].projections.len(), 60 * 9);
     assert_eq!(weights[0].records_bytes(2752).unwrap(), (2752 / 16) * (12288 / 32) * 528);
     assert!(weights[0].arena.views().keys().all(|name| !name.contains(".experts.") && !name.starts_with("vision_tower.")));

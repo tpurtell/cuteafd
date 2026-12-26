@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{SparkExecutions, SparkReplyFormat};
-use cuteafd_loader_placement::formats::fitq2::{rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging};
+use cuteafd_loader_placement::formats::fitq2::{dense_batch_peak_transient_bytes, rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
 use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{Mode, Policy, Request}};
@@ -120,6 +120,19 @@ impl Launch {
             })).collect()
         }).collect::<Result<_>>()?;
         Ok(LocalPackage::Installed { backings })
+    }
+
+    /// Host bytes of the lanes that load any card from a mounted package, with every expert layer on the cards.
+    pub fn card_staging_bytes(&self) -> Result<u64> {
+        let layers = self.catalog.cfg.routed_layers();
+        self.dense.cards.iter().enumerate().try_fold(0, |most, (rank, card)| {
+            let staged = self.bank.card_layers(&self.view, &self.catalog, rank, &layers)?;
+            let mut most = most.max(resident_accounting(&[], &card.staging.native, &plans(&staged))?.peak_transient_staging_bytes);
+            for matrix in &card.staging.decoded {
+                most = most.max(dense_batch_peak_transient_bytes(std::slice::from_ref(&matrix.source))?);
+            }
+            Ok(most)
+        })
     }
 
     /// The experts' arena on Spark `rank` for the last `n` routed layers, by `n`.

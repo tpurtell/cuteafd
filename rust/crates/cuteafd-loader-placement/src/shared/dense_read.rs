@@ -66,6 +66,8 @@ pub struct MountLoad {
     pub pinned_source: u64,
     pub full_row_cache: u64,
     pub pinned_tables: u64,
+    /// The staging lanes of a mounted FITQ 2.0 package. The cards load one after the other and share them.
+    pub fitq2_lanes: u64,
 }
 
 impl MountLoad {
@@ -73,11 +75,12 @@ impl MountLoad {
         self.pinned_source = self.pinned_source.max(other.pinned_source);
         self.full_row_cache = self.full_row_cache.max(other.full_row_cache);
         self.pinned_tables = self.pinned_tables.max(other.pinned_tables);
+        self.fitq2_lanes = self.fitq2_lanes.max(other.fitq2_lanes);
     }
 
     pub fn read(batch: ReadBatch) -> Self {
         Self { pinned_source: batch.pinned_bytes() as u64,
-            full_row_cache: batch.cached_bytes as u64, pinned_tables: 0 }
+            full_row_cache: batch.cached_bytes as u64, ..Self::default() }
     }
 
     /// Header-derived upper estimate for row-window readers with at most
@@ -98,7 +101,7 @@ impl MountLoad {
             let cached = bytes.min(STEP_BYTES.checked_mul(column_parts)
                 .context("dense mount row bound overflow")?.max(row_bytes));
             out.merge(Self { pinned_source: packed.max(PINNED_FLOOR_BYTES) as u64,
-                full_row_cache: cached as u64, pinned_tables: 0 });
+                full_row_cache: cached as u64, ..Self::default() });
             if header.dtype == cuteafd_core::DType::Bf16 && header.shape.len() == 2 && header.shape[1] >= 128 {
                 // Quant jobs can concatenate source matrices in one step. The
                 // narrowest selected row bounds their aggregate job count.
@@ -114,7 +117,7 @@ impl MountLoad {
 
     pub fn validate(self, actual: Self) -> Result<()> {
         ensure!(actual.pinned_source <= self.pinned_source && actual.full_row_cache <= self.full_row_cache
-            && actual.pinned_tables <= self.pinned_tables,
+            && actual.pinned_tables <= self.pinned_tables && actual.fitq2_lanes <= self.fitq2_lanes,
             "dense mount staging exceeds admitted Load owners: actual {actual:?}, admitted {self:?}");
         Ok(())
     }
@@ -125,7 +128,8 @@ impl MountLoad {
         let load = p::Lifetime { first: p::Phase::Load, last: p::Phase::Load };
         [("source", self.pinned_source, p::Location::PINNED),
          ("rows", self.full_row_cache, p::Location::HOST),
-         ("tables", self.pinned_tables, p::Location::PINNED)].into_iter()
+         ("tables", self.pinned_tables, p::Location::PINNED),
+         ("fitq2-lanes", self.fitq2_lanes, p::Location::HOST)].into_iter()
             .filter(|(_, bytes, _)| *bytes > 0).map(|(name, bytes, location)|
                 p::Allocation::buffer(format!("{prefix}.{name}"), location, bytes, load,
                     Category::Staging, "header-bounded reused dense mount reader storage")).collect()
@@ -143,7 +147,7 @@ mod tests {
             byte_offset: 0, byte_length: 4096 * 16384 * 2 };
         let estimate = MountLoad::from_headers([&header], 2)?;
         assert_eq!(estimate, MountLoad { pinned_source: STEP_BYTES as u64,
-            full_row_cache: (2 * STEP_BYTES) as u64, pinned_tables: 1 << 20 });
+            full_row_cache: (2 * STEP_BYTES) as u64, pinned_tables: 1 << 20, ..Default::default() });
         for width in [16384, 32768] {
             estimate.validate(MountLoad::read(ReadBatch::new(4096, 32768, width, STEP_BYTES)?))?;
         }
