@@ -4897,6 +4897,7 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
     pytest.param(lambda path, extra: _family_launch_result(
         path, {"model_type": "deepseek_v4"}, "test/dsv4",
         "RTX_GPUS=1\nSPARK_COUNT=2\nSPECULATOR=off\nVISION=off\nAUDIO=off\n" + extra), id="deepseek_v4"),
+    pytest.param(lambda path, extra: _ergo_launch(path, "RTX_GPUS=1\nSPARK_COUNT=2\n" + extra), id="ergo"),
 ])
 def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
     """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""
