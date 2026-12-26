@@ -2,7 +2,7 @@
 //! programs run; everything here is checked against it before a byte is allocated. Layers 4 to 63 and 64 to 71 differ
 //! in their activation and so in their package: a card loads its layers of both into one arena and runs each layer on
 //! the programs of its own package.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::ExpertPackage;
 use cuteafd_loader_ling33::families::ling33::{routed::{classes_for_layers, RoutedBank, GEOMETRY}, Ling33Config};
 use cuteafd_loader_placement::{
@@ -16,7 +16,7 @@ use crate::shared::{
         RtxShard,
     },
     memory::{device::Device, weight_arena::ReadyArena},
-    placement::{Fitq2RemoteSparkRankInput, Fitq2SparkRankInput, SparkAdmission},
+    placement::{Fitq2RemoteSparkRankInput, Fitq2SparkPackagesRankInput, SparkAdmission},
     prefill_pipeline::FfnRoute,
 };
 
@@ -98,10 +98,8 @@ pub fn adopt_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Rou
 }
 
 /// The admission of the Sparks that hold `working.spark_layers`, each inside its budget. Every Spark derives the same
-/// package, sizes and layers from its own copy of the checkpoint.
-///
-/// The Sparks' admission takes one package, so it is refused by name while they hold layers of both activations
-/// (#1398: the worker gets the entries the cards have). It runs when the cards hold every layer up to 63.
+/// packages, sizes and layers from its own copy of the checkpoint, and binds the packages with a layer among those it
+/// holds: both while the cards hold fewer than 60 layers, the clamped one alone from then on.
 pub fn admit_sparks(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank, working: &SparkWorkingSet, model: ModelAdmission,
     budgets: &[usize]) -> Result<SparkAdmission> {
     let world = bank.sparks;
@@ -110,21 +108,17 @@ pub fn admit_sparks(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank
     ensure!(model.executions.capacity() as usize == bank.rows,
         "the Sparks run batches of {} rows, and the programs were checked for {}", model.executions.capacity(), bank.rows);
     let held = classes_for_layers(cfg, &working.spark_layers);
-    let class = match held[..] {
-        [class] => class,
-        [] => bail!("the Sparks hold none of Ling-3.3's expert layers"),
-        _ => bail!("the Sparks hold Ling-3.3 expert layers of both activations ({:?}), and their admission takes one package \
-            (#1398)", working.spark_layers),
-    };
+    ensure!(!held.is_empty(), "the Sparks hold none of Ling-3.3's expert layers");
     let plans = (0..world).map(|rank| {
         Ok(bank.spark_layers(view, rank, &working.spark_layers)?.into_iter().map(|(_, plan)| plan).collect())
     }).collect::<Result<Vec<Vec<RoutedLayerStaging>>>>()?;
-    let packages: Vec<_> = (0..world).map(|rank| bank.spark_dir(class, rank)).collect();
+    // Always the deployment's full list: the admission picks the packages of the layers held.
+    let packages: Vec<_> = (0..world).map(|rank| bank.spark_packages(cfg, rank)).collect();
     if bank.sparks_installed {
-        let ranks: Vec<_> = (0..world).map(|rank| Fitq2SparkRankInput {
-            plans: &plans[rank], package: &packages[rank], device_budget: budgets[rank],
+        let ranks: Vec<_> = (0..world).map(|rank| Fitq2SparkPackagesRankInput {
+            plans: &plans[rank], packages: &packages[rank], device_budget: budgets[rank],
         }).collect();
-        return SparkAdmission::plan_fitq2(view, class.geometry(), working, world, model, bank.programs, &ranks)
+        return SparkAdmission::plan_fitq2_packages(view, &packages[0], working, world, model, bank.programs, &ranks)
             .context("Ling-3.3 experts on Sparks");
     }
     let ranks = (0..world).map(|rank| Ok(Fitq2RemoteSparkRankInput {
@@ -132,7 +126,7 @@ pub fn admit_sparks(view: &CheckpointView, cfg: &Ling33Config, bank: &RoutedBank
         workspace_bound: bank.spark_workspace_for(rank, &model.executions, &held)?,
         device_budget: budgets[rank],
     })).collect::<Result<Vec<_>>>()?;
-    SparkAdmission::plan_fitq2_remote_workers(view, class.geometry(), working, world, model, bank.programs, &ranks)
+    SparkAdmission::plan_fitq2_remote_workers_packages(view, &packages[0], working, world, model, bank.programs, &ranks)
         .context("Ling-3.3 experts on Sparks")
 }
 

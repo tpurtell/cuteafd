@@ -256,19 +256,42 @@ fn a_card_runs_each_layer_on_the_programs_of_its_activation() -> Result<()> {
     Ok(())
 }
 
-/// The Sparks' admission takes one package. While they hold layers of both activations it is refused by name.
+/// The Sparks are admitted with the workspace of the packages whose layers they hold, whether their programs are
+/// installed here or only on the Sparks: both packages for layers 60 to 71, the clamped one alone for 64 to 71.
 #[test]
-fn sparks_with_layers_of_both_activations_are_refused_by_name() -> Result<()> {
+fn sparks_are_admitted_with_the_packages_of_the_layers_they_hold() -> Result<()> {
     use cuteafd_core::{SparkEndpoint, SparkIngress};
     use cuteafd_loader_ling33::families::ling33::routed::spark_executions;
     let Package { view, catalog, .. } = package();
     let build = tempfile::tempdir()?;
-    let bank = bank(package(), build.path(), 1, 2)?;
+    let installed = bank(package(), build.path(), 1, 2)?;
+    assert!(installed.sparks_installed);
     let model = ModelAdmission::for_clients(GEOMETRY, SparkEndpoint { ring_depth: None, capacity: ROWS as u32,
         ingress: SparkIngress::Fp8K32, partial_reply_bytes: None }, cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1,
-        spark_executions(ROWS, 64, 1, bank.programs)?);
-    let working = SparkWorkingSet { rtx_layers: (4..60).collect(), spark_layers: (60..72).collect(), spark_ranks: 2, ..Default::default() };
-    let error = format!("{:#}", admit_sparks(view, &catalog.cfg, &bank, &working, model?, &[110 << 30; 2]).err().context("admitted")?);
-    assert!(error.contains("both activations") && error.contains("#1398"), "{error}");
+        spark_executions(ROWS, 64, 1, installed.programs)?)?;
+    for bank in [installed.clone(), RoutedBank { sparks_installed: false, ..installed }] {
+        let admit = |first: usize| -> Result<Vec<u64>> {
+            let working = SparkWorkingSet { rtx_layers: (4..first).collect(), spark_layers: (first..72).collect(), spark_ranks: 2,
+                ..Default::default() };
+            let admitted = admit_sparks(view, &catalog.cfg, &bank, &working, model.clone(), &[110 << 30; 2])?;
+            assert_eq!(admitted.execution_owners_are_upper_bounds(), !bank.sparks_installed);
+            let owners = admitted.execution_owners().context("the admission keeps no workspace")?;
+            let held = classes_for_layers(&catalog.cfg, &working.spark_layers);
+            (0..2).map(|rank| {
+                let planned = bank.spark_workspace_for(rank, &model.executions, &held)?.total().context("overflow")?;
+                assert_eq!(owners[rank].total(), Some(planned), "rank {rank}, layers from {first}");
+                Ok(planned)
+            }).collect()
+        };
+        let (both, clamped, plain_too) = (admit(60)?, admit(64)?, admit(63)?);
+        for rank in 0..2 {
+            assert!(both[rank] > clamped[rank], "rank {rank}: {} for both packages, {} for one", both[rank], clamped[rank]);
+            assert_eq!(plain_too[rank], both[rank], "rank {rank}");
+        }
+        // No layer left for the Sparks is not an admission.
+        let none = SparkWorkingSet { rtx_layers: (4..72).collect(), spark_ranks: 2, ..Default::default() };
+        let error = format!("{:#}", admit_sparks(view, &catalog.cfg, &bank, &none, model.clone(), &[110 << 30; 2]).err().context("admitted")?);
+        assert!(error.contains("none of Ling-3.3's expert layers"), "{error}");
+    }
     Ok(())
 }
