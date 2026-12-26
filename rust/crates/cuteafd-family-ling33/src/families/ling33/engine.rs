@@ -546,12 +546,14 @@ impl<'a> Engine<'a> {
     fn send_rows(&self, n: usize, from: usize, wave: usize, buf: Buf, bytes: usize) -> Result<()> {
         let halves = self.halves.as_ref().context("Ling-3.3 exchanges nothing on one GPU")?;
         if n == from {
+            // A copy is ordered on the sender's stream only: the other GPU says when it has done with the rows that are there.
+            halves.wait(n, DIRECT)?;
             let to = self.buffer(1 - from, wave, buf)?;
-            halves.push_to(from, DIRECT, self.buffer(from, wave, buf)?.ptr, view(to, 0, bytes)?.ptr, bytes)?;
+            halves.push_to(from, DIRECT, self.buffer(from, wave, buf)?.ptr, view(to, 0, bytes)?.ptr, bytes)
         } else {
             halves.signal(n, DIRECT)?;
+            halves.wait(n, DIRECT)
         }
-        halves.wait(n, DIRECT)
     }
 
     /// The whole buffer behind an operand on GPU `n`.
