@@ -330,15 +330,15 @@ pub fn reconcile_sidecar_only_sample(
     let bound = i128::from(bound_bytes);
     ensure!(
         consumed <= i128::from(owner.planned_total_bytes) + bound,
-        "spark{} sidecar-only Interval 1 drop ({consumed} B) exceeds planned sidecar bytes ({} B) + bound ({bound} B)",
+        "spark{} sidecar-only Interval 1 drop ({consumed} B) exceeds planned sidecar bytes ({} B) + bound ({bound} B), pre={pre_media_free} post={} source={:?}",
         owner.rank,
-        owner.planned_total_bytes
+        owner.planned_total_bytes, sample.free_bytes, sample.source
     );
     ensure!(
         consumed >= i128::from(sample.media_reserved_bytes) - bound,
-        "spark{} sidecar-only Interval 1 drop ({consumed} B) falls short of reported media_reserved_bytes ({} B) beyond bound ({bound} B)",
+        "spark{} sidecar-only Interval 1 drop ({consumed} B) falls short of reported media_reserved_bytes ({} B) beyond bound ({bound} B), pre={pre_media_free} post={} source={:?}",
         owner.rank,
-        sample.media_reserved_bytes
+        sample.media_reserved_bytes, sample.free_bytes, sample.source
     );
     let witness = PreweightRankWitness {
         rank: owner.rank,
@@ -1162,7 +1162,8 @@ mod tests {
         // Excess unaccounted drop (> planned_total_bytes + bound) fails closed.
         let mut excess_drop = valid.clone();
         excess_drop.free_bytes = pre - asr_total - bound - 1;
-        assert!(reconcile_sidecar_only_sample(&excess_drop, 1, &owner, 0, None, 0, bound).is_err());
+        let err = reconcile_sidecar_only_sample(&excess_drop, 1, &owner, 0, None, 0, bound).unwrap_err();
+        assert!(err.to_string().contains(&format!("pre={pre} post={} source={:?}", excess_drop.free_bytes, excess_drop.source)));
         // Drop right at boundary (planned_total_bytes + bound) passes and clamps remaining to post_media_free.
         let mut at_bound_drop = valid.clone();
         at_bound_drop.free_bytes = pre - asr_total - bound;
@@ -1171,7 +1172,8 @@ mod tests {
         // Under-drop (< media_reserved_bytes - bound) fails closed.
         let mut short_drop = valid.clone();
         short_drop.free_bytes = pre - (asr_native - bound - 1);
-        assert!(reconcile_sidecar_only_sample(&short_drop, 1, &owner, 0, None, 0, bound).is_err());
+        let err = reconcile_sidecar_only_sample(&short_drop, 1, &owner, 0, None, 0, bound).unwrap_err();
+        assert!(err.to_string().contains(&format!("pre={pre} post={} source={:?}", short_drop.free_bytes, short_drop.source)));
         // Non-SM121 worker fails closed.
         let mut rtx = valid.clone();
         rtx.arch = "sm_120".into();

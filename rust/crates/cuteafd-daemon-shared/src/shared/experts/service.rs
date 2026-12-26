@@ -241,6 +241,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
                     .to_owned();
                 if raw.is_empty() { format!("cuda:{device}") } else { raw }
             };
+            let before_tts = sidecar_cfg.tts.as_ref().map(|_| census::sidecar_memory_bytes());
             let pre_media = library
                 .cuda_allocatable_memory_info()
                 .context("query --sidecar-only pre-media allocatable memory")?;
@@ -314,6 +315,11 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
                 pre_media.1,
                 post_total
             );
+            // Preserve both endpoints in probe provenance even if the coordinator
+            // refuses admission and the launcher immediately removes this worker.
+            let diagnostics = before_tts.map(|before| format!(
+                " interval1_bytes pre=[{before}] post=[{}]", census::sidecar_memory_bytes()
+            )).unwrap_or_default();
             let settled_sample = cuteafd_transport::worker_selection::PreweightMemorySample {
                 rank: sidecar_cfg.rank,
                 world: sidecar_cfg.world,
@@ -329,7 +335,7 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
                 pre_media_free_bytes: Some(pre_media.0 as u64),
                 media_reserved_bytes: total_reserved,
                 source: format!(
-                    "live spark{} --sidecar-only preweight ({arch}, {device_name}, session={session_id:#018x}, allocatable {post_free}/{post_total})",
+                    "live spark{} --sidecar-only preweight ({arch}, {device_name}, session={session_id:#018x}, allocatable {post_free}/{post_total}){diagnostics}",
                     sidecar_cfg.rank
                 ),
             };
