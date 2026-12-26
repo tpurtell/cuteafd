@@ -70,7 +70,7 @@ fn the_plan_and_the_engine_agree_on_every_buffer() {
     }
     // When the loader drops one of these, it goes from `spare` too.
     let name = |name: &str, gpus, gpu, unit| (name.to_owned(), gpus, gpu, unit);
-    assert_eq!(left_alone, BTreeSet::from([name("half", 1, 0, false), name("ids", 2, 1, false), name("ids", 2, 1, true),
+    assert_eq!(left_alone, BTreeSet::from([name("ids", 2, 1, false), name("ids", 2, 1, true),
         name("select", 2, 1, false), name("select", 2, 1, true), name("step_header", 1, 0, true), name("step_header", 2, 0, true),
         name("step_header", 2, 1, true)]));
 }

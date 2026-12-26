@@ -2287,7 +2287,7 @@ pub(super) mod tests {
             )?;
             assert_eq!(pre_1rtx.len(), 1);
             assert_eq!(pre_1rtx[0].layer_ids, (0..40).collect::<Vec<_>>());
-            assert!(pre_1rtx[0].package.ends_with("rtx-tp1"));
+            assert!(pre_1rtx[0].package()?.ends_with("rtx-tp1"));
             assert!(pre_1rtx[0].arena_bytes > 0 && pre_1rtx[0].workspace.requests.iter().all(|&bytes| bytes > 0));
             // Undersized RTX routed budget fails closed BEFORE any allocation.
             assert!(preflight_fitq2_rtx_routed(
@@ -2328,7 +2328,7 @@ pub(super) mod tests {
             )?;
             assert_eq!(pre_2rtx.len(), 2);
             assert_eq!(pre_2rtx[0].arena_bytes, pre_2rtx[1].arena_bytes);
-            assert!(pre_2rtx[0].package.ends_with("rtx-tp2"));
+            assert!(pre_2rtx[0].package()?.ends_with("rtx-tp2"));
             assert!(
                 pre_2rtx[0].arena_bytes * 100 < pre_1rtx[0].arena_bytes * 55,
                 "2x RTX TP2 routed arena ({}) should be ~half of 1x RTX Whole ({})",

@@ -56,7 +56,7 @@ pub fn mount_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Rou
         let ids: Vec<usize> = layers.iter().map(|(layer, _)| *layer).collect();
         check.verify_mount(rank, bank.rows, bank.programs, &ids)?;
         let plans = layers.into_iter().map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan)).collect();
-        let weights = Exl3Tp2Weights::load_fitq2(device, GEOMETRY, view, &check.packages[0].package, shard(bank.cards, rank), plans,
+        let weights = Exl3Tp2Weights::load_fitq2(device, GEOMETRY, view, check.package()?, shard(bank.cards, rank), plans,
             check.workspace, check.required_budget_bytes)?;
         Ok(Some(weights.execution()?))
     }).collect()

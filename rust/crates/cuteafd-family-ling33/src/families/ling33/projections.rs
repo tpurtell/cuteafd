@@ -38,16 +38,18 @@ impl<'a> Deref for Projections<'a> {
 
 impl<'a> Projections<'a> {
     /// `rows` is the larger of the decode rows and a prefill unit, `buckets` the rows that decode steps run with. The programs are
-    /// loaded on `device`.
+    /// loaded on `device`, which is GPU `gpu` of `gpus`: it has the weights of its own launches only.
+    #[allow(clippy::too_many_arguments)]
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, cfg: &Ling33Config, schedule: &Schedule, weights: &Weights<'a>,
-        gpus: usize, card: &DenseCard, precision: DensePrecision, rows: usize, buckets: &[usize]) -> Result<Self> {
-        let used = schedule.ops.iter().flat_map(|op| match *op {
+        [gpu, gpus]: [usize; 2], card: &DenseCard, precision: DensePrecision, rows: usize, buckets: &[usize]) -> Result<Self> {
+        let own = || schedule.ops.iter().enumerate().filter(|&(at, _)| schedule.runs_on(at, gpu)).map(|(_, op)| op);
+        let used = own().flat_map(|op| match *op {
             Op::Project { layer, matrix, .. } | Op::ProjectHalf { layer, matrix, .. } => vec![(layer, matrix)],
             Op::ProjectStack { layer, ref matrices, .. } => matrices.iter().map(|&matrix| (layer, matrix)).collect(),
             _ => Vec::new(),
         });
         // INT8 decode of `q`, `k` and `v`, or of `gate` and `up`, in one launch: the plan has them by their first matrix.
-        let stacks = schedule.ops.iter().filter_map(|op| {
+        let stacks = own().filter_map(|op| {
             let Op::ProjectStack { layer, matrices, .. } = op else { return None };
             Some(((*layer, matrices[0]), card.stacks.get(matrix(cfg, *layer, matrices[0]).trim_end_matches(".weight"))?.clone()))
         }).collect();
