@@ -12,6 +12,7 @@ use crate::shared::{
 };
 use cuteafd_api::openai::{InferenceChunk, NativeFailure, PrefixCacheSource};
 use cuteafd_engine::media::MediaAdmission;
+use crate::shared::qwen::Encoder;
 use cuteafd_loader_ling33::families::ling33::Ling33Config;
 use serde_json::Value;
 use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
@@ -236,6 +237,7 @@ fn serve_media(planned: Planned, entries: usize, encoder: Encoder, client: impl 
         let args = PrefixArgs { prefix_cache_entries: entries, host_cache_bytes: HostBudget::Bytes(host), ..served() };
         let (snapshot, stats) = (snapshot(), Mutex::new(Value::Null));
         let (queue, mut receive) = mpsc::channel(8);
+        let encoder = super::super::media::ClipEncoder::new(encoder, None);
         let mut media = MediaAdmission::new(EmbeddingCache::new(0), encoder, sizes.slots);
         // A reply of one letter over and over is no loop here.
         let quiet = LoopAbortConfig { run: 0, copies: 8, fast_span: 0, fast_copies: 8 };
@@ -252,7 +254,7 @@ fn serve_media(planned: Planned, entries: usize, encoder: Encoder, client: impl 
             if let Err(panic) = client { std::panic::resume_unwind(panic); }
             Ok(())
         })?;
-        if let Encoder::Fixture(fake, _) = media.encoder() {
+        if let Encoder::Fixture(fake, _) = &media.encoder().inner {
             counts = (fake.submitted, fake.cancelled);
             assert_eq!(fake.pending(), 0);
         }
@@ -557,5 +559,50 @@ fn a_turn_continues_after_a_still_only_if_the_image_matches() -> Result<()> {
     assert_eq!(counts, (2, 0));
     assert_eq!(calls[1], [vec![(388, 150)], steps(538, 4)].concat());
     assert_eq!(calls[2], [vec![(0, 256), (256, 256), (512, 26)], steps(538, 4)].concat());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires official Ling-3.3 snapshot and FFmpeg COCO pan"]
+fn video_pairs_match_clip_positions_and_prefix() -> Result<()> {
+    use crate::families::ling33::media::{prepare_clip, StillProcessor};
+    use std::path::PathBuf;
+    let root = PathBuf::from(std::env::var("CUTEAFD_LING_VISION_SNAPSHOT")?);
+    let revision = "dc830a57e4d00d675978946b7a48f33115a6af6c";
+    ensure!(root.ends_with(revision));
+    let (still, _) = StillProcessor::load(&root, revision, 120, 4096)?;
+    let bytes = std::fs::read(std::env::var("CUTEAFD_LING_VIDEO")?)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let sample = still.decode_video(bytes.clone(), &still.video_limits(), deadline)?;
+    let clip = sample.clip()?;
+    let [frames, h, w] = clip.frames_hw;
+    ensure!(frames > 32 && frames % 2 == 1);
+    let (inside, pairs) = prepare_clip(&still.preparer(), bytes, deadline)?;
+    let tokenizer = cuteafd_loader_io::cached_tokenizer(&root)?;
+    let template = tokenizer.encode_ids("<|video_start|><|video_pad|><|video_end|>")?;
+    let (expected, positions) = still.expand_video(&template, clip.timestamps, [frames,h/16,w/16], 131072)?;
+    let text = format!("<|video_start|>{inside}<|video_end|>");
+    let ids = tokenizer.encode_ids(&text)?;
+    let request = || {
+        let (mut job, _) = native_request(&text, 4);
+        job.media = pairs.clone();
+        job
+    };
+    assert!(still.prepare(request(), ids.clone(), expected.len()-1).is_err());
+    let (prompt, media, jobs) = still.prepare(request(), ids, expected.len())?;
+    assert_eq!(prompt.tokens, expected);
+    assert_eq!(jobs.len(), frames.div_ceil(2));
+    let n = h*w*3;
+    for ((chunk, job), span) in clip.rgb.chunks(2*n).zip(&jobs).zip(media.spans()) {
+        job.validate()?;
+        let (grid, pixels) = job.image_input()?;
+        assert_eq!(grid, [2, (h/16) as u32, (w/16) as u32]);
+        assert_eq!(&pixels[..chunk.len()], chunk);
+        assert_eq!(&pixels[n..], &chunk[chunk.len()-n..]);
+        assert_eq!(round_frontier(span.start+1, media.spans()), span.start);
+        assert_ne!(prompt.keys.tokens()[span.start], expected[span.start]);
+    }
+    assert_eq!(still.positions(&expected, &prompt.job, &media)?.rows(0, expected.len())?,
+        positions.rows(0, expected.len())?);
     Ok(())
 }

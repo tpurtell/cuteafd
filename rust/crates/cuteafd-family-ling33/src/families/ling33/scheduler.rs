@@ -15,7 +15,7 @@ use crate::shared::{
     prefix::{HostCopyEngine, PrefixArgs},
     memory_report::ready,
     probe::{ProbeRef, ScoreLogits, ScoringRows},
-    qwen::{scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified}, Encoder},
+    qwen::scheduler::{self, DraftSeq, DraftTiming, PrefillSeq, Prompt, Verified},
     spark_waves,
     token_io::{DeviceLogits, TokenSelector},
 };
@@ -429,7 +429,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     type Draft = DraftState;
     type History = ();
     type Coordinates = Option<Rc<dyn RowPositions>>;
-    type Encoder = Encoder;
+    type Encoder = super::media::ClipEncoder;
     type Meta = ();
     type Prefix = X::Family;
 

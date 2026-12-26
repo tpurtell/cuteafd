@@ -123,6 +123,7 @@ impl LingEncoding {
                 // reach rendering; the actual tower is a separate owner.
                 for part in parts {
                     if part["type"] == "image_url" { *part = json!({"type":"image"}); }
+                    if part["type"] == "video_url" { *part = json!({"type":"video"}); }
                 }
             }
         }

@@ -46,7 +46,7 @@ fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequ
     with_runtime(&args.engine, |mut runtime| {
         let (engine, backend) = (&args.engine, &runtime.backend);
         let (prefix, context) = (runtime.planned.prefix(&engine.prefix), backend.geometry().max_context);
-        let health = runtime.media.encoder().health_handle();
+        let health = runtime.media.encoder().inner.health_handle();
         let preparer = runtime.preparer.clone();
         schedule(backend, &engine.snapshot, receive, stats, engine.max_sequences, Drafts::None, engine.draft_length, eos, args.decode_share, &prefix,
             args.loop_abort.config(), engine.token_io.token_select, &mut runtime.media, preparer.as_deref(),
@@ -86,7 +86,7 @@ pub async fn run(mut args: ServeArgs, loading: api::LoadingListener) -> Result<(
     let Ready { context, preparer, health } = rx.await.context("the Ling-3.3 worker ended before it was ready")??;
     api::serve_ready(worker, ID, || async move {
         if let Some(preparer) = preparer {
-            profile = profile.with_loaded_vision(preparer);
+            profile = profile.with_loaded_vision(preparer).with_ling_video(super::media::prepare_clip)?;
             profile.vision_health = health;
         }
         let limits = args.engine.prefix.reserve.limits(context)?;

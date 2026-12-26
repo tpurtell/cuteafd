@@ -274,7 +274,7 @@ pub fn check_memory<'a, M: Media, X: Snapshots<'a>>(backend: &Backend<'a, M, X>,
 pub struct Runtime<'r, 'a> {
     pub planned: &'r Planned,
     pub backend: Backend<'a, RequestProcessor, Keep>,
-    pub media: MediaAdmission<Prompt, Encoder>,
+    pub media: MediaAdmission<Prompt, super::media::ClipEncoder>,
     pub preparer: Option<Arc<MediaPreparer>>,
     /// Compares the memory in use on the cards with the plan.
     pub(super) check_usage: &'r dyn Fn() -> Result<()>,
@@ -412,8 +412,9 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         push::load_alone_with_media(view.snapshot(), &devices, contribution, || Ok(()))?;
     }
     let still = preparer.map(|p| super::media::StillProcessor::bind_shared(view.snapshot(), p)).transpose()?;
+    let encoder = super::media::ClipEncoder::new(encoder, still.as_ref());
     let mut media = MediaAdmission::new(EmbeddingCache::new(cache_bytes), encoder, args.max_sequences);
-    media.set_encode_limits(cuteafd_loader_io::V41_MAX_IMAGES, usize::MAX);
+    media.set_encode_limits(cuteafd_loader_io::V41_MAX_IMAGES.max(super::media::VideoPolicy::Flash33.max_frames() / 2), usize::MAX);
     let (engine, experts) = match transfer {
         Some(group::Transfer::Single(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
         Some(group::Transfer::Pair(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
