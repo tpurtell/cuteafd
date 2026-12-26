@@ -1820,10 +1820,10 @@ mod tests {
             fn draft_head(&self, _: *const c_void, _: *mut f32, _: usize, _: *mut c_void) -> Result<()> { unreachable!() }
         }
 
-        // Write a tiny valid tokenizer.json, with the control token of a message, into a temp snapshot dir.
+        // Write a tiny valid tokenizer.json, with a user message's role and control token, into a temp snapshot dir.
         let snap = tempfile::tempdir()?;
         let vocab: serde_json::Map<String, serde_json::Value> = (0..16)
-            .map(|i| (format!("t{i}"), serde_json::Value::from(i)))
+            .map(|i| (if i == 1 { "User".into() } else { format!("t{i}") }, serde_json::Value::from(i)))
             .collect();
         std::fs::write(
             snap.path().join("tokenizer.json"),

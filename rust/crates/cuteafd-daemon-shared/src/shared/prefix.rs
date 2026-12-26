@@ -434,12 +434,14 @@ pub const GLM_USER: (&str, &str) = ("<|user|>", "");
 
 /// Token ids that open a message: the chat template's control token and the role's name, if any, in
 /// the order the template writes them. Request text can spell the control token but never encodes to
-/// its id, so these ids only match headers the template wrote.
+/// its id, so these ids only match headers the template wrote. The control token is the first or the
+/// last of them; elsewhere, the tokenizer added something to the header.
 pub fn header_ids(snapshot: &std::path::Path, (first, second): (&str, &str)) -> Result<Vec<u32>> {
     let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot)?;
     let ids = tokenizer.encode_ids(&format!("{first}{second}"))?;
     let control = tokenizer.added_token_ids(&[first, second]);
-    anyhow::ensure!(control.len() == 1 && ids.contains(&control[0]) && ids.len() > usize::from(!second.is_empty()),
+    anyhow::ensure!(control.len() == 1 && [ids.first(), ids.last()].contains(&control.first())
+        && ids.len() > usize::from(!second.is_empty()),
         "{first:?} {second:?} is not a control token of this checkpoint and a role name");
     Ok(ids)
 }
@@ -490,6 +492,33 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         prefix: PrefixArgs,
+    }
+
+    #[test]
+    fn a_header_starts_or_ends_with_its_control_token() -> Result<()> {
+        let load = |normalized: bool| -> Result<tempfile::TempDir> {
+            let snapshot = tempfile::tempdir()?;
+            let mut file = serde_json::json!({"version": "1.0",
+                "added_tokens": [{"id": 4, "content": "<c>", "single_word": false, "lstrip": false, "rstrip": false,
+                    "normalized": normalized, "special": true}],
+                "model": {"type": "WordLevel", "vocab": {"unknown": 0, "user": 1, "User": 2, "x": 3}, "unk_token": "unknown"}});
+            if normalized {
+                file["normalizer"] = serde_json::json!({"type": "Replace", "pattern": {"String": "<c>user"}, "content": "x<c>user"});
+            }
+            std::fs::write(snapshot.path().join("tokenizer.json"), file.to_string())?;
+            Ok(snapshot)
+        };
+        let snapshot = load(false)?;
+        let ids = |header| header_ids(snapshot.path(), header);
+        assert_eq!(ids(("<c>", "user"))?, [4, 1]);
+        assert_eq!(ids(("User", "<c>"))?, [2, 4]);
+        assert_eq!(ids(("<c>", ""))?, [4]);
+        for wrong in [("User", "user"), ("User", ""), ("<c>", "<c>"), ("<c", "user")] { assert!(ids(wrong).is_err(), "{wrong:?}"); }
+        // This tokenizer writes an x in front of the header: x, control token, role.
+        let snapshot = load(true)?;
+        assert_eq!(cuteafd_loader_io::cached_tokenizer(snapshot.path())?.encode_ids("<c>user")?, [3, 4, 1]);
+        assert!(header_ids(snapshot.path(), ("<c>", "user")).is_err());
+        Ok(())
     }
 
     /// With the cache on or off, and wherever a prompt goes on, it is cut at the shared start.
