@@ -829,7 +829,7 @@ mod tests {
             limits.source_pcm_bytes = 32768;
             assert!(matches!(
                 decode_asr_16k(&bytes, req.format, limits),
-                Err(AudioError::Invalid(message)) if message == "decoded source PCM exceeds byte limit"
+                Err(AudioError::Invalid(message)) if message.contains("32768 bytes (4096 frames at 48000 Hz, 2 channels")
             ));
             limits = AudioDecodeLimits::default();
             limits.encoded_bytes = bytes.len() - 1;

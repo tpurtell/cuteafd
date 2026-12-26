@@ -2325,16 +2325,21 @@ FFmpeg under `timeout` and `prlimit`. These containers require a recognizable fi
 signature, even when the filename or MIME type identifies the format.
 
 Offline transcription also limits decoded source PCM to 256 MiB before resampling.
-A 1200 s mono 16 kHz PCM16 WAV fits. Stereo 48 kHz recordings can hit the PCM
-limit sooner. Up to 300 s runs as one inference. For longer uploads the coordinator
+A 1200 s mono 16 kHz PCM16 WAV fits. For stereo recordings the PCM
+limit is about 699.05 s at 48 kHz or 760.87 s at 44.1 kHz. The first of the
+encoded byte, decoded PCM and duration limits applies. Up to 300 s runs as one inference. For longer uploads the coordinator
 searches the final five seconds before each 300 s limit for the quietest 100 ms
 and splits at its quietest sample, reserving at least 0.5 s for the tail.
 Both RTX and Spark process the chunks sequentially with the same request settings.
-Text is concatenated in order without added separators. Verbose language entries
-are comma-separated with consecutive duplicates collapsed. Any truncated chunk
+Text is concatenated in order without added separators. In `verbose_json`, `language` is a
+single string such as `"English,Chinese,English"` when the detected language
+changes across chunks. Empty entries and consecutive duplicates are omitted.
+If no language is available the value is null. Any truncated chunk
 sets `X-Cuteafd-Truncated: true` and `X-Cuteafd-Finish-Reason: length` for the
-whole response. A failed chunk fails the request. Realtime commits retain their
-300 s limit.
+whole response. A failed chunk fails the request. Sidecar stats report
+completed chunks of failed or cancelled requests separately in `partial_usage`
+(requests, truncated requests, prompt and output tokens, and audio seconds).
+Realtime commits retain their 300 s limit.
 
 ## Profiling
 

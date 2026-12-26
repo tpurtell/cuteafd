@@ -32,8 +32,8 @@ pub enum AudioError {
     Decode(String),
     #[error("audio clip too short: {0} samples, need > 480")]
     TooShort(usize),
-    #[error("audio clip exceeds duration limit")]
-    TooLong,
+    #[error("audio clip exceeds {0} seconds")]
+    TooLong(usize),
 }
 type Result<T> = std::result::Result<T, AudioError>;
 fn invalid(message: impl Into<String>) -> AudioError {
@@ -93,7 +93,7 @@ impl AudioGeometry {
         Self::for_policy(samples, AudioTokenGeometry::MimoRvq)
     }
     pub fn for_policy(samples: usize, policy: AudioTokenGeometry) -> Result<Self> {
-        if samples > MAX_CLIP_SAMPLES { return Err(AudioError::TooLong); }
+        if samples > MAX_CLIP_SAMPLES { return Err(AudioError::TooLong(MAX_CLIP_SECONDS)); }
         if let AudioTokenGeometry::PcmPatches { .. } = policy {
             let tokens = policy.tokens(samples).ok_or_else(|| invalid("empty PCM or zero patch stride"))?;
             return Ok(Self { policy, mel_frames: 0, segments: Vec::new(), codes: 0, tokens });
@@ -102,7 +102,7 @@ impl AudioGeometry {
             return Err(AudioError::TooShort(samples));
         }
         if samples > MAX_CLIP_SAMPLES {
-            return Err(AudioError::TooLong);
+            return Err(AudioError::TooLong(MAX_CLIP_SECONDS));
         }
         let mel_frames = samples / HOP + 1;
         let mut segments = vec![SEGMENT; mel_frames / SEGMENT];
@@ -209,6 +209,16 @@ struct Pcm {
     max_samples: usize,
     max_seconds: usize,
 }
+fn source_pcm_limit(rate: u32, channels: usize, max_samples: usize) -> AudioError {
+    let frames = max_samples / channels;
+    invalid(format!(
+        "decoded source PCM exceeds {} bytes ({} frames at {rate} Hz, {channels} channels, at most {:.3} s before resampling)",
+        max_samples * std::mem::size_of::<f32>(),
+        frames,
+        frames as f64 / f64::from(rate),
+    ))
+}
+
 impl Pcm {
     fn new(
         rate: u32,
@@ -224,7 +234,7 @@ impl Pcm {
         }
         let duration_frames = u64::from(rate) * max_seconds as u64;
         if declared_frames.is_some_and(|n| n > duration_frames) {
-            return Err(AudioError::TooLong);
+            return Err(AudioError::TooLong(max_seconds));
         }
         let max_samples = (duration_frames as usize * channels)
             .min(limits.source_pcm_bytes / std::mem::size_of::<f32>());
@@ -232,7 +242,7 @@ impl Pcm {
             n.checked_mul(channels as u64)
                 .is_none_or(|samples| samples > max_samples as u64)
         }) {
-            return Err(invalid("decoded source PCM exceeds byte limit"));
+            return Err(source_pcm_limit(rate, channels, max_samples));
         }
         Ok(Self {
             rate,
@@ -250,9 +260,9 @@ impl Pcm {
             // Unknown-length streams reach this check on the first excess sample.
             // Match the declared-frame check when both limits coincide.
             if self.max_samples == self.rate as usize * self.max_seconds * self.channels {
-                return Err(AudioError::TooLong);
+                return Err(AudioError::TooLong(self.max_seconds));
             }
-            return Err(invalid("decoded source PCM exceeds byte limit"));
+            return Err(source_pcm_limit(self.rate, self.channels, self.max_samples));
         }
         if self.samples.len() == self.samples.capacity() {
             let count = (16_384).min(self.max_samples - self.samples.len());
@@ -317,7 +327,7 @@ pub fn decode_asr_16k(
         _ => decode_pcm_at_rate(encoded, format, capped, ASR_SAMPLE_RATE, ASR_MAX_UPLOAD_SECONDS)?,
     };
     if pcm.len() > ASR_MAX_UPLOAD_SECONDS * ASR_SAMPLE_RATE as usize {
-        return Err(AudioError::TooLong);
+        return Err(AudioError::TooLong(ASR_MAX_UPLOAD_SECONDS));
     }
     if pcm.len() < ASR_MIN_CLIP_SAMPLES {
         return Err(invalid(format!(
@@ -646,12 +656,12 @@ fn resample_to_rate(
     }
     let frames = interleaved.len() / channels;
     if frames > rate as usize * max_seconds {
-        return Err(AudioError::TooLong);
+        return Err(AudioError::TooLong(max_seconds));
     }
     let max_output_samples = max_seconds * target_rate as usize;
     let count = (frames * target_rate as usize).div_ceil(rate as usize);
     if count == 0 { return Err(invalid("empty PCM")); }
-    if count > max_output_samples { return Err(AudioError::TooLong); }
+    if count > max_output_samples { return Err(AudioError::TooLong(max_seconds)); }
     let mut output = vec![0f32; count];
     if rate == target_rate {
         for (out, frame) in output.iter_mut().zip(interleaved.chunks_exact(channels)) {
@@ -753,7 +763,7 @@ mod tests {
         }
         assert!(matches!(
             AudioGeometry::for_samples(MAX_CLIP_SAMPLES + 1),
-            Err(AudioError::TooLong)
+            Err(AudioError::TooLong(MAX_CLIP_SECONDS))
         ));
         for (n, frames, codes, tokens) in [
             (481, 3, 1, 1),
@@ -861,7 +871,7 @@ mod tests {
         let limits = AudioDecodeLimits::default();
         assert!(matches!(
             Pcm::new(24000, 1, Some(7_200_001), limits, MAX_CLIP_SECONDS),
-            Err(AudioError::TooLong)
+            Err(AudioError::TooLong(MAX_CLIP_SECONDS))
         ));
         let mut pcm = Pcm::new(
             24000,
@@ -878,7 +888,7 @@ mod tests {
             pcm.push(0.0).unwrap();
         }
         assert!(matches!(pcm.push(0.0), Err(AudioError::Invalid(message))
-            if message == "decoded source PCM exceeds byte limit"));
+            if message.contains("1924 bytes (481 frames at 24000 Hz")));
         assert_eq!(pcm.finish().unwrap().len(), 481);
         assert!(resample_mono(&vec![0.0; 7_200_001], 24000, 1).is_err());
     }
@@ -891,15 +901,17 @@ mod tests {
         let mut pcm = Pcm::new(16_000, 1, Some(frames as u64), limits, ASR_MAX_UPLOAD_SECONDS).unwrap();
         pcm.samples.resize(frames - 1, 0.25);
         pcm.push(-0.25).unwrap();
-        assert!(matches!(pcm.push(0.25), Err(AudioError::TooLong)));
+        assert!(matches!(pcm.push(0.25), Err(AudioError::TooLong(ASR_MAX_UPLOAD_SECONDS))));
         assert!(matches!(
             Pcm::new(16_000, 1, Some(frames as u64 + 1), limits, ASR_MAX_UPLOAD_SECONDS),
-            Err(AudioError::TooLong)
+            Err(AudioError::TooLong(ASR_MAX_UPLOAD_SECONDS))
         ));
-        assert!(matches!(
-            Pcm::new(48_000, 2, Some(48_000 * 1200), limits, ASR_MAX_UPLOAD_SECONDS),
-            Err(AudioError::Invalid(_))
-        ));
+        for (rate, seconds) in [(48_000, "699.051"), (44_100, "760.871")] {
+            let err = Pcm::new(rate, 2, Some(u64::from(rate) * 1200), limits, ASR_MAX_UPLOAD_SECONDS)
+                .err().unwrap().to_string();
+            assert!(err.contains("268435456 bytes (33554432 frames"), "{err}");
+            assert!(err.contains(&format!("{seconds} s")), "{err}");
+        }
     }
 
     #[test]
@@ -913,7 +925,7 @@ mod tests {
             let mut pcm = Pcm::new(8_000, 2, None, limits, MAX_CLIP_SECONDS).unwrap();
             pcm.samples.resize(samples - 1, 0.25);
             pcm.push(-0.25).unwrap();
-            assert!(matches!(pcm.push(0.25), Err(AudioError::TooLong)));
+            assert!(matches!(pcm.push(0.25), Err(AudioError::TooLong(MAX_CLIP_SECONDS))));
             assert_eq!(pcm.samples.len(), samples);
         }
     }
@@ -1098,7 +1110,7 @@ mod patch_geometry_tests {
         // > 300 s at 16 kHz rejected as TooLong.
         assert!(matches!(
             resample_mono_to_rate(&vec![0.0f32; ASR_MAX_CLIP_SAMPLES + 1], 16_000, 1, 16_000),
-            Err(AudioError::TooLong)
+            Err(AudioError::TooLong(MAX_CLIP_SECONDS))
         ));
     }
 

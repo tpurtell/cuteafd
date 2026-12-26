@@ -789,10 +789,10 @@ pub fn decode_audio_to_16k_mono(
                 "ASR container decoder unavailable",
             ));
         }
-        Ok(Err(AudioError::TooLong)) => {
-            return Err(GatewayError::invalid(
-                "audio clip exceeds 1200 second ASR upload limit",
-            ));
+        Ok(Err(AudioError::TooLong(seconds))) => {
+            return Err(GatewayError::invalid(format!(
+                "audio clip exceeds {seconds} second ASR upload limit"
+            )));
         }
         Ok(Err(other)) => return Err(GatewayError::invalid(other.to_string())),
         Err(_) => {
@@ -1072,7 +1072,14 @@ impl TranscriptionBackend for ChannelAsrBackend {
     }
 }
 
+#[derive(Default)]
 struct AsrStatsCounters {
+    completed: AsrUsage,
+    partial: AsrUsage,
+}
+
+#[derive(Default)]
+struct AsrUsage {
     requests: AtomicU64,
     truncated_requests: AtomicU64,
     prompt_tokens: AtomicU64,
@@ -1080,14 +1087,46 @@ struct AsrStatsCounters {
     audio_ms: AtomicU64,
 }
 
-impl Default for AsrStatsCounters {
-    fn default() -> Self {
-        Self {
-            requests: AtomicU64::new(0),
-            truncated_requests: AtomicU64::new(0),
-            prompt_tokens: AtomicU64::new(0),
-            output_tokens: AtomicU64::new(0),
-            audio_ms: AtomicU64::new(0),
+impl AsrUsage {
+    fn record(&self, outputs: &[TranscriptionOutput]) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if outputs.iter().any(|o| o.truncated) {
+            self.truncated_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        self.prompt_tokens.fetch_add(outputs.iter().map(|o| o.prompt_tokens).sum(), Ordering::Relaxed);
+        self.output_tokens.fetch_add(outputs.iter().map(|o| o.output_tokens).sum(), Ordering::Relaxed);
+        let seconds: f64 = outputs.iter().map(|o| o.duration_seconds).sum();
+        self.audio_ms.fetch_add((seconds * 1000.0) as u64, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({
+            "requests": self.requests.load(Ordering::Relaxed),
+            "truncated_requests": self.truncated_requests.load(Ordering::Relaxed),
+            "prompt_tokens": self.prompt_tokens.load(Ordering::Relaxed),
+            "output_tokens": self.output_tokens.load(Ordering::Relaxed),
+            "audio_seconds": (self.audio_ms.load(Ordering::Relaxed) as f64) / 1000.0,
+        })
+    }
+}
+
+// Preserve completed work on a later chunk error, cancellation or dropped RPC
+// future. Only a complete transcript contributes to successful request totals.
+struct PendingTranscript<'a> {
+    outputs: Vec<TranscriptionOutput>,
+    partial: &'a AsrUsage,
+}
+
+impl PendingTranscript<'_> {
+    fn finish(mut self, samples: usize) -> TranscriptionOutput {
+        merge_asr_chunks(std::mem::take(&mut self.outputs), samples)
+    }
+}
+
+impl Drop for PendingTranscript<'_> {
+    fn drop(&mut self) {
+        if !self.outputs.is_empty() {
+            self.partial.record(&self.outputs);
         }
     }
 }
@@ -1217,21 +1256,7 @@ fn run_asr_worker_loop<R>(
         };
         match res {
             Ok(out) => {
-                worker_counters.requests.fetch_add(1, Ordering::Relaxed);
-                if out.truncated {
-                    worker_counters
-                        .truncated_requests
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                worker_counters
-                    .prompt_tokens
-                    .fetch_add(out.prompt_tokens, Ordering::Relaxed);
-                worker_counters
-                    .output_tokens
-                    .fetch_add(out.output_tokens, Ordering::Relaxed);
-                worker_counters
-                    .audio_ms
-                    .fetch_add((out.duration_seconds * 1000.0) as u64, Ordering::Relaxed);
+                worker_counters.completed.record(std::slice::from_ref(&out));
                 let _ = job.reply.send(Ok(out));
             }
             Err(AsrRunError::Cancelled(_)) => {
@@ -1490,6 +1515,7 @@ pub async fn spawn_in_process_asr_sidecar(
                         boot.gpu_turn.as_deref(),
                         req,
                         &never_cancelled,
+                        &worker_counters.partial,
                         is_cancelled,
                         false,
                     )
@@ -1531,11 +1557,12 @@ pub async fn spawn_in_process_asr_sidecar(
             "reason": "in-process RTX sidecar",
             "bytes": total_bytes,
             "primary_kv_delta_bytes": 0,
-            "requests": stats_counters.requests.load(Ordering::Relaxed),
-            "truncated_requests": stats_counters.truncated_requests.load(Ordering::Relaxed),
-            "prompt_tokens": stats_counters.prompt_tokens.load(Ordering::Relaxed),
-            "output_tokens": stats_counters.output_tokens.load(Ordering::Relaxed),
-            "audio_seconds": (stats_counters.audio_ms.load(Ordering::Relaxed) as f64) / 1000.0,
+            "partial_usage": stats_counters.partial.snapshot(),
+            "requests": stats_counters.completed.requests.load(Ordering::Relaxed),
+            "truncated_requests": stats_counters.completed.truncated_requests.load(Ordering::Relaxed),
+            "prompt_tokens": stats_counters.completed.prompt_tokens.load(Ordering::Relaxed),
+            "output_tokens": stats_counters.completed.output_tokens.load(Ordering::Relaxed),
+            "audio_seconds": (stats_counters.completed.audio_ms.load(Ordering::Relaxed) as f64) / 1000.0,
             "tied_weights": *stats_tied.lock().unwrap_or_else(|e| e.into_inner()),
             "memory": mem,
         })
@@ -2230,6 +2257,7 @@ fn run_single_transcription(
     gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
     req: &TranscriptionRequest,
     cancelled: &AtomicBool,
+    partial: &AsrUsage,
     extra_cancelled: impl Fn() -> bool,
     inject_prelaunch_alloc_failure: bool,
 ) -> std::result::Result<TranscriptionOutput, AsrRunError> {
@@ -2249,7 +2277,7 @@ fn run_single_transcription(
     let pcm_16k =
         decode_audio_to_16k_mono(&req.audio_bytes, req.format).map_err(AsrRunError::Client)?;
     let prep = prep_start.elapsed();
-    let mut outputs = Vec::new();
+    let mut pending = PendingTranscript { outputs: Vec::new(), partial };
     for (index, chunk) in asr_chunks(&pcm_16k).enumerate() {
         let (out, _timings) = run_single_transcription_pcm_with_prep(
             audio_rt,
@@ -2271,9 +2299,9 @@ fn run_single_transcription(
             inject_prelaunch_alloc_failure,
             if index == 0 { prep } else { Duration::ZERO },
         )?;
-        outputs.push(out);
+        pending.outputs.push(out);
     }
-    Ok(merge_asr_chunks(outputs, pcm_16k.len()))
+    Ok(pending.finish(pcm_16k.len()))
 }
 
 // ============================================================================
@@ -2962,7 +2990,7 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                         )
                     })??;
 
-            let mut outputs = Vec::new();
+            let mut pending = PendingTranscript { outputs: Vec::new(), partial: &counters.partial };
             for chunk in asr_chunks(&pcm_16k) {
                 let meta = SidecarAsrRequestMeta {
                     language: req.language.clone(),
@@ -3007,7 +3035,7 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                         Err(GatewayError::new(ErrorKind::Overloaded, reason))
                     }
                 }?;
-                outputs.push(TranscriptionOutput {
+                pending.outputs.push(TranscriptionOutput {
                     text: resp.text,
                     language: resp.language,
                     duration_seconds: resp.duration_seconds,
@@ -3019,20 +3047,8 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
                     compute_end_ms: resp.compute_end_epoch_ms,
                 });
             }
-            let out = merge_asr_chunks(outputs, pcm_16k.len());
-            counters.requests.fetch_add(1, Ordering::Relaxed);
-            if out.truncated {
-                counters.truncated_requests.fetch_add(1, Ordering::Relaxed);
-            }
-            counters
-                .prompt_tokens
-                .fetch_add(out.prompt_tokens, Ordering::Relaxed);
-            counters
-                .output_tokens
-                .fetch_add(out.output_tokens, Ordering::Relaxed);
-            counters
-                .audio_ms
-                .fetch_add((out.duration_seconds * 1000.0) as u64, Ordering::Relaxed);
+            let out = pending.finish(pcm_16k.len());
+            counters.completed.record(std::slice::from_ref(&out));
             Ok(out)
         })
     }
@@ -3333,11 +3349,12 @@ pub async fn connect_remote_spark_asr_sidecar(
             "primary_kv_delta_bytes": 0,
             "dedicated": stats_dedicated,
             "worker_rss_bytes": stats_health.last_worker_rss.load(Ordering::Relaxed),
-            "requests": stats_counters.requests.load(Ordering::Relaxed),
-            "truncated_requests": stats_counters.truncated_requests.load(Ordering::Relaxed),
-            "prompt_tokens": stats_counters.prompt_tokens.load(Ordering::Relaxed),
-            "output_tokens": stats_counters.output_tokens.load(Ordering::Relaxed),
-            "audio_seconds": (stats_counters.audio_ms.load(Ordering::Relaxed) as f64) / 1000.0,
+            "partial_usage": stats_counters.partial.snapshot(),
+            "requests": stats_counters.completed.requests.load(Ordering::Relaxed),
+            "truncated_requests": stats_counters.completed.truncated_requests.load(Ordering::Relaxed),
+            "prompt_tokens": stats_counters.completed.prompt_tokens.load(Ordering::Relaxed),
+            "output_tokens": stats_counters.completed.output_tokens.load(Ordering::Relaxed),
+            "audio_seconds": (stats_counters.completed.audio_ms.load(Ordering::Relaxed) as f64) / 1000.0,
             "cancel_metrics": cancel,
             "memory": {
                 "device": stats_ledger.device,
@@ -3984,7 +4001,7 @@ mod tests {
         assert_eq!(cuda_runs_a.load(Ordering::SeqCst), 0, "cancelled job must skip CUDA work");
         assert_eq!(drops_a.load(Ordering::SeqCst), 1, "runtime must be dropped exactly once");
         assert!(health_a.is_healthy(), "clean shutdown cancellation must not poison EngineHealth");
-        assert_eq!(counters_a.requests.load(Ordering::Relaxed), 0);
+        assert_eq!(counters_a.completed.requests.load(Ordering::Relaxed), 0);
 
         // Case B: Graceful shutdown (`tx` dropped while client still awaits in-flight reply).
         // Worker completes the in-flight transcription, updates stats, and retires cleanly.
@@ -4047,8 +4064,8 @@ mod tests {
         assert!(worker_b.join().unwrap());
         assert_eq!(drops_b.load(Ordering::SeqCst), 1);
         assert!(health_b.is_healthy());
-        assert_eq!(counters_b.requests.load(Ordering::Relaxed), 1);
-        assert_eq!(counters_b.output_tokens.load(Ordering::Relaxed), 3);
+        assert_eq!(counters_b.completed.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(counters_b.completed.output_tokens.load(Ordering::Relaxed), 3);
 
         // Case C: Fatal CUDA error fails pending queued jobs with 503 and quarantines runtime!
         let health_c = EngineHealth::new();
@@ -4943,7 +4960,7 @@ mod tests {
 
         fn transcribe_pcm(
             &self,
-            _meta: SidecarAsrRequestMeta,
+            meta: SidecarAsrRequestMeta,
             pcm_16k: Vec<f32>,
             _cancelled: Arc<AtomicBool>,
         ) -> std::result::Result<SidecarAsrResponse, SidecarAsrExecutionError> {
@@ -4952,14 +4969,18 @@ mod tests {
             while self.hold.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(2));
             }
+            let fail_tail = meta.prompt.as_deref() == Some("fail-tail");
+            if fail_tail && pcm_16k.len() < 16_000 * 6 {
+                return Err(SidecarAsrExecutionError::Recoverable("tail failed".into()));
+            }
             Ok(SidecarAsrResponse {
                 text: format!("transcribed:{}", pcm_16k.len()),
                 language: Some("English".into()),
                 duration_seconds: pcm_16k.len() as f64 / 16_000.0,
                 prompt_tokens: 40,
                 output_tokens: 5,
-                truncated: false,
-                finish_reason: "stop".into(),
+                truncated: fail_tail,
+                finish_reason: if fail_tail { "length" } else { "stop" }.into(),
                 encode_ms: 1.0,
                 prefill_ms: 1.0,
                 decode_ms: 1.0,
@@ -5082,24 +5103,42 @@ mod tests {
 
         // A single extra sample forces two legal RPCs and survives the split.
         let frames = ASR_MAX_CLIP_SAMPLES + 1;
-        let long = backend
-            .transcribe(TranscriptionRequest {
-                audio_bytes: make_pcm16_wav(16_000, 1, frames),
-                format: AudioFormat::Wav,
-                filename: None,
-                model: "qwen3-asr".into(),
-                language: Some("en".into()),
-                prompt: None,
-                temperature: 0.0,
-                response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
-            })
-            .await
-            .unwrap();
+        let mut request = TranscriptionRequest {
+            audio_bytes: make_pcm16_wav(16_000, 1, frames),
+            format: AudioFormat::Wav,
+            filename: None,
+            model: "qwen3-asr".into(),
+            language: Some("en".into()),
+            prompt: None,
+            temperature: 0.0,
+            response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+        };
+        let long = backend.transcribe(request.clone()).await.unwrap();
         let tail = last_samples.load(Ordering::Relaxed) as usize;
         assert!((ASR_MIN_PADDED_SAMPLES..=80_001).contains(&tail));
         assert_eq!(long.text, format!("transcribed:{}transcribed:{tail}", frames - tail));
         assert_eq!(long.duration_seconds, frames as f64 / 16_000.0);
         assert_eq!((long.prompt_tokens, long.output_tokens), (80, 10));
+
+        // A recoverable second RPC failure must not publish a partial transcript
+        // or count a successful request, but the first RPC consumed compute.
+        let before = (remote.entry().stats.as_ref().unwrap())();
+        assert_eq!(before["partial_usage"]["requests"], 0);
+        request.prompt = Some("fail-tail".into());
+        let err = backend.transcribe(request).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Overloaded);
+        assert!(err.message.contains("tail failed"));
+        let after = (remote.entry().stats.as_ref().unwrap())();
+        for field in ["requests", "truncated_requests", "prompt_tokens", "output_tokens", "audio_seconds"] {
+            assert_eq!(before[field], after[field]);
+        }
+        let partial = &after["partial_usage"];
+        assert_eq!(partial["requests"], 1);
+        assert_eq!(partial["truncated_requests"], 1);
+        assert_eq!(partial["prompt_tokens"], 40);
+        assert_eq!(partial["output_tokens"], 5);
+        assert_eq!(partial["audio_seconds"], ((frames - tail) / 16) as f64 / 1000.0);
+        assert!(remote.is_healthy());
 
         // 2. Saturate Spark's exact 57,600,000 B byte semaphore (3 x 19,200,000 B clips), then
         //    verify a 4th coordinator WAV request fails fast with HTTP 503 (Overloaded)!
