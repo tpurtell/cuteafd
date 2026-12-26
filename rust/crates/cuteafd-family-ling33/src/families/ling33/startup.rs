@@ -5,7 +5,7 @@
 use super::{
     engine::Engine,
     options::EngineArgs,
-    owners::{self, Owner},
+    owners,
     prefill::Limits,
     scheduler::{Backend, Media, Sizes, Snapshots},
     weights::{Card, Weights},
@@ -209,10 +209,11 @@ impl Planned {
 }
 
 /// Runs a first step, after which everything a step allocates is there, and compares what the launch holds with its plan:
-/// nothing missing, nothing more, every size as planned. `experts` are the owners of the experts on the cards.
-pub fn check_memory<'a, M: Media, X: Snapshots<'a>>(backend: &Backend<'a, M, X>, experts: Vec<Owner>) -> Result<()> {
+/// nothing missing, nothing more, every size as planned. `held` layers have their experts on the cards.
+pub fn check_memory<'a, M: Media, X: Snapshots<'a>>(backend: &Backend<'a, M, X>, held: usize) -> Result<()> {
     backend.first_step().context("Ling-3.3's first step")?;
     let memory = backend.memory();
+    let experts = owners::experts(&memory.devices, held, |inventory| backend.host().card_receipts(inventory))?;
     owners::check([backend.owners()?, experts].concat(), Vec::new(), &memory.plan, &memory.devices)
 }
 

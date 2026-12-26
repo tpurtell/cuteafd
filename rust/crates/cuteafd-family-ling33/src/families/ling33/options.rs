@@ -125,6 +125,9 @@ impl EngineArgs {
         ensure!(self.draft.is_none(), "--draft: serve-ling33 runs without a drafter until Ling-3.3-flash-dspark is built in; leave it out");
         ensure!(matches!(self.media.vision, MediaMode::Auto | MediaMode::Off),
             "--vision: serve-ling33 serves text until its vision tower is built in; set it to off or auto");
+        if self.media.vision == MediaMode::Auto {
+            tracing::info!("Ling-3.3's vision tower is not wired into this server yet (#1401): VISION=auto serves text only, and requests with images are refused");
+        }
         (self.media.vision, self.prefix) = (MediaMode::Off, prefix::resolve(&self.prefix)?);
         self.resolved_decode_rows()?;
         Ok(())
