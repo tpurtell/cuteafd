@@ -2,6 +2,8 @@
 use cuteafd_api::openai::{auth::{ApiKey, Auth}, health::HealthWitness, ModelProfile};
 use anyhow::Context;
 use std::{future::IntoFuture, path::PathBuf, sync::Arc};
+mod loading;
+pub use loading::LoadingListener;
 
 /// Admission errors terminate only this request, never the scheduler's receive loop.
 pub fn admission_result<T>(events: &tokio::sync::mpsc::UnboundedSender<

@@ -607,7 +607,7 @@ fn worker(args: &ServeArgs, receive: &mut tokio::sync::mpsc::Receiver<cuteafd_ap
     })
 }
 
-pub async fn run(mut args: ServeArgs) -> Result<()> {
+pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     args.draft_length.report_inactive(args.draft.is_some());
     use cuteafd_api::openai::{chat::muse::MuseEncoding, ModelEncoding, ModelProfile};
     args.validate()?;
@@ -649,7 +649,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         "muse_spark", profile.id.clone(), snapshot.clone())));
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, std::time::Duration::from_secs(25),
         hub.clone(), api.serve(profile, &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut handle = Some(handle);

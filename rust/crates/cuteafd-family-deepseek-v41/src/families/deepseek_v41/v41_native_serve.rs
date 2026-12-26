@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 
-pub async fn run(args: crate::cli::NativeServeArgs) -> Result<()> {
+pub async fn run(args: crate::cli::NativeServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     args.draft_length.report_inactive(args.dspark);
     // Identify the checkpoint before loading it: an unidentifiable directory fails in seconds.
     let mut profile = served_profile(args.model_id.clone(), &args.snapshot)?;
@@ -53,7 +53,7 @@ pub async fn run(args: crate::cli::NativeServeArgs) -> Result<()> {
         .context("native target startup stopped")??;
     let limits = reserve.limits(served_context as usize)?;
     cuteafd_bench::context::phase("engine loaded");
-    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     tracing::info!(%listen,"native V4.1 target API ready");

@@ -94,7 +94,7 @@ impl ServeArgs {
     }
 }
 
-pub async fn run(mut args: ServeArgs) -> Result<()> {
+pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     use crate::shared::{
         inventory::{InventoryPhase, RuntimeInventory},
         qwen::scheduler::{self, Backend},
@@ -287,7 +287,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         hub.clone(),
         api.serve(profile, &snapshot)?,
     );
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);

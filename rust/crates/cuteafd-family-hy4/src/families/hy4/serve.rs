@@ -466,7 +466,7 @@ fn reconcile_runtime_inventory(
     Ok(())
 }
 
-pub async fn run(mut args: ServeArgs) -> Result<()> {
+pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     ensure!(cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?.is_none(),
         "Hy4 MUL1 prefill qualification is restricted to the golden runners");
     cuteafd_core::concurrency::validate("hy4", args.max_sequences as u64)?;
@@ -1364,7 +1364,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
         hub.clone(),
         api.serve(profile, &snapshot)?,
     );
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);

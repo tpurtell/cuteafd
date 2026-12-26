@@ -63,7 +63,7 @@ fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequ
     })
 }
 
-pub async fn run(mut args: ServeArgs) -> Result<()> {
+pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     args.engine.check()?;
     args.engine.draft_length.report_inactive(args.engine.draft.is_some());
     let api = args.api.load()?;
@@ -93,7 +93,7 @@ pub async fn run(mut args: ServeArgs) -> Result<()> {
     }
     let hub = console::hub(args.console.console_text, || Ok(console::Layout::new(ID, profile.id.clone(), snapshot.clone())));
     let router = router_for_model(queue, limits, stats, Duration::from_secs(25), hub.clone(), api.serve(profile, &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     memory_report::log("ready");
     let mut worker = Some(worker);

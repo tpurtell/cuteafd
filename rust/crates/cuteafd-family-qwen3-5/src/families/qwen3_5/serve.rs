@@ -684,7 +684,7 @@ impl ServeArgs {
     }
 }
 
-pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
+pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     let decode = args.decode_shape()?;
     let ranks = 1 + usize::from(args.split_device.is_some());
     if args.kv_cache.bms_layout().is_some_and(cuteafd_core::GqaBmsKvLayout::rotated) {
@@ -812,7 +812,7 @@ pub async fn run_serve(mut args: ServeArgs) -> Result<()> {
     let hub = crate::shared::console::hub(false, || console_layout(&args, &profile.id));
     let router = cuteafd_api::openai::router_for_model(queue, limits, stats, std::time::Duration::from_secs(25),
         hub.clone(), api.serve(profile, &snapshot)?);
-    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);
@@ -1452,6 +1452,7 @@ mod tests {
         };
 
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let loading = || rt.block_on(crate::shared::api::LoadingListener::bind("127.0.0.1:0")).unwrap();
         let q35 = make_snapshot(4096, 12288, 16, 32);
         let q38 = make_snapshot(5120, 17408, 24, 48);
         let q4b = make_snapshot(2560, 9216, 16, 32);
@@ -1462,21 +1463,21 @@ mod tests {
             let ok_args = Cli::try_parse_from([
                 "dense", "--snapshot", snap, "--native-lib", "native.so", "--gqa-kv-cache", "i4mr",
             ]).unwrap().serve;
-            let err = rt.block_on(run_serve(ok_args)).unwrap_err();
+            let err = rt.block_on(run_serve(ok_args, loading())).unwrap_err();
             assert!(!format!("{err:#}").contains("BMS page format"), "{label} 1xRTX i4mr unexpectedly blocked by P3-D: {err:#}");
 
             // 2xRTX (--split-device 1) fails closed at the P3-D gate before tokenizer/API load.
             let split_args = Cli::try_parse_from([
                 "dense", "--snapshot", snap, "--native-lib", "native.so", "--gqa-kv-cache", "i4mr", "--split-device", "1",
             ]).unwrap().serve;
-            let split_err = rt.block_on(run_serve(split_args)).unwrap_err();
+            let split_err = rt.block_on(run_serve(split_args, loading())).unwrap_err();
             assert!(format!("{split_err:#}").contains("BMS page format"), "{label} 2xRTX: {split_err:#}");
 
             // Native MTP with i4mr fails closed before tokenizer/API load.
             let mtp_args = Cli::try_parse_from([
                 "dense", "--snapshot", snap, "--native-lib", "native.so", "--gqa-kv-cache", "i4mr", "--mtp", "1",
             ]).unwrap().serve;
-            let mtp_err = rt.block_on(run_serve(mtp_args)).unwrap_err();
+            let mtp_err = rt.block_on(run_serve(mtp_args, loading())).unwrap_err();
             assert!(format!("{mtp_err:#}").contains("does not support native MTP"), "{label} MTP: {mtp_err:#}");
         }
 
@@ -1484,7 +1485,7 @@ mod tests {
         let uncert_args = Cli::try_parse_from([
             "dense", "--snapshot", q4b.path().to_str().unwrap(), "--native-lib", "native.so", "--gqa-kv-cache", "i4mr",
         ]).unwrap().serve;
-        let uncert_err = rt.block_on(run_serve(uncert_args)).unwrap_err();
+        let uncert_err = rt.block_on(run_serve(uncert_args, loading())).unwrap_err();
         assert!(format!("{uncert_err:#}").contains("BMS page format"), "4B 1xRTX: {uncert_err:#}");
     }
 }

@@ -1408,7 +1408,7 @@ fn drafter_report(
     })
 }
 
-pub async fn run(args: ServeArgs) -> Result<()> {
+pub async fn run(args: ServeArgs, loading: crate::shared::api::LoadingListener) -> Result<()> {
     ensure!(cuteafd_loader_placement::formats::mul1_prefill::qualification_precision()?.is_none(),
         "Ergo MUL1 prefill qualification is restricted to the golden runner");
     let kv = args.validate()?;
@@ -1495,7 +1495,7 @@ pub async fn run(args: ServeArgs) -> Result<()> {
         hub.clone(),
         api.serve(profile, &args.snapshot)?,
     );
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    let listener = loading.ready().await;
     cuteafd_bench::ready(&listener);
     crate::shared::memory_report::log("ready");
     let mut worker = Some(worker);
