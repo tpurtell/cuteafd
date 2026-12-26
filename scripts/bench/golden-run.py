@@ -179,9 +179,11 @@ TEST_RESULT = re.compile(r'test result: (\w+)\. (\d+) passed; (\d+) failed')
 GPU_CHECK_EXIT = 86
 SIGKILL_EXIT = 137
 OOMD_JOURNAL_TIMEOUT_S = 5.0
+OOMD_REMOTE_JOURNAL_TIMEOUT_S = 10.0
 OOMD_MAX_LINES = 8
 OOMD_MAX_LINE_LEN = 500
 OOMD_NON137_LOOKBACK_S = 90.0
+CID_HEX = re.compile(r'[0-9a-f]{64}\Z')
 # Golden flags that write files: only the arm's {out} directory is writable.
 # Diagnostic options the daemons declare with `#[arg(long, hide = true)]`: Clap's
 # --help omits them, so the help-derived schema adds them here. Booleans take no
@@ -960,7 +962,7 @@ def sm121_mounts(state, record):
     return mounts
 
 
-def sm121_docker_command(state, name, arm, record, remote_out, golden):
+def sm121_docker_command(state, name, arm, record, remote_out, golden, *, cidfile=None):
     """The raw-mode container on the Spark: the slot's sealed aarch64 artifacts and
     source tree, read-only, in its sealed dev image, one GPU, capped memory."""
     root = Path(record['root'])
@@ -985,11 +987,13 @@ def sm121_docker_command(state, name, arm, record, remote_out, golden):
         test = record['native_test']['path']
         mounts.append((test, f'{TEST_DIR}/{Path(test).name}'))
     # The Spark's serving identity (release_serving_docker_args: uid, groups, --init, caches).
-    cmd = ['docker', 'run', '--rm', '--name', container_name(state['task'], name),
-           '--label', f"{WORKER_LABEL}={state['task']}/{name}", *record['serving_args'],
-           '--device', 'nvidia.com/gpu=all', '--ipc', 'host', '--ulimit', 'memlock=-1:-1',
-           '--security-opt', f"seccomp={record['seccomp']}",
-           '--memory', state['sm121']['memory'], '--memory-swap', state['sm121']['memory'], *timed_container(state)]
+    cmd = ['docker', 'run', '--rm', '--name', container_name(state['task'], name)]
+    if cidfile:
+        cmd += ['--cidfile', str(cidfile)]
+    cmd += ['--label', f"{WORKER_LABEL}={state['task']}/{name}", *record['serving_args'],
+            '--device', 'nvidia.com/gpu=all', '--ipc', 'host', '--ulimit', 'memlock=-1:-1',
+            '--security-opt', f"seccomp={record['seccomp']}",
+            '--memory', state['sm121']['memory'], '--memory-swap', state['sm121']['memory'], *timed_container(state)]
     for source, target in mounts:
         cmd += ['-v', f'{source}:{target}:ro']
     cmd += ['-v', f'{remote_out}:{OUT}', '-w', SOURCE]
@@ -1147,8 +1151,9 @@ def run_arm_sm121(state, name, repeat, arms):
     out_dir = Path(state['root']) / name / f'r{repeat}'
     out_dir.mkdir(parents=True, exist_ok=False)
     remote_out = f"{record['scratch']}/{name}/r{repeat}"
+    remote_cidfile = f"{remote_out}.cid"
     golden = run_args(state, arm)
-    cmd, env = sm121_docker_command(state, name, arm, record, remote_out, golden)
+    cmd, env = sm121_docker_command(state, name, arm, record, remote_out, golden, cidfile=remote_cidfile)
     container = container_name(state['task'], name)
     native = record['native_test'] or {}
     rec = dict(arm=name, repeat=repeat, argv=cmd, golden=golden, container=container, mode=state['mode'],
@@ -1173,7 +1178,8 @@ def run_arm_sm121(state, name, repeat, arms):
     with open(out_dir / 'log', 'w') as log:
         try:
             # Fresh, ours: Docker would create a missing bind source as root.
-            ssh(host, shlex.join(['bash', '-c', 'rm -rf -- "$1" && mkdir -p -- "$1"', 'mk', remote_out]), timeout=120)
+            ssh(host, shlex.join(['bash', '-c', 'rm -rf -- "$1" "$2" && mkdir -p -- "$1"', 'mk',
+                                  remote_out, remote_cidfile]), timeout=120)
             proc = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host, shlex.join(cmd)],
                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             code = proc.wait(timeout=state['timeout'])
@@ -1199,11 +1205,24 @@ def run_arm_sm121(state, name, repeat, arms):
     elif code == 0 and problem is None and state['mode'] == 'native-test':
         problem = test_verdict(out_dir / 'log')
     exit_code = code if problem is None else 124 if timed_out else code if code not in (None, 0) else 1
-    if exit_code == SIGKILL_EXIT and not timed_out:
-        oom_note = append_oom_diagnostic(out_dir / 'log', exit_code, [], timed_out=False)
+    finished = time.time()
+    container_id = None
+    oomd_result = None
+    if exit_code != 0 and not timed_out:
+        since_epoch = started if exit_code == SIGKILL_EXIT else max(started, finished - OOMD_NON137_LOOKBACK_S)
+        container_id, oomd_result = query_remote_oomd_kills(host, since_epoch, finished, cidfile=remote_cidfile)
+        oom_note = append_oom_diagnostic(
+            out_dir / 'log', exit_code, oomd_result, container_id=container_id, timed_out=False,
+        )
         if oom_note:
             problem = '; '.join(filter(None, [problem, oom_note]))
-    rec.update(started=started, seconds=round(time.time() - started, 1), exit=exit_code, problem=problem)
+    rec.update(started=started, seconds=round(finished - started, 1), exit=exit_code, problem=problem)
+    if container_id:
+        rec['container_id'] = container_id
+    if oomd_result is not None and oomd_result['matched']:
+        rec['oomd_kills'] = oomd_result['matched']
+    elif exit_code == SIGKILL_EXIT and not timed_out and oomd_result is None:
+        rec['oomd_check'] = 'unavailable'
     (out_dir / 'exit').write_text(f"{rec['exit']}\n")
     (out_dir / 'argv.json').write_text(json.dumps(rec, indent=2) + '\n')
     return rec
@@ -1801,17 +1820,19 @@ def coordinator_env(state, arm, slot, packages=None):
     return env
 
 
-def docker_command(state, name, arm, slot, out_dir, golden, packages=None):
+def docker_command(state, name, arm, slot, out_dir, golden, packages=None, *, cidfile=None):
     gpus = state['gpus']
     mode = state['mode']
     mounts = coordinator_mounts(state, slot, packages=packages, fixtures_writable=bool(state.get('fixtures_writable')))
-    cmd = ['docker', 'run', '--rm', '--init', '--name', container_name(state['task'], name),
-           '--label', f"cuteafd.golden-run={state['task']}/{name}",
-           *state['serving_args'], *cards.cdi_gpu_args(gpus), '--ipc', 'host',
-           '--ulimit', 'memlock=-1:-1',
-           # The serving coordinator's profile (run-family.sh): mapped Engram/PLE
-           # tables gather through io_uring instead of the mmap fallback.
-           '--security-opt', f"seccomp={REPO / 'docker/seccomp-code-bench.json'}"]
+    cmd = ['docker', 'run', '--rm', '--init', '--name', container_name(state['task'], name)]
+    if cidfile:
+        cmd += ['--cidfile', str(cidfile)]
+    cmd += ['--label', f"cuteafd.golden-run={state['task']}/{name}",
+            *state['serving_args'], *cards.cdi_gpu_args(gpus), '--ipc', 'host',
+            '--ulimit', 'memlock=-1:-1',
+            # The serving coordinator's profile (run-family.sh): mapped Engram/PLE
+            # tables gather through io_uring instead of the mmap fallback.
+            '--security-opt', f"seccomp={REPO / 'docker/seccomp-code-bench.json'}"]
     if state.get('memory'):  # cap the coordinator container's host memory, swap equally
         cmd += ['--memory', str(state['memory']), '--memory-swap', str(state['memory'])]
     if state.get('sparks') or state.get('rdma'):
@@ -1963,8 +1984,11 @@ def run_arm(state, name, repeat, arms):
                 golden += ['--spark-memory-samples', json.dumps(samples, separators=(',', ':'))]
     out_dir = Path(state['root']) / name / f'r{repeat}'
     out_dir.mkdir(parents=True, exist_ok=False)
+    # Keep the cidfile outside out_dir (which is bind-mounted as /out inside the container).
+    cidfile = out_dir.parent / f'.{out_dir.name}.cid'
+    cidfile.unlink(missing_ok=True)
     packages, package_digests = spark_package_files(state, name, slot) if state.get('sparks') else (None, None)
-    cmd, env = docker_command(state, name, arm, slot, out_dir, golden, packages)
+    cmd, env = docker_command(state, name, arm, slot, out_dir, golden, packages, cidfile=cidfile)
     workers = [dict(host=host, rank=rank, container=worker_name(state['task'], name, rank),
                     argv=worker_command(state, name, rank, slot['sparks'][host]),
                     worker_budget_bytes=slot['sparks'][host]['worker_budget_bytes'],
@@ -1986,7 +2010,7 @@ def run_arm(state, name, repeat, arms):
         record['timing_memory'] = timed_memory(sparks['hosts'], [[budget] for budget in budgets], samples)
     print(f"golden-run: {name} r{repeat} -> {out_dir}", flush=True)
     started = time.time()
-    code, problem, proc, timed_out = None, None, None, False
+    code, problem, proc, timed_out, container_id = None, None, None, False, None
     with open(out_dir / 'log', 'w') as log, PowerSampler(state['gpus']) as sampler:
         try:
             if workers:
@@ -2000,6 +2024,8 @@ def run_arm(state, name, repeat, arms):
         except (RuntimeError, subprocess.SubprocessError) as error:
             problem = f'expert workers: {error}'
         finally:
+            container_id = read_cidfile(cidfile)
+            cidfile.unlink(missing_ok=True)
             removal = remove_container(record['container'])
             if proc is not None and proc.poll() is None:
                 try:
@@ -2017,80 +2043,185 @@ def run_arm(state, name, repeat, arms):
     # A problem never leaves exit 0: timeouts are 124, other failures keep a nonzero code or become 1.
     exit_code = code if problem is None else 124 if timed_out else code if code not in (None, 0) else 1
     finished = time.time()
-    oomd_lines = []
+    oomd_result = None
     if exit_code != 0 and not timed_out:
         since_epoch = started if exit_code == SIGKILL_EXIT else max(started, finished - OOMD_NON137_LOOKBACK_S)
-        oomd_lines = query_oomd_kills(since_epoch, finished)
-        oom_note = append_oom_diagnostic(out_dir / 'log', exit_code, oomd_lines, timed_out=False)
+        oomd_result = query_oomd_kills(since_epoch, finished, container_id=container_id)
+        oom_note = append_oom_diagnostic(
+            out_dir / 'log', exit_code, oomd_result, container_id=container_id, timed_out=False,
+        )
         if oom_note:
             problem = '; '.join(filter(None, [problem, oom_note]))
     record.update(started=started, seconds=round(finished - started, 1), exit=exit_code, problem=problem,
                   power_after=governor_summary(),
                   power_samples=sampler.summary())
-    if oomd_lines:
-        record['oomd_kills'] = oomd_lines
+    if container_id:
+        record['container_id'] = container_id
+    if oomd_result is not None and oomd_result['matched']:
+        record['oomd_kills'] = oomd_result['matched']
+    elif exit_code == SIGKILL_EXIT and not timed_out and oomd_result is None:
+        record['oomd_check'] = 'unavailable'
     (out_dir / 'exit').write_text(f"{record['exit']}\n")
     (out_dir / 'argv.json').write_text(json.dumps(record, indent=2) + '\n')
     return record
 
 
-def filter_oomd_kill_lines(output, container_id=None, *, limit=OOMD_MAX_LINES):
-    """Extract bounded systemd-oomd kill lines relevant to container scopes."""
-    kills = []
+def read_cidfile(path):
+    """Read and validate a 64-hex Docker container ID from a --cidfile."""
+    try:
+        raw = Path(path).read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        return None
+    return raw if CID_HEX.fullmatch(raw) else None
+
+
+def partition_oomd_kill_lines(output, container_id=None, *, limit=OOMD_MAX_LINES):
+    """Split systemd-oomd kill lines into exact scope matches for this container and unrelated host container kills.
+
+    Never falls back to an unrelated scope when container_id is known, and never
+    causally attributes a kill when container_id is unknown.
+    """
+    matched, other = [], []
+    exact_scope = f'docker-{container_id}.scope' if (container_id and CID_HEX.fullmatch(container_id)) else None
     for raw in output.splitlines():
         line = raw.strip()
         if not line or 'Killed ' not in line:
             continue
-        kills.append(line[:OOMD_MAX_LINE_LEN])
-    if not kills:
-        return []
-    if container_id:
-        prefix = container_id[:12]
-        exact = [line for line in kills if container_id in line or (len(prefix) >= 12 and prefix in line)]
-        if exact:
-            return exact[-limit:]
-    container_kills = [
-        line for line in kills
-        if 'docker-' in line or 'cuteafd-containers.slice' in line
-    ]
-    return container_kills[-limit:]
+        clipped = line[:OOMD_MAX_LINE_LEN]
+        if exact_scope and exact_scope in clipped:
+            matched.append(clipped)
+        elif 'docker-' in clipped or 'cuteafd-containers.slice' in clipped:
+            other.append(clipped)
+    return {'matched': matched[-limit:], 'other': other[-limit:]}
+
+
+def filter_oomd_kill_lines(output, container_id=None, *, limit=OOMD_MAX_LINES):
+    """Return only exact docker-<cid>.scope matches for causal attribution."""
+    return partition_oomd_kill_lines(output, container_id=container_id, limit=limit)['matched']
 
 
 def query_oomd_kills(since_epoch, until_epoch, *, container_id=None,
                      journalctl_bin='journalctl', timeout=OOMD_JOURNAL_TIMEOUT_S):
-    """Best-effort bounded query for systemd-oomd container kills in [since-2s, until+5s]."""
+    """Best-effort bounded query for systemd-oomd kills in [since-2s, until+5s].
+
+    Returns None if journalctl could not be run or exited non-zero, otherwise
+    {'matched': [...], 'other': [...]}.
+    """
     since_ts = max(0, int(since_epoch) - 2)
     until_ts = max(since_ts + 1, int(until_epoch) + 5)
     try:
         res = subprocess.run(
             [journalctl_bin, '-u', 'systemd-oomd', '--since', f'@{since_ts}', '--until', f'@{until_ts}',
-             '--no-pager', '-o', 'short-iso'],
+             '-r', '-n', '128', '--no-pager', '-o', 'short-iso'],
             capture_output=True, text=True, timeout=timeout, check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return []
-    if res.returncode != 0 or not res.stdout:
-        return []
-    return filter_oomd_kill_lines(res.stdout, container_id=container_id)
+        return None
+    if res.returncode != 0:
+        return None
+    chronological = '\n'.join(reversed((res.stdout or '').splitlines()))
+    return partition_oomd_kill_lines(chronological, container_id=container_id)
 
 
-def append_oom_diagnostic(log_path, exit_code, oomd_lines, *, timed_out=False):
-    """Append exit-137 / systemd-oomd diagnostics to the arm log and stderr."""
+REMOTE_OOMD_PROBE = '''
+import json, pathlib, re, subprocess, sys
+cid_path, since_ts, until_ts = sys.argv[1:4]
+p = pathlib.Path(cid_path)
+raw = p.read_text(encoding="utf-8", errors="replace").strip() if p.is_file() else ""
+p.unlink(missing_ok=True)
+cid = raw if re.fullmatch(r"[0-9a-f]{64}", raw) else None
+ok, out = False, ""
+try:
+    r = subprocess.run(
+        ["journalctl", "-u", "systemd-oomd", "--since", f"@{since_ts}", "--until", f"@{until_ts}",
+         "-r", "-n", "128", "--no-pager", "-o", "short-iso"],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    ok = (r.returncode == 0)
+    out = "\\n".join(reversed(r.stdout.splitlines())) if ok else ""
+except (OSError, subprocess.SubprocessError):
+    pass
+print(json.dumps({"container_id": cid, "journal_ok": ok, "stdout": out}))
+'''.strip()
+
+
+def query_remote_oomd_kills(host, since_epoch, until_epoch, *, cidfile,
+                            timeout=OOMD_REMOTE_JOURNAL_TIMEOUT_S):
+    """Best-effort bounded remote SSH lookup of cidfile + systemd-oomd journal on an SM121 host.
+
+    Returns (container_id_or_None, oomd_result_or_None), where oomd_result is None
+    whenever SSH or remote journalctl failed/was unavailable.
+    """
+    since_ts = max(0, int(since_epoch) - 2)
+    until_ts = max(since_ts + 1, int(until_epoch) + 5)
+    remote_cmd = shlex.join(['python3', '-c', REMOTE_OOMD_PROBE, str(cidfile), str(since_ts), str(until_ts)])
+    try:
+        res = ssh(host, remote_cmd, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None, None
+    try:
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None, None
+    cid = payload.get('container_id')
+    if not (isinstance(cid, str) and CID_HEX.fullmatch(cid)):
+        cid = None
+    if not payload.get('journal_ok'):
+        return cid, None
+    return cid, partition_oomd_kill_lines(payload.get('stdout') or '', container_id=cid)
+
+
+def append_oom_diagnostic(log_path, exit_code, oomd_result, *, container_id=None, timed_out=False):
+    """Append exit-137 / systemd-oomd diagnostics to the arm log and stderr.
+
+    oomd_result is None when the journal could not be checked, or
+    {'matched': [...], 'other': [...]} when checked.
+    """
     if timed_out or exit_code == 0:
         return None
+    matched = oomd_result['matched'] if oomd_result is not None else []
+    other = oomd_result['other'] if oomd_result is not None else []
+    diag_lines = []
     if exit_code == SIGKILL_EXIT:
-        if oomd_lines:
-            header = 'golden-run: container exited with 137 (SIGKILL; systemd-oomd kill observed)'
+        if matched:
+            diag_lines.append('golden-run: container exited with 137 (SIGKILL; systemd-oomd killed this container)')
+            diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in matched)
             problem = 'killed by SIGKILL (exit 137; systemd-oomd)'
-        else:
-            header = 'golden-run: container exited with 137 (SIGKILL; OOM or external kill; no matching systemd-oomd entry)'
+        elif oomd_result is None:
+            diag_lines.append(
+                'golden-run: container exited with 137 (SIGKILL; OOM or external kill; systemd-oomd journal could not be checked)'
+            )
             problem = 'killed by SIGKILL (exit 137; OOM or external kill)'
-    elif oomd_lines:
-        header = f'golden-run: container exited with {exit_code} while systemd-oomd killed a container during this run'
-        problem = 'systemd-oomd killed a container during run'
+        elif container_id:
+            diag_lines.append(
+                'golden-run: container exited with 137 (SIGKILL; OOM or external kill; no matching systemd-oomd entry for this container)'
+            )
+            if other:
+                diag_lines.append(
+                    'golden-run: note: unrelated host systemd-oomd activity (different scope; not attributed to this container):'
+                )
+                diag_lines.extend(f'golden-run: systemd-oomd (other scope): {line}' for line in other)
+            problem = 'killed by SIGKILL (exit 137; OOM or external kill)'
+        else:
+            diag_lines.append(
+                'golden-run: container exited with 137 (SIGKILL; OOM or external kill; container ID unavailable for exact systemd-oomd attribution)'
+            )
+            if other:
+                diag_lines.append(
+                    'golden-run: note: unattributed host systemd-oomd activity (container ID unknown; not attributed to this container):'
+                )
+                diag_lines.extend(f'golden-run: systemd-oomd (other scope): {line}' for line in other)
+            problem = 'killed by SIGKILL (exit 137; OOM or external kill)'
+    elif matched:
+        diag_lines.append(
+            f'golden-run: container exited with {exit_code} while systemd-oomd killed this container'
+        )
+        diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in matched)
+        problem = 'systemd-oomd killed this container during run'
     else:
         return None
-    diag_lines = [header, *(f'golden-run: systemd-oomd: {line}' for line in oomd_lines)]
     try:
         with open(log_path, 'a') as log:
             for line in diag_lines:

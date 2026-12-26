@@ -13,57 +13,79 @@ SPEC = importlib.util.spec_from_file_location('golden_run_oomd', ROOT / 'scripts
 gr = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gr)
 
+OUR_CID = "04d048ffe46eaee0608dbea58fe3c43d7e8ad3462ddaa5e60eef0e6148c031b8"
+OTHER_CID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+OUR_KILL_LINE = (
+    f"2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]: "
+    f"Killed /cuteafd.slice/cuteafd-containers.slice/docker-{OUR_CID}.scope "
+    f"due to memory pressure for /cuteafd.slice/cuteafd-containers.slice being 67.27% > 60.00% for > 20s with reclaim activity"
+)
+OTHER_KILL_LINE = (
+    f"2026-12-27T06:51:18+08:00 raptor systemd-oomd[1070]: "
+    f"Killed /cuteafd.slice/cuteafd-containers.slice/docker-{OTHER_CID}.scope "
+    f"due to memory pressure for /cuteafd.slice/cuteafd-containers.slice being 65.00% > 60.00% for > 20s with reclaim activity"
+)
 SAMPLE_OOMD_OUTPUT = "\n".join([
     "2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]: Considered 82 cgroups for killing, top candidates were:",
-    "2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]:         Path: /cuteafd.slice/cuteafd-containers.slice/docker-04d048ffe46eaee0608dbea58fe3c43d7e8ad3462ddaa5e60eef0e6148c031b8.scope",
+    f"2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]:         Path: /cuteafd.slice/cuteafd-containers.slice/docker-{OUR_CID}.scope",
     "2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]:                 Current Memory Usage: 18.2G",
-    "2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]: Killed /cuteafd.slice/cuteafd-containers.slice/docker-04d048ffe46eaee0608dbea58fe3c43d7e8ad3462ddaa5e60eef0e6148c031b8.scope due to memory pressure for /cuteafd.slice/cuteafd-containers.slice being 67.27% > 60.00% for > 20s with reclaim activity",
+    OUR_KILL_LINE,
 ])
 
 
-def test_filter_oomd_kill_lines_prefers_container_scope_and_ignores_unrelated():
+def test_partition_oomd_requires_exact_scope_and_never_falls_back_to_unrelated():
     mixed = "\n".join([
         "2026-12-27T06:51:10+08:00 raptor systemd-oomd[1070]: Killed /user.slice/user-1000.slice/user@1000.service/tmux-spawn-abc.scope due to memory pressure",
+        OTHER_KILL_LINE,
         SAMPLE_OOMD_OUTPUT,
     ])
-    lines = gr.filter_oomd_kill_lines(mixed)
-    assert len(lines) == 1
-    assert "docker-04d048ffe46eaee0608dbea58fe3c43d7e8ad3462ddaa5e60eef0e6148c031b8.scope" in lines[0]
-    assert "67.27% > 60.00%" in lines[0]
+    res = gr.partition_oomd_kill_lines(mixed, container_id=OUR_CID)
+    assert res["matched"] == [OUR_KILL_LINE]
+    assert res["other"] == [OTHER_KILL_LINE]
 
-    # Exact container ID matching narrows when multiple container kills appear.
-    two = "\n".join([
-        "2026-12-27T06:51:18+08:00 raptor systemd-oomd[1070]: Killed /cuteafd.slice/cuteafd-containers.slice/docker-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.scope due to memory pressure",
-        "2026-12-27T06:51:19+08:00 raptor systemd-oomd[1070]: Killed /cuteafd.slice/cuteafd-containers.slice/docker-04d048ffe46eaee0608dbea58fe3c43d7e8ad3462ddaa5e60eef0e6148c031b8.scope due to memory pressure",
-    ])
-    exact = gr.filter_oomd_kill_lines(two, container_id="04d048ffe46eaee0608dbea58fe3c43d7e8ad3462ddaa5e60eef0e6148c031b8")
-    assert len(exact) == 1
-    assert "04d048ff" in exact[0]
+    # When our container ID is known and only an unrelated container died, matched MUST be empty!
+    unrelated_only = gr.partition_oomd_kill_lines(OTHER_KILL_LINE, container_id=OUR_CID)
+    assert unrelated_only["matched"] == []
+    assert unrelated_only["other"] == [OTHER_KILL_LINE]
+    assert gr.filter_oomd_kill_lines(OTHER_KILL_LINE, container_id=OUR_CID) == []
+
+    # When container_id is unknown (None), never causally attribute an arbitrary container kill.
+    no_cid = gr.partition_oomd_kill_lines(OTHER_KILL_LINE, container_id=None)
+    assert no_cid["matched"] == []
+    assert no_cid["other"] == [OTHER_KILL_LINE]
 
 
-def test_query_oomd_kills_degrades_cleanly_when_journalctl_missing_or_fails(monkeypatch):
+def test_query_oomd_kills_distinguishes_unavailable_none_from_checked_empty(monkeypatch):
     def _missing(*_a, **_kw):
         raise FileNotFoundError("no journalctl")
 
     monkeypatch.setattr(gr.subprocess, "run", _missing)
-    assert gr.query_oomd_kills(1000.0, 1010.0) == []
+    assert gr.query_oomd_kills(1000.0, 1010.0, container_id=OUR_CID) is None
 
     def _timeout(*_a, **_kw):
         raise subprocess.TimeoutExpired(cmd=["journalctl"], timeout=5.0)
 
     monkeypatch.setattr(gr.subprocess, "run", _timeout)
-    assert gr.query_oomd_kills(1000.0, 1010.0) == []
+    assert gr.query_oomd_kills(1000.0, 1010.0, container_id=OUR_CID) is None
 
     def _nonzero(*_a, **_kw):
         return subprocess.CompletedProcess(args=["journalctl"], returncode=1, stdout="", stderr="denied")
 
     monkeypatch.setattr(gr.subprocess, "run", _nonzero)
-    assert gr.query_oomd_kills(1000.0, 1010.0) == []
+    assert gr.query_oomd_kills(1000.0, 1010.0, container_id=OUR_CID) is None
+
+    def _empty_ok(*_a, **_kw):
+        return subprocess.CompletedProcess(args=["journalctl"], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(gr.subprocess, "run", _empty_ok)
+    assert gr.query_oomd_kills(1000.0, 1010.0, container_id=OUR_CID) == {"matched": [], "other": []}
 
 
-def _run_arm_fixture(tmp_path, monkeypatch, *, proc_rc, oomd_lines, timed_out=False):
+def _run_arm_fixture(tmp_path, monkeypatch, *, proc_rc, journal_stdout=None, journal_ok=True,
+                     written_cid=OUR_CID, timed_out=False):
     root = tmp_path / "golden"
-    root.mkdir()
+    root.mkdir(parents=True)
     slot = dict(
         instance="inst", slot="slot", root=str(tmp_path), image="dev:img", image_id="sha256:" + "a" * 64,
         image_record={"tags": []}, seal_sha256="b" * 64, artifact_manifest_sha256="c" * 64,
@@ -87,8 +109,11 @@ def _run_arm_fixture(tmp_path, monkeypatch, *, proc_rc, oomd_lines, timed_out=Fa
     class _FakeProc:
         pid = 999999
 
-        def __init__(self, stdout):
+        def __init__(self, cmd, stdout):
             self._polled = None
+            if "--cidfile" in cmd and written_cid is not None:
+                cid_path = Path(cmd[cmd.index("--cidfile") + 1])
+                cid_path.write_text(written_cid + "\n")
             stdout.write("ling33-golden starting...\n")
             stdout.flush()
 
@@ -101,61 +126,203 @@ def _run_arm_fixture(tmp_path, monkeypatch, *, proc_rc, oomd_lines, timed_out=Fa
         def poll(self):
             return self._polled
 
-    monkeypatch.setattr(gr, "docker_command", lambda *a, **kw: (["docker", "run", "fake"], {}))
+    def _fake_docker_cmd(st, name, arm, sl, out_dir, golden, packages=None, *, cidfile=None):
+        cmd = ["docker", "run", "--rm"]
+        if cidfile:
+            cmd += ["--cidfile", str(cidfile)]
+        cmd += ["fake"]
+        return cmd, {}
+
+    def _fake_query(since_epoch, until_epoch, *, container_id=None, **_kw):
+        if not journal_ok:
+            return None
+        return gr.partition_oomd_kill_lines(journal_stdout or "", container_id=container_id)
+
+    monkeypatch.setattr(gr, "docker_command", _fake_docker_cmd)
     monkeypatch.setattr(gr, "PowerSampler", _FakeSampler)
     monkeypatch.setattr(gr, "governor_summary", lambda: None)
     monkeypatch.setattr(gr, "remove_container", lambda _name: None)
     monkeypatch.setattr(gr.os, "killpg", lambda _pid, _sig: None)
-    monkeypatch.setattr(gr.subprocess, "Popen", lambda _cmd, stdout, **_kw: _FakeProc(stdout))
-    monkeypatch.setattr(gr, "query_oomd_kills", lambda _since, _until, **_kw: list(oomd_lines))
+    monkeypatch.setattr(gr.subprocess, "Popen", lambda cmd, stdout, **_kw: _FakeProc(cmd, stdout))
+    monkeypatch.setattr(gr, "query_oomd_kills", _fake_query)
 
     rec = gr.run_arm(state, "A", 1, arms)
     summary = gr.write_summary(state, [rec], [])
     return rec, root / "A" / "r1", summary
 
 
-def test_run_arm_exit_137_with_oomd_match_quotes_journal_in_log_and_summary(tmp_path, monkeypatch, capsys):
-    oomd_line = SAMPLE_OOMD_OUTPUT.splitlines()[-1]
-    rec, run_dir, summary = _run_arm_fixture(tmp_path, monkeypatch, proc_rc=137, oomd_lines=[oomd_line])
+def test_run_arm_exit_137_with_exact_cid_match_quotes_journal_and_cleans_cidfile(tmp_path, monkeypatch, capsys):
+    rec, run_dir, summary = _run_arm_fixture(tmp_path, monkeypatch, proc_rc=137, journal_stdout=SAMPLE_OOMD_OUTPUT)
     assert rec["exit"] == 137
+    assert rec["container_id"] == OUR_CID
     assert "exit 137; systemd-oomd" in rec["problem"]
-    assert rec["oomd_kills"] == [oomd_line]
+    assert rec["oomd_kills"] == [OUR_KILL_LINE]
+    assert not (run_dir.parent / ".r1.cid").exists()
     log_text = (run_dir / "log").read_text()
-    assert "container exited with 137 (SIGKILL; systemd-oomd kill observed)" in log_text
-    assert oomd_line in log_text
+    assert "container exited with 137 (SIGKILL; systemd-oomd killed this container)" in log_text
+    assert OUR_KILL_LINE in log_text
     assert "systemd-oomd:" in summary
-    assert oomd_line in summary
-    assert oomd_line in capsys.readouterr().err
+    assert OUR_KILL_LINE in summary
+    assert OUR_KILL_LINE in capsys.readouterr().err
     saved = json.loads((run_dir / "argv.json").read_text())
-    assert saved["oomd_kills"] == [oomd_line]
+    assert saved["oomd_kills"] == [OUR_KILL_LINE]
+    assert saved["container_id"] == OUR_CID
 
 
-def test_run_arm_exit_137_without_oomd_match_still_explains_sigkill(tmp_path, monkeypatch):
-    rec, run_dir, summary = _run_arm_fixture(tmp_path, monkeypatch, proc_rc=137, oomd_lines=[])
+def test_run_arm_exit_137_with_only_unrelated_container_kill_does_not_misattribute(tmp_path, monkeypatch):
+    rec, run_dir, summary = _run_arm_fixture(tmp_path, monkeypatch, proc_rc=137, journal_stdout=OTHER_KILL_LINE)
     assert rec["exit"] == 137
-    assert "exit 137; OOM or external kill" in rec["problem"]
+    assert rec["container_id"] == OUR_CID
+    assert rec["problem"] == "killed by SIGKILL (exit 137; OOM or external kill)"
+    assert "systemd-oomd" not in rec["problem"]
     assert "oomd_kills" not in rec
     log_text = (run_dir / "log").read_text()
-    assert "container exited with 137 (SIGKILL; OOM or external kill; no matching systemd-oomd entry)" in log_text
-    assert "exit 137" in summary
+    assert "no matching systemd-oomd entry for this container" in log_text
+    assert "unrelated host systemd-oomd activity (different scope; not attributed to this container)" in log_text
+    assert OTHER_KILL_LINE in log_text
+    assert "systemd-oomd:\n\n```" not in summary
 
 
-def test_run_arm_non_137_failure_with_oomd_match_quotes_oomd_line(tmp_path, monkeypatch):
-    oomd_line = SAMPLE_OOMD_OUTPUT.splitlines()[-1]
-    rec, run_dir, summary = _run_arm_fixture(tmp_path, monkeypatch, proc_rc=1, oomd_lines=[oomd_line])
-    assert rec["exit"] == 1
-    assert "systemd-oomd killed a container during run" in rec["problem"]
-    assert rec["oomd_kills"] == [oomd_line]
-    assert oomd_line in (run_dir / "log").read_text()
-    assert oomd_line in summary
+def test_run_arm_exit_137_when_journal_unavailable_reports_unchecked(tmp_path, monkeypatch):
+    rec, run_dir, _summary = _run_arm_fixture(tmp_path, monkeypatch, proc_rc=137, journal_ok=False)
+    assert rec["exit"] == 137
+    assert rec["oomd_check"] == "unavailable"
+    assert "oomd_kills" not in rec
+    log_text = (run_dir / "log").read_text()
+    assert "systemd-oomd journal could not be checked" in log_text
+    assert "no matching systemd-oomd entry" not in log_text
+
+
+def test_run_arm_non_137_failure_only_attributes_exact_container_match(tmp_path, monkeypatch):
+    rec_match, run_dir_match, summary_match = _run_arm_fixture(
+        tmp_path / "m", monkeypatch, proc_rc=1, journal_stdout=SAMPLE_OOMD_OUTPUT,
+    )
+    assert rec_match["exit"] == 1
+    assert "systemd-oomd killed this container during run" in rec_match["problem"]
+    assert rec_match["oomd_kills"] == [OUR_KILL_LINE]
+    assert OUR_KILL_LINE in (run_dir_match / "log").read_text()
+    assert OUR_KILL_LINE in summary_match
+
+    # Unrelated container kill on shared host MUST NOT be attributed to a non-137 failure!
+    rec_other, run_dir_other, _ = _run_arm_fixture(
+        tmp_path / "o", monkeypatch, proc_rc=1, journal_stdout=OTHER_KILL_LINE,
+    )
+    assert rec_other["exit"] == 1
+    assert rec_other["problem"] is None
+    assert "oomd_kills" not in rec_other
+    assert "systemd-oomd" not in (run_dir_other / "log").read_text()
 
 
 def test_run_arm_timeout_does_not_mislabel_as_oomd(tmp_path, monkeypatch):
-    oomd_line = SAMPLE_OOMD_OUTPUT.splitlines()[-1]
-    rec, _run_dir, _summary = _run_arm_fixture(tmp_path, monkeypatch, proc_rc=137, oomd_lines=[oomd_line], timed_out=True)
+    rec, _run_dir, _summary = _run_arm_fixture(
+        tmp_path, monkeypatch, proc_rc=137, journal_stdout=SAMPLE_OOMD_OUTPUT, timed_out=True,
+    )
     assert rec["exit"] == 124
     assert "timed out" in rec["problem"]
     assert "oomd_kills" not in rec
+
+
+def _run_sm121_fixture(tmp_path, monkeypatch, *, proc_rc, ssh_probe_result):
+    root = tmp_path / "golden"
+    root.mkdir()
+    slot = dict(
+        root="/remote/slot", image="dev:img", image_id="sha256:" + "a" * 64, sealed_image_id="sha256:" + "a" * 64,
+        toolchain="tc", seal_sha256="b" * 64, artifact_manifest_sha256="c" * 64,
+        source_commit="d" * 40, source_dirty=False, source_manifest_sha256="e" * 64,
+        gpu="GB10", compute_cap="12.1", native_test=None, scratch="/remote/scratch",
+        artifacts={}, variants={}, packages={}, stats={}, snapshot="/snap", hub="/hub", serving_args=[], seccomp="/seccomp",
+    )
+    state = dict(
+        task="t1434", family="ling33", root=str(root), gpus=[], locks=["kakapo", "kakapo-gpu"],
+        snapshot="/snap", snapshot_container="/snap", hub="/hub", timeout=30,
+        golden=["python3", "test.py"], extra_mounts=[], mode="command",
+        native_test=None, native_test_sha256=None, fixtures=None, fixtures_writable=False,
+        sparks=None, rdma=False, sm121={"host": "kakapo", "memory": "16g", "mounts": []}, slots={"A": slot},
+    )
+    arms = {"A": {"instance": "inst", "slot": "slot", "env": {}, "args": []}}
+
+    class _FakeProc:
+        pid = 999998
+
+        def __init__(self, stdout):
+            self._polled = None
+            stdout.write("sm121 run starting...\n")
+            stdout.flush()
+
+        def wait(self, timeout=None):
+            self._polled = proc_rc
+            return proc_rc
+
+        def poll(self):
+            return self._polled
+
+    ssh_calls = []
+
+    def _fake_ssh(host, command, timeout=120, check=True):
+        ssh_calls.append((host, command))
+        if "REMOTE_OOMD" in command or "journalctl" in command:
+            if isinstance(ssh_probe_result, Exception):
+                raise ssh_probe_result
+            return ssh_probe_result
+        return subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(gr, "ssh", _fake_ssh)
+    monkeypatch.setattr(gr, "teardown_worker", lambda *a, **kw: None)
+    monkeypatch.setattr(gr, "copy_back", lambda *a, **kw: None)
+    monkeypatch.setattr(gr.os, "killpg", lambda _pid, _sig: None)
+    monkeypatch.setattr(gr.subprocess, "Popen", lambda _cmd, stdout, **_kw: _FakeProc(stdout))
+
+    rec = gr.run_arm_sm121(state, "A", 1, arms)
+    summary = gr.write_summary(state, [rec], [])
+    return rec, root / "A" / "r1", summary, ssh_calls
+
+
+def test_run_arm_sm121_exit_137_remote_oomd_match_persists_kills(tmp_path, monkeypatch):
+    payload = json.dumps({"container_id": OUR_CID, "journal_ok": True, "stdout": SAMPLE_OOMD_OUTPUT})
+    probe_res = subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout=payload + "\n", stderr="")
+    rec, run_dir, summary, _calls = _run_sm121_fixture(tmp_path, monkeypatch, proc_rc=137, ssh_probe_result=probe_res)
+    assert rec["exit"] == 137
+    assert rec["container_id"] == OUR_CID
+    assert rec["oomd_kills"] == [OUR_KILL_LINE]
+    assert "exit 137; systemd-oomd" in rec["problem"]
+    assert OUR_KILL_LINE in (run_dir / "log").read_text()
+    assert OUR_KILL_LINE in summary
+    assert "--cidfile" in rec["argv"]
+
+
+def test_run_arm_sm121_exit_137_remote_journal_unavailable_reports_honestly(tmp_path, monkeypatch):
+    probe_fail = subprocess.TimeoutExpired(cmd=["ssh"], timeout=10.0)
+    rec, run_dir, _summary, _calls = _run_sm121_fixture(tmp_path, monkeypatch, proc_rc=137, ssh_probe_result=probe_fail)
+    assert rec["exit"] == 137
+    assert rec["oomd_check"] == "unavailable"
+    assert "oomd_kills" not in rec
+    log_text = (run_dir / "log").read_text()
+    assert "systemd-oomd journal could not be checked" in log_text
+    assert "no matching systemd-oomd entry" not in log_text
+
+
+def test_run_arm_sm121_exit_137_remote_checked_empty_reports_no_match(tmp_path, monkeypatch):
+    payload = json.dumps({"container_id": OUR_CID, "journal_ok": True, "stdout": ""})
+    probe_res = subprocess.CompletedProcess(args=["ssh"], returncode=0, stdout=payload + "\n", stderr="")
+    rec, run_dir, _summary, _calls = _run_sm121_fixture(tmp_path, monkeypatch, proc_rc=137, ssh_probe_result=probe_res)
+    assert rec["exit"] == 137
+    assert rec["container_id"] == OUR_CID
+    assert "oomd_check" not in rec
+    assert "oomd_kills" not in rec
+    assert "no matching systemd-oomd entry for this container" in (run_dir / "log").read_text()
+
+
+def test_remote_oomd_probe_script_executes_cleanly_in_python(tmp_path):
+    cid_file = tmp_path / "r1.cid"
+    cid_file.write_text(OUR_CID + "\n")
+    res = subprocess.run(
+        ["python3", "-c", gr.REMOTE_OOMD_PROBE, str(cid_file), "1000", "1010"],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+    data = json.loads(res.stdout.strip())
+    assert data["container_id"] == OUR_CID
+    assert not cid_file.exists()
+    assert isinstance(data["journal_ok"], bool)
 
 
 @pytest.mark.parametrize("arm_rc,expected_rc", [(137, 137), (1, 1), (0, 0)])
