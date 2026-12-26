@@ -4,7 +4,7 @@ use super::{header_ids, CHATML_USER, GLM_USER, HY4_USER, KIMI_USER, LING_USER};
 use anyhow::{ensure, Context, Result};
 use axum::{body::Body, http::Request};
 use cuteafd_api::gateway::ModelMap;
-use cuteafd_api::openai::{self, chat::{glm5, hy4_flash, kimi, ling3, qwen4}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
+use cuteafd_api::openai::{self, chat::{glm5, hy4_flash, kimi, ling3, qwen4, qwen4_moe}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
 use cuteafd_engine::prefix::first_header;
 use cuteafd_loader_io::LoadedTokenizer;
 use serde_json::{json, Value};
@@ -43,6 +43,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
     let qwen: Load = |path| Ok(ModelEncoding::Qwen(Arc::new(qwen4::QwenEncoding::from_snapshot(path)?)));
     let glm: Load = |path| Ok(ModelEncoding::Glm(Arc::new(glm5::GlmEncoding::from_snapshot(path)?)));
     let kimi: Load = |path| Ok(ModelEncoding::Kimi(Arc::new(kimi::KimiEncoding::from_snapshot(path)?)));
+    let qwen4_moe: Load = |path| Ok(ModelEncoding::Qwen4Moe(Arc::new(qwen4_moe::Qwen4MoeEncoding::from_snapshot(path)?)));
     let checkpoints = [
         ("inclusionAI--Ling-3.3-flash", LING_USER, ling),
         ("tencent--Hy4-flash", HY4_USER, hy4),
@@ -56,6 +57,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         ("XiaomiMiMo--MiMo-V2.6-Pro-MOPD", CHATML_USER, qwen),
         ("moonshotai--Kimi-K3", KIMI_USER, kimi),
         ("moonshotai--Kimi-K3.1-Pro", KIMI_USER, kimi),
+        ("Qwen--Qwen4-35B-A3B-FP8", CHATML_USER, qwen4_moe),
     ];
     for (repo, header, load) in checkpoints {
         let snapshots = Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));
