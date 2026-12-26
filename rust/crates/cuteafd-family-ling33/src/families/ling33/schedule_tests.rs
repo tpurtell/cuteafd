@@ -23,6 +23,17 @@ type Leaving = Arc<Mutex<Option<(usize, Events)>>>;
 /// First row and rows of every prefill call and decode step of one request.
 type Calls = Rc<RefCell<Vec<(usize, usize)>>>;
 
+/// The loop looks up how a message opens, so the test's tokenizer has the control token of this family's template too.
+fn snapshot() -> tempfile::TempDir {
+    let dir = byte_tokenizer();
+    let path = dir.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    tokenizer["added_tokens"] = serde_json::json!([{"id": 256, "content": MESSAGE_STARTS[0], "single_word": false, "lstrip": false,
+        "rstrip": false, "normalized": false, "special": true}]);
+    std::fs::write(path, tokenizer.to_string()).unwrap();
+    dir
+}
+
 /// Text only. It notes what every request is asked to run, in the order of their admission. The client that goes away
 /// during a prefill does so here, on the scheduler's thread, so that it is always between the same two chunks.
 struct Watched {
@@ -175,7 +186,7 @@ fn serve_on(planned: Planned, entries: usize, client: impl FnOnce(&Client<'_>) +
         let rows = (0..logits.bytes / (4 * vocab)).flat_map(|row| (0..vocab).map(move |token| if token == usize::from(b'A') + row % 26 { 1e4f32 } else { 0.0 }));
         backend.library().copy_h2d(logits, &rows.flat_map(f32::to_le_bytes).collect::<Vec<_>>())?;
         let args = PrefixArgs { prefix_cache_entries: entries, host_cache_bytes: HostBudget::Bytes(host), ..served() };
-        let (snapshot, stats) = (byte_tokenizer(), Mutex::new(Value::Null));
+        let (snapshot, stats) = (snapshot(), Mutex::new(Value::Null));
         let (queue, mut receive) = mpsc::channel(8);
         let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, sizes.slots);
         // A reply of one letter over and over is no loop here.
