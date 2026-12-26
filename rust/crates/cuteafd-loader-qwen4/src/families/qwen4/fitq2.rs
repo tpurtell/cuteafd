@@ -5116,7 +5116,9 @@ print(json.dumps([exports, [(menu, registry.FITQ_SLOT_TAGS[menu]) for menu in me
             let bytes: Vec<u64> = names.iter().map(|name| offline["buffers"][name]["bytes"].as_u64().unwrap()).collect();
             assert_eq!(offline["buffers"].as_object().unwrap().len(), names.len());
             assert_eq!(serde_json::json!(bytes), row["bytes"], "{row}");
-            let shared: Vec<&String> = names.iter().filter(|name| offline["buffers"][*name]["allocation"] != **name).collect();
+            // Which buffer shares whose memory.
+            let shared: BTreeMap<&String, &Value> = names.iter().map(|name| (name, &offline["buffers"][name]["allocation"]))
+                .filter(|(name, allocation)| **allocation != **name).collect();
             assert_eq!(serde_json::json!(shared), row["aliased"], "{row}");
             // The INT8 prefill recipe would charge less than the program allocates.
             let layout = |manifest: &Value| Exl3WorkspaceLayout::from_manifests(std::slice::from_ref(manifest), false, Exl3Epilogue::Sum)?.bytes();

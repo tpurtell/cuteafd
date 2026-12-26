@@ -323,7 +323,7 @@ exl3_prefill_part='(core|rtx|sparks):(auto|int8|exact)'
 exl3_plan_args=()
 [[ "$fitq_prefill" == auto ]] || exl3_plan_args=(--exl3-prefill "$fitq_prefill")
 # EXL3_DECODE: auto (default) runs decode and verify steps on INT8 activations where the launch can, which is Qwen4
-# MoE's FITQ 2.0 checkpoints with every expert on RTX cards, Muse-Glimmer's FITQ 2.0 checkpoints, and the dense core
+# MoE's FITQ 2.0 checkpoints (experts on RTX cards and Sparks), Muse-Glimmer's FITQ 2.0 checkpoints, and the dense core
 # and the experts of Hy4-flash's, on RTX cards and Sparks, each with a build that has the INT8 decode programs (refusing partial builds on Muse-Glimmer and
 # Hy4-flash), and at 16 bits elsewhere. int8 asks for it, and the plan refuses it where it can't run; NemoChonk's FITQ 2.0 checkpoints
 # support opt-in core:int8 (dense core, 1–2 RTX with or without Sparks), rtx:int8 (paired routed experts on RTX and Sparks),
