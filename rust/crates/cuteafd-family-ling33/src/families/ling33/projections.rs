@@ -62,13 +62,15 @@ pub struct Projections<'a> {
 
 impl<'a> Projections<'a> {
     /// `rows` is the larger of the decode rows and a prefill unit, `buckets` the rows that decode steps run with. The programs are
-    /// loaded on `device`.
+    /// loaded on `device`, which is GPU `gpu` of `gpus`: it has the weights of its own launches only.
+    #[allow(clippy::too_many_arguments)]
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, cfg: &Ling33Config, schedule: &Schedule, weights: &Weights<'a>,
-        gpus: usize, card: &DenseCard, precision: DensePrecision, rows: usize, buckets: &[usize]) -> Result<Self> {
+        [gpu, gpus]: [usize; 2], card: &DenseCard, precision: DensePrecision, rows: usize, buckets: &[usize]) -> Result<Self> {
         let twins = |what: &str, missing: Vec<String>| { ensure!(missing.is_empty(), "Ling-3.3 cannot decode {what}; missing: {}", missing.join(", ")); Ok(()) };
         let mut exact = BTreeSet::new();
         let mut encoded = BTreeMap::new();
-        let used = schedule.ops.iter().flat_map(|op| match *op {
+        let own = || schedule.ops.iter().enumerate().filter(|&(at, _)| schedule.runs_on(at, gpu)).map(|(_, op)| op);
+        let used = own().flat_map(|op| match *op {
             Op::Project { layer, matrix, .. } | Op::ProjectHalf { layer, matrix, .. } => vec![(layer, matrix)],
             Op::ProjectStack { layer, ref matrices, .. } => matrices.iter().map(|&matrix| (layer, matrix)).collect(),
             _ => Vec::new(),
@@ -102,7 +104,7 @@ impl<'a> Projections<'a> {
         let scratch = card.scratch.as_ref().map(|layout| ProjectionLayout { extents: layout.extents.clone(), rows: layout.rows }
             .allocate_packed(device, Tag::workspace("ling33/dense"))).transpose()?;
         ensure!(scratch.is_some() || encoded.is_empty(), "Ling-3.3's plan has no scratch for its encoded matrices");
-        let stacked = schedule.ops.iter().filter_map(|op| {
+        let stacked = own().filter_map(|op| {
             let Op::ProjectStack { layer, matrices, .. } = op else { return None };
             Some(((*layer, matrices[0]), card.stacks.get(matrix(cfg, *layer, matrices[0]).trim_end_matches(".weight"))?.clone()))
         }).collect::<BTreeMap<_, _>>();
