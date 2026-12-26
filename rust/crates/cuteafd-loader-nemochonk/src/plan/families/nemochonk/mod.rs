@@ -1234,7 +1234,7 @@ impl Family for NemoChonk {
             .map_or(catalog.has_mtp, |l| l.native_mtp_layers > 0 && catalog.has_mtp);
         let manifest_path = decode_manifest(ctx.options.layout.as_ref());
         let decision = match catalog.resolve_decode(
-            &cfg, ctx.input, requested_decode, manifest_path, ctx.rtx_gpus, sparks,
+            &cfg, ctx.input, requested_decode, manifest_path.filter(|path| path.is_file()), ctx.rtx_gpus, sparks,
             planned_decode_rows, planned_mtp,
         ) {
             Ok(decision) => decision,

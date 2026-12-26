@@ -24,7 +24,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{DType, ExpertActivation};
 use cuteafd_ffi::dense_trellis::{
     package_a8_stack, validate_fitq_abi, validate_package_a8_decode_striped, A8StackKey,
-    DenseTrellisPolicy, TrellisDType, FITQ_A8_DECODE_MAX_ROWS,
+    DenseTrellisError, DenseTrellisPolicy, TrellisDType, FITQ_A8_DECODE_MAX_ROWS,
 };
 use cuteafd_loader_io::{
     formats::{
@@ -2728,10 +2728,15 @@ impl Fitq2Catalog {
         mtp: bool,
     ) -> Result<()> {
         let family = &manifest["families"]["dense_trellis_k6"];
-        for (k, n, side, width, book, head) in dense_geometries(cfg, self, gpus, mtp)? {
-            if head { continue; }
-            let policy = DenseTrellisPolicy::from_geometry_metadata(family, k, n, side, width, book)?;
-            if policy.a8_decode.is_some() { return Ok(()); }
+        if family["abi_version"].as_u64() == Some(1) {
+            for (k, n, side, width, book, head) in dense_geometries(cfg, self, gpus, mtp)? {
+                if head { continue; }
+                match DenseTrellisPolicy::from_geometry_metadata(family, k, n, side, width, book) {
+                    Ok(policy) if policy.a8_decode.is_some() => return Ok(()),
+                    Ok(_) | Err(DenseTrellisError::MissingGeometry { .. }) => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
         }
         // A lone GDP stack also counts as a partial build. Never hide it with a fallback.
         let width = core_width(self.core_marker as usize);
