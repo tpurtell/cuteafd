@@ -33,8 +33,8 @@ release_check_attention_placement() {
       release_die "dense Qwen $attention_placement attention is unbuilt: native half-head GDN/GQA and dense FFN exports, shared reductions, and context KV/softmax merge are needed (#2133); use layers" ;;
     auto:minimax_m3|heads:minimax_m3|layers:minimax_m3) ;;
     *:minimax_m3) release_die "MiniMax attention placement is auto or heads on one RTX and auto, layers or heads on two RTX" ;;
-    auto:ling3|heads:ling3|layers:ling3) ;;
-    *:ling3) release_die "Ling attention placement is auto or heads on one RTX and auto or layers on two RTX; context is not implemented" ;;
+    auto:ling3|heads:ling3|layers:ling3|auto:ling33|heads:ling33|layers:ling33) ;;
+    *:ling3|*:ling33) release_die "Ling attention placement is auto or heads on one RTX and auto or layers on two RTX; context is not implemented" ;;
     auto:nemochonk|heads:nemochonk|layers:nemochonk) ;;
     *:nemochonk) release_die "NemoChonk attention placement is auto or heads on one RTX and auto or layers on two RTX; context is not implemented" ;;
     auto:step5|heads:step5|auto:muse_spark|heads:muse_spark|auto:inkling2|heads:inkling2|auto:inkling2_mini|heads:inkling2_mini|auto:lfm3|heads:lfm3) ;;

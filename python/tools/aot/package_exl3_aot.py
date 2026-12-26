@@ -25,7 +25,7 @@ from _fitq_aot import (
     FITQ_CLAMPED_PAIR_A8_GEOMETRIES, FITQ_K4_PAIR,
     FITQ_NATIVE_TAGS, FITQ_Q_BITS, FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES,
     FITQ_SLOT_CLASS_GEOMETRIES, FITQ_SLOT_ONLY_GEOMETRIES, FITQ_SLOT_TAGS, fitq_slot_a8_decode, fitq_slot_arguments,
-    fitq_slot_class, fitq_slot_classes,
+    FITQ_NO_PAIRS, LING33_EXPERTS, LING33_SPARK_LAYOUTS, fitq_slot_class, fitq_slot_classes,
 )
 
 
@@ -674,6 +674,7 @@ GEOMETRIES = {
     # Qwen4-35B-A3B MC (qwen4_moe): 256 experts, softmax top-8, unclamped SiLU.
     # Unmeasured WS cells take the default recipes (`coordinator_ws_cell`).
     'qwen4moe': (2048, 512, 256, 8),
+    **{name: (4096, 1280, 512, 8) for name in LING33_EXPERTS},
     'kimik3': (3584, 3072, 896, 16),
     # Muse Spark: TP intermediate slices at the 4096-wide expert stream.
     'muse': (4096, 4096, 256, 8),
@@ -712,7 +713,7 @@ CODEBOOKS = ('mcg', 'mul1', 'fitq')
 # packages carry the worlds that split the intermediate into whole H128 blocks evenly.
 # Gated K4 merged-wave programs (#659) read BF16 rows the worker decodes from each
 # member's FP8 K32 wire rows; ungated NemoChonk runs singleton BF16 ingress (no segments).
-FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe', 'nemochonk_nano', 'nemochonk_flash', 'hy4f', 'glm'})
+FITQ_GEOMETRIES = frozenset({'glmf', 'qwen4moe', 'nemochonk_nano', 'nemochonk_flash', 'hy4f', 'glm', *LING33_EXPERTS})
 # MUL1 half-rate K=2.5 routed experts (#887): width key 25 (40-int16 tiles, KA=2, MASK=0xAAAA)
 # beside K=3, in that tier order. DeepSeek V4.1 only: no wire input and no row-address segments.
 MUL1_K2P5 = 25
@@ -762,6 +763,8 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     """Reject a codebook the geometry's routed-expert packages do not ship."""
     if codebook not in CODEBOOKS:
         raise ValueError(f'unsupported EXL3 codebook: {codebook}')
+    if geometry in LING33_EXPERTS and codebook != 'fitq':
+        raise ValueError(f'EXL3 geometry {geometry} requires FITQ 2.0 slot packages')
     if geometry == 'v41_dspark' and role == 'spark':
         raise ValueError('EXL3 geometry v41_dspark is coordinator-only (MTP runs on RTX, never on Sparks)')
     if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1' and not (
@@ -773,19 +776,21 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     slot_class = bits is not None and fitq_slot_class(codebook, bits) or None
     if slot_class and geometry not in FITQ_SLOT_CLASS_GEOMETRIES[slot_class]:
         raise ValueError(f'EXL3 geometry {geometry} has no loader for FITQ 2.0 slot packages of class {slot_class}')
-    if codebook == 'fitq' and geometry in FITQ_SLOT_ONLY_GEOMETRIES and bits is not None and not slot_class:
+    if codebook == 'fitq' and geometry in FITQ_NO_PAIRS and bits is not None and not slot_class:
         raise ValueError(f'EXL3 geometry {geometry} takes FITQ 2.0 slot packages only, not bits {list(bits)}')
     native = slot_class or bits is not None and tuple(bits) in FITQ_NATIVE_TAGS
     if codebook == 'fitq' and (geometry not in FITQ_GEOMETRIES
                                or (bits is not None and not native)
                                or (role is not None and role not in ('coordinator', 'spark'))):
         raise ValueError(
-            "EXL3 FITQ routed experts ship GLM Flash, Qwen4 MoE, NemoChonk and Hy4-flash native marker pairs and slot packages, and GLM-5.4 slot packages, only"
+            "EXL3 FITQ routed experts ship GLM Flash, Qwen4 MoE, NemoChonk and Hy4-flash native marker pairs and slot packages, and GLM-5.4 or Ling-3.3 slot packages, only"
         )
 
 
 def even_world(geometry: str, world: int) -> bool:
     """Whether a Spark world splits the geometry's H128 blocks evenly (no compact storage)."""
+    if geometry in LING33_EXPERTS:
+        return world in LING33_SPARK_LAYOUTS
     return GEOMETRIES[geometry][1] // 128 % world == 0
 # Geometries whose routed experts reply per-expert partials (per-expert output
 # norm): partial replies never merge waves (`Exl3Worker::segments_directory`).
@@ -797,12 +802,14 @@ FP32_REPLY_GEOMETRIES = frozenset({'ernie55f'})
 # SwiGLU / activation clamp per geometry; None is unclamped (b12x const-expr
 # elides the clamp). DeepSeek clamps at 10; NemoChonk clamped_relu2 clamps at 16.
 SWIGLU_LIMITS = {
+    'ling33_unclamped': None, 'ling33_clamp10': 10.0,
     'glm': None, 'qwen4': None, 'qwen4moe': None, 'kimik3': None, 'step5': 7.0,
     'muse': None, 'ml4': None, 'inkling2': None, 'ernie55f': None, 'ergo': None,
     'nemochonk_nano': 16.0, 'nemochonk_flash': 16.0,
 }
 # Activation per geometry, mirroring cuteafd_core::ExpertGeometry::activation.
 ACTIVATIONS = {
+    'ling33_clamp10': 'silu_post_clamp',
     'kimik3': 'situ', 'step5': 'silu_post_clamp', 'inkling2': 'situ', 'ernie55f': 'situ',
     'ergo': 'relu2', 'nemochonk_nano': 'clamped_relu2', 'nemochonk_flash': 'clamped_relu2',
 }
@@ -1240,7 +1247,8 @@ def ws_dynamic_tiles(geometry: str, role: str, width: int, capacity: int, *,
     if (cell := spark_ws_cell(geometry, role, width, capacity)) is not None:
         return cell['dynamic']
     if (role == 'spark' and capacity in (2048, 2752)
-            and ((geometry == 'glm' and width in (384, 640))
+            and (geometry in LING33_EXPERTS
+                 or (geometry == 'glm' and width in (384, 640))
                  or (geometry == 'glmf' and width in (256, 384, 512, 640, 768, 1024)))):
         return True
     return wire_input(geometry, role, width, capacity)
@@ -1470,7 +1478,8 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
     for capacity in capacities:
         if capacity <= 128:
             exports.append((capacity, None, {**shared, **decode_tile_, 'path': 'a16_decode', 'slot_kernel': 'generic'}))
-            if (role == 'coordinator' and not ungated and capacity <= SLOT_C6_MAX_ROWS
+            if (role == 'coordinator' and geometry not in LING33_EXPERTS
+                    and not ungated and capacity <= SLOT_C6_MAX_ROWS
                     and slot_class in SLOT_C6_CLASSES):
                 exports.append((capacity, SLOT_C6_SCHEDULE,
                                 {**shared, **decode_tile_, 'path': 'a16_decode', 'slot_kernel': 'c6'}))
@@ -1780,6 +1789,11 @@ def shard_profiles(geometry: str, role: str) -> list[tuple]:
                 profiles.append((name, width, experts, topk, 'fp32', [name]))
         return profiles
     output = 'fp32' if geometry in FP32_REPLY_GEOMETRIES else 'bf16'
+    if geometry in LING33_EXPERTS:
+        # tpN-rankR names physical ranks, even when each TP pair owns half the experts.
+        return [(f'tp{world}-width{intermediate // tp}', intermediate // tp, experts // ep, topk,
+                 output, [f'tp{world}-rank{rank}' for rank in range(world)])
+                for world, (ep, tp) in LING33_SPARK_LAYOUTS.items()]
     profiles = []
     # Every transport count with at least one whole rotation block per rank.
     # Qwen's five H128 blocks intentionally exclude TP6.
@@ -1807,7 +1821,7 @@ def profiles_for_role(role: str, geometry: str = 'dsv4p') -> list[tuple]:
 
 def build_profiles(role: str, geometry: str, *, all_spark_counts: bool = False) -> list[tuple]:
     profiles = profiles_for_role(role, geometry)
-    if role != 'spark' or all_spark_counts:
+    if role != 'spark' or all_spark_counts or geometry in LING33_EXPERTS:
         return profiles
     from spark_packages import package_worlds
     try:
