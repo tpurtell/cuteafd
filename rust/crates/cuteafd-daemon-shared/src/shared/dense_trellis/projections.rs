@@ -63,6 +63,28 @@ fn key([k, n]: [usize; 2], weights: &CoreWeights<'_>) -> Key {
     (k, n, side, weights.width(), codebook(weights).to_owned())
 }
 
+/// Refuses a launch that lacks programs for the row buckets of its decode steps.
+fn twins(family: &str, what: &str, missing: Vec<String>) -> Result<()> {
+    ensure!(missing.is_empty(), "{family} cannot decode {what}; missing: {}", missing.join(", "));
+    Ok(())
+}
+
+/// The programs of one encoded matrix of `k` inputs and `n` outputs, as a launch runs it: in 16 bits, in INT8 for the passes of
+/// `[prefill, decode]` that ask for it, and for every row bucket of a decode step. `side` is 2 if two GPUs share its inputs.
+/// The programs are loaded on the current device.
+#[allow(clippy::too_many_arguments)]
+pub fn bind_encoded<'a>(programs: &'a Programs<'a>, family: &str, [k, n]: [usize; 2], side: usize, width: usize, book: &str, rows: usize,
+    [prefill, decode]: [Policy; 2], buckets: &[usize]) -> Result<Projection<'a>> {
+    let mut projection = Projection::load_geometry_bits_base_only(programs, k, n, side, width, book, rows, TrellisDType::Bf16)?;
+    if prefill.dense() { projection.program.bind_a8(programs)?; }
+    if decode.dense() {
+        projection.bind_a8_decode(programs)?;
+        let route = if side == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
+        twins(family, "this matrix", projection.bind_a8_decode_live(programs, route, buckets, true))?;
+    }
+    Ok(projection)
+}
+
 pub struct Projections<'a, M> {
     bf16: DraftProjections<'a>,
     encoded: BTreeMap<Key, Projection<'a>>,
@@ -84,7 +106,7 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
     pub fn load(device: Device<'a>, programs: &'a Programs<'a>, weights: &impl Matrices<'a, Matrix = M>, plan: Plan<'_, M>) -> Result<Self> {
         let Plan { family, stacked: several, scratch_tag, joined_tag, matrices, stacks: stacked, scratch: layout, joined_bytes, prefill, decode, gpus,
             rows, buckets } = plan;
-        let twins = |what: &str, missing: Vec<String>| { ensure!(missing.is_empty(), "{family} cannot decode {what}; missing: {}", missing.join(", ")); Ok(()) };
+        let twins = |what: &str, missing: Vec<String>| twins(family, what, missing);
         let mut exact = BTreeSet::new();
         let mut encoded = BTreeMap::new();
         for ((layer, matrix), [k, n]) in matrices {
@@ -95,16 +117,8 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
             ensure!(weights.shape == [n, k], "layer {layer} {matrix:?} has {:?} instead of {:?}", weights.shape, [n, k]);
             let key = key([k, n], weights);
             if encoded.contains_key(&key) { continue; }
-            let projection = device.run(|| {
-                let mut projection = Projection::load_geometry_bits_base_only(programs, k, n, key.2, key.3, &key.4, rows, TrellisDType::Bf16)?;
-                if prefill.dense() { projection.program.bind_a8(programs)?; }
-                if decode.dense() {
-                    projection.bind_a8_decode(programs)?;
-                    let route = if key.2 == 2 { TrellisRoute::Core } else { TrellisRoute::Local };
-                    twins("this matrix", projection.bind_a8_decode_live(programs, route, buckets, true))?;
-                }
-                Ok(projection)
-            }).with_context(|| format!("{family} matrix {matrix:?} of layer {layer}"))?;
+            let projection = device.run(|| bind_encoded(programs, family, [k, n], key.2, key.3, &key.4, rows, [prefill, decode], buckets))
+                .with_context(|| format!("{family} matrix {matrix:?} of layer {layer}"))?;
             encoded.insert(key, projection);
         }
         let bf16 = device.run(|| {

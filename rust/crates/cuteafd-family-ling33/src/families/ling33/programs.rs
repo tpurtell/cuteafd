@@ -1,5 +1,5 @@
 //! The manifest's names for the launches of a [`Schedule`], and the scalars each one takes.
-use super::layers::{Buf, Kernel, Op, Schedule, Shape, Value};
+use super::layers::{Buf, Kernel, Op, Schedule, Shape, Table, Value};
 use crate::shared::launch_grid::Fp8QuantizeGrid;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::MlaKvLayout;
@@ -109,6 +109,66 @@ fn kind(kernel: Kernel) -> Option<Kind> {
     })
 }
 
+/// A program of the launch list as one GPU binds it.
+struct Wanted<'s> {
+    kernel: Kernel,
+    name: String,
+    /// In the list's order, with the rows that count behind them for a twin.
+    operands: Vec<&'static str>,
+    scalars: &'s [Value],
+}
+
+/// The programs GPU `rank.gpu` binds for `route`, each kernel once.
+fn wanted<'s>(cfg: &Ling33Config, schedule: &'s Schedule, route: Route, rank: Rank) -> Vec<Wanted<'s>> {
+    let mut out = Vec::<Wanted<'s>>::new();
+    for (at, op) in schedule.ops.iter().enumerate() {
+        let Op::Program { kernel, pointers, scalars } = op else { continue };
+        if out.iter().any(|known| known.kernel == *kernel) || !schedule.runs_on(at, rank.gpu) { continue; }
+        let name = name(cfg, *kernel, route, rank);
+        let live = name.ends_with(LIVE).then_some(LIVE_ROWS_POINTER);
+        out.push(Wanted { kernel: *kernel, operands: pointers.iter().map(|&(operand, _)| operand).chain(live).collect(), name, scalars });
+    }
+    out
+}
+
+impl Wanted<'_> {
+    /// Refuses a manifest whose operands have another order, a program built for other arithmetic or sizes, and one that
+    /// takes other scalars than the list gives it: a launch would refuse those only at the first step.
+    fn bind<'a>(&self, programs: &Programs<'a>, route: Route) -> Result<BoundProgram<'a>> {
+        let name = &self.name;
+        let program = programs.bound(name, &self.operands).with_context(|| format!("binding {name}"))?;
+        if let Some(kind) = kind(self.kernel) { attested::check(kind, program.spec())?; }
+        let table = Table { offset: 0, width: 1, stride: 1 };
+        let given = scalars(self.scalars, &Shape { first: 0, rows: 1, spec: false, pages: table, pools: table }, route, 1, 1)?;
+        let kinds = given.iter().map(|scalar| match scalar { Scalar::I32(_) => b'i', Scalar::I64(_) => b'l', Scalar::F32(_) => b'f' });
+        ensure!(kinds.eq(program.spec().scalar_kinds.iter().copied()),
+            "{name} takes scalars of kinds {:?}, and the launch list gives it {given:?}", String::from_utf8_lossy(&program.spec().scalar_kinds));
+        Ok(program)
+    }
+}
+
+/// Every program of GPU `rank.gpu` that does not bind, and why. [`Bound::new`] and [`Commit::bind`] stop at the first one; the
+/// check of a build's list of programs wants all of them.
+pub fn refused(programs: &Programs<'_>, cfg: &Ling33Config, schedule: &Schedule, decode_rows: usize, rank: Rank) -> Result<Vec<String>> {
+    let decode = Route::decode(decode_rows)?;
+    let mut out = Vec::new();
+    for route in [decode, Route::Prefill] {
+        out.extend(wanted(cfg, schedule, route, rank).iter().filter_map(|wanted| wanted.bind(programs, route).err()));
+    }
+    out.extend(Commit::bind(programs, decode, rank).err());
+    Ok(out.iter().map(|error| format!("{error:#}")).collect())
+}
+
+/// Bytes of scratch that the launches of one GPU take. Refuses programs that take more than the plan's `scratch`, or that
+/// replay other than the plan's `replay` bytes a KDA layer and `capacity` rows.
+pub fn check_plan(decode: &Bound<'_>, prefill: &Bound<'_>, commit: &Commit<'_>, scratch: usize, replay: usize, capacity: usize) -> Result<usize> {
+    let taken = decode.scratch_bytes().max(prefill.scratch_bytes()) as usize;
+    ensure!(taken <= scratch, "Ling-3.3's programs take {taken} bytes of scratch, the plan has {scratch}");
+    ensure!(decode.kda_replay_bytes()? == replay && commit.replay_bytes == replay && commit.replay_rows == capacity,
+        "Ling-3.3's programs replay {} bytes a KDA layer, the plan has {replay}", commit.replay_bytes);
+    Ok(taken)
+}
+
 /// The scalars of one launch. `plan_rows` belongs to the decode attention alone; its prefill export has none.
 pub fn scalars(values: &[Value], shape: &Shape, route: Route, plan_rows: usize, quantize_blocks: usize) -> Result<Vec<Scalar>> {
     let int = |n: usize| i32::try_from(n).map(Scalar::I32).context("Ling-3.3 launch scalar past 32 bits");
@@ -184,17 +244,7 @@ impl<'a> Bound<'a> {
     pub fn new(programs: &Programs<'a>, cfg: &Ling33Config, schedule: &Schedule, route: Route, rank: Rank,
         quantize: Fp8QuantizeGrid) -> Result<Self> {
         let mut bound = BTreeMap::new();
-        for (at, op) in schedule.ops.iter().enumerate() {
-            let Op::Program { kernel, pointers, .. } = op else { continue };
-            if bound.contains_key(kernel) || !schedule.runs_on(at, rank.gpu) { continue; }
-            let name = name(cfg, *kernel, route, rank);
-            let live = name.ends_with(LIVE).then_some(LIVE_ROWS_POINTER);
-            let operands = pointers.iter().map(|&(operand, _)| operand).chain(live).collect::<Vec<_>>();
-            // Refuses a manifest whose operands have another order.
-            let program = programs.bound(&name, &operands).with_context(|| format!("binding {name}"))?;
-            if let Some(kind) = kind(*kernel) { attested::check(kind, program.spec())?; }
-            bound.insert(*kernel, program);
-        }
+        for wanted in wanted(cfg, schedule, route, rank) { bound.insert(wanted.kernel, wanted.bind(programs, route)?); }
         let plan_rows = match (route, bound.get(&Kernel::Attention)) {
             (Route::Decode { .. }, Some(attention)) => attested::number(attention.spec(), "attention_plan_capacity_rows")?,
             _ => 0,

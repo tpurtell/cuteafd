@@ -5,9 +5,9 @@ use cuteafd_loader_placement::{placement::planner::Phase, plan::checkpoint::Core
 use rustix::fs::{setxattr, XattrFlags};
 
 #[derive(Parser)]
-struct Line {
+pub(super) struct Line {
     #[command(flatten)]
-    args: EngineArgs,
+    pub(super) args: EngineArgs,
 }
 
 /// A package with the official names and sizes but no data, and the programs of a build.

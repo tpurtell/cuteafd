@@ -89,7 +89,7 @@ fn empty_plan() -> planner::ResolvedPlan {
 
 /// The step's programs of the small model, as the fixture registers them: the operands and scalars of the launch list, and what
 /// the export of the official model attests for each kind of program. `replay`: bytes of a KDA layer's replay rows.
-fn step_programs(cfg: &Ling33Config, rank: Rank, replay: usize) -> Result<Vec<Value>> {
+pub(in crate::families::ling33) fn step_programs(cfg: &Ling33Config, rank: Rank, replay: usize) -> Result<Vec<Value>> {
     let official = Ling33Config::from_hf(&official_config())?;
     let receipts: Value = serde_json::from_str(include_str!("programs/receipts.json"))?;
     let receipts = receipts["programs"].as_array().context("receipts")?;
