@@ -23,7 +23,7 @@ pub struct Layout {
 impl Layout {
     fn padding_slot(&self) -> i64 { (self.history_pages * PAGE_ROWS) as i64 }
     /// Columns of a table that holds the record pages, and the index pages, of the longest sequence.
-    fn widest(&self) -> (usize, usize) { (self.context.div_ceil(PAGE_ROWS), pools::pages(self.context)) }
+    fn widest(&self) -> (usize, usize) { widest(self.context) }
 
     /// Columns of both tables of a decode step whose longest sequence has `tokens` tokens with its new rows. Powers of
     /// two, so that few steps differ in them.
@@ -31,6 +31,10 @@ impl Layout {
         decode_strides(tokens.div_ceil(PAGE_ROWS), pools::pages(tokens), (self.history_pages, self.index_pages.max(1)), self.widest())
     }
 }
+
+/// Columns of a table for the record pages, and for the index pages, of a sequence of `context` tokens. A context without a
+/// complete block still has a column for the launches to point at.
+pub fn widest(context: usize) -> (usize, usize) { (context.div_ceil(PAGE_ROWS), pools::pages(context).max(1)) }
 
 /// Consecutive rows of one sequence in a step.
 #[derive(Clone, Copy)]

@@ -1,7 +1,7 @@
 //! Runs the launch list, on one GPU or on two. What needs the host, the experts or the drafter goes through [`StepHost`].
 use super::{
     layers::{Buf, Join, Op, Schedule, Shape},
-    memory::{inner, offset, place, Arena, UPLOADED},
+    memory::{self, offset, place, Arena, Extent, Space, UPLOADED},
     owners::Owner,
     pools::IndexPool,
     programs::{Bound, Commit, CommitGrid, Rank, Route},
@@ -28,7 +28,7 @@ use cuteafd_loader_ling33::families::ling33::{
 };
 use cuteafd_loader_placement::{placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES,
     serving_capacity::decode_graph_buckets::{effective_zero_waste_row_buckets, zero_waste_row_bucket}};
-use std::{cell::Cell, ffi::c_void, ops::Range, rc::Rc};
+use std::{cell::Cell, collections::BTreeSet, ffi::c_void, ops::Range, rc::Rc};
 
 /// One call of a layer's experts. `input` are the rows after the post-attention norm in FP8.
 #[derive(Debug, Clone, Copy)]
@@ -220,6 +220,8 @@ pub struct Plan<'p> {
     pub kda_state: KdaState,
     pub decode_rows: usize,
     pub prefill_rows: usize,
+    /// Rows whose logits a step or unit keeps.
+    pub logit_rows: usize,
     /// Tokens a sequence may have.
     pub context: usize,
 }
@@ -250,10 +252,10 @@ impl<'a> Engine<'a> {
         ensure!(sms.iter().all(|&sm| sm == sms[0]), "Ling-3.3 runs on two GPUs of the same kind, not with {sms:?} SMs");
         let parts = devices.iter().zip(&launch.dense.cards).enumerate().map(|(gpu, (&device, card))| {
             Ok(Part { device, weights: load(gpu, device, card)?, card, step: launch.step_layout(gpu)?,
-                cache: CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, pages)?, states: launch.state_layout(gpu, slots, marks)? })
+                cache: CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, pages, slots)?, states: launch.state_layout(gpu, slots, marks)? })
         }).collect::<Result<_>>()?;
         let plan = Plan { precision: launch.precision, programs: &launch.steps, kda_state: launch.kda_state, decode_rows: shape.decode_rows,
-            prefill_rows: shape.prefill_rows, context: shape.context };
+            prefill_rows: shape.prefill_rows, logit_rows: shape.logit_rows(), context: shape.context };
         Self::new(programs, cfg.clone(), parts, plan, taps)
     }
 
@@ -529,9 +531,7 @@ impl<'a> Engine<'a> {
     /// The whole buffer behind an operand on GPU `n`.
     pub fn buffer(&self, n: usize, wave: usize, buf: Buf) -> Result<Buffer> {
         let gpu = &self.gpus[n];
-        let whole = gpu.buffer(&self.cfg, wave, buf)?;
-        let start = inner(&self.cfg, buf, self.gpus.len(), self.layout.decode_rows.max(self.prefill_rows));
-        view(whole, start, whole.bytes - start)
+        gpu.buffer(&self.cfg, wave, buf)
     }
 
     fn call(&self, gpu: &Gpu<'a>, frame: &Frame, layer: usize) -> Result<ExpertCall> {
@@ -561,6 +561,14 @@ impl<'a> Gpu<'a> {
             "Ling-3.3's programs replay {} bytes a KDA layer, the plan has {replay}", commit.replay_bytes);
         ensure!(cfg.mla_layers().len() * CSA_TAIL_BYTES > 0 && cuteafd_ffi::ling33::TAIL_BYTES == CSA_TAIL_BYTES,
             "Ling-3.3's open blocks have {CSA_TAIL_BYTES} bytes in the plan");
+        let extent = Extent { decode_rows: plan.decode_rows, prefill_rows: plan.prefill_rows, logit_rows: plan.logit_rows,
+            sequences: states.slots, context: plan.context };
+        let bufs = operands(list, rank.gpu, rank.gpus);
+        for (space, planned) in std::iter::once((Space::Step, &step.step))
+            .chain(step.waves.iter().enumerate().map(|(wave, (_, planned))| (if wave == 0 { Space::Decode } else { Space::Unit }, planned))) {
+            memory::check(planned, &memory::wanted(cfg, &bufs, rank.gpus, rank.gpu, &extent, space)?,
+                |name| memory::spare(name, rank.gpus, rank.gpu, space))?;
+        }
         let arena = |layout| DeviceArena::new(device, layout, ArenaTag::workspace("ling33/step"));
         let waves = step.waves.into_iter().map(|(_, layout)| arena(layout)).collect::<Result<Vec<_>>>()?;
         let header = named(waves.first().context("Ling-3.3 has no wave")?, "step_header")?;
@@ -641,6 +649,29 @@ impl<'a> Gpu<'a> {
         // SAFETY: live buffers of this device, ordered on its stream.
         self.stream.device.run(|| buffers.iter().try_for_each(|&buffer| unsafe { library.cuda_zero_bytes_async(buffer, buffer.bytes, self.stream.raw) }))
     }
+}
+
+/// The step buffers that the launches on GPU `gpu` of `gpus` read or write: what [`Engine::launch`] and the host ask for.
+pub fn operands(list: &Schedule, gpu: usize, gpus: usize) -> BTreeSet<Buf> {
+    let mut bufs = BTreeSet::new();
+    for (_, op) in list.ops.iter().enumerate().filter(|&(at, _)| list.runs_on(at, gpu)) {
+        match op {
+            Op::Program { pointers, .. } => bufs.extend(pointers.iter().map(|&(_, buf)| buf)),
+            &(Op::Project { input, output, .. } | Op::ProjectHalf { input, output, .. }) => bufs.extend([input, output]),
+            Op::ProjectStack { input, outputs, .. } => bufs.extend(outputs.iter().copied().chain([*input])),
+            &Op::Join { output, .. } => bufs.extend([Buf::Half, output]),
+            Op::SelectRoutes { .. } => bufs.extend([Buf::RouterLogits, Buf::RouteIds, Buf::RouteWeights]),
+            // The rows of images land in the place of the first layer's FFN output.
+            Op::Embed => bufs.extend([Buf::Hidden, Buf::Delta]),
+            Op::Head => { bufs.insert(Buf::Input); }
+            Op::Tap { .. } => bufs.extend([Buf::Hidden, Buf::Input]),
+            Op::Share => { bufs.insert(Buf::Hidden); }
+            Op::Hand { .. } => { bufs.insert(Buf::Delta); }
+            Op::SendExperts { .. } | Op::LandExperts { .. } => bufs.extend([Buf::Wire, Buf::RouteIds, Buf::RouteWeights, Buf::RouterLogits,
+                Buf::Shared, if gpus == 2 { Buf::Half } else { Buf::Delta }]),
+        }
+    }
+    bufs
 }
 
 fn named(arena: &DeviceArena<'_, arena_class::ReadWrite>, name: &str) -> Result<Buffer> {

@@ -109,10 +109,11 @@ impl StepShape {
             ("pool_slots", rows * 8),
             ("kda_slots", rows * 4),
             ("seq_first", rows * 4),
+            ("pool_lengths", rows * 4),
             ("ids", rows * 4),
             ("select", rows * 8),
             ("page_table", table_rows * kv_pages * ENTRY),
-            ("pool_logical", table_rows * pool_pages * ENTRY),
+            ("pool_table", table_rows * pool_pages * ENTRY),
         ];
         if wave == Wave::Decode {
             // Compact KDA + CSA tail commit tables: `[3, sequences]` i32.
@@ -142,6 +143,7 @@ impl StepShape {
     }
 
     /// Buffers within one layer, sized for `most_rows()`.
+    /// Names and per-row widths match `family-ling33::memory` (`step-buffers.md`).
     fn step(&self, cfg: &Ling33Config) -> Fields {
         let rows = self.most_rows();
         let kda_heads = cfg.heads / self.gpus;
@@ -153,10 +155,12 @@ impl StepShape {
         let mut add = |name: &str, row_bytes: usize| out.push((name.to_owned(), rows * row_bytes));
 
         // KDA layer projections & core output (head-split on TP2).
-        add("kda_qkv", 3 * kda_w * 2);
-        add("decay", kda_w * 2);
-        add("gate", kda_w * 2);
-        add("beta", kda_heads * 2);
+        add("kda_q", kda_w * 2);
+        add("kda_k", kda_w * 2);
+        add("kda_v", kda_w * 2);
+        add("kda_decay", kda_w * 2);
+        add("kda_gate", kda_w * 2);
+        add("kda_beta", kda_heads * 2);
         add("kda_out", kda_w * 2);
 
         // Sparse CSA-MLA layer buffers (whole 64 heads on owning cards).
@@ -164,8 +168,8 @@ impl StepShape {
             let heads = cfg.heads;
             add("q_a", cfg.q_lora_rank * 2);
             add("kv_a", cfg.mla_latent_dim() * 2);
-            add("q_resid", cfg.q_lora_rank * 2);
-            add("q_raw", heads * cfg.qk_head_dim() * 2);
+            add("query_residual", cfg.q_lora_rank * 2);
+            add("query_raw", heads * cfg.qk_head_dim() * 2);
             add("query", heads * cfg.mla_latent_dim() * 2);
             add("index_fp8", cfg.index_heads * cfg.index_head_dim);
             add("index_weights", cfg.index_heads * 4);
@@ -173,19 +177,19 @@ impl StepShape {
             add("indices", SPARSE_MLA_TOPK * 4);
             add("lengths", 4);
             add("attention", heads * cfg.kv_lora_rank * 2);
-            add("g_logits", heads * 2);
+            add("gate_logits", heads * 2);
             add("values", heads * cfg.v_head_dim * 2);
         }
 
         // Dense/shared FFN & MoE router.
-        add("ffn_gate", inter * 2);
-        add("ffn_up", inter * 2);
+        add("gate", inter * 2);
+        add("up", inter * 2);
         add("activated", inter * 2);
         add("router_logits", cfg.experts * 4);
 
+        // Residual / TP2 partial buffer (`half` on both 1 and 2 GPUs; FP32 `reduction` on TP2).
+        add("half", cfg.hidden * 2);
         if self.gpus == 2 {
-            // TP2 KDA `o_proj` and FFN `down_proj` BF16/FP32 partial reduction.
-            add("half", cfg.hidden * 2);
             add("reduction", cfg.hidden * 4);
         }
         if self.lead() {

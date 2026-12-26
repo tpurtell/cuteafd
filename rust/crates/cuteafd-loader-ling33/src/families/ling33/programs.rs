@@ -79,7 +79,8 @@ pub struct StepPrograms {
     pub scratch: usize,
 }
 
-/// Exact set of T2 step program base names required by `(cfg, kv_cache, kda_state, gpus, decode_rows)`.
+/// Exact set of T2 + shared Ling step program base names required by `(cfg, kv_cache, kda_state, gpus, decode_rows)`,
+/// matching `family-ling33::programs::names` (`step-programs.md`).
 pub fn required(
     cfg: &Ling33Config,
     kv_cache: MlaKvLayout,
@@ -88,59 +89,66 @@ pub fn required(
     decode_rows: usize,
 ) -> Vec<String> {
     let kda_prefix = if gpus == 2 { "ling332" } else { "ling33" };
+    let ling_prefix = if gpus == 2 { "ling32" } else { "ling3" };
     let s_tag = kda_state.program_suffix();
     let decode = if decode_rows > 64 { 128 } else { 64 };
     let heads = cfg.heads; // MLA layers are whole-owned on both TP1 and TP2 (64 heads).
+    let dense_w = cfg.dense_intermediate / gpus;
+    let shared_w = cfg.shared_intermediate / gpus;
     let tag = kv_cache_tag(kv_cache);
     let mut names = Vec::new();
     let mut add = |name: String| names.push(name);
 
-    // K1: CSA index producer (m64 or m128 + _live, plus m4096 prefill).
-    add(format!("ling33_index_producer_c_m{decode}"));
+    // K1: CSA index producer (m64 or m128 live, plus m4096 prefill).
     add(format!("ling33_index_producer_c_m{decode}{LIVE}"));
     add(format!("ling33_index_producer_c_m{PREFILL_CAPACITY}"));
 
-    // K2 + K5(KDA): KDA fast decode/verify + compact commit + chunked prefill.
-    add(format!("{kda_prefix}_kda_core_m{decode}{s_tag}"));
+    // K2 + K5(KDA): KDA fast decode/verify live + compact commit + chunked prefill.
     add(format!("{kda_prefix}_kda_core_m{decode}{s_tag}{LIVE}"));
     add(format!("{kda_prefix}_kda_commit_c_m{decode}{s_tag}"));
     add(format!("{kda_prefix}_kda_core_m{PREFILL_CAPACITY}{s_tag}"));
 
     // K3: CSA index top-k & expand.
-    add(format!("ling33_index_topk_decode_m{decode}"));
     add(format!("ling33_index_topk_decode_m{decode}{LIVE}"));
     add(format!("ling33_index_topk_prefill_m{PREFILL_CAPACITY}"));
     add("ling33_index_expand".into());
     add(format!("ling33_index_expand{LIVE}"));
 
-    // K4: Pre-absorbed BF16 Q-absorb, UV, fused Gate-UV + Rank-Norm-Pack + Sparse MLA.
+    // K4: Pre-absorbed BF16 Q-absorb & fused Gate-UV + Rank-Norm-Pack + Sparse MLA.
     for stem in [
         format!("ling33_mla_q_absorb_bf16_h{heads}"),
-        format!("ling33_mla_uv_bf16_h{heads}"),
         format!("ling33_mla_gate_uv_bf16_h{heads}"),
     ] {
-        add(format!("{stem}_decode"));
         add(format!("{stem}_decode{LIVE}"));
         add(format!("{stem}_prefill"));
     }
     add(format!("ling33_mla_rank_norm_pack_{tag}"));
     add(format!("ling33_mla_rank_norm_pack_{tag}{LIVE}"));
-    add(format!("ling33_sparse_mla_decode_h{heads}_{tag}_m{decode}"));
-    add(format!("ling33_sparse_mla_decode_h{heads}_{tag}_m{decode}{LIVE}"));
     add(format!("ling33_sparse_mla_prefill_h{heads}_{tag}_m{PREFILL_CAPACITY}"));
     if kv_cache.is_bms() {
+        // BMS sparse MLA decode stays exact-row (no `_live` twin) and adds BMS seal/open-write programs.
+        add(format!("ling33_sparse_mla_decode_h{heads}_{tag}_m{decode}"));
         add(format!("ling33_mla_bms_open_write_{tag}"));
         add(format!("ling33_mla_bms_seal_{tag}"));
         add(format!("ling33_mla_bms_seal_from_{tag}"));
+    } else {
+        add(format!("ling33_sparse_mla_decode_h{heads}_{tag}_m{decode}{LIVE}"));
     }
 
     // K5(Norm): Fused Add+RMSNorm (H=4096, eps=1e-6).
     add("ling33_add_rmsnorm_h4096".into());
     add(format!("ling33_add_rmsnorm_h4096{LIVE}"));
-    if gpus == 2 {
-        add("ling33_add_rmsnorm_h4096_head_split".into());
-        add(format!("ling33_add_rmsnorm_h4096_head_split{LIVE}"));
-    }
+
+    // Shared Ling router, expert input quantizer, and FFN SwiGLU / post-SiLU clamp10 split programs.
+    add(format!("{ling_prefix}_bf16_projection_k{}_n{}_f32_comp", cfg.hidden, cfg.experts));
+    add(format!("{ling_prefix}_bf16_projection_k{}_n{}_f32_comp{LIVE}", cfg.hidden, cfg.experts));
+    add(format!("{ling_prefix}_expert_input_quant"));
+    add(format!("{ling_prefix}_post_silu_split_w{shared_w}_c10"));
+    add(format!("{ling_prefix}_post_silu_split_w{shared_w}_c10{LIVE}"));
+    add(format!("{ling_prefix}_swiglu_split_i{dense_w}"));
+    add(format!("{ling_prefix}_swiglu_split_i{dense_w}{LIVE}"));
+    add(format!("{ling_prefix}_swiglu_split_i{shared_w}"));
+    add(format!("{ling_prefix}_swiglu_split_i{shared_w}{LIVE}"));
 
     names
 }
@@ -240,8 +248,13 @@ fn split_sm_suffix(name: &str) -> Option<(&str, u32)> {
 }
 
 fn program_scratch(name: &str, program: &Value) -> Result<usize> {
-    if let Some(bytes) = program.get("scratch_bytes").and_then(Value::as_u64) {
-        return bytes.try_into().with_context(|| format!("{name}: scratch_bytes overflow {bytes}"));
+    if let Some(scratch) = program.get("scratch_bytes") {
+        if let Some(bytes) = scratch.as_u64() {
+            return bytes.try_into().with_context(|| format!("{name}: scratch_bytes overflow {bytes}"));
+        }
+        if let Some(bytes) = scratch.get("scratch").and_then(Value::as_u64) {
+            return bytes.try_into().with_context(|| format!("{name}: scratch_bytes.scratch overflow {bytes}"));
+        }
     }
     match &program["scratch_bytes_at_capacity"]["scratch"] {
         Value::Null => Ok(0),

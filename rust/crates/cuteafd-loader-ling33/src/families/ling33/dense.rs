@@ -30,7 +30,10 @@ use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
     exl3_storage::{core_width, Exl3Codebook},
 };
-use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, DenseProjectionStaging};
+use cuteafd_loader_placement::formats::fitq2::{
+    dense_codes_hint, exact_batch_peak_transient_bytes, DenseProjectionStaging, ExactTensorStaging,
+    PhysicalPart, EXACT_STREAM_CHUNK_BYTES,
+};
 use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, ProjectionScratchLayout};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
@@ -72,6 +75,9 @@ pub struct DenseCard {
     pub joined_bytes: usize,
     /// Peak host staging bytes for [`Bf16Rows`] decoding across this card's decoded matrices.
     pub decoded_host_bytes: usize,
+    /// Exact mounted host bytes for this card's `Stored::Exact` tensors (`exact_batch_peak_transient_bytes`
+    /// plus T7's BF16->FP32 widen / transpose conversion buffer, up to 4 MiB).
+    pub exact_mount_host_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -479,11 +485,16 @@ impl DenseCore {
                 }
             }
 
+            let manifest = view
+                .fitq2()
+                .context("Ling-3.3-flash dense core requires a FITQ 2.0 manifest")?;
             let mut regions: Vec<(String, usize)> = staging
                 .iter()
                 .flat_map(DenseProjectionStaging::arena_regions)
                 .collect();
             let mut decoded_names = Vec::new();
+            let mut exact_staging = Vec::new();
+            let mut convert_scratch = 0usize;
             let mut check_bf16 = |name: &str, [n, k]: [usize; 2]| match validate_bf16_geometry(
                 programs,
                 k,
@@ -506,11 +517,40 @@ impl DenseCore {
                 let Some(share) = exact_share(catalog, name, tensor, gpu, gpus)? else {
                     continue;
                 };
-                if tensor.stored.is_decoded() {
-                    decoded_names.push(name.as_str());
-                }
                 let element = if dtype == DType::F32 { 4 } else { 2 };
                 let bytes = share.iter().product::<usize>() * element;
+                if tensor.stored.is_decoded() {
+                    decoded_names.push(name.as_str());
+                } else {
+                    // Charge mounted exact-tensor staging lanes + BF16->FP32 widen / transpose buffer
+                    // matching T7 `weights::mount_host_bytes` byte-for-byte.
+                    let rec = manifest
+                        .records
+                        .get(name)
+                        .with_context(|| format!("{name}: exact tensor missing from FITQ 2.0 manifest"))?;
+                    let mut part = PhysicalPart::from_record(rec, "data")?;
+                    let row_stride = tensor.shape[1..].iter().product::<usize>() * element;
+                    let start_row = if share[0] == tensor.shape[0] { 0 } else { gpu * share[0] };
+                    part.byte_offset += (start_row * row_stride) as u64;
+                    part.byte_length = bytes as u64;
+                    exact_staging.push(ExactTensorStaging {
+                        record_name: name.clone(),
+                        layer: -1,
+                        role: String::new(),
+                        dtype: dtype.clone(),
+                        shape: share.clone(),
+                        part,
+                    });
+                    let convert_growth = match tensor.role {
+                        Role::Layer { operand: Operand::QConv | Operand::KConv | Operand::VConv, .. } => 2,
+                        Role::Layer { operand: Operand::WKc | Operand::WVc, .. } => 1,
+                        _ => 0,
+                    };
+                    if convert_growth > 0 {
+                        convert_scratch =
+                            convert_scratch.max(bytes.min(EXACT_STREAM_CHUNK_BYTES) * convert_growth);
+                    }
+                }
 
                 match tensor.role {
                     Role::Embedding | Role::FinalNorm | Role::Head => {
@@ -597,6 +637,10 @@ impl DenseCore {
             regions.push((INV_FREQ.into(), (catalog.cfg.qk_rope_dim / 2) * 4));
 
             let decoded_host_bytes = catalog.decoded_host_bytes(view, decoded_names)?;
+            exact_staging.sort_by(|a, b| (&a.part.shard, a.part.byte_offset).cmp(&(&b.part.shard, b.part.byte_offset)));
+            let exact_mount_host_bytes = exact_batch_peak_transient_bytes(&exact_staging)?
+                .checked_add(convert_scratch as u64)
+                .context("Ling-3.3-flash exact mount staging overflow")?;
             out.cards.push(DenseCard {
                 arena: WeightArenaLayout::new(format!("ling33.weights.{gpu}"), regions)?,
                 staging,
@@ -605,6 +649,7 @@ impl DenseCore {
                 stacks: stacked,
                 joined_bytes,
                 decoded_host_bytes,
+                exact_mount_host_bytes,
             });
         }
 

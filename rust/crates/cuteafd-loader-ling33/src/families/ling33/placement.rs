@@ -490,12 +490,17 @@ impl Ling33Inputs {
     }
 
     fn maximum_pages(&self) -> u64 {
-        self.pool.maximum_tokens().div_ceil(self.page_rows())
+        let multiple = super::cache::INDEX_RATIO as u64;
+        self.pool
+            .maximum_tokens()
+            .div_ceil(self.page_rows())
+            .max(multiple)
+            .next_multiple_of(multiple)
     }
 
     /// Cache layout of card `gpu` for `pages` pool pages.
     pub fn cache(&self, gpu: usize, pages: usize) -> anyhow::Result<CacheLayout> {
-        CacheLayout::new(&self.cfg, self.gpus(), gpu, self.kv_cache, pages)
+        CacheLayout::new(&self.cfg, self.gpus(), gpu, self.kv_cache, pages, self.shape.sequences)
     }
 
     fn hop_spec(&self) -> HopSpec {
@@ -884,28 +889,49 @@ impl Ling33Inputs {
         Ok(out)
     }
 
-    /// Pool-growing allocations on card `gpu`: MLA KV banks + CSA index banks (`8,448 B/page`,
-    /// 1 index page per 4 KV pages = `2,112 B` per owned MLA layer per KV page).
+    /// Pool-growing allocations on card `gpu`: MLA KV banks, CSA index banks (`8,448 B/page`),
+    /// and the card-wide `index_pages` (`pool_logical`: `(index_history_pages + 1) * 4` bytes)
+    /// plus its pinned host upload copy `index_pages.upload`.
+    ///
+    /// Curves are derived directly from [`CacheLayout`] at `4` and `8` KV pages (`INDEX_RATIO = 4`,
+    /// enforced by `Contract::pool_page_multiple = 4`) so planned and allocated sizes agree to the
+    /// exact byte at every legal pool size (`#45725`).
     fn pool_owners(&self, gpu: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
-        let one = self.cache(gpu, 1).map_err(refusal)?;
-        if one.banks == 0 {
+        let ratio = super::cache::INDEX_RATIO;
+        let four = self.cache(gpu, ratio).map_err(refusal)?;
+        if four.banks == 0 {
             return Ok(Vec::new());
         }
-        let kv_first = one.bytes().map_err(refusal)? as u64;
-        let kv_step = one.page_stride() as u64;
-        let idx_first = one.index_bytes().map_err(refusal)? as u64;
-        // 1 KV page = 16 CSA pools = 16 * 132 = 2,112 B per owned MLA bank (`index_page_stride / 4`).
-        let idx_step = (one.index_page_stride() / super::cache::INDEX_RATIO) as u64;
-        Ok([
+        let eight = self.cache(gpu, 2 * ratio).map_err(refusal)?;
+        let span = (ratio - 1) as u64;
+
+        let kv_4 = four.bytes().map_err(refusal)? as u64;
+        let kv_8 = eight.bytes().map_err(refusal)? as u64;
+        let kv_step = (kv_8 - kv_4) / ratio as u64;
+        let kv_first = kv_4.checked_sub(kv_step * span).ok_or_else(|| invalid("MLA KV curve intercept"))?;
+
+        let idx_4 = four.index_bytes().map_err(refusal)? as u64;
+        let idx_8 = eight.index_bytes().map_err(refusal)? as u64;
+        let idx_step = (idx_8 - idx_4) / ratio as u64;
+        let idx_first = idx_4.checked_sub(idx_step * span).ok_or_else(|| invalid("CSA index curve intercept"))?;
+
+        let map_4 = four.pool_logical_bytes().map_err(refusal)? as u64;
+        let map_8 = eight.pool_logical_bytes().map_err(refusal)? as u64;
+        let map_step = (map_8 - map_4) / ratio as u64;
+        let map_first = map_4.checked_sub(map_step * span).ok_or_else(|| invalid("CSA index_pages curve intercept"))?;
+
+        let dev = Location::coordinator(gpu as u8);
+        let mut out: Vec<Component> = [
             ("kv", kv_first, kv_step, "MLA latent KV records"),
             ("index", idx_first, idx_step, "CSA indexer keys (8448 B/page)"),
+            ("index_pages", map_first, map_step, "CSA index pool logical map"),
         ]
         .into_iter()
         .map(|(name, first, step, group)| {
             Component::allocation(
                 Allocation::buffer(
                     format!("ling33.cache.{gpu}.{name}"),
-                    Location::coordinator(gpu as u8),
+                    dev,
                     first,
                     Lifetime::TARGET,
                     Category::Kv,
@@ -916,7 +942,21 @@ impl Ling33Inputs {
                 maximum,
             )
         })
-        .collect())
+        .collect();
+        out.push(Component::allocation(
+            Allocation::buffer(
+                format!("ling33.cache.{gpu}.index_pages.upload"),
+                Location::PINNED,
+                map_first,
+                Lifetime::TARGET,
+                Category::Staging,
+                "CSA index pool logical map upload",
+            ),
+            ByteCurve::linear(map_first, map_step, maximum),
+            false,
+            maximum,
+        ));
+        Ok(out)
     }
 
     fn held_on_cards(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
@@ -1149,7 +1189,7 @@ impl Recipe for Ling33Inputs {
             }),
             resident_weight_limit: request.resident_weight_limit,
             page_rows: self.page_rows(),
-            pool_page_multiple: 1,
+            pool_page_multiple: super::cache::INDEX_RATIO as u64,
             maximum_pages: maximum,
             gpus: self.gpus(),
             variables,

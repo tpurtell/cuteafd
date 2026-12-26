@@ -2084,6 +2084,13 @@ int cuteafd_router_select(void *logits, const void *bias, const void *tid2eid, c
     (void)tid2eid; (void)tokens; (void)sigmoid;
     return bias ? cuteafd_router_select_softmax(logits, ids, routing, rows, experts, topk, route_scale, 0, stream) : 1;
 }
+/* The router that keeps a few groups of experts: recorded like the plain one. */
+int32_t cuteafd_router_select_grouped(float *logits, const float *bias, uint32_t *ids, float *routing, int32_t rows, int32_t experts,
+    int32_t topk, int32_t n_group, int32_t topk_group, float route_scale, int32_t sigmoid, void *stream) {
+    (void)sigmoid;
+    if (!bias || n_group <= 0 || topk_group <= 0 || topk_group > n_group || experts % n_group != 0) return 1;
+    return cuteafd_router_select_softmax(logits, ids, routing, rows, experts, topk, route_scale, 0, stream);
+}
 int cuteafd_cuda_logits_argmax_checked_f32_async(const float *logits, uint32_t *indices, float *scores, size_t rows, size_t vocab, void *stream) {
     if (extent_only) return 0;
     if (split_head_model) return peer_model_enqueue((struct peer_model_op){ .stream = stream, .dst = indices,

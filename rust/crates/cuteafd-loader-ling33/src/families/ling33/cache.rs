@@ -135,10 +135,18 @@ pub fn owned_mla_layers(cfg: &Ling33Config, gpu: usize, gpus: usize) -> Vec<usiz
         .collect()
 }
 
-/// Number of CSA index pages needed to cover `history_pages` MLA KV pages.
+/// Number of CSA index pages needed by a single sequence covering `kv_pages` MLA KV pages.
 /// Each CSA index page stores 64 pools = 256 tokens = 4 MLA KV pages of 64 tokens.
 pub const fn index_pages(history_pages: usize) -> usize {
     history_pages.div_ceil(INDEX_RATIO)
+}
+
+/// Number of pool-wide CSA index pages needed across `sequences` concurrent sequences sharing
+/// `history_pages` MLA KV pages. Each sequence can hold one partially filled trailing index page
+/// (e.g., 64 sequences of 300 tokens use 320 KV pages and 128 index pages), so reserving
+/// `history_pages.div_ceil(4) + sequences` guarantees every admitted sequence fits (`#45725`).
+pub const fn pool_index_pages(history_pages: usize, sequences: usize) -> usize {
+    history_pages.div_ceil(INDEX_RATIO) + sequences
 }
 
 /// Maps a logical MLA KV page id (`kv_page`) to `(logical_index_page, first_pool_in_index_page)`.
@@ -195,10 +203,11 @@ impl CacheLayout {
         gpu: usize,
         kv_cache: MlaKvLayout,
         history_pages: usize,
+        sequences: usize,
     ) -> Result<Self> {
         ensure!(
-            matches!(gpus, 1 | 2) && gpu < gpus && history_pages > 0,
-            "invalid Ling-3.3-flash cache geometry (gpus={gpus}, gpu={gpu}, history_pages={history_pages})"
+            matches!(gpus, 1 | 2) && gpu < gpus && history_pages > 0 && sequences > 0,
+            "invalid Ling-3.3-flash cache geometry (gpus={gpus}, gpu={gpu}, history_pages={history_pages}, sequences={sequences})"
         );
         let owned_layers = owned_mla_layers(cfg, gpu, gpus);
         let owned_banks: Vec<usize> = owned_layers
@@ -211,7 +220,7 @@ impl CacheLayout {
             gpus,
             kv_cache,
             history_pages,
-            index_history_pages: index_pages(history_pages),
+            index_history_pages: pool_index_pages(history_pages, sequences),
             page_bytes: kv_cache.page_bytes(cfg.qk_rope_dim, PAGE_ROWS),
             index_page_bytes: INDEX_PAGE_BYTES,
             banks,
@@ -281,6 +290,19 @@ impl CacheLayout {
         self.index_page_stride()
             .checked_mul(self.index_history_pages + PADDING_PAGES)
             .context("Ling-3.3-flash CSA index cache overflow")
+    }
+
+    /// Number of `i32` entries in this card's `pool_logical` map (one per CSA index page plus
+    /// 1 trailing padding page entry, consumed by `ling33_index_expand` across the whole index pool).
+    pub const fn pool_logical_entries(&self) -> usize {
+        self.index_history_pages + PADDING_PAGES
+    }
+
+    /// Exact device byte size of this card's `pool_logical` (`[pool_pages] i32`) map.
+    pub fn pool_logical_bytes(&self) -> Result<usize> {
+        self.pool_logical_entries()
+            .checked_mul(4)
+            .context("Ling-3.3-flash CSA pool_logical overflow")
     }
 }
 
@@ -580,7 +602,7 @@ pub fn rank_geometry(
     decode_rows: usize,
 ) -> Result<RankCacheGeometry> {
     check_record(kv_cache, decode_rows)?;
-    let cache = CacheLayout::new(cfg, gpus, gpu, kv_cache, 1)?;
+    let cache = CacheLayout::new(cfg, gpus, gpu, kv_cache, 1, 1)?;
     let state = StateLayout::new(cfg, gpus, gpu, kv_cache, kda_state, 1, 1, decode_rows)?;
     // 1 KV page (64 tokens) = 1/4 CSA index page = 16 pools * 132 B = 2,112 B per owned MLA layer.
     let index_per_kv_page = cache.index_banks * (PAGE_ROWS / INDEX_RATIO) * INDEX_RECORD_BYTES;
