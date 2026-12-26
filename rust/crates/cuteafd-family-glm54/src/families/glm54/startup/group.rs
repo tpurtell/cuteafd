@@ -468,7 +468,23 @@ fn group_charges_both_receivers_during_load() -> Result<()> {
     let forecast = install_group(planned)?;
     let original = planned.inputs.clone();
     let prior = planned.admitted.clone();
+    // Through the mount, the dense reader and the FITQ staging lanes are both charged, in the plan that was solved as well.
+    let lanes = planned.launch.card_staging_bytes()?;
+    let mounted = |owners: &[Allocation]| {
+        owners
+            .iter()
+            .filter(|o| o.id.starts_with("glm54.mount."))
+            .map(|o| (o.id.clone(), o.bytes))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let charged = mounted(&original.weight_load);
+    assert!(lanes > 0 && charged["glm54.mount.fitq2-lanes"] == lanes);
+    assert!(charged["glm54.mount.source"] > 0 && charged["glm54.mount.rows"] > 0);
+    assert_eq!(mounted(&prior.solved.facts.allocations), charged);
     let transfer = planned.admit_transfer([0, 1])?;
+    // A push has neither: its own receivers, checked below, take their place.
+    assert!(mounted(&planned.inputs.weight_load).is_empty());
+    assert!(mounted(&planned.admitted.solved.facts.allocations).is_empty());
     check_forecast(&forecast, planned);
     assert_eq!(transfer.sets.len(), 1);
     let layers = planned.on_cards();
