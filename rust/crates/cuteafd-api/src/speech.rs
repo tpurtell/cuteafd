@@ -40,6 +40,7 @@ mod encoder;
 pub use encoder::{SpeechEncoder, G711};
 
 pub const SPEECH_SAMPLE_RATE: u32 = 24_000;
+const MAX_BUFFERED_SAMPLES: usize = 600 * SPEECH_SAMPLE_RATE as usize;
 pub const SPEECH_MAX_INPUT_CHARS: usize = 4096;
 /// Explicit shared body size limit enforced uniformly by both the pre-endpoint
 /// sidecar middleware and the nested `/v1/audio/speech` router.
@@ -147,8 +148,9 @@ pub type SpeechStreamFuture =
 pub trait SpeechBackend: Send + Sync + 'static {
     fn synthesize(&self, request: ValidatedSpeechRequest) -> SpeechFuture;
 
-    /// Stream incremental PCM16 chunks as each sentence/segment finishes decoding
-    /// (raw PCM or G.711). Default wraps [`Self::synthesize`] into one chunk.
+    /// Emit incremental PCM16 for all HTTP formats. Preserve WAV text splitting
+    /// even though its collector now consumes chunks. The default wraps
+    /// [`Self::synthesize`] into one chunk.
     fn synthesize_stream(&self, request: ValidatedSpeechRequest) -> SpeechStreamFuture {
         let fut = self.synthesize(request);
         Box::pin(async move {
@@ -491,6 +493,34 @@ impl Drop for StreamUsageGuard {
     }
 }
 
+async fn collect_pcm(
+    backend: &dyn SpeechBackend,
+    request: ValidatedSpeechRequest,
+    speed: f64,
+    usage: &mut StreamUsageGuard,
+) -> Result<Vec<i16>, SpeechError> {
+    let mut rx = backend.synthesize_stream(request).await?;
+    let mut pcm = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        let chunk = chunk?;
+        usage.record_chunk(&chunk);
+        let chunk = chunk.check_native_rate()?;
+        // Reject before growing either the native buffer or the tempo output.
+        // Dropping rx also cancels synthesis of any remaining pieces.
+        let total = pcm.len().saturating_add(chunk.pcm_i16.len());
+        if total > MAX_BUFFERED_SAMPLES || (total as f64 / speed).round() > MAX_BUFFERED_SAMPLES as f64 {
+            return Err(SpeechError::Unavailable(
+                "buffered speech exceeds 10 minutes before or after speed adjustment".into(),
+            ));
+        }
+        pcm.extend(chunk.pcm_i16);
+    }
+    if pcm.is_empty() {
+        return Err(SpeechError::Internal("empty speech output".into()));
+    }
+    Ok(Tempo::new(speed).push(pcm, true).await)
+}
+
 async fn handle_speech(
     State(state): State<SpeechState>,
     headers: HeaderMap,
@@ -571,9 +601,17 @@ async fn handle_speech(
     }
 
     match format {
-        SpeechFormat::Compressed(codec) => {
+        SpeechFormat::Wav | SpeechFormat::Compressed(_) => {
             let mut guard = StreamUsageGuard::new(usage.map(|u| u.0));
-            match compressed::synthesize(state.backend.as_ref(), validated, codec, speed, &mut guard).await {
+            let backend = state.backend.as_ref();
+            let result = if let SpeechFormat::Compressed(codec) = format {
+                compressed::synthesize(backend, validated, codec, speed, &mut guard).await
+            } else {
+                collect_pcm(backend, validated, speed, &mut guard)
+                    .await
+                    .map(|pcm| encode_wav_pcm16_mono(&pcm, SPEECH_SAMPLE_RATE))
+            };
+            match result {
                 Ok(bytes) => {
                     guard.finish_ok();
                     ([
@@ -594,32 +632,6 @@ async fn handle_speech(
                 }
             }
         }
-        SpeechFormat::Wav => match state.backend.synthesize(validated).await {
-            Ok(output) => {
-                let pcm = Tempo::new(speed).push(output.pcm_i16, true).await;
-                if let Some(axum::Extension(u)) = &usage {
-                    u.tokens(output.text_tokens, 0, output.codec_frames, 0);
-                    u.stop(if output.hit_max_frames { "length" } else { "stop" });
-                }
-                let payload = encode_wav_pcm16_mono(&pcm, output.sample_rate);
-                (
-                    StatusCode::OK,
-                    [
-                        (header::CONTENT_TYPE, SpeechFormat::Wav.content_type()),
-                        (header::CACHE_CONTROL, "no-store"),
-                    ],
-                    payload,
-                )
-                    .into_response()
-            }
-            Err(err) => speech_error_response(
-                err,
-                &state,
-                &headers,
-                &requested_model,
-                usage.as_ref().map(|u| &u.0),
-            ),
-        },
         SpeechFormat::Pcm | SpeechFormat::G711(_) => {
             let mut rx = match state.backend.synthesize_stream(validated).await {
                 Ok(rx) => rx,

@@ -518,7 +518,8 @@ impl SpeechBackend for TtsEngineClient {
                     "qwen3-tts sidecar shutting down".into(),
                 ));
             }
-            let (resolved, prompts) = client.prepare_http_pieces(&request, true)?;
+            let sentences = request.response_format != cuteafd_api::speech::SpeechFormat::Wav;
+            let (resolved, prompts) = client.prepare_http_pieces(&request, sentences)?;
             let cancelled = Arc::new(AtomicBool::new(false));
             client
                 .enqueue_prompts(

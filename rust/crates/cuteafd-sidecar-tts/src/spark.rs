@@ -1101,7 +1101,8 @@ impl SpeechBackend for RemoteSparkTtsBackend {
             voice: request.voice.or_else(|| Some(self.default_voice.clone())),
             language: request.language,
             instructions: None,
-            stream: true,
+            // This wire flag selects sentence splitting, independent of chunk delivery.
+            stream: request.response_format != cuteafd_api::speech::SpeechFormat::Wav,
             max_piece_chars: None,
             utterance_seed: self.next_seed(),
             piece_index_offset: 0,
