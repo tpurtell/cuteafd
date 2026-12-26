@@ -401,7 +401,10 @@ impl Power {
         let (mut governor, mut budget) = (false, None);
         for window in windows {
             let weight = window["seconds"].as_f64().unwrap_or(0.0).max(0.001);
-            if window.get("governor").is_some_and(|g| !g.is_null()) {
+            let monitor_only = window["governor_mode"].as_str() == Some("monitor")
+                || window["governor"]["mode"].as_str() == Some("monitor")
+                || window["governor"]["cap_active"].as_bool() == Some(false);
+            if window.get("governor").is_some_and(|g| !g.is_null()) && !monitor_only {
                 governor = true;
                 budget = window["governor_budget_w"].as_f64().or(budget);
             }
@@ -418,10 +421,12 @@ impl Power {
                 let hi = gpu["power_limit_w"]["max"].as_f64().unwrap_or(mean);
                 acc.min = Some(acc.min.map_or(lo, |m| m.min(lo)));
                 acc.max = Some(acc.max.map_or(hi, |m| m.max(hi)));
-                if let Some(bound) = gpu["governor_bound"].as_str() {
-                    match acc.bounds.iter_mut().find(|(b, _)| b == bound) {
-                        Some(entry) => entry.1 += weight,
-                        None => acc.bounds.push((bound.to_string(), weight)),
+                if !monitor_only {
+                    if let Some(bound) = gpu["governor_bound"].as_str() {
+                        match acc.bounds.iter_mut().find(|(b, _)| b == bound) {
+                            Some(entry) => entry.1 += weight,
+                            None => acc.bounds.push((bound.to_string(), weight)),
+                        }
                     }
                 }
             }
@@ -1411,6 +1416,16 @@ mod tests {
         let a = window(30.0, true, &[(0, 600.0, 600.0, 600.0, "max")]);
         let b = window(10.0, true, &[(0, 600.0, 600.0, 600.0, "max")]);
         assert_eq!(labelled(&[a, b], 1), "1× RTX PRO 6000 @ gpu-powerd 600 W");
+        // Monitor-only governor notes must never imply active gpu-powerd capping.
+        let mut monitor = window(10.0, true, &[(0, 325.0, 325.0, 325.0, "budget")]);
+        monitor["governor"] = json!({"mode": "monitor", "cap_active": false, "budget_w": null});
+        monitor["governor_mode"] = json!("monitor");
+        monitor["governor_name"] = json!("gpu-powerd-monitor");
+        let parsed = Power::from_json(&[&monitor]).unwrap();
+        assert_eq!(parsed.governor, None);
+        assert_eq!(parsed.budget_w, None);
+        assert_eq!(parsed.gpus[0].bound, None);
+        assert_eq!(labelled(&[monitor], 1), "1× RTX PRO 6000 @ 325 W");
     }
 
     #[test]
