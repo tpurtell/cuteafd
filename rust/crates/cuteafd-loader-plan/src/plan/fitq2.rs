@@ -120,6 +120,8 @@ pub struct ExecutableDeployment {
     pub encoder: Option<super::encoder::EncoderPlacement>,
     /// `EXL3_DECODE` as this plan resolved it.
     pub exl3_decode: Option<cuteafd_loader_placement::plan::fitq_decode::Decision>,
+    /// Coordinator card-memory source provenance (`planned` tables vs `measured` earlier-start sample).
+    pub card_memory: Option<super::card_memory::CardMemoryReport>,
 }
 
 /// Executable native FITQ 2.0 staging and memory admission plan returned by an opting-in family.
@@ -650,6 +652,7 @@ pub(super) fn apply_executable(
         speculator,
         encoder,
         exl3_decode,
+        card_memory,
     } = executable.deployment;
     if let Some(reserve) = prefill_reserve_rows {
         use cuteafd_loader_placement::serving_capacity::prefill_waves::{RESERVE_ROWS, ROW_PAGE};
@@ -672,6 +675,15 @@ pub(super) fn apply_executable(
     }
     report.encoder = encoder;
     report.exl3_decode = exl3_decode;
+    if let Some(cm) = card_memory {
+        if let Some(layout) = &mut report.memory_layout {
+            let note = format!("card memory: {}", cm.summary_line());
+            if !layout.notes.iter().any(|existing| existing == &note) {
+                layout.notes.push(note);
+            }
+        }
+        report.card_memory = Some(cm);
+    }
     let inventory = report
         .fitq2
         .as_mut()

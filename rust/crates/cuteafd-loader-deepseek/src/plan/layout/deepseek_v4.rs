@@ -152,7 +152,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     let mut pool_tokens = 0;
     let mut local_layers = 0;
     let admitted = (|| -> anyhow::Result<_> {
-        let (mut inputs, mut startup) = v4_inputs(report, input, options, &devices[..ranks],
+        let (mut inputs, startup) = v4_inputs(report, input, options, &devices[..ranks],
             &shape, exl3_workspace, workspace)?;
         inputs.spark_ranks = expert_world;
         let prepare = || {
@@ -310,7 +310,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
 }
 
 /// V4's planned admission inputs: the same [`v4::V4Inputs`] serve-dsv4 builds.
-fn v4_inputs(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions,
+fn v4_inputs(report: &mut PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions,
     devices: &[DeviceLayout], shape: &Shape, exl3_workspace: Option<u64>,
     workspace: Option<Vec<crate::serving_capacity::V4WorkspaceRank>>)
     -> anyhow::Result<(v4::V4Inputs, crate::families::deepseek_v4::resident::StartupInventory)> {
@@ -331,14 +331,47 @@ fn v4_inputs(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     // baseline's `context_bytes` and the matching `loaded code` remainder,
     // both charged as named Runtime owners by `fixed_demands` (#1614).
     let split = devices.len() == 2;
+    let measured = options.measured_cards("deepseek_v4")?;
     let mut gpus = Vec::with_capacity(devices.len());
     let mut pending_code = Vec::with_capacity(devices.len());
-    for (rank, (device, &total)) in devices.iter().zip(&options.rtx_bytes).enumerate() {
-        let context = cuteafd_loader_placement::placement::ArchContext::coordinator(total, None).context_bytes;
-        let runtime = runtime_item(shape.manifest.as_deref(), &program_families(id, split),
-            v4::code_experts(catalog), split, rank, total);
-        pending_code.push(runtime.bytes.saturating_sub(context));
-        gpus.push((total, Baseline::Planned { context_bytes: context, loaded_bytes: device.used_bytes() }));
+    let families = program_families(id, split);
+    match &measured {
+        Some(resolved) => {
+            for (rank, (device, sample)) in devices.iter().zip(resolved).enumerate() {
+                let arch = sample.arch_context();
+                let allowance = cuteafd_loader_plan::plan::layout::runtime_code_allowance(
+                    shape.manifest.as_deref(),
+                    &families,
+                    v4::code_experts(catalog),
+                    split,
+                    rank,
+                    arch,
+                    |_| true,
+                );
+                let pending = sample.resolve_pending_code(allowance, arch.context_bytes);
+                pending_code.push(pending);
+                gpus.push((
+                    sample.limit_bytes,
+                    Baseline::Measured {
+                        free_bytes: sample.effective_free_bytes().saturating_sub(device.used_bytes()),
+                    },
+                ));
+            }
+            options.record_measured_card_memory(report, resolved, &pending_code);
+        }
+        None => {
+            let mut planned = Vec::with_capacity(devices.len());
+            for (rank, (device, &total)) in devices.iter().zip(&options.rtx_bytes).enumerate() {
+                let context = cuteafd_loader_placement::placement::ArchContext::coordinator(total, None).context_bytes;
+                let runtime = runtime_item(shape.manifest.as_deref(), &families,
+                    v4::code_experts(catalog), split, rank, total);
+                let code = runtime.bytes.saturating_sub(context);
+                pending_code.push(code);
+                planned.push((context, code));
+                gpus.push((total, Baseline::Planned { context_bytes: context, loaded_bytes: device.used_bytes() }));
+            }
+            options.record_planned_card_memory(report, planned);
+        }
     }
     let context = shape.manifest.as_deref().and_then(|m| v4::manifest_context(m, id, cfg.n_heads, shape.decode_rows));
     let attention = report.requested_attention.unwrap_or(if devices.len() == 2 && context.is_some() {

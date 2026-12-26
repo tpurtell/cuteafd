@@ -160,8 +160,33 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let marks = opts.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(slots, entries,
         mark_bytes, opts.mimo_prefix_mark_bytes, host_prefix.is_some()));
 
-    let mut budgets: Vec<p::Budget> = opts.rtx_bytes.iter().enumerate()
-        .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes)).collect();
+    let measured = opts.measured_cards("ling3")?;
+    let mut budgets: Vec<p::Budget> = match &measured {
+        Some(resolved) => {
+            let pending: Vec<u64> = resolved.iter().map(|s| s.pending_or_zero()).collect();
+            opts.record_measured_card_memory(report, resolved, &pending);
+            resolved.iter().enumerate().map(|(gpu, sample)| p::Budget {
+                id: format!("rtx{gpu}"),
+                locations: vec![p::Location::coordinator(gpu as u8)],
+                physical_bytes: sample.physical_bytes,
+                logical_bytes: sample.limit_bytes,
+                headroom: placement::reserve::gpu("ling3"),
+                baseline: p::Baseline::Sampled {
+                    free: sample.free_bytes.saturating_sub(pending[gpu]),
+                    phase: p::Phase::Load,
+                    source: "earlier start pre-weight sample".into(),
+                },
+            }).collect()
+        }
+        None => {
+            opts.record_planned_card_memory(
+                report,
+                opts.rtx_bytes.iter().map(|&bytes| (placement::ArchContext::coordinator(bytes, None).context_bytes, 0)),
+            );
+            opts.rtx_bytes.iter().enumerate()
+                .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes)).collect()
+        }
+    };
     budgets.extend((0..sparks).map(|rank| recipe::spark_budget(rank as u8, opts.spark_capacity(rank))));
     let host_headroom = placement::reserve::host(total, placement::reserve::DEFAULT_HOST_FLOOR);
     budgets.push(p::Budget { id: "host".into(), locations: vec![p::Location::HOST, p::Location::PINNED],
@@ -188,10 +213,20 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let mut devices = Vec::new();
     for gpu in 0..gpus {
         let mut items = plan.items(p::Location::coordinator(gpu as u8))?;
-        items.push(Item::new(Category::Runtime, "CUDA context", "sm_120",
-            placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes, Basis::Estimated));
+        if let Some(resolved) = &measured {
+            let sample = &resolved[gpu];
+            items.push(Item::new(Category::Runtime, "sampled baseline", "earlier start", sample.occupied_bytes, Basis::Exact));
+            let pending = sample.pending_or_zero();
+            if pending > 0 {
+                items.push(Item::new(Category::Runtime, "pending code", "ling3", pending, Basis::Calibrated));
+            }
+        } else {
+            items.push(Item::new(Category::Runtime, "CUDA context", "sm_120",
+                placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes, Basis::Estimated));
+        }
         items.extend(placement::reserve::gpu_item("ling3"));
-        devices.push(DeviceLayout { kind: DeviceKind::Rtx, index: gpu as u32, capacity_bytes: opts.rtx_bytes[gpu],
+        devices.push(DeviceLayout { kind: DeviceKind::Rtx, index: gpu as u32,
+            capacity_bytes: measured.as_ref().map_or(opts.rtx_bytes[gpu], |cards| cards[gpu].limit_bytes),
             worker_budget_bytes: 0, kv_tokens: plan.pool_tokens, items });
     }
     let mut widest = 0u64;

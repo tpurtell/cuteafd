@@ -1,7 +1,7 @@
 //! `cuteafd plan --layout` for GLM-5.4. It opens the same launch and gathers the same facts as the server.
 use super::ID;
 use crate::families::glm54::{
-    admission::{admit, gather, Cards, FactsRequest, TooSmall},
+    admission::{admit, gather, Cards, FactsRequest, MeasuredCard, TooSmall},
     draft::{self, DraftHome, DraftRequest},
     launch::{self, Launch, LaunchRequest},
     placement::{spark_location, Glm54Inputs},
@@ -9,7 +9,10 @@ use crate::families::glm54::{
 };
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
-use cuteafd_loader_placement::{placement::{executor_modes::GLM54, Onboard, ResidentWeights}, plan::fitq_decode::Decision};
+use cuteafd_loader_placement::{
+    placement::{executor_modes::GLM54, inventory::loaded_code_allowance, ArchContext, Onboard, ResidentWeights},
+    plan::fitq_decode::Decision,
+};
 use cuteafd_loader_plan::plan::layout::{
     planner_host_memory, requested_prefill_waves, resolve_prefill, unsupported_prefill, HostMemorySample, LayoutOptions,
 };
@@ -86,10 +89,40 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
             options.draft_context_slots.map(usize::try_from).transpose()?),
         sequences: draft_sequences, fp8: options.glm5_draft_bf16.then_some(false), kv_cache: options.windowed_draft_format(),
         sms: *sms.last().context("a card")? as usize })).transpose()?;
+    let programs = launch.program_set();
+    let cards = match options.measured_cards(ID)? {
+        Some(measured) => {
+            let mut pending_codes = Vec::with_capacity(measured.len());
+            let mut cards = Vec::with_capacity(measured.len());
+            for (gpu, sample) in measured.iter().enumerate() {
+                let arch = sample.arch_context();
+                let allowance = loaded_code_allowance("glm54", "fitq2", gpus == 2, gpu as u8, arch, Some(&programs));
+                let pending_code = sample.resolve_pending_code(allowance, arch.context_bytes);
+                pending_codes.push(pending_code);
+                cards.push(MeasuredCard {
+                    physical: sample.physical_bytes,
+                    limit: sample.limit_bytes,
+                    free: sample.free_bytes,
+                    pending_code,
+                });
+            }
+            options.record_measured_card_memory(report, &measured, &pending_codes);
+            Cards::Measured(cards)
+        }
+        None => {
+            let planned = (0..gpus).map(|gpu| {
+                let arch = ArchContext::for_device("sm_120", options.rtx_bytes[gpu]);
+                let code = loaded_code_allowance("glm54", "fitq2", gpus == 2, gpu as u8, arch, Some(&programs)).bytes;
+                (arch.context_bytes, code)
+            });
+            options.record_planned_card_memory(report, planned);
+            Cards::Planned(options.rtx_bytes.clone())
+        }
+    };
     let inputs = gather(&FactsRequest {
         checkpoint,
         launch: &launch,
-        cards: Cards::Planned(options.rtx_bytes.clone()),
+        cards,
         sparks: (0..sparks).map(|rank| options.spark_capacity(rank)).collect(),
         explicit_context,
         pool_tokens: options.pool_tokens,
@@ -147,7 +180,8 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
         let mut items = items.clone();
         items.extend(cuteafd_loader_placement::placement::reserve::gpu_item(ID));
         notes.push(format!("rtx{gpu}: dense weights {:.2} GiB", inputs.dense.cards[gpu].arena.bytes() as f64 / GIB));
-        devices.push(DeviceLayout { kind: DeviceKind::Rtx, index: gpu as u32, capacity_bytes: options.rtx_bytes[gpu],
+        devices.push(DeviceLayout { kind: DeviceKind::Rtx, index: gpu as u32,
+            capacity_bytes: inputs.budgets[gpu].physical_bytes.min(inputs.budgets[gpu].logical_bytes),
             worker_budget_bytes: 0, items, kv_tokens: placed.pool_tokens });
     }
     for rank in 0..inputs.sparks {

@@ -136,36 +136,72 @@ pub(super) fn layout(
         None => catalog.fp8().context("Step-5 requires native FP8, NVFP4 or EXL3 expert headers")?
             .format().package_name("step5"),
     };
+    let measured = opts.measured_cards("step5")?;
     let mut code = Vec::new();
     let inventory = Inventory {
-        gpus: opts
-            .rtx_bytes
-            .iter()
-            .enumerate()
-            .map(|(rank, &capacity_bytes)| {
-                let arch = ArchContext::coordinator(capacity_bytes, None);
-                let allowance = inventory::loaded_code_allowance(
-                    "step5",
-                    &package,
-                    coordinators == 2,
-                    rank as u8,
-                    &arch,
-                    Some(&programs),
-                );
-                code.push(allowance.bytes);
-                GpuBudget {
-                    capacity_bytes,
-                    reserve_bytes: cuteafd_loader_placement::placement::reserve::gpu("step5"),
-                    baseline: Baseline::Planned {
-                        context_bytes: arch.context_bytes,
-                        loaded_bytes: 0,
-                    },
-                }
-            })
-            .collect(),
+        gpus: match &measured {
+            Some(resolved) => resolved
+                .iter()
+                .enumerate()
+                .map(|(rank, sample)| {
+                    let arch = sample.arch_context();
+                    let allowance = inventory::loaded_code_allowance(
+                        "step5",
+                        &package,
+                        coordinators == 2,
+                        rank as u8,
+                        arch,
+                        Some(&programs),
+                    );
+                    let pending = sample.resolve_pending_code(allowance, arch.context_bytes);
+                    code.push(pending);
+                    GpuBudget {
+                        capacity_bytes: sample.limit_bytes,
+                        reserve_bytes: cuteafd_loader_placement::placement::reserve::gpu("step5"),
+                        baseline: Baseline::Measured {
+                            free_bytes: sample.effective_free_bytes(),
+                        },
+                    }
+                })
+                .collect(),
+            None => opts
+                .rtx_bytes
+                .iter()
+                .enumerate()
+                .map(|(rank, &capacity_bytes)| {
+                    let arch = ArchContext::coordinator(capacity_bytes, None);
+                    let allowance = inventory::loaded_code_allowance(
+                        "step5",
+                        &package,
+                        coordinators == 2,
+                        rank as u8,
+                        &arch,
+                        Some(&programs),
+                    );
+                    code.push(allowance.bytes);
+                    GpuBudget {
+                        capacity_bytes,
+                        reserve_bytes: cuteafd_loader_placement::placement::reserve::gpu("step5"),
+                        baseline: Baseline::Planned {
+                            context_bytes: arch.context_bytes,
+                            loaded_bytes: 0,
+                        },
+                    }
+                })
+                .collect(),
+        },
         spark_ranks,
         peer_access: coordinators == 2,
     };
+    match &measured {
+        Some(resolved) => opts.record_measured_card_memory(report, resolved, &code),
+        None => opts.record_planned_card_memory(
+            report,
+            opts.rtx_bytes.iter().enumerate().map(|(rank, &cap)| {
+                (ArchContext::coordinator(cap, None).context_bytes, code[rank])
+            }),
+        ),
+    }
     let mut inputs = RuntimeInputs { vision: None, spark_owners: Vec::new(), spark_bytes: opts.spark_capacities(spark_ranks), graph_layout: crate::serving_capacity::step5_graphs::Step5GraphLayout::resolve(
             &catalog, &contract, coordinators, spark_ranks), decode_graphs: opts.decode_graphs, host: super::admission::HostInputs::from_contract(&contract, coordinators,
             cuteafd_loader_plan::plan::layout::recipe_host_memory(opts)?, opts.host_cache_bytes, 8 << 30)?, resident_weight_limit: Some(ResidentWeights(opts.weight_budget_bytes)), spark_reply_formats: opts.spark_reply_formats,
@@ -241,18 +277,21 @@ pub(super) fn layout(
     memory.notes.push(format!("Step-5 admitted CSA owners: {csa_owners:?}"));
     for rank in 0..coordinators {
         let mut items = admitted.placement.items[rank].clone();
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA pre-weight baseline",
-            "sm_120",
-            ArchContext::coordinator(opts.rtx_bytes[rank], None).context_bytes,
-            Basis::Calibrated,
-        ));
+        if measured.is_none() {
+            items.push(Item::new(
+                Category::Runtime,
+                "CUDA pre-weight baseline",
+                "sm_120",
+                ArchContext::coordinator(opts.rtx_bytes[rank], None).context_bytes,
+                Basis::Calibrated,
+            ));
+        }
         items.extend(cuteafd_loader_placement::placement::reserve::gpu_item("step5"));
         memory.devices.push(DeviceLayout {
             kind: DeviceKind::Rtx,
             index: rank as u32,
-            capacity_bytes: opts.rtx_bytes[rank], worker_budget_bytes: 0,
+            capacity_bytes: measured.as_ref().map_or(opts.rtx_bytes[rank], |cards| cards[rank].limit_bytes),
+            worker_budget_bytes: 0,
             items,
             kv_tokens: memory.pool_tokens,
         });

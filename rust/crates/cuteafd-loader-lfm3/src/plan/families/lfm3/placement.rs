@@ -118,27 +118,50 @@ pub(super) fn layout(
         host_prefix.is_some(),
     );
     let host_headroom = cuteafd_loader_placement::placement::reserve::host(total, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR);
+    let measured = opts.measured_cards("lfm3")?;
     let (_, (plan, baseline)) = graph_selection.solve(&launch, |selection| {
         let mut programs = selected.clone();
         programs.names.extend(selection.live_programs.iter().cloned());
         let code = programs.module_bytes();
         let mut budgets = Vec::new();
         let mut baseline = Vec::new();
-        for (rank, &capacity) in opts.rtx_bytes.iter().enumerate() {
-            let arch = placement::ArchContext::coordinator(capacity, None);
-            baseline.push((arch.context_bytes, code));
-            budgets.push(p::Budget {
-                id: format!("rtx{rank}"),
-                locations: vec![p::Location::coordinator(rank as u8)],
-                physical_bytes: capacity,
-                logical_bytes: capacity,
-                headroom: placement::reserve::gpu("lfm3"),
-                baseline: p::Baseline::Forecast {
-                    occupied: arch.context_bytes + code,
-                    source: "SM120 architecture context and selected native program forecast".into(),
-                    assumed: true,
-                },
-            });
+        match &measured {
+            Some(resolved) => {
+                for (rank, sample) in resolved.iter().enumerate() {
+                    let pending = sample.pending_or_zero();
+                    baseline.push((sample.occupied_bytes, pending));
+                    budgets.push(p::Budget {
+                        id: format!("rtx{rank}"),
+                        locations: vec![p::Location::coordinator(rank as u8)],
+                        physical_bytes: sample.physical_bytes,
+                        logical_bytes: sample.limit_bytes,
+                        headroom: placement::reserve::gpu("lfm3"),
+                        baseline: p::Baseline::Sampled {
+                            free: sample.free_bytes.saturating_sub(pending),
+                            phase: p::Phase::Load,
+                            source: "earlier start pre-weight sample".into(),
+                        },
+                    });
+                }
+            }
+            None => {
+                for (rank, &capacity) in opts.rtx_bytes.iter().enumerate() {
+                    let arch = placement::ArchContext::coordinator(capacity, None);
+                    baseline.push((arch.context_bytes, code));
+                    budgets.push(p::Budget {
+                        id: format!("rtx{rank}"),
+                        locations: vec![p::Location::coordinator(rank as u8)],
+                        physical_bytes: capacity,
+                        logical_bytes: capacity,
+                        headroom: placement::reserve::gpu("lfm3"),
+                        baseline: p::Baseline::Forecast {
+                            occupied: arch.context_bytes + code,
+                            source: "SM120 architecture context and selected native program forecast".into(),
+                            assumed: true,
+                        },
+                    });
+                }
+            }
         }
         budgets.push(p::Budget {
             id: "host".into(),
@@ -176,28 +199,54 @@ pub(super) fn layout(
         )?;
         Ok((plan.pool_tokens, (plan, baseline)))
     })?;
+    match &measured {
+        Some(resolved) => {
+            let pending: Vec<u64> = baseline.iter().map(|&(_, code)| code).collect();
+            opts.record_measured_card_memory(report, resolved, &pending);
+        }
+        None => opts.record_planned_card_memory(report, baseline.iter().copied()),
+    }
     let mut devices = Vec::new();
     for (rank, (context_bytes, code)) in baseline.into_iter().enumerate() {
         let mut items = plan.items(p::Location::coordinator(rank as u8))?;
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA context",
-            "sm_120",
-            context_bytes,
-            Basis::Calibrated,
-        ));
-        items.push(Item::new(
-            Category::Runtime,
-            "selected LFM3 native modules",
-            "sm_120",
-            code,
-            Basis::Estimated,
-        ));
+        if measured.is_some() {
+            items.push(Item::new(
+                Category::Runtime,
+                "sampled baseline",
+                "earlier start",
+                context_bytes,
+                Basis::Exact,
+            ));
+            if code > 0 {
+                items.push(Item::new(
+                    Category::Runtime,
+                    "pending LFM3 native modules",
+                    "sm_120",
+                    code,
+                    Basis::Calibrated,
+                ));
+            }
+        } else {
+            items.push(Item::new(
+                Category::Runtime,
+                "CUDA context",
+                "sm_120",
+                context_bytes,
+                Basis::Calibrated,
+            ));
+            items.push(Item::new(
+                Category::Runtime,
+                "selected LFM3 native modules",
+                "sm_120",
+                code,
+                Basis::Estimated,
+            ));
+        }
         items.extend(placement::reserve::gpu_item("lfm3"));
         devices.push(DeviceLayout {
             kind: DeviceKind::Rtx,
             index: rank as u32,
-            capacity_bytes: opts.rtx_bytes[rank],
+            capacity_bytes: measured.as_ref().map_or(opts.rtx_bytes[rank], |cards| cards[rank].limit_bytes),
             worker_budget_bytes: 0,
             kv_tokens: plan.pool_tokens,
             items,

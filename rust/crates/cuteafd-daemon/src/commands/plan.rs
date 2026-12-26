@@ -37,6 +37,48 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
     if !args.layout && args.vision_replicas != 1 {
         return Err(PlanError::InvalidOption { option: "--vision-replicas", reason: "requires --layout to describe replica inventory".into() });
     }
+    if !args.layout && args.card_memory_sample.is_some() {
+        return Err(PlanError::InvalidOption {
+            option: "--card-memory-sample",
+            reason: "requires --layout (or --deployment)".into(),
+        });
+    }
+    let card_memory_samples = args
+        .card_memory_sample
+        .as_deref()
+        .map(cuteafd_loader_plan::plan::card_memory::CardMemorySamples::from_path)
+        .transpose()
+        .map_err(|error| PlanError::InvalidOption {
+            option: "--card-memory-sample",
+            reason: error.to_string(),
+        })?;
+    let sampled_rtx_bytes = if let Some(samples) = &card_memory_samples {
+        if samples.gpus.len() != args.rtx {
+            return Err(PlanError::InvalidOption {
+                option: "--card-memory-sample",
+                reason: format!(
+                    "card memory sample '{}' has {} GPU(s), but the plan requests {} RTX GPU(s)",
+                    samples.origin,
+                    samples.gpus.len(),
+                    args.rtx
+                ),
+            });
+        }
+        let explicit_cap = args.memory.policy().gpu_cap;
+        Some(
+            samples
+                .gpus
+                .iter()
+                .map(|gpu| explicit_cap.map_or(gpu.total_bytes, |cap| cap.min(gpu.total_bytes)))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
+    let primary_coordinator_bytes = sampled_rtx_bytes
+        .as_ref()
+        .and_then(|bytes| bytes.first().copied())
+        .unwrap_or_else(|| coordinator_bytes(args));
     let mapped_scale_preload_bytes =
         cuteafd_loader_plan::plan::mapped_scale_preload_bytes(args.mapped_scale_preload_gib)?;
     if args.engram_placement.into_mode() == cuteafd_core::remote_arena::EngramPlacementMode::Spark
@@ -77,12 +119,15 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
         audio: args.audio,
         placement: ExpertPlacement::from_spark_ranks(args.spark_ranks.unwrap_or(args.available_sparks)),
         spark_budget_bytes: args.memory.spark_memory_cap,
-        coordinator_budget_bytes: budget_bytes("--coordinator-weight-budget-gib", cuteafd_core::launch_settings::coordinator_weight_budget(args.coordinator_weight_budget_gib, None, coordinator_bytes(args)).value)?,
-        coordinator_gpu_budget_bytes: coordinator_bytes(args),
+        coordinator_budget_bytes: budget_bytes("--coordinator-weight-budget-gib", cuteafd_core::launch_settings::coordinator_weight_budget(args.coordinator_weight_budget_gib, None, primary_coordinator_bytes).value)?,
+        coordinator_gpu_budget_bytes: primary_coordinator_bytes,
         layout: args.layout.then(|| -> Result<_, PlanError> {
             if !(1..=2).contains(&args.rtx) {
                 return Err(PlanError::InvalidOption { option: "--rtx", reason: "1 or 2 coordinator GPUs".into() });
             }
+            let rtx_bytes = sampled_rtx_bytes
+                .clone()
+                .unwrap_or_else(|| vec![coordinator_bytes(args); args.rtx]);
             Ok(cuteafd_loader_plan::plan::layout::LayoutOptions {
                 #[cfg(test)]
                 host_memory: Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram),
@@ -94,7 +139,8 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 engram_placement: args.engram_placement.into_mode(),
                 engram_warm: args.engram_warm,
                 media_cache_bytes: args.media_cache_bytes,
-                rtx_bytes: vec![coordinator_bytes(args); args.rtx],
+                rtx_bytes,
+                card_memory_samples: card_memory_samples.clone(),
                 spark_allocation_budget_bytes: args.memory.spark_memory_cap,
                 pool_tokens: args.pool_tokens,
                 // The detected family's layouts (resolve_kv_config); every other family's stay
@@ -6344,6 +6390,7 @@ mod tests {
             require_ready,
             layout: true,
             rtx: 2,
+            card_memory_sample: None,
             pool_tokens: None,
             mla_kv_cache: None,
             gqa_kv_cache: None,
@@ -10014,5 +10061,226 @@ mod tests {
         let mut mm_off_manifest = cuteafd_loader::plan::files::manifest_roles_view(&mm_view, &[mm_coord]).unwrap();
         attach_snapshots(&mut mm_off_manifest, &[mm_coord], &mm_off, &mm_view).unwrap();
         assert!(!mm_off_manifest.files.iter().any(|f| f.path.starts_with("dspark/")));
+    }
+
+    #[test]
+    fn card_memory_sample_cli_parsing_and_fail_closed_validation() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let one_gpu = dir.path().join("one-gpu.log");
+        std::fs::write(
+            &one_gpu,
+            concat!(
+                "2026-12-26T03:41:21Z INFO inv: runtime inventory device=0 total_bytes=101973491712 ",
+                "free_bytes=101292703744 context_bytes=680787968 module_bytes=94371840 sms=188 arch=sm_120 ",
+                "driver=13.2 phase=PreWeight stage=\"after context\"\n",
+                "2026-12-26T03:41:21Z INFO inv: loaded code reserved beside admission device=0 family=\"glm54\" ",
+                "experts=\"fitq2\" loaded_code_bytes=117440512 untracked_bytes=680787968 basis=Formula pending_bytes=71303168\n",
+            ),
+        )
+        .unwrap();
+        let two_gpu = dir.path().join("two-gpu.json");
+        std::fs::write(
+            &two_gpu,
+            serde_json::json!({
+                "phase": "PreWeight",
+                "family": "deepseek_v41",
+                "gpus": [
+                    {"device": 0, "total_bytes": 101_973_491_712u64, "free_bytes": 100_000_000_000u64, "context_bytes": 1_973_491_712u64, "module_bytes": 94_371_840u64, "sms": 188, "arch": "sm_120"},
+                    {"device": 1, "total_bytes": 101_973_491_712u64, "free_bytes": 99_500_000_000u64, "context_bytes": 2_473_491_712u64, "module_bytes": 94_371_840u64, "sms": 188, "arch": "sm_120"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let post_load_only = dir.path().join("postload.log");
+        std::fs::write(
+            &post_load_only,
+            "runtime inventory device=0 total_bytes=101973491712 free_bytes=500000000 context_bytes=101473491712 module_bytes=0 sms=188 arch=sm_120 driver=13.2 phase=PostLoad\n",
+        )
+        .unwrap();
+        let ambiguous = dir.path().join("ambiguous.log");
+        std::fs::write(
+            &ambiguous,
+            concat!(
+                "runtime inventory device=0 total_bytes=101973491712 free_bytes=101292703744 context_bytes=680787968 module_bytes=94371840 sms=188 arch=sm_120 driver=13.2 phase=PreWeight\n",
+                "runtime inventory device=0 total_bytes=101973491712 free_bytes=100292703744 context_bytes=1680787968 module_bytes=94371840 sms=188 arch=sm_120 driver=13.2 phase=PreWeight\n",
+            ),
+        )
+        .unwrap();
+
+        // 1. CLI accepts --card-memory-sample with --layout and rejects incompatible modes.
+        let parsed = crate::cli::Cli::try_parse_from([
+            "cuteafd", "plan", "/not-read", "--layout", "--rtx", "1",
+            "--card-memory-sample", one_gpu.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::cli::Commands::Plan(parsed_args) = parsed.command else { panic!("plan") };
+        assert_eq!(parsed_args.card_memory_sample.as_deref(), Some(one_gpu.as_path()));
+        assert!(crate::cli::Cli::try_parse_from([
+            "cuteafd", "plan", "/not-read", "--spark-range",
+            "--card-memory-sample", one_gpu.to_str().unwrap(),
+        ]).is_err());
+        assert!(crate::cli::Cli::try_parse_from([
+            "cuteafd", "plan", "/not-read", "--files",
+            "--card-memory-sample", one_gpu.to_str().unwrap(),
+        ]).is_err());
+
+        // 2. Requires --layout (or --deployment).
+        let mut no_layout = args(std::path::Path::new("/not-read"), 2, false);
+        no_layout.layout = false;
+        no_layout.rtx = 1;
+        no_layout.card_memory_sample = Some(one_gpu.clone());
+        let err = options(&no_layout).unwrap_err().to_string();
+        assert!(err.contains("--card-memory-sample") && err.contains("--layout"), "{err}");
+
+        // 3. Fail closed on missing, PostLoad-only, ambiguous, and card-count mismatch.
+        for (path, rtx, needle) in [
+            (dir.path().join("does-not-exist.log"), 1usize, "failed to read"),
+            (post_load_only, 1, "PostLoad"),
+            (ambiguous, 1, "ambiguous"),
+            (one_gpu.clone(), 2, "has 1 GPU(s)"),
+            (two_gpu.clone(), 1, "has 2 GPU(s)"),
+        ] {
+            let mut bad = args(std::path::Path::new("/not-read"), 2, false);
+            bad.rtx = rtx;
+            bad.card_memory_sample = Some(path);
+            let err = options(&bad).unwrap_err().to_string();
+            assert!(err.contains(needle), "expected {needle:?} in {err}");
+        }
+
+        // 4. Valid 1-GPU log & 2-GPU JSON populate layout.card_memory_samples and honor tighter cap.
+        let mut ok_one = args(std::path::Path::new("/not-read"), 2, false);
+        ok_one.rtx = 1;
+        ok_one.card_memory_sample = Some(one_gpu);
+        let opts_one = options(&ok_one).unwrap();
+        assert_eq!(opts_one.coordinator_gpu_budget_bytes, 101_973_491_712);
+        let layout_one = opts_one.layout.unwrap();
+        assert_eq!(layout_one.rtx_bytes, vec![101_973_491_712]);
+        assert_eq!(layout_one.card_memory_samples.as_ref().unwrap().gpus[0].pending_code_bytes, Some(68 << 20));
+
+        let mut ok_two_capped = args(std::path::Path::new("/not-read"), 2, false);
+        ok_two_capped.rtx = 2;
+        ok_two_capped.memory.gpu_memory_cap = Some(80 << 30);
+        ok_two_capped.card_memory_sample = Some(two_gpu);
+        let opts_two = options(&ok_two_capped).unwrap();
+        assert_eq!(opts_two.coordinator_gpu_budget_bytes, 80 << 30);
+        assert_eq!(opts_two.layout.unwrap().rtx_bytes, vec![80 << 30, 80 << 30]);
+    }
+
+    #[test]
+    fn card_memory_sample_ergo_tp2_deployment_tracks_planned_vs_measured() {
+        use cuteafd_loader_placement::plan::testing::{
+            write_ergo_installed_inventory, write_ergo_mxfp4_snapshot,
+        };
+        use cuteafd_loader_plan::plan::{
+            card_memory::{CardMemorySamples, CardMemorySourceKind},
+            deployment::DeploymentSpec,
+        };
+
+        let snapshot = tempfile::tempdir().unwrap();
+        write_ergo_mxfp4_snapshot(snapshot.path());
+        let manifest = write_ergo_installed_inventory(snapshot.path());
+        let hf_home = tempfile::tempdir().unwrap();
+        let make_opts = |sample_path: Option<&std::path::Path>| {
+            let mut request = args(snapshot.path(), 6, false);
+            request.rtx = 2;
+            request.hf_home = Some(hf_home.path().into());
+            request.workspace_manifest = Some(manifest.clone());
+            request.speculator = "off".into();
+            request.card_memory_sample = sample_path.map(std::path::Path::to_path_buf);
+            request.test_host_memory =
+                Some(cuteafd_loader_plan::plan::testing::SimulatedHost::raptor().host_ram);
+            options(&request)
+        };
+
+        // 1. Planned baseline reports `planned` across both cards in PlanReport and DeploymentSpec.
+        let planned_report = plan(snapshot.path(), &make_opts(None).unwrap()).unwrap();
+        let planned_pool = planned_report.memory_layout.as_ref().unwrap().pool_tokens;
+        assert!(planned_pool > 0, "planned Ergo refused: {:?}", planned_report.hints);
+        let planned_cm = planned_report.card_memory.as_ref().unwrap();
+        assert_eq!(planned_cm.source, CardMemorySourceKind::Planned);
+        assert_eq!(planned_cm.gpus.len(), 2);
+
+        let deploy_opts = cuteafd_loader_plan::plan::deployment::DeploymentOptions {
+            rtx_gpus: 2,
+            peers: (1..=6).map(|i| format!("10.0.0.{i}:19441")).collect(),
+            speculator: "off".into(),
+            admission: Default::default(),
+        };
+        let planned_deploy = DeploymentSpec::from_report(&planned_report, &deploy_opts).unwrap();
+        assert_eq!(
+            planned_deploy.card_memory.as_ref().map(|c| c.source),
+            Some(CardMemorySourceKind::Planned)
+        );
+
+        // 2. Measured 2-GPU sample with tighter memory reduces solved pool and reports `measured`.
+        let sample_dir = tempfile::tempdir().unwrap();
+        let tp2_sample = sample_dir.path().join("ergo-tp2.log");
+        std::fs::write(
+            &tp2_sample,
+            concat!(
+                "2026-12-26T04:00:01Z INFO inv: runtime inventory device=0 total_bytes=101973491712 ",
+                "free_bytes=93383557120 context_bytes=8589934592 module_bytes=94371840 sms=188 arch=sm_120 ",
+                "driver=13.2 phase=PreWeight stage=\"after context\"\n",
+                "2026-12-26T04:00:01Z INFO inv: runtime inventory device=1 total_bytes=101973491712 ",
+                "free_bytes=91236073472 context_bytes=10737418240 module_bytes=94371840 sms=188 arch=sm_120 ",
+                "driver=13.2 phase=PreWeight stage=\"after context\"\n",
+            ),
+        )
+        .unwrap();
+        let measured_report = plan(snapshot.path(), &make_opts(Some(&tp2_sample)).unwrap()).unwrap();
+        let measured_pool = measured_report.memory_layout.as_ref().unwrap().pool_tokens;
+        assert!(
+            measured_pool < planned_pool,
+            "tighter sampled card memory must reduce Ergo pool: measured={measured_pool}, planned={planned_pool}"
+        );
+        let measured_cm = measured_report.card_memory.as_ref().unwrap();
+        assert_eq!(measured_cm.source, CardMemorySourceKind::Measured);
+        assert_eq!(measured_cm.gpus.len(), 2);
+        assert_eq!(measured_cm.gpus[0].occupied_bytes, 8 << 30);
+        assert_eq!(measured_cm.gpus[1].occupied_bytes, 10 << 30);
+
+        let measured_deploy = DeploymentSpec::from_report(&measured_report, &deploy_opts).unwrap();
+        assert_eq!(
+            measured_deploy.card_memory.as_ref().map(|c| c.source),
+            Some(CardMemorySourceKind::Measured)
+        );
+        assert_eq!(measured_deploy.card_memory.as_ref().unwrap().gpus.len(), 2);
+
+        // 3. Family mismatch fails closed on Ergo too.
+        let wrong_family = sample_dir.path().join("glm54-tp2.json");
+        std::fs::write(
+            &wrong_family,
+            serde_json::json!({
+                "phase": "PreWeight",
+                "family": "glm54",
+                "gpus": [
+                    {"device": 0, "total_bytes": 101_973_491_712u64, "free_bytes": 100_000_000_000u64, "context_bytes": 1_973_491_712u64, "module_bytes": 94_371_840u64, "sms": 188, "arch": "sm_120"},
+                    {"device": 1, "total_bytes": 101_973_491_712u64, "free_bytes": 100_000_000_000u64, "context_bytes": 1_973_491_712u64, "module_bytes": 94_371_840u64, "sms": 188, "arch": "sm_120"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = plan(snapshot.path(), &make_opts(Some(&wrong_family)).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("glm54") && err.contains("ergo"), "{err}");
+
+        // 4. Card-count mismatch (1-GPU sample for 2-RTX Ergo) fails closed before planning.
+        let one_gpu = sample_dir.path().join("one-gpu.log");
+        std::fs::write(
+            &one_gpu,
+            "runtime inventory device=0 total_bytes=101973491712 free_bytes=101292703744 context_bytes=680787968 module_bytes=94371840 sms=188 arch=sm_120 driver=13.2 phase=PreWeight\n",
+        )
+        .unwrap();
+        let err = make_opts(Some(&one_gpu)).unwrap_err().to_string();
+        assert!(err.contains("has 1 GPU(s)") && err.contains("2 RTX"), "{err}");
+
+        // Sanity: parsed samples preserve per-GPU device order.
+        let parsed = CardMemorySamples::from_path(&tp2_sample).unwrap();
+        assert_eq!(parsed.gpus.len(), 2);
+        assert_eq!((parsed.gpus[0].device, parsed.gpus[1].device), (Some(0), Some(1)));
     }
 }

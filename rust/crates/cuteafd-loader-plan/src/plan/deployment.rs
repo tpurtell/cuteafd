@@ -140,6 +140,8 @@ pub struct DeploymentSpec<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_experts: Option<&'a cuteafd_loader_placement::placement::DraftExpertPlacement>,
     pub memory_layout: &'a cuteafd_core::memory_layout::MemoryLayout,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_memory: Option<&'a super::card_memory::CardMemoryReport>,
     pub encoder: Option<&'a EncoderPlacement>,
     pub audio_encoder: Option<&'a EncoderPlacement>,
     pub encoder_plan_hash: &'a str,
@@ -404,6 +406,7 @@ impl<'a> DeploymentSpec<'a> {
             launch: report.launch.as_ref(), exlr8: native.map(|n| &n.selection),
             spark_requirements: native.map(|n| &n.sparks),
             estimated_placement: report.solver_placement.as_ref(), draft_experts, memory_layout,
+            card_memory: report.card_memory.as_ref(),
             encoder: report.encoder.as_ref(), audio_encoder: report.audio_encoder.as_ref(),
             encoder_plan_hash: &report.encoder_plan_hash,
             sidecar_plan_hash: report
@@ -517,6 +520,7 @@ mod tests {
                 notes: Vec::new(),
             }),
             memory_policy_lines: Vec::new(),
+            card_memory: None,
             solver_placement: None,
             solved_spark_expert_layers: None,
             tp2_dflash: None,

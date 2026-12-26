@@ -95,8 +95,22 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
                 "Supply the bundled dspark/config.json and native safetensors headers.");return empty(notes); }
         }
     } else { None };
+    let measured = match opts.measured_cards("minimax_m3") {
+        Ok(measured) => measured,
+        Err(error) => {
+            report.refuse_placement(error.to_string(), "Pass a valid PreWeight MiniMax M3 card memory sample matching --rtx.");
+            return empty(notes);
+        }
+    };
+    let coordinator = match &measured {
+        Some(resolved) => Coordinator::Measured {
+            samples: resolved.iter().map(|c| (c.physical_bytes, c.limit_bytes, c.free_bytes)).collect(),
+            loaded_code: resolved.iter().map(|c| c.pending_or_zero()).collect(),
+        },
+        None => Coordinator::Planned { cards: cards.clone() },
+    };
     let request = FactsRequest { kv_layout: opts.minimax_kv, target_pool_tokens: opts.target_pool_tokens, vision: report.vision, vision_replicas: opts.vision_replicas, media_cache_bytes: opts.media_cache_bytes, spark_rank_bytes: Vec::new(), checkpoint: input.checkpoint(), cfg, catalog, manifest_path: &manifest_path,
-        manifest: manifest.clone(), attention: Some(attention), split_wire: opts.minimax_split_wire, physical_devices: &physical_devices, coordinator: Coordinator::Planned { cards: cards.clone() }, spark_ranks: ranks,
+        manifest: manifest.clone(), attention: Some(attention), split_wire: opts.minimax_split_wire, physical_devices: &physical_devices, coordinator, spark_ranks: ranks,
         spark_bytes, prefill: shape, decode_rows: opts.decode_rows, context_tokens: opts.context_tokens, pool_tokens: opts.pool_tokens, sequences,
         host, host_cache_bytes: opts.host_cache_bytes, prefix_entries: opts.prefix_entries("minimax_m3"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes, drafter,
@@ -106,6 +120,16 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         Ok(inputs) => inputs,
         Err(refused) => { report.refuse_placement(refused.what, refused.how); return empty(notes); }
     };
+    match &measured {
+        Some(resolved) => opts.record_measured_card_memory(report, resolved, &inputs.code),
+        None => opts.record_planned_card_memory(
+            report,
+            (0..gpus).map(|gpu| {
+                let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", cards[gpu].physical_bytes);
+                (arch.context_bytes, inputs.code[gpu])
+            }),
+        ),
+    }
     opts.apply_spark_capacities(&mut inputs.budgets);
     if let LocalPackage::Missing(reason) = &inputs.local {
         notes.push(format!("MiniMax RTX onboarding unavailable: {reason}"));

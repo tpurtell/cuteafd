@@ -402,30 +402,45 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             notes.push("native EXLR8 body/head; shared format-owned residency and scratch".into());
         }
         let local_tp2_exl3 = ranks == 2 && spark_ranks == 0 && catalog.is_some_and(|c| c.exl3().is_some());
+        let measured = options.measured_cards("glm5_flash")?;
         let mut baselines = Vec::new();
         let mut pending_code = Vec::new();
+        let mut planned_cards = Vec::new();
         for rank in 0..ranks {
-            let total = options.rtx_bytes[rank];
+            let total = measured.as_ref().map_or(options.rtx_bytes[rank], |cards| cards[rank].physical_bytes);
             let package = if exlr8.is_some() { "glmf:exlr8" } else if local_tp2_exl3 { "exl3-tp2-local" } else if fitq.is_some() { "*" } else if catalog.is_some_and(|c| c.exl3().is_some()) { "exl3" } else { "fp8" };
-            let runtime = if let (Some(charge), Some(manifest)) = (&native_charge, manifest) {
+            let arch = measured.as_ref().map_or_else(
+                || placement::ArchContext::coordinator(total, None),
+                |cards| *cards[rank].arch_context(),
+            );
+            let allowance = if let (Some(charge), Some(manifest)) = (&native_charge, manifest) {
                 let mut set = placement::ProgramSet::from_manifest(manifest, &["glmf", "glmf2", "exlr8_glmf"]);
                 set.names.extend(charge.programs.iter().cloned()); set.names.sort(); set.names.dedup();
-                let arch = placement::ArchContext::coordinator(total, None);
-                let allowance = placement::inventory::loaded_code_allowance("glmf", package,
-                    ranks == 2, rank as u8, &arch, Some(&set));
-                Item::new(Category::Runtime, "context+modules", "", arch.context_bytes + allowance.bytes, allowance.basis)
+                placement::inventory::loaded_code_allowance("glmf", package, ranks == 2, rank as u8, &arch, Some(&set))
             } else if let (Some(charge), Some(manifest)) = (&core_charge, manifest) {
                 let mut set = placement::ProgramSet::from_manifest(manifest, &["glmf", "glmf2"]);
                 set.names.extend(charge.programs.iter().cloned()); set.names.sort(); set.names.dedup();
-                let arch = placement::ArchContext::coordinator(total, None);
-                let allowance = placement::inventory::loaded_code_allowance("glmf-k6", package,
-                    ranks == 2, rank as u8, &arch, Some(&set));
-                Item::new(Category::Runtime, "context+modules", "", arch.context_bytes + allowance.bytes, allowance.basis)
-            } else { runtime_item(manifest, &program_families("glmf", ranks == 2), package, ranks == 2, rank, total) };
-            let context = placement::ArchContext::coordinator(total, None).context_bytes;
-            pending_code.push(runtime.bytes.saturating_sub(context));
-            notes.push(format!("RTX{rank} selected-program code residency estimated (#1463); BLAS and mapped backings charged separately"));
-            baselines.push((total, Baseline::Planned { context_bytes: context, loaded_bytes: 0 }));
+                placement::inventory::loaded_code_allowance("glmf-k6", package, ranks == 2, rank as u8, &arch, Some(&set))
+            } else {
+                cuteafd_loader_plan::plan::layout::runtime_code_allowance(
+                    manifest, &program_families("glmf", ranks == 2), package, ranks == 2, rank, &arch, |_| true,
+                )
+            };
+            if let Some(cards) = &measured {
+                let sample = &cards[rank];
+                let pending = sample.resolve_pending_code(allowance, arch.context_bytes);
+                pending_code.push(pending);
+                baselines.push((sample.limit_bytes, Baseline::Measured { free_bytes: sample.effective_free_bytes() }));
+            } else {
+                pending_code.push(allowance.bytes);
+                planned_cards.push((arch.context_bytes, allowance.bytes));
+                notes.push(format!("RTX{rank} selected-program code residency estimated (#1463); BLAS and mapped backings charged separately"));
+                baselines.push((total, Baseline::Planned { context_bytes: arch.context_bytes, loaded_bytes: 0 }));
+            }
+        }
+        match &measured {
+            Some(cards) => options.record_measured_card_memory(report, cards, &pending_code),
+            None => options.record_planned_card_memory(report, planned_cards),
         }
         let speculation = draft > 0 || !draft_tp2.is_empty();
         let mut inputs = glmf::GlmfInputs { decode_graphs: options.decode_graphs, target_pool_tokens: options.target_pool_tokens,

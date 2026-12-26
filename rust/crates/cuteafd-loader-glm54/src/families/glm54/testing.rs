@@ -410,7 +410,12 @@ pub struct PlannerInputs { pub programs: PathBuf, pub drafter: PathBuf }
 
 /// All that a plan reads: into `dir` a package whose experts are all in `code`, and below it the programs and the drafter.
 pub fn write_planner_inputs(dir: &Path, code: fn(usize) -> &'static str) -> PlannerInputs {
-    write_experts(dir, code);
+    write_planner_inputs_with_keep(dir, |_| false, code)
+}
+
+/// [`write_planner_inputs`] keeping selected core matrices in BF16.
+pub fn write_planner_inputs_with_keep(dir: &Path, keep: impl Fn(&str) -> bool, code: fn(usize) -> &'static str) -> PlannerInputs {
+    write_package_with(&GlmLoopConfig::from_hf(&config()).unwrap(), dir, keep, code, &[], false, |_| {});
     let [programs, drafter] = ["programs", "drafter"].map(|name| dir.join(name));
     for folder in [&programs, &drafter] { std::fs::create_dir(folder).unwrap(); }
     write_drafter(&drafter);

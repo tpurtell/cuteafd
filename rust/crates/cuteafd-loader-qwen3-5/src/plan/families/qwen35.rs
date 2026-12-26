@@ -247,10 +247,14 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &cuteafd_l
     let target_arena = crate::families::qwen3_5::weight_layout::target_arena(input.checkpoint(), cfg, norm,
         crate::families::qwen3_5::weight_layout::DenseFormat::detect(input.checkpoint())?)?;
     let capacity = options.rtx_bytes[0];
+    let measured = options.measured_cards("qwen3_5")?;
     // Physical card class fixes the CUDA context/module image and SM count;
     // `--gpu-memory-cap` only lowers the logical ceiling.
-    let physical = ArchContext::for_device("sm_120", capacity);
-    let sms = options.physical_sms.unwrap_or(physical.sms);
+    let physical = measured.as_ref().map_or_else(
+        || ArchContext::for_device("sm_120", capacity),
+        |cards| cards[0].arch_context(),
+    );
+    let sms = options.coordinator_sms(0);
     let drafter = if let Some(mtp) = mtp_admission {
         Some(mtp)
     } else {
@@ -275,14 +279,52 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &cuteafd_l
     let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(options.resolved_concurrency("qwen3_5"),
         options.prefix_entries("qwen3_5"), mark as u64, options.mimo_prefix_mark_bytes, quota > 0));
     let buffers = qwen3_5::NativeBuffers::new_for_kv(cfg, scratch as usize, slots, usize::try_from(marks)?, options.dense_qwen_kv)?;
-    let mut budgets = qwen3_5::forecast_budgets(physical, capacity, set.module_bytes(), host)?;
-    if ranks == 2 {
-        let mut peer = qwen3_5::forecast_budgets(ArchContext::for_device("sm_120", options.rtx_bytes[1]),
-            options.rtx_bytes[1], peer_set.module_bytes(), host)?.remove(0);
-        peer.id = "rtx1".into();
-        peer.locations = vec![Location::coordinator(1)];
-        budgets.insert(1, peer);
-    }
+    let mut pending_codes = Vec::with_capacity(ranks);
+    let mut budgets = if let Some(cards) = &measured {
+        let p0 = cards[0].pending_or_zero();
+        pending_codes.push(p0);
+        let mut budgets = qwen3_5::sampled_budgets(
+            cards[0].free_bytes.saturating_sub(p0),
+            cards[0].physical_bytes,
+            Some(cards[0].limit_bytes),
+            host,
+        )?;
+        if let cuteafd_loader_placement::placement::planner::Baseline::Sampled { source, .. } = &mut budgets[0].baseline {
+            *source = format!("earlier start ({})", cards[0].origin);
+        }
+        if ranks == 2 {
+            let p1 = cards[1].pending_or_zero();
+            pending_codes.push(p1);
+            let mut peer = qwen3_5::sampled_budgets(
+                cards[1].free_bytes.saturating_sub(p1),
+                cards[1].physical_bytes,
+                Some(cards[1].limit_bytes),
+                host,
+            )?.remove(0);
+            peer.id = "rtx1".into();
+            peer.locations = vec![Location::coordinator(1)];
+            if let cuteafd_loader_placement::placement::planner::Baseline::Sampled { source, .. } = &mut peer.baseline {
+                *source = format!("earlier start ({})", cards[1].origin);
+            }
+            budgets.insert(1, peer);
+        }
+        options.record_measured_card_memory(report, cards, &pending_codes);
+        budgets
+    } else {
+        let mut budgets = qwen3_5::forecast_budgets(physical, capacity, set.module_bytes(), host)?;
+        let mut planned = vec![(physical.context_bytes, set.module_bytes())];
+        if ranks == 2 {
+            let peer_arch = ArchContext::for_device("sm_120", options.rtx_bytes[1]);
+            let mut peer = qwen3_5::forecast_budgets(peer_arch,
+                options.rtx_bytes[1], peer_set.module_bytes(), host)?.remove(0);
+            peer.id = "rtx1".into();
+            peer.locations = vec![Location::coordinator(1)];
+            budgets.insert(1, peer);
+            planned.push((peer_arch.context_bytes, peer_set.module_bytes()));
+        }
+        options.record_planned_card_memory(report, planned);
+        budgets
+    };
     let operation = Operation::Serving;
     let onboard = match options.onboard.unwrap_or_default().resolve(0) {
         Onboard::Auto => Pin::Auto,
@@ -355,10 +397,12 @@ fn native_layout(cfg: &crate::families::qwen3_5::Qwen35Config, input: &cuteafd_l
         notes.push(format!("native whole-layer ranges: {}; shared residual boundary/return hops; memory capacity, not parallel attention compute; rank-local lazy graphs (family × ranks envelope reserve)",
             plan.decisions.attention.iter().enumerate().map(|(layer, mode)| format!("{layer}:{mode:?}")).collect::<Vec<_>>().join(",")));
     }
-    let mut devices = (0..ranks).map(|rank| Ok(DeviceLayout { kind: DeviceKind::Rtx, index: rank as u32,
-        capacity_bytes: options.rtx_bytes[rank].saturating_sub(cuteafd_loader_placement::placement::reserve::gpu("qwen3_5")),
-        worker_budget_bytes: 0, items: plan.items(Location::coordinator(rank as u8))?, kv_tokens: pool_tokens }))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut devices = (0..ranks).map(|rank| {
+        let limit = measured.as_ref().map_or(options.rtx_bytes[rank], |cards| cards[rank].limit_bytes);
+        Ok(DeviceLayout { kind: DeviceKind::Rtx, index: rank as u32,
+            capacity_bytes: limit.saturating_sub(cuteafd_loader_placement::placement::reserve::gpu("qwen3_5")),
+            worker_budget_bytes: 0, items: plan.items(Location::coordinator(rank as u8))?, kv_tokens: pool_tokens })
+    }).collect::<anyhow::Result<Vec<_>>>()?;
     if spark_vision {
         let mut sparks = Vec::new();
         for rank in 0..report.spark_ranks {

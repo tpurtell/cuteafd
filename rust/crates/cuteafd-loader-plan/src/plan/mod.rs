@@ -1,6 +1,7 @@
 //! `cuteafd plan`: what a checkpoint is, where each part would live, and what
 //! this build can or cannot run - with hints a code agent can act on.
 pub mod attention_precision;
+pub mod card_memory;
 pub mod decode_lanes;
 pub mod decode_rows;
 pub mod deployment;
@@ -546,6 +547,10 @@ pub struct PlanReport {
     /// the cap, weights, workspaces, named reserve components and KV target/min/max.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub memory_policy_lines: Vec<String>,
+    /// Coordinator pre-weight card memory source used by this plan (`planned` tables
+    /// versus `measured` from an earlier start's `--card-memory-sample`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_memory: Option<card_memory::CardMemoryReport>,
     /// Offline solver result; runtime admission still samples live resources.
     #[serde(skip)]
     pub solver_placement: Option<cuteafd_loader_placement::placement::Placement>,
@@ -1414,6 +1419,7 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
         speculator: None,
         memory_layout: None,
         memory_policy_lines: Vec::new(),
+        card_memory: None,
         solver_placement: None,
         solved_spark_expert_layers: None,
         tp2_dflash: None,
@@ -1732,8 +1738,36 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             report.placement_supported = true;
             report.fits = true;
         } else {
+            if let Some(layout) = &resolved.layout {
+                if layout.card_memory_samples.is_some() {
+                    layout
+                        .measured_cards(family.id())
+                        .map_err(|error| PlanError::InvalidOption {
+                            option: "--card-memory-sample",
+                            reason: error.to_string(),
+                        })?;
+                }
+            }
             if let Some(executable) = family.fitq2_executable_plan(&ctx)? {
                 fitq2::apply_executable(&mut report, executable)?;
+            }
+            if resolved
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.card_memory_samples.is_some())
+                && report.memory_layout.is_some()
+                && !matches!(
+                    report.card_memory.as_ref().map(|c| c.source),
+                    Some(card_memory::CardMemorySourceKind::Measured)
+                )
+            {
+                return Err(PlanError::InvalidOption {
+                    option: "--card-memory-sample",
+                    reason: format!(
+                        "family '{}' FITQ 2.0 planner did not apply the supplied card memory sample; refusing silent fallback to planned tables",
+                        family.id()
+                    ),
+                });
             }
             if let Some(spec) = report.spec.clone() {
                 finalize_media_report(&mut report, checkpoint, family, &spec)?;
@@ -1940,7 +1974,36 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             layout_options.hy4_dfly2 = ownership == spec::DraftOwnership::BundledDfly2;
         }
         layout_options.weight_budget_bytes = options.coordinator_budget_bytes;
+        if let Err(error) = layout_options.measured_cards(family.id()) {
+            return Err(PlanError::InvalidOption {
+                option: "--card-memory-sample",
+                reason: error.to_string(),
+            });
+        }
         let mut memory = family_layout(model, input, &mut report, &mut layout_options, options.placement)?;
+        if layout_options.card_memory_samples.is_some()
+            && report
+                .card_memory
+                .as_ref()
+                .is_none_or(|card| card.source != card_memory::CardMemorySourceKind::Measured)
+            && report.placement_supported
+            && !memory.devices.is_empty()
+        {
+            report.refuse_placement(
+                format!(
+                    "family '{}' did not consume --card-memory-sample; refusing silent fallback to planned tables",
+                    family.id()
+                ),
+                "Wire LayoutOptions::measured_cards into this family's placement planner.",
+            );
+            memory.devices.clear();
+            memory.pool_tokens = 0;
+        }
+        if let Some(card_memory) = &report.card_memory {
+            if !memory.notes.iter().any(|note| note.starts_with("card memory:")) {
+                memory.notes.push(format!("card memory: {}", card_memory.summary_line()));
+            }
+        }
         report.prefill_unit_rows = layout_options.prefill_unit_rows;
         report.prefill_waves = Some(layout_options.prefill_waves);
         if let Some(placement) = &report.solver_placement {
@@ -2506,6 +2569,9 @@ pub fn render(report: &PlanReport) -> String {
         let maximum = report.max_pool_tokens_no_onboard
             .map(|maximum| format!("; max_pool_tokens_no_onboard {maximum}")).unwrap_or_default();
         let _ = writeln!(out, "pool       {pool} tokens admitted with {layers} RTX expert layers{maximum}");
+    }
+    if let Some(card_memory) = &report.card_memory {
+        let _ = writeln!(out, "card mem   {}", card_memory.summary_line());
     }
     for line in &report.memory_policy_lines { let _ = writeln!(out, "memory     {line}"); }
     if let Some(warning) = &report.spark_count_warning { let _ = writeln!(out, "warning: {warning}"); }

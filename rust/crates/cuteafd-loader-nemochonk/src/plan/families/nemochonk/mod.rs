@@ -1399,6 +1399,7 @@ impl Family for NemoChonk {
                 decode: effective_decode,
                 why_exact: None,
             }),
+            card_memory: Some(outcome.card_memory),
         };
 
         if hints.is_empty() {

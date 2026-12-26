@@ -2200,6 +2200,20 @@ release_resolve_coordinator_gpus() {
   release_validate_resolved_coordinator_gpus
 }
 
+# release_format_card_memory_summary PLAN_JSON: render one-line coordinator card
+# memory provenance (`planned` tables vs `measured` from earlier start).
+release_format_card_memory_summary() {
+  jq -r '
+    (.card_memory // .report.card_memory // empty) |
+    "\(.source) (\(.detail)): " + (
+      .gpus | map(
+        "rtx\(.rank) physical=\(.physical_bytes)B used=\(.occupied_bytes)B free=\(.free_bytes)B" +
+        (if (.pending_code_bytes // 0) > 0 then " pending_code=\(.pending_code_bytes)B" else "" end)
+      ) | join("; ")
+    )
+  ' <<<"$1" 2>/dev/null || true
+}
+
 # release_admit_coordinator_gpus UUID_CSV DEPLOYMENT_JSON [--reclaim-pid PID]...:
 # each selected GPU holds its logical device's planned fixed owners (the KV pool
 # sizes itself), crediting memory the container being replaced holds. Fails
@@ -2208,7 +2222,9 @@ release_admit_coordinator_gpus() {
   local uuids="$1" deployment="$2"
   shift 2
   local -a extra=()
-  ((${dry_run_total_capacity:-0} == 0)) || extra=(--total-capacity)
+  if ((${dry_run_total_capacity:-0} != 0)) || [[ -n "${dry_run_card_memory_sample:-}" ]]; then
+    extra=(--total-capacity)
+  fi
   python3 "$(dirname "${BASH_SOURCE[0]}")/coordinator-gpus.py" admit --uuids "$uuids" --deployment /dev/stdin ${extra[@]+"${extra[@]}"} "$@" \
     <<<"$deployment" || exit 2
 }

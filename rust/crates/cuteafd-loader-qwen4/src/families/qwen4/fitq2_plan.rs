@@ -2319,6 +2319,7 @@ fn qwen4_fitq2_deployment(
         speculator,
         encoder: None,
         exl3_decode: None,
+        card_memory: None,
     }
 }
 
@@ -2733,6 +2734,60 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         layout.host_memory,
         HostMemorySample::Raw,
     )?);
+    let measured_cards = match resolved_layout.measured_cards("qwen4_moe") {
+        Ok(measured) => measured,
+        Err(error) => {
+            return refusal_plan(
+                error.to_string(),
+                "Pass a valid PreWeight Qwen4 MoE card memory sample matching --rtx.".into(),
+            );
+        }
+    };
+    let live_rtx_samples = measured_cards.as_ref().map(|cards| {
+        cards
+            .iter()
+            .enumerate()
+            .map(|(rank, sample)| {
+                resolved_layout.rtx_bytes[rank] = sample.physical_bytes;
+                Fitq2LiveRtxSample::with_startup_measurements(
+                    sample.free_bytes,
+                    sample.physical_bytes,
+                    0,
+                    sample.module_bytes,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let card_memory = match &measured_cards {
+        Some(cards) => {
+            let pending = cards
+                .iter()
+                .enumerate()
+                .map(|(rank, sample)| {
+                    let arch = sample.arch_context();
+                    let code_allowance =
+                        loaded_code_allowance("qwen4moe", "fp8", rtx == 2, rank as u8, arch, None);
+                    if let Some(explicit) = sample.pending_code_bytes {
+                        explicit
+                    } else {
+                        let module_only = sample.module_bytes.min(sample.occupied_bytes);
+                        code_allowance.pending(
+                            arch.context_bytes.saturating_add(module_only),
+                            arch.context_bytes,
+                        )
+                    }
+                })
+                .collect::<Vec<_>>();
+            resolved_layout
+                .build_measured_card_memory(cards, &pending)
+                .expect("measured cards imply card_memory_samples")
+        }
+        None => resolved_layout.build_planned_card_memory(
+            resolved_layout.rtx_bytes.iter().enumerate().map(|(rank, &physical)| {
+                fitq2_rtx_modeled_startup_bytes(physical, rtx, rank)
+            }),
+        ),
+    };
 
     let draft_admission = if let Some((plan, workspace)) = &mtp {
         let programs = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
@@ -2754,7 +2809,10 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         &resolved_layout,
         &manifest_path,
         ctx.options.spark_budget_bytes,
-        Fitq2LiveSamples::default(),
+        Fitq2LiveSamples {
+            rtx: live_rtx_samples.as_deref(),
+            spark: None,
+        },
         draft_admission,
     )?;
 
@@ -2795,6 +2853,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         hints,
         deployment: ExecutableDeployment {
             exl3_decode: Some(fitq_decode::Decision { decode: topology.decode, why_exact }),
+            card_memory: Some(card_memory),
             ..qwen4_fitq2_deployment(
                 &catalog,
                 ctx.input.checkpoint(),
@@ -3373,7 +3432,10 @@ pub fn solve_fitq2_memory_layout_with_draft(
 
     for rank in 0..rtx {
         let physical = layout.rtx_bytes[rank];
-        let effective_cap = policy.gpu_cap_bytes(physical);
+        let mut effective_cap = policy.gpu_cap_bytes(physical);
+        if let Some(card_sample) = layout.resolved_card_sample(rank) {
+            effective_cap = effective_cap.min(card_sample.limit_bytes);
+        }
         let arch = ArchContext::coordinator(physical, None);
         let code_allowance =
             loaded_code_allowance("qwen4moe", "fp8", rtx == 2, rank as u8, &arch, None);
@@ -3422,10 +3484,15 @@ pub fn solve_fitq2_memory_layout_with_draft(
                 .loaded_module_bytes
                 .saturating_sub(sample.tracked_bytes)
                 .min(occupied);
-            let pending_code = code_allowance.pending(
-                arch.context_bytes.saturating_add(module_only),
-                arch.context_bytes,
-            );
+            let pending_code = layout
+                .card_memory_sample(rank)
+                .and_then(|card| card.pending_code_bytes)
+                .unwrap_or_else(|| {
+                    code_allowance.pending(
+                        arch.context_bytes.saturating_add(module_only),
+                        arch.context_bytes,
+                    )
+                });
             items.push(MemoryItem::new(
                 Category::Runtime,
                 // Reconciliation moves pre-primary static sidecars out of this

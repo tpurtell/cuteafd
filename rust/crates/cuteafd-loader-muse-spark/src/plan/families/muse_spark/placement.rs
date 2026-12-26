@@ -121,7 +121,14 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
             return memory;
         }
     };
-    let fixed = match planned_code(input, opts, &cards, &projections) {
+    let measured = match opts.measured_cards("muse_spark") {
+        Ok(measured) => measured,
+        Err(error) => {
+            report.refuse_placement(error.to_string(), "Pass a valid PreWeight Muse Spark card memory sample matching --rtx.");
+            return memory;
+        }
+    };
+    let (fixed, code_bytes) = match planned_code(input, opts, &cards, &projections, measured.as_deref()) {
         Ok(fixed) => fixed,
         Err(error) => {
             report.refuse_placement(format!("Muse Spark program manifest refused: {error:#}"), "Supply the image's PROGRAMS.json.");
@@ -147,9 +154,23 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     };
     // The measured edge differs only in these baselines; everything else the
     // contract charges is the same fact list.
-    let mut budgets = cards.iter().enumerate().map(|(gpu, card)| shared::planned_budget(gpu as u8,
-        card.physical_bytes, card.logical_bytes, cuteafd_loader_placement::placement::reserve::gpu("muse_spark"),
-        ArchContext::for_device("sm_120", card.physical_bytes).context_bytes)).collect::<Vec<_>>();
+    let mut budgets = match &measured {
+        Some(resolved) => {
+            opts.record_measured_card_memory(report, resolved, &code_bytes);
+            resolved.iter().enumerate().map(|(gpu, sample)| shared::measured_budget(
+                gpu as u8, sample.physical_bytes, sample.limit_bytes,
+                cuteafd_loader_placement::placement::reserve::gpu("muse_spark"), sample.free_bytes,
+            )).collect::<Vec<_>>()
+        }
+        None => {
+            opts.record_planned_card_memory(report, cards.iter().enumerate().map(|(gpu, card)| {
+                (ArchContext::for_device("sm_120", card.physical_bytes).context_bytes, code_bytes.get(gpu).copied().unwrap_or(0))
+            }));
+            cards.iter().enumerate().map(|(gpu, card)| shared::planned_budget(gpu as u8,
+                card.physical_bytes, card.logical_bytes, cuteafd_loader_placement::placement::reserve::gpu("muse_spark"),
+                ArchContext::for_device("sm_120", card.physical_bytes).context_bytes)).collect::<Vec<_>>()
+        }
+    };
     budgets.extend((0..ranks).map(|rank| shared::spark_budget(rank as u8, opts.spark_capacity(rank))));
     let card_bytes = cards.iter().map(|card| card.logical_bytes).collect::<Vec<_>>();
     let cache = match crate::families::muse_spark::cache::MuseCacheLayout::with_formats(cfg,
@@ -325,22 +346,46 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
 /// offline, nothing yet resident), once the image's program manifest is known.
 fn planned_code(input: &cuteafd_loader_plan::plan::PlanInput, opts: &cuteafd_loader_plan::plan::layout::LayoutOptions,
     cards: &[cuteafd_loader_placement::placement::CoordinatorCard],
-    projections: &[crate::families::muse_spark::weight_layout::RankProjections]) -> anyhow::Result<Vec<Demand>> {
+    projections: &[crate::families::muse_spark::weight_layout::RankProjections],
+    measured: Option<&[cuteafd_loader_plan::plan::card_memory::ResolvedCardSample]>) -> anyhow::Result<(Vec<Demand>, Vec<u64>)> {
     let gpus = cards.len();
     let path = opts.workspace_manifest.as_deref().or_else(|| {
         let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
         path.is_file().then_some(path) });
-    let Some(path) = path else { return Ok(Vec::new()) };
+    let Some(path) = path else {
+        let code_bytes: Vec<u64> = measured.map_or_else(
+            || vec![0; gpus],
+            |samples| samples.iter().map(|s| s.pending_or_zero()).collect(),
+        );
+        let demands = code_bytes.iter().enumerate()
+            .filter(|&(_, &bytes)| bytes > 0)
+            .map(|(rank, &bytes)| crate::placement::families::muse_spark::code_demand(rank, bytes))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        return Ok((demands, code_bytes));
+    };
     let manifest = input.manifest(path)?;
     let programs = shared::program_set_with_formats(&manifest, gpus, opts.muse_kv.full, opts.muse_kv.sliding);
-    (0..gpus).map(|rank| {
+    let mut demands = Vec::with_capacity(gpus);
+    let mut code_bytes = Vec::with_capacity(gpus);
+    for rank in 0..gpus {
         let mut programs = programs.clone();
         projections[rank].include_native_programs(&mut programs);
-        let arch = ArchContext::for_device("sm_120", cards[rank].physical_bytes);
-        let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("muse", "exl3", gpus == 2, rank as u8,
-            arch, Some(&programs));
-        crate::placement::families::muse_spark::code_demand(rank, code.bytes)
-    }).collect()
+        let bytes = if let Some(samples) = measured {
+            let sample = &samples[rank];
+            let arch = sample.arch_context();
+            let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("muse", "exl3", gpus == 2, rank as u8,
+                arch, Some(&programs));
+            sample.resolve_pending_code(code, arch.context_bytes)
+        } else {
+            let arch = ArchContext::for_device("sm_120", cards[rank].physical_bytes);
+            let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("muse", "exl3", gpus == 2, rank as u8,
+                arch, Some(&programs));
+            code.bytes
+        };
+        code_bytes.push(bytes);
+        demands.push(crate::placement::families::muse_spark::code_demand(rank, bytes)?);
+    }
+    Ok((demands, code_bytes))
 }
 
 /// The rank's Spark I/O at the shared Muse endpoint (`spark_endpoint`): its

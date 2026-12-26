@@ -32,16 +32,52 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         Err(error) => return cuteafd_loader_plan::plan::layout::unsupported_prefill(report, error),
     };
     report.prefill_reserve_rows = Some(prefill.span_rows);
-    let request = match fit::eager_request_from_layout(&model.cfg, input.checkpoint().core_view(), opts, ranks, report.decode_rows, prefill, formats, report.attention_placement) {
+    let measured = match opts.measured_cards("ernie55_flash") {
+        Ok(measured) => measured,
+        Err(error) => return refused(report, error.to_string(),
+            "Pass a valid PreWeight ERNIE 5.5 Flash card memory sample matching --rtx."),
+    };
+    let mut request = match fit::eager_request_from_layout(&model.cfg, input.checkpoint().core_view(), opts, ranks, report.decode_rows, prefill, formats, report.attention_placement) {
         Ok(request) => request,
         Err(error) => return refused(report, format!("ERNIE eager serving admission: {error}"),
             "Use exact prefix. Retained host needs a quota that holds one exact conversation."),
     };
+    let mut pending_codes = Vec::with_capacity(opts.rtx_bytes.len());
+    if let Some(cards) = &measured {
+        let preweights = cards.iter().map(|sample| {
+            let pending = sample.pending_or_zero();
+            pending_codes.push(pending);
+            let effective_free = sample.free_bytes.saturating_sub(pending);
+            let effective_occupied = sample.physical_bytes.saturating_sub(effective_free);
+            fit::Preweight {
+                total: sample.physical_bytes,
+                free: effective_free,
+                modules: sample.module_bytes.min(effective_occupied),
+            }
+        }).collect();
+        request = match request.record_preweight(preweights) {
+            Ok(request) => request,
+            Err(error) => return refused(report, format!("ERNIE card memory sample refused: {error}"),
+                "Verify the PreWeight sample matches the configured GPU memory ceiling."),
+        };
+        opts.record_measured_card_memory(report, cards, &pending_codes);
+    }
     let mut solved = match fit::solve(&model.cfg, input, &model.experts, &request, opts.workspace_manifest.as_deref()) {
         Ok(solved) => solved,
         Err(error) => return refused(report, format!("ERNIE 5.5 Flash placement refused: {error}"),
             "Supported serving layouts are 2 RTX with 0–8 Sparks or 1 RTX with 1–8 Sparks. A compact core view frees GPU memory."),
     };
+    if measured.is_none() {
+        let planned = solved.devices.iter()
+            .filter(|d| d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx)
+            .map(|d| {
+                let context = d.items.iter().filter(|i| i.group == "CUDA context").map(|i| i.bytes).sum();
+                let modules = d.items.iter().filter(|i| i.group == "selected program modules").map(|i| i.bytes).sum();
+                (context, modules)
+            })
+            .collect::<Vec<_>>();
+        opts.record_planned_card_memory(report, planned);
+    }
     // Retain the useful CPU projection; explicitly refuse deployment on
     // any topology without an executor, even if its projected bytes fit.
     if !fit::serving_topology(opts.rtx_bytes.len(), ranks) {

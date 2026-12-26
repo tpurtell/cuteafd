@@ -255,7 +255,18 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         fixed.push(globals[usize::from(gpu)].demand().expect("validated global extent"));
         fixed.push(Demand::new(gpu, Category::Kv, format!("KDA FP32 state + BF16 conv, {slots} slots, {} heads", cfg.kda_heads / gpus), state, Basis::Formula));
     }
-    let mut baseline = vec![Baseline::Planned { context_bytes: 0, loaded_bytes: 0 }; gpus];
+    let measured = match opts.measured_cards("kimi_k3") {
+        Ok(measured) => measured,
+        Err(error) => {
+            report.refuse_placement(error.to_string(), "Pass a valid PreWeight Kimi K3 card memory sample matching --rtx.");
+            return memory;
+        }
+    };
+    let mut baseline = match &measured {
+        Some(cards) => cards.iter().map(|c| Baseline::Measured { free_bytes: c.free_bytes }).collect(),
+        None => vec![Baseline::Planned { context_bytes: 0, loaded_bytes: 0 }; gpus],
+    };
+    let mut card_code_bytes = vec![0u64; gpus];
     let mut tp2_workspace = [0; 2];
     let mut pmul_rtx = None;
     let mut shaped = Vec::new();
@@ -301,11 +312,22 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
                 &native.programs,
             )?;
             for rank in 0..gpus {
-                let arch = ArchContext::for_device("sm_120", opts.rtx_bytes[rank]);
-                let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("kimik3", "exl3", gpus == 2,
-                    rank as u8, arch, Some(&programs));
-                baseline[rank] = Baseline::Planned { context_bytes: arch.context_bytes, loaded_bytes: 0 };
-                demands.push(allocation::code_demand(rank, code.bytes, gpus)?);
+                if let Some(cards) = &measured {
+                    let sample = &cards[rank];
+                    let arch = sample.arch_context();
+                    let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("kimik3", "exl3", gpus == 2,
+                        rank as u8, arch, Some(&programs));
+                    let pending = sample.resolve_pending_code(code, arch.context_bytes);
+                    card_code_bytes[rank] = pending;
+                    demands.push(allocation::code_demand(rank, pending, gpus)?);
+                } else {
+                    let arch = ArchContext::for_device("sm_120", opts.rtx_bytes[rank]);
+                    let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("kimik3", "exl3", gpus == 2,
+                        rank as u8, arch, Some(&programs));
+                    baseline[rank] = Baseline::Planned { context_bytes: arch.context_bytes, loaded_bytes: 0 };
+                    card_code_bytes[rank] = code.bytes;
+                    demands.push(allocation::code_demand(rank, code.bytes, gpus)?);
+                }
             }
             if model.core.shared_pmul_k2 {
                 match cuteafd_ffi::pmul_k2::check_manifest(manifest, gpus)? {
@@ -717,7 +739,33 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         report.refuse_placement(format!("Kimi BLAS owners refused: {error}"), "Supply supported native head geometry.");
         return memory;
     }
-    let occupied = vec![0u64; gpus];
+    let occupied: Vec<u64> = match &measured {
+        Some(cards) => {
+            if manifest.is_none() {
+                for (rank, sample) in cards.iter().enumerate() {
+                    let pending = sample.pending_or_zero();
+                    card_code_bytes[rank] = pending;
+                    if pending > 0 {
+                        if let Ok(demand) = allocation::code_demand(rank, pending, gpus) {
+                            recipe.fixed.push(FixedOwner::ready(&demand));
+                        }
+                    }
+                }
+            }
+            opts.record_measured_card_memory(report, cards, &card_code_bytes);
+            cards.iter().map(|sample| sample.occupied_bytes).collect()
+        }
+        None => {
+            let planned_ctx = (0..gpus).map(|rank| match baseline[rank] {
+                cuteafd_loader_placement::placement::Baseline::Planned { context_bytes, loaded_bytes } => {
+                    (context_bytes.saturating_add(loaded_bytes), card_code_bytes[rank])
+                }
+                _ => (0, card_code_bytes[rank]),
+            });
+            opts.record_planned_card_memory(report, planned_ctx);
+            vec![0u64; gpus]
+        }
+    };
     for (rank, baseline) in baseline.iter().enumerate() {
         if let cuteafd_loader_placement::placement::Baseline::Planned { context_bytes, loaded_bytes } = baseline {
             recipe.fixed.push(FixedOwner { rank: rank as u8, category: Category::Runtime,
@@ -764,7 +812,11 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         Err(error) => { report.refuse_placement(format!("Kimi native load owners refused: {error:#}"),
             "Supply supported native attention source geometry."); return memory; }
     }
-    let mut budgets = match kimi::budgets(&opts.rtx_bytes.iter().map(|&bytes| (bytes, bytes)).collect::<Vec<_>>(),
+    let card_caps: Vec<(u64, u64)> = match &measured {
+        Some(cards) => cards.iter().map(|c| (c.physical_bytes, c.limit_bytes)).collect(),
+        None => opts.rtx_bytes.iter().map(|&bytes| (bytes, bytes)).collect(),
+    };
+    let mut budgets = match kimi::budgets(&card_caps,
         cuteafd_loader_placement::placement::reserve::gpu("kimi_k3"), &occupied, &sparks) {
         Ok(value) => value,
         Err(error) => { report.refuse_placement(format!("Kimi physical budgets refused: {error}"),

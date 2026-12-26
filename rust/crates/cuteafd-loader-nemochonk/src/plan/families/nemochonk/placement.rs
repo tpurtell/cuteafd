@@ -471,12 +471,45 @@ fn solve(
         "NemoChonk host retention requires {} device staging marks", prefix.marks
     );
 
-    let mut budgets: Vec<p::Budget> = opts
-        .rtx_bytes
-        .iter()
-        .enumerate()
-        .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
-        .collect();
+    let measured = opts.measured_cards("nemochonk")?;
+    let mut pending_codes = Vec::with_capacity(gpus);
+    let mut budgets: Vec<p::Budget> = if let Some(cards) = &measured {
+        cards
+            .iter()
+            .enumerate()
+            .map(|(gpu, sample)| {
+                let pending = sample.pending_or_zero();
+                pending_codes.push(pending);
+                p::Budget {
+                    id: format!("rtx{gpu}"),
+                    locations: vec![p::Location::coordinator(gpu as u8)],
+                    physical_bytes: sample.physical_bytes,
+                    logical_bytes: sample.limit_bytes,
+                    headroom: placement::reserve::gpu("nemochonk"),
+                    baseline: p::Baseline::Sampled {
+                        free: sample.free_bytes.saturating_sub(pending),
+                        phase: p::Phase::Load,
+                        source: format!("earlier start ({})", sample.origin),
+                    },
+                }
+            })
+            .collect()
+    } else {
+        opts.rtx_bytes
+            .iter()
+            .enumerate()
+            .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
+            .collect()
+    };
+    match &measured {
+        Some(cards) => opts.record_measured_card_memory(report, cards, &pending_codes),
+        None => opts.record_planned_card_memory(
+            report,
+            opts.rtx_bytes
+                .iter()
+                .map(|&bytes| (placement::ArchContext::coordinator(bytes, None).context_bytes, 0)),
+        ),
+    }
     budgets.extend((0..sparks).map(|rank| recipe::spark_budget(rank as u8, opts.spark_capacity(rank))));
     let host_headroom = placement::reserve::host(total, placement::reserve::DEFAULT_HOST_FLOOR);
     budgets.push(p::Budget {
@@ -586,18 +619,41 @@ fn solve(
     let mut devices = Vec::new();
     for gpu in 0..gpus {
         let mut items = plan.items(p::Location::coordinator(gpu as u8))?;
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA context",
-            "sm_120",
-            placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
-            Basis::Estimated,
-        ));
+        let capacity_bytes = if let Some(cards) = &measured {
+            let sample = &cards[gpu];
+            let pending = pending_codes[gpu];
+            items.push(Item::new(
+                Category::Runtime,
+                "sampled baseline",
+                "earlier start",
+                sample.occupied_bytes,
+                Basis::Exact,
+            ));
+            if pending > 0 {
+                items.push(Item::new(
+                    Category::Runtime,
+                    "pending code",
+                    "nemochonk",
+                    pending,
+                    Basis::Calibrated,
+                ));
+            }
+            sample.limit_bytes
+        } else {
+            items.push(Item::new(
+                Category::Runtime,
+                "CUDA context",
+                "sm_120",
+                placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
+                Basis::Estimated,
+            ));
+            opts.rtx_bytes[gpu]
+        };
         items.extend(placement::reserve::gpu_item("nemochonk"));
         devices.push(DeviceLayout {
             kind: DeviceKind::Rtx,
             index: gpu as u32,
-            capacity_bytes: opts.rtx_bytes[gpu],
+            capacity_bytes,
             worker_budget_bytes: 0,
             kv_tokens: plan.pool_tokens,
             items,
@@ -805,6 +861,7 @@ pub(super) struct Fitq2SolveOutcome {
     pub host_ledger: HostLayout,
     pub warnings: Vec<cuteafd_core::unqualified_work::UnqualifiedWorkWarning>,
     pub memory_layout: MemoryLayout,
+    pub card_memory: cuteafd_loader_plan::plan::card_memory::CardMemoryReport,
     pub onboard_layers: usize,
     pub prefill_rows: u64,
     pub prefill_waves: u64,
@@ -945,12 +1002,46 @@ pub(super) fn solve_fitq2(
         prefix.marks
     );
 
-    let mut budgets: Vec<p::Budget> = opts
-        .rtx_bytes
-        .iter()
-        .enumerate()
-        .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
-        .collect();
+    let measured = opts.measured_cards("nemochonk")?;
+    let mut pending_codes = Vec::with_capacity(gpus);
+    let mut budgets: Vec<p::Budget> = if let Some(cards) = &measured {
+        cards
+            .iter()
+            .enumerate()
+            .map(|(gpu, sample)| {
+                let pending = sample.pending_or_zero();
+                pending_codes.push(pending);
+                p::Budget {
+                    id: format!("rtx{gpu}"),
+                    locations: vec![p::Location::coordinator(gpu as u8)],
+                    physical_bytes: sample.physical_bytes,
+                    logical_bytes: sample.limit_bytes,
+                    headroom: placement::reserve::gpu("nemochonk"),
+                    baseline: p::Baseline::Sampled {
+                        free: sample.free_bytes.saturating_sub(pending),
+                        phase: p::Phase::Load,
+                        source: format!("earlier start ({})", sample.origin),
+                    },
+                }
+            })
+            .collect()
+    } else {
+        opts.rtx_bytes
+            .iter()
+            .enumerate()
+            .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
+            .collect()
+    };
+    let card_memory = match &measured {
+        Some(cards) => opts
+            .build_measured_card_memory(cards, &pending_codes)
+            .expect("measured cards imply card_memory_samples"),
+        None => opts.build_planned_card_memory(
+            opts.rtx_bytes
+                .iter()
+                .map(|&bytes| (placement::ArchContext::coordinator(bytes, None).context_bytes, 0)),
+        ),
+    };
     budgets.extend(
         (0..sparks).map(|rank| recipe::spark_budget(rank as u8, opts.spark_capacity(rank))),
     );
@@ -1102,18 +1193,41 @@ pub(super) fn solve_fitq2(
             !items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
             "NemoChonk FITQ 2.0 rtx{gpu} layout contains forbidden \"other\" bytes"
         );
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA context",
-            "sm_120",
-            placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
-            Basis::Estimated,
-        ));
+        let capacity_bytes = if let Some(cards) = &measured {
+            let sample = &cards[gpu];
+            let pending = pending_codes[gpu];
+            items.push(Item::new(
+                Category::Runtime,
+                "sampled baseline",
+                "earlier start",
+                sample.occupied_bytes,
+                Basis::Exact,
+            ));
+            if pending > 0 {
+                items.push(Item::new(
+                    Category::Runtime,
+                    "pending code",
+                    "nemochonk",
+                    pending,
+                    Basis::Calibrated,
+                ));
+            }
+            sample.limit_bytes
+        } else {
+            items.push(Item::new(
+                Category::Runtime,
+                "CUDA context",
+                "sm_120",
+                placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
+                Basis::Estimated,
+            ));
+            opts.rtx_bytes[gpu]
+        };
         items.extend(placement::reserve::gpu_item("nemochonk"));
         devices.push(DeviceLayout {
             kind: DeviceKind::Rtx,
             index: gpu as u32,
-            capacity_bytes: opts.rtx_bytes[gpu],
+            capacity_bytes,
             worker_budget_bytes: 0,
             kv_tokens: plan.pool_tokens,
             items,
@@ -1216,6 +1330,7 @@ pub(super) fn solve_fitq2(
             waste: Vec::new(),
             notes,
         },
+        card_memory,
         onboard_layers: onboarded,
         prefill_rows: shape.rows,
         prefill_waves: shape.waves,

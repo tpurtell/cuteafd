@@ -117,6 +117,29 @@ pub(super) fn layout(
     }
     report.tp2_dflash = Some(tp2_dflash);
 
+    let measured = match opts.measured_cards("hy4") {
+        Ok(measured) => measured,
+        Err(error) => {
+            report.refuse_placement(error.to_string(), "Pass a valid PreWeight Hy4 card memory sample matching --rtx.");
+            return empty(notes);
+        }
+    };
+    let coordinator = match &measured {
+        Some(cards) => {
+            let samples = cards.iter().map(|c| (c.physical_bytes, c.limit_bytes, c.free_bytes)).collect();
+            let loaded_code = cards.iter().enumerate().map(|(rank, card)| {
+                let arch = card.arch_context();
+                let allowance = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
+                    "hy4", "exl3", gpus == 2, rank as u8, arch, None,
+                );
+                card.resolve_pending_code(allowance, arch.context_bytes)
+            }).collect();
+            Coordinator::Measured { samples, loaded_code }
+        }
+        None => Coordinator::Planned {
+            rtx_bytes: opts.rtx_bytes.clone(),
+        },
+    };
     let facts_req = FactsRequest {
         checkpoint: input.checkpoint(),
         catalog,
@@ -126,9 +149,7 @@ pub(super) fn layout(
         dfly2: opts.hy4_dfly2,
         tp2_dflash,
         manifest_path: manifest_path.as_deref(),
-        coordinator: Coordinator::Planned {
-            rtx_bytes: opts.rtx_bytes.clone(),
-        },
+        coordinator,
         attention,
         spark_ranks: ranks,
         spark_bytes,
@@ -158,6 +179,16 @@ pub(super) fn layout(
             return empty(notes);
         }
     };
+    match &measured {
+        Some(cards) => opts.record_measured_card_memory(report, cards, &inputs.code),
+        None => opts.record_planned_card_memory(
+            report,
+            (0..gpus).map(|gpu| {
+                let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", opts.rtx_bytes[gpu]);
+                (arch.context_bytes, inputs.code[gpu])
+            }),
+        ),
+    }
     if let LocalPackage::Missing(reason) = &inputs.local {
         notes.push(format!("Hy4 RTX expert onboarding unavailable: {reason}"));
     }

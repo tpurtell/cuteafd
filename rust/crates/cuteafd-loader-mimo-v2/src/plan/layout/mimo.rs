@@ -72,11 +72,50 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let cfg = MimoV2Config::from_hf(&checkpoint.config).ok();
     let base = cfg.as_ref().and_then(|cfg| cfg.program_family().ok()).unwrap_or("mimo");
     let formats = MimoKvFormats { full: options.mimo_full_kv, sliding: options.mimo_swa_kv };
+    let measured = match options.measured_cards("mimo_v2") {
+        Ok(measured) => measured,
+        Err(error) => {
+            report.refuse_placement(error.to_string(), "Pass a valid PreWeight MiMo card memory sample matching --rtx.");
+            return MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes };
+        }
+    };
+    let mut pending_codes = Vec::with_capacity(ranks);
+    let mut planned_cards = Vec::with_capacity(ranks);
     let mut devices = options.rtx_bytes.iter().take(ranks).enumerate().map(|(rank, &total)| {
-        let runtime = runtime_charge(manifest, base, ranks, rank, total, formats);
-        DeviceLayout { kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: total, worker_budget_bytes: 0,
-            items: vec![runtime], kv_tokens: 0 }
+        if let Some(cards) = &measured {
+            let sample = &cards[rank];
+            let arch = sample.arch_context();
+            let families = program_families(base, ranks == 2);
+            let allowance = cuteafd_loader_plan::plan::layout::runtime_code_allowance(
+                manifest,
+                &families,
+                "*",
+                ranks == 2,
+                rank,
+                arch,
+                |name| formats.preloads(name, false),
+            );
+            let pending = sample.resolve_pending_code(allowance, arch.context_bytes);
+            pending_codes.push(pending);
+            let mut items = vec![Item::new(Category::Runtime, "sampled baseline", "earlier start", sample.occupied_bytes, Basis::Exact)];
+            if pending > 0 {
+                items.push(Item::new(Category::Runtime, "pending code", base, pending, Basis::Calibrated));
+            }
+            DeviceLayout { kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: sample.limit_bytes, worker_budget_bytes: 0,
+                items, kv_tokens: 0 }
+        } else {
+            let runtime = runtime_charge(manifest, base, ranks, rank, total, formats);
+            let arch = cuteafd_loader_placement::placement::ArchContext::coordinator(total, None);
+            let context = arch.context_bytes.min(runtime.bytes);
+            planned_cards.push((context, runtime.bytes.saturating_sub(context)));
+            DeviceLayout { kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: total, worker_budget_bytes: 0,
+                items: vec![runtime], kv_tokens: 0 }
+        }
     }).collect::<Vec<_>>();
+    match &measured {
+        Some(cards) => options.record_measured_card_memory(report, cards, &pending_codes),
+        None => options.record_planned_card_memory(report, planned_cards),
+    }
     let mut sparks = (0..expert_world).map(|rank| DeviceLayout { kind: DeviceKind::Spark,
         index: rank as u32, capacity_bytes: options.spark_capacity(rank), worker_budget_bytes: options.spark_capacity(rank), kv_tokens: 0,
         // Expert workers use the shared process census, including the
@@ -630,20 +669,45 @@ fn apply_selected(input: &cuteafd_loader_plan::plan::PlanInput, options: &Layout
     let mut facts = cuteafd_loader_placement::placement::PoolFacts::new(cuteafd_loader_placement::placement::planner::Context::resolve(context,
             (options.context_tokens > 0).then_some(options.context_tokens)),
         options.pool_tokens, profiles.steady.pool_unit_rows);
-    facts.memory = profiles.steady.devices.iter().zip(&options.rtx_bytes).map(|(rank, &available_bytes)|
-        cuteafd_loader_placement::placement::PoolMemory { available_bytes, bytes_per_unit: rank.pool_unit_bytes }).collect();
+    facts.memory = profiles.steady.devices.iter().enumerate().map(|(rank, profile)| {
+        let available_bytes = options.resolved_card_sample(rank).map_or(options.rtx_bytes[rank], |s| s.limit_bytes);
+        cuteafd_loader_placement::placement::PoolMemory { available_bytes, bytes_per_unit: profile.pool_unit_bytes }
+    }).collect();
     facts.target = options.target_pool_tokens;
     let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
     let prefill = PrefillShape { rows, waves: lanes as u64 };
     let operation = Operation::Serving;
     let embedding = if use_host_embedding(checkpoint, options) { EmbeddingHome::HostPinned }
         else { EmbeddingHome::Device(0) };
+    let gpu_capacities = (0..ranks).map(|rank| {
+        if let Some(sample) = options.resolved_card_sample(rank) {
+            (sample.physical_bytes, sample.limit_bytes)
+        } else {
+            let bytes = options.rtx_bytes[rank];
+            (bytes, bytes)
+        }
+    }).collect::<Vec<_>>();
+    let gpu_baselines = devices.iter().enumerate().map(|(rank, device)| {
+        if let Some(sample) = options.resolved_card_sample(rank) {
+            let non_baseline: u64 = device.items.iter()
+                .filter(|item| item.group != "sampled baseline")
+                .map(|item| item.bytes)
+                .sum();
+            Baseline::Sampled {
+                free: sample.free_bytes.saturating_sub(non_baseline),
+                phase: cuteafd_loader_placement::placement::planner::Phase::Load,
+                source: format!("earlier start ({})", sample.origin),
+            }
+        } else {
+            Baseline::Forecast { occupied: device.used_bytes(),
+                source: "retained checkpoint and media owners before the shared MiMo contract".into(),
+                assumed: false }
+        }
+    }).collect();
     let mut budgets = admission::production_budgets(
-        &options.rtx_bytes[..ranks].iter().map(|&bytes| (bytes, bytes)).collect::<Vec<_>>(),
+        &gpu_capacities,
         &(0..ranks).map(|_| admission::device_headroom()).collect::<Vec<_>>(),
-        devices.iter().map(|device| Baseline::Forecast { occupied: device.used_bytes(),
-            source: "retained checkpoint and media owners before the shared MiMo contract".into(),
-            assumed: false }).collect(),
+        gpu_baselines,
         cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?,
         options.spark_capacities(spark_ranks).into_iter().max().unwrap_or(0), spark_ranks)?;
     options.apply_spark_capacities(&mut budgets);
@@ -680,7 +744,8 @@ fn apply_selected(input: &cuteafd_loader_plan::plan::PlanInput, options: &Layout
             // Failed plans still name the full fixed contract, not fictitious
             // free space left by returning before its storage was described.
             for (rank, device) in devices.iter_mut().enumerate() {
-                device.capacity_bytes = options.rtx_bytes[rank].saturating_sub(admission::device_headroom());
+                let limit = options.resolved_card_sample(rank).map_or(options.rtx_bytes[rank], |s| s.limit_bytes);
+                device.capacity_bytes = limit.saturating_sub(admission::device_headroom());
                 for cost in &profiles.steady.devices[rank].reservations {
                     device.items.push(Item::new(reservation_category(&cost.name),
                         crate::placement::families::mimo_v2::reservation_group(&cost.name), "", cost.bytes, Basis::Formula));
@@ -695,7 +760,8 @@ fn apply_selected(input: &cuteafd_loader_plan::plan::PlanInput, options: &Layout
     let placement = admitted.placement;
     let working = admitted.spark;
     for (rank, device) in devices.iter_mut().enumerate() {
-        device.capacity_bytes = options.rtx_bytes[rank].saturating_sub(admission::device_headroom());
+        let limit = options.resolved_card_sample(rank).map_or(options.rtx_bytes[rank], |s| s.limit_bytes);
+        device.capacity_bytes = limit.saturating_sub(admission::device_headroom());
         device.items.extend(placement.items[rank].iter().cloned());
         device.kv_tokens = placement.pool_tokens;
     }

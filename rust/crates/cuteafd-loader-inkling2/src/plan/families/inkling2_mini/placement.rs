@@ -119,6 +119,20 @@ pub(super) fn layout(
         opts.decode_graphs, opts.decode_rows, opts.inkling_kv, opts.inkling_swa_kv,
         || crate::families::inkling2_mini::live_twins::proof(manifest.as_deref(), opts.inkling_kv, opts.inkling_swa_kv,
             opts.decode_rows as usize));
+    let measured = match opts.measured_cards("inkling2_mini") {
+        Ok(measured) => measured,
+        Err(error) => {
+            report.refuse_placement(error.to_string(), "Pass a valid PreWeight Inkling 2 Mini card memory sample.");
+            return empty(notes);
+        }
+    };
+    let coordinator = match &measured {
+        Some(resolved) => Coordinator::Measured {
+            sample: (resolved[0].physical_bytes, resolved[0].limit_bytes, resolved[0].free_bytes),
+            loaded_code: resolved[0].pending_or_zero(),
+        },
+        None => Coordinator::Planned { card },
+    };
     let request = FactsRequest {
         vision: report.vision,
         vision_replicas: opts.vision_replicas,
@@ -134,7 +148,7 @@ pub(super) fn layout(
         })),
         manifest_path: manifest_path.as_deref(),
         manifest,
-        coordinator: Coordinator::Planned { card },
+        coordinator,
         prefill: shape,
         decode_graphs: opts.decode_graphs, decode_graph_buckets, decode_rows: opts.decode_rows,
         context_tokens: opts.context_tokens,
@@ -157,6 +171,13 @@ pub(super) fn layout(
             return empty(notes);
         }
     };
+    match &measured {
+        Some(resolved) => opts.record_measured_card_memory(report, resolved, &[inputs.code]),
+        None => opts.record_planned_card_memory(
+            report,
+            [(ArchContext::for_device("sm_120", card.physical_bytes).context_bytes, inputs.code)],
+        ),
+    }
     if let LocalPackage::Missing(reason) = &inputs.local {
         notes.push(format!("Inkling 2 Mini RTX expert package unavailable: {reason}"));
     }

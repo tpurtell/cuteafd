@@ -44,6 +44,9 @@ pub struct LayoutOptions {
     pub inventory: bool,
     /// Usable bytes of each coordinator GPU (1 or 2).
     pub rtx_bytes: Vec<u64>,
+    /// Pre-weight coordinator card memory sampled by an earlier start (`--card-memory-sample`),
+    /// replacing offline architecture/code tables when present.
+    pub card_memory_samples: Option<super::card_memory::CardMemorySamples>,
     /// Number of Spark vision tower replicas (default one).
     pub vision_replicas: usize,
     /// One mapped pinned token embedding instead of a device allocation.
@@ -288,11 +291,122 @@ impl LayoutOptions {
     }
 
     /// Offline coordinator class for this rank, unless the caller supplied a
-    /// physical SM count (e.g. when capping the memory of a larger card).
+    /// physical SM count (e.g. when capping the memory of a larger card) or a
+    /// measured card sample recording the physical SM count.
     pub fn coordinator_sms(&self, rank: usize) -> u32 {
-        self.physical_sms.unwrap_or_else(|| {
-            cuteafd_loader_placement::placement::ArchContext::coordinator(self.rtx_bytes[rank], None).sms
+        self.physical_sms
+            .or_else(|| self.card_memory_sample(rank).and_then(|sample| sample.sms))
+            .unwrap_or_else(|| {
+                cuteafd_loader_placement::placement::ArchContext::coordinator(self.rtx_bytes[rank], None).sms
+            })
+    }
+
+    /// Measured card memory sample for logical coordinator `rank`, if supplied.
+    pub fn card_memory_sample(&self, rank: usize) -> Option<&super::card_memory::CardMemorySample> {
+        self.card_memory_samples
+            .as_ref()
+            .and_then(|samples| samples.gpus.get(rank))
+    }
+
+    /// Rank-bound resolved card sample for logical coordinator `rank`, if supplied.
+    pub fn resolved_card_sample(&self, rank: usize) -> Option<super::card_memory::ResolvedCardSample> {
+        let samples = self.card_memory_samples.as_ref()?;
+        let gpu = samples.gpus.get(rank)?;
+        let cap = self.rtx_bytes.get(rank).copied().unwrap_or(gpu.total_bytes);
+        let limit_bytes = if cap > 0 { cap.min(gpu.total_bytes) } else { gpu.total_bytes };
+        Some(super::card_memory::ResolvedCardSample {
+            rank,
+            origin: samples.origin.clone(),
+            device: gpu.device,
+            physical_bytes: gpu.total_bytes,
+            limit_bytes,
+            free_bytes: gpu.free_bytes,
+            occupied_bytes: gpu.occupied_bytes(),
+            context_bytes: gpu.context_bytes,
+            module_bytes: gpu.module_bytes,
+            pending_code_bytes: gpu.pending_code_bytes,
+            sms: gpu.sms,
+            arch: gpu.arch.clone().unwrap_or_else(|| "sm_120".into()),
+            driver: gpu.driver.clone(),
         })
+    }
+
+    /// Validate and resolve `--card-memory-sample` for `family`, or return `Ok(None)` when
+    /// planning from offline tables. Fails closed on card-count or family mismatch.
+    pub fn measured_cards(
+        &self,
+        family: &str,
+    ) -> Result<Option<Vec<super::card_memory::ResolvedCardSample>>, super::card_memory::CardMemorySampleError> {
+        self.card_memory_samples
+            .as_ref()
+            .map(|samples| samples.resolve(family, &self.rtx_bytes))
+            .transpose()
+    }
+
+    /// Build a planned-table coordinator card memory report.
+    /// Each entry in `per_gpu` is `(context_bytes, pending_code_bytes)`.
+    pub fn build_planned_card_memory(
+        &self,
+        per_gpu: impl IntoIterator<Item = (u64, u64)>,
+    ) -> super::card_memory::CardMemoryReport {
+        let gpus = self
+            .rtx_bytes
+            .iter()
+            .copied()
+            .zip(per_gpu)
+            .enumerate()
+            .map(|(rank, (capacity, (context_bytes, pending_code_bytes)))| {
+                super::card_memory::CardMemoryDeviceReport {
+                    rank,
+                    device: None,
+                    physical_bytes: capacity,
+                    limit_bytes: capacity,
+                    free_bytes: capacity.saturating_sub(context_bytes),
+                    occupied_bytes: context_bytes,
+                    pending_code_bytes,
+                }
+            })
+            .collect();
+        super::card_memory::CardMemoryReport::planned(gpus)
+    }
+
+    /// Build an earlier-start measured coordinator card memory report.
+    pub fn build_measured_card_memory(
+        &self,
+        resolved: &[super::card_memory::ResolvedCardSample],
+        pending_code: &[u64],
+    ) -> Option<super::card_memory::CardMemoryReport> {
+        let samples = self.card_memory_samples.as_ref()?;
+        let gpus = resolved
+            .iter()
+            .enumerate()
+            .map(|(rank, sample)| {
+                sample.device_report(pending_code.get(rank).copied().unwrap_or(0))
+            })
+            .collect();
+        Some(super::card_memory::CardMemoryReport::measured(samples, gpus))
+    }
+
+    /// Record planned-table coordinator card memory provenance on `report`.
+    /// Each entry in `per_gpu` is `(context_bytes, pending_code_bytes)`.
+    pub fn record_planned_card_memory(
+        &self,
+        report: &mut PlanReport,
+        per_gpu: impl IntoIterator<Item = (u64, u64)>,
+    ) {
+        report.card_memory = Some(self.build_planned_card_memory(per_gpu));
+    }
+
+    /// Record earlier-start measured coordinator card memory provenance on `report`.
+    pub fn record_measured_card_memory(
+        &self,
+        report: &mut PlanReport,
+        resolved: &[super::card_memory::ResolvedCardSample],
+        pending_code: &[u64],
+    ) {
+        if let Some(cm) = self.build_measured_card_memory(resolved, pending_code) {
+            report.card_memory = Some(cm);
+        }
     }
 
     pub fn spark_capacity(&self, rank: usize) -> u64 {
@@ -404,6 +518,7 @@ impl Default for LayoutOptions {
             host_memory: None,
             inventory: false,
             rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES],
+            card_memory_samples: None,
             vision_replicas: 1,
             host_embedding: false,
             kimi_device_sampling: true,
@@ -1254,6 +1369,27 @@ impl Shape {
 /// A coordinator GPU's context and selected-program code estimate. Migrated
 /// families charge BLAS pools separately; other families retain the library
 /// formula in `loaded_code_allowance`.
+pub fn runtime_code_allowance(
+    manifest: Option<&serde_json::Value>,
+    programs: &[String],
+    package: &str,
+    split: bool,
+    rank: usize,
+    arch: &cuteafd_loader_placement::placement::ArchContext,
+    enabled: impl Fn(&str) -> bool,
+) -> cuteafd_loader_placement::placement::inventory::CodeAllowance {
+    let families = programs.iter().map(String::as_str).collect::<Vec<_>>();
+    let set = manifest.map(|m| cuteafd_loader_placement::placement::ProgramSet::from_manifest_filtered(m, &families, enabled));
+    cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
+        &programs[0],
+        package,
+        split,
+        rank as u8,
+        arch,
+        set.as_ref(),
+    )
+}
+
 pub fn runtime_item(manifest: Option<&serde_json::Value>, programs: &[String], package: &str, split: bool,
     rank: usize, total_bytes: u64) -> Item {
     runtime_item_filtered(manifest, programs, package, split, rank, total_bytes, |_| true)
@@ -1262,10 +1398,7 @@ pub fn runtime_item(manifest: Option<&serde_json::Value>, programs: &[String], p
 pub fn runtime_item_filtered(manifest: Option<&serde_json::Value>, programs: &[String], package: &str, split: bool,
     rank: usize, total_bytes: u64, enabled: impl Fn(&str) -> bool) -> Item {
     let arch = cuteafd_loader_placement::placement::ArchContext::coordinator(total_bytes, None);
-    let families = programs.iter().map(String::as_str).collect::<Vec<_>>();
-    let set = manifest.map(|m| cuteafd_loader_placement::placement::ProgramSet::from_manifest_filtered(m, &families, enabled));
-    let allowance = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(&programs[0], package,
-        split, rank as u8, &arch, set.as_ref());
+    let allowance = runtime_code_allowance(manifest, programs, package, split, rank, &arch, enabled);
     Item::new(Category::Runtime, "context+modules", "", arch.context_bytes + allowance.bytes, allowance.basis)
 }
 

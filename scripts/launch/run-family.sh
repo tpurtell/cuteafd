@@ -87,6 +87,8 @@ embedding_override=""
 wip_slot=""
 dry_run=0
 dry_run_total_capacity=0
+dry_run_card_memory_sample=""
+dry_run_card_memory_sample_abs=""
 # --set KEY=VALUE overrides one configuration key for this launch (validated by
 # the same key grammar as the file).
 declare -A cfg_overrides=()
@@ -105,12 +107,19 @@ while [[ $# -gt 0 ]]; do
     --wip) wip_slot="${2:?--wip requires SLOT}"; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
     --total-capacity) dry_run_total_capacity=1; shift ;;
-    *) echo "usage: $0 [--config FILE] [--family ID] [--set KEY=VALUE]... [--embedding-placement host|gpu] [--restart [--all]] [--wip SLOT] [--dry-run [--total-capacity]]" >&2; exit 2 ;;
+    --card-memory-sample) dry_run_card_memory_sample="${2:?--card-memory-sample requires FILE}"; shift 2 ;;
+    *) echo "usage: $0 [--config FILE] [--family ID] [--set KEY=VALUE]... [--embedding-placement host|gpu] [--restart [--all]] [--wip SLOT] [--dry-run [--total-capacity] [--card-memory-sample FILE]]" >&2; exit 2 ;;
   esac
 done
 ((restart_all == 0 || restart == 1)) || release_die "--all requires --restart"
 ((restart == 0 || dry_run == 0)) || release_die "--restart and --dry-run are mutually exclusive"
 ((dry_run_total_capacity == 0 || dry_run == 1)) || release_die "--total-capacity requires --dry-run"
+[[ -z "$dry_run_card_memory_sample" ]] || ((dry_run == 1)) || release_die "--card-memory-sample requires --dry-run"
+if [[ -n "$dry_run_card_memory_sample" ]]; then
+  [[ -f "$dry_run_card_memory_sample" ]] || release_die "--card-memory-sample must name an existing regular file: $dry_run_card_memory_sample"
+  [[ -r "$dry_run_card_memory_sample" ]] || release_die "--card-memory-sample is not readable: $dry_run_card_memory_sample"
+  dry_run_card_memory_sample_abs="$(readlink -f "$dry_run_card_memory_sample")" || release_die "cannot resolve --card-memory-sample path: $dry_run_card_memory_sample"
+fi
 [[ -z "$embedding_override" ]] || cfg_overrides[EMBEDDING]="$embedding_override"
 # Overrides are appended to a copy of the file (a later line wins in every
 # parser), so they get exactly the file's validation. The copy is named by its
@@ -2009,6 +2018,10 @@ count_args+=("${attention_precision_args[@]}")
 # Keep checkpoint paths unchanged inside the full namespace mount.
 count_mounts=(-e "HF_HOME=$container_hf_home" ${v41_fp8_head_args[@]+"${v41_fp8_head_args[@]}"} "${namespace_mount_args[@]}"
   -v "$count_config:/run/cuteafd-plan.config:ro")
+if [[ -n "$dry_run_card_memory_sample_abs" ]]; then
+  count_mounts+=(-v "$dry_run_card_memory_sample_abs:/run/cuteafd-card-memory-sample:ro")
+  count_args+=(--card-memory-sample /run/cuteafd-card-memory-sample)
+fi
 if [[ -n "$wip_layout" ]]; then
   count_mounts+=(-v "$wip_layout/bin:/opt/cuteafd/bin:ro" -v "$wip_layout/lib:/opt/cuteafd/lib:ro"
     -v "$wip_layout/share:/opt/cuteafd/share:ro" --entrypoint /opt/cuteafd/bin/cuteafd)
@@ -2071,10 +2084,14 @@ fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
 shared_deployment_args
 shared_graph_reserve_args
+v41_cap_args=(--gpu-memory-cap "$profile_cap")
+if [[ -n "$dry_run_card_memory_sample_abs" && -z "$GPU_MEMORY_CAP" ]]; then
+  v41_cap_args=()
+fi
 count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
   --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
-  "${plan_memory_args[@]}" --gpu-memory-cap "$profile_cap" \
+  "${plan_memory_args[@]}" ${v41_cap_args[@]+"${v41_cap_args[@]}"} \
   --pool-tokens "$count_pool" --prefill-rows "$count_prefill" --max-context-tokens "$MAX_CONTEXT_TOKENS" \
   --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" --host-cache-bytes "$HOST_CACHE_BYTES")"
 release_validate_deployment "$count_plan" deepseek_v41 ||
@@ -2350,6 +2367,8 @@ if ((dry_run)); then
     echo "  Spark image must advertise V41 expert role: $spark_tp_roles_required (selected rank advertises: ${spark_advertised_roles:-<unreadable>})"
   echo "  graph node padding: ${GRAPH_NODE_PADDING:-2.5%} (independent of GPU_RESERVE)"
   echo "  memory policy: ${memory_policy_args[*]:-defaults (full GPU cap, family reserves, 2M KV target)}"
+  v41_card_memory_summary="$(release_format_card_memory_summary "$count_plan")"
+  [[ -z "$v41_card_memory_summary" ]] || echo "  card memory: $v41_card_memory_summary"
   echo "  host cache placement: $v41_host_cache_placement; engram placement: $v41_engram_placement"
   ((${#engram_args[@]} == 0)) || echo "  Engram tables: $engram_model@$engram_revision"
   [[ -z "$sidecar_summary" ]] || echo "  in-process sidecar(s): $sidecar_summary"
@@ -4773,7 +4792,7 @@ audio_peers=()
 audio_encoder_hash=""
   plan_pool="$(get POOL_TOKENS auto)"; [[ "$plan_pool" != auto ]] || plan_pool=0
   plan_cap="$profile_cap"
-  if [[ "$family" == qwen4 ]] && ((!dry_run_total_capacity)); then
+  if [[ "$family" == qwen4 ]] && ((!dry_run_total_capacity)) && [[ -z "$dry_run_card_memory_sample_abs" ]]; then
     total_mib="$(nvidia-smi --id="$gpu" --query-gpu=memory.total --format=csv,noheader,nounits | tr -d ' ')"
     free_mib="$(nvidia-smi --id="$gpu" --query-gpu=memory.free --format=csv,noheader,nounits | tr -d ' ')"
     if ((restart)); then
@@ -5139,6 +5158,10 @@ audio_encoder_hash=""
   printf '%s\n' "$plan_config_text" >"$plan_config.tmp.$$" && mv "$plan_config.tmp.$$" "$plan_config"
   count_args+=(--config /run/cuteafd-plan.config)
   plan_config_mounts=(-v "$plan_config:/run/cuteafd-plan.config:ro")
+  if [[ -n "$dry_run_card_memory_sample_abs" ]]; then
+    plan_config_mounts+=(-v "$dry_run_card_memory_sample_abs:/run/cuteafd-card-memory-sample:ro")
+    count_args+=(--card-memory-sample /run/cuteafd-card-memory-sample)
+  fi
   # Keep checkpoint paths unchanged inside the full namespace mount. The plan
   # admits under the same instrumentation the server will launch with, so a
   # profiled run (e.g. PROFILE=census) plans what that server actually charges.
@@ -5165,11 +5188,15 @@ audio_encoder_hash=""
     done < <(compgen -e CUTEAFD_DIAG_)
   fi
   nest_snapshots_available "$snapshot" ${draft_snapshot:+"$draft_snapshot"}
+  generic_cap_args=(--gpu-memory-cap "$plan_cap")
+  if [[ -n "$dry_run_card_memory_sample_abs" && -z "$coordinator_budget" ]]; then
+    generic_cap_args=()
+  fi
   deployment_plan() {
     docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
       "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
       "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${exlr8_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
-      --checkpoint-model-id "$model" --rtx "$plan_rtx" --gpu-memory-cap "$plan_cap" --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
+      --checkpoint-model-id "$model" --rtx "$plan_rtx" ${generic_cap_args[@]+"${generic_cap_args[@]}"} --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
   }
   plan_json="$(deployment_plan)"
   release_validate_deployment "$plan_json" "$checkpoint_family" ||
@@ -5531,6 +5558,8 @@ done
 if ((dry_run)); then
   # No serving container, restart or remote staging below this point is allowed
   # during validation. Native media exports were checked on the planned owners.
+  generic_card_memory_summary="$(release_format_card_memory_summary "$deployment_json")"
+  [[ -z "$generic_card_memory_summary" ]] || echo "card memory: $generic_card_memory_summary" >&2
   printf '%s\n' "$deployment_json"
   exit 0
 fi

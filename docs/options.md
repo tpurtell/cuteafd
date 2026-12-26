@@ -665,6 +665,7 @@ A launch reads one plain `KEY=VALUE` config file (`cuteafd.config` by default):
 ./run.sh --config examples/configs/glm53-exl3-k4-mc-min.config --wip SLOT
 ./run.sh --config my.config --set CONCURRENCY=16 --set SPARK_COUNT=4
 ./run.sh --config my.config --dry-run --total-capacity   # validate and print the plan
+./run.sh --config my.config --dry-run --card-memory-sample coordinator.log  # plan with an earlier start's card sample
 ```
 
 - Keys are `[A-Z_0-9]+`. Values are unquoted; whitespace needs quotes.
@@ -1332,7 +1333,7 @@ whole-host anonymous growth cannot be attributed to this process from these logs
 | `--embedding-placement host\|gpu` | Same as `EMBEDDING=host\|gpu`. |
 | `--wip SLOT` | Serve a `./wip.sh` slot's artifacts. |
 | `--restart [--all]` | Replace running containers; `--all` also stops other instances. |
-| `--dry-run [--total-capacity]` | Validate, plan and print without touching services. |
+| `--dry-run [--total-capacity] [--card-memory-sample FILE]` | Validate, plan and print without touching services. `--card-memory-sample FILE` reads the pre-weight coordinator card memory and pending code from an earlier start's startup log or structured JSON memory record instead of offline `ArchContext` / `loaded_code_allowance` tables (fails closed on missing, unreadable, post-load-only, ambiguous, or mismatched samples). |
 | `--rotate-console-secret` | Re-provision the console unlock secret. |
 
 `./stop.sh [--config FILE] [--all]` stops the containers for that config

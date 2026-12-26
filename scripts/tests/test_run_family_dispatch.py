@@ -7449,3 +7449,164 @@ def test_glm54_rejects_explicit_l2_prefetch_before_deployment(tmp_path, value):
     result, serve, plan = _glm54_launch(tmp_path, f"RTX_GPUS=1\nSPARK_COUNT=2\nL2_PREFETCH={value}\n")
     assert result.returncode != 0 and "unused configuration key: L2_PREFETCH" in result.stderr, result.stderr
     assert not plan and not serve and "cuteafd expertd-native" not in result.stderr
+
+
+def test_run_sh_forwards_card_memory_sample_to_run_family(tmp_path: Path) -> None:
+    """#1357: run.sh --dry-run --card-memory-sample FILE forwards the sample path to run-family.sh."""
+    repo, hf = _repo(tmp_path), tmp_path / "hf"
+    _snapshot(hf, "test/glm54-fitq2", _glm54_config())
+    config = repo / "glm54.config"
+    config.write_text("MODEL_ID=test/glm54-fitq2\n")
+    sample = tmp_path / "earlier-start.log"
+    sample.write_text(
+        "runtime inventory device=0 total_bytes=101973491712 free_bytes=101292703744 "
+        "context_bytes=680787968 module_bytes=94371840 sms=188 arch=sm_120 driver=13.2 phase=PreWeight\n"
+    )
+    result = _run(repo, hf, "--config", str(config), "--dry-run", "--card-memory-sample", str(sample))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        f"run-family --config {config} --family glm54 --dry-run --card-memory-sample {sample}\n"
+    )
+
+
+def test_run_family_rejects_invalid_card_memory_sample_usage(tmp_path: Path) -> None:
+    """#1357: --card-memory-sample requires --dry-run and an existing readable regular file."""
+    sample = tmp_path / "sample.log"
+    sample.write_text("runtime inventory device=0 total_bytes=101973491712 free_bytes=101292703744 phase=PreWeight\n")
+    # 1. Without --dry-run -> exit 2.
+    live = _family_launch_result(
+        tmp_path / "no-dry-run", _glm54_config(), "test/glm54-fitq2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n",
+        extra_args=("--wip", "glm54-test", "--card-memory-sample", str(sample)),
+    )
+    assert live.returncode == 2, live.stderr
+    assert "--card-memory-sample requires --dry-run" in live.stderr
+    # 2. Missing file -> exit 2.
+    missing = _family_launch_result(
+        tmp_path / "missing", _glm54_config(), "test/glm54-fitq2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n",
+        extra_args=("--wip", "glm54-test", "--dry-run", "--card-memory-sample", str(tmp_path / "missing.log")),
+    )
+    assert missing.returncode == 2, missing.stderr
+    assert "existing regular file" in missing.stderr
+    # 3. Directory instead of file -> exit 2.
+    a_dir = tmp_path / "not-a-file"
+    a_dir.mkdir()
+    is_dir = _family_launch_result(
+        tmp_path / "dir", _glm54_config(), "test/glm54-fitq2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n",
+        extra_args=("--wip", "glm54-test", "--dry-run", "--card-memory-sample", str(a_dir)),
+    )
+    assert is_dir.returncode == 2, is_dir.stderr
+    assert "existing regular file" in is_dir.stderr
+
+
+def test_run_family_dry_run_mounts_card_memory_sample_and_reports_provenance(tmp_path: Path) -> None:
+    """#1357: --dry-run --card-memory-sample mounts the file read-only into cuteafd plan and surfaces source provenance."""
+    sample = tmp_path / "earlier-37012.log"
+    sample.write_text(
+        'runtime inventory device=0 total_bytes=101973491712 free_bytes=101292703744 '
+        'context_bytes=680787968 module_bytes=94371840 sms=188 arch=sm_120 driver=13.2 phase=PreWeight\n'
+        'loaded code reserved beside admission device=0 family="glm54" experts="fitq2" '
+        'loaded_code_bytes=117440512 untracked_bytes=680787968 basis=Formula pending_bytes=71303168\n'
+    )
+    measured_card_memory = {
+        "source": "measured",
+        "detail": "measured from earlier start (/run/cuteafd-card-memory-sample, runtime-inventory-log)",
+        "origin": "/run/cuteafd-card-memory-sample",
+        "format": "runtime-inventory-log",
+        "gpus": [{
+            "rank": 0,
+            "device": 0,
+            "physical_bytes": 101_973_491_712,
+            "limit_bytes": 101_973_491_712,
+            "free_bytes": 101_292_703_744,
+            "occupied_bytes": 680_787_968,
+            "pending_code_bytes": 71_303_168,
+        }],
+    }
+    # 1. Generic family (GLM-5.4): mounts sample read-only, omits local --gpu-memory-cap when unset,
+    # emits valid JSON on stdout, and prints explicit card memory provenance to stderr.
+    glm = _family_launch_result(
+        tmp_path / "glm54-measured", _glm54_config(), "test/glm54-fitq2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n",
+        extra_args=("--wip", "glm54-test", "--dry-run", "--card-memory-sample", str(sample)),
+        deployment_overrides={"card_memory": measured_card_memory},
+    )
+    assert glm.returncode == 0, glm.stderr
+    plan_line = next(line for line in glm.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    assert f"-v {sample.resolve()}:/run/cuteafd-card-memory-sample:ro" in plan_line
+    assert "--card-memory-sample /run/cuteafd-card-memory-sample" in plan_line
+    assert "--gpu-memory-cap" not in plan_line
+    assert "card memory: measured (" in glm.stderr
+    assert "used=680787968B" in glm.stderr and "pending_code=71303168B" in glm.stderr
+    parsed = json.loads(glm.stdout.splitlines()[-1])
+    assert parsed["card_memory"]["source"] == "measured"
+
+    # 2. Explicit GPU_MEMORY_CAP is still forwarded alongside --card-memory-sample.
+    glm_cap = _family_launch_result(
+        tmp_path / "glm54-cap", _glm54_config(), "test/glm54-fitq2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\nGPU_MEMORY_CAP=80GiB\n",
+        extra_args=("--wip", "glm54-test", "--dry-run", "--card-memory-sample", str(sample)),
+        deployment_overrides={"card_memory": measured_card_memory},
+    )
+    assert glm_cap.returncode == 0, glm_cap.stderr
+    cap_plan = next(line for line in glm_cap.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(cap_plan, "--gpu-memory-cap") == str(80 << 30)
+
+    # 3. Refused deployment prints card memory provenance on stderr beside refusal hints.
+    refused = _family_launch_result(
+        tmp_path / "glm54-refused", _glm54_config(), "test/glm54-fitq2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n",
+        extra_args=("--wip", "glm54-test", "--dry-run", "--card-memory-sample", str(sample)),
+        deployment_overrides={
+            "executable": False,
+            "wip_launchable": False,
+            "card_memory": measured_card_memory,
+        },
+    )
+    assert refused.returncode != 0
+    assert "card memory: measured (" in refused.stderr
+    assert "used=680787968B" in refused.stderr
+
+    # 4. Native V4.1 dry-run mounts sample read-only and prints card memory provenance in stdout.
+    v41_dir = tmp_path / "v41-measured"
+    v41_dir.mkdir()
+    v41 = _family_launch_result(
+        v41_dir, {"model_type": "deepseek_v41"}, "deepseek-ai/DeepSeek-V4.1-Flash",
+        "RTX_GPUS=1\nSPARK_COUNT=4\nVISION=off\n",
+        physical_gpus=(0,), root_launcher=True,
+        extra_args=("--wip", "v41-test", "--dry-run", "--card-memory-sample", str(sample)),
+        extra_env={"STUB_SPARK_ROLES": "tp4"},
+        deployment_overrides={"card_memory": measured_card_memory},
+    )
+    assert v41.returncode == 0, v41.stderr
+    v41_plan = next(line for line in v41.stderr.splitlines() if " plan " in line and "--deployment" in line)
+    assert f"-v {sample.resolve()}:/run/cuteafd-card-memory-sample:ro" in v41_plan
+    assert "--card-memory-sample /run/cuteafd-card-memory-sample" in v41_plan
+    assert "--gpu-memory-cap" not in v41_plan
+    assert "  card memory: measured (" in v41.stdout
+    assert "used=680787968B" in v41.stdout
+
+    # 5. Ordinary --dry-run without --card-memory-sample still surfaces `planned` provenance.
+    planned_card_memory = {
+        "source": "planned",
+        "detail": "planned tables (ArchContext + program code)",
+        "gpus": [{
+            "rank": 0,
+            "physical_bytes": 101_973_491_712,
+            "limit_bytes": 101_973_491_712,
+            "free_bytes": 101_387_075_584,
+            "occupied_bytes": 586_416_128,
+            "pending_code_bytes": 117_440_512,
+        }],
+    }
+    glm_planned = _family_launch_result(
+        tmp_path / "glm54-planned", _glm54_config(), "test/glm54-fitq2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\n",
+        extra_args=("--wip", "glm54-test", "--dry-run"),
+        deployment_overrides={"card_memory": planned_card_memory},
+    )
+    assert glm_planned.returncode == 0, glm_planned.stderr
+    assert "card memory: planned (" in glm_planned.stderr
+    assert "used=586416128B" in glm_planned.stderr

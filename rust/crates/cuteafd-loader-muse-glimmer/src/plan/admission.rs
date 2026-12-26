@@ -2200,22 +2200,43 @@ pub(super) fn layout(
         layout::resolve_prefill(input, report, opts, 0, MUSE_GLIMMER.prefill_limits())?.unit_rows;
     let (total, free) = layout::recipe_host_memory(opts)?;
     let host_headroom = placement::reserve::host(total, placement::reserve::DEFAULT_HOST_FLOOR);
+    let measured = opts.measured_cards(ID)?;
+    let mut pending_codes = Vec::with_capacity(opts.rtx_bytes.len());
     let mut budgets = Vec::new();
     // SM120 stage 1 (#1073). The forecast adds tower modules per candidate.
     let context = cuteafd_core::serving_capacity::SM120_CUDA_CONTEXT_BYTES;
-    for (rank, &capacity) in opts.rtx_bytes.iter().enumerate() {
-        budgets.push(p::Budget {
-            id: format!("rtx{rank}"),
-            locations: vec![p::Location::coordinator(rank as u8)],
-            physical_bytes: capacity,
-            logical_bytes: capacity,
-            headroom: placement::reserve::gpu(ID),
-            baseline: p::Baseline::Forecast {
-                occupied: context + TEXT_MODULES,
-                source: "SM120 context and modules".into(),
-                assumed: true,
-            },
-        });
+    if let Some(cards) = &measured {
+        for (rank, sample) in cards.iter().enumerate() {
+            let pending = sample.pending_or_zero();
+            pending_codes.push(pending);
+            budgets.push(p::Budget {
+                id: format!("rtx{rank}"),
+                locations: vec![p::Location::coordinator(rank as u8)],
+                physical_bytes: sample.physical_bytes,
+                logical_bytes: sample.limit_bytes,
+                headroom: placement::reserve::gpu(ID),
+                baseline: p::Baseline::Sampled {
+                    free: sample.free_bytes.saturating_sub(pending),
+                    phase: p::Phase::Load,
+                    source: format!("earlier start ({})", sample.origin),
+                },
+            });
+        }
+    } else {
+        for (rank, &capacity) in opts.rtx_bytes.iter().enumerate() {
+            budgets.push(p::Budget {
+                id: format!("rtx{rank}"),
+                locations: vec![p::Location::coordinator(rank as u8)],
+                physical_bytes: capacity,
+                logical_bytes: capacity,
+                headroom: placement::reserve::gpu(ID),
+                baseline: p::Baseline::Forecast {
+                    occupied: context + TEXT_MODULES,
+                    source: "SM120 context and modules".into(),
+                    assumed: true,
+                },
+            });
+        }
     }
     budgets.push(p::Budget {
         id: "host".into(),
@@ -2229,39 +2250,86 @@ pub(super) fn layout(
             source: "host/cgroup MemAvailable".into(),
         },
     });
-    let admitted = solve(input.checkpoint(), opts, rows, report.vision, budgets)?;
+    let admitted = if measured.is_some() && !choose_vision_rank(report.vision, opts.rtx_bytes.len()) {
+        let sms: Vec<u64> = (0..opts.rtx_bytes.len())
+            .map(|rank| u64::from(opts.coordinator_sms(rank)))
+            .collect();
+        solve_with_sms(input.checkpoint(), opts, rows, report.vision, budgets, &sms)?
+    } else {
+        solve(input.checkpoint(), opts, rows, report.vision, budgets)?
+    };
     let owner = match admitted.encoder.kind {
         EncoderKind::Rtx { gpu } => Some(gpu),
         _ => None,
     };
+    match &measured {
+        Some(cards) => opts.record_measured_card_memory(report, cards, &pending_codes),
+        None => opts.record_planned_card_memory(
+            report,
+            (0..opts.rtx_bytes.len()).map(|rank| {
+                (
+                    context,
+                    TEXT_MODULES
+                        + if owner == Some(rank) {
+                            VISION_MODULES
+                        } else {
+                            0
+                        },
+                )
+            }),
+        ),
+    }
     let plan = admitted.plan;
     let mut devices = Vec::new();
     for rank in 0..opts.rtx_bytes.len() {
         let mut items = plan.items(p::Location::coordinator(rank as u8))?;
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA context",
-            "sm_120",
-            context,
-            Basis::Calibrated,
-        ));
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA modules",
-            "sm_120",
-            TEXT_MODULES
-                + if owner == Some(rank) {
-                    VISION_MODULES
-                } else {
-                    0
-                },
-            Basis::Estimated,
-        ));
+        let capacity_bytes = if let Some(cards) = &measured {
+            let sample = &cards[rank];
+            let pending = pending_codes[rank];
+            items.push(Item::new(
+                Category::Runtime,
+                "sampled baseline",
+                "earlier start",
+                sample.occupied_bytes,
+                Basis::Exact,
+            ));
+            if pending > 0 {
+                items.push(Item::new(
+                    Category::Runtime,
+                    "pending code",
+                    ID,
+                    pending,
+                    Basis::Calibrated,
+                ));
+            }
+            sample.limit_bytes
+        } else {
+            items.push(Item::new(
+                Category::Runtime,
+                "CUDA context",
+                "sm_120",
+                context,
+                Basis::Calibrated,
+            ));
+            items.push(Item::new(
+                Category::Runtime,
+                "CUDA modules",
+                "sm_120",
+                TEXT_MODULES
+                    + if owner == Some(rank) {
+                        VISION_MODULES
+                    } else {
+                        0
+                    },
+                Basis::Estimated,
+            ));
+            opts.rtx_bytes[rank]
+        };
         items.extend(placement::reserve::gpu_item(ID));
         devices.push(DeviceLayout {
             kind: DeviceKind::Rtx,
             index: rank as u32,
-            capacity_bytes: opts.rtx_bytes[rank],
+            capacity_bytes,
             worker_budget_bytes: 0,
             kv_tokens: plan.pool_tokens,
             items,

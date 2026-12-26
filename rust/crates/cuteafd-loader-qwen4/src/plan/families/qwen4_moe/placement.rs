@@ -262,6 +262,11 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         Err(error) => return refused(report, format!("Qwen4 MoE host inventory refused: {error:#}"),
             "Provide a host memory sample."),
     };
+    let measured = match opts.measured_cards("qwen4_moe") {
+        Ok(measured) => measured,
+        Err(error) => return refused(report, error.to_string(),
+            "Pass a valid PreWeight Qwen4 MoE card memory sample matching --rtx."),
+    };
     let mut budgets = forecast_budgets(opts, ranks, total, available);
     let mut shape = build_shape(
         cfg,
@@ -273,13 +278,27 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
     budgets[0].headroom = cuteafd_loader_placement::placement::reserve::host(total, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR);
     let mut arches = Vec::with_capacity(gpus);
-    for budget in &mut budgets[1..=gpus] {
-        let arch = cuteafd_loader_placement::placement::ArchContext::coordinator(budget.physical_bytes, None);
-        budget.logical_bytes = policy.gpu_cap_bytes(budget.physical_bytes);
-        budget.headroom = cuteafd_loader_placement::placement::reserve::gpu(cfg.family_id());
-        budget.baseline = Baseline::Forecast { occupied: arch.context_bytes,
-            source: "SM120 context forecast".into(), assumed: true };
-        arches.push(arch);
+    for (rank, budget) in budgets[1..=gpus].iter_mut().enumerate() {
+        if let Some(cards) = &measured {
+            let sample = &cards[rank];
+            let arch = sample.arch_context().clone();
+            budget.physical_bytes = sample.physical_bytes;
+            budget.logical_bytes = policy.gpu_cap_bytes(sample.limit_bytes);
+            budget.headroom = cuteafd_loader_placement::placement::reserve::gpu(cfg.family_id());
+            budget.baseline = Baseline::Sampled {
+                free: sample.free_bytes,
+                phase: cuteafd_loader_placement::placement::planner::Phase::Load,
+                source: format!("earlier start ({})", sample.origin),
+            };
+            arches.push(arch);
+        } else {
+            let arch = cuteafd_loader_placement::placement::ArchContext::coordinator(budget.physical_bytes, None);
+            budget.logical_bytes = policy.gpu_cap_bytes(budget.physical_bytes);
+            budget.headroom = cuteafd_loader_placement::placement::reserve::gpu(cfg.family_id());
+            budget.baseline = Baseline::Forecast { occupied: arch.context_bytes,
+                source: "SM120 context forecast".into(), assumed: true };
+            arches.push(arch);
+        }
     }
     // The MUL1 prefill routes of each coordinator GPU depend on its SM count.
     let rank_sms = (0..arches.len()).map(|rank| opts.coordinator_sms(rank) as usize).collect::<Vec<_>>();
@@ -383,8 +402,12 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         let code = arches.iter().enumerate().map(|(rank, arch)| {
             let selected = rank_programs(&model, &shape, &expert, &core, rank, drafter_config.as_ref(),
                 compact.as_ref())?;
-            Ok(cuteafd_loader_placement::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", gpus == 2, rank as u8, arch,
-                Some(&selected)).bytes)
+            let allowance = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", gpus == 2, rank as u8, arch,
+                Some(&selected));
+            Ok(match &measured {
+                Some(cards) => cards[rank].resolve_pending_code(allowance, arch.context_bytes),
+                None => allowance.bytes,
+            })
         }).collect::<anyhow::Result<Vec<_>>>()?;
         Ok((drafter_config, warm, draft_rows, code))
     })();
@@ -399,6 +422,13 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 "Supported shapes are 1-2 RTX with 0-8 Sparks.");
         }
     };
+    match &measured {
+        Some(cards) => opts.record_measured_card_memory(report, cards, &code),
+        None => opts.record_planned_card_memory(
+            report,
+            arches.iter().zip(&code).map(|(arch, &bytes)| (arch.context_bytes, bytes)),
+        ),
+    }
     let solve_recipe = |spark_engram: bool| -> anyhow::Result<_> {
         use crate::placement::families::qwen4::moe_plan::MoeDrafter;
         let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.core_prefill(), rank_sms.clone(), draft_rows, shape.mtp)?;
@@ -481,7 +511,11 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             (DeviceKind::Spark, ranks, |rank| spark(rank as usize))] {
             for index in 0..count {
                 let items = known.items(location(index as u8)).map_err(|error| error.to_string())?;
-                let capacity = if kind == DeviceKind::Rtx { opts.rtx_bytes[index] } else { opts.spark_capacity(index) };
+                let capacity = if kind == DeviceKind::Rtx {
+                    measured.as_ref().map_or(opts.rtx_bytes[index], |cards| cards[index].limit_bytes)
+                } else {
+                    opts.spark_capacity(index)
+                };
                 devices.push(DeviceLayout { kind, index: index as u32, capacity_bytes: capacity,
                     worker_budget_bytes: if kind == DeviceKind::Spark { capacity } else { 0 }, items,
                     kv_tokens: if kind == DeviceKind::Rtx { known.pool_tokens } else { 0 } });

@@ -101,9 +101,23 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         opts.decode_graphs, opts.decode_rows, opts.inkling_kv, opts.inkling_swa_kv,
         || crate::families::inkling2::live_twins::proof(manifest.as_deref(), opts.inkling_kv, opts.inkling_swa_kv,
             opts.decode_rows as usize, &weights.targets));
+    let measured = match opts.measured_cards("inkling2") {
+        Ok(measured) => measured,
+        Err(error) => {
+            report.refuse_placement(error.to_string(), "Pass a valid PreWeight Inkling 2 card memory sample matching --rtx.");
+            return empty(notes);
+        }
+    };
+    let coordinator = match &measured {
+        Some(resolved) => Coordinator::Measured {
+            samples: resolved.iter().map(|c| (c.physical_bytes, c.limit_bytes, c.free_bytes)).collect(),
+            loaded_code: resolved.iter().map(|c| c.pending_or_zero()).collect(),
+        },
+        None => Coordinator::Planned { cards: cards.clone() },
+    };
     let request = FactsRequest { target_pool_tokens: opts.target_pool_tokens, vision: report.vision, vision_replicas: opts.vision_replicas,
         media_cache_bytes: opts.media_cache_bytes, checkpoint: input.checkpoint(), catalog, cfg, kv_format: opts.inkling_kv, swa_format: opts.inkling_swa_kv, drafter, manifest_path: manifest_path.as_deref(),
-        manifest, coordinator: Coordinator::Planned { cards: cards.clone() }, attention, spark_ranks: ranks,
+        manifest, coordinator, attention, spark_ranks: ranks,
         spark_bytes, prefill: shape, decode_graphs: opts.decode_graphs, decode_graph_buckets, decode_rows: opts.decode_rows, context_tokens: opts.context_tokens, pool_tokens: opts.pool_tokens, sequences,
         host, host_cache_bytes: opts.host_cache_bytes, prefix_entries: opts.prefix_entries("inkling2"),
         prefix_mark_budget: opts.mimo_prefix_mark_bytes,
@@ -113,6 +127,16 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
         Ok(inputs) => inputs,
         Err(refused) => { report.refuse_placement(refused.what, refused.how); return empty(notes); }
     };
+    match &measured {
+        Some(resolved) => opts.record_measured_card_memory(report, resolved, &inputs.code),
+        None => opts.record_planned_card_memory(
+            report,
+            (0..gpus).map(|gpu| {
+                let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", cards[gpu].physical_bytes);
+                (arch.context_bytes, inputs.code[gpu])
+            }),
+        ),
+    }
     opts.apply_spark_capacities(&mut inputs.budgets);
     if let LocalPackage::Missing(reason) = &inputs.local {
         notes.push(format!("Inkling 2 RTX onboarding unavailable: {reason}"));

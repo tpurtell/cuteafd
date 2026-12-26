@@ -197,8 +197,47 @@ fn single_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan:
         place_host_embedding(report, checkpoint, &mut devices, &mut waste, &mut notes);
     }
     let pkg = if exl3 { "exl3" } else { "fp8" };
-    devices[0].items.push(runtime_item(shape.manifest.as_deref(), &program_families("qwen4", false),
-        pkg, false, 0, options.rtx_bytes[0]));
+    match options.measured_cards("qwen4") {
+        Ok(Some(measured)) => {
+            let sample = &measured[0];
+            let arch = sample.arch_context();
+            let allowance = cuteafd_loader_plan::plan::layout::runtime_code_allowance(
+                shape.manifest.as_deref(),
+                &program_families("qwen4", false),
+                pkg,
+                false,
+                0,
+                arch,
+                |_| true,
+            );
+            let pending = sample.resolve_pending_code(allowance, arch.context_bytes);
+            devices[0].capacity_bytes = sample
+                .limit_bytes
+                .saturating_sub(cuteafd_loader_placement::placement::reserve::gpu("qwen4"));
+            devices[0].items.push(Item::new(Category::Runtime, "sampled baseline", "earlier start", sample.occupied_bytes, Basis::Exact));
+            if pending > 0 {
+                devices[0].items.push(Item::new(Category::Runtime, "pending code", "qwen4", pending, Basis::Calibrated));
+            }
+            options.record_measured_card_memory(report, &measured, &[pending]);
+        }
+        Ok(None) => {
+            let arch = cuteafd_loader_placement::placement::ArchContext::coordinator(options.rtx_bytes[0], None);
+            let allowance = cuteafd_loader_plan::plan::layout::runtime_code_allowance(
+                shape.manifest.as_deref(),
+                &program_families("qwen4", false),
+                pkg,
+                false,
+                0,
+                &arch,
+                |_| true,
+            );
+            devices[0].items.push(Item::new(Category::Runtime, "context+modules", "", arch.context_bytes + allowance.bytes, allowance.basis));
+            options.record_planned_card_memory(report, [(arch.context_bytes, allowance.bytes)]);
+        }
+        Err(error) => {
+            report.refuse_placement(error.to_string(), "Pass a valid PreWeight Qwen4 card memory sample.");
+        }
+    }
     let spark_ranks = expert_world;
     let mut working = cuteafd_loader_placement::placement::SparkWorkingSet { rtx_layers: Vec::new(),
         spark_layers: if spark_ranks > 0 { (0..model.spec().layers.len()).collect() } else { Vec::new() },
@@ -422,7 +461,7 @@ fn placement(input: &cuteafd_loader_plan::plan::PlanInput, report: &mut PlanRepo
         admission: QwenAdmissionInputs { prefill_shape, cfg: &cfg, layers: cfg.layers, mtp, kv_format: options.qwen_kv, manifest,
             prefill_rows: span, slots: options.resolved_state_slots("qwen4"), mark_bytes: marks,
             ple, future_expert_bytes: 0, headroom: cuteafd_loader_placement::placement::reserve::gpu("qwen4"), decode_rows },
-        capacity_bytes: options.rtx_bytes[0], baseline: Baseline::Planned { context_bytes: 0, loaded_bytes },
+        capacity_bytes: options.resolved_card_sample(0).map_or(options.rtx_bytes[0], |s| s.limit_bytes), baseline: Baseline::Planned { context_bytes: 0, loaded_bytes },
         pending_code_bytes: 0, max_context: shape.context_tokens,
         requested_pool: options.pool_tokens.filter(|&n| n > 0), spark_ranks, host, encoders,
     };
@@ -688,17 +727,46 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
     // The head split loads its half programs next to the whole ones (MTP, HC, indexer, PLE, head).
     let halves = head_split::programs(options.qwen_kv);
     let families: &[&str] = if attention == AttentionPlacement::Heads { &["qwen4", "qwen42"] } else { &["qwen4"] };
+    let measured = match options.measured_cards("qwen4") {
+        Ok(measured) => measured,
+        Err(error) => {
+            report.refuse_placement(error.to_string(), "Pass a valid PreWeight Qwen4 card memory sample matching --rtx 2.");
+            return MemoryLayout { devices: Vec::new(), pool_tokens: 0, waste: Vec::new(), notes: vec![error.to_string()] };
+        }
+    };
+    let mut pending_codes = Vec::with_capacity(options.rtx_bytes.len());
+    let mut planned_cards = Vec::with_capacity(options.rtx_bytes.len());
     let mut devices = options.rtx_bytes.iter().enumerate().map(|(rank, &capacity)| {
-        let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", capacity);
         let programs = manifest.map(|m| cuteafd_loader_placement::placement::ProgramSet::from_manifest_filtered(m, families, |name|
                 !name.starts_with("qwen42_") || halves.iter().any(|half| half == name)))
             .unwrap_or_else(|| cuteafd_loader_placement::placement::ProgramSet::from_names(families, []));
-        let allowance = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("qwen4", pkg,
-            true, rank as u8, arch, Some(&programs));
-        DeviceLayout { kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: capacity, worker_budget_bytes: 0,
-            items: vec![Item::new(Category::Runtime, "context+modules", "SM120",
-                arch.context_bytes + allowance.bytes, allowance.basis)], kv_tokens: 0 }
+        if let Some(cards) = &measured {
+            let sample = &cards[rank];
+            let arch = sample.arch_context();
+            let allowance = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("qwen4", pkg,
+                true, rank as u8, arch, Some(&programs));
+            let pending = sample.resolve_pending_code(allowance, arch.context_bytes);
+            pending_codes.push(pending);
+            let mut items = vec![Item::new(Category::Runtime, "sampled baseline", "earlier start", sample.occupied_bytes, Basis::Exact)];
+            if pending > 0 {
+                items.push(Item::new(Category::Runtime, "pending code", "qwen4", pending, Basis::Calibrated));
+            }
+            DeviceLayout { kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: sample.limit_bytes, worker_budget_bytes: 0,
+                items, kv_tokens: 0 }
+        } else {
+            let arch = cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", capacity);
+            let allowance = cuteafd_loader_placement::placement::inventory::loaded_code_allowance("qwen4", pkg,
+                true, rank as u8, arch, Some(&programs));
+            planned_cards.push((arch.context_bytes, allowance.bytes));
+            DeviceLayout { kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: capacity, worker_budget_bytes: 0,
+                items: vec![Item::new(Category::Runtime, "context+modules", "SM120",
+                    arch.context_bytes + allowance.bytes, allowance.basis)], kv_tokens: 0 }
+        }
     }).collect::<Vec<_>>();
+    match &measured {
+        Some(cards) => options.record_measured_card_memory(report, cards, &pending_codes),
+        None => options.record_planned_card_memory(report, planned_cards),
+    }
     let mut notes = vec![format!("resolved context {context} tokens"), match attention {
         AttentionPlacement::Heads => "Qwen attention, GDN and shared expert split by heads; all routed experts native TP2; PLE, head and MTP on rtx0",
         _ => "Qwen whole-layer attention ranges; all routed experts native TP2; head and MTP on rtx0",
@@ -927,7 +995,7 @@ fn apply(input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions, 
             manifest, prefill_rows: rows, slots: options.resolved_state_slots("qwen4"),
             mark_bytes: marks * mark_bytes,
             ple, future_expert_bytes: 0, headroom, decode_rows },
-        gpus: [0, 1].map(|rank| GpuBudget { capacity_bytes: options.rtx_bytes[rank], reserve_bytes: headroom,
+        gpus: [0, 1].map(|rank| GpuBudget { capacity_bytes: options.resolved_card_sample(rank).map_or(options.rtx_bytes[rank], |s| s.limit_bytes), reserve_bytes: headroom,
             baseline: Baseline::Planned { context_bytes: 0, loaded_bytes: devices[rank].used_bytes() } }),
         arenas: &arenas, layer_experts: &costs, layer_extra: &extra, fixed,
         tp2_workspace: [0; 2], pending_code_bytes: [0; 2], mark_slots: marks, max_context: context,

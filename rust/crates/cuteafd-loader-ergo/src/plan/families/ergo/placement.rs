@@ -253,30 +253,83 @@ pub(super) fn layout(
             );
         }
     };
-    let fixed = match planned_code(input, opts, &cards, &projections, is_exl3) {
-        Ok(fixed) => fixed,
+    let measured = match opts.measured_cards("ergo") {
+        Ok(measured) => measured,
         Err(error) => {
             return refused(
                 report,
-                format!("Ergo program manifest refused: {error:#}"),
-                "Supply the image's PROGRAMS.json.",
+                error.to_string(),
+                "Pass a valid PreWeight Ergo card memory sample matching --rtx.",
             );
         }
     };
+    let (fixed, code_bytes) = match &measured {
+        Some(resolved) => {
+            let codes: Vec<u64> = resolved.iter().map(|s| s.pending_or_zero()).collect();
+            let demands = match codes.iter().enumerate()
+                .filter(|&(_, &bytes)| bytes > 0)
+                .map(|(rank, &bytes)| shared::code_demand(rank, bytes))
+                .collect::<anyhow::Result<Vec<_>>>()
+            {
+                Ok(demands) => demands,
+                Err(error) => return refused(report, format!("Ergo pending code refused: {error:#}"), "Check pending code bytes."),
+            };
+            (demands, codes)
+        }
+        None => match planned_code(input, opts, &cards, &projections, is_exl3) {
+            Ok(fixed) => fixed,
+            Err(error) => {
+                return refused(
+                    report,
+                    format!("Ergo program manifest refused: {error:#}"),
+                    "Supply the image's PROGRAMS.json.",
+                );
+            }
+        },
+    };
 
-    let mut budgets = cards
-        .iter()
-        .enumerate()
-        .map(|(gpu, card)| {
-            shared::planned_budget(
-                gpu as u8,
-                card.physical_bytes,
-                card.logical_bytes,
-                cuteafd_loader_placement::placement::reserve::gpu("ergo"),
-                ArchContext::for_device("sm_120", card.physical_bytes).context_bytes,
-            )
-        })
-        .collect::<Vec<_>>();
+    let mut budgets = match &measured {
+        Some(resolved) => {
+            opts.record_measured_card_memory(report, resolved, &code_bytes);
+            resolved
+                .iter()
+                .enumerate()
+                .map(|(gpu, sample)| {
+                    shared::measured_budget(
+                        gpu as u8,
+                        sample.physical_bytes,
+                        sample.limit_bytes,
+                        cuteafd_loader_placement::placement::reserve::gpu("ergo"),
+                        sample.free_bytes,
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+        None => {
+            opts.record_planned_card_memory(
+                report,
+                cards.iter().enumerate().map(|(gpu, card)| {
+                    (
+                        ArchContext::for_device("sm_120", card.physical_bytes).context_bytes,
+                        code_bytes.get(gpu).copied().unwrap_or(0),
+                    )
+                }),
+            );
+            cards
+                .iter()
+                .enumerate()
+                .map(|(gpu, card)| {
+                    shared::planned_budget(
+                        gpu as u8,
+                        card.physical_bytes,
+                        card.logical_bytes,
+                        cuteafd_loader_placement::placement::reserve::gpu("ergo"),
+                        ArchContext::for_device("sm_120", card.physical_bytes).context_bytes,
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+    };
     budgets.extend(
         (0..effective_ranks).map(|rank| shared::spark_budget(rank as u8, opts.spark_capacity(rank))),
     );
@@ -712,7 +765,7 @@ fn planned_code(
     cards: &[cuteafd_loader_placement::placement::CoordinatorCard],
     projections: &[crate::families::ergo::weight_layout::RankProjections],
     is_exl3: bool,
-) -> anyhow::Result<Vec<Demand>> {
+) -> anyhow::Result<(Vec<Demand>, Vec<u64>)> {
     let gpus = cards.len();
     let expert_tag = if is_exl3 { "exl3" } else { "mxfp4" };
     let path = opts.workspace_manifest.as_deref().or_else(|| {
@@ -720,20 +773,22 @@ fn planned_code(
         path.is_file().then_some(path)
     });
     let Some(path) = path else {
-        return (0..gpus)
-            .map(|rank| {
-                let arch = ArchContext::for_device("sm_120", cards[rank].physical_bytes);
-                let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
-                    "ergo",
-                    expert_tag,
-                    gpus == 2,
-                    rank as u8,
-                    arch,
-                    None,
-                );
-                shared::code_demand(rank, code.bytes)
-            })
-            .collect();
+        let mut demands = Vec::with_capacity(gpus);
+        let mut codes = Vec::with_capacity(gpus);
+        for rank in 0..gpus {
+            let arch = ArchContext::for_device("sm_120", cards[rank].physical_bytes);
+            let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
+                "ergo",
+                expert_tag,
+                gpus == 2,
+                rank as u8,
+                arch,
+                None,
+            );
+            codes.push(code.bytes);
+            demands.push(shared::code_demand(rank, code.bytes)?);
+        }
+        return Ok((demands, codes));
     };
     let manifest = input.manifest(path)?;
     let programs = shared::program_set_with_formats(
@@ -742,22 +797,24 @@ fn planned_code(
         opts.ergo_kv.full,
         opts.ergo_kv.sliding,
     );
-    (0..gpus)
-        .map(|rank| {
-            let mut programs = programs.clone();
-            projections[rank].include_native_programs(&mut programs);
-            let arch = ArchContext::for_device("sm_120", cards[rank].physical_bytes);
-            let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
-                "ergo",
-                expert_tag,
-                gpus == 2,
-                rank as u8,
-                arch,
-                Some(&programs),
-            );
-            shared::code_demand(rank, code.bytes)
-        })
-        .collect()
+    let mut demands = Vec::with_capacity(gpus);
+    let mut codes = Vec::with_capacity(gpus);
+    for rank in 0..gpus {
+        let mut programs = programs.clone();
+        projections[rank].include_native_programs(&mut programs);
+        let arch = ArchContext::for_device("sm_120", cards[rank].physical_bytes);
+        let code = cuteafd_loader_placement::placement::inventory::loaded_code_allowance(
+            "ergo",
+            expert_tag,
+            gpus == 2,
+            rank as u8,
+            arch,
+            Some(&programs),
+        );
+        codes.push(code.bytes);
+        demands.push(shared::code_demand(rank, code.bytes)?);
+    }
+    Ok((demands, codes))
 }
 
 fn ergo_spark_io(

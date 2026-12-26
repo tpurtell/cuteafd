@@ -565,7 +565,7 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
     Ok((draft, owners, quota))
 }
 
-fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions,
+fn placement(report: &mut PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, options: &LayoutOptions,
     devices: &[DeviceLayout], sparks: &[DeviceLayout], manifest: Option<&serde_json::Value>, rows: u64, context: u64,
     core: Option<&crate::families::glm5::core::CoreCharges>,
     context_programs: Option<crate::placement::families::glm5::GlmContext>)
@@ -655,7 +655,7 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
         storage: LocalStorage::for_snapshot(&checkpoint.snapshot)?,
         route_checks: true, peer_diagnostics: false, activations: options.exlr8_prefill_activations };
     let source = local.as_ref().map(|local| LocalPhysicalSource::read(&cfg, &catalog, local, &physical, None)).transpose()?;
-    let (draft, mut additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
+    let (draft, additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
         context, attention, gpus, maximum_pages, decode_rows)?;
     use cuteafd_loader_plan::{plan::encoder::EncoderRequest, plan::encoder::EncoderHardware, plan::encoder::EncoderGpuBudget, plan::encoder::EncoderSparkBudget, plan::encoder::EncoderKind};
     let towers = towers(report, checkpoint);
@@ -693,8 +693,35 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
         spark_rings_for_ranks(spark_ranks)?,
         options.spark_reply_formats)?;
     let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
-    let budgets = production_budgets(&options.rtx_bytes[..gpus].iter().map(|&n| (n, n)).collect::<Vec<_>>(),
+    let measured = options.measured_cards(cfg.family_id())?;
+    let card_caps: Vec<(u64, u64)> = match &measured {
+        Some(cards) => cards.iter().map(|c| (c.physical_bytes, c.limit_bytes)).collect(),
+        None => options.rtx_bytes[..gpus].iter().map(|&n| (n, n)).collect(),
+    };
+    let mut budgets = production_budgets(&card_caps,
         cuteafd_loader_placement::placement::reserve::gpu("glm5"), host, cuteafd_loader_placement::placement::reserve::host(host.0, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR), &options.spark_capacities(spark_ranks))?;
+    match &measured {
+        Some(cards) => {
+            let pending: Vec<u64> = cards.iter().map(|c| c.pending_or_zero()).collect();
+            for (rank, (budget, sample)) in budgets.iter_mut().zip(cards).enumerate() {
+                let effective_free = sample.free_bytes.saturating_sub(pending[rank]);
+                budget.baseline = Baseline::Sampled {
+                    free: effective_free,
+                    phase: Phase::Load,
+                    source: "earlier start pre-weight sample".into(),
+                };
+            }
+            options.record_measured_card_memory(report, cards, &pending);
+        }
+        None => {
+            options.record_planned_card_memory(
+                report,
+                options.rtx_bytes[..gpus].iter().map(|&n| {
+                    (cuteafd_loader_placement::placement::ArchContext::for_device("sm_120", n).context_bytes, 0)
+                }),
+            );
+        }
+    }
     let request = production_request(cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard, prefill, operation,
         cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);
     let mut prepared = ProductionInput { decode_graphs: options.decode_graphs,
@@ -863,8 +890,22 @@ pub fn native_layout_with_metadata(checkpoint: &Checkpoint, options: &LayoutOpti
     let (decode_link, prefill_link) = production_links_rows(&cfg, spark_ranks, prefill, spark_decode_rows,
         cuteafd_core::SparkIngress::Fp8K32, rings, options.spark_reply_formats)?;
     let host = cuteafd_loader_plan::plan::layout::recipe_host_memory(options)?;
-    let budgets = production_budgets(&options.rtx_bytes.iter().map(|&n| (n, n)).collect::<Vec<_>>(),
+    let measured = options.measured_cards(cfg.family_id())?;
+    let card_caps: Vec<(u64, u64)> = match &measured {
+        Some(cards) => cards.iter().map(|c| (c.physical_bytes, c.limit_bytes)).collect(),
+        None => options.rtx_bytes.iter().map(|&n| (n, n)).collect(),
+    };
+    let mut budgets = production_budgets(&card_caps,
         cuteafd_loader_placement::placement::reserve::gpu("glm5"), host, cuteafd_loader_placement::placement::reserve::host(host.0, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR), &options.spark_capacities(spark_ranks))?;
+    if let Some(cards) = &measured {
+        for (budget, sample) in budgets.iter_mut().zip(cards) {
+            budget.baseline = Baseline::Sampled {
+                free: sample.free_bytes.saturating_sub(sample.pending_or_zero()),
+                phase: Phase::Load,
+                source: "earlier start pre-weight sample".into(),
+            };
+        }
+    }
     let operation = Operation::Serving;
     let request = production_request(cuteafd_loader_placement::placement::planner::Context::resolve(context, (options.context_tokens > 0).then_some(options.context_tokens)), options.pool_tokens, onboard, prefill, operation,
         cuteafd_loader_placement::placement::ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);

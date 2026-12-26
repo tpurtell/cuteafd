@@ -230,19 +230,58 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         programs.require_trellis_programs(&serde_json::from_slice(&bytes)
             .with_context(|| format!("parsing {}", manifest.display()))?)?;
     }
+    let measured = options.measured_cards("deepseek_v41")?;
     let mut cards = Vec::with_capacity(ranks);
-    for (gpu, &total) in options.rtx_bytes.iter().enumerate() {
-        let arch = ArchContext::coordinator(total, None);
-        let ceiling = total;
-        devices[gpu].capacity_bytes = ceiling;
-        devices[gpu].items.clear();
-        cards.push((total, ceiling));
-        for (bytes, source) in [(arch.context_bytes, "CUDA context"), (admission::MODULE_BYTES, "V4.1 native modules")] {
-            reserves.push(Opaque { location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated,
-                lifetime: Lifetime::RESIDENT, source: source.into(), physical: true });
+    match &measured {
+        Some(resolved) => {
+            let mut pending_codes = Vec::with_capacity(ranks);
+            for (gpu, sample) in resolved.iter().enumerate() {
+                devices[gpu].capacity_bytes = sample.limit_bytes;
+                devices[gpu].items.clear();
+                cards.push((sample.physical_bytes, sample.limit_bytes));
+                let pending = sample.pending_or_zero();
+                pending_codes.push(pending);
+                reserves.push(Opaque {
+                    location: Location::coordinator(gpu as u8),
+                    bytes: sample.occupied_bytes,
+                    basis: Basis::Calibrated,
+                    lifetime: Lifetime::RESIDENT,
+                    source: "sampled baseline".into(),
+                    physical: true,
+                });
+                if pending > 0 {
+                    reserves.push(Opaque {
+                        location: Location::coordinator(gpu as u8),
+                        bytes: pending,
+                        basis: Basis::Calibrated,
+                        lifetime: Lifetime::RESIDENT,
+                        source: "V4.1 pending code".into(),
+                        physical: true,
+                    });
+                }
+                reserves.push(admission::graph_allowance(ranks, gpu, lanes, options.decode_rows, options.decode_graphs,
+                    options.decode_graph_buckets)?);
+            }
+            options.record_measured_card_memory(report, resolved, &pending_codes);
         }
-        reserves.push(admission::graph_allowance(ranks, gpu, lanes, options.decode_rows, options.decode_graphs,
-            options.decode_graph_buckets)?);
+        None => {
+            let mut planned = Vec::with_capacity(ranks);
+            for (gpu, &total) in options.rtx_bytes.iter().enumerate() {
+                let arch = ArchContext::coordinator(total, None);
+                let ceiling = total;
+                devices[gpu].capacity_bytes = ceiling;
+                devices[gpu].items.clear();
+                cards.push((total, ceiling));
+                planned.push((arch.context_bytes, admission::MODULE_BYTES));
+                for (bytes, source) in [(arch.context_bytes, "CUDA context"), (admission::MODULE_BYTES, "V4.1 native modules")] {
+                    reserves.push(Opaque { location: Location::coordinator(gpu as u8), bytes, basis: Basis::Calibrated,
+                        lifetime: Lifetime::RESIDENT, source: source.into(), physical: true });
+                }
+                reserves.push(admission::graph_allowance(ranks, gpu, lanes, options.decode_rows, options.decode_graphs,
+                    options.decode_graph_buckets)?);
+            }
+            options.record_planned_card_memory(report, planned);
+        }
     }
     if let Some(draft) = &draft {
         startup.extend(owners.draft_load_phases(draft)?.iter().map(Owner::from_demand));
