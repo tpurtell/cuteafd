@@ -18,25 +18,22 @@ pub struct Selection {
 
 type Fill = dyn Fn(usize, &[u8], &mut [u8]) -> Result<()> + Send + Sync;
 pub enum Initializer {
-    Blocks {
-        block: usize,
-        fill: Box<Fill>,
-    },
+    Blocks { block: usize, fill: Box<Fill> },
     /// The sources are BF16 and the view is FP32.
     WidenBf16,
     /// Concatenate BF16 and F32 slices, expanding only the BF16 pieces.
     F32Pieces,
-    /// Validate a whole source before selecting the rank-local bytes.
-    Host {
+    /// Validate one aligned F32 slice before selecting rank-local F32 values.
+    HostF32 {
         fill: Box<Fill>,
     },
 }
 
 impl Initializer {
-    pub fn from_host(
+    pub fn from_host_f32(
         fill: impl Fn(&[u8], &mut [u8]) -> Result<()> + Copy + Send + Sync + 'static,
     ) -> Self {
-        Self::Host {
+        Self::HostF32 {
             fill: Box::new(move |_, raw, dst| fill(raw, dst)),
         }
     }
@@ -75,12 +72,7 @@ impl Recipe {
             .fitq2_sources(view.snapshot())?;
         let parts = cuteafd_loader_placement::formats::fitq2::plan_exact_staging(view)?
             .into_iter()
-            .map(|r| {
-                (
-                    (r.part.shard.clone(), r.part.byte_offset),
-                    (r.part, r.dtype),
-                )
-            })
+            .map(|r| ((r.part.shard.clone(), r.part.byte_offset), (r.part, r.dtype)))
             .collect::<HashMap<_, _>>();
         for (name, target) in layout.views().iter().filter(|(n, _)| !encoded.contains(*n)) {
             let Selection {
@@ -89,11 +81,11 @@ impl Recipe {
             } = selected
                 .remove(name)
                 .with_context(|| format!("missing FITQ exact selection {name}"))?;
-            let from_host = matches!(initialize, Some(Initializer::Host { .. }));
+            let from_host = matches!(initialize, Some(Initializer::HostF32 { .. }));
             if from_host {
                 ensure!(
-                    sources.len() == 1,
-                    "expected a single FITQ host source for {name}"
+                    sources.len() == 1 && target.bytes() % 4 == 0,
+                    "expected a single FITQ host source and F32 output for {name}"
                 );
             }
             let mut host = None;
@@ -125,13 +117,13 @@ impl Recipe {
                     "invalid FITQ source for {name}"
                 );
                 let expand = pieces && dtype == Some(&cuteafd_core::DType::Bf16);
-                if pieces && !expand {
+                if from_host || (pieces && !expand) {
                     ensure!(
                         dtype == Some(&cuteafd_core::DType::F32)
                             && [stride, columns.start, columns.end]
                                 .iter()
                                 .all(|at| at % 4 == 0),
-                        "{name}: expected whole F32 or BF16 values"
+                        "{name}: expected whole F32 values"
                     );
                 }
                 if widen || expand {
@@ -141,9 +133,7 @@ impl Recipe {
                         part.tensor_name
                     );
                     ensure!(
-                        [stride, columns.start, columns.end]
-                            .iter()
-                            .all(|at| at % 2 == 0),
+                        [stride, columns.start, columns.end].iter().all(|at| at % 2 == 0),
                         "{name}: a slice of {} cuts BF16 values apart",
                         part.tensor_name
                     );
@@ -190,7 +180,7 @@ impl Recipe {
             );
             match initialize {
                 None | Some(Initializer::F32Pieces) => {}
-                Some(Initializer::Host { fill }) => {
+                Some(Initializer::HostF32 { fill }) => {
                     self.pinned = self.pinned.max(target.bytes());
                     self.local.push(Local {
                         start: target.offset(),
