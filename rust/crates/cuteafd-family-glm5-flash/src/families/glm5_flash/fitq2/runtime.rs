@@ -216,9 +216,11 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     #[cfg(not(any(test, feature = "dev-glmf-fitq2")))]
     let draft_home = None;
 
-    let push = process.push_required.then_some(input.attention.mode);
-    ensure!(push.is_none() || (world == 0 && draft_home.is_none()),
-        "GLM Flash FITQ push requires a local target without a drafter");
+    let push_mode = process.push_required.then_some(input.attention.mode);
+    ensure!(
+        push_mode.is_none() || (world == 0 && draft_home.is_none()),
+        "GLM Flash FITQ push requires a local target without a drafter"
+    );
     let (admitted, plans, workers) = if world == 0 {
         let local = |process: ProcessOwners| -> Result<_> {
             #[cfg(any(test, feature = "dev-glmf-fitq2"))]
@@ -234,7 +236,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
                     embedding = %embedding_home(&admitted.placement), "NextN admitted");
                 return Ok((admitted, plans));
             }
-            if push.is_some() {
+            if push_mode.is_some() {
                 use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_push;
                 let rtx = local_rtx(view, &input, &devices, &package, policy)?;
                 return admit_rtx_push(view, input, sms, rtx, process, &push::group::Price(view));
@@ -270,7 +272,9 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
             && admitted.fitq2_workspace.is_some() == !admitted.working.rtx_layers.is_empty(),
         "expected GLM Flash FITQ TP2 target"
     );
-    let push = push.map(|mode| push::group::prepare(view, &admitted, devices, &package, &plans, mode)).transpose()?;
+    let push_group = push_mode
+        .map(|mode| push::group::prepare(view, &admitted, devices, &package, &plans, mode))
+        .transpose()?;
     Ok((
         admitted,
         Pending {
@@ -282,7 +286,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
             devices,
             workers,
             routing,
-            push,
+            push: push_group,
         },
     ))
 }

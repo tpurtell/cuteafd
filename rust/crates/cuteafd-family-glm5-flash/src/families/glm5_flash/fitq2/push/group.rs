@@ -7,72 +7,20 @@ use crate::shared::{
     },
     memory::push_fitq2::{RoutedPush, RtxSet},
 };
-use cuteafd_core::memory_layout::Category;
-use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::PushPricing;
+use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::{
+    DenseReceiver, PushPricing, RECEIVER_GROUP, RoutedReceiver, receiver_charges,
+};
 use cuteafd_loader_placement::{formats::fitq2::RoutedLayerStaging, placement::planner as p};
 
 pub(crate) struct Price<'v>(pub(crate) &'v CheckpointView);
 
-const GROUP: &str = "GLM Flash FITQ push receiver";
-
-fn charge(rank: usize, name: &str, location: p::Location, bytes: usize) -> p::Allocation {
-    p::Allocation::buffer(
-        format!("glmf.fitq2.push.{rank}.{name}"),
-        location,
-        bytes as u64,
-        p::Lifetime {
-            first: p::Phase::Load,
-            last: p::Phase::Load,
-        },
-        Category::Staging,
-        GROUP,
-    )
-}
-
-fn dense_charges(demand: [DenseHostDemand; 2]) -> Result<Vec<p::Allocation>> {
+fn dense_cost(demand: [DenseHostDemand; 2]) -> Result<[DenseReceiver; 2]> {
     let ring = ring_bytes()?;
-    Ok(demand
-        .into_iter()
-        .enumerate()
-        .flat_map(|(rank, d)| {
-            [
-                charge(rank, "ring", p::Location::PINNED, ring),
-                charge(
-                    rank,
-                    "transform",
-                    p::Location::PINNED,
-                    d.staging.staging_bytes,
-                ),
-                charge(rank, "tables", p::Location::HOST, d.staging.table_bytes),
-            ]
-        })
-        .filter(|a| a.bytes != 0)
-        .collect())
-}
-
-fn routed_charges(
-    rank: usize,
-    push: &RoutedPush<'_>,
-    view: &CheckpointView,
-) -> Result<Vec<p::Allocation>> {
-    Ok([
-        charge(rank, "routed_tail", p::Location::HOST, push.tail_bytes()),
-        charge(
-            rank,
-            "routed_coverage",
-            p::Location::HOST,
-            push.coverage_bytes(view.snapshot())?,
-        ),
-        charge(
-            rank,
-            "routed_transform",
-            p::Location::PINNED,
-            push.pinned_bytes(),
-        ),
-    ]
-    .into_iter()
-    .filter(|a| a.bytes != 0)
-    .collect())
+    Ok(demand.map(|d| DenseReceiver {
+        ring,
+        pinned: d.staging.staging_bytes,
+        tables: d.staging.table_bytes,
+    }))
 }
 
 impl PushPricing for Price<'_> {
@@ -80,14 +28,19 @@ impl PushPricing for Price<'_> {
         &self,
         attention: AttentionPlacement,
         plans: &[DenseRank<'_>],
-    ) -> Result<Vec<p::Allocation>> {
+    ) -> Result<[DenseReceiver; 2]> {
         planned(self.0, attention, plans.try_into()?, |_, demand| {
-            dense_charges(demand)
+            dense_cost(demand)
         })
     }
 
-    fn routed(&self, rank: usize, layers: &[&RoutedLayerStaging]) -> Result<Vec<p::Allocation>> {
-        routed_charges(rank, &RoutedPush::new(layers, 0)?, self.0)
+    fn routed(&self, layers: &[&RoutedLayerStaging]) -> Result<RoutedReceiver> {
+        let push = RoutedPush::new(layers, 0)?;
+        Ok(RoutedReceiver {
+            tail: push.tail_bytes(),
+            coverage: push.coverage_bytes(self.0.snapshot())?,
+            pinned: push.pinned_bytes(),
+        })
     }
 }
 
@@ -128,7 +81,8 @@ pub(crate) struct Group<'v> {
     specs: Vec<routed::Rank>,
     deliveries: Vec<RoutedDelivery<'v>>,
     sets: [RtxSet; 2],
-    charges: Vec<p::Allocation>,
+    dense: [DenseReceiver; 2],
+    routed: [RoutedReceiver; 2],
 }
 
 pub(crate) fn prepare<'v>(
@@ -147,7 +101,8 @@ pub(crate) fn prepare<'v>(
             && admitted.solved.decisions.draft_home.is_none(),
         "unexpected GLM Flash push participants"
     );
-    let mut expected = Price(view).dense(attention, plans)?;
+    let dense = Price(view).dense(attention, plans)?;
+    let mut routed = Vec::new();
     let mut deliveries = Vec::new();
     let mut sets = Vec::new();
     for (rank, spec) in specs.iter().enumerate() {
@@ -158,16 +113,28 @@ pub(crate) fn prepare<'v>(
             &admitted.working.rtx_layers,
             workspace,
         )?;
-        let layers = delivery.layers();
-        let push = RoutedPush::new(&layers, 0)?;
-        expected.extend(routed_charges(rank, &push, view)?);
-        sets.push(delivery.set(push.tail_bytes(), push.pinned_bytes())?);
+        let cost = Price(view).routed(&delivery.layers())?;
+        sets.push(delivery.set(cost.tail, cost.pinned)?);
+        routed.push(cost);
         deliveries.push(delivery);
     }
-    let ledger = &admitted.solved.facts.allocations;
+    let routed = routed
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("missing GLM Flash routed demand"))?;
+    let mut expected = receiver_charges(&dense, &routed);
+    let mut ledger: Vec<_> = admitted
+        .solved
+        .facts
+        .allocations
+        .iter()
+        .filter(|a| a.group == RECEIVER_GROUP)
+        .cloned()
+        .collect();
+    for owners in [&mut ledger, &mut expected] {
+        owners.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    }
     ensure!(
-        ledger.iter().filter(|a| a.group == GROUP).count() == expected.len()
-            && expected.iter().all(|owner| ledger.contains(owner)),
+        ledger == expected,
         "GLM Flash receiver demand differs from admission"
     );
     let sets = sets
@@ -179,7 +146,8 @@ pub(crate) fn prepare<'v>(
         specs,
         deliveries,
         sets,
-        charges: expected,
+        dense,
+        routed,
     })
 }
 
@@ -195,7 +163,8 @@ impl Group<'_> {
             specs,
             deliveries,
             sets,
-            charges,
+            dense,
+            routed,
         } = self;
         let devices: [Device<'d>; 2] = devices.try_into()?;
         let plans: &[DenseRank<'_>; 2] = plans.try_into()?;
@@ -203,9 +172,15 @@ impl Group<'_> {
         let mapping = p::CoordinatorDevices::new(&ordinals)?;
         planned(view, attention, plans, |contract, demand| {
             ensure!(
-                dense_charges(demand)?.iter().all(|a| charges.contains(a)),
+                dense_cost(demand)? == dense && deliveries.len() == routed.len(),
                 "GLM Flash dense receivers changed after admission"
             );
+            for (rank, delivery) in deliveries.iter().enumerate() {
+                ensure!(
+                    Price(view).routed(&delivery.layers())? == routed[rank],
+                    "GLM Flash routed receiver {rank} changed after admission"
+                );
+            }
             let layouts = plans.each_ref().map(|p| p.layout().clone());
             let budgets = [demand[0].staging.bytes()?, demand[1].staging.bytes()?];
             let owners = load_fitq2_alone(view, devices, layouts, contract, budgets, vec![sets])?;

@@ -1647,10 +1647,19 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
     assert!(pending.push.is_some() && pending.workers.is_none());
     let owners = &pushed.solved.facts.allocations;
     assert!(!owners.iter().any(|a| a.group == "FITQ target reader"));
+    // Both cards receive together. Their transforms fit inside each card's
+    // ring footprint and start only after that ring has been unregistered.
+    let ring = crate::shared::experts::rtx::push::ring_bytes()? as u64;
     for rank in 0..2 {
-        for name in ["ring", "tables", "transform", "routed_tail", "routed_coverage", "routed_transform"] {
+        for name in ["pinned_peak", "tables", "routed_tail", "routed_coverage"] {
             let id = format!("glmf.fitq2.push.{rank}.{name}");
-            assert_eq!(owners.iter().filter(|a| a.id == id && a.bytes > 0).count(), 1, "{id}");
+            let mut matches = owners.iter().filter(|a| a.id == id);
+            let owner = matches.next().with_context(|| id.clone())?;
+            assert!(matches.next().is_none() && owner.bytes > 0, "{id}");
+            if name == "pinned_peak" {
+                assert_eq!(owner.bytes, ring);
+                assert_eq!(owner.location, cuteafd_loader_placement::placement::planner::Location::PINNED);
+            }
         }
     }
     Ok(())
