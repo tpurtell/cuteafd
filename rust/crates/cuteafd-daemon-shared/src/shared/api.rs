@@ -1227,9 +1227,9 @@ async fn serve_http_until(listener: tokio::net::TcpListener, router: axum::Route
 }
 
 /// A server from the moment its engine is ready: `open` makes the router and binds the port, and HTTP is served until
-/// shutdown. However that ends, also with an error of `open` or of HTTP, the scheduler's worker is joined before this
-/// returns, so that the engine lets go of its cards and Sparks in order. The worker ends when its queue closes: `open`
-/// owns every sender of it.
+/// shutdown. However that ends, also with an error of `open` or of HTTP, this waits for the scheduler's worker, so that
+/// the engine lets go of its cards and Sparks in order; for as long as [`finish_scheduler`] does, since a worker that hangs
+/// must not keep the process alive. The worker ends when its queue closes: `open` owns every sender of it.
 pub async fn serve_ready<F>(worker: tokio::task::JoinHandle<anyhow::Result<()>>, family: &str, open: impl FnOnce() -> F) -> anyhow::Result<()>
 where F: std::future::Future<Output = anyhow::Result<(tokio::net::TcpListener, axum::Router)>> {
     let mut worker = Some(worker);
