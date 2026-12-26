@@ -278,6 +278,15 @@ impl StillProcessor {
     pub fn bind(snapshot: &Path, preparer: MediaPreparer) -> Result<Self> {
         let config = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         let cfg = LingMediaConfig::from_hf(&config)?;
+        // dc830a57 get_rope_index repeats each video grid by T and replaces
+        // T with one iff interleaved. Each pair then has a timestamp and
+        // wrappers. Never silently apply this cursor to a temporal stack.
+        if cfg.model == LingModel::Flash33 {
+            ensure!(
+                config["text_config"]["use_interleaved_frame_timestamp"] == true,
+                "Ling-3.3 requires interleaved temporal grids"
+            );
+        }
         let markers = SpanExpander::from_config(&config, cfg.vocab.try_into()?)?;
         let video_id = |name: &str| -> Result<u32> {
             Ok(config[name]
@@ -501,7 +510,7 @@ impl StillProcessor {
                         && tokens.get(end) == Some(&self.markers.end),
                     "Ling video grid does not match expanded tokens"
                 );
-                positions.push_grid(None, offset, end, height, width);
+                positions.push_grid(self.policy, None, offset, end, height, width);
             } else {
                 ensure!(
                     !run.contains(&self.markers.placeholder),
@@ -599,7 +608,20 @@ impl StillProcessor {
     }
 }
 
+impl StillProcessor {
+    /// Select the position policy from the loaded checkpoint for stills.
+    pub fn positions(
+        &self,
+        tokens: &[u32],
+        job: &NativeRequest,
+        media: &RequestMedia,
+    ) -> Result<Positions> {
+        Positions::from_request_for(self.policy, tokens, job, media)
+    }
+}
+
 impl Positions {
+    /// Ling-3.2 only. For 3.3 use StillProcessor::positions.
     /// Called at the shared scheduler's ready boundary, after the async waiter
     /// has reconciled prefix coverage. Restored spans still shift later rows.
     pub fn from_request(
@@ -607,6 +629,15 @@ impl Positions {
         job: &NativeRequest,
         media: &RequestMedia,
     ) -> Result<Positions> {
+        Self::from_request_for(VideoPolicy::Flash32, tokens, job, media)
+    }
+
+    pub fn from_request_for(
+        policy: VideoPolicy,
+        tokens: &[u32],
+        job: &NativeRequest,
+        media: &RequestMedia,
+    ) -> Result<Self> {
         ensure!(
             tokens.len() == media.prompt_len() && job.media.len() == media.spans().len(),
             "Ling image count or prompt length mismatch"
@@ -621,6 +652,7 @@ impl Positions {
                 "Ling image order or extent mismatch"
             );
             positions.push_grid(
+                policy,
                 Some(span.key),
                 span.start,
                 span.checked_end().context("image end")?,
@@ -632,8 +664,9 @@ impl Positions {
     }
 }
 
-/// Sparse Bailing get_rope_index. Each grid advances the text cursor by the
-/// longer merged edge. KV slots always use the uncompressed token offset.
+/// Sparse Bailing get_rope_index. The 3.2 cursor advances by the longer
+/// merged edge. In 3.3 each temporal grid advances it by one and H/W are
+/// centered on T. KV slots always use the uncompressed token offset.
 #[derive(Clone, Default, Debug)]
 pub struct Positions(Vec<Grid>);
 
@@ -646,11 +679,13 @@ struct Grid {
     base: usize,
     width: usize,
     skipped: usize,
+    center: [i64; 2],
 }
 
 impl Positions {
     fn push_grid(
         &mut self,
+        policy: VideoPolicy,
         key: Option<cuteafd_core::media::MediaKey>,
         start: usize,
         end: usize,
@@ -658,13 +693,18 @@ impl Positions {
         width: usize,
     ) {
         let skipped = self.0.last().map_or(0, |grid| grid.skipped);
+        let (advance, center) = match policy {
+            VideoPolicy::Flash32 => (height.max(width), [0, 0]),
+            VideoPolicy::Flash33 => (1, [height, width].map(|n| ((n - 1) / 2) as i64)),
+        };
         self.0.push(Grid {
+            center,
             key,
             start,
             end,
             base: start - skipped,
             width,
-            skipped: skipped + (end - start - height.max(width)),
+            skipped: skipped + (end - start - advance),
         });
     }
 
@@ -690,17 +730,40 @@ impl Positions {
             }
             let xyz = if let Some(g) = self.0.get(index).filter(|g| row >= g.start) {
                 let cell = row - g.start;
-                [g.base, g.base + cell / g.width, g.base + cell % g.width]
+                let t = g.base as i64;
+                [
+                    t,
+                    t + (cell / g.width) as i64 - g.center[0],
+                    t + (cell % g.width) as i64 - g.center[1],
+                ]
             } else {
                 let skipped = if index == 0 {
                     0
                 } else {
                     self.0[index - 1].skipped
                 };
-                [row - skipped; 3]
+                [(row - skipped) as i64; 3]
             };
-            result.extend(xyz.map(|value| value as i64));
+            result.extend(xyz);
         }
         Ok(result)
     }
+}
+
+#[test]
+fn ling33_centered_grid_and_block_zero_positions() -> Result<()> {
+    let mut p = Positions::default();
+    p.push_grid(VideoPolicy::Flash33, None, 1, 25, 4, 6);
+    p.push_grid(VideoPolicy::Flash33, None, 29, 53, 4, 6);
+    assert_eq!(p.rows(0, 2)?, [0, 0, 0, 1, 0, -1]);
+    assert_eq!(p.rows(24, 2)?, [1, 3, 4, 2, 2, 2]);
+    assert_eq!(p.rows(29, 1)?, [6, 5, 4]);
+    assert_eq!(p.rows(53, 2)?, [7, 7, 7, 8, 8, 8]);
+    // CSA compressor uses the first THW row of each physical block. A
+    // chunked prefill must produce the same coordinates at block boundaries.
+    let full = p.rows(0, 55)?;
+    for row in (0..55).step_by(4) {
+        assert_eq!(p.rows(row, 1)?, full[3 * row..3 * row + 3]);
+    }
+    Ok(())
 }

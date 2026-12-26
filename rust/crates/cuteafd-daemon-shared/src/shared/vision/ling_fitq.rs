@@ -266,6 +266,19 @@ fn ling33_vision_push_and_mount_match_reader2() -> Result<()> {
     let (processor, mut spec) =
         super::ling_media::StillProcessor::load(&snapshot, "dc830a57", 120, 4096)?;
     assert_eq!(processor.hidden(), 4096);
+    let [pad, start, end] = processor.video_markers();
+    let timestamps: Vec<_> = (0..512).map(|n| f64::from(n) / 2.).collect();
+    let (tokens, positions) =
+        processor.expand_video(&[start, pad, end], &timestamps, [512, 16, 30], 65536)?;
+    // 256 independently wrapped temporal grids of 8x15 merged cells.
+    assert_eq!(tokens.iter().filter(|&&id| id == pad).count(), 256 * 120);
+    let next = (tokens.len() - 256 * 119) as i64;
+    assert_eq!(positions.rows(tokens.len(), 1)?, [next; 3]);
+    assert!(
+        processor
+            .expand_video(&[start, pad, end], &timestamps, [512, 130, 128], usize::MAX)
+            .is_err()
+    );
     assert_eq!(spec.native.weight_bytes, 903_927_880);
     // Mix in a whole exact BF16 matrix with the seven genuine stock fq6 slices.
     // Keep its original physical offset and the tower's real arena offsets.
