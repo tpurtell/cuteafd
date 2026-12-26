@@ -31,6 +31,7 @@ use std::ffi::c_void;
 
 #[path = "memory/receipts.rs"]
 pub mod receipts;
+pub mod owners;
 #[path = "memory/snapshot.rs"]
 mod snapshot;
 pub use snapshot::{SnapshotCopies, SnapshotPool, SnapshotStorage};

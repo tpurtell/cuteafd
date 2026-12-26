@@ -3,7 +3,7 @@
 on raptor's RTX GPUs, optionally against real expert workers on Sparks, or a native
 test or command on one Spark's GB10 GPU (SM121, --sm121-host).
 
-  scripts/bench/golden-run.py --task NAME --family dsv4|glm|glmf|glm54|mimo|qwen4|qwen35|step5|kimi|muse|muse_glimmer|minimax|ergo|ling3|lfm3|nemochonk \\
+  scripts/bench/golden-run.py --task NAME --family dsv4|glm|glmf|glm54|mimo|qwen4|qwen35|step5|kimi|muse|muse_glimmer|minimax|ergo|ling3|ling33|lfm3|nemochonk \\
       --model HF_ID_OR_SNAPSHOT_DIR --arm A=WIP_INSTANCE:SLOT [--arm B=...] \\
       [--arm-env A:KEY=VALUE] [--arm-arg A:TOKEN] [--env KEY=VALUE] [--gpus 0,1] [--repeats N] \\
       [--timeout SECONDS] [--preflight CMD] [--compare-logits A:B] \\
@@ -164,7 +164,7 @@ SUBCOMMANDS = {'dsv4': 'dsv4-golden', 'v41': 'v41-golden', 'glm': 'glm-golden', 
                'kimi': 'kimi-golden',
                'minimax': 'minimax-golden', 'inkling2': 'inkling2-golden',
                'inkling2_mini': 'inkling2-mini-golden', 'hy4f': 'hy4f-golden', 'hy4': 'hy4-golden',
-               'ergo': 'ergo-golden', 'ling3': 'ling3-golden', 'lfm3': 'lfm3-golden',
+               'ergo': 'ergo-golden', 'ling3': 'ling3-golden', 'ling33': 'ling33-golden', 'lfm3': 'lfm3-golden',
                'nemochonk': 'nemochonk-golden'}
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*\Z')
 ROW_FILE = re.compile(r'row-[0-9]+\.safetensors\Z')

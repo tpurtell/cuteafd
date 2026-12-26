@@ -201,13 +201,7 @@ impl Planned {
             routed::spark_executions(shape.prefill_rows, shape.decode_rows, shape.waves)?)
     }
 
-    fn budgets(&self, id: &str, count: usize) -> Result<Vec<usize>> {
-        (0..count).map(|n| {
-            let id = format!("{id}{n}");
-            let budget = self.admitted.solved.budgets.iter().find(|budget| budget.id == id).with_context(|| format!("the plan has no budget {id}"))?;
-            Ok(usize::try_from(budget.available()?)?)
-        }).collect()
-    }
+    fn budgets(&self, kind: &str, count: usize) -> Result<Vec<usize>> { budget::available(&self.admitted.solved, kind, count) }
 
     /// The link to the Sparks, whose experts are loaded.
     fn link<'a>(&self, args: &EngineArgs, library: &'a Arc<NativeLibrary>, device: Device<'a>) -> Result<SparkLink<'a>> {

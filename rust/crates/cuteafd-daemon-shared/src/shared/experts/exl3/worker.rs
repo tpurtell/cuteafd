@@ -859,22 +859,12 @@ impl<'a> Exl3Worker<'a> {
         let layer_ids = Self::resident_layers(weights.iter().map(|weight| &weight.layout))?;
         ExpertPackage::check_cover(packages, &layer_ids)?;
 
-        // Bind ONLY the packages that actually have at least one resident layer on this rank.
-        let mut active: Vec<(&ExpertPackage, Vec<usize>)> = Vec::new();
+        // Only the packages with a resident layer on this rank are bound.
+        let active = ExpertPackage::held(packages, &layer_ids);
         let mut bindings = vec![(0usize, 0usize); layer_ids.len()];
-        for entry in packages {
-            let mut members = Vec::new();
-            for (resident, &layer) in layer_ids.iter().enumerate() {
-                if entry.layers.contains(&layer) {
-                    members.push(resident);
-                }
-            }
-            if !members.is_empty() {
-                let pkg_idx = active.len();
-                for (local, &resident) in members.iter().enumerate() {
-                    bindings[resident] = (pkg_idx, local);
-                }
-                active.push((entry, members));
+        for (package, (_, members)) in active.iter().enumerate() {
+            for (local, &resident) in members.iter().enumerate() {
+                bindings[resident] = (package, local);
             }
         }
         let active_entries: Vec<&ExpertPackage> = active.iter().map(|(e, _)| *e).collect();

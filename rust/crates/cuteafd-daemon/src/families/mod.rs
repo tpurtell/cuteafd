@@ -28,6 +28,7 @@ pub(crate) mod ergo {
 }
 
 pub(crate) use cuteafd_family_glm54::families::glm54;
+pub(crate) use cuteafd_family_ling33::families::ling33;
 
 #[cfg(not(test))]
 pub(crate) use cuteafd_family_glm5_flash::families::glm5_flash;

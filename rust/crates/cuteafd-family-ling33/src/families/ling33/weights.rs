@@ -4,7 +4,7 @@
 //! The dSpark drafter is a checkpoint of its own with a weight set of its own, in `draft.rs` (#1396).
 use super::layers::{Matrix, Weight};
 use crate::shared::{
-    dense_trellis::CoreWeights,
+    dense_trellis::{projections::Matrices, CoreWeights},
     fitq2_staging::{stage_bf16_rows, take_dense_weights, DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2Stager},
     memory::{device::{Allocation, Device}, weight_arena::DeviceWeightArena},
     token_io::{EmbedSource, TokenEmbedding},
@@ -349,11 +349,7 @@ pub struct Weights<'a> {
     embedding: Option<TokenEmbedding<'a>>,
 }
 
-/// A matrix as the card holds it.
-pub enum Loaded<'w, 'a> {
-    Encoded(&'w CoreWeights<'a>),
-    Bf16(Buffer),
-}
+pub use crate::shared::dense_trellis::projections::Loaded;
 
 impl<'a> Weights<'a> {
     /// Through the mount, with at most `admitted` bytes of host memory ([`mount_host_bytes`]).
@@ -406,6 +402,12 @@ impl<'a> Weights<'a> {
     }
 
     pub fn encoded(&self) -> impl Iterator<Item = &CoreWeights<'a>> { self.encoded.values() }
+}
+
+impl<'a> Matrices<'a> for Weights<'a> {
+    type Matrix = Matrix;
+
+    fn matrix(&self, layer: usize, which: Matrix) -> Result<Loaded<'_, 'a>> { Weights::matrix(self, layer, which) }
 }
 
 #[cfg(test)]

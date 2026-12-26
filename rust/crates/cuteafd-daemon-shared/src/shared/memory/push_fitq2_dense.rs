@@ -1479,6 +1479,59 @@ fn pushed_decoded_matrices_match_mounted() -> Result<()> {
     Ok(())
 }
 
+/// `Initializer::WidenBf16` takes whole BF16 values only.
+#[test]
+fn only_whole_bf16_values_are_widened() -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::fixture::{PartSpec, linear_record, patterned_bytes, signs_record, write_package};
+    use cuteafd_loader_placement::{formats::fitq2::plan_exact_staging, plan::checkpoint::CoreView};
+    const Q: &str = "model.layers.0.attention.q_proj";
+    let dir = tempfile::tempdir()?;
+    let snapshot = dir.path();
+    let exact = |dtype: &'static str| (serde_json::json!({"kind":"exact","dtype":dtype,"role":"norm","shape":[4, 8]}),
+        vec![PartSpec("data", dtype, vec![4, 8], patterned_bytes(3, dtype, 64))]);
+    write_package(snapshot, serde_json::json!({"num_hidden_layers": 1}), vec![
+        ("L0.in", 0, signs_record(256, 128, 11)),
+        (&format!("{Q}.weight"), 0, linear_record("fq6", [128, 256], [128, 128], "L0.in", 12)),
+        ("bf16", 0, exact("BF16")),
+        ("f16", 0, exact("F16")),
+    ], |_| {});
+    for (path, name, value) in [(snapshot.to_owned(), c"user.sparknest.cluster", &br#"{"me":"coordinator"}"#[..]),
+        (snapshot.join("model.safetensors"), c"user.sparknest.hosts", b"coordinator")] {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        // SAFETY: both strings end in NUL, and the value is one live buffer of this length.
+        let status = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+        ensure!(status == 0, "setxattr: {}", std::io::Error::last_os_error());
+    }
+    let view = CheckpointView::select(snapshot, CoreView::Original)?;
+    let expected = view.fitq2().context("manifest")?.records.iter().map(|(name, record)| (name.clone(), record.shape.clone())).collect();
+    let split = |stem: &str| (stem == Q).then_some(CoreSplit::Whole);
+    let staging = plan_dense_staging(&view, &expected, &[6], 0, 1, split)?;
+    let parts = plan_exact_staging(&view)?;
+    let demand = |record: &str, stride: usize, columns: Range<usize>| {
+        let part = parts.iter().find(|tensor| tensor.record_name == record).context("exact record")?.part.clone();
+        let rows = 0..64 / stride;
+        let mut regions = staging.iter().flat_map(Projection::arena_regions).collect::<Vec<_>>();
+        regions.push(("wide".to_owned(), 2 * rows.len() * columns.len()));
+        let layout = WeightArenaLayout::new("widened", regions)?;
+        let selection = |_: &CheckpointView, _: usize, _: &[Projection]| Ok(BTreeMap::from([("wide".to_owned(), Selection {
+            sources: vec![Slice { part: part.clone(), stride, rows: rows.clone(), columns: columns.clone() }],
+            initialize: Some(Initializer::WidenBf16),
+        })]));
+        let contract = DenseContract { expected: &expected, widths: &[6], selection: Some(&selection), split: &split };
+        host_demand::<1>(&view, &[layout], Some(&contract))
+    };
+    demand("bf16", 16, 0..16)?;
+    demand("bf16", 16, 4..8)?;
+    let refused = |record, stride, columns| Ok::<_, anyhow::Error>(format!("{:#}", demand(record, stride, columns).err().context("accepted")?));
+    let error = refused("f16", 16, 0..16)?;
+    ensure!(error.contains("wide: only BF16 is widened, f16"), "{error}");
+    for (stride, columns) in [(16, 3..7), (16, 0..3), (1, 0..1)] {
+        let error = refused("bf16", stride, columns)?;
+        ensure!(error.contains("wide: a slice of bf16"), "{error}");
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires SparkNest Hy4 FITQ checkpoint"]
 fn real_spark_fitq2_embedding() -> Result<()> {
