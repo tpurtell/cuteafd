@@ -611,8 +611,6 @@ fn settle_remote_engram_load(
             super::push::load_remote_engram_local_mount(config, engram)
         })
     };
-    // If the coordinator has gone, that is the reason, not the shard that was being read.
-    load_watch::check()?;
     match loaded {
         Ok(super::push::RemoteEngramPushOutcome::Accepted {
             arena,
@@ -643,6 +641,7 @@ fn settle_remote_engram_load(
             })
         }
         Err(error) => {
+            let error = load_watch::cause(error);
             let _ = cuteafd_transport::worker_selection::reject_worker_selection(stream, &error);
             Err(error)
         }
@@ -1320,11 +1319,10 @@ pub(super) fn run(mut config: NativeExpertServiceConfig, listen: &str) -> Result
         })
     };
     if let super::Experts::Catalog(catalog) = &mut experts { catalog.finish_expert_reads(); }
-    // If the coordinator has gone, that is the reason, not the layer that was being read.
-    load_watch::check()?;
     let (weights, remaining) = match loaded {
         Ok(loaded) => loaded,
         Err(error) => {
+            let error = load_watch::cause(error);
             let _ = cuteafd_transport::worker_selection::reject_worker_selection(&mut stream, &error);
             return Err(error);
         }

@@ -2,7 +2,7 @@
 //! The loaders ask between their parts. They are shared with the coordinator's own cards,
 //! where no watch is set and the question costs nothing.
 use anyhow::Result;
-use cuteafd_transport::worker_selection::check_coordinator;
+use cuteafd_transport::worker_selection::{check_coordinator, is_disconnect};
 use std::{cell::RefCell, marker::PhantomData, net::TcpStream, sync::Arc};
 
 thread_local! { static COORDINATOR: RefCell<Option<Arc<TcpStream>>> = const { RefCell::new(None) }; }
@@ -31,6 +31,13 @@ pub(crate) fn checker() -> impl Fn() -> Result<()> + Sync {
     move || stream.as_deref().map_or(Ok(()), check_coordinator)
 }
 
+/// Why a load failed: if the coordinator's going ended it, only that, without the part that was being
+/// read. Any other error stays, also when the coordinator has gone since.
+pub(crate) fn cause(error: anyhow::Error) -> anyhow::Error {
+    if !is_disconnect(&error) { return error; }
+    check().err().unwrap_or(error)
+}
+
 /// Loopback workers around the shared loader: each accepts, loads and reports as `service::local::run` does.
 #[cfg(test)]
 mod tests {
@@ -38,7 +45,7 @@ mod tests {
     use crate::shared::experts::load_in_rank_order;
     use anyhow::{ensure, Context};
     use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkIngress, SparkRings};
-    use cuteafd_transport::worker_selection::{is_disconnect, receive_worker_selection, start_model_admission,
+    use cuteafd_transport::worker_selection::{receive_worker_selection, start_model_admission,
         InstalledModelAdmission, ModelAdmission, NoRequest, PendingModelAdmission, WorkerIdentity, WorkerSelection};
     use std::{net::{SocketAddr, TcpListener}, sync::mpsc::{channel, Receiver, Sender}, thread::JoinHandle, time::Duration};
 
@@ -191,6 +198,19 @@ mod tests {
                 Ok(Box::new(move || { drop(pending); Ok(()) }))
             })?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_load_that_failed_by_itself_keeps_its_reason() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        drop(TcpStream::connect(listener.local_addr()?)?);
+        let (worker, _) = listener.accept()?;
+        ensure!(worker.peek(&mut [0])? == 0);
+        let _watch = LoadWatch::new(&worker)?;
+        let gone = check().unwrap_err().context("layer 4").context("reading shards");
+        assert_eq!(format!("{:?}", cause(gone)).lines().next(), Some("coordinator disconnected before Ready"));
+        assert_eq!(format!("{:#}", cause(anyhow::anyhow!("no such file").context("layer 4"))), "layer 4: no such file");
         Ok(())
     }
 
