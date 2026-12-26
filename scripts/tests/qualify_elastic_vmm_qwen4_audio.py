@@ -829,11 +829,19 @@ def resolve_coordinator_container_name(cfg_path: Path, wip: str | None) -> str:
     return f"cuteafd-coordinator-{inst}" if inst else "cuteafd-coordinator"
 
 
+def extract_wake_phase_log_lines(log_text: str) -> list[str]:
+    """Extract elastic sidecar wake-phase timing lines (`h2d_ms` / `reinit_ms` / `total_stage_ms` /
+    `Phase-1 prewarm complete`) from coordinator container logs."""
+    markers = ("total_stage_ms", "h2d_ms", "reinit_ms", "Phase-1 prewarm complete")
+    return [line.strip() for line in log_text.splitlines() if any(m in line for m in markers)]
+
+
 def capture_container_logs(
     container_name: str,
     *,
     tail: int = 200,
     save_path: Path | None = None,
+    print_stderr: bool = True,
 ) -> str:
     """Best-effort tail capture of coordinator container logs BEFORE teardown removes it."""
     try:
@@ -853,10 +861,11 @@ def capture_container_logs(
                 save_path.write_text(combined + "\n")
             except OSError:
                 pass
-        print(
-            f"\n=== tail({tail}) of {container_name} before teardown ===\n{combined}\n=== end container log ===\n",
-            file=sys.stderr,
-        )
+        if print_stderr:
+            print(
+                f"\n=== tail({tail}) of {container_name} before teardown ===\n{combined}\n=== end container log ===\n",
+                file=sys.stderr,
+            )
     return combined
 
 
@@ -1287,6 +1296,25 @@ def run_self_test() -> int:
     stale_errs = verify_realtime_eviction_event_stream(stale_rt)
     assert any("stale audio delta" in e for e in stale_errs), stale_errs
 
+    # 8. Wake phase log extraction + matched-seed per-cycle parity check.
+    sample_log = "\n".join([
+        "INFO unrelated startup line",
+        "INFO sidecar=tts prewarm_ms=712.3 elastic Qwen3-TTS Phase-1 prewarm complete before primary baseline",
+        "INFO sidecar=tts wake_gen=1 h2d_ms=38.10 h2d_fence_ms=4.20 reinit_ms=0.12 reinit_fence_ms=0.45 total_stage_ms=42.90 elastic Qwen3-TTS wake staging complete",
+        "INFO sidecar=asr wake_gen=1 h2d_ms=27.50 h2d_fence_ms=3.10 reinit_ms=0.18 reinit_fence_ms=0.61 total_stage_ms=31.40 elastic Qwen3-ASR wake staging complete",
+    ])
+    phase_lines = extract_wake_phase_log_lines(sample_log)
+    assert len(phase_lines) == 3 and "h2d_ms=38.10" in phase_lines[1], phase_lines
+    static_by_seed = [
+        "Seed one audio verification succeeded.",
+        "Seed two audio verification succeeded.",
+    ]
+    for seed_idx, expected_text in enumerate(static_by_seed):
+        cyc_asr = AsrProbeResult(status=200, text=expected_text, language="en", latency_ms=10.0)
+        assert verify_tts_roundtrip_parity(
+            ok_probe, wav_24k, cyc_asr, static_by_seed[seed_idx], context_label=f"cycle {seed_idx}"
+        ) == []
+
     print("qualify_elastic_vmm_qwen4_audio.py --self-test PASSED")
     return 0
 
@@ -1367,26 +1395,44 @@ def run_live_qualification(args: argparse.Namespace) -> int:
             errs_off = verify_audio_elastic_invariants(stats_off, expect_elastic=False)
             assert not errs_off, f"ELASTIC_VMM=off invariant errors: {errs_off}"
 
-            tts_off, tts_off_wav = call_tts_wav(base_url, api_key)
-            assert tts_off.status == 200, asdict(tts_off)
-            validate_tts_wav(tts_off_wav)
-            tts_off_asr = call_asr_wav(base_url, api_key, tts_off_wav)
-            assert tts_off_asr.status == 200 and normalize_transcript(tts_off_asr.text), (
-                f"static TTS roundtrip ASR failed: {asdict(tts_off_asr)}"
-            )
-            static_tts_transcript = tts_off_asr.text
+            tts_off_cycles: list[SpeechProbeResult] = []
+            tts_off_asr_cycles: list[AsrProbeResult] = []
+            static_tts_transcripts: list[str] = []
+            first_tts_off_wav = b""
+            for cycle in range(args.cycles):
+                tts_off_i, tts_off_wav_i = call_tts_wav(base_url, api_key)
+                assert tts_off_i.status == 200, (cycle, asdict(tts_off_i))
+                validate_tts_wav(tts_off_wav_i)
+                tts_off_asr_i = call_asr_wav(base_url, api_key, tts_off_wav_i)
+                assert tts_off_asr_i.status == 200 and normalize_transcript(tts_off_asr_i.text), (
+                    f"static TTS roundtrip ASR failed on seed {cycle + 1}: {asdict(tts_off_asr_i)}"
+                )
+                if cycle == 0:
+                    first_tts_off_wav = tts_off_wav_i
+                tts_off_cycles.append(tts_off_i)
+                tts_off_asr_cycles.append(tts_off_asr_i)
+                static_tts_transcripts.append(tts_off_asr_i.text)
 
             if args.asr_wav and args.asr_wav.is_file():
                 asr_wav_bytes = args.asr_wav.read_bytes()
                 asr_off = call_asr_wav(base_url, api_key, asr_wav_bytes)
                 assert asr_off.status == 200 and asr_off.text.strip(), asdict(asr_off)
             else:
-                asr_wav_bytes = tts_off_wav
-                asr_off = tts_off_asr
+                asr_wav_bytes = first_tts_off_wav
+                asr_off = tts_off_asr_cycles[0]
 
             report["baseline_off"] = {
-                "tts": asdict(tts_off),
-                "tts_roundtrip_asr": asdict(tts_off_asr),
+                "tts": asdict(tts_off_cycles[0]),
+                "tts_roundtrip_asr": asdict(tts_off_asr_cycles[0]),
+                "tts_cycles": [
+                    {
+                        "cycle": idx,
+                        "seed_index": idx + 1,
+                        "tts": asdict(tts_off_cycles[idx]),
+                        "tts_roundtrip_asr": asdict(tts_off_asr_cycles[idx]),
+                    }
+                    for idx in range(args.cycles)
+                ],
                 "asr": asdict(asr_off),
             }
 
@@ -1467,14 +1513,14 @@ def run_live_qualification(args: argparse.Namespace) -> int:
                 if asr_last_wake is not None:
                     asr_wake_ms.append(asr_last_wake)
 
-                # Transcribe THIS elastic cycle's synthesized TTS WAV and verify speech parity!
+                # Transcribe THIS elastic cycle's synthesized TTS WAV and verify same-seed speech parity!
                 tts_on_asr = call_asr_wav(base_url, api_key, tts_on_wav)
                 tts_rt_errs = verify_tts_roundtrip_parity(
                     tts_on,
                     tts_on_wav,
                     tts_on_asr,
-                    static_tts_transcript,
-                    context_label=f"elastic cycle {cycle}",
+                    static_tts_transcripts[cycle],
+                    context_label=f"elastic cycle {cycle} (seed={cycle + 1})",
                 )
                 assert not tts_rt_errs, f"cycle {cycle} elastic TTS parity failed: {tts_rt_errs}"
 
@@ -1499,7 +1545,9 @@ def run_live_qualification(args: argparse.Namespace) -> int:
 
                 cycle_results.append({
                     "cycle": cycle,
+                    "seed_index": cycle + 1,
                     "tts": asdict(tts_on),
+                    "tts_wav_sha256_matched": tts_on.wav_sha256 == tts_off_cycles[cycle].wav_sha256,
                     "tts_roundtrip_asr": asdict(tts_on_asr),
                     "asr": asdict(asr_on),
                     "asr_wake_ms": asr_last_wake,
@@ -1513,6 +1561,14 @@ def run_live_qualification(args: argparse.Namespace) -> int:
                 "asr_wake_p95_ms": percentile(asr_wake_ms, 95.0),
                 "tts_wake_p95_ms": percentile(tts_wake_ms, 95.0),
             }
+            # Best-effort capture of real RTX wake phase timings before Arm 2 teardown.
+            arm2_logs = capture_container_logs(
+                resolve_coordinator_container_name(cfg_on, args.wip),
+                tail=500,
+                save_path=_log_path_for("elastic-on"),
+                print_stderr=False,
+            )
+            report["elastic_wake_phase_logs"] = extract_wake_phase_log_lines(arm2_logs)
 
     # Mark passed ONLY after ALL arms launched, verified, and tore down cleanly!
     report["passed"] = True
