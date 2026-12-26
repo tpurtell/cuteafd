@@ -62,30 +62,6 @@
       }
     },
     {
-      "family": "kimi_k3",
-      "checkpoint": "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5",
-      "1rtx": {
-        "status": "na",
-        "reason": "BF16 dense core (83.6 GiB) + K2 shared experts (2.8 GiB) exceeds 1x RTX PRO 6000 capacity (2x RTX only; use MC-EXLR8-K1P5 k6-compact for 1x RTX)"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/kimi_k3/2026-12-16-smoke-kimi-k3-1-pro-exlr8-k1p5-2rtx-6spark-kimi-k31-exlr8-k1p5-max"
-      }
-    },
-    {
-      "family": "kimi_k3",
-      "checkpoint": "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16",
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-mc-exlr8-k1p5-pmul1x-f16-1rtx-5spark-kimi-k31-mc-exlr8-k1p5-min"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-mc-exlr8-k1p5-pmul1x-f16-2rtx-6spark-kimi-k31-mc-exlr8-k1p5-max"
-      }
-    },
-    {
       "family": "glm5",
       "checkpoint": "wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC",
       "1rtx": {
@@ -765,6 +741,27 @@
       "report": "benchmarks/qwen4_moe/2026-12-17-smoke-qwen4-35b-a3b-fitqp-k4-mc-2rtx-qwen4-35b-a3b-fitqp-k4-mc-max",
       "release": "v9.0.0",
       "release_note": "Retired 2026-12-20 (#1033, #1030, Ask #327): 2048-wide input rotation; CuteAFD runs 128-wide FITQ input rotations only. Checkpoint configs deleted; report retained as history."
+    },
+    {
+      "name": "kimi-k31-exlr8-k1p5-max",
+      "config": "examples/configs/kimi-k31-exlr8-k1p5-max.config",
+      "report": "benchmarks/kimi_k3/2026-12-16-smoke-kimi-k3-1-pro-exlr8-k1p5-2rtx-6spark-kimi-k31-exlr8-k1p5-max",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-26 (#1351, TJ): the 1.5-bit EXLR8 checkpoints leave our storage; Kimi-K3.1-Pro-EXL3-K2-MC carries Kimi K3.1's cards. Starting configs deleted; report retained as history."
+    },
+    {
+      "name": "kimi-k31-mc-exlr8-k1p5-min",
+      "config": "examples/configs/kimi-k31-mc-exlr8-k1p5-min.config",
+      "report": "benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-mc-exlr8-k1p5-pmul1x-f16-1rtx-5spark-kimi-k31-mc-exlr8-k1p5-min",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-26 (#1351, TJ): the 1.5-bit EXLR8 checkpoints leave our storage; Kimi-K3.1-Pro-EXL3-K2-MC carries Kimi K3.1's cards. Starting configs deleted; report retained as history."
+    },
+    {
+      "name": "kimi-k31-mc-exlr8-k1p5-max",
+      "config": "examples/configs/kimi-k31-mc-exlr8-k1p5-max.config",
+      "report": "benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-mc-exlr8-k1p5-pmul1x-f16-2rtx-6spark-kimi-k31-mc-exlr8-k1p5-max",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-26 (#1351, TJ): the 1.5-bit EXLR8 checkpoints leave our storage; Kimi-K3.1-Pro-EXL3-K2-MC carries Kimi K3.1's cards. Starting configs deleted; report retained as history."
     }
   ],
   "supplemental": []

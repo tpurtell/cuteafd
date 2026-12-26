@@ -105,7 +105,7 @@ fn compare_small_worker_rings(full: bool) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires installed Kimi K3.1 MC and native SM121 PMUL worker PROGRAMS.json"]
+#[ignore = "manual archive check, install retired Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16@958dfca181; needs native SM121 PMUL worker PROGRAMS.json"]
 fn installed_pmul_worker_rings() -> Result<()> {
     use cuteafd_ffi::pmul1x::Role;
     use cuteafd_loader_kimi_k3::families::kimi_k3::{pmul, spark};

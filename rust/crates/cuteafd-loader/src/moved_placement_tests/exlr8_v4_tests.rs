@@ -1,12 +1,9 @@
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
     use std::collections::BTreeMap;
-    use std::fs::File;
     use std::path::{Path, PathBuf};
-    use cuteafd_loader_placement::{plan::checkpoint::identity::CheckpointIdentity, plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::checkpoint::Exlr8Codec};
-    use cuteafd_loader_plan::{plan::family, plan::PlanInput};
+    use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView, plan::checkpoint::Exlr8Codec};
 
     fn write_safetensors(
         path: &Path,
@@ -412,86 +409,6 @@ mod tests {
             vec![0x5678],
         )?);
         assert!(index.insert(matrix_path, conflicting).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn real_kimi_exlr8_k1p5_discovery_checksums_and_plan_input() -> Result<()> {
-        use std::os::unix::fs::FileExt;
-        let snapshot = Path::new(
-            "/mnt/sparknest/hf-home/hub/models--kindlingai--Kimi-K3.1-Pro-exlr8-k1p5/snapshots/84b2e312cd722750104c1730ec89d468ef56760b",
-        );
-        if !snapshot.is_dir() {
-            return Ok(());
-        }
-        assert!(recognizes(snapshot)?);
-        assert!(CheckpointView::select(snapshot, CoreView::Original).is_err());
-        assert!(CheckpointView::select_with_manifest(snapshot, CoreView::Original, Some("bogus")).is_err());
-
-        let view = CheckpointView::select_with_manifest(snapshot, CoreView::Original, Some("k1p5"))?;
-        assert!(view.is_native_exlr8_v4());
-        assert_eq!(view.hybrid_codec(), Some(Exlr8Codec::Pmul1xF16K1p5));
-        assert_eq!(view.exlr8_v4_manifest().map(|m| m.name.as_str()), Some("k1p5"));
-        assert_eq!(
-            view.exlr8_v4_manifest().unwrap().source_repo(),
-            "moonshotai/Kimi-K3.1-Pro"
-        );
-
-        // Deterministic CheckpointIdentity binding both manifest and pmul1x catalog.
-        let id1 = CheckpointIdentity::from_view(&view, Some("k1p5"))?;
-        let id2 = CheckpointIdentity::from_view(&view, Some("k1p5"))?;
-        assert_eq!(id1, id2);
-        assert!(id1.manifest.is_some());
-        assert!(id1.pmul1x_sha256.is_some());
-        assert!(CheckpointIdentity::from_view(&view, None).is_err());
-
-        // Real xxh64 checksum verification on all 48 shared K2 units (x3 projections) for layers 1 and 92.
-        let catalog = view.pmul1x_catalog()?;
-        for layer in FIRST_MOE_LAYER..LAYERS {
-            catalog.layer(layer)?;
-        }
-        catalog.layer(1)?.verify_shared_k2(0..SHARED_UNITS)?;
-        catalog.layer(92)?.verify_shared_k2(0..SHARED_UNITS)?;
-
-        // Full PlanInput open & census check (also populates DenseBlockChecksums during single-open read_dense_shard).
-        let input = crate::plan::open_view(&view)?;
-        assert_eq!(
-            crate::plan::family_registry::detect(input.checkpoint()).map(|f| f.id()),
-            Some("kimi_k3")
-        );
-        let checksum_index = input
-            .checkpoint()
-            .dense_checksum_index()?
-            .expect("native EXLR8 v4 dense checksum index");
-        assert!(!checksum_index.is_empty());
-
-        // Verify real xxh64 block 0 across representative dense shards using the production DenseBlockChecksums API.
-        for tensor_name in [
-            "language_model.model.embed_tokens.weight",
-            "language_model.lm_head.weight",
-            "language_model.model.layers.0.self_attn.q_proj.weight",
-            "language_model.model.layers.0.mlp.gate_proj.weight",
-            "language_model.model.layers.1.block_sparse_moe.gate.weight",
-            "language_model.model.layers.3.self_attn.indexer.wk.weight",
-        ] {
-            let cs = input
-                .checkpoint()
-                .dense_block_checksums(tensor_name)?
-                .with_context(|| format!("missing dense checksums for {tensor_name}"))?;
-            let block_len = cs.block_byte_len(0)?;
-            let mut buf = vec![0u8; block_len];
-            File::open(snapshot.join(&cs.shard))?.read_exact_at(&mut buf, cs.byte_offset)?;
-            cs.verify_block(0, &buf)?;
-        }
-
-        let cfg = cuteafd_loader_kimi_k3::families::kimi_k3::config::KimiK3Config::from_hf(&input.checkpoint().config)?;
-        let core = cuteafd_loader_kimi_k3::families::kimi_k3::core::CoreInventory::from_checkpoint(
-            &cfg,
-            input.checkpoint(),
-            &BTreeMap::new(),
-        )?;
-        assert!(core.shared_pmul_k2);
-        assert!(core.needs_f32_peer_receive(2));
         Ok(())
     }
 }

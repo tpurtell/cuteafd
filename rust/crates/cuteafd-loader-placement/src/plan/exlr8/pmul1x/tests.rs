@@ -162,6 +162,68 @@ fn native_map_refuses_names_on_different_shards_or_outside_namespace() {
     assert!(validate_mapping(&map).is_err());
 }
 
+#[test]
+fn shared_k2_checksums_bind_trellis_channel_and_block_bytes() -> Result<()> {
+    use super::super::v4::{SHARED_BLOCK_SCALE_BYTES as BLOCK, SHARED_UNITS, SHARED_UNIT_BYTES};
+    use std::os::unix::fs::FileExt;
+    let trellis = tempfile::NamedTempFile::new()?;
+    // Sparse zeros, with one marked byte in unit 1 of each projection.
+    trellis.as_file().set_len(shared_k2_unit_offset(2, SHARED_UNITS - 1)? + SHARED_UNIT_BYTES as u64)?;
+    let channel = |projection: usize| projection * SHARED_UNITS * 256;
+    let blocks = channel(3);
+    let checksums = blocks + 3 * BLOCK;
+    let mut data = vec![0u8; checksums + 3 * SHARED_UNITS * 8];
+    for projection in 0..3 {
+        let mark = projection as u8 + 1;
+        trellis.as_file().write_all_at(&[mark], shared_k2_unit_offset(projection, 1)?)?;
+        data[channel(projection) + 256] = mark;
+        data[blocks + projection * BLOCK] = mark;
+        for unit in 0..2 {
+            let mut bytes = vec![0u8; SHARED_UNIT_BYTES + 256 + BLOCK];
+            if unit == 1 {
+                bytes[0] = mark;
+                bytes[SHARED_UNIT_BYTES] = mark;
+            }
+            bytes[SHARED_UNIT_BYTES + 256] = mark;
+            let at = checksums + (projection * SHARED_UNITS + unit) * 8;
+            data[at..at + 8].copy_from_slice(&xxhash_rust::xxh64::xxh64(&bytes, 0).to_le_bytes());
+        }
+    }
+    let empty = || std::array::from_fn(|_| 0..0);
+    let mut layer = Pmul1xLayer {
+        layer: 1,
+        seal: [0; 32],
+        trellis_path: PathBuf::new(),
+        index_path: PathBuf::new(),
+        data_start: 0,
+        data,
+        signs: [0..0, 0..0],
+        channels: empty(),
+        blocks: empty(),
+        checksums: 0..0,
+        shared_k2: Some(SharedK2LayerRanges {
+            k2_path: trellis.path().to_owned(),
+            signs: [0..0, 0..0],
+            channels: std::array::from_fn(|p| channel(p)..channel(p + 1)),
+            blocks: std::array::from_fn(|p| blocks + p * BLOCK..blocks + (p + 1) * BLOCK),
+            checksums: checksums..checksums + 3 * SHARED_UNITS * 8,
+        }),
+    };
+    layer.verify_shared_k2(0..2)?;
+    assert!(layer.verify_shared_k2(0..SHARED_UNITS + 1).is_err());
+    for at in [channel(1) + 256, blocks + BLOCK] {
+        layer.data[at] ^= 1;
+        assert!(format!("{:#}", layer.verify_shared_k2(0..2).unwrap_err()).contains("proj 1"));
+        layer.data[at] ^= 1;
+    }
+    trellis.as_file().write_all_at(&[0], shared_k2_unit_offset(2, 1)?)?;
+    layer.verify_shared_k2(0..1)?;
+    assert!(format!("{:#}", layer.verify_shared_k2(0..2).unwrap_err()).contains("proj 2 unit 1 xxh64 mismatch"));
+    layer.shared_k2 = None;
+    assert!(layer.verify_shared_k2(0..1).is_err());
+    Ok(())
+}
+
 /// Exercise the unpublished writer's emitted L1 metadata over the unchanged source trellis.
 /// The receipt and full compact index are produced by the bounded interoperability runner.
 #[test]

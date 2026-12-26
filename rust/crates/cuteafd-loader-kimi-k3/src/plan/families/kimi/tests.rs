@@ -113,9 +113,21 @@ fn complete_kimi_bf16_planner_contracts_share_immutable_inventory() -> Result<()
     single_owner_header_plan_refuses_mandatory_weights_above_default_cap(&input);
     eprintln!("max_card_jointly_selects_tp2_layers_marks_and_complete_spark_budget");
     max_card_jointly_selects_tp2_layers_marks_and_complete_spark_budget(&input);
+    eprintln!("mark reservation overflow");
+    mark_reservation_overflow_refuses_without_admission(&input);
     eprintln!("decode graphs default and disabled");
     check_decode_graphs_default_and_off(&input)?;
     Ok(())
+}
+
+fn mark_reservation_overflow_refuses_without_admission(input: &testing::BudgetedPlanInput) {
+    let mut options = with_layout(6, None);
+    options.layout.as_mut().unwrap().prefix_slots = Some(u64::MAX);
+    let report = input.plan(&options).unwrap();
+    assert!(!report.fits && !report.executable() && !report.wip_launchable());
+    assert!(report.startup_admission.is_none() && report.pmul_roles.is_none());
+    assert!(report.hints.iter().any(|hint| hint.what == "Kimi mark reservation overflow"
+        && hint.how == "Reduce prefix retention."), "{:?}", report.hints);
 }
 
 fn check_decode_graphs_default_and_off(input: &testing::BudgetedPlanInput) -> Result<()> {
