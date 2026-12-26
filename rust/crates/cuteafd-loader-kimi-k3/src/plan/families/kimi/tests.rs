@@ -1704,6 +1704,10 @@ fn unavailable_shard_diagnostics_precede_kimi_latent_group_validation() -> anyho
 
 fn assert_kimi_shard_hint(root: &std::path::Path, shard: &str, tensor: &str, reason: &str) -> anyhow::Result<()> {
     let input = PlanInput::open_with_families(root, crate::FAMILIES)?;
+    assert_kimi_input_hint(&input, shard, tensor, reason)
+}
+
+fn assert_kimi_input_hint(input: &PlanInput, shard: &str, tensor: &str, reason: &str) -> anyhow::Result<()> {
     let report = input.plan(&PlanOptions::default())?;
     let error = report.config_error.unwrap();
     for part in [shard, reason, tensor] {
@@ -1713,4 +1717,47 @@ fn assert_kimi_shard_hint(root: &std::path::Path, shard: &str, tensor: &str, rea
         "{:?}", report.hints);
     assert!(report.hints.iter().all(|hint| !hint.how.contains("extend it")));
     Ok(())
+}
+
+#[test]
+fn unavailable_shard_diagnostics_require_fp8_source_but_allow_partial_bf16() -> anyhow::Result<()> {
+    use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+    let dir = tempfile::tempdir()?;
+    let weights = tensors(false);
+    let name = "language_model.model.layers.11.self_attn.o_proj.weight";
+    let shapes = weights.iter().filter(|(n, ..)| n == name)
+        .map(|(n, _, shape)| (n.clone(), shape.clone())).collect();
+    testing::write_mc_snapshot(dir.path(), &testing::kimi_k3_config(), &weights, &shapes);
+    let shard = "core.safetensors";
+    std::fs::remove_file(dir.path().join(shard))?;
+    let original = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+    assert!(!Model::open(original.checkpoint())?.complete);
+    let report = original.plan(&PlanOptions::default())?;
+    assert!(report.config_error.is_none(), "{:?}", report.hints);
+    assert!(report.missing_shards.iter().any(|file| file == shard));
+    let view = CheckpointView::select(dir.path(), CoreView::Fp8Compact)?;
+    let input = PlanInput::open_view_with_families(&view, crate::FAMILIES)?;
+    assert_kimi_input_hint(&input, shard, name, "absent")?;
+    std::fs::write(dir.path().join(shard), b"TRUNCATED")?;
+    let input = PlanInput::open_view_with_families(&view, crate::FAMILIES)?;
+    assert_kimi_input_hint(&input, shard, name, "header exceeds")
+}
+
+#[test]
+fn unavailable_shard_diagnostics_name_native_attention_beside_k6() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    testing::write_kimi_core_snapshot(dir.path(), false);
+    let index = dir.path().join("model.safetensors.index.json");
+    let mut document: Value = serde_json::from_slice(&std::fs::read(&index)?)?;
+    let map = document["weight_map"].as_object_mut().unwrap();
+    let stem = "language_model.model.layers.11.self_attn.o_proj.";
+    let shard = "native-attention.safetensors";
+    let name = format!("{stem}weight");
+    map.retain(|key, _| !key.starts_with(stem));
+    map.insert(name.clone(), Value::from(shard));
+    std::fs::remove_file(&index)?;
+    std::fs::write(index, serde_json::to_vec(&document)?)?;
+    assert_kimi_shard_hint(dir.path(), shard, &name, "absent")?;
+    std::fs::write(dir.path().join(shard), b"TRUNCATED")?;
+    assert_kimi_shard_hint(dir.path(), shard, &name, "header exceeds")
 }
