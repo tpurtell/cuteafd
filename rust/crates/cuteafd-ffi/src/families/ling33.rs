@@ -10,9 +10,13 @@ pub const TAIL_BYTES: usize = 1680;
 pub const INDEX_REPLAY_ROW_BYTES: usize = 640;
 /// Tokens of a block, which has one index key.
 pub const BLOCK_TOKENS: usize = 4;
-/// Blocks of an index page, each with 128 E4M3 values and an FP32 scale.
+/// Blocks of an index page. A page has the keys of all its blocks first, then their scales.
 pub const INDEX_PAGE_BLOCKS: usize = 64;
-pub const INDEX_PAGE_BYTES: usize = INDEX_PAGE_BLOCKS * 132;
+/// A block's key: E4M3 values.
+pub const INDEX_KEY_BYTES: usize = 128;
+/// A block's FP32 scale.
+pub const INDEX_SCALE_BYTES: usize = 4;
+pub const INDEX_PAGE_BYTES: usize = INDEX_PAGE_BLOCKS * (INDEX_KEY_BYTES + INDEX_SCALE_BYTES);
 /// Blocks an indexer selects.
 pub const SELECTED_BLOCKS: usize = 512;
 /// Records a row attends to at most: those of the selected blocks and of the open one, filled up to whole tiles.

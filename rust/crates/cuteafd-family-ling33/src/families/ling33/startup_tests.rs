@@ -55,19 +55,22 @@ fn charged(planned: &Planned, part: &str) -> u64 {
     planned.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.contains(part)).map(|owner| owner.bytes).sum()
 }
 
-/// What is not built in takes no memory: the plan of a text server has no tower, no snapshots and no host cache for them.
+/// The tower is not built in and takes no memory. Snapshots are: the plan of a text server has two marks on every card for
+/// copies on their way, and main memory for the snapshots themselves.
 #[test]
-fn a_mounted_text_launch_is_planned_without_tower_and_snapshots() -> Result<()> {
+fn a_mounted_text_launch_is_planned_without_tower_and_with_snapshots() -> Result<()> {
     let fixture = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS])?;
     let planned = fixture.planned()?;
     assert!(planned.transfer.is_none() && planned.inputs.vision.is_none());
     let sizes = planned.sizes()?;
-    assert_eq!((sizes.slots, sizes.decode_rows, sizes.context, sizes.marks), (4, 64, 131072, 0));
+    assert_eq!((sizes.slots, sizes.decode_rows, sizes.context, sizes.marks), (4, 64, 131072, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize));
     assert_eq!((sizes.prefill.rows, sizes.prefill.waves), (planned.launch.shape.prefill_rows, planned.launch.shape.waves));
     assert_eq!(planned.pages()? as u64 * PAGE_ROWS as u64, planned.admitted.placement.pool_tokens);
     assert!(planned.pages()? * PAGE_ROWS >= sizes.context);
-    assert_eq!((charged(&planned, "ling33/vision"), charged(&planned, ".marks"), charged(&planned, "host.prefix.")), (0, 0, 0));
-    assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(0));
+    let marks = planned.inputs.states.iter().map(|states| Ok(states.marks_bytes()? as u64)).sum::<Result<u64>>()?;
+    assert_eq!((charged(&planned, "ling33/vision"), charged(&planned, ".marks")), (0, marks));
+    assert!(marks > 0 && sizes.host_bytes > 0 && charged(&planned, "host.prefix.") > 0);
+    assert_eq!(planned.prefix(&fixture.args.prefix).host_cache_bytes, HostBudget::Bytes(sizes.host_bytes));
     // Every routed layer is on a card or on the Sparks, and the mount is charged while loading.
     let (cards, sparks) = (planned.on_cards(), planned.on_sparks());
     assert_eq!(cards.len() + sparks.len(), 68);

@@ -19,7 +19,7 @@ use crate::shared::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
-use cuteafd_engine::{media::{EmbeddingCache, EncodeJob, MediaChunk, RequestMedia}, prefix::{PrefixCache, PrefixFamily, RefPagePool}};
+use cuteafd_engine::{media::{round_frontier, EmbeddingCache, EncodeJob, MediaChunk, RequestMedia}, prefix::{PrefixCache, PrefixFamily, RefPagePool}};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_placement::placement::planner::ResolvedPlan;
 use std::{cell::{Cell, RefCell}, ops::Range, path::Path, rc::Rc};
@@ -177,6 +177,8 @@ pub struct Sizes {
     pub prefill: prefill::Limits,
     /// Snapshots kept on the card.
     pub marks: usize,
+    /// Pinned main memory that the plan has admitted for copies of snapshots. 0: none are kept there.
+    pub host_bytes: u64,
 }
 
 /// The memory plan of a launch, and its cards.
@@ -412,6 +414,8 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     fn bind_request(&self, placement: &mut Placement, positions: Option<Rc<dyn RowPositions>>, media: RequestMedia, tokens: &[u32],
         resume: usize) -> Result<()> {
         ensure!(resume <= tokens.len() && placement.len == resume, "a Ling-3.3 request goes on at {resume}, and its slot at {}", placement.len);
+        // The rows of an image are computed together.
+        ensure!(round_frontier(resume, media.spans()) == resume, "a Ling-3.3 request goes on at {resume}, inside an image");
         (placement.positions, placement.media) = (positions, Some(media));
         Ok(())
     }
