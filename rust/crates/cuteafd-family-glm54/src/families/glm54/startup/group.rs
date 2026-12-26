@@ -7,6 +7,7 @@ use crate::shared::{
 };
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
+use cuteafd_loader_glm54::families::glm54::placement::spark_location;
 use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Location, Phase};
 
 pub(super) enum Transfer {
@@ -116,6 +117,19 @@ fn price<const N: usize>(
         charge(rank, "tables", Location::HOST, demand.staging.table_bytes);
     }
 
+    // The resident arena is already owned by held_on_sparks. The packed signs
+    // span receive and initialization, whose pinned buffers never overlap.
+    let mut remote = inputs.routed[prior.placement.onboard_layers..].to_vec();
+    remote.sort_unstable();
+    for rank in 0..inputs.sparks {
+        let staged = launch.bank.spark_layers(&launch.view, rank, &remote)?;
+        let plans = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+        let push = RoutedPush::new(&plans, 0)?;
+        let location = spark_location(rank);
+        charge(rank, "spark_pinned", location, push.spark_pinned_peak()?);
+        charge(rank, "spark_signs", location, push.tail_bytes());
+    }
+
     let mut ranks = Vec::new();
     if !layers.is_empty() {
         for rank in 0..N {
@@ -171,7 +185,7 @@ fn price<const N: usize>(
         bytes[rank] = demand.staging.bytes()?;
     }
     let admitted = inputs.admit(prior.solved.request.clone()).context(
-        "GLM-5.4 push staging does not fit. Free host memory or reduce HOST_CACHE_BYTES",
+        "GLM-5.4 push staging does not fit. Check Spark capacity, free host memory or reduce HOST_CACHE_BYTES",
     )?;
     check_placement(prior, &admitted)?;
 
@@ -188,7 +202,7 @@ fn check_placement(prior: &Admitted, admitted: &Admitted) -> Result<()> {
         admitted.solved.decisions == prior.solved.decisions
             && admitted.solved.pool_tokens == prior.solved.pool_tokens,
         "GLM-5.4 push staging changed placement (RTX expert layers {} -> {}, pool tokens {} -> {}). \
-         Free host memory or reduce HOST_CACHE_BYTES, then rerun the plan before loading",
+         Check Spark capacity, free host memory or reduce HOST_CACHE_BYTES, then rerun the plan before loading",
         prior.placement.onboard_layers,
         admitted.placement.onboard_layers,
         prior.solved.pool_tokens,
@@ -300,7 +314,37 @@ fn install_group(planned: &Planned) -> Result<Admitted> {
         br#"["test"]"#,
         XattrFlags::empty(),
     )?;
-    let forecast = admission::plan_transfer(&planned.launch, &planned.inputs, mounted)?;
+    let forecast = admission::plan_transfer(&planned.launch, &planned.inputs, mounted.clone())?;
+    for rank in 0..planned.inputs.sparks {
+        let staged =
+            planned
+                .launch
+                .bank
+                .spark_layers(&planned.launch.view, rank, &planned.on_sparks())?;
+        let plans = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+        let worker = RoutedPush::new(&plans, 0)?;
+        let extra = worker.spark_pinned_peak()? + worker.tail_bytes();
+        let id = format!("spark{rank}");
+        for phase in [
+            Phase::Load,
+            Phase::PostTargetKv,
+            Phase::DraftLoad,
+            Phase::Warmup,
+            Phase::Ready,
+            Phase::Growth,
+        ] {
+            let delta = if phase == Phase::Load {
+                extra as u64
+            } else {
+                0
+            };
+            assert_eq!(
+                mounted.solved.remaining(&id, phase).unwrap(),
+                forecast.solved.remaining(&id, phase).unwrap() + delta,
+                "{id} during {phase}"
+            );
+        }
+    }
     let bank = &planned.launch.bank;
     let Fitq2RoutedPrograms::Slots(slots) = bank.routed else {
         unreachable!()
@@ -379,7 +423,11 @@ fn single_receiver_with_drafter_and_sparks() -> Result<()> {
             );
         }
         let load = &planned.inputs.weight_load;
-        assert!(load.iter().all(|a| a.id.starts_with("glm54.push.0.")));
+        assert!(
+            load.iter()
+                .filter(|a| [Location::HOST, Location::PINNED].contains(&a.location))
+                .all(|a| a.id.starts_with("glm54.push.0."))
+        );
         assert_eq!(load.iter().filter(|a| a.id.ends_with(".ring")).count(), 1);
         assert_eq!(
             load.iter()
@@ -459,7 +507,13 @@ fn group_charges_both_receivers_during_load() -> Result<()> {
         .find(|b| b.locations.contains(&Location::HOST))
         .unwrap();
     let remaining = |plan: &Admitted| plan.solved.remaining(&budget.id, Phase::Load).unwrap();
-    let total = |owners: &[Allocation]| owners.iter().map(|o| o.bytes).sum::<u64>();
+    let total = |owners: &[Allocation]| {
+        owners
+            .iter()
+            .filter(|o| budget.locations.contains(&o.location))
+            .map(|o| o.bytes)
+            .sum::<u64>()
+    };
     assert_eq!(
         remaining(&prior) + total(&constrained.weight_load),
         remaining(&planned.admitted) + total(load)
