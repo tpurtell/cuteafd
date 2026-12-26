@@ -5146,6 +5146,8 @@ def main() -> None:
     in_process_hooks = record_construction is not None or records is not None or object_selection is not None
     from _export_jobs import export_jobs
     miss_labels = [spec["label"] for spec in misses]
+    if miss_labels:
+        print(f"first uncached program {miss_labels[0]}, {len(misses)} to compile, {cached_count} cached", flush=True)
     unique_labels = len(miss_labels) == len(set(miss_labels))
     jobs = (min(export_jobs(), len(misses))
             if __name__ == "__main__" and not in_process_hooks and unique_labels and len(misses) > 1
