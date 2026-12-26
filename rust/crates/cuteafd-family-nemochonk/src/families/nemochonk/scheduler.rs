@@ -908,6 +908,10 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         &MESSAGE_STARTS
     }
 
+    fn user_header(&self) -> Option<(&str, &str)> {
+        Some(crate::shared::prefix::MISTRAL_USER)
+    }
+
     fn library(&self) -> &'a NativeLibrary {
         self.library
     }

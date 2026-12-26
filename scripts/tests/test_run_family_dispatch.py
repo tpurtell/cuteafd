@@ -4873,6 +4873,7 @@ def test_the_shared_start_snapshot_can_be_switched(tmp_path: Path, config: dict,
     pytest.param(lambda path, extra: _family_launch_result(
         path, json.loads((ROOT / "rust/crates/cuteafd-loader-muse-glimmer/tests/4bc2b405-config.json").read_text()), "meta-models/Muse-Glimmer-1.5-30B",
         "SPARK_COUNT=0\nSPECULATOR=off\nVISION=off\n" + extra), id="muse_glimmer"),
+    pytest.param(lambda path, extra: _nemochonk_launch(path, extra), id="nemochonk"),
 ])
 def test_the_shared_start_snapshot_waits_for_a_hardware_run(tmp_path: Path, launch) -> None:
     """#1389: off unless PREFIX_POINT_BOUNDARIES=auto asks for it."""
