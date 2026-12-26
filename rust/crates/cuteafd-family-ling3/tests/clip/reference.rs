@@ -4,6 +4,7 @@ use cuteafd_ffi::vision::NativeVision;
 use std::{env, fs, path::PathBuf};
 
 pub(super) const REVISION: &str = "e3042e5f03c61d012b1574a0956bb03b16f464fc";
+const REVISION_33: &str = "dc830a57e4d00d675978946b7a48f33115a6af6c";
 pub(super) const WIDTH: usize = 4096;
 pub(super) const GRID: usize = 12 * WIDTH;
 
@@ -35,8 +36,9 @@ impl Case {
         let dir = PathBuf::from(env::var("CUTEAFD_LING_CLIP_ORACLE")?);
         let metadata = fs::read(dir.join("clip.json"))?;
         let reference: Reference = serde_json::from_slice(&metadata)?;
-        ensure!(reference.revision == REVISION && root.ends_with(REVISION));
-        let (processor, spec) = StillProcessor::load(&root, REVISION, 120, 64)?;
+        let revision = reference.revision.as_str();
+        ensure!(matches!(revision, REVISION | REVISION_33) && root.ends_with(revision));
+        let (processor, spec) = StillProcessor::load(&root, revision, 120, 64)?;
         let template = cuteafd_loader_io::cached_tokenizer(&root)?.encode_ids(&reference.prompt)?;
         let rgb = fs::read(dir.join("clip.rgb"))?;
         ensure!(reference.frames_hw == [3, 96, 128] && rgb.len() == 3 * 96 * 128 * 3);

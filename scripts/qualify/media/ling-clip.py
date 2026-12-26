@@ -1,7 +1,8 @@
 """Vendor oracle for the private Ling clip hardware test.
 
 Run scripts/build/cuteafd-dev.sh cpu -- python3 scripts/qualify/media/ling-clip.py DIR
-for the CPU diagnostic. Use qualify-ling-clip.sh for formal CUDA parity.
+for the CPU diagnostic. Prefix python3 with env LING_CLIP_VERSION=3.3 for Ling-3.3.
+Use qualify-ling-clip.sh for formal CUDA parity.
 The dev image has
 torch but no transformers. Load the pinned vendor vision definitions and selected
 processor methods without importing the language model or loading its weights.
@@ -28,15 +29,22 @@ import torch
 from torch import nn
 from torchvision.transforms import functional as tv
 
-REV = "e3042e5f03c61d012b1574a0956bb03b16f464fc"
-ROOT = Path(os.environ["HF_HOME"]) / "hub/models--inclusionAI--Ling-3.2-flash/snapshots" / REV
-MODEL = "modeling_bailing_moe_v3_vl.py"
+VERSION = os.environ.get("LING_CLIP_VERSION", "3.2")
+REV, MODEL, MODEL_DIGEST, PROCESSOR_DIGEST = {
+    "3.2": ("e3042e5f03c61d012b1574a0956bb03b16f464fc", "modeling_bailing_moe_v3_vl.py",
+            "7f6599cc435175ec768569d638fe9b75c0fe1cf6641e6f58eda6bcd3c1fab69d",
+            "97c1ace460a3178b81a9224d9a57959f89ad5a0eec7bfd9897e65ac3b4219cae"),
+    "3.3": ("dc830a57e4d00d675978946b7a48f33115a6af6c", "modeling_bailing_moe_v3_3.py",
+            "48b95205f01ce0e95516b6abfc31b387f2d5b99b2d506c8fc0a3f1a4fa10ffa2",
+            "202cce80b18538f02f43d4bc6561bdef89f76efbf2c7938635e91cd13e8bcfe7"),
+}[VERSION]
+ROOT = Path(os.environ["HF_HOME"]) / f"hub/models--inclusionAI--Ling-{VERSION}-flash/snapshots" / REV
 IMAGE = "image_processing_bailingmm2.py"
 PROCESSOR = "processing_bailingmm2.py"
 DIGESTS = {
-    MODEL: "7f6599cc435175ec768569d638fe9b75c0fe1cf6641e6f58eda6bcd3c1fab69d",
+    MODEL: MODEL_DIGEST,
     IMAGE: "8a9d98a542b8173cb5cf35922e0724cb9cc40a4094b3cae170e3c48508bdc051",
-    PROCESSOR: "97c1ace460a3178b81a9224d9a57959f89ad5a0eec7bfd9897e65ac3b4219cae",
+    PROCESSOR: PROCESSOR_DIGEST,
 }
 
 
@@ -60,12 +68,15 @@ class VisionBase(nn.Module):
 
 
 def load_tower(config):
-    model = vendor(MODEL, {
+    # Use the uncompiled reference and the vendor SDPA fallback for 3.3.
+    helpers = ({"_conv3d_patch_embed_linear", "_bailing_vision_apply_rotary_pos_emb"}
+               if VERSION == "3.3" else {"eager_attention_forward", "repeat_kv2"})
+    model = vendor(MODEL, helpers | {
         "Qwen3VLMoeVisionMLP", "Qwen3VLMoeVisionPatchEmbed", "Qwen3VLMoeVisionRotaryEmbedding",
         "Qwen3VLMoeVisionPatchMerger", "Qwen3VLMoeVisionAttention", "Qwen3VLMoeVisionBlock",
         "BailingMoeV3VLVisionModel", "rotate_half", "apply_rotary_pos_emb_vision",
-        "eager_attention_forward", "repeat_kv2",
-    }, PreTrainedModel=VisionBase, GradientCheckpointingLayer=nn.Module, F=nn.functional,
+    }, _compile_for_vision_rope=lambda fn: fn, _flash_attn_varlen_func=None,
+        PreTrainedModel=VisionBase, GradientCheckpointingLayer=nn.Module, F=nn.functional,
         Qwen3VLMoeVisionConfig=SimpleNamespace, ACT2FN={"gelu_pytorch_tanh": nn.GELU(approximate="tanh")})
     vision = SimpleNamespace(**config["vision_config"], _attn_implementation="eager")
     # BailingMoeV3VLForConditionalGeneration owns the projector outside visual.
@@ -133,6 +144,10 @@ def main(out, backend, pan_rgb=None):
     processor = vendor(PROCESSOR, {"_expand_video_tokens"})
     owner = SimpleNamespace(image_processor=SimpleNamespace(**prep),
                             _vl_config=SimpleNamespace(vision_config=SimpleNamespace(**config["vision_config"])))
+    if VERSION == "3.3":
+        owner._vl_config.text_config = SimpleNamespace(**config["text_config"])
+        for key in ("image_token_id", "video_token_id", "vision_start_token_id", "video_start_token_id"):
+            setattr(owner._vl_config, key, config[key])
     owner.get_vision_position_ids = reference.get_vision_position_ids.__get__(owner)
     for name in ("vision_start_token", "vision_end_token", "video_token", "video_start_token", "video_end_token"):
         setattr(owner, name, tokenizer.id_to_token(config[name + "_id"]))
@@ -159,7 +174,7 @@ def main(out, backend, pan_rgb=None):
     if visual.config._attn_implementation != "eager" or any(
         p.dtype != torch.bfloat16 for m in (visual, projector) for p in m.parameters()
     ):
-        raise ValueError("expected BF16 eager vendor tower and projector")
+        raise ValueError("expected BF16 vendor tower and projector")
     patch_hash = hashlib.sha256(patches.view(torch.int16).numpy().tobytes()).hexdigest()
     print(f"{backend} BF16 patches sha256={patch_hash}")
     visual.to(device)
