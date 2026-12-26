@@ -912,7 +912,7 @@ fn the_backend_scores_and_checks_bms_records() -> Result<()> {
         }
 
         let cases = |prompts: usize, prefill: usize, resume_at: Vec<usize>| Cases { title: String::new(), graphs: false, page_rows: 64, scored: 40, cuts_must_match: false, one_route_rows: None,
-            prompts: (0..prompts).map(|n| tokens[n * 7..n * 7 + 300].to_vec()).collect(), prefill, decode: 64, waves: 1, decode_rows: 64, resume_at, tiers: vec![Tier::Device] };
+            prompts: (0..prompts).map(|n| tokens[n * 7..n * 7 + 300].to_vec()).collect(), prefill, decode: 64, waves: 1, decode_rows: 64, every_bucket: false, resume_at, tiers: vec![Tier::Device] };
         let mut report = Report::new("glm54-golden");
         // Five decodes from row 60 to 124, each over the end of page 0.
         golden::check(&backend, prefix.clone(), &[cases(1, 60, Vec::new())], kv, None, &mut report)?;
