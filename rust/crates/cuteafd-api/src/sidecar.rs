@@ -3225,6 +3225,7 @@ mod tests {
         }));
         primary_profile = primary_profile.with_sidecars(sidecar_router);
         // Primary with media preparer sets max_body_bytes = 256 MiB; ASR route must still cap at 65 MiB.
+        let sink = Arc::new(crate::usage::tests::Sink::default());
         let app = router_for_model(
             p_tx,
             NativeLimits::new(262_144, 65_536).unwrap(),
@@ -3232,7 +3233,11 @@ mod tests {
             Duration::from_secs(5),
             ConsoleHub::disabled(),
             primary_profile,
-        );
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            UsageMiddleware::new(sink.clone()),
+            crate::usage::track,
+        ));
 
         // 1. Body exceeding MAX_MULTIPART_BODY_BYTES (65 MiB) is rejected with 413.
         let oversized = vec![b'x'; MAX_MULTIPART_BODY_BYTES + 1];
@@ -3300,10 +3305,27 @@ mod tests {
         assert_eq!(overload_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(overload_resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
 
+        // Each pending backend future owns a release handle. A detached
+        // transcriber would keep it alive after the HTTP stream disappears.
+        let pending = Arc::strong_count(&release);
         drop(stream);
+        assert_eq!(Arc::strong_count(&release), pending - 1);
         let replacement = app.clone().oneshot(streaming_request()).await.unwrap();
         assert_eq!(replacement.status(), StatusCode::OK);
         drop(replacement);
+        {
+            let rows = sink.0.lock().unwrap();
+            let streams: Vec<_> = rows.iter().filter(|r| r.stream).collect();
+            assert_eq!(streams.len(), 2); // mid-inference and before first body poll
+            for row in streams {
+                assert_eq!(row.model_requested.as_deref(), Some("qwen3-asr"));
+                assert_eq!(row.model_served.as_deref(), Some("Qwen/Qwen3-ASR-0.6B"));
+                assert_eq!(row.n_audio, Some(1));
+                assert_eq!(row.outcome, "cancelled");
+                assert_eq!(row.stop_reason.as_deref(), Some("cancelled"));
+                assert!(row.error_class.is_none());
+            }
+        }
         release.notify_waiters();
         for h in handles {
             assert_eq!(h.await.unwrap().status(), StatusCode::OK);
