@@ -402,8 +402,8 @@ pub fn marker_ids(snapshot: &std::path::Path, markers: &[&str]) -> Result<Vec<u3
     Ok(cuteafd_loader_io::cached_tokenizer(snapshot)?.added_token_ids(markers))
 }
 
-/// How the checkpoints' chat templates open a user message: control token, role name (GLM has a
-/// control token per role).
+/// How the checkpoints' chat templates open a user message: control token and role name, in the
+/// order they are written (GLM has a control token per role).
 pub const CHATML_USER: (&str, &str) = ("<|im_start|>", "user");
 pub const HY4_USER: (&str, &str) = ("<｜hy_start:opensource｜>", "user");
 /// Without the closing quote, so that a message with a name attribute matches as well.
@@ -416,15 +416,15 @@ pub const MINIMAX_USER: (&str, &str) = ("]~b]", "user");
 pub const DEEPSEEK_USER: (&str, &str) = ("<｜User｜>", "");
 pub const GLM_USER: (&str, &str) = ("<|user|>", "");
 
-/// Token ids that open a message of `role`: the chat template's `control` token and the role's
-/// name, if any. Request text can spell the control token but never encodes to its id, so these ids
-/// only match headers the template wrote.
-pub fn header_ids(snapshot: &std::path::Path, (control, role): (&str, &str)) -> Result<Vec<u32>> {
+/// Token ids that open a message: the chat template's control token and the role's name, if any, in
+/// the order the template writes them. Request text can spell the control token but never encodes to
+/// its id, so these ids only match headers the template wrote.
+pub fn header_ids(snapshot: &std::path::Path, (first, second): (&str, &str)) -> Result<Vec<u32>> {
     let tokenizer = cuteafd_loader_io::cached_tokenizer(snapshot)?;
-    let ids = tokenizer.encode_ids(&format!("{control}{role}"))?;
-    let first = tokenizer.added_token_ids(&[control]);
-    anyhow::ensure!(first.len() == 1 && ids.len() > usize::from(!role.is_empty()) && ids[0] == first[0],
-        "{control:?} is not a control token of this checkpoint");
+    let ids = tokenizer.encode_ids(&format!("{first}{second}"))?;
+    let control = tokenizer.added_token_ids(&[first, second]);
+    anyhow::ensure!(control.len() == 1 && ids.contains(&control[0]) && ids.len() > usize::from(!second.is_empty()),
+        "{first:?} {second:?} is not a control token of this checkpoint and a role name");
     Ok(ids)
 }
 
