@@ -1060,6 +1060,7 @@ which layouts fit and why. These settings differ from the shared ones or have a 
 | `DECODE_GRAPHS` | `off` | `off`, `on` |
 | `EXPERT_USAGE` | `on` | `on`, `off`; layers that run twice count in one row, see [its page](models/glm54.md#use-of-the-experts) |
 | `EMBEDDING` | `gpu` | `gpu` |
+| `PREFILL_PACKING` | `unrestricted` | Short prompts can share one prefill unit on one or two RTX cards. On two cards their histories must fit each card’s staging space. `exact` prefills one request at a time. |
 | `PREFIX_POINT_BOUNDARIES` | `auto`: the start of the first user message and one message boundary | `auto`, `0`, `1`, `2`, see [Attention and KV](#attention-and-kv) |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
 | `SPARK_DECODE_REPLY_FORMAT` | BF16 | `bf16`, `fp8`, `nvfp4`; the last two with release builds only, not measured |

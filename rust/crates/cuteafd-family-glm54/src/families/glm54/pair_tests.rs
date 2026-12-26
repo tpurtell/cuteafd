@@ -512,6 +512,35 @@ fn packed_prefill_after_restore_then_decode() -> Result<()> {
 }
 
 #[test]
+fn packed_prefill_with_rolled_windows_in_both_orders() -> Result<()> {
+    let (prefill, decode) = (list(Phase::Prefill), list(Phase::Decode));
+    for ahead in [0, 1] {
+        let mut pair = Pair::new(2, ahead, true);
+        // The two windows start on different owners. Neither starts at logical page zero.
+        for (slot, len) in [(0, 319), (1, 383)] {
+            let tokens = (0..len).map(|n| n + 1000 * slot as u64).collect::<Vec<_>>();
+            pair.prefill(&prefill, slot, &tokens)?;
+        }
+        for parts in [[(0, &[3; 67][..]), (1, &[4; 5][..])], [(1, &[5; 61]), (0, &[6; 1])]] {
+            let out = pair.packed(&prefill, &parts)?;
+            let mut first = 0;
+            for (slot, tokens) in parts {
+                let end = pair.texts[slot].len();
+                assert_eq!(out[first..first + tokens.len()], pair.models[slot].out[end - tokens.len()..]);
+                first += tokens.len();
+            }
+        }
+        let next = [(1, vec![8]), (0, vec![9])];
+        let out = pair.step(&decode.ops, &next, 64)?;
+        for (row, (slot, tokens)) in next.iter().enumerate() {
+            pair.commit(*slot, tokens)?;
+            assert_eq!(&out[row], pair.models[*slot].out.last().unwrap());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn prefill_on_two_gpus_is_the_model() {
     let (prefill, decode) = (list(Phase::Prefill), list(Phase::Decode));
     for (ahead, sparks) in [(0, true), (1, true), (0, false), (1, false)] {
