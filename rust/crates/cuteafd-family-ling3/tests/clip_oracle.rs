@@ -53,6 +53,10 @@ fn paired_clip_cpu_diagnostic() -> Result<()> {
 
 fn check_staging(case: Case) -> Result<()> {
     let (r, encoded) = run_native(case)?;
+    verify_staging(r, encoded)
+}
+
+fn verify_staging(r: reference::Reference, encoded: EncodedClip) -> Result<()> {
     // Keep the numerical gate above on native output. Also require byte-exact
     // staging into the same host chunk consumed by the prefill scatter.
     let projected: Vec<_> = encoded
@@ -72,4 +76,77 @@ fn check_staging(case: Case) -> Result<()> {
             .filter_map(|(i, &id)| (id == r.video_token).then_some(i as u32)))
     );
     Ok(())
+}
+
+use cuteafd_family_ling3::families::ling3::media::SampledClip;
+use std::{
+    env, fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+fn pan() -> Result<SampledClip> {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(env::var("CUTEAFD_LING_PAN")?)?;
+    let sampled = SampledClip::decode(
+        bytes,
+        &Default::default(),
+        Instant::now() + Duration::from_secs(10),
+    )?;
+    let clip = sampled.clip()?;
+    // Same pinned FFmpeg apple.jpg pan and OpenCV digest as ling_file_clip_matches_v1.
+    assert_eq!(clip.frames_hw, [3, 192, 256]);
+    assert_eq!(clip.timestamps, &[0., 0.5, 1.]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(clip.rgb)),
+        "9625ad2f3600cd9c99748b4ffd2dd705a1b41665dcb6d9f63ead572909234f45"
+    );
+    Ok(sampled)
+}
+
+#[test]
+#[ignore = "CPU preparation: write verified vendor input next to the MPEG4 pan"]
+fn decode_file_pan() -> Result<()> {
+    let file = PathBuf::from(env::var("CUTEAFD_LING_PAN")?);
+    fs::write(file.with_extension("rgb"), pan()?.clip()?.rgb)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires one SM120, pinned MPEG4 pan, CUDA vendor reference and full native runtime"]
+fn file_pan_matches_vendor() -> Result<()> {
+    use cuteafd_ffi::vision::NativeVision;
+    let sampled = pan()?;
+    let dir = PathBuf::from(env::var("CUTEAFD_LING_CLIP_ORACLE")?);
+    let r: reference::Reference = serde_json::from_slice(&fs::read(dir.join("clip.json"))?)?;
+    ensure!(r.backend == "cuda" && r.revision == reference::REVISION);
+    let clip = sampled.clip()?;
+    ensure!(
+        clip.frames_hw == r.frames_hw
+            && clip.timestamps == r.timestamps
+            && clip.rgb == fs::read(dir.join("clip.rgb"))?
+    );
+    let root = PathBuf::from(env::var("CUTEAFD_LING_VISION_SNAPSHOT")?);
+    ensure!(root.ends_with(reference::REVISION));
+    let (processor, spec) = StillProcessor::load(&root, reference::REVISION, 120, 64)?;
+    let template = cuteafd_loader_io::cached_tokenizer(&root)?.encode_ids(&r.prompt)?;
+    let library = PathBuf::from(env::var("CUTEAFD_VISION_LIBRARY")?);
+    let bytes = NativeVision::required(&library, &spec.native)?.total_bytes();
+    let service = EncoderService::start(spec, library, 0, bytes)?;
+    let encoded = sampled
+        .submit(&processor, &service, &template, r.tokens.len())?
+        .wait()?;
+    let features = fs::read(dir.join("projected.bf16"))?;
+    const ROWS: usize = 48;
+    const BYTES: usize = ROWS * reference::WIDTH * 2;
+    ensure!(features.len() == 2 * BYTES && encoded.grids().len() == 2);
+    for ((span, actual), raw) in encoded.grids().zip(features.chunks_exact(BYTES)) {
+        ensure!(span.len() == ROWS);
+        let expected: Vec<_> = raw
+            .chunks_exact(2)
+            .map(|x| u16::from_le_bytes([x[0], x[1]]))
+            .collect();
+        compare(actual, &expected)?;
+    }
+    verify_staging(r, encoded)
 }

@@ -3,21 +3,21 @@ use anyhow::{Result, ensure};
 use cuteafd_ffi::vision::NativeVision;
 use std::{env, fs, path::PathBuf};
 
-const REVISION: &str = "e3042e5f03c61d012b1574a0956bb03b16f464fc";
+pub(super) const REVISION: &str = "e3042e5f03c61d012b1574a0956bb03b16f464fc";
 pub(super) const WIDTH: usize = 4096;
 pub(super) const GRID: usize = 12 * WIDTH;
 
 #[derive(serde::Deserialize)]
 pub(super) struct Reference {
-    revision: String,
+    pub(super) revision: String,
     pub(super) backend: String,
-    prompt: String,
+    pub(super) prompt: String,
     pub(super) video_token: u32,
     pub(super) tokens: Vec<u32>,
     pub(super) positions: Vec<i64>,
     delta: i64,
     pub(super) timestamps: Vec<f64>,
-    frames_hw: [usize; 3],
+    pub(super) frames_hw: [usize; 3],
 }
 
 pub(super) struct Case {
@@ -84,7 +84,7 @@ impl Reference {
 // Per-grid checks keep a good first pair from hiding a bad repeating tail.
 // Bound scale error as well as direction. Non-finite or zero norms fail closed.
 pub(super) fn compare(actual: &[u16], expected: &[u16]) -> Result<()> {
-    ensure!(actual.len() == GRID && expected.len() == GRID);
+    ensure!(!actual.is_empty() && actual.len() == expected.len());
     let value = |bits: u16| f32::from_bits(u32::from(bits) << 16) as f64;
     let (mut xx, mut yy, mut xy, mut error) = (0., 0., 0., 0.);
     for (&a, &b) in actual.iter().zip(expected) {
