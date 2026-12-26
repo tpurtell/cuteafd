@@ -1108,3 +1108,47 @@ fn lfm3_plan_refuses_undersized_host_cache_and_accepts_zero_and_minimum() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn lfm3_automatic_pool_with_sampled_card_memory_does_not_double_count() -> Result<()> {
+    use cuteafd_loader_plan::plan::{
+        card_memory::CardMemorySamples, layout::LayoutOptions, testing::BudgetedPlanInput,
+        ExpertPlacement, PlanOptions,
+    };
+    const TOTAL: u64 = 32 << 30;
+    const OCCUPIED: u64 = 680_787_968;
+    let dir = tempfile::tempdir()?;
+    let manifest_path = dir.path().join("PROGRAMS.json");
+    std::fs::write(&manifest_path, serde_json::to_vec(&programs::tests::synthetic_fused_manifest(64, 4096))?)?;
+    let input = BudgetedPlanInput::from_checkpoint_with_families(synthetic_checkpoint(), crate::FAMILIES);
+    for world in [1usize, 2] {
+        let log: String = (0..world).map(|d| format!(
+            "runtime inventory device={d} family=\"lfm3\" total_bytes={TOTAL} free_bytes={} context_bytes={OCCUPIED} sms=188 phase=PreWeight\n",
+            TOTAL - OCCUPIED
+        )).collect();
+        let report = input.plan(&PlanOptions {
+            placement: ExpertPlacement::Local,
+            layout: Some(LayoutOptions {
+                rtx_bytes: vec![TOTAL; world],
+                head_split: world == 2,
+                host_memory: Some((128 << 30, 96 << 30)),
+                concurrency: 4,
+                pool_tokens: None,
+                context_tokens: 8192,
+                workspace_manifest: Some(manifest_path.clone()),
+                card_memory_samples: Some(CardMemorySamples::parse_log("lfm3.log", &log)?),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert!(report.fits && report.placement_supported, "lfm3 tp{world}: {:?}", report.hints);
+        let mem = report.memory_layout.as_ref().expect("memory_layout");
+        assert!(mem.pool_tokens > 0);
+        for dev in mem.devices.iter().filter(|d| d.capacity_bytes > 0) {
+            assert!(dev.used_bytes() <= dev.capacity_bytes,
+                "lfm3 tp{world} {}: used {} > cap {}", dev.name(), dev.used_bytes(), dev.capacity_bytes);
+            assert!(dev.items.iter().all(|i| i.group != "pre-weight card occupancy"));
+        }
+    }
+    Ok(())
+}

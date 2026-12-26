@@ -194,11 +194,10 @@ fn solve(model: &Model, input: &PlanInput, report: &mut PlanReport, opts: &mut L
     let mut devices = Vec::new();
     for gpu in 0..gpus {
         let mut items = plan.items(p::Location::coordinator(gpu as u8))?;
-        let (label, detail, bytes, basis) = match sampled.as_ref().map(|s| &s[gpu]) {
-            Some(card) => ("pre-weight card occupancy", "sampled", card.occupied_bytes(), Basis::Calibrated),
-            None => ("CUDA context", "sm_120", placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes, Basis::Estimated),
-        };
-        items.push(Item::new(Category::Runtime, label, detail, bytes, basis));
+        if sampled.is_none() {
+            items.push(Item::new(Category::Runtime, "CUDA context", "sm_120",
+                placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes, Basis::Estimated));
+        }
         items.extend(placement::reserve::gpu_item("ling3"));
         devices.push(DeviceLayout { kind: DeviceKind::Rtx, index: gpu as u32,
             capacity_bytes: sampled.as_ref().map_or(opts.rtx_bytes[gpu], |s| s[gpu].logical_bytes),
