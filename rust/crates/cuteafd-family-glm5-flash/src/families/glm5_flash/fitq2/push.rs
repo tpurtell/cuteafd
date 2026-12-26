@@ -25,6 +25,32 @@ fn bytes(part: &PhysicalPart, start: usize, len: usize) -> Result<Slice> {
     })
 }
 
+fn a_log(raw: &[u8], heads: usize, start: usize, out: &mut [u8]) -> Result<()> {
+    cuteafd_loader_placement::kda::validate_a_log(raw, heads)?;
+    let end = start
+        .checked_add(out.len())
+        .context("GLM Flash A_log slice overflow")?;
+    ensure!(
+        start % 4 == 0 && end <= heads * 4,
+        "GLM Flash A_log slice outside live heads"
+    );
+    out.copy_from_slice(
+        raw.get(start..end)
+            .context("GLM Flash A_log source too short")?,
+    );
+    Ok(())
+}
+
+#[test]
+fn glmf_dense_push_refuses_invalid_a_log_slice() {
+    let raw = cuteafd_loader_io::formats::fitq2::fixture::patterned_bytes(7, "F32", 16);
+    let mut out = [0u8; 8];
+    a_log(&raw, 4, 8, &mut out).unwrap();
+    for start in [2, 12, usize::MAX] {
+        assert!(a_log(&raw, 4, start, &mut out).is_err());
+    }
+}
+
 fn select(plan: &DenseRank<'_>) -> Result<BTreeMap<String, Selection>> {
     let mut selected = BTreeMap::new();
     let mut add = |name: &str, sources, initialize| -> Result<()> {
@@ -58,10 +84,8 @@ fn select(plan: &DenseRank<'_>) -> Result<BTreeMap<String, Selection>> {
                 // The inactive tail must be positive zero even when this rank owns only a prefix.
                 sources.push(bytes(part, 0, part.byte_length.try_into()?)?);
                 let start = p.offset;
-                init = Some(Initializer::from_host(move |raw, out| {
-                    cuteafd_loader_placement::kda::validate_a_log(raw, heads)?;
-                    out.copy_from_slice(&raw[start..start + out.len()]);
-                    Ok(())
+                init = Some(Initializer::from_host_f32(move |raw, out| {
+                    a_log(raw, heads, start, out)
                 }));
             } else if p.widen {
                 sources.push(bytes(part, p.offset, p.bytes / 2)?);
