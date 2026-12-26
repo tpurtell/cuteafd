@@ -44,6 +44,18 @@ fn canvas(policy: VideoPolicy, [width, height]: [u32; 2], frames: usize) -> Resu
     Ok(shape.map(|n| n as u32))
 }
 
+impl super::StillProcessor {
+    /// Use the sampling and resize policy of this exact checkpoint.
+    pub fn decode_video(
+        &self,
+        bytes: Vec<u8>,
+        limits: &MediaLimits,
+        deadline: Instant,
+    ) -> Result<SampledClip> {
+        SampledClip::decode_for(self.policy, bytes, limits, deadline)
+    }
+}
+
 impl SampledClip {
     /// Use the stream's measured average FPS. Don't substitute a playback
     /// default, since it would change both sample indices and timestamps.

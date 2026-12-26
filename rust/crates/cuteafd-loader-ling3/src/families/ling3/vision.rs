@@ -322,7 +322,7 @@ pub fn is_vision_tensor(name: &str) -> bool {
     name.starts_with("model.visual.") || name.starts_with("linear_proj.")
 }
 
-fn tensor_shapes() -> Vec<(String, Vec<usize>)> {
+pub fn tensor_shapes() -> Vec<(String, Vec<usize>)> {
     let mut out = vec![
         (
             "model.visual.patch_embed.proj.weight".into(),
@@ -369,7 +369,7 @@ fn tensor_shapes() -> Vec<(String, Vec<usize>)> {
 /// Native scratch_qwen layout with the narrower external projector.
 /// The finite still cap bounds every product below; the arena computes all
 /// alignments and cumulative extents with checked arithmetic.
-fn tower_scratch(rows: usize) -> Result<WeightArenaLayout> {
+pub fn tower_scratch(rows: usize) -> Result<WeightArenaLayout> {
     ensure!(
         (1..=MAX_MERGED_ROWS).contains(&rows),
         "Ling still rows outside 1..={MAX_MERGED_ROWS}"
