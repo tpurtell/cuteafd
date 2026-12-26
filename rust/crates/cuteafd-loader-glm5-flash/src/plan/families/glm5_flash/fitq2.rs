@@ -15,11 +15,12 @@ use cuteafd_loader_placement::{
     },
     placement::AttentionPlacement,
     plan::checkpoint::CheckpointView,
-    plan::fitq_prefill::Request,
+    plan::fitq_decode::{self, NoInt8},
+    plan::fitq_prefill::{Policy, Request},
     serving_capacity::WeightArenaLayout,
 };
-use cuteafd_loader_plan::plan::fitq2::{ExecutablePlan, Fitq2PlanContext};
-use std::collections::{BTreeMap, BTreeSet};
+use cuteafd_loader_plan::plan::{fitq2::{ExecutablePlan, Fitq2PlanContext}, fitq_bank};
+use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}};
 
 mod mtp;
 
@@ -28,7 +29,7 @@ pub fn local_serving_warning(
     manifest: &Manifest,
     decode_rows: u32,
     prefill: Request,
-    decode: cuteafd_loader_placement::plan::fitq_decode::Decode,
+    decode: fitq_decode::Decode,
 ) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
     cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "fitq2_serving",
@@ -52,6 +53,64 @@ pub fn validate_geometry(cfg: &GlmNextConfig) -> Result<()> {
     Ok(())
 }
 
+/// The program manifest of a plan. The packages of the experts lie beside it.
+pub(crate) fn installed_programs(options: &cuteafd_loader_plan::plan::layout::LayoutOptions) -> &Path {
+    options.workspace_manifest.as_deref().unwrap_or_else(|| Path::new("/opt/cuteafd/share/PROGRAMS.json"))
+}
+
+/// What the experts run on each of two cards, installed beside `installed` (the program manifest or the native library).
+fn tp2_package(programs: Fitq2RoutedPrograms, installed: &Path) -> Result<PathBuf> {
+    let family = cuteafd_core::ExpertGeometry::GLM5_FLASH.family().context("GLM Flash family")?;
+    let name = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name(family, programs.bits());
+    Ok(fitq_bank::package_root_beside(installed, &name)?.join("rtx-tp2"))
+}
+
+fn tp2_layout(routed: Fitq2RoutedPrograms) -> fitq_bank::RoutedLayout {
+    let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    fitq_bank::RoutedLayout {
+        geometry, width: geometry.intermediate as usize / 2, experts: geometry.experts as usize, routed, spark: false,
+    }
+}
+
+/// The one decision on `EXL3_DECODE` for a launch on two cards. Plan and server ask it before they price or bind anything,
+/// each with the programs installed beside `installed`, and use only its answer from there on. `auto` decodes the experts
+/// in INT8, and at 16 bits if none of its programs is installed or the installed ones have no form of one of their codes.
+/// A build with only some of the programs is refused. `auto` leaves the dense core at 16 bits. What is asked by name
+/// runs or is refused.
+pub fn resolve_decode(view: &CheckpointView, installed: &Path, request: fitq_decode::Request, decode_rows: usize,
+    spark_layers: bool) -> Result<fitq_decode::Decision> {
+    use cuteafd_loader_placement::plan::fitq_prefill::Mode;
+    let block = view.fitq2().context("missing FITQ manifest")?.a8;
+    let core = if request.core == Mode::Auto { Mode::Exact } else { request.core };
+    let (decode, why_exact) = fitq_decode::Request { core, ..request }.resolve(|decode| {
+        if decode.int8() {
+            block.require_a8().map_err(|why| NoInt8(format!("{why} (checkpoint declares {block:?})")))?;
+        }
+        if decode.routed == Policy::Int8 {
+            decode.check_routed_rows(decode_rows)?;
+            decode.check_spark_layers(spark_layers)?;
+            check_int8_experts(view, installed)?;
+        }
+        Ok(decode)
+    })?;
+    Ok(fitq_decode::Decision { decode, why_exact })
+}
+
+/// Whether the installed programs decode every expert of the target in INT8. A program that can't be read or belongs to
+/// another layout is an error of its own, like a build with only some of them.
+fn check_int8_experts(view: &CheckpointView, installed: &Path) -> Result<()> {
+    let programs = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
+    let (package, layout) = (tp2_package(programs, installed)?, tp2_layout(programs));
+    fitq_bank::bank_a8_decode(&package, &fitq_decode::ROUTED_CAPACITIES)?.decode("glmf")?;
+    let policy = programs.rtx(Policy::Exact, Policy::Int8);
+    let codes = fitq2_layer_codes(view)?.into_values().flatten().collect::<BTreeSet<_>>();
+    fitq_decode::ROUTED_CAPACITIES.into_iter().try_for_each(|capacity| {
+        let manifest = layout.check_installed(&package, &policy.export(capacity), capacity, policy.slot_kernel(capacity),
+            &mut Default::default())?;
+        policy.check_codes(capacity, &manifest, codes.iter().copied())
+    })
+}
+
 pub(crate) fn admit_local(
     view: &CheckpointView,
     input: crate::placement::families::glm5_flash::GlmfInputs<'_>,
@@ -73,21 +132,14 @@ pub(crate) fn admit_local(
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let programs = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
     let book = Exl3Codebook::FitqF32;
-    let name = book.package_name(geometry.family().context("GLM Flash family")?, programs.bits());
-    let package = cuteafd_loader_plan::plan::fitq_bank::package_root_beside(
-        options.workspace_manifest.as_deref().unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json")),
-        &name,
-    )?.join("rtx-tp2");
+    let package = tp2_package(programs, installed_programs(options))?;
     let prefill = options.fitq_prefill.routed_for(Some(book), package_ships_a8(&package)?)?;
     let policy = programs.rtx(prefill, options.fitq_decode.opt_in().routed);
     let rows = crate::serving_capacity::glmf_expert_rows(input.prefill_rows, input.decode_rows);
     let capacities = policy.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), usize::try_from(rows)?)?;
     let codes = fitq2_layer_codes(view)?.into_values().flatten().collect::<BTreeSet<_>>();
-    let layout = cuteafd_loader_plan::plan::fitq_bank::RoutedLayout {
-        geometry, width: input.cfg.moe_intermediate / 2, experts: input.cfg.experts,
-        routed: programs, spark: false,
-    };
-    let mut order = cuteafd_loader_plan::plan::fitq_bank::TileOrder::default();
+    let layout = tp2_layout(programs);
+    let mut order = fitq_bank::TileOrder::default();
     let mut manifests = Vec::new();
     for &capacity in &capacities {
         let meta = layout.check_installed(&package, &policy.export(capacity), capacity,
