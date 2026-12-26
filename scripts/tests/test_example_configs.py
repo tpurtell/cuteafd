@@ -666,18 +666,13 @@ def test_versioned_smoke_entries_use_a_matched_image_pair(matrix_path: str) -> N
 
 
 GATE_KIT = "scripts/bench/kits/gate/matrix-gate.json"
-# Each family's shipped drafter; Kimi splits by checkpoint (K3 Core-K6 DFlash2,
-# K3.1 block DSpark).
+# Each family's shipped drafter.
 GATE_SPECULATOR_DEFAULTS = {"deepseek_v41": "dspark", "deepseek_v4": "dspark",
                             "glm5": "dflash2", "glm5_flash": "dflash2",
                             "mimo_v2": "dflash2", "qwen4": "mtp", "step5": "mtp",
                             "muse_spark": "dflash2", "minimax_m3": "dspark",
                             "hy4_flash": "dfly2", "hy4": "dfly2",
-                            "inkling2_mini": "dflash2"}
-def _default_speculator(family: str, model: str) -> str:
-    if family == "kimi_k3":
-        return "dspark" if "K3.1" in model else "dflash2"
-    return GATE_SPECULATOR_DEFAULTS[family]
+                            "inkling2_mini": "dflash2", "kimi_k3": "dspark"}
 
 
 def test_gate_kit_cards_resolve_each_family_default_speculator() -> None:
@@ -691,13 +686,12 @@ def test_gate_kit_cards_resolve_each_family_default_speculator() -> None:
         if entry["family"] == "kimi_k3":
             kimi.add(values["MODEL_ID"])
         declared = values.get("SPECULATOR", "auto")
-        expected = _default_speculator(entry["family"], values["MODEL_ID"])
+        expected = GATE_SPECULATOR_DEFAULTS[entry["family"]]
         assert declared != "off", f"{entry['name']}: cards run the family's shipped drafter"
         assert (expected if declared == "auto" else declared) == expected, entry["name"]
         assert "SPECULATOR_MODEL_ID" not in entry.get("set", {}), entry["name"]
-    # Both Kimi generations have their own cards, on their own shipped drafters.
-    assert kimi == {"wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6",
-                    "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC"}
+    # Kimi K3 Core-K6 is retired (#1351); Kimi K3.1 Pro carries the family's cards.
+    assert kimi == {"wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC"}
 
 
 def test_v6_smoke_matrix_retires_the_5090_column() -> None:
@@ -826,7 +820,6 @@ V9_RETIREMENTS = {
     "qwen4-35b-a3b-fitqp-k4-mc-min", "qwen4-35b-a3b-fitqp-k4-mc-max",
 }
 V9_RETIRED_CELLS = {
-    ("kimi_k3", "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6"),
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC"),
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC"),
     ("deepseek_v41", "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"),
@@ -888,8 +881,9 @@ def test_v7_release_cards_match_live_and_retired_inventory():
         identity = (entry["family"], values["MODEL_ID"], len(entry["gpus"]), len(entry["sparks"]))
         assert identity not in cards
         cards.add(identity)
+    # Kimi K3 Core-K6 left the current manifest with its weights (#1351); v6 stays as history.
     kept = {(e["family"], _effective(e, v6)["MODEL_ID"], len(e["gpus"]), len(e["sparks"]))
-            for e in v6["entries"] if e["name"] not in V7_RETIREMENTS}
+            for e in v6["entries"] if e["name"] not in V7_RETIREMENTS | {"kimi-k3-max"}}
     assert cards == kept | {("hy4_flash", HY4_MC, 1, n) for n in (1, 4)} | {
         ("inkling2_mini", "thinkingmachines/Inkling-2-Mini", 1, 0),
         ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1", 1, 2),

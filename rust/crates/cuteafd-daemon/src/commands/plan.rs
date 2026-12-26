@@ -3011,7 +3011,7 @@ mod tests {
         use clap::Parser;
         use cuteafd_loader_placement::placement::planner::Context;
         let config = cuteafd_core::paths::crate_manifest_dir("cuteafd-daemon")
-            .join("../../../examples/configs/kimi-k3-exl3-k6-min.config");
+            .join("../../../examples/configs/kimi-k31-exl3-k2-mc-min.config");
         let cfg = launch_config(Some(&config))?;
         let hf_home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").map(PathBuf::from)
             .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required");
@@ -3023,7 +3023,8 @@ mod tests {
         anyhow::ensure!(manifest.is_file(), "installed Kimi context check requires {}", manifest.display());
         let cli = crate::cli::Cli::try_parse_from([
             "cuteafd", "plan", snapshot.to_str().unwrap(), "--layout", "--config", config.to_str().unwrap(),
-            "--rtx", "1", "--spark-ranks", "6", "--speculator", "dflash2", "--vision", "off", "--audio", "off",
+            "--rtx", "1", "--spark-ranks", "6", "--core-view", &cfg["CORE_VIEW"], "--speculator", "dspark",
+            "--vision", "off", "--audio", "off",
             "--workspace-manifest", manifest.to_str().unwrap(), "--prefill-rows", "1024",
             "--spark-memory-cap", "118111600640"])?;
         let crate::cli::Commands::Plan(mut request) = cli.command else { panic!("plan") };
@@ -3034,7 +3035,8 @@ mod tests {
         let mut selected = options(&request)?;
         resolve_speculator(&mut request, &snapshot, "kimi_k3", &cfg)?;
         selected.layout.as_mut().unwrap().kimi_drafter_snapshot = request.drafter_snapshot.clone();
-        let report = plan(&snapshot, &selected)?;
+        let view = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(&snapshot, request.attention.core_view)?;
+        let report = cuteafd_loader::plan::testing::BudgetedPlanInput::open_view(&view)?.plan(&selected)?;
         anyhow::ensure!(report.fits && report.placement_supported, "installed Kimi minimum refused: {:?}", report.hints);
         let memory = report.memory_layout.context("installed Kimi minimum memory layout")?;
         let checkpoint: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?;

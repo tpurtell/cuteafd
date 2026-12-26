@@ -1,4 +1,4 @@
-//! Kimi K3 coordinator operands from the installed K6 checkpoint
+//! Kimi K3 coordinator operands from the retired Kimi-K3-EXL3-K2-Core-K6 checkpoint
 //! (CUTEAFD_PUSH_KIMI) on real GPUs (CUTEAFD_NATIVE_LIB): both global ranks
 //! (embedding; native head, output mix and norm), the dense KDA layer 0, the
 //! first routed KDA layer and the first MLA layer in each placement it admits,
@@ -192,7 +192,7 @@ fn peers(library: &NativeLibrary) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUTEAFD_PUSH_KIMI, CUTEAFD_NATIVE_LIB and two RTX GPUs"]
+#[ignore = "manual archive check, install retired Kimi-K3-EXL3-K2-Core-K6@1a28050d29 as CUTEAFD_PUSH_KIMI; needs CUTEAFD_NATIVE_LIB and two RTX GPUs"]
 fn installed_coordinator_operands_match_the_mount_golden() -> Result<()> {
     let Some(snapshot) = snapshot() else { return Ok(()) };
     let model = installed(&snapshot)?;
@@ -254,7 +254,7 @@ fn recorded_digests(library: &NativeLibrary, global: &[(usize, GlobalWeights<'_>
 
 /// The same operands through the shared records, filled by the mount.
 #[test]
-#[ignore = "requires CUTEAFD_PUSH_KIMI, CUTEAFD_NATIVE_LIB and two RTX GPUs"]
+#[ignore = "manual archive check, install retired Kimi-K3-EXL3-K2-Core-K6@1a28050d29 as CUTEAFD_PUSH_KIMI; needs CUTEAFD_NATIVE_LIB and two RTX GPUs"]
 fn installed_recorded_operands_match_the_mount_golden() -> Result<()> {
     let Some(snapshot) = snapshot() else { return Ok(()) };
     let model = installed(&snapshot)?;
@@ -272,7 +272,7 @@ fn installed_recorded_operands_match_the_mount_golden() -> Result<()> {
 /// order (trellis tiles, products and absorption on the GPU): every operand
 /// matches the golden and each rank's staging stays bounded.
 #[test]
-#[ignore = "requires CUTEAFD_PUSH_KIMI (a SparkNest namespace), CUTEAFD_NATIVE_LIB and two RTX GPUs"]
+#[ignore = "manual archive check, install retired Kimi-K3-EXL3-K2-Core-K6@1a28050d29 as CUTEAFD_PUSH_KIMI (a SparkNest namespace); needs CUTEAFD_NATIVE_LIB and two RTX GPUs"]
 fn installed_pushed_coordinator_operands_match_the_mount_golden() -> Result<()> {
     use crate::shared::experts::rtx::dense::{DenseLoad, Records, STEP_BYTES};
     let Some(snapshot) = snapshot() else { return Ok(()) };

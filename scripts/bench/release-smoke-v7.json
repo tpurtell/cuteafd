@@ -172,46 +172,6 @@
       }
     },
     {
-      "name": "kimi-k3-max",
-      "family": "kimi_k3",
-      "config": "examples/configs/kimi-k3-exl3-k6-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1",
-        "REPLACE-ME-spark-2",
-        "REPLACE-ME-spark-3",
-        "REPLACE-ME-spark-4",
-        "REPLACE-ME-spark-5"
-      ],
-      "set": {
-        "ADDR": "0.0.0.0:8810",
-        "EXPERT_PORT": "22000",
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "6",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v7-rc",
-        "MODEL_ID": "wrldsuksgo2mars/Kimi-K3-EXL3-K2-Core-K6",
-        "MODEL_REVISION": "1a28050d2954426a43a3db705e53ca120e5f2b47",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPARK_2_HOST": "REPLACE-ME-spark-2",
-        "SPARK_2_LANE_A": "192.0.2.3",
-        "SPARK_3_HOST": "REPLACE-ME-spark-3",
-        "SPARK_3_LANE_A": "192.0.2.4",
-        "SPARK_4_HOST": "REPLACE-ME-spark-4",
-        "SPARK_4_LANE_A": "192.0.2.5",
-        "SPARK_5_HOST": "REPLACE-ME-spark-5",
-        "SPARK_5_LANE_A": "192.0.2.6",
-        "EXPERT_BACKEND": "spark"
-      }
-    },
-    {
       "name": "kimi-k31-mc-k8-compact-max",
       "family": "kimi_k3",
       "config": "examples/configs/kimi-k31-exl3-k2-mc-max.config",
