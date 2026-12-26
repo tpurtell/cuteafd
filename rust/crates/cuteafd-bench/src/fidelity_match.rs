@@ -70,6 +70,7 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     (dataset::ERNIE55_FLASH_ROOT, &[dataset::ERNIE55_FLASH_ROOT, "baidu/ERNIE-5.5-Flash-Preview-FP8", "baidu/ERNIE-5.5-Flash-Preview"]),
     (dataset::ERGO_ROOT, &[dataset::ERGO_ROOT, "Amazon-FMR/Ergo"]),
     (dataset::LING3_ROOT, &[dataset::LING3_ROOT]),
+    (dataset::LING33_ROOT, &[dataset::LING33_ROOT]),
     (dataset::GLM54_ROOT, &[dataset::GLM54_ROOT, "zai-org/GLM-5.4"]),
     (dataset::INKLING2_MINI_ROOT, &[dataset::INKLING2_MINI_ROOT]),
     ("thinkingmachines/Inkling-2-Small-MXFP8", &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"]),
@@ -376,6 +377,10 @@ mod tests {
         // A name alone is not ancestry: an unpublished quant needs its quantized base_model card.
         assert!(official_root("inclusionAI/Ling-3.2-flash-unverified").is_none());
         assert!(resolve_in("someone/Ling-3.2-flash-EXL3-K4", None, tmp.path()).is_err());
+        // Packages of Ling-3.3-flash wait for their own reference and never take this one.
+        let quant = add(tmp.path(), "test/ling33-fitq2", &format!("base_model: {}\nbase_model_relation: quantized", dataset::LING33_ROOT));
+        let error = resolve_in("test/ling33-fitq2", Some(&quant), tmp.path()).unwrap_err().to_string();
+        assert!(error.contains("no published fidelity dataset for official root inclusionAI/Ling-3.3-flash"), "{error}");
     }
 
     #[test]
