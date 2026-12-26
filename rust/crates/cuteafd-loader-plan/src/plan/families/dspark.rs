@@ -6,7 +6,7 @@
 use anyhow::Result;
 use serde_json::Value;
 
-use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_placement::plan::checkpoint::{header_policy::{ling_model, LingModel, LING33_DRAFTER}, Checkpoint};
 use crate::{plan::family::ConfigError, plan::family::Described, plan::family::Family, plan::family::FamilyModel, plan::family::Hint, plan::family::RuntimeStatus};
 use crate::plan::spec::*;
 
@@ -23,11 +23,19 @@ impl Family for Dspark {
     fn detect(&self, checkpoint: &Checkpoint) -> bool {
         checkpoint.config.get("speculators_model_type").and_then(Value::as_str) == Some("dspark")
             || checkpoint.architectures().iter().any(|arch| arch == "DSparkDraftModel" || arch == "Qwen3DSparkModel")
+            || is_ling33_drafter(&checkpoint.config)
     }
 
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
         self.spec(checkpoint).map(|spec| Box::new(Described(spec)) as Box<dyn FamilyModel>)
             .map_err(ConfigError::from_anyhow)
+    }
+
+    // Its `text_config` would otherwise be read as a target's.
+    fn matches_expert_catalog_config(&self, config: &Value) -> bool { is_ling33_drafter(config) }
+    fn read_expert_catalog(&self, _: &std::path::Path, _: &Value, _: Option<&Checkpoint>)
+        -> Option<Result<cuteafd_loader_placement::ExpertCatalog>> {
+        Some(Err(anyhow::anyhow!(LING33_DRAFTER)))
     }
 
     fn classify(&self, _spec: &ModelSpec, _name: &str) -> Option<TensorRole> {
@@ -47,8 +55,11 @@ impl Family for Dspark {
     }
 }
 
+fn is_ling33_drafter(config: &Value) -> bool { ling_model(config) == Some(LingModel::Drafter33) }
+
 impl Dspark {
     fn spec(&self, checkpoint: &Checkpoint) -> Result<ModelSpec> {
+        anyhow::ensure!(!is_ling33_drafter(&checkpoint.config), LING33_DRAFTER);
         let c = crate::formats::block_dspark::BlockDsparkConfig::from_json(&checkpoint.config)?;
         let layer = LayerSpec { rope: None,
             attention: match c.window {

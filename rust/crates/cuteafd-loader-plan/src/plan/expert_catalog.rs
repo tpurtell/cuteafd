@@ -35,7 +35,8 @@ pub fn expert_catalog_from_checkpoint_with_families(
     families: &[&'static dyn Family],
 ) -> Result<OfficialV41Catalog> {
     if checkpoint.config["quantization_config"]["quant_method"] == "exl3"
-        || cuteafd_loader_placement::plan::checkpoint::header_policy::detect_family_id(&checkpoint.config) == Some("ling3")
+        || cuteafd_loader_placement::plan::checkpoint::header_policy::detect_family_id(&checkpoint.config)
+            .is_some_and(cuteafd_loader_placement::plan::checkpoint::header_policy::is_ling_family)
     {
         validation.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
         ensure!(

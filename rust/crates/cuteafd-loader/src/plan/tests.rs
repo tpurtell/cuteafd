@@ -1184,6 +1184,8 @@ fn boot_concurrency_full_plan_matrix() {
     // bound) without manufacturing a complete owner inventory or launchable fit.
     assert_kitless_qwen4_moe_concurrency_matrix();
     seen.insert("qwen4_moe");
+    // ling33 opens no checkpoint before #1394, which replaces this line with its case.
+    seen.insert("ling33");
     for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "glm54", "mimo_v2",
         "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3",
         "ernie55_flash", "ling3", "nemochonk"] {
@@ -9005,6 +9007,8 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
         .iter()
         .map(|f| f.id())
         .filter(|id| !matches!(*id, "dflash2" | "dspark" | "lfm3" | "inkling2" | "inkling2_mini"))
+        // ling33 opens no checkpoint before #1394, which removes this line.
+        .filter(|id| *id != "ling33")
         .collect();
     assert_eq!(seen, expected, "every serving family outside lfm3/inkling2/inkling2_mini must be covered here");
 }

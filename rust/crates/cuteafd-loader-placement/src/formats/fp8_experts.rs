@@ -682,7 +682,7 @@ impl Fp8ExpertTensors {
             }
         }
         let activations = crate::plan::checkpoint::header_policy::fp8_routed_activations(&checkpoint)?;
-        let ling3 = crate::plan::checkpoint::header_policy::ling3_routed_meta(&checkpoint.config)?;
+        let ling3 = crate::plan::checkpoint::header_policy::ling_routed_meta(&checkpoint.config)?;
         let mut catalog = Self { reader: Default::default(), snapshot: snapshot.to_path_buf(), shape, prefix: prefix.to_string(), mtp_layers, compressed_nvfp4, consolidated_ungated_mxfp4, dynamic_nvfp4: false,
             format: ExpertFormat::Fp8Block128, package_family: crate::plan::checkpoint::header_policy::detect_family_id(&checkpoint.config),
             tensors: Arc::new(tensors), source_pitches: Arc::new(source_pitches), activations, ling3,
@@ -767,7 +767,7 @@ impl Fp8ExpertTensors {
 
     /// Family-declared arithmetic, when it differs from the process geometry's legacy default.
     pub fn activation(&self, layer: usize) -> Option<cuteafd_core::FfnActivation> {
-        if self.package_family == Some("ling3") && layer < self.shape.first_layer { return None; }
+        if self.package_family.is_some_and(crate::plan::checkpoint::header_policy::is_ling_family) && layer < self.shape.first_layer { return None; }
         self.activations.get(layer).copied()
     }
 

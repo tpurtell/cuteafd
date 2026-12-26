@@ -154,13 +154,15 @@ fn text_config(config: &Value) -> &Value {
 }
 
 impl Ling3Config {
-    /// Whether `config` is a Ling-3.2-flash checkpoint (any view of it).
+    /// Whether `config` is a Ling-3.2-flash checkpoint (any view of it), and not Ling-3.3-flash or its drafter.
     pub fn detect(config: &Value) -> bool {
-        config.get("model_type").and_then(Value::as_str) == Some(MODEL_TYPE)
+        use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel};
+        ling_model(config) == Some(LingModel::Flash32)
     }
 
     pub fn from_hf(config: &Value) -> Result<Self> {
-        ensure!(Self::detect(config), "Ling-3.2-flash config.json model_type must be {MODEL_TYPE}");
+        ensure!(Self::detect(config), "Ling-3.2-flash config.json model_type must be {MODEL_TYPE}, \
+            without the index_compress_ratio of Ling-3.3-flash or the dspark_config of its drafter");
         let raw: RawText = serde_json::from_value(text_config(config).clone())
             .context("Ling-3.2-flash text_config")?;
         ensure!(raw.model_type == TEXT_MODEL_TYPE,

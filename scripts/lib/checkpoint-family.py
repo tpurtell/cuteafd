@@ -5,7 +5,7 @@ layers carry routed experts.
   checkpoint-family.py CONFIG_JSON   -> "FAMILY MODEL_TYPE FIRST_LAYER LAST_LAYER"
 
 FAMILY is the long family id (deepseek_v41, deepseek_v4, glm5, glm5_flash, glm54,
-mimo_v2, qwen4, qwen3_5, step5, kimi_k3, muse_spark, muse_glimmer, mistral_large4, minimax_m3). The Spark ranks serve routed experts on [FIRST, LAST]
+mimo_v2, qwen4, qwen3_5, step5, kimi_k3, muse_spark, muse_glimmer, mistral_large4, minimax_m3, ling3, ling33). The Spark ranks serve routed experts on [FIRST, LAST]
 (LAST -1: through the end); MTP/nextn layers past the decoder stay off them for
 GLM 5.3 Flash and Qwen 3.8, whose serve paths do not run their MTP heads.
 
@@ -50,6 +50,20 @@ FAMILIES = {
     "lfm3": "lfm3",
     "bailing_moe_v3_vl": "ling3",
 }
+
+
+def family_of(config: dict) -> str | None:
+    """The family of a config with a model_type, None for an unknown one. Ling-3.3-flash and its drafter have
+    Ling-3.2-flash's model_type; ling_model in header_policy.rs is the same rule, the drafter first."""
+    family = FAMILIES.get(config.get("model_type"))
+    if family != "ling3":
+        return family
+    if config.get("dspark_config") is not None:
+        raise SystemExit("this is Ling-3.3-flash-dspark, the drafter of Ling-3.3-flash and not a model to serve; "
+                         "serve inclusionAI/Ling-3.3-flash")
+    text = config.get("text_config")
+    ratio = (text if isinstance(text, dict) else config).get("index_compress_ratio")
+    return "ling33" if type(ratio) in (int, float) and ratio > 1 else "ling3"
 
 
 def _pattern(text: dict, layers: int, spellings: dict) -> list | None:
@@ -141,13 +155,13 @@ def describe(config: dict) -> tuple[str, str, int, int]:
         return "nemochonk", kind, first, last
     text = config.get("text_config", config)
     kind = config.get("model_type", "?")
-    family = FAMILIES.get(kind)
+    family = family_of(config)
     if family is None:
         raise SystemExit(f"unsupported model_type {kind!r}; known: {', '.join(sorted(FAMILIES))}")
     first, last = 0, -1
     if family in ("glm5", "glm5_flash", "glm54", "mimo_v2", "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "muse_spark", "ergo",
                   "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash",
-                  "lfm3", "muse_glimmer", "ling3"):
+                  "lfm3", "muse_glimmer", "ling3", "ling33"):
         layers = text.get("num_hidden_layers")
         if not isinstance(layers, int) or layers <= 0:
             raise SystemExit("config lacks num_hidden_layers")
@@ -183,13 +197,13 @@ def describe(config: dict) -> tuple[str, str, int, int]:
         if type(first) is not int or not 0 <= first < layers:
             raise SystemExit("ERNIE requires a dense prefix followed by routed layers")
         last = layers - 1
-    elif family == "ling3":
+    elif family in ("ling3", "ling33"):
         # Dense prefix (layers 0-3), then every layer routed; the NextN layer stays off the Sparks.
         if text.get("model_type") != "bailing_hybrid":
-            raise SystemExit("ling3 needs text_config.model_type bailing_hybrid")
+            raise SystemExit(f"{family} needs text_config.model_type bailing_hybrid")
         first = text.get("first_k_dense_replace")
         if type(first) is not int or not 0 <= first < layers:
-            raise SystemExit("ling3 needs integer 0 <= first_k_dense_replace < num_hidden_layers")
+            raise SystemExit(f"{family} needs integer 0 <= first_k_dense_replace < num_hidden_layers")
         last = layers - 1
     elif family == "kimi_k3":
         # Dense prefix first_k_dense_replace (layer 0), then every layer routed.
@@ -280,7 +294,7 @@ def routed_layers(config: dict) -> int | None:
         return None
     if type(layers) is not int or layers <= 0:
         raise SystemExit("invalid num_hidden_layers")
-    family = FAMILIES.get(config.get("model_type"))
+    family = family_of(config)
     if family == "step5":
         return len(_step5_routed(text))
     if family in ("deepseek_v41", "deepseek_v4", "qwen4"):
@@ -299,7 +313,7 @@ def routed_layers(config: dict) -> int | None:
     if family == "glm5_flash":
         # Reuse the runtime-equivalent pattern checks, including agreement.
         describe(config)
-    if family in ("glm54", "kimi_k3", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo", "qwen4_moe", "ling3"):
+    if family in ("glm54", "kimi_k3", "mistral_large4", "minimax_m3", "inkling2", "inkling2_mini", "hy4_flash", "hy4", "ernie55_flash", "ergo", "qwen4_moe", "ling3", "ling33"):
         _, _, first, last = describe(config)
         return last - first + 1
     dense = _pattern(text, layers, {"mlp_layer_types": {"dense": True, "sparse": False},

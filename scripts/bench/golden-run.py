@@ -1575,7 +1575,7 @@ def check_flash_next_programs(name, slot, options, env):
 
     config = read_object(checkpoint_config(options['--snapshot']))
     # Match Qwen4Config::from_config, including text-only Flash Next snapshots.
-    family = checkpoint_family.FAMILIES.get(config.get('model_type'))
+    family = checkpoint_family.family_of(config)
     text = config.get('text_config') or config
     if family == 'qwen4_moe' or (family != 'qwen4' and text.get('model_type') != 'qwen4_exp_text'):
         return
