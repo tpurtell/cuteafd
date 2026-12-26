@@ -607,7 +607,7 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monk
     # A core code whose dense programs the build was not asked for is refused by name.
     key = "CUTEAFD_WIP_FITQ_DENSE_CODES"
     for family, title in (("hy4_flash", "Hy4-flash"), ("glm5_flash", "GLM 5.3 Flash")):
-        for code in ("fq4", "fq4p5", "fq5", "fq5p5"):
+        for code in ("fq0p5", "fq1p5", "fq1p75", "fq4", "fq4p5", "fq5", "fq5p5"):
             snap = _write_fitq2_snapshot(tmp_path / f"core-{family}-{code}", family=family, routed_codes=("fq2",), core_code=code)
             card = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
             for asked in (None, "fq6" if code == "fq4" else "fq4"):
@@ -684,12 +684,20 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
         snap = _glm54_snapshot(tmp_path / f"expert-{code}", ("fq4", code))
         with pytest.raises(ValueError, match=f"routed experts in .*'{code}'.*INT8 only"):
             scopes(snap)
-    # Naming a core code for the build adds no GLM-5.4 program.
-    monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq4;fq5")
-    for code in ("fq4", "fq5"):
+    # GLM-5.4 core codes outside fq6/plain8 require CUTEAFD_WIP_FITQ_DENSE_CODES to name them.
+    for code in ("fq0p5", "fq1p5", "fq1p75", "fq2", "fq4", "fq5"):
         snap = _glm54_snapshot(tmp_path / f"core-{code}", ("fq4",), core_code=code)
-        with pytest.raises(ValueError, match=f"GLM-5.4 core linear .* has code '{code}'.* fq6 and plain8 only"):
+        monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+        with pytest.raises(ValueError, match=f"GLM-5.4 core linear .* has code '{code}', which needs CUTEAFD_WIP_FITQ_DENSE_CODES"):
             scopes(snap)
+        monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", f"fq4;{code}")
+        assert scopes(snap)["CUTEAFD_WIP_GLM54_AOT"] == "ON"
+    monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+    bad_core = _glm54_snapshot(tmp_path / "core-bad", ("fq4",), core_code="fq0p25")
+    monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq0p25")
+    with pytest.raises(ValueError, match="unsupported FITQ 2.0 core linear code 'fq0p25'"):
+        scopes(bad_core)
+    monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
     official = tmp_path / "official"
     official.mkdir()
     (official / "config.json").write_text(json.dumps({"model_type": "glm_loop", "text_config": {"hidden_size": 6144}}))
@@ -1712,24 +1720,26 @@ def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_p
             wip.exl3_spark_layouts(f"ling33_clamp10:exl3-k{tag}-fitq", 6)
 
     # Non-fq6 dense core codes (e.g. 2 bpw ladder fq2..fq5p5) require CUTEAFD_WIP_FITQ_DENSE_CODES.
-    ladder = ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6")
+    ladder = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6")
     ladder_snap = _ling33_fitq2_snapshot(tmp_path / "dense-ladder", ("fq2",), core_codes=ladder)
-    with pytest.raises(ValueError, match=r"Ling-3\.3-flash core linear .* has code 'fq2', which needs CUTEAFD_WIP_FITQ_DENSE_CODES"):
+    with pytest.raises(ValueError, match=r"Ling-3\.3-flash core linear .* has code 'fq0p5', which needs CUTEAFD_WIP_FITQ_DENSE_CODES"):
         scopes(ladder_snap)
     monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", ";".join(c for c in ladder if c != "fq6"))
     assert scopes(ladder_snap)[0] == "ling33"
     monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
 
-    # Negative checks: bad kv_a rot_out, bad linear_fc2 rot_in, unsupported dense core code fq1p5.
+    # Negative checks: bad kv_a rot_out, bad linear_fc2 rot_in, a dense core code that FITQ doesn't have.
     bad_kva = _ling33_fitq2_snapshot(tmp_path / "bad-kva", ("fq4",), kv_a_rot_out=1)
     with pytest.raises(ValueError, match="decoded kv_a"):
         scopes(bad_kva)
     bad_fc2 = _ling33_fitq2_snapshot(tmp_path / "bad-fc2", ("fq4",), fc2_rot_in=128)
     with pytest.raises(ValueError, match="decoded vision matrix"):
         scopes(bad_fc2)
-    bad_core = _ling33_fitq2_snapshot(tmp_path / "bad-core", ("fq4",), core_codes=("fq1p5",))
-    with pytest.raises(ValueError, match="unsupported dense code 'fq1p5'"):
+    bad_core = _ling33_fitq2_snapshot(tmp_path / "bad-core", ("fq4",), core_codes=("fq0p25",))
+    monkeypatch.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq0p25")
+    with pytest.raises(ValueError, match="unsupported FITQ 2.0 core linear code 'fq0p25'"):
         scopes(bad_core)
+    monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
 
 
 def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tmp_path: Path) -> None:

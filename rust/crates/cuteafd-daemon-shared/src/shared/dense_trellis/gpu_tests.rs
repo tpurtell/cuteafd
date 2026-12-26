@@ -176,11 +176,11 @@ fn asked_codes() -> Result<Vec<(String, usize)>> {
 }
 
 fn dense_codes(list: &str) -> Result<Vec<(String, usize)>> {
-    use cuteafd_loader_io::formats::{exl3_storage::{FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6}, fitq2::slots::code_kind};
+    use cuteafd_loader_io::formats::fitq2::slots::FITQ2_CODE_LADDER;
     list.split([';', ',']).filter(|name| !name.is_empty()).map(|name| {
-        // plain8 is a code of the core only, so the routed names don't have it.
+        // plain8 is a code of the core only, so the routed ladder does not include it.
         let marker = if name == "plain8" { Some(8) } else {
-            [4, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6].into_iter().find(|&marker| code_kind(marker) == Some(name))
+            FITQ2_CODE_LADDER.iter().find_map(|&(kind, marker)| (kind == name).then_some(marker))
         };
         Ok((name.to_owned(), marker.with_context(|| format!("{name} is no FITQ 2.0 dense code"))?))
     }).collect()
@@ -189,10 +189,12 @@ fn dense_codes(list: &str) -> Result<Vec<(String, usize)>> {
 #[test]
 fn dense_codes_takes_every_code_a_core_can_have() {
     use cuteafd_loader_io::formats::exl3_storage::fitq_dense_code;
-    let codes = dense_codes("fq4;fq4p5,fq5;fq5p5;fq6;plain8").unwrap();
-    assert_eq!(codes.len(), 6);
+    let codes = dense_codes(
+        "fq0p5;fq0p75;fq1;fq1p25;fq1p5;fq1p75;fq2;fq2p5;fq3;fq3p5;fq4;fq4p5,fq5;fq5p5;fq6;plain8"
+    ).unwrap();
+    assert_eq!(codes.len(), 16);
     assert!(codes.iter().all(|&(_, marker)| fitq_dense_code(marker)), "{codes:?}");
-    for name in ["fq3", "packed", "8"] { assert!(dense_codes(name).is_err(), "{name}"); }
+    for name in ["fq0p25", "packed", "8"] { assert!(dense_codes(name).is_err(), "{name}"); }
 }
 
 /// Every FITQ 2.0 dense program of a build in the codes CUTEAFD_DENSE_CODES (such as `fq5p5;fq5`), at the shapes its

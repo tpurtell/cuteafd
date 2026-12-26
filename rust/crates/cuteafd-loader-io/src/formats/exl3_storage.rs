@@ -312,7 +312,8 @@ pub const fn dense_program_width(bits: usize) -> bool {
 }
 
 const fn fitq_dense_stream(bits: usize) -> bool {
-    matches!(bits, FITQ_FQ2 | FITQ_Q3K2P5 | FITQ_FQ3 | FITQ_Q2K3P5 | FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5)
+    fitq_low_code(bits)
+        || matches!(bits, FITQ_FQ2 | FITQ_Q3K2P5 | FITQ_FQ3 | FITQ_Q2K3P5 | FITQ_Q3K4P5 | FITQ_Q3K5 | FITQ_Q3K5P5)
 }
 
 /// A width key's bits per weight as written to JSON (`bits_per_weight`, base `bits`):
@@ -1403,5 +1404,32 @@ mod tests {
         bad_orig["original_quantization_config"] = serde_json::json!("fp8");
         let err = check_quantization_config(&bad_orig).unwrap_err().to_string();
         assert!(err.contains("original_quantization_config"), "{err}");
+    }
+
+    #[test]
+    fn fitq_low_codes_are_valid_dense_streams_with_exact_tile_bytes() {
+        for (bits, tag, book, words, bytes, bpw) in [
+            (FITQ_FQ0P5, "fq0p5", "fitq_fq0p5", 8, 16, 0.5),
+            (FITQ_FQ0P75, "fq0p75", "fitq_fq0p75", 12, 24, 0.75),
+            (FITQ_FQ1, "fq1", "fitq_fq1", 16, 32, 1.0),
+            (FITQ_FQ1P25, "fq1p25", "fitq_fq1p25", 20, 40, 1.25),
+            (FITQ_FQ1P5, "fq1p5", "fitq_fq1p5", 24, 48, 1.5),
+            (FITQ_FQ1P75, "fq1p75", "fitq_fq1p75", 28, 56, 1.75),
+        ] {
+            assert!(fitq_low_code(bits), "{tag}");
+            assert!(fitq_dense_code(bits), "{tag}");
+            assert!(dense_program_width(bits), "{tag}");
+            assert_eq!(core_width(bits), bits, "{tag}");
+            assert_eq!(trellis_width(bits), words, "{tag}");
+            assert_eq!(tile_bytes(bits), bytes, "{tag}");
+            assert_eq!(bits_per_weight(bits), bpw, "{tag}");
+            assert_eq!(bits_tag(bits), tag, "{tag}");
+            assert_eq!(Exl3Codebook::FitqF32.native_name(bits), book, "{tag}");
+            assert!(declares_bits(&serde_json::json!(bpw), bits), "{tag}");
+        }
+        for invalid in [0, 1, 2, 7, 9, 25, 20025, 20200, 99999] {
+            assert!(!fitq_dense_code(invalid), "{invalid}");
+            assert!(!dense_program_width(invalid), "{invalid}");
+        }
     }
 }

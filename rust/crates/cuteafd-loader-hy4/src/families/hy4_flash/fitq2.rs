@@ -346,7 +346,7 @@ impl Catalog {
         if !decoded && !runs_encoded(stem) {
             self.refuse(name, "no FITQ program runs this matrix; it must be BF16");
         } else if !fitq_dense_code(marker as usize) {
-            self.refuse(name, format!("no program runs a dense matrix in {} (only fq2 to fq6 and plain8)", code_name(marker)));
+            self.refuse(name, format!("no program runs a dense matrix in {} (only fq0p5 to fq6 and plain8)", code_name(marker)));
         } else {
             let owner = if decoded { &mut self.decoded } else { &mut self.core };
             owner.insert(stem.clone(), projection(stem, record, marker)?);

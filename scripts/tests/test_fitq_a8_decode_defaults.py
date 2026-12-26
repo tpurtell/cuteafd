@@ -352,7 +352,9 @@ def _dense_live(dense, families, header, monkeypatch, live):
     """The live twins of the exporter and the output steps added by the live namespaces."""
     with monkeypatch.context() as patch:
         patch.setattr(dense, "_probed", lambda name: True)
-        dense.add_fitq_a8_decode(work := [], {"row_policies": dense.row_policies(families)}, families, live_families=live)
+        dense.add_fitq_a8_decode(
+            work := [], {"row_policies": [dict(row) for row in header["row_policies"]]},
+            families, live_families=live)
     shapes = {(k, n) for f in live for _, k, n, side in dense.FAMILY_SHAPES[f] if dense.output_dtype(k, n, side) == "bf16"}
     return {item[1] for item in work if item[1].endswith("_live")} | {
         row["output_program"] + "_live" for row in header["row_policies"]
@@ -385,7 +387,7 @@ def test_ling33_tp_and_whole_mla_dense_ladder(monkeypatch):
     dense.add_fitq_extra_codes(work, header, families, dense.FITQ_EXTRA_CODES)
     dense.add_fitq_a8_decode(work, header, families, a8_families=families, live_families=families)
     rows = header["row_policies"]
-    assert len(rows) == 150
+    assert len(rows) == 240
     for code in {row["codebook"] for row in rows}:
         projections = {(row["input_features"], row["output_features"], row["sharded_side"]): row
                        for row in rows if row["codebook"] == code}
@@ -599,14 +601,15 @@ def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, 
             check({key: value for key, value in entry.items() if key != "fitq_dense_int8_decode"}, header, programs)
 
 
-@pytest.mark.parametrize("name", ["glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer"])
-@pytest.mark.parametrize("codes", [("fq5",), ("fq4", "fq4p5", "fq5", "fq5p5")], ids=["fq5", "all"])
+@pytest.mark.parametrize("name", ["glmf", "hy4f", "glm54", "ling33", "qwen4moe", "nemochonk", "glimmer"])
+@pytest.mark.parametrize("codes", [("fq1p5",), ("fq0p5", "fq1p5", "fq1p75"), ("fq4", "fq4p5", "fq5", "fq5p5")],
+                         ids=["fq1p5", "sub2", "fq4_5p5"])
 def test_a_build_with_codes_on_request_has_them_for_every_matrix_and_stack(monkeypatch, name, codes):
     """Removes each INT8 decode program, each matrix and each stack of the build, one at a time (#1241)."""
     release = _load_module("fitq_a8_decode_release_codes", RELEASE_SCOPE)
     dense = _load_module("fitq_a8_codes_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
     if name not in dense.FITQ_EXTRA_FAMILIES:  # Has none of these codes today; the same rule would hold.
-        assert dense.FITQ_EXTRA_FAMILIES == ("hy4f", "glmf", "ling33")
+        assert dense.FITQ_EXTRA_FAMILIES == ("hy4f", "glmf", "glm54", "ling33")
         monkeypatch.setattr(dense, "FITQ_EXTRA_FAMILIES", (name,))
     family = next(family for family, short in release.FITQ_DENSE_A8_DECODE_INVENTORY.items() if short == name)
     needs = {name: release.fitq_dense_int8_decode(ROOT)[name]}

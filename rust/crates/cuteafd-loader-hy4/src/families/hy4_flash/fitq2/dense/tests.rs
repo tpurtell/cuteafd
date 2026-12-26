@@ -374,7 +374,10 @@ fn the_whole_core_may_have_any_dense_code() -> Result<()> {
     for (code, book, width, tile) in [("fq5p5", "fitq_q3k5p5", 10355, 176), ("fq5", "fitq_q3k5", 1035, 160),
         ("fq4p5", "fitq_q3k4p5", 10345, 144), ("fq4", "fitq_t4", 4, 128),
         ("fq3p5", "fitq_q2k3p5", 10235, 112), ("fq3", "fitq_fq3", 2030, 96),
-        ("fq2p5", "fitq_q3k2p5", 10325, 80), ("fq2", "fitq_fq2", 2020, 64)] {
+        ("fq2p5", "fitq_q3k2p5", 10325, 80), ("fq2", "fitq_fq2", 2020, 64),
+        ("fq1p75", "fitq_fq1p75", 20175, 56), ("fq1p5", "fitq_fq1p5", 20150, 48),
+        ("fq1p25", "fitq_fq1p25", 20125, 40), ("fq1", "fitq_fq1", 20100, 32),
+        ("fq0p75", "fitq_fq0p75", 20075, 24), ("fq0p5", "fitq_fq0p5", 20050, 16)] {
         let (_dir, view) = coded(|_| Some(code));
         let programs = fixture::programs_with(&[code], |_| {});
         for gpus in [1, 2] {

@@ -542,12 +542,17 @@ def _live(monkeypatch, work, families):
 def test_extra_fitq_codes_only_append_the_programs_a_build_asks_for(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, fused=True, a8=True)
     # The fake compilers take what the real ones do.
-    books = {2020: "fitq_fq2", 10325: "fitq_q3k2p5", 2030: "fitq_fq3", 10235: "fitq_q2k3p5",
+    books = {20050: "fitq_fq0p5", 20075: "fitq_fq0p75", 20100: "fitq_fq1", 20125: "fitq_fq1p25",
+             20150: "fitq_fq1p5", 20175: "fitq_fq1p75",
+             2020: "fitq_fq2", 10325: "fitq_q3k2p5", 2030: "fitq_fq3", 10235: "fitq_q2k3p5",
              4: "fitq_t4", 10345: "fitq_q3k4p5", 1035: "fitq_q3k5", 10355: "fitq_q3k5p5"}
-    codes = {"fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235,
+    codes = {"fq0p5": 20050, "fq0p75": 20075, "fq1": 20100, "fq1p25": 20125, "fq1p5": 20150, "fq1p75": 20175,
+             "fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235,
              "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq5p5": 10355}
     for families, asked, cores, a8 in ((("hy4f",), ("fq5p5",), 22, 19), (("glmf",), ("fq5p5", "fq4"), 19, 18),
-                                       (("hy4", "glm", "glmf", "hy4f"), tuple(codes), 41, 37)):
+                                       (("glm54",), ("fq1p5", "fq0p5"), 13, 12),
+                                       (("glm", "glm54"), ("fq1p5",), 13, 12),
+                                       (("hy4", "glm", "glmf", "hy4f", "glm54"), tuple(codes), 54, 49)):
         def build(extra=()):
             work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
             manifest = {"row_policies": module["row_policies"](families)}
@@ -585,14 +590,18 @@ def test_extra_fitq_codes_only_append_the_programs_a_build_asks_for(monkeypatch)
         names = {entry[1] for entry in after}
         for row in extra:
             assert (row["native_program"] + "_live" in names) == (fq6[key(row)]["native_program"] + "_live" in names)
-            assert row["native_program"] + "_live" in names or "kv_b" in row["shape"] or "lm_head" in row["shape"]
+            assert (row["native_program"] + "_live" in names or "kv_b" in row["shape"]
+                    or "lm_head" in row["shape"] or row["shape"].startswith("glm54_"))
         assert [e for e in after if e[3].get("bits") not in books or e[3].get("codebook") == "mul1"] == before
 
 
 def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
     module = _fitq_exporter(monkeypatch, True, a8=True)
-    for families, codes, message in ((("hy4f",), ("fq5p5", "fq6"), "no extra dense FITQ code fq6; takes fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5"),
-                                     (("qwen4moe",), ("fq5",), "need one of the dense families hy4f, glmf")):
+    for families, codes, message in (
+        (("hy4f",), ("fq5p5", "fq6"),
+         "no extra dense FITQ code fq6; takes fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5"),
+        (("qwen4moe",), ("fq5",), "need one of the dense families hy4f, glmf, glm54, ling33"),
+    ):
         work, manifest = [], {"row_policies": []}
         with pytest.raises(ValueError, match=message):
             module["add_fitq_extra_codes"](work, manifest, families, codes)
@@ -608,9 +617,10 @@ def test_extra_fitq_codes_are_checked_whatever_the_geometry(monkeypatch, tmp_pat
     exporter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(exporter)
     props = SimpleNamespace(major=12, minor=0)
-    for geometry, families, codes, message in (("glmf", "glmf", "fq1", "no extra dense FITQ code fq1"),
+    for geometry, families, codes, message in (("glmf", "glmf", "fq0p25", "no extra dense FITQ code fq0p25"),
                                                ("glmf", "qwen4moe", "fq5", "need one of the dense families"),
-                                               ("glmf", "glmf", "fq5", "needs the geometry dense_trellis_k6")):
+                                               ("glmf", "glmf", "fq5", "needs the geometry dense_trellis_k6"),
+                                               ("glm54", "glm54", "fq1p5", "needs the geometry dense_trellis_k6")):
         args = exporter.parse_args(["--output-dir", str(tmp_path), "--geometry", geometry,
                                     "--dense-trellis-families", families, "--fitq-dense-codes", codes])
         with pytest.raises(SystemExit, match=f"--fitq-dense-codes.*{message}"):

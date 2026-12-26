@@ -33,8 +33,12 @@ The engine has also been compared with the reference on one RTX PRO 6000 with a 
 
 ## Checkpoints
 
-FITQ 2.0 packages with a 6-bit (or plain 8-bit) core. The original BF16 checkpoint and the official MXFP8 one are
-refused by name. The packages hold the vision tower; the drafter is a checkpoint of its own.
+FITQ 2.0 packages with a 6-bit (`fq6`) or plain 8-bit (`plain8`) core on default builds. Other `rot_out=128` dense-core
+codes (`fq0p5` through `fq5p5`) are opt-in via [`CUTEAFD_FITQ_DENSE_CODES`](../options.md#fitq-dense-core-codes)
+(`fq0p5` through `fq1p75` are CPU-tested and offline-AOT-verified so far, not yet GPU-qualified in CuteAFD; stock
+`fitq v2.0.1` `rot_out=1` `head`/`vision` packages and TP2 BF16 `shared_experts.down_proj` remain separate gaps). The
+original BF16 checkpoint and the official MXFP8 one are refused by name. The packages hold the vision tower; the drafter
+is a checkpoint of its own.
 
 Ordinary snapshots load from the mount. In a SparkNest namespace the main checkpoint requires group push.
 The push path needs one or two RTX cards and at least one routed layer assigned to the Sparks. Startup stops

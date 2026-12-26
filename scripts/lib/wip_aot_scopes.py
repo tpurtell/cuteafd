@@ -631,8 +631,6 @@ _FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'glm54': 'glm', 'qwen4_moe': 'qw
                           'hy4_flash': 'hy4f', 'ling33': 'ling33_unclamped'}
 # The families whose loader binds slot packages only, also for one or two codes.
 _FITQ2_SLOT_ONLY_FAMILIES = frozenset({'glm54', 'hy4_flash', 'ling33'})
-# Full FITQ 2.0 dense core packed code ladder (fq2..fq6; plain8 has kind='plain8').
-_FITQ2_DENSE_LADDER_CODES = frozenset({'fq2', 'fq2p5', 'fq3', 'fq3p5', 'fq4', 'fq4p5', 'fq5', 'fq5p5', 'fq6'})
 # Stock fitq v2.0.1 Forms::decoded patterns for Ling-3.3-flash (#1404, T4 #1394 / T9 #1401):
 # 9 kv_a matrices (plain8 rot_in=128 rot_out=64) + 111 vision matrices (fq6 rot_out=1).
 _LING33_KVA_RE = re.compile(r'^model\.layers\.\d+\.attention\.kv_a_proj_with_mqa\.weight\Z')
@@ -642,7 +640,8 @@ _LING33_VISION_DECODED_RE = re.compile(
     r'|linear_proj\.[02]\.weight)\Z'
 )
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
-_FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'hy4_flash': 'Hy4-flash', 'ling33': 'Ling-3.3-flash'}
+_FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'glm54': 'GLM-5.4', 'hy4_flash': 'Hy4-flash',
+                              'ling33': 'Ling-3.3-flash'}
 _FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
 # The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
 _HY4F_VISION_PREFIX = 'vit.'
@@ -1038,15 +1037,12 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
                 code = record.get('code')
                 if not isinstance(code, str) or not code:
                     raise ValueError(f'FITQ 2.0 packed linear {name} in {manifest_path} is missing code')
-                if family == 'ling33' and not routed and code not in _FITQ2_DENSE_LADDER_CODES:
-                    raise ValueError(f'Ling-3.3-flash core linear {name} in {manifest_path} has unsupported dense code {code!r} '
-                                     '(supported: fq2..fq6 and plain8)')
-                if family in _FITQ2_DENSE_CODE_FAMILIES and not routed and code not in dense_codes:
-                    raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
-                                     f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
-                if family == 'glm54' and not routed and code != 'fq6':
-                    raise ValueError(f'GLM-5.4 core linear {name} in {manifest_path} has code {code!r}, and GLM-5.4 '
-                                     'has core programs for fq6 and plain8 only')
+                if family in _FITQ2_DENSE_CODE_FAMILIES and not routed:
+                    if code not in _FITQ2_ROUTED_MARKERS:
+                        raise ValueError(f'unsupported FITQ 2.0 core linear code {code!r} for {name} in {manifest_path}')
+                    if code not in dense_codes:
+                        raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
+                                         f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
         if not routed:
             continue
         if kind != 'packed':

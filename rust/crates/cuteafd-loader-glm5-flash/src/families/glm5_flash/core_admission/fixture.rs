@@ -521,8 +521,11 @@ fn glmf_dense_int8_placement_charges_decode_only_for_one_and_two_rtx() -> Result
 
 /// The codes a build adds with `CUTEAFD_FITQ_DENSE_CODES`: code, marker, bytes of 16 x 16 values.
 #[cfg(test)]
-const EXTRA_CODES: [(&str, usize, usize); 8] = {
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_Q3K2P5, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5};
+const EXTRA_CODES: [(&str, usize, usize); 14] = {
+    use cuteafd_loader_io::formats::exl3_storage::{
+        FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2,
+        FITQ_Q3K2P5, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,
+    };
     [
         ("fq5p5", FITQ_Q3K5P5, 176),
         ("fq5", FITQ_Q3K5, 160),
@@ -532,6 +535,12 @@ const EXTRA_CODES: [(&str, usize, usize); 8] = {
         ("fq3", FITQ_FQ3, 96),
         ("fq2p5", FITQ_Q3K2P5, 80),
         ("fq2", FITQ_FQ2, 64),
+        ("fq1p75", FITQ_FQ1P75, 56),
+        ("fq1p5", FITQ_FQ1P5, 48),
+        ("fq1p25", FITQ_FQ1P25, 40),
+        ("fq1", FITQ_FQ1, 32),
+        ("fq0p75", FITQ_FQ0P75, 24),
+        ("fq0p5", FITQ_FQ0P5, 16),
     ]
 };
 

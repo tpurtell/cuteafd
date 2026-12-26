@@ -736,17 +736,46 @@ def _read_tiles(output, shard, name, picks, words, headers=None):
     return out
 
 
-def _oracle():
-    """The engine's oracle module (pinned SparkInfer, no kernel imports); None where the submodule is absent."""
+def load_reference_module(name, *, module_name=None):
+    """Load a module from pinned SparkInfer's ``tests/_reference`` directory without colliding with ``tests``."""
     from .fork import REPOSITORY
     import importlib.util
-    path = REPOSITORY / "third_party/sparkinfer/tests/_reference/fitq2_trellis.py"
+    import sys
+    import types
+
+    ref_dir = REPOSITORY / "third_party/sparkinfer/tests/_reference"
+    path = ref_dir / name
     if not path.is_file():
         return None
-    spec = importlib.util.spec_from_file_location("_mcq_fitq2_oracle", path)
+    full_name = module_name or f"_mcq_{path.stem}"
+    spec = importlib.util.spec_from_file_location(full_name, path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    saved = {k: sys.modules.get(k) for k in ("tests", "tests._reference")}
+    saved_children = {k: v for k, v in sys.modules.items() if k.startswith("tests._reference.")}
+    try:
+        tests_pkg = types.ModuleType("tests")
+        tests_pkg.__path__ = [str(ref_dir.parent)]
+        ref_pkg = types.ModuleType("tests._reference")
+        ref_pkg.__path__ = [str(ref_dir)]
+        sys.modules["tests"] = tests_pkg
+        sys.modules["tests._reference"] = ref_pkg
+        spec.loader.exec_module(module)
+    finally:
+        for k in list(sys.modules):
+            if k.startswith("tests._reference."):
+                sys.modules.pop(k, None)
+        sys.modules.update(saved_children)
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
     return module
+
+
+def _oracle():
+    """The engine's oracle module (pinned SparkInfer, no kernel imports); None where the submodule is absent."""
+    return load_reference_module("fitq2_trellis.py", module_name="_mcq_fitq2_oracle")
 
 
 def _oracle_values(module, words, code):
