@@ -218,6 +218,7 @@ impl<'a> Backend<'a> for InklingBackend<'a> {
         scoring_verify_capacity(execution.requests.decode.layout.rows, &execution.cfg)
     }
     fn message_starts(&self) -> &[&str] { &["<|message_system|>", "<|message_user|>", "<|message_model|>", "<|message_tool|>"] }
+    fn user_header(&self) -> Option<(&str, &str)> { Some(crate::shared::prefix::INKLING_USER) }
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary { self.library }
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
     fn selector_ready(&self, selector: &mut TokenSelector<'a>) -> Result<()> {

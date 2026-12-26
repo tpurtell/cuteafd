@@ -392,6 +392,10 @@ impl<'a> Backend<'a> for MiniBackend<'a> {
             "<|message_tool|>",
         ]
     }
+
+    fn user_header(&self) -> Option<(&str, &str)> {
+        Some(crate::shared::prefix::INKLING_USER)
+    }
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary {
         self.library
     }

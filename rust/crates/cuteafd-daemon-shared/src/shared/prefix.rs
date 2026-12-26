@@ -409,6 +409,7 @@ pub const HY4_USER: (&str, &str) = ("<｜hy_start:opensource｜>", "user");
 pub const KIMI_USER: (&str, &str) = ("<|open|>", "message role=\"user");
 pub const MUSE_USER: (&str, &str) = ("<|start|>", "user");
 pub const MISTRAL_USER: (&str, &str) = ("[INST]", "");
+pub const INKLING_USER: (&str, &str) = ("<|message_user|>", "");
 pub const GLM_USER: (&str, &str) = ("<|user|>", "");
 
 /// Token ids that open a message of `role`: the chat template's `control` token and the role's
