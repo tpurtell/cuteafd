@@ -757,7 +757,7 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
                 if value is not None:
                     self.assertEqual((root / 'build/value').read_text(), value)
 
-    def test_extra_dense_fitq_codes_are_an_opt_in_of_hy4_flash_and_glm_flash(self):
+    def test_extra_dense_fitq_codes_follow_supported_family_switches(self):
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_DENSE_CODES .*?^endif\(\)\n', lists, flags=re.S | re.M)
         dsv4_rules = RULES.parent / 'dsv4_programs.cmake'
@@ -768,6 +768,7 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
                 (root / 'CMakeLists.txt').write_text(f'''
 cmake_minimum_required(VERSION 3.24)
 project(dense_codes_probe NONE)
+set(CUTEAFD_LIVE_ROW_FAMILIES ling33)
 set(CUTEAFD_ENABLE_{family}_AOT ON)
 {block}
 set(CMAKE_CURRENT_SOURCE_DIR "{RULES.parents[2]}")
@@ -782,20 +783,20 @@ include("{dsv4_rules}")
                 stamp = build / 'dsv4_programs.stamp'
                 return result.returncode, ' '.join(result.stderr.split()), stamp.read_text() if stamp.is_file() else ''
 
-        for family in ('HY4F', 'GLMF'):
+        for family in ('HY4F', 'GLMF', 'LING33'):
             code, stderr, default = configure(family, [])
             self.assertEqual(code, 0, stderr)
             self.assertNotIn('--fitq-dense-codes', default)
             self.assertEqual(configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES='])[2], default)
-            code, stderr, stamp = configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES=fq5p5;fq4;fq2;fq2p5;fq3;fq3p5'])
+            code, stderr, stamp = configure(family, ['-DCUTEAFD_FITQ_DENSE_CODES=fq5p5;fq4;fq2;fq2p5;fq3;fq3p5;fq4p5;fq5'])
             self.assertEqual(code, 0, stderr)
-            self.assertEqual(stamp.replace(';--fitq-dense-codes;fq5p5,fq4,fq2,fq2p5,fq3,fq3p5', ''), default)
+            self.assertEqual(stamp.replace(';--fitq-dense-codes;fq5p5,fq4,fq2,fq2p5,fq3,fq3p5,fq4p5,fq5', ''), default)
             self.assertNotEqual(stamp, default)
         for family, option, message in (('HY4F', 'fq5p5;fq1', 'names fq1; it takes fq2;fq2p5;fq3;fq3p5'),
                                         ('HY4F', 'fq6', 'names fq6'),
-                                        ('QWEN4_MOE', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT or CUTEAFD_ENABLE_GLMF_AOT'),
+                                        ('QWEN4_MOE', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT, CUTEAFD_ENABLE_GLMF_AOT or CUTEAFD_ENABLE_LING33_AOT'),
                                         # No dense family at all.
-                                        ('DSV4', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT or CUTEAFD_ENABLE_GLMF_AOT')):
+                                        ('DSV4', 'fq5', 'needs CUTEAFD_ENABLE_HY4F_AOT, CUTEAFD_ENABLE_GLMF_AOT or CUTEAFD_ENABLE_LING33_AOT')):
             code, stderr, _ = configure(family, [f'-DCUTEAFD_FITQ_DENSE_CODES={option}'])
             self.assertNotEqual(code, 0)
             self.assertIn(message, stderr)

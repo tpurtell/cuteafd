@@ -88,7 +88,7 @@ namespaces that export zero-waste *_live decode programs for bucketed decode
 graphs; unset keeps the default (the qualified glmf,minimax,dsv4,glm,glm54,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo,inkling2,glimmer,ling33)
 and empty exports none.
 CUTEAFD_WIP_FITQ_DENSE_CODES="fq5p5;fq5" adds the dense core programs of these FITQ
-codes (fq4, fq4p5, fq5, fq5p5) to a Hy4-flash or GLM Flash coordinator, for a package
+codes (fq2 through fq5p5) to a Hy4-flash, GLM Flash or Ling-3.3 coordinator for a package
 that stores a core matrix in one of them; unset builds fq6 and plain8 alone.
 --dry-run prints the resolved hosts, role plan and build invocations without
 touching Docker, SSH or any container.
