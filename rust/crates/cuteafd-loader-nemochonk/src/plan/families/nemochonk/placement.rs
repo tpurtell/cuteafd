@@ -460,12 +460,18 @@ fn solve(
         "NemoChonk host retention requires {} device staging marks", prefix.marks
     );
 
-    let mut budgets: Vec<p::Budget> = opts
-        .rtx_bytes
-        .iter()
-        .enumerate()
-        .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
-        .collect();
+    let sampled = opts.measured_cards("nemochonk")?;
+    let mut budgets: Vec<p::Budget> = match &sampled {
+        Some(sampled) => sampled.iter().map(|card| cuteafd_loader_plan::plan::card_memory::sampled_coordinator_budget(
+            card.rank, card, placement::reserve::gpu("nemochonk"), "NemoChonk pre-weight card sample",
+        )).collect(),
+        None => opts
+            .rtx_bytes
+            .iter()
+            .enumerate()
+            .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
+            .collect(),
+    };
     budgets.extend((0..sparks).map(|rank| recipe::spark_budget(rank as u8, opts.spark_capacity(rank))));
     let host_headroom = placement::reserve::host(total, placement::reserve::DEFAULT_HOST_FLOOR);
     budgets.push(p::Budget {
@@ -575,18 +581,16 @@ fn solve(
     let mut devices = Vec::new();
     for gpu in 0..gpus {
         let mut items = plan.items(p::Location::coordinator(gpu as u8))?;
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA context",
-            "sm_120",
-            placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
-            Basis::Estimated,
-        ));
+        let (label, detail, bytes, basis) = match sampled.as_ref().map(|s| &s[gpu]) {
+            Some(card) => ("pre-weight card occupancy", "sampled", card.occupied_bytes(), Basis::Calibrated),
+            None => ("CUDA context", "sm_120", placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes, Basis::Estimated),
+        };
+        items.push(Item::new(Category::Runtime, label, detail, bytes, basis));
         items.extend(placement::reserve::gpu_item("nemochonk"));
         devices.push(DeviceLayout {
             kind: DeviceKind::Rtx,
             index: gpu as u32,
-            capacity_bytes: opts.rtx_bytes[gpu],
+            capacity_bytes: sampled.as_ref().map_or(opts.rtx_bytes[gpu], |s| s[gpu].logical_bytes),
             worker_budget_bytes: 0,
             kv_tokens: plan.pool_tokens,
             items,
@@ -934,12 +938,18 @@ pub(super) fn solve_fitq2(
         prefix.marks
     );
 
-    let mut budgets: Vec<p::Budget> = opts
-        .rtx_bytes
-        .iter()
-        .enumerate()
-        .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
-        .collect();
+    let sampled = opts.measured_cards("nemochonk")?;
+    let mut budgets: Vec<p::Budget> = match &sampled {
+        Some(sampled) => sampled.iter().map(|card| cuteafd_loader_plan::plan::card_memory::sampled_coordinator_budget(
+            card.rank, card, placement::reserve::gpu("nemochonk"), "NemoChonk pre-weight card sample",
+        )).collect(),
+        None => opts
+            .rtx_bytes
+            .iter()
+            .enumerate()
+            .map(|(gpu, &bytes)| recipe::planned_budget(gpu as u8, bytes))
+            .collect(),
+    };
     budgets.extend(
         (0..sparks).map(|rank| recipe::spark_budget(rank as u8, opts.spark_capacity(rank))),
     );
@@ -1091,18 +1101,16 @@ pub(super) fn solve_fitq2(
             !items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
             "NemoChonk FITQ 2.0 rtx{gpu} layout contains forbidden \"other\" bytes"
         );
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA context",
-            "sm_120",
-            placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes,
-            Basis::Estimated,
-        ));
+        let (label, detail, bytes, basis) = match sampled.as_ref().map(|s| &s[gpu]) {
+            Some(card) => ("pre-weight card occupancy", "sampled", card.occupied_bytes(), Basis::Calibrated),
+            None => ("CUDA context", "sm_120", placement::ArchContext::coordinator(opts.rtx_bytes[gpu], None).context_bytes, Basis::Estimated),
+        };
+        items.push(Item::new(Category::Runtime, label, detail, bytes, basis));
         items.extend(placement::reserve::gpu_item("nemochonk"));
         devices.push(DeviceLayout {
             kind: DeviceKind::Rtx,
             index: gpu as u32,
-            capacity_bytes: opts.rtx_bytes[gpu],
+            capacity_bytes: sampled.as_ref().map_or(opts.rtx_bytes[gpu], |s| s[gpu].logical_bytes),
             worker_budget_bytes: 0,
             kv_tokens: plan.pool_tokens,
             items,

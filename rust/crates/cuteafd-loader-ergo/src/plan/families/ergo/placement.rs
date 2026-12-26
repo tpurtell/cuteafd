@@ -211,12 +211,21 @@ pub(super) fn layout(
         let path = std::path::Path::new("/opt/cuteafd/share/PROGRAMS.json");
         path.is_file().then_some(path)
     });
-    let cards = opts
-        .rtx_bytes
-        .iter()
-        .map(|&bytes| cuteafd_loader_placement::placement::CoordinatorCard::planned(bytes, opts.physical_sms))
-        .collect::<Vec<_>>();
-    if opts.physical_sms.is_none() {
+    let sampled = match opts.measured_cards("ergo") {
+        Ok(sampled) => sampled,
+        Err(error) => return refused(report, format!("Ergo card memory sample refused: {error}"), "Pass a valid PreWeight Ergo server log."),
+    };
+    let cards = match &sampled {
+        Some(sampled) => sampled.iter().map(|c| cuteafd_loader_placement::placement::CoordinatorCard {
+            physical_bytes: c.physical_bytes, logical_bytes: c.logical_bytes,
+        }).collect::<Vec<_>>(),
+        None => opts
+            .rtx_bytes
+            .iter()
+            .map(|&bytes| cuteafd_loader_placement::placement::CoordinatorCard::planned(bytes, opts.physical_sms))
+            .collect::<Vec<_>>(),
+    };
+    if sampled.is_none() && opts.physical_sms.is_none() {
         memory.notes.push(
             "Physical GPU class assumed SM120 PRO; logical caps do not identify a card".into(),
         );
@@ -253,7 +262,12 @@ pub(super) fn layout(
             );
         }
     };
-    let fixed = match planned_code(input, opts, &cards, &projections, is_exl3) {
+    let fixed = match &sampled {
+        Some(sampled) => sampled.iter().filter(|c| c.pending_code() > 0)
+            .map(|c| shared::code_demand(c.rank, c.pending_code())).collect::<anyhow::Result<Vec<_>>>(),
+        None => planned_code(input, opts, &cards, &projections, is_exl3),
+    };
+    let fixed = match fixed {
         Ok(fixed) => fixed,
         Err(error) => {
             return refused(
@@ -264,19 +278,27 @@ pub(super) fn layout(
         }
     };
 
-    let mut budgets = cards
-        .iter()
-        .enumerate()
-        .map(|(gpu, card)| {
-            shared::planned_budget(
-                gpu as u8,
-                card.physical_bytes,
-                card.logical_bytes,
-                cuteafd_loader_placement::placement::reserve::gpu("ergo"),
-                ArchContext::for_device("sm_120", card.physical_bytes).context_bytes,
+    let mut budgets = match &sampled {
+        Some(sampled) => sampled.iter().map(|card| {
+            cuteafd_loader_plan::plan::card_memory::sampled_coordinator_budget(
+                card.rank, card, cuteafd_loader_placement::placement::reserve::gpu("ergo"),
+                "Ergo pre-weight card sample",
             )
-        })
-        .collect::<Vec<_>>();
+        }).collect::<Vec<_>>(),
+        None => cards
+            .iter()
+            .enumerate()
+            .map(|(gpu, card)| {
+                shared::planned_budget(
+                    gpu as u8,
+                    card.physical_bytes,
+                    card.logical_bytes,
+                    cuteafd_loader_placement::placement::reserve::gpu("ergo"),
+                    ArchContext::for_device("sm_120", card.physical_bytes).context_bytes,
+                )
+            })
+            .collect::<Vec<_>>(),
+    };
     budgets.extend(
         (0..effective_ranks).map(|rank| shared::spark_budget(rank as u8, opts.spark_capacity(rank))),
     );

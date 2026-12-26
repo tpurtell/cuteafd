@@ -96,7 +96,16 @@ pub(super) fn layout(
             return empty(notes);
         }
     };
-    let card = cuteafd_loader_placement::placement::CoordinatorCard::planned(opts.rtx_bytes[0], opts.physical_sms);
+    let sampled = match opts.measured_cards("inkling2_mini") {
+        Ok(sampled) => sampled,
+        Err(error) => { report.refuse_placement(format!("Inkling 2 Mini card memory sample refused: {error}"), "Pass a valid PreWeight Inkling 2 Mini server log."); return empty(notes); }
+    };
+    let card = match &sampled {
+        Some(sampled) => cuteafd_loader_placement::placement::CoordinatorCard {
+            physical_bytes: sampled[0].physical_bytes, logical_bytes: sampled[0].logical_bytes,
+        },
+        None => cuteafd_loader_placement::placement::CoordinatorCard::planned(opts.rtx_bytes[0], opts.physical_sms),
+    };
     let sequences = opts.resolved_concurrency("inkling2_mini");
     let catalog = match input.expert_catalog() {
         Ok(c) => c,
@@ -134,7 +143,13 @@ pub(super) fn layout(
         })),
         manifest_path: manifest_path.as_deref(),
         manifest,
-        coordinator: Coordinator::Planned { card },
+        coordinator: match &sampled {
+            Some(sampled) => Coordinator::Measured {
+                sample: (sampled[0].physical_bytes, sampled[0].logical_bytes, sampled[0].free_bytes),
+                loaded_code: sampled[0].pending_code(),
+            },
+            None => Coordinator::Planned { card },
+        },
         prefill: shape,
         decode_graphs: opts.decode_graphs, decode_graph_buckets, decode_rows: opts.decode_rows,
         context_tokens: opts.context_tokens,

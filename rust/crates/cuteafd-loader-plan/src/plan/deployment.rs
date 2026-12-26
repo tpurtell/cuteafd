@@ -516,6 +516,7 @@ mod tests {
                 waste: Vec::new(),
                 notes: Vec::new(),
             }),
+            card_memory_sample: None,
             memory_policy_lines: Vec::new(),
             solver_placement: None,
             solved_spark_expert_layers: None,

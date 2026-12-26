@@ -1,6 +1,7 @@
 //! `cuteafd plan`: what a checkpoint is, where each part would live, and what
 //! this build can or cannot run - with hints a code agent can act on.
 pub mod attention_precision;
+pub mod card_memory;
 pub mod decode_lanes;
 pub mod decode_rows;
 pub mod deployment;
@@ -542,6 +543,9 @@ pub struct PlanReport {
     /// Per-device memory layout, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_layout: Option<cuteafd_core::memory_layout::MemoryLayout>,
+    /// Earlier-start card memory summary, populated only when `--card-memory-sample` is supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_memory_sample: Option<String>,
     /// One line per device from the memory policy (`placement::reserve::layout_lines`):
     /// the cap, weights, workspaces, named reserve components and KV target/min/max.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1413,6 +1417,7 @@ pub fn empty_report(input: &PlanInput, options: &PlanOptions) -> anyhow::Result<
         replay_records: None,
         speculator: None,
         memory_layout: None,
+        card_memory_sample: None,
         memory_policy_lines: Vec::new(),
         solver_placement: None,
         solved_spark_expert_layers: None,
@@ -1683,6 +1688,12 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
     {
         report.max_image_tokens = cuteafd_loader_io::media::ProcessorConfig::from_snapshot(&checkpoint.snapshot,
             cuteafd_loader_io::media::ImageFamily::Mistral).ok().map(|config| config.max_image_tokens);
+    }
+    if let Some(samples) = options.layout.as_ref().and_then(|l| l.card_memory_samples.as_ref()) {
+        let caps = &options.layout.as_ref().unwrap().rtx_bytes;
+        let cards = card_memory::resolve_for_family(samples, family.id(), caps)
+            .map_err(|error| PlanError::InvalidOption { option: "--card-memory-sample", reason: error.to_string() })?;
+        report.card_memory_sample = Some(samples.summary_line(&cards));
     }
     let mut fitq2_layout = native_fitq.is_some() && family.fitq2_family_layout();
     if let (Some(inventory), Some(view)) = (&mut report.fitq2, native_fitq) {
@@ -2514,6 +2525,11 @@ pub fn render(report: &PlanReport) -> String {
         let maximum = report.max_pool_tokens_no_onboard
             .map(|maximum| format!("; max_pool_tokens_no_onboard {maximum}")).unwrap_or_default();
         let _ = writeln!(out, "pool       {pool} tokens admitted with {layers} RTX expert layers{maximum}");
+    }
+    if let Some(sample) = &report.card_memory_sample {
+        let _ = writeln!(out, "card memory: {sample}");
+    } else if report.memory_layout.is_some() {
+        let _ = writeln!(out, "card memory: planning tables");
     }
     for line in &report.memory_policy_lines { let _ = writeln!(out, "memory     {line}"); }
     if let Some(warning) = &report.spark_count_warning { let _ = writeln!(out, "warning: {warning}"); }

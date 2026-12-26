@@ -117,6 +117,7 @@ pub(super) fn layout(
         opts.mimo_prefix_mark_bytes,
         host_prefix.is_some(),
     );
+    let sampled = opts.measured_cards("lfm3")?;
     let host_headroom = cuteafd_loader_placement::placement::reserve::host(total, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR);
     let (_, (plan, baseline)) = graph_selection.solve(&launch, |selection| {
         let mut programs = selected.clone();
@@ -124,21 +125,30 @@ pub(super) fn layout(
         let code = programs.module_bytes();
         let mut budgets = Vec::new();
         let mut baseline = Vec::new();
-        for (rank, &capacity) in opts.rtx_bytes.iter().enumerate() {
-            let arch = placement::ArchContext::coordinator(capacity, None);
-            baseline.push((arch.context_bytes, code));
-            budgets.push(p::Budget {
-                id: format!("rtx{rank}"),
-                locations: vec![p::Location::coordinator(rank as u8)],
-                physical_bytes: capacity,
-                logical_bytes: capacity,
-                headroom: placement::reserve::gpu("lfm3"),
-                baseline: p::Baseline::Forecast {
-                    occupied: arch.context_bytes + code,
-                    source: "SM120 architecture context and selected native program forecast".into(),
-                    assumed: true,
-                },
-            });
+        if let Some(sampled) = &sampled {
+            for card in sampled {
+                baseline.push((card.occupied_bytes(), 0));
+                budgets.push(cuteafd_loader_plan::plan::card_memory::sampled_coordinator_budget(
+                    card.rank, card, placement::reserve::gpu("lfm3"), "LFM3 pre-weight card sample",
+                ));
+            }
+        } else {
+            for (rank, &capacity) in opts.rtx_bytes.iter().enumerate() {
+                let arch = placement::ArchContext::coordinator(capacity, None);
+                baseline.push((arch.context_bytes, code));
+                budgets.push(p::Budget {
+                    id: format!("rtx{rank}"),
+                    locations: vec![p::Location::coordinator(rank as u8)],
+                    physical_bytes: capacity,
+                    logical_bytes: capacity,
+                    headroom: placement::reserve::gpu("lfm3"),
+                    baseline: p::Baseline::Forecast {
+                        occupied: arch.context_bytes + code,
+                        source: "SM120 architecture context and selected native program forecast".into(),
+                        assumed: true,
+                    },
+                });
+            }
         }
         budgets.push(p::Budget {
             id: "host".into(),
@@ -179,25 +189,17 @@ pub(super) fn layout(
     let mut devices = Vec::new();
     for (rank, (context_bytes, code)) in baseline.into_iter().enumerate() {
         let mut items = plan.items(p::Location::coordinator(rank as u8))?;
-        items.push(Item::new(
-            Category::Runtime,
-            "CUDA context",
-            "sm_120",
-            context_bytes,
-            Basis::Calibrated,
-        ));
-        items.push(Item::new(
-            Category::Runtime,
-            "selected LFM3 native modules",
-            "sm_120",
-            code,
-            Basis::Estimated,
-        ));
+        if let Some(card) = sampled.as_ref().map(|s| &s[rank]) {
+            items.push(Item::new(Category::Runtime, "pre-weight card occupancy", "sampled", card.occupied_bytes(), Basis::Calibrated));
+        } else {
+            items.push(Item::new(Category::Runtime, "CUDA context", "sm_120", context_bytes, Basis::Calibrated));
+            items.push(Item::new(Category::Runtime, "selected LFM3 native modules", "sm_120", code, Basis::Estimated));
+        }
         items.extend(placement::reserve::gpu_item("lfm3"));
         devices.push(DeviceLayout {
             kind: DeviceKind::Rtx,
             index: rank as u32,
-            capacity_bytes: opts.rtx_bytes[rank],
+            capacity_bytes: sampled.as_ref().map_or(opts.rtx_bytes[rank], |s| s[rank].logical_bytes),
             worker_budget_bytes: 0,
             kv_tokens: plan.pool_tokens,
             items,

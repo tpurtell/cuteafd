@@ -35,8 +35,9 @@ container-name characters, [A-Za-z0-9_.-].
   --wip SLOT                     serve a ./wip.sh slot's artifacts in the dev images
   --restart                     replace this instance's deployment
   --all                         with --restart, sweep worker ports on selected hosts
-  --dry-run                     validate a DeepSeek V4.1 launch without changing services
+  --dry-run                     validate a launch without changing services
   --total-capacity              with --dry-run, plan against total GPU capacity (or GPU_MEMORY_CAP) without reading live free memory
+  --card-memory-sample FILE     with --dry-run, plan with the pre-weight card memory sampled by an earlier start's server log
 
 DeepSeek V4.1 keys (cuteafd.config documents each): RTX_GPUS, RTX_EXPERT_LAYERS,
 CONCURRENCY, HTTP_QUEUE_DEPTH, HTTP_QUEUE_WAIT_MS, POOL_TOKENS, EMBEDDING,
@@ -90,6 +91,7 @@ while [[ $# -gt 0 ]]; do
       shift 2 ;;
     --embedding-placement) family_args+=(--embedding-placement "${2:?$1 requires host or gpu}"); shift 2 ;;
     --wip) family_args+=(--wip "${2:?$1 requires SLOT}"); shift 2 ;;
+    --card-memory-sample) family_args+=(--card-memory-sample "${2:?$1 requires FILE}"); shift 2 ;;
     --rotate-console-secret) exec "$repo_root/scripts/launch/console-secret.sh" rotate ;;
     --restart|--all|--dry-run|--total-capacity) family_args+=("$1"); shift ;;
     -h|--help) usage; exit 0 ;;

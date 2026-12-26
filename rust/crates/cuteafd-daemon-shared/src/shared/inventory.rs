@@ -114,8 +114,9 @@ impl RuntimeInventory {
             library.cuda_set_device(current)?;
             gpus.push(sample.with_context(|| format!("sampling GPU {device} for placement"))?);
         }
+        let family = cuteafd_bench::context::get().family;
         for gpu in &gpus {
-            tracing::info!(device = gpu.device, total_bytes = gpu.total_bytes, free_bytes = gpu.free_bytes,
+            tracing::info!(device = gpu.device, family = family.as_deref(), total_bytes = gpu.total_bytes, free_bytes = gpu.free_bytes,
                 context_bytes = gpu.context_bytes, module_bytes = gpu.module_bytes, sms = gpu.sms, arch = %gpu.arch,
                 driver = %gpu.driver, phase = ?phase, stage = phase.description(), "runtime inventory");
         }

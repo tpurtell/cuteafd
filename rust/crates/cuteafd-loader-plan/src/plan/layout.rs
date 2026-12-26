@@ -44,6 +44,8 @@ pub struct LayoutOptions {
     pub inventory: bool,
     /// Usable bytes of each coordinator GPU (1 or 2).
     pub rtx_bytes: Vec<u64>,
+    /// Earlier-start pre-weight coordinator card samples (`--card-memory-sample`).
+    pub card_memory_samples: Option<super::card_memory::CardMemorySamples>,
     /// Number of Spark vision tower replicas (default one).
     pub vision_replicas: usize,
     /// One mapped pinned token embedding instead of a device allocation.
@@ -290,9 +292,18 @@ impl LayoutOptions {
     /// Offline coordinator class for this rank, unless the caller supplied a
     /// physical SM count (e.g. when capping the memory of a larger card).
     pub fn coordinator_sms(&self, rank: usize) -> u32 {
-        self.physical_sms.unwrap_or_else(|| {
-            cuteafd_loader_placement::placement::ArchContext::coordinator(self.rtx_bytes[rank], None).sms
-        })
+        self.physical_sms
+            .or_else(|| self.card_memory_samples.as_ref().and_then(|s| s.gpus.get(rank)?.sms))
+            .unwrap_or_else(|| {
+                cuteafd_loader_placement::placement::ArchContext::coordinator(self.rtx_bytes[rank], None).sms
+            })
+    }
+
+    pub fn measured_cards(&self, family: &str)
+        -> Result<Option<Vec<super::card_memory::ResolvedCardSample>>, super::card_memory::CardMemorySampleError> {
+        self.card_memory_samples.as_ref()
+            .map(|samples| super::card_memory::resolve_for_family(samples, family, &self.rtx_bytes))
+            .transpose()
     }
 
     pub fn spark_capacity(&self, rank: usize) -> u64 {
@@ -404,6 +415,7 @@ impl Default for LayoutOptions {
             host_memory: None,
             inventory: false,
             rtx_bytes: vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES],
+            card_memory_samples: None,
             vision_replicas: 1,
             host_embedding: false,
             kimi_device_sampling: true,
