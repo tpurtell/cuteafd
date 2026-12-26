@@ -1,5 +1,5 @@
 //! A whole NextN stage backed by the already populated draft arena.
-use super::super::{Exl3Tp2, Exl3Tp2Weights, RtxShard, validate_layers};
+use super::super::{Exl3Tp2, Exl3Tp2Weights, LanePackage, RtxShard, validate_layers};
 use crate::shared::{
     experts::exl3::{
         Exl3Weights,
@@ -213,7 +213,7 @@ impl<'a> DraftBank<'a> {
             geometry,
             row_policy: Exl3RowPolicy::for_geometry(geometry),
             selection,
-            package: package.to_owned(),
+            packages: LanePackage::only(geometry, package, self.bank.len()),
             prefill: Exl3Prefill::A16,
             max_rows: rows,
             workspace_bytes: admitted[0]

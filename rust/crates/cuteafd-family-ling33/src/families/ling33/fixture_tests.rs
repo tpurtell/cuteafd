@@ -69,7 +69,7 @@ fn dense_card(manifest: &Value, planned: &Planned, rows: usize, logit_rows: usiz
             none => *none = Some(layout),
         }
     }
-    Ok(DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), scratch, head_scratch, stacks: BTreeMap::new(), joined_bytes: 0,
+    Ok(DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), scratch, head_scratch, stacks: BTreeMap::new(), unstacked_pairs: Vec::new(), joined_bytes: 0,
         decoded_host_bytes: 0, exact_mount_host_bytes: 0 })
 }
 

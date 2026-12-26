@@ -211,6 +211,11 @@ fn fill(
         ),
         format!("Ling-3.3-flash: activations in prefill {prefill}, in decode {decode}"),
     ];
+    for card in &inputs.dense.cards {
+        for note in &card.unstacked_pairs {
+            notes.push(format!("Ling-3.3-flash dense stack fallback: {note}"));
+        }
+    }
     let mut devices = Vec::new();
     for (gpu, items) in placed.items.iter().enumerate() {
         let mut items = items.clone();

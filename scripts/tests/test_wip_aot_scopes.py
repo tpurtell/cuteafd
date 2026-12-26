@@ -1625,12 +1625,12 @@ def _ling33_fitq2_snapshot(
         },
         "linear_proj.0.weight": {
             "kind": "packed", "code": "fq6", "tile_order": "input_major", "layer": -1, "role": "vision",
-            "shape": [4608, 4608], "shard": 0, "rot_in": 128, "rot_out": 1, "in_signs": "vis.in.128",
+            "shape": [4096, 4608], "shard": 0, "rot_in": 128, "rot_out": 1, "in_signs": "vis.in.128",
             "parts": {"streams": "lp0.s", "s_row": "lp0.r"},
         },
         "linear_proj.2.weight": {
             "kind": "packed", "code": "fq6", "tile_order": "input_major", "layer": -1, "role": "vision",
-            "shape": [4096, 4608], "shard": 0, "rot_in": 128, "rot_out": 1, "in_signs": "vis.in.128",
+            "shape": [4096, 4096], "shard": 0, "rot_in": 128, "rot_out": 1, "in_signs": "vis.in.128",
             "parts": {"streams": "lp2.s", "s_row": "lp2.r"},
         },
     }
@@ -1788,6 +1788,40 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
         })
     assert wip.ling33_manifest_ok({"programs": explicit})
     assert not wip.ling33_manifest_ok({"programs": [p for p in explicit if not p["name"].endswith("_sm188")]})
+
+    # decode_rows=128 requires m128 KDA/CSA/Sparse-MLA programs (without m128 INT8 dense decode).
+    assert not wip.ling33_manifest_ok(manifest, decode_rows=128)
+    m128_programs = [
+        *programs,
+        *[
+            {"family": "ling33", "name": n}
+            for n in (
+                "ling33_index_producer_c_m128_live",
+                "ling33_index_topk_decode_m128_live",
+                "ling33_kda_commit_c_m128",
+                "ling33_kda_core_m128_live",
+                "ling332_kda_commit_c_m128",
+                "ling332_kda_core_m128_live",
+            )
+        ],
+        {
+            "family": "ling33",
+            "name": "ling33_sparse_mla_decode_h64_fp8_m128_live",
+            "card_plans": [
+                {"sm_count": 170, "label": "ling33_sparse_mla_decode_h64_fp8_m128_live_sm170"},
+                {"sm_count": 188, "label": "ling33_sparse_mla_decode_h64_fp8_m128_live_sm188"},
+            ],
+        },
+    ]
+    assert wip.ling33_manifest_ok({"programs": m128_programs}, decode_rows=128)
+    assert not wip.ling33_manifest_ok(
+        {"programs": [p for p in m128_programs if p["name"] != "ling33_kda_core_m128_live"]},
+        decode_rows=128,
+    )
+    assert not wip.ling33_manifest_ok(
+        {"programs": [p for p in m128_programs if p["name"] != "ling33_kda_commit_c_m128"]},
+        decode_rows=128,
+    )
 
     # Forbidden m128 INT8 dense decode entry fails closed.
     bad_m128 = [*programs, {

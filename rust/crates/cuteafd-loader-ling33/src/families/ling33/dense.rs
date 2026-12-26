@@ -69,8 +69,11 @@ pub struct DenseCard {
     pub scratch: Option<ProjectionScratchLayout>,
     /// Scratch for an encoded `Kind::Linear` LM head (card 0 only; `None` when head is BF16/decoded).
     pub head_scratch: Option<ProjectionScratchLayout>,
-    /// Stacked INT8 decode bundles (`q+k+v` on KDA layers, keyed by `q_proj` stem; `gate+up` on FFN, keyed by `gate_proj` stem).
+    /// Stacked 2-way INT8 decode bundles (`gate+up` on FFN, keyed by `gate_proj` stem).
     pub stacks: BTreeMap<String, A8StackKey>,
+    /// `gate_proj+up_proj` 2-way stack keys whose stack program was absent in this build and fell back
+    /// to individual INT8 decode programs (surfaced in `PlanReport::notes` and startup logs; never silent).
+    pub unstacked_pairs: Vec<String>,
     /// Joined output buffer bytes for the widest INT8 decode stack on this card.
     pub joined_bytes: usize,
     /// Peak host staging bytes for [`Bf16Rows`] decoding across this card's decoded matrices.
@@ -312,9 +315,9 @@ fn layer_programs(
     Ok((layout, names))
 }
 
-/// Homogeneous INT8 decode stacks on one card:
-/// - KDA `q_proj` + `k_proj` + `v_proj` (3-way stack keyed by `q_proj` stem)
-/// - Dense / shared FFN `gate_proj` + `up_proj` (2-way stack keyed by `gate_proj` stem)
+/// Homogeneous 2-way INT8 decode stacks on one card:
+/// - Dense / shared FFN `gate_proj` + `up_proj` (2-way stack keyed by `gate_proj` stem;
+///   SparkInfer dense INT8 stacks support 2-way and 4-way only, so KDA `q/k/v` run unstacked).
 fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, A8StackKey>> {
     let by_stem: BTreeMap<&str, &DenseProjectionStaging> =
         staging.iter().map(|s| (s.stem.as_str(), s)).collect();
@@ -332,26 +335,6 @@ fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, A8Stack
                 stem.to_string(),
                 A8StackKey::new(k, vec![n, up.local_shape[0]], width, book)
                     .with_context(|| format!("{stem}: invalid gate+up stack"))?,
-            );
-        } else if let Some(prefix) = stem.strip_suffix("attention.q_proj") {
-            let (Some(k_proj), Some(v_proj)) = (
-                by_stem.get(format!("{prefix}attention.k_proj").as_str()),
-                by_stem.get(format!("{prefix}attention.v_proj").as_str()),
-            ) else {
-                continue;
-            };
-            if first.marker != k_proj.marker
-                || first.marker != v_proj.marker
-                || first.sign_in_record != k_proj.sign_in_record
-                || first.sign_in_record != v_proj.sign_in_record
-            {
-                continue;
-            }
-            let (k, n, _, width, book) = key(first);
-            out.insert(
-                stem.to_string(),
-                A8StackKey::new(k, vec![n, k_proj.local_shape[0], v_proj.local_shape[0]], width, book)
-                    .with_context(|| format!("{stem}: invalid q+k+v stack"))?,
             );
         }
     }
@@ -455,7 +438,7 @@ impl DenseCore {
                 }
             }
 
-            let (mut stacked, mut joined_bytes) = (BTreeMap::new(), 0usize);
+            let (mut stacked, mut unstacked_pairs, mut joined_bytes) = (BTreeMap::new(), Vec::new(), 0usize);
             if let Some(scratch) = scratch.as_mut().filter(|_| precision.decode.dense()) {
                 let stacks = stacks(&staging)?;
                 let decode_rows = shape.decode_rows.min(FITQ_A8_DECODE_MAX_ROWS);
@@ -479,9 +462,15 @@ impl DenseCore {
                                 .filter(|(_, k)| *k == stack)
                                 .map(|(stem, k)| (stem.clone(), k.clone())),
                         );
+                    } else {
+                        let count = stacks.values().filter(|k| *k == stack).count();
+                        unstacked_pairs.push(format!(
+                            "card {gpu}: {} K{} N{:?} ({count} gate_proj+up_proj pair(s)) fell back to individual INT8 decode programs",
+                            stack.codebook(),
+                            stack.input(),
+                            stack.widths()
+                        ));
                     }
-                    // If a stack program is absent (e.g. mixed-code or unstacked build), fall back
-                    // cleanly to the already-validated individual INT8 decode programs for each matrix.
                 }
             }
 
@@ -647,6 +636,7 @@ impl DenseCore {
                 scratch,
                 head_scratch,
                 stacks: stacked,
+                unstacked_pairs,
                 joined_bytes,
                 decoded_host_bytes,
                 exact_mount_host_bytes,

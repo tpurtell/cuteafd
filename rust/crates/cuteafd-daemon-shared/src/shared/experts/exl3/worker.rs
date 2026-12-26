@@ -1,7 +1,7 @@
 //! Spark request adapter: preserve the compact BF16 wire response and write
 //! directly into registered send storage when the transport permits it.
 use super::{
-    execution::{plane_rows, Exl3Epilogue, Exl3Execution, Exl3Exports, Exl3InputFormat, Exl3Modules, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace},
+    execution::{plane_rows, Exl3Epilogue, Exl3Execution, Exl3Exports, Exl3InputFormat, Exl3Modules, Exl3ReductionPlan, Exl3RowPolicy, Exl3Workspace, Exl3WorkspaceAlign},
     Exl3Weights,
 };
 use crate::shared::experts::execution::HostExpertExchange;
@@ -186,6 +186,18 @@ enum Exl3Selection {
     /// One homogeneous package's capacity ladder, frozen to the m1 reduction. `prefill`: the owner runs prefill units.
     Ladder { row_policy: Exl3RowPolicy, reduction_plan: Exl3ReductionPlan, programs: RoutedPrograms, prefill: bool,
         exact_prefill: bool },
+    /// One or more FITQ 2.0 activation packages sharing one arena and capacity ladder (e.g. Ling-3.3-flash
+    /// `Unclamped` + `Clamp10`): `executions` are stored package-major (`capacities_per_package` per active package),
+    /// and `bindings[resident]` selects `(package_index, local_layer_index)`.
+    Packages {
+        row_policy: Exl3RowPolicy,
+        reduction_plans: Vec<Exl3ReductionPlan>,
+        capacities_per_package: usize,
+        bindings: Vec<(usize, usize)>,
+        programs: RoutedPrograms,
+        prefill: bool,
+        exact_prefill: bool,
+    },
     /// Ling class banks: the layer's bank at the smallest installed program that covers the rows.
     Banks(Exl3Banks),
 }
@@ -194,7 +206,7 @@ impl Exl3Selection {
     /// The rows of each launch of a request ([`RoutedPrograms::launches`]).
     fn launches(&self, rows: usize) -> impl Iterator<Item = Range<usize>> + Clone {
         let (programs, prefill) = match self {
-            Self::Ladder { programs, prefill, .. } => (*programs, *prefill),
+            Self::Ladder { programs, prefill, .. } | Self::Packages { programs, prefill, .. } => (*programs, *prefill),
             Self::Banks(_) => (Policy::Exact.into(), false),
         };
         programs.launches(prefill, rows)
@@ -213,6 +225,30 @@ impl Exl3Selection {
                 }
                 let required = row_policy.required_capacity(rows);
                 Ok((reduction_plan.execution_index(rows, required, capacities)?, resident))
+            }
+            Self::Packages {
+                row_policy,
+                reduction_plans,
+                capacities_per_package,
+                bindings,
+                exact_prefill,
+                ..
+            } => {
+                let &(pkg, local) = bindings.get(resident).context("requested EXL3 layer is not resident")?;
+                let offset = pkg * *capacities_per_package;
+                let pkg_caps = capacities.skip(offset).take(*capacities_per_package);
+                let index = if *exact_prefill {
+                    ensure!(rows > 0, "EXL3 exact prefill requires at least one row");
+                    pkg_caps
+                        .enumerate()
+                        .find(|&(_, cap)| cap > super::execution::Exl3Prefill::DECODE_ROWS as usize && cap >= rows)
+                        .context("missing exact prefill capacity")?
+                        .0
+                } else {
+                    let required = row_policy.required_capacity(rows);
+                    reduction_plans[pkg].execution_index(rows, required, pkg_caps)?
+                };
+                Ok((offset + index, local))
             }
             Self::Banks(banks) => banks.select(resident, rows),
         }
@@ -506,16 +542,51 @@ impl<'a> Exl3Worker<'a> {
         }
     }
 
-    fn wire_row_bytes(format: Exl3InputFormat) -> usize {
-        let hidden = cuteafd_core::expert_geometry().hidden as usize;
+    fn wire_row_bytes_for(geometry: cuteafd_core::ExpertGeometry, format: Exl3InputFormat) -> usize {
+        let hidden = geometry.hidden as usize;
         match format {
             Exl3InputFormat::Bf16 => hidden * 2,
             Exl3InputFormat::Fp8K32 => hidden + hidden / 32,
         }
     }
 
+    fn wire_row_bytes(format: Exl3InputFormat) -> usize {
+        Self::wire_row_bytes_for(cuteafd_core::expert_geometry(), format)
+    }
+
     fn topk() -> usize {
         cuteafd_core::expert_geometry().topk as usize
+    }
+
+    /// Device workspace bytes for one or more FITQ 2.0 activation packages bound on one lane
+    /// (`packages` must be non-empty active packages): shared scratch once (widest package) +
+    /// private allocations of every bound package + one set of input/route buffers.
+    pub fn plan_for_packages_with_geometry(
+        packages: &[&cuteafd_core::ExpertPackage],
+        geometry: cuteafd_core::ExpertGeometry,
+        capacity: u32,
+        exports: Exl3Exports,
+        epilogue: Exl3Epilogue,
+        format: Exl3InputFormat,
+    ) -> Result<usize> {
+        ensure!(!packages.is_empty(), "EXL3 worker requires at least one active expert package");
+        let capacities = exports.capacities(capacity)?;
+        let mut paths = Vec::with_capacity(packages.len());
+        for entry in packages {
+            ensure!(
+                Self::segments_directory_for_input(&entry.package, epilogue, format, exports.prefill).is_none(),
+                "FITQ 2.0 package {} contains unsupported row-addressed segments",
+                entry.package.display()
+            );
+            let directories: Vec<_> = capacities.iter().map(|&c| exports.directory(&entry.package, c)).collect();
+            Exl3ReductionPlan::new(&directories)?;
+            paths.push(directories);
+        }
+        Exl3Workspace::plan_packages(&paths, format, epilogue, Exl3WorkspaceAlign::Standard)?
+            .checked_add(
+                capacity as usize * (Self::wire_row_bytes_for(geometry, format) + geometry.topk as usize * 8),
+            )
+            .context("EXL3 multi-package worker workspace budget overflow")
     }
 
     pub fn plan(directory: &Path, capacity: u32, exports: Exl3Exports,
@@ -766,6 +837,149 @@ impl<'a> Exl3Worker<'a> {
             arena, segment_slab, budget, post_wave_bytes, capacity, input_rows, input_format, epilogue, fused_replies, segments_directory)
     }
 
+    /// Multi-package FITQ 2.0 Spark worker over one rank weight arena and one shared workspace:
+    /// binds only the entries of `packages` that cover at least one resident layer in `weights`,
+    /// validating each layer against its own entry's geometry (`ExpertPackage::of`), never the
+    /// process-global activation. Single-package families pass 1 entry and behave identically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_packages_and_extent(
+        library: &'a NativeLibrary,
+        weights: Rc<Vec<Exl3Weights<'a>>>,
+        packages: &[cuteafd_core::ExpertPackage],
+        capacity: u32,
+        available_bytes: usize,
+        exports: Exl3Exports,
+        epilogue: Exl3Epilogue,
+        modules: Option<Vec<Vec<Exl3Modules<'a>>>>,
+        input_format: Exl3InputFormat,
+        extent: Option<cuteafd_core::OwnerExtent>,
+    ) -> Result<Self> {
+        use cuteafd_core::ExpertPackage;
+
+        let layer_ids = Self::resident_layers(weights.iter().map(|weight| &weight.layout))?;
+        ExpertPackage::check_cover(packages, &layer_ids)?;
+
+        // Bind ONLY the packages that actually have at least one resident layer on this rank.
+        let mut active: Vec<(&ExpertPackage, Vec<usize>)> = Vec::new();
+        let mut bindings = vec![(0usize, 0usize); layer_ids.len()];
+        for entry in packages {
+            let mut members = Vec::new();
+            for (resident, &layer) in layer_ids.iter().enumerate() {
+                if entry.layers.contains(&layer) {
+                    members.push(resident);
+                }
+            }
+            if !members.is_empty() {
+                let pkg_idx = active.len();
+                for (local, &resident) in members.iter().enumerate() {
+                    bindings[resident] = (pkg_idx, local);
+                }
+                active.push((entry, members));
+            }
+        }
+        let active_entries: Vec<&ExpertPackage> = active.iter().map(|(e, _)| *e).collect();
+        let lead_geometry = packages[0].geometry;
+        let budget = Self::plan_for_packages_with_geometry(
+            &active_entries,
+            lead_geometry,
+            capacity,
+            exports,
+            epilogue,
+            input_format,
+        )?;
+        ensure!(
+            budget <= available_bytes,
+            "EXL3 worker workspace exceeds device budget"
+        );
+        ExpertPackage::check_process(packages, cuteafd_core::expert_geometry())?;
+
+        let row_policy = if exports.int8_decode { Exl3RowPolicy::Nearest } else { Exl3RowPolicy::active() };
+        let capacities = exports.capacities(capacity)?;
+        let programs = exports.programs();
+        let prefill = extent.is_some_and(|e| e.owner == cuteafd_core::ExecutionOwner::Prefill);
+        let exact_prefill = prefill && programs.short_prefill_capacity(1).is_some_and(|floor|
+            capacities.iter().any(|&c| c as usize >= floor));
+
+        let mut reduction_plans = Vec::with_capacity(active.len());
+        let mut paths = Vec::with_capacity(active.len());
+        for (entry, _) in &active {
+            let directories: Vec<_> = capacities.iter().map(|&c| exports.directory(&entry.package, c)).collect();
+            reduction_plans.push(Exl3ReductionPlan::new(&directories)?);
+            paths.push(directories);
+        }
+        let arena = Exl3Workspace::for_packages(library, &paths, input_format, epilogue, Exl3WorkspaceAlign::Standard)?;
+
+        let mut warmed = modules.map(Vec::into_iter);
+        if let Some(warmed) = &warmed {
+            ensure!(
+                warmed.len() == active.len(),
+                "EXL3 warmed package count mismatch (expected {}, got {})",
+                active.len(),
+                warmed.len()
+            );
+        }
+        let expected_output_bytes = if lead_geometry.fp32_combined_reply() { 4 } else { 2 };
+        let mut executions = Vec::with_capacity(active.len() * capacities.len());
+        for (entry, members) in &active {
+            let mut pkg_modules = warmed.as_mut().map(|iter| {
+                iter.next().context("missing warmed EXL3 package modules")
+            }).transpose()?.map(Vec::into_iter);
+            if let Some(pm) = &pkg_modules {
+                ensure!(pm.len() == capacities.len(), "EXL3 warmed capacity count mismatch");
+            }
+            for &c in &capacities {
+                let module = match pkg_modules.as_mut() {
+                    Some(pm) => pm.next().context("missing warmed EXL3 capacity")?,
+                    // SAFETY: validated trusted packages on the current owner device.
+                    None => unsafe { Exl3Modules::load(library, &exports.directory(&entry.package, c), input_format)? },
+                };
+                // SAFETY: this worker serializes all executions sharing the arena.
+                let execution = unsafe {
+                    Exl3Execution::with_package(
+                        library,
+                        weights.clone(),
+                        members.clone(),
+                        entry.geometry,
+                        module,
+                        epilogue,
+                        arena.clone(),
+                    )?
+                };
+                ensure!(
+                    execution.capacity() == c as usize && execution.output_element_bytes() == expected_output_bytes,
+                    "EXL3 Spark export must match planned capacity and admitted response precision"
+                );
+                executions.push(execution);
+            }
+        }
+        let fused_replies = epilogue == Exl3Epilogue::Sum && !lead_geometry.fp32_combined_reply();
+        Self::assemble(
+            library,
+            weights,
+            layer_ids,
+            executions,
+            Exl3Selection::Packages {
+                row_policy,
+                reduction_plans,
+                capacities_per_package: capacities.len(),
+                bindings,
+                programs,
+                prefill,
+                exact_prefill,
+            },
+            arena,
+            None,
+            budget,
+            0,
+            capacity,
+            capacity,
+            input_format,
+            epilogue,
+            fused_replies,
+            None,
+        )
+    }
+
     /// Load once at rank inventory, before any execution workspace is charged.
     pub fn warm_banks(library: &'a NativeLibrary, banks: &cuteafd_loader_ling3::plan::experts::ling::LingRankBanks,
         store: &crate::shared::experts::ling_banks::LingBankStore) -> Result<BankModules<'a>> {
@@ -856,7 +1070,7 @@ impl<'a> Exl3Worker<'a> {
             banks.verify_bound(&bound)?;
             shared.push(Self::bank_workspace(&manifests[start..])?);
         }
-        let budget = Exl3Workspace::plan_banks(&shared, &manifests, Self::BANK_INPUT, Self::BANK_EPILOGUE)?
+        let budget = Exl3Workspace::plan_banks(&manifests, Self::BANK_INPUT, Self::BANK_EPILOGUE)?
             .checked_add(compiled as usize * (Self::wire_row_bytes(Self::BANK_INPUT) + Self::topk() * 8))
             .context("Ling EXL3 worker workspace overflow")?;
         Ok(BankPlan { exports, shared, budget })
@@ -1230,12 +1444,26 @@ impl<'a> Exl3Worker<'a> {
     pub fn installed_grouping(&self, loaded: cuteafd_transport::worker_selection::WorkerSelection,
         rank: usize) -> Result<cuteafd_transport::worker_selection::InstalledExpertGrouping> {
         use cuteafd_transport::worker_selection::{ExpertGroupingSelector, InstalledExpertGrouping, InstalledExpertVariant};
-        let row_policy = match &self.selection {
-            Exl3Selection::Ladder { row_policy, .. } => *row_policy,
+        let (row_policy, ladder_execs): (Exl3RowPolicy, &[Exl3Execution<'a>]) = match &self.selection {
+            Exl3Selection::Ladder { row_policy, .. } => (*row_policy, self.executions.as_slice()),
+            Exl3Selection::Packages { row_policy, capacities_per_package, .. } => {
+                let stride = *capacities_per_package;
+                ensure!(stride > 0 && self.executions.len() % stride == 0, "EXL3 package execution stride mismatch");
+                let first = &self.executions[..stride];
+                for chunk in self.executions.chunks_exact(stride).skip(1) {
+                    for (a, b) in first.iter().zip(chunk) {
+                        ensure!(
+                            a.capacity() == b.capacity() && a.group_rows() == b.group_rows(),
+                            "EXL3 packages bound on one rank disagree on capacity/route grouping"
+                        );
+                    }
+                }
+                (*row_policy, first)
+            }
             Exl3Selection::Banks(banks) => return banks.installed_grouping(loaded, rank, self.capacity,
                 &self.executions.iter().map(Exl3Execution::group_rows).collect::<Vec<_>>()),
         };
-        let variants = self.executions.iter().map(|execution| InstalledExpertVariant::from_queries(
+        let variants = ladder_execs.iter().map(|execution| InstalledExpertVariant::from_queries(
             execution.capacity(), |_| Ok(execution.group_rows()))).collect::<Result<Vec<_>>>()?;
         let selector = match row_policy {
             Exl3RowPolicy::Nearest => ExpertGroupingSelector::Exl3Nearest,
@@ -1243,7 +1471,7 @@ impl<'a> Exl3Worker<'a> {
         };
         let report = InstalledExpertGrouping::new(loaded, rank, self.capacity, selector, variants)?;
         for rows in 1..=self.capacity {
-            let execution = self.executions.iter().find(|execution|
+            let execution = ladder_execs.iter().find(|execution|
                 execution.capacity() >= row_policy.required_capacity(rows))
                 .context("missing installed EXL3 grouping capacity")?;
             ensure!(report.group_rows(rows)? == execution.group_rows(),

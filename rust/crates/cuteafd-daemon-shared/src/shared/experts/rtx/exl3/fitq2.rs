@@ -7,7 +7,7 @@
 //! Shared across gated (Qwen4 MoE, GLM Flash, etc.) and ungated (NemoChonk trunk
 //! & MTP) geometries, both `InputMajor` and `N64Major` tile layouts, and both
 //! `Exact` (A16) and `Int8` (WS-A8 prefill) routed policies.
-use super::{Exl3Tp2, Exl3Tp2Weights, RtxSelectionPolicy, RtxShard, validate_layers};
+use super::{Exl3Tp2, Exl3Tp2Weights, LanePackage, RtxSelectionPolicy, RtxShard, validate_layers};
 use crate::shared::{
     experts::exl3::{
         execution::{Exl3Execution, Exl3Prefill, Exl3ReductionPlan, Exl3RowPolicy, Exl3WorkspaceAlign},
@@ -16,7 +16,7 @@ use crate::shared::{
     memory::device::Device,
 };
 use anyhow::{Context, Result, ensure};
-use cuteafd_core::{ExpertGeometry, expert_geometry};
+use cuteafd_core::{ExpertGeometry, ExpertPackage, expert_geometry};
 use cuteafd_loader_io::Exl3Codebook;
 use cuteafd_loader_placement::{
     V41Exl3Layer,
@@ -51,12 +51,79 @@ pub fn fitq2_rtx_workspace_requests(
     policy: impl Into<RoutedPrograms>,
     tile_order: ExpertTileOrder,
 ) -> Result<[usize; 2]> {
+    packages_workspace_requests(&[(geometry, package)], tp, rows, policy.into(), tile_order)
+}
+
+/// [`fitq2_rtx_workspace_requests`] of a rank that binds the programs of several packages, chosen by layer: the
+/// scratch all of them share once, the private storage of each, and one output. `entries` are the ones with a layer on
+/// the rank. An entry without one binds no program there and must be left out.
+pub fn fitq2_rtx_packages_workspace_requests(
+    entries: &[ExpertPackage],
+    tp: usize,
+    rows: usize,
+    policy: impl Into<RoutedPrograms>,
+    tile_order: ExpertTileOrder,
+) -> Result<[usize; 2]> {
+    lane_geometry(entries)?;
+    let packages: Vec<_> = entries.iter().map(|entry| (entry.geometry, entry.package.as_path())).collect();
+    packages_workspace_requests(&packages, tp, rows, policy.into(), tile_order)
+}
+
+/// The geometry a rank reads its row sizes, capacities, input rows and alignment from. `entries` may differ in their
+/// activation, but in nothing a lane derives from the geometry once for all its layers.
+pub fn lane_geometry(entries: &[ExpertPackage]) -> Result<ExpertGeometry> {
+    ExpertPackage::check(entries)?;
+    let first = entries[0].geometry;
+    let derived = |geometry: ExpertGeometry| (Exl3RowPolicy::for_geometry(geometry), geometry.exl3_bf16_input(),
+        Exl3WorkspaceAlign::for_rtx_geometry(geometry), geometry.activation.is_gated(), geometry.partial_replies());
+    for entry in entries {
+        ensure!(derived(entry.geometry) == derived(first),
+            "expert package {} ({:?}) cannot share a rank with {} ({:?}): their capacities, input rows, alignment, \
+             gate or replies differ", entry.package.display(), entry.geometry.activation, entries[0].package.display(),
+            first.activation);
+    }
+    Ok(first)
+}
+
+fn packages_workspace_requests(
+    packages: &[(ExpertGeometry, &Path)],
+    tp: usize,
+    rows: usize,
+    policy: RoutedPrograms,
+    tile_order: ExpertTileOrder,
+) -> Result<[usize; 2]> {
+    let (geometry, _) = *packages.first().context("FITQ 2.0 RTX rank without an expert package")?;
+    let row_policy = Exl3RowPolicy::for_geometry(geometry);
+    for &(geometry, package) in packages {
+        check_package_exports(geometry, package, tp, rows, policy, tile_order)?;
+    }
+    let directories: Vec<&Path> = packages.iter().map(|&(_, package)| package).collect();
+    Exl3Tp2::allocation_sizes_for_packages(
+        &directories,
+        geometry.hidden as usize,
+        rows,
+        row_policy,
+        selection(policy),
+        Exl3Tp2::input_format_for(geometry),
+        Exl3Prefill::from(policy.prefill),
+        Exl3WorkspaceAlign::for_rtx_geometry(geometry),
+    )
+}
+
+/// Every capacity record of one package against its own geometry, activation included.
+fn check_package_exports(
+    geometry: ExpertGeometry,
+    package: &Path,
+    tp: usize,
+    rows: usize,
+    policy: RoutedPrograms,
+    tile_order: ExpertTileOrder,
+) -> Result<()> {
     ensure!(
         matches!(tp, 1 | 2) && (geometry.intermediate as usize) % tp == 0,
         "RTX FITQ 2.0 routed package requires TP1 or TP2 dividing intermediate {}",
         geometry.intermediate
     );
-    let policy = policy.into();
     let row_policy = Exl3RowPolicy::for_geometry(geometry);
     let mut paths = Vec::new();
     for capacity in policy.capacities(row_policy, rows)? {
@@ -76,16 +143,7 @@ pub fn fitq2_rtx_workspace_requests(
         paths.push(package.join(policy.export(capacity)));
     }
     Exl3ReductionPlan::new(&paths)?;
-    Exl3Tp2::allocation_sizes_for_selection_aligned(
-        package,
-        geometry.hidden as usize,
-        rows,
-        row_policy,
-        selection(policy),
-        Exl3Tp2::input_format_for(geometry),
-        Exl3Prefill::from(policy.prefill),
-        Exl3WorkspaceAlign::for_rtx_geometry(geometry),
-    )
+    Ok(())
 }
 
 /// Staging can be exact even when the same weights decode in INT8. Recheck the
@@ -102,7 +160,8 @@ pub(super) fn check_activation_blocks(view: &CheckpointView, policy: RoutedProgr
 pub struct RtxRoutedPreflight {
     pub tp: usize,
     pub rank: usize,
-    pub package: PathBuf,
+    /// The deployment's packages, with the layers of each; the rank binds those with a layer of its own.
+    pub packages: Vec<ExpertPackage>,
     pub arena_bytes: usize,
     pub workspace: RtxWorkspace,
     pub required_budget_bytes: usize,
@@ -110,6 +169,13 @@ pub struct RtxRoutedPreflight {
 }
 
 impl RtxRoutedPreflight {
+    /// The directory of a deployment with one package.
+    pub fn package(&self) -> Result<&Path> {
+        ensure!(self.packages.len() == 1, "rank {} was checked with {} expert packages, and its caller takes one",
+            self.rank, self.packages.len());
+        Ok(&self.packages[0].package)
+    }
+
     /// `rank` of `tp` cards holds `layers` and binds up to `rows` rows of `package` (the rank layout's directory),
     /// inside `budget`.
     #[allow(clippy::too_many_arguments)]
@@ -125,9 +191,33 @@ impl RtxRoutedPreflight {
         layers: &[(usize, RoutedLayerStaging)],
         budget: usize,
     ) -> Result<Self> {
+        let entry = ExpertPackage { geometry, package, layers: layers.iter().map(|(layer, _)| *layer).collect() };
+        Self::check_packages(view, &[entry], [rank, tp], device, rows, policy, tile_order, layers, budget)
+    }
+
+    /// [`Self::check`] for a deployment with several packages, `entries`, whose layers differ in their activation: the
+    /// rank binds the programs of every entry that has one of `layers`, over one arena and one shared scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_packages(
+        view: &CheckpointView,
+        entries: &[ExpertPackage],
+        [rank, tp]: [usize; 2],
+        device: i32,
+        rows: usize,
+        policy: RoutedPrograms,
+        tile_order: ExpertTileOrder,
+        layers: &[(usize, RoutedLayerStaging)],
+        budget: usize,
+    ) -> Result<Self> {
         check_activation_blocks(view, policy)?;
+        let geometry = lane_geometry(entries)?;
         let family = geometry.key();
-        let requests = fitq2_rtx_workspace_requests(geometry, &package, tp, rows, policy, tile_order)?;
+        let ids: Vec<usize> = layers.iter().map(|(layer, _)| *layer).collect();
+        ExpertPackage::check_cover(entries, &ids)?;
+        let held = LanePackage::held(entries, &ids);
+        let requests = packages_workspace_requests(
+            &held.iter().map(|package| (package.geometry, package.package.as_path())).collect::<Vec<_>>(), tp, rows, policy,
+            tile_order)?;
         let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
         let mut residencies = Vec::with_capacity(layers.len());
         for (layer, plan) in layers {
@@ -141,10 +231,13 @@ impl RtxRoutedPreflight {
         }
         let plans: Vec<&_> = layers.iter().map(|(_, plan)| plan).collect();
         let arena_bytes = staging::rank_arena_layout(device, "fitq2", &plans)?.bytes();
-        let residencies: Vec<&_> = residencies.iter().collect();
-        for capacity in policy.capacities(Exl3RowPolicy::for_geometry(geometry), rows)? {
-            Exl3Execution::validate_planned_residencies(&package.join(policy.export(capacity)), &residencies, geometry)
-                .with_context(|| format!("{family} FITQ 2.0 RTX rank {rank} m{capacity} routed program"))?;
+        for package in &held {
+            let residencies: Vec<&_> = package.members.iter().map(|&member| &residencies[member]).collect();
+            for capacity in policy.capacities(Exl3RowPolicy::for_geometry(geometry), rows)? {
+                Exl3Execution::validate_planned_residencies(&package.package.join(policy.export(capacity)), &residencies,
+                    package.geometry)
+                    .with_context(|| format!("{family} FITQ 2.0 RTX rank {rank} m{capacity} routed program"))?;
+            }
         }
         let required_budget_bytes = arena_bytes.checked_add(workspace_bytes).context("FITQ 2.0 RTX routed budget overflow")?;
         ensure!(
@@ -155,7 +248,7 @@ impl RtxRoutedPreflight {
         Ok(Self {
             rank,
             tp,
-            package,
+            packages: entries.to_vec(),
             arena_bytes,
             workspace: RtxWorkspace { rows, policy, requests },
             required_budget_bytes,
@@ -253,6 +346,15 @@ fn extract_rtx_layer_ids(
     Ok(mapped_layers)
 }
 
+/// What a rank's programs come from.
+#[derive(Clone, Copy)]
+enum Packages<'p> {
+    /// One package for every layer, of the process's geometry.
+    One(ExpertGeometry, &'p Path),
+    /// A deployment's entries, of which the rank binds those with one of its layers.
+    Checked(&'p [ExpertPackage]),
+}
+
 pub(crate) fn target_tag() -> cuteafd_core::memory_layout::ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable> {
     cuteafd_core::memory_layout::ArenaTag::experts("experts/rtx-onboard")
 }
@@ -268,15 +370,16 @@ impl<'a> Exl3Tp2Weights<'a> {
         owner: crate::shared::memory::weight_arena::ReadyArena<'a>,
     ) -> Result<Self> {
         ensure!(layers.iter().map(|(id, _)| *id).eq(preflight.layer_ids.iter().copied())
-            && owner.allocation_buffer().bytes == preflight.arena_bytes,
-            "FITQ committed layers or extent differ from preflight");
+            && owner.allocation_buffer().bytes == preflight.arena_bytes
+            && preflight.packages.first().is_some_and(|package| package.geometry == geometry),
+            "FITQ committed layers, extent or geometry differ from preflight");
         let plans = layers.iter().map(|(id, p)| (V41Exl3Layer::Backbone(*id), p.clone())).collect();
         let shard = match (preflight.tp, preflight.rank) {
             (1, 0) => RtxShard::Whole,
             (2, rank @ 0..=1) => RtxShard::Tp2 { rank: rank as u8 },
             _ => anyhow::bail!("invalid FITQ preflight rank"),
         };
-        Self::load_fitq2_tagged(device, geometry, view, &preflight.package, shard, plans,
+        Self::load_fitq2_tagged(device, Packages::Checked(&preflight.packages), view, shard, plans,
             preflight.workspace, preflight.required_budget_bytes, target_tag(), Some(owner))
     }
 
@@ -298,7 +401,23 @@ impl<'a> Exl3Tp2Weights<'a> {
         workspace: RtxWorkspace,
         budget: usize,
     ) -> Result<Self> {
-        Self::load_fitq2_tagged(device, geometry, view, package, shard, plans, workspace, budget,
+        Self::load_fitq2_tagged(device, Packages::One(geometry, package), view, shard, plans, workspace, budget,
+            target_tag(), None)
+    }
+
+    /// [`Self::load_fitq2`] for a deployment with several packages, as [`RtxRoutedPreflight::check_packages`] checks
+    /// it: one arena with all of `plans`, one scratch, and the programs of every entry that has one of the layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_fitq2_packages(
+        device: Device<'a>,
+        view: &CheckpointView,
+        entries: &[ExpertPackage],
+        shard: RtxShard,
+        plans: Vec<(V41Exl3Layer, RoutedLayerStaging)>,
+        workspace: RtxWorkspace,
+        budget: usize,
+    ) -> Result<Self> {
+        Self::load_fitq2_tagged(device, Packages::Checked(entries), view, shard, plans, workspace, budget,
             target_tag(), None)
     }
 
@@ -315,7 +434,7 @@ impl<'a> Exl3Tp2Weights<'a> {
         workspace: RtxWorkspace,
         budget: usize,
     ) -> Result<Self> {
-        Self::load_fitq2_tagged(device, geometry, view, package, RtxShard::Whole,
+        Self::load_fitq2_tagged(device, Packages::One(geometry, package), view, RtxShard::Whole,
             vec![(V41Exl3Layer::Dspark(stage), plan)], workspace, budget,
             cuteafd_core::memory_layout::ArenaTag::drafter_weights("experts/rtx-draft"), None)
     }
@@ -323,9 +442,8 @@ impl<'a> Exl3Tp2Weights<'a> {
     #[allow(clippy::too_many_arguments)]
     fn load_fitq2_tagged(
         device: Device<'a>,
-        geometry: ExpertGeometry,
+        packages: Packages<'_>,
         view: &CheckpointView,
-        package: &Path,
         shard: RtxShard,
         plans: Vec<(V41Exl3Layer, RoutedLayerStaging)>,
         workspace: RtxWorkspace,
@@ -335,12 +453,21 @@ impl<'a> Exl3Tp2Weights<'a> {
     ) -> Result<Self> {
         let RtxWorkspace { rows: max_rows, policy, requests } = workspace;
         check_activation_blocks(view, policy)?;
-        ensure!(
-            geometry == expert_geometry(),
-            "FITQ 2.0 routed geometry {} differs from native process geometry {}",
-            geometry.key(),
-            expert_geometry().key()
-        );
+        let geometry = match packages {
+            Packages::One(geometry, _) => {
+                ensure!(
+                    geometry == expert_geometry(),
+                    "FITQ 2.0 routed geometry {} differs from native process geometry {}",
+                    geometry.key(),
+                    expert_geometry().key()
+                );
+                geometry
+            }
+            Packages::Checked(entries) => {
+                ExpertPackage::check_process(entries, expert_geometry())?;
+                lane_geometry(entries)?
+            }
+        };
         let (world, rank) = match shard {
             RtxShard::Whole => (1usize, 0u8),
             RtxShard::Tp2 { rank } => (2usize, rank),
@@ -351,6 +478,13 @@ impl<'a> Exl3Tp2Weights<'a> {
         );
         let layers = extract_rtx_layer_ids(geometry, &plans, rank)?;
         let tile_order = plans[0].1.tile_order;
+        let held = match packages {
+            Packages::One(geometry, package) => LanePackage::only(geometry, package, layers.len()),
+            Packages::Checked(entries) => {
+                ExpertPackage::check_cover(entries, &layers)?;
+                LanePackage::held(entries, &layers)
+            }
+        };
 
         let mut staged = Vec::with_capacity(plans.len());
         for (layer, plan) in plans {
@@ -389,16 +523,20 @@ impl<'a> Exl3Tp2Weights<'a> {
         }
 
         let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        let actual = fitq2_rtx_workspace_requests(geometry, package, world, max_rows, policy, tile_order)?;
+        let actual = packages_workspace_requests(
+            &held.iter().map(|package| (package.geometry, package.package.as_path())).collect::<Vec<_>>(), world, max_rows,
+            policy, tile_order)?;
         ensure!(actual == requests, "FITQ RTX package workspace changed after admission");
         let workspace_bytes = requests[0].checked_add(requests[1]).context("FITQ 2.0 RTX workspace overflow")?;
-        let residencies: Vec<&_> = staged.iter().map(|(_, r)| r).collect();
-        for capacity in policy.capacities(row_policy, max_rows)? {
-            Exl3Execution::validate_planned_residencies(
-                &package.join(policy.export(capacity)),
-                &residencies,
-                geometry,
-            )?;
+        for package in &held {
+            let residencies: Vec<&_> = package.members.iter().map(|&member| &staged[member].1).collect();
+            for capacity in policy.capacities(row_policy, max_rows)? {
+                Exl3Execution::validate_planned_residencies(
+                    &package.package.join(policy.export(capacity)),
+                    &residencies,
+                    package.geometry,
+                )?;
+            }
         }
         let weights = device.own(|| {
             Ok(Rc::new(staging::load_fitq2_layers(
@@ -420,7 +558,7 @@ impl<'a> Exl3Tp2Weights<'a> {
             geometry,
             row_policy,
             selection: selection(policy),
-            package: package.to_owned(),
+            packages: held,
             prefill: Exl3Prefill::from(policy.prefill),
             max_rows,
             workspace_bytes,
@@ -1891,6 +2029,181 @@ mod tests {
         assert_eq!(fixture.events()?.matches('D').count() - allocs_before, 1);
         drop(weights);
         assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+        Ok(())
+    }
+
+    /// Two packages whose layers differ in their activation, on one rank: one arena, one scratch, and each layer runs
+    /// the programs of its own package on its own weights. The modules compute nothing; they record what they launch.
+    #[test]
+    fn a_rank_runs_each_layer_on_the_programs_of_its_package() -> Result<()> {
+        const CHILD: &str = "CUTEAFD_FITQ2_RTX_PACKAGES_CHILD";
+        const RAN: &str = "each layer ran on the programs of its package";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "shared::experts::rtx::exl3::fitq2::tests::a_rank_runs_each_layer_on_the_programs_of_its_package",
+                    "--nocapture"])
+                .env(CHILD, "1").output()?;
+            // A filter that matches no test also exits with 0.
+            ensure!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(RAN),
+                "child failed: status={}\nstdout:\n{}\nstderr:\n{}", output.status,
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return Ok(());
+        }
+        use super::fixture::{install_cpu_slot_modules, write_slot_programs};
+        use crate::shared::experts::rtx::{ExpertInput, Routes, RtxExpertLayer};
+        use crate::shared::memory::{device::{Allocation, Stream}, TEST};
+        use cuteafd_ffi::{expert_usage::UsagePhase, native_library_lifetime_fixture::Fixture};
+        use cuteafd_loader_glm54::families::glm54::{live, routed::{RoutedBank, RoutedRequest, PROGRAMS}, testing, Catalog};
+        use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+        use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_prefill::Request};
+        use std::collections::BTreeSet;
+
+        // GLM-5.4's experts, and the same sizes with a clamp of 10: two activations, nothing else differs.
+        let (plain, clamped) = (ExpertGeometry::GLM5, ExpertGeometry::HY4);
+        cuteafd_core::set_expert_geometry(plain).map_err(|_| anyhow::anyhow!("geometry set"))?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_memory(&library, 0, 96 << 30)?;
+        let device = Device { library: &library, id: 0 };
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        // Half of each layer, as the first of two cards holds it: the fixture keeps the weights in host memory.
+        testing::write_live(dir.path(), &[], live::three_bits);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Catalog::open(&view)?;
+        let routed = catalog.routed_programs(&view)?;
+        let Fitq2RoutedPrograms::Slots(slots) = routed else { anyhow::bail!("GLM-5.4 has slot programs") };
+        let rows = 256;
+        let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &testing::write_programs(dir.path(), routed, &[2], &[]),
+            cards: 2, sparks: 0, rows, decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
+        let order = bank.tile_order;
+        let capacities = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(plain), rows)?;
+        let install = |name: &str, geometry: ExpertGeometry| -> Result<(PathBuf, Vec<cuteafd_ffi::NativeLibrary>)> {
+            let package = dir.path().join("packages").join(name);
+            write_slot_programs(&package, geometry, 2, slots.class, order, PROGRAMS, false, rows)?;
+            let directories: Vec<_> = capacities.iter().map(|&capacity| package.join(PROGRAMS.export(capacity))).collect();
+            let modules = install_cpu_slot_modules(&directories, geometry, 2, slots.class, 4)?;
+            Ok((package, modules))
+        };
+        let (plain_dir, plain_modules) = install("plain", plain)?;
+        let (clamped_dir, clamped_modules) = install("clamped", clamped)?;
+        let entry = |geometry, package: &Path, layers: &[usize]| ExpertPackage { geometry, package: package.to_owned(), layers: layers.to_vec() };
+        // The deployment's packages: the clamp starts at layer 54.
+        let entries = [entry(plain, &plain_dir, &(3..54).collect::<Vec<_>>()), entry(clamped, &clamped_dir, &(54..78).collect::<Vec<_>>())];
+        let ids = [25usize, 26, 54];
+        let layers = bank.card_layers(&view, 0, &ids)?;
+        let check = |entries: &[ExpertPackage], layers: &[(usize, RoutedLayerStaging)]|
+            RtxRoutedPreflight::check_packages(&view, entries, [0, 2], 0, rows, PROGRAMS, order, layers, usize::MAX);
+        let single = |geometry, package: &Path| fitq2_rtx_workspace_requests(geometry, package, 2, rows, PROGRAMS, order);
+
+        // One entry is the check and the sizes of one package, as before there were entries.
+        let all = [entry(plain, &plain_dir, &ids)];
+        let before = RtxRoutedPreflight::check(&view, plain, [0, 2], 0, plain_dir.clone(), rows, PROGRAMS, order, &layers, usize::MAX)?;
+        assert_eq!(check(&all, &layers)?, before);
+        assert_eq!(before.workspace.requests, single(plain, &plain_dir)?);
+        assert_eq!(fitq2_rtx_packages_workspace_requests(&all, 2, rows, PROGRAMS, order)?, before.workspace.requests);
+        // A rank with layers of one package binds that package only, whatever the deployment has.
+        assert_eq!(check(&entries, &layers[..2])?.workspace, before.workspace);
+
+        // Both: the scratch once at its widest, the private storage of each package, one output.
+        let manifests = |package: &Path| -> Result<Vec<serde_json::Value>> {
+            capacities.iter().map(|&capacity| Ok(serde_json::from_slice(&std::fs::read(
+                package.join(PROGRAMS.export(capacity)).join("v41_exl3.json"))?)?)).collect()
+        };
+        let layout = |packages: &[&[serde_json::Value]]| cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_packages_with_align(
+            packages, true, crate::shared::experts::exl3::execution::Exl3Epilogue::Sum, Exl3WorkspaceAlign::Standard);
+        let (first, second) = (manifests(&plain_dir)?, manifests(&clamped_dir)?);
+        let private = layout(&[&second])?.private_bytes()? as usize;
+        assert!(private > 0);
+        let checked = check(&entries, &layers)?;
+        let [scratch, output] = checked.workspace.requests;
+        assert_eq!([scratch, output], [before.workspace.requests[0] + private, before.workspace.requests[1]]);
+        assert_eq!(scratch as u64, layout(&[&first, &second])?.bytes()?);
+        assert_eq!((checked.arena_bytes, &checked.layer_ids, &checked.packages[..]), (check(&all, &layers)?.arena_bytes, &ids.to_vec(), &entries[..]));
+
+        // Refused by name, before anything is allocated.
+        let allocations = || -> Result<usize> { Ok(fixture.events()?.matches('D').count()) };
+        let allocated = allocations()?;
+        let plans = || layers.iter().map(|(layer, plan)| (V41Exl3Layer::Backbone(*layer), plan.clone())).collect::<Vec<_>>();
+        let mount = |entries: &[ExpertPackage], workspace: RtxWorkspace| Exl3Tp2Weights::load_fitq2_packages(device, &view, entries,
+            RtxShard::Tp2 { rank: 0 }, plans(), workspace, checked.required_budget_bytes);
+        let refused = |entries: &[ExpertPackage], want: &str| -> Result<()> {
+            for error in [check(entries, &layers).err(), mount(entries, checked.workspace).err()] {
+                let error = format!("{:#}", error.context("accepted")?);
+                ensure!(error.contains(want), "{error}");
+            }
+            Ok(())
+        };
+        refused(&[entries[0].clone()], "no expert package covers layer 54")?;
+        refused(&[entries[0].clone(), entry(clamped, &clamped_dir, &[26, 54])], "both cover layer 26")?;
+        let wider = ExpertGeometry { intermediate: 4096, ..clamped };
+        refused(&[entries[0].clone(), entry(wider, &clamped_dir, &[54])], "in more than its activation")?;
+        let ungated = ExpertGeometry { activation: cuteafd_core::ExpertActivation::Relu2, ..clamped };
+        refused(&[entries[0].clone(), entry(ungated, &clamped_dir, &[54])], "cannot share a rank")?;
+        refused(&[], "no expert package was given")?;
+        // A package whose programs have another activation than its entry says.
+        refused(&[entries[0].clone(), entry(clamped, &plain_dir, &[54])], "disagrees with")?;
+        // The process's geometry is none of the entries'. Only a mount knows the process.
+        let other = [entry(clamped, &clamped_dir, &ids)];
+        let error = format!("{:#}", mount(&other, check(&other, &layers)?.workspace).err().context("accepted")?);
+        assert!(error.contains("which is none of its expert packages"), "{error}");
+        // The workspace of one package is not that of two.
+        let error = format!("{:#}", mount(&entries, before.workspace).err().context("accepted")?);
+        assert!(error.contains("workspace changed after admission"), "{error}");
+        assert_eq!(allocations()?, allocated);
+
+        // One load: one arena with all three layers.
+        let weights = mount(&entries, checked.workspace)?;
+        assert_eq!(allocations()? - allocated, 1);
+        assert_eq!((weights.layers(), weights.expert_packages()), (&ids[..], 2));
+        assert_eq!(RtxExpertLayer::workspace_bytes(&weights.execution()?), scratch + output);
+        let mut lane = weights.execution()?;
+        assert_eq!(lane.prime_layers(), [25, 54]);
+        let output = lane.output() as usize;
+        let stream = Stream::new(device)?;
+        let plane = |bytes: usize| Allocation::new(device, rows * bytes, TEST);
+        let hidden = plain.hidden as usize;
+        let (wire, route_ids, route_weights) = (plane(hidden * 33 / 32)?, plane(32)?, plane(32)?);
+        for modules in [&plain_modules, &clamped_modules] { for module in modules { Fixture::take_exl3_launches(module)?; } }
+        // What each package's modules launched for one call, by capacity, and every pointer they were given.
+        let mut call = |phase, layer: usize, rows: usize| -> Result<[(Vec<u32>, BTreeSet<usize>); 2]> {
+            let routes = Routes { ids: route_ids.buffer.ptr, weights: route_weights.buffer.ptr };
+            // SAFETY: the planes hold `rows` rows and stay until the stream drains; no peer waits exist.
+            device.run(|| unsafe { lane.enqueue_phase(phase, layer, rows, ExpertInput::Fp8K32(wire.buffer.ptr), routes, stream.raw, &mut || ()) })?;
+            stream.drain()?;
+            let mut took = [(Vec::new(), BTreeSet::new()), (Vec::new(), BTreeSet::new())];
+            for (package, modules) in [&plain_modules, &clamped_modules].into_iter().enumerate() {
+                for (&capacity, module) in capacities.iter().zip(modules) {
+                    let launches = Fixture::take_exl3_launches(module)?;
+                    if launches.iter().any(|launch| launch.kind == 'c') { took[package].0.push(capacity); }
+                    took[package].1.extend(launches.into_iter().flat_map(|launch| launch.ptrs));
+                }
+            }
+            Ok(took)
+        };
+        let capacity = |rows: usize| *capacities.iter().find(|&&capacity| capacity as usize >= rows).unwrap();
+        for (phase, rows) in [(UsagePhase::Decode, 1), (UsagePhase::Decode, 64), (UsagePhase::Prefill, 65), (UsagePhase::Prefill, 256)] {
+            let [low, next, high] = [call(phase, 25, rows)?, call(phase, 26, rows)?, call(phase, 54, rows)?];
+            let label = format!("{rows} rows in {phase:?}");
+            // Layers 25 and 26 run the plain package's program of this row count, layer 54 the clamped one's.
+            for plain in [&low, &next] {
+                assert_eq!((&plain[0].0, &plain[1].0, plain[1].1.len()), (&vec![capacity(rows)], &Vec::new(), 0), "{label}");
+            }
+            assert_eq!((&high[0].0, high[0].1.len(), &high[1].0), (&Vec::new(), 0, &vec![capacity(rows)]), "{label}");
+            // Each on its own weights: what only layer 25 was given is its weights, and no other layer gets them.
+            let own: BTreeSet<_> = low[0].1.difference(&next[0].1).copied().collect();
+            assert!(!own.is_empty(), "{label}");
+            assert!(own.is_disjoint(&high[1].1), "{label}: layer 54 ran on the weights of layer 25");
+            // The scratch and the output are the same memory for both packages.
+            assert!(low[0].1.intersection(&high[1].1).count() >= 4, "{label}");
+            assert!(high[1].1.contains(&output) && low[0].1.contains(&output), "{label}");
+        }
+        assert!(call(UsagePhase::Decode, 53, 1).is_err(), "a layer the rank does not hold");
+        // Startup begins with the lane's first layer, whichever package the deployment lists first.
+        let turned = [entries[1].clone(), entries[0].clone()];
+        let turned = mount(&turned, check(&turned, &layers)?.workspace)?;
+        assert_eq!(turned.execution()?.prime_layers(), [25, 54]);
+        println!("{RAN}");
         Ok(())
     }
 

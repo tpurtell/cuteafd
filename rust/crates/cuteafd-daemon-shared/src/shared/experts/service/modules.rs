@@ -16,7 +16,8 @@ use cuteafd_loader_ling3::{
 /// [`super::backend::load_fitq2`] for weight mounting (avoiding a second manifest
 /// indexing and staging pass).
 pub(super) struct Fitq2PreparedRank {
-    pub directory: std::path::PathBuf,
+    /// The deployment's full ordered list of expert packages (`ExpertPackage::check_process` validated).
+    pub packages: Vec<cuteafd_core::ExpertPackage>,
     pub exports: crate::shared::experts::exl3::execution::Exl3Exports,
     pub staged_layers: Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
     pub rank_plan: crate::shared::memory::push_exl3::Fitq2RankPlan,
@@ -26,9 +27,10 @@ pub(super) enum WarmModules<'a> {
     Native { _kernels: Vec<cuteafd_ffi::V41ExpertKernel<'a>> },
     Exl3(Exl3Programs<'a>),
     Fitq2 {
-        modules: Option<Vec<Exl3Modules<'a>>>,
-        /// The package this rank was admitted with: every execution slot builds from it.
-        directory: std::path::PathBuf,
+        /// Warmed capacity modules per active package (in `packages` order) for the first execution slot.
+        modules: Option<Vec<Vec<Exl3Modules<'a>>>>,
+        /// The deployment's full list of expert packages this rank was admitted with.
+        packages: Vec<cuteafd_core::ExpertPackage>,
         prepared: Option<Fitq2PreparedRank>,
     },
     ErgoExl3(&'a cuteafd_ffi::programs::Programs<'a>),
@@ -273,7 +275,9 @@ impl<'a> WarmModules<'a> {
         programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>,
     ) -> Result<Self> {
         use crate::shared::experts::exl3::execution::{Exl3Execution, Exl3RowPolicy};
+        use cuteafd_core::ExpertPackage;
         use cuteafd_loader_io::Exl3Codebook;
+        use cuteafd_loader_placement::V41Exl3Layer;
 
         if cuteafd_core::spark_reply::requested().can_compress() {
             ensure!(
@@ -284,29 +288,45 @@ impl<'a> WarmModules<'a> {
                 programs.context("compressed FITQ 2.0 Spark reply admission requires PROGRAMS.json")?;
             crate::shared::experts::reply::validate_exports(programs, "exl3")?;
         }
-        let directory = source.package_directory(config)?;
+        let packages = source.packages(config)?;
+        ExpertPackage::check_process(&packages, cuteafd_core::expert_geometry())?;
+        let selected_layers = config.resident_layers(source.geometry.layers as usize)?;
+        ExpertPackage::check_cover(&packages, &selected_layers)?;
         let exports = config.exl3_exports(Exl3Codebook::FitqF32)?;
-        let tile_order = source.validate_package_and_tile_order(config, &directory)?;
-        Exl3Worker::validate_exports(&directory, config.capacity, config.rank, exports)?;
+        let tile_order = source.validate_packages_and_tile_order(config, &packages, &selected_layers)?;
+        let active: Vec<&ExpertPackage> = packages
+            .iter()
+            .filter(|entry| selected_layers.iter().any(|l| entry.layers.contains(l)))
+            .collect();
+        for entry in &active {
+            Exl3Worker::validate_exports(&entry.package, config.capacity, config.rank, exports)?;
+        }
         let (staged_layers, rank_plan) = source.plan_rank_staging(config, tile_order)?;
         {
-            let residency_refs: Vec<&_> = rank_plan.residencies.iter().collect();
-            let row_policy = Exl3RowPolicy::for_geometry(source.geometry);
+            let row_policy = Exl3RowPolicy::for_geometry(packages[0].geometry);
             let caps = exports.programs().capacities(row_policy, config.capacity as usize)?;
             let input_format = Exl3Worker::input_format(config.model_admission.as_ref())?;
-            let mut modules = Vec::with_capacity(caps.len());
-            for cap in caps {
-                let cap_dir = exports.directory(&directory, cap);
-                Exl3Execution::validate_planned_residencies(&cap_dir, &residency_refs, source.geometry)?;
-                // SAFETY: every SM121 Option-C manifest and residency was validated above; no arenas allocated.
-                modules.push(unsafe { Exl3Modules::load(library, &cap_dir, input_format)? });
+            let mut modules_by_package = Vec::with_capacity(active.len());
+            for entry in &active {
+                let entry_residencies: Vec<&_> = rank_plan
+                    .residencies
+                    .iter()
+                    .filter(|r| matches!(r.layer, V41Exl3Layer::Backbone(layer) if entry.layers.contains(&layer)))
+                    .collect();
+                let mut pkg_modules = Vec::with_capacity(caps.len());
+                for &cap in &caps {
+                    let cap_dir = exports.directory(&entry.package, cap);
+                    Exl3Execution::validate_planned_residencies(&cap_dir, &entry_residencies, entry.geometry)?;
+                    // SAFETY: every SM121 Option-C manifest and residency was validated above; no arenas allocated.
+                    pkg_modules.push(unsafe { Exl3Modules::load(library, &cap_dir, input_format)? });
+                }
+                modules_by_package.push(pkg_modules);
             }
-            drop(residency_refs);
             Ok(Self::Fitq2 {
-                modules: Some(modules),
-                directory: directory.clone(),
+                modules: Some(modules_by_package),
+                packages: packages.clone(),
                 prepared: Some(Fitq2PreparedRank {
-                    directory,
+                    packages,
                     exports,
                     staged_layers,
                     rank_plan,
@@ -522,20 +542,32 @@ impl<'a> WarmModules<'a> {
     /// slots share kernel state.
     pub(super) fn take_exl3(&mut self) -> Result<Option<Vec<Exl3Modules<'a>>>> {
         match self {
-            Self::Exl3(Exl3Programs::Ladder(modules)) | Self::Fitq2 { modules, .. } => Ok(modules.take()),
+            Self::Exl3(Exl3Programs::Ladder(modules)) => Ok(modules.take()),
             _ => anyhow::bail!("EXL3 module owner/backend mismatch"),
         }
     }
 
-    /// The package an execution slot builds its EXL3 execution from: for FITQ 2.0 the one this rank
-    /// was admitted with (a slot layer's own codes do not name its package), else the one the
-    /// layer's plan names.
+    /// The deployment's FITQ 2.0 expert packages admitted on this rank, if this is a FITQ 2.0 worker.
+    pub(super) fn fitq2_packages(&self) -> Option<&[cuteafd_core::ExpertPackage]> {
+        match self {
+            Self::Fitq2 { packages, .. } => Some(packages.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// The warmed FITQ 2.0 modules per active package for the first execution slot; later slots
+    /// receive `None` and load their own module sets from the same packages.
+    pub(super) fn take_fitq2_modules(&mut self) -> Result<Option<Vec<Vec<Exl3Modules<'a>>>>> {
+        match self {
+            Self::Fitq2 { modules, .. } => Ok(modules.take()),
+            _ => anyhow::bail!("FITQ 2.0 module owner/backend mismatch"),
+        }
+    }
+
+    /// The package an execution slot builds its EXL3 execution from.
     pub(super) fn exl3_directory(&self, config: &NativeExpertServiceConfig,
         plan: &cuteafd_loader_placement::V41Exl3Residency) -> std::path::PathBuf {
-        match self {
-            Self::Fitq2 { directory, .. } => directory.clone(),
-            _ => config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout()),
-        }
+        config.exl3_directory_for(&plan.tiers, plan.codebook, &plan.aot_layout())
     }
 
     /// The single-pass FITQ 2.0 staged layers & rank plan built during module warmup.
@@ -584,11 +616,11 @@ mod tests {
     fn fitq2_rank_plan_is_built_once_in_warmup_and_reused_by_mount() {
         let mut modules = super::WarmModules::Fitq2 {
             modules: Some(Vec::new()),
-            directory: Default::default(),
+            packages: Vec::new(),
             prepared: None,
         };
-        assert!(modules.take_exl3().unwrap().is_some());
-        assert!(modules.take_exl3().unwrap().is_none());
+        assert!(modules.take_fitq2_modules().unwrap().is_some());
+        assert!(modules.take_fitq2_modules().unwrap().is_none());
         assert!(modules.take_fitq2_plan().is_err());
 
         let backend = include_str!("backend.rs");

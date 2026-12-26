@@ -21,7 +21,7 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_engine::media::MediaChunk;
 use cuteafd_ffi::{expert_usage::{ExpertUsage, UsagePhase, UsageStorage}, programs::Programs, CuteafdDeviceBuffer as Buffer, NativeLibrary};
-use cuteafd_loader_ling33::families::ling33::{dense::DenseCard, routed::ActivationClass, Ling33Config};
+use cuteafd_loader_ling33::families::ling33::{dense::DenseCard, Ling33Config};
 use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request, ExpertProtocolV2RowDescriptor,
     ExpertV2Dtype, ExpertV2SourceKind};
 use std::{collections::BTreeSet, ffi::c_void, rc::Rc, sync::Arc};
@@ -64,7 +64,8 @@ pub trait Taps {
     fn tap(&self, boundary: usize, hidden: Buffer, normed: Option<Buffer>, rows: Rows) -> Result<()>;
 }
 
-/// The experts of one kind of activation on one GPU, or a half of each on two.
+/// The experts on one GPU, or a half of each on two. The layers of both activations are in them; the experts pick the
+/// programs by layer.
 enum Cards<'a> {
     One { experts: Exl3Lane<'a>, combine: FusedCombine<'a> },
     Two(Pair<'a>),
@@ -79,11 +80,8 @@ pub fn pair<'a>(library: &'a NativeLibrary, gpus: [RankDevice; 2], halves: [Box<
     Pair::new(library, gpus, halves, cfg.hidden, cfg.topk, rows, decode_rows, lanes, ExchangeDtype::Bf16)
 }
 
-/// The experts a card holds, by the activation of their layers: the two kinds are two packages.
-pub type CardExperts<'a> = Vec<(ActivationClass, Exl3Tp2<'a>)>;
-
 pub struct Host<'a> {
-    experts: Vec<(ActivationClass, Cards<'a>)>,
+    experts: Option<Cards<'a>>,
     /// Layers whose experts are on the cards.
     pub onboard: BTreeSet<usize>,
     pub spark: Option<SparkLink<'a>>,
@@ -96,29 +94,28 @@ pub struct Host<'a> {
 }
 
 impl<'a> Host<'a> {
-    /// `experts`: by GPU what [`super::experts::mount_cards`] gives, the same kinds on each; empty if the Sparks hold every layer.
-    pub fn new(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize, experts: Vec<CardExperts<'a>>,
+    /// `experts`: by GPU what [`super::experts::mount_cards`] gives; none if the Sparks hold every layer.
+    pub fn new(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize, experts: Vec<Option<Exl3Tp2<'a>>>,
         spark: Option<SparkLink<'a>>) -> Result<Self> {
         let lead = engine.lead();
         let stream: &Rc<Stream<'a>> = &lead.stream;
+        let experts = experts.into_iter().flatten().collect::<Vec<_>>();
         ensure!(experts.is_empty() || experts.len() == engine.gpus.len(), "Ling-3.3's experts are on {} of {} GPUs", experts.len(), engine.gpus.len());
-        let onboard = experts.iter().flatten().flat_map(|(_, experts)| experts.layers().iter().copied()).collect::<BTreeSet<_>>();
+        let onboard = experts.iter().flat_map(|experts| experts.layers().iter().copied()).collect::<BTreeSet<_>>();
         let missing = engine.list.layers.iter().find(|layer| layer.routed && !onboard.contains(&layer.layer));
         if let Some(layer) = missing.filter(|_| spark.is_none()) { bail!("nobody has the experts of Ling-3.3's layer {}", layer.layer); }
         let mut gpus = experts.into_iter();
         let cards = match (gpus.next(), gpus.next()) {
-            (None, _) => Vec::new(),
-            (Some(whole), None) => whole.into_iter().map(|(class, experts)| Ok((class, Cards::One { experts: Exl3Lane::new(experts, stream),
-                combine: stream.device.run(|| FusedCombine::new(stream.device.library, ExchangeDtype::Bf16))? }))).collect::<Result<_>>()?,
+            (None, _) => None,
+            (Some(whole), None) => Some(Cards::One { experts: Exl3Lane::new(whole, stream),
+                combine: stream.device.run(|| FusedCombine::new(stream.device.library, ExchangeDtype::Bf16))? }),
             (Some(first), Some(second)) => {
                 let rows = engine.prefill_rows.max(engine.layout.decode_rows);
-                ensure!(first.iter().map(|(class, _)| class).eq(second.iter().map(|(class, _)| class)), "Ling-3.3's GPUs hold different experts");
-                first.into_iter().zip(second).map(|((class, first), (_, second))| {
-                    let pair = stream.device.run(|| pair(stream.device.library, [lead.rank_device(), engine.gpus[1].rank_device()],
-                        [Box::new(first), Box::new(second)], &engine.cfg, rows, engine.layout.decode_rows, engine.waves()))?;
-                    prime(engine, &pair)?;
-                    Ok((class, Cards::Two(pair)))
-                }).collect::<Result<_>>()?
+                let pair = stream.device.run(|| pair(stream.device.library, [lead.rank_device(), engine.gpus[1].rank_device()],
+                    [Box::new(first), Box::new(second)], &engine.cfg, rows, engine.layout.decode_rows, engine.waves()))?;
+                // Once for the programs of each activation the halves hold.
+                prime(engine, &pair)?;
+                Some(Cards::Two(pair))
             }
         };
         let head = Self::head(programs, engine, card, logit_rows)?;
@@ -138,8 +135,7 @@ impl<'a> Host<'a> {
     #[cfg(test)]
     pub(super) fn on_fixture(programs: &'a Programs<'a>, engine: &Engine<'a>, card: &DenseCard, logit_rows: usize) -> Result<Self> {
         let onboard = engine.list.layers.iter().filter(|layer| layer.routed).map(|layer| layer.layer).collect();
-        let experts = ActivationClass::ALL.map(|class| (class, Cards::Nothing)).into();
-        Ok(Self { experts, onboard, spark: None, head: Self::head(programs, engine, card, logit_rows)?, taps: None, usage: None, requests: 0 })
+        Ok(Self { experts: Some(Cards::Nothing), onboard, spark: None, head: Self::head(programs, engine, card, logit_rows)?, taps: None, usage: None, requests: 0 })
     }
 
     /// Everything allocated for the LM head and the counters of the routes. The experts on the cards report through
@@ -153,28 +149,24 @@ impl<'a> Host<'a> {
         })).collect()
     }
 
-    /// What the experts on the cards have allocated, into `inventory`, each kind under its own name.
+    /// What the experts on the cards have allocated, into `inventory`.
     pub fn card_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
-        self.experts.iter().try_for_each(|(class, cards)| match cards {
-            Cards::One { experts, .. } => experts.allocation_receipts(inventory, &format!("{}.rank.0", class.package_family())),
-            Cards::Two(pair) => pair.allocation_receipts(inventory, &format!("{}.pair", class.package_family())),
+        match &self.experts {
+            None => Ok(()),
+            Some(Cards::One { experts, .. }) => experts.allocation_receipts(inventory, "rank.0"),
+            Some(Cards::Two(pair)) => pair.allocation_receipts(inventory, "pair"),
             #[cfg(test)]
-            Cards::Nothing => Ok(()),
-        })
+            Some(Cards::Nothing) => Ok(()),
+        }
     }
 
     /// The experts of two GPUs, for their exchange and their route checks.
     pub fn pairs(&self) -> impl Iterator<Item = &Pair<'a>> {
-        self.experts.iter().filter_map(|(_, cards)| if let Cards::Two(pair) = cards { Some(pair) } else { None })
+        self.experts.iter().filter_map(|cards| if let Cards::Two(pair) = cards { Some(pair) } else { None })
     }
 
     pub fn on_card(&self, layer: usize) -> bool { self.onboard.contains(&layer) }
 
-    fn cards(&mut self, cfg: &Ling33Config, layer: usize) -> Result<&mut Cards<'a>> {
-        let class = ActivationClass::for_layer(cfg, layer).with_context(|| format!("Ling-3.3's layer {layer} has no routed experts"))?;
-        self.experts.iter_mut().find(|(held, _)| *held == class).map(|(_, cards)| cards)
-            .with_context(|| format!("Ling-3.3 has no experts of layer {layer} on the cards"))
-    }
 
     /// Logits of `rows` rows after the final norm, on the engine's stream.
     pub fn project(&self, engine: &Engine<'a>, input: Buffer, logits: Buffer, rows: usize, stream: *mut c_void) -> Result<()> {
@@ -293,7 +285,7 @@ impl StepHost for Call<'_, '_> {
             // SAFETY: the rows and routes were written on this stream, and nothing else uses the experts' output. The
             // sum is rounded to BF16 once, as the Sparks' replies are. On an error the backend stops both GPUs.
             return unsafe {
-                match self.host.cards(&self.engine.cfg, call.layer)? {
+                match self.host.experts.as_mut().context("Ling-3.3 has no experts on the cards")? {
                     Cards::One { experts, combine } => {
                         experts.enqueue_phase(phase, call.layer, rows, input, routes, stream, &mut || ())?;
                         combine.partial(experts.output().cast(), call.shared.ptr.cast(), call.out.ptr, rows, hidden, stream)
