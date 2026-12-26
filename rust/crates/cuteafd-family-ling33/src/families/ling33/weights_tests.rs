@@ -193,7 +193,7 @@ pub(crate) fn plan(package: &Package, gpu: usize, gpus: usize) -> Planned {
     Planned { arena: WeightArenaLayout::new(format!("ling33/dense/{gpu}"), regions).unwrap(), staging, gpu, gpus }
 }
 
-fn mounted(card: &Card) -> Result<HostArenaSink> {
+pub(crate) fn mounted(card: &Card) -> Result<HostArenaSink> {
     let mut sink = HostArenaSink::new(card.arena.clone());
     stage(card, mount_host_bytes(card)?, &mut sink)?;
     sink.verify_complete()?;
