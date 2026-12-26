@@ -2,8 +2,8 @@
 
 `zai-org/GLM-5.4` (`model_type` `glm_loop`, family `glm54`, `cuteafd serve-glm54`), from FITQ 2.0 packages only.
 
-**Status, 2026-12-26: both packages run with real weights.** The 3-bit package ran on one RTX PRO 6000 and two Sparks with
-text and images, the 4-bit one on one RTX PRO 6000 and four Sparks with text only. Neither has run on two RTX cards yet.
+**Status, 2026-12-26: both packages run with real weights.** The 3-bit package ran on one RTX PRO 6000 and two Sparks, the
+4-bit one on one RTX PRO 6000 and four Sparks, both with text and images. Neither has run on two RTX cards yet.
 In a quick check against the reference (3,745 generated tokens, INT8 in prefill and decode), the full quality test is
 still to come:
 
@@ -37,7 +37,7 @@ if the group cannot form or commit, without retrying through the mount. Measured
 | --- | --- | --- | --- |
 | 3 bits, 2 Sparks | push | 115 to 135 s | 120.9 GB in 61 to 85 s |
 | 3 bits, 2 Sparks | mount | 131 s | 120.9 GB in 78 and 84 s |
-| 4 bits, 4 Sparks | push | 213 s | 91.9 GB in 137 s |
+| 4 bits, 4 Sparks | push | 198 and 213 s; 317 s while builds overloaded the NVMe host | 91.9 GB in 137 s (the start of 213 s) |
 
 Loading the real packages onto two RTX cards has not been measured.
 
@@ -310,5 +310,5 @@ As of 2026-12-26:
 | The server on two RTX PRO 6000 and four Sparks, 4-bit package with known tokens (weights in three layers), prompts past 2,048 tokens | selects the reference's tokens up to rounding, in both passes, in prefill and decode and from the prefix cache ([numbers](#which-tokens-the-index-selects)) |
 | The server on one RTX PRO 6000 and two Sparks, 3-bit package with the real weights | by push and through the mount with the same bits for seven fixed requests; the same output with and without the drafter in 10 of 10 cases; two questions about an image; [speed](#speed) with a build of GLM-5.4 alone |
 | The server on one RTX PRO 6000 and four Sparks, 3-bit package with the real weights | by push; only its [speed](#speed) was measured, with a build of GLM-5.4 alone |
-| The server on one RTX PRO 6000 and four Sparks, 4-bit package with the real weights | by push; with images off six of six answers right and the quick quality check; with images on its [speed](#speed) with a build of GLM-5.4 alone. Long prompts and questions about an image: not yet |
+| The server on one RTX PRO 6000 and four Sparks, 4-bit package with the real weights | by push; with images off six of six answers right and the quick quality check; with images on its [speed](#speed) with a build of GLM-5.4 alone, a prompt of 7,017 tokens with a second question from the prefix cache, and two questions about an image, all four right |
 | The server on two RTX PRO 6000 with the real weights | not yet. The plan charges 12 MiB per card for what the driver takes while loading; with real weights that is measured on one card only (10 to 12 MiB) |
