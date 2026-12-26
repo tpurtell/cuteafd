@@ -2295,7 +2295,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     host = source.host, "prefix cache hit");
             }
             // A cold probe keeps the same chunk plan (identical numerics); it only skips the captures.
-            let plan = prefix.plan(&starts, &tokens, resume, geometry.prefill_rows,
+            let plan = prefix.plan(&starts, &tokens, resume, |_| geometry.prefill_rows,
                 cache.enabled().then(|| family.capture_reach()), keys.spans());
             // A whole-prompt hit brings its first token's logits: nothing to prefill.
             let logits = admitted.after.and_then(|after| after.logits).map(|logits| logits.to_vec());
@@ -4038,7 +4038,7 @@ mod probed_decode_tests {
         let mut sibling = tokens.clone();
         sibling[point] += 1;
         let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
-        let plan = cuteafd_engine::prefix::plan_shared_points(0, tokens.len(), 512, &[], Some(point),
+        let plan = cuteafd_engine::prefix::plan_shared_points(0, tokens.len(), |_| 512, &[], Some(point),
             0, 64, Default::default(), &[]);
         queue.push(Prefill { job: active.job, constraint: None, tokens, keys, done: 0, resume: 0,
             plan, chunks: 0, failure: PrefillFailure::Local, placement: active.placement,

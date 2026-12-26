@@ -1223,7 +1223,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, args: &super::EngineArgs, 
                     host = source.host, "prefix cache hit");
             }
             // A cold probe keeps the same chunk plan (identical numerics); it only skips the captures.
-            let plan = prefix.plan(&starts, &tokens, resume, engine.prefill_capacity(),
+            let plan = prefix.plan(&starts, &tokens, resume, |_| engine.prefill_capacity(),
                 cache.enabled().then(|| family.capture_reach()), keys.spans());
             // A whole-prompt hit brings its first token's logits: nothing to prefill.
             let logits = admitted.after.and_then(|after| after.logits).map(|logits| logits.to_vec());

@@ -227,10 +227,11 @@ impl PrefixArgs {
     /// way. `reach` is the family's `capture_reach`, or `None` with the prefix cache off: then
     /// only the cut at the shared start stays. The other points and their cuts (dense Qwen's in
     /// front of the answer) need the cache, so results can differ.
-    pub fn plan(&self, starts: &MessageStarts, tokens: &[u32], resume: usize, rows: usize, reach: Option<usize>,
-        media: &[cuteafd_core::MediaSpan]) -> PointPlan {
+    /// `rows` gives the most rows per chunk for a stretch of that many rows.
+    pub fn plan(&self, starts: &MessageStarts, tokens: &[u32], resume: usize, rows: impl Fn(usize) -> usize,
+        reach: Option<usize>, media: &[cuteafd_core::MediaSpan]) -> PointPlan {
         let shared = self.shared_start(tokens, &starts.user);
-        let plan = |boundaries: &[usize], reach, policy| plan_shared_points(resume, tokens.len(), rows, boundaries,
+        let plan = |boundaries: &[usize], reach, policy| plan_shared_points(resume, tokens.len(), &rows, boundaries,
             shared, reach, self.prefix_cache_min_tokens, policy, media);
         match reach {
             Some(reach) => plan(&boundaries(tokens, &starts.any), reach, self.points()),
@@ -481,7 +482,7 @@ mod tests {
         for (at, message) in [(0, [7, 5]), (3000, [7, 3]), (8000, [7, 5]), (8990, [7, 4])] { tokens[at..at + 2].copy_from_slice(&message); }
         let starts = |user: &[u32]| MessageStarts { any: vec![7], user: user.to_vec() };
         let plan = |args: &[&str], user: &[u32], resume, reach| {
-            let plan = Cli::parse_from(["serve"].iter().chain(args)).prefix.plan(&starts(user), &tokens, resume, 4096, reach, &[]);
+            let plan = Cli::parse_from(["serve"].iter().chain(args)).prefix.plan(&starts(user), &tokens, resume, |_| 4096, reach, &[]);
             (plan.chunks, plan.points)
         };
         let two = ["--prefix-point-boundaries", "2"];

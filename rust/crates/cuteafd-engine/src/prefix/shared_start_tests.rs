@@ -23,7 +23,7 @@ fn admit_new(cache: &mut PrefixCache<Shared>, fake: &Fake, ring: usize, prompt: 
 /// Every forward checks that all rows before it are those of an uncached prefill.
 fn finish(cache: &mut PrefixCache<Shared>, fake: &Fake, mut p: Placement, prompt: &[u32], point: bool) -> Vec<u32> {
     let shared = if point { first_header(prompt, &USER) } else { None };
-    let plan = plan_shared(p.len, prompt.len(), 512, &[], shared, 0, 1, PointPolicy::default(), &[]);
+    let plan = plan_shared(p.len, prompt.len(), |_| 512, &[], shared, 0, 1, PointPolicy::default(), &[]);
     let mut logits = Vec::new();
     for (index, &end) in plan.chunks.iter().enumerate() {
         logits = fake.forward(&mut p, &prompt[..end]).unwrap();
@@ -64,7 +64,7 @@ fn a_second_conversation_restores_the_shared_start_and_adds_no_snapshot_of_it() 
             let mut next = turn.clone();
             next.extend(seq(95_000, 9));
             assert_eq!(cache.peek_media(&next, &[], false), turn.len());
-            let plan = plan_shared(turn.len(), next.len(), 512, &[], first_header(&next, &USER), 0, 1, PointPolicy::default(), &[]);
+            let plan = plan_shared(turn.len(), next.len(), |_| 512, &[], first_header(&next, &USER), 0, 1, PointPolicy::default(), &[]);
             assert!(plan.points.is_empty());
         }
     }
