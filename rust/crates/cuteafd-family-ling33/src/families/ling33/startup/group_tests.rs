@@ -50,9 +50,9 @@ fn check<const N: usize>(package: &Package, on_cards: usize, sparks: usize) -> R
     let bytes = |id: &str| receivers.charges.iter().find(|owner| owner.id == format!("ling33.push.{id}")).map_or(0, |owner| owner.bytes as usize);
     let total = |place: fn(&Allocation) -> bool| receivers.charges.iter().filter(|owner| place(owner)).map(|owner| owner.bytes as usize).sum::<usize>();
     // Everything that the receivers allocate, counted again from their own plans.
-    let mut host = N * DEFAULT_SLOTS * DEFAULT_SLOT_BYTES + receivers.dense.iter().sum::<usize>();
+    let mut host = N * ring_bytes()? + receivers.dense.iter().sum::<usize>();
     for (rank, layers) in experts.cards.iter().enumerate().filter(|(_, layers)| !layers.is_empty()) {
-        assert_eq!(bytes(&format!("{rank}.ring")), DEFAULT_SLOTS * DEFAULT_SLOT_BYTES);
+        assert_eq!(bytes(&format!("{rank}.ring")), ring_bytes()?);
         let refs = layers.iter().collect::<Vec<_>>();
         let push = RoutedPush::new(&refs, 0)?;
         host += push.tail_bytes() + push.pinned_bytes() + push.coverage_bytes(package.view.snapshot())?;
@@ -126,56 +126,98 @@ fn a_push_that_cannot_run_is_refused_by_name() -> Result<()> {
     Ok(())
 }
 
-/// A package with the official names and sizes but no data, planned as `cuteafd plan --layout` does.
+/// A package with the official names and sizes but no data, planned as `cuteafd plan --layout` does, without caches.
 struct Full { _dir: tempfile::TempDir, launch: Launch, inputs: Ling33Inputs, admitted: Admitted }
 
-fn full(expert_code: fn(usize) -> &'static str, gpus: usize, sparks: usize) -> Result<Full> {
+fn launch(view: &CheckpointView, programs: &Path, gpus: usize, sparks: usize) -> Result<Launch> {
+    Launch::open(view, Catalog::open(view)?.into(), &LaunchRequest { purpose: Purpose::Plan, programs, sms: &[188, 188][..gpus],
+        sparks, decode_rows: 64, prefill_rows: 2752, waves: 1, context: 1 << 17, sequences: 4, kv_cache: MlaKvLayout::Fp8,
+        kda_state: KdaState::F32, prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })
+}
+
+fn full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: MediaMode) -> Result<Full> {
     let dir = tempfile::tempdir()?;
     let programs = testing::write_planner_inputs(dir.path(), testing::dense_code_4bpw, expert_code);
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let replies = SparkReplyFormats::default();
-    let launch = Launch::open(&view, Catalog::open(&view)?.into(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs, sms: &[188, 188][..gpus],
-        sparks, decode_rows: 64, prefill_rows: 2752, waves: 1, context: 1 << 17, sequences: 4, kv_cache: MlaKvLayout::Fp8,
-        kda_state: KdaState::F32, prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })?;
+    let launch = launch(&view, &programs, 2, sparks)?;
     let inputs = admission::gather(&admission::FactsRequest { checkpoint: &Checkpoint::inventory_view(&view)?, launch: &launch,
-        cards: admission::Cards::Planned(vec![96 << 30; gpus]), sparks: vec![115 << 30; sparks], explicit_context: true, pool_tokens: None,
-        target_pool_tokens: None, vision: MediaMode::Off, vision_replicas: 1, media_cache_bytes: None, host: (256 << 30, 240 << 30),
-        host_cache_bytes: Some(8 << 30), prefix_entries: 16, prefix_mark_budget: 0, prefix_slots: None, replies, decode_graphs: false,
+        cards: admission::Cards::Planned(vec![96 << 30; 2]), sparks: vec![115 << 30; sparks], explicit_context: true, pool_tokens: None,
+        target_pool_tokens: None, vision, vision_replicas: 1, media_cache_bytes: Some(0), host: (256 << 30, 240 << 30),
+        host_cache_bytes: Some(0), prefix_entries: 16, prefix_mark_budget: 0, prefix_slots: None, replies, decode_graphs: false,
         expert_usage: false, resident_weight_limit: None })?;
     let admitted = admission::admit(&launch, &inputs, Onboard::Auto, replies)?;
     Ok(Full { _dir: dir, launch, inputs, admitted })
 }
 
-/// The first of these layouts has experts on cards and Sparks, the second only on cards.
-fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize) -> Result<()> {
-    let plan = full(expert_code, 2, sparks)?;
-    let charged = plan.launch.card_staging_bytes()?;
-    for gpu in 0..2 { assert!(mount_host_bytes(&Card::of(&plan.launch, gpu))? <= charged, "card {gpu}"); }
+/// The first of these layouts has experts on cards and Sparks and the vision tower on a card, the second only experts on cards.
+fn check_full(expert_code: fn(usize) -> &'static str, sparks: usize, vision: MediaMode) -> Result<()> {
+    let plan = full(expert_code, sparks, vision)?;
     let held = plan.admitted.placement.onboard_layers;
     assert!(held > 0 && (held == plan.inputs.routed.len()) == (sparks == 0), "{held} layers on the cards");
 
     let snapshot = plan.launch.view.snapshot();
     setxattr(snapshot, "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
     setxattr(snapshot.join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
-    let admit = |inputs: &Ling33Inputs| admit_transfer(route(snapshot, 2)?, &plan.launch, inputs, &plan.admitted, 0);
-    let pushed = admit(&plan.inputs)?.context("not pushed")?;
-    assert!(matches!(pushed.transfer, Transfer::Pair(_)));
-    assert!(pushed.inputs.weight_load.iter().all(|owner| owner.id.starts_with("ling33.push.")));
-    let on_sparks = pushed.inputs.weight_load.iter().filter(|owner| matches!(owner.location.device, Place::Spark(_))).count();
-    assert_eq!(on_sparks, 3 * sparks);
+    let admit = |inputs: &Ling33Inputs, tower: Option<HostStaging>| admit_transfer(route(snapshot, 2)?, &plan.launch, inputs, &plan.admitted, tower);
+    if vision == MediaMode::Off {
+        let pushed = admit(&plan.inputs, None)?.context("not pushed")?;
+        assert!(matches!(pushed.transfer, Transfer::Pair(_)));
+        assert!(pushed.inputs.weight_load.iter().all(|owner| owner.id.starts_with("ling33.push.")));
+        return Ok(());
+    }
+    let error = admit(&plan.inputs, None).err().context("admitted without the tower")?.to_string();
+    assert!(error.contains("its push receiver is not known"), "{error}");
 
-    if sparks == 0 { return Ok(()); }
-    // One byte less than the host needs while loading.
-    let mut short = plan.inputs.clone();
-    let host = short.budgets.iter_mut().find(|budget| budget.locations.contains(&Location::HOST)).unwrap();
-    host.headroom += pushed.admitted.solved.remaining(&host.id, Phase::Load).unwrap() + 1;
-    let error = format!("{:#}", admit(&short).err().context("admitted without the memory")?);
-    assert!(error.contains("push staging does not fit"), "{error}");
+    let tower = |staging_bytes| HostStaging { staging_bytes, table_bytes: 5 << 20, ..Default::default() };
+    let mut loads = Vec::new();
+    // The tower's group is smaller than the engine's, then larger.
+    for tower in [tower(1 << 20), tower(8 << 30)] {
+        let pushed = admit(&plan.inputs, Some(tower))?.context("not pushed")?;
+        assert_eq!(pushed.inputs.weight_load.iter().filter(|owner| matches!(owner.location.device, Place::Spark(_))).count(), 3 * sparks);
+        let host = pushed.inputs.weight_load.iter().filter(|owner| [Location::HOST, Location::PINNED].contains(&owner.location));
+        loads.push((host.map(|owner| owner.bytes).sum::<u64>(), ring_bytes()? as u64 + tower.staging_bytes as u64 + (5 << 20)));
+
+        // Later phases take more of the host than the engine's group does.
+        if tower.staging_bytes == 1 << 20 { continue; }
+        // Exactly the memory that the host needs while loading, and one byte less.
+        let mut inputs = plan.inputs.clone();
+        let host = inputs.budgets.iter_mut().find(|budget| budget.locations.contains(&Location::HOST)).unwrap();
+        host.headroom += pushed.admitted.solved.remaining(&host.id, Phase::Load).unwrap();
+        admit(&inputs, Some(tower))?;
+        inputs.budgets.iter_mut().find(|budget| budget.locations.contains(&Location::HOST)).unwrap().headroom += 1;
+        let error = format!("{:#}", admit(&inputs, Some(tower)).err().context("admitted without the memory")?);
+        assert!(error.contains("push staging does not fit") && error.contains("'host' during checkpoint loading"), "{error}");
+    }
+    let [(engine, small), (charged, large)] = loads[..] else { unreachable!() };
+    assert!(small < engine && engine < large && charged == large, "{loads:?}");
+    let stored = stored_tower(&plan.launch, &plan.inputs)?;
+    assert!(stored.staging_bytes > 0 && stored.table_bytes > 0);
     Ok(())
 }
 
 #[test]
-fn a_full_package_is_planned_for_a_push_with_sparks() -> Result<()> { check_full(testing::expert_code_4bpw, 4) }
+fn a_full_package_is_planned_for_a_push_with_sparks() -> Result<()> { check_full(testing::expert_code_4bpw, 4, MediaMode::Rtx(Some(0))) }
 
 #[test]
-fn a_full_package_is_planned_for_a_push_without_sparks() -> Result<()> { check_full(testing::expert_code_2bpw, 0) }
+fn a_full_package_is_planned_for_a_push_without_sparks() -> Result<()> { check_full(testing::expert_code_2bpw, 0, MediaMode::Off) }
+
+/// The plan's charge for the mount is what `Weights::load` is admitted for.
+#[test]
+fn a_mounted_plan_covers_what_loading_takes() -> Result<()> {
+    for (expert_code, layouts) in [(testing::expert_code_4bpw as fn(usize) -> &'static str, &[(1, 2), (1, 4), (2, 2), (2, 4)][..]),
+        (testing::expert_code_2bpw, &[(1, 0), (2, 0), (1, 2), (2, 2)])] {
+        let dir = tempfile::tempdir()?;
+        let programs = testing::write_planner_inputs(dir.path(), testing::dense_code_4bpw, expert_code);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        for &(gpus, sparks) in layouts {
+            let launch = launch(&view, &programs, gpus, sparks)?;
+            let charged = launch.card_staging_bytes()?;
+            for gpu in 0..gpus {
+                let needed = mount_host_bytes(&Card::of(&launch, gpu))?;
+                assert!(needed <= charged, "card {gpu} of {gpus} with {sparks} Sparks takes {needed} bytes, {charged} are charged");
+            }
+        }
+    }
+    Ok(())
+}
