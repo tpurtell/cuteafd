@@ -4,6 +4,7 @@ use crate::shared::experts::rtx::exl3::glmf_fitq2::draft::DraftBank;
 pub(crate) mod decode;
 pub mod mtp;
 mod routed;
+pub mod push;
 pub mod runtime;
 use crate::shared::{
     dense_trellis::CoreWeights,

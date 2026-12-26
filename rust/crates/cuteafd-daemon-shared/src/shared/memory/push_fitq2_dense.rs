@@ -394,6 +394,12 @@ impl Recipe {
         for (rect, at) in &self.exact {
             dense::append(rect, b, rank, offset(*at)?)?;
         }
+        for local in &self.local {
+            if let Some((rect, at)) = local.host.as_deref() {
+                let offset = host.checked_add(*at as u64).context("FITQ host transform offset overflow")?;
+                dense::append(rect, b, rank, offset)?;
+            }
+        }
         let mut source = b.fitq2_sources(&self.snapshot)?;
         for e in &self.matrices {
             let data = source(&e.data)?;
@@ -811,7 +817,7 @@ fn rank_recipe(
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DenseHostDemand {
-    /// Packed signs and row scales, already included in staging.table_bytes.
+    /// Packed signs, row scales and transform inputs, already included in staging.table_bytes.
     pub tail: usize,
     pub staging: HostStaging,
 }
