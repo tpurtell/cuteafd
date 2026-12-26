@@ -175,8 +175,8 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         contexts: (0..gpus).filter_map(|gpu| launch.context_layout(gpu).transpose()).collect::<Result<_>>()?,
         mark_slots: mark_slots.try_into()?,
         // The experts, the tower and the drafter have loaders of their own.
-        mount: MountLoad::from_headers(request.checkpoint.tensors.iter().map(|tensor| &tensor.meta).filter(|header|
-            !header.name.contains(".mlp.experts.") && !header.name.starts_with(VISION) && !header.name.starts_with(&built_in)), gpus)?,
+        mount: MountLoad { fitq2_lanes: launch.card_staging_bytes()?, ..MountLoad::from_headers(request.checkpoint.tensors.iter().map(|tensor| &tensor.meta).filter(|header|
+            !header.name.contains(".mlp.experts.") && !header.name.starts_with(VISION) && !header.name.starts_with(&built_in)), gpus)? },
         draft,
         vision,
         expert_usage: request.expert_usage.then(|| cuteafd_core::expert_usage::Geometry { layers: cfg.layers, experts: cfg.experts,

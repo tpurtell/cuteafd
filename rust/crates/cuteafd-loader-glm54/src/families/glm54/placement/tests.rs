@@ -383,7 +383,12 @@ fn receipts(solved: &ResolvedPlan, mut reported: BTreeMap<String, u64>) -> Vec<R
 #[test]
 fn the_plan_reconciles_with_what_the_engine_reports() {
     for (gpus, sparks) in [(1, 4), (2, 2)] {
-        let (inputs, Admitted { placement, solved }) = admitted(Case { gpus, sparks, plain_draft: true, ..CASE });
+        let case = Case { gpus, sparks, plain_draft: true, ..CASE };
+        let (inputs, Admitted { placement, solved }) = admitted(case);
+        // The staging lanes are host memory of the load, once for all cards.
+        let lanes = solved.facts.allocations.iter().filter(|owner| owner.id == "glm54.mount.fitq2-lanes")
+            .map(|owner| (owner.location, owner.bytes)).collect::<Vec<_>>();
+        assert_eq!(lanes, [(Location::HOST, case.launch().unwrap().card_staging_bytes().unwrap())]);
         let pages = placement.pool_tokens as usize / (64 * gpus);
         let check = |sequences: usize, rows: usize, marks: usize| {
             let cache = |pages| CacheLayout::new(&inputs.cfg, gpus, pages, sequences, rows).unwrap();

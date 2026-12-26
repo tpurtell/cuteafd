@@ -209,7 +209,7 @@ fn run(mut args: GoldenArgs, oracle: Option<BmsOracle>) -> Result<()> {
             ensure!(load.device_staging_bytes == 0, "Inkling cold EXL3 requires zero device load staging");
             let scratch = Exl3Tp2::whole_allocation_layout(&package, rows, geometry, selection)?;
             Ok(ColdExperts::Exl3 { arena, scratch, mount: MountLoad { pinned_source: load.pinned_host_bytes as u64,
-                full_row_cache: load.read_scratch_bytes as u64, pinned_tables: 0 } })
+                full_row_cache: load.read_scratch_bytes as u64, pinned_tables: 0, ..Default::default() } })
         }
     }).collect::<Result<Vec<_>>>()?;
     ensure!(!args.save_logits.exists(), "Inkling golden output must be new");

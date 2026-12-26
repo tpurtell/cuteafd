@@ -962,7 +962,10 @@ impl Recipe for Hy4Inputs {
             components.extend(cuteafd_loader_placement::placement::expert_usage::components(geometry, &[0], maximum)?);
         }
         for reader in ["dense", "native"] {
-            components.extend(self.target_mount_load.allocations(&format!("hy4_flash.{reader}.mount"))
+            // One set of staging lanes loads the whole package.
+            let fitq2_lanes = if reader == "dense" { self.target_mount_load.fitq2_lanes } else { 0 };
+            let load = cuteafd_loader_placement::shared::dense_read::MountLoad { fitq2_lanes, ..self.target_mount_load };
+            components.extend(load.allocations(&format!("hy4_flash.{reader}.mount"))
                 .into_iter().map(|owner| {
                     let bytes = owner.bytes;
                     Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum)
