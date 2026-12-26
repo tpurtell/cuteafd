@@ -12,6 +12,7 @@ use super::{
     host::{Rows as TapRows, Taps},
     layers::Buf,
     options::EngineArgs,
+    pools::{self, UNIT_ROWS},
     prefill::MIN_ROWS,
     prefix::{Recompute, Recomputed},
     scheduler::{Backend, DraftState, Placement, Sizes, TextOnly},
@@ -27,7 +28,7 @@ use crate::shared::{
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_engine::prefix::PrefixCache;
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
-use cuteafd_loader_ling33::families::ling33::cache::{kda_ordinal, mla_bank, PAGE_ROWS};
+use cuteafd_loader_ling33::families::ling33::cache::{kda_ordinal, mla_bank, INDEX_POOLS_PER_PAGE, INDEX_RECORD_BYTES, PAGE_ROWS};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 
@@ -37,8 +38,8 @@ const SCORED: usize = 40;
 const BATCH: usize = 4;
 /// Rows of the longest packed prompt, if the unit has room for all of them.
 const PACKED: usize = 300;
-/// The prompts of the second run end here: their decode rows cross the end of a record page and, at row 256, that of an
-/// index page.
+/// The prompts of the second run end here: their decode rows cross row 256, the end of a record page, of an index page
+/// and of a unit of the cache.
 const BEFORE_INDEX_PAGE: usize = 250;
 /// The prefix lengths of the cases that wait for the prefix cache.
 const RESUME_AT: [usize; 3] = [100, 256, 1000];
@@ -54,10 +55,8 @@ pub struct GoldenArgs {
 
 /// What the engine keeps of a sequence between steps, layer by layer, so that the first part that differs is where a
 /// difference began: of a KDA layer the recurrent state and the convolution tail of the slot on each GPU, and of an MLA
-/// layer the open block of the slot and the records of the committed rows on the GPU that has the layer. `read` copies a
-/// buffer of a GPU once the steps queued there have run.
-///
-/// The index keys are not among them: which index pages a slot has is known to the backend's pool alone.
+/// layer the open block of the slot, the records of the committed rows and the index keys of their complete blocks on the
+/// GPU that has the layer. `read` copies a buffer of a GPU once the steps queued there have run.
 pub fn sequence_state(engine: &Engine<'_>, s: &Placement, mut read: impl FnMut(usize, Buffer, &mut [u8]) -> Result<()>) -> Result<Vec<Part>> {
     let (cfg, slot) = (&engine.cfg, s.slot);
     let (mut parts, mut bytes) = (Vec::new(), Vec::new());
@@ -87,11 +86,19 @@ pub fn sequence_state(engine: &Engine<'_>, s: &Placement, mut read: impl FnMut(u
                 // A page is its rows' records one after the other; the rows behind the last committed one are nobody's.
                 ensure!(!cache.kv_cache.is_bms(), "the records of {} pages are not read row by row", cache.kv_cache);
                 let (page, row) = (cache.page_bytes, cache.page_bytes / PAGE_ROWS);
-                let records = s.pages.iter().enumerate().take(s.len.div_ceil(PAGE_ROWS)).map(|(at, &id)| {
-                    let start = id as usize * page;
+                ensure!(pools::units(s.len) <= s.pages.len(), "a sequence of {} rows on {} units", s.len, s.pages.len());
+                let records = (0..s.len.div_ceil(PAGE_ROWS)).map(|at| {
+                    let start = pools::record_page(&s.pages, at) as usize * page;
                     start..start + row * PAGE_ROWS.min(s.len - at * PAGE_ROWS)
                 }).collect::<Vec<_>>();
                 part(format!("layer {layer} records, GPU {n}"), n, engine.buffer(n, 0, Buf::Records(bank))?, &records, 0)?;
+                // A key of a block that is not complete may be a rejected row's; the row that completes the block writes it.
+                let blocks = pools::blocks(s.len);
+                let keys = (0..pools::pages(s.len)).map(|at| {
+                    let start = s.pages[at] as usize * cache.index_page_bytes;
+                    start..start + INDEX_RECORD_BYTES * INDEX_POOLS_PER_PAGE.min(blocks - at * INDEX_POOLS_PER_PAGE)
+                }).collect::<Vec<_>>();
+                part(format!("layer {layer} index keys, GPU {n}"), n, engine.buffer(n, 0, Buf::IndexKeys(bank))?, &keys, 0)?;
             }
         }
     }
@@ -111,7 +118,7 @@ fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes) -> Result<[Cases;
         // Every request has a text of its own.
         let prompts = (0..BATCH).map(|n| tokens.get(n * 7..n * 7 + most).map(<[u32]>::to_vec)).collect::<Option<Vec<_>>>()
             .with_context(|| format!("the checks need {} tokens, not {}", most + (BATCH - 1) * 7, tokens.len()))?;
-        let cases = Cases { title: title.into(), graphs: false, page_rows: PAGE_ROWS, scored: SCORED, cuts_must_match: true, prompts, prefill, decode,
+        let cases = Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true, prompts, prefill, decode,
             waves, decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
         cases.validate(true)?;
         Ok(cases)
@@ -314,7 +321,7 @@ mod tests {
     #[test]
     fn the_runs_reach_every_unit_and_the_end_of_an_index_page() -> Result<()> {
         let [long, short] = planned(&[], 1 << 16, SIZES)?;
-        assert!(long.prefill - SCORED == SIZES.prefill.rows * SIZES.prefill.waves && long.prefill % PAGE_ROWS != 0);
+        assert!(long.prefill - SCORED == SIZES.prefill.rows * SIZES.prefill.waves && long.prefill % PAGE_ROWS != 0 && long.page_rows == UNIT_ROWS);
         assert!((0..BATCH).all(|n| short.prefilled(n) < 256 && short.prefilled(n) + short.decode > 256));
         for cases in [&long, &short] {
             assert!(cases.cuts_must_match && !cases.graphs && cases.resume_at.is_empty() && cases.decode >= SIZES.decode_rows);
@@ -367,10 +374,10 @@ mod tests {
             let cfg = &engine.cfg;
             let names = (0..cfg.layers).flat_map(|layer| match kda_ordinal(cfg, layer) {
                 Some(_) => vec![format!("layer {layer} KDA state, GPU 0"), format!("layer {layer} convolution tail, GPU 0")],
-                None => vec![format!("layer {layer} CSA tail, GPU 0"), format!("layer {layer} records, GPU 0")],
+                None => vec![format!("layer {layer} CSA tail, GPU 0"), format!("layer {layer} records, GPU 0"), format!("layer {layer} index keys, GPU 0")],
             }).collect::<Vec<_>>();
             let (kda, mla) = (cfg.kda_layers(), cfg.mla_layers());
-            assert!(kda.len() > 1 && mla.len() > 1 && names.len() == 2 * (kda.len() + mla.len()));
+            assert!(kda.len() > 1 && mla.len() > 1 && names.len() == 2 * kda.len() + 3 * mla.len());
             for parts in &before { assert_eq!(parts.iter().map(|part| part.name.clone()).collect::<Vec<_>>(), names); }
             let flip = |buffer: Buffer, at: usize| -> Result<()> {
                 let byte = view(buffer, at, 1)?;
@@ -398,33 +405,39 @@ mod tests {
         })
     }
 
-    /// The records of a sequence are those of its committed rows on its own pages, in the order of the sequence.
+    /// The records of a sequence are those of its committed rows, and its index keys those of its complete blocks, on its
+    /// own units and in the order of the sequence.
     #[test]
-    fn the_records_of_a_sequence_are_its_committed_rows() -> Result<()> {
+    fn the_records_and_keys_of_a_sequence_are_its_committed_rows() -> Result<()> {
         on_fixture(1, |rig| {
             let (engine, library) = (rig.backend.engine(), rig.backend.library());
             let state = |s: &Placement| sequence_state(engine, s, |gpu, buffer, out| rig.backend.read(gpu, buffer, out));
+            // 70 rows: a record page and six rows of the next one, and 17 complete blocks, all in unit 5.
             let sequence = Placement { slot: 1, pages: vec![5, 2, 9], len: 70, ..Default::default() };
             let layer = engine.cfg.mla_layers()[1];
-            let bank = engine.buffer(0, 0, Buf::Records(1))?;
-            let page = engine.gpus[0].cache.layout.page_bytes;
+            let layout = &engine.gpus[0].cache.layout;
+            let (page, keys) = (layout.page_bytes, layout.index_page_bytes);
             let row = page / PAGE_ROWS;
             let mut before = state(&sequence)?;
-            // Page 5 whole, the first six rows of page 2, and nothing of page 9 or of any other page.
-            for (at, own) in [(5 * page, true), (6 * page - 1, true), (2 * page, true), (2 * page + 6 * row - 1, true), (2 * page + 6 * row, false),
-                (9 * page, false), (0, false), (3 * page, false)] {
-                let byte = view(bank, at, 1)?;
+            for (buf, what, at, own) in [(Buf::Records(1), "records", 20 * page, true), (Buf::Records(1), "records", 21 * page - 1, true),
+                (Buf::Records(1), "records", 21 * page, true), (Buf::Records(1), "records", 21 * page + 6 * row - 1, true),
+                (Buf::Records(1), "records", 21 * page + 6 * row, false), (Buf::Records(1), "records", 22 * page, false),
+                (Buf::Records(1), "records", 8 * page, false), (Buf::Records(1), "records", 0, false),
+                (Buf::IndexKeys(1), "index keys", 5 * keys, true), (Buf::IndexKeys(1), "index keys", 5 * keys + 17 * INDEX_RECORD_BYTES - 1, true),
+                (Buf::IndexKeys(1), "index keys", 5 * keys + 17 * INDEX_RECORD_BYTES, false), (Buf::IndexKeys(1), "index keys", 2 * keys, false)] {
+                let byte = view(engine.buffer(0, 0, buf)?, at, 1)?;
                 let mut old = [0];
                 rig.backend.read(0, byte, &mut old)?;
                 library.copy_h2d(byte, &[!old[0]])?;
                 let after = state(&sequence)?;
                 let changed = before.iter().zip(&after).filter(|(was, is)| was != is).map(|(_, is)| is.name.clone()).collect::<Vec<_>>();
-                assert_eq!(changed, if own { vec![format!("layer {layer} records, GPU 0")] } else { Vec::new() }, "byte {at}");
+                assert_eq!(changed, if own { vec![format!("layer {layer} {what}, GPU 0")] } else { Vec::new() }, "byte {at} of the {what}");
                 before = after;
             }
-            // The same rows on the same pages in another order are another sequence.
+            // The same rows on other units, or fewer of them, are another state; rows without their unit are refused.
             assert_ne!(state(&Placement { pages: vec![2, 5, 9], ..sequence.clone() })?, before);
-            assert!(state(&Placement { len: 0, ..sequence })?.iter().zip(&before).filter(|(none, some)| none != some).count() >= 1);
+            assert_ne!(state(&Placement { len: 66, ..sequence.clone() })?, before);
+            assert!(state(&Placement { len: 800, ..sequence }).is_err());
             Ok(())
         })
     }
@@ -436,7 +449,7 @@ mod tests {
         on_fixture(2, |rig| {
             let sizes = rig.backend.sizes();
             let tokens = (0..2000u32).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
-            let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: PAGE_ROWS, scored: SCORED, cuts_must_match: true,
+            let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true,
                 prompts: (0..BATCH).map(|n| tokens[n * 7..n * 7 + 700].to_vec()).collect(), prefill, decode: 64, waves: sizes.prefill.waves,
                 decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
             let runs = [cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)];

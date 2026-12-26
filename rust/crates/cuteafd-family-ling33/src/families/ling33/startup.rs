@@ -312,9 +312,9 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     host.usage = planned.inputs.expert_usage.clone().map(|geometry| ExpertUsage::new(&library, geometry,
         &[UsageDevice { logical: 0, cuda: args.device }], args.expert_usage_reader.clone())).transpose()?;
     memory_report::release_load_staging(&library)?;
-    let (pool, cfg) = (engine.index_pool()?, &planned.launch.catalog.cfg);
+    let (table, cfg) = (engine.index_table()?, &planned.launch.catalog.cfg);
     let media = TextOnly { vocab: cfg.vocab.try_into()?, hidden: cfg.hidden };
-    let backend = Backend::new(engine, host, pool, media, Recompute, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
+    let backend = Backend::new(engine, host, table, media, Recompute, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
     library.cuda_set_device(ids[0])?;
     run(Runtime { planned: &planned, backend, check_usage: &|| memory_report::ready::check_usage(&library, &ids, &solved) })
 }
