@@ -104,9 +104,10 @@ fn check_int8_experts(view: &CheckpointView, installed: &Path) -> Result<()> {
     fitq_bank::bank_a8_decode(&package, &fitq_decode::ROUTED_CAPACITIES)?.decode("glmf")?;
     let policy = programs.rtx(Policy::Exact, Policy::Int8);
     let codes = fitq2_layer_codes(view)?.into_values().flatten().collect::<BTreeSet<_>>();
+    let mut order = fitq_bank::TileOrder::default();
     fitq_decode::ROUTED_CAPACITIES.into_iter().try_for_each(|capacity| {
         let manifest = layout.check_installed(&package, &policy.export(capacity), capacity, policy.slot_kernel(capacity),
-            &mut Default::default())?;
+            &mut order)?;
         policy.check_codes(capacity, &manifest, codes.iter().copied())
     })
 }

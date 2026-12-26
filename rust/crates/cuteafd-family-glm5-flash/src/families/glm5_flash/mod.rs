@@ -98,7 +98,7 @@ use std::time::Instant;
 #[derive(Debug, Clone, clap::Args)]
 pub struct EngineArgs {
     #[arg(skip)]
-    nextn: Option<(fitq2::mtp::kv::MlaBytes, fitq2::mtp::qualification::Inputs)>,
+    nextn: Option<fitq2::mtp::qualification::NextN>,
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
