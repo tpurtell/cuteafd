@@ -1074,8 +1074,8 @@ tokens, and video is refused.
 ### Ling-3.3-flash Serving
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
-alone or with 1, 2 or 4 Sparks. It is planned and has not run on hardware yet. It serves text, without a drafter. With
-`./run.sh --wip SLOT`, set `SPECULATOR=off` and `DECODE_GRAPHS=off`: the launcher's defaults ask for the dSpark drafter and
+alone or with 1, 2 or 4 Sparks. It has answered first questions on two RTX without Sparks, see [its page](models/ling33.md#what-has-run-on-hardware).
+It serves text, without a drafter. With `./run.sh --wip SLOT`, set `SPECULATOR=off` and `DECODE_GRAPHS=off`: the launcher's defaults ask for the dSpark drafter and
 for decode graphs, which the server refuses until it has them.
 
 | Option | Default | Accepted |
@@ -1084,8 +1084,8 @@ for decode graphs, which the server refuses until it has them.
 | `--rtx-expert-layers` (`RTX_EXPERT_LAYERS`) | `auto`: as many as fit, from layer 4 upwards | `auto`, a number, `all`; with `all` the Sparks are not started |
 | `--split-device` | one RTX | the second RTX |
 | `--attention-placement` (`CUTEAFD_ATTENTION_PLACEMENT`) | `auto`: `layers` on two RTX | `layers` is the only placement on two RTX |
-| `--exl3-prefill` (`CUTEAFD_EXL3_PREFILL`) | `auto`: INT8 in the core and the experts | `int8`; `core:exact` runs the core in 16 bits |
-| `--exl3-decode` (`CUTEAFD_EXL3_DECODE`) | `auto`: INT8 in the core and the experts | `int8`; `core:exact,rtx:int8` runs the core in 16 bits |
+| `--exl3-prefill` (`CUTEAFD_EXL3_PREFILL`) | `auto`: INT8 in the core and the experts | `int8`; `exact` runs both in 16 bits, `core:exact` only the core |
+| `--exl3-decode` (`CUTEAFD_EXL3_DECODE`) | `auto`: INT8 in the core and the experts | `int8`; `exact` runs both in 16 bits, `core:exact,rtx:int8` only the core |
 | `--mla-kv-cache` | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m` and `i4m:i8` are refused |
 | `--kda-state` | `f32` | `f32`, `bf16` |
 | `--max-sequences` | 16 | see [Concurrency and serving](#concurrency-and-serving) |
