@@ -86,7 +86,8 @@ impl ProbeBatch {
         Ok(())
     }
 
-    fn execute(self, chat: impl Fn(ProbeMember) -> anyhow::Result<Value> + Sync) -> anyhow::Result<Vec<Value>> {
+    fn execute(self, cancel: &AtomicBool, chat: impl Fn(ProbeMember) -> anyhow::Result<Value> + Sync) -> anyhow::Result<Vec<Value>> {
+        use crate::client::{Cancelled, UpstreamHttpError};
         std::thread::scope(|scope| {
             let mut workers = Vec::new();
             let chat = &chat;
@@ -94,13 +95,45 @@ impl ProbeBatch {
                 if i == 1 && self.lead_ms > 0 {
                     std::thread::sleep(Duration::from_millis(self.lead_ms));
                 }
-                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || chat(member))?);
+                if cancel.load(Ordering::Relaxed) {
+                    workers.push(Err(anyhow::Error::new(Cancelled)));
+                    continue;
+                }
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    // Signal failure from the worker itself, independent of join order.
+                    // Client checks this run's flag before sending and between SSE lines.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| chat(member)))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("probe worker panicked")));
+                    if result.is_err() { cancel.store(true, Ordering::Relaxed); }
+                    result
+                });
+                workers.push(worker.map_err(|error| {
+                    cancel.store(true, Ordering::Relaxed);
+                    anyhow::anyhow!("starting probe worker: {error}")
+                }));
             }
-            // Drain every sibling even when an earlier request failed.
-            let replies: Vec<_> = workers.into_iter().map(|worker| {
-                worker.join().unwrap_or_else(|_| Err(anyhow::anyhow!("probe worker panicked")))
-            }).collect();
-            replies.into_iter().collect()
+            // Cancellation cannot interrupt a blocked socket read. Keep the reservation
+            // until every worker has closed its stream, even on spawn or member failure.
+            let mut replies = Vec::new();
+            let mut failures = Vec::new();
+            let mut status = None;
+            for (i, worker) in workers.into_iter().enumerate() {
+                match worker.and_then(|w| w.join().unwrap_or_else(|_| Err(anyhow::anyhow!("probe worker panicked")))) {
+                    Ok(reply) => replies.push(reply),
+                    Err(error) => {
+                        if let Some(upstream) = error.downcast_ref::<UpstreamHttpError>() {
+                            status.get_or_insert(upstream.code);
+                        }
+                        failures.push(format!("member {i}: {error:#}"));
+                    }
+                }
+            }
+            if failures.is_empty() { return Ok(replies); }
+            let message = failures.join("; ");
+            if let Some(code) = status {
+                return Err(UpstreamHttpError { code, body: json!({"error": {"message": message}}).to_string() }.into());
+            }
+            anyhow::bail!("{message}")
         })
     }
 }
@@ -594,7 +627,7 @@ impl Bench {
                 .ok_or_else(|| anyhow::anyhow!("remote row dumps require CUTEAFD_PROBE_DUMP_ROOT"))?;
             spec.constrain_dump_root(std::path::Path::new(&root))?;
         }
-        self.with_probe_client(|mut client| {
+        self.with_probe_client(|mut client, _| {
             let primary_model = client.model.clone();
             let context = crate::context::get();
             if let Some(fixture) = fixture {
@@ -614,7 +647,7 @@ impl Bench {
         })
     }
 
-    fn with_probe_client<T>(self: &Arc<Self>, run: impl FnOnce(Client) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    fn with_probe_client<T>(self: &Arc<Self>, run: impl FnOnce(Client, &AtomicBool) -> anyhow::Result<T>) -> anyhow::Result<T> {
         let base = crate::context::loopback().ok_or(StartError::NotReady)?;
         let active = ActiveRun { id: uuid::Uuid::new_v4().simple().to_string(),
             token: uuid::Uuid::new_v4().simple().to_string(), cancel: Arc::new(AtomicBool::new(false)),
@@ -633,18 +666,18 @@ impl Bench {
             }
         }
         let _release = Release(self.clone(), active.id.clone());
-        let mut client = Client::new(&base, Some(active.token), active.cancel).with_local_probes().with_api_key(self.api_key.get().cloned());
+        let mut client = Client::new(&base, Some(active.token), active.cancel.clone()).with_local_probes().with_api_key(self.api_key.get().cloned());
         client.discover()?;
-        run(client)
+        run(client, &active.cancel)
     }
 
     /// A single exclusive run owns all members through their final responses.
     /// Input order is stable, but only the observed prefill steps prove packing.
     pub(crate) fn probe_batch(self: &Arc<Self>, batch: ProbeBatch) -> anyhow::Result<Vec<Value>> {
         batch.validate()?;
-        self.with_probe_client(|client| {
+        self.with_probe_client(|client, cancel| {
             let context = crate::context::get();
-            batch.execute(|member| {
+            batch.execute(cancel, |member| {
                 let spec = cuteafd_api::openai::probe::ProbeSpec {
                     prompt_ids: Some(member.prompt_ids), cold: member.cold,
                     no_speculation: member.no_speculation, ..Default::default()
@@ -1112,17 +1145,37 @@ mod tests {
         pair.members[1].prompt_ids = vec![2];
         pair.validate().unwrap();
         let barrier = std::sync::Barrier::new(2);
-        let ids = pair.execute(|m| {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancel = AtomicBool::new(false);
+        let ids = pair.execute(&cancel, |m| {
             barrier.wait();
             Ok(serde_json::json!(m.prompt_ids[0]))
         }).unwrap();
         assert_eq!(ids, [serde_json::json!(1), serde_json::json!(2)]);
-        let done = std::sync::atomic::AtomicUsize::new(0);
-        assert!(batch(4).execute(|_| {
-            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            anyhow::bail!("member error")
-        }).is_err());
-        assert_eq!(done.into_inner(), 4);
+        assert!(!cancel.load(Ordering::Relaxed));
+
+        // Both workers must have started before either can fail.
+        let mut pair = batch(2);
+        pair.members[1].prompt_ids = vec![2];
+        let error = pair.execute(&cancel, |member| {
+            barrier.wait();
+            if member.prompt_ids == [1] { anyhow::bail!("bad request"); }
+            Err(crate::client::UpstreamHttpError { code: 429, body: "busy".into() }.into())
+        }).unwrap_err();
+        let upstream = error.downcast_ref::<crate::client::UpstreamHttpError>().unwrap();
+        assert_eq!(upstream.code, 429);
+        assert!(upstream.body.contains("member 0: bad request"));
+        assert!(upstream.body.contains("member 1: HTTP 429: busy"));
+        assert!(cancel.load(Ordering::Relaxed));
+        let skipped = batch(2).execute(&cancel, |_| panic!("cancelled request sent")).unwrap_err();
+        assert_eq!(skipped.to_string(), "member 0: benchmark cancelled; member 1: benchmark cancelled");
+
+        cancel.store(false, Ordering::Relaxed);
+        let panicked = batch(2).execute(&cancel, |_| panic!("failed chat")).unwrap_err();
+        assert!(panicked.to_string().contains("probe worker panicked"));
+        assert!(panicked.to_string().contains("member 0:"));
+        assert!(panicked.to_string().contains("member 1:"));
+        assert!(cancel.load(Ordering::Relaxed));
     }
 
     use super::panel_eta_s;
