@@ -182,6 +182,15 @@ pub struct Checkpoint {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SupplementalHeaders { None, Native, CompleteShards }
 
+fn read_shard(path: &Path) -> Result<Option<(u64, Vec<SafetensorsTensorMetadata>)>> {
+    let metadata = match path.metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    ensure!(metadata.is_file(), "not a regular file");
+    Ok(Some((metadata.len(), read_safetensors_metadata(path)?)))
+}
+
 pub fn validate_index_headers(shard: &str, names: &BTreeSet<&str>,
     headers: &[SafetensorsTensorMetadata]) -> Result<()> {
     let present: BTreeSet<_> = headers.iter().map(|tensor| tensor.name.as_str()).collect();
@@ -444,29 +453,17 @@ impl Checkpoint {
         let mut classification = Vec::new();
         for (shard, names) in required {
             let path = snapshot.join(&shard);
-            if !path.is_file() {
-                if !checkpoint.missing_shards.contains(&shard) {
-                    checkpoint.missing_shards.push(shard);
+            let result = read_shard(&path).and_then(|shard_data| {
+                let Some((_, headers)) = shard_data else { return Ok(None) };
+                validate_index_headers(&shard, &names.iter().map(String::as_str).collect(), &headers)?;
+                Ok(Some(headers))
+            });
+            let Ok(Some(headers)) = result else {
+                if let Err(error) = result {
+                    checkpoint.view.as_mut().unwrap().shard_errors.insert(shard.clone(), format!("{error:#}"));
                 }
+                checkpoint.missing_shards.push(shard);
                 continue;
-            }
-            let headers = match read_safetensors_metadata(&path) {
-                Ok(headers)
-                    if validate_index_headers(
-                        &shard,
-                        &names.iter().map(String::as_str).collect(),
-                        &headers,
-                    )
-                    .is_ok() =>
-                {
-                    headers
-                }
-                _ => {
-                    if !checkpoint.missing_shards.contains(&shard) {
-                        checkpoint.missing_shards.push(shard);
-                    }
-                    continue;
-                }
             };
             for meta in headers {
                 if names.contains(&meta.name) {
@@ -616,6 +613,7 @@ impl Checkpoint {
         let mut tensors = Vec::with_capacity(weight_map.len());
         let mut classification_headers = Vec::new();
         let mut missing_shards = Vec::new();
+        let mut shard_errors = BTreeMap::new();
         let mut shard_bytes = 0u64;
         for (shard, names) in shards {
             let path = snapshot.join(shard);
@@ -623,18 +621,16 @@ impl Checkpoint {
             let tensor = names.first().context("selected shard has no tensor")?;
             let requirement = || format!("role {} needs tensor {tensor} in shard {shard} at snapshot {}",
                 role.unwrap_or("planner"), snapshot.display());
-            let metadata = match path.metadata() {
-                Ok(metadata) if metadata.is_file() => metadata,
-                _ => {
-                    ensure!(role.is_none() || !role_needs_shard, "{}: absent or unreadable", requirement());
+            let (bytes, headers) = match read_shard(&path) {
+                Ok(Some(data)) => data,
+                Ok(None) => {
+                    ensure!(role.is_none() || !role_needs_shard, "{}: absent", requirement());
                     missing_shards.push(shard.clone());
                     continue;
                 }
-            };
-            let headers = match read_safetensors_metadata(&path) {
-                Ok(headers) => headers,
                 Err(error) => {
                     ensure!(role.is_none() || !role_needs_shard, "{}: {error:#}", requirement());
+                    shard_errors.insert(shard.clone(), format!("{error:#}"));
                     missing_shards.push(shard.clone());
                     continue;
                 }
@@ -646,11 +642,12 @@ impl Checkpoint {
                 validate_index_headers(shard, &names, &headers)?;
             }
             if let Some(role) = role {
-                if !role_needs_shard
-                    && validate_index_headers(shard, &names, &headers).is_err()
-                {
-                    missing_shards.push(shard.clone());
-                    continue;
+                if !role_needs_shard {
+                    if let Err(error) = validate_index_headers(shard, &names, &headers) {
+                        shard_errors.insert(shard.clone(), format!("{error:#}"));
+                        missing_shards.push(shard.clone());
+                        continue;
+                    }
                 }
                 let header_names: BTreeSet<_> = headers.iter().map(|meta| meta.name.as_str()).collect();
                 for name in names.iter().filter(|name| needed(name)) {
@@ -659,7 +656,7 @@ impl Checkpoint {
                         snapshot.display());
                 }
             }
-            if names.iter().any(|name| needed(name)) { shard_bytes += metadata.len(); }
+            if names.iter().any(|name| needed(name)) { shard_bytes += bytes; }
             for meta in headers {
                 if names.contains(meta.name.as_str()) || supplemental == SupplementalHeaders::CompleteShards {
                     let selected = needed(&meta.name);
@@ -672,6 +669,7 @@ impl Checkpoint {
         tensors.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         classification_headers.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         let mut view = view.clone();
+        view.shard_errors = shard_errors;
         view.classification_headers = std::sync::Arc::new(classification_headers);
         debug_assert!(tensors.windows(2).all(|pair| pair[0].meta.name <= pair[1].meta.name));
         Ok(Self {
@@ -683,6 +681,17 @@ impl Checkpoint {
             tensors,
             missing_shards,
             shard_bytes,
+        })
+    }
+
+    /// Preserve partial inventories for roles that never need this tensor.
+    pub fn unavailable_tensor(&self, name: &str) -> Option<String> {
+        let shard = self.weight_map.get(name)?;
+        if !self.missing_shards.contains(shard) { return None; }
+        let snapshot = self.snapshot.display();
+        Some(match self.view.as_ref().and_then(|view| view.shard_errors.get(shard)) {
+            Some(reason) => format!("can't read shard {shard} in {snapshot}: {reason} (indexed tensor {name})"),
+            None => format!("shard {shard} is absent in {snapshot} (indexed tensor {name})"),
         })
     }
 
@@ -1336,6 +1345,44 @@ mod sliced_tests {
         }
     }
 
+
+    #[test]
+    fn unavailable_shard_diagnostics_preserve_read_errors_and_absence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let name = "model.layers.0.mlp.experts.17.gate_proj.weight";
+        let shard = "shared.safetensors";
+        std::fs::write(root.join("config.json"), json!({"quantization_config":{
+            "quant_method":"modelopt", "config_groups":{"a4":{"targets":["model.layers.0.mlp.experts"],
+            "weights":{"num_bits":4,"group_size":16},"input_activations":{"num_bits":4,"group_size":16}}}
+        }}).to_string())?;
+        std::fs::write(root.join("model.safetensors.index.json"),
+            json!({"weight_map":{(name):shard}}).to_string())?;
+        for (contents, expected) in [(None, "absent"), (Some(b"TRUNCATED"), "header exceeds")] {
+            if let Some(contents) = contents { std::fs::write(root.join(shard), contents)?; }
+            for cp in [Checkpoint::open(root)?, Checkpoint::inventory(root)?] {
+                let reason = cp.unavailable_tensor(name).unwrap();
+                for part in [name, shard, root.to_str().unwrap(), expected] {
+                    assert!(reason.contains(part), "{reason}");
+                }
+                assert!(cp.unavailable_tensor("unindexed").is_none());
+            }
+        }
+        write_safetensors(&root.join(shard), &[t("other", "BF16", &[2])]);
+        let reason = Checkpoint::inventory(root)?.unavailable_tensor(name).unwrap();
+        assert!(reason.contains("missing from shard"), "{reason}");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(root.join(shard))?;
+            std::os::unix::fs::symlink(shard, root.join(shard))?;
+            let expected = root.join(shard).metadata().unwrap_err().to_string();
+            for cp in [Checkpoint::open(root)?, Checkpoint::inventory(root)?] {
+                let reason = cp.unavailable_tensor(name).unwrap();
+                assert!(reason.contains(shard) && reason.contains(&expected), "{reason}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn role_headers_and_index_presence_are_independent() {

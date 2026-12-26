@@ -299,6 +299,11 @@ pub fn detect_expert_storage(checkpoint: &Checkpoint, family: &str, layer: usize
         );
         return Ok(Hy4ExpertStorage::Bf16PerExpert);
     }
+    for name in [&trellis_name, &fused_name, &per_expert_name] {
+        if let Some(reason) = checkpoint.unavailable_tensor(name) {
+            bail!("{family} checkpoint: {reason}");
+        }
+    }
     bail!(
         "{family} checkpoint lacks routed expert headers at layer {layer} \
          ({trellis_name}, {fused_name}, or {per_expert_name})"
@@ -762,4 +767,19 @@ mod bucket_census_tests {
         assert!(manifest_supports_mul1_head(Some(&bad_path), [&h_tp1]).is_err());
         Ok(())
     }
+}
+
+#[test]
+fn unavailable_shard_diagnostics_name_hy4_expert() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let name = "model.layers.1.mlp.experts.0.gate_proj.trellis";
+    let shard = "shared-target.safetensors";
+    std::fs::write(dir.path().join("config.json"), "{}")?;
+    std::fs::write(dir.path().join("model.safetensors.index.json"),
+        serde_json::json!({"weight_map":{(name):shard}}).to_string())?;
+    std::fs::write(dir.path().join(shard), b"TRUNCATED")?;
+    let checkpoint = Checkpoint::open(dir.path())?;
+    let error = detect_expert_storage(&checkpoint, "Hy4", 1).unwrap_err().to_string();
+    for part in [name, shard, "header exceeds"] { assert!(error.contains(part), "{error}"); }
+    Ok(())
 }
