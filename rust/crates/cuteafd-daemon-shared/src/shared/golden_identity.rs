@@ -54,6 +54,19 @@ pub trait Runner {
     fn close(&mut self, s: Self::Sequence) -> Result<()>;
 }
 
+/// A launch that packs several prompts into one prefill unit.
+pub trait Packed: Runner {
+    /// Commits the tokens of every sequence in one unit: the logits of each one's last row, in their order.
+    fn prefill_packed(&mut self, s: &mut [(&mut Self::Sequence, &[u32])]) -> Result<Rows>;
+}
+
+/// A launch whose decode rows can be proposed first and rejected afterwards.
+pub trait Proposer: Runner {
+    /// One step over rows that may be rejected, of which the first `keep` of each sequence become final: the logits of
+    /// every proposed row, in the order of the sequences.
+    fn propose(&mut self, s: &mut [(&mut Self::Sequence, &[u32], usize)]) -> Result<Rows>;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
@@ -414,6 +427,132 @@ fn batch<R: Runner>(runner: &mut R, cases: &Cases, first: Outcome, report: &mut 
         let run = Outcome { rows, state: runner.state(&s)? };
         runner.close(s)?;
         report.push(cases.name(format!("sequence {i} in a batch of {count} equals it alone")), true, differences(&run, &alone[i]));
+    }
+    Ok(())
+}
+
+/// The first prompt in `slot`, which nothing has used since the launch, and again after another sequence has run there.
+/// What that one left in the slot must not reach the next.
+pub fn reuse<R: Runner>(runner: &mut R, cases: &Cases, slot: usize, report: &mut Report) -> Result<()> {
+    cases.validate_shapes()?;
+    let (at, capacity) = (cases.prefill, cases.prefill + cases.decode);
+    ensure!(cases.prompts.len() > 1 && cases.prompts[1].len() >= capacity, "a reused slot needs a second prompt of {capacity} tokens");
+    let mut run = |prompt: &[u32]| -> Result<Outcome> {
+        let mut s = runner.open(slot, capacity)?;
+        let mut rows = runner.prefill(&mut s, &prompt[..at], cases.waves, 1)?;
+        rows.extend(decode(runner, &mut s, &prompt[at..capacity], 1, Route::Served)?);
+        let state = runner.state(&s)?;
+        runner.close(s)?;
+        Ok(Outcome { rows, state })
+    };
+    let fresh = run(&cases.prompts[0])?;
+    run(&cases.prompts[1])?;
+    let again = run(&cases.prompts[0])?;
+    report.push(cases.name("a sequence in a reused slot equals it in a fresh one"), true, differences(&again, &fresh));
+    Ok(())
+}
+
+/// The first `rows` rows of every prompt (17 fewer for each next one) alone, then all of them packed into one unit.
+pub fn packed<R: Packed>(runner: &mut R, cases: &Cases, rows: usize, report: &mut Report) -> Result<()> {
+    let count = cases.prompts.len();
+    ensure!(count > 1 && rows > 17 * (count - 1), "{count} prompts of up to {rows} rows are no pack");
+    let head = |i: usize| cases.prompts[i].get(..rows - 17 * i).with_context(|| format!("prompt {i} has fewer than {rows} tokens"));
+    let mut alone = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut s = runner.open(0, head(i)?.len())?;
+        let rows = runner.prefill(&mut s, head(i)?, 1, 1)?;
+        alone.push(Outcome { rows, state: runner.state(&s)? });
+        runner.close(s)?;
+    }
+    // Reversed slots: prompt 0, alone in slot 0 above, is packed in the last one.
+    let mut sequences = (0..count).map(|i| runner.open(count - 1 - i, head(i)?.len())).collect::<Result<Vec<_>>>()?;
+    let mut inputs = Vec::with_capacity(count);
+    for (i, s) in sequences.iter_mut().enumerate() { inputs.push((s, head(i)?)); }
+    let logits = runner.prefill_packed(&mut inputs)?;
+    ensure!(logits.len() == count, "a pack of {count} prompts returned {} logits rows", logits.len());
+    for (i, (s, row)) in sequences.into_iter().zip(logits).enumerate() {
+        let run = Outcome { rows: vec![row], state: runner.state(&s)? };
+        runner.close(s)?;
+        report.push(cases.name(format!("prompt {i} packed with {} others equals it alone", count - 1)), true, differences(&run, &alone[i]));
+    }
+    Ok(())
+}
+
+/// Decodes the prompts `set` together in steps of proposed rows, `width` for each. Every row is kept, or with `partial`
+/// a number that changes from step to step, none and all among them; the rejected rows carried other tokens than the ones
+/// that follow, which the next step computes.
+fn proposed<R: Proposer>(runner: &mut R, cases: &Cases, set: &[usize], width: usize, partial: bool) -> Result<Vec<Outcome>> {
+    let split = |i: usize| { let at = cases.prefilled(i); (&cases.prompts[i][..at], &cases.prompts[i][at..at + cases.decode]) };
+    let mut sequences = Vec::with_capacity(set.len());
+    for (n, &i) in set.iter().enumerate() {
+        let (head, tail) = split(i);
+        let mut s = runner.open(set.len() - 1 - n, head.len() + tail.len())?;
+        runner.prefill(&mut s, head, cases.waves, 1)?;
+        sequences.push(s);
+    }
+    let (mut done, mut rows) = (vec![0; set.len()], vec![Rows::new(); set.len()]);
+    for step in 0.. {
+        // By sequence that still has rows: its place in `set`, the proposed tokens and how many of them are kept.
+        let mut turns = Vec::new();
+        for (n, &i) in set.iter().enumerate() {
+            let (head, tail) = split(i);
+            let take = width.min(cases.decode - done[n]);
+            if take == 0 { continue; }
+            let keep = if partial { (step + n) % (take + 1) } else { take };
+            let mut tokens = tail[done[n]..done[n] + take].to_vec();
+            for (j, token) in tokens.iter_mut().enumerate().skip(keep) { *token = head[(done[n] + j) % head.len()]; }
+            turns.push((n, tokens, keep));
+        }
+        if turns.is_empty() { break; }
+        let mut inputs = Vec::with_capacity(turns.len());
+        let mut open = sequences.iter_mut().enumerate().collect::<Vec<_>>();
+        for (n, tokens, keep) in &turns {
+            let at = open.iter().position(|(m, _)| m == n).expect("a sequence of the set");
+            inputs.push((open.swap_remove(at).1, tokens.as_slice(), *keep));
+        }
+        let mut logits = runner.propose(&mut inputs)?.into_iter();
+        for (n, tokens, keep) in &turns {
+            let own = logits.by_ref().take(tokens.len()).collect::<Vec<_>>();
+            ensure!(own.len() == tokens.len(), "a step of proposed rows returned too few logits rows");
+            rows[*n].extend(own.into_iter().take(*keep));
+            done[*n] += keep;
+        }
+    }
+    sequences.into_iter().zip(rows).map(|(s, rows)| {
+        let state = runner.state(&s)?;
+        runner.close(s)?;
+        Ok(Outcome { rows, state })
+    }).collect()
+}
+
+/// Rows that a drafter would propose: kept, they are the rows that were final at once, and rejected, they leave nothing
+/// behind, in their own sequence and in its neighbours of the step.
+pub fn proposals<R: Proposer>(runner: &mut R, cases: &Cases, report: &mut Report) -> Result<()> {
+    cases.validate_shapes()?;
+    let count = cases.prompts.len();
+    let mut alone = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = cases.prefilled(i);
+        let (mut s, _) = prefill(runner, &cases.prompts[i][..at], 0, cases.waves, 1, at + cases.decode)?;
+        let rows = decode(runner, &mut s, &cases.prompts[i][at..at + cases.decode], 1, Route::Served)?;
+        alone.push(Outcome { rows, state: runner.state(&s)? });
+        runner.close(s)?;
+    }
+    let width = NARROW_ROWS.min(cases.decode_rows);
+    let kept = proposed(runner, cases, &[0], width, false)?;
+    report.push(cases.name("proposed rows that are all kept equal the same rows as final ones"), true, differences(&kept[0], &alone[0]));
+    // A step of one row has none to reject beside its first.
+    if width > 1 {
+        let partly = proposed(runner, cases, &[0], width, true)?;
+        report.push(cases.name("rows after a partial keep equal never having proposed the rejected ones"), true, differences(&partly[0], &alone[0]));
+    }
+    let width = NARROW_ROWS.min(cases.decode_rows / count);
+    if count > 1 && width > 1 {
+        let all = (0..count).collect::<Vec<_>>();
+        for (i, run) in proposed(runner, cases, &all, width, true)?.iter().enumerate() {
+            report.push(cases.name(format!("sequence {i} in a batch of {count}: rows after a partial keep equal never having proposed the rejected ones")),
+                true, differences(run, &alone[i]));
+        }
     }
     Ok(())
 }
