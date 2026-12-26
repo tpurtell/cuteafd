@@ -426,7 +426,7 @@ fn run(mut args: GoldenArgs) -> Result<()> {
     let (baseline, tokens) = (args.run.baseline()?, args.run.tokens()?);
     let mut report = Report::new("ling33-golden");
     let finished = with_runtime(&args.engine, |runtime| {
-        runtime.check_ready()?;
+        runtime.check_ready_alone(&args.engine.prefix)?;
         let (backend, sizes) = (&runtime.backend, runtime.planned.sizes()?);
         let tokens = run_tokens(tokens, sizes.context, backend.geometry().vocab_size)?;
         let same_bits = sizes_give_the_same_bits(&runtime.planned.launch);

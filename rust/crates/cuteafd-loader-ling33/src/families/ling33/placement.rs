@@ -442,6 +442,11 @@ fn when(
         .map(move |component| Component { activation: activation.clone(), ..component })
 }
 
+/// The routes that `gpu` keeps for the check of one call of a layer's experts.
+pub fn route_check(gpu: usize, slot: usize, layer: usize, call: usize) -> String {
+    serving::RouteCheckOwners::id("ling33", gpu, slot, layer, call)
+}
+
 pub fn spark_location(rank: usize) -> Location {
     Location { device: Device::Spark(rank as u8), domain: Domain::Managed }
 }
@@ -1175,6 +1180,15 @@ impl Recipe for Ling33Inputs {
             if self.sparks > 0 {
                 components.extend(when(self.held_on_sparks(held, maximum)?, &activation));
             }
+        }
+        if self.gpus() == 2 {
+            let checks = serving::RouteCheckOwners {
+                family: "ling33",
+                rows: self.shape.most_rows(),
+                topk: self.cfg.topk,
+                waves: self.shape.waves,
+            };
+            components.extend(checks.components(&self.routed, |_| 1, onboard, maximum));
         }
         if let Some(vision) = &self.vision {
             vision.extend(&mut variables, &mut components, maximum)?;
