@@ -1107,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires installed Hy4-flash-EXL3-K4-MC checkpoint in HF_HOME"]
+    #[ignore = "manual archive check, install retired Hy4-flash-EXL3-K4-MC@cc72179113 in ~/.cache/huggingface"]
     fn installed_flash_owner_cache_and_scratch() -> Result<()> {
         use cuteafd_loader_hy4::families::hy4_flash::{
             draft::verify_key_bytes,
@@ -1190,7 +1190,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires installed Hy4-flash-EXL3-K4-MC checkpoint in HF_HOME"]
+    #[ignore = "manual archive check, install retired Hy4-flash-EXL3-K4-MC@cc72179113 in ~/.cache/huggingface"]
     fn installed_hy4_target_arena_views_match_checkpoint_headers() -> Result<()> {
         let snap = std::path::PathBuf::from(std::env::var("HOME")?).join(
             ".cache/huggingface/hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d",

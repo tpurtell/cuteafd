@@ -385,7 +385,7 @@ Family pages hold supported checkpoints, engineering notes and known limits:
 [Muse-Glimmer](docs/models/muse_glimmer.md),
 [MiniMax M3](docs/models/minimax_m3.md), [Inkling 2](docs/models/inkling2.md),
 [Inkling 2 Mini](docs/models/inkling2_mini.md), [Hy4](docs/models/hy4.md),
-[Hy4-flash](docs/models/hy4_flash.md), [ERNIE 5.5 Flash](docs/models/ernie55_flash.md). Every launch key and CLI option,
+[Hy4.1-flash](docs/models/hy4_flash.md#hy41-flash), [ERNIE 5.5 Flash](docs/models/ernie55_flash.md). Every launch key and CLI option,
 with defaults and per-family support: [Options](docs/options.md).
 
 ## Storage

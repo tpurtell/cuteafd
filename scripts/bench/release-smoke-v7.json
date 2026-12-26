@@ -88,32 +88,32 @@
       "config": "examples/configs/v41-flash-1214-exl3-max.config"
     },
     {
-      "name": "hy4-flash-fitq2-export-min",
+      "name": "hy4.1-flash-fitq2-export-min",
       "family": "hy4_flash",
-      "config": "examples/configs/hy4-flash-fitq2-4bpw-min.config"
+      "config": "examples/configs/hy4.1-flash-fitq2-4bpw-min.config"
     },
     {
-      "name": "hy4-flash-fitq2-export-max",
+      "name": "hy4.1-flash-fitq2-export-max",
       "family": "hy4_flash",
-      "config": "examples/configs/hy4-flash-fitq2-4bpw-max.config"
+      "config": "examples/configs/hy4.1-flash-fitq2-4bpw-max.config"
     },
     {
-      "name": "hy4-flash-fitq2-export-1rtx-1spark",
+      "name": "hy4.1-flash-fitq2-export-1rtx-1spark",
       "family": "hy4_flash",
-      "config": "examples/configs/hy4-flash-fitq2-4bpw-1rtx-1spark.config"
+      "config": "examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config"
     },
     {
-      "name": "hy4-flash-fitq2-export-1rtx-2spark",
+      "name": "hy4.1-flash-fitq2-export-1rtx-2spark",
       "family": "hy4_flash",
-      "config": "examples/configs/hy4-flash-fitq2-4bpw-1rtx-1spark.config",
+      "config": "examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config",
       "set": {
         "SPARK_COUNT": "2"
       }
     },
     {
-      "name": "hy4-flash-fitq2-export-1rtx-4spark",
+      "name": "hy4.1-flash-fitq2-export-1rtx-4spark",
       "family": "hy4_flash",
-      "config": "examples/configs/hy4-flash-fitq2-4bpw-1rtx-1spark.config",
+      "config": "examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config",
       "set": {
         "SPARK_COUNT": "4"
       }

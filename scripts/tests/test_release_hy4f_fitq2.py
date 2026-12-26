@@ -1,4 +1,4 @@
-"""Regular builds carry the expert programs of the Hy4-flash FITQ 2.0 package, slot class X (#1187)."""
+"""Regular builds carry the expert programs of the Hy4.1-flash FITQ 2.0 package, slot class X (#1187)."""
 import ast
 import hashlib
 import importlib.util
@@ -30,7 +30,7 @@ def _entry(release, folder, config, **settings):
     """What the release check wants for one example config named by itself."""
     matrix = folder / "matrix.json"
     matrix.write_text(json.dumps({"entries": [
-        {"name": config, "config": f"examples/configs/hy4-flash-fitq2-4bpw-{config}.config", "set": settings}]}))
+        {"name": config, "config": f"examples/configs/hy4.1-flash-fitq2-4bpw-{config}.config", "set": settings}]}))
     entry, = release.requirements(ROOT, matrix, config)
     return json.loads(json.dumps(entry))  # it travels to a Spark as JSON
 

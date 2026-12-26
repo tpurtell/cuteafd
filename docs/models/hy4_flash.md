@@ -1,5 +1,8 @@
 # Hy4-flash
 
+Use [Hy4.1-flash](#hy41-flash) for new runs. The original Hy4-flash EXL3 and FITQ 2.0 packages
+are retired from qualification and remain available on Hugging Face. The results below are historical.
+
 The v7/v8 Release-smoke checkpoint is `wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC`
 with EXL3 K4 MUL1 routed experts and host-resident FP8 Engram tables. The v9
 cards and starting configs use automatic KV sizing and `CORE_VIEW=k6-compact`
@@ -44,30 +47,7 @@ configs, and archived reports stay in the
 [`wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw`](https://huggingface.co/wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw) has
 native FITQ 2.0 experts and core (#1155). It needs CuteAFD newer than v9.0.0. Its [speed](#speed) is measured on 1 RTX only.
 Tested layouts: 1 RTX PRO 6000 alone, 2 RTX PRO 6000 without Sparks, and 1 RTX PRO 6000 with 2 Sparks. With 1 or
-4 Sparks, or with 2 RTX and Sparks, it is not tested yet. Starting configs:
-
-| Layout | Starting config |
-|---|---|
-| 1 RTX PRO 6000, no Sparks | [Min](../../examples/configs/hy4-flash-fitq2-4bpw-min.config) |
-| 2 RTX PRO 6000, no Sparks | [Max](../../examples/configs/hy4-flash-fitq2-4bpw-max.config) |
-| 1 RTX PRO 6000 + 1, 2 or 4 Sparks | [One Spark](../../examples/configs/hy4-flash-fitq2-4bpw-1rtx-1spark.config) (set `SPARK_COUNT` and the hosts) |
-
-Three Sparks are refused. With two RTX every expert layer fits on the cards, so the planner uses no Sparks
-unless `RTX_EXPERT_LAYERS` moves layers to them.
-
-Two things have to be there before the first start:
-
-1. For a package without FP8 Engram tables, the second checkpoint with them and the vision tower. The launcher
-   names the exact revision and the download command if it is missing.
-2. A build newer than v9.0.0. Regular builds of `dev` have the package's expert programs. Until the next
-   release, build a slot; `wip.sh` reads the package's codes and chooses the programs itself. Leave out
-   `--role coordinator` for a layout with Sparks:
-
-```bash
-./wip.sh --slot SLOT --role coordinator --config examples/configs/hy4-flash-fitq2-4bpw-min.config
-./run.sh --config examples/configs/hy4-flash-fitq2-4bpw-min.config --wip SLOT --dry-run
-./run.sh --config examples/configs/hy4-flash-fitq2-4bpw-min.config --wip SLOT
-```
+4 Sparks, or with 2 RTX and Sparks, it is not tested yet.
 
 Prefill runs in INT8 on the RTX cards and on Sparks (`EXL3_PREFILL=auto`; falling back to 16 bits on Sparks only when an installed Spark layout lacks A8 programs), and `EXL3_PREFILL=exact` runs all of it in 16 bits. Where the experts prefill at 16 bits, a prompt's short last step does too, unless `PREFILL_ROWS` is 64: then the Sparks prefill in INT8, and so do the cards if `DECODE_ROWS` is at most 64. Decode runs in INT8 too (`EXL3_DECODE=auto`), the dense core and the experts, on the RTX cards and on Sparks. INT8 experts on Sparks need a build with #1246; an older one is refused if the launch puts expert layers there, and starts with all of them on the RTX cards. With `DECODE_ROWS` above 64 the experts run a wider step as two launches of at most 64 rows, as the dense core does. Measured on 1 RTX PRO 6000 and 2 Sparks with Hy4-flash-FITQ2-4bpw: see [INT8 experts on Sparks](#int8-experts-on-sparks). `EXL3_DECODE=exact` runs all of it in 16 bits. See [FITQ INT8 decode](../options.md#fitq-int8-decode).
 Packages with one or two expert widths, such as `fq4` for all experts, run the same programs as packages with mixed widths.
@@ -184,12 +164,21 @@ one card. In return it is further from the original on plain text without the ch
 the real text measurably better, and on answers the two are practically equal. To use it, set `MODEL_REVISION` to the
 branch's commit. Speed is measured on `fitq-allocation` only; the model card has the first figures.
 
-Build and start it as described [above](#fitq-20-package), without the second checkpoint, with one of these configs:
+Build a slot with the selected config. For a Spark layout, replace the host and address placeholders and
+use `--role both`. The package needs no second checkpoint.
+
+```bash
+config=examples/configs/hy4.1-flash-fitq2-4bpw-min.config
+./wip.sh --slot SLOT --role coordinator --config "$config"
+./run.sh --config "$config" --wip SLOT --dry-run
+./run.sh --config "$config" --wip SLOT
+```
 
 | Layout | Starting config |
 |---|---|
 | 1 RTX PRO 6000, no Sparks | [Min](../../examples/configs/hy4.1-flash-fitq2-4bpw-min.config) |
 | 2 RTX PRO 6000, no Sparks | [Max](../../examples/configs/hy4.1-flash-fitq2-4bpw-max.config) |
+| 1 RTX PRO 6000 + 1 Spark | [One Spark](../../examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config) |
 
 ## Vision
 

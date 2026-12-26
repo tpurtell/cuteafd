@@ -533,9 +533,9 @@
       }
     },
     {
-      "name": "hy4f-exl3-min",
+      "name": "hy41f-fitq2-min",
       "family": "hy4_flash",
-      "config": "examples/configs/hy4-flash-exl3-k4-mc-min.config",
+      "config": "examples/configs/hy4.1-flash-fitq2-4bpw-min.config",
       "gpus": [
         1
       ],
@@ -548,9 +548,9 @@
       }
     },
     {
-      "name": "hy4f-exl3-max",
+      "name": "hy41f-fitq2-max",
       "family": "hy4_flash",
-      "config": "examples/configs/hy4-flash-exl3-k4-mc-max.config",
+      "config": "examples/configs/hy4.1-flash-fitq2-4bpw-max.config",
       "gpus": [
         0,
         1

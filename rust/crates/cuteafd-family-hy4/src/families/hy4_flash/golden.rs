@@ -1440,7 +1440,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires installed Hy4-flash-EXL3-K4-MC checkpoint in HF_HOME"]
+    #[ignore = "manual archive check, install retired Hy4-flash-EXL3-K4-MC@cc72179113 in HF_HOME"]
     async fn installed_flash_header_placement_is_independent_of_kv_admission() -> anyhow::Result<()> {
         let snap = installed_flash_snapshot()?;
         for (placement, kv) in [("auto", "i8"), ("context", "i8"), ("heads", "i8"), ("heads", "i4"), ("heads", "i4m"), ("layers", "i8")] {
@@ -1490,7 +1490,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires installed Hy4-flash-EXL3-K4-MC checkpoint in HF_HOME"]
+    #[ignore = "manual archive check, install retired Hy4-flash-EXL3-K4-MC@cc72179113 in HF_HOME"]
     fn installed_flash_i8_layers_require_whole_rank_weights() -> anyhow::Result<()> {
         use super::*;
         use cuteafd_loader_hy4::{families::hy4_flash::weight_layout::target_arenas,

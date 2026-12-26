@@ -118,8 +118,7 @@ def test_placement_job_specs_match_what_the_exporters_derive():
 
 
 @pytest.mark.parametrize('config, family, geometry, slot, sparks', [
-    ('hy4-flash-fitq2-4bpw-min', 'hy4_flash', 'hy4f', 'X', 0), ('hy4-flash-fitq2-4bpw-max', 'hy4_flash', 'hy4f', 'X', 0),
-    ('hy4-flash-fitq2-4bpw-1rtx-1spark', 'hy4_flash', 'hy4f', 'X', 1),
+    ('hy4.1-flash-fitq2-4bpw-1rtx-1spark', 'hy4_flash', 'hy4f', 'X', 1),
     ('hy4.1-flash-fitq2-4bpw-min', 'hy4_flash', 'hy4f', 'X', 0),
     ('hy4.1-flash-fitq2-4bpw-max', 'hy4_flash', 'hy4f', 'X', 0),
     ('glm54-fitq2-k3-min', 'glm54', 'glm', 'M', 2), ('glm54-fitq2-k4-max', 'glm54', 'glm', 'H', 4),

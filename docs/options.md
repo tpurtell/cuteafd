@@ -589,7 +589,7 @@ Stored `k8-compact` and `k6-compact` views are offered by
 `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC`,
 `wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC`,
 `wrldsuksgo2mars/Inkling-2-Small-EXL3-K4-MC`,
-`wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC`,
+`wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC` (retired),
 `wrldsuksgo2mars/Hy4-EXL3-K4-MC` and
 `wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC`; `cuteafd-mc.json` declares the
 views actually present at the selected revision. Step-5 and GLM 5.3 also execute

@@ -178,14 +178,12 @@ QWEN4_MOE_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5', '20df8664d80b3b835c69abedce838dc501358ecf'):
         'qwen4moe:exl3-kfq2fq3-fitq',
 }
-# Likewise the FITQ 2.0 packages of Hy4-flash and GLM-5.4: their family and the slot package of their experts
+# Likewise the FITQ 2.0 packages of Hy4.1-flash and GLM-5.4: their family and the slot package of their experts
 # (python/tools/lib/_fitq_aot.py). Revision None: not published yet, the class is the one the encode plans.
 FITQ2_OFFLINE_PACKAGES = {
-    ('wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw', '86dbf10a130d7004b45ba6b7ab56125b7e42da5a'):
-        ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw', '7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779'):
         ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
-    ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4', None):    # one code, fq4: it runs the package of the two above
+    ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4', None):    # one code, fq4: it runs the package above
         ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K3', None): ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq'),
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K4', None): ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq'),

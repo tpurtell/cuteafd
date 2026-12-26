@@ -152,15 +152,6 @@ fn installed_hy4_mul1_prefill_uses_the_rank_and_wave_tp2_outputs() -> Result<()>
             let ranks = crate::families::hy4::weight_layout::target_arenas(&cp, &model.cfg, &model.core, &modes, tp)?;
             verify(tp, &ranks[0].core, &ranks[tp - 1].core)?;
         }
-
-        let snapshot = home.join("models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d");
-        let cp = Checkpoint::open_view(&CheckpointView::select(&snapshot, view)?)?;
-        let model = crate::plan::families::hy4_flash::Model::open(&cp)?;
-        for tp in [1, 2] {
-            let modes = crate::placement::families::hy4_flash::layer_modes(&model.cfg, tp, AttentionPlacement::Context);
-            let ranks = crate::families::hy4_flash::weight_layout::target_arenas(&cp, &model.cfg, &model.core, &modes, tp)?;
-            verify(tp, &ranks[0].core, &ranks[tp - 1].core)?;
-        }
     }
     Ok(())
 }
