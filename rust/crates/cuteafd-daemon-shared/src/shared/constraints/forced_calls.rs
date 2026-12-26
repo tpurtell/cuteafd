@@ -315,11 +315,14 @@ fn shapes(quotes: bool) -> Vec<Shape> {
         shape(json!({"type": ["string", "boolean"]}), vec![json!(true), json!(false), json!("yes")], vec![]),
         shape(json!({"anyOf": [string, {"type": "array", "items": string}]}), vec![json!(["x", "y z"]), json!([]), json!("x, y")], vec![]),
         shape(json!({"anyOf": [string, object("a", json!({"type": "integer"}))]}), vec![json!({"a": 1}), json!("a: 1")], vec![]),
+        shape(json!({"anyOf": [string, {"const": 42}]}), vec![json!(42), json!("rooms: 42")], vec![]),
         // The other value behind a reference, beside a long limit, and as the only text of its pattern.
         Shape { parameters: with_note(json!({"anyOf": [string, {"$ref": "#/$defs/note"}]})),
             good: vec![json!({"k": null}), json!({"k": "see page 3"})], bad: vec![] },
         shape(optional_text(500), vec![Value::Null, json!(""), json!("nulls"), json!("<a<b<c<d<e"), json!("a <b> ".repeat(40))], vec![json!("x".repeat(501))]),
         shape(json!({"anyOf": [{"type": "string", "pattern": "^null$"}, {"type": "null"}]}), vec![Value::Null], vec![json!("x")]),
+        shape(json!({"anyOf": [{"const": "null"}, {"type": "null"}]}), vec![Value::Null], vec![json!("x")]),
+        shape(json!({"enum": ["true", true, "x"]}), vec![json!(true), json!("x")], vec![json!("y")]),
         shape(json!({"type": "string", "minLength": 1}), vec![json!("a b")], vec![json!("")]),
         shape(json!({"type": "string", "pattern": "^a.*b$"}), vec![json!("a, b")], vec![json!("ba")]),
         shape(json!({"type": "string", "maxLength": 3}), vec![json!("a<b"), json!("")], vec![json!("abcd")]),
@@ -472,7 +475,10 @@ impl Family<'_> {
         let cases = [(Value::Null, either("null"), "None"), (json!(true), either("boolean"), "True"), (json!(false), either("boolean"), "False"),
             (Value::Null, json!({"anyOf": [{"type": "string"}, {"$ref": "#/$defs/note"}]}), "None"),
             (Value::Null, optional_text(500), "None"),
-            (Value::Null, json!({"anyOf": [{"type": "string", "pattern": "^null$"}, {"type": "null"}]}), "None")];
+            (Value::Null, json!({"anyOf": [{"type": "string", "pattern": "^null$"}, {"type": "null"}]}), "None"),
+            (Value::Null, json!({"anyOf": [{"const": "null"}, {"type": "null"}]}), "None"),
+            (Value::Null, json!({"enum": ["null", null]}), "None"), (json!(true), json!({"enum": ["true", true, "x"]}), "True"),
+            (json!(false), json!({"anyOf": [{"const": "false"}, {"type": "boolean"}]}), "False")];
         let (mut seen, all, mut found) = (0, cases.len(), Vec::new());
         for (value, schema, word) in cases {
             let mut body = mode.body.clone();

@@ -52,6 +52,7 @@ class TemplateToolCallingConverter : public XMLToolCallingConverter {
   // `None` for `null`.
   std::set<std::string> reserved_;
   void Reserve(const SchemaSpecPtr& option, std::set<std::string>& seen);
+  void ReserveWord(const std::string& json);
   // The options' rules, without a text option that has no text left.
   std::string Union(const std::vector<SchemaSpecPtr>& options, const std::string& name);
   // Whether a parameter, not JSON inside its value, is being written.

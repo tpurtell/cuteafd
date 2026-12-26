@@ -236,6 +236,7 @@ std::string TemplateToolCallingConverter::GenerateConst(const ConstSpec& spec, c
     const auto& text = value.get<std::string>();
     if (text.find(form_.end_marker) != std::string::npos)
       throw std::invalid_argument("a string constant contains " + std::string(form_.end_marker) + ", which ends the parameter");
+    if (reserved_.count(text)) throw NoText("the string constant " + text + " stands for another value");
     return Typed("string", Literal(text));
   }
   if (value.is<bool>()) {
@@ -247,18 +248,27 @@ std::string TemplateToolCallingConverter::GenerateConst(const ConstSpec& spec, c
   return Typed(type, Literal(json));
 }
 std::string TemplateToolCallingConverter::GenerateEnum(const EnumSpec& spec, const std::string& name) {
+  const auto outside = reserved_;
+  if (Outer() && form_.python) for (const auto& value : spec.json_values) ReserveWord(value);
   std::vector<std::string> alternatives;
-  for (const auto& value : spec.json_values) alternatives.push_back("(" + GenerateConst({value}, name) + ")");
+  std::optional<NoText> empty;
+  for (const auto& value : spec.json_values) {
+    try {
+      alternatives.push_back("(" + GenerateConst({value}, name) + ")");
+    } catch (const NoText& error) { empty = error; }
+  }
+  reserved_ = outside;
+  if (alternatives.empty() && empty) throw *empty;
   return EBNFScriptCreator::Or(alternatives);
 }
+void TemplateToolCallingConverter::ReserveWord(const std::string& json) {
+  if (json == "null" || json == "true" || json == "false") reserved_.insert(json);
+}
 void TemplateToolCallingConverter::Reserve(const SchemaSpecPtr& option, std::set<std::string>& seen) {
-  auto reserve = [&](const std::string& json) {
-    if (json == "null" || json == "true" || json == "false") reserved_.insert(json);
-  };
-  if (std::holds_alternative<NullSpec>(option->spec)) reserve("null");
-  if (std::holds_alternative<BooleanSpec>(option->spec)) { reserve("true"); reserve("false"); }
-  if (auto value = std::get_if<ConstSpec>(&option->spec)) reserve(value->json_value);
-  if (auto values = std::get_if<EnumSpec>(&option->spec)) for (const auto& value : values->json_values) reserve(value);
+  if (std::holds_alternative<NullSpec>(option->spec)) ReserveWord("null");
+  if (std::holds_alternative<BooleanSpec>(option->spec)) { ReserveWord("true"); ReserveWord("false"); }
+  if (auto value = std::get_if<ConstSpec>(&option->spec)) ReserveWord(value->json_value);
+  if (auto values = std::get_if<EnumSpec>(&option->spec)) for (const auto& value : values->json_values) ReserveWord(value);
   if (auto any = std::get_if<AnyOfSpec>(&option->spec)) for (const auto& inner : any->options) Reserve(inner, seen);
   if (auto types = std::get_if<TypeArraySpec>(&option->spec)) for (const auto& type : types->type_schemas) Reserve(type, seen);
   if (auto all = std::get_if<AllOfSpec>(&option->spec); all && all->schemas.size() == 1) Reserve(all->schemas[0], seen);
