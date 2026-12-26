@@ -28,25 +28,45 @@ use std::{path::PathBuf, sync::{mpsc, Arc}, thread};
 use cuteafd_core::memory_layout::ArenaTag;
 
 /// Validate and assemble Spark-hosted sidecar worker config from `expertd-native` CLI args.
-/// Fails closed if any sidecar listener/auth/plan flag is passed without `--sidecar-asr-snapshot`
-/// (or vice versa), preventing a normal expert worker from silently ignoring requested sidecar flags.
+/// Supports ASR-only, TTS-only, or co-hosted ASR + TTS on one multiplexed `CAFDSC03` listener.
+/// Fails closed if any sidecar listener/auth/plan flag is passed without at least one of
+/// `--sidecar-asr-snapshot` or `--sidecar-tts-snapshot`, or if ASR/TTS sub-flags are passed
+/// without their matching snapshot flag.
 pub(crate) fn build_spark_sidecar_config(
     args: &crate::cli::NativeExpertDaemonArgs,
 ) -> Result<Option<crate::shared::qwen3_asr::SparkSidecarWorkerConfig>> {
+    let any_asr_subflag = args.sidecar_asr_model_id.is_some()
+        || args.sidecar_asr_pool_tokens.is_some()
+        || args.sidecar_asr_max_new_tokens.is_some();
+    let any_tts_subflag =
+        args.sidecar_tts_model_id.is_some() || args.sidecar_tts_default_voice.is_some();
     let any_sidecar_flag = args.sidecar_only
         || args.sidecar_listen.is_some()
         || args.sidecar_auth_file.is_some()
         || args.sidecar_plan_hash.is_some()
         || args.sidecar_asr_snapshot.is_some()
-        || args.sidecar_asr_model_id.is_some()
-        || args.sidecar_asr_pool_tokens.is_some()
-        || args.sidecar_asr_max_new_tokens.is_some();
+        || any_asr_subflag
+        || args.sidecar_tts_snapshot.is_some()
+        || any_tts_subflag;
     if !any_sidecar_flag {
         return Ok(None);
     }
-    let asr_snapshot = args.sidecar_asr_snapshot.clone().context(
-        "--sidecar-asr-snapshot is required whenever --sidecar-only or --sidecar-{listen,auth-file,plan-hash,asr-model-id,asr-pool-tokens,asr-max-new-tokens} is set",
-    )?;
+    if any_asr_subflag {
+        ensure!(
+            args.sidecar_asr_snapshot.is_some(),
+            "--sidecar-asr-snapshot is required whenever --sidecar-asr-{{model-id,pool-tokens,max-new-tokens}} is set"
+        );
+    }
+    if any_tts_subflag {
+        ensure!(
+            args.sidecar_tts_snapshot.is_some(),
+            "--sidecar-tts-snapshot is required whenever --sidecar-tts-{{model-id,default-voice}} is set"
+        );
+    }
+    ensure!(
+        args.sidecar_asr_snapshot.is_some() || args.sidecar_tts_snapshot.is_some(),
+        "at least one of --sidecar-asr-snapshot or --sidecar-tts-snapshot is required whenever --sidecar-only or --sidecar-{{listen,auth-file,plan-hash}} is set"
+    );
     let listen = args
         .sidecar_listen
         .clone()
@@ -61,19 +81,48 @@ pub(crate) fn build_spark_sidecar_config(
             .context("--sidecar-plan-hash is required for Spark sidecars")?,
     )
     .context("parsing --sidecar-plan-hash")?;
-    let model_id = args
-        .sidecar_asr_model_id
-        .clone()
-        .or_else(|| cuteafd_api::openai::snapshot_model_id(&asr_snapshot))
-        .unwrap_or_else(|| crate::shared::qwen3_asr::DEFAULT_MODEL_ID.to_owned());
-    let asr = Some(crate::shared::qwen3_asr::SparkAsrWorkerSpec {
-        snapshot: asr_snapshot,
-        model_id,
-        pool_tokens: args.sidecar_asr_pool_tokens.unwrap_or(8_192),
-        max_new_tokens: args
-            .sidecar_asr_max_new_tokens
-            .unwrap_or(crate::shared::qwen3_asr::DEFAULT_MAX_NEW_TOKENS),
+    let asr = args.sidecar_asr_snapshot.clone().map(|asr_snapshot| {
+        let model_id = args
+            .sidecar_asr_model_id
+            .clone()
+            .or_else(|| cuteafd_api::openai::snapshot_model_id(&asr_snapshot))
+            .unwrap_or_else(|| crate::shared::qwen3_asr::DEFAULT_MODEL_ID.to_owned());
+        crate::shared::qwen3_asr::SparkAsrWorkerSpec {
+            snapshot: asr_snapshot,
+            model_id,
+            pool_tokens: args.sidecar_asr_pool_tokens.unwrap_or(8_192),
+            max_new_tokens: args
+                .sidecar_asr_max_new_tokens
+                .unwrap_or(crate::shared::qwen3_asr::DEFAULT_MAX_NEW_TOKENS),
+        }
     });
+    let tts = if let Some(tts_snapshot) = args.sidecar_tts_snapshot.clone() {
+        let model_id = args
+            .sidecar_tts_model_id
+            .clone()
+            .or_else(|| cuteafd_api::openai::snapshot_model_id(&tts_snapshot))
+            .unwrap_or_else(|| "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice".to_owned());
+        let revision = tts_snapshot
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| {
+                (40..=64).contains(&s.len())
+                    && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .map(str::to_owned);
+        let default_voice = args
+            .sidecar_tts_default_voice
+            .clone()
+            .unwrap_or_else(|| "vivian".to_owned());
+        Some(crate::shared::qwen3_asr::SparkTtsWorkerSpec {
+            snapshot: tts_snapshot,
+            model_id,
+            revision,
+            default_voice,
+        })
+    } else {
+        None
+    };
     Ok(Some(crate::shared::qwen3_asr::SparkSidecarWorkerConfig {
         listen,
         auth_file,
@@ -82,6 +131,7 @@ pub(crate) fn build_spark_sidecar_config(
         world: args.world as usize,
         sidecar_only: args.sidecar_only,
         asr,
+        tts,
     }))
 }
 
@@ -138,7 +188,41 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
     let sidecars = build_spark_sidecar_config(&args)?;
     if args.sidecar_only {
         let sidecar_cfg = sidecars.context("--sidecar-only requires Spark sidecar configuration")?;
-        return tokio::task::spawn_blocking(move || -> Result<()> {
+        let fatal_wake = crate::shared::qwen3_asr::WorkerFatalWake::new();
+        let signal_wake = fatal_wake.clone();
+        let signal_task = tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                let mut sigterm = tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::terminate(),
+                )
+                .ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("sidecar-only worker received SIGINT; draining cleanly");
+                        signal_wake.notify_shutdown();
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        tracing::info!("sidecar-only worker received SIGTERM; draining cleanly");
+                        signal_wake.notify_shutdown();
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    tracing::info!("sidecar-only worker received Ctrl-C; draining cleanly");
+                    signal_wake.notify_shutdown();
+                }
+            }
+        });
+        let res = tokio::task::spawn_blocking(move || -> Result<()> {
             // SAFETY: NativeLibrary stays alive for the --sidecar-only worker's lifetime.
             let library = Arc::new(unsafe { NativeLibrary::load(&args.native_lib)? });
             let device = library.cuda_get_device()?;
@@ -209,7 +293,6 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
                     sidecar_cfg.rank
                 ),
             };
-            let fatal_wake = crate::shared::qwen3_asr::WorkerFatalWake::new();
             let running = crate::shared::qwen3_asr::start_spark_sidecars(
                 &sidecar_cfg,
                 args.native_lib.clone(),
@@ -270,11 +353,22 @@ pub async fn run(args: crate::cli::NativeExpertDaemonArgs) -> Result<()> {
                 other_bytes = 0u64,
                 "sidecar-only worker ready"
             );
-            let reason = fatal_wake.wait_for_fatal();
-            anyhow::bail!("{reason}")
+            match fatal_wake.wait_for_fatal_or_shutdown() {
+                Some(reason) => anyhow::bail!("{reason}"),
+                None => {
+                    drop(running);
+                    tracing::info!(
+                        rank = sidecar_cfg.rank,
+                        "sidecar-only worker drained and stopped cleanly"
+                    );
+                    Ok(())
+                }
+            }
         })
         .await
         .context("sidecar-only owner failed")?;
+        signal_task.abort();
+        return res;
     }
     if args.encoder_only || args.audio_encoder_only {
         let snapshot = args
@@ -4862,8 +4956,7 @@ mod fitq2_service_tests {
             .to_string();
         assert!(err.contains("--sidecar-asr-snapshot"), "unexpected error: {err}");
 
-        // 3. Complete sidecar config on a normal expert worker succeeds and applies defaults
-        //    (8192 pool tokens, 4096 max new tokens) when pool/max flags are omitted.
+        // 3. Complete ASR-only, TTS-only, and co-hosted ASR+TTS configs parse and apply defaults.
         args.sidecar_asr_snapshot = Some(PathBuf::from("/asr"));
         args.sidecar_auth_file = Some(PathBuf::from("/run/cuteafd/sidecar/auth.key"));
         args.sidecar_plan_hash = Some("a".repeat(64));
@@ -4873,5 +4966,79 @@ mod fitq2_service_tests {
         let asr = cfg.asr.expect("asr spec present");
         assert_eq!(asr.pool_tokens, 8_192);
         assert_eq!(asr.max_new_tokens, 4_096);
+        assert!(cfg.tts.is_none());
+
+        // 4. TTS-only --sidecar-only CLI parses cleanly without --sidecar-asr-snapshot!
+        let (_, tts_only_args) = parse_subcommand::<NativeExpertDaemonArgs>(
+            "expertd-native",
+            [
+                "cuteafd",
+                "expertd-native",
+                "--native-lib",
+                "/lib.so",
+                "--rank",
+                "0",
+                "--world",
+                "1",
+                "--device-budget-bytes",
+                "128849018880",
+                "--sidecar-only",
+                "--sidecar-listen",
+                "10.0.0.1:9103",
+                "--sidecar-auth-file",
+                "/run/cuteafd/sidecar/auth.key",
+                "--sidecar-plan-hash",
+                &"b".repeat(64),
+                "--sidecar-tts-snapshot",
+                "/snapshots/85e237c12c027371202489a0ec509ded67b5e4b5",
+            ],
+        )
+        .expect("TTS-only --sidecar-only parses cleanly");
+        let tts_cfg = super::build_spark_sidecar_config(&tts_only_args)
+            .unwrap()
+            .unwrap();
+        assert!(tts_cfg.sidecar_only);
+        assert!(tts_cfg.asr.is_none());
+        let tts = tts_cfg.tts.expect("tts spec present");
+        assert_eq!(tts.model_id, "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice");
+        assert_eq!(
+            tts.revision.as_deref(),
+            Some("85e237c12c027371202489a0ec509ded67b5e4b5")
+        );
+        assert_eq!(tts.default_voice, "vivian");
+
+        // 5. Co-hosted ASR + TTS on one Spark worker parses cleanly!
+        let (_, both_args) = parse_subcommand::<NativeExpertDaemonArgs>(
+            "expertd-native",
+            [
+                "cuteafd",
+                "expertd-native",
+                "--native-lib",
+                "/lib.so",
+                "--rank",
+                "0",
+                "--world",
+                "1",
+                "--device-budget-bytes",
+                "128849018880",
+                "--sidecar-only",
+                "--sidecar-listen",
+                "10.0.0.1:9103",
+                "--sidecar-auth-file",
+                "/run/cuteafd/sidecar/auth.key",
+                "--sidecar-plan-hash",
+                &"c".repeat(64),
+                "--sidecar-asr-snapshot",
+                "/asr",
+                "--sidecar-tts-snapshot",
+                "/tts",
+                "--sidecar-tts-default-voice",
+                "serena",
+            ],
+        )
+        .expect("co-hosted ASR + TTS parses cleanly");
+        let both_cfg = super::build_spark_sidecar_config(&both_args).unwrap().unwrap();
+        assert!(both_cfg.asr.is_some());
+        assert_eq!(both_cfg.tts.as_ref().unwrap().default_voice, "serena");
     }
 }

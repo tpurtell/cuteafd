@@ -129,6 +129,37 @@ pub struct SidecarArgs {
     /// Human-readable placement decision reason logged at startup and surfaced under `/v1/stats`.
     #[arg(long = "sidecar-asr-placement-reason")]
     pub asr_placement_reason: Option<String>,
+    /// Remote Spark `CAFDSC03` endpoint (`<SPARK_r_LANE_A>:<sidecar_port>`) hosting Qwen3-TTS.
+    #[arg(long = "sidecar-tts-peer")]
+    pub tts_peer: Option<String>,
+    /// Path to `0600` 32-byte HMAC secret file authenticating `CAFDSC03` RPC to the Spark TTS worker.
+    #[arg(long = "sidecar-tts-auth-file")]
+    pub tts_auth_file: Option<PathBuf>,
+    /// Deterministic 64-lowercase-hex SHA-256 sidecar placement plan hash verified on `CAFDSC03`.
+    #[arg(long = "sidecar-tts-plan-hash")]
+    pub tts_plan_hash: Option<String>,
+    /// Physical Spark rank (`0..=7`) hosting remote Qwen3-TTS.
+    #[arg(long = "sidecar-tts-spark-rank")]
+    pub tts_spark_rank: Option<usize>,
+    /// Exact SM121 total admitted sidecar deduction bytes on `tts_spark_rank`.
+    #[arg(long = "sidecar-tts-deduction-bytes")]
+    pub tts_deduction_bytes: Option<u64>,
+    /// Exact native CUDA ledger bytes for `SidecarPreweightOwner` on `tts_spark_rank`.
+    #[arg(long = "sidecar-tts-native-ledger-bytes")]
+    pub tts_native_ledger_bytes: Option<u64>,
+    /// Exact SM121 cuBLAS allowance bytes for `SidecarPreweightOwner` on `tts_spark_rank`.
+    #[arg(long = "sidecar-tts-blas-bytes")]
+    pub tts_blas_bytes: Option<u64>,
+    /// True only when the Spark TTS rank is truly dedicated (`experts=0, engram=0, encoder=0,
+    /// audio=0, drafter=0`), enabling independent `503` + 5 s `HEALTH` restart recovery.
+    #[arg(long = "sidecar-tts-dedicated", default_value_t = false)]
+    pub tts_dedicated: bool,
+    /// Human-readable placement decision reason logged at startup and surfaced under `/v1/stats`.
+    #[arg(long = "sidecar-tts-placement-reason")]
+    pub tts_placement_reason: Option<String>,
+    /// Expected checkpoint revision verified against Spark `HEALTH`/`PROBE` metadata (optional).
+    #[arg(long = "sidecar-tts-revision")]
+    pub tts_revision: Option<String>,
     /// Opt-in CUDA Driver VMM elastic KV-backed sidecar residency (`ELASTIC_VMM=off|on`).
     /// Default `off`: zero overhead, Track 1 static carveout unchanged.
     #[arg(long = "elastic-vmm", env = "CUTEAFD_ELASTIC_VMM", default_value = "off", value_parser = ["off", "on"])]
@@ -185,6 +216,16 @@ impl Default for SidecarArgs {
             asr_blas_bytes: None,
             asr_dedicated: false,
             asr_placement_reason: None,
+            tts_peer: None,
+            tts_auth_file: None,
+            tts_plan_hash: None,
+            tts_spark_rank: None,
+            tts_deduction_bytes: None,
+            tts_native_ledger_bytes: None,
+            tts_blas_bytes: None,
+            tts_dedicated: false,
+            tts_placement_reason: None,
+            tts_revision: None,
             elastic_vmm: "off".into(),
             elastic_vmm_slab_mib: crate::shared::elastic_vmm::config::DEFAULT_ELASTIC_VMM_SLAB_MIB,
             sidecar_prefix_floor: crate::shared::elastic_vmm::config::DEFAULT_SIDECAR_PREFIX_FLOOR,
@@ -201,7 +242,7 @@ impl SidecarArgs {
     }
 
     pub fn in_process_enabled(&self) -> bool {
-        self.lfm3_enabled() || self.asr_in_process_enabled() || self.tts_enabled()
+        self.lfm3_enabled() || self.asr_in_process_enabled() || self.tts_in_process_enabled()
     }
 
     pub fn lfm3_enabled(&self) -> bool {
@@ -221,7 +262,15 @@ impl SidecarArgs {
     }
 
     pub fn tts_enabled(&self) -> bool {
+        self.tts_snapshot.is_some() || self.tts_peer.is_some()
+    }
+
+    pub fn tts_in_process_enabled(&self) -> bool {
         self.tts_snapshot.is_some()
+    }
+
+    pub fn tts_remote_enabled(&self) -> bool {
+        self.tts_peer.is_some()
     }
 
     pub fn elastic_vmm_enabled(&self) -> bool {
@@ -495,13 +544,81 @@ impl SidecarArgs {
             asr_tokens = Some((canonical, aliases));
         }
 
-        if let Some(snapshot) = &self.tts_snapshot {
+        if self.tts_peer.is_none() {
             anyhow::ensure!(
-                !snapshot.as_os_str().is_empty(),
-                "--sidecar-tts-snapshot must not be empty"
+                self.tts_auth_file.is_none()
+                    && self.tts_plan_hash.is_none()
+                    && self.tts_spark_rank.is_none()
+                    && self.tts_deduction_bytes.is_none()
+                    && self.tts_native_ledger_bytes.is_none()
+                    && self.tts_blas_bytes.is_none()
+                    && !self.tts_dedicated
+                    && self.tts_placement_reason.is_none()
+                    && self.tts_revision.is_none(),
+                "remote Spark TTS options (--sidecar-tts-auth-file, --sidecar-tts-plan-hash, \
+                 --sidecar-tts-spark-rank, --sidecar-tts-deduction-bytes, \
+                 --sidecar-tts-native-ledger-bytes, --sidecar-tts-blas-bytes, \
+                 --sidecar-tts-dedicated, --sidecar-tts-placement-reason, \
+                 --sidecar-tts-revision) require --sidecar-tts-peer"
             );
-            if let Some(dev) = self.tts_device {
-                anyhow::ensure!(dev >= 0, "--sidecar-tts-device must be non-negative (got {dev})");
+        }
+
+        if self.tts_enabled() {
+            if let Some(peer) = &self.tts_peer {
+                anyhow::ensure!(
+                    self.tts_snapshot.is_none(),
+                    "--sidecar-tts-peer (Spark remote) and --sidecar-tts-snapshot (RTX local) are mutually exclusive"
+                );
+                anyhow::ensure!(
+                    self.tts_device.is_none(),
+                    "--sidecar-tts-device cannot be combined with Spark-hosted --sidecar-tts-peer"
+                );
+                anyhow::ensure!(
+                    self.tts_owner_bytes.is_none(),
+                    "--sidecar-tts-owner-bytes cannot be combined with Spark-hosted --sidecar-tts-peer"
+                );
+                peer.parse::<std::net::SocketAddr>().with_context(|| {
+                    format!("--sidecar-tts-peer {peer:?} must be IP:PORT")
+                })?;
+                let auth_file = self
+                    .tts_auth_file
+                    .as_ref()
+                    .context("--sidecar-tts-auth-file is required with --sidecar-tts-peer")?;
+                anyhow::ensure!(
+                    !auth_file.as_os_str().is_empty(),
+                    "--sidecar-tts-auth-file must not be empty"
+                );
+                let plan_hash = self
+                    .tts_plan_hash
+                    .as_deref()
+                    .context("--sidecar-tts-plan-hash is required with --sidecar-tts-peer")?;
+                cuteafd_transport::sidecar_rpc::parse_hex_32(plan_hash)
+                    .context("--sidecar-tts-plan-hash must be 64 hexadecimal digits")?;
+                let rank = self
+                    .tts_spark_rank
+                    .context("--sidecar-tts-spark-rank is required with --sidecar-tts-peer")?;
+                anyhow::ensure!(
+                    rank < 8,
+                    "--sidecar-tts-spark-rank must be in 0..=7 (got {rank})"
+                );
+                if let Some(rev) = self.tts_revision.as_deref() {
+                    anyhow::ensure!(
+                        (40..=64).contains(&rev.len())
+                            && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                        "--sidecar-tts-revision must be 40..=64 lowercase hex digits (got {rev:?})"
+                    );
+                }
+            } else if let Some(snapshot) = &self.tts_snapshot {
+                anyhow::ensure!(
+                    !snapshot.as_os_str().is_empty(),
+                    "--sidecar-tts-snapshot must not be empty"
+                );
+                if let Some(dev) = self.tts_device {
+                    anyhow::ensure!(
+                        dev >= 0,
+                        "--sidecar-tts-device must be non-negative (got {dev})"
+                    );
+                }
             }
             let voice = self.tts_default_voice.trim().to_ascii_lowercase();
             const VALID_VOICES: [&str; 22] = [

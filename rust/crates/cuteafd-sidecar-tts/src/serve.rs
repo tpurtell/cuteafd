@@ -67,14 +67,14 @@ use crate::{
 };
 
 const QUEUE_CAPACITY: usize = 64;
-const HTTP_STREAM_CHUNK_CAP: usize = 16;
-const REALTIME_SENTENCE_QUEUE_CAP: usize = 4;
+pub(crate) const HTTP_STREAM_CHUNK_CAP: usize = 16;
+pub(crate) const REALTIME_SENTENCE_QUEUE_CAP: usize = 4;
 const REALTIME_PIECE_CHUNK_CAP: usize = 8;
-const REALTIME_AUDIO_OUT_CAP: usize = 8;
+pub(crate) const REALTIME_AUDIO_OUT_CAP: usize = 8;
 /// Bounded lookahead window before flushing a trailing ASCII-alphanumeric
 /// period (`"First sentence."`) during a realtime generation pause while
 /// preserving back-to-back hostname/decimal deltas (`"api."` + `"example.com"`).
-const REALTIME_TRAILING_PERIOD_IDLE_FLUSH: Duration = Duration::from_millis(150);
+pub(crate) const REALTIME_TRAILING_PERIOD_IDLE_FLUSH: Duration = Duration::from_millis(150);
 
 /// Exact `SidecarOwnerAccounting` for the static in-process Qwen3-TTS sidecar
 /// (`other_bytes == 0`, `graphs_bytes == 0` in eager PR 1), recording pre-primary
@@ -521,7 +521,7 @@ impl SpeechBackend for TtsEngineClient {
     }
 }
 
-fn speech_error_to_gateway(err: SpeechError) -> GatewayError {
+pub(crate) fn speech_error_to_gateway(err: SpeechError) -> GatewayError {
     match err {
         SpeechError::BadRequest { param, message } => {
             GatewayError::invalid(message).with_param(param)
@@ -533,7 +533,7 @@ fn speech_error_to_gateway(err: SpeechError) -> GatewayError {
     }
 }
 
-async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
@@ -1377,7 +1377,7 @@ where
 /// Deterministic 1-word startup warm-up pass exercising Talker prefill,
 /// Code Predictor, Talker decode step, and explicit-F32 12Hz decoder before
 /// reporting sidecar readiness.
-fn warmup_native_tts(
+pub(crate) fn warmup_native_tts(
     tts: &mut NativeTts,
     config: &Qwen3TtsConfig,
     tokenizer: &Qwen3TtsTokenizer,
@@ -1463,7 +1463,7 @@ fn split_piece_utf8_half(piece: &str) -> Option<(String, String)> {
 /// `max_prefill_tokens` (or whose prefill + `piece_max_frames` exceeds
 /// `max_talker_positions`). Returns HTTP 400 (`SpeechError::BadRequest`) without
 /// marking `EngineHealth` unhealthy if a single scalar char still cannot fit.
-fn build_fitting_prompts(
+pub(crate) fn build_fitting_prompts(
     raw_pieces: &[String],
     resolved: &ResolvedVoiceLanguage,
     config: &Qwen3TtsConfig,
@@ -1925,30 +1925,31 @@ mod tests {
 
     #[test]
     fn launcher_matches_cpu_plan_and_rejects_warm_owner_drift() {
-        let output = std::process::Command::new("python3")
-            .args([
-                "-c",
-                "import json,runpy; print(json.dumps(runpy.run_path('../../../scripts/lib/coordinator-gpus.py')['TTS_OWNER_BYTES']))",
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let owners: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let mut ledger = required_cpu(&cuteafd_ffi::tts::TtsSpec {
-            weight_bytes: owners["weights"].as_u64().unwrap(),
+        let ledger = required_cpu(&cuteafd_ffi::tts::TtsSpec {
+            weight_bytes: cuteafd_ffi::tts::QWEN3_TTS_WEIGHT_BYTES,
             ..Default::default()
         })
         .unwrap();
-        ledger.utterances += 1;
-        check_owners(&owners, &ledger, "warm").unwrap();
-        ledger.workspace_bytes -= 256;
-        ledger.kv_bytes += 256;
-        assert!(check_owners(&owners, &ledger, "warm").is_err());
-        ledger.graphs_bytes += 256;
-        assert!(owner_bytes(&ledger).is_err());
-        ledger.graphs_bytes = 0;
-        ledger.other_bytes += 256;
-        assert!(owner_bytes(&ledger).is_err());
+        let planned = cuteafd_daemon_shared::cuteafd_loader_plan::plan::sidecar::qwen3_tts_native_ledger()
+            .unwrap();
+        assert_eq!(ledger.weights_bytes, planned.weights_bytes);
+        assert_eq!(ledger.kv_bytes, planned.kv_bytes);
+        assert_eq!(ledger.workspace_bytes, planned.workspace_bytes);
+        assert_eq!(ledger.graphs_bytes, planned.graphs_bytes);
+        assert_eq!(ledger.other_bytes, 0);
+
+        let owners = owner_bytes(&planned).unwrap();
+        let mut warm = ledger;
+        warm.utterances += 1;
+        check_owners(&owners, &warm, "warm").unwrap();
+        warm.workspace_bytes -= 256;
+        warm.kv_bytes += 256;
+        assert!(check_owners(&owners, &warm, "warm").is_err());
+        warm.graphs_bytes += 256;
+        assert!(owner_bytes(&warm).is_err());
+        warm.graphs_bytes = 0;
+        warm.other_bytes += 256;
+        assert!(owner_bytes(&warm).is_err());
     }
 
     fn write_byte_fallback_test_tokenizer(dir: &Path) {

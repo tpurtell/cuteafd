@@ -1663,10 +1663,10 @@ mod media_defaults_tests {
             );
         }
 
-        // Coordinator with remote Spark ASR only does NOT require coordinator CUDA_MODULE_LOADING=EAGER,
-        // and Spark `expertd-native` workers (zero CUDA graph capture sites; full startup warm-up pass)
-        // keep CUDA's default LAZY loading to avoid ~1.60 GiB of eager libcublasLt/libcufft UMA bloat
-        // measured on GB10 SM121.
+        // Coordinator with remote Spark ASR and/or TTS only does NOT require coordinator
+        // CUDA_MODULE_LOADING=EAGER, and Spark `expertd-native` workers (zero CUDA graph capture
+        // sites; full startup warm-up pass) keep CUDA's default LAZY loading to avoid ~1.60 GiB
+        // of eager libcublasLt/libcufft UMA bloat measured on GB10 SM121.
         let remote_cmd = super::cli::Cli::try_parse_from([
             "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so",
             "--rtx-gpus", "2",
@@ -1681,25 +1681,83 @@ mod media_defaults_tests {
             super::SidecarCudaLoadingAction::NotApplicable
         );
 
-        let spark_worker_cmd = super::cli::Cli::try_parse_from([
-            "cuteafd", "expertd-native", "--native-lib", "/native.so",
-            "--rank", "0",
-            "--device-budget-bytes", "128849018880",
-            "--sidecar-only",
-            "--sidecar-listen", "127.0.0.1:9203",
-            "--sidecar-auth-file", "/run/cuteafd/sidecar/auth.key",
-            "--sidecar-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            "--sidecar-asr-snapshot", "/asr",
+        let remote_tts_cmd = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-native", "--snapshot", "/model", "--native-lib", "/native.so",
+            "--rtx-gpus", "2",
+            "--sidecar-tts-peer", "10.0.0.4:9203",
+            "--sidecar-tts-auth-file", "/run/cuteafd/sidecar/auth.key",
+            "--sidecar-tts-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--sidecar-tts-spark-rank", "3",
         ])?
         .command;
         assert_eq!(
-            super::resolve_sidecar_cuda_module_loading(&spark_worker_cmd, |_| None)?,
+            super::resolve_sidecar_cuda_module_loading(&remote_tts_cmd, |_| Some("LAZY".into()))?,
             super::SidecarCudaLoadingAction::NotApplicable
         );
+        super::validate_sidecar_tts_tp2_support(&remote_tts_cmd)?;
+
+        let remote_both_cmd = super::cli::Cli::try_parse_from([
+            "cuteafd", "serve-dsv4", "--snapshot", "/model", "--native-lib", "/native.so",
+            "--split-device", "1",
+            "--sidecar-asr-peer", "10.0.0.4:9103",
+            "--sidecar-asr-auth-file", "/run/cuteafd/sidecar/auth.key",
+            "--sidecar-asr-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--sidecar-asr-spark-rank", "3",
+            "--sidecar-tts-peer", "10.0.0.4:9103",
+            "--sidecar-tts-auth-file", "/run/cuteafd/sidecar/auth.key",
+            "--sidecar-tts-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--sidecar-tts-spark-rank", "3",
+        ])?
+        .command;
         assert_eq!(
-            super::resolve_sidecar_cuda_module_loading(&spark_worker_cmd, |_| Some("LAZY".into()))?,
+            super::resolve_sidecar_cuda_module_loading(&remote_both_cmd, |_| Some("LAZY".into()))?,
             super::SidecarCudaLoadingAction::NotApplicable
         );
+        super::validate_sidecar_tts_tp2_support(&remote_both_cmd)?;
+
+        for spark_worker_argv in [
+            vec![
+                "cuteafd", "expertd-native", "--native-lib", "/native.so",
+                "--rank", "0",
+                "--device-budget-bytes", "128849018880",
+                "--sidecar-only",
+                "--sidecar-listen", "127.0.0.1:9203",
+                "--sidecar-auth-file", "/run/cuteafd/sidecar/auth.key",
+                "--sidecar-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "--sidecar-asr-snapshot", "/asr",
+            ],
+            vec![
+                "cuteafd", "expertd-native", "--native-lib", "/native.so",
+                "--rank", "0",
+                "--device-budget-bytes", "128849018880",
+                "--sidecar-only",
+                "--sidecar-listen", "127.0.0.1:9203",
+                "--sidecar-auth-file", "/run/cuteafd/sidecar/auth.key",
+                "--sidecar-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "--sidecar-tts-snapshot", "/tts",
+            ],
+            vec![
+                "cuteafd", "expertd-native", "--native-lib", "/native.so",
+                "--rank", "0",
+                "--device-budget-bytes", "128849018880",
+                "--sidecar-only",
+                "--sidecar-listen", "127.0.0.1:9203",
+                "--sidecar-auth-file", "/run/cuteafd/sidecar/auth.key",
+                "--sidecar-plan-hash", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "--sidecar-asr-snapshot", "/asr",
+                "--sidecar-tts-snapshot", "/tts",
+            ],
+        ] {
+            let spark_worker_cmd = super::cli::Cli::try_parse_from(&spark_worker_argv)?.command;
+            assert_eq!(
+                super::resolve_sidecar_cuda_module_loading(&spark_worker_cmd, |_| None)?,
+                super::SidecarCudaLoadingAction::NotApplicable
+            );
+            assert_eq!(
+                super::resolve_sidecar_cuda_module_loading(&spark_worker_cmd, |_| Some("LAZY".into()))?,
+                super::SidecarCudaLoadingAction::NotApplicable
+            );
+        }
 
         // TTS sidecar flags parse cleanly, coexist with LFM3, and are even allowed on serve-lfm3.
         let both_cmd = super::cli::Cli::try_parse_from([
@@ -2016,6 +2074,113 @@ mod media_defaults_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn merge_remote_spark_sidecar_owners_combines_cohosted_and_preserves_separate_ranks() -> anyhow::Result<()> {
+        use cuteafd_transport::sidecar_rpc::{SidecarLedgerReport, SidecarProbeResponse};
+        use cuteafd_transport::worker_selection::{PreweightMemorySample, PreweightSamplePhase};
+        use crate::shared::placement::preweight::SidecarPreweightOwner;
+
+        let make_probe = |rank: usize, media_reserved_bytes: u64, ledgers: Vec<SidecarLedgerReport>| {
+            SidecarProbeResponse {
+                plan_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                rank,
+                world: 1,
+                sidecar_only: true,
+                preweight: PreweightMemorySample {
+                    rank,
+                    world: 1,
+                    session_id: 7,
+                    device_id: 0,
+                    device_name: "NVIDIA GB10".into(),
+                    arch: "sm_121".into(),
+                    sm_major: 12,
+                    sm_minor: 1,
+                    phase: PreweightSamplePhase::PostMediaPreweight,
+                    physical_bytes: 120 << 30,
+                    free_bytes: 110 << 30,
+                    pre_media_free_bytes: Some(117 << 30),
+                    media_reserved_bytes,
+                    source: "cuda_allocatable_memory_info".into(),
+                },
+                sidecar_ledgers: ledgers,
+                process_rss_bytes: 0,
+                models: vec![],
+                cancel_metrics: Default::default(),
+                tts_cancel_metrics: None,
+            }
+        };
+        let asr_ledger = SidecarLedgerReport {
+            sidecar: "qwen3-asr".into(),
+            device: 0,
+            weights_bytes: 1_500_000_000,
+            kv_bytes: 200_000_000,
+            workspace_bytes: 100_000_000,
+            graphs_bytes: 0,
+            other_bytes: 0,
+            pool_tokens: 8192,
+            served_context: 8192,
+            rpc_buffer_cap_bytes: 57_600_000,
+        };
+        let tts_ledger = SidecarLedgerReport {
+            sidecar: "qwen3-tts".into(),
+            device: 0,
+            weights_bytes: 2_268_872_960,
+            kv_bytes: 474_284_032,
+            workspace_bytes: 102_811_648,
+            graphs_bytes: 0,
+            other_bytes: 0,
+            pool_tokens: 4096,
+            served_context: 4096,
+            rpc_buffer_cap_bytes: cuteafd_loader_plan::plan::sidecar::TTS_RPC_BUFFER_BYTES,
+        };
+        let combined_native = asr_ledger.total_bytes() + tts_ledger.total_bytes();
+        let cohosted_probe = make_probe(0, combined_native, vec![asr_ledger.clone(), tts_ledger.clone()]);
+        let asr_owner = SidecarPreweightOwner {
+            rank: 0,
+            planned_total_bytes: asr_ledger.total_bytes() + 300_000_000,
+            planned_native_ledger_bytes: asr_ledger.total_bytes(),
+            planned_blas_bytes: 67_508_224,
+            sidecar_names: vec!["qwen3-asr".into()],
+        };
+        let tts_owner = SidecarPreweightOwner {
+            rank: 0,
+            planned_total_bytes: tts_ledger.total_bytes() + 500_000_000,
+            planned_native_ledger_bytes: tts_ledger.total_bytes(),
+            planned_blas_bytes: 226_183_168,
+            sidecar_names: vec!["qwen3-tts".into()],
+        };
+        let merged = super::merge_remote_spark_sidecar_owners(&[
+            (&cohosted_probe, &asr_owner, true),
+            (&cohosted_probe, &tts_owner, true),
+        ])?;
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].1.rank, 0);
+        assert_eq!(merged[0].1.planned_native_ledger_bytes, combined_native);
+        assert_eq!(
+            merged[0].1.planned_total_bytes,
+            asr_owner.planned_total_bytes + tts_owner.planned_total_bytes
+        );
+        assert_eq!(
+            merged[0].1.planned_blas_bytes,
+            asr_owner.planned_blas_bytes + tts_owner.planned_blas_bytes
+        );
+        assert_eq!(merged[0].1.sidecar_names, vec!["qwen3-asr", "qwen3-tts"]);
+
+        // Separate Sparks remain distinct entries ordered by rank.
+        let p0 = make_probe(0, asr_ledger.total_bytes(), vec![asr_ledger]);
+        let p1 = make_probe(1, tts_ledger.total_bytes(), vec![tts_ledger]);
+        let mut tts_r1 = tts_owner;
+        tts_r1.rank = 1;
+        let separate = super::merge_remote_spark_sidecar_owners(&[
+            (&p1, &tts_r1, true),
+            (&p0, &asr_owner, true),
+        ])?;
+        assert_eq!(separate.len(), 2);
+        assert_eq!(separate[0].1.rank, 0);
+        assert_eq!(separate[1].1.rank, 1);
+        Ok(())
+    }
 }
 
 fn configure_sidecar_tts_cuda_module_loading(
@@ -2238,13 +2403,154 @@ fn parse_startup_cli() -> Result<Option<ParsedStartup>> {
     }))
 }
 
-/// Fail closed when `--sidecar-tts-snapshot` is requested on a 2-card paired-RTX
-/// primary whose custom scheduler does not yet coordinate via `GpuTurn`.
+/// Merge connected remote Spark sidecars per physical Spark rank so co-hosted
+/// ASR + TTS on a single Spark reconcile together as one combined
+/// `SidecarPreweightOwner` and distinct Sparks produce sorted per-rank entries.
+fn merge_remote_spark_sidecar_owners(
+    connected: &[(
+        &cuteafd_transport::sidecar_rpc::SidecarProbeResponse,
+        &shared::placement::preweight::SidecarPreweightOwner,
+        bool,
+    )],
+) -> Result<
+    Vec<(
+        cuteafd_transport::sidecar_rpc::SidecarProbeResponse,
+        shared::placement::preweight::SidecarPreweightOwner,
+        bool,
+    )>,
+> {
+    use std::collections::BTreeMap;
+    let mut by_rank: BTreeMap<
+        usize,
+        (
+            cuteafd_transport::sidecar_rpc::SidecarProbeResponse,
+            shared::placement::preweight::SidecarPreweightOwner,
+            bool,
+        ),
+    > = BTreeMap::new();
+    for &(probe, owner, dedicated) in connected {
+        owner.validate()?;
+        for ledger in &probe.sidecar_ledgers {
+            anyhow::ensure!(
+                ledger.other_bytes == 0,
+                "spark{} sidecar {} carries forbidden nonzero other_bytes ({})",
+                owner.rank,
+                ledger.sidecar,
+                ledger.other_bytes
+            );
+        }
+        match by_rank.get_mut(&owner.rank) {
+            None => {
+                by_rank.insert(owner.rank, (probe.clone(), owner.clone(), dedicated));
+            }
+            Some((existing_probe, existing_owner, existing_dedicated)) => {
+                anyhow::ensure!(
+                    *existing_dedicated == dedicated
+                        && existing_probe.sidecar_only == probe.sidecar_only
+                        && existing_probe.world == probe.world
+                        && existing_probe.plan_hash == probe.plan_hash,
+                    "co-hosted Spark sidecars on spark{} disagree on worker identity (dedicated={}/{}, sidecar_only={}/{}, world={}/{})",
+                    owner.rank,
+                    *existing_dedicated,
+                    dedicated,
+                    existing_probe.sidecar_only,
+                    probe.sidecar_only,
+                    existing_probe.world,
+                    probe.world
+                );
+                anyhow::ensure!(
+                    existing_probe.preweight.media_reserved_bytes
+                        == probe.preweight.media_reserved_bytes,
+                    "co-hosted Spark sidecars on spark{} disagree on media_reserved_bytes ({} vs {})",
+                    owner.rank,
+                    existing_probe.preweight.media_reserved_bytes,
+                    probe.preweight.media_reserved_bytes
+                );
+                existing_owner.planned_total_bytes = existing_owner
+                    .planned_total_bytes
+                    .checked_add(owner.planned_total_bytes)
+                    .with_context(|| format!("spark{} merged planned_total_bytes overflow", owner.rank))?;
+                existing_owner.planned_native_ledger_bytes = existing_owner
+                    .planned_native_ledger_bytes
+                    .checked_add(owner.planned_native_ledger_bytes)
+                    .with_context(|| {
+                        format!("spark{} merged planned_native_ledger_bytes overflow", owner.rank)
+                    })?;
+                existing_owner.planned_blas_bytes = existing_owner
+                    .planned_blas_bytes
+                    .checked_add(owner.planned_blas_bytes)
+                    .with_context(|| format!("spark{} merged planned_blas_bytes overflow", owner.rank))?;
+                for name in &owner.sidecar_names {
+                    if !existing_owner.sidecar_names.iter().any(|n| n == name) {
+                        existing_owner.sidecar_names.push(name.clone());
+                    }
+                }
+                existing_owner.validate()?;
+            }
+        }
+    }
+    Ok(by_rank.into_values().collect())
+}
+
+/// Reconcile dedicated `--sidecar-only` Interval 1 samples and install process-wide
+/// per-rank Spark sidecar deductions and pre-weight owners ONCE across all connected
+/// remote Spark sidecars (ASR-only, TTS-only, separate Sparks, or co-hosted on one Spark).
+fn finalize_remote_spark_sidecars(
+    connected: &[(
+        &cuteafd_transport::sidecar_rpc::SidecarProbeResponse,
+        &shared::placement::preweight::SidecarPreweightOwner,
+        bool,
+    )],
+) -> Result<()> {
+    if connected.is_empty() {
+        return Ok(());
+    }
+    let merged = merge_remote_spark_sidecar_owners(connected)?;
+    let max_rank = merged
+        .iter()
+        .map(|(_, owner, _)| owner.rank)
+        .max()
+        .unwrap_or(0);
+    let mut deductions = vec![0u64; max_rank + 1];
+    let mut owners = Vec::with_capacity(merged.len());
+    let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+    for (probe, owner, dedicated) in merged {
+        if dedicated {
+            shared::placement::preweight::reconcile_sidecar_only_sample(
+                &probe.preweight,
+                probe.world,
+                &owner,
+                0,
+                policy.spark_cap,
+                policy.spark_reserve.unwrap_or(0),
+                shared::memory_report::reconcile::DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES,
+            )
+            .with_context(|| {
+                format!(
+                    "reconciling --sidecar-only Interval 1 for spark{} ({:?})",
+                    owner.rank, owner.sidecar_names
+                )
+            })?;
+        }
+        deductions[owner.rank] = owner.planned_total_bytes;
+        owners.push(owner);
+    }
+    cuteafd_loader_placement::serving_capacity::spark_memory::install_sidecar_deductions(
+        &deductions,
+    )?;
+    shared::placement::preweight::install_sidecar_preweight_owners(&owners)?;
+    Ok(())
+}
+
+/// Fail closed when in-process `--sidecar-tts-snapshot` is requested on a 2-card
+/// paired-RTX primary whose custom scheduler does not yet coordinate via `GpuTurn`.
+/// Remote Spark-hosted TTS (`--sidecar-tts-peer`) does not touch coordinator RTX
+/// contexts and works cleanly on 1-card and 2-card primaries alike.
 fn validate_sidecar_tts_tp2_support(command: &Commands) -> Result<()> {
     let Some((api, _, _)) = command_api_args(command) else {
         return Ok(());
     };
-    if !api.sidecar.tts_enabled() {
+    if !api.sidecar.tts_in_process_enabled() {
         return Ok(());
     }
     match command {
@@ -2276,15 +2582,15 @@ fn resolve_sidecar_cuda_module_loading(
 ) -> Result<SidecarCudaLoadingAction> {
     // Only coordinator in-process RTX sidecars require CUDA_MODULE_LOADING=EAGER (to avoid
     // lazy module loads colliding with primary LLM CUDA graph capture on the shared RTX context).
-    // Remote Spark ASR (`--sidecar-asr-peer`) does not run on the coordinator GPU, and Spark
-    // `expertd-native` workers have zero CUDA graph capture sites, run a full startup warm-up
+    // Remote Spark ASR/TTS (`--sidecar-{asr,tts}-peer`) do not run on the coordinator GPU, and
+    // Spark `expertd-native` workers have zero CUDA graph capture sites, run a full startup warm-up
     // pass, and stay on CUDA's default LAZY loading (avoiding ~1.60 GiB of eager fatbin UMA bloat).
     let enabled = matches!(
         command_api_args(command),
         Some((api, family, _))
             if (family != "lfm3" && api.sidecar.lfm3_enabled())
                 || api.sidecar.asr_in_process_enabled()
-                || api.sidecar.tts_enabled()
+                || api.sidecar.tts_in_process_enabled()
                 || (family == "qwen4" && api.sidecar.elastic_vmm_enabled())
     );
     if !enabled {
@@ -2358,7 +2664,7 @@ fn validate_sidecar_paired_turn_contract(
     let Some((api, _, _)) = command_api_args(command) else {
         return Ok(());
     };
-    if !api.sidecar.enabled() {
+    if !api.sidecar.in_process_enabled() {
         return Ok(());
     }
     let cli_multi_rtx = command_is_multi_rtx(matches);
@@ -2491,6 +2797,7 @@ fn main() -> Result<()> {
     // Opt-in only (CUTEAFD_DIAG_STACK_ON_TIMEOUT=1): its handler is installed before any worker thread.
     shared::stack_dump::install();
     shared::vision::worker::register_v41_vision_worker(families::deepseek_v41::v41_vision_encoder::start_worker);
+    shared::qwen3_asr::register_spark_tts_worker(cuteafd_sidecar_tts::spark::start_spark_tts_worker);
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let result = shared::memory_report::finish(runtime.block_on(run(parsed)));
     shared::decode_graph::device::shutdown_traces();
@@ -2667,6 +2974,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
     let mut _sidecar_lfm3_runtime = None;
     let mut _sidecar_asr_runtime = None;
     let mut _sidecar_asr_remote_runtime = None;
+    let mut _sidecar_tts_remote_runtime = None;
     let mut sidecar_tts_runtime = None;
     let mut _sidecar_registration = None;
     let mut _elastic_plan_guard = None;
@@ -2699,7 +3007,9 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             let default_device = sub_matches
                 .and_then(|sub| sub.try_get_one::<i32>("device").ok().flatten().copied())
                 .unwrap_or(0);
-            let gpu_turn = command_is_paired_rtx(&command)
+            // Only allocate/install coordinator GpuTurn when an IN-PROCESS RTX sidecar is active
+            // on a paired TP2 coordinator; remote Spark sidecars never contend on RTX GpuTurn.
+            let gpu_turn = (sidecar.in_process_enabled() && command_is_paired_rtx(&command))
                 .then(|| std::sync::Arc::new(shared::gpu_turn::GpuTurn::new()));
             _sidecar_turn_guard = gpu_turn
                 .as_ref()
@@ -2730,7 +3040,9 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             }
             if sidecar.asr_remote_enabled() {
                 let spec = shared::qwen3_asr::RemoteSparkAsrSpec::from_args(sidecar)?;
-                let running = shared::qwen3_asr::connect_remote_spark_asr_sidecar(spec).await?;
+                let running =
+                    shared::qwen3_asr::connect_remote_spark_asr_sidecar_with_reconcile(spec, false)
+                        .await?;
                 entries.push(running.entry());
                 _sidecar_asr_remote_runtime = Some(running);
             } else if sidecar.asr_in_process_enabled() {
@@ -2744,7 +3056,16 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                 entries.push(running.entry());
                 _sidecar_asr_runtime = Some(running);
             }
-            if sidecar.tts_enabled() {
+            if sidecar.tts_remote_enabled() {
+                let spec = cuteafd_sidecar_tts::spark::RemoteSparkTtsSpec::from_args(sidecar)?;
+                let running =
+                    cuteafd_sidecar_tts::spark::connect_remote_spark_tts_sidecar_with_reconcile(
+                        spec, false,
+                    )
+                    .await?;
+                entries.push(running.entry());
+                _sidecar_tts_remote_runtime = Some(running);
+            } else if sidecar.tts_in_process_enabled() {
                 let spec = cuteafd_sidecar_tts::serve::InProcessTtsSidecarSpec::from_args(
                     sidecar,
                     native_lib,
@@ -2754,6 +3075,16 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                 let running = cuteafd_sidecar_tts::serve::spawn_in_process_tts_sidecar(spec).await?;
                 entries.push(running.entry());
                 sidecar_tts_runtime = Some(running);
+            }
+            {
+                let mut remote_connected = Vec::new();
+                if let Some(asr) = _sidecar_asr_remote_runtime.as_ref() {
+                    remote_connected.push((asr.probe(), asr.preweight_owner(), asr.dedicated()));
+                }
+                if let Some(tts) = _sidecar_tts_remote_runtime.as_ref() {
+                    remote_connected.push((tts.probe(), tts.preweight_owner(), tts.dedicated()));
+                }
+                finalize_remote_spark_sidecars(&remote_connected)?;
             }
             if !entries.is_empty() {
                 let guard = shared::api::install_process_sidecars(entries)?;

@@ -60,7 +60,8 @@ use cuteafd_transport::{
         SidecarAsrResponse, SidecarAuthSecret, SidecarCancelMetricsSnapshot, SidecarHealthResponse,
         SidecarLedgerReport, SidecarModelMetadata, SidecarProbeResponse, SidecarRpcClient,
         SidecarRpcClientError, SidecarRpcHandler, SidecarRpcServer, SidecarRpcServerConfig,
-        ASR_BYTE_SEMAPHORE_CAP,
+        SidecarTtsDoneResponse, SidecarTtsExecutionError, SidecarTtsRequest, SidecarTtsStreamChunk,
+        ASR_BYTE_SEMAPHORE_CAP, TTS_MAX_INFLIGHT_REQUESTS,
     },
     worker_selection::PreweightMemorySample,
 };
@@ -886,6 +887,7 @@ fn merge_asr_chunks(mut outputs: Vec<TranscriptionOutput>, samples: usize) -> Tr
 #[derive(Clone, Default)]
 pub struct WorkerFatalWake {
     triggered: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     reason: Arc<Mutex<Option<String>>>,
     cond: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -910,8 +912,21 @@ impl WorkerFatalWake {
         cv.notify_all();
     }
 
+    /// Signal clean graceful shutdown (e.g., SIGINT/SIGTERM on `--sidecar-only` worker).
+    pub fn notify_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let (lock, cv) = &*self.cond;
+        let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *flag = true;
+        cv.notify_all();
+    }
+
     pub fn is_fatal(&self) -> bool {
         self.triggered.load(Ordering::Acquire)
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
     }
 
     pub fn reason(&self) -> Option<String> {
@@ -937,6 +952,24 @@ impl WorkerFatalWake {
         }
         self.reason()
             .unwrap_or_else(|| "fatal sticky CUDA fault in Spark sidecar worker".into())
+    }
+
+    /// Block until either a sticky CUDA fault (`Some(reason)`) or graceful SIGINT/SIGTERM
+    /// shutdown (`None`) fires.
+    pub fn wait_for_fatal_or_shutdown(&self) -> Option<String> {
+        let (lock, cv) = &*self.cond;
+        let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*flag {
+            flag = cv.wait(flag).unwrap_or_else(|e| e.into_inner());
+        }
+        if self.is_fatal() {
+            Some(
+                self.reason()
+                    .unwrap_or_else(|| "fatal sticky CUDA fault in Spark sidecar worker".into()),
+            )
+        } else {
+            None
+        }
     }
 }
 
@@ -1874,7 +1907,7 @@ fn current_epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
-const DEFAULT_PROBE_SETTLING_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_PROBE_SETTLING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Execute one Qwen3-ASR transcription on canonical `16 kHz mono f32` PCM with explicit
 /// 4-phase cancellation checks (`Queued` before encode, `PostEncode` immediately after AuT
@@ -2318,8 +2351,47 @@ pub struct SparkAsrWorkerSpec {
     pub max_new_tokens: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct SparkTtsWorkerSpec {
+    pub snapshot: PathBuf,
+    pub model_id: String,
+    pub revision: Option<String>,
+    pub default_voice: String,
+}
+
+/// Live Spark-hosted TTS runtime handle implemented by `cuteafd-sidecar-tts` and registered
+/// from the daemon binary crate (mirroring `vision::worker::register_v41_vision_worker` so
+/// `cuteafd-daemon-shared` stays free of circular crate dependencies).
+pub trait SparkTtsRuntime: Send + Sync + 'static {
+    fn ledger(&self) -> SidecarLedgerReport;
+    fn model_metadata(&self) -> SidecarModelMetadata;
+    fn synthesize(
+        &self,
+        req: SidecarTtsRequest,
+        cancelled: Arc<AtomicBool>,
+        emit: &mut dyn FnMut(SidecarTtsStreamChunk) -> bool,
+    ) -> std::result::Result<SidecarTtsDoneResponse, SidecarTtsExecutionError>;
+    fn shutdown(&self);
+}
+
+pub type SparkTtsWorkerStarter = fn(
+    &SparkTtsWorkerSpec,
+    PathBuf,
+    u64,
+    usize,
+    WorkerFatalWake,
+) -> Result<Arc<dyn SparkTtsRuntime>>;
+
+static SPARK_TTS_STARTER: std::sync::OnceLock<SparkTtsWorkerStarter> = std::sync::OnceLock::new();
+
+/// Register the `Qwen3-TTS-0.6B` Spark worker starter from the daemon binary crate.
+pub fn register_spark_tts_worker(starter: SparkTtsWorkerStarter) {
+    let _ = SPARK_TTS_STARTER.set(starter);
+}
+
 /// Complete Spark-sidecar configuration passed to `expertd-native` (shared expert rank OR
-/// `--sidecar-only` rank).
+/// `--sidecar-only` rank). Supports ASR-only, TTS-only, or co-hosted ASR + TTS on one
+/// multiplexed `CAFDSC03` listener.
 #[derive(Debug, Clone)]
 pub struct SparkSidecarWorkerConfig {
     pub listen: String,
@@ -2329,6 +2401,7 @@ pub struct SparkSidecarWorkerConfig {
     pub world: usize,
     pub sidecar_only: bool,
     pub asr: Option<SparkAsrWorkerSpec>,
+    pub tts: Option<SparkTtsWorkerSpec>,
 }
 
 struct SparkAsrWorkItem {
@@ -2343,7 +2416,9 @@ struct SparkSidecarRpcService {
     rank: usize,
     world: usize,
     sidecar_only: bool,
-    asr_tx: std::sync::mpsc::SyncSender<SparkAsrWorkItem>,
+    asr_tx: Option<std::sync::mpsc::SyncSender<SparkAsrWorkItem>>,
+    tts: Option<Arc<dyn SparkTtsRuntime>>,
+    capabilities: Vec<String>,
     probe_state: Arc<Mutex<SidecarProbeResponse>>,
     /// Gate `CAFDSC03` `PROBE` until `RunningSparkSidecars::update_preweight_sample` installs
     /// the settled post-`release_sync_h2d_staging()` UMA sample (prevents serving a stale
@@ -2370,6 +2445,10 @@ impl SidecarRpcHandler for SparkSidecarRpcService {
 
     fn health(&self) -> SidecarHealthResponse {
         let reason = self.fatal_wake.reason();
+        let (models, sidecar_ledgers) = {
+            let guard = self.probe_state.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.models.clone(), guard.sidecar_ledgers.clone())
+        };
         SidecarHealthResponse {
             ok: reason.is_none(),
             plan_hash: self.plan_hash_hex.clone(),
@@ -2378,7 +2457,14 @@ impl SidecarRpcHandler for SparkSidecarRpcService {
             active_asr_requests: 0,
             queued_asr_bytes: 0,
             asr_byte_cap: ASR_BYTE_SEMAPHORE_CAP,
+            active_tts_requests: 0,
+            queued_tts_requests: 0,
+            tts_inflight_cap: TTS_MAX_INFLIGHT_REQUESTS,
             cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+            tts_cancel_metrics: None,
+            capabilities: self.capabilities.clone(),
+            models,
+            sidecar_ledgers,
             reason,
         }
     }
@@ -2395,8 +2481,13 @@ impl SidecarRpcHandler for SparkSidecarRpcService {
                 message: reason,
             });
         }
+        let Some(asr_tx) = &self.asr_tx else {
+            return Err(SidecarAsrExecutionError::BadRequest(
+                "qwen3-asr is not hosted on this Spark sidecar worker".into(),
+            ));
+        };
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        self.asr_tx
+        asr_tx
             .send(SparkAsrWorkItem {
                 meta,
                 pcm_16k,
@@ -2420,9 +2511,30 @@ impl SidecarRpcHandler for SparkSidecarRpcService {
         })?
     }
 
+    fn synthesize_tts(
+        &self,
+        req: SidecarTtsRequest,
+        cancelled: Arc<AtomicBool>,
+        emit: &mut dyn FnMut(SidecarTtsStreamChunk) -> bool,
+    ) -> std::result::Result<SidecarTtsDoneResponse, SidecarTtsExecutionError> {
+        if let Some(reason) = self.fatal_wake.reason() {
+            return Err(SidecarTtsExecutionError::FatalCuda {
+                code: 700,
+                message: reason,
+            });
+        }
+        let Some(tts) = &self.tts else {
+            return Err(SidecarTtsExecutionError::BadRequest {
+                param: Some("model".into()),
+                message: "qwen3-tts is not hosted on this Spark sidecar worker".into(),
+            });
+        };
+        tts.synthesize(req, cancelled, emit)
+    }
+
     fn on_fatal_cuda(&self, code: i32, message: &str) {
         let attribution = format!(
-            "fatal sticky CUDA fault in sidecar/qwen3-asr on spark{}: code {code}: {message}",
+            "fatal sticky CUDA fault in Spark sidecar on spark{}: code {code}: {message}",
             self.rank
         );
         tracing::error!("{attribution}");
@@ -2433,16 +2545,37 @@ impl SidecarRpcHandler for SparkSidecarRpcService {
 /// Live handle keeping Spark-hosted sidecar GPU allocations and the `CAFDSC03` RPC server alive
 /// inside `expertd-native`.
 pub struct RunningSparkSidecars {
-    server: SidecarRpcServer,
+    server: Option<SidecarRpcServer>,
     probe_state: Arc<Mutex<SidecarProbeResponse>>,
     probe_settled: Arc<AtomicBool>,
     reserved_bytes: u64,
-    _worker_thread: Option<std::thread::JoinHandle<()>>,
+    asr_tx: Option<std::sync::mpsc::SyncSender<SparkAsrWorkItem>>,
+    asr_worker_thread: Option<std::thread::JoinHandle<()>>,
+    tts_runtime: Option<Arc<dyn SparkTtsRuntime>>,
+}
+
+impl Drop for RunningSparkSidecars {
+    fn drop(&mut self) {
+        // Stop accepting RPCs and drain in-flight RPC tasks first.
+        drop(self.server.take());
+        // Shut down TTS worker cleanly.
+        if let Some(tts) = self.tts_runtime.take() {
+            tts.shutdown();
+        }
+        // Drop ASR sender to exit ASR compute thread and join cleanly.
+        drop(self.asr_tx.take());
+        if let Some(handle) = self.asr_worker_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl RunningSparkSidecars {
     pub fn address(&self) -> SocketAddr {
-        self.server.address()
+        self.server
+            .as_ref()
+            .expect("SidecarRpcServer live while RunningSparkSidecars is live")
+            .address()
     }
 
     pub fn reserved_bytes(&self) -> u64 {
@@ -2470,9 +2603,10 @@ impl RunningSparkSidecars {
     }
 }
 
-/// Start Spark-hosted sidecars inside `expertd-native` on the **same primary CUDA context**
-/// (device 0), right after `start_encoders()` and BEFORE `release_sync_h2d_staging()` and
-/// `borrow_carveout()`. Drops `PackedQwen3AsrWeights` (~1.5 GiB) immediately after GPU upload!
+/// Start Spark-hosted sidecars (ASR-only, TTS-only, or co-hosted ASR + TTS) inside
+/// `expertd-native` on the **same primary CUDA context** (device 0), right after
+/// `start_encoders()` and BEFORE `release_sync_h2d_staging()` and `borrow_carveout()`.
+/// Drops host weight staging buffers immediately after GPU upload (RFC §2.2).
 #[allow(clippy::too_many_arguments)]
 pub fn start_spark_sidecars(
     config: &SparkSidecarWorkerConfig,
@@ -2481,10 +2615,10 @@ pub fn start_spark_sidecars(
     initial_preweight: PreweightMemorySample,
     fatal_wake: WorkerFatalWake,
 ) -> Result<RunningSparkSidecars> {
-    let asr_spec = config
-        .asr
-        .clone()
-        .context("SparkSidecarWorkerConfig requires at least one enabled sidecar (asr)")?;
+    ensure!(
+        config.asr.is_some() || config.tts.is_some(),
+        "SparkSidecarWorkerConfig requires at least one enabled sidecar (asr or tts)"
+    );
     let secret = SidecarAuthSecret::load_from_file(&config.auth_file)?;
     let listen_addr: SocketAddr = config
         .listen
@@ -2492,239 +2626,308 @@ pub fn start_spark_sidecars(
         .with_context(|| format!("parsing --sidecar-listen {:?}", config.listen))?;
     let plan_hash_hex = encode_hex_32(&config.plan_hash);
 
-    let cfg = load_checkpoint_config(&asr_spec.snapshot)?;
-    let tokenizer = Arc::new(
-        LoadedTokenizer::from_snapshot(&asr_spec.snapshot).with_context(|| {
-            format!(
-                "loading Spark Qwen3-ASR tokenizer from {}",
-                asr_spec.snapshot.display()
-            )
-        })?,
-    );
+    let mut remaining_budget = device_budget;
+    let mut reserved_bytes = 0u64;
+    let mut sidecar_ledgers = Vec::new();
+    let mut models = Vec::new();
+    let mut capabilities = Vec::new();
 
-    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<SparkAsrWorkItem>(4);
-    let (ready_tx, ready_rx) =
-        std::sync::mpsc::sync_channel::<Result<(SidecarLedgerReport, bool)>>(1);
+    // --- 1. Boot Spark-hosted Qwen3-ASR if configured ---
+    let mut asr_tx_opt: Option<std::sync::mpsc::SyncSender<SparkAsrWorkItem>> = None;
+    let mut asr_worker_thread: Option<std::thread::JoinHandle<()>> = None;
+    if let Some(asr_spec) = config.asr.clone() {
+        let cfg = load_checkpoint_config(&asr_spec.snapshot)?;
+        let tokenizer = Arc::new(
+            LoadedTokenizer::from_snapshot(&asr_spec.snapshot).with_context(|| {
+                format!(
+                    "loading Spark Qwen3-ASR tokenizer from {}",
+                    asr_spec.snapshot.display()
+                )
+            })?,
+        );
+        let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<SparkAsrWorkItem>(4);
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::sync_channel::<Result<(SidecarLedgerReport, bool)>>(1);
 
-    let worker_rank = config.rank;
-    let worker_fatal = fatal_wake.clone();
-    let boot_asr = asr_spec.clone();
-    let worker_thread = std::thread::Builder::new()
-        .name(format!("spark{worker_rank}-asr-sidecar"))
-        .spawn(move || {
-            let boot = (|| -> Result<(NativeQwen3AsrAudio, NativeQwen3AsrDecoder, SidecarLedgerReport, bool)> {
-                let packed =
-                    load_and_pack_weights(&boot_asr.snapshot, &cfg, boot_asr.pool_tokens)?;
-                // SAFETY: `NativeLibrary` handle is kept alive via runtime owners on device 0.
-                let library = unsafe { NativeLibrary::load(&native_lib_path)? };
-                library.cuda_set_device(0)?;
-                let gpu = library.cuda_device_info(0)?;
-                validate_asr_cuda_device(
-                    gpu.cuda_available,
-                    gpu.integrated,
-                    gpu.compute_capability_major,
-                    gpu.compute_capability_minor,
-                    true,
-                    0,
-                )?;
+        let worker_rank = config.rank;
+        let worker_fatal = fatal_wake.clone();
+        let boot_asr = asr_spec.clone();
+        let lib_for_asr = native_lib_path.clone();
+        let asr_budget = remaining_budget;
+        let handle = std::thread::Builder::new()
+            .name(format!("spark{worker_rank}-asr-sidecar"))
+            .spawn(move || {
+                let boot = (|| -> Result<(NativeQwen3AsrAudio, NativeQwen3AsrDecoder, SidecarLedgerReport, bool)> {
+                    let packed =
+                        load_and_pack_weights(&boot_asr.snapshot, &cfg, boot_asr.pool_tokens)?;
+                    // SAFETY: `NativeLibrary` handle is kept alive via runtime owners on device 0.
+                    let library = unsafe { NativeLibrary::load(&lib_for_asr)? };
+                    library.cuda_set_device(0)?;
+                    let gpu = library.cuda_device_info(0)?;
+                    validate_asr_cuda_device(
+                        gpu.cuda_available,
+                        gpu.integrated,
+                        gpu.compute_capability_major,
+                        gpu.compute_capability_minor,
+                        true,
+                        0,
+                    )?;
 
-                let audio_req = NativeQwen3AsrAudio::required(&native_lib_path, &packed.audio_spec)?;
-                let dec_req =
-                    NativeQwen3AsrDecoder::required(&native_lib_path, &packed.decoder_spec)?;
-                let total_needed = audio_req.total_bytes()?.saturating_add(dec_req.total_bytes()?);
-                ensure!(
-                    total_needed <= device_budget,
-                    "spark{worker_rank} Qwen3-ASR sidecar native ledger ({total_needed} B) exceeds device budget ({device_budget} B)"
-                );
-                let (free_bytes, _) = library.cuda_allocatable_memory_info()?;
-                ensure!(
-                    (free_bytes as u64) >= total_needed,
-                    "spark{worker_rank} insufficient allocatable memory for Qwen3-ASR: need {total_needed} B, free {free_bytes} B"
-                );
+                    let audio_req = NativeQwen3AsrAudio::required(&lib_for_asr, &packed.audio_spec)?;
+                    let dec_req =
+                        NativeQwen3AsrDecoder::required(&lib_for_asr, &packed.decoder_spec)?;
+                    let total_needed = audio_req.total_bytes()?.saturating_add(dec_req.total_bytes()?);
+                    ensure!(
+                        total_needed <= asr_budget,
+                        "spark{worker_rank} Qwen3-ASR sidecar native ledger ({total_needed} B) exceeds device budget ({asr_budget} B)"
+                    );
+                    let (free_bytes, _) = library.cuda_allocatable_memory_info()?;
+                    ensure!(
+                        (free_bytes as u64) >= total_needed,
+                        "spark{worker_rank} insufficient allocatable memory for Qwen3-ASR: need {total_needed} B, free {free_bytes} B"
+                    );
 
-                let _ledger_owner = cuteafd_ffi::memory_ledger::owner("sidecar/qwen3-asr");
-                let mut audio_rt = NativeQwen3AsrAudio::load(
-                    &native_lib_path,
-                    &packed.audio_spec,
-                    0,
-                    audio_req.total_bytes()?,
-                    &packed.audio_weights,
-                    MediaTags::new("sidecar/qwen3-asr"),
-                )?;
-                let tied_lm_head = packed.tied_lm_head;
-                let mut dec_rt = NativeQwen3AsrDecoder::load(
-                    &native_lib_path,
-                    &packed.decoder_spec,
-                    0,
-                    dec_req.total_bytes()?,
-                    &packed.decoder_weights,
-                )?;
-                // Drop ~1.5 GiB packed host staging buffers immediately after GPU upload (RFC §2.2).
-                drop(packed);
+                    let _ledger_owner = cuteafd_ffi::memory_ledger::owner("sidecar/qwen3-asr");
+                    let mut audio_rt = NativeQwen3AsrAudio::load(
+                        &lib_for_asr,
+                        &packed.audio_spec,
+                        0,
+                        audio_req.total_bytes()?,
+                        &packed.audio_weights,
+                        MediaTags::new("sidecar/qwen3-asr"),
+                    )?;
+                    let tied_lm_head = packed.tied_lm_head;
+                    let mut dec_rt = NativeQwen3AsrDecoder::load(
+                        &lib_for_asr,
+                        &packed.decoder_spec,
+                        0,
+                        dec_req.total_bytes()?,
+                        &packed.decoder_weights,
+                    )?;
+                    // Drop ~1.5 GiB packed host staging buffers immediately after GPU upload (RFC §2.2).
+                    drop(packed);
 
-                // Static linear page table [0, 1, ..., num_pages - 1] reused per serialized utterance.
-                let num_pages = (boot_asr.pool_tokens as usize) / QWEN3_ASR_DEC_PAGE_SIZE;
-                let warmup_page_table: Vec<i32> = (0..num_pages as i32).collect();
+                    let num_pages = (boot_asr.pool_tokens as usize) / QWEN3_ASR_DEC_PAGE_SIZE;
+                    let warmup_page_table: Vec<i32> = (0..num_pages as i32).collect();
 
-                // Run ONE real startup warm-up pass (1 s silent PCM -> AuT encode -> decoder prefill
-                // -> 1 decode step) BEFORE publishing readiness so SM121 cuFFT plans, cuBLAS kernels,
-                // and native AuT/decoder modules materialize before `PreweightMemorySample` and
-                // before any live expert RPCs.
-                {
-                    let warmup_pcm = vec![0.0f32; ASR_SAMPLE_RATE as usize];
-                    let warmup_audio_tokens =
-                        output_tokens_for_mel_frames(mel_frames_for_samples(warmup_pcm.len()));
-                    let warmup_plan = build_asr_prompt_and_reserve_kv(
-                        &tokenizer,
-                        warmup_audio_tokens,
-                        None,
-                        None,
-                        boot_asr.pool_tokens as usize,
-                        1,
-                    )
-                    .map_err(|e| anyhow::anyhow!("Spark ASR warm-up prompt build failed: {e}"))?;
-                    let encoded_warmup = audio_rt
-                        .encode_to_device(&warmup_pcm)
-                        .context("Spark ASR startup warm-up AuT encode failed")?;
-                    let warmup_tok0 = dec_rt
-                        .prefill(
-                            &warmup_plan.token_ids,
-                            TOKEN_AUDIO_PAD,
-                            Some(&encoded_warmup),
-                            &warmup_page_table,
+                    {
+                        let warmup_pcm = vec![0.0f32; ASR_SAMPLE_RATE as usize];
+                        let warmup_audio_tokens =
+                            output_tokens_for_mel_frames(mel_frames_for_samples(warmup_pcm.len()));
+                        let warmup_plan = build_asr_prompt_and_reserve_kv(
+                            &tokenizer,
+                            warmup_audio_tokens,
                             None,
-                        )
-                        .context("Spark ASR startup warm-up decoder prefill failed")?;
-                    drop(encoded_warmup);
-                    let _warmup_tok1 = dec_rt
-                        .decode_one(
-                            warmup_tok0,
-                            warmup_plan.token_ids.len() as i32,
-                            &warmup_page_table,
                             None,
+                            boot_asr.pool_tokens as usize,
+                            1,
                         )
-                        .context("Spark ASR startup warm-up decoder step failed")?;
-                }
+                        .map_err(|e| anyhow::anyhow!("Spark ASR warm-up prompt build failed: {e}"))?;
+                        let encoded_warmup = audio_rt
+                            .encode_to_device(&warmup_pcm)
+                            .context("Spark ASR startup warm-up AuT encode failed")?;
+                        let warmup_tok0 = dec_rt
+                            .prefill(
+                                &warmup_plan.token_ids,
+                                TOKEN_AUDIO_PAD,
+                                Some(&encoded_warmup),
+                                &warmup_page_table,
+                                None,
+                            )
+                            .context("Spark ASR startup warm-up decoder prefill failed")?;
+                        drop(encoded_warmup);
+                        let _warmup_tok1 = dec_rt
+                            .decode_one(
+                                warmup_tok0,
+                                warmup_plan.token_ids.len() as i32,
+                                &warmup_page_table,
+                                None,
+                            )
+                            .context("Spark ASR startup warm-up decoder step failed")?;
+                    }
 
-                let audio_ledger = audio_rt.ledger()?;
-                let dec_ledger = dec_rt.ledger()?;
-                let report = SidecarLedgerReport {
-                    sidecar: "qwen3-asr".into(),
-                    device: 0,
-                    weights_bytes: audio_ledger.weights.saturating_add(dec_ledger.weights),
-                    kv_bytes: dec_ledger.kv,
-                    workspace_bytes: audio_ledger
-                        .workspace_total
-                        .saturating_add(dec_ledger.workspace_total),
-                    graphs_bytes: 0,
-                    other_bytes: 0,
-                    pool_tokens: u64::from(boot_asr.pool_tokens),
-                    served_context: boot_asr.pool_tokens as usize,
-                    rpc_buffer_cap_bytes: ASR_BYTE_SEMAPHORE_CAP as u64,
+                    let audio_ledger = audio_rt.ledger()?;
+                    let dec_ledger = dec_rt.ledger()?;
+                    let report = SidecarLedgerReport {
+                        sidecar: "qwen3-asr".into(),
+                        device: 0,
+                        weights_bytes: audio_ledger.weights.saturating_add(dec_ledger.weights),
+                        kv_bytes: dec_ledger.kv,
+                        workspace_bytes: audio_ledger
+                            .workspace_total
+                            .saturating_add(dec_ledger.workspace_total),
+                        graphs_bytes: 0,
+                        other_bytes: 0,
+                        pool_tokens: u64::from(boot_asr.pool_tokens),
+                        served_context: boot_asr.pool_tokens as usize,
+                        rpc_buffer_cap_bytes: ASR_BYTE_SEMAPHORE_CAP as u64,
+                    };
+                    Ok((audio_rt, dec_rt, report, tied_lm_head))
+                })();
+
+                let (mut audio_rt, mut dec_rt) = match boot {
+                    Ok((audio_rt, dec_rt, report, tied)) => {
+                        let _ = ready_tx.send(Ok((report, tied)));
+                        (audio_rt, dec_rt)
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
                 };
-                Ok((audio_rt, dec_rt, report, tied_lm_head))
-            })();
 
-            let (mut audio_rt, mut dec_rt) = match boot {
-                Ok((audio_rt, dec_rt, report, tied)) => {
-                    let _ = ready_tx.send(Ok((report, tied)));
-                    (audio_rt, dec_rt)
-                }
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err));
-                    return;
-                }
-            };
+                let num_pages = (boot_asr.pool_tokens as usize) / QWEN3_ASR_DEC_PAGE_SIZE;
+                let page_table: Vec<i32> = (0..num_pages as i32).collect();
+                let mut logits_buf = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
+                let mut rng_state: u64 = 0x517c_c1b7_2722_0a95;
 
-            let num_pages = (boot_asr.pool_tokens as usize) / QWEN3_ASR_DEC_PAGE_SIZE;
-            let page_table: Vec<i32> = (0..num_pages as i32).collect();
-            let mut logits_buf = vec![0.0f32; QWEN3_ASR_DEC_VOCAB];
-            let mut rng_state: u64 = 0x517c_c1b7_2722_0a95;
-
-            while let Ok(item) = work_rx.recv() {
-                let max_new = item
-                    .meta
-                    .max_new_tokens
-                    .unwrap_or(boot_asr.max_new_tokens)
-                    .clamp(1, MAX_ALLOWED_NEW_TOKENS);
-                let res = run_single_transcription_pcm(
-                    &mut audio_rt,
-                    &mut dec_rt,
-                    &tokenizer,
-                    &cfg,
-                    &page_table,
-                    &mut logits_buf,
-                    &mut rng_state,
-                    boot_asr.pool_tokens as usize,
-                    max_new,
-                    None,
-                    &item.pcm_16k,
-                    item.meta.language.as_deref(),
-                    item.meta.prompt.as_deref(),
-                    item.meta.temperature,
-                    &item.cancelled,
-                    || false,
-                    item.meta.inject_prelaunch_alloc_failure,
-                );
-                match res {
-                    Ok((out, timings)) => {
-                        let _ = item.reply.send(Ok(SidecarAsrResponse {
-                            text: out.text,
-                            language: out.language,
-                            duration_seconds: out.duration_seconds,
-                            prompt_tokens: out.prompt_tokens,
-                            output_tokens: out.output_tokens,
-                            truncated: out.truncated,
-                            finish_reason: out.finish_reason,
-                            encode_ms: timings.encode_ms,
-                            prefill_ms: timings.prefill_ms,
-                            decode_ms: timings.decode_ms,
-                            compute_start_epoch_ms: out.compute_start_ms,
-                            compute_end_epoch_ms: out.compute_end_ms,
-                        }));
-                    }
-                    Err(AsrRunError::Client(err)) => {
-                        let _ = item
-                            .reply
-                            .send(Err(SidecarAsrExecutionError::BadRequest(err.message)));
-                    }
-                    Err(AsrRunError::Cancelled(phase)) => {
-                        let _ = item
-                            .reply
-                            .send(Err(SidecarAsrExecutionError::Cancelled(phase)));
-                    }
-                    Err(AsrRunError::Recoverable(msg)) => {
-                        let _ = item
-                            .reply
-                            .send(Err(SidecarAsrExecutionError::Recoverable(msg)));
-                    }
-                    Err(AsrRunError::StickyCudaFault { code, detail }) => {
-                        let attribution = format!(
-                            "fatal sticky CUDA fault in sidecar/qwen3-asr on spark{worker_rank}: code {code}: {detail}"
-                        );
-                        tracing::error!("{attribution}");
-                        worker_fatal.notify_fatal(attribution.clone());
-                        let _ = item.reply.send(Err(SidecarAsrExecutionError::FatalCuda {
-                            code,
-                            message: attribution,
-                        }));
-                        break;
+                while let Ok(item) = work_rx.recv() {
+                    let max_new = item
+                        .meta
+                        .max_new_tokens
+                        .unwrap_or(boot_asr.max_new_tokens)
+                        .clamp(1, MAX_ALLOWED_NEW_TOKENS);
+                    let res = run_single_transcription_pcm(
+                        &mut audio_rt,
+                        &mut dec_rt,
+                        &tokenizer,
+                        &cfg,
+                        &page_table,
+                        &mut logits_buf,
+                        &mut rng_state,
+                        boot_asr.pool_tokens as usize,
+                        max_new,
+                        None,
+                        &item.pcm_16k,
+                        item.meta.language.as_deref(),
+                        item.meta.prompt.as_deref(),
+                        item.meta.temperature,
+                        &item.cancelled,
+                        || false,
+                        item.meta.inject_prelaunch_alloc_failure,
+                    );
+                    match res {
+                        Ok((out, timings)) => {
+                            let _ = item.reply.send(Ok(SidecarAsrResponse {
+                                text: out.text,
+                                language: out.language,
+                                duration_seconds: out.duration_seconds,
+                                prompt_tokens: out.prompt_tokens,
+                                output_tokens: out.output_tokens,
+                                truncated: out.truncated,
+                                finish_reason: out.finish_reason,
+                                encode_ms: timings.encode_ms,
+                                prefill_ms: timings.prefill_ms,
+                                decode_ms: timings.decode_ms,
+                                compute_start_epoch_ms: out.compute_start_ms,
+                                compute_end_epoch_ms: out.compute_end_ms,
+                            }));
+                        }
+                        Err(AsrRunError::Client(err)) => {
+                            let _ = item
+                                .reply
+                                .send(Err(SidecarAsrExecutionError::BadRequest(err.message)));
+                        }
+                        Err(AsrRunError::Cancelled(phase)) => {
+                            let _ = item
+                                .reply
+                                .send(Err(SidecarAsrExecutionError::Cancelled(phase)));
+                        }
+                        Err(AsrRunError::Recoverable(msg)) => {
+                            let _ = item
+                                .reply
+                                .send(Err(SidecarAsrExecutionError::Recoverable(msg)));
+                        }
+                        Err(AsrRunError::StickyCudaFault { code, detail }) => {
+                            let attribution = format!(
+                                "fatal sticky CUDA fault in sidecar/qwen3-asr on spark{worker_rank}: code {code}: {detail}"
+                            );
+                            tracing::error!("{attribution}");
+                            worker_fatal.notify_fatal(attribution.clone());
+                            let _ = item.reply.send(Err(SidecarAsrExecutionError::FatalCuda {
+                                code,
+                                message: attribution,
+                            }));
+                            break;
+                        }
                     }
                 }
-            }
-        })
-        .context("spawning Spark Qwen3-ASR compute thread")?;
+            })
+            .context("spawning Spark Qwen3-ASR compute thread")?;
 
-    let (ledger_report, tied_weights) = ready_rx
-        .recv()
-        .context("Spark Qwen3-ASR compute thread exited before readiness")??;
-    ensure!(
-        ledger_report.other_bytes == 0,
-        "spark{} Qwen3-ASR ledger carries forbidden nonzero other_bytes ({})",
-        config.rank,
-        ledger_report.other_bytes
-    );
-    let reserved_bytes = ledger_report.total_bytes();
+        let (ledger_report, tied_weights) = ready_rx
+            .recv()
+            .context("Spark Qwen3-ASR compute thread exited before readiness")??;
+        ensure!(
+            ledger_report.other_bytes == 0,
+            "spark{} Qwen3-ASR ledger carries forbidden nonzero other_bytes ({})",
+            config.rank,
+            ledger_report.other_bytes
+        );
+        let asr_reserved = ledger_report.total_bytes();
+        remaining_budget = remaining_budget
+            .checked_sub(asr_reserved)
+            .context("Spark Qwen3-ASR reservation exceeded device budget")?;
+        reserved_bytes = reserved_bytes
+            .checked_add(asr_reserved)
+            .context("Spark sidecar reserved bytes overflow")?;
+        sidecar_ledgers.push(ledger_report);
+        let asr_revision = asr_spec
+            .snapshot
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| {
+                (40..=64).contains(&s.len())
+                    && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .map(str::to_owned);
+        models.push(SidecarModelMetadata {
+            kind: "qwen3-asr".into(),
+            model_id: asr_spec.model_id.clone(),
+            revision: asr_revision,
+            pool_tokens: u64::from(asr_spec.pool_tokens),
+            max_new_tokens: asr_spec.max_new_tokens,
+            tied_weights,
+            ..Default::default()
+        });
+        capabilities.push("qwen3-asr".into());
+        asr_tx_opt = Some(work_tx);
+        asr_worker_thread = Some(handle);
+    }
+
+    // --- 2. Boot Spark-hosted Qwen3-TTS if configured ---
+    let mut tts_runtime: Option<Arc<dyn SparkTtsRuntime>> = None;
+    if let Some(tts_spec) = config.tts.as_ref() {
+        let starter = SPARK_TTS_STARTER.get().copied().context(
+            "Spark Qwen3-TTS worker starter was not registered in this binary (expected cuteafd-daemon)",
+        )?;
+        let tts = starter(
+            tts_spec,
+            native_lib_path.clone(),
+            remaining_budget,
+            config.rank,
+            fatal_wake.clone(),
+        )?;
+        let ledger_report = tts.ledger();
+        ensure!(
+            ledger_report.other_bytes == 0,
+            "spark{} Qwen3-TTS ledger carries forbidden nonzero other_bytes ({})",
+            config.rank,
+            ledger_report.other_bytes
+        );
+        let tts_reserved = ledger_report.total_bytes();
+        remaining_budget = remaining_budget
+            .checked_sub(tts_reserved)
+            .context("Spark Qwen3-TTS reservation exceeded remaining device budget")?;
+        let _ = remaining_budget;
+        reserved_bytes = reserved_bytes
+            .checked_add(tts_reserved)
+            .context("Spark sidecar reserved bytes overflow")?;
+        sidecar_ledgers.push(ledger_report);
+        models.push(tts.model_metadata());
+        capabilities.push("qwen3-tts".into());
+        tts_runtime = Some(tts);
+    }
 
     let probe_state = Arc::new(Mutex::new(SidecarProbeResponse {
         plan_hash: plan_hash_hex.clone(),
@@ -2732,16 +2935,11 @@ pub fn start_spark_sidecars(
         world: config.world,
         sidecar_only: config.sidecar_only,
         preweight: initial_preweight,
-        sidecar_ledgers: vec![ledger_report],
+        sidecar_ledgers,
         process_rss_bytes: current_process_rss_bytes(),
-        models: vec![SidecarModelMetadata {
-            kind: "qwen3-asr".into(),
-            model_id: asr_spec.model_id.clone(),
-            pool_tokens: u64::from(asr_spec.pool_tokens),
-            max_new_tokens: asr_spec.max_new_tokens,
-            tied_weights,
-        }],
+        models,
         cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+        tts_cancel_metrics: None,
     }));
 
     let probe_settled = Arc::new(AtomicBool::new(false));
@@ -2750,7 +2948,9 @@ pub fn start_spark_sidecars(
         rank: config.rank,
         world: config.world,
         sidecar_only: config.sidecar_only,
-        asr_tx: work_tx,
+        asr_tx: asr_tx_opt.clone(),
+        tts: tts_runtime.clone(),
+        capabilities: capabilities.clone(),
         probe_state: Arc::clone(&probe_state),
         probe_settled: Arc::clone(&probe_settled),
         fatal_wake,
@@ -2764,18 +2964,20 @@ pub fn start_spark_sidecars(
         rank = config.rank,
         sidecar_only = config.sidecar_only,
         address = %server.address(),
-        model = %asr_spec.model_id,
+        capabilities = ?capabilities,
         admitted_bytes = reserved_bytes,
         other_bytes = 0u64,
-        "Spark Qwen3-ASR CAFDSC03 sidecar loaded on primary CUDA context"
+        "Spark CAFDSC03 sidecar(s) loaded on primary CUDA context"
     );
 
     Ok(RunningSparkSidecars {
-        server,
+        server: Some(server),
         probe_state,
         probe_settled,
         reserved_bytes,
-        _worker_thread: Some(worker_thread),
+        asr_tx: asr_tx_opt,
+        asr_worker_thread,
+        tts_runtime,
     })
 }
 
@@ -3004,7 +3206,10 @@ impl TranscriptionBackend for RemoteSparkAsrBackend {
 
                 let resp = match client.transcribe_asr(meta, chunk).await {
                     Ok(resp) => Ok(resp),
-                    Err(SidecarRpcClientError::BadRequest(msg)) => Err(GatewayError::invalid(msg)),
+                    Err(SidecarRpcClientError::BadRequest(msg))
+                    | Err(SidecarRpcClientError::BadRequestParam { message: msg, .. }) => {
+                        Err(GatewayError::invalid(msg))
+                    }
                     Err(SidecarRpcClientError::QueueFull { message, .. }) => {
                         let mut err = GatewayError::new(ErrorKind::Overloaded, message);
                         err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
@@ -3060,6 +3265,8 @@ pub struct RunningRemoteSparkAsrSidecar {
     entry: SidecarEntry,
     health_state: Arc<RemoteHealthState>,
     probe: SidecarProbeResponse,
+    preweight_owner: SidecarPreweightOwner,
+    dedicated: bool,
     reconcile_report: Option<preweight::SidecarOnlyReconcileReport>,
     health_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -3075,6 +3282,14 @@ impl RunningRemoteSparkAsrSidecar {
 
     pub fn probe(&self) -> &SidecarProbeResponse {
         &self.probe
+    }
+
+    pub fn preweight_owner(&self) -> &SidecarPreweightOwner {
+        &self.preweight_owner
+    }
+
+    pub fn dedicated(&self) -> bool {
+        self.dedicated
     }
 
     pub fn reconcile_report(&self) -> Option<&preweight::SidecarOnlyReconcileReport> {
@@ -3096,6 +3311,16 @@ impl Drop for RunningRemoteSparkAsrSidecar {
 /// (zero double-deduction), log structured placement, and start dedicated 5 s `HEALTH` recovery.
 pub async fn connect_remote_spark_asr_sidecar(
     spec: RemoteSparkAsrSpec,
+) -> Result<RunningRemoteSparkAsrSidecar> {
+    connect_remote_spark_asr_sidecar_with_reconcile(spec, true).await
+}
+
+/// Connect coordinator to a Spark-hosted `Qwen3-ASR-0.6B` sidecar, optionally deferring
+/// Interval-1 reconciliation and process-wide deduction installation to the caller (used when
+/// coordinating multiple Spark sidecars such as ASR + TTS in `cuteafd-daemon`).
+pub async fn connect_remote_spark_asr_sidecar_with_reconcile(
+    spec: RemoteSparkAsrSpec,
+    reconcile_here: bool,
 ) -> Result<RunningRemoteSparkAsrSidecar> {
     let expected_hash_hex = encode_hex_32(&spec.plan_hash);
     let client = SidecarRpcClient::new(spec.peer, spec.secret.clone(), spec.plan_hash);
@@ -3216,7 +3441,7 @@ pub async fn connect_remote_spark_asr_sidecar(
     };
     owner.validate()?;
 
-    let reconcile_report = if spec.dedicated {
+    let reconcile_report = if reconcile_here && spec.dedicated {
         let policy = cuteafd_core::memory_policy::MemoryPolicy::current();
         let report = preweight::reconcile_sidecar_only_sample(
             &probe.preweight,
@@ -3238,7 +3463,7 @@ pub async fn connect_remote_spark_asr_sidecar(
         None
     };
 
-    if spec.install_process_deductions {
+    if reconcile_here && spec.install_process_deductions {
         let mut deductions = vec![0u64; spec.spark_rank + 1];
         deductions[spec.spark_rank] = owner.planned_total_bytes;
         cuteafd_loader_placement::serving_capacity::spark_memory::install_sidecar_deductions(
@@ -3386,6 +3611,8 @@ pub async fn connect_remote_spark_asr_sidecar(
         entry,
         health_state,
         probe,
+        preweight_owner: owner,
+        dedicated: spec.dedicated,
         reconcile_report,
         health_task,
     })
@@ -4940,8 +5167,10 @@ mod tests {
                     pool_tokens: 8_192,
                     max_new_tokens: 512,
                     tied_weights: true,
+                    ..Default::default()
                 }],
                 cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+                tts_cancel_metrics: None,
             })
         }
 
@@ -4954,7 +5183,14 @@ mod tests {
                 active_asr_requests: 0,
                 queued_asr_bytes: 0,
                 asr_byte_cap: ASR_BYTE_SEMAPHORE_CAP,
+                active_tts_requests: 0,
+                queued_tts_requests: 0,
+                tts_inflight_cap: TTS_MAX_INFLIGHT_REQUESTS,
                 cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+                tts_cancel_metrics: None,
+                capabilities: vec!["qwen3-asr".into()],
+                models: Vec::new(),
+                sidecar_ledgers: Vec::new(),
                 reason: None,
             }
         }
@@ -5399,8 +5635,10 @@ mod tests {
                     pool_tokens: 8_192,
                     max_new_tokens: 4_096,
                     tied_weights: true,
+                    ..Default::default()
                 }],
                 cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+                tts_cancel_metrics: None,
             })
         }
 
@@ -5413,7 +5651,14 @@ mod tests {
                 active_asr_requests: 0,
                 queued_asr_bytes: 0,
                 asr_byte_cap: ASR_BYTE_SEMAPHORE_CAP,
+                active_tts_requests: 0,
+                queued_tts_requests: 0,
+                tts_inflight_cap: TTS_MAX_INFLIGHT_REQUESTS,
                 cancel_metrics: SidecarCancelMetricsSnapshot::default(),
+                tts_cancel_metrics: None,
+                capabilities: vec!["qwen3-asr".into()],
+                models: Vec::new(),
+                sidecar_ledgers: Vec::new(),
                 reason: None,
             }
         }

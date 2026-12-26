@@ -1,20 +1,21 @@
-"""Pure-CPU verification for opt-in in-process Qwen3-TTS sidecar (`SIDECAR_TTS*`).
+"""Pure-CPU verification for opt-in Qwen3-TTS sidecar (`SIDECAR_TTS*`, RTX & SM121 Spark).
 
 Covers:
-1. `coordinator-gpus.py sidecar-admit --kind tts`: exact PR 1 footprint
-   (~2.65 GiB), RTX-only placement (refusing `spark*`), automatic rank
-   selection by remaining primary KV headroom, explicit `rtx:0`/`rtx:1`
-   pinning, `--reserved-bytes` co-residence accounting alongside LFM3, and
-   startup refusal when primary KV headroom is tight.
+1. `coordinator-gpus.py sidecar-admit --kind tts`: exact single-source Rust planner
+   sizing (`tts_sizing`, `2,845,968,640 B`), Spark-first placement (`auto`, `spark-idle`,
+   `spark`, `spark:<0..7>`), deterministic co-hosting & multi-Spark spreading via
+   `--reserved-spark-rank`, RTX fallback & pinning, `--reserved-bytes` co-residence
+   accounting alongside LFM3, and startup refusal on missing/invalid sizing or tight VRAM.
 2. `release-common.sh` / `family-keys.sh` key validation & `stop` mode support.
 3. End-to-end `run-family.sh` launcher sandbox tests (off-by-default zero-args,
-   opt-in forwarding of `--sidecar-tts-*`, coexistence with `SIDECAR_LFM3` on
-   both GLM5 Flash and DeepSeek V4.1 including fingerprint change, support
-   alongside primary `lfm3`, and tight-VRAM startup refusal).
+   RTX & Spark `--sidecar-tts-*` forwarding, 2-card V4.1 Spark TTS, deferred
+   `CUDA_MODULE_LOADING=LAZY`, co-hosted & spread ASR+TTS with single canonical
+   `plan_hash` and zero duplicate Docker mounts, and tight-VRAM startup refusal).
 """
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +34,51 @@ COMMON = ROOT / "scripts/lib/release-common.sh"
 FAMILY_KEYS = ROOT / "scripts/lib/family-keys.sh"
 GIB = 1 << 30
 MIB = 1 << 20
+ASR_8K = {"pool_tokens": 8192, "native_ledger_bytes": 2_604_170_240}
+
+
+def _make_tts_sizing() -> dict:
+    native = 2_845_968_640
+    pt = ((native + 4095) // 4096) * 48
+    bt = 67_508_224
+    bi = 158_674_944
+    blt = 201_461_760
+    host = 203_751_424
+    rpc = 8_454_144
+    proc = 1_596_606_464
+
+    def price(existing_worker: bool, has_blas: bool) -> dict:
+        blas_init = 0 if has_blas else bi
+        runtime = (0 if has_blas else blt) + host
+        resident = 0 if existing_worker else proc
+        return {
+            "native_ledger_bytes": native,
+            "page_table_bytes": pt,
+            "blas_thread_bytes": bt,
+            "blas_init_bytes": blas_init,
+            "runtime_overhead_bytes": runtime,
+            "rpc_buffer_bytes": rpc,
+            "process_resident_bytes": resident,
+            "total_bytes": native + pt + bt + blas_init + runtime + rpc + resident,
+        }
+
+    return {
+        "native_ledger_bytes": native,
+        "owner_bytes": {
+            "weights": 2_268_872_960,
+            "kv": 474_284_032,
+            "workspace": 102_811_648,
+            "graphs": 0,
+        },
+        "spark": {
+            "solo_existing_worker": price(True, False),
+            "shared_blas_existing_worker": price(True, True),
+            "sidecar_only_new_worker": price(False, False),
+        },
+    }
+
+
+TTS_SIZING = _make_tts_sizing()
 
 
 def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProcess[str]:
@@ -52,6 +98,8 @@ def _write_deployment(path: Path, rtx_devices: list[dict], spark_expert_world: i
     path.write_text(json.dumps({
         "spark_ranks": spark_expert_world,
         "spark_expert_world": spark_expert_world,
+        "asr_sizing": ASR_8K,
+        "tts_sizing": TTS_SIZING,
         "memory_layout": {"devices": rtx_devices},
     }))
     return path
@@ -62,6 +110,12 @@ def _make_fake_tts_snapshot(path: Path) -> Path:
     (path / "config.json").write_text(json.dumps({"model_type": "qwen3_tts"}))
     (path / "speech_tokenizer").mkdir(parents=True, exist_ok=True)
     (path / "speech_tokenizer" / "config.json").write_text(json.dumps({"model_type": "qwen3_tts_tokenizer_12hz"}))
+    return path
+
+
+def _make_fake_asr_snapshot(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}))
     return path
 
 
@@ -82,6 +136,25 @@ def _extract_serve_argv(result: subprocess.CompletedProcess[str], serve_cmd: str
     assert launch is not None, result.stderr
     # The sandbox prints raw arguments joined with spaces. Preserve embedded JSON quotes.
     return launch.split()
+
+
+def _extract_worker_docker_argvs(result: subprocess.CompletedProcess[str]) -> list[list[str]]:
+    out = []
+    for line in result.stderr.splitlines():
+        if line.startswith("docker run -d ") and " expertd-native " in line:
+            out.append(shlex.split(line))
+    return out
+
+
+def _docker_mount_destinations(argv: list[str]) -> list[str]:
+    dsts: list[str] = []
+    for idx, arg in enumerate(argv[:-1]):
+        if arg == "-v":
+            spec = argv[idx + 1]
+            parts = spec.split(":")
+            if len(parts) >= 2:
+                dsts.append(parts[1])
+    return dsts
 
 
 # --- coordinator-gpus.py sidecar-admit --kind tts ----------------------------
@@ -196,24 +269,156 @@ def test_tts_admit_picks_rank_and_respects_reserved_bytes(tmp_path: Path) -> Non
     assert "only 1 coordinator RTX GPU(s)" in oob.stderr
 
 
-@pytest.mark.parametrize("gpu_sel", ["spark", "spark:0", "spark:3"])
-def test_tts_admit_refuses_spark_placement(tmp_path: Path, gpu_sel: str) -> None:
-    deployment = _write_deployment(tmp_path / "plan.json", [
-        {"kind": "rtx", "index": 0, "items": [
-            {"category": "weights", "bytes": 20 * GIB},
-            {"category": "kv", "bytes": 60 * GIB},
-        ]},
-    ])
+@pytest.mark.parametrize("sizing", [
+    None,
+    {"native_ledger_bytes": 0, "owner_bytes": TTS_SIZING["owner_bytes"], "spark": TTS_SIZING["spark"]},
+    {"native_ledger_bytes": TTS_SIZING["native_ledger_bytes"],
+     "owner_bytes": {"weights": 1, "kv": 0, "workspace": 0, "graphs": 0},
+     "spark": TTS_SIZING["spark"]},
+    {"native_ledger_bytes": TTS_SIZING["native_ledger_bytes"],
+     "owner_bytes": TTS_SIZING["owner_bytes"],
+     "spark": {}},
+])
+def test_tts_admit_refuses_missing_or_invalid_sizing(tmp_path: Path, sizing) -> None:
+    deployment = _write_deployment(tmp_path / "plan.json", [])
+    plan = json.loads(deployment.read_text())
+    if sizing is None:
+        del plan["tts_sizing"]
+    else:
+        plan["tts_sizing"] = sizing
+    deployment.write_text(json.dumps(plan))
     res = _selector(
-        tmp_path, "sidecar-admit",
-        "--kind", "tts",
-        "--uuids", FAKE_GPU_UUIDS[0],
-        "--deployment", str(deployment),
-        "--gpu", gpu_sel,
-        gpus=fake_gpus(1, free_mib=96 << 10),
+        tmp_path, "sidecar-admit", "--kind", "tts",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+        "--configured-sparks", "1",
     )
     assert res.returncode == 2
-    assert "coordinator RTX GPUs only" in res.stderr
+    assert "deployment" in res.stderr and "TTS" in res.stderr
+
+
+def test_tts_admit_spark_placement_idle_shared_and_cohosted(tmp_path: Path) -> None:
+    deployment = _write_deployment(tmp_path / "plan.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 90 * GIB},
+            {"category": "kv", "bytes": 6 * GIB},
+        ]},
+    ])
+    # 1. Explicit spark:0 with 0 configured Sparks fails closed.
+    no_spark = _selector(
+        tmp_path / "no-spark", "sidecar-admit", "--kind", "tts",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+        "--gpu", "spark:0", gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert no_spark.returncode == 2
+    assert "SIDECAR_TTS_GPU=spark:0 requested rank 0" in no_spark.stderr
+
+    # 2. Idle Spark configured: `auto` and `spark-idle` both pick idle Spark 0 (--sidecar-only, 0 B RTX KV delta).
+    for policy in ("auto", "spark-idle"):
+        idle = _selector(
+            tmp_path / f"idle-{policy}", "sidecar-admit", "--kind", "tts",
+            "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+            "--sidecar-device", policy, "--configured-sparks", "1", "--gpu", "auto",
+            gpus=fake_gpus(1, free_mib=96 << 10),
+        )
+        assert idle.returncode == 0, idle.stderr
+        data = json.loads(idle.stdout)
+        assert data["kind"] == "tts"
+        assert data["placement"] == "spark"
+        assert data["spark_rank"] == 0
+        assert data["idle_spark"] is True
+        assert data["sidecar_only"] is True
+        assert data["truly_dedicated"] is True
+        assert data["native_ledger_bytes"] == 2_845_968_640
+        assert data["rpc_buffer_bytes"] == 8_454_144
+        assert data["primary_kv_delta_bytes"] == 0
+        assert data["estimated_bytes"] == TTS_SIZING["spark"]["sidecar_only_new_worker"]["total_bytes"]
+        assert data["deduction_bytes"] == (
+            TTS_SIZING["spark"]["sidecar_only_new_worker"]["total_bytes"]
+            - TTS_SIZING["spark"]["sidecar_only_new_worker"]["process_resident_bytes"]
+        )
+
+    # 3. With 2 idle Sparks and Spark 0 already reserved by an earlier sidecar, TTS spreads to Spark 1;
+    #    with only 1 idle Spark and Spark 0 reserved, TTS co-hosts on Spark 0 using shared-BLAS pricing!
+    spread = _selector(
+        tmp_path / "spread", "sidecar-admit", "--kind", "tts",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+        "--sidecar-device", "auto", "--configured-sparks", "2", "--gpu", "auto",
+        "--reserved-spark-rank", "0:4000000000:1",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert spread.returncode == 0, spread.stderr
+    assert json.loads(spread.stdout)["spark_rank"] == 1
+
+    cohost = _selector(
+        tmp_path / "cohost", "sidecar-admit", "--kind", "tts",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment),
+        "--sidecar-device", "auto", "--configured-sparks", "1", "--gpu", "auto",
+        "--reserved-spark-rank", "0:4000000000:1",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert cohost.returncode == 0, cohost.stderr
+    cohost_data = json.loads(cohost.stdout)
+    assert cohost_data["spark_rank"] == 0
+    assert cohost_data["sidecar_only"] is True
+    assert cohost_data["truly_dedicated"] is True
+    assert cohost_data["process_resident_bytes"] == 0
+    assert cohost_data["estimated_bytes"] == TTS_SIZING["spark"]["shared_blas_existing_worker"]["total_bytes"]
+
+    # 4. Shared expert Sparks only (S0 has vision encoder, S1 clean):
+    #    - `spark-idle` fails closed
+    #    - `spark` picks S1 deterministically even though S0 has more free memory
+    #    - `spark:0` pins S0 with shared BLAS savings (cuBLAS init + cuBLASLt init = 360,136,704 B)
+    shared_dep = tmp_path / "shared_plan.json"
+    shared_dep.write_text(json.dumps({
+        "spark_ranks": 2,
+        "spark_expert_world": 2,
+        "tts_sizing": TTS_SIZING,
+        "spark_roles": [
+            {"rank": 0, "experts": True, "engram": False, "encoder": {"kind": {"kind": "spark", "rank": 0}}},
+            {"rank": 1, "experts": True, "engram": False, "encoder": None},
+        ],
+        "memory_layout": {"devices": [
+            {"kind": "rtx", "index": 0, "items": [
+                {"category": "weights", "bytes": 90 * GIB},
+                {"category": "kv", "bytes": 6 * GIB},
+            ]},
+            {"kind": "spark", "index": 0, "worker_budget_bytes": 120 * GIB, "items": [{"category": "weights", "bytes": 60 * GIB}]},
+            {"kind": "spark", "index": 1, "worker_budget_bytes": 120 * GIB, "items": [{"category": "weights", "bytes": 80 * GIB}]},
+        ]},
+    }))
+    idle_fail = _selector(
+        tmp_path / "shared-idle-fail", "sidecar-admit", "--kind", "tts",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(shared_dep),
+        "--sidecar-device", "spark-idle", "--configured-sparks", "2", "--gpu", "auto",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert idle_fail.returncode == 2
+    assert "no idle/non-expert Spark" in idle_fail.stderr
+
+    spark_pick = _selector(
+        tmp_path / "shared-spark-pick", "sidecar-admit", "--kind", "tts",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(shared_dep),
+        "--sidecar-device", "spark", "--configured-sparks", "2", "--gpu", "auto",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert spark_pick.returncode == 0, spark_pick.stderr
+    picked = json.loads(spark_pick.stdout)
+    assert picked["spark_rank"] == 1
+    assert picked["sidecar_only"] is False
+    assert picked["truly_dedicated"] is False
+    assert picked["estimated_bytes"] == TTS_SIZING["spark"]["solo_existing_worker"]["total_bytes"]
+
+    pin0 = _selector(
+        tmp_path / "shared-pin0", "sidecar-admit", "--kind", "tts",
+        "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(shared_dep),
+        "--sidecar-device", "auto", "--configured-sparks", "2", "--gpu", "spark:0",
+        gpus=fake_gpus(1, free_mib=96 << 10),
+    )
+    assert pin0.returncode == 0, pin0.stderr
+    pin0_data = json.loads(pin0.stdout)
+    assert pin0_data["spark_rank"] == 0
+    assert picked["blas_bytes"] - pin0_data["blas_bytes"] == 158_674_944
+    assert pin0_data["estimated_bytes"] == TTS_SIZING["spark"]["shared_blas_existing_worker"]["total_bytes"]
 
 
 def test_tts_admit_reclaims_replaced_container_pid(tmp_path: Path) -> None:
@@ -273,8 +478,8 @@ printf 'OK:%s:%s:%s:%s' "$SIDECAR_TTS" "$SIDECAR_TTS_GPU" "$SIDECAR_TTS_DEFAULT_
 
 @pytest.mark.parametrize("bad_line,expected_err", [
     ("SIDECAR_TTS_REVISION=not-a-sha", "40..64 lowercase hex"),
-    ("SIDECAR_TTS_GPU=spark:0", "coordinator RTX GPUs only"),
-    ("SIDECAR_TTS_GPU=rtx:2", "auto, rtx, rtx:0 or rtx:1"),
+    ("SIDECAR_TTS_GPU=spark:8", "spark:0..7"),
+    ("SIDECAR_TTS_GPU=rtx:2", "spark:0..7"),
     ("SIDECAR_TTS_DEFAULT_VOICE=unknown_voice", "SIDECAR_TTS_DEFAULT_VOICE=unknown_voice is invalid"),
     ("SIDECAR_TTS_ALIAS=tts bad", "whitespace"),
 ])
@@ -430,7 +635,7 @@ def test_combined_lfm3_and_tts_refused_when_cumulative_headroom_insufficient(tmp
         plan_rtx_bytes=90 * GIB,
     )
     assert result.returncode == 2, result.stderr
-    assert "insufficient VRAM headroom for in-process Qwen3-TTS sidecar" in result.stderr
+    assert "insufficient VRAM headroom for in-process" in result.stderr
     assert "docker run -d" not in result.stderr
 
 
@@ -524,3 +729,214 @@ def test_auto_sidecar_prefers_unreserved_rank_when_capped_kv_scores_tie(tmp_path
     argv = _extract_serve_argv(res_launch, "serve-native")
     assert argv[argv.index("--sidecar-tts-device") + 1] == "0", argv
     assert argv[argv.index("--sidecar-lfm3-device") + 1] == "1", argv
+
+
+def test_preflight_native_media_declares_qwen3_tts_symbols() -> None:
+    preflight = ROOT / "scripts/launch/preflight-native-media.py"
+    res = subprocess.run(
+        [sys.executable, "-c", (
+            "import importlib.util\n"
+            f"spec = importlib.util.spec_from_file_location('p', {str(preflight)!r})\n"
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+            "assert 'qwen3-tts' in mod.REQUIRED\n"
+            "syms = set(mod.REQUIRED['qwen3-tts'][3])\n"
+            "assert 'cuteafd_tts_required' in syms\n"
+            "assert 'cuteafd_tts_synthesize_grouped' in syms\n"
+            "print('OK')\n"
+        )],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "OK"
+
+
+def test_sidecar_tts_spark_v41_2gpu_forwards_remote_peer_and_auth_args(tmp_path: Path) -> None:
+    tts_snap = _make_fake_tts_snapshot(tmp_path / "tts-snap")
+    sparks = "SPARK_COUNT=4\n" + "".join(
+        f"SPARK_{i}_HOST=h{i}\nSPARK_{i}_LANE_A=10.0.0.{i + 1}\n" for i in range(4)
+    )
+    base = (
+        "MODEL_REVISION=\nEXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\n"
+        "SIDECAR_DEVICE=spark\n"
+        f"SIDECAR_TTS={tts_snap}\n"
+        "SIDECAR_TTS_GPU=spark:2\n"
+        "SIDECAR_TTS_DEFAULT_VOICE=serena\n"
+        "SIDECAR_TTS_ALIAS=tts-1\n"
+        + sparks
+    )
+    res = _family_launch_result(
+        tmp_path / "v41-spark-tts",
+        {"model_type": "deepseek_v41"},
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        base,
+        physical_gpus=(0, 1),
+        extra_args=("--wip", "sidecar"),
+        execute_workers=True,
+    )
+    assert res.returncode == 0, res.stderr
+    argv = _extract_serve_argv(res, "serve-native")
+    assert "--sidecar-tts-snapshot" not in argv
+    assert "--sidecar-tts-device" not in argv
+    assert argv[argv.index("--sidecar-tts-peer") + 1] == "10.0.0.3:9203"
+    assert argv[argv.index("--sidecar-tts-auth-file") + 1] == "/run/cuteafd/sidecar/auth.key"
+    plan_hash = argv[argv.index("--sidecar-tts-plan-hash") + 1]
+    assert len(plan_hash) == 64
+    assert argv[argv.index("--sidecar-tts-spark-rank") + 1] == "2"
+    assert argv[argv.index("--sidecar-tts-default-voice") + 1] == "serena"
+    assert int(argv[argv.index("--sidecar-tts-native-ledger-bytes") + 1]) == 2_845_968_640
+    assert int(argv[argv.index("--sidecar-tts-deduction-bytes") + 1]) > 2_845_968_640
+    assert argv[argv.index("--sidecar-tts-alias") + 1] == "tts-1"
+    assert "CUDA_MODULE_LOADING=EAGER" not in argv
+
+    workers = [a for a in _extract_worker_docker_argvs(res) if "--sidecar-listen" in a]
+    assert len(workers) == 1, res.stderr
+    w = workers[0]
+    assert w[w.index("--sidecar-listen") + 1] == "10.0.0.3:9203"
+    assert w[w.index("--sidecar-plan-hash") + 1] == plan_hash
+    assert w[w.index("--sidecar-tts-snapshot") + 1] == str(tts_snap)
+    assert w[w.index("--sidecar-tts-default-voice") + 1] == "serena"
+    assert "CUDA_MODULE_LOADING=EAGER" not in w
+    dsts = _docker_mount_destinations(w)
+    assert len(dsts) == len(set(dsts)), f"duplicate V4.1 worker mount destinations: {dsts}"
+
+
+def test_sidecar_tts_auto_defers_cuda_module_loading_lazy_until_resolved(tmp_path: Path) -> None:
+    tts_snap = _make_fake_tts_snapshot(tmp_path / "tts-snap")
+    sparks = "SPARK_COUNT=2\nSPARK_0_HOST=h0\nSPARK_0_LANE_A=10.0.0.1\nSPARK_1_HOST=h1\nSPARK_1_LANE_A=10.0.0.2\n"
+    spark_ok = _family_launch_result(
+        tmp_path / "auto-lazy-idle-spark-tts",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "EXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            "CUDA_MODULE_LOADING=LAZY\n"
+            f"SIDECAR_TTS={tts_snap}\n"
+            + sparks
+        ),
+        physical_gpus=(0,),
+        preferred_ranks=1,
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready\nsidecar-only worker ready"},
+    )
+    assert spark_ok.returncode == 0, spark_ok.stderr
+    argv = _extract_serve_argv(spark_ok, "serve-glmf")
+    assert argv[argv.index("--sidecar-tts-peer") + 1] == "10.0.0.2:9103"
+    assert "--sidecar-tts-dedicated" in argv
+    assert "CUDA_MODULE_LOADING=LAZY" in argv
+    assert "CUDA_MODULE_LOADING=EAGER" not in argv
+
+    rtx_fail = _family_launch_result(
+        tmp_path / "auto-lazy-rtx-fallback-tts",
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "EXPERT_BACKEND=local\nSPARK_COUNT=0\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            "CUDA_MODULE_LOADING=LAZY\n"
+            f"SIDECAR_TTS={tts_snap}\n"
+        ),
+        physical_gpus=(0,),
+    )
+    assert rtx_fail.returncode == 2, rtx_fail.stderr
+    assert "CUDA_MODULE_LOADING=LAZY cannot be combined with in-process sidecars" in rtx_fail.stderr
+
+
+def test_sidecar_tts_and_asr_cohosted_and_spread_across_sparks_with_hub_mounts(tmp_path: Path) -> None:
+    asr_rev = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+    tts_rev = "85e237c12c027371202489a0ec509ded67b5e4b5"
+
+    def stage_hub_both(base: Path) -> None:
+        asr_snap = base / "hf" / "hub" / "models--Qwen--Qwen3-ASR-0.6B" / "snapshots" / asr_rev
+        asr_snap.mkdir(parents=True, exist_ok=True)
+        (asr_snap / "config.json").write_text(json.dumps({"model_type": "qwen3_asr"}))
+        tts_snap = base / "hf" / "hub" / "models--Qwen--Qwen3-TTS-12Hz-0.6B-CustomVoice" / "snapshots" / tts_rev
+        tts_snap.mkdir(parents=True, exist_ok=True)
+        (tts_snap / "config.json").write_text(json.dumps({"model_type": "qwen3_tts"}))
+
+    # 1. Co-hosted ASR + TTS on a single idle Spark (rank 1) under generic launcher (`execute_workers=True`):
+    #    - Single `expertd-native --sidecar-only` listener at 10.0.0.2:9103 hosting BOTH snapshots
+    #    - Same canonical 64-hex `plan_hash` across coordinator ASR, coordinator TTS, and worker
+    #    - ZERO duplicate Docker `-v` mount destinations
+    cohost_dir = tmp_path / "cohost-1-idle"
+    stage_hub_both(cohost_dir)
+    sparks_2 = "SPARK_COUNT=2\nSPARK_0_HOST=h0\nSPARK_0_LANE_A=10.0.0.1\nSPARK_1_HOST=h1\nSPARK_1_LANE_A=10.0.0.2\n"
+    cohost_res = _family_launch_result(
+        cohost_dir,
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "EXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            "SIDECAR_ASR=on\n"
+            "SIDECAR_TTS=on\n"
+            + sparks_2
+        ),
+        physical_gpus=(0,),
+        preferred_ranks=1,
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready\nsidecar-only worker ready"},
+        execute_workers=True,
+    )
+    assert cohost_res.returncode == 0, cohost_res.stderr
+    c_argv = _extract_serve_argv(cohost_res, "serve-glmf")
+    assert c_argv[c_argv.index("--sidecar-tts-peer") + 1] == "10.0.0.2:9103"
+    assert c_argv[c_argv.index("--sidecar-asr-peer") + 1] == "10.0.0.2:9103"
+    assert c_argv[c_argv.index("--sidecar-tts-revision") + 1] == tts_rev
+    tts_hash = c_argv[c_argv.index("--sidecar-tts-plan-hash") + 1]
+    asr_hash = c_argv[c_argv.index("--sidecar-asr-plan-hash") + 1]
+    assert tts_hash == asr_hash and len(tts_hash) == 64
+
+    cohost_workers = [a for a in _extract_worker_docker_argvs(cohost_res) if "--sidecar-listen" in a]
+    assert len(cohost_workers) == 1, cohost_res.stderr
+    cw = cohost_workers[0]
+    assert "--sidecar-only" in cw
+    assert cw[cw.index("--sidecar-plan-hash") + 1] == tts_hash
+    assert cw[cw.index("--sidecar-asr-snapshot") + 1].endswith(asr_rev)
+    assert cw[cw.index("--sidecar-tts-snapshot") + 1].endswith(tts_rev)
+    c_dsts = _docker_mount_destinations(cw)
+    assert len(c_dsts) == len(set(c_dsts)), f"duplicate co-hosted worker mounts: {c_dsts}"
+
+    # 2. Spread ASR + TTS across TWO idle Sparks (ranks 1 and 2):
+    #    - TTS (larger, admitted first) lands on idle rank 1; ASR lands on idle rank 2
+    #    - Auth secret staged to BOTH h1 and h2
+    #    - Both workers share the same canonical 64-hex `plan_hash`
+    spread_dir = tmp_path / "spread-2-idle"
+    stage_hub_both(spread_dir)
+    sparks_3 = (
+        "SPARK_COUNT=3\n"
+        "SPARK_0_HOST=h0\nSPARK_0_LANE_A=10.0.0.1\n"
+        "SPARK_1_HOST=h1\nSPARK_1_LANE_A=10.0.0.2\n"
+        "SPARK_2_HOST=h2\nSPARK_2_LANE_A=10.0.0.3\n"
+    )
+    spread_res = _family_launch_result(
+        spread_dir,
+        SPLIT_CONFIGS["glm5_flash"],
+        "test/glmf",
+        (
+            "EXPERT_PORT=9100\nSPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\n"
+            "SIDECAR_ASR=on\n"
+            "SIDECAR_TTS=on\n"
+            + sparks_3
+        ),
+        physical_gpus=(0,),
+        preferred_ranks=1,
+        extra_env={"STUB_WORKER_READY": "worker bootstrap ready\nsidecar-only worker ready"},
+        execute_workers=True,
+    )
+    assert spread_res.returncode == 0, spread_res.stderr
+    s_argv = _extract_serve_argv(spread_res, "serve-glmf")
+    assert s_argv[s_argv.index("--sidecar-tts-peer") + 1] == "10.0.0.2:9103"
+    assert s_argv[s_argv.index("--sidecar-asr-peer") + 1] == "10.0.0.3:9103"
+    s_tts_hash = s_argv[s_argv.index("--sidecar-tts-plan-hash") + 1]
+    s_asr_hash = s_argv[s_argv.index("--sidecar-asr-plan-hash") + 1]
+    assert s_tts_hash == s_asr_hash and len(s_tts_hash) == 64
+
+    spread_workers = [a for a in _extract_worker_docker_argvs(spread_res) if "--sidecar-listen" in a]
+    assert len(spread_workers) == 2, spread_res.stderr
+    by_listen = {w[w.index("--sidecar-listen") + 1]: w for w in spread_workers}
+    assert "10.0.0.2:9103" in by_listen and "10.0.0.3:9103" in by_listen
+    assert "--sidecar-tts-snapshot" in by_listen["10.0.0.2:9103"]
+    assert "--sidecar-asr-snapshot" not in by_listen["10.0.0.2:9103"]
+    assert "--sidecar-asr-snapshot" in by_listen["10.0.0.3:9103"]
+    assert "--sidecar-tts-snapshot" not in by_listen["10.0.0.3:9103"]
+    for w in spread_workers:
+        assert w[w.index("--sidecar-plan-hash") + 1] == s_tts_hash
+        dsts = _docker_mount_destinations(w)
+        assert len(dsts) == len(set(dsts)), f"duplicate spread worker mounts: {dsts}"

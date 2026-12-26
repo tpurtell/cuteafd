@@ -77,10 +77,34 @@ pub struct AsrSizing {
 }
 
 #[derive(Debug, Serialize)]
+pub struct TtsOwnerBytes {
+    pub weights: u64,
+    pub kv: u64,
+    pub workspace: u64,
+    pub graphs: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TtsSparkSizing {
+    pub solo_existing_worker: super::sidecar::SparkSidecarPrice,
+    pub shared_blas_existing_worker: super::sidecar::SparkSidecarPrice,
+    pub sidecar_only_new_worker: super::sidecar::SparkSidecarPrice,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TtsSizing {
+    pub native_ledger_bytes: u64,
+    pub owner_bytes: TtsOwnerBytes,
+    pub spark: TtsSparkSizing,
+}
+
+#[derive(Debug, Serialize)]
 pub struct DeploymentSpec<'a> {
     pub version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asr_sizing: Option<AsrSizing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_sizing: Option<TtsSizing>,
     pub family: &'a str,
     pub snapshot: &'a str,
     pub rtx_gpus: usize,
@@ -153,6 +177,55 @@ impl<'a> DeploymentSpec<'a> {
             self.asr_sizing = Some(AsrSizing {
                 pool_tokens,
                 native_ledger_bytes: super::sidecar::qwen3_asr_native_ledger_bytes(pool_tokens)?,
+            });
+        }
+        Ok(self)
+    }
+
+    /// Price `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` from the single Rust ledger
+    /// (both RTX owner breakdown and exact SM121 Spark pricing) when enabled.
+    pub fn with_tts_sizing(mut self, enabled: bool) -> Result<Self> {
+        if enabled {
+            let ledger = super::sidecar::qwen3_tts_native_ledger()?;
+            ensure!(
+                ledger.other_bytes == 0,
+                "Qwen3-TTS offline ledger carries forbidden nonzero other_bytes ({})",
+                ledger.other_bytes
+            );
+            let native_ledger_bytes = ledger
+                .total_bytes()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let solo_existing_worker = super::sidecar::price_spark_sidecar(
+                super::sidecar::SidecarKind::Tts,
+                native_ledger_bytes,
+                true,
+                false,
+            )?;
+            let shared_blas_existing_worker = super::sidecar::price_spark_sidecar(
+                super::sidecar::SidecarKind::Tts,
+                native_ledger_bytes,
+                true,
+                true,
+            )?;
+            let sidecar_only_new_worker = super::sidecar::price_spark_sidecar(
+                super::sidecar::SidecarKind::Tts,
+                native_ledger_bytes,
+                false,
+                false,
+            )?;
+            self.tts_sizing = Some(TtsSizing {
+                native_ledger_bytes,
+                owner_bytes: TtsOwnerBytes {
+                    weights: ledger.weights_bytes,
+                    kv: ledger.kv_bytes,
+                    workspace: ledger.workspace_bytes,
+                    graphs: ledger.graphs_bytes,
+                },
+                spark: TtsSparkSizing {
+                    solo_existing_worker,
+                    shared_blas_existing_worker,
+                    sidecar_only_new_worker,
+                },
             });
         }
         Ok(self)
@@ -315,7 +388,7 @@ impl<'a> DeploymentSpec<'a> {
                 }
             }
         }
-        Ok(Self { version: 1, asr_sizing: None, family, snapshot: &report.snapshot,
+        Ok(Self { version: 1, asr_sizing: None, tts_sizing: None, family, snapshot: &report.snapshot,
             rtx_gpus: options.rtx_gpus, spark_ranks: physical, spark_expert_world: ranks,
             replay_records: report.replay_records, spark_roles,
             prefill_unit_rows: report.prefill_unit_rows.unwrap_or(0),
@@ -605,6 +678,52 @@ mod tests {
             assert_eq!(value["asr_sizing"]["pool_tokens"], pool);
             assert_eq!(value["asr_sizing"]["native_ledger_bytes"], expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn deployment_prices_tts_only_when_requested() -> Result<()> {
+        let report = minimal_report("deepseek_v41", 0);
+        let options = DeploymentOptions { rtx_gpus: 2, ..Default::default() };
+        let plan = || DeploymentSpec::from_report(&report, &options);
+        assert!(serde_json::to_value(plan()?.with_tts_sizing(false)?)?.get("tts_sizing").is_none());
+
+        let value = serde_json::to_value(plan()?.with_tts_sizing(true)?)?;
+        assert_eq!(value["tts_sizing"]["native_ledger_bytes"], 2_845_968_640_u64);
+        assert_eq!(value["tts_sizing"]["owner_bytes"]["weights"], 2_268_872_960_u64);
+        assert_eq!(value["tts_sizing"]["owner_bytes"]["kv"], 474_284_032_u64);
+        assert_eq!(value["tts_sizing"]["owner_bytes"]["workspace"], 102_811_648_u64);
+        assert_eq!(value["tts_sizing"]["owner_bytes"]["graphs"], 0_u64);
+        let solo = super::super::sidecar::price_spark_sidecar(
+            super::super::sidecar::SidecarKind::Tts,
+            2_845_968_640,
+            true,
+            false,
+        )?;
+        let shared = super::super::sidecar::price_spark_sidecar(
+            super::super::sidecar::SidecarKind::Tts,
+            2_845_968_640,
+            true,
+            true,
+        )?;
+        let sidecar_only = super::super::sidecar::price_spark_sidecar(
+            super::super::sidecar::SidecarKind::Tts,
+            2_845_968_640,
+            false,
+            false,
+        )?;
+        assert_eq!(
+            value["tts_sizing"]["spark"]["solo_existing_worker"]["total_bytes"],
+            solo.total_bytes
+        );
+        assert_eq!(
+            value["tts_sizing"]["spark"]["shared_blas_existing_worker"]["total_bytes"],
+            shared.total_bytes
+        );
+        assert_eq!(
+            value["tts_sizing"]["spark"]["sidecar_only_new_worker"]["total_bytes"],
+            sidecar_only.total_bytes
+        );
         Ok(())
     }
 
