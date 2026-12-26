@@ -336,11 +336,43 @@ type UploadFn = unsafe extern "C" fn(*mut c_void, u64, *const u8, u64) -> i32;
 type CommitFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type LedgerFn = unsafe extern "C" fn(*mut c_void, *mut TtsLedger) -> i32;
 type DestroyFn = unsafe extern "C" fn(*mut c_void) -> i32;
+struct Checkpoint<'a> {
+    emit: &'a mut dyn FnMut(&[i16]) -> bool,
+    sent: usize,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+unsafe extern "C" fn checkpoint(ctx: *mut c_void, pcm: *const i16, frames: u32) -> i32 {
+    // SAFETY: native calls serially on the invoking thread during synthesis only.
+    let state = unsafe { &mut *ctx.cast::<Checkpoint<'_>>() };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let samples = frames as usize * TTS_SAMPLES_PER_FRAME;
+        let tile = if samples == 0 {
+            &[][..]
+        } else {
+            // SAFETY: the complete tile was drained before this callback and remains
+            // in the caller's output allocation until the synchronous call returns.
+            unsafe { std::slice::from_raw_parts(pcm, samples) }
+        };
+        state.sent += samples;
+        (state.emit)(tile)
+    }));
+    match result {
+        Ok(resume) => i32::from(resume),
+        Err(payload) => {
+            state.panic = Some(payload);
+            0
+        }
+    }
+}
+
 type SynthPieceFn = unsafe extern "C" fn(
     *mut c_void,
     *const TtsPieceInputRaw,
     *const TtsSamplingParams,
     *mut TtsPieceOutputRaw,
+    unsafe extern "C" fn(*mut c_void, *const i16, u32) -> i32,
+    *mut c_void,
 ) -> i32;
 type DecodeCodesFn =
     unsafe extern "C" fn(*mut c_void, *const i32, u32, *mut f32, *mut i16, u64) -> i32;
@@ -582,7 +614,7 @@ impl NativeTts {
             let commit = *library.get::<CommitFn>(b"cuteafd_tts_commit_weights")?;
             let ledger_fn = *library.get::<LedgerFn>(b"cuteafd_tts_get_ledger")?;
             let destroy = *library.get::<DestroyFn>(b"cuteafd_tts_destroy")?;
-            let synth_piece = *library.get::<SynthPieceFn>(b"cuteafd_tts_synthesize_piece")?;
+            let synth_piece = *library.get::<SynthPieceFn>(b"cuteafd_tts_synthesize_grouped")?;
             let decode_codes = *library.get::<DecodeCodesFn>(b"cuteafd_tts_decode_codes")?;
 
             let mut owner: *mut c_void = std::ptr::null_mut();
@@ -640,6 +672,7 @@ impl NativeTts {
         codec_bos_id: i32,
         codec_eos_id: i32,
         sampling: &TtsSamplingParams,
+        emit: &mut dyn FnMut(&[i16]) -> bool,
     ) -> Result<(Vec<i16>, u32, bool), TtsError> {
         let max_samples = validate_synthesize_piece_limits(
             self.max_decode_frames,
@@ -680,11 +713,31 @@ impl NativeTts {
             out_hit_max_frames: 0,
         };
 
-        // SAFETY: `raw_in` and `raw_out` pointers stay valid through the synchronous call.
-        unsafe { check((self.synth_piece)(self.owner, &raw_in, sampling, &mut raw_out))? };
+        let mut state = Checkpoint {
+            emit,
+            sent: 0,
+            panic: None,
+        };
+        // SAFETY: inputs, output and callback context outlive this synchronous call.
+        unsafe {
+            check((self.synth_piece)(
+                self.owner,
+                &raw_in,
+                sampling,
+                &mut raw_out,
+                checkpoint,
+                (&mut state as *mut Checkpoint<'_>).cast(),
+            ))?
+        };
+        if let Some(payload) = state.panic {
+            std::panic::resume_unwind(payload);
+        }
         let actual_samples = (raw_out.out_num_frames as usize) * TTS_SAMPLES_PER_FRAME;
         pcm.truncate(actual_samples);
-        Ok((pcm, raw_out.out_num_frames, raw_out.out_hit_max_frames != 0))
+        // On cancellation native reports zero frames even after partial delivery.
+        let tail = pcm.split_off(state.sent.min(actual_samples));
+        let frames = (tail.len() / TTS_SAMPLES_PER_FRAME) as u32;
+        Ok((tail, frames, raw_out.out_hit_max_frames != 0))
     }
 
     pub fn decode_codes_f32(&mut self, codes: &[i32]) -> Result<Vec<f32>, TtsError> {

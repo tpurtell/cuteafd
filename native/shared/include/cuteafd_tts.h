@@ -219,6 +219,17 @@ int32_t cuteafd_tts_synthesize_piece(void* owner,
                                      const cuteafd_tts_sampling_params* sampling,
                                      cuteafd_tts_piece_output* output);
 
+/* Synchronous checkpoints after stream drain. pcm is null during generation,
+ * otherwise a completed non-final waveform tile. Do not reenter the owner.
+ * Return zero to stop immediately without further CUDA calls (success with
+ * zero output frames). The final tile remains in the full piece output. */
+typedef int32_t (*cuteafd_tts_checkpoint)(void* ctx, const int16_t* pcm, uint32_t frames);
+int32_t cuteafd_tts_synthesize_grouped(void* owner,
+                                       const cuteafd_tts_piece_input* input,
+                                       const cuteafd_tts_sampling_params* sampling,
+                                       cuteafd_tts_piece_output* output,
+                                       cuteafd_tts_checkpoint checkpoint, void* ctx);
+
 /* Standalone explicit-F32 12Hz speech tokenizer decoder: takes host codes
  * [num_frames, 16] int32 and outputs F32 waveform and/or PCM16 samples. */
 int32_t cuteafd_tts_decode_codes(void* owner,

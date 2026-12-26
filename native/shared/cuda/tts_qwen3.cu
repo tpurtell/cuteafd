@@ -1745,7 +1745,9 @@ int32_t run_causal_conv1d_f32(TtsOwner* o,
 
 // Run 12Hz Speech Tokenizer Decoder (Explicit F32) on device codes o->t_all_codes[num_frames, 16].
 int32_t run_decoder_f32(TtsOwner* o, uint32_t num_frames,
-                        float* host_out_f32, int16_t* host_out_i16) {
+                        float* host_out_f32, int16_t* host_out_i16,
+                        cuteafd_tts_checkpoint checkpoint = nullptr, void* ctx = nullptr,
+                        bool* stopped = nullptr) {
   if (num_frames == 0 || num_frames > o->spec.max_decode_frames) return cudaErrorInvalidValue;
   const int32_t T = static_cast<int32_t>(num_frames);
 
@@ -2004,6 +2006,12 @@ int32_t run_decoder_f32(TtsOwner* o, uint32_t num_frames,
     // Synchronize tile D2H before overwriting d_wav_f32/d_wav_i16 on next tile
     e = drain_stream(o, static_cast<int32_t>(cudaGetLastError()));
     if (e) return e;
+    // The next tile resumes with all convolution and overlap rings intact.
+    if (checkpoint && tile_start + tile_frames < T &&
+        !checkpoint(ctx, host_out_i16 + sample_offset, tile_frames)) {
+      *stopped = true;
+      return 0;
+    }
   }
 
   return 0;
@@ -2209,6 +2217,15 @@ extern "C" int32_t cuteafd_tts_synthesize_piece(void* owner,
                                                 const cuteafd_tts_piece_input* input,
                                                 const cuteafd_tts_sampling_params* sampling,
                                                 cuteafd_tts_piece_output* output) {
+  return cuteafd_tts_synthesize_grouped(owner, input, sampling, output, nullptr, nullptr);
+}
+
+extern "C" int32_t cuteafd_tts_synthesize_grouped(void* owner,
+                                                  const cuteafd_tts_piece_input* input,
+                                                  const cuteafd_tts_sampling_params* sampling,
+                                                  cuteafd_tts_piece_output* output,
+                                                  cuteafd_tts_checkpoint checkpoint, void* ctx) {
+  if (checkpoint && (!output || !output->out_pcm_i16)) return cudaErrorInvalidValue;
   if (!owner || !input || !sampling || !output) return cudaErrorInvalidValue;
   auto* o = static_cast<TtsOwner*>(owner);
   if (o->faulted || !o->weights_committed) return cudaErrorInvalidValue;
@@ -2372,6 +2389,9 @@ extern "C" int32_t cuteafd_tts_synthesize_piece(void* owner,
                                              cudaMemcpyDeviceToHost, o->stream));
     e = drain_stream(o, e);
     if (e) return e;
+    // The next c0 and absolute frame counter stay live across the handoff.
+    if (checkpoint && num_frames % 8 == 0 && h_c0 != input->codec_eos_id &&
+        !checkpoint(ctx, nullptr, 0)) return 0;
   }
 
   if (output->out_codes && num_frames > 0) {
@@ -2385,7 +2405,16 @@ extern "C" int32_t cuteafd_tts_synthesize_piece(void* owner,
 
   // 4. Decode codes -> explicit-F32 12Hz waveform
   if (num_frames > 0 && (output->out_pcm_f32 || output->out_pcm_i16)) {
-    e = run_decoder_f32(o, num_frames, output->out_pcm_f32, output->out_pcm_i16);
+    // The max-frame path exits with the last codes copy still queued.
+    if (checkpoint) {
+      if (hit_max && (e = drain_stream(o, 0))) return e;
+      if (!checkpoint(ctx, nullptr, 0)) return 0;
+    }
+    // Preserve the whole-piece Stage A GEMM shapes for bitwise parity.
+    bool stopped = false;
+    e = run_decoder_f32(o, num_frames, output->out_pcm_f32, output->out_pcm_i16,
+                        checkpoint, ctx, &stopped);
+    if (stopped) return 0;
     if (e) return drain_stream(o, e);
   }
 

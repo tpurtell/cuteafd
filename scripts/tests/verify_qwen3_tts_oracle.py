@@ -1915,6 +1915,50 @@ def run_memcheck_suite(lib: ctypes.CDLL, snapshot: Path, device_idx: int) -> Non
             out_lg.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             out_hid.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         ) != 0, "talker_step_oracle after synthesize_piece must fail"
+
+        # Force two complete tiles and a one-frame tail. A cancelled owner must
+        # be reusable, with no stale Talker state or causal decoder history.
+        callback = ctypes.CFUNCTYPE(
+            ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int16), ctypes.c_uint32
+        )
+        grouped = lib.cuteafd_tts_synthesize_grouped
+        grouped.argtypes = [*lib.cuteafd_tts_synthesize_piece.argtypes, callback, ctypes.c_void_p]
+        grouped.restype = ctypes.c_int32
+        samp.min_new_tokens = samp.max_frames = 33
+        samples = 33 * TTS_SAMPLES_PER_FRAME
+        pcm = np.empty(samples, dtype=np.int16)
+        waveform = np.empty(samples, dtype=np.float32)
+        codes = np.empty((33, TTS_NUM_CODE_GROUPS), dtype=np.int32)
+        out_struct.max_samples = samples
+        out_struct.out_pcm_i16 = pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_int16))
+        out_struct.out_pcm_f32 = waveform.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        out_struct.out_codes = codes.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        args = (sess.owner, ctypes.byref(inp), ctypes.byref(samp), ctypes.byref(out_struct))
+        assert lib.cuteafd_tts_synthesize_piece(*args) == 0
+        assert out_struct.out_num_frames == 33 and out_struct.out_hit_max_frames
+        arrays = (codes, waveform, pcm)
+        expected = [a.tobytes() for a in arrays]
+        for stop_at in (1, 6, None):
+            events = []
+            tiles = []
+
+            @callback
+            def resume(_ctx, ptr, frames):
+                events.append(frames)
+                if frames:
+                    tiles.append(ctypes.string_at(ptr, frames * TTS_SAMPLES_PER_FRAME * 2))
+                return int(len(events) != stop_at)
+
+            for array in arrays:
+                array.view(np.uint8).fill(0xA5)
+            assert grouped(*args, resume, None) == 0
+            assert events == [0, 0, 0, 0, 0, 16, 16][:stop_at]
+            if stop_at:
+                assert not out_struct.out_num_frames and not out_struct.out_hit_max_frames
+            else:
+                assert out_struct.out_num_frames == 33 and out_struct.out_hit_max_frames
+                assert [a.tobytes() for a in arrays] == expected
+                assert b"".join(tiles) == pcm[:-TTS_SAMPLES_PER_FRAME].tobytes()
     print("[memcheck] all standalone CUDA kernels + full engine lifecycle passed cleanly!")
 
 

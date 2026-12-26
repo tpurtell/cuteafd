@@ -172,6 +172,7 @@ trait TtsPieceEngine: 'static {
         prompt: &NonStreamingPrompt,
         config: &Qwen3TtsConfig,
         sampling: &TtsSamplingParams,
+        checkpoint: &mut dyn FnMut(&[i16]) -> bool,
     ) -> Result<(Vec<i16>, u32, bool), TtsError>;
 }
 
@@ -189,6 +190,7 @@ impl TtsPieceEngine for NativeTts {
         prompt: &NonStreamingPrompt,
         config: &Qwen3TtsConfig,
         sampling: &TtsSamplingParams,
+        checkpoint: &mut dyn FnMut(&[i16]) -> bool,
     ) -> Result<(Vec<i16>, u32, bool), TtsError> {
         let r = &config.root;
         let tc = &r.talker_config;
@@ -204,6 +206,7 @@ impl TtsPieceEngine for NativeTts {
             tc.codec_bos_id,
             tc.codec_eos_token_id,
             sampling,
+            checkpoint,
         )
     }
 }
@@ -1254,8 +1257,8 @@ where
                         &worker_utterances,
                         &worker_frames,
                         &worker_truncations,
-                        |prompt, sampling| {
-                            engine.synthesize_piece(prompt, &worker_config, sampling)
+                        |prompt, sampling, checkpoint| {
+                            engine.synthesize_piece(prompt, &worker_config, sampling, checkpoint)
                         },
                     );
                 }));
@@ -1410,6 +1413,7 @@ fn warmup_native_tts(
             tc.codec_bos_id,
             tc.codec_eos_token_id,
             &sampling,
+            &mut |_| true,
         )
         .context("qwen3-tts startup warm-up synthesis failed")?;
     ensure!(
@@ -1563,6 +1567,7 @@ fn run_piece_task_with_runner(
     mut run_piece: impl FnMut(
         &NonStreamingPrompt,
         &TtsSamplingParams,
+        &mut dyn FnMut(&[i16]) -> bool,
     ) -> Result<(Vec<i16>, u32, bool), TtsError>,
 ) -> bool {
     let base_cancelled = || {
@@ -1646,10 +1651,9 @@ fn run_piece_task_with_runner(
             utterance_seed: piece_seed,
         };
 
-        // On 2-card TP2, take the shared GpuTurn per piece so native TTS CUDA
-        // calls never race with paired peer pushes and the primary scheduler
-        // can interleave cleanly between pieces.
-        let turn = gpu_turn.map(GpuTurn::media);
+        // Only the worker owns this engine. Each checkpoint is synchronous and
+        // drained, so the scheduler can run without disturbing piece-local state.
+        let mut turn = gpu_turn.map(GpuTurn::media);
         if turn.as_ref().is_some_and(|t| t.closed) {
             drop(turn);
             if is_cancelled() {
@@ -1676,10 +1680,45 @@ fn run_piece_task_with_runner(
             break;
         }
 
-        let piece_res = run_piece(prompt, &sampling);
+        let mut turn_closed = false;
+        let piece_res = run_piece(prompt, &sampling, &mut |pcm| {
+            drop(turn.take());
+            if !pcm.is_empty() {
+                let frames = (pcm.len() / cuteafd_ffi::tts::TTS_SAMPLES_PER_FRAME) as u64;
+                let chunk = SpeechChunk {
+                    pcm_i16: pcm.to_vec(),
+                    sample_rate: SPEECH_SAMPLE_RATE,
+                    text_tokens: 0, // credited once, on the final tile
+                    codec_frames: frames,
+                    hit_max_frames: false,
+                };
+                guard.codec_frames = guard.codec_frames.saturating_add(frames);
+                if !send_chunk_cancellable(&task.chunk_tx, Ok(chunk), &is_cancelled) {
+                    cancelled = true;
+                    return false;
+                }
+            }
+            cancelled = is_cancelled();
+            if cancelled {
+                return false;
+            }
+            turn = gpu_turn.map(GpuTurn::media);
+            cancelled = is_cancelled();
+            turn_closed = turn.as_ref().is_some_and(|t| t.closed);
+            !cancelled && !turn_closed
+        });
         // Release GpuTurn immediately before emitting PCM chunks over channels.
         drop(turn);
 
+        if cancelled {
+            break;
+        }
+        if turn_closed {
+            let reason = "primary TP2 GPU turn closed; refusing resumed TTS CUDA work".to_owned();
+            health.record_failure(reason.clone());
+            task_err = Some(SpeechError::Unavailable(reason));
+            break;
+        }
         match piece_res {
             Ok((pcm_piece, frames, hit_max)) => {
                 if hit_max {
@@ -1762,7 +1801,7 @@ fn synthesize_utterance_with_runner(
     utterances_total: &AtomicU64,
     frames_total: &AtomicU64,
     truncations_total: &AtomicU64,
-    run_piece: impl FnMut(
+    mut run_piece: impl FnMut(
         &NonStreamingPrompt,
         &TtsSamplingParams,
     ) -> Result<(Vec<i16>, u32, bool), TtsError>,
@@ -1828,7 +1867,7 @@ fn synthesize_utterance_with_runner(
         utterances_total,
         frames_total,
         truncations_total,
-        run_piece,
+        |prompt, sampling, _| run_piece(prompt, sampling),
     );
     drop(task);
 
@@ -1983,6 +2022,7 @@ mod tests {
             prompt: &NonStreamingPrompt,
             _config: &Qwen3TtsConfig,
             sampling: &TtsSamplingParams,
+            _checkpoint: &mut dyn FnMut(&[i16]) -> bool,
         ) -> Result<(Vec<i16>, u32, bool), TtsError> {
             (self.handler)(prompt, sampling)
         }
@@ -2207,6 +2247,49 @@ mod tests {
         assert!(!tx.is_closed());
         drop(rx);
         assert!(tx.is_closed());
+    }
+
+    #[test]
+    fn grouped_turn_cancellation_stops_after_partial_audio_without_fault() {
+        let cfg = Qwen3TtsConfig::custom_voice_0b6_default();
+        let turn = GpuTurn::new();
+        let health = EngineHealth::new();
+        let frames = AtomicU64::new(0);
+        let utterances = AtomicU64::new(0);
+        let (chunk_tx, mut rx) = mpsc::channel(3);
+        let task = TtsPieceTask {
+            prompts: vec![NonStreamingPrompt {
+                role_ids: [151644, 77091, 198],
+                meta_codec_ids: vec![],
+                text_ids: vec![1],
+                prefill_len: 7,
+            }],
+            speaker: "vivian".into(),
+            language_name: "english".into(),
+            base_seed: 1,
+            piece_index_offset: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            chunk_tx,
+            count_utterance_on_complete: true,
+            _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        };
+        assert!(run_piece_task_with_runner(
+            &cfg, &task, Some(&turn), &AtomicBool::new(false), || false,
+            &health, &EngineTotals::new(), &utterances, &frames, &AtomicU64::new(0),
+            |_, _, checkpoint| {
+                assert!(checkpoint(&[]));
+                let tile = vec![7; 16 * cuteafd_ffi::tts::TTS_SAMPLES_PER_FRAME];
+                assert!(checkpoint(&tile));
+                assert_eq!(rx.try_recv().unwrap().unwrap().pcm_i16, tile);
+                task.cancelled.store(true, Ordering::Release);
+                assert!(!checkpoint(&[]));
+                Ok((vec![], 0, false))
+            },
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(health.is_healthy());
+        assert_eq!(frames.load(Ordering::Relaxed), 16);
+        assert_eq!(utterances.load(Ordering::Relaxed), 0);
     }
 
     #[test]
