@@ -1,16 +1,16 @@
-//! `serve-ling33`: the OpenAI API in front of the shared scheduler. It serves text, without a drafter. The prefix cache
+//! `serve-ling33`: the OpenAI API in front of the shared scheduler. It serves text and still images. The prefix cache
 //! keeps snapshots ([`super::prefix`]).
 use super::{options::EngineArgs, startup::with_runtime};
 use crate::shared::{
     api, console,
     inventory::{InventoryPhase, RuntimeInventory},
     memory_report,
-    qwen::{scheduler::{schedule, Backend, Drafts}, Encoder},
+    qwen::scheduler::{schedule, Backend, Drafts},
     serve::model_id,
 };
 use anyhow::{Context, Result};
 use cuteafd_api::openai::{chat::ling3::LingEncoding, router_for_model, ModelEncoding, ModelProfile, NativeRequest};
-use cuteafd_engine::media::{EmbeddingCache, MediaAdmission};
+use cuteafd_api::openai::media::MediaPreparer;
 use cuteafd_loader_ling33::plan::ID;
 use std::{sync::{Arc, Mutex}, time::Duration};
 use tokio::sync::{mpsc, oneshot};
@@ -34,22 +34,29 @@ pub struct ServeArgs {
     pub api: api::ApiArgs,
 }
 
+struct Ready {
+    context: usize,
+    preparer: Option<Arc<MediaPreparer>>,
+    health: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
 /// Loads the engine and runs it until the API closes. `ready` gets the served context once the launch has been checked.
 fn work(args: &ServeArgs, eos: Vec<u32>, receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>,
-    ready: &mut Option<oneshot::Sender<Result<usize>>>) -> Result<()> {
-    with_runtime(&args.engine, |runtime| {
+    ready: &mut Option<oneshot::Sender<Result<Ready>>>) -> Result<()> {
+    with_runtime(&args.engine, |mut runtime| {
         let (engine, backend) = (&args.engine, &runtime.backend);
         let (prefix, context) = (runtime.planned.prefix(&engine.prefix), backend.geometry().max_context);
-        // No tower: nothing is encoded and nothing is kept.
-        let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, engine.max_sequences);
+        let health = runtime.media.encoder().health_handle();
+        let preparer = runtime.preparer.clone();
         schedule(backend, &engine.snapshot, receive, stats, engine.max_sequences, Drafts::None, engine.draft_length, eos, args.decode_share, &prefix,
-            args.loop_abort.config(), engine.token_io.token_select, &mut media, None,
+            args.loop_abort.config(), engine.token_io.token_select, &mut runtime.media, preparer.as_deref(),
             crate::shared::gpu_turn::primary_process_gpu_turn(engine.devices().len() > 1), || {
                 backend.require_live()?;
-                runtime.check_ready()?;
+                super::startup::check_memory(backend, runtime.planned.on_cards().len())?;
+                (runtime.check_usage)()?;
                 memory_report::reconcile::capture("ready");
                 RuntimeInventory::measure(backend.library(), &engine.devices(), InventoryPhase::PostLoad, |_| Ok(()))?.record("ling33-serving-loaded", &[]);
-                ready.take().context("Ling-3.3 is already initialized")?.send(Ok(context))
+                ready.take().context("Ling-3.3 is already initialized")?.send(Ok(Ready { context, preparer: preparer.clone(), health }))
                     .map_err(|_| anyhow::anyhow!("the API of Ling-3.3 closed before the engine was ready"))
             })
     })
@@ -77,8 +84,12 @@ pub async fn run(mut args: ServeArgs, loading: api::LoadingListener) -> Result<(
             ready.take().expect("pending readiness").send(Err(error)).map_err(|result| result.err().expect("sent an error"))
         })
     });
-    let context = rx.await.context("the Ling-3.3 worker ended before it was ready")??;
+    let Ready { context, preparer, health } = rx.await.context("the Ling-3.3 worker ended before it was ready")??;
     api::serve_ready(worker, ID, || async move {
+        if let Some(preparer) = preparer {
+            profile = profile.with_loaded_vision(preparer);
+            profile.vision_health = health;
+        }
         let limits = args.engine.prefix.reserve.limits(context)?;
         let hub = console::hub(args.console.console_text, || Ok(console::Layout::new(ID, profile.id.clone(), snapshot.clone())));
         let router = router_for_model(queue, limits, stats, Duration::from_secs(25), hub.clone(), api.serve(profile, &snapshot)?);

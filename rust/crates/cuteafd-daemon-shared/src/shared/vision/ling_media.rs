@@ -276,6 +276,10 @@ impl StillProcessor {
     }
 
     pub fn bind(snapshot: &Path, preparer: MediaPreparer) -> Result<Self> {
+        Self::bind_shared(snapshot, Arc::new(preparer))
+    }
+
+    pub fn bind_shared(snapshot: &Path, preparer: Arc<MediaPreparer>) -> Result<Self> {
         let config = cuteafd_loader_io::read_json_file(&snapshot.join("config.json"))?;
         let cfg = LingMediaConfig::from_hf(&config)?;
         // dc830a57 get_rope_index repeats each video grid by T and replaces
@@ -300,7 +304,7 @@ impl StillProcessor {
             video_id("video_end_token_id")?,
         ];
         Ok(Self {
-            preparer: Arc::new(preparer),
+            preparer,
             markers,
             hidden: cfg.hidden,
             policy: if cfg.model == LingModel::Flash33 {
