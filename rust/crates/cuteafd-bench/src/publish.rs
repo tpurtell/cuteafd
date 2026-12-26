@@ -2020,6 +2020,7 @@ mod tests {
             "hy4-flash-exl3-k4-mc-min", "hy4-flash-exl3-k4-mc-k6-max",
             "hy4-flash-exl3-k4-mc-1rtx-1spark", "hy4-flash-exl3-k4-mc-1rtx-4spark",
             "hy4-flash-exl3-k4-mc-k8-max", "hy4-flash-exl3-k4-mc-max", "hy4-flash-exl3-k4-mc-fp8-max",
+            "ml4-exl3-min", "ml4-exl3-max",
         ]));
         for (name, report) in &old_pins { assert_eq!(published_pins.get(name), Some(report)); }
         let additions = published_pins.keys().filter(|name| !old_pins.contains_key(*name))
@@ -2047,7 +2048,8 @@ mod tests {
             "kimi-k31-exlr8-k1p5-max", "kimi-k31-mc-exlr8-k1p5-min", "kimi-k31-mc-exlr8-k1p5-max",
             "hy4-flash-exl3-k4-mc-min", "hy4-flash-exl3-k4-mc-k6-max",
             "hy4-flash-exl3-k4-mc-1rtx-1spark", "hy4-flash-exl3-k4-mc-1rtx-4spark",
-            "hy4-flash-exl3-k4-mc-k8-max", "hy4-flash-exl3-k4-mc-max", "hy4-flash-exl3-k4-mc-fp8-max"]));
+            "hy4-flash-exl3-k4-mc-k8-max", "hy4-flash-exl3-k4-mc-max", "hy4-flash-exl3-k4-mc-fp8-max",
+            "ml4-exl3-min", "ml4-exl3-max"]));
     }
 
     /// Writes `benchmarks/current-matrix.json` from rows: the real file, re-parsed by the real loader.

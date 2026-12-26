@@ -25,9 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples" / "configs"
 STARTING = re.compile(r"^(?P<model>[a-z0-9.-]+)-(?P<profile>min|max)\.config$")
 # Qualification configs for families without a release card yet (#273, #274), checked by test_serve_launch_new_families.py.
-ML4_QUALIFICATION = {f"mistral-large4-exl3-k4-{size}.config" for size in ("min", "max")}
 NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
-                    ("mistral-large4-exl3-k4", "glm53-flash-exl3-k4-mc",
+                    ("glm53-flash-exl3-k4-mc",
                      "glm53-flash-exl3-k4-mc-mul1",
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
@@ -55,7 +54,7 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "minimax-m31-flash-nvfp4-min.config", "minimax-m31-flash-nvfp4-max.config", "kimi-k3-exl3-k6-min.config", "kimi-k3-exl3-k6-max.config", "step5-fp8-max.config",
                  "glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config",
                  *(f"muse-glimmer-1.5-30b-{variant}-{size}.config"
-                   for variant in ("bf16", "fitq2-k6") for size in ("min", "max"))} | ML4_QUALIFICATION | NEW_PUBLICATIONS
+                   for variant in ("bf16", "fitq2-k6") for size in ("min", "max"))} | NEW_PUBLICATIONS
 V4_PREP = {"qwen35-9b-bf16-min.config",
            "qwen38-27b-bf16-min.config", "qwen38-27b-fp8-min.config"}
 FP8_EXAMPLES = {"glm53-flash-exl3-k4-mc-fp8-max.config"}
@@ -541,7 +540,8 @@ DELETED_CONFIGS = {f"{model}-{size}.config" for model in (
     "glm53-flash-tr3", "glm53-exl3", "glm53-exl3-k6core", "glm53-flash-exl3", "muse-spark-exl3",
     "step5-exl3-k6core", "glm53-exlr8", "glm53-flash-exlr8-k4", "glm53-nvfp4", "glm53-flash-nvfp4",
     "step5-nvfp4", "glm53-flash-exl3-k4-mc-fitq",
-    "glm53-flash-fitqp-k4-mc", "qwen4-35b-a3b-fitqp-k4-mc") for size in ("min", "max")} | {
+    "glm53-flash-fitqp-k4-mc", "qwen4-35b-a3b-fitqp-k4-mc",
+    "mistral-large4-exl3-k4") for size in ("min", "max")} | {
     "qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config",
     "qwen4-35b-a3b-fitqp-k4-mc-1rtx-2spark.config",
     "qwen4-35b-a3b-fitqp-k4-mc-2rtx-4spark.config",
@@ -621,9 +621,10 @@ def test_v5_smoke_card_inventory() -> None:
                 "required": True,
             }
     # Seven v5 cards left with their deleted checkpoints (#637: GLM and GLM Flash EXLR8,
-    # GLM Flash K3.25-Core-FP8), plus six V4.1 1017 / StridedPLE cards (Decision #306).
-    assert len(cards) == 24
-    assert len({(family, model) for family, model, _ in cards}) == 15
+    # GLM Flash K3.25-Core-FP8), six V4.1 1017 / StridedPLE cards (Decision #306), and
+    # two Mistral Large 4 cards (#1370).
+    assert len(cards) == 22
+    assert len({(family, model) for family, model, _ in cards}) == 14
     assert sum(column == "5090" for _, _, column in cards) == 3
     assert not names.intersection(entry["name"] for entry in smoke["retired"])
 
@@ -722,16 +723,16 @@ def test_v6_smoke_matrix_retires_the_5090_column() -> None:
         identity = (entry["family"], values["MODEL_ID"], column)
         assert identity not in cards, identity
         cards.add(identity)
-    # The GLM 5.3 EXLR8 1x and GLM Flash EXLR8 2x cards (#637) and the four V4.1
-    # 1017 / StridedPLE cards (Decision #306) left with their deleted checkpoints.
-    assert len(names) == len(smoke["entries"]) == 31
+    # The GLM 5.3 EXLR8 1x and GLM Flash EXLR8 2x cards (#637), the four V4.1
+    # 1017 / StridedPLE cards (Decision #306), and the two Mistral Large 4 cards
+    # (#1370) left with their deleted checkpoints.
+    assert len(names) == len(smoke["entries"]) == 29
     # The approved v6 families and their columns (V4.1 moved to 1214 post-v7).
     assert {(family, column) for family, _, column in cards} >= {
         ("kimi_k3", "1rtx"), ("kimi_k3", "2rtx"),
         ("glm5_flash", "1rtx"), ("glm5_flash", "2rtx"),
         ("mimo_v2", "1rtx"), ("mimo_v2", "2rtx"),
         ("qwen4", "1rtx"), ("qwen3_5", "1rtx"),
-        ("mistral_large4", "1rtx"), ("mistral_large4", "2rtx"),
         ("muse_spark", "1rtx"), ("muse_spark", "2rtx"),
         ("step5", "1rtx"), ("step5", "2rtx"),
         ("minimax_m3", "1rtx"), ("minimax_m3", "2rtx"),
@@ -819,6 +820,7 @@ V9_RETIREMENTS = {
     "glm53-flash-fitqp-k4-mc-min", "glm53-flash-fitqp-k4-mc-max",
     "qwen4-35b-a3b-fitqp-k4-mc-min", "qwen4-35b-a3b-fitqp-k4-mc-max",
     "kimi-k31-exlr8-k1p5-max", "kimi-k31-mc-exlr8-k1p5-min", "kimi-k31-mc-exlr8-k1p5-max",
+    "ml4-exl3-min", "ml4-exl3-max",
 }
 V9_RETIRED_CELLS = {
     ("hy4_flash", HY4_MC),
@@ -827,6 +829,7 @@ V9_RETIRED_CELLS = {
     ("deepseek_v41", "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"),
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC"),
     ("qwen4_moe", "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC"),
+    ("mistral_large4", "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4"),
 }
 # Published or scheduled after v7 from their own card runs; the v7 smoke matrices do not schedule them.
 POST_V7 = {
@@ -1440,52 +1443,11 @@ def test_v41_starting_config_matches_the_launcher_defaults(path: Path, tmp_path:
             assert values[key] == defaults[key], key
 
 
-@pytest.mark.parametrize("name", sorted(ML4_QUALIFICATION))
-def test_ml4_qualification_config_preserves_native_draft_defaults(name: str, tmp_path: Path) -> None:
-    from test_run_family_dispatch import _family_launch_result
-
-    path = EXAMPLES / name
-    values = keys(path)
-    minimum = name.endswith("-min.config")
-    assert values["MODEL_ID"] == "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4"
-    assert values["MODEL_REVISION"] == "9c354cee78cd6feddb057549b8edde6e3b319822"
-    assert values["SPECULATOR"] == "dspark" and values["POOL_TOKENS"] == "auto"
-    assert not {"SPECULATOR_MODEL_ID", "SPECULATOR_DEPTH", "RTX_EXPERT_LAYERS"}.intersection(values)
-    assert values["SPARK_COUNT"] == ("5" if minimum else "6")
-    assert values["RTX_GPUS"] == ("1" if minimum else "2")
-    assert f"./run.sh --config examples/configs/{name} --dry-run" in path.read_text()
-    assert not any(needle in path.read_text().lower() for needle in PRIVATE)
-    for rank in range(int(values["SPARK_COUNT"])):
-        assert values[f"SPARK_{rank}_HOST"] == f"REPLACE-ME-spark-{rank}"
-        assert values[f"SPARK_{rank}_LANE_A"] == f"192.0.2.{rank + 1}"
-    checkpoint = {"model_type": "mistral_large4", "text_config": {
-        "model_type": "mistral_large4_text", "num_hidden_layers": 4, "first_k_dense_replace": 1}}
-    launches = []
-    for label, drop in (("example", ()), ("bare", SPECULATOR_KEYS + POOL_KEYS)):
-        config = "".join(f"{k}={v.replace('REPLACE-ME-spark-', 'spark-')}\n" for k, v in values.items()
-                         if k not in ("MODEL_ID", "MODEL_REVISION", *drop))
-        result = _family_launch_result(tmp_path / label, checkpoint, values["MODEL_ID"], config,
-                                      extra_args=("--wip", "ml4-test"))
-        launch = _coordinator(result)
-        assert "serve-glm" in launch and "--dspark" in launch and "--draft " not in launch
-        assert "--pool-tokens 0" in launch
-        assert result.stderr.count("cuteafd expertd-native") == int(values["SPARK_COUNT"])
-        launches.append(_speculation(launch))
-    assert launches[0] == launches[1]
-
-
 @pytest.mark.parametrize("name", sorted(NEW_PUBLICATIONS))
 def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
     path = EXAMPLES / name
     values = keys(path)
-    ml4 = name.startswith("mistral-")
-    if ml4:
-        expected = dict(values)
-        minimum = name.endswith("-min.config")
-        assert values["SPARK_COUNT"] == ("5" if minimum else "6")
-        assert values["RTX_GPUS"] == ("1" if minimum else "2")
-        assert values["SPECULATOR"] == "dspark" and values["POOL_TOKENS"] == "auto"
-    elif name.startswith("glm53-flash-exl3-k4-mc-mul1-"):
+    if name.startswith("glm53-flash-exl3-k4-mc-mul1-"):
         expected = keys(EXAMPLES / name.replace("k4-mc-mul1-", "k4-mc-"))
     elif name.startswith("glm53-flash-exl3-k325-mc-"):
         expected = keys(EXAMPLES / name.replace("k325-mc-", "k4-mc-"))
@@ -1503,7 +1465,6 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
         # GLM Flash: the K6 view example shares every layout key with the original view.
         expected = keys(EXAMPLES / name.replace("exl3-k4-mc-", "exl3-k4-mc-k6-"))
     publication = next((model, revision, doc) for stem, model, revision, doc in [
-        ("mistral-", "Mistral-Large-4-EXL3-K4", "9c354cee78cd6feddb057549b8edde6e3b319822", "mistral_large4"),
         ("glm53-flash-exl3-k4-mc-mul1-", "GLM-5.3-Flash-EXL3-K4-MC-MUL1",
          "1bca67feffab2747e0e489e571185bc06336ee26", "glm5_flash"),
         ("glm53-flash-exl3-k325-mc-", "GLM-5.3-Flash-EXL3-K3.25-MC",
@@ -1522,22 +1483,29 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
     doc = ROOT / "docs/models" / (family_doc + ".md")
     assert f"../../examples/configs/{name}" in doc.read_text()
     assert f"({name})" in (EXAMPLES / "README.md").read_text()
-    if not ml4:
-        assert all(view in path.read_text() for view in ("k8-compact", "k6-compact"))
+    assert all(view in path.read_text() for view in ("k8-compact", "k6-compact"))
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     assert name not in json.dumps(matrix["cells"]), "Unbenchmarked publications are not release cards"
 
 
-def test_ml4_smoke_entries_use_published_examples_and_minimum_sparks() -> None:
-    matrix = json.loads((ROOT / "scripts/bench/kits/gate/matrix-ml4.json").read_text())
-    entries = {entry["name"]: entry for entry in matrix["entries"]}
-    for size, gpus, sparks in (("min", [1], 5), ("max", [0, 1], 6)):
-        entry = entries[f"ml4-exl3-{size}"]
-        assert entry["config"] == f"examples/configs/mistral-large4-exl3-k4-{size}.config"
-        assert entry["family"] == "mistral_large4" and entry["gpus"] == gpus
-        assert len(entry["sparks"]) == sparks and entry["set"]["SPARK_COUNT"] == str(sparks)
-        assert not any(k.startswith(f"SPARK_{sparks}_") for k in entry["set"])
-        assert keys(ROOT / entry["config"])["SPECULATOR"] == "dspark"
+def test_retired_ml4_release_scope_derives_offline_without_snapshot(tmp_path: Path) -> None:
+    """#1370: retiring ML4 configs keeps release-scope derivation working offline without the checkpoint."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("ml4_release_scope", ROOT / "scripts/build/release-scope.py")
+    rs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rs)
+    env, entries = rs.derive(
+        ROOT,
+        ROOT / "scripts/bench/release-smoke-v7.json",
+        scope="mistral_large4",
+        environ={"HF_HOME": str(tmp_path), "HF_HUB_OFFLINE": "1", "CUTEAFD_NAMESPACE_ROOT": str(tmp_path / "ns")},
+    )
+    assert [e["name"] for e in entries] == ["ml4-exl3-export-min", "ml4-exl3-export-max"]
+    assert env["CUTEAFD_RELEASE_ML4_AOT"] == "ON"
+    assert "ml4:exl3-k45" in env["CUTEAFD_RELEASE_EXPERT_FAMILIES"].split(";")
+    counts = set(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"].split(";"))
+    assert counts == {"ml4=5", "ml4=6"}
 
 
 @pytest.mark.parametrize("profile,rtx,sparks", [("min", "1", "2"), ("max", "2", "0")])
@@ -2074,15 +2042,16 @@ def test_kimi_k31_mc_cards_keep_original_primary_and_k6_supplementary() -> None:
 
 def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    assert len(published["cells"]) == 22
+    assert len(published["cells"]) == 21
     active_main = sum(
         row[col]["status"] != "na"
         for row in published["cells"] for col in ("1rtx", "2rtx")
     )
-    # 22 rows, 36 active main cards after retiring Kimi K3.1 EXLR8 (#1351) and Hy4-flash EXL3 (#1347).
+    # 21 rows, 34 active main cards after retiring Kimi K3.1 EXLR8 (#1351), Hy4-flash EXL3 (#1347), and Mistral Large 4 (#1370).
     # - official kindlingai Kimi K1.5 is 2x RTX only (86.4 GiB BF16+K2 core exceeds 1x RTX);
     # - Mia DS4.1 EXL3 v3-2.9bpw is 1x RTX simulated 32 GiB min only; 2xRTX-PRO-6000 is 2x RTX max only.
-    assert active_main == 36
+    assert active_main == 34
+    assert not any(row["family"] == "mistral_large4" for row in published["cells"])
     assert [row["checkpoint"] for row in published["cells"] if row["family"] == "deepseek_v41"] == [
         V41_FLASH_1214, V41_FLASH_1214_EXL3_MIN, V41_FLASH_1214_EXL3_MAX,
     ]

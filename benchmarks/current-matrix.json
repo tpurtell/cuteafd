@@ -134,18 +134,6 @@
       }
     },
     {
-      "family": "mistral_large4",
-      "checkpoint": "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4",
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-1rtx-5spark-ml4-exl3-min"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max"
-      }
-    },
-    {
       "family": "muse_spark",
       "checkpoint": "wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC",
       "1rtx": {
@@ -799,6 +787,20 @@
       "report": "benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-fp8-compact-max",
       "release": "v7.0.0",
       "release_note": "Retired 2026-12-26 (#1347). See Hy4.1-flash for new deployments."
+    },
+    {
+      "name": "ml4-exl3-min",
+      "config": "examples/configs/mistral-large4-exl3-k4-min.config",
+      "report": "benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-1rtx-5spark-ml4-exl3-min",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-26 (#1370): Mistral Large 4 checkpoints leave local storage (#1343). Engine support remains; starting configs deleted and v9 cards retained as history."
+    },
+    {
+      "name": "ml4-exl3-max",
+      "config": "examples/configs/mistral-large4-exl3-k4-max.config",
+      "report": "benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max",
+      "release": "v9.0.0",
+      "release_note": "Retired 2026-12-26 (#1370): Mistral Large 4 checkpoints leave local storage (#1343). Engine support remains; starting configs deleted and v9 cards retained as history."
     }
   ],
   "supplemental": []

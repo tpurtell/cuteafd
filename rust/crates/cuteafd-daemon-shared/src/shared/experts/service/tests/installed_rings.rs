@@ -381,13 +381,13 @@ fn check_profiled_deployment() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires installed V4 Pro EXL3 or Mistral Large 4 EXL3 snapshot and PROGRAMS.json"]
+#[ignore = "requires installed V4 Pro EXL3 snapshot (or manual archive install of retired Mistral-Large-4-EXL3-K4@9c354cee78) and PROGRAMS.json"]
 fn installed_v4_pro_and_ml4_exl3_worker_intake_parity() -> Result<()> {
     check_exl3_worker_parity(true)
 }
 
 #[test]
-#[ignore = "requires installed EXL3 snapshot and PROGRAMS.json, independent of SM121 exports"]
+#[ignore = "requires installed EXL3 snapshot (manual archive install for retired Mistral-Large-4-EXL3-K4@9c354cee78) and PROGRAMS.json, independent of SM121 exports"]
 fn installed_v4_pro_and_ml4_exl3_worker_arena_parity() -> Result<()> {
     check_exl3_worker_parity(false)
 }

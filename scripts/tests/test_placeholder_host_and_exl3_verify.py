@@ -73,7 +73,7 @@ def test_release_load_config_refuses_placeholder_hosts_case_insensitive(
     [
         "examples/configs/glm53-exl3-k4-mc-max.config",
         "examples/configs/v41-flash-1214-max.config",
-        "examples/configs/mistral-large4-exl3-k4-max.config",
+        "examples/configs/step5-exl3-k4-mc-max.config",
     ],
 )
 def test_unedited_example_templates_fail_before_hwlock_or_ssh(tmp_path: Path, example: str) -> None:

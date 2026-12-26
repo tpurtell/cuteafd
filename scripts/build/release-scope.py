@@ -178,6 +178,11 @@ QWEN4_MOE_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5', '20df8664d80b3b835c69abedce838dc501358ecf'):
         'qwen4moe:exl3-kfq2fq3-fitq',
 }
+# Offline release inventories may lack the retired Mistral Large 4 EXL3-K4 snapshot (#1370).
+ML4_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/Mistral-Large-4-EXL3-K4', '9c354cee78cd6feddb057549b8edde6e3b319822'):
+        'ml4:exl3-k45',
+}
 # Likewise the FITQ 2.0 packages of Hy4.1-flash and GLM-5.4: their family and the slot package of their experts
 # (python/tools/lib/_fitq_aot.py). Revision None: not published yet, the class is the one the encode plans.
 FITQ2_OFFLINE_PACKAGES = {
@@ -221,6 +226,19 @@ def entry_scopes(repo, entry, environ=None):
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'qwen4moe={count}'
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return 'qwen4_moe', values, scopes
+        package = ML4_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
+        if package and wip.checkpoint_snapshot(values) is None:
+            require(values.get('FAMILY', 'mistral_large4') == 'mistral_large4', 'conflicting pinned ML4 family')
+            scopes = wip.family_scopes([], wip.read_config)
+            scopes['CUTEAFD_WIP_ML4_AOT'] = 'ON'
+            scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
+            scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
+            count = int(values.get('SPARK_COUNT', '0'))
+            if count:
+                require(count in (5, 6, 7, 8), 'Mistral Large 4 EXL3 expert packages require Spark TP in (5, 6, 7, 8)')
+                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'ml4={count}'
+                scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
+            return 'mistral_large4', values, scopes
         family, package = FITQ2_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')), (None, None))
         if package and wip.checkpoint_snapshot(values) is None:
             require(values.get('FAMILY', family) == family, f'{values["MODEL_ID"]} is a {family} package')

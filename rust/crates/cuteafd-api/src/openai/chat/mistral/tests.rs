@@ -32,12 +32,31 @@ fn reasoning_only_retained_turn_obeys_official_v15_nonempty_constraint() {
 }
 
 #[test]
+#[ignore = "manual archive check, install retired mistralai/Mistral-Large-4-1T-A52B@f12dabdc"]
 fn served_snapshot_is_recognized_and_matches_the_fixture_when_present() {
     let snapshot = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required")).join("hub/models--mistralai--Mistral-Large-4-1T-A52B/snapshots/f12dabdc0c1e99e7f7924461a6f308859b05af4d");
     assert!(snapshot.exists(), "required installed snapshot missing: {}", snapshot.display());
     assert!(MistralEncoding::recognizes(&snapshot).unwrap());
     assert_eq!(std::fs::read_to_string(snapshot.join("chat_template.jinja")).unwrap(), fixtures::TEMPLATE);
     assert_eq!(MistralEncoding::from_snapshot(&snapshot).unwrap().tokens(), encoding().tokens());
+}
+
+#[test]
+fn synthetic_mistral_large4_snapshot_matches_fixture_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let controls = [
+        (1, "<s>"), (2, "</s>"), (3, "[INST]"), (4, "[/INST]"), (5, "[AVAILABLE_TOOLS]"),
+        (6, "[/AVAILABLE_TOOLS]"), (7, "[TOOL_RESULTS]"), (8, "[/TOOL_RESULTS]"), (9, "[TOOL_CALLS]"),
+        (17, "[SYSTEM_PROMPT]"), (18, "[/SYSTEM_PROMPT]"), (32, "[ARGS]"),
+        (34, "[THINK]"), (35, "[/THINK]"), (36, "[MODEL_SETTINGS]"), (37, "[/MODEL_SETTINGS]"),
+    ];
+    std::fs::write(dir.path().join("chat_template.jinja"), fixtures::TEMPLATE).unwrap();
+    std::fs::write(dir.path().join("tokenizer_config.json"),
+        json!({"bos_token": "<s>", "eos_token": "</s>"}).to_string()).unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), json!({"added_tokens": controls.into_iter()
+        .map(|(id, content)| json!({"id": id, "content": content, "special": true})).collect::<Vec<_>>()}).to_string()).unwrap();
+    assert!(MistralEncoding::recognizes(dir.path()).unwrap());
+    assert_eq!(MistralEncoding::from_snapshot(dir.path()).unwrap().tokens(), encoding().tokens());
 }
 
 #[test]

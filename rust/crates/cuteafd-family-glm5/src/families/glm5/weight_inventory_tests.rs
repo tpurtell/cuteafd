@@ -130,19 +130,77 @@ fn check_variant_inventory(label: &str, checkpoint: &cuteafd_loader_placement::p
     Ok(())
 }
 
+/// Plain Mistral Large 4 EXL3 K4 + original mixed FP8/BF16 core + bundled mtp_dspark
+/// snapshot synthesized from the checked-in release headers (@f12dabdc).
+fn write_original_ml4_exl3_k4_snapshot(dir: &std::path::Path) -> Result<serde_json::Value> {
+    let mut tensors = fixture::mistral_large4_tensors(None, false);
+    let experts = tensors.iter().filter_map(|(name, _, shape)| {
+        let stem = name.strip_suffix(".weight")?;
+        stem.contains(".experts.").then(|| (stem.to_owned(), shape.clone()))
+    }).collect::<Vec<_>>();
+    tensors.retain(|(name, ..)| !name.contains(".experts."));
+    for (stem, shape) in experts {
+        tensors.extend(fixture::exl3(&stem, shape[0], shape[1], 4));
+    }
+    let (mut quant, mut manifest) = fixture::mistral_large4_exl3_config(&tensors);
+    for metadata in [&mut quant, &mut manifest] {
+        for key in ["core_bits", "head_bits", "lm_head"] {
+            metadata.as_object_mut().unwrap().remove(key);
+        }
+    }
+    let mut config = fixture::mistral_large4_config();
+    config.as_object_mut().unwrap().remove("transformers_weights");
+    config["quantization_config"] = quant;
+    fixture::write_snapshot(dir, &config, &tensors, None);
+    fixture::write_quantize_config(dir, &manifest);
+    // The native contract validates bundled drafter headers against Mistral's params.
+    std::fs::write(dir.join("params.json"), serde_json::to_vec(&serde_json::json!({
+        "softmax_tanh_gating": 30.0,
+        "mtp": {"n_layers": 3, "depth": 3, "ragged_attention": "2048,2048,2048",
+            "target_activation_layers": "1,18,36,54,71", "norm_strategy": "eagle",
+            "dspark": {"markov_rank": 512, "head_type": "rnn", "draft_input": "position_specific"}}
+    }))?)?;
+    Ok(config)
+}
+
+#[test]
+fn synthetic_ml4_exl3_k4_variant_and_arena_inventory() -> Result<()> {
+    use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+    // Retired Mistral Large 4 EXL3-K4 stays supported via synthetic release headers (#1370).
+    let ml4_root = tempfile::tempdir()?;
+    write_original_ml4_exl3_k4_snapshot(ml4_root.path())?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(ml4_root.path())?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(
+        ml4_root.path(),
+        cuteafd_loader_glm5::FAMILIES,
+    )?;
+    let cfg = GlmDsaConfig::read(ml4_root.path())?;
+    check_variant_inventory("synthetic Mistral-Large-4-EXL3-K4", &checkpoint, &catalog, &cfg)?;
+    let ml4_view = CheckpointView::select(ml4_root.path(), CoreView::Original)?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view(&ml4_view)?;
+    let cfg = GlmDsaConfig::from_hf(&ml4_view.config()?)?;
+    for ranks in [1, 2] {
+        let owners = cuteafd_loader_glm5::placement::families::glm5::attention_owners(&cfg, cfg.layers)?;
+        for whole in [false, true] {
+            if whole && ranks == 1 { continue; }
+            for home in [EmbeddingHome::Device(0), EmbeddingHome::HostPinned] {
+                let inventory = WeightInventory::from_checkpoint(&checkpoint, ranks, cfg.layers,
+                    whole.then_some(owners.as_slice()), false, false, home)?;
+                arena_inventory(&format!("synthetic Mistral-Large-4-EXL3-K4 tp{ranks} whole={whole} embed={home:?}"), &inventory)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn installed_variant_weight_inventory_equals_production_requests() -> Result<()> {
     use cuteafd_loader_placement::plan::checkpoint::CoreView;
-    for (model, revision) in [
-        ("zai-org--GLM-5.3", "aca966e4e02791568aa6a4ced368624b3d897f42"),
-        ("wrldsuksgo2mars--Mistral-Large-4-EXL3-K4", "9c354cee78cd6feddb057549b8edde6e3b319822"),
-    ] {
-        let root = installed(model, revision)?;
-        let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(&root)?;
-        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&root, cuteafd_loader_glm5::FAMILIES)?;
-        let cfg = GlmDsaConfig::read(&root)?;
-        check_variant_inventory(model, &checkpoint, &catalog, &cfg)?;
-    }
+    let root = installed("zai-org--GLM-5.3", "aca966e4e02791568aa6a4ced368624b3d897f42")?;
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(&root)?;
+    let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&root, cuteafd_loader_glm5::FAMILIES)?;
+    let cfg = GlmDsaConfig::read(&root)?;
+    check_variant_inventory("zai-org--GLM-5.3", &checkpoint, &catalog, &cfg)?;
     // The retired standalone Core-K6 checkpoint is the MC checkpoint's k6-compact view.
     let view = installed_view(GLM_MC.0, GLM_MC.1, CoreView::K6Compact)?;
     let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view(&view)?;
@@ -283,11 +341,10 @@ fn arena_inventory(label: &str, inventory: &WeightInventory) -> Result<()> {
 #[test]
 fn installed_arena_cpu_inventory() -> Result<()> {
     use cuteafd_loader_placement::plan::checkpoint::CoreView;
-    for (model, revision, mode) in [
-        (GLM_MC.0, GLM_MC.1, CoreView::K6Compact),
-        ("wrldsuksgo2mars--Mistral-Large-4-EXL3-K4", "9c354cee78cd6feddb057549b8edde6e3b319822", CoreView::Original),
+    let glm_view = installed_view(GLM_MC.0, GLM_MC.1, CoreView::K6Compact)?;
+    for (model, view) in [
+        (GLM_MC.0, glm_view),
     ] {
-        let view = installed_view(model, revision, mode)?;
         let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open_view(&view)?;
         let cfg = GlmDsaConfig::from_hf(&view.config()?)?;
         for ranks in [1, 2] {
@@ -333,8 +390,9 @@ fn installed_glm_and_ml4_draft_arena_charges_equal_shared_load_recipes() -> Resu
                 representation.name(), arena.bytes(), arena.bytes() as u64 + tail, arena.bytes() as u64 + tail - logical);
         }
     }
-    let snapshot = installed("wrldsuksgo2mars--Mistral-Large-4-EXL3-K4",
-        "9c354cee78cd6feddb057549b8edde6e3b319822")?;
+    let ml4_root = tempfile::tempdir()?;
+    write_original_ml4_exl3_k4_snapshot(ml4_root.path())?;
+    let snapshot = ml4_root.path().to_path_buf();
     let layout = ml4_draft_layout(&snapshot, 20, 16, 16384, 188, cuteafd_core::MlaKvLayout::Fp8)?;
     let arena = WeightArenaLayout::new("glm/draft/0", layout.immutable_arena_requests())?;
     let logical = layout.owners().iter().map(|owner| owner.resident_weights.0).sum::<u64>();
@@ -410,12 +468,10 @@ fn installed_k6_max_streaming_staging_covers_measured_pools() -> Result<()> {
 
 #[test]
 fn official_ml4_native_inventory_keeps_expert_package_refusal() -> Result<()> {
-    let root = installed(
-        "mistralai--Mistral-Large-4-1T-A52B",
-        "f12dabdc0c1e99e7f7924461a6f308859b05af4d",
-    )?;
-    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(&root)?;
-    let cfg = GlmDsaConfig::read(&root)?;
+    let root = tempfile::tempdir()?;
+    fixture::write_mistral_large4_snapshot(root.path(), Some(&[]), false);
+    let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
+    let cfg = GlmDsaConfig::read(root.path())?;
     let inventory = WeightInventory::from_checkpoint(
         &checkpoint,
         1,
@@ -425,7 +481,7 @@ fn official_ml4_native_inventory_keeps_expert_package_refusal() -> Result<()> {
         false,
         EmbeddingHome::Device(0),
     )?;
-    let loader = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(&root, cuteafd_loader_glm5::FAMILIES).unwrap_err();
+    let loader = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES).unwrap_err();
     assert!(!inventory.owners.is_empty());
     let core = CoreInventory::from_checkpoint(&cfg, &checkpoint)?;
     assert!(core.projections.is_empty());
@@ -438,33 +494,7 @@ fn official_ml4_native_inventory_keeps_expert_package_refusal() -> Result<()> {
 #[test]
 fn original_ml4_native_inventory_equals_routes_and_single_arena_charges() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut tensors = fixture::mistral_large4_tensors(None, false);
-    let experts = tensors.iter().filter_map(|(name, _, shape)| {
-        let stem = name.strip_suffix(".weight")?;
-        stem.contains(".experts.").then(|| (stem.to_owned(), shape.clone()))
-    }).collect::<Vec<_>>();
-    tensors.retain(|(name, ..)| !name.contains(".experts."));
-    for (stem, shape) in experts {
-        tensors.extend(fixture::exl3(&stem, shape[0], shape[1], 4));
-    }
-    let (mut quant, mut manifest) = fixture::mistral_large4_exl3_config(&tensors);
-    for metadata in [&mut quant, &mut manifest] {
-        for key in ["core_bits", "head_bits", "lm_head"] {
-            metadata.as_object_mut().unwrap().remove(key);
-        }
-    }
-    let mut config = fixture::mistral_large4_config();
-    config.as_object_mut().unwrap().remove("transformers_weights");
-    config["quantization_config"] = quant;
-    fixture::write_snapshot(root.path(), &config, &tensors, None);
-    fixture::write_quantize_config(root.path(), &manifest);
-    // The native contract validates bundled drafter headers against Mistral's params.
-    std::fs::write(root.path().join("params.json"), serde_json::to_vec(&serde_json::json!({
-        "softmax_tanh_gating": 30.0,
-        "mtp": {"n_layers": 3, "depth": 3, "ragged_attention": "2048,2048,2048",
-            "target_activation_layers": "1,18,36,54,71", "norm_strategy": "eagle",
-            "dspark": {"markov_rank": 512, "head_type": "rnn", "draft_input": "position_specific"}}
-    }))?)?;
+    let config = write_original_ml4_exl3_k4_snapshot(root.path())?;
     let cfg = GlmDsaConfig::from_hf(&config)?;
     let checkpoint = cuteafd_loader_placement::plan::Checkpoint::open(root.path())?;
     let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(root.path(), cuteafd_loader_glm5::FAMILIES)?;
@@ -1087,11 +1117,7 @@ fn ml4_non_native_index_query_is_refused_before_upload() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (mut config, tensors) = fixture::glm5_compact_weights();
     // Native contract stays identical; the variant selects ML4's no-conversion rule.
-    let official = installed(
-        "mistralai--Mistral-Large-4-1T-A52B",
-        "f12dabdc0c1e99e7f7924461a6f308859b05af4d",
-    )?;
-    let ml4 = GlmDsaConfig::read(&official)?.variant;
+    let ml4 = GlmDsaConfig::from_hf(&fixture::mistral_large4_config())?.variant;
     config["vocab_size"] = serde_json::json!(64);
     let mut cfg = GlmDsaConfig::from_hf(&config)?;
     cfg.variant = ml4;

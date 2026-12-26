@@ -1913,6 +1913,60 @@ fn plans_ignore_other_mla_records(scope: &str, keep: impl Fn(&str) -> bool) -> u
             ));
         }
     }
+    if keep("mistral-large4-exl3-k4-min.config") {
+        // Retired ML4 configs (#1370) stay covered via a synthetic release-header snapshot.
+        use cuteafd_loader_placement::plan::testing as fixture;
+        let ml4_snapshot = files.path().join("ml4-synthetic");
+        std::fs::create_dir_all(&ml4_snapshot).unwrap();
+        let mut tensors = fixture::mistral_large4_tensors(None, false);
+        let experts = tensors.iter().filter_map(|(name, _, shape)| {
+            let stem = name.strip_suffix(".weight")?;
+            stem.contains(".experts.").then(|| (stem.to_owned(), shape.clone()))
+        }).collect::<Vec<_>>();
+        tensors.retain(|(name, ..)| !name.contains(".experts."));
+        for (stem, shape) in experts {
+            tensors.extend(fixture::exl3(&stem, shape[0], shape[1], 4));
+        }
+        let (mut quant, mut manifest) = fixture::mistral_large4_exl3_config(&tensors);
+        for metadata in [&mut quant, &mut manifest] {
+            for key in ["core_bits", "head_bits", "lm_head"] {
+                metadata.as_object_mut().unwrap().remove(key);
+            }
+        }
+        let mut config = fixture::mistral_large4_config();
+        config.as_object_mut().unwrap().remove("transformers_weights");
+        config["quantization_config"] = quant;
+        fixture::write_snapshot(&ml4_snapshot, &config, &tensors, None);
+        fixture::write_quantize_config(&ml4_snapshot, &manifest);
+        std::fs::write(ml4_snapshot.join("params.json"), serde_json::json!({
+            "softmax_tanh_gating": 30.0,
+            "mtp": {"n_layers": 3, "depth": 3, "ragged_attention": "2048,2048,2048",
+                "target_activation_layers": "1,18,36,54,71", "norm_strategy": "eagle",
+                "dspark": {"markov_rank": 512, "head_type": "rnn", "draft_input": "position_specific"}}
+        }).to_string()).unwrap();
+        let snapshot_arg = ml4_snapshot.to_str().unwrap().to_owned();
+        for (size, rtx, sparks) in [("min", "1", 5), ("max", "2", 6)] {
+            let cfg_name = format!("mistral-large4-exl3-k4-{size}.config");
+            let cfg_path = files.path().join(&cfg_name);
+            let gpus = if rtx == "1" { "0" } else { "0,1" };
+            let mut body = format!(
+                "MODEL_ID={snapshot_arg}\nCORE_VIEW=original\nSPECULATOR=dspark\nPOOL_TOKENS=auto\n\
+                 EXPERT_BACKEND=spark\nAUDIO=off\nRTX_GPUS={rtx}\nCOORDINATOR_GPUS={gpus}\nSPARK_COUNT={sparks}\n"
+            );
+            for rank in 0..sparks {
+                body.push_str(&format!("SPARK_{rank}_HOST=REPLACE-ME-spark-{rank}\nSPARK_{rank}_LANE_A=192.0.2.{}\n", rank + 1));
+            }
+            std::fs::write(&cfg_path, body).unwrap();
+            let mut options: Vec<&'static [&'static str]> = vec![&["--speculator", "off"], &[]];
+            if rtx == "2" {
+                options.extend::<[&'static [&'static str]; 3]>([&["--attention-placement", "heads"],
+                    &["--attention-placement", "layers"], &["--attention-placement", "context"]]);
+            }
+            for option in options {
+                work.push((cfg_path.clone(), cfg_name.clone(), snapshot_arg.clone(), rtx.to_owned(), None, None, option));
+            }
+        }
+    }
     let cases = work.len();
     let differ = std::sync::Mutex::new(Vec::new());
     let unfit = std::sync::Mutex::new(Vec::new());

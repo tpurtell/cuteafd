@@ -59,15 +59,14 @@ step S5 unifies this default with the other families'.
 These pinned recipes run on the release images.
 Layouts, speculators and image keys match their earlier Core-K6 examples; this
 is not a claim that the restored original core has the same memory or speed.
-`CORE_VIEW=original` is explicit in each config. Mistral is a plain checkpoint;
-GLM Flash, GLM 5.3 and Step-5 MCs also offer `k8-compact` and `k6-compact`,
+`CORE_VIEW=original` is explicit in each config. GLM Flash, GLM 5.3 and Step-5
+MCs also offer `k8-compact` and `k6-compact`,
 but not whole-core `fp8-compact`. The standalone GLM K4-v1, GLM/Step/Muse
 Core-K6 and GLM Flash K3.25-Core-FP8 recipes were deleted with their
 checkpoints (#637); `CORE_VIEW=k6-compact` on these MC files gives the K6 core.
 
 | Model | Config | Layout |
 | --- | --- | --- |
-| [Mistral Large 4, EXL3 K4 + original mixed FP8/BF16 core](../../docs/models/mistral_large4.md) | [min](mistral-large4-exl3-k4-min.config) · [max](mistral-large4-exl3-k4-max.config) | 1 RTX + 5 Spark / 2 RTX + 6 Spark; bundled dSpark |
 | [GLM 5.3 Flash, EXL3 K4 MC](../../docs/models/glm5_flash.md) | [min](glm53-flash-exl3-k4-mc-min.config) · [max](glm53-flash-exl3-k4-mc-max.config) | 1 RTX + 2 Spark / 2 RTX, no Sparks; DFlash2 |
 | [GLM 5.3 Flash, EXL3 K3.25 MC](../../docs/models/glm5_flash.md) | [min](glm53-flash-exl3-k325-mc-min.config) · [max](glm53-flash-exl3-k325-mc-max.config) | 1 RTX + 2 Spark / 2 RTX, no Sparks; DFlash2; replaces the plain K3.25-Core-FP8 card in v6 |
 | [GLM 5.3, EXL3 K4 MC](../../docs/models/glm5.md) | [min](glm53-exl3-k4-mc-min.config) · [max](glm53-exl3-k4-mc-max.config) | 1 RTX + 4 Spark / 2 RTX + 6 Spark; DFlash2 |

@@ -49,12 +49,13 @@ fn query_head_vectors_plan_contiguous_push_slices_tp1_tp2_tp4() -> Result<()> {
 fn tp2_peer_router_names_match_installed_checkpoint_headers() -> Result<()> {
     let home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").map(std::path::PathBuf::from)
         .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required");
+    let ml4_dir = tempfile::tempdir()?;
+    fixture::write_mistral_large4_snapshot(ml4_dir.path(), Some(&[]), false);
     let models = [
-        ("zai-org--GLM-5.3", "aca966e4e02791568aa6a4ced368624b3d897f42", "model.safetensors.index.json", true),
-        ("mistralai--Mistral-Large-4-1T-A52B", "f12dabdc0c1e99e7f7924461a6f308859b05af4d", "consolidated.safetensors.index.json", false),
+        ("zai-org--GLM-5.3", home.join("hub/models--zai-org--GLM-5.3/snapshots/aca966e4e02791568aa6a4ced368624b3d897f42"), "model.safetensors.index.json", true),
+        ("synthetic Mistral-Large-4-1T-A52B", ml4_dir.path().to_path_buf(), "consolidated.safetensors.index.json", false),
     ];
-    for (model, revision, index_file, bias) in models {
-        let snapshot = home.join("hub").join(format!("models--{model}")).join("snapshots").join(revision);
+    for (_model, snapshot, index_file, bias) in models {
         assert!(snapshot.join("config.json").is_file(), "required installed checkpoint missing: {}", snapshot.display());
         let cfg = GlmDsaConfig::read(&snapshot)?;
         let index: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join(index_file))?)?;
@@ -100,11 +101,12 @@ fn attention_residency_does_not_depend_on_optional_operand_names() {
 fn attention_residency_matches_installed_variant_checkpoint_headers() -> Result<()> {
     let home = std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").map(std::path::PathBuf::from)
         .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required");
-    for (model, revision, index_file, q_lora) in [
-        ("zai-org--GLM-5.3", "aca966e4e02791568aa6a4ced368624b3d897f42", "model.safetensors.index.json", true),
-        ("mistralai--Mistral-Large-4-1T-A52B", "f12dabdc0c1e99e7f7924461a6f308859b05af4d", "consolidated.safetensors.index.json", false),
+    let ml4_dir = tempfile::tempdir()?;
+    fixture::write_mistral_large4_snapshot(ml4_dir.path(), Some(&[]), false);
+    for (model, snapshot, index_file, q_lora) in [
+        ("zai-org--GLM-5.3", home.join("hub/models--zai-org--GLM-5.3/snapshots/aca966e4e02791568aa6a4ced368624b3d897f42"), "model.safetensors.index.json", true),
+        ("synthetic Mistral-Large-4-1T-A52B", ml4_dir.path().to_path_buf(), "consolidated.safetensors.index.json", false),
     ] {
-        let snapshot = home.join("hub").join(format!("models--{model}")).join("snapshots").join(revision);
         assert!(snapshot.join("config.json").is_file(), "required installed checkpoint missing: {}", snapshot.display());
         let cfg = GlmDsaConfig::read(&snapshot)?;
         let index: serde_json::Value = serde_json::from_slice(&std::fs::read(snapshot.join(index_file))?)?;
