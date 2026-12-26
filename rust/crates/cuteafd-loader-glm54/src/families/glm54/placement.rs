@@ -195,10 +195,11 @@ fn buffer(id: impl Into<String>, location: Location, bytes: u64, lifetime: Lifet
         ByteCurve::fixed(bytes, maximum), false, maximum))
 }
 
-/// What the driver holds at ready beyond the sample before the weights and beyond every named owner: CUDA's use less the
-/// tracked bytes, their rounding, the mapping of pinned memory, the stream slabs and, with the tower, the cuBLAS buffer
-/// of the code allowance. Measured on an RTX PRO 6000 on 2026-12-25 and 2026-12-26: 10 MiB in two starts without the
-/// tower, 12 MiB in one with it. It appears while the expert programs load.
+/// What remains of CUDA's use once everything is loaded, after subtracting the sample before the weights, the tracked
+/// bytes and their rounding, the mapping of pinned memory, the stream slabs and, with the tower, its 64 MiB cuBLAS
+/// buffer. The slabs are not in this figure; they have their own charge below. Measured on an RTX PRO 6000 on
+/// 2026-12-26, with 4 MiB subtracted for the slabs (`cuda_stream_slab_bytes`): 10 MiB in five starts without the tower;
+/// 10, 12 and 12 MiB in three with it. It appears while the expert programs load.
 const LATE_DRIVER_BYTES: u64 = 12 << 20;
 
 fn arena(layout: &WeightArenaLayout, location: Location, category: Category, group: &str, maximum: u64) -> Option<Component> {
