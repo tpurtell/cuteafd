@@ -2605,6 +2605,7 @@ pub fn prepare_elastic_asr_sidecar_plan(
                         // Pure CPU near-silence check so silent audio never wakes the GPU.
                         if !chunks.is_empty() && chunks.iter().all(|c| is_near_silent_pcm(c)) {
                             let mut pending = PendingTranscript {
+                                samples: 0,
                                 outputs: Vec::new(),
                                 partial: &worker_counters.partial,
                             };
@@ -2619,18 +2620,19 @@ pub fn prepare_elastic_asr_sidecar_plan(
                                     &is_cancelled,
                                 )? {
                                     PreparedAsrUtterance::Silent(out) => {
-                                        pending.outputs.push(out);
+                                        pending.push(c.len(), out);
                                     }
                                     PreparedAsrUtterance::Ready { .. } => {
                                         unreachable!("all chunks verified near-silent");
                                     }
                                 }
                             }
-                            return Ok(pending.finish(pcm_16k.len()));
+                            return Ok(pending.finish());
                         }
 
                         let _active_guard = controller.begin_request();
                         let mut pending = PendingTranscript {
+                            samples: 0,
                             outputs: Vec::new(),
                             partial: &worker_counters.partial,
                         };
@@ -2809,7 +2811,7 @@ pub fn prepare_elastic_asr_sidecar_plan(
                                 if index == 0 { prep } else { Duration::ZERO },
                             );
                             match chunk_res {
-                                Ok((out, _timings)) => pending.outputs.push(out),
+                                Ok((out, _timings)) => pending.push(chunk.len(), out),
                                 Err(err) => {
                                     if let Some(stage_err) = last_elastic_err.borrow_mut().take()
                                     {
@@ -2819,7 +2821,7 @@ pub fn prepare_elastic_asr_sidecar_plan(
                                 }
                             }
                         }
-                        Ok(pending.finish(pcm_16k.len()))
+                        Ok(pending.finish())
                     },
                 ));
 
