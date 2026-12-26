@@ -233,7 +233,7 @@ impl LingVisionPlan {
         let mut reads = Vec::new();
         let mut regions = Vec::new();
         let mut payload = 0u64;
-        for (name, shape) in tensor_shapes() {
+        for (name, shape) in expected_tensors() {
             let metadata = by_name
                 .remove(name.as_str())
                 .with_context(|| format!("missing {name}"))?;
@@ -322,7 +322,7 @@ pub fn is_vision_tensor(name: &str) -> bool {
     name.starts_with("model.visual.") || name.starts_with("linear_proj.")
 }
 
-pub fn tensor_shapes() -> Vec<(String, Vec<usize>)> {
+pub fn expected_tensors() -> Vec<(String, Vec<usize>)> {
     let mut out = vec![
         (
             "model.visual.patch_embed.proj.weight".into(),
