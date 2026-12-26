@@ -290,8 +290,9 @@ pub struct EngineArgs {
     /// prefills at 16 bits, and `int8` refuses every other checkpoint. Decode and verify stay exact.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    /// INT8 decode of FITQ 2.0 checkpoints on RTX: `auto` (default) decodes the experts in INT8, and at 16 bits if
-    /// the build has none of the programs or they lack one of the experts' codes. `core:int8`, `rtx:int8` and `int8` (both) run or are refused.
+    /// INT8 decode of FITQ 2.0 checkpoints on RTX: `auto` (default) decodes the dense core and the experts in
+    /// INT8, and either at 16 bits if this launch can't run it or the build has none of its programs. `core:int8`,
+    /// `rtx:int8` and `int8` (both) run or are refused.
     #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// Profiling only: MoE layers run the router, the expert wire rows and the
@@ -1805,8 +1806,10 @@ mod prefill_plan_tests {
         let mut args = Parse::try_parse_from(["test", "--snapshot", dir.path().to_str().unwrap(),
             "--native-lib", "/native", "--split-device", "1", "--local-experts",
             "--decode-rows", "64", "--exl3-prefill", "auto", "--exl3-decode", "auto"])?.engine;
-        for (block, prefill) in [(128.into(), fitq_prefill::Request::Auto),
-            (64.into(), fitq_prefill::Request::Exact), (serde_json::Value::Null, fitq_prefill::Request::Exact)] {
+        // Without INT8 blocks `auto` asks for no programs. With them the whole package answers (`DecodeKit::settle`).
+        for (block, prefill, asked) in [(128.into(), fitq_prefill::Request::Auto, &[fitq_decode::Request::EXACT][..]),
+            (64.into(), fitq_prefill::Request::Exact, &[fitq_decode::Request::AUTO, fitq_decode::Request::EXACT]),
+            (serde_json::Value::Null, fitq_prefill::Request::Exact, &[fitq_decode::Request::AUTO, fitq_decode::Request::EXACT])] {
             set_activation_block(dir.path(), Some(block))?;
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
             let manifest = view.fitq2().unwrap();
@@ -1814,7 +1817,7 @@ mod prefill_plan_tests {
             assert!(planned.format().starts_with("[UNQUALIFIED_WORK] area=fitq2_serving family=glm5_flash "));
             assert_eq!(planned.cell, format!("2xRTX+0xSpark/weights={}/rows=64/prefill={prefill}/decode=exact",
                 manifest.weights_sha256));
-            for decode in [fitq_decode::Request::AUTO, fitq_decode::Request::EXACT] {
+            for &decode in asked {
                 args.fitq_decode = decode;
                 assert_eq!(super::serve::fitq2_serving_warning(&args, &view)?, planned);
             }

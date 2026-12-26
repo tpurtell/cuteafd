@@ -72,28 +72,58 @@ fn tp2_layout(routed: Fitq2RoutedPrograms) -> fitq_bank::RoutedLayout {
     }
 }
 
+/// What a launch on two cards has for INT8 decode.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeLaunch<'a> {
+    /// `PROGRAMS.json` with the dense programs.
+    pub manifest: &'a Path,
+    /// The packages of the experts lie beside it: the program manifest or the native library.
+    pub experts: &'a Path,
+    pub decode_rows: usize,
+    pub spark_layers: bool,
+    /// `DECODE_GRAPH_BUCKETS=on`.
+    pub bucketed_graphs: bool,
+}
+
 /// The one decision on `EXL3_DECODE` for a launch on two cards. Plan and server ask it before they price or bind anything,
-/// each with the programs installed beside `installed`, and use only its answer from there on. `auto` decodes the experts
-/// in INT8, and at 16 bits if none of its programs is installed or the installed ones have no form of one of their codes.
-/// A build with only some of the programs is refused. `auto` leaves the dense core at 16 bits. What is asked by name
-/// runs or is refused.
-pub fn resolve_decode(view: &CheckpointView, installed: &Path, request: fitq_decode::Request, decode_rows: usize,
-    spark_layers: bool) -> Result<fitq_decode::Decision> {
-    use cuteafd_loader_placement::plan::fitq_prefill::Mode;
+/// each with its own installed programs, and use only its answer from there on. `auto` decodes the dense core and the
+/// experts in INT8. Each part goes back to 16 bits by itself if this launch can't run it, if none of its programs is
+/// installed, or if the installed ones have no form of one of the experts' codes. A build with only some of a part's
+/// programs is refused. What is asked by name runs or is refused.
+pub fn resolve_decode(view: &CheckpointView, launch: &DecodeLaunch<'_>, request: fitq_decode::Request)
+    -> Result<fitq_decode::Decision> {
     let block = view.fitq2().context("missing FITQ manifest")?.a8;
-    let core = if request.core == Mode::Auto { Mode::Exact } else { request.core };
-    let (decode, why_exact) = fitq_decode::Request { core, ..request }.resolve(|decode| {
+    let (decode, why_exact) = request.resolve(|decode| {
         if decode.int8() {
             block.require_a8().map_err(|why| NoInt8(format!("{why} (checkpoint declares {block:?})")))?;
         }
+        if decode.core == Policy::Int8 {
+            decode.check_dense_rows(launch.decode_rows)?;
+            check_int8_core(view, launch)?;
+        }
         if decode.routed == Policy::Int8 {
-            decode.check_routed_rows(decode_rows)?;
-            decode.check_spark_layers(spark_layers)?;
-            check_int8_experts(view, installed)?;
+            decode.check_routed_rows(launch.decode_rows)?;
+            decode.check_spark_layers(launch.spark_layers)?;
+            check_int8_experts(view, launch.experts)?;
         }
         Ok(decode)
     })?;
     Ok(fitq_decode::Decision { decode, why_exact })
+}
+
+/// Whether this launch decodes the target's dense core in INT8. The LM head decodes at 16 bits either way.
+fn check_int8_core(view: &CheckpointView, launch: &DecodeLaunch<'_>) -> Result<()> {
+    use crate::families::glm5_flash::core::CoreInventory;
+    ensure!(!launch.bucketed_graphs, NoInt8("DECODE_GRAPH_BUCKETS=on needs live-row programs, which the dense core has \
+        at 16 bits only".into()));
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let headers = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(crate::FAMILIES, view, false, false)?;
+    let core = CoreInventory::for_decode(&cfg, &headers, Policy::Int8)?;
+    core.check_decode_body(Policy::Int8)?;
+    let bytes = std::fs::read(launch.manifest).with_context(|| format!("reading {}", launch.manifest.display()))?;
+    let manifest = serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", launch.manifest.display()))?;
+    let rows = crate::serving_capacity::glmf_program_decode_rows(launch.decode_rows.try_into()?);
+    core.check_int8_decode(&cfg, 2, rows.try_into()?, &manifest)
 }
 
 /// Whether the installed programs decode every expert of the target in INT8. A program that can't be read or belongs to

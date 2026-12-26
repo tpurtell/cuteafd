@@ -40,8 +40,14 @@ pub(in crate::families::glm5_flash) fn resolve_activations(
     view: &CheckpointView,
 ) -> Result<fitq_decode::Decision> {
     resolve_prefill_activations(args, view.fitq2().context("missing FITQ manifest")?.a8)?;
-    let decision = cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::resolve_decode(
-        view, &args.native_lib, args.fitq_decode, args.resolved_decode_rows(), args.peers.is_some())?;
+    use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{resolve_decode, DecodeLaunch};
+    let decision = resolve_decode(view, &DecodeLaunch {
+        manifest: &args.manifest,
+        experts: &args.native_lib,
+        decode_rows: args.resolved_decode_rows(),
+        spark_layers: args.peers.is_some(),
+        bucketed_graphs: args.decode_graph_buckets == crate::shared::decode_graph::DecodeGraphBuckets::On,
+    }, args.fitq_decode)?;
     args.fitq_decode = decision.decode.into();
     Ok(decision)
 }
@@ -658,6 +664,11 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
                 assert!(err.to_string().contains("a8_block_size=128"), "{err:#}");
                 continue;
             }
+            if matches!(decode, "int8" | "core:int8") {
+                let err = result.expect_err("a core without FITQ matrices ran INT8");
+                assert!(err.to_string().contains("dense core has no FITQ matrices"), "{err:#}");
+                continue;
+            }
             result?;
             let policy = routing.selection(&args)?;
             let core = args.core_precision();
@@ -667,8 +678,8 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
             assert_eq!(actual, match prefill { "auto" => auto, "core:int8" => "int8", other => other });
             assert_eq!(core.fitq == Policy::Int8, actual == "int8");
             assert_eq!(policy.prefill == Policy::Int8, actual.ends_with("int8"));
-            assert_eq!(policy.decode == Policy::Int8, matches!(decode, "int8" | "rtx:int8") || decode == "auto" && allowed);
-            assert_eq!(core.fitq_decode.dense(), matches!(decode, "int8" | "core:int8"));
+            assert_eq!(policy.decode == Policy::Int8, decode == "rtx:int8" || decode == "auto" && allowed);
+            assert!(!core.fitq_decode.dense());
 
             let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
             input.spark_ranks = 0;

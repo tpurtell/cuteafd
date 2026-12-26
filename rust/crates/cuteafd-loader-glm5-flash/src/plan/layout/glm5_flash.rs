@@ -2,7 +2,7 @@
 use cuteafd_loader_plan::plan::layout::*;
 use cuteafd_loader_plan::plan::{Component, ExpertPlacement, Owner, PlanReport, Status};
 use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item, MemoryLayout, Waste};
-use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
+use cuteafd_loader_placement::serving_capacity::{decode_graph_buckets::BucketsMode, Exl3Epilogue};
 use anyhow::Context;
 use cuteafd_loader_plan::plan::spark_executions::SparkBackend;
 use cuteafd_loader_placement::{placement, placement::Baseline, placement::Onboard};
@@ -133,8 +133,12 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 "GLM Flash FITQ requires local TP2, SPECULATOR=off, GPU embedding and decode graphs");
             let block = manifest.a8;
             options.fitq_prefill = options.fitq_prefill.for_a8_block(block)?.for_decode_rows(decode_rows as u32)?;
-            let decision = fitq2::resolve_decode(view, fitq2::installed_programs(options), options.fitq_decode,
-                usize::try_from(options.decode_rows)?, physical_sparks > 0)?;
+            let programs = fitq2::installed_programs(options);
+            let decision = fitq2::resolve_decode(view, &fitq2::DecodeLaunch {
+                manifest: programs, experts: programs, decode_rows: usize::try_from(options.decode_rows)?,
+                spark_layers: physical_sparks > 0,
+                bucketed_graphs: options.decode_graph_buckets == BucketsMode::On,
+            }, options.fitq_decode)?;
             options.fitq_decode = decision.decode.into();
             report.exl3_decode = Some(decision);
         }

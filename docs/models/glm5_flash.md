@@ -103,9 +103,10 @@ The target uses both cards for routed experts and requires GPU embeddings and de
 Regular SM120 coordinator builds export its
 stacked dense INT8 decode (`EXL3_DECODE=core:int8`) and routed INT8 (`rtx:int8`; or both together
 with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At
-runtime, `EXL3_DECODE=auto` decodes the experts in INT8 and the dense core at 16 bits. If the build has none
-of the INT8 programs, or they lack one of the experts' codes, the experts run at 16 bits and the log says why. A
-build with only some of the programs is refused. `exact` keeps 16-bit decode. On two RTX PRO 6000
+runtime, `EXL3_DECODE=auto` decodes the dense core and the experts in INT8. If the build has none of a part's INT8
+programs, or they lack one of the experts' codes, that part runs at 16 bits and the log says why. A build with only
+some of a part's programs is refused. `exact` keeps 16-bit decode, and `core:exact,rtx:int8` keeps it for the core,
+whose INT8 decode has not been measured on cards yet. On two RTX PRO 6000
 (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, no drafter, 2026-12-25), INT8 experts gave a mean KL of 0.0253 on 7,500 generated
 positions against 0.0246 at 16 bits, 95.1% against 95.6% first choice, and decode steps of 9.4 against 10.7 ms with one
 sequence and 22.5 against 24.9 ms with 16 (synchronized steps). See

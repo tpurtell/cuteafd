@@ -1608,7 +1608,8 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
     let devices = [0, 1].map(|id| Device { library: &library, id });
     for device in devices { fixture.configure_memory(&library, device.id, 32 << 30)?; }
     let dir = tempfile::tempdir_in(fixture.directory())?;
-    let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--decode-rows", "128", "--exl3-prefill", "exact"]);
+    let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--decode-rows", "128", "--exl3-prefill", "exact",
+        "--exl3-decode", "exact"]);
     args.native_lib = dir.path().join("native.so");
     args.snapshot = dir.path().to_owned();
     args.prefill_rows = 128;
@@ -1646,120 +1647,222 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
 const PUBLISHED_MIXES: [(i64, &[&str]); 4] = [(41, &["fq2p5", "fq3", "fq3p5"]), (42, &["fq3", "fq3p5", "fq4"]),
     (43, &["fq3p5", "fq4", "fq4p5"]), (44, &["fq4", "fq4p5", "fq5"])];
 
-/// Plan and server settle `EXL3_DECODE` alike, from the same installed programs, and settling it again changes nothing.
-#[test]
-fn glmf_fitq2_plan_and_server_settle_decode_alike() -> Result<()> {
-    use crate::shared::experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_package, write_slot_a8_decode};
-    use cuteafd_core::ExpertGeometry;
-    use cuteafd_loader_io::{Exl3Codebook, formats::fitq2::slots::SlotClass::{H, X}};
-    use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, plan::fitq_decode::NoInt8};
-    use cuteafd_loader_plan::plan::{ExpertPlacement, PlanInput, PlanOptions, layout::LayoutOptions, spec::DraftOwnership};
-    let (geometry, order) = (ExpertGeometry::GLM5_FLASH, ExpertTileOrder::InputMajor);
-    let dir = tempfile::tempdir()?;
-    checkpoint_with_routed_codes(dir.path(), &PUBLISHED_MIXES)?;
-    let input = PlanInput::open_with_families(dir.path(), cuteafd_loader_glm5_flash::FAMILIES)?;
-    let view = input.checkpoint().view.as_ref().unwrap();
-    let kit = tempfile::tempdir()?;
-    let manifest = kit.path().join("PROGRAMS.json");
-    std::fs::write(&manifest, "{}")?;
-    let package = kit.path().join("exl3").join(Exl3Codebook::FitqF32.package_name("glmf", H.menu())).join("rtx-tp2");
-    write_rtx_slot_package(&package, geometry, 2, H, order, [12, 0], "fp32", &[1, 80, 128, 256, 1024, 4096], true, true)?;
-    let complete = |program| write_slot_a8_decode(&package, geometry, 2, [H, program], order, false);
-    // Both answers to a request, as the decode and why it is not INT8, or as the refusal.
-    let settle = |asked: &str, rows: u32| -> Result<std::result::Result<(String, Option<String>), String>> {
-        let report = input.plan(&PlanOptions {
+/// A package with a whole dense core and the published mixes, and a coordinator build with every INT8 decode program for
+/// it. The tests take programs away.
+struct DecodeKit {
+    input: cuteafd_loader_plan::plan::PlanInput,
+    kit: tempfile::TempDir,
+    /// The experts' package of each card.
+    package: std::path::PathBuf,
+    dense: serde_json::Value,
+    _snapshot: tempfile::TempDir,
+}
+
+impl DecodeKit {
+    fn new() -> Result<Self> {
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_slot_package;
+        use cuteafd_loader_glm5_flash::families::glm5_flash::{core::CoreInventory, core_admission::{fixture, STACK_GROUPS}};
+        use cuteafd_loader_io::{Exl3Codebook, formats::{dense_trellis::TrellisSide, exl3_storage::FITQ_Q4K6, fitq2::slots::SlotClass::H}};
+        let snapshot = tempfile::tempdir()?;
+        checkpoint_with_routed_codes(snapshot.path(), &PUBLISHED_MIXES)?;
+        let cfg = GlmNextConfig::from_hf(&CheckpointView::select(snapshot.path(), CoreView::Original)?.config()?)?;
+        generate_target(snapshot.path(), &PUBLISHED_MIXES, Some(&cfg))?;
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(snapshot.path(), cuteafd_loader_glm5_flash::FAMILIES)?;
+        // Whole and split matrices, as MLA layers have them on two cards.
+        let core = CoreInventory::for_decode(&cfg, input.checkpoint(), Policy::Int8)?;
+        let (mut shapes, mut groups) = (vec![], vec![]);
+        for (ranks, layer) in [1, 2].into_iter().flat_map(|ranks| (0..cfg.layers).map(move |layer| (ranks, layer))) {
+            let weights = core.layer_weights(&cfg, layer, ranks, None)?.remove(0);
+            shapes.extend(weights.values().map(|w| (w.shape[1], w.shape[0], if w.side == TrellisSide::Input { 2 } else { 1 })));
+            groups.extend(STACK_GROUPS.iter().filter_map(|group| {
+                let pair = group.iter().map(|&name| weights.get(name)).collect::<Option<Vec<_>>>()?;
+                Some((pair[0].shape[1], pair.iter().map(|w| w.shape[0]).collect::<Vec<_>>()))
+            }));
+        }
+        shapes.sort();
+        shapes.dedup();
+        groups.sort();
+        groups.dedup();
+        let dense = fixture::package(&cfg, &[FITQ_Q4K6], &shapes, Some((cfg.hidden, cfg.vocab_size)), &groups)?;
+        let kit = tempfile::tempdir()?;
+        let package = kit.path().join("exl3").join(Exl3Codebook::FitqF32.package_name("glmf", H.menu())).join("rtx-tp2");
+        write_rtx_slot_package(&package, cuteafd_core::ExpertGeometry::GLM5_FLASH, 2, H, INPUT_MAJOR, [12, 0], "fp32",
+            &[1, 80, 128, 256, 1024, 4096], true, true)?;
+        let built = Self { input, kit, package, dense, _snapshot: snapshot };
+        built.experts(cuteafd_loader_io::formats::fitq2::slots::SlotClass::X)?;
+        built.core(|_| true)?;
+        Ok(built)
+    }
+
+    fn manifest(&self) -> std::path::PathBuf { self.kit.path().join("PROGRAMS.json") }
+
+    /// Install the experts' three INT8 decode programs, those of `class`.
+    fn experts(&self, class: cuteafd_loader_io::formats::fitq2::slots::SlotClass) -> Result<()> {
+        crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode(&self.package,
+            cuteafd_core::ExpertGeometry::GLM5_FLASH, 2, [cuteafd_loader_io::formats::fitq2::slots::SlotClass::H, class], INPUT_MAJOR, false)
+    }
+
+    fn program(&self, capacity: u32) -> std::path::PathBuf { self.package.join(format!("m{capacity}-a8-decode")) }
+
+    /// Install the dense programs, those for INT8 decode where `has` says so for a matrix's shape or a stack's name.
+    fn core(&self, has: impl Fn(&str) -> bool) -> Result<()> {
+        let mut dense = self.dense.clone();
+        let family = &mut dense["families"]["dense_trellis_k6"];
+        for policy in family["row_policies"].as_array_mut().unwrap() {
+            if !has(policy["shape"].as_str().unwrap()) {
+                policy.as_object_mut().unwrap().retain(|key, _| !key.starts_with("a8_decode"));
+            }
+        }
+        family["a8_decode_stacks"].as_array_mut().unwrap().retain(|stack| has(stack["stack"].as_str().unwrap()));
+        Ok(std::fs::write(self.manifest(), serde_json::to_vec(&dense)?)?)
+    }
+
+    /// What `asked` comes to, as the decode and why a part is not INT8, or the refusal. The plan and the server give the
+    /// same, each from the installed programs, and settling the answer again changes nothing.
+    fn settle(&self, asked: &str, extra: &[&str]) -> Result<std::result::Result<(String, Option<String>), String>> {
+        use cuteafd_loader_plan::plan::{ExpertPlacement, PlanOptions, layout::LayoutOptions, spec::DraftOwnership};
+        let mut args = super::super::draft_cli_tests::parse(
+            &[&["--split-device", "1", "--local-experts", "--exl3-decode", asked], extra].concat());
+        args.native_lib = self.kit.path().join("libcuteafd_native.so");
+        args.manifest = self.manifest();
+        let rows = u32::try_from(args.resolved_decode_rows())?;
+        let report = self.input.plan(&PlanOptions {
             placement: ExpertPlacement::Local, draft_ownership: Some(DraftOwnership::None), decode_rows: Some(rows),
             layout: Some(LayoutOptions {
                 rtx_bytes: vec![inventory::PRO_TOTAL_BYTES; 2], head_split: true, glmf_drafter_disabled: true,
-                decode_graphs: true, workspace_manifest: Some(manifest.clone()), decode_rows: rows,
+                decode_graphs: true, workspace_manifest: Some(self.manifest()), decode_rows: rows,
+                decode_graph_buckets: args.decode_graph_buckets.into(),
                 fitq_decode: asked.parse().map_err(anyhow::Error::msg)?, ..Default::default()
             }),
             ..Default::default()
         })?;
-        let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--local-experts",
-            "--decode-rows", &rows.to_string(), "--exl3-decode", asked]);
-        args.native_lib = kit.path().join("libcuteafd_native.so");
-        let served = match runtime::resolve_activations(&mut args, view) {
+        let view = self.input.checkpoint().view.as_ref().unwrap();
+        let warning = super::super::serve::fitq2_serving_warning(&args, view);
+        Ok(match runtime::resolve_activations(&mut args, view) {
             Ok(decision) => {
-                assert_eq!(report.exl3_decode.as_ref(), Some(&decision), "{asked}, {rows} rows: {:?}", report.hints);
+                assert_eq!(report.exl3_decode.as_ref(), Some(&decision), "{asked} {extra:?}: {:?}", report.hints);
                 assert_eq!(args.fitq_decode, decision.decode.into(), "{asked}");
+                assert!(warning?.cell.ends_with(&format!("/decode={}", decision.decode)), "{asked}");
                 assert_eq!(runtime::resolve_activations(&mut args, view)?.decode, decision.decode, "{asked}");
                 Ok((decision.decode.to_string(), decision.why_exact))
             }
             Err(error) => {
                 let error = format!("{error:#}");
                 assert!(report.exl3_decode.is_none() && report.hints.iter().any(|hint| hint.what.contains(&error)),
-                    "{asked}, {rows} rows: {error} against {:?}", report.hints);
+                    "{asked} {extra:?}: {error} against {:?}", report.hints);
                 Err(error)
             }
-        };
-        Ok(served)
-    };
-    let runs = |decode: &str| Ok((decode.to_owned(), None));
-    let (int8_experts, exact) = ("core:exact,rtx:int8", "exact");
+        })
+    }
 
-    // Every program is installed.
-    complete(X)?;
-    for rows in [64, 128] {
-        for (asked, decode) in [("auto", int8_experts), ("rtx:int8", int8_experts), ("int8", "int8"), ("exact", exact),
-            ("core:int8,rtx:auto", "int8"), ("core:int8", "core:int8,rtx:exact")] {
-            assert_eq!(settle(asked, rows)?, runs(decode), "{asked}, {rows} rows");
+    /// Each request runs as asked, with nothing to explain.
+    fn runs(&self, cases: &[(&str, &str)], extra: &[&str]) -> Result<()> {
+        for &(asked, decode) in cases {
+            assert_eq!(self.settle(asked, extra)?, Ok((decode.to_owned(), None)), "{asked} {extra:?}");
         }
+        Ok(())
     }
-    // One is missing: nothing but 16 bits by name starts.
-    let program = |cap: u32| package.join(format!("m{cap}-a8-decode"));
-    std::fs::remove_dir_all(program(16))?;
-    for asked in ["auto", "int8", "rtx:int8", "core:int8,rtx:auto"] {
-        let error = settle(asked, 64)?.expect_err("a build with only some of the programs started");
-        assert!(error.contains("m16-a8-decode") && error.contains("only some") && !error.contains("m1-a8-decode")
-            && !error.contains("m64-a8-decode"), "{asked}: {error}");
-    }
-    assert_eq!(settle("exact", 64)?, runs(exact));
-    assert_eq!(settle("core:int8", 64)?, runs("core:int8,rtx:exact"));
-    // None is installed, or they are class H's own, which have no fq5: the experts go back to 16 bits, and a core asked
-    // for in INT8 stays.
-    let cases: [(&dyn Fn() -> Result<()>, &[&str]); 2] = [
-        (&|| [1, 64].into_iter().try_for_each(|cap| Ok(std::fs::remove_dir_all(program(cap))?)),
-            &["m1-a8-decode", "m16-a8-decode", "m64-a8-decode"]),
-        (&|| complete(H), &["slot class H", "fq5"]),
-    ];
-    for (change, named) in cases {
-        change()?;
-        for (asked, decode) in [("auto", exact), ("core:int8,rtx:auto", "core:int8,rtx:exact")] {
-            let (found, why) = settle(asked, 64)?.map_err(anyhow::Error::msg)?;
-            let why = why.context("the experts fell back without a reason")?;
-            assert_eq!(found, decode, "{asked}");
-            assert!(named.iter().all(|name| why.contains(name)), "{why}");
-            for asked in ["int8", "rtx:int8", "core:auto,rtx:int8"] {
-                let error = settle(asked, 64)?.expect_err("INT8 by name ran without its programs");
-                assert_eq!(error, NoInt8(why.clone()).to_string(), "{asked}");
-            }
+
+    /// Each request is refused with all of `named`.
+    fn refuses(&self, asked: &[&str], extra: &[&str], named: &[&str]) -> Result<()> {
+        for asked in asked {
+            let error = self.settle(asked, extra)?.expect_err("the launch started");
+            assert!(named.iter().all(|name| error.contains(name)), "{asked} {extra:?}: {error}");
         }
-        for (asked, decode) in [("exact", exact), ("core:int8", "core:int8,rtx:exact")] {
-            assert_eq!(settle(asked, 64)?, runs(decode), "{asked}");
-        }
+        Ok(())
     }
-    // One program reads the weights in another order than the others: an error of its own, not a reason for 16 bits.
-    complete(X)?;
-    let path = program(16).join("v41_exl3.json");
+
+    /// Each request falls back to its decode, for a reason with all of `named`. `by_name` is refused.
+    fn falls_back(&self, cases: &[(&str, &str)], by_name: &[&str], extra: &[&str], named: &[&str]) -> Result<()> {
+        for &(asked, decode) in cases {
+            let (found, why) = self.settle(asked, extra)?.map_err(anyhow::Error::msg)?;
+            let why = why.context("fell back without a reason")?;
+            assert_eq!(found, decode, "{asked} {extra:?}: {why}");
+            assert!(named.iter().all(|name| why.contains(name)), "{asked} {extra:?}: {why}");
+        }
+        self.refuses(by_name, extra, named)
+    }
+}
+
+const INPUT_MAJOR: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder =
+    cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor;
+const CORE: &str = "core:int8,rtx:exact";
+const EXPERTS: &str = "core:exact,rtx:int8";
+
+/// Plan and server settle `EXL3_DECODE` alike: with every program both parts decode in INT8, and a build with only some of
+/// a part's programs is refused.
+#[test]
+fn glmf_fitq2_plan_and_server_settle_decode_alike() -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass::X;
+    let kit = DecodeKit::new()?;
+    for rows in ["64", "128"] {
+        kit.runs(&[("auto", "int8"), ("int8", "int8"), ("exact", "exact"), ("rtx:int8", EXPERTS), ("core:int8", CORE),
+            ("core:int8,rtx:auto", "int8"), ("core:auto,rtx:int8", "int8")], &["--decode-rows", rows])?;
+    }
+    // Bucketed graphs need live-row programs, which the core has at 16 bits only.
+    let bucketed = ["--decode-graph-buckets", "on"];
+    kit.refuses(&["int8", "core:int8"], &bucketed, &["DECODE_GRAPH_BUCKETS=on", "live-row"])?;
+    kit.runs(&[("rtx:int8", EXPERTS), ("exact", "exact")], &bucketed)?;
+
+    // One program of the experts is missing, then one matrix of the core and one of its stacks.
+    std::fs::remove_dir_all(kit.program(16))?;
+    let error = kit.settle("auto", &[])?.expect_err("a build with only some of the programs started");
+    assert!(!error.contains("m1-a8-decode") && !error.contains("m64-a8-decode"), "{error}");
+    kit.refuses(&["auto", "int8", "rtx:int8", "core:int8,rtx:auto"], &[], &["m16-a8-decode", "only some"])?;
+    kit.runs(&[("exact", "exact"), ("core:int8", CORE)], &[])?;
+    kit.experts(X)?;
+    let whole = kit.dense["families"]["dense_trellis_k6"].clone();
+    for (shape, named) in [(&whole["row_policies"][0]["shape"], "layers."), (&whole["a8_decode_stacks"][0]["stack"], "the stack ")] {
+        kit.core(|name| name != shape)?;
+        kit.refuses(&["auto", "int8", "core:int8", "core:auto,rtx:int8"], &[], &["for the dense core", named, "only some"])?;
+        kit.runs(&[("exact", "exact"), ("rtx:int8", EXPERTS)], &[])?;
+    }
+    kit.core(|_| true)?;
+
+    // One program of the experts reads the weights in another order than the others, or can't be read: errors of their
+    // own, not reasons for 16 bits.
+    let path = kit.program(16).join("v41_exl3.json");
     let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     manifest["fitq2_routed_layout"] = "option_c_n64_major".into();
-    std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
-    for asked in ["auto", "int8"] {
-        let error = settle(asked, 64)?.expect_err("INT8 programs of two tile orders started");
-        assert!(error.contains("m16-a8-decode") && error.contains("tile order"), "{asked}: {error}");
+    for (contents, named) in [(serde_json::to_vec(&manifest)?, "tile order"), (b"{".to_vec(), "m16-a8-decode")] {
+        std::fs::write(&path, contents)?;
+        kit.refuses(&["auto", "int8"], &[], &["m16-a8-decode", named])?;
+        assert!(!kit.settle("auto", &[])?.unwrap_err().contains("16 bits"));
+        kit.runs(&[("exact", "exact"), ("core:int8", CORE)], &[])?;
     }
-    assert_eq!(settle("exact", 64)?, runs(exact));
-    // A program that can't be read is no missing one. A launch at 16 bits doesn't read it.
-    complete(X)?;
-    std::fs::write(program(16).join("v41_exl3.json"), "{")?;
-    let error = settle("auto", 64)?.expect_err("auto hid a broken program");
-    assert!(error.contains("m16-a8-decode") && !error.contains("16 bits"), "{error}");
-    assert_eq!(settle("exact", 64)?, runs(exact));
     Ok(())
 }
 
-/// A real export decodes the published mixes in INT8. Prints what one card is charged for its experts' workspace.
+/// Each part goes back to 16 bits by itself, and the reason names what this launch or build lacks for it.
+#[test]
+fn glmf_fitq2_core_and_experts_fall_back_apart() -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass::{H, X};
+    let kit = DecodeKit::new()?;
+    kit.falls_back(&[("auto", EXPERTS), ("core:auto,rtx:int8", EXPERTS)], &["int8", "core:int8"],
+        &["--decode-graph-buckets", "on"], &["DECODE_GRAPH_BUCKETS=on"])?;
+    // None of the core's programs.
+    kit.core(|_| false)?;
+    kit.falls_back(&[("auto", EXPERTS), ("core:auto,rtx:int8", EXPERTS)], &["int8", "core:int8"], &[],
+        &["for the dense core", "self_attn.q_proj", "mlp.up_proj", "the stack "])?;
+    kit.runs(&[("exact", "exact"), ("rtx:int8", EXPERTS)], &[])?;
+    // And none of the experts': both are named.
+    for capacity in [1, 16, 64] { std::fs::remove_dir_all(kit.program(capacity))?; }
+    kit.falls_back(&[("auto", "exact")], &[], &[], &["for the dense core", "m1-a8-decode", "m16-a8-decode", "m64-a8-decode"])?;
+    kit.core(|_| true)?;
+    kit.falls_back(&[("auto", CORE), ("core:int8,rtx:auto", CORE)], &["int8", "rtx:int8"], &[],
+        &["m1-a8-decode", "m16-a8-decode", "m64-a8-decode"])?;
+    // Class H's own programs have no fq5.
+    kit.experts(H)?;
+    kit.falls_back(&[("auto", CORE), ("core:int8,rtx:auto", CORE)], &["int8", "rtx:int8"], &[], &["slot class H", "fq5"])?;
+    kit.runs(&[("exact", "exact"), ("core:int8", CORE)], &[])?;
+    // None of the one part and only some of the other is a refusal.
+    kit.core(|_| false)?;
+    kit.experts(X)?;
+    std::fs::remove_dir_all(kit.program(16))?;
+    kit.refuses(&["auto"], &[], &["m16-a8-decode", "only some"])
+}
+
+/// A real export decodes the published expert mixes in INT8. Prints what one card is charged for its experts' workspace.
 #[test]
 #[ignore = "needs a GLM Flash coordinator build with the class H FITQ 2.0 package (CUTEAFD_TEST_GLMF_FITQ2_KIT)"]
 fn glmf_fitq2_exported_kit_decodes_the_published_mixes_in_int8() -> Result<()> {
@@ -1769,10 +1872,10 @@ fn glmf_fitq2_exported_kit_decodes_the_published_mixes_in_int8() -> Result<()> {
     let dir = tempfile::tempdir()?;
     checkpoint_with_routed_codes(dir.path(), &PUBLISHED_MIXES)?;
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1"]);
+    let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--exl3-decode", "rtx:int8"]);
     args.native_lib = kit.join("libcuteafd_native.so");
     let decision = runtime::resolve_activations(&mut args, &view)?;
-    assert_eq!((decision.decode.to_string().as_str(), decision.why_exact), ("core:exact,rtx:int8", None));
+    assert_eq!((decision.decode.to_string().as_str(), decision.why_exact), (EXPERTS, None));
     let programs = routed_programs(&view)?.unwrap();
     let package = kit.join("exl3").join(Exl3Codebook::FitqF32.package_name("glmf", programs.bits())).join("rtx-tp2");
     for rows in [64, 1024, 4096] {
