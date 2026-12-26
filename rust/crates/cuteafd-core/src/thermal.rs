@@ -139,6 +139,13 @@ pub fn push(t: f64, source: Source, readings: &[Reading]) {
     }
 }
 
+/// Append readings aligned by slot with [`install`], skipping `None` slots for absent GPUs
+/// so missing devices neither shift later GPUs' slots nor record bogus empty samples.
+pub fn push_slots(t: f64, source: Source, readings: &[Option<Reading>]) {
+    let Ok(mut state) = state().lock() else { return };
+    state.push_slots(t, source, readings);
+}
+
 /// Whether a governor note comes from a read-only monitor daemon (`gpu-powerd-monitor`)
 /// or explicitly reports inactive power capping.
 fn is_monitor_note(note: &Value) -> bool {
@@ -146,6 +153,14 @@ fn is_monitor_note(note: &Value) -> bool {
 }
 
 impl State {
+    fn push_slots(&mut self, t: f64, source: Source, readings: &[Option<Reading>]) {
+        for (gpu, reading) in self.gpus.iter_mut().zip(readings) {
+            let Some(reading) = reading else { continue };
+            if gpu.samples.len() == KEEP { gpu.samples.pop_front(); }
+            gpu.samples.push_back(Sample { t, reading: *reading, source });
+            if reading.tlimit_margin_c.is_some() { gpu.slow = *reading; }
+        }
+    }
     fn set_note(&mut self, t: f64, note: Option<Value>) {
         if let Some(entries) = note.as_ref().filter(|n| !is_monitor_note(n)).and_then(|n| n["gpus"].as_array()) {
             for (position, gpu) in self.gpus.iter_mut().enumerate() {
@@ -758,6 +773,50 @@ mod tests {
             assert!(c.get("governor_mode").is_none());
             assert!(c.get("governor_name").is_none());
         }
+    }
+
+    #[test]
+    fn push_slots_preserves_uuid_slots_and_skips_absent_devices() {
+        let mut s = State {
+            gpus: vec![
+                Gpu { info: GpuInfo { index: 0, uuid: "GPU-A".into(), name: "A".into(), ..GpuInfo::default() },
+                    samples: VecDeque::new(), slow: Reading::default(), bounds: VecDeque::new() },
+                Gpu { info: GpuInfo { index: 1, uuid: "GPU-B".into(), name: "B".into(), ..GpuInfo::default() },
+                    samples: VecDeque::new(), slow: Reading::default(), bounds: VecDeque::new() },
+            ],
+            note: None,
+        };
+
+        // Missing slot 0 (GPU-A), present slot 1 (GPU-B): must never shift B into A or record a blank sample for A.
+        s.push_slots(1.0, Source::Nvml, &[None, Some(fast(68, 2100, 80, 250, 0))]);
+        let c = s.current(2.0);
+        assert!(c["gpus"][0]["sampled_s"].is_null());
+        assert!(c["gpus"][0]["source"].is_null());
+        assert!(c["gpus"][0]["temperature_c"].is_null());
+        assert_eq!(c["gpus"][1]["sampled_s"].as_f64(), Some(1.0));
+        assert_eq!(c["gpus"][1]["source"], "nvml");
+        assert_eq!(c["gpus"][1]["temperature_c"], 68);
+        let w = s.window(0.0, 2.0);
+        assert_eq!(w["gpus"][0]["samples"], 0);
+        assert_eq!(w["gpus"][0]["interval"]["covered_s"], 0.0);
+        assert_eq!(w["gpus"][1]["samples"], 1);
+        assert_eq!(w["gpus"][1]["temperature_c"]["max"], 68.0);
+
+        // Both present, then slot 0 absent again: slot 0 keeps its last real reading and timestamp untouched.
+        s.push_slots(2.0, Source::GpuPowerd, &[Some(fast(70, 2400, 90, 300, 0)), Some(fast(65, 2200, 85, 260, 0))]);
+        s.push_slots(3.0, Source::Nvml, &[None, Some(fast(69, 2000, 75, 240, 0))]);
+        let c = s.current(4.0);
+        assert_eq!(c["gpus"][0]["sampled_s"].as_f64(), Some(2.0));
+        assert_eq!(c["gpus"][0]["source"], "gpu-powerd");
+        assert_eq!(c["gpus"][0]["temperature_c"], 70);
+        assert_eq!(c["gpus"][1]["sampled_s"].as_f64(), Some(3.0));
+        assert_eq!(c["gpus"][1]["source"], "nvml");
+        assert_eq!(c["gpus"][1]["temperature_c"], 69);
+        let w = s.window(0.0, 4.0);
+        assert_eq!(w["gpus"][0]["samples"], 1);
+        assert_eq!(w["gpus"][0]["temperature_c"]["max"], 70.0);
+        assert_eq!(w["gpus"][1]["samples"], 3);
+        assert_eq!(w["gpus"][1]["temperature_c"]["max"], 69.0);
     }
 
     #[test]
