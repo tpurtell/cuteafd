@@ -1616,6 +1616,7 @@ pub fn generate_fixture_with_dense_codes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cuteafd_loader_placement::formats::fitq2::{dense_batch_peak_transient_bytes, exact_batch_peak_transient_bytes};
     use cuteafd_loader_plan::plan::{PlanInput, PlanOptions, render};
 
     #[test]
@@ -1903,8 +1904,12 @@ mod tests {
                     assert_eq!(int8.layout().view(EMBEDDING).map(|view| view.bytes()), (rank == home).then_some(VOCAB * 512));
                     assert_eq!((bf16.decoded().len(), int8.decoded().len()), (0, usize::from(rank == home)));
                     assert_eq!(bf16.exact().len(), int8.exact().len() + int8.decoded().len());
-                    let host = if rank == home { HOST } else { 0 };
-                    assert!(int8.peak_transient_bytes() >= host);
+                    // Every rank is charged the lanes of its own tensors, the home rank at least the decoded table.
+                    for (plan, host) in [(&bf16, 0), (&int8, if rank == home { HOST } else { 0 })] {
+                        let lanes = dense_batch_peak_transient_bytes(plan.projections())?.max(exact_batch_peak_transient_bytes(plan.exact())?);
+                        assert!(lanes > 0);
+                        assert_eq!(plan.peak_transient_bytes(), lanes.max(host), "{ranks} cards, card {rank}, embedding on {home}");
+                    }
                 }
             }
         }
