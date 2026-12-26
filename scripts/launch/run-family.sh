@@ -4200,20 +4200,12 @@ if [[ "$family" == qwen3_5 ]]; then
   family_args+=(--gqa-kv-cache "$dense_qwen_kv_cache" --draft-kv-cache "$dense_qwen_draft_kv")
   [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
 fi
-if [[ "$family" == qwen3_5 || "$family" == qwen4 ]]; then
-  # Qwen templates can remove old thinking; retain the exact frontier before
-  # the generation message, not an approximate reconstruction of that state.
-  family_args+=(--prefix-point-boundaries "$(get PREFIX_POINT_BOUNDARIES 1)")
+[[ "$family" != glm54 ]] || family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
+prefix_points="$(family_prefix_points "$family")"
+if [[ -n "$prefix_points" ]]; then
+  prefix_points="$(get PREFIX_POINT_BOUNDARIES "$prefix_points")"
+  [[ "$prefix_points" == auto ]] || family_args+=(--prefix-point-boundaries "$prefix_points")
 fi
-if [[ "$family" == glm54 ]]; then
-  # A GLM-5.4 request goes on only where a snapshot was taken. The one in front of the last question is the end of a
-  # shared system prompt, which the next question then doesn't compute again.
-  family_args+=(--prefix-point-boundaries "$(get PREFIX_POINT_BOUNDARIES 2)" --rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
-fi
-case $family in
-  hy4_flash|glm5_flash|mimo_v2|glm5)
-    [[ -z "$(get PREFIX_POINT_BOUNDARIES)" ]] || family_args+=(--prefix-point-boundaries "$(get PREFIX_POINT_BOUNDARIES)") ;;
-esac
 if [[ "$family" == lfm3 || "$family" == muse_glimmer ]]; then
   release_kv_cache dense_gqa_kv GQA_KV_CACHE
   release_kv_cache dense_swa_kv SWA_KV_CACHE
