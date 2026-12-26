@@ -44,34 +44,46 @@ pub const LING33_DSPARK_MARK_HEADER_BYTES: usize = 16;
 /// Matches [`MlaDraftRuntimeLayout::TAP_ROWS`] (`2,048`) so no launch wraps onto the same slot twice.
 pub const LING33_DSPARK_TAP_ROWS: usize = MlaDraftRuntimeLayout::TAP_ROWS;
 
-/// One JSON object of `config.json`, with its path prefix for fail-closed error messages.
-struct Fields<'a>(&'static str, &'a Value);
+/// Keep the source of each overlaid value for configuration errors.
+enum Fields<'a> {
+    Root(&'a Value),
+    Draft { text: &'a Value, dspark: &'a Value },
+}
 
 impl Fields<'_> {
+    fn source(&self, key: &str) -> (&'static str, &Value) {
+        match self {
+            Self::Root(root) => ("", root),
+            Self::Draft { dspark, .. } if dspark.get(key).is_some() => ("dspark_config.", dspark),
+            Self::Draft { text, .. } => ("text_config.", text),
+        }
+    }
+
     fn get(&self, key: &str) -> Result<&Value> {
-        self.1.get(key).with_context(|| format!("Ling-3.3-flash-dspark config lacks {}{key}", self.0))
+        let (prefix, object) = self.source(key);
+        object.get(key).with_context(|| format!("Ling-3.3-flash-dspark config lacks {prefix}{key}"))
     }
 
     fn require(&self, expected: Value) -> Result<()> {
         for (key, expected) in expected.as_object().unwrap() {
             let found = self.get(key)?;
             let same = found == expected || found.as_f64().is_some_and(|n| Some(n) == expected.as_f64());
-            ensure!(same, "Ling-3.3-flash-dspark needs {}{key} = {expected}, found {found}", self.0);
+            ensure!(same, "Ling-3.3-flash-dspark needs {}{key} = {expected}, found {found}", self.source(key).0);
         }
         Ok(())
     }
 
     fn require_absent_or(&self, key: &str, expected: Value) -> Result<()> {
-        if let Some(found) = self.1.get(key).filter(|v| !v.is_null()) {
+        if let Some(found) = self.source(key).1.get(key).filter(|v| !v.is_null()) {
             let same = found == &expected || found.as_f64().is_some_and(|n| Some(n) == expected.as_f64());
-            ensure!(same, "Ling-3.3-flash-dspark needs {}{key} = {expected} (or omitted), found {found}", self.0);
+            ensure!(same, "Ling-3.3-flash-dspark needs {}{key} = {expected} (or omitted), found {found}", self.source(key).0);
         }
         Ok(())
     }
 
     fn read<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T> {
         serde_json::from_value(self.get(key)?.clone())
-            .with_context(|| format!("Ling-3.3-flash-dspark {}{key}", self.0))
+            .with_context(|| format!("Ling-3.3-flash-dspark {}{key}", self.source(key).0))
     }
 }
 
@@ -123,21 +135,18 @@ impl Ling33DsparkConfig {
 
     pub fn from_hf(root: &Value) -> Result<Self> {
         ensure!(Self::detect(root), "not a Ling-3.3-flash-dspark config: expected bailing_moe_v3_vl with dspark_config");
-        Fields("", root).require(json!({
+        Fields::Root(root).require(json!({
             "dspark_bundle_format": LING33_DSPARK_BUNDLE_FORMAT,
             "dspark_bundle_version": LING33_DSPARK_BUNDLE_VERSION,
             "tie_word_embeddings": false,
         }))?;
-        let text = root.get("text_config").and_then(Value::as_object)
+        let text = root.get("text_config").filter(|v| v.is_object())
             .context("Ling-3.3-flash-dspark config lacks text_config object")?;
-        let dspark = root.get("dspark_config").and_then(Value::as_object)
+        let dspark = root.get("dspark_config").filter(|v| v.is_object())
             .context("Ling-3.3-flash-dspark config lacks dspark_config object")?;
 
         // Overlay dspark_config onto text_config (SGLang dspark_config.py:320-348).
-        let mut merged = text.clone();
-        for (k, v) in dspark { merged.insert(k.clone(), v.clone()); }
-        let merged_val = Value::Object(merged);
-        let f = Fields("dspark.", &merged_val);
+        let f = Fields::Draft { text, dspark };
 
         f.require(json!({
             "architectures": [LING33_DSPARK_ARCH], "attention_type": "mla",
@@ -163,22 +172,21 @@ impl Ling33DsparkConfig {
             "markov_rank": 256, "markov_head_type": "vanilla",
             "confidence_head_with_markov": true, "confidence_head_pre_norm": true,
         }))?;
-        ensure!(merged_val.get("rope_scaling").is_none_or(Value::is_null),
-            "Ling-3.3-flash-dspark needs dspark.rope_scaling = null, found {}", merged_val["rope_scaling"]);
-        ensure!(merged_val.get("quantization_config").is_none_or(Value::is_null),
-            "Ling-3.3-flash-dspark needs dspark.quantization_config = null, found {}", merged_val["quantization_config"]);
+        f.require_absent_or("rope_scaling", Value::Null)?;
+        f.require_absent_or("quantization_config", Value::Null)?;
         f.require_absent_or("sample_from_anchor", json!(true))?;
 
         let layers: usize = f.read("num_hidden_layers")?;
         let max_position_embeddings: usize = f.read("max_position_embeddings")?;
         ensure!((1..=1_048_576).contains(&max_position_embeddings),
-            "Ling-3.3-flash-dspark max_position_embeddings {max_position_embeddings} outside 1..=1048576");
+            "Ling-3.3-flash-dspark {}max_position_embeddings {max_position_embeddings} outside 1..=1048576", f.source("max_position_embeddings").0);
         // Draft L0..layers index both swiglu_limit lists at 0..layers: all must be 0 (unclamped).
         for key in ["expert_swiglu_limit_list", "share_expert_swiglu_limit_list"] {
+            let prefix = f.source(key).0;
             let list: Vec<f64> = f.read(key)?;
-            ensure!(list.len() >= layers, "Ling-3.3-flash-dspark dspark.{key} has {} entries for {layers} layers", list.len());
+            ensure!(list.len() >= layers, "Ling-3.3-flash-dspark {prefix}{key} has {} entries for {layers} layers", list.len());
             for (l, &lim) in list.iter().take(layers).enumerate() {
-                ensure!(lim == 0.0, "Ling-3.3-flash-dspark dspark.{key}[{l}] = {lim}; draft kernels are unclamped");
+                ensure!(lim == 0.0, "Ling-3.3-flash-dspark {prefix}{key}[{l}] = {lim}; draft kernels are unclamped");
             }
         }
 
@@ -429,7 +437,7 @@ pub struct Ling33DsparkOwner {
 
 /// Prefix-cache snapshot mark geometry for one sequence slot's 3-layer SWA-2048 MLA ring.
 ///
-/// Layout: 16-byte header (`origin: u64`, `end: u64`) followed by all 3 layers' `2,112`
+/// Layout: 16-byte header (`origin: u64`, `end: u64`) followed by all 3 layers' admitted
 /// ring rows (`record_bytes` each), rounded up to a 256-byte boundary. Before copying out,
 /// callers zero all physical rows in [`MlaDraftCacheState::window_slack`] so snapshots
 /// are canonical and restores are byte-exact.
@@ -446,7 +454,7 @@ pub struct Ling33DsparkMarkLayout {
 
 impl Ling33DsparkMarkLayout {
     pub fn new(
-        cfg: &Ling33DsparkConfig,
+        cache: &MlaDraftCacheLayout,
         kv_layout: MlaKvLayout,
         slots: usize,
         prefix_entries: usize,
@@ -454,16 +462,17 @@ impl Ling33DsparkMarkLayout {
         host_prefix: bool,
     ) -> Result<Self> {
         let record_bytes = validate_ling33_dspark_kv_layout(kv_layout)?;
-        let rows_per_slot = cfg.ring_rows_per_slot();
+        let layers = cache.layers.len();
+        let rows_per_slot = cache.layers.first().context("Ling-3.3-flash-dspark mark needs a cache layer")?.rows_per_slot();
         let layer_bytes = rows_per_slot.checked_mul(record_bytes).context("Ling-3.3-flash-dspark mark layer bytes overflow")?;
         let raw_bytes = LING33_DSPARK_MARK_HEADER_BYTES
-            .checked_add(cfg.layers.checked_mul(layer_bytes).context("Ling-3.3-flash-dspark mark payload overflow")?)
+            .checked_add(layers.checked_mul(layer_bytes).context("Ling-3.3-flash-dspark mark payload overflow")?)
             .context("Ling-3.3-flash-dspark mark total overflow")?;
         let mark_bytes = raw_bytes.div_ceil(256) * 256;
         let marks = cuteafd_core::prefix::mark_slots_with_host(
             slots as u64, prefix_entries as u64, mark_bytes as u64, mark_budget, host_prefix,
         ) as usize;
-        Ok(Self { layers: cfg.layers, rows_per_slot, record_bytes, header_bytes: LING33_DSPARK_MARK_HEADER_BYTES, layer_bytes, mark_bytes, marks })
+        Ok(Self { layers, rows_per_slot, record_bytes, header_bytes: LING33_DSPARK_MARK_HEADER_BYTES, layer_bytes, mark_bytes, marks })
     }
 
     pub fn total_bytes(&self) -> Result<usize> {
@@ -534,7 +543,7 @@ impl Ling33DsparkRuntimeLayout {
             owners.push(Ling33DsparkOwner { name, bytes: WeightArenaLayout::allocation_bytes(raw_bytes), kind });
         };
 
-        // 1. Separate 3-layer SWA-2048 MLA KV rings (2,112 rows/slot/layer via MlaDraftCacheLayout).
+        // 1. Separate 3-layer SWA-2048 MLA KV rings (up to 2,112 rows/slot/layer via MlaDraftCacheLayout).
         for (layer, cache_layer) in cache.layers.iter().enumerate() {
             let ring_layer_bytes = slots.checked_mul(cache_layer.rows_per_slot())
                 .and_then(|n| n.checked_mul(record_bytes))
@@ -543,7 +552,7 @@ impl Ling33DsparkRuntimeLayout {
         }
 
         // 2. Prefix-cache snapshot marks (byte-exact SWA-2048 ring + frontier restore).
-        let marks = Ling33DsparkMarkLayout::new(&config, kv_layout, slots, prefix_entries, mark_budget, host_prefix)?;
+        let marks = Ling33DsparkMarkLayout::new(&cache, kv_layout, slots, prefix_entries, mark_budget, host_prefix)?;
         let marks_bytes = marks.total_bytes()?;
         if marks_bytes > 0 { add("prefix.marks".into(), marks_bytes, MemoryKind::DrafterKv); }
 
@@ -696,23 +705,23 @@ mod tests {
         assert_eq!((rotary.attention_factor, rotary.softmax_factor), (1.0, 1.0));
 
         // Every program-dependent key mutation is refused by name.
-        for (pointer, key_name, bad) in [
-            ("/text_config/rms_norm_eps", "rms_norm_eps", json!(1e-5)),
-            ("/text_config/use_bias", "use_bias", json!(true)),
-            ("/text_config/use_qkv_bias", "use_qkv_bias", json!(true)),
-            ("/text_config/topk_method", "topk_method", json!("greedy")),
-            ("/text_config/use_latent_moe", "use_latent_moe", json!(true)),
-            ("/text_config/use_power_adaptive_activation", "use_power_adaptive_activation", json!(true)),
-            ("/text_config/use_mla_nope", "use_mla_nope", json!(true)),
-            ("/text_config/use_interleaved_frame_timestamp", "use_interleaved_frame_timestamp", json!(false)),
-            ("/text_config/expert_swiglu_limit_list", "expert_swiglu_limit_list", json!([0, 0, 10, 0, 10])),
-            ("/text_config/share_expert_swiglu_limit_list", "share_expert_swiglu_limit_list", json!([10, 0, 0, 0, 10])),
-            ("/dspark_config/quantization_config", "quantization_config", json!({"quant_method": "fp8"})),
+        for (pointer, bad) in [
+            ("/text_config/rms_norm_eps", json!(1e-5)),
+            ("/text_config/use_bias", json!(true)),
+            ("/text_config/use_qkv_bias", json!(true)),
+            ("/text_config/topk_method", json!("greedy")),
+            ("/text_config/use_latent_moe", json!(true)),
+            ("/text_config/use_power_adaptive_activation", json!(true)),
+            ("/text_config/use_mla_nope", json!(true)),
+            ("/text_config/use_interleaved_frame_timestamp", json!(false)),
+            ("/text_config/expert_swiglu_limit_list", json!([0, 0, 10, 0, 10])),
+            ("/text_config/share_expert_swiglu_limit_list", json!([10, 0, 0, 0, 10])),
+            ("/dspark_config/quantization_config", json!({"quant_method": "fp8"})),
         ] {
             let mut mutated = raw.clone();
             *mutated.pointer_mut(pointer).unwrap() = bad;
             let err = format!("{:#}", Ling33DsparkConfig::from_hf(&mutated).unwrap_err());
-            assert!(err.contains(key_name), "{pointer} error did not name {key_name}: {err}");
+            assert!(err.contains(&pointer[1..].replace('/', ".")), "{pointer} error did not name the source: {err}");
         }
 
         // Explicit sample_from_anchor=false is refused by name; true is accepted.
@@ -777,6 +786,8 @@ mod tests {
         if snap.join("draft_model.safetensors").is_file() {
             let mounted = Ling33DsparkConfig::read(snap).unwrap();
             assert_eq!(mounted.validate_checkpoint_headers(snap).unwrap(), LING33_DSPARK_CHECKPOINT_BYTES);
+        } else {
+            eprintln!("Skipping Ling-3.3 dSpark mounted header check, missing {MOUNTED_SNAPSHOT}/draft_model.safetensors");
         }
 
         // Oversized tap_rows (> TAP_ROWS = 2,048) refused by name.
@@ -809,12 +820,28 @@ mod tests {
             (MlaKvLayout::Fp8, 16usize + 3 * 2112 * 656),
             (MlaKvLayout::I8, 16usize + 3 * 2112 * 672),
         ] {
-            let m_host = Ling33DsparkMarkLayout::new(&cfg, kv, 16, 64, 2 << 30, true).unwrap();
+            let cache = cfg.cache_layout(16, 262_144, kv).unwrap();
+            let m_host = Ling33DsparkMarkLayout::new(&cache, kv, 16, 64, 2 << 30, true).unwrap();
             assert_eq!(m_host.mark_bytes, expected_raw.div_ceil(256) * 256);
             assert_eq!(m_host.marks, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
-            let m_dev = Ling33DsparkMarkLayout::new(&cfg, kv, 16, 64, 2 << 30, false).unwrap();
+            let m_dev = Ling33DsparkMarkLayout::new(&cache, kv, 16, 64, 2 << 30, false).unwrap();
             assert_eq!(m_dev.mark_bytes, m_host.mark_bytes);
             assert!(m_dev.marks >= 16);
+        }
+    }
+
+    #[test]
+    fn short_context_marks_copy_only_the_admitted_ring() {
+        let cfg = Ling33DsparkConfig::from_hf(&official_drafter_config()).unwrap();
+        let layout = Ling33DsparkRuntimeLayout::plan(
+            Path::new("/tmp/ling33-dspark"), cfg, MlaKvLayout::Fp8,
+            2, 1024, 1024, 1, 64, 8, 2 << 30, true,
+        ).unwrap();
+        assert_eq!(layout.marks.rows_per_slot, 1024);
+        assert_eq!(layout.marks.layer_bytes, 1024 * 656);
+        assert_eq!(layout.marks.mark_bytes, (16usize + 3 * 1024 * 656).div_ceil(256) * 256);
+        for layer in &layout.cache.layers {
+            assert_eq!(layout.marks.rows_per_slot, layer.rows_per_slot());
         }
     }
 

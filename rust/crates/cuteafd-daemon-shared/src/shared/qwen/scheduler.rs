@@ -121,6 +121,8 @@ pub trait Backend<'a> {
     fn user_header(&self) -> Option<(&str, &str)> { None }
     /// Whether that snapshot is on without the option. Off until it has run on the family's hardware.
     fn shared_start_by_default(&self) -> bool { false }
+    /// How many of the last message boundaries get a snapshot where `--prefix-point-boundaries` gives no number.
+    fn boundaries_by_default(&self) -> usize { 0 }
     fn library(&self) -> &'a NativeLibrary;
     fn profile(&self) -> &RefCell<[f64; 2]>;
     /// Observe the scheduler's sole selector before readiness. Families whose
@@ -1853,7 +1855,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             }
         }
         let starts = crate::shared::prefix::MessageStarts::load(snapshot, engine.message_starts(), engine.user_header(),
-            engine.shared_start_by_default())?;
+            engine.shared_start_by_default())?.with_boundaries_by_default(engine.boundaries_by_default());
         let grammars = crate::shared::constraints::Compiler::with_vocab(
             engine.library(), snapshot.join("tokenizer.json"), geometry.vocab_size, eos);
         let tokenizer = cuteafd_loader_io::LoadedTokenizer::from_snapshot(snapshot)?;
