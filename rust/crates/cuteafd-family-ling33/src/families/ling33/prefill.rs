@@ -1,5 +1,5 @@
 //! Prefill: cuts a call into units, and runs them through the shared executor with the parts of the launch list.
-use super::{layers::Schedule, pools::IndexPool, tables::Span};
+use super::{layers::Schedule, tables::Span};
 use crate::shared::prefill_pipeline::{retained_logits_units, run_prefill_units, FfnRoute, PrefillHooks, Unit, UnitSegment};
 use anyhow::{ensure, Context, Result};
 use std::ops::Range;
@@ -14,7 +14,7 @@ pub trait Runner {
     /// Whether the experts of a layer answer later, so that other units run meanwhile.
     fn route(&self, layer: usize) -> FfnRoute;
     /// Uploads the tables of a unit over `spans` into its slot, which no unit in flight uses.
-    fn begin(&mut self, unit: &Unit, pool: &IndexPool, spans: &[Span<'_>]) -> Result<Self::Frame>;
+    fn begin(&mut self, unit: &Unit, spans: &[Span<'_>]) -> Result<Self::Frame>;
     fn run(&mut self, unit: &Unit, frame: &mut Self::Frame, ops: Range<usize>) -> Result<()>;
     /// All launches of the unit are queued. Units end in order.
     fn finish(&mut self, unit: &Unit, frame: Self::Frame) -> Result<()>;
@@ -62,7 +62,6 @@ pub fn scored_calls(rows: usize, logit_rows: usize) -> impl Iterator<Item = Rang
 struct Hooks<'r, 'p, R: Runner> {
     runner: &'r mut R,
     schedule: &'r Schedule,
-    pool: &'r mut IndexPool,
     spans: &'r [Span<'p>],
     /// By flight slot.
     frames: Vec<Option<R::Frame>>,
@@ -91,14 +90,8 @@ impl<R: Runner> PrefillHooks for Hooks<'_, '_, R> {
         ensure!(self.frames[unit.slot].is_none(), "Ling-3.3 prefill slot {} is still in flight", unit.slot);
         // A unit of a longer sequence holds a part of its rows, a packed unit all rows of every sequence.
         let rows = |span: &Span<'_>| if unit.segments.is_empty() { unit.rows.clone() } else { 0..span.rows };
-        for span in self.spans {
-            let rows = rows(span);
-            self.pool.reserve(span.slot, span.start + rows.start, rows.len())?;
-        }
-        // The index pages are the pool's, which has just grown.
-        let spans = self.spans.iter().map(|span| Ok(Span { index_pages: self.pool.pages(span.slot)?, ..part(span, rows(span)) }))
-            .collect::<Result<Vec<_>>>()?;
-        self.frames[unit.slot] = Some(self.runner.begin(unit, self.pool, &spans)?);
+        let spans = self.spans.iter().map(|span| part(span, rows(span))).collect::<Vec<_>>();
+        self.frames[unit.slot] = Some(self.runner.begin(unit, &spans)?);
         self.run(unit, self.schedule.entry.clone())
     }
 
@@ -129,19 +122,18 @@ impl<R: Runner> PrefillHooks for Hooks<'_, '_, R> {
     }
 }
 
-/// Queues all launches for the rows of `spans`, whose index pages the pool gives, and makes them final there. The last
+/// Queues all launches for the rows of `spans`, which are final. The last
 /// `logit_rows` rows of a single sequence stay in one unit; of several, each gets the logits of its last row.
 ///
 /// After an error the sequences cannot go on: later units may have changed states that their next row reads. Their
 /// slots are released once the stream has drained; no other sequence is touched.
-pub fn run<R: Runner>(runner: &mut R, schedule: &Schedule, pool: &mut IndexPool, spans: &[Span<'_>], limits: &Limits, logit_rows: usize) -> Result<()> {
+pub fn run<R: Runner>(runner: &mut R, schedule: &Schedule, spans: &[Span<'_>], limits: &Limits, logit_rows: usize) -> Result<()> {
     let units = units(spans, limits, logit_rows, schedule.layers.len())?;
     for (n, span) in spans.iter().enumerate() {
         ensure!(spans[..n].iter().all(|other| other.slot != span.slot), "Ling-3.3 slot {} is twice in a prefill call", span.slot);
     }
     let frames = (0..limits.waves).map(|_| None).collect();
-    run_prefill_units(&mut Hooks { runner, schedule, pool, spans, frames }, &units, limits.waves)?;
-    for span in spans { pool.commit(span.slot, span.start + span.rows)?; }
+    run_prefill_units(&mut Hooks { runner, schedule, spans, frames }, &units, limits.waves)?;
     Ok(())
 }
 

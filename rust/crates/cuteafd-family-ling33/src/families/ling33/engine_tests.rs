@@ -1,6 +1,6 @@
 use super::*;
 use crate::families::ling33::memory::{check, spare, wanted};
-use cuteafd_loader_ling33::families::ling33::{cache::PAGE_ROWS, step::StepShape, testing::official_config};
+use cuteafd_loader_ling33::families::ling33::{step::StepShape, testing::official_config};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,10 +35,10 @@ fn a_context_that_ends_inside_a_page_is_planned_and_bound() {
         }
         // The widest tables that a step or a unit writes, against the bytes bound for them.
         let wave = &planned_for(&cfg, 1, 0, &extent)[1].2;
-        let pages = (0..context.div_ceil(PAGE_ROWS) as u32).collect::<Vec<_>>();
-        let layout = Layout { history_pages: pages.len(), index_pages: pages.len(), context, decode_rows: extent.decode_rows };
+        let units = (0..context.div_ceil(256) as u32).collect::<Vec<_>>();
+        let layout = Layout { history_pages: 4 * units.len(), index_pages: units.len(), context, decode_rows: extent.decode_rows };
         let positions = tables::text_positions(context - 1, 1);
-        let last = Span { slot: 0, pages: &pages, index_pages: &pages, start: context - 1, rows: 1, positions: &positions };
+        let last = Span { slot: 0, units: &units, start: context - 1, rows: 1, positions: &positions };
         let step = StepTables::decode(&layout, &[last; 128], 128, false).unwrap();
         assert!(step.page_table.len() * 4 <= wave["page_table"] && step.pool_table.len() * 4 <= wave["pool_table"], "context {context}");
         let unit = &planned_for(&cfg, 1, 0, &extent)[2].2;

@@ -1,13 +1,12 @@
-//! Ling-3.3-flash in the prefix cache. What a sequence has left behind is more than its record pages: recurrent states,
-//! convolution tails, open blocks and index keys. Until a snapshot holds all of them (#1399) none is taken, and every
-//! request is computed in full.
-use super::{engine::Engine, owners::Owner, pools::IndexPool, scheduler::{Placement, Sizes, Snapshots}};
+//! Ling-3.3-flash in the prefix cache, whose pages are this family's units ([`super::pools`]). What a sequence has left
+//! behind is more than its units: recurrent states, convolution tails and open blocks. Until a snapshot holds all of them
+//! (#1399) none is taken, and every request is computed in full.
+use super::{engine::Engine, owners::Owner, pools::{IndexTable, UNIT_PAGES, UNIT_ROWS}, scheduler::{Placement, Sizes, Snapshots}};
 use crate::shared::prefix::{HostCopyEngine, PrefixArgs};
 use anyhow::{ensure, Result};
 use cuteafd_core::{concurrency::AUTO_ENTRIES, prefix::OpenPageRows};
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader_ling33::families::ling33::cache::PAGE_ROWS;
 use std::{cell::RefCell, rc::Rc};
 
 const NO_SNAPSHOTS: &str = "Ling-3.3-flash keeps no prefix snapshots yet (#1399)";
@@ -20,16 +19,17 @@ pub fn resolve(args: &PrefixArgs) -> Result<PrefixArgs> {
     Ok(PrefixArgs { prefix_cache_entries: 0, ..args.clone() })
 }
 
-/// The record pages of the requests, and nothing of any earlier one.
+/// The units of the requests, and nothing of any earlier one.
 pub struct Recomputed {
     layout: FamilyLayout,
+    table: Rc<RefCell<IndexTable>>,
 }
 
 impl Recomputed {
-    /// `pages` record pages, each of `page_bytes` over all MLA layers.
-    pub fn new(pages: usize, page_bytes: usize) -> Self {
-        Self { layout: FamilyLayout { page_rows: PAGE_ROWS, pages, page_bytes, mark_bytes: 0, draft_bytes: 0, draft_page_bytes: 0,
-            rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, open_page: OpenPageRows::NoBmsPages } }
+    /// `units` units, each of `unit_bytes` over all MLA layers of all GPUs. `table` is the one the steps upload.
+    pub fn new(units: usize, unit_bytes: usize, table: Rc<RefCell<IndexTable>>) -> Self {
+        Self { layout: FamilyLayout { page_rows: UNIT_ROWS, pages: units, page_bytes: unit_bytes, mark_bytes: 0, draft_bytes: 0, draft_page_bytes: 0,
+            rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, open_page: OpenPageRows::NoBmsPages }, table }
     }
 
     /// A cache that hands out pages and keeps none.
@@ -47,7 +47,8 @@ impl PrefixFamily for Recomputed {
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
 
     fn extend_pages(&self, placement: &mut Placement, pages: &[u32]) -> Result<(), BoxError> {
-        if pages.iter().any(|&page| page as usize >= self.layout.pages) { return Err("Ling-3.3 page past the pool".into()); }
+        // Nothing has written the new units, so no queued work looks their index pages up in another place.
+        self.table.borrow_mut().bind(placement.pages.len(), pages)?;
         placement.pages.extend_from_slice(pages);
         Ok(())
     }
@@ -74,11 +75,12 @@ pub struct Recompute;
 impl<'a> Snapshots<'a> for Recompute {
     type Family = Recomputed;
 
-    fn open(&self, engine: &Engine<'a>, _: Rc<RefCell<IndexPool>>, sizes: &Sizes, args: &PrefixArgs, _: usize)
+    fn open(&self, engine: &Engine<'a>, table: Rc<RefCell<IndexTable>>, sizes: &Sizes, args: &PrefixArgs, _: usize)
         -> Result<(Recomputed, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)> {
         // The plan would charge them, and the check at Ready would miss them.
         ensure!(sizes.marks == 0, "{NO_SNAPSHOTS}, and its plan has {} on the cards", sizes.marks);
-        let family = Recomputed::new(engine.layout.history_pages, engine.gpus.iter().map(|gpu| gpu.cache.layout.page_stride()).sum());
+        let unit = |gpu: &super::engine::Gpu<'_>| UNIT_PAGES * gpu.cache.layout.page_stride() + gpu.cache.layout.index_page_stride();
+        let family = Recomputed::new(engine.layout.units(), engine.gpus.iter().map(unit).sum(), table);
         let cache = family.cache(args)?;
         Ok((family, cache, Vec::new()))
     }

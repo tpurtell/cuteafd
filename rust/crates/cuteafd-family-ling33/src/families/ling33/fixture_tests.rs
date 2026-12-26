@@ -10,6 +10,7 @@ use crate::families::ling33::{
     host::Taps,
     layers::{Buf, Kernel, Op, Schedule, Shape, Table, Value as Field},
     memory::row_bytes,
+    pools::UNIT_PAGES,
     prefix::{tests::served, Recompute},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
     weights::{mount_host_bytes, tests::{config, mounted, package_of, plan as dense_plan, Planned, BPW2, BPW4}, Weights},
@@ -19,7 +20,7 @@ use cuteafd_core::MlaKvLayout;
 use cuteafd_ffi::{dense_trellis::{validate_package_geometry_bits, TrellisDType}, native_library_lifetime_fixture::Fixture, programs::{Programs, Scalar}, projected_kda::StateDtype, CuteafdDeviceBuffer as Buffer,
     LIVE_ROWS_POINTER};
 use cuteafd_loader_ling33::families::ling33::{
-    cache::{CacheLayout, KdaState, StateLayout},
+    cache::{CacheLayout, KdaState, StateLayout, PAGE_ROWS},
     dense::{DenseCard, DensePrecision},
     programs::StepPrograms,
     step::{StepLayout, StepShape},
@@ -37,8 +38,6 @@ const UNIT: usize = 256;
 const CONTEXT: usize = 4096;
 /// Record pages.
 const PAGES: usize = 128;
-/// A quarter as many index pages, and one for the open end of every sequence.
-const INDEX_PAGES: usize = PAGES / 4 + SLOTS;
 const SCRATCH: usize = 1 << 20;
 const RANK: Rank = rank(1, 0);
 
@@ -226,13 +225,13 @@ impl<'a> Rig<'a> {
         waves: usize) -> Result<Self> {
         let host = Host::on_fixture(programs, &engine, dense, DECODE)?;
         let engine_gpus = engine.gpus.len();
-        let pool = engine.index_pool()?;
+        let table = engine.index_table()?;
         let sizes = Sizes { slots: SLOTS, decode_rows: DECODE, context: CONTEXT, prefill: prefill::Limits { rows: UNIT, waves, logit_rows: DECODE },
             marks: 0 };
         let media = TextOnly { vocab: engine.cfg.vocab as u32, hidden: engine.cfg.hidden };
-        let backend = Backend::new(engine, host, pool, media, Recompute, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
+        let backend = Backend::new(engine, host, table, media, Recompute, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
         let registered = entries.iter().map(|entry| entry["name"].as_str().map(str::to_owned).context("a program without a name")).collect::<Result<_>>()?;
-        Ok(Self { fixture, library, registered, backend, pages: RefPagePool::new(PAGES, PAGE_ROWS), mounted: Vec::new() })
+        Ok(Self { fixture, library, registered, backend, pages: RefPagePool::new(PAGES / UNIT_PAGES, UNIT_ROWS), mounted: Vec::new() })
     }
 
     pub fn cfg(&self) -> &Ling33Config { &self.backend.engine.cfg }
@@ -262,9 +261,9 @@ impl<'a> Rig<'a> {
 
     pub fn address_on(&self, gpu: usize, wave: usize, buf: Buf) -> Result<usize> { Ok(self.backend.engine.buffer(gpu, wave, buf)?.ptr as usize) }
 
-    /// A request in `slot` with pages for `tokens` tokens.
+    /// A request in `slot` with units for `tokens` tokens.
     pub fn request(&mut self, slot: usize, tokens: usize) -> Result<Placement> {
-        let pages = self.pages.alloc(tokens.div_ceil(PAGE_ROWS)).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let pages = self.pages.alloc(pools::units(tokens)).map_err(|error| anyhow::anyhow!("{error}"))?;
         Ok(scheduler::Backend::placement(&self.backend, pages, slot as i32))
     }
 
@@ -338,12 +337,6 @@ impl<'a> Rig<'a> {
         self.backend.accept(&mut [Verified { placement: request, seq: &mut draft, start, history: (), rows, first_row: 0,
             kept: kept.map(|rows| (rows, 0)), finished, neural: false }], spec)
     }
-
-    /// Length, index pages and free index pages of a slot.
-    fn index(&self, slot: usize) -> Result<(usize, Vec<u32>, usize)> {
-        let pool = self.backend.pool.borrow();
-        Ok((pool.len(slot)?, pool.pages(slot)?.to_vec(), pool.free()))
-    }
 }
 
 /// What a step uploads for each of its rows.
@@ -393,23 +386,23 @@ fn every_unit_of_a_prompt_runs_the_list_in_order_and_leaves_final_states() -> Re
             let wanted = per_unit(layers.iter().map(|&buf| rig.address(1, buf)).collect::<Result<_>>()?);
             assert_eq!(rig.operands(&launched, kernel, Route::Prefill, operand), wanted, "{kernel:?} {operand}");
         }
-        assert_eq!((request.len, rig.index(0)?), (600, (600, vec![0, 1, 2], INDEX_PAGES - 3)));
+        assert_eq!((request.len, &request.pages[..]), (600, &[0, 1, 2][..]));
 
         // The tables of the last unit, as the card has them.
         let found = rig.rows(1, 88)?;
         let positions = 512..600i64;
-        let page = |position: i64| i64::from(request.pages[position as usize / PAGE_ROWS]) * PAGE_ROWS as i64 + position % PAGE_ROWS as i64;
+        let page = |position: i64| i64::from(pools::record_page(&request.pages, position as usize / PAGE_ROWS)) * PAGE_ROWS as i64 + position % PAGE_ROWS as i64;
         assert_eq!(found, RowTables {
             positions_3d: positions.clone().flat_map(|position| [position; 3]).collect(),
             seq_positions: positions.clone().collect(),
             kv_slots: positions.clone().map(page).collect(),
-            // Block 128 and on lie on the third index page, which is page 2.
+            // Block 128 and on lie on the index page of the third unit, which is unit 2.
             pool_slots: positions.clone().map(|position| if position % 4 == 3 { 2 * 64 + position / 4 - 128 } else { -1 }).collect(),
             kda_slots: vec![0; 88],
             seq_first: vec![0; 88],
             pool_lengths: positions.map(|position| ((position + 1) / 4) as i32).collect(),
         });
-        assert_eq!(rig.table::<i32>(1, Buf::PageTable, 10)?, request.pages[..10].iter().map(|&page| page as i32).collect::<Vec<_>>());
+        assert_eq!(rig.table::<i32>(1, Buf::PageTable, 10)?, (0..10).collect::<Vec<_>>(), "four record pages a unit");
         assert_eq!(rig.table::<i32>(1, Buf::PoolTable, 3)?, [0, 1, 2]);
         assert_eq!(rig.table::<i32>(0, Buf::PoolLogical, 3)?, [0, 1, 2]);
         Ok(())
@@ -445,14 +438,13 @@ fn units_in_flight_keep_their_order_in_every_layer() -> Result<()> {
                 assert_eq!(order, [256, 256, 88], "{kernel:?}: a later unit ran a layer first");
             }
         }
-        assert_eq!((request.len, rig.index(0)?.0), (600, 600));
+        assert_eq!(request.len, 600);
         Ok(())
     })
 }
 
 /// A decode step runs the list once, in the programs that count their rows on the card. Rows that a drafter proposed leave
-/// the states open until the commit says which of them stay, and the index pages follow: across a block of 4 tokens, a record
-/// page and an index page.
+/// the states open until the commit says which of them stay: across a block of 4 tokens, a record page and an index page.
 #[test]
 fn a_step_runs_the_list_once_and_rejected_rows_leave_nothing() -> Result<()> {
     on_fixture(2, |mut rig| {
@@ -460,7 +452,6 @@ fn a_step_runs_the_list_once_and_rejected_rows_leave_nothing() -> Result<()> {
         rig.prefill(&mut request, &text(250))?;
         let decode = Route::decode(DECODE)?;
         let list = rig.listed(decode);
-        let free = rig.index(0)?.2;
 
         rig.record()?;
         assert_eq!(rig.step(&mut request, &[5], false)?.rows, 1);
@@ -474,7 +465,7 @@ fn a_step_runs_the_list_once_and_rejected_rows_leave_nothing() -> Result<()> {
         // Without a drafter a row is final and cannot be taken back.
         assert!(rig.accept(&mut request, 250, &[5], Some(0), false, false).is_err());
         rig.accept(&mut request, 250, &[5], Some(1), false, false)?;
-        assert_eq!((request.len, rig.index(0)?), (251, (251, vec![0], free)));
+        assert_eq!(request.len, 251);
         use scheduler::Backend as _;
         assert!(rig.backend.verify_device(&mut [(&mut request, &[5, 6])], true, &rig.pages).is_err(), "rows that may be rejected need a drafter");
 
@@ -490,10 +481,9 @@ fn a_step_runs_the_list_once_and_rejected_rows_leave_nothing() -> Result<()> {
         for (launch, (name, _, spec)) in launched.iter().zip(&list) {
             if let Some(spec) = *spec { assert_eq!(launch.scalars[spec], 1, "{name} would change a state for rows that may be rejected"); }
         }
-        assert_eq!(rig.index(0)?, (263, vec![0, 1], free - 1));
         let rows = rig.rows(0, bucket as usize)?;
         let pages = request.pages.clone();
-        let slot = |position: usize| (pages[position / PAGE_ROWS] as usize * PAGE_ROWS + position % PAGE_ROWS) as i64;
+        let slot = |position: usize| (pools::record_page(&pages, position / PAGE_ROWS) as usize * PAGE_ROWS + position % PAGE_ROWS) as i64;
         assert_eq!(rows.kv_slots[..12], (251..263).map(slot).collect::<Vec<_>>());
         assert_eq!(rows.pool_slots[..12], [62, -1, -1, -1, 63, -1, -1, -1, 64, -1, -1, -1]);
         // The rows that fill the step up belong to no sequence.
@@ -501,7 +491,7 @@ fn a_step_runs_the_list_once_and_rejected_rows_leave_nothing() -> Result<()> {
         assert!(bucket > 12 && rows.seq_positions[12..].iter().all(|&position| position == -1) && rows.kda_slots[12..].iter().all(|&slot| slot == -1));
         assert_eq!(rows.pool_lengths[..12], [63, 63, 63, 63, 64, 64, 64, 64, 65, 65, 65, 65]);
 
-        // Three of them stay: the sequence ends inside block 63, and the index page of block 64 is free again.
+        // Three of them stay: the sequence ends inside block 63.
         rig.record()?;
         rig.accept(&mut request, 251, &proposed, Some(3), false, true)?;
         let launched = rig.launched()?;
@@ -511,26 +501,25 @@ fn a_step_runs_the_list_once_and_rejected_rows_leave_nothing() -> Result<()> {
         assert_eq!(launched[0].pointers, [Buf::KdaState(0), Buf::KdaConv(0), Buf::KdaReplay(0)].map(|buf| rig.address(0, buf).unwrap()).into_iter()
             .chain([engine.gpus[0].wave_buffer(0, "tables")?.ptr as usize, rig.address(0, Buf::Tails(0))?, rig.address(0, Buf::IndexReplay(0))?]).collect::<Vec<_>>());
         assert_eq!(rig.read::<i32>(engine.gpus[0].wave_buffer(0, "tables")?, 3)?, [0, 0, 3]);
-        assert_eq!((request.len, rig.index(0)?), (254, (254, vec![0], free)));
+        assert_eq!(request.len, 254);
 
         // The next rows go on from there, over the end of the record page and of the index page, and all of them stay.
         rig.step(&mut request, &proposed[..4], true)?;
         let rows = rig.rows(0, 4)?;
         assert_eq!((rows.kv_slots, rows.pool_slots), ((254..258).map(slot).collect(), vec![-1, 63, -1, -1]));
         rig.accept(&mut request, 254, &proposed[..4], Some(4), false, true)?;
-        assert_eq!((request.len, rig.index(0)?), (258, (258, vec![0], free)));
+        assert_eq!(request.len, 258);
         rig.step(&mut request, &proposed[..3], true)?;
         assert_eq!(rig.rows(0, 3)?.pool_slots, [-1, 64 + 0, -1]);
-        assert_eq!(rig.index(0)?.1.len(), 2);
 
-        // None of them stays, then the sequence ends: no commit, and the pages are as they were.
+        // None of them stays, then the sequence ends: no commit.
         rig.accept(&mut request, 258, &proposed[..3], Some(0), false, true)?;
-        assert_eq!((request.len, rig.index(0)?), (258, (258, vec![0], free)));
+        assert_eq!(request.len, 258);
         rig.step(&mut request, &proposed[..3], true)?;
         rig.record()?;
         rig.accept(&mut request, 258, &proposed[..3], None, true, true)?;
         assert!(rig.launched()?.is_empty());
-        assert_eq!((request.len, rig.index(0)?), (258, (258, vec![0], free)));
+        assert_eq!(request.len, 258);
         Ok(())
     })
 }
@@ -550,11 +539,7 @@ fn prompts_in_one_unit_run_as_each_of_them_alone() -> Result<()> {
             rig.prefill(request, prompt)?;
             alone.push((rig.rows(1, prompt.len())?, rig.launched()?));
         }
-        // In the order in which the pool hands them out again.
-        for request in requests.iter_mut().rev() {
-            rig.backend.pool.borrow_mut().release(request.slot)?;
-            request.len = 0;
-        }
+        for request in &mut requests { request.len = 0; }
 
         rig.record()?;
         let mut sequences = requests.iter_mut().zip(&prompts).map(|(request, prompt)| (request, &prompt[..])).collect::<Vec<_>>();
@@ -568,10 +553,8 @@ fn prompts_in_one_unit_run_as_each_of_them_alone() -> Result<()> {
         assert_eq!(together.kda_slots[29..31], [0, 1]);
         assert!(together.seq_first.iter().all(|&first| first == 0));
         // Every sequence has the pages it had alone, one table behind the other.
-        assert_eq!(rig.table::<i32>(1, Buf::PageTable, 4)?, requests.iter().flat_map(|request| request.pages.iter().map(|&page| page as i32)).collect::<Vec<_>>());
+        assert_eq!(rig.table::<i32>(1, Buf::PageTable, 4)?, [0, 4, 5, 8], "one, two and one record page, each in the sequence's own unit");
         assert_eq!(rig.table::<i32>(1, Buf::PoolTable, 3)?, [0, 1, 2]);
-        assert_eq!((0..3).map(|slot| rig.index(slot).map(|index| (index.0, index.1))).collect::<Result<Vec<_>>>()?,
-            [(30, vec![0]), (100, vec![1]), (7, vec![2])]);
 
         let list = rig.listed(Route::Prefill);
         let kernels = rig.backend.engine.list.ops.iter().filter_map(|op| if let Op::Program { kernel, .. } = op { Some(*kernel) } else { None }).collect::<Vec<_>>();
@@ -603,15 +586,13 @@ fn prompts_in_one_unit_run_as_each_of_them_alone() -> Result<()> {
     })
 }
 
-/// Index pages are taken as blocks fill, given back with rows nobody accepted and with the request, and are there again for a
-/// sequence that goes on from a given length.
+/// A request's units are bound in its places when it gets them, rows that nobody accepted leave nothing, and rows past
+/// the units are refused before anything is queued.
 #[test]
-fn index_pages_are_reserved_released_and_restored() -> Result<()> {
+fn units_are_bound_and_rows_past_them_are_refused() -> Result<()> {
     on_fixture(1, |mut rig| {
         use scheduler::Backend as _;
-        let all = INDEX_PAGES;
         rig.backend.first_step()?;
-        assert_eq!(rig.index(0)?, (0, vec![], all));
         let owners = rig.backend.owners()?;
         let ids = owners.iter().map(|owner| owner.id.as_str()).collect::<BTreeSet<_>>();
         assert_eq!(ids.len(), owners.len());
@@ -624,37 +605,34 @@ fn index_pages_are_reserved_released_and_restored() -> Result<()> {
         rig.prefill(&mut request, &text(10))?;
         rig.backend.host().taps = Some(Box::new(NoTaps));
         rig.step(&mut request, &text(60), true)?;
-        assert_eq!(rig.index(0)?, (70, vec![0], all - 1));
-        // The request is cancelled before anyone accepts.
+        // The request is cancelled before anyone accepts, and goes on at its last accepted row all the same.
         rig.backend.accept(&mut [], true)?;
         rig.backend.cancel(&request)?;
-        assert_eq!(rig.index(0)?, (10, vec![0], all - 1));
+        assert_eq!(request.len, 10);
         rig.prefill(&mut request, &text(240))?;
+        assert_eq!(rig.rows(1, 240)?.seq_positions[0], 10);
 
-        // Another sequence goes on at row 300, with the pages of its 75 blocks, in the order of its blocks on the card.
+        // Another sequence goes on at row 300, as after a restore: its 75 blocks are on its own two units, in their order.
         let mut other = rig.request(1, 400)?;
-        rig.backend.pool.borrow_mut().restore(1, 300)?;
         other.len = 300;
-        assert_eq!(rig.index(1)?, (300, vec![1, 2], all - 3));
         rig.step(&mut other, &[9], false)?;
-        assert_eq!(rig.rows(0, 1)?.pool_lengths, [75]);
-        assert_eq!(rig.table::<i32>(0, Buf::PoolTable, 2)?, [1, 2]);
-        assert_eq!(rig.table::<i32>(0, Buf::PoolLogical, 3)?, [0, 0, 1]);
+        assert_eq!((other.pages.clone(), rig.rows(0, 1)?.pool_lengths), (vec![3, 4], vec![75]));
+        assert_eq!(rig.table::<i32>(0, Buf::PoolTable, 2)?, [3, 4]);
+        assert_eq!(rig.table::<i32>(0, Buf::PoolLogical, 5)?, [0, 1, 2, 0, 1]);
         rig.accept(&mut other, 300, &[9], Some(1), false, false)?;
 
-        // No page is left for the rows of the first sequence: its step is refused, nothing has changed, and the engine goes on.
-        rig.backend.pool.borrow_mut().restore(2, CONTEXT)?;
-        rig.backend.pool.borrow_mut().restore(3, (all - 3 - CONTEXT / 256) * 256)?;
-        assert_eq!(rig.index(3)?.2, 0);
-        assert!(rig.step(&mut request, &text(12), true).unwrap_err().to_string().contains("index pool has 0 pages"));
-        assert_eq!((rig.index(0)?, rig.index(1)?.0), ((250, vec![0], 0), 301));
+        // No unit is left for rows from 512 on: the step is refused, nothing has changed, and the engine goes on.
+        other.len = 506;
+        assert!(rig.step(&mut other, &text(12), true).unwrap_err().to_string().contains("no unit for row 512"));
         rig.backend.require_live()?;
-        rig.step(&mut request, &[4], true)?;
+        rig.step(&mut other, &text(6), true)?;
+        rig.backend.accept(&mut [], true)?;
 
-        // A new request in the slot starts without a page.
-        let pages = rig.pages.alloc(1).map_err(|error| anyhow::anyhow!("{error}"))?;
-        let fresh = rig.backend.placement(pages, 1);
-        assert_eq!((fresh.len, rig.index(1)?), (0, (0, vec![], 2)));
+        // A unit that another sequence got as its second is this one's first now, on the cards with its next step.
+        let mut fresh = rig.backend.placement(vec![4], 1);
+        assert_eq!(fresh.len, 0);
+        rig.step(&mut fresh, &[1], false)?;
+        assert_eq!(rig.table::<i32>(0, Buf::PoolLogical, 5)?, [0, 1, 2, 0, 0]);
         Ok(())
     })
 }
@@ -666,7 +644,8 @@ fn the_engine_opens_a_cache_that_keeps_nothing() -> Result<()> {
         use scheduler::Backend as _;
         let (family, cache) = rig.backend.prefix_cache(&served(), SLOTS)?;
         let layout = &rig.backend.engine.gpus[0].cache.layout;
-        assert_eq!((cache.enabled(), cache.pool().capacity(), family.layout().page_bytes), (false, PAGES, 2 * layout.page_bytes));
+        assert_eq!((cache.enabled(), cache.pool().capacity(), cache.pool().page_rows()), (false, PAGES / UNIT_PAGES, UNIT_ROWS));
+        assert_eq!(family.layout().page_bytes, UNIT_PAGES * layout.page_stride() + layout.index_page_stride());
         assert!(rig.backend.owners()?.iter().all(|owner| !owner.id.contains("mark")));
         let asked = PrefixArgs { prefix_cache_entries: 4, ..served() };
         assert!(rig.backend.prefix_cache(&asked, SLOTS).err().is_some_and(|error| error.to_string().contains("keeps no prefix snapshots yet")));
