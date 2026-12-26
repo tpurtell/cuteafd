@@ -1,10 +1,10 @@
 //! Where the first user message starts in what the checkpoints' own chat templates render from
 //! real API requests (#1298). Needs the tokenizers and templates only, no weights.
-use super::{header_ids, CHATML_USER, ERNIE_USER, GLM_USER, HY4_USER, INKLING_USER, KIMI_USER, MISTRAL_USER, MUSE_USER};
+use super::{header_ids, CHATML_USER, ERNIE_USER, GLM_USER, HY4_USER, INKLING_USER, KIMI_USER, MINIMAX_USER, MISTRAL_USER, MUSE_USER};
 use anyhow::{ensure, Context, Result};
 use axum::{body::Body, http::Request};
 use cuteafd_api::gateway::ModelMap;
-use cuteafd_api::openai::{self, chat::{ernie55_flash, glm5, hy4_flash, inkling2, kimi, mistral, muse, qwen4, qwen4_moe, step5}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
+use cuteafd_api::openai::{self, chat::{ernie55_flash, glm5, hy4_flash, inkling2, kimi, minimax, mistral, muse, qwen4, qwen4_moe, step5}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
 use cuteafd_engine::prefix::first_header;
 use cuteafd_loader_io::LoadedTokenizer;
 use serde_json::{json, Value};
@@ -48,6 +48,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
     let step5: Load = |path| Ok(ModelEncoding::Step5(Arc::new(step5::Step5Encoding::from_snapshot(path)?)));
     let inkling: Load = |path| Ok(ModelEncoding::Inkling(Arc::new(inkling2::InklingEncoding::from_snapshot(path)?)));
     let ernie: Load = |path| Ok(ModelEncoding::Ernie55Flash(Arc::new(ernie55_flash::ErnieEncoding::from_snapshot(path)?)));
+    let minimax: Load = |path| Ok(ModelEncoding::MiniMax(Arc::new(minimax::MiniMaxEncoding::from_snapshot(path)?)));
     let checkpoints = [
         ("tencent--Hy4-flash", HY4_USER, hy4),
         ("tencent--Hy4.1-flash", HY4_USER, hy4),
@@ -69,6 +70,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         ("thinkingmachines--Inkling-2-Small", INKLING_USER, inkling),
         ("thinkingmachines--Inkling-2-Mini", INKLING_USER, inkling),
         ("baidu--ERNIE-5.5-Flash-Preview-BF16", ERNIE_USER, ernie),
+        ("MiniMaxAI--MiniMax-M3.1-Flash", MINIMAX_USER, minimax),
     ];
     for (repo, header, load) in checkpoints {
         let snapshots = Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));
