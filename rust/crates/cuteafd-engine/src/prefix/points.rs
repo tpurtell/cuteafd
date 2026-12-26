@@ -133,7 +133,8 @@ pub fn first_header(tokens: &[u32], header: &[u32]) -> Option<usize> {
 /// prefill is always cut there, whatever the family's `reach`, and the chunk grid restarts: a
 /// prefill that restores this point and one that computes it run the same chunks after it.
 /// `chunk` gives the most rows per chunk for a stretch of that many rows, so a family that sizes its
-/// chunks by what is left to compute does that on each side of the cut.
+/// chunks by what is left to compute does that on each side of the cut. A stretch starts where
+/// [`plan_media`] starts it, in front of an image that `resume` lies in, and has at least one row.
 /// The point takes one of the `per_request` places; the deepest others share the rest.
 /// Without a `shared` worth keeping (short, already restored, no place) this is exactly
 /// [`plan_media`].
@@ -142,15 +143,16 @@ pub fn plan_shared(resume: usize, len: usize, chunk: impl Fn(usize) -> usize, bo
     reach: usize, min_tokens: usize, policy: PointPolicy, media: &[cuteafd_core::MediaSpan]) -> PointPlan {
     let shared = shared.filter(|&at| policy.per_request > 0 && at >= min_tokens.max(SHARED_START_MIN_TOKENS)
         && at > resume && at < len && crate::media::round_frontier(at, media) == at);
+    let chunk = |from: usize, to: usize| chunk((to - crate::media::round_frontier(from, media)).max(1));
     let Some(at) = shared else {
-        return plan_media(resume, len, chunk(len - resume), boundaries, reach, min_tokens, policy, media);
+        return plan_media(resume, len, chunk(resume, len), boundaries, reach, min_tokens, policy, media);
     };
     let others = policy.per_request - 1;
-    let tail = plan_media(at, len, chunk(len - at), boundaries, reach, min_tokens,
+    let tail = plan_media(at, len, chunk(at, len), boundaries, reach, min_tokens,
         PointPolicy { per_request: others, ..policy }, media);
     // Before the point only periodic ones are left to take, in the places the deeper ones leave.
     let before = PointPolicy { boundaries: 0, per_request: others - tail.points.len(), ..policy };
-    let mut schedule = plan_media(resume, at, chunk(at - resume), &[], reach, min_tokens, before, media);
+    let mut schedule = plan_media(resume, at, chunk(resume, at), &[], reach, min_tokens, before, media);
     let offset = schedule.chunks.len();
     schedule.points.push((offset - 1, at));
     schedule.chunks.extend(tail.chunks);
@@ -189,6 +191,34 @@ mod tests {
             assert!(cold.chunks.ends_with(&[9261, 12_131, 15_000]), "{resume}: {:?}", cold.chunks);
         }
         assert_eq!(plan_shared(0, 9000, equal, &[], None, 0, 64, OFF, &[]).chunks, vec![3000, 6000, 9000]);
+    }
+
+    #[test]
+    fn a_fully_restored_prompt_never_asks_for_a_chunk_of_nothing() {
+        let equal = |rows: usize| rows.div_ceil(rows.div_ceil(4096));
+        let media = [cuteafd_core::MediaSpan { start: 2000, len: 600, key: crate::media::ImageKey([1; 32]).into() }];
+        let policy = PointPolicy { gap: 2048, boundaries: 2, per_request: 4 };
+        for media in [&[][..], &media[..]] {
+            for shared in [None, Some(5000), Some(9000)] {
+                let p = plan_shared(9000, 9000, equal, &[0, 5000, 8990], shared, 0, 64, policy, media);
+                assert_eq!(p, plan_media(9000, 9000, 4096, &[0, 5000, 8990], 0, 64, policy, media));
+                assert_eq!((p.chunks, p.points), (vec![9000], vec![]));
+            }
+        }
+    }
+
+    #[test]
+    fn chunks_are_sized_from_the_start_of_an_image_that_was_partly_restored() {
+        let equal = |rows: usize| rows.div_ceil(rows.div_ceil(4096));
+        let media = [cuteafd_core::MediaSpan { start: 2000, len: 600, key: crate::media::ImageKey([1; 32]).into() }];
+        // 8,200 rows from 2,000 on need three chunks; the 7,800 behind row 2,400 would need two.
+        let p = plan_shared(2400, 10_200, equal, &[], None, 0, 64, OFF, &media);
+        assert_eq!(p.chunks, vec![4734, 7468, 10_200]);
+        let p = plan_shared(2400, 12_000, equal, &[], Some(10_200), 0, 64, OFF, &media);
+        assert_eq!((p.chunks, p.points), (vec![4734, 7468, 10_200, 12_000], vec![(2, 10_200)]));
+        // A constant chunk size gives the same plan as before.
+        assert_eq!(plan_shared(2400, 10_200, |_| 4096, &[], None, 0, 64, OFF, &media),
+            plan_media(2400, 10_200, 4096, &[], 0, 64, OFF, &media));
     }
 
     #[test]
