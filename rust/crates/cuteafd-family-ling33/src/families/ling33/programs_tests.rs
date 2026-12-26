@@ -202,3 +202,30 @@ fn lists_for_the_plan() {
     }
     std::fs::write(dir.join("step-buffers.md"), buffers).unwrap();
 }
+
+/// A row's attention is split by the plan of the 64-row capacity whatever the step's rows and the program's capacity, so
+/// that a row has the same result at every width.
+#[test]
+fn the_attention_split_depends_neither_on_the_rows_nor_on_the_capacity() {
+    let (cfg, receipts) = (cfg(), receipts());
+    let table = Table { offset: 0, width: 4, stride: 4 };
+    let values = [Value::Rows, Value::PlanRows];
+    for rows in 1..=128 {
+        let shape = Shape { first: 0, rows, spec: false, pages: table, pools: table };
+        let route = Route::decode(rows).unwrap();
+        assert_eq!(scalars(&values, &shape, route, 64, 1).unwrap()[1], Scalar::I32(64), "{rows} rows");
+    }
+    let plan = |receipt: &Json| (receipt["geometry"]["attention_plan_capacity_rows"].clone(), receipt["geometry"]["decode_buckets"].clone());
+    for kv in [MlaKvLayout::Fp8, MlaKvLayout::I8] {
+        let rank = Rank { gpus: 1, gpu: 0, kv, state: StateDtype::Float32 };
+        let of = |capacity: usize| name(&cfg, Kernel::Attention, Route::decode(capacity).unwrap(), rank);
+        let (narrow, wide) = (of(64), of(128));
+        for card in receipts.iter().filter(|receipt| receipt["base_program"] == narrow.as_str()) {
+            assert_eq!(plan(card).0, 64, "{narrow}");
+            let twin = receipts.iter().find(|receipt| receipt["base_program"] == wide.as_str() && receipt["card_sm_count"] == card["card_sm_count"]);
+            if let Some(twin) = twin {
+                assert_eq!(plan(card), plan(twin), "{narrow} and {wide} on {} SMs", card["card_sm_count"]);
+            }
+        }
+    }
+}

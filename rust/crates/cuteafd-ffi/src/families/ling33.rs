@@ -72,8 +72,12 @@ pub fn check(kind: Kind, spec: &ProgramSpec) -> Result<()> {
     for (key, expected) in expected(kind).as_object().expect("an object") {
         ensure!(same(&geometry[key], expected), "{}: {key} is {}, and Ling-3.3-flash needs {expected}", spec.name, geometry[key]);
     }
+    ensure!(kind != Kind::Attention || zeroes_masked_values(geometry), "{} multiplies masked FP8 values", spec.name);
     Ok(())
 }
+
+/// Integer records always carry a masked value as zero. Over FP8 records it is a switch of the export.
+fn zeroes_masked_values(geometry: &Value) -> bool { geometry["kv_cache_tag"] != "fp8" || geometry["zero_masked_v"] == true }
 
 /// A number of `spec`'s geometry.
 pub fn number(spec: &ProgramSpec, key: &str) -> Result<usize> {
@@ -104,6 +108,20 @@ mod tests {
         narrow["width"] = 2048.into();
         let error = check(Kind::IndexExpand, &spec(narrow)).unwrap_err().to_string();
         assert!(error.contains("ling33_index_expand: width is 2048") && error.contains("2112"), "{error}");
+    }
+
+    #[test]
+    fn attention_over_fp8_records_must_zero_masked_values() {
+        let attention = |tag: &str, zeroes: bool| {
+            let mut geometry = json!({"family": "ling33", "topk": 2112, "mla_softmax_scale": "qk_head_dim", "kv_cache_tag": tag});
+            if zeroes {
+                geometry["zero_masked_v"] = true.into();
+            }
+            check(Kind::Attention, &spec(geometry))
+        };
+        attention("fp8", true).unwrap();
+        attention("i8", false).unwrap();
+        assert!(attention("fp8", false).unwrap_err().to_string().contains("masked FP8 values"));
     }
 
     #[test]
