@@ -6178,7 +6178,9 @@ mod probed_decode_tests {
         let stop_sidecar = Arc::new(AtomicBool::new(false));
 
         let prefill_done_hook = Arc::clone(&prefill_done);
+        let turn_prefill_hook = Arc::clone(&turn);
         let decode_steps_hook = Arc::clone(&decode_steps);
+        let turn_decode_hook = Arc::clone(&turn);
         let family_drops = Arc::new(AtomicUsize::new(0));
         let backend = SidecarFixtureBackend {
             library: &library,
@@ -6187,10 +6189,32 @@ mod probed_decode_tests {
             profile: RefCell::new([0.0; 2]),
             family_drops,
             on_prefill: Box::new(move || {
+                // Wait until the sidecar thread is parked on `GpuTurn::media()` so
+                // the post-prefill `offer()` deterministically grants a burst even
+                // under heavy host CPU load.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !turn_prefill_hook.has_waiters() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "sidecar did not queue on GpuTurn::media() during prefill"
+                    );
+                    std::thread::yield_now();
+                }
                 prefill_done_hook.store(true, Ordering::Release);
                 Ok(())
             }),
             on_decode: Box::new(move || {
+                // Wait until the sidecar thread has re-entered `GpuTurn::media()`
+                // before returning so fast mock decode steps cannot outrun the
+                // sidecar thread under host CPU load and cause false fairness flakes.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !turn_decode_hook.has_waiters() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "sidecar did not queue on GpuTurn::media() during decode"
+                    );
+                    std::thread::yield_now();
+                }
                 decode_steps_hook.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }),
