@@ -229,7 +229,7 @@ impl<'a> Rig<'a> {
         let engine_gpus = engine.gpus.len();
         let table = engine.index_table()?;
         let sizes = Sizes { slots: SLOTS, decode_rows: DECODE, context: CONTEXT, prefill: prefill::Limits { rows: UNIT, waves, logit_rows: DECODE },
-            marks: 0 };
+            marks: 0, host_bytes: 0 };
         let media = TextOnly { vocab: engine.cfg.vocab as u32, hidden: engine.cfg.hidden };
         let backend = Backend::new(engine, host, table, media, Recompute, sizes, Memory { plan: empty_plan(), devices: (0..engine_gpus as i32).collect() }, PackingMode::default());
         let registered = entries.iter().map(|entry| entry["name"].as_str().map(str::to_owned).context("a program without a name")).collect::<Result<_>>()?;
@@ -325,9 +325,10 @@ impl<'a> Rig<'a> {
 
     pub fn prefill(&self, request: &mut Placement, tokens: &[u32]) -> Result<()> { self.prefill_in(&self.pages, request, tokens) }
 
-    /// A family that keeps snapshots over this engine and its cache, as a plan with `marks` marks on the cards opens them.
-    pub fn snapshots(&self, args: &PrefixArgs, marks: usize) -> Result<(Kept<'a>, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)> {
-        Keep.open(&self.backend.engine, self.backend.table.clone(), &Sizes { marks, ..self.backend.sizes }, args, SLOTS)
+    /// A family that keeps snapshots over this engine and its cache, as a plan with `marks` marks on the cards and
+    /// `host_bytes` of main memory opens them.
+    pub fn snapshots(&self, args: &PrefixArgs, marks: usize, host_bytes: u64) -> Result<(Kept<'a>, PrefixCache<HostCopyEngine<'a>, ()>, Vec<Owner>)> {
+        Keep.open(&self.backend.engine, self.backend.table.clone(), &Sizes { marks, host_bytes, ..self.backend.sizes }, args, SLOTS)
     }
 
     /// As [`Self::prefill`], in units of a prefix cache.

@@ -1,7 +1,7 @@
 //! Ling-3.3-flash in the prefix cache, whose pages are this family's units ([`super::pools`]). What a sequence has left
 //! behind is more than its units: recurrent states, convolution tails and open blocks. A snapshot keeps a copy of them, its
 //! mark, so a request goes on only where a snapshot ends ([`Keep`]), and from there as if it had computed every row itself.
-//! A deployment without marks takes no snapshots and computes every request in full ([`Recompute`]).
+//! Units and marks have copies in pinned main memory if the plan admitted some. A deployment without marks takes no snapshots and computes every request in full ([`Recompute`]).
 use super::{engine::{Cache, Engine}, owners::Owner, pools::{self, IndexTable, UNIT_PAGES, UNIT_ROWS}, scheduler::{Placement, Sizes, Snapshots}};
 use crate::shared::{
     memory::{device::{Allocation, Stream}, Tag},
@@ -12,7 +12,7 @@ use cuteafd_core::{concurrency::AUTO_ENTRIES, prefix::OpenPageRows, KvRecords, K
 use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig, PrefixFamily, ReuseRule, TailCopy};
 use cuteafd_ffi::{ling33::{INDEX_KEY_BYTES, INDEX_PAGE_BLOCKS, INDEX_PAGE_BYTES, INDEX_SCALE_BYTES}, CuteafdDeviceBuffer as Buffer};
 use cuteafd_hostcache::copy::DeviceRange;
-use cuteafd_loader_ling33::families::ling33::cache::{KdaState, StateLayout, PAGE_ROWS};
+use cuteafd_loader_ling33::families::ling33::{cache::{KdaState, StateLayout, PAGE_ROWS}, Ling33Config};
 use std::{cell::{Cell, RefCell}, collections::BTreeSet, ops::Range, rc::Rc};
 
 const NO_SNAPSHOTS: &str = "Ling-3.3-flash keeps no prefix snapshots yet (#1399)";
@@ -36,7 +36,7 @@ struct Card<'a> {
     /// `ling33.r{gpu}.marks`, if the plan has marks.
     arena: Option<Rc<Allocation<'a>>>,
     /// The engine's, which the copies are ordered against.
-    _stream: Rc<Stream<'a>>,
+    stream: Rc<Stream<'a>>,
 }
 
 impl Card<'_> {
@@ -105,7 +105,7 @@ impl<'a> Cards<'a> {
                 0 => None,
                 bytes => Some(Rc::new(Allocation::new(gpu.stream.device, bytes, Tag::prefix("ling33/marks"))?)),
             };
-            Ok(Card { cache, layout, live: gpu.states.saved(), arena, _stream: gpu.stream.clone() })
+            Ok(Card { cache, layout, live: gpu.states.saved(), arena, stream: gpu.stream.clone() })
         }).collect::<Result<Vec<_>>>()?;
         let readers = engine.gpus.iter().map(|gpu| vec![Reader { device: gpu.stream.device.id, stream: gpu.stream.raw }]).collect();
         Ok(Self { copies: PrefixCopies::new(engine.lead().stream.device.library, readers)?, cards })
@@ -118,6 +118,11 @@ impl<'a> Cards<'a> {
 
     /// Bytes of one unit on all GPUs.
     pub fn unit_bytes(&self) -> Result<usize> { self.cards.iter().map(|card| card.cache.layout.unit_bytes()).sum() }
+
+    /// What copies in main memory are read from and written to: the units and the marks of every GPU.
+    fn allocations(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.cards.iter().flat_map(|card| card.cache.owners().into_iter().chain(card.arena.clone())).collect()
+    }
 
     /// The arenas of the marks under the plan's names. The units are the engine's.
     pub fn owners(&self) -> Vec<Owner> {
@@ -185,6 +190,16 @@ pub struct Kept<'a> {
     /// The engine's count of the rows in every slot's states.
     state_rows: Rc<[Cell<usize>]>,
     context: usize,
+    /// Main memory for copies of snapshots, as the plan admitted it.
+    host_bytes: u64,
+}
+
+/// What a snapshot's bytes are. Another engine reads them back only with the same records, the same precision of the
+/// recurrent states and the same share of every GPU.
+fn identity(cfg: &Ling33Config, states: &StateLayout) -> PrefixIdentity {
+    let schema = match states.kda.state { KdaState::F32 => "ling33_csa_kda_f32_v1", KdaState::Bf16 => "ling33_csa_kda_bf16_v1" };
+    let split = match states.gpus { 1 => KvSplit::Whole, ranks => KvSplit::Layers { ranks } };
+    PrefixIdentity::new(schema, KvRecords::Mla { layout: states.kv_cache, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_dim }).with_split(split)
 }
 
 impl<'a> Kept<'a> {
@@ -194,25 +209,28 @@ impl<'a> Kept<'a> {
         let layout = FamilyLayout { page_rows: UNIT_ROWS, pages: engine.layout.units(), page_bytes: cards.unit_bytes()?, mark_bytes: cards.mark_bytes()?,
             draft_bytes: 0, draft_page_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform,
             open_page: OpenPageRows::NoBmsPages };
-        // A snapshot is read back only by an engine with the same records and the same precision of the states.
-        let states = &engine.lead().states.layout;
-        let schema = match states.kda.state { KdaState::F32 => "ling33_csa_kda_f32_v1", KdaState::Bf16 => "ling33_csa_kda_bf16_v1" };
-        let split = match engine.gpus.len() { 1 => KvSplit::Whole, ranks => KvSplit::Layers { ranks } };
-        let records = KvRecords::Mla { layout: states.kv_cache, latent: engine.cfg.kv_lora_rank, rope: engine.cfg.qk_rope_dim };
-        Ok(Self { cards, layout, identity: PrefixIdentity::new(schema, records).with_split(split), table, state_rows: engine.state_rows(),
-            context: sizes.context })
+        Ok(Self { cards, layout, identity: identity(&engine.cfg, &engine.lead().states.layout), table, state_rows: engine.state_rows(),
+            context: sizes.context, host_bytes: sizes.host_bytes })
     }
 
-    /// The shared cache over these units and marks. `args` have their number of entries resolved, as the plan had.
+    /// The shared cache over these units and marks, with the copies in main memory that the plan admitted. `args` have
+    /// their number of entries resolved, as the plan had. The cache has to go before this does.
     pub fn cache(&self, args: &PrefixArgs) -> Result<PrefixCache<HostCopyEngine<'a>, ()>> {
         check_partial(args)?;
         let entries = args.prefix_cache_entries;
         ensure!(entries != AUTO_ENTRIES, "Ling-3.3's prefix cache needs the number of entries that its plan was made for");
         ensure!(entries == 0 || self.cards.marks() > 0, "--prefix-cache-entries {entries}: Ling-3.3's plan has no prefix marks on the cards");
-        ensure!(entries == 0 || !args.host_cache_bytes.enabled(),
-            "--host-cache-bytes {}: Ling-3.3-flash keeps its snapshots on the cards only so far (#1399); set it to 0", args.host_cache_bytes);
+        ensure!(self.host_bytes == 0 || args.host_cache_bytes.enabled(),
+            "--host-cache-bytes {}, and Ling-3.3's plan has {} bytes of main memory for snapshots", args.host_cache_bytes, self.host_bytes);
+        let host = match (entries, self.host_bytes) {
+            (0, _) | (_, 0) => None,
+            (_, bytes) => {
+                let library = self.cards.cards[0].stream.device.library;
+                Some((args.host_config_for(self.layout, self.context, bytes)?, HostCopyEngine::registered_owned(library, self.cards.allocations())?))
+            }
+        };
         let config = PrefixConfig { entries, mark_slots: self.cards.marks(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
-        Ok(PrefixCache::new(self.layout, config, None)?)
+        Ok(PrefixCache::new(self.layout, config, host)?)
     }
 
     /// The arenas of the marks under the plan's names.

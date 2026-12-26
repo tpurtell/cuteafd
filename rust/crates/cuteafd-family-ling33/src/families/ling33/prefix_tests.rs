@@ -275,7 +275,7 @@ type Cache<'a> = PrefixCache<HostCopyEngine<'a>, ()>;
 fn on_the_cards(entries: usize) -> PrefixArgs { PrefixArgs { prefix_cache_entries: entries, host_cache_bytes: HostBudget::Bytes(0), ..served() } }
 
 fn kept<'a>(rig: &Rig<'a>) -> Result<(Kept<'a>, Cache<'a>)> {
-    let (family, cache, _) = rig.snapshots(&on_the_cards(8), MARKS)?;
+    let (family, cache, _) = rig.snapshots(&on_the_cards(8), MARKS, 0)?;
     Ok((family, cache))
 }
 
@@ -322,6 +322,9 @@ fn unit_places(layout: &CacheLayout, unit: u32, rows: usize) -> Vec<(usize, usiz
     }).collect()
 }
 
+/// Main memory for copies of snapshots in the tests that keep some.
+const HOST: u64 = 1 << 30;
+
 /// Slot `to` has all that slot `from` had in `first`: recurrent states, convolution tails and open blocks on every GPU.
 fn assert_slot(rig: &Rig<'_>, first: &[Vec<Vec<u8>>], found: &[Vec<Vec<u8>>], from: usize, to: usize) {
     for (gpu, card) in rig.backend.engine().gpus.iter().enumerate() {
@@ -337,9 +340,14 @@ fn assert_slot(rig: &Rig<'_>, first: &[Vec<Vec<u8>>], found: &[Vec<Vec<u8>>], fr
 
 /// Unit `to` has the first `rows` rows of unit `from` in `first` with their complete blocks, and behind them what it had.
 fn assert_tail(rig: &Rig<'_>, first: &[Vec<Vec<u8>>], found: &[Vec<Vec<u8>>], from: u32, to: u32, rows: usize) {
+    assert_unit(rig, first, first, found, from, to, rows)
+}
+
+/// As [`assert_tail`], for a unit `to` that had the bytes of `before` when it took the rows.
+fn assert_unit(rig: &Rig<'_>, first: &[Vec<Vec<u8>>], before: &[Vec<Vec<u8>>], found: &[Vec<Vec<u8>>], from: u32, to: u32, rows: usize) {
     for (gpu, card) in rig.backend.engine().gpus.iter().enumerate() {
         let layout = &card.cache.layout;
-        let mut expected = first[gpu].clone();
+        let mut expected = before[gpu].clone();
         for (&(which, source, bytes), &(_, target, _)) in unit_places(layout, from, rows).iter().zip(&unit_places(layout, to, rows)) {
             expected[which][target..target + bytes].copy_from_slice(&first[gpu][which][source..source + bytes]);
         }
@@ -569,18 +577,19 @@ fn a_restored_request_takes_its_positions_from_the_request() -> Result<()> {
 #[test]
 fn options_owners_and_eviction_follow_the_plan() -> Result<()> {
     on_cards(cards(2), |rig| {
-        let refused = |args: PrefixArgs, marks: usize| rig.snapshots(&args, marks).err().map(|error| error.to_string()).unwrap_or_default();
+        let refused = |args: PrefixArgs, marks: usize| rig.snapshots(&args, marks, 0).err().map(|error| error.to_string()).unwrap_or_default();
         assert_eq!(refused(PrefixArgs { prefix_partial: Toggle::On, ..on_the_cards(4) }, MARKS),
             "--prefix-partial on: a Ling-3.3-flash request can only go on where a snapshot has its recurrent states; set it to off");
-        let host = refused(PrefixArgs { prefix_cache_entries: 4, ..served() }, MARKS);
-        assert!(host.starts_with("--host-cache-bytes ") && host.ends_with(": Ling-3.3-flash keeps its snapshots on the cards only so far (#1399); set it to 0"), "{host}");
+        // Main memory that the plan has and the server's settings switch off.
+        let host = rig.snapshots(&on_the_cards(4), MARKS, HOST).err().map(|error| error.to_string());
+        assert_eq!(host, Some(format!("--host-cache-bytes 0, and Ling-3.3's plan has {HOST} bytes of main memory for snapshots")));
         assert_eq!(refused(served(), MARKS), "Ling-3.3's prefix cache needs the number of entries that its plan was made for");
         assert_eq!(refused(on_the_cards(4), MARKS + 1), "Ling-3.3's states are planned for 3 prefix marks on GPU 0, not 4");
         // No entries: units for the requests, and nothing kept.
-        let (_, off, _) = rig.snapshots(&on_the_cards(0), MARKS)?;
+        let (_, off, _) = rig.snapshots(&on_the_cards(0), MARKS, 0)?;
         assert!(!off.enabled());
 
-        let (family, mut cache, owners) = rig.snapshots(&on_the_cards(8), MARKS)?;
+        let (family, mut cache, owners) = rig.snapshots(&on_the_cards(8), MARKS, 0)?;
         let engine = rig.backend.engine();
         assert_eq!(owners.iter().map(|owner| (owner.id.clone(), owner.card, owner.bytes as usize)).collect::<Vec<_>>(),
             (0..2).map(|gpu| (format!("ling33.r{gpu}.marks"), Some(gpu as i32), engine.gpus[gpu].states.layout.marks_bytes().unwrap())).collect::<Vec<_>>());
@@ -609,6 +618,78 @@ fn options_owners_and_eviction_follow_the_plan() -> Result<()> {
             cache.release(&family, &request.placement.pages)?;
         }
         assert_eq!(cache.pool().free(), layout.pages - 3 * 2);
+        Ok(())
+    })
+}
+
+/// Test 11 of the plan: a snapshot that the cards have given up comes back from main memory, into other units and another
+/// slot, with every byte: three whole units, the rows of the tail unit and the mark. An engine with another precision of
+/// the recurrent states does not take it. Planted mistake: the precision is no part of what a snapshot says it is.
+#[test]
+fn a_snapshot_comes_back_from_main_memory_and_only_into_the_same_states() -> Result<()> {
+    for gpus in [1, 2] {
+        on_cards(cards(gpus), |rig| {
+            let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
+            let (mut family, mut cache, _) = rig.snapshots(&args, MARKS, HOST)?;
+            let tokens = prompt(1200, 7);
+            let mut first = admit(&rig, &family, &mut cache, &tokens[..1000], 0)?.placement;
+            rig.prefill_in(cache.pool(), &mut first, &tokens[..1000])?;
+            let bytes = fill(&rig)?;
+            assert!(snapshot(&family, &mut cache, &tokens, &first)?);
+            cache.release(&family, &first.pages)?;
+            // The cards give the snapshot up: its units and its mark are free, and other bytes are everywhere.
+            cache.clear(&family)?;
+            assert_eq!((cache.pool().free(), cache.arena().free()), (cache.pool().capacity(), MARKS));
+            let other = rig.backend.engine().gpus.iter().enumerate().map(|(gpu, card)| buffers(card).into_iter().enumerate().map(|(which, buffer)| {
+                let data = coded(gpu + 2, which, buffer.bytes);
+                write(&rig, gpu, buffer, &data).map(|()| data)
+            }).collect()).collect::<Result<Vec<Vec<_>>>>()?;
+
+            // An engine whose recurrent states are in BF16 reads none of it.
+            let states = &rig.backend.engine().lead().states.layout;
+            let (same, half) = (family.identity, identity(&rig.backend.engine().cfg, &StateLayout { kda: cuteafd_loader_ling33::families::ling33::cache::KdaLayout {
+                state: KdaState::Bf16, ..states.kda.clone() }, ..states.clone() }));
+            assert!(same != half && same == identity(&rig.backend.engine().cfg, states));
+            family.identity = half;
+            let cold = admit(&rig, &family, &mut cache, &tokens, 1)?;
+            assert_eq!((cold.resume, cache.stats().host_promotions), (0, 0));
+            cache.release(&family, &cold.placement.pages)?;
+            family.identity = same;
+
+            let second = admit(&rig, &family, &mut cache, &tokens, 1)?;
+            assert_eq!((second.resume, second.placement.len, family.state_rows[1].get(), cache.stats().host_promotions), (1000, 1000, 1000, 1));
+            let found = contents(&rig, &family)?;
+            assert_slot(&rig, &bytes, &found, 0, 1);
+            for (n, (&old, &new)) in first.pages.iter().zip(&second.placement.pages).enumerate().take(4) {
+                assert_unit(&rig, &bytes, &other, &found, old, new, if n < 3 { UNIT_ROWS } else { 232 });
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Clients repeat a prompt exactly. A snapshot that ends with the prompt serves it only together with the logits of its
+/// last row, which the scheduler keeps with it; without them the request is computed in full, because the states are
+/// nowhere but at the end.
+#[test]
+fn a_prompt_repeated_exactly_needs_the_logits_of_its_last_row() -> Result<()> {
+    on_cards(cards(1), |rig| {
+        let (family, mut cache) = kept(&rig)?;
+        for (salt, logits) in [(20, false), (21, true)] {
+            let tokens = prompt(1000, salt);
+            let mut first = admit(&rig, &family, &mut cache, &tokens, 0)?.placement;
+            rig.prefill_in(cache.pool(), &mut first, &tokens)?;
+            let after = if logits { After::from_logits(&[0.0, 2.0, 1.0], true) } else { After::default() };
+            assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &first, after)?);
+            let again = admit(&rig, &family, &mut cache, &tokens, 1)?;
+            let served = again.after.as_ref().and_then(|after| after.greedy);
+            assert_eq!((again.resume, again.placement.len, served), if logits { (1000, 1000, Some(1)) } else { (0, 0, None) }, "logits kept: {logits}");
+            // One row less than the snapshot is no place to go on from either.
+            let shorter = admit(&rig, &family, &mut cache, &tokens[..999], 2)?;
+            assert_eq!(shorter.resume, 0);
+            for request in [&first, &again.placement, &shorter.placement] { cache.release(&family, &request.pages)?; }
+        }
         Ok(())
     })
 }

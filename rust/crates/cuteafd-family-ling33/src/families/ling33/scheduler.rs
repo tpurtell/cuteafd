@@ -177,6 +177,8 @@ pub struct Sizes {
     pub prefill: prefill::Limits,
     /// Snapshots kept on the card.
     pub marks: usize,
+    /// Pinned main memory that the plan has admitted for copies of snapshots. 0: none are kept there.
+    pub host_bytes: u64,
 }
 
 /// The memory plan of a launch, and its cards.
