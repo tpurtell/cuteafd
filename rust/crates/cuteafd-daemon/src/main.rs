@@ -94,6 +94,8 @@ fn command_attention(command: &mut Commands) -> Option<(&std::path::Path, &mut c
         Commands::GlmfGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
         Commands::ServeGlm54(args) => Some((&args.engine.snapshot, &mut args.engine.attention, None)),
         Commands::Glm54Golden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, None)),
+        Commands::ServeLing33(args) => Some((&args.engine.snapshot, &mut args.engine.attention, None)),
+        Commands::Ling33Golden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, None)),
         Commands::ServeGlm(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
         Commands::GlmGolden(args) => Some((&args.engine.snapshot, &mut args.engine.attention, args.engine.exlr8_manifest.as_deref())),
         Commands::ServeKimi(args) => Some((&args.snapshot, &mut args.attention, args.exlr8_manifest.as_deref())),
@@ -164,6 +166,8 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
         Commands::GlmfGolden(args) => ("glm5_flash", &mut args.engine.attention.attention_precision),
         Commands::ServeGlm54(args) => ("glm54", &mut args.engine.attention.attention_precision),
         Commands::Glm54Golden(args) => ("glm54", &mut args.engine.attention.attention_precision),
+        Commands::ServeLing33(args) => ("ling33", &mut args.engine.attention.attention_precision),
+        Commands::Ling33Golden(args) => ("ling33", &mut args.engine.attention.attention_precision),
         Commands::ServeMimo(args) => ("mimo_v2", &mut args.engine.attention_precision),
         Commands::MimoGolden(args) => ("mimo_v2", &mut args.engine.attention_precision),
         Commands::ServeQwen4(args) => ("qwen4", &mut args.engine.attention_precision),
@@ -217,6 +221,8 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         Commands::ServeGlmf(args) => Some(("glm5_flash", &args.prefix)),
         Commands::ServeGlm54(args) => Some(("glm54", &args.engine.prefix)),
         Commands::Glm54Golden(args) => Some(("glm54", &args.engine.prefix)),
+        Commands::ServeLing33(args) => Some(("ling33", &args.engine.prefix)),
+        Commands::Ling33Golden(args) => Some(("ling33", &args.engine.prefix)),
         Commands::ServeMimo(args) => Some(("mimo_v2", &args.prefix)),
         Commands::ServeQwen4(args) => Some(("qwen4", &args.prefix)),
         Commands::ServeQwen35(args) => Some(("qwen3_5", &args.prefix)),
@@ -292,6 +298,7 @@ fn command_api_args(
         Commands::ServeGlm(args) => Some((&args.api, "glm5", args.prefix.host_cache_placement.into_mode())),
         Commands::ServeGlmf(args) => Some((&args.api, "glm5_flash", args.prefix.host_cache_placement.into_mode())),
         Commands::ServeGlm54(args) => Some((&args.api, "glm54", args.engine.prefix.host_cache_placement.into_mode())),
+        Commands::ServeLing33(args) => Some((&args.api, "ling33", args.engine.prefix.host_cache_placement.into_mode())),
         Commands::ServeMimo(args) => Some((&args.api, "mimo_v2", args.prefix.host_cache_placement.into_mode())),
         Commands::ServeQwen4(args) => Some((&args.api, "qwen4", args.prefix.host_cache_placement.into_mode())),
         Commands::ServeQwen35(args) => Some((&args.api, "qwen3_5", args.prefix.host_cache_placement.into_mode())),
@@ -324,6 +331,7 @@ fn command_api_args(
         | Commands::MimoGolden(_)
         | Commands::GlmfGolden(_)
         | Commands::Glm54Golden(_)
+        | Commands::Ling33Golden(_)
         | Commands::Qwen4Golden(_)
         | Commands::Qwen35Golden(_)
         | Commands::Step5Golden(_)
@@ -358,6 +366,7 @@ fn command_is_paired_rtx(command: &Commands) -> bool {
         Commands::ServeGlm(args) => args.engine.split_device.is_some(),
         Commands::ServeGlmf(args) => args.engine.split_device.is_some(),
         Commands::ServeGlm54(args) => args.engine.split_device.is_some(),
+        Commands::ServeLing33(args) => args.engine.split_device.is_some(),
         Commands::ServeMimo(args) => args.engine.split_device.is_some(),
         Commands::ServeQwen4(args) => args.engine.split_device.is_some(),
         Commands::ServeQwen35(args) => args.split_device.is_some(),
@@ -390,6 +399,7 @@ fn command_is_paired_rtx(command: &Commands) -> bool {
         | Commands::MimoGolden(_)
         | Commands::GlmfGolden(_)
         | Commands::Glm54Golden(_)
+        | Commands::Ling33Golden(_)
         | Commands::Qwen4Golden(_)
         | Commands::Qwen35Golden(_)
         | Commands::Step5Golden(_)
@@ -816,6 +826,8 @@ mod media_defaults_tests {
             ("serve-glmf", "glm5_flash", vec![]),
             ("serve-glm54", "glm54", vec![]),
             ("glm54-golden", "glm54", vec![]),
+            ("serve-ling33", "ling33", vec![]),
+            ("ling33-golden", "ling33", vec![]),
             ("serve-mimo", "mimo_v2", vec![]),
             ("serve-qwen4", "qwen4", vec![]),
             ("serve-qwen35", "qwen3_5", vec![]),
@@ -983,6 +995,7 @@ mod media_defaults_tests {
             "serve-glm",
             "serve-glmf",
             "serve-glm54",
+            "serve-ling33",
             "serve-mimo",
             "serve-qwen4",
             "serve-qwen35",
@@ -1402,6 +1415,7 @@ mod media_defaults_tests {
             ("cuteafd-family-ling3/src/families/ling3/scheduler.rs", "common::schedule("),
             ("cuteafd-family-nemochonk/src/families/nemochonk/scheduler.rs", "common::schedule("),
             ("cuteafd-family-glm54/src/families/glm54/serve.rs", "schedule(&backend,"),
+            ("cuteafd-family-ling33/src/families/ling33/serve.rs", "schedule(backend,"),
             ("cuteafd-family-qwen4/src/families/qwen4/serve.rs", "scheduler::schedule("),
             ("cuteafd-family-qwen3-5/src/families/qwen3_5/serve.rs", "scheduler::schedule("),
             ("cuteafd-family-kimi-k3/src/families/kimi_k3/serve.rs", "scheduler::schedule("),
@@ -1529,7 +1543,7 @@ mod media_defaults_tests {
     }
 
     #[test]
-    fn sidecar_asr_allows_tp2_across_all_21_multi_rtx_commands_and_refuses_unsupported_topologies() -> anyhow::Result<()> {
+    fn sidecar_asr_allows_tp2_across_all_22_multi_rtx_commands_and_refuses_unsupported_topologies() -> anyhow::Result<()> {
         use clap::{FromArgMatches, Parser};
         let multi_rtx_cases: Vec<(&str, Vec<&str>)> = vec![
             ("serve-native", vec!["--rtx-gpus", "2"]),
@@ -1537,6 +1551,7 @@ mod media_defaults_tests {
             ("serve-glm", vec!["--split-device", "1"]),
             ("serve-glmf", vec!["--split-device", "1"]),
             ("serve-glm54", vec!["--split-device", "1"]),
+            ("serve-ling33", vec!["--split-device", "1"]),
             ("serve-mimo", vec!["--split-device", "1"]),
             ("serve-qwen4", vec!["--split-device", "1"]),
             ("serve-qwen35", vec!["--split-device", "1"]),
@@ -2709,7 +2724,7 @@ fn validate_sidecar_paired_turn_contract(
 ///
 /// Matches `Commands` exhaustively (no wildcard `_` arm) so every future serve
 /// command must explicitly declare whether its multi-RTX scheduler coordinates
-/// via `PROCESS_PAIRED_TURN` (`GpuTurn`). All 21 multi-RTX serving families wire
+/// via `PROCESS_PAIRED_TURN` (`GpuTurn`). All 22 multi-RTX serving families wire
 /// `process_paired_turn()` / `primary_process_gpu_turn(paired)` via `SchedulerMedia`
 /// and support 1-card or 2-card TP2 ASR; >2 coordinator RTX GPUs fail closed.
 fn validate_sidecar_asr_tp2_support(command: &Commands) -> Result<()> {
@@ -2732,6 +2747,7 @@ fn validate_sidecar_asr_tp2_support(command: &Commands) -> Result<()> {
         | Commands::ServeGlm(_)
         | Commands::ServeGlmf(_)
         | Commands::ServeGlm54(_)
+        | Commands::ServeLing33(_)
         | Commands::ServeMimo(_)
         | Commands::ServeQwen4(_)
         | Commands::ServeQwen35(_)
@@ -2764,6 +2780,7 @@ fn validate_sidecar_asr_tp2_support(command: &Commands) -> Result<()> {
         | Commands::MimoGolden(_)
         | Commands::GlmfGolden(_)
         | Commands::Glm54Golden(_)
+        | Commands::Ling33Golden(_)
         | Commands::Qwen4Golden(_)
         | Commands::Qwen35Golden(_)
         | Commands::Step5Golden(_)
@@ -2826,6 +2843,7 @@ fn main() -> Result<()> {
     // Opt-in only (CUTEAFD_DIAG_STACK_ON_TIMEOUT=1): its handler is installed before any worker thread.
     shared::stack_dump::install();
     families::glm54::startup::register_push_planner();
+    families::ling33::startup::register_push_planner();
     shared::vision::worker::register_v41_vision_worker(families::deepseek_v41::v41_vision_encoder::start_worker);
     shared::qwen3_asr::register_spark_tts_worker(cuteafd_sidecar_tts::spark::start_spark_tts_worker);
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -2955,9 +2973,9 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         args.memory = memory;
     } else if let Some(cap) = policy.gpu_cap {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
-            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeGlm(_)
+            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
-            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Glm54Golden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::Ling3Golden(_) | Commands::NemoChonkGolden(_) | Commands::MuseGolden(_)),
+            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Glm54Golden(_) | Commands::Ling33Golden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::Ling3Golden(_) | Commands::NemoChonkGolden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
         cuteafd_ffi::set_coordinator_gpu_budget(cap)?;
         tracing::info!(bytes = cap, "installed per-GPU memory cap; SM count and L2 unchanged");
@@ -2983,7 +3001,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             shared::memory_report::monitor("expertd", std::time::Duration::from_secs(10));
             shared::thermal::monitor("expertd");
         }
-        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_)
+        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_)
         | Commands::ServeGlm(_) | Commands::ServeDsv4(_) => {
             shared::host_heap::start();
             tracing::info!(target: "cuteafd::fabric", source = "sparknest", status = cuteafd_transport::traffic::storage_status(), "local storage traffic source");
@@ -3191,6 +3209,8 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         Commands::ServeGlmf(args) => families::glm5_flash::serve::run_serve(args).await,
         Commands::ServeGlm54(args) => families::glm54::serve::run(args).await,
         Commands::Glm54Golden(args) => families::glm54::golden::run_golden(args).await,
+        Commands::ServeLing33(args) => families::ling33::serve::run(args).await,
+        Commands::Ling33Golden(args) => families::ling33::golden::run_golden(args).await,
         Commands::ServeGlm(args) => families::glm5::serve::run_serve(args).await,
         Commands::ServeDsv4(args) => families::deepseek_v4::serve::run_serve(args).await,
         Commands::Fabric(args) => {

@@ -28,6 +28,16 @@ enum Fault {
     /// The retained last row is not the prefill's.
     LastRow,
     Frontier,
+    /// A slot keeps something of the sequence before.
+    Stale,
+    /// A prompt's last row depends on its place in a packed unit.
+    Pack,
+    /// Kept rows are not what the same rows are as final ones.
+    Commit,
+    /// A rejected row stays in the state of its sequence.
+    Reject,
+    /// A rejected row reaches the sequence after it in the step.
+    Neighbour,
 }
 
 /// Cache state: a fold of every committed token, and the records themselves.
@@ -46,11 +56,13 @@ struct Host {
     retained: BTreeMap<Vec<u32>, (Model, Vec<f32>)>,
     /// Rows one step may carry: the launch's DECODE_ROWS.
     limit: usize,
+    /// Slots that a sequence has run in.
+    used: std::collections::BTreeSet<usize>,
 }
 
 impl Host {
     fn new(fault: Fault) -> Self { Self { fault, open: 0, tier: None, touched: BTreeMap::new(), replayed: 0, retained: BTreeMap::new(),
-        limit: 64 } }
+        limit: 64, used: Default::default() } }
 
     fn fold(model: &mut Model, token: u32) -> Vec<f32> {
         model.fold = model.fold.wrapping_mul(0x100_0000_01b3) ^ u64::from(token);
@@ -70,9 +82,10 @@ impl Host {
 
 impl Runner for Host {
     type Sequence = Sequence;
-    fn open(&mut self, _: usize, capacity: usize) -> Result<Sequence> {
+    fn open(&mut self, slot: usize, capacity: usize) -> Result<Sequence> {
         self.open += 1;
-        Ok(Sequence { model: Model { fold: 7, records: vec![] }, capacity, restored: false })
+        let stale = !self.used.insert(slot) && self.fault == Fault::Stale;
+        Ok(Sequence { model: Model { fold: 7 + u64::from(stale), records: vec![] }, capacity, restored: false })
     }
     fn prefill(&mut self, s: &mut Sequence, tokens: &[u32], waves: usize, rows: usize) -> Result<Rows> {
         if self.fault == Fault::Waves && waves > 1 { s.model.fold ^= 1; }
@@ -136,6 +149,38 @@ impl Runner for Host {
     fn close(&mut self, _: Sequence) -> Result<()> {
         self.open -= 1;
         Ok(())
+    }
+}
+
+impl Packed for Host {
+    fn prefill_packed(&mut self, s: &mut [(&mut Sequence, &[u32])]) -> Result<Rows> {
+        let mut rows = Rows::new();
+        for (position, (s, tokens)) in s.iter_mut().enumerate() {
+            let mut last = self.commit(s, tokens)?.pop().context("a packed prompt without rows")?;
+            if self.fault == Fault::Pack && position == 1 { last[2] += 0.125; }
+            rows.push(last);
+        }
+        Ok(rows)
+    }
+}
+
+impl Proposer for Host {
+    fn propose(&mut self, s: &mut [(&mut Sequence, &[u32], usize)]) -> Result<Rows> {
+        ensure!(s.iter().map(|(_, tokens, _)| tokens.len()).sum::<usize>() <= self.limit, "over DECODE_ROWS");
+        let (mut rows, mut rejected) = (Rows::new(), false);
+        for (s, tokens, keep) in s.iter_mut() {
+            ensure!(*keep <= tokens.len(), "more rows kept than proposed");
+            let before = s.model.clone();
+            rows.extend(self.commit(s, tokens)?);
+            // Only the kept rows stay.
+            s.model = before;
+            self.commit(s, &tokens[..*keep])?;
+            if self.fault == Fault::Commit && *keep > 0 { s.model.fold ^= 1; }
+            if self.fault == Fault::Reject && *keep < tokens.len() { s.model.fold ^= 1; }
+            if self.fault == Fault::Neighbour && rejected { s.model.fold ^= 1; }
+            rejected = *keep < tokens.len();
+        }
+        Ok(rows)
     }
 }
 
@@ -316,5 +361,138 @@ fn a_launch_without_graphs_runs_the_other_checks() -> Result<()> {
     assert_eq!(plain(Fault::Eager)?.failed(), ["1000 rows: eager decode equals served decode",
         "1000 rows: eager decode at 64 rows per step equals served decode", "96 rows: eager decode equals served decode",
         "96 rows: eager decode at 64 rows per step equals served decode"]);
+    Ok(())
+}
+
+/// The last call of a prompt is cut by itself: here into halves, though every other unit is full.
+#[test]
+fn the_reference_runs_the_units_of_every_served_call() -> Result<()> {
+    let (unit, waves, least) = (2752, 3, 256);
+    assert_eq!(served_units(11008, unit, waves, least)?, [vec![0..2752, 2752..5504, 5504..8256], vec![8256..9664, 9664..11008]]);
+    for rows in [0, 1, 56, 2752, 8256, 8257, 9000, 20000] {
+        let units = served_units(rows, unit, waves, least)?;
+        for call in &units {
+            // What a backend makes of the same call.
+            let (first, end) = (call[0].start, call[call.len() - 1].end);
+            let cut = prefill_units(end - first, unit, waves, least)?;
+            assert_eq!(call.iter().map(|unit| unit.start - first..unit.end - first).collect::<Vec<_>>(), cut);
+        }
+        assert!(units.iter().flatten().scan(0, |at, unit| { let next = unit.start == *at; *at = unit.end; Some(next) }).all(|next| next));
+        assert_eq!(units.last().map_or(0, |call| call[call.len() - 1].end), rows);
+    }
+    Ok(())
+}
+
+/// A case that waits for a ticket is in the report under its name and with its ticket, and neither passes nor fails the run.
+#[test]
+fn a_case_that_waits_for_a_ticket_is_listed_and_fails_nothing() -> Result<()> {
+    let mut report = Report::new("test");
+    report.push("a case that ran", true, Vec::new());
+    report.waiting("restore at row 100", 1399);
+    assert!(report.failed().is_empty());
+    report.verdict()?;
+    let waiting = &report.checks[1];
+    assert_eq!((waiting.name.as_str(), waiting.pass, waiting.gated, waiting.waits_for), ("restore at row 100", false, false, Some(1399)));
+    assert!(waiting.detail.contains("#1399"), "{}", waiting.detail);
+    // The file says which is which, and a report from before this field still reads.
+    let written = serde_json::to_value(&report)?;
+    assert_eq!((written["checks"][0].get("waits_for"), &written["checks"][1]["waits_for"]), (None, &serde_json::json!(1399)));
+    assert_eq!(serde_json::from_value::<Report>(written)?.checks, report.checks);
+    Ok(())
+}
+
+/// What a run leaves behind: its report, also after an error, and a verdict that names every failed check.
+#[test]
+fn a_run_writes_its_report_and_names_what_failed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let args = RunArgs { tokens: None, prompt_rows: None, report: Some(dir.path().join("report.json")), baseline: None };
+    let mut report = Report::new("test");
+    report.push("first", true, vec!["row 3 differs".into()]);
+    report.push("reported", false, vec!["last bits".into()]);
+    report.outputs.insert("prefill: logits".into(), "00".into());
+    let stopped = args.finish(&report, Err(anyhow::anyhow!("the engine stopped"))).unwrap_err();
+    assert_eq!(stopped.to_string(), "the engine stopped");
+    let again = RunArgs { baseline: args.report.clone(), ..args.clone() };
+    assert_eq!(again.baseline()?.map(|read| (read.checks, read.outputs)), Some((report.checks.clone(), report.outputs.clone())));
+    assert_eq!(args.finish(&report, Ok(())).unwrap_err().to_string(), "test: 1 of 2 checks failed: first");
+    Ok(())
+}
+
+#[test]
+fn the_tokens_of_a_run_lie_in_the_vocabulary() -> Result<()> {
+    let ordinary = run_tokens(None, 1 << 20, 200_000)?;
+    assert!(ordinary.len() == 1 << 16 && ordinary.windows(2).all(|pair| pair[0] != pair[1]));
+    assert_eq!(run_tokens(Some(vec![5, 9]), 4096, 10)?, [5, 9]);
+    assert!(run_tokens(Some(vec![5, 10]), 4096, 10).unwrap_err().to_string().contains("past the vocabulary"));
+    assert!(run_tokens(None, 4096, 100_000).is_err());
+    Ok(())
+}
+
+/// The cases beyond the shapes: a reused slot, packed prompts, and rows that were proposed.
+fn more(fault: Fault) -> Result<(Report, usize)> {
+    let (mut host, mut report) = (Host::new(fault), Report::new("test"));
+    let cases = Cases { graphs: false, ..cases() };
+    reuse(&mut host, &cases, 5, &mut report)?;
+    packed(&mut host, &cases, 300, &mut report)?;
+    proposals(&mut host, &cases, &mut report)?;
+    Ok((report, host.open))
+}
+
+#[test]
+fn an_exact_engine_passes_the_cases_of_slots_packs_and_proposals() -> Result<()> {
+    let (report, open) = more(Fault::None)?;
+    assert_eq!(open, 0);
+    assert!(report.checks.iter().all(|check| check.pass && check.gated), "{:?}", report.failed());
+    // One reused slot, four packed prompts, two ways to keep the rows of one sequence, and four sequences in a batch.
+    assert_eq!(report.checks.len(), 1 + 4 + 2 + 4);
+    Ok(())
+}
+
+#[test]
+fn each_fault_of_slots_packs_and_proposals_fails_its_own_checks() -> Result<()> {
+    let partial = "rows after a partial keep equal never having proposed the rejected ones";
+    let batch = |i: usize| format!("sequence {i} in a batch of 4: {partial}");
+    let expected: [(Fault, Vec<String>); 5] = [
+        (Fault::Stale, vec!["a sequence in a reused slot equals it in a fresh one".into()]),
+        (Fault::Pack, vec!["prompt 1 packed with 3 others equals it alone".into()]),
+        (Fault::Commit, [vec!["proposed rows that are all kept equal the same rows as final ones".into(), partial.into()], (0..4).map(batch).collect()].concat()),
+        (Fault::Reject, [vec![partial.into()], (0..4).map(batch).collect()].concat()),
+        (Fault::Neighbour, (1..4).map(batch).collect()),
+    ];
+    for (fault, names) in expected {
+        let (report, _) = more(fault)?;
+        let failed = report.failed();
+        // A slot that keeps something fails every later case that opens it again; its own check comes first.
+        if fault == Fault::Stale { assert_eq!(failed.first().copied(), names.first().map(String::as_str)); } else { assert_eq!(failed, names, "{fault:?}"); }
+    }
+    Ok(())
+}
+
+/// A partial keep rejects rows in every step shape: none kept, some, and all.
+#[test]
+fn a_partial_keep_keeps_none_some_and_all() -> Result<()> {
+    struct Counting(Host, std::collections::BTreeSet<(usize, usize)>);
+    impl Runner for Counting {
+        type Sequence = Sequence;
+        fn open(&mut self, slot: usize, capacity: usize) -> Result<Sequence> { self.0.open(slot, capacity) }
+        fn prefill(&mut self, s: &mut Sequence, tokens: &[u32], waves: usize, rows: usize) -> Result<Rows> { self.0.prefill(s, tokens, waves, rows) }
+        fn step(&mut self, s: &mut [(&mut Sequence, &[u32])], route: Route) -> Result<Rows> { self.0.step(s, route) }
+        fn replayed(&self) -> u64 { self.0.replayed() }
+        fn state(&mut self, s: &Sequence) -> Result<Vec<Part>> { self.0.state(s) }
+        fn retain_on(&mut self, tier: Tier) -> Result<()> { self.0.retain_on(tier) }
+        fn retain(&mut self, s: &Sequence, tokens: &[u32], last: &[f32]) -> Result<()> { self.0.retain(s, tokens, last) }
+        fn restore(&mut self, slot: usize, tokens: &[u32], capacity: usize) -> Result<(Sequence, usize, Option<Vec<f32>>)> { self.0.restore(slot, tokens, capacity) }
+        fn close(&mut self, s: Sequence) -> Result<()> { self.0.close(s) }
+    }
+    impl Proposer for Counting {
+        fn propose(&mut self, s: &mut [(&mut Sequence, &[u32], usize)]) -> Result<Rows> {
+            for (_, tokens, keep) in s.iter() { self.1.insert((tokens.len(), *keep)); }
+            self.0.propose(s)
+        }
+    }
+    let (mut runner, mut report) = (Counting(Host::new(Fault::None), Default::default()), Report::new("test"));
+    proposals(&mut runner, &Cases { graphs: false, ..cases() }, &mut report)?;
+    assert!(report.failed().is_empty());
+    for shape in [(8, 0), (8, 3), (8, 8), (8, 7)] { assert!(runner.1.contains(&shape), "{shape:?} of {:?}", runner.1); }
     Ok(())
 }

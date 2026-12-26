@@ -1204,7 +1204,9 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 kv.mla = if layout.is_bms() && serving.hy4 { layout.hy4()? } else { layout.k2_int_with(family, serving.hy4)? };
             }
             // Ling's nine MLA layers store FP8 records by default, BF16 or the K1 integer records.
-            "ling3" | "ling33" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
+            "ling3" => kv.mla = set.mla(cuteafd_core::MlaKvLayout::Fp8)?,
+            // The same records, and the server's own refusal of BMS pages.
+            "ling33" => kv.mla = crate::families::ling33::options::mla_kv_cache(set.mla_with_bms(cuteafd_core::MlaKvLayout::Fp8)?).map_err(anyhow::Error::msg)?,
             "hy4_flash" => {
                 let default_formats = if serving.hy4_flash {
                     kv.hy4_flash
@@ -4136,6 +4138,13 @@ mod tests {
         assert_eq!(offered, ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8", "i4m", "i4m:i8"]);
         for value in offered { assert_eq!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
         for value in ["i4mr", "i8:i4m"] { assert!(resolved_kv("glm54", &[("MLA_KV_CACHE", value)]).is_err(), "{value}"); }
+        // Ling-3.3 sizes what its server takes, and refuses BMS pages in the server's words.
+        for value in ["fp8", "bf16", "i8", "i8:i8", "i4", "i4:i8"] { assert_eq!(resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap().mla.label(), value); }
+        for value in ["i4m", "i4m:i8"] {
+            let refused = format!("{:#}", resolved_kv("ling33", &[("MLA_KV_CACHE", value)]).unwrap_err());
+            assert!(refused.ends_with(&crate::families::ling33::options::mla_kv_cache(Mla::parse_with_bms(value).unwrap()).unwrap_err()), "{refused}");
+            assert!(refused.contains(&format!("MLA_KV_CACHE={value} is refused")) && refused.contains("#1399"), "{refused}");
+        }
         resolved_kv("minimax_m3", &[("GQA_KV_CACHE", "fp8")]).unwrap();
         // MiniMax resolves unrotated BMS pages (#416) and Wave 2 opt-in rotated i4mr (#493);
         // MiMo resolves unrotated BMS pages and Wave 2 V-only rotated i8:i4mr (#493).

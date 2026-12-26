@@ -6,12 +6,10 @@
 //! continuation from a snapshot. A prompt cut into other prefill units may differ in the last bits; that is reported and
 //! not a failure. The cache is compared by cycle: the records and index keys of the first one, and the window
 //! of the second. How good the model's answers are is not its business; the server's scoring says that.
-use super::{backend::{Backend, DraftState, Sizes}, options::EngineArgs, prefill::{Limits, MIN_ROWS}, prefix::{Placement, Prefix}, startup::{with_runtime, Runtime}};
+use super::{backend::{Backend, DraftState, Sizes}, options::EngineArgs, prefill::MIN_ROWS, prefix::{Placement, Prefix}, startup::{with_runtime, Runtime}};
 use crate::shared::{
     bms_seal::append_pieces,
-    golden_identity::{hex, restores, shapes, Cases, Part, Report, Route, Rows, Runner, Tier},
-    golden_scores::read_u32_bin,
-    prefill_pipeline::prefill_units,
+    golden_identity::{hex, restores, run_tokens, served_units, shapes, Cases, Part, Report, Route, Rows, RunArgs, Runner, Tier},
     prefix::{budget::HostBudget, HostCopyEngine, PrefixArgs},
     qwen::scheduler::{seal_appends, Backend as _, Verified},
     token_io::DeviceLogits,
@@ -22,7 +20,6 @@ use cuteafd_core::MlaKvLayout;
 use cuteafd_engine::prefix::{After, PrefixCache, PrefixFamily, SnapshotKind};
 use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
 use sha2::{Digest, Sha256};
-use std::{ops::Range, path::PathBuf};
 
 /// Rows at the end of every prefill whose logits are compared. Not a whole page.
 const SCORED: usize = 40;
@@ -35,27 +32,17 @@ const BEFORE_WINDOW: usize = 96;
 pub struct GoldenArgs {
     #[command(flatten)]
     pub engine: EngineArgs,
-    /// Token ids as little-endian 32-bit integers. The default is a fixed sequence of ordinary tokens.
-    #[arg(long)]
-    pub tokens: Option<PathBuf>,
-    /// Rows of the long prompt. The default fills every prefill unit that can be in flight.
-    #[arg(long)]
-    pub prompt_rows: Option<usize>,
+    #[command(flatten)]
+    pub run: RunArgs,
     /// Continue from snapshots at these lengths: inside the window, at its end, and behind it.
     #[arg(long, value_delimiter = ',', default_values_t = [100, 128, 1000])]
     pub resume_at: Vec<usize>,
-    /// Writes the checks and the digests of the reference run as JSON.
-    #[arg(long)]
-    pub report: Option<PathBuf>,
-    /// The `--report` of an earlier run, whose digests must be the same.
-    #[arg(long)]
-    pub baseline: Option<PathBuf>,
 }
 
 /// The runs of the check: a long prompt, and a short one that decodes past the window's end.
 fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, host: bool) -> Result<[Cases; 2]> {
     let (waves, decode_rows, context) = (sizes.prefill.waves, sizes.decode_rows, sizes.context);
-    let prompt_rows = args.prompt_rows.unwrap_or(sizes.prefill.rows * waves + SCORED);
+    let prompt_rows = args.run.prompt_rows.unwrap_or(sizes.prefill.rows * waves + SCORED);
     let shortest = args.engine.prefix.prefix_cache_min_tokens.max(1);
     ensure!(args.resume_at.iter().all(|&at| at >= shortest), "--resume-at: the prefix cache keeps no snapshot of fewer than {shortest} rows (--prefix-cache-min-tokens)");
     ensure!(args.engine.max_sequences >= BATCH, "glm54-golden runs {BATCH} requests at once: --max-sequences {} is too few", args.engine.max_sequences);
@@ -76,16 +63,6 @@ fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, host: bool) -> Re
     };
     Ok([run("", prompt_rows, &args.resume_at)?, run("across the window's end: ", BEFORE_WINDOW, &[])?])
 }
-
-/// The units of a prefill of `rows` rows as the scheduler runs it: calls that fill every unit in flight, each cut by itself.
-fn served_units(rows: usize, limits: &Limits) -> Result<Vec<Vec<Range<usize>>>> {
-    let call = limits.rows * limits.waves;
-    (0..rows).step_by(call).map(|first| Ok(prefill_units(call.min(rows - first), limits.rows, limits.waves, MIN_ROWS)?.into_iter()
-        .map(|unit| first + unit.start..first + unit.end).collect())).collect()
-}
-
-/// Ordinary tokens, no two neighbours alike.
-fn some_tokens(rows: usize) -> Vec<u32> { (0..rows as u32).map(|n| 1000 + n * 7919 % 100_000).collect() }
 
 type Cache<'a> = PrefixCache<HostCopyEngine<'a>, ()>;
 
@@ -150,7 +127,7 @@ impl Runner for Mounted<'_, '_> {
         // The continuation of a snapshot with BMS records asks for more rows than those.
         let (before, scored) = tokens.split_at(tokens.len().saturating_sub(SCORED.max(rows)));
         ensure!(waves == 1 || waves == limits.waves, "{waves} units in flight are neither one nor the launch's");
-        for units in served_units(before.len(), &limits)? {
+        for units in served_units(before.len(), limits.rows, limits.waves, MIN_ROWS)? {
             if waves == limits.waves {
                 backend.prefill_device(s, &before[units[0].start..units[units.len() - 1].end], 0, self.cache()?.0.pool())?;
             } else {
@@ -238,34 +215,23 @@ pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blo
 
 fn run(mut args: GoldenArgs) -> Result<()> {
     args.engine.check()?;
-    let baseline = args.baseline.as_ref().map(|path| -> Result<Report> {
-        Ok(serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {}", path.display()))?)?)
-    }).transpose()?;
-    let tokens = args.tokens.as_deref().map(read_u32_bin).transpose()?;
+    let (baseline, tokens) = (args.run.baseline()?, args.run.tokens()?);
     let mut report = Report::new("glm54-golden");
     let finished = with_runtime(&args.engine, |Runtime { planned, backend, check_usage, .. }| {
         check_usage()?;
         let (sizes, prefix) = (planned.sizes()?, planned.prefix(&args.engine.prefix));
         let host = prefix.host_cache_bytes != HostBudget::Bytes(0);
-        let tokens = tokens.unwrap_or_else(|| some_tokens(sizes.context.min(1 << 16)));
-        ensure!(tokens.iter().all(|&token| (token as usize) < backend.geometry().vocab_size), "--tokens has ids past the vocabulary");
+        let tokens = run_tokens(tokens, sizes.context, backend.geometry().vocab_size)?;
         let runs = plan_runs(&args, &tokens, &sizes, host)?;
         check(&backend, prefix, &runs, planned.launch.catalog.cfg.kv_cache, baseline.as_ref(), &mut report)
     });
-    // A run that an error has stopped still leaves the checks it finished.
-    if let Some(path) = &args.report {
-        std::fs::write(path, serde_json::to_vec_pretty(&report)?).with_context(|| format!("writing {}", path.display()))?;
-    }
-    finished?;
-    let failed = report.failed();
-    ensure!(failed.is_empty(), "glm54-golden: {} of {} checks failed: {}", failed.len(), report.checks.len(), failed.join("; "));
-    println!("glm54-golden PASS: {} checks", report.checks.len());
-    Ok(())
+    args.run.finish(&report, finished)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{families::glm54::prefill::Limits, shared::golden_identity::some_tokens};
     use clap::Parser;
 
     #[derive(Parser)]
@@ -290,25 +256,6 @@ mod tests {
         assert!([long.decode, short.decode].iter().all(|&rows| rows >= SIZES.decode_rows));
         assert_eq!((long.resume_at.as_slice(), short.resume_at.len(), long.tiers.len()), (&[100, 128, 1000][..], 0, 2));
         assert!(!long.graphs && long.prompts.windows(2).all(|pair| pair[0] != pair[1]));
-        Ok(())
-    }
-
-    /// The last call of a prompt is cut by itself: here into halves, though every other unit is full.
-    #[test]
-    fn the_reference_runs_the_units_of_every_served_call() -> Result<()> {
-        let units = served_units(11048 - SCORED, &SIZES.prefill)?;
-        assert_eq!(units, [vec![0..2752, 2752..5504, 5504..8256], vec![8256..9664, 9664..11008]]);
-        for rows in [0, 1, 56, 2752, 8256, 8257, 9000, 20000] {
-            let units = served_units(rows, &SIZES.prefill)?;
-            for call in &units {
-                // What the backend makes of the same call.
-                let (first, end) = (call[0].start, call[call.len() - 1].end);
-                let cut = prefill_units(end - first, SIZES.prefill.rows, SIZES.prefill.waves, MIN_ROWS)?;
-                assert_eq!(call.iter().map(|unit| unit.start - first..unit.end - first).collect::<Vec<_>>(), cut);
-            }
-            assert!(units.iter().flatten().scan(0, |at, unit| { let next = unit.start == *at; *at = unit.end; Some(next) }).all(|next| next));
-            assert_eq!(units.last().map_or(0, |call| call[call.len() - 1].end), rows);
-        }
         Ok(())
     }
 

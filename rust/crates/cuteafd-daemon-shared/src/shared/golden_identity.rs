@@ -5,10 +5,11 @@
 //! flight, then one served decode row per step). A mismatch is recorded with its first
 //! differing row or state part and the checks go on; only an engine error stops the run.
 //! The checks drive a [`Runner`]: the mounted adapter, or a host model in the tests.
+use super::{golden_scores::read_u32_bin, prefill_pipeline::prefill_units};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range, path::{Path, PathBuf}};
 
 /// The narrow step every launch also decodes at.
 const NARROW_ROWS: usize = 8;
@@ -53,8 +54,80 @@ pub trait Runner {
     fn close(&mut self, s: Self::Sequence) -> Result<()>;
 }
 
+/// A launch that packs several prompts into one prefill unit.
+pub trait Packed: Runner {
+    /// Commits the tokens of every sequence in one unit: the logits of each one's last row, in their order.
+    fn prefill_packed(&mut self, s: &mut [(&mut Self::Sequence, &[u32])]) -> Result<Rows>;
+}
+
+/// A launch whose decode rows can be proposed first and rejected afterwards.
+pub trait Proposer: Runner {
+    /// One step over rows that may be rejected, of which the first `keep` of each sequence become final: the logits of
+    /// every proposed row, in the order of the sequences.
+    fn propose(&mut self, s: &mut [(&mut Self::Sequence, &[u32], usize)]) -> Result<Rows>;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Check { pub name: String, pub pass: bool, pub gated: bool, pub detail: String }
+pub struct Check {
+    pub name: String,
+    pub pass: bool,
+    pub gated: bool,
+    pub detail: String,
+    /// The ticket whose work the case needs before it can run. Such a case has proved nothing and fails nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<u32>,
+}
+
+/// What every family's check is told beside the options of its engine.
+#[derive(Debug, Clone, clap::Args)]
+pub struct RunArgs {
+    /// Token ids as little-endian 32-bit integers. The default is a fixed sequence of ordinary tokens.
+    #[arg(long)]
+    pub tokens: Option<PathBuf>,
+    /// Rows of the long prompt. The default fills every prefill unit that can be in flight.
+    #[arg(long)]
+    pub prompt_rows: Option<usize>,
+    /// Writes the checks and the digests of the reference run as JSON.
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+    /// The `--report` of an earlier run, whose digests must be the same.
+    #[arg(long)]
+    pub baseline: Option<PathBuf>,
+}
+
+impl RunArgs {
+    /// The report of `--baseline`. Read before anything is loaded, as are the tokens.
+    pub fn baseline(&self) -> Result<Option<Report>> { self.baseline.as_deref().map(Report::read).transpose() }
+
+    /// The tokens of `--tokens`.
+    pub fn tokens(&self) -> Result<Option<Vec<u32>>> { self.tokens.as_deref().map(read_u32_bin).transpose() }
+
+    /// Writes `--report`, also of a run that an error has stopped, which leaves the checks it finished. Then the error, or the
+    /// verdict of the checks.
+    pub fn finish(&self, report: &Report, finished: Result<()>) -> Result<()> {
+        if let Some(path) = &self.report { report.write(path)?; }
+        finished?;
+        report.verdict()
+    }
+}
+
+/// Ordinary tokens, no two neighbours alike.
+pub fn some_tokens(rows: usize) -> Vec<u32> { (0..rows as u32).map(|n| 1000 + n * 7919 % 100_000).collect() }
+
+/// The tokens a check runs: those that were read, or ordinary ones for a launch of `context` rows. All are in a vocabulary of
+/// `vocab`.
+pub fn run_tokens(read: Option<Vec<u32>>, context: usize, vocab: usize) -> Result<Vec<u32>> {
+    let tokens = read.unwrap_or_else(|| some_tokens(context.min(1 << 16)));
+    ensure!(tokens.iter().all(|&token| (token as usize) < vocab), "--tokens has ids past the vocabulary");
+    Ok(tokens)
+}
+
+/// The units of a prefill of `rows` rows as a scheduler runs it: calls that fill every unit in flight, each cut by itself.
+pub fn served_units(rows: usize, unit_rows: usize, waves: usize, min_rows: usize) -> Result<Vec<Vec<Range<usize>>>> {
+    let call = unit_rows * waves;
+    (0..rows).step_by(call.max(1)).map(|first| Ok(prefill_units(call.min(rows - first), unit_rows, waves, min_rows)?.into_iter()
+        .map(|unit| first + unit.start..first + unit.end).collect())).collect()
+}
 
 /// What one golden run proved, and the reference outputs another run can be compared with.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,11 +143,27 @@ pub struct Report {
 impl Report {
     pub fn new(command: &'static str) -> Self { Self { command, ..Default::default() } }
 
-    fn push(&mut self, name: impl Into<String>, gated: bool, differences: Vec<String>) {
-        let check = Check { name: name.into(), pass: differences.is_empty(), gated,
+    pub fn read(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {}", path.display()))?)?)
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        std::fs::write(path, serde_json::to_vec_pretty(self)?).with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// A case with its verdict: it passes without `differences`. Only a `gated` one can fail the run.
+    pub fn push(&mut self, name: impl Into<String>, gated: bool, differences: Vec<String>) {
+        let check = Check { name: name.into(), pass: differences.is_empty(), gated, waits_for: None,
             detail: if differences.is_empty() { "ok".into() } else { differences.join("; ") } };
         println!("{} {} {}{}: {}", self.command, if check.pass { "PASS" } else { "FAIL" }, check.name,
             if gated { "" } else { " (reported, not gated)" }, check.detail);
+        self.checks.push(check);
+    }
+
+    /// A case that cannot run before the work of `ticket` is there. It is listed, so that nobody reads its absence as a pass.
+    pub fn waiting(&mut self, name: impl Into<String>, ticket: u32) {
+        let check = Check { name: name.into(), pass: false, gated: false, detail: format!("not run: waits for #{ticket}"), waits_for: Some(ticket) };
+        println!("{} WAIT {}: {}", self.command, check.name, check.detail);
         self.checks.push(check);
     }
 
@@ -101,6 +190,16 @@ impl Report {
 
     pub fn failed(&self) -> Vec<&str> {
         self.checks.iter().filter(|check| check.gated && !check.pass).map(|check| check.name.as_str()).collect()
+    }
+
+    /// An error that names the failed checks, or the line that says how many ran and how many still wait.
+    pub fn verdict(&self) -> Result<()> {
+        let (failed, command) = (self.failed(), self.command);
+        ensure!(failed.is_empty(), "{command}: {} of {} checks failed: {}", failed.len(), self.checks.len(), failed.join("; "));
+        let waiting = self.checks.iter().filter(|check| check.waits_for.is_some()).count();
+        let run = self.checks.len() - waiting;
+        if waiting == 0 { println!("{command} PASS: {run} checks"); } else { println!("{command} PASS: {run} checks; {waiting} not run, waiting for their tickets"); }
+        Ok(())
     }
 }
 
@@ -328,6 +427,132 @@ fn batch<R: Runner>(runner: &mut R, cases: &Cases, first: Outcome, report: &mut 
         let run = Outcome { rows, state: runner.state(&s)? };
         runner.close(s)?;
         report.push(cases.name(format!("sequence {i} in a batch of {count} equals it alone")), true, differences(&run, &alone[i]));
+    }
+    Ok(())
+}
+
+/// The first prompt in `slot`, which nothing has used since the launch, and again after another sequence has run there.
+/// What that one left in the slot must not reach the next.
+pub fn reuse<R: Runner>(runner: &mut R, cases: &Cases, slot: usize, report: &mut Report) -> Result<()> {
+    cases.validate_shapes()?;
+    let (at, capacity) = (cases.prefill, cases.prefill + cases.decode);
+    ensure!(cases.prompts.len() > 1 && cases.prompts[1].len() >= capacity, "a reused slot needs a second prompt of {capacity} tokens");
+    let mut run = |prompt: &[u32]| -> Result<Outcome> {
+        let mut s = runner.open(slot, capacity)?;
+        let mut rows = runner.prefill(&mut s, &prompt[..at], cases.waves, 1)?;
+        rows.extend(decode(runner, &mut s, &prompt[at..capacity], 1, Route::Served)?);
+        let state = runner.state(&s)?;
+        runner.close(s)?;
+        Ok(Outcome { rows, state })
+    };
+    let fresh = run(&cases.prompts[0])?;
+    run(&cases.prompts[1])?;
+    let again = run(&cases.prompts[0])?;
+    report.push(cases.name("a sequence in a reused slot equals it in a fresh one"), true, differences(&again, &fresh));
+    Ok(())
+}
+
+/// The first `rows` rows of every prompt (17 fewer for each next one) alone, then all of them packed into one unit.
+pub fn packed<R: Packed>(runner: &mut R, cases: &Cases, rows: usize, report: &mut Report) -> Result<()> {
+    let count = cases.prompts.len();
+    ensure!(count > 1 && rows > 17 * (count - 1), "{count} prompts of up to {rows} rows are no pack");
+    let head = |i: usize| cases.prompts[i].get(..rows - 17 * i).with_context(|| format!("prompt {i} has fewer than {rows} tokens"));
+    let mut alone = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut s = runner.open(0, head(i)?.len())?;
+        let rows = runner.prefill(&mut s, head(i)?, 1, 1)?;
+        alone.push(Outcome { rows, state: runner.state(&s)? });
+        runner.close(s)?;
+    }
+    // Reversed slots: prompt 0, alone in slot 0 above, is packed in the last one.
+    let mut sequences = (0..count).map(|i| runner.open(count - 1 - i, head(i)?.len())).collect::<Result<Vec<_>>>()?;
+    let mut inputs = Vec::with_capacity(count);
+    for (i, s) in sequences.iter_mut().enumerate() { inputs.push((s, head(i)?)); }
+    let logits = runner.prefill_packed(&mut inputs)?;
+    ensure!(logits.len() == count, "a pack of {count} prompts returned {} logits rows", logits.len());
+    for (i, (s, row)) in sequences.into_iter().zip(logits).enumerate() {
+        let run = Outcome { rows: vec![row], state: runner.state(&s)? };
+        runner.close(s)?;
+        report.push(cases.name(format!("prompt {i} packed with {} others equals it alone", count - 1)), true, differences(&run, &alone[i]));
+    }
+    Ok(())
+}
+
+/// Decodes the prompts `set` together in steps of proposed rows, `width` for each. Every row is kept, or with `partial`
+/// a number that changes from step to step, none and all among them; the rejected rows carried other tokens than the ones
+/// that follow, which the next step computes.
+fn proposed<R: Proposer>(runner: &mut R, cases: &Cases, set: &[usize], width: usize, partial: bool) -> Result<Vec<Outcome>> {
+    let split = |i: usize| { let at = cases.prefilled(i); (&cases.prompts[i][..at], &cases.prompts[i][at..at + cases.decode]) };
+    let mut sequences = Vec::with_capacity(set.len());
+    for (n, &i) in set.iter().enumerate() {
+        let (head, tail) = split(i);
+        let mut s = runner.open(set.len() - 1 - n, head.len() + tail.len())?;
+        runner.prefill(&mut s, head, cases.waves, 1)?;
+        sequences.push(s);
+    }
+    let (mut done, mut rows) = (vec![0; set.len()], vec![Rows::new(); set.len()]);
+    for step in 0.. {
+        // By sequence that still has rows: its place in `set`, the proposed tokens and how many of them are kept.
+        let mut turns = Vec::new();
+        for (n, &i) in set.iter().enumerate() {
+            let (head, tail) = split(i);
+            let take = width.min(cases.decode - done[n]);
+            if take == 0 { continue; }
+            let keep = if partial { (step + n) % (take + 1) } else { take };
+            let mut tokens = tail[done[n]..done[n] + take].to_vec();
+            for (j, token) in tokens.iter_mut().enumerate().skip(keep) { *token = head[(done[n] + j) % head.len()]; }
+            turns.push((n, tokens, keep));
+        }
+        if turns.is_empty() { break; }
+        let mut inputs = Vec::with_capacity(turns.len());
+        let mut open = sequences.iter_mut().enumerate().collect::<Vec<_>>();
+        for (n, tokens, keep) in &turns {
+            let at = open.iter().position(|(m, _)| m == n).expect("a sequence of the set");
+            inputs.push((open.swap_remove(at).1, tokens.as_slice(), *keep));
+        }
+        let mut logits = runner.propose(&mut inputs)?.into_iter();
+        for (n, tokens, keep) in &turns {
+            let own = logits.by_ref().take(tokens.len()).collect::<Vec<_>>();
+            ensure!(own.len() == tokens.len(), "a step of proposed rows returned too few logits rows");
+            rows[*n].extend(own.into_iter().take(*keep));
+            done[*n] += keep;
+        }
+    }
+    sequences.into_iter().zip(rows).map(|(s, rows)| {
+        let state = runner.state(&s)?;
+        runner.close(s)?;
+        Ok(Outcome { rows, state })
+    }).collect()
+}
+
+/// Rows that a drafter would propose: kept, they are the rows that were final at once, and rejected, they leave nothing
+/// behind, in their own sequence and in its neighbours of the step.
+pub fn proposals<R: Proposer>(runner: &mut R, cases: &Cases, report: &mut Report) -> Result<()> {
+    cases.validate_shapes()?;
+    let count = cases.prompts.len();
+    let mut alone = Vec::with_capacity(count);
+    for i in 0..count {
+        let at = cases.prefilled(i);
+        let (mut s, _) = prefill(runner, &cases.prompts[i][..at], 0, cases.waves, 1, at + cases.decode)?;
+        let rows = decode(runner, &mut s, &cases.prompts[i][at..at + cases.decode], 1, Route::Served)?;
+        alone.push(Outcome { rows, state: runner.state(&s)? });
+        runner.close(s)?;
+    }
+    let width = NARROW_ROWS.min(cases.decode_rows);
+    let kept = proposed(runner, cases, &[0], width, false)?;
+    report.push(cases.name("proposed rows that are all kept equal the same rows as final ones"), true, differences(&kept[0], &alone[0]));
+    // A step of one row has none to reject beside its first.
+    if width > 1 {
+        let partly = proposed(runner, cases, &[0], width, true)?;
+        report.push(cases.name("rows after a partial keep equal never having proposed the rejected ones"), true, differences(&partly[0], &alone[0]));
+    }
+    let width = NARROW_ROWS.min(cases.decode_rows / count);
+    if count > 1 && width > 1 {
+        let all = (0..count).collect::<Vec<_>>();
+        for (i, run) in proposed(runner, cases, &all, width, true)?.iter().enumerate() {
+            report.push(cases.name(format!("sequence {i} in a batch of {count}: rows after a partial keep equal never having proposed the rejected ones")),
+                true, differences(run, &alone[i]));
+        }
     }
     Ok(())
 }
