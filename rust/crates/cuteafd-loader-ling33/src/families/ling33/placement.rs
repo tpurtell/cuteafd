@@ -237,6 +237,20 @@ impl Ling33Vision {
                 }
             }
             if placement.kind != EncoderKind::Off {
+                let rgb = cuteafd_loader_io::media::LING33_VIDEO_RGB_BYTES as u64;
+                owners.push(Component::allocation(
+                    Allocation::buffer(
+                        format!("{}.video-rgb.{option}", self.weights.id()),
+                        Location::HOST,
+                        rgb,
+                        Lifetime::TARGET,
+                        Category::Staging,
+                        "media/ling33-video-rgb",
+                    ),
+                    ByteCurve::fixed(rgb, maximum),
+                    false,
+                    maximum,
+                ));
                 if self.media_cache > 0 {
                     owners.push(Component::allocation(
                         Allocation::buffer(

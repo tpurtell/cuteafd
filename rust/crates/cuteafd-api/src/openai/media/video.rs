@@ -75,7 +75,7 @@ fn probe(
     deadline: Instant,
     decoded_bytes: usize,
     matroska: bool,
-) -> Result<(u32, u32, usize, Option<f64>)> {
+) -> Result<(u32, u32, usize, Option<f64>, i64)> {
     let mut count = matroska;
     let metadata = loop {
         file.rewind()?;
@@ -88,7 +88,7 @@ fn probe(
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height,nb_frames,nb_read_frames,avg_frame_rate",
+                "stream=width,height,nb_frames,nb_read_frames,avg_frame_rate:stream_side_data=rotation",
                 "-of",
                 "json",
                 "/proc/self/fd/0",
@@ -123,7 +123,10 @@ fn probe(
         .and_then(|v| v.split_once('/'))
         .and_then(|(n, d)| Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?))
         .filter(|fps| fps.is_finite() && *fps > 0.);
-    Ok((dimension("width")?, dimension("height")?, frames, fps))
+    let rotation = stream["side_data_list"].as_array()
+        .and_then(|entries| entries.iter().find_map(|entry| entry["rotation"].as_i64()))
+        .unwrap_or_default();
+    Ok((dimension("width")?, dimension("height")?, frames, fps, rotation))
 }
 
 pub struct VideoReader {
@@ -135,6 +138,8 @@ pub struct VideoReader {
     dimensions: [u32; 2],
     frames: usize,
     fps: Option<f64>,
+    rotation: i64,
+    autorotate: bool,
 }
 
 impl VideoReader {
@@ -147,7 +152,7 @@ impl VideoReader {
         let mut file = tempfile::tempfile()?;
         file.write_all(&bytes)?;
         drop(bytes);
-        let (width, height, total, fps) =
+        let (width, height, total, fps, rotation) =
             probe(&mut file, deadline, limits.decoded_bytes, matroska)?;
         let frame_bytes = (width as usize)
             .checked_mul(height as usize)
@@ -164,7 +169,20 @@ impl VideoReader {
             dimensions: [width, height],
             frames: total,
             fps,
+            rotation,
+            autorotate: false,
         })
+    }
+
+    /// Apply the container display matrix before choosing a resize canvas.
+    /// Quarter turns preserve the probed frame byte count.
+    pub fn orient_for_display(&mut self) -> Result<()> {
+        ensure!(self.rotation % 90 == 0, "unsupported video rotation");
+        if !self.autorotate && self.rotation % 180 != 0 {
+            self.dimensions.swap(0, 1);
+        }
+        self.autorotate = true;
+        Ok(())
     }
 
     pub fn dimensions(&self) -> [u32; 2] {
@@ -194,6 +212,7 @@ impl VideoReader {
             frame_bytes,
             dimensions: [width, height],
             frames: total,
+            autorotate,
             ..
         } = self;
         ensure!(
@@ -214,10 +233,12 @@ impl VideoReader {
         select.push(format!("gte(n,{last})"));
         let select = select.join("+");
         file.rewind()?;
-        let mut child = decoder("ffmpeg", &file, deadline, decoded_bytes, matroska)?
-            .args([
+        let mut cmd = decoder("ffmpeg", &file, deadline, decoded_bytes, matroska)?;
+        if !autorotate {
+            cmd.arg("-noautorotate");
+        }
+        let mut child = cmd.args([
                 "-nostdin",
-                "-noautorotate",
                 "-i",
                 "/proc/self/fd/0",
                 "-map",

@@ -414,7 +414,8 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let still = preparer.map(|p| super::media::StillProcessor::bind_shared(view.snapshot(), p)).transpose()?;
     let encoder = super::media::ClipEncoder::new(encoder, still.as_ref());
     let mut media = MediaAdmission::new(EmbeddingCache::new(cache_bytes), encoder, args.max_sequences);
-    media.set_encode_limits(cuteafd_loader_io::V41_MAX_IMAGES.max(super::media::VideoPolicy::Flash33.max_frames() / 2), usize::MAX);
+    media.set_encode_limits(cuteafd_loader_io::V41_MAX_IMAGES, usize::MAX);
+    media.set_temporal_limit(super::media::VideoPolicy::Flash33.max_frames() / 2);
     let (engine, experts) = match transfer {
         Some(group::Transfer::Single(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
         Some(group::Transfer::Pair(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,

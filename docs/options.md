@@ -1101,6 +1101,10 @@ for decode graphs, which the server refuses until it has them.
 With a loaded tower, `/v1/chat/completions` accepts one `video_url` part per request, without still images.
 Provide a self-contained MP4 or WebM clip under the image fetch policy. The server needs FFmpeg and FFprobe.
 Ling samples at 2 fps up to 512 frames. Each temporal pair uses one vision grid and its mean timestamp.
+The release image includes FFmpeg and FFprobe. A WIP image missing either program returns HTTP 503.
+The decoder applies quarter-turn display rotation and uses the source rate for timestamps even below 1 fps.
+Each grid must fit 4,096 vision tokens after resizing. Short 4K clips with fewer than 16 sampled frames
+can exceed this limit. Downscale the source in that case. Requests share 384 MiB for retained RGB pairs.
 The prompt must fit the context and the uncached grids must fit the embedding budget.
 
 The experts come in two packages, layers 4 to 63 and layers 64 to 71 with their clamp; a Spark gets the programs of the
@@ -2329,7 +2333,7 @@ the trained block; causal path sampling extends it to width 8. Admission and
 startup graph inventories use the full verification width. Noncausal DFlash2
 block-8 drafters are unchanged.
 
-MiniMax and Kimi default to their bundled vision towers (`VISION=auto`), placed
+MiniMax and Kimi default to their bundled still-image towers (`VISION=auto`), placed
 Spark-first with RTX fallback by joint admission. The tower can reduce the KV
 pool below its target, but not below `KV_MIN_TOKENS`. `VISION=off` keeps text-only
 serving and rejects image chat. Dense Qwen has automatic media off. Kimi and MiniMax `plan --layout` reserve their bundled
