@@ -4854,8 +4854,12 @@ def test_servers_and_launcher_agree_where_the_shared_start_is_on_by_default() ->
     assert on == {"hy4_flash", "qwen3_5", "glm5_flash", "glm5", "glm54", "mimo_v2"}
     points = subprocess.run(["bash", "-c", 'source "$1"; for family in "${@:2}"; do family_prefix_points "$family"; done', "_",
                              str(ROOT / "scripts/lib/family-keys.sh"), *sorted(on)], capture_output=True, text=True, check=True)
-    # GLM-5.4 and dense Qwen ask for more points, which includes this one.
-    assert points.stdout.split() == ["auto", "2", "auto", "auto", "auto", "1"]
+    # Dense Qwen asks for one more point, which includes this one.
+    assert points.stdout.split() == ["auto", "auto", "auto", "auto", "auto", "1"]
+    more = {path.parent.name: found[1] for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/*.rs")
+            if (found := re.search(r"fn boundaries_by_default\(&self\) -> usize \{ (\d+) \}", path.read_text()))}
+    assert more == {"glm54": "1"}, "GLM-5.4's server adds one message boundary by itself"
+
 
 
 # None is the server's own default, which takes the snapshot in front of the first user message.
@@ -7446,7 +7450,7 @@ def test_glm54_dispatches_the_same_choices_to_the_plan_and_the_server(tmp_path, 
     assert "--l2-prefetch" not in serve and "--l2-prefetch" not in plan
     assert "GLM-5.4-DFlash2" in _kv_flag(serve, "--draft")
     assert "CUTEAFD_EXL3_DECODE=int8" in serve.replace("\\", ""), "the server gets what the plan made of auto"
-    assert _kv_flag(serve, "--prefix-point-boundaries") == "2"
+    assert _kv_flag(serve, "--prefix-point-boundaries") is None, "the server has its own default"
     assert _kv_flag(serve, "--host-cache-bytes") == _kv_flag(plan, "--host-cache-bytes") == "auto"
     assert _kv_flag(serve, "--rtx-expert-layers") == "auto"
     assert "--decode-rows" not in serve, "64 rows are the default of both"
@@ -7459,14 +7463,14 @@ def test_glm54_dispatches_the_same_choices_to_the_plan_and_the_server(tmp_path, 
 def test_glm54_settings_reach_the_plan_and_the_server_unchanged(tmp_path):
     result, serve, plan = _glm54_launch(tmp_path, (
         "RTX_GPUS=1\nSPARK_COUNT=4\nMLA_KV_CACHE=i4:i8\nDRAFT_KV_CACHE=i8\nPREFILL_ROWS=1024\nPREFILL_WAVES=2\n"
-        "PREFIX_CACHE_MARK_MIB=256\nPREFIX_POINT_BOUNDARIES=1\nRTX_EXPERT_LAYERS=6\nDECODE_ROWS=32\nCONCURRENCY=8\n"
+        "PREFIX_CACHE_MARK_MIB=256\nPREFIX_POINT_BOUNDARIES=2\nRTX_EXPERT_LAYERS=6\nDECODE_ROWS=32\nCONCURRENCY=8\n"
         "EXL3_PREFILL=int8\nMAX_CONTEXT_TOKENS=131072\nVISION=off\nHOST_CACHE_BYTES=32GiB\nEXPERT_USAGE=off\n"))
     assert result.returncode == 0, result.stderr
     for flag, value in {"--host-cache-bytes": "32GiB", "--mla-kv-cache": "i4:i8", "--draft-kv-cache": "i8", "--prefill-rows": "1024",
                         "--prefill-waves": "2", "--prefix-cache-mark-mib": "256"}.items():
         assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
     assert all("--expert-usage=false" in line.split() for line in (plan, serve))
-    assert _kv_flag(serve, "--prefix-point-boundaries") == "1" and _kv_flag(serve, "--rtx-expert-layers") == "6"
+    assert _kv_flag(serve, "--prefix-point-boundaries") == "2" and _kv_flag(serve, "--rtx-expert-layers") == "6"
     assert _kv_flag(serve, "--decode-rows") == "32" and _kv_flag(serve, "--max-sequences") == "8"
     assert _kv_flag(plan, "--exl3-prefill") == "int8" and "CUTEAFD_EXL3_PREFILL=int8" in serve.replace("\\", "")
 

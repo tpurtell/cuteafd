@@ -570,17 +570,14 @@ EOF
 }
 # PREFIX_POINT_BOUNDARIES when it is unset, for the families that accept it.
 #   N: a snapshot in front of each of the last N messages, plus the one in front of the first user message
-#   auto: only the one in front of the first user message; these servers do that by themselves
+#   auto: the server's own default: the one in front of the first user message, on GLM-5.4 also one in front of the answer
 #   0: neither; for families where that snapshot has not run on hardware yet
 family_prefix_points() {
   case "$1" in
     # Qwen templates can remove old thinking; retain the exact frontier before
     # the generation message, not an approximate reconstruction of that state.
     qwen3_5|qwen4) echo 1 ;;
-    # A GLM-5.4 request goes on only where a snapshot was taken. The one in front of the last question is the end of a
-    # shared system prompt, which the next question then doesn't compute again.
-    glm54) echo 2 ;;
-    hy4_flash|glm5_flash|mimo_v2|glm5) echo auto ;;
+    hy4_flash|glm5_flash|mimo_v2|glm5|glm54) echo auto ;;
     kimi_k3|qwen4_moe|muse_spark|muse_glimmer|nemochonk|step5|inkling2|inkling2_mini|ernie55_flash|minimax_m3|lfm3|hy4|deepseek_v4|ergo) echo 0 ;;
   esac
 }

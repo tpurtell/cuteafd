@@ -52,7 +52,9 @@ fn a_new_session_goes_on_from_the_end_of_tools_and_system_prompt() {
     // Every point ends a unit of its own.
     assert_eq!([0, 1, 2].map(|boundaries| plan(0, Some(user), boundaries).chunks.len()), [3, 4, 5]);
     // From the snapshot on, a request has the units of one without a hit, and takes the point no second time.
-    let restored = plan(user, Some(user), 2);
-    assert_eq!(restored.chunks, plan(0, Some(user), 2).chunks[2..]);
-    assert_eq!(restored.points.iter().map(|&(_, point)| point).collect::<Vec<_>>(), [9340, len - 2]);
+    for (boundaries, left) in [(1, &[len - 2][..]), (2, &[9340, len - 2])] {
+        let restored = plan(user, Some(user), boundaries);
+        assert_eq!(restored.chunks, plan(0, Some(user), boundaries).chunks[2..]);
+        assert_eq!(restored.points.iter().map(|&(_, point)| point).collect::<Vec<_>>(), left);
+    }
 }

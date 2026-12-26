@@ -72,8 +72,9 @@ pub struct PrefixArgs {
     /// Intermediate snapshot points at the last N message boundaries of the rendered prompt
     /// (before the generation prompt, before the last message, ...; unset = none, e.g. 2).
     /// The start of the first user message (the end of tools and system prompt, from 1024 tokens
-    /// on) is a point too, if the family names its user header: with N or `auto` (that point
-    /// alone), and unset where it is the family's default. 0 turns both off.
+    /// on) is a point too, if the family names its user header: with N or `auto`, and unset where
+    /// it is the family's default. Without N the family says how many boundaries it adds, most
+    /// none. 0 turns both off.
     #[arg(long, env = "CUTEAFD_PREFIX_POINT_BOUNDARIES", value_name = "auto|N", value_parser = parse_boundaries)]
     pub prefix_point_boundaries: Option<PointBoundaries>,
     /// Most intermediate points per prompt: the shared start, then the deepest (0 = none).
@@ -116,9 +117,9 @@ pub enum Toggle {
 /// `--prefix-point-boundaries`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointBoundaries {
-    /// The start of the first user message alone.
+    /// The start of the first user message, and the family's own number of message boundaries.
     Auto,
-    /// That one and the last N message boundaries; 0 is neither.
+    /// That start and the last N message boundaries; 0 is neither.
     Last(usize),
 }
 
@@ -226,6 +227,7 @@ impl PrefixArgs {
         self.mark_rule_with_host(lanes, self.host_cache_bytes.enabled())
     }
 
+    /// The points the options ask for. Without a number there, [`Self::plan`] takes the family's.
     pub fn points(&self) -> PointPolicy {
         let boundaries = match self.prefix_point_boundaries { Some(PointBoundaries::Last(n)) => n, _ => 0 };
         PointPolicy { gap: self.prefix_point_gap, boundaries, per_request: self.prefix_points_per_request }
@@ -247,12 +249,14 @@ impl PrefixArgs {
     pub fn plan(&self, starts: &MessageStarts, tokens: &[u32], resume: usize, rows: impl Fn(usize) -> usize,
         reach: Option<usize>, media: &[cuteafd_core::MediaSpan]) -> PointPlan {
         let shared = self.shared_start(tokens, starts);
+        let mut points = self.points();
+        if !matches!(self.prefix_point_boundaries, Some(PointBoundaries::Last(_))) { points.boundaries = starts.boundaries_by_default; }
         let plan = |boundaries: &[usize], reach, policy| plan_shared_points(resume, tokens.len(), &rows, boundaries,
             shared, reach, self.prefix_cache_min_tokens, policy, media);
         match reach {
-            Some(reach) => plan(&boundaries(tokens, &starts.any), reach, self.points()),
+            Some(reach) => plan(&boundaries(tokens, &starts.any), reach, points),
             None => PointPlan { points: Vec::new(),
-                ..plan(&[], 0, PointPolicy { gap: 0, boundaries: 0, ..self.points() }) },
+                ..plan(&[], 0, PointPolicy { gap: 0, boundaries: 0, ..points }) },
         }
     }
 
@@ -403,13 +407,18 @@ pub struct MessageStarts {
     /// Whether the first user message gets a snapshot without `--prefix-point-boundaries`: only
     /// for families where it has run on hardware.
     shared_by_default: bool,
+    /// Message boundaries that get one if `--prefix-point-boundaries` gives no number.
+    boundaries_by_default: usize,
 }
 
 impl MessageStarts {
     pub fn load(snapshot: &std::path::Path, any: &[&str], user: Option<(&str, &str)>, shared_by_default: bool) -> Result<Self> {
         Ok(Self { any: marker_ids(snapshot, any)?,
-            user: user.map(|header| header_ids(snapshot, header)).transpose()?.unwrap_or_default(), shared_by_default })
+            user: user.map(|header| header_ids(snapshot, header)).transpose()?.unwrap_or_default(), shared_by_default,
+            boundaries_by_default: 0 })
     }
+
+    pub fn with_boundaries_by_default(self, boundaries_by_default: usize) -> Self { Self { boundaries_by_default, ..self } }
 }
 
 /// Explicit added-token message boundaries from the checkpoint's native tokenizer.
@@ -526,7 +535,7 @@ mod tests {
     fn every_plan_cuts_at_the_first_user_message() {
         let mut tokens = vec![1; 9000];
         for (at, message) in [(0, [7, 5]), (3000, [7, 3]), (8000, [7, 5]), (8990, [7, 4])] { tokens[at..at + 2].copy_from_slice(&message); }
-        let starts = |user: &[u32]| MessageStarts { any: vec![7], user: user.to_vec(), shared_by_default: true };
+        let starts = |user: &[u32]| MessageStarts { any: vec![7], user: user.to_vec(), shared_by_default: true, boundaries_by_default: 0 };
         let plan = |args: &[&str], user: &[u32], resume, reach| {
             let plan = Cli::parse_from(["serve"].iter().chain(args)).prefix.plan(&starts(user), &tokens, resume, |_| 4096, reach, &[]);
             (plan.chunks, plan.points)
@@ -540,6 +549,15 @@ mod tests {
         // Not named, or turned off.
         for (args, user) in [(&[][..], &[][..]), (&["--prefix-point-boundaries", "0"], &[7, 3])] {
             for reach in [None, Some(0)] { assert_eq!(plan(args, user, 0, reach), (vec![4096, 8192, 9000], vec![])); }
+        }
+        // A family's own number counts where the option gives none.
+        let one = starts(&[7, 3]).with_boundaries_by_default(1);
+        for (option, points) in [(None, &[3000, 8990][..]), (Some("auto"), &[3000, 8990]), (Some("0"), &[]), (Some("1"), &[3000, 8990]),
+            (Some("2"), &[3000, 8000, 8990])] {
+            let args = option.map(|value| ["--prefix-point-boundaries", value]);
+            let prefix = Cli::parse_from(["serve"].into_iter().chain(args.into_iter().flatten())).prefix;
+            let plan = prefix.plan(&one, &tokens, 0, |_| 4096, Some(0), &[]);
+            assert_eq!(plan.points.iter().map(|&(_, point)| point).collect::<Vec<_>>(), points, "{option:?}");
         }
     }
 
@@ -592,7 +610,7 @@ mod tests {
         assert_eq!(cli.prefix.points(), PointPolicy { gap: 0, boundaries: 0, per_request: 4 });
         // Unset, the shared start is the family's default; the option wins over it both ways.
         let tokens = [7, 5, 1, 7, 3, 2];
-        let starts = |user: &[u32], shared_by_default| MessageStarts { any: vec![7], user: user.to_vec(), shared_by_default };
+        let starts = |user: &[u32], shared_by_default| MessageStarts { any: vec![7], user: user.to_vec(), shared_by_default, boundaries_by_default: 0 };
         for (option, by_default, start, last) in [(None, true, Some(3), 0), (None, false, None, 0), (Some("auto"), true, Some(3), 0),
             (Some("auto"), false, Some(3), 0), (Some("0"), true, None, 0), (Some("0"), false, None, 0),
             (Some("1"), true, Some(3), 1), (Some("1"), false, Some(3), 1)] {
