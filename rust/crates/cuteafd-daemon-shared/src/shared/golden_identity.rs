@@ -277,6 +277,11 @@ pub struct Cases {
     /// Whether a prompt in two calls, cut at a page boundary, must give the same bits. A family whose prefill programs
     /// round differently in units of different sizes only reports it.
     pub cuts_must_match: bool,
+    /// With `cuts_must_match`: the rows up to which the prefill programs take one arithmetic route whatever the size of
+    /// a unit (the smallest `exact_row_cap` among them, as `decode_graph::require_exact_prefill_rows` reads it). A longer
+    /// prompt in two calls is then only reported, with these rows as the reason, and a prompt of this many rows is cut
+    /// too and gated. `None`: the programs attest every size.
+    pub one_route_rows: Option<usize>,
     /// One prompt per batched sequence: its prefilled rows, then its decode rows.
     pub prompts: Vec<Vec<u32>>,
     /// Prefilled rows of the first prompt; prompt `i` prefills `17 * i` fewer, so a batch
@@ -387,12 +392,31 @@ pub fn shapes<R: Runner>(runner: &mut R, cases: &Cases, report: &mut Report) -> 
         report.push(cases.name(format!("prefill with {} units in flight equals one", cases.waves)), true, differences(&run, &reference));
     }
     // The scheduler cuts a prompt into calls at page boundaries; only a restored prefix starts elsewhere.
+    let one_route = cases.one_route_rows.filter(|&rows| cases.cuts_must_match && rows < at);
+    let why = one_route.map_or(String::new(), |rows| format!(" ({at} rows: the programs keep one route up to {rows})"));
     for (split, gated) in cases.cuts() {
         let rows = scored.min(at - split);
         let (s, run) = prefill(runner, head, split, cases.waves, rows, capacity)?;
         runner.close(s)?;
         let expected = Outcome { rows: reference.rows[scored - rows..].to_vec(), state: reference.state.clone() };
-        report.push(cases.name(format!("prefill in two calls, cut at row {split}")), gated && cases.cuts_must_match, differences(&run, &expected));
+        report.push(cases.name(format!("prefill in two calls, cut at row {split}{why}")), gated && cases.cuts_must_match && one_route.is_none(),
+            differences(&run, &expected));
+    }
+    // What the gate still covers then: a prompt whose units all take the one route, cut at its last page boundary and off
+    // one. A prompt of less than a page has no boundary; it is cut in its middle, where a restored prefix may end, and gated.
+    if let Some(short) = one_route.filter(|&rows| rows > 1) {
+        let (head, scored) = (&head[..short], scored.min(short));
+        let (s, whole) = prefill(runner, head, 0, 1, scored, capacity)?;
+        runner.close(s)?;
+        let aligned = (short - 1) / cases.page_rows * cases.page_rows;
+        for (split, gated) in [(aligned, true), (short / 2, aligned == 0)] {
+            if split == 0 || (split == aligned && short / 2 == aligned && !gated) { continue; }
+            let rows = scored.min(short - split);
+            let (s, run) = prefill(runner, head, split, cases.waves, rows, capacity)?;
+            runner.close(s)?;
+            let expected = Outcome { rows: whole.rows[scored - rows..].to_vec(), state: whole.state.clone() };
+            report.push(cases.name(format!("prefill of {short} rows in two calls, cut at row {split}")), gated, differences(&run, &expected));
+        }
     }
 
     let served = if cases.graphs { "graph" } else { "served" };

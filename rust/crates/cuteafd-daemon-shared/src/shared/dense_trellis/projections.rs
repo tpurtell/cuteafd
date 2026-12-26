@@ -144,6 +144,13 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         Ok(Self { bf16, encoded, scratch, stacked, stacks, joined, prefill, decode, halves })
     }
 
+    /// Rows up to which a 16-bit prefill gives a row the same bits whatever the rows of its unit: the smallest `exact_row_cap`
+    /// of the encoded matrices' programs, which pick their tiles by the rows of a launch above it. `None` with INT8
+    /// prefill, which rounds by the rows of a launch at every size.
+    pub fn exact_prefill_rows(&self) -> Option<usize> {
+        (!self.prefill.dense()).then(|| self.encoded.values().map(|projection| projection.program.exact_row_cap()).min().unwrap_or(usize::MAX))
+    }
+
     /// What it has allocated: the `scratch` of the encoded matrices and the `joined` outputs.
     pub fn allocated(&self) -> impl Iterator<Item = (&'static str, Buffer)> + '_ {
         let scratch = self.scratch.iter().flat_map(|scratch| scratch._owners.values()).map(|owner| ("scratch", owner.raw_buffer()));

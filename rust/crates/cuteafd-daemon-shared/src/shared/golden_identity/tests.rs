@@ -203,7 +203,7 @@ impl Proposer for Host {
 
 fn cases() -> Cases {
     let prompt = |seed: u32| (0..1400u32).map(|i| (i * 2_654_435 + seed * 977) % 157_184).collect::<Vec<_>>();
-    Cases { title: String::new(), graphs: true, page_rows: PAGE_ROWS, scored: 2 * PAGE_ROWS, cuts_must_match: true, prompts: (0..4).map(prompt).collect(), prefill: 1000, decode: 64, waves: 3, decode_rows: 64,
+    Cases { title: String::new(), graphs: true, page_rows: PAGE_ROWS, scored: 2 * PAGE_ROWS, cuts_must_match: true, one_route_rows: None, prompts: (0..4).map(prompt).collect(), prefill: 1000, decode: 64, waves: 3, decode_rows: 64,
         resume_at: vec![1000, 1024], tiers: vec![Tier::Device, Tier::Host] }
 }
 
@@ -375,6 +375,24 @@ fn a_launch_without_graphs_runs_the_other_checks() -> Result<()> {
     let mut unequal = Report::new("test");
     shapes(&mut Host::new(Fault::Calls), &Cases { cuts_must_match: false, ..cases() }, &mut unequal)?;
     assert!(unequal.failed().is_empty() && unequal.checks.iter().any(|check| !check.pass && check.name.contains("two calls")));
+    // Programs that keep one route up to 96 rows: the long prompt's cuts are reported with that reason, and a prompt of 96
+    // rows is cut and gated. Without such rows, or with a prompt that is no longer, nothing changes.
+    let mut capped = Report::new("test");
+    shapes(&mut Host::new(Fault::Calls), &Cases { one_route_rows: Some(96), ..cases() }, &mut capped)?;
+    let two = |report: &Report| report.checks.iter().filter(|check| check.name.contains("two calls")).map(|check| (check.name.clone(), check.gated)).collect::<Vec<_>>();
+    let aligned = 1000 / 2 / PAGE_ROWS * PAGE_ROWS;
+    assert_eq!(two(&capped), [(format!("prefill in two calls, cut at row {aligned} (1000 rows: the programs keep one route up to 96)"), false),
+        (format!("prefill in two calls, cut at row {} (1000 rows: the programs keep one route up to 96)", aligned + PAGE_ROWS / 2 - 1), false),
+        (format!("prefill of 96 rows in two calls, cut at row {}", 95 / PAGE_ROWS * PAGE_ROWS), true), ("prefill of 96 rows in two calls, cut at row 48".to_owned(), false)]);
+    assert_eq!(capped.failed(), [format!("prefill of 96 rows in two calls, cut at row {}", 95 / PAGE_ROWS * PAGE_ROWS)]);
+    let mut whole = Report::new("test");
+    shapes(&mut Host::new(Fault::NoGraphs), &Cases { graphs: false, one_route_rows: Some(96), ..cases() }, &mut whole)?;
+    assert!(whole.failed().is_empty() && two(&whole).len() == 4, "{:?}", whole.failed());
+    for same in [Cases { one_route_rows: Some(1000), ..cases() }, Cases { cuts_must_match: false, one_route_rows: Some(96), ..cases() }] {
+        let mut report = Report::new("test");
+        shapes(&mut Host::new(Fault::Calls), &same, &mut report)?;
+        assert!(two(&report).iter().all(|(name, _)| !name.contains("one route") && !name.contains("prefill of")), "{:?}", two(&report));
+    }
     assert_eq!(plain(Fault::Eager)?.failed(), ["1000 rows: eager decode equals served decode",
         "1000 rows: eager decode at 64 rows per step equals served decode", "96 rows: eager decode equals served decode",
         "96 rows: eager decode at 64 rows per step equals served decode"]);

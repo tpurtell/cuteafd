@@ -130,7 +130,16 @@ fn sizes_give_the_same_bits(launch: &Launch) -> bool {
     launch.activations().iter().any(|(phase, runs)| *phase == "prefill" && !runs.core.is_int8() && !runs.routed.is_int8())
 }
 
-fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, same_bits: bool) -> Result<[Cases; 2]> {
+/// Up to how many rows of a unit the 16-bit routes do: the projections' programs attest one arithmetic route up to their
+/// `exact_row_cap` and pick their tiles by the rows of a launch above it, the rule that Ling 3 holds its prefill programs to
+/// (`decode_graph::require_exact_prefill_rows`). `None` if they attest a whole unit of `unit` rows.
+fn one_route_rows(backend: &Served<'_>, unit: usize) -> Option<usize> {
+    backend.engine().gpus.iter().filter_map(|gpu| gpu.projections.exact_prefill_rows()).min().filter(|&rows| rows < unit)
+}
+
+/// `same_bits`: [`sizes_give_the_same_bits`]. `one_route`: [`one_route_rows`], for which a longer prompt in two calls is
+/// reported and one of that many rows gated.
+fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, same_bits: bool, one_route: Option<usize>) -> Result<[Cases; 2]> {
     check_args(args)?;
     let (waves, decode_rows, context) = (sizes.prefill.waves, sizes.decode_rows, sizes.context);
     let prompt_rows = args.run.prompt_rows.unwrap_or(sizes.prefill.rows * waves + SCORED);
@@ -142,7 +151,7 @@ fn plan_runs(args: &GoldenArgs, tokens: &[u32], sizes: &Sizes, same_bits: bool) 
         // Every request has a text of its own.
         let prompts = (0..BATCH).map(|n| tokens.get(n * 7..n * 7 + most).map(<[u32]>::to_vec)).collect::<Option<Vec<_>>>()
             .with_context(|| format!("the checks need {} tokens, not {}", most + (BATCH - 1) * 7, tokens.len()))?;
-        let cases = Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: same_bits, prompts, prefill, decode,
+        let cases = Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: same_bits, one_route_rows: one_route, prompts, prefill, decode,
             waves, decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
         cases.validate(true)?;
         Ok(cases)
@@ -341,14 +350,22 @@ impl Proposer for Mounted<'_, '_> {
     }
 }
 
-/// Runs the cases on a launch that is ready. `runs[0]` is the long prompt.
-pub(super) fn check(backend: &Served<'_>, args: &PrefixArgs, runs: &[Cases], same_bits: bool, baseline: Option<&Report>, report: &mut Report) -> Result<()> {
+/// Runs the cases on a launch that is ready. `runs[0]` is the long prompt. A pack is gated with `same_bits`, and only if its
+/// unit has no more than `one_route` rows; if the usual one has more, a pack that fits is added, so that the gate covers one.
+pub(super) fn check(backend: &Served<'_>, args: &PrefixArgs, runs: &[Cases], same_bits: bool, one_route: Option<usize>, baseline: Option<&Report>,
+    report: &mut Report) -> Result<()> {
     let sizes = backend.sizes();
     let mut mounted = Mounted::new(backend, args)?;
     // First, while nothing has run in the last slot.
     reuse(&mut mounted, &runs[0], sizes.slots - 1, report)?;
     for cases in runs { shapes(&mut mounted, cases, report)?; }
-    packed(&mut mounted, &runs[0], packed_rows(sizes.prefill.rows)?, same_bits, report)?;
+    let (rows, shorter) = (packed_rows(sizes.prefill.rows)?, 17 * (BATCH * (BATCH - 1) / 2));
+    let fits = one_route.is_none_or(|most| BATCH * rows - shorter <= most);
+    packed(&mut mounted, &runs[0], rows, same_bits && fits, report)?;
+    if let Some(most) = one_route.filter(|_| same_bits && !fits) {
+        let rows = (most + shorter) / BATCH;
+        if rows > 17 * (BATCH - 1) { packed(&mut mounted, &runs[0], rows, true, report)?; }
+    }
     for cases in runs { proposals(&mut mounted, cases, report)?; }
     if let Some(baseline) = baseline { report.compare(baseline); }
     restored(&mut mounted, &runs[0], &RESUME_AT, report)
@@ -431,8 +448,13 @@ fn run(mut args: GoldenArgs) -> Result<()> {
         let tokens = run_tokens(tokens, sizes.context, backend.geometry().vocab_size)?;
         let same_bits = sizes_give_the_same_bits(&runtime.planned.launch);
         if !same_bits { println!("ling33-golden: prefill runs INT8, so a prompt in two calls and a pack are reported, not gated; EXL3_PREFILL=exact gates them"); }
-        let runs = plan_runs(&args, &tokens, &sizes, same_bits)?;
-        check(backend, &runtime.planned.prefix(&args.engine.prefix), &runs, same_bits, baseline.as_ref(), &mut report)
+        let one_route = one_route_rows(backend, sizes.prefill.rows).filter(|_| same_bits);
+        if let Some(rows) = one_route {
+            println!("ling33-golden: the 16-bit projections keep one route up to {rows} rows of a unit (exact_row_cap) and pick their tiles by its rows above that; \
+                a prompt in two calls and a pack are gated in units of up to {rows} rows and reported in longer ones");
+        }
+        let runs = plan_runs(&args, &tokens, &sizes, same_bits, one_route)?;
+        check(backend, &runtime.planned.prefix(&args.engine.prefix), &runs, same_bits, one_route, baseline.as_ref(), &mut report)
     });
     args.run.finish(&report, finished)
 }
@@ -456,7 +478,7 @@ mod tests {
 
     fn planned(flags: &[&str], tokens: usize, sizes: Sizes) -> Result<[Cases; 2]> {
         let line = ["ling33-golden", "--snapshot", "/s", "--native-lib", "/n.so"];
-        plan_runs(&Line::try_parse_from(line.iter().chain(flags))?.args, &some_tokens(tokens), &sizes, true)
+        plan_runs(&Line::try_parse_from(line.iter().chain(flags))?.args, &some_tokens(tokens), &sizes, true, None)
     }
 
     /// The long prompt keeps every unit in flight and ends inside a page. The short ones end before row 256 and decode past
@@ -474,7 +496,10 @@ mod tests {
         assert_eq!((wide.decode, wide.decode_rows), (128, 128));
         // With INT8 prefill a cut only reports.
         let line = ["ling33-golden", "--snapshot", "/s", "--native-lib", "/n.so"];
-        assert!(plan_runs(&Line::try_parse_from(line)?.args, &some_tokens(1 << 16), &SIZES, false)?.iter().all(|cases| !cases.cuts_must_match));
+        assert!(plan_runs(&Line::try_parse_from(line)?.args, &some_tokens(1 << 16), &SIZES, false, None)?.iter().all(|cases| !cases.cuts_must_match));
+        // Programs that keep one route up to 129 rows: every run knows it.
+        let capped = plan_runs(&Line::try_parse_from(line)?.args, &some_tokens(1 << 16), &SIZES, true, Some(129))?;
+        assert!(capped.iter().all(|cases| cases.cuts_must_match && cases.one_route_rows == Some(129)) && long.one_route_rows.is_none());
         Ok(())
     }
 
@@ -594,12 +619,27 @@ mod tests {
             let sizes = rig.backend.sizes();
             let tokens = (0..2000u32).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
             let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true,
-                prompts: (0..BATCH).map(|n| tokens[n * 7..n * 7 + 700].to_vec()).collect(), prefill, decode: 64, waves: sizes.prefill.waves,
+                one_route_rows: None, prompts: (0..BATCH).map(|n| tokens[n * 7..n * 7 + 700].to_vec()).collect(), prefill, decode: 64, waves: sizes.prefill.waves,
                 decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
             let runs = [cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)];
             let mut report = Report::new("ling33-golden");
-            check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(8), &runs, true, None, &mut report)?;
+            check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(8), &runs, true, None, None, &mut report)?;
             assert!(report.failed().is_empty(), "{:?}", report.failed());
+            assert!(report.checks.iter().all(|check| check.gated || !(check.name.contains("packed") || check.name.contains("cut at row 256"))));
+            // With programs that keep one route up to 129 rows, the long cuts and the pack of 1,098 rows are reported, and a
+            // prompt of 129 rows in two calls and a pack of 126 rows are gated in their place.
+            let capped = runs.clone().map(|cases| Cases { one_route_rows: Some(129), ..cases });
+            let mut short = Report::new("ling33-golden");
+            check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(8), &capped, true, Some(129), None, &mut short)?;
+            assert!(short.failed().is_empty(), "{:?}", short.failed());
+            let gated = |name: &str| short.checks.iter().find(|check| check.name == name).unwrap_or_else(|| panic!("{name} missing from {:?}",
+                short.checks.iter().map(|check| &check.name).collect::<Vec<_>>())).gated;
+            assert!(!gated("prefill in two calls, cut at row 256 (600 rows: the programs keep one route up to 129)"));
+            // A page has 256 rows, so a prompt of 129 has no boundary and is cut in its middle.
+            assert!(UNIT_ROWS > 129 && gated("prefill of 129 rows in two calls, cut at row 64") && gated("across an index page: prefill of 129 rows in two calls, cut at row 64"));
+            let usual = short.checks.iter().filter(|check| check.name.starts_with("prompt 0 packed with 3 others equals it alone (")).collect::<Vec<_>>();
+            assert!(usual.len() == 1 && !usual[0].gated && usual[0].name.ends_with(" in the pack)"), "{:?}", usual.iter().map(|check| &check.name).collect::<Vec<_>>());
+            assert!(gated("prompt 0 packed with 3 others equals it alone") && gated("prompt 3 packed with 3 others equals it alone"));
             let names = report.checks.iter().map(|check| check.name.as_str()).collect::<Vec<_>>();
             for name in ["a sequence in a reused slot equals it in a fresh one", "prefill with 2 units in flight equals one",
                 "prefill in two calls, cut at row 256", "eager decode equals served decode", "decode at 8 rows per step equals one row per step",
@@ -636,7 +676,7 @@ mod tests {
 
     fn long(rig: &Rig<'_>, tokens: usize) -> Cases {
         let sizes = rig.backend.sizes();
-        Cases { title: String::new(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true, prompts: prompts(tokens), prefill: 600, decode: 64,
+        Cases { title: String::new(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true, one_route_rows: None, prompts: prompts(tokens), prefill: 600, decode: 64,
             waves: sizes.prefill.waves, decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: Vec::new() }
     }
 
@@ -668,12 +708,12 @@ mod tests {
                 let sizes = rig.backend.sizes();
                 assert_eq!((sizes.marks, sizes.host_bytes), (0, 0));
                 let tokens = (0..2000u32).map(|n| 3 + n * 31 % 200).collect::<Vec<_>>();
-                let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true,
+                let cases = |title: &str, prefill: usize| Cases { title: title.into(), graphs: false, page_rows: UNIT_ROWS, scored: SCORED, cuts_must_match: true, one_route_rows: None,
                     prompts: (0..BATCH).map(|n| tokens[n * 7..n * 7 + 1300].to_vec()).collect(), prefill, decode: 64, waves: sizes.prefill.waves,
                     decode_rows: sizes.decode_rows, resume_at: Vec::new(), tiers: vec![Tier::Device] };
                 let runs = [cases("", 600), cases("across an index page: ", BEFORE_INDEX_PAGE)];
                 let mut report = Report::new("ling33-golden");
-                check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(0), &runs, true, None, &mut report)?;
+                check(&rig.backend, &crate::families::ling33::prefix::tests::on_the_cards(0), &runs, true, None, None, &mut report)?;
                 assert!(report.failed().is_empty(), "{gpus} GPUs: {:?}", report.failed());
                 let why = "not run: the launch keeps no snapshots (--prefix-cache-entries 0, 0 marks on a card)";
                 let skipped = report.checks.iter().filter(|check| check.skipped).map(|check| (check.name.as_str(), check.detail.as_str())).collect::<Vec<_>>();
