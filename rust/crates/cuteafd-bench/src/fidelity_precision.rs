@@ -2966,43 +2966,6 @@ mod tests {
                 }
             );
         }
-        if let Some(path) =
-            crate::fidelity_match::local_snapshot(&hub, "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5")
-        {
-            let p = resolve(
-                "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5",
-                Some(&path),
-                &json!([{"name": "exlr8-manifest", "value": "k1p5"}]),
-                "moonshotai/Kimi-K3.1-Pro",
-                None,
-            )
-            .unwrap();
-            assert_eq!(p.expert_bpw, 1.5);
-            assert_eq!(p.format, "exlr8-v4/k1p5/pmul1x-f16");
-            assert_eq!(p.tier, Tier::Low);
-            assert!(!p.reference_root_format);
-            assert_eq!(p.source, "manifests/exlr8-manifest-k1p5.json (validated EXLR8-v4)");
-        }
-        if let Some(path) = crate::fidelity_match::local_snapshot(
-            &hub,
-            "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16",
-        ) {
-            for view in ["original", "k8-compact"] {
-                let p = resolve(
-                    "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16",
-                    Some(&path),
-                    &json!([{"name": "core-view", "value": view}]),
-                    "moonshotai/Kimi-K3.1-Pro",
-                    None,
-                )
-                .unwrap();
-                assert_eq!(p.expert_bpw, 1.5);
-                assert_eq!(p.format, "exlr8-v4/k1p5/pmul1x-f16");
-                assert_eq!(p.tier, Tier::Low);
-                assert!(!p.reference_root_format);
-                assert_eq!(p.source, "quantization_config.routed_experts (validated MC view)");
-            }
-        }
     }
 
     fn write_fitq2_precision_fixture(

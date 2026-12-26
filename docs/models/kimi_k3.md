@@ -7,7 +7,7 @@ Hugging Face; its cards below are historical. Serving support remains.
 The v9 card set retires K3 Core-K6 (its v8.0.0 2 RTX + 6 Sparks card moves to
 Retired) and carries Kimi K3.1: `Kimi-K3.1-Pro-EXL3-K2-MC`
 (K6 compact for v9 on 1 and 2 RTX + 6 Sparks; v7/v8 cards used K8 compact) plus the 1.5 bpw `pmul1x-f16` checkpoints
-below. The v7 release dropped the original, K6 compact and FP8 compact comparison
+below (retired since). The v7 release dropped the original, K6 compact and FP8 compact comparison
 (TJ 2026-11-28); its last cards stay pinned in the
 [comparison matrix](../../scripts/bench/release-smoke-v7-mc-compact.json)'s retired list.
 
@@ -36,7 +36,8 @@ Retired starting config, kept for the historical cards:
 
 ## Kimi K3.1 Pro
 
-[Max starting config](../../examples/configs/kimi-k31-exl3-k2-mc-max.config):
+[Min starting config](../../examples/configs/kimi-k31-exl3-k2-mc-min.config): K6 compact core,
+1 RTX + 6 Sparks. [Max starting config](../../examples/configs/kimi-k31-exl3-k2-mc-max.config):
 MC original BF16 core, 2 RTX + 6 Sparks, automatic pool/context/onboarding,
 automatic native DSpark. `CORE_VIEW=k6-compact` and the standalone native Core-K6
 checkpoint are also supported. MC revision `1455b31b` corrects compact-view
@@ -86,7 +87,11 @@ states exact, zero mismatches, with matching Serve/Golden admission. This is
 
 ### Kimi K3.1 Pro 1.5 bpw (`pmul1x-f16`, EXLR8 v4)
 
-Two 1.5 bpw Kimi K3.1 checkpoints run native `pmul1x-f16` routed experts on the
+Both 1.5 bpw checkpoints were retired on 2026-12-26 (#1351): their starting configs are
+gone and nothing tests them on hardware any more. Engine support remains, and the v9 cards
+below are historical. For new runs use `Kimi-K3.1-Pro-EXL3-K2-MC` above.
+
+They run native `pmul1x-f16` routed experts on the
 Sparks (~478 GiB across 92 layers) with zero repacking:
 
 - Official [`kindlingai/Kimi-K3.1-Pro-exlr8-k1p5`](https://huggingface.co/kindlingai/Kimi-K3.1-Pro-exlr8-k1p5)
@@ -94,14 +99,12 @@ Sparks (~478 GiB across 92 layers) with zero repacking:
   `CORE_VIEW=original`): recovered BF16 dense trunk (83.6 GiB) + native K2
   `pmul1x-f16` shared experts (2.8 GiB) + K1.5 routed experts, no vision tower.
   Its 86.4 GiB BF16+K2 coordinator weights exceed one RTX PRO 6000, so it runs
-  on 2 RTX + 6 Sparks only ([max](../../examples/configs/kimi-k31-exlr8-k1p5-max.config)).
+  on 2 RTX + 6 Sparks only.
 - Multi-core [`wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16`](https://huggingface.co/wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16)
   (revision `958dfca181066f3e63873bba2b96c2e8b70cb2c2`): pairs the K3.1 MC dense
   core views (`CORE_VIEW=k6-compact` on the v9 cards) and bundled vision tower
   with the 1.5 bpw `pmul1x-f16` routed experts. Natural minimum is 1 RTX + 5 Sparks
-  (4 Sparks exceeds the default 108 GiB Spark cap), and max is 2 RTX + 6 Sparks:
-  [min](../../examples/configs/kimi-k31-mc-exlr8-k1p5-min.config) ·
-  [max](../../examples/configs/kimi-k31-mc-exlr8-k1p5-max.config).
+  (4 Sparks exceeds the default 108 GiB Spark cap), and max is 2 RTX + 6 Sparks.
 
 ## Core views
 
@@ -127,7 +130,7 @@ shapes, never another view's measured graph inventory.
 | Version | Date | Change | Basic eval |
 | --- | --- | --- | --- |
 | v5 | 2026-11-10 | Published benchmarks | <a href="../../benchmarks/kimi_k3/2026-11-10-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max/report.svg"><img src="../../benchmarks/kimi_k3/2026-11-10-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max/card.svg" width="360" alt="Kimi-K3-EXL3-K2-Core-K6 (exl3-k2) (2× RTX)"></a> |
-| v9 | 2026-12-17 | Published benchmarks | <a href="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k6-compact-min/report.svg"><img src="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k6-compact-min/card.svg" width="360" alt="Kimi-K3.1-Pro-EXL3-K2-MC (exl3-k2) (1× RTX)"></a> <a href="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k6-compact-max/report.svg"><img src="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k6-compact-max/card.svg" width="360" alt="Kimi-K3.1-Pro-EXL3-K2-MC (exl3-k2) (2× RTX)"></a> <a href="../../benchmarks/kimi_k3/2026-12-16-smoke-kimi-k3-1-pro-exlr8-k1p5-2rtx-6spark-kimi-k31-exlr8-k1p5-max/report.svg"><img src="../../benchmarks/kimi_k3/2026-12-16-smoke-kimi-k3-1-pro-exlr8-k1p5-2rtx-6spark-kimi-k31-exlr8-k1p5-max/card.svg" width="360" alt="Kimi-K3.1-Pro-exlr8-k1p5 (2× RTX)"></a> <a href="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-mc-exlr8-k1p5-pmul1x-f16-1rtx-5spark-kimi-k31-mc-exlr8-k1p5-min/report.svg"><img src="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-mc-exlr8-k1p5-pmul1x-f16-1rtx-5spark-kimi-k31-mc-exlr8-k1p5-min/card.svg" width="360" alt="Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16 (exlr8-v4/k1p5/pmul1x-f16) (1× RTX)"></a> <a href="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-mc-exlr8-k1p5-pmul1x-f16-2rtx-6spark-kimi-k31-mc-exlr8-k1p5-max/report.svg"><img src="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-mc-exlr8-k1p5-pmul1x-f16-2rtx-6spark-kimi-k31-mc-exlr8-k1p5-max/card.svg" width="360" alt="Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16 (exlr8-v4/k1p5/pmul1x-f16) (2× RTX)"></a> |
+| v9 | 2026-12-17 | Published benchmarks | <a href="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k6-compact-min/report.svg"><img src="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k6-compact-min/card.svg" width="360" alt="Kimi-K3.1-Pro-EXL3-K2-MC (exl3-k2) (1× RTX)"></a> <a href="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k6-compact-max/report.svg"><img src="../../benchmarks/kimi_k3/2026-12-17-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k6-compact-max/card.svg" width="360" alt="Kimi-K3.1-Pro-EXL3-K2-MC (exl3-k2) (2× RTX)"></a> |
 | v8 | 2026-12-05 | Published benchmarks | <a href="../../benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k8-compact-min/report.svg"><img src="../../benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k8-compact-min/card.svg" width="360" alt="Kimi-K3.1-Pro-EXL3-K2-MC (exl3-k2) (1× RTX)"></a> <a href="../../benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k8-compact-max/report.svg"><img src="../../benchmarks/kimi_k3/2026-12-05-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k8-compact-max/card.svg" width="360" alt="Kimi-K3.1-Pro-EXL3-K2-MC (exl3-k2) (2× RTX)"></a> |
 | v7 | 2026-11-28 | Published benchmarks | <a href="../../benchmarks/kimi_k3/2026-11-28-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max/report.svg"><img src="../../benchmarks/kimi_k3/2026-11-28-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max/card.svg" width="360" alt="Kimi-K3-EXL3-K2-Core-K6 (exl3-k2) (2× RTX)"></a> <a href="../../benchmarks/kimi_k3/2026-11-28-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k8-compact-min/report.svg"><img src="../../benchmarks/kimi_k3/2026-11-28-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k8-compact-min/card.svg" width="360" alt="Kimi-K3.1-Pro-EXL3-K2-MC (exl3-k2) (1× RTX)"></a> <a href="../../benchmarks/kimi_k3/2026-11-28-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k8-compact-max/report.svg"><img src="../../benchmarks/kimi_k3/2026-11-28-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-k8-compact-max/card.svg" width="360" alt="Kimi-K3.1-Pro-EXL3-K2-MC (exl3-k2) (2× RTX)"></a> |
 | v6 | 2026-11-19 | Published benchmarks | <a href="../../benchmarks/kimi_k3/2026-11-19-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max/report.svg"><img src="../../benchmarks/kimi_k3/2026-11-19-smoke-kimi-k3-exl3-k2-core-k6-2rtx-6spark-kimi-k3-max/card.svg" width="360" alt="Kimi-K3-EXL3-K2-Core-K6 (exl3-k2) (2× RTX)"></a> <a href="../../benchmarks/kimi_k3/2026-11-19-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k6-compact-min/report.svg"><img src="../../benchmarks/kimi_k3/2026-11-19-smoke-kimi-k3-1-pro-exl3-k2-mc-1rtx-6spark-kimi-k31-mc-k6-compact-min/card.svg" width="360" alt="Kimi-K3.1-Pro-EXL3-K2-MC (exl3-k2) (1× RTX)"></a> <a href="../../benchmarks/kimi_k3/2026-11-19-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-original-max/report.svg"><img src="../../benchmarks/kimi_k3/2026-11-19-smoke-kimi-k3-1-pro-exl3-k2-mc-2rtx-6spark-kimi-k31-mc-original-max/card.svg" width="360" alt="Kimi-K3.1-Pro-EXL3-K2-MC (exl3-k2) (2× RTX)"></a> |

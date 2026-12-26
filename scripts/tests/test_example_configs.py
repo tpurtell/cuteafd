@@ -52,8 +52,6 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",
                  "hy4-exl3-k4-mc-fp8-max.config",
                  "kimi-k31-exl3-k2-mc-min.config", "kimi-k31-exl3-k2-mc-max.config",
-                 "kimi-k31-exlr8-k1p5-max.config",
-                 "kimi-k31-mc-exlr8-k1p5-min.config", "kimi-k31-mc-exlr8-k1p5-max.config",
                  "minimax-m31-flash-nvfp4-min.config", "minimax-m31-flash-nvfp4-max.config", "kimi-k3-exl3-k6-min.config", "kimi-k3-exl3-k6-max.config", "step5-fp8-max.config",
                  "glm53-flash-exl3-k4-mc-k6-min.config", "glm53-flash-exl3-k4-mc-k6-max.config",
                  *(f"muse-glimmer-1.5-30b-{variant}-{size}.config"
@@ -547,6 +545,8 @@ DELETED_CONFIGS = {f"{model}-{size}.config" for model in (
     "qwen4-35b-a3b-fitqp-k4-mc-1rtx-1spark.config",
     "qwen4-35b-a3b-fitqp-k4-mc-1rtx-2spark.config",
     "qwen4-35b-a3b-fitqp-k4-mc-2rtx-4spark.config",
+    "kimi-k31-exlr8-k1p5-max.config",
+    "kimi-k31-mc-exlr8-k1p5-min.config", "kimi-k31-mc-exlr8-k1p5-max.config",
 }
 
 
@@ -804,8 +804,6 @@ ERGO_MXFP4 = "Amazon-FMR/Ergo"
 ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
 LFM3_NVFP4 = "LiquidAI/LFM3-1.7B-NVFP4"
 QWEN4_MOE_FP8 = "Qwen/Qwen4-35B-A3B-FP8"
-KIMI_K31_EXLR8_K1P5 = "kindlingai/Kimi-K3.1-Pro-exlr8-k1p5"
-KIMI_K31_MC_K1P5 = "wrldsuksgo2mars/Kimi-K3.1-Pro-MC-EXLR8-K1P5-PMUL1X-F16"
 GLMF_FITQP = "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC"
 V41_FLASH_1214 = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 V41_FLASH_1214_EXL3_MIN = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw"
@@ -818,6 +816,7 @@ V9_RETIREMENTS = {
     "glmf-mc-fitq-k8-compact-min", "glmf-mc-fitq-k8-compact-max",
     "glm53-flash-fitqp-k4-mc-min", "glm53-flash-fitqp-k4-mc-max",
     "qwen4-35b-a3b-fitqp-k4-mc-min", "qwen4-35b-a3b-fitqp-k4-mc-max",
+    "kimi-k31-exlr8-k1p5-max", "kimi-k31-mc-exlr8-k1p5-min", "kimi-k31-mc-exlr8-k1p5-max",
 }
 V9_RETIRED_CELLS = {
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC"),
@@ -834,7 +833,6 @@ POST_V7 = {
     ("ernie55_flash", ERNIE_MC), ("lfm3", LFM3_NVFP4),
     ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
     ("qwen4_moe", QWEN4_MOE_FP8),
-    ("kimi_k3", KIMI_K31_EXLR8_K1P5), ("kimi_k3", KIMI_K31_MC_K1P5),
 }
 
 
@@ -2063,15 +2061,15 @@ def test_kimi_k31_mc_cards_keep_original_primary_and_k6_supplementary() -> None:
 
 def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    assert len(published["cells"]) == 25
+    assert len(published["cells"]) == 23
     active_main = sum(
         row[col]["status"] != "na"
         for row in published["cells"] for col in ("1rtx", "2rtx")
     )
-    # 25 rows, 41 active main cards after the Qwen4 MUL1 retirement (#1170).
+    # 23 rows, 38 active main cards after the Kimi K3.1 EXLR8 retirement (#1351).
     # - official kindlingai Kimi K1.5 is 2x RTX only (86.4 GiB BF16+K2 core exceeds 1x RTX);
     # - Mia DS4.1 EXL3 v3-2.9bpw is 1x RTX simulated 32 GiB min only; 2xRTX-PRO-6000 is 2x RTX max only.
-    assert active_main == 41
+    assert active_main == 38
     assert [row["checkpoint"] for row in published["cells"] if row["family"] == "deepseek_v41"] == [
         V41_FLASH_1214, V41_FLASH_1214_EXL3_MIN, V41_FLASH_1214_EXL3_MAX,
     ]
@@ -2081,58 +2079,11 @@ def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
     mia_max, = [row for row in published["cells"] if row["checkpoint"] == V41_FLASH_1214_EXL3_MAX]
     assert mia_max["1rtx"]["status"] == "na"
     assert mia_max["2rtx"]["status"] == "current" and mia_max["2rtx"]["report"].endswith("-v41-flash-1214-exl3-max")
-    kimi_exlr8, = [row for row in published["cells"] if row["checkpoint"] == KIMI_K31_EXLR8_K1P5]
-    assert kimi_exlr8["1rtx"]["status"] == "na" and kimi_exlr8["2rtx"]["status"] == "current"
-    assert kimi_exlr8["2rtx"]["report"].endswith("-kimi-k31-exlr8-k1p5-max")
-    kimi_mc_k1p5, = [row for row in published["cells"] if row["checkpoint"] == KIMI_K31_MC_K1P5]
-    assert kimi_mc_k1p5["1rtx"]["status"] == kimi_mc_k1p5["2rtx"]["status"] == "current"
-    assert kimi_mc_k1p5["1rtx"]["report"].endswith("-kimi-k31-mc-exlr8-k1p5-min")
-    assert kimi_mc_k1p5["2rtx"]["report"].endswith("-kimi-k31-mc-exlr8-k1p5-max")
+    assert [row["checkpoint"] for row in published["cells"] if row["family"] == "kimi_k3"] == [
+        "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC"]
     assert published["mc_views"] == []
     assert "rtx_vs_spark" not in published
     assert published["supplemental"] == []
-
-
-@pytest.mark.parametrize("name,model,revision,manifest,view,rtx,gpus,sparks,vision", [
-    ("kimi-k31-exlr8-k1p5-max.config", KIMI_K31_EXLR8_K1P5,
-     "84b2e312cd722750104c1730ec89d468ef56760b", "k1p5", "original", "2", "0,1", 6, "off"),
-    ("kimi-k31-mc-exlr8-k1p5-min.config", KIMI_K31_MC_K1P5,
-     "958dfca181066f3e63873bba2b96c2e8b70cb2c2", None, "k6-compact", "1", "0", 5, "auto"),
-    ("kimi-k31-mc-exlr8-k1p5-max.config", KIMI_K31_MC_K1P5,
-     "958dfca181066f3e63873bba2b96c2e8b70cb2c2", None, "k6-compact", "2", "0,1", 6, "auto"),
-])
-def test_kimi_k31_k1p5_configs_pin_revisions_and_spark_counts(
-    name: str, model: str, revision: str, manifest: str | None, view: str,
-    rtx: str, gpus: str, sparks: int, vision: str,
-) -> None:
-    path = EXAMPLES / name
-    text = path.read_text()
-    assert name in QUALIFICATION
-    assert not any(token in text.lower() for token in PRIVATE), name
-    assert f"./run.sh --config examples/configs/{name} --dry-run" in text
-    assert f"({name})" in (EXAMPLES / "README.md").read_text()
-    assert f"../../examples/configs/{name}" in (ROOT / "docs/models/kimi_k3.md").read_text()
-    release = keys(ROOT / "cuteafd.config")
-    expected = {
-        "MODEL_ID": model,
-        "MODEL_REVISION": revision,
-        "CORE_VIEW": view,
-        "SPECULATOR": "auto",
-        "POOL_TOKENS": "auto",
-        "EXPERT_BACKEND": "spark",
-        "VISION": vision,
-        "AUDIO": "off",
-        "RTX_GPUS": rtx,
-        "COORDINATOR_GPUS": gpus,
-        "SPARK_COUNT": str(sparks),
-        "COORDINATOR_DOCKER_INFERENCE": release["COORDINATOR_DOCKER_INFERENCE"],
-        "SPARK_EXPERT_DOCKER_INFERENCE": release["SPARK_EXPERT_DOCKER_INFERENCE"],
-        **{f"SPARK_{rank}_HOST": f"REPLACE-ME-spark-{rank}" for rank in range(sparks)},
-        **{f"SPARK_{rank}_LANE_A": f"192.0.2.{rank + 1}" for rank in range(sparks)},
-    }
-    if manifest is not None:
-        expected["EXLR8_MANIFEST"] = manifest
-    assert keys(path) == expected
 
 
 def test_launcher_capture_cache_keys_include_complete_config(launcher_capture):
