@@ -14,7 +14,7 @@ use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary, PinnedB
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -602,8 +602,26 @@ pub struct ActiveRequestGuard {
 
 impl ActiveRequestGuard {
     pub fn enter(active_requests: &Arc<AtomicUsize>, activity_seq: &Arc<AtomicU64>) -> Self {
-        active_requests.fetch_add(1, Ordering::AcqRel);
+        active_requests.fetch_add(1, Ordering::SeqCst);
         activity_seq.fetch_add(1, Ordering::Release);
+        Self {
+            active_requests: Arc::clone(active_requests),
+            activity_seq: Arc::clone(activity_seq),
+        }
+    }
+
+    /// Enter an active sidecar request serialized under the slot's `admission_lock` so the
+    /// coordinator's idle-victim recheck + `LaunchGate::close_and_drain` can never race with
+    /// request admission and cancel an equal-priority voice request.
+    pub fn enter_locked(
+        active_requests: &Arc<AtomicUsize>,
+        activity_seq: &Arc<AtomicU64>,
+        admission_lock: &Arc<Mutex<()>>,
+    ) -> Self {
+        let _admit = admission_lock.lock().unwrap_or_else(|e| e.into_inner());
+        active_requests.fetch_add(1, Ordering::SeqCst);
+        activity_seq.fetch_add(1, Ordering::Release);
+        drop(_admit);
         Self {
             active_requests: Arc::clone(active_requests),
             activity_seq: Arc::clone(activity_seq),
@@ -613,7 +631,7 @@ impl ActiveRequestGuard {
 
 impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
-        self.active_requests.fetch_sub(1, Ordering::AcqRel);
+        self.active_requests.fetch_sub(1, Ordering::SeqCst);
         self.activity_seq.fetch_add(1, Ordering::Release);
     }
 }
@@ -627,6 +645,7 @@ pub struct ElasticVoiceWakeController {
     stage_timeout_ms: u64,
     active_requests: Arc<AtomicUsize>,
     activity_seq: Arc<AtomicU64>,
+    admission_lock: Arc<Mutex<()>>,
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<tokio::sync::Notify>,
     staged_generation: Cell<Option<u64>>,
@@ -643,6 +662,7 @@ impl ElasticVoiceWakeController {
         stage_timeout_ms: u64,
         active_requests: Arc<AtomicUsize>,
         activity_seq: Arc<AtomicU64>,
+        admission_lock: Arc<Mutex<()>>,
         stop_flag: Arc<AtomicBool>,
         stop_notify: Arc<tokio::sync::Notify>,
     ) -> Result<Self> {
@@ -658,6 +678,7 @@ impl ElasticVoiceWakeController {
             stage_timeout_ms,
             active_requests,
             activity_seq,
+            admission_lock,
             stop_flag,
             stop_notify,
             staged_generation: Cell::new(None),
@@ -674,7 +695,11 @@ impl ElasticVoiceWakeController {
     }
 
     pub fn begin_request(&self) -> ActiveRequestGuard {
-        ActiveRequestGuard::enter(&self.active_requests, &self.activity_seq)
+        ActiveRequestGuard::enter_locked(
+            &self.active_requests,
+            &self.activity_seq,
+            &self.admission_lock,
+        )
     }
 
     /// Ensure this sidecar slot is `Resident` within `stage_timeout_ms`, running `stage_fn`
@@ -730,23 +755,31 @@ impl ElasticVoiceWakeController {
             return Ok(gen);
         }
 
-        let stage_res = stage_fn(gen, deadline);
-        publish_stage_outcome(
-            &self.wake_tx,
-            self.slot_id,
-            self.label,
-            gen,
-            stage_res,
-            deadline,
-            self.stage_timeout_ms,
-            &self.stop_flag,
-        )?;
+        if self.staged_generation.get() != Some(gen) {
+            let stage_res = stage_fn(gen, deadline);
+            publish_stage_outcome(
+                &self.wake_tx,
+                self.slot_id,
+                self.label,
+                gen,
+                stage_res,
+                deadline,
+                self.stage_timeout_ms,
+                &self.stop_flag,
+            )?;
+            // Record staged generation immediately upon successful UploadComplete(Ok)
+            // publication BEFORE waiting for promotion: if the promotion wait times out
+            // and the coordinator promotes `gen` later (or while a retry is waiting), the
+            // retry reuses this staged generation instead of attempting a `Waking`-only
+            // upload against a `Resident` gate. Fast-path inference still requires
+            // observing `LaunchGate::phase() == GatePhase::Resident && generation() == gen`.
+            self.staged_generation.set(Some(gen));
+        }
 
         loop {
             let phase = self.launch_gate.phase();
             let live_gen = self.launch_gate.generation();
             if phase == GatePhase::Resident && live_gen == gen {
-                self.staged_generation.set(Some(gen));
                 self.activity_seq.fetch_add(1, Ordering::Release);
                 return Ok(gen);
             }

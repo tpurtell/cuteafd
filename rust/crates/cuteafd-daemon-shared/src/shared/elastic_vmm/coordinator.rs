@@ -13,7 +13,8 @@ use cuteafd_engine::prefix::{Need, PrefixError, RefPagePool, SlabReclaimer};
 use cuteafd_ffi::elastic_vmm::{ElasticVmmDriver, ElasticVmmFlags, SlabId};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -162,6 +163,12 @@ pub enum CoordinatorError {
     PrimaryFailStop(String),
 }
 
+#[derive(Clone)]
+struct LiveSlotActivity {
+    active_requests: Arc<AtomicUsize>,
+    admission_lock: Arc<Mutex<()>>,
+}
+
 struct ManagedSidecar {
     spec: SidecarSlotSpec,
     gate: Arc<LaunchGate>,
@@ -169,6 +176,7 @@ struct ManagedSidecar {
     residency_generation: u64,
     active_requests: usize,
     last_active_at: Option<Instant>,
+    live_activity: Option<LiveSlotActivity>,
     state: SidecarSlotState,
 }
 
@@ -298,10 +306,33 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
                 residency_generation: 0,
                 active_requests: 0,
                 last_active_at: None,
+                live_activity: None,
                 state: SidecarSlotState::Cold,
             },
         );
         Ok((gate, va))
+    }
+
+    /// Attach the worker's live `active_requests` atomic and `admission_lock` to `slot_id`
+    /// so idle-victim eviction (`evict_one_sidecar_for_wake`, `poll_idle_evicts`, and
+    /// `reclaim_idle_residents`) atomically revalidates live activity and closes `LaunchGate`
+    /// under `admission_lock` — preventing equal-priority wakes or idle sweeps from ever
+    /// cancelling a request that entered between polls.
+    pub fn attach_live_activity(
+        &mut self,
+        slot_id: u32,
+        active_requests: Arc<AtomicUsize>,
+        admission_lock: Arc<Mutex<()>>,
+    ) -> Result<(), CoordinatorError> {
+        let slot = self
+            .sidecars
+            .get_mut(&slot_id)
+            .ok_or(CoordinatorError::UnknownSlot(slot_id))?;
+        slot.live_activity = Some(LiveSlotActivity {
+            active_requests,
+            admission_lock,
+        });
+        Ok(())
     }
 
     pub fn sidecar_va(&self, slot_id: u32) -> Option<cuteafd_ffi::CuteafdDeviceBuffer> {
@@ -632,17 +663,111 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
         };
 
         self.in_flight_transitions += 1;
-        let result = self.run_evict_sequence(slot_id, &slabs, prev_gen, &gate, pool);
+        let gate_res = gate.close_and_drain(self.gate_drain_timeout);
+        let result = self.finish_evict_after_gate_closed(
+            slot_id,
+            &slabs,
+            prev_gen,
+            &gate,
+            gate_res,
+            pool,
+        );
         self.in_flight_transitions -= 1;
         result
     }
 
-    fn run_evict_sequence(
+    /// Attempt to evict a `Resident` slot ONLY if it is still truly idle (`live active == 0`).
+    ///
+    /// Acquires the slot's `admission_lock` (if attached), revalidates live `active_requests`
+    /// (`Ordering::SeqCst`), and closes `LaunchGate` while still holding `admission_lock` so no
+    /// concurrent `begin_request()` can slip into `prev_gen`. If a request entered between
+    /// coordinator polls and candidate selection, syncs cached `active_requests`, releases
+    /// `admission_lock`, and returns `Ok(None)` WITHOUT touching `LaunchGate` or cancelling the
+    /// active request.
+    fn try_evict_idle_sidecar(
+        &mut self,
+        slot_id: u32,
+        pool: &mut RefPagePool,
+        urgent: bool,
+        now: Instant,
+    ) -> Result<Option<EvictOutcome>, CoordinatorError> {
+        if self.primary_fail_stopped {
+            return Err(CoordinatorError::PrimaryFailStop(
+                "primary engine already fail-stopped on KV VA hole".into(),
+            ));
+        }
+
+        let (slabs, prev_gen, gate, live_activity) = {
+            let slot = self
+                .sidecars
+                .get(&slot_id)
+                .ok_or(CoordinatorError::UnknownSlot(slot_id))?;
+            match &slot.state {
+                SidecarSlotState::Resident {
+                    generation,
+                    resident_since,
+                    slabs,
+                    ..
+                } => {
+                    let min_dwell = Duration::from_millis(self.config.min_dwell_ms);
+                    if !urgent && now.saturating_duration_since(*resident_since) < min_dwell {
+                        return Ok(Some(EvictOutcome::ProtectedByMinDwell));
+                    }
+                    (
+                        slabs.clone(),
+                        *generation,
+                        Arc::clone(&slot.gate),
+                        slot.live_activity.clone(),
+                    )
+                }
+                _ => return Ok(None),
+            }
+        };
+
+        let admit_guard = live_activity
+            .as_ref()
+            .map(|la| la.admission_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let live_active = live_activity
+            .as_ref()
+            .map(|la| la.active_requests.load(Ordering::SeqCst))
+            .unwrap_or_else(|| self.sidecars.get(&slot_id).map_or(0, |s| s.active_requests));
+        if live_active > 0 {
+            drop(admit_guard);
+            let _ = self.set_active_requests(slot_id, live_active, now);
+            return Ok(None);
+        }
+
+        // Still holding `admit_guard`: mark `Quiescing` and close `LaunchGate` atomically
+        // against `begin_request()`, then drop `admit_guard` immediately BEFORE stream fence
+        // and VMM reclaim!
+        if let Some(slot) = self.sidecars.get_mut(&slot_id) {
+            slot.state = SidecarSlotState::Quiescing {
+                generation: prev_gen,
+                slabs: slabs.clone(),
+            };
+        }
+        self.in_flight_transitions += 1;
+        let gate_res = gate.close_and_drain(self.gate_drain_timeout);
+        drop(admit_guard);
+        let result = self.finish_evict_after_gate_closed(
+            slot_id,
+            &slabs,
+            prev_gen,
+            &gate,
+            gate_res,
+            pool,
+        );
+        self.in_flight_transitions -= 1;
+        result.map(Some)
+    }
+
+    fn finish_evict_after_gate_closed(
         &mut self,
         slot_id: u32,
         slabs: &[SlabId],
         prev_gen: u64,
         gate: &Arc<LaunchGate>,
+        gate_res: Result<u64, LaunchGateError>,
         pool: &mut RefPagePool,
     ) -> Result<EvictOutcome, CoordinatorError> {
         let pairs: Vec<(usize, usize)> = slabs
@@ -650,8 +775,8 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
             .map(|s| (s.plane as usize, s.slab as usize))
             .collect();
 
-        // 1. Close LaunchGate and wait with bounded timeout until active == 0 (NEVER fence while active > 0!).
-        let next_gen = match gate.close_and_drain(self.gate_drain_timeout) {
+        // 1. Inspect LaunchGate drain result (NEVER fence while active > 0!).
+        let next_gen = match gate_res {
             Ok(g) => g.max(prev_gen.wrapping_add(1)),
             Err(LaunchGateError::DrainTimeout { active, .. }) => {
                 let reason = format!(
@@ -828,8 +953,9 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
 
         let mut outcomes = Vec::new();
         for (slot_id, _) in sorted {
-            let outcome = self.evict_sidecar(slot_id, pool, false, now)?;
-            outcomes.push((slot_id, outcome));
+            if let Some(outcome) = self.try_evict_idle_sidecar(slot_id, pool, false, now)? {
+                outcomes.push((slot_id, outcome));
+            }
         }
         Ok(outcomes)
     }
@@ -845,6 +971,10 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
     /// 4. Idle `Resident` victims with equal priority (`other == requester`, e.g. `ASR -> TTS`
     ///    conversational turn-taking on tight pools) even inside `min_dwell_ms`; active
     ///    equal-priority voice sidecars are NEVER preempted.
+    ///
+    /// Every idle-only tier (1, 2, and 4) atomically revalidates live `active_requests == 0`
+    /// under the candidate's `admission_lock` BEFORE closing `LaunchGate`; a candidate that
+    /// became active between sampling and victim selection is skipped without cancellation.
     ///
     /// Returns `Ok(Some((victim_slot_id, was_active, outcome)))` when a victim was evicted, or
     /// `Ok(None)` when no eligible victim exists.
@@ -863,7 +993,7 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
         let min_dwell = Duration::from_millis(self.config.min_dwell_ms);
 
         // Tier 1: idle Resident past min_dwell_ms (lower priority first, then oldest LRU).
-        let tier1 = self
+        let mut tier1: Vec<(SidecarPriority, Instant, u32)> = self
             .sidecars
             .iter()
             .filter(|&(&id, _)| id != requester_slot_id)
@@ -878,14 +1008,16 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
                 }
                 _ => None,
             })
-            .min();
-        if let Some((_, _, victim_id)) = tier1 {
-            let outcome = self.evict_sidecar(victim_id, pool, true, now)?;
-            return Ok(Some((victim_id, false, outcome)));
+            .collect();
+        tier1.sort();
+        for (_, _, victim_id) in tier1 {
+            if let Some(outcome) = self.try_evict_idle_sidecar(victim_id, pool, true, now)? {
+                return Ok(Some((victim_id, false, outcome)));
+            }
         }
 
         // Tier 2: idle Resident with strictly lower priority (even inside min_dwell_ms).
-        let tier2 = self
+        let mut tier2: Vec<(SidecarPriority, Instant, u32)> = self
             .sidecars
             .iter()
             .filter(|&(&id, slot)| id != requester_slot_id && slot.spec.priority < requester_prio)
@@ -897,10 +1029,12 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
                 } => Some((slot.spec.priority, *last_active_at, id)),
                 _ => None,
             })
-            .min();
-        if let Some((_, _, victim_id)) = tier2 {
-            let outcome = self.evict_sidecar(victim_id, pool, true, now)?;
-            return Ok(Some((victim_id, false, outcome)));
+            .collect();
+        tier2.sort();
+        for (_, _, victim_id) in tier2 {
+            if let Some(outcome) = self.try_evict_idle_sidecar(victim_id, pool, true, now)? {
+                return Ok(Some((victim_id, false, outcome)));
+            }
         }
 
         // Tier 3: active or Waking victim with strictly lower priority (VoiceRealtime > ActiveLlm).
@@ -922,8 +1056,8 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
         }
 
         // Tier 4: idle Resident with equal priority (e.g. ASR -> TTS voice handoff on tight pool);
-        // active equal-priority sidecars are NEVER preempted.
-        let tier4 = self
+        // active equal-priority sidecars are NEVER preempted (live activity rechecked under lock).
+        let mut tier4: Vec<(Instant, u32)> = self
             .sidecars
             .iter()
             .filter(|&(&id, slot)| id != requester_slot_id && slot.spec.priority == requester_prio)
@@ -935,10 +1069,12 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
                 } => Some((*last_active_at, id)),
                 _ => None,
             })
-            .min();
-        if let Some((_, victim_id)) = tier4 {
-            let outcome = self.evict_sidecar(victim_id, pool, true, now)?;
-            return Ok(Some((victim_id, false, outcome)));
+            .collect();
+        tier4.sort();
+        for (_, victim_id) in tier4 {
+            if let Some(outcome) = self.try_evict_idle_sidecar(victim_id, pool, true, now)? {
+                return Ok(Some((victim_id, false, outcome)));
+            }
         }
 
         Ok(None)
@@ -1027,10 +1163,10 @@ impl<D: ElasticVmmDriver, F: SidecarStreamFence> ElasticVmmCoordinator<D, F> {
             if pool.fits(need) {
                 break;
             }
-            match self.evict_sidecar(slot_id, pool, true, now) {
-                Ok(EvictOutcome::Reclaimed {
+            match self.try_evict_idle_sidecar(slot_id, pool, true, now) {
+                Ok(Some(EvictOutcome::Reclaimed {
                     republished_pages, ..
-                }) => reclaimed_total += republished_pages,
+                })) => reclaimed_total += republished_pages,
                 Ok(_) => {}
                 Err(CoordinatorError::PrimaryFailStop(msg)) => {
                     return Err(PrefixError::ElasticVmmFailStop(msg));

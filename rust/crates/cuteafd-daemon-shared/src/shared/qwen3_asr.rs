@@ -2292,6 +2292,7 @@ pub fn prepare_elastic_asr_sidecar_plan(
         let stage_timeout_ms = binding.config.voice_stage_timeout_ms;
         let active_requests = Arc::clone(&binding.active_requests);
         let activity_seq = Arc::clone(&binding.activity_seq);
+        let admission_lock = Arc::clone(&binding.admission_lock);
         let stream_registry = binding.stream_registry.clone();
 
         let active_requests_handle = Arc::clone(&binding.active_requests);
@@ -2422,6 +2423,7 @@ pub fn prepare_elastic_asr_sidecar_plan(
                         stage_timeout_ms,
                         Arc::clone(&active_requests),
                         Arc::clone(&activity_seq),
+                        Arc::clone(&admission_lock),
                         Arc::clone(&worker_stop_flag),
                         Arc::clone(&worker_stop_notify),
                     )?;

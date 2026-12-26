@@ -2148,3 +2148,354 @@ fn audio_asr_and_tts_reconcile_conservation_and_host_ram_budget_admission() {
     assert!(item_names.contains(&"sidecar/lfm3/host-weights"));
 }
 
+#[test]
+fn delayed_promotion_timeout_then_retry_reuses_staged_generation_without_reupload() {
+    use crate::shared::elastic_vmm::{
+        sidecar_wake_channel, ElasticStageError, ElasticVoiceWakeController, SidecarWakeEvent,
+        ELASTIC_SLOT_ASR, ELASTIC_SLOT_TTS,
+    };
+    use cuteafd_engine::elastic::LaunchGate;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    // Case A: Coordinator promotes `gen = 1` AFTER Call #1 times out waiting for promotion.
+    // Call #2 must reuse `staged_generation == Some(1)` (even via wake-channel `Ok(1)` path)
+    // WITHOUT re-running `stage_fn` (`Waking`-only upload) against a `Resident` gate!
+    {
+        let gate = Arc::new(LaunchGate::new());
+        let (wake_tx, mut wake_rx) = sidecar_wake_channel();
+        let active = Arc::new(AtomicUsize::new(0));
+        let seq = Arc::new(AtomicU64::new(0));
+        let admit = Arc::new(Mutex::new(()));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
+
+        let controller = ElasticVoiceWakeController::new(
+            ELASTIC_SLOT_ASR,
+            "asr",
+            Arc::clone(&gate),
+            wake_tx,
+            50, // short stage_timeout_ms for fast deterministic timeout
+            active,
+            seq,
+            admit,
+            stop_flag,
+            stop_notify,
+        )
+        .unwrap();
+
+        let (upload_received_tx, upload_received_rx) = std::sync::mpsc::channel::<u64>();
+        let (allow_promote_tx, allow_promote_rx) = std::sync::mpsc::channel::<()>();
+        let (allow_evict_tx, allow_evict_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let coord_gate = Arc::clone(&gate);
+
+        let coord_thread = std::thread::spawn(move || {
+            // 1. Grant gen=1 in Waking phase, receive UploadComplete(1, Ok), delay promotion!
+            let mut gen1_granted = false;
+            let mut upload1_seen = false;
+            while !upload1_seen {
+                for ev in wake_rx.try_drain() {
+                    match ev {
+                        SidecarWakeEvent::WakeRequest { slot_id, reply } => {
+                            assert_eq!(slot_id, ELASTIC_SLOT_ASR);
+                            assert!(!gen1_granted);
+                            coord_gate.open_for_waking(1);
+                            gen1_granted = true;
+                            let _ = reply.send(Ok(1));
+                        }
+                        SidecarWakeEvent::UploadComplete {
+                            slot_id,
+                            generation,
+                            outcome,
+                        } => {
+                            assert_eq!(slot_id, ELASTIC_SLOT_ASR);
+                            assert_eq!(generation, 1);
+                            assert!(outcome.is_ok());
+                            upload1_seen = true;
+                            let _ = upload_received_tx.send(generation);
+                        }
+                        SidecarWakeEvent::Shutdown { .. } => return,
+                        SidecarWakeEvent::IdleEvictTick { .. } => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Wait until main thread confirms Call #1 timed out, THEN promote gen=1 -> Resident!
+            allow_promote_rx.recv().unwrap();
+            coord_gate.promote_to_resident(1).unwrap();
+            let _ = done_tx.send(());
+
+            // Wait until main thread triggers eviction & fresh wake gen=3.
+            allow_evict_rx.recv().unwrap();
+            let next_gen = coord_gate.close_and_drain(Duration::from_millis(50)).unwrap();
+            assert!(next_gen >= 2);
+            let _ = done_tx.send(());
+
+            let gen3 = next_gen + 1;
+            let mut promoted3 = false;
+            while !promoted3 {
+                for ev in wake_rx.try_drain() {
+                    match ev {
+                        SidecarWakeEvent::WakeRequest { reply, .. } => {
+                            coord_gate.open_for_waking(gen3);
+                            let _ = reply.send(Ok(gen3));
+                        }
+                        SidecarWakeEvent::UploadComplete {
+                            generation,
+                            outcome,
+                            ..
+                        } => {
+                            assert_eq!(generation, gen3);
+                            assert!(outcome.is_ok());
+                            coord_gate.promote_to_resident(gen3).unwrap();
+                            promoted3 = true;
+                        }
+                        SidecarWakeEvent::Shutdown { .. } => return,
+                        SidecarWakeEvent::IdleEvictTick { .. } => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        let uploads = AtomicUsize::new(0);
+        // Call #1 uploads cleanly under Waking(1) and publishes UploadComplete(1, Ok),
+        // then times out waiting for delayed promotion.
+        let r1 = controller.ensure_resident_with(|wake_gen, _deadline| {
+            assert_eq!(wake_gen, 1);
+            // Prove stage_fn strictly requires LaunchKind::Waking (would fail against Resident!).
+            let _g = gate
+                .try_enter(wake_gen, LaunchKind::Waking)
+                .map_err(|e| anyhow::anyhow!("stage requires Waking: {e}"))?;
+            uploads.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(
+            matches!(r1, Err(ElasticStageError::BusyTimeout(_))),
+            "expected BusyTimeout while promotion is delayed, got {r1:?}"
+        );
+        assert_eq!(upload_received_rx.recv().unwrap(), 1);
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+
+        // Now coordinator finishes delayed promotion of gen = 1 -> Resident.
+        allow_promote_tx.send(()).unwrap();
+        done_rx.recv().unwrap();
+
+        // Call #2 retries WITHOUT eviction -> MUST succeed immediately with ZERO re-upload!
+        let r2 = controller.ensure_resident_with(|_wake_gen, _deadline| {
+            uploads.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("must NOT re-upload against already-staged Resident generation")
+        });
+        assert_eq!(r2, Ok(1));
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        assert!(controller.enter_inference(1).is_ok());
+
+        // Now actually evict (gen bumped) -> Call #3 MUST re-upload cleanly for the new gen!
+        allow_evict_tx.send(()).unwrap();
+        done_rx.recv().unwrap();
+        let r3 = controller.ensure_resident_with(|wake_gen, _deadline| {
+            assert!(wake_gen >= 3);
+            let _g = gate
+                .try_enter(wake_gen, LaunchKind::Waking)
+                .map_err(|e| anyhow::anyhow!("re-stage requires Waking: {e}"))?;
+            uploads.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(matches!(r3, Ok(g) if g >= 3), "{r3:?}");
+        assert_eq!(uploads.load(Ordering::SeqCst), 2);
+        coord_thread.join().unwrap();
+    }
+
+    // Case B: Call #2 arrives while `UploadComplete(1, Ok)` is STILL pending and coordinator
+    // replies `Ok(1)` on `WakeRequest` (matching `coordinator.rs:394`) and promotes mid-retry!
+    // Call #2 must NOT re-run `stage_fn` against `Waking` or `Resident` and must observe `Ok(1)`.
+    {
+        let gate = Arc::new(LaunchGate::new());
+        let (wake_tx, mut wake_rx) = sidecar_wake_channel();
+        let controller = ElasticVoiceWakeController::new(
+            ELASTIC_SLOT_TTS,
+            "tts",
+            Arc::clone(&gate),
+            wake_tx,
+            80,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Mutex::new(())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
+        )
+        .unwrap();
+
+        let coord_gate = Arc::clone(&gate);
+        let coord_thread = std::thread::spawn(move || {
+            let mut wake_requests = 0usize;
+            let mut upload_count = 0usize;
+            while wake_requests < 2 {
+                for ev in wake_rx.try_drain() {
+                    match ev {
+                        SidecarWakeEvent::WakeRequest { reply, .. } => {
+                            wake_requests += 1;
+                            if wake_requests == 1 {
+                                coord_gate.open_for_waking(1);
+                                let _ = reply.send(Ok(1));
+                            } else {
+                                // Simulate coordinator.rs:394 returning Ok(1) for Resident/Waking,
+                                // then promoting gen=1 cleanly!
+                                coord_gate.promote_to_resident(1).unwrap();
+                                let _ = reply.send(Ok(1));
+                            }
+                        }
+                        SidecarWakeEvent::UploadComplete { outcome, .. } => {
+                            assert!(outcome.is_ok());
+                            upload_count += 1;
+                        }
+                        SidecarWakeEvent::Shutdown { .. } => return,
+                        SidecarWakeEvent::IdleEvictTick { .. } => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(upload_count, 1, "must NOT publish duplicate UploadComplete");
+        });
+
+        let uploads = AtomicUsize::new(0);
+        let r1 = controller.ensure_resident_with(|wake_gen, _deadline| {
+            let _g = gate
+                .try_enter(wake_gen, LaunchKind::Waking)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            uploads.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(matches!(r1, Err(ElasticStageError::BusyTimeout(_))));
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+
+        // Call #2 arrives while gate is still Waking (misses top fast-path), sends WakeRequest,
+        // coordinator promotes gen=1 -> Resident and replies Ok(1) (`coordinator.rs:394`).
+        // Controller MUST NOT invoke `stage_fn` against Resident!
+        let r2 = controller.ensure_resident_with(|_wake_gen, _deadline| {
+            uploads.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("must NOT re-upload when coordinator already promoted staged gen=1")
+        });
+        assert_eq!(r2, Ok(1));
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        coord_thread.join().unwrap();
+    }
+}
+
+#[test]
+fn equal_priority_wake_rechecks_live_active_and_never_cancels_racing_voice_request() {
+    use crate::shared::elastic_vmm::{
+        ActiveRequestGuard, ELASTIC_SLOT_ASR, ELASTIC_SLOT_TTS,
+    };
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    let cfg = ElasticVmmConfig {
+        enabled: true,
+        prefix_floor: 0.05,
+        min_dwell_ms: 5_000,
+        idle_evict_ms: 1_000,
+        ..Default::default()
+    };
+    // 2 planes x 3 slabs = 6 slabs; slab 0 pinned, group 1 held by primary -> only 1 sidecar fits!
+    let (mut coord, mut pool) = make_coordinator(2, 3, 65_536, cfg);
+    let group1_pages = coord.slab_map().pages_in_group(1);
+    let held_pages = pool.alloc(group1_pages.len()).unwrap();
+
+    let mut asr = lfm3_slot_spec(ELASTIC_SLOT_ASR, "asr", 2);
+    asr.priority = SidecarPriority::VoiceRealtime;
+    asr.static_graph_and_const_bytes = 0;
+    asr.graphs_bytes = 0;
+    asr.graphs_resident_bytes = Some((0, 0));
+    let mut tts = lfm3_slot_spec(ELASTIC_SLOT_TTS, "tts", 2);
+    tts.priority = SidecarPriority::VoiceRealtime;
+    tts.static_graph_and_const_bytes = 0;
+    tts.graphs_bytes = 0;
+    tts.graphs_resident_bytes = Some((0, 0));
+
+    let asr_gate = coord.register_sidecar(asr).unwrap();
+    let _tts_gate = coord.register_sidecar(tts).unwrap();
+
+    let asr_active = Arc::new(AtomicUsize::new(0));
+    let asr_seq = Arc::new(AtomicU64::new(0));
+    let asr_admit_lock = Arc::new(Mutex::new(()));
+    coord
+        .attach_live_activity(
+            ELASTIC_SLOT_ASR,
+            Arc::clone(&asr_active),
+            Arc::clone(&asr_admit_lock),
+        )
+        .unwrap();
+
+    let tts_active = Arc::new(AtomicUsize::new(0));
+    let tts_admit_lock = Arc::new(Mutex::new(()));
+    coord
+        .attach_live_activity(
+            ELASTIC_SLOT_TTS,
+            Arc::clone(&tts_active),
+            Arc::clone(&tts_admit_lock),
+        )
+        .unwrap();
+
+    let t0 = Instant::now();
+    // 1. Wake ASR to Resident and sample cached active_requests = 0 (like poll_events does).
+    let gen_asr = coord.begin_wake(ELASTIC_SLOT_ASR, &mut pool, t0).unwrap();
+    coord
+        .complete_wake(ELASTIC_SLOT_ASR, gen_asr, Ok(()), &mut pool, t0)
+        .unwrap();
+    coord.set_active_requests(ELASTIC_SLOT_ASR, 0, t0).unwrap();
+
+    // 2. Deterministic race: an equal-priority ASR voice request enters AFTER coordinator
+    //    sampled active_requests = 0 and BEFORE victim selection — WITHOUT re-syncing cache!
+    let racing_guard = ActiveRequestGuard::enter_locked(&asr_active, &asr_seq, &asr_admit_lock);
+    assert_eq!(asr_active.load(Ordering::SeqCst), 1);
+
+    // Equal-priority TTS wake MUST recheck live active under admission_lock and MUST NOT cancel ASR!
+    assert_eq!(
+        coord
+            .evict_one_sidecar_for_wake(ELASTIC_SLOT_TTS, &mut pool, t0 + Duration::from_secs(10))
+            .unwrap(),
+        None,
+        "equal-priority wake must NEVER cancel a voice request that entered between sampling and victim selection"
+    );
+    assert!(matches!(
+        coord.sidecar_state(ELASTIC_SLOT_ASR),
+        Some(SidecarSlotState::Resident { generation, .. }) if *generation == gen_asr
+    ));
+    assert_eq!(asr_gate.phase(), GatePhase::Resident);
+    assert_eq!(asr_gate.generation(), gen_asr);
+    assert!(
+        asr_gate.try_enter(gen_asr, LaunchKind::Inference).is_ok(),
+        "racing ASR request must still be able to enter LaunchGate cleanly"
+    );
+
+    // Idle sweep and idle-only primary reclaim must ALSO skip the racing active ASR request!
+    assert!(coord
+        .poll_idle_evicts(&mut pool, t0 + Duration::from_secs(600))
+        .unwrap()
+        .is_empty());
+    let need = cuteafd_engine::prefix::Need([pool.capacity(), 0]);
+    assert_eq!(coord.reclaim_idle_for(&mut pool, need).unwrap(), 0);
+    assert_eq!(asr_gate.phase(), GatePhase::Resident);
+
+    // 3. Once the racing ASR request finishes and drops its guard, equal-priority TTS handoff succeeds!
+    drop(racing_guard);
+    assert_eq!(asr_active.load(Ordering::SeqCst), 0);
+    coord
+        .set_active_requests(ELASTIC_SLOT_ASR, 0, t0 + Duration::from_secs(1))
+        .unwrap();
+    let evicted = coord
+        .evict_one_sidecar_for_wake(ELASTIC_SLOT_TTS, &mut pool, t0 + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(
+        evicted.as_ref().map(|(id, active, _)| (*id, *active)),
+        Some((ELASTIC_SLOT_ASR, false))
+    );
+    assert_eq!(
+        coord.sidecar_state(ELASTIC_SLOT_ASR),
+        Some(&SidecarSlotState::Cold)
+    );
+    assert!(asr_gate.generation() > gen_asr);
+
+    let _ = pool.release(&held_pages);
+}
+

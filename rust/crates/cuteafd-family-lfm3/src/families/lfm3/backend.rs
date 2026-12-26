@@ -35,7 +35,7 @@ use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_loader_lfm3::families::lfm3::Config;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{cell::RefCell, collections::HashSet, ops::Range, path::Path, rc::Rc};
 
@@ -219,6 +219,7 @@ pub struct ElasticLfm3Controller<'a> {
     pub config: ElasticVmmConfig,
     pub active_requests: Arc<AtomicUsize>,
     pub activity_seq: Arc<AtomicU64>,
+    pub admission_lock: Arc<Mutex<()>>,
     pub mirror: PinnedWeightMirror,
     pub weights_va: CuteafdDeviceBuffer,
     pub h2d_stream: Rc<Stream<'a>>,
@@ -240,6 +241,7 @@ impl<'a> ElasticLfm3Controller<'a> {
         config: ElasticVmmConfig,
         active_requests: Arc<AtomicUsize>,
         activity_seq: Arc<AtomicU64>,
+        admission_lock: Arc<Mutex<()>>,
         mirror: PinnedWeightMirror,
         weights_va: CuteafdDeviceBuffer,
         h2d_stream: Rc<Stream<'a>>,
@@ -260,6 +262,7 @@ impl<'a> ElasticLfm3Controller<'a> {
             config,
             active_requests,
             activity_seq,
+            admission_lock,
             mirror,
             weights_va,
             h2d_stream,
@@ -1569,7 +1572,12 @@ impl<'a> Backend<'a> for Runtime<'a> {
     }
     fn on_active_requests_changed(&self, active_count: usize) {
         if let Some(ctrl) = &self.elastic {
-            let prev = ctrl.active_requests.swap(active_count, Ordering::AcqRel);
+            let prev = if active_count > 0 {
+                let _admit = ctrl.admission_lock.lock().unwrap_or_else(|e| e.into_inner());
+                ctrl.active_requests.swap(active_count, Ordering::SeqCst)
+            } else {
+                ctrl.active_requests.swap(0, Ordering::SeqCst)
+            };
             if active_count > 0 || prev > 0 {
                 ctrl.activity_seq.fetch_add(1, Ordering::Release);
             }
