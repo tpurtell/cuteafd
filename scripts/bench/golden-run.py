@@ -2077,8 +2077,9 @@ def run_arm(state, name, repeat, arms):
         all_matched = list(dict.fromkeys([*oomd_result.get('matched', ()), *oomd_result.get('worker_matched', ())]))
         if all_matched:
             record['oomd_kills'] = all_matched
-        elif exit_code == SIGKILL_EXIT and not timed_out and oomd_result.get('unchecked_hosts'):
+        if oomd_result.get('unchecked_hosts'):
             record['oomd_check'] = 'partial'
+            record['oomd_unchecked_hosts'] = oomd_result['unchecked_hosts']
     elif exit_code == SIGKILL_EXIT and not timed_out:
         record['oomd_check'] = 'unavailable'
     (out_dir / 'exit').write_text(f"{record['exit']}\n")
@@ -2302,6 +2303,13 @@ def collect_arm_oomd_kills(since_epoch, until_epoch, *, container_id=None, worke
     return result
 
 
+def _format_unchecked_hosts_note(unchecked_hosts):
+    hosts = ', '.join(unchecked_hosts)
+    if all(h != 'local' for h in unchecked_hosts):
+        return f'golden-run: note: systemd-oomd journal could not be checked on worker host(s): {hosts}'
+    return f'golden-run: note: systemd-oomd journal could not be checked on host(s): {hosts}'
+
+
 def append_oom_diagnostic(log_path, exit_code, oomd_result, *, container_id=None, timed_out=False):
     """Append exit-137 / systemd-oomd diagnostics to the arm log and stderr.
 
@@ -2322,30 +2330,37 @@ def append_oom_diagnostic(log_path, exit_code, oomd_result, *, container_id=None
                 'golden-run: container exited with 137 (SIGKILL; systemd-oomd killed coordinator and worker container(s) of this arm)'
             )
             diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in all_matched)
+            if unchecked_hosts:
+                diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
             problem = 'killed by SIGKILL (exit 137; systemd-oomd)'
         elif matched:
             diag_lines.append('golden-run: container exited with 137 (SIGKILL; systemd-oomd killed this container)')
             diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in matched)
+            if unchecked_hosts:
+                diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
             problem = 'killed by SIGKILL (exit 137; systemd-oomd)'
         elif worker_matched:
             diag_lines.append(
                 'golden-run: container exited with 137 (SIGKILL; systemd-oomd killed an expert worker container of this arm)'
             )
             diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in worker_matched)
+            if unchecked_hosts:
+                diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
             problem = 'killed by SIGKILL (exit 137; worker killed by systemd-oomd)'
         elif oomd_result is None or 'local' in unchecked_hosts:
             diag_lines.append(
                 'golden-run: container exited with 137 (SIGKILL; OOM or external kill; systemd-oomd journal could not be checked)'
             )
+            remote_unchecked = [h for h in unchecked_hosts if h != 'local']
+            if remote_unchecked:
+                diag_lines.append(_format_unchecked_hosts_note(remote_unchecked))
             problem = 'killed by SIGKILL (exit 137; OOM or external kill)'
         elif container_id:
             diag_lines.append(
                 'golden-run: container exited with 137 (SIGKILL; OOM or external kill; no matching systemd-oomd entry for this container)'
             )
             if unchecked_hosts:
-                diag_lines.append(
-                    f"golden-run: note: systemd-oomd journal could not be checked on worker host(s): {', '.join(unchecked_hosts)}"
-                )
+                diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
             if other:
                 diag_lines.append(
                     'golden-run: note: unrelated host systemd-oomd activity (different scope; not attributed to this container):'
@@ -2357,9 +2372,7 @@ def append_oom_diagnostic(log_path, exit_code, oomd_result, *, container_id=None
                 'golden-run: container exited with 137 (SIGKILL; OOM or external kill; container ID unavailable for exact systemd-oomd attribution)'
             )
             if unchecked_hosts:
-                diag_lines.append(
-                    f"golden-run: note: systemd-oomd journal could not be checked on worker host(s): {', '.join(unchecked_hosts)}"
-                )
+                diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
             if other:
                 diag_lines.append(
                     'golden-run: note: unattributed host systemd-oomd activity (container ID unknown; not attributed to this container):'
@@ -2371,18 +2384,24 @@ def append_oom_diagnostic(log_path, exit_code, oomd_result, *, container_id=None
             f'golden-run: arm exited with {exit_code} while systemd-oomd killed coordinator and worker container(s) of this arm'
         )
         diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in all_matched)
+        if unchecked_hosts:
+            diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
         problem = 'systemd-oomd killed arm containers during run'
     elif matched:
         diag_lines.append(
             f'golden-run: container exited with {exit_code} while systemd-oomd killed this container'
         )
         diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in matched)
+        if unchecked_hosts:
+            diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
         problem = 'systemd-oomd killed this container during run'
     elif worker_matched:
         diag_lines.append(
             f'golden-run: arm exited with {exit_code} after systemd-oomd killed an expert worker container of this arm'
         )
         diag_lines.extend(f'golden-run: systemd-oomd: {line}' for line in worker_matched)
+        if unchecked_hosts:
+            diag_lines.append(_format_unchecked_hosts_note(unchecked_hosts))
         problem = 'expert worker killed by systemd-oomd'
     else:
         return None

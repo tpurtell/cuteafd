@@ -493,10 +493,39 @@ def test_run_arm_attributes_local_and_remote_worker_oomd_kills_and_ignores_unrel
     )
     assert rec_partial["exit"] == 137
     assert rec_partial["oomd_check"] == "partial"
+    assert rec_partial["oomd_unchecked_hosts"] == ["ostrich"]
     assert "oomd_kills" not in rec_partial
     partial_log = (run_partial / "log").read_text()
     assert "no matching systemd-oomd entry for this container" in partial_log
     assert "could not be checked on worker host(s): ostrich" in partial_log
+
+    # 5. Matched kill on one host + unreachable second worker host records BOTH oomd_kills AND partial check.
+    emu_worker_cid = "3333333333333333333333333333333333333333333333333333333333333333"
+    rec_mixed, run_mixed, sum_mixed = _run_with_workers(
+        "remote-matched-plus-unreachable", ["ostrich", "emu"],
+        {"ostrich": remote_worker_cid, "emu": emu_worker_cid},
+        remote_journals={"ostrich": remote_worker_kill, "emu": None}, proc_rc=1,
+    )
+    assert rec_mixed["exit"] == 1
+    assert rec_mixed["oomd_kills"] == [remote_worker_kill]
+    assert rec_mixed["oomd_check"] == "partial"
+    assert rec_mixed["oomd_unchecked_hosts"] == ["emu"]
+    mixed_log = (run_mixed / "log").read_text()
+    assert remote_worker_kill in mixed_log
+    assert "could not be checked on worker host(s): emu" in mixed_log
+    assert remote_worker_kill in sum_mixed
+
+    rec_coord_mixed, run_coord_mixed, _ = _run_with_workers(
+        "coord-matched-plus-unreachable", ["emu"], {"emu": emu_worker_cid},
+        local_journal=OUR_KILL_LINE, remote_journals={"emu": None}, proc_rc=137,
+    )
+    assert rec_coord_mixed["exit"] == 137
+    assert rec_coord_mixed["oomd_kills"] == [OUR_KILL_LINE]
+    assert rec_coord_mixed["oomd_check"] == "partial"
+    assert rec_coord_mixed["oomd_unchecked_hosts"] == ["emu"]
+    coord_mixed_log = (run_coord_mixed / "log").read_text()
+    assert OUR_KILL_LINE in coord_mixed_log
+    assert "could not be checked on worker host(s): emu" in coord_mixed_log
 
 
 @pytest.mark.parametrize("arm_rc,expected_rc", [(137, 137), (1, 1), (0, 0)])
