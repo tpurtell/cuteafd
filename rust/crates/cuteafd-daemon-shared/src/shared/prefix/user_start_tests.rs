@@ -1,10 +1,10 @@
 //! Where the first user message starts in what the checkpoints' own chat templates render from
 //! real API requests (#1298). Needs the tokenizers and templates only, no weights.
-use super::{header_ids, CHATML_USER, DEEPSEEK_USER, ERNIE_USER, GLM_USER, HY4_USER, INKLING_USER, KIMI_USER, LING_USER, MINIMAX_USER, MISTRAL_USER, MUSE_USER};
+use super::{header_ids, CHATML_USER, DEEPSEEK_USER, ERGO_USER, ERNIE_USER, GLM_USER, HY4_USER, INKLING_USER, KIMI_USER, LING_USER, MINIMAX_USER, MISTRAL_USER, MUSE_USER};
 use anyhow::{ensure, Context, Result};
 use axum::{body::Body, http::Request};
 use cuteafd_api::gateway::ModelMap;
-use cuteafd_api::openai::{self, chat::{ernie55_flash, glm5, hy4_flash, inkling2, kimi, lfm3, ling3, minimax, mistral, muse, qwen4, qwen4_moe, step5}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
+use cuteafd_api::openai::{self, chat::{ergo, ernie55_flash, glm5, hy4_flash, inkling2, kimi, lfm3, ling3, minimax, mistral, muse, qwen4, qwen4_moe, step5}, GatewayMount, ModelEncoding, ModelProfile, NativeLimits};
 use cuteafd_engine::prefix::first_header;
 use cuteafd_loader_io::LoadedTokenizer;
 use serde_json::{json, Value};
@@ -52,6 +52,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
     let minimax: Load = |path| Ok(ModelEncoding::MiniMax(Arc::new(minimax::MiniMaxEncoding::from_snapshot(path)?)));
     let lfm3: Load = |path| Ok(ModelEncoding::Lfm3(Arc::new(lfm3::Lfm3Encoding::from_snapshot(path)?)));
     let deepseek: Load = |_| Ok(ModelEncoding::DeepseekV4);
+    let ergo: Load = |path| Ok(ModelEncoding::Ergo(Arc::new(ergo::ErgoEncoding::from_snapshot(path)?)));
     let checkpoints = [
         ("inclusionAI--Ling-3.3-flash", LING_USER, ling),
         ("tencent--Hy4-flash", HY4_USER, hy4),
@@ -80,6 +81,7 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
         ("deepseek-ai--DeepSeek-V4-Flash-0731", DEEPSEEK_USER, deepseek),
         ("deepseek-ai--DeepSeek-V4-Pro-0813", DEEPSEEK_USER, deepseek),
         ("deepseek-ai--DeepSeek-V4-Flash-Vision-Exp", DEEPSEEK_USER, deepseek),
+        ("Amazon-FMR--Ergo", ERGO_USER, ergo),
     ];
     for (repo, header, load) in checkpoints {
         let snapshots = Path::new(&home).join("hub").join(format!("models--{repo}/snapshots"));
