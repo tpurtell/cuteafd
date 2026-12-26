@@ -332,7 +332,7 @@ impl<'a> Engine<'a> {
         if crate::shared::decode_graph::prewarm_enabled() {
             let graphs = self.graphs.as_ref().context("GLM-5.4 records no graphs")?;
             let plan = super::prewarm::plan(&self.layout, self.gpus.len(), placement)?;
-            graphs.prewarm(|| plan.into_iter().try_for_each(|(rows, columns)| self.warm(graphs, rows, columns)))?;
+            graphs.prewarm(|| super::prewarm::record(plan, |rows, columns| self.warm(graphs, rows, columns)))?;
         }
         Ok(())
     }
@@ -370,16 +370,18 @@ impl<'a> Engine<'a> {
     }
 
     /// Makes the graphs of `rows` rows with a page table of `columns` per GPU, without running anything.
-    fn warm(&self, graphs: &Graphs<'a>, rows: usize, columns: usize) -> Result<()> {
+    fn warm(&self, graphs: &Graphs<'a>, rows: usize, columns: usize) -> Result<bool> {
         let ranks = self.gpus.len();
         let tables = StepTables::extents(&self.layout, &WindowPages::new(&self.cfg, ranks), rows, columns);
         let frame = Frame { wave: 0, route: self.decode_route, tables: vec![tables; ranks], gathered: None, seals: None };
+        let mut complete = true;
         graphs.cycle(|| {
             for section in &graphs.sections {
-                for gpu in &self.gpus { graphs.warm(gpu.rank.gpu, &gpu.stream, section, &frame.tables[0].whole(), || self.section(gpu, &frame, &section.ops))?; }
+                for gpu in &self.gpus { complete &= graphs.warm(gpu.rank.gpu, &gpu.stream, section, &frame.tables[0].whole(), || self.section(gpu, &frame, &section.ops))?; }
             }
             Ok(())
-        })
+        })?;
+        Ok(complete)
     }
 
     /// Tells every GPU that `live` rows of the next step's `bucket` count.

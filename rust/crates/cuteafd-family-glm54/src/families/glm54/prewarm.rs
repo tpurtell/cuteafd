@@ -64,10 +64,41 @@ fn select(layout: &Layout, ranks: usize, entries: Vec<Entry>) -> Vec<(usize, usi
     }).collect()
 }
 
+/// A cold graph can exceed the projected capacity before the cache
+/// measures its first allocations. Retry incomplete shapes once, with the
+/// same admission policy. Graphs::warm skips sections already resident.
+pub(super) fn record(plan: Vec<(usize, usize)>, mut warm: impl FnMut(usize, usize) -> Result<bool>) -> Result<()> {
+    let mut deferred = Vec::new();
+    for (rows, columns) in plan {
+        if !warm(rows, columns)? { deferred.push((rows, columns)); }
+    }
+    for (rows, columns) in deferred {
+        if !warm(rows, columns)? {
+            tracing::warn!(rows, columns, "GLM-5.4 graph prewarm incomplete after retry");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS;
+
+    #[test]
+    fn measured_single_rank_and_deferred_baseline() {
+        let layout = Layout { history_pages: 2048, context: 131072, topk: 1, decode_rows: 64 };
+        let baseline = plan(&layout, 1, None).unwrap();
+        assert_eq!(plan(&layout, 1, Some((2, 8))).unwrap(), baseline);
+        let shapes = plan(&layout, 1, Some((2, 9))).unwrap();
+        assert_eq!(shapes, [baseline.as_slice(), &[(1, 512), (1, 128), (1, 256)]].concat());
+        let mut visited = Vec::new();
+        record(shapes.clone(), |rows, columns| {
+            visited.push((rows, columns));
+            Ok((rows, columns) != (1, 64))
+        }).unwrap();
+        assert_eq!(visited, [shapes.as_slice(), &[(1, 64)]].concat());
+    }
 
     #[test]
     fn clipped_context_and_row_buckets() {
