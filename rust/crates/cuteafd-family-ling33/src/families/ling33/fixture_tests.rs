@@ -236,6 +236,12 @@ impl<'a> Rig<'a> {
         Ok(Self { fixture, library, registered, backend, pages: RefPagePool::new(PAGES / UNIT_PAGES, UNIT_ROWS), mounted: Vec::new() })
     }
 
+    /// The same launch with `bytes` of main memory for snapshots in its plan.
+    pub fn with_host(mut self, bytes: u64) -> Self {
+        self.backend.sizes.host_bytes = bytes;
+        self
+    }
+
     pub fn cfg(&self) -> &Ling33Config { &self.backend.engine.cfg }
 
     pub fn fixture(&self) -> (&'a Fixture, &'a NativeLibrary) { (self.fixture, self.library) }

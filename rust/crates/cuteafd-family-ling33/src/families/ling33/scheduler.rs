@@ -366,6 +366,18 @@ impl<'a, M: Media, X: Snapshots<'a>> Backend<'a, M, X> {
         }
         Ok(())
     }
+
+    /// As [`scheduler::Backend::prefix_cache`], without the plan's main memory: every snapshot stays on the cards, as in a
+    /// launch with `--host-cache-bytes 0`. For the check that a request goes on from the cards' own copy.
+    pub fn prefix_cache_on_cards(&self, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        self.open_cache(&Sizes { host_bytes: 0, ..self.sizes }, args, lanes)
+    }
+
+    fn open_cache(&self, sizes: &Sizes, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        let (family, cache, marks) = self.snapshots.open(&self.engine, self.table.clone(), sizes, args, lanes)?;
+        self.marks.replace(marks);
+        Ok((family, cache))
+    }
 }
 
 impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X> {
@@ -390,9 +402,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
 
     fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(X::Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        let (family, cache, marks) = self.snapshots.open(&self.engine, self.table.clone(), &self.sizes, args, lanes)?;
-        self.marks.replace(marks);
-        Ok((family, cache))
+        self.open_cache(&self.sizes, args, lanes)
     }
 
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
