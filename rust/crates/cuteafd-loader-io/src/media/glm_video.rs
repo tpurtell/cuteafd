@@ -1,8 +1,6 @@
 //! GLM-5.4 temporal sampling and shared clip geometry. Transformers 253bd4a7,
 //! Glm5NextVideoProcessor.sample_frames, smart_resize and replace_frame_token_id.
-use super::{
-    GLM54_MAX_IMAGE_TOKENS, ImageGrid, Resample, Result, RgbImage, glm_canvas, glm_resize, invalid,
-};
+use super::{GLM54_MAX_IMAGE_TOKENS, ImageGrid, Result, RgbImage, glm_canvas, glm_resize, invalid};
 
 pub const MAX_SAMPLES: usize = 2048;
 const FACTOR: u32 = 28;
@@ -114,7 +112,7 @@ impl Clip {
             self.canvas[0],
             self.canvas[1],
             MIN_AREA.div_ceil(pairs),
-            Resample::Bicubic,
+            super::resize::torch_bicubic,
         ))
     }
 }
@@ -122,6 +120,77 @@ impl Clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glm_video_torch_resize_goldens() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        // Reuse resize::pillow_goldens' RGB sequence. Digests from pinned
+        // Glm5NextVideoProcessor.resize on two identical frames, HWC RGB8.
+        // For 1000 pairs, one pair's effective maximum is 240 tokens.
+        for (width, height, frames, expected) in [
+            (
+                32,
+                24,
+                2,
+                "f9d037b6f0b14c2f37801e0c4306b6533a0afc600f398862fc7d3d86245b8bae",
+            ),
+            (
+                640,
+                480,
+                2000,
+                "c006922c564c17f90850a2de713d7e02ac3a20d06b43d322d01e59266fd0872d",
+            ),
+        ] {
+            let plan = Clip::plan([width, height], frames, 2.)?;
+            let data = (0..width as usize * height as usize * 3)
+                .map(|i| ((i * 73 + i / 7 * 19) % 256) as u8)
+                .collect();
+            let frame = plan.frame(RgbImage {
+                width,
+                height,
+                data,
+            })?;
+            assert_eq!(format!("{:x}", Sha256::digest(frame.data)), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "CUTEAFD_GLM54_RESIZE holds RGB24 pairs and Glm5NextVideoProcessor.resize outputs"]
+    fn glm_video_vendor_resize() -> Result<()> {
+        let d = std::path::PathBuf::from(std::env::var("CUTEAFD_GLM54_RESIZE").unwrap());
+        // 1000 pairs gives the same upper pixel budget as 240 tokens for one pair.
+        for (width, height, n) in [(32, 24, 2), (223, 167, 2), (224, 168, 2), (640, 480, 2000)] {
+            let input = std::fs::read(d.join(format!("{width}.rgb"))).unwrap();
+            let expected = std::fs::read(d.join(format!("{width}.oracle"))).unwrap();
+            let plan = Clip::plan([width, height], n, 2.)?;
+            let mut actual = Vec::new();
+            for frame in input.chunks_exact(width as usize * height as usize * 3) {
+                actual.extend(
+                    plan.frame(RgbImage {
+                        width,
+                        height,
+                        data: frame.to_vec(),
+                    })?
+                    .data,
+                );
+            }
+            assert_eq!(actual.len(), expected.len());
+            let errors = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| a.abs_diff(*b))
+                .collect::<Vec<_>>();
+            let max = *errors.iter().max().unwrap();
+            let changed = errors.iter().filter(|&&e| e != 0).count();
+            println!(
+                "{width}x{height}: {changed}/{} bytes differ, max {max}",
+                actual.len()
+            );
+            assert_eq!(max, 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn glm_video_processor_examples() -> Result<()> {

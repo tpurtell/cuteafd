@@ -30,11 +30,51 @@ impl Glm54Images {
         })
     }
 
+    // Only prepared two-raster jobs can occupy a video span. A literal marker
+    // in text or an unexpanded placeholder must never reinterpret a still.
+    fn check_video(&self, tokens: &[u32], job: &NativeRequest) -> Result<bool> {
+        let [begin, placeholder, end] = self.video;
+        let mut inside = false;
+        let mut pairs = 0;
+        let mut any = false;
+        let mut images = job.media.iter();
+        for &id in tokens {
+            if id == begin {
+                ensure!(!inside && job.probe.is_none(), "video input is not supported for probes or nested clips");
+                inside = true;
+                pairs = 0;
+            } else if id == end {
+                ensure!(inside && pairs > 0, "video input is not supported without frame pairs");
+                inside = false;
+            } else if id == placeholder {
+                anyhow::bail!("video input is not supported without frame preparation");
+            } else if id == self.images.placeholder {
+                let image = images.next().context("missing image for placeholder")?;
+                let stacked = image.grid.h.checked_mul(28) == Some(image.pixels.canvas[1]);
+                ensure!(stacked == inside, "video input is not supported without matching frame pairs");
+                if inside {
+                    ensure!(image.grid.t == 1 && image.grid.w.checked_mul(14) == Some(image.pixels.canvas[0])
+                        && image.pixels.valid() && !image.pixels.padded()
+                        && image.tokens <= cuteafd_loader_io::media::GLM54_MAX_IMAGE_TOKENS / 2
+                        && u64::from(image.grid.w) * u64::from(image.grid.h) == image.tokens as u64 * 4
+                        && image.rgb8.len() == image.tokens * 28 * 28 * 3 * 2,
+                        "invalid GLM video pair");
+                    pairs += 1;
+                    any = true;
+                }
+            }
+        }
+        ensure!(!inside, "unterminated GLM video");
+        Ok(any)
+    }
+
     /// Expands the images. `tokens` is the rendered prompt with one placeholder per image, or a probe's already
     /// expanded ids. The returned prompt has one image token per row that the tower replaces.
-    pub fn prepare(&self, job: NativeRequest, tokens: Vec<u32>, max_context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+    pub fn prepare(&self, mut job: NativeRequest, tokens: Vec<u32>, max_context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
         ensure!(job.audio.is_empty(), "GLM-5.4 has no audio tower");
-        ensure!(!tokens.iter().any(|id| self.video.contains(id)), "video input is not supported");
+        let has_video = tokens.iter().any(|id| self.video.contains(id))
+            || job.media.iter().any(|i| i.grid.h.checked_mul(28) == Some(i.pixels.canvas[1]));
+        let video = has_video && self.check_video(&tokens, &job)?;
         let images = job.media.iter().map(|image| image.as_ref().clone()).collect::<Vec<_>>();
         let probe = job.probe.as_ref().filter(|p| p.spec.prompt_ids.is_some() && !images.is_empty());
         let (tokens, spans) = if let Some(probe) = probe {
@@ -50,6 +90,12 @@ impl Glm54Images {
         let media = RequestMedia::new(spans, self.hidden, tokens.len())?;
         let jobs = images.iter().map(|image| EncodeJob::image_with_pixels(image.key, [image.grid.t, image.grid.h, image.grid.w],
             image.rgb8.clone(), image.pixels, image.tokens, self.hidden)).collect();
+        if video {
+            // Jobs own the rasters until cache reconciliation or encoding.
+            for image in &mut job.media {
+                std::sync::Arc::make_mut(image).rgb8 = Default::default();
+            }
+        }
         Ok((Prompt { job, tokens, keys }, media, jobs))
     }
 
@@ -239,7 +285,43 @@ mod tests {
     }
 
     #[test]
-    fn video_is_refused_by_name_in_every_spelling() {
+    #[ignore = "requires FFmpeg and CUTEAFD_GLM54_VIDEO (66 frames, 4 fps, 224x168)"]
+    fn glm_video_pairs_reach_the_scheduler() -> Result<()> {
+        use cuteafd_api::openai::media::{MediaPreparer, ImageUrlFetch, video::VideoReader};
+        use std::time::{Duration, Instant};
+        let cfg = ProcessorConfig::for_family(ImageFamily::Glm54);
+        let preparer = MediaPreparer::new(cfg.clone(), EncoderId([1; 32]), ImageUrlFetch::Off, 1)?;
+        let clip = std::fs::read(std::env::var("CUTEAFD_GLM54_VIDEO")?)?;
+        let reader = VideoReader::open(clip, &preparer.limits, Instant::now() + Duration::from_secs(30))?;
+        let mut used = 0;
+        let (text, pairs) = preparer.glm54_clip(reader, &mut used)?;
+        assert_eq!(used, 17 * 2 * 224 * 168 * 3);
+        assert!(text.ends_with("<|end_of_image|>15.5 seconds"));
+        assert_eq!(text.matches("<|image|>").count(), 17);
+        let mut tokens = vec![154832];
+        for _ in &pairs { tokens.extend([BEGIN, IMAGE, END, 1]); }
+        tokens.push(154833);
+        let binder = binder(6144);
+        assert!(binder.bind(request(pairs.clone()), tokens[1..tokens.len()-1].to_vec(), 4096).is_err());
+        let bound = binder.bind(request(pairs.clone()), tokens, 4096)?;
+        assert_eq!(bound.jobs.len(), 17);
+        assert_eq!(bound.media.spans().len(), 17);
+        for (job, pair) in bound.jobs.iter().zip(&pairs) {
+            job.validate()?;
+            assert_eq!(job.tokens, 48);
+            let patches = pair.patches(&cfg)?;
+            for (channel, table) in cfg.normalization_parameters().chunks(256).enumerate() {
+                for frame in 0..2 {
+                    let pixel = pair.rgb8[frame * 224 * 168 * 3 + channel] as usize;
+                    assert_eq!(patches[(2 * channel + frame) * 196], table[pixel]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn video_without_prepared_pairs_is_refused_in_every_spelling() {
         let binder = binder(6144);
         let job = || request(vec![picture(1, 4, 4)]);
         for tokens in [

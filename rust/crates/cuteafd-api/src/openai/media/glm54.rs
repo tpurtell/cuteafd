@@ -1,8 +1,14 @@
 //! Decode GLM-5.4 as ordered temporal pairs. Each pair has one spatial
 //! grid and is followed by its first frame's timestamp in the prompt.
-use super::video::VideoReader;
+use super::{MediaPreparer, PreparedImage, PreprocessId, video::VideoReader};
 use anyhow::{Context, Result};
+use cuteafd_core::media::ImagePixels;
+use cuteafd_loader_io::media::ImageFamily;
 use cuteafd_loader_io::media::{ImageGrid, RgbImage, glm_video::Clip};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+const RGB_PAIR_BYTES_PER_CELL: usize = 14 * 14 * 3 * 2;
 
 /// Streams pairs to the caller without keeping the whole movie in memory.
 /// Publish the collected jobs only after the decoder has checked the tail.
@@ -17,7 +23,7 @@ pub fn decode_pairs(
     )?;
     let grid = plan.grid();
     let bytes = (grid.h as usize * grid.w as usize)
-        .checked_mul(14 * 14 * 6 * plan.pairs().len())
+        .checked_mul(RGB_PAIR_BYTES_PER_CELL * plan.pairs().len())
         .context("GLM video pair size overflow")?;
     anyhow::ensure!(
         bytes <= reader.decoded_budget(),
@@ -39,6 +45,62 @@ pub fn decode_pairs(
             Ok(())
         },
     )
+}
+
+impl MediaPreparer {
+    /// Build the replacement for a rendered GLM video placeholder. The caller
+    /// retains the outer video markers. Image row expansion happens in the scheduler.
+    pub fn glm54_clip(
+        &self,
+        reader: VideoReader,
+        used: &mut usize,
+    ) -> Result<(String, Vec<Arc<PreparedImage>>)> {
+        let cfg = self.config();
+        anyhow::ensure!(
+            cfg.family == ImageFamily::Glm54
+                && cfg.patch == 14
+                && cfg.temporal == 2
+                && cfg.merge == 2,
+            "GLM-5.4 clip needs its own tower"
+        );
+        let mut hash = Sha256::new();
+        hash.update(b"cuteafd-glm54-temporal-pair-v1");
+        hash.update(cfg.id().0);
+        let processor = PreprocessId(hash.finalize().into());
+        let mut prompt = String::new();
+        let mut pairs = Vec::new();
+        let mut cost = *used;
+        decode_pairs(reader, |grid, [first, second], stamp| {
+            let tokens = grid.h as usize * grid.w as usize / 4;
+            // The current still owner's canvas allowance covers both RGB planes.
+            anyhow::ensure!(
+                tokens * 2 <= cfg.max_image_tokens,
+                "GLM video pair exceeds tower canvas"
+            );
+            cost = cost
+                .checked_add(first.data.len() * 2)
+                .filter(|&n| n <= self.limits.decoded_bytes)
+                .context("GLM video pairs exceed request budget")?;
+            let pixels = ImagePixels::full(first.width, first.height * 2);
+            let rgb8: Arc<[u8]> = [first.data, second.data].concat().into();
+            let encoder = self.encoder();
+            let key = PreparedImage::key_for_pixels(encoder, processor, grid, &rgb8, pixels)?;
+            pairs.push(Arc::new(PreparedImage {
+                key,
+                encoder,
+                processor,
+                grid,
+                rgb8,
+                pixels,
+                tokens,
+            }));
+            prompt.push_str("<|begin_of_image|><|image|><|end_of_image|>");
+            prompt.push_str(&stamp);
+            Ok(())
+        })?;
+        *used = cost;
+        Ok((prompt, pairs))
+    }
 }
 
 #[cfg(test)]
