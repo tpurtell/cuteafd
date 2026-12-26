@@ -238,6 +238,10 @@ fn a_launch_that_does_not_fit_says_what_each_device_lacks() {
     assert!((2_415_919_104..2_500_000_000).contains(&layer), "{layer}");
     assert!(short.to_string().contains("spark0 lacks ") && short.to_string().contains(" GiB and spark1 lacks "), "{short}");
 
+    // Little missing is said in MiB, not as "0.0 GiB".
+    let little = Shortfall { missing: vec![("rtx0".into(), 24_903_680), ("spark0".into(), 1 << 30)], ..short };
+    assert!(little.to_string().ends_with("rtx0 lacks 23.8 MiB and spark0 lacks 1.0 GiB"), "{little}");
+
     let fits = Case { code: "fq3", sparks: 2, ..CASE }.inputs();
     assert_eq!(fits.shortfall(fits.request(Onboard::Auto, SparkReplyFormats::default())).unwrap(), None);
     assert!(admit(&fits).unwrap().placement.pool_tokens > 262_144);

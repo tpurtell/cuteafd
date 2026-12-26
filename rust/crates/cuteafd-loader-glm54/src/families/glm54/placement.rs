@@ -174,7 +174,10 @@ pub struct Shortfall {
 
 impl std::fmt::Display for Shortfall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let missing = self.missing.iter().map(|(budget, bytes)| format!("{budget} lacks {:.1} GiB", *bytes as f64 / (1u64 << 30) as f64));
+        let missing = self.missing.iter().map(|(budget, bytes)| match *bytes as f64 / (1u64 << 20) as f64 {
+            mib if mib < 1024.0 => format!("{budget} lacks {mib:.1} MiB"),
+            mib => format!("{budget} lacks {:.1} GiB", mib / 1024.0),
+        });
         write!(f, "with {} tokens of KV and {} expert layers on the cards, {}", self.pool_tokens, self.held,
             missing.collect::<Vec<_>>().join(" and "))
     }
