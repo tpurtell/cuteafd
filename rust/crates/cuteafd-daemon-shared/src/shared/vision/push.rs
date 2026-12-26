@@ -167,25 +167,25 @@ impl Drop for Contribution {
 
 /// Include native-initialized regions so push records cannot overwrite them or each other.
 fn check_destinations(records: &Records, mut ranges: Vec<(i32, usize, usize)>) -> Result<Vec<Receipt>> {
-    let constants = ranges.len();
-    let mut add = |buffer: &CuteafdDeviceBuffer| -> Result<()> {
+    let mut targets = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let mut add = |buffer: &CuteafdDeviceBuffer, bytes: usize| -> Result<()> {
+        ensure!(bytes > 0 && bytes <= buffer.bytes, "invalid media write extent");
         let start = buffer.ptr as usize;
         let end = start.checked_add(buffer.bytes).context("media destination overflow")?;
+        // Reserve the whole allocation, but require delivery of the logical
+        // operand only. A recorded family arena may include alignment padding.
         ranges.push((buffer.device_id, start, end));
+        targets.entry(buffer.device_id).or_default().push((start, bytes));
         Ok(())
     };
-    for operand in &records.operands { add(&operand.buffer)?; }
+    for operand in &records.operands { add(&operand.buffer, operand.bytes)?; }
     for step in &records.steps {
         for job in &step.jobs {
             match job {
-                Job::Widen { dst, .. } | Job::NarrowF32Bf16 { dst, .. } | Job::FitqVision { dst, .. } => add(dst)?,
+                Job::Widen { dst, .. } | Job::NarrowF32Bf16 { dst, .. } | Job::FitqVision { dst, .. } => add(dst, dst.bytes)?,
                 _ => anyhow::bail!("unexpected media transform"),
             }
         }
-    }
-    let mut targets = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for &(device, start, end) in &ranges[constants..] {
-        targets.entry(device).or_default().push((start, end - start));
     }
     ranges.sort_unstable();
     ensure!(ranges.windows(2).all(|pair| pair[0].0 != pair[1].0 || pair[0].2 <= pair[1].1),
@@ -412,6 +412,11 @@ pub mod tests {
         assert!(check_destinations(&records, vec![(first.device_id + 1, start, start + first.bytes)]).is_ok());
         assert!(check_destinations(&records, vec![(first.device_id, start + first.bytes - 1,
             start + first.bytes + 1)]).is_err());
+        let mut padded = Records { operands: vec![records.operands[0].clone()], ..Default::default() };
+        padded.operands[0].buffer.bytes += 16;
+        let receipts = check_destinations(&padded, vec![]).unwrap();
+        crate::shared::experts::rtx::dense::RankLayout::new(padded.operands, vec![], first.device_id)
+            .unwrap().with_media(&receipts).unwrap();
     }
     #[cfg(test)]
     #[test]
