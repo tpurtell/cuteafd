@@ -3066,7 +3066,7 @@ graphs: it accepts `auto` and `off`, and the launcher and serve both refuse `on`
 | **Precision** |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  | |
 | `EXLR8_MANIFEST` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `EXLR8_PREFILL_ACTIVATIONS` | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
-| `EXL3_DECODE` | ✓ (16 bits only) | ✗ | ✗ | ✓ (16 bits only) | ✗ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| `EXL3_DECODE` | ✓ (16 bits only) | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `EXL3_PREFILL` | ✓ (EXL3 experts) | ✗ | ✗ | ✓ | ✗ | ✗ (MoE variant only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ (FITQ 2.0 packages) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `ERGO_EXPERT_ACTIVATIONS` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ |
 | `ERGO_EXPERT_INPUT` | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ |
