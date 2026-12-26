@@ -2465,21 +2465,6 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         layout.rtx_bytes.len()
     );
 
-    // Resolve prefill shape and onboarding before program-bank & memory verification.
-    let limits = crate::plan::families::qwen4_moe::prefill_limits(sparks == 0);
-    let prefill_reserve_rows = layout.prefill_reserve_rows.unwrap_or(RESERVE_ROWS);
-    let resolved_prefill_shape = prefill_shape(
-        sparks,
-        limits,
-        PrefillOverrides {
-            unit_rows: layout
-                .prefill_unit_rows
-                .or((layout.prefill_rows > 0).then_some(layout.prefill_rows)),
-            waves: (layout.prefill_waves > 1).then_some(layout.prefill_waves),
-            span_rows: layout.prefill_span_rows,
-            reserve_rows: layout.prefill_reserve_rows,
-        },
-    )?;
     let onboard_layers = if sparks == 0 {
         catalog.geometry.layers
     } else {
@@ -2488,6 +2473,22 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
             None | Some(Onboard::Auto) => 0,
         }
     };
+    // A sidecar-only Spark does not participate in the expert pipeline.
+    let expert_ranks = if onboard_layers == catalog.geometry.layers { 0 } else { sparks };
+    let limits = crate::plan::families::qwen4_moe::prefill_limits(expert_ranks == 0);
+    let prefill_reserve_rows = layout.prefill_reserve_rows.unwrap_or(RESERVE_ROWS);
+    let resolved_prefill_shape = prefill_shape(
+        expert_ranks,
+        limits,
+        PrefillOverrides {
+            unit_rows: layout
+                .prefill_unit_rows
+                .or((layout.prefill_rows > 0).then_some(layout.prefill_rows)),
+            waves: cuteafd_loader_plan::plan::layout::requested_prefill_waves(layout),
+            span_rows: layout.prefill_span_rows,
+            reserve_rows: layout.prefill_reserve_rows,
+        },
+    )?;
     let topology = Qwen4Fitq2Topology::new(
         rtx,
         sparks,
@@ -6743,6 +6744,24 @@ mod tests {
                 );
             }
         }
+
+        // A Spark reserved for a sidecar leaves all 40 expert layers on the RTX.
+        let mut local = base_opts.clone();
+        local.layout.as_mut().unwrap().onboard =
+            Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(40));
+        let report = input.plan_spark_count(&local, 6, Some(1))?;
+        assert!(report.fits && report.executable(), "{:?}", report.hints);
+        let deploy_opts = DeploymentOptions {
+            rtx_gpus: 1,
+            speculator: "off".into(),
+            ..Default::default()
+        };
+        let deploy = DeploymentSpec::from_report(&report, &deploy_opts)?;
+        assert_eq!(deploy.spark_expert_world, 0);
+        assert_eq!((deploy.prefill_unit_rows, deploy.prefill_waves), (4096, 1));
+        local.layout.as_mut().unwrap().prefill_lanes = 3;
+        let error = input.plan_spark_count(&local, 6, Some(1)).unwrap_err();
+        assert!(error.to_string().contains("unsupported prefill shape"), "{error}");
 
         // 1b. Explicit fitted reserves stay distinct from `prefill_span_rows` and round-trip cleanly:
         //     - 2 Sparks with reserve=6080 -> 3 x 2048 = 6144 span, reserve=6080 (<= 8192).

@@ -3123,6 +3123,10 @@ and refuses one for a kind of cache the family does not store.
 
 ### Qwen4 MoE admission
 
+Qwen4 MoE FITQ 2.0 uses one prefill wave of up to 4,096 rows when all
+expert layers run on RTX, including launches with a Spark dedicated to a
+sidecar. With remote expert layers the default is three waves of 2,752 rows.
+
 Qwen4 MoE admits every supported shape through the shared planner, like the
 other families: each RTX's live pre-weight sample is charged once as a named
 owner, each rank's selected loaded code and stream slabs are forecast, and the
